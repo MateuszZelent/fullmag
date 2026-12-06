@@ -21,6 +21,10 @@ import {
   StageSpecHost,
 } from "../../../panels/stages/StageSharedControls";
 import {
+  createDefaultStudyStageDraft,
+  type StudyStageDraft,
+} from "../../../panels/StudyStageAuthoringModel";
+import {
   resolveStudyWorkflowStateBefore,
   type EffectiveStudyAutosaveOutput,
 } from "../../../panels/stages/studyWorkflowState";
@@ -123,7 +127,9 @@ function ConnectedAutosaveStagePanel({ selection }: InspectorPanelProps) {
       lastAuthoringError={lastAuthoringError}
       pipelineNodeId={selectedStageDraft?.pipelineNodeId}
       pipelineStripSteps={pipelineStripSteps}
+      selectedStageIndex={selectedStageIndex}
       selection={selection}
+      stageDrafts={stageDrafts}
       workflowContext={workflowContext}
       onCommitStage={(draft) =>
         commitSelectedStageDraft(
@@ -160,7 +166,9 @@ function AutosaveStageInspectorPanelView({
   onCommitStage,
   pipelineNodeId,
   pipelineStripSteps,
+  selectedStageIndex,
   selection,
+  stageDrafts,
   workflowContext,
 }: InspectorPanelProps & {
   hydratedBaseline?: AutosaveDraft;
@@ -168,6 +176,8 @@ function AutosaveStageInspectorPanelView({
   onCommitStage?: (draft: AutosaveDraft) => Promise<boolean>;
   pipelineNodeId?: string;
   pipelineStripSteps?: readonly PipelineStripStep[];
+  selectedStageIndex?: number;
+  stageDrafts?: readonly StudyStageDraft[];
   workflowContext?: {
     activeOutputsBefore: string;
     durationS: number | null;
@@ -404,21 +414,65 @@ function AutosaveStageInspectorPanelView({
               wide: true,
               showWhen: (d) => d.actionMode === "enable",
               render: (ctx) => {
-                const matched =
-                  workflowContext?.effectiveOutputs.find(
-                    (o) => o.quantity === ctx.draft.quantity.trim(),
-                  ) ?? {
+                const qty = ctx.draft.quantity.trim() || "m";
+                let matched: EffectiveStudyAutosaveOutput | null = null;
+                if (
+                  stageDrafts &&
+                  typeof selectedStageIndex === "number" &&
+                  selectedStageIndex >= 0 &&
+                  selectedStageIndex < stageDrafts.length
+                ) {
+                  const base =
+                    stageDrafts[selectedStageIndex] ??
+                    createDefaultStudyStageDraft("autosave", selectedStageIndex);
+                  const liveStage: StudyStageDraft = {
+                    ...base,
+                    kind: "autosave",
+                    stageId: ctx.draft.stageId,
+                    stageEnabled: serializeStageEnabled(ctx.draft.stageEnabled, base),
+                    autosave: ctx.draft.readOnly
+                      ? base.autosave
+                      : {
+                          ...base.autosave,
+                          clearAll: ctx.draft.actionMode === "clear_all",
+                          enabled: ctx.draft.actionMode === "enable",
+                          quantity:
+                            ctx.draft.actionMode === "clear_all" ? "" : qty,
+                          outputKind: ctx.draft.outputKind,
+                          samplingMode: ctx.draft.samplingMode,
+                          everySeconds: String(ctx.draft.everySeconds),
+                        },
+                  };
+                  const liveDrafts = stageDrafts.map((s, idx) =>
+                    idx === selectedStageIndex ? liveStage : s,
+                  );
+                  const nextRunIndex = liveDrafts.findIndex(
+                    (s, i) => i > selectedStageIndex && s.kind === "run",
+                  );
+                  const liveState =
+                    nextRunIndex >= 0
+                      ? resolveStudyWorkflowStateBefore(liveDrafts, nextRunIndex)
+                      : resolveStudyWorkflowStateBefore(
+                          liveDrafts,
+                          selectedStageIndex + 1,
+                        );
+                  matched =
+                    liveState.outputs.find((o) => o.quantity === qty) ?? null;
+                }
+                if (!matched) {
+                  matched = {
                     autoSampling: null,
                     everySeconds:
                       ctx.draft.samplingMode === "explicit"
                         ? ctx.draft.everySeconds
                         : null,
                     outputKind: ctx.draft.outputKind,
-                    quantity: ctx.draft.quantity.trim() || "m",
+                    quantity: qty,
                     samplingMode: ctx.draft.samplingMode,
                     sourceDriveIds: [],
                     sourceStageId: ctx.draft.stageId,
                   };
+                }
                 return (
                   <SamplingDiagnostics
                     durationS={workflowContext?.durationS ?? null}
@@ -447,6 +501,8 @@ function AutosaveStageInspectorPanelView({
       onCommitStage,
       pipelineNodeId,
       resolvedSteps,
+      selectedStageIndex,
+      stageDrafts,
       stageId,
       titleLabel,
       workflowContext,

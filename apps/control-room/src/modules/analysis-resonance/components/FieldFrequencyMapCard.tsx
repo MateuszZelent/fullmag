@@ -13,8 +13,9 @@ import {
 
 import { Camera } from "lucide-react";
 
-import { analysisContextStore } from "@/kernel/analysis";
+import { useAnalysisContextStore } from "@/kernel/analysis";
 import { minMaxFinite, resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
+import { useThemeRevision } from "@/shared/charts/useThemeRevision";
 import {
   canvasToPngBlob,
   downloadBlob,
@@ -57,8 +58,10 @@ const DISPLAY_OPTIONS: readonly { label: string; value: FieldMapDisplayMode }[] 
  * - Pure Canvas2D ImageData numeric LUT rendering (0 WebGL, flat theme tokens only)
  */
 export function FieldFrequencyMapCard({ bundle }: FieldFrequencyMapCardProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const themeRevision = useThemeRevision();
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 420, h: 255 });
   const [exportPngOpen, setExportPngOpen] = useState(false);
 
@@ -343,7 +346,7 @@ export function FieldFrequencyMapCard({ bundle }: FieldFrequencyMapCardProps): J
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     drawFieldMap(ctx, canvas, { background: "view", includeAnnotations: true });
-  }, [drawFieldMap, size.h, size.w]);
+  }, [drawFieldMap, size.h, size.w, themeRevision]);
 
   const commitPick = (xDisplay: number, freqGHz: number) => {
     const clampedX = Math.max(xMin, Math.min(xMax, xDisplay));
@@ -357,13 +360,13 @@ export function FieldFrequencyMapCard({ bundle }: FieldFrequencyMapCardProps): J
       selectedParamDisplay: clampedX,
       selectedFreqGHz: clampedF,
     });
-    handleFieldMapPointPick(fieldT, clampedF, bundle, analysisContextStore);
+    handleFieldMapPointPick(fieldT, clampedF, bundle, analysisContext);
   };
 
   const handleClick = (event: MouseEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
-    const px = event.clientX - rect.left;
-    const py = event.clientY - rect.top;
+    const px = rect.width > 0 ? ((event.clientX - rect.left) / rect.width) * size.w : 0;
+    const py = rect.height > 0 ? ((event.clientY - rect.top) / rect.height) * size.h : 0;
     // Ignore clicks in axis margins so markers never pin to corners
     if (px < pad.left || px > pad.left + plotW || py < pad.top || py > pad.top + plotH) {
       return;

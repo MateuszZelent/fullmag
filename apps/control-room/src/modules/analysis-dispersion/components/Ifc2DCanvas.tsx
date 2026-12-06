@@ -11,8 +11,9 @@ import {
 } from "react";
 import { Camera } from "lucide-react";
 
-import { analysisContextStore } from "@/kernel/analysis";
+import { useAnalysisContextStore } from "@/kernel/analysis";
 import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
+import { useThemeRevision } from "@/shared/charts/useThemeRevision";
 import {
   Plot3DExportDialog,
   type Plot3DExportDialogPngConfig,
@@ -45,8 +46,10 @@ export interface Ifc2DCanvasProps {
  * - High-DPI PNG export (1×/2×/4×, viewport/transparent)
  */
 export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const themeRevision = useThemeRevision();
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 360, h: 320 });
 
   const showVgArrows = useDispersionSelector((s) => s.showVgArrows);
@@ -99,7 +102,7 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
       selectedPoint,
       includeAnnotations: true,
     });
-  }, [bundle, selectedPoint, showCaustics, showDmiGhost, showVgArrows, size.h, size.w]);
+  }, [bundle, selectedPoint, showCaustics, showDmiGhost, showVgArrows, size.h, size.w, themeRevision]);
 
   const pngConfig = useMemo<Plot3DExportDialogPngConfig>(
     () => ({
@@ -123,8 +126,8 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
 
   const handleClick = (event: MouseEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
-    const px = event.clientX - rect.left;
-    const py = event.clientY - rect.top;
+    const px = rect.width > 0 ? ((event.clientX - rect.left) / rect.width) * size.w : 0;
+    const py = rect.height > 0 ? ((event.clientY - rect.top) / rect.height) * size.h : 0;
     if (px < pad.left || px > pad.left + plotW || py < pad.top || py > pad.top + plotH) {
       return;
     }
@@ -132,7 +135,7 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
     const v = Math.max(0, Math.min(1, 1 - (py - pad.top) / plotH));
     const kz = grid.kzMinRadPerUm + u * kzSpan;
     const ky = grid.kyMinRadPerUm + v * kySpan;
-    const picked = handleDispersionPointPick(kz, ky, bundle, analysisContextStore);
+    const picked = handleDispersionPointPick(kz, ky, bundle, analysisContext);
     dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
   };
 
@@ -167,7 +170,7 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
     }
 
     event.preventDefault();
-    const picked = handleDispersionPointPick(nextKz, nextKy, bundle, analysisContextStore);
+    const picked = handleDispersionPointPick(nextKz, nextKy, bundle, analysisContext);
     dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
   };
 

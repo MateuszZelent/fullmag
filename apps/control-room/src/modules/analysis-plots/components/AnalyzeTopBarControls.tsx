@@ -5,8 +5,8 @@ import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 
 import {
   ANALYZE_MODULE_REGISTRY,
-  analysisContextStore,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
   type AnalysisContextStore,
   type AnalyzeModuleRegistry,
   type AnalyzeSplitMode,
@@ -45,12 +45,13 @@ export interface AnalyzeTopBarControlsProps {
  * and responsive `@container` label compaction with zero wrapping.
  */
 export function AnalyzeTopBarControls({
-  store = analysisContextStore,
+  store: explicitStore,
   registry = ANALYZE_MODULE_REGISTRY,
   className,
   onViewSurfaceChange,
   onSplitModeChange,
 }: AnalyzeTopBarControlsProps = {}) {
+  const store = useAnalysisContextStore(explicitStore);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const activeModuleId = useAnalysisContextSelector((s) => s.activeModuleId, { store });
   const viewSurface = useAnalysisContextSelector((s) => s.viewSurface, { store });

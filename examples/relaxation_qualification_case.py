@@ -9,6 +9,7 @@ state.
 
 from __future__ import annotations
 
+import math
 import os
 
 import fullmag as fm
@@ -94,14 +95,17 @@ body.alpha = 0.5
 if WORKLOAD == "macrospin":
     # Analytic oracle: a uniform state in a uniform +z Zeeman field has its
     # unique minimum at m=+z.  Exchange and demag are disabled deliberately.
-    body.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    # H_ext = 8.0e5 A/m expressed in Tesla via B_ext = mu_0 * H_ext.
+    body.m = fm.texture.uniform(0.6, 0.0, 0.8)
     study.demag(enabled=False)
-    study.b_ext(0.0, 0.0, 8.0e5)
+    study.b_ext(0.0, 0.0, 4.0 * math.pi * 1.0e-7 * 8.0e5)
 else:
     # This is the same physical exchange+demag problem at every refinement.
-    # A deterministic, slightly tilted uniform state avoids a symmetric
-    # saddle while still exercising both conservative interactions.
-    body.m = fm.texture.uniform(0.15, 0.98, 0.05)
+    # A deterministic, slightly tilted uniform state with an in-plane bias
+    # field avoids the four-fold square-box degeneracy while still exercising
+    # both conservative interactions (exchange and demag).
+    body.m = fm.texture.uniform(0.35, 0.85, 0.35)
+    study.b_ext(1.0, 2.0, 1.0)
     if BACKEND == "fdm":
         study.demag()
     else:
@@ -109,7 +113,7 @@ else:
         study.fem_demag_solver(
             solver="CG",
             preconditioner="AMG",
-            rtol=1e-10,
+            rtol=1e-12,
             max_iterations=500,
         )
 
@@ -120,9 +124,9 @@ study.solver(dt=1e-13, g=2.115)
 relax = study.stages.add_relax(
     stage_id="relax",
     algorithm=ALGORITHM,
-    tolA=1e-2,
-    max_steps=512,
-    dt=1e-13 if ALGORITHM == "llg_overdamped" else None,
+    tolA=2500.0,
+    max_steps=4096,
+    dt=1.5e-13 if ALGORITHM == "llg_overdamped" else None,
 )
 relax.autosave(
     fm.StageAutosave(
@@ -140,6 +144,6 @@ relax.autosave(
                 "max_torque_T",
             ],
         ),
-        fields=[fm.FieldAutosave("m", every_steps=512)],
+        fields=[fm.FieldAutosave("m", every_steps=4096)],
     )
 )

@@ -1,0 +1,30 @@
+schema_version: testlab/v1
+scenario_id: fullmag-control-room-smoke
+title: "Fullmag Control Room — dymny test powłoki UI"
+goal: "Zweryfikować załadowanie rzeczywistej aplikacji Fullmag Control Room dla wybranego checkoutu, widoczność głównej powłoki i paska stanu oraz przełączenie motywu."
+mode: ui
+ui_scope: interface_only
+entrypoint: scenario.spec.ts
+target: fullmag-control-room
+profile: fullmag-chromium
+timeout_s: 180
+inputs: []
+steps:
+  - step_id: s1
+    action: "Otwórz /workspace w uruchomionym kontenerze Fullmag Control Room i poczekaj na główną powłokę."
+  - step_id: s2
+    action: "Otwórz paletę poleceń Command search w Fullmag Control Room i sprawdź jej widoczność."
+assertions:
+  - assertion_id: a1
+    step_id: s1
+    kind: ui.visible
+    locator:
+      role: main
+    expected: true
+  - assertion_id: a2
+    step_id: s2
+    kind: ui.visible
+    locator:
+      role: button
+      name: Command search
+    expected: true

@@ -586,6 +586,68 @@ pub struct VoronoiParameterFieldIR {
     pub ku1_std: f64,
     pub axis_distribution: VoronoiAxisDistributionIR,
     pub gb_exchange_scale: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cone_angle_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cone_axis: Option<[f64; 3]>,
+}
+
+impl VoronoiParameterFieldIR {
+    pub fn validate(&self, path: &str, errors: &mut Vec<String>) {
+        if self.kind.trim() != "voronoi_granular" {
+            errors.push(format!(
+                "{path}.kind must be 'voronoi_granular', got '{}'",
+                self.kind
+            ));
+        }
+        if self.schema_version.trim() != "voronoi_granular_field.v1" {
+            errors.push(format!(
+                "{path}.schema_version must be 'voronoi_granular_field.v1', got '{}'",
+                self.schema_version
+            ));
+        }
+        if self.object_id.trim().is_empty() {
+            errors.push(format!("{path}.object_id must not be empty"));
+        }
+        if !self.grain_size.is_finite() || self.grain_size <= 0.0 {
+            errors.push(format!("{path}.grain_size must be finite and > 0"));
+        }
+        if !self.ms_std.is_finite() || !(0.0..=0.5).contains(&self.ms_std) {
+            errors.push(format!("{path}.ms_std must be finite and in [0.0, 0.5]"));
+        }
+        if !self.ku1_mean.is_finite() {
+            errors.push(format!("{path}.ku1_mean must be finite"));
+        }
+        if !self.ku1_std.is_finite() || self.ku1_std < 0.0 {
+            errors.push(format!("{path}.ku1_std must be finite and >= 0.0"));
+        }
+        if !self.gb_exchange_scale.is_finite() || !(0.0..=1.0).contains(&self.gb_exchange_scale) {
+            errors.push(format!(
+                "{path}.gb_exchange_scale must be finite and in [0.0, 1.0]"
+            ));
+        }
+        if let Some(angle) = self.cone_angle_rad {
+            if !angle.is_finite() || angle <= 0.0 || angle > std::f64::consts::PI {
+                errors.push(format!("{path}.cone_angle_rad must be finite and in (0, pi]"));
+            }
+        }
+        if let Some(axis) = self.cone_axis {
+            let norm_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+            if !axis.iter().all(|c| c.is_finite()) || !norm_sq.is_finite() || norm_sq <= 1e-24 {
+                errors.push(format!("{path}.cone_axis must be finite with norm > 1e-12"));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VoronoiRealizationProvenanceIR {
+    pub object_id: String,
+    pub seed: u64,
+    pub grain_size: f64,
+    pub grain_count: usize,
+    pub gb_exchange_scale: f64,
+    pub voronoi_realization_sha256: String,
 }
 
 /// Resolved interlayer exchange coupling carrier inside `FdmMultilayerPlanIR`.

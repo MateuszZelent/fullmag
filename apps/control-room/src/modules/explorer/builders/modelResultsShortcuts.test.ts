@@ -10,6 +10,7 @@ import { shouldAutoRevealModelTab } from "../explorerStore";
 import type { ModelTreeSnapshot } from "../explorerTypes";
 import { buildModelTree, flattenExplorerNodes } from "./buildModelTree";
 import {
+  buildActiveStudyAnalysisSource,
   buildModelResultsShortcutsNode,
   buildStageResultLink,
   MODEL_RESULTS_SHORTCUTS_ROOT_ID,
@@ -381,5 +382,31 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
         selectedRefType: "scene-object",
       }),
     ).toBe(true);
+  });
+
+  it("scopes active-study source IDs by sessionId and apiBaseUrl so distinct workspaces with identical runId never collide", () => {
+    const sessA = buildActiveStudyAnalysisSource({
+      runId: "run-1",
+      sessionId: "sess-a",
+    });
+    const sessB = buildActiveStudyAnalysisSource({
+      runId: "run-1",
+      sessionId: "sess-b",
+    });
+    const remoteA = buildActiveStudyAnalysisSource({
+      runId: "run-1",
+      sessionId: "sess-a",
+      apiBaseUrl: "https://proxy.example/team-a",
+    });
+    const remoteB = buildActiveStudyAnalysisSource({
+      runId: "run-1",
+      sessionId: "sess-a",
+      apiBaseUrl: "https://proxy.example/team-b",
+    });
+
+    expect(sessA.id).not.toBe(sessB.id);
+    expect(remoteA.id).not.toBe(remoteB.id);
+    expect(sessA.id).toContain("sess-a");
+    expect(sessB.id).toContain("sess-b");
   });
 });

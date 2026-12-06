@@ -1069,6 +1069,11 @@ pub async fn patch_authoring_script(
                 applied.bindings = new_bindings;
                 applied.runtime_trace.clear();
                 applied.unpatched_scene_drift = false;
+                if applied.generated_canonical {
+                    applied.generated_scene_sha256 = current_scene_for_hist
+                        .as_ref()
+                        .and_then(|doc| crate::script::canonical_scene_document_sha256(doc).ok());
+                }
                 let restore_entry = current_scene_for_hist.map(|scene_doc| {
                     PairedScriptRestoreSnapshot {
                         scene_revision: target_rev,
@@ -1372,6 +1377,7 @@ pub async fn apply_authoring_script(
                     unpatched_scene_drift: false,
                     dependency_fingerprints: deps_for_commit,
                     generated_canonical: false,
+                    generated_scene_sha256: None,
                 };
                 snapshot.applied_script = Some(applied.clone());
                 snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
@@ -1475,6 +1481,7 @@ pub async fn save_authoring_script(
     // Resolve server-owned save target path + containment anchor (R2: never accepts renderer path).
     let (target_path, anchor_root, create_missing_dirs) = resolve_save_target_with_anchor(
         &workspace_root,
+        &session_id,
         &session_script_path,
         origin,
         req.target,
@@ -1667,6 +1674,32 @@ pub async fn save_authoring_script(
                 if req.target == ScriptSaveTarget::SessionScript {
                     if let Some(applied) = snapshot.applied_script.as_mut() {
                         applied.disk_sha256_at_apply = Some(new_disk_sha256.clone());
+                    }
+                    // Keep `last_synced_canonical_script` aligned when saving the applied
+                    // buffer matching the live SceneDocument so subsequent `.fms` export
+                    // stays accurate (and never misreports stale/unapplied disk bytes).
+                    if let (Some(doc), Some(applied)) =
+                        (snapshot.scene_document.as_ref(), snapshot.applied_script.as_ref())
+                    {
+                        let matches_applied = !applied.unpatched_scene_drift
+                            && applied.scene_revision == doc.revision
+                            && (applied.source_sha256 == new_disk_sha256
+                                || crate::script::normalized_lf_sha256_hex(
+                                    applied.source.as_bytes(),
+                                ) == written_normalized_sha256);
+                        if matches_applied {
+                            if let Ok(scene_sha256) =
+                                crate::script::canonical_scene_document_sha256(doc)
+                            {
+                                *state.last_synced_canonical_script.write().await =
+                                    Some(crate::types::SyncedCanonicalScript {
+                                        path: target_path.clone(),
+                                        scene_revision: doc.revision,
+                                        scene_sha256,
+                                        script_sha256: new_disk_sha256.clone(),
+                                    });
+                            }
+                        }
                     }
                     // Record self-saved hash even before first `/apply` so the 1.5s stat-poll
                     // watcher does not emit a false `disk_changed` WS event for our own write.
@@ -1908,6 +1941,10 @@ pub async fn restore_authoring_script(
             // disk_sha256_at_apply, unpatched_scene_drift — never synthesizing or clearing!).
             let mut restored_applied = restored_applied_template;
             restored_applied.scene_revision = committed_scene.revision;
+            if restored_applied.generated_canonical {
+                restored_applied.generated_scene_sha256 =
+                    crate::script::canonical_scene_document_sha256(committed_scene).ok();
+            }
             let restored_bindings = restored_applied.bindings.clone();
             let restored_disk_sha_at_apply = restored_applied.disk_sha256_at_apply.clone();
 
@@ -2308,6 +2345,7 @@ fn script_save_mutex_for_path(
 
 fn resolve_save_target_with_anchor(
     workspace_root: &std::path::Path,
+    session_id: &str,
     session_script_path: &str,
     origin: &str,
     target: ScriptSaveTarget,
@@ -2318,7 +2356,7 @@ fn resolve_save_target_with_anchor(
         } else {
             PathBuf::from(session_script_path)
         };
-        let copy = crate::script::managed_export_copy_path(workspace_root, &base);
+        let copy = crate::script::managed_export_copy_path(workspace_root, session_id, &base);
         let canonical_ws = crate::script::comparable_path(workspace_root);
         let canonical_copy = crate::script::comparable_path(&copy);
         if !canonical_copy.starts_with(&canonical_ws) {

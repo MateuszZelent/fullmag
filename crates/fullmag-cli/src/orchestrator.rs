@@ -9686,9 +9686,16 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         current_live_publisher.clone(),
     );
     let display_selection_handle = if let Some(command_id) = grid_refresh_command_id.as_ref() {
-        CurrentLiveDisplaySelectionHandle::spawn_for_grid_refresh(session_id.clone(), command_id.clone())
+        CurrentLiveDisplaySelectionHandle::spawn_for_grid_refresh_with_scope(
+            session_id.clone(),
+            command_id.clone(),
+            current_live_publisher.publisher_scope(),
+        )
     } else {
-        CurrentLiveDisplaySelectionHandle::spawn_for_session(Some(session_id.clone()))
+        CurrentLiveDisplaySelectionHandle::spawn_for_session_with_scope(
+            Some(session_id.clone()),
+            current_live_publisher.publisher_scope(),
+        )
     };
     live_workspace.push_log(
         "system",
@@ -9814,7 +9821,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     eprintln!("fullmag materializing script");
 
     if !args.headless && !control_room_bootstrap_disabled() {
-        let (web_port, child, frontend_child) = own_preparation_boundary_failure(
+        let (web_port, child, frontend_child, window_bridge) = own_preparation_boundary_failure(
             &live_workspace,
             "control_room_bootstrap_failed",
             "Control Room bootstrap failed",
@@ -9836,6 +9843,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         crate::script_launch::note_ui_ready();
         live_workspace.push_log("system", "Control room bootstrap verified");
         _control_room_guard = ControlRoomGuard::active(web_port, child, frontend_child);
+        if let Some(window_bridge) = window_bridge {
+            _control_room_guard.attach_window_bridge(window_bridge);
+        }
         let failed_workspace = live_workspace.clone();
         let failure_control = display_selection_handle.clone();
         _control_room_guard.retain_terminal_failure_until_close(move || {
@@ -9852,14 +9862,14 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         std::env::current_exe()
             .ok()
             .map(|executable| {
-                fullmag_runtime_control::application_attach::prepare_for_authoring(
+                fullmag_runtime_control::application_attach::prepare_for_authoring_with_target(
                     &crate::control_room::repo_root(),
                     &crate::control_room::runtime_state_root(&crate::control_room::repo_root()),
-                    api_port(),
+                    crate::control_room::api_connection_target(),
                 )
                 .map(|binding| {
-                    crate::scratch_runtime::spawn(
-                        api_port(),
+                    crate::scratch_runtime::spawn_for_endpoint(
+                        crate::control_room::api_endpoint(),
                         executable,
                         Some(session_id.clone()),
                         binding.api_instance_id().to_owned(),
@@ -19741,6 +19751,7 @@ mod tests {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         })
     }
 
@@ -19888,6 +19899,7 @@ mod tests {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         })
     }
 
@@ -20012,6 +20024,8 @@ mod tests {
             interfacial_anisotropies: Vec::new(),
             tunnel_barriers: Vec::new(),
             external_circuits: Vec::new(),
+            voronoi_fields: Vec::new(),
+            material_field_assets: Vec::new(),
             material_parameter_fields: Vec::new(),
             object_regions: Vec::new(),
             elasticity_modules: Vec::new(),

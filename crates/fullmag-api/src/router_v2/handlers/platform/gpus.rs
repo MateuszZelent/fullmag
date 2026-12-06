@@ -27,7 +27,38 @@ pub(crate) async fn discover_platform_gpu_inventory(
     state: &AppState,
 ) -> Result<GpuInventorySnapshot, ApiError> {
     let registry = state.gpu_reservations.clone();
+    #[cfg(test)]
+    let override_devices = state
+        .test_gpu_inventory_override
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    #[cfg(test)]
+    if let Some(mut devices) = override_devices {
+        return tokio::task::spawn_blocking(move || {
+            let _ = registry.reconcile_pending_releases();
+            let active_reservations = registry.list_active().unwrap_or_default();
+            for dev in &mut devices {
+                dev.reservation = active_reservations
+                    .iter()
+                    .find(|rec| rec.gpu_uuid == dev.uuid)
+                    .cloned();
+            }
+            GpuInventorySnapshot {
+                status: "ok".to_string(),
+                reason: None,
+                sample_time_unix_ms: fullmag_runner::gpu_reservations::now_unix_ms(),
+                compiled_cuda_architectures: vec!["sm_75".to_string(), "sm_86".to_string()],
+                cuda_visible_devices_mask: None,
+                devices,
+                active_reservations,
+            }
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("GPU inventory probe task failed: {err}")));
+    }
     tokio::task::spawn_blocking(move || {
+        let _ = registry.reconcile_pending_releases();
         discover_host_gpus(&registry, &GpuInventoryOptions::default())
     })
     .await
@@ -51,9 +82,22 @@ pub async fn get_platform_gpus(
             .as_ref()
             .map(|snap| snap.session.session_id.clone())
     };
+    let current_owner_generation = current_session_id.as_ref().map(|_| {
+        let epoch = state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        format!("{}:{epoch}", state.request_scope_instance_id)
+    });
+    let expected_prior_reservation = if current_session_id.is_some() {
+        state.active_gpu_reservation_target.read().await.clone()
+    } else {
+        None
+    };
     let snapshot = discover_platform_gpu_inventory(&state).await?;
     let request = GpuSelectionRequest {
         current_owner_id: current_session_id,
+        current_owner_generation,
+        expected_prior_reservation,
         ..Default::default()
     };
     let (evaluations, recommended_uuid, recommendation_reason) =
@@ -94,13 +138,26 @@ pub async fn post_recommend_gpu(
     State(state): State<Arc<AppState>>,
     Json(req): Json<GpuRecommendationRequest>,
 ) -> Result<Json<GpuRecommendationResource>, ApiError> {
-    let current_session_id = if req.owner_id.is_some() {
-        req.owner_id.clone()
-    } else {
+    let live_session_id = {
         let guard = state.current_live_state.read().await;
         guard
             .as_ref()
             .map(|snap| snap.session.session_id.clone())
+    };
+    let current_session_id = req.owner_id.clone().or_else(|| live_session_id.clone());
+    let matches_live_session = current_session_id.is_some() && current_session_id == live_session_id;
+    let current_owner_generation = if matches_live_session {
+        let epoch = state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        Some(format!("{}:{epoch}", state.request_scope_instance_id))
+    } else {
+        None
+    };
+    let expected_prior_reservation = if matches_live_session {
+        state.active_gpu_reservation_target.read().await.clone()
+    } else {
+        None
     };
 
     if req.min_vram_bytes == Some(0) {
@@ -132,6 +189,11 @@ pub async fn post_recommend_gpu(
         allocation_mode: fullmag_ir::GpuAllocationModeIR::OnCompute,
         min_vram_bytes: req.min_vram_bytes,
         current_owner_id: current_session_id,
+        current_owner_generation,
+        expected_prior_reservation,
+        transferable_owner_id: None,
+        transferable_owner_generation: None,
+        transferable_owner_target: None,
         require_process_cuda_visibility: true,
     };
 

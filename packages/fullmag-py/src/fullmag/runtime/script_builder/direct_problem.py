@@ -403,6 +403,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "initial_state": copy.deepcopy(outputs.get("initial_state")),
         "geometries": geometries,
         "hidden_scene_object_ids": copy.deepcopy(metadata.get("hidden_scene_object_ids") or []),
+        "scene_object_notes": copy.deepcopy(metadata.get("scene_object_notes") or {}),
         "material_assets": copy.deepcopy(metadata.get("material_assets")),
         "couplings": copy.deepcopy(list(doc.couplings or [])),
         "current_modules": current_modules,
@@ -1072,11 +1073,18 @@ def _build_material_parameter_field(raw: Mapping[str, object]) -> object:
             unit=str(raw["unit"]) if isinstance(raw.get("unit"), str) else None,
         )
     if kind == "sampled":
+        raw_values = raw.get("values")
+        values = (
+            [float(v) for v in raw_values]
+            if isinstance(raw_values, (list, tuple))
+            else None
+        )
         return MaterialParameterField.sampled(
             asset_id=str(raw["asset_id"]),
             component_count=int(raw["component_count"]),  # type: ignore[arg-type]
             location=str(raw["location"]),
             unit=str(raw["unit"]),
+            values=values,
         )
     if kind == "function":
         fn_ir = raw.get("function")
@@ -1093,6 +1101,32 @@ def _build_material_parameter_field(raw: Mapping[str, object]) -> object:
             payload["unit"] = str(raw["unit"])
         return MaterialParameterField(payload)
     raise ValueError(f"Unsupported MaterialParameterField kind {kind!r}")
+
+
+def _build_voronoi_parameter_field(raw: Mapping[str, object]) -> object:
+    from fullmag.model.structure import VoronoiParameterField
+
+    cone_axis_raw = raw.get("cone_axis")
+    cone_axis: tuple[float, float, float] | None = None
+    if isinstance(cone_axis_raw, (list, tuple)) and len(cone_axis_raw) == 3:
+        cone_axis = (
+            float(cone_axis_raw[0]),
+            float(cone_axis_raw[1]),
+            float(cone_axis_raw[2]),
+        )
+    cone_angle_raw = raw.get("cone_angle_rad")
+    cone_angle = float(cone_angle_raw) if cone_angle_raw is not None else None
+    return VoronoiParameterField(
+        grain_size=float(raw["grain_size"]),  # type: ignore[arg-type]
+        seed=int(raw["seed"]),  # type: ignore[arg-type]
+        ms_std=float(raw.get("ms_std", 0.0)),  # type: ignore[arg-type]
+        ku1_mean=float(raw.get("ku1_mean", 0.0)),  # type: ignore[arg-type]
+        ku1_std=float(raw.get("ku1_std", 0.0)),  # type: ignore[arg-type]
+        axis_distribution=str(raw.get("axis_distribution") or "uniform_3d"),
+        gb_exchange_scale=float(raw.get("gb_exchange_scale", 1.0)),  # type: ignore[arg-type]
+        cone_angle_rad=cone_angle,
+        cone_axis=cone_axis,
+    )
 
 
 def _apply_absorbing_boundary(handle: Any, raw: object) -> None:
@@ -4194,6 +4228,10 @@ def materialize_loaded_problem(
                     priority=int(field_entry.get("priority", 0)),
                     conflict_policy=str(field_entry.get("conflict_policy") or "error"),
                 )
+            for raw_vf in raw_object.get("voronoi_fields") or []:
+                if not isinstance(raw_vf, Mapping):
+                    continue
+                handle.material_fields.add(_build_voronoi_parameter_field(raw_vf))
 
         # 4. Global energy terms (exchange, demag, thermal noise, rotated DMI)
         if builder.get("exchange_enabled") is False:
@@ -4649,6 +4687,15 @@ def materialize_loaded_problem(
         hidden_ids = builder.get("hidden_scene_object_ids")
         if hidden_ids:
             world.runtime_metadata("hidden_scene_object_ids", list(hidden_ids))  # type: ignore[arg-type]
+        object_notes = builder.get("scene_object_notes")
+        if isinstance(object_notes, Mapping) and object_notes:
+            normalized_notes = {
+                str(obj_id): str(note)
+                for obj_id, note in sorted(object_notes.items())
+                if isinstance(note, str) and note != ""
+            }
+            if normalized_notes:
+                world.runtime_metadata("scene_object_notes", normalized_notes)  # type: ignore[arg-type]
 
         # 11. Materialize final LoadedProblem (exact mirror of loader.load_problem_from_script)
         workspace_problem = world.capture_workspace_problem()

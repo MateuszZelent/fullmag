@@ -57,6 +57,7 @@ struct FemGpuFieldBufferDeviceState {
     double h_therm_cached_gamma = 0.0;
     double h_therm_cached_damping = 0.0;
     bool h_therm_cached_use_alpha_field = false;
+    bool h_therm_cached_use_ms_weighted_moment = false;
     int h_therm_cached_node_count = 0;
     uint64_t h_therm_kernel_launches = 0;
 };

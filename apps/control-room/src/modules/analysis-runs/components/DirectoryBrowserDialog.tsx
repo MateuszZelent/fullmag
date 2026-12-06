@@ -253,13 +253,13 @@ export function DirectoryBrowserDialog({
 
         if (onOpenSource) {
           await onOpenSource(openInput);
-        } else if (kernel?.commands) {
-          await openAnalyzeForSource(openInput, {
-            analysisContext: kernel.analysisContext,
-            layout: kernel.layout,
-          });
         } else {
-          await openAnalyzeForSource(openInput);
+          await openAnalyzeForSource(openInput, {
+            ...(kernel?.analysisContext ? { analysisContext: kernel.analysisContext } : {}),
+            ...(kernel?.derivedDatasets ? { derivedRegistry: kernel.derivedDatasets } : {}),
+            ...(kernel?.api ? { api: kernel.api } : {}),
+            ...(kernel?.layout ? { layout: kernel.layout } : {}),
+          });
         }
         onOpenChange(false);
       } catch (cause) {

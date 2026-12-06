@@ -1211,6 +1211,52 @@
       "validation_state": "unvalidated",
       "validated_workloads": [],
       "notes": "Milestone 3.1 solved-antenna FEM ExternalCircuit DAE coupling contracts pass in development builds with explicit antenna-stage provenance. No source-bound managed release qualification receipt exists yet, so validation_state remains unvalidated and validated_workloads=[]."
+    },
+    {
+      "id": "mtj.voronoi_granular_and_vortex_energy.m3_2.v1",
+      "capability_id": "mtj.voronoi_granular_and_vortex_energy.m3_2",
+      "formula_version": "voronoi_granular_and_vortex_energy.fullmag.v1",
+      "operator_versions": [
+        "voronoi_granular_field.v1",
+        "mtj_vortex_core_local_energy.v1"
+      ],
+      "label": "Voronoi granular fields, Sampled Ku1/AnisotropyAxis materials, and 4-lane moving-aperture VortexCoreLocalEnergy (T=0)",
+      "lanes": {
+        "fdm_cpu_reference": "reference_executable",
+        "fdm_gpu_production": "implemented",
+        "fem_cpu_public": "implemented",
+        "fem_gpu_public": "implemented"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Voronoi granular fields (Ms, Ku1, axis_distribution, gb_exchange_scale) and inline Sampled Ku1/AnisotropyAxis materials with online polarity-agnostic VortexCoreState and moving-aperture VortexCoreLocalEnergy (r_ap = 16 nm, superseding M2 FEM 0.0 placeholder at T=0) across standalone, multilayer, TimeEvolution, Relaxation, Hysteresis, and FEM sweeps on FP64 FDM/FEM CPU/GPU; FP32 spatial fields and forced GPU without GPU fail closed, and thermal sLLG (T > 0) awaits Milestone 3.3.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Milestone 3.2 development suites (mtj_m3_2a_voronoi_fem_smoke, mtj_m3_2b_fdm_voronoi_parity, mtj_m3_2c_b5_voronoi_vortex_energy) pass across all four lanes on CPU and CUDA RTX 3080 with requested intent preserved separately from resolved execution and zero silent CPU fallback. Thermal sLLG (T = 300 K) remains pending Milestone 3.3 and no source-bound managed release qualification receipt exists yet, so validation_state remains unvalidated and validated_workloads=[]."
+    },
+    {
+      "id": "mtj.thermal_sllg_four_lane.m3_3.v1",
+      "capability_id": "mtj.thermal_sllg_four_lane.m3_3",
+      "formula_version": "thermal_brown_sllg_4lane.fullmag.v1",
+      "operator_versions": [
+        "fdm_multilayer_thermal_heun_fp64.v1",
+        "fem_thermal_brown_variational_dg0_fp64.v1"
+      ],
+      "label": "Four-lane FP64 fixed-step Heun thermal Brown sLLG and B5 300 K Voronoi / Prism6 MTJ parity",
+      "lanes": {
+        "fdm_cpu_reference": "reference_executable",
+        "fdm_gpu_production": "implemented",
+        "fem_cpu_public": "implemented",
+        "fem_gpu_public": "implemented"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Fixed-step FP64 Stratonovich Heun thermal Brown sLLG across variable-dz multilayer FDM (CPU & CUDA Philox with SplitMix64 layer/step keys and per-cell ms_field/alpha_field, zero warm-step H2D/D2H transfers) and FEM (CPU mt19937_64 & CUDA splitmix64 CAP-THERM-GPU-001 using variational DG0 ms_weighted_node_volumes on Tet4 and mixed_certificate_v3 Prism6 MTJ stacks with BrokenH1Robin/STT/ExternalCircuit), SystemEntropy nonzero resolved-seed provenance, Voronoi + ThermalNoise coexistence, and moving-aperture E_core at 300 K; multilayer FP32/RK4/ABM3/adaptive, FEM GPU FP32/adaptive, Relaxation/Eigenmodes with thermal noise, and forced GPU without GPU fail closed.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Milestone 3.3 development suites (mtj_m3_3b_multilayer_fdm_thermal, mtj_m3_3c_four_lane_thermal_fdt_b5 Boltzmann equipartition FDT R in [0.9987, 1.0206] & B5 300 K Voronoi + Prism6 MTJ parity, fem_mesh_contract, thermal_brown_contract) pass across all four lanes on CPU and CUDA RTX 3080 with requested intent separate from resolved execution and zero silent CPU fallback. Control Room API v2 wiring (M3.4) and formal source-bound managed release qualification receipts remain pending, so validation_state remains unvalidated and validated_workloads=[]."
     }
   ]
 }

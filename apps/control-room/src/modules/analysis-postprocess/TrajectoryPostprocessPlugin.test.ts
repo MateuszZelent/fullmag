@@ -11,7 +11,13 @@ import {
   type OpenAnalyzeForSourceLayoutLike,
   type StandaloneFileAnalysisSource,
 } from "@/kernel/analysis";
-import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
+import type { LiveStatusResource, SessionListResource } from "@/kernel/api/apiTypes";
+import { ControlRoomApi, ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { createCommandSessionScopeSource } from "@/kernel/commands/commandSessionScopeSource";
+import { ResourceRuntimeStore } from "@/kernel/resources/ResourceRuntimeStore";
+import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
+import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
 import {
   createTrajectoryPostprocessingClient,
   runLocalTrajectoryTransform,
@@ -676,5 +682,1133 @@ describe("TrajectoryPostprocessPlugin (Task 6)", () => {
     expect(synthOutcome?.result.synthetic_fallback).toBe(true);
     expect(synthOutcome?.derivedDataset.isSynthetic).toBe(true);
     expect(synthOutcome?.derivedDataset.compatibleModules).toEqual([POSTPROCESS_MODULE_ID]);
+  });
+
+  it("replaces stale selection on workspace switch, drops late list/manual-refresh/pipeline/recipe responses from workspace A, and isolates derived dataset ownership", async () => {
+    let releaseLateListA!: () => void;
+    const lateListAGate = new Promise<void>((resolve) => {
+      releaseLateListA = resolve;
+    });
+    let markListAEntered!: () => void;
+    const listAEntered = new Promise<void>((resolve) => {
+      markListAEntered = resolve;
+    });
+    let releaseLatePipelineA!: () => void;
+    const latePipelineAGate = new Promise<void>((resolve) => {
+      releaseLatePipelineA = resolve;
+    });
+    let markPipelineAEntered!: () => void;
+    const pipelineAEntered = new Promise<void>((resolve) => {
+      markPipelineAEntered = resolve;
+    });
+    let releaseLateRecipesA!: () => void;
+    const lateRecipesAGate = new Promise<void>((resolve) => {
+      releaseLateRecipesA = resolve;
+    });
+    let markRecipesAEntered!: () => void;
+    const recipesAEntered = new Promise<void>((resolve) => {
+      markRecipesAEntered = resolve;
+    });
+
+    let listACallCount = 0;
+    let listAAborted = false;
+    let pipelineAAborted = false;
+    const savedPersistenceCalls: Array<{ base: string; url: string }> = [];
+
+    const apiA = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://workspace-a.example",
+      expectedApiInstance: null,
+      sessionId: "sess-a",
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : "GET")
+        ).toUpperCase();
+        const signal =
+          init?.signal ?? (input instanceof Request ? input.signal : undefined);
+
+        if (url.includes("/trajectories/list")) {
+          listACallCount += 1;
+          if (listACallCount === 2) {
+            if (signal?.aborted) {
+              listAAborted = true;
+            } else {
+              signal?.addEventListener("abort", () => {
+                listAAborted = true;
+              });
+            }
+            markListAEntered();
+            await lateListAGate;
+          }
+          return new Response(
+            JSON.stringify({
+              trajectories: [
+                {
+                  path: "/runs/a/A.zarr",
+                  name: "A.zarr",
+                  format: "zarr_v3",
+                  size_bytes: 1024,
+                  source: "session",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/trajectories/run")) {
+          if (signal?.aborted) {
+            pipelineAAborted = true;
+          } else {
+            signal?.addEventListener("abort", () => {
+              pipelineAAborted = true;
+            });
+          }
+          const body = (
+            typeof init?.body === "string"
+              ? JSON.parse(init.body)
+              : input instanceof Request
+                ? await input.clone().json()
+                : { path: "/runs/a/A.zarr", component: "mz", operation: "temporal_fft" }
+          ) as TrajectoryPipelineSpec;
+          markPipelineAEntered();
+          await latePipelineAGate;
+          return new Response(
+            JSON.stringify({
+              ...runLocalTrajectoryTransform(body),
+              cache_key: "shared_cache_key_001",
+              synthetic_fallback: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/analysis/persistence/sidecar")) {
+          if (method === "PUT" || method === "POST") {
+            savedPersistenceCalls.push({ base: "A", url });
+            return new Response(JSON.stringify({ schema_version: "1.0", records: [] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          markRecipesAEntered();
+          await lateRecipesAGate;
+          return new Response(
+            JSON.stringify({
+              schema_version: "1.0",
+              records: [
+                {
+                  recordId: "recipe-from-a",
+                  kind: "postprocess-recipe",
+                  sourceId: "standalone-file:/runs/a/A.zarr",
+                  moduleId: POSTPROCESS_MODULE_ID,
+                  label: "Recipe A",
+                  schemaVersion: "analysis.postprocess.single.v1",
+                  payload: { kind: "single-trajectory" },
+                  updatedAtIso: "2026-12-05T00:00:00.000Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const apiB = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://workspace-b.example",
+      expectedApiInstance: null,
+      sessionId: "sess-b",
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trajectories/list")) {
+          return new Response(
+            JSON.stringify({
+              trajectories: [
+                {
+                  path: "/runs/b/B.zarr",
+                  name: "B.zarr",
+                  format: "zarr_v3",
+                  size_bytes: 2048,
+                  source: "session",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : "GET")
+        ).toUpperCase();
+        if (
+          url.includes("/analysis/persistence/sidecar") &&
+          (method === "PUT" || method === "POST")
+        ) {
+          savedPersistenceCalls.push({ base: "B", url });
+        }
+        return new Response(JSON.stringify({ schema_version: "1.0", records: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const context = createAnalysisContextStore();
+    const registry = createDerivedDatasetRegistry();
+    const controller = createPostprocessWorkspaceController({
+      analysisContext: context,
+      derivedRegistry: registry,
+      hasLiveSession: () => true,
+    });
+
+    // 1. Workspace A loads A.zarr and selects it.
+    controller.setRuntimeApi(apiA);
+    const listA = await controller.refreshTrajectoryList();
+    expect(listA.map((t) => t.path)).toEqual(["/runs/a/A.zarr"]);
+    expect(controller.get().selectedTrajectoryPath).toBe("/runs/a/A.zarr");
+    expect(controller.get().spec.path).toBe("/runs/a/A.zarr");
+
+    // 2. Start uncancelled manual refresh (no external AbortSignal, matching PostprocessLeftPanel:122),
+    //    a single pipeline run (with persist_to_results=true), and a recipe load on Workspace A.
+    const lateListPromise = controller.refreshTrajectoryList();
+    const latePipelinePromise = controller.runSinglePipeline({
+      specOverride: { path: "/runs/a/A.zarr", persist_to_results: true },
+    });
+    const sourceA: StandaloneFileAnalysisSource = {
+      kind: "standalone-file",
+      id: "standalone-file:/runs/a/A.zarr",
+      path: "/runs/a/A.zarr",
+      format: "zarr_v3",
+      label: "A.zarr",
+    };
+    const lateRecipesPromise = controller.loadSavedRecipes(sourceA);
+
+    // Wait until all 3 Workspace A requests are genuinely in flight on fetchImpl.
+    await Promise.all([listAEntered, pipelineAEntered, recipesAEntered]);
+
+    // 3. Switch to Workspace B BEFORE any of A's requests settle.
+    controller.setRuntimeApi(apiB);
+    expect(listAAborted).toBe(true);
+    expect(pipelineAAborted).toBe(true);
+    expect(controller.get().selectedTrajectoryPath).toBeNull();
+    expect(controller.get().spec.path).toBe("");
+
+    // Refresh B -> selects B.zarr cleanly (NOT A.zarr!).
+    const listB = await controller.refreshTrajectoryList();
+    expect(listB.map((t) => t.path)).toEqual(["/runs/b/B.zarr"]);
+    expect(controller.get().selectedTrajectoryPath).toBe("/runs/b/B.zarr");
+    expect(controller.get().spec.path).toBe("/runs/b/B.zarr");
+
+    // 4. Release ALL late responses from Workspace A (even though fetchImpl resolved ignoring abort).
+    releaseLateListA();
+    releaseLatePipelineA();
+    releaseLateRecipesA();
+    const [lateListResult, latePipelineResult, lateRecipesResult] = await Promise.all([
+      lateListPromise,
+      latePipelinePromise,
+      lateRecipesPromise,
+    ]);
+
+    expect(lateListResult).toEqual([]);
+    expect(latePipelineResult).toBeNull();
+    expect(lateRecipesResult).toEqual([]);
+
+    // Workspace B state, DerivedDatasetRegistry, AnalysisContextStore, and persistence MUST remain untouched by A!
+    expect(controller.get().availableTrajectories.map((t) => t.path)).toEqual(["/runs/b/B.zarr"]);
+    expect(controller.get().selectedTrajectoryPath).toBe("/runs/b/B.zarr");
+    expect(controller.get().spec.path).toBe("/runs/b/B.zarr");
+    expect(controller.get().lastSingleResult).toBeNull();
+    expect(controller.get().savedRecipes).toEqual([]);
+    expect(registry.listAll()).toHaveLength(0);
+    expect(context.get().activeDerivedDatasetId).toBeNull();
+    expect(savedPersistenceCalls).toEqual([]);
+
+    // 5. Even within the SAME workspace, refreshing to a list without the previously selected file
+    // replaces both `selectedTrajectoryPath` and `spec.path` with the new list's first entry.
+    let sameWorkspacePaths = ["/runs/same/old.zarr"];
+    const sameWsController = createPostprocessWorkspaceController({
+      analysisContext: createAnalysisContextStore(),
+      derivedRegistry: createDerivedDatasetRegistry(),
+      client: createTrajectoryPostprocessingClient({
+        transport: {
+          async requestJson<TResponse>(): Promise<TResponse> {
+            return {
+              trajectories: sameWorkspacePaths.map((p) => ({
+                path: p,
+                name: p.split("/").pop()!,
+                format: "zarr_v3",
+                size_bytes: 512,
+                source: "session",
+              })),
+            } as TResponse;
+          },
+        },
+        sessionless: true,
+      }),
+    });
+    await sameWsController.refreshTrajectoryList();
+    expect(sameWsController.get().selectedTrajectoryPath).toBe("/runs/same/old.zarr");
+    expect(sameWsController.get().spec.path).toBe("/runs/same/old.zarr");
+
+    sameWorkspacePaths = ["/runs/same/new.zarr"];
+    await sameWsController.refreshTrajectoryList();
+    expect(sameWsController.get().selectedTrajectoryPath).toBe("/runs/same/new.zarr");
+    expect(sameWsController.get().spec.path).toBe("/runs/same/new.zarr");
+  });
+
+  it("aborts in-flight ops and resets workspace state on same-API session switches and clearRuntimeApiIf", async () => {
+    let listSessAAborted = false;
+    let pipelineSessAAborted = false;
+    let releaseLateListA!: () => void;
+    let releaseLatePipelineA!: () => void;
+    let markListAEntered!: () => void;
+    let markPipelineAEntered!: () => void;
+    const lateListAGate = new Promise<void>((resolve) => {
+      releaseLateListA = resolve;
+    });
+    const latePipelineAGate = new Promise<void>((resolve) => {
+      releaseLatePipelineA = resolve;
+    });
+    const listAEntered = new Promise<void>((resolve) => {
+      markListAEntered = resolve;
+    });
+    const pipelineAEntered = new Promise<void>((resolve) => {
+      markPipelineAEntered = resolve;
+    });
+    let sessAListCount = 0;
+
+    const sharedApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://same-backend.example",
+      expectedApiInstance: null,
+      sessionId: "sess-a",
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+
+        if (url.includes("/sessions/sess-a/") && url.includes("/trajectories/list")) {
+          sessAListCount += 1;
+          if (sessAListCount === 1) {
+            return new Response(
+              JSON.stringify({
+                trajectories: [
+                  {
+                    path: "/runs/sess-a/A.zarr",
+                    name: "A.zarr",
+                    format: "zarr_v3",
+                    size_bytes: 512,
+                    source: "session",
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          signal?.addEventListener("abort", () => {
+            listSessAAborted = true;
+          });
+          markListAEntered();
+          await lateListAGate;
+          return new Response(
+            JSON.stringify({
+              trajectories: [
+                {
+                  path: "/runs/sess-a/STALE.zarr",
+                  name: "STALE.zarr",
+                  format: "zarr_v3",
+                  size_bytes: 512,
+                  source: "session",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (url.includes("/sessions/sess-a/") && url.includes("/trajectories/run")) {
+          signal?.addEventListener("abort", () => {
+            pipelineSessAAborted = true;
+          });
+          markPipelineAEntered();
+          await latePipelineAGate;
+          return new Response(
+            JSON.stringify({
+              operation: "spectrum_fft",
+              path: "/runs/sess-a/A.zarr",
+              quantity: "m",
+              selected_array: "m",
+              summary: { peak_frequency_hz: 5.0e9 },
+              series: [
+                {
+                  label: "stale-sess-a",
+                  x_label: "f",
+                  x_unit: "GHz",
+                  y_label: "P",
+                  y_unit: "a.u.",
+                  x: [1, 2],
+                  y: [0.1, 0.9],
+                },
+              ],
+              synthetic_fallback: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (url.includes("/sessions/sess-b/") && url.includes("/trajectories/list")) {
+          return new Response(
+            JSON.stringify({
+              trajectories: [
+                {
+                  path: "/runs/sess-b/B.zarr",
+                  name: "B.zarr",
+                  format: "zarr_v3",
+                  size_bytes: 1024,
+                  source: "session",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        return new Response(JSON.stringify({ schema_version: "1.0", records: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const context = createAnalysisContextStore();
+    const registry = createDerivedDatasetRegistry();
+    const controller = createPostprocessWorkspaceController({
+      analysisContext: context,
+      derivedRegistry: registry,
+      hasLiveSession: () => true,
+    });
+
+    controller.setRuntimeApi(sharedApi);
+    const listA = await controller.refreshTrajectoryList();
+    expect(listA.map((t) => t.path)).toEqual(["/runs/sess-a/A.zarr"]);
+    expect(controller.get().selectedTrajectoryPath).toBe("/runs/sess-a/A.zarr");
+
+    // Start in-flight list + pipeline under sess-a.
+    const lateListPromise = controller.refreshTrajectoryList();
+    const latePipelinePromise = controller.runSinglePipeline({
+      specOverride: { path: "/runs/sess-a/A.zarr" },
+    });
+    await Promise.all([listAEntered, pipelineAEntered]);
+
+    // Switch active session on the SAME ControlRoomApi instance (sess-a -> sess-b).
+    sharedApi.setActiveSessionId("sess-b");
+
+    expect(listSessAAborted).toBe(true);
+    expect(pipelineSessAAborted).toBe(true);
+    expect(controller.get().availableTrajectories).toEqual([]);
+    expect(controller.get().selectedTrajectoryPath).toBeNull();
+    expect(controller.get().spec.path).toBe("");
+    expect(controller.get().lastSingleResult).toBeNull();
+
+    // Refresh under sess-b selects B.zarr.
+    const listB = await controller.refreshTrajectoryList();
+    expect(listB.map((t) => t.path)).toEqual(["/runs/sess-b/B.zarr"]);
+    expect(controller.get().selectedTrajectoryPath).toBe("/runs/sess-b/B.zarr");
+
+    // Release late sess-a responses -> MUST be dropped without clobbering sess-b.
+    releaseLateListA();
+    releaseLatePipelineA();
+    expect(await lateListPromise).toEqual([]);
+    expect(await latePipelinePromise).toBeNull();
+    expect(controller.get().availableTrajectories.map((t) => t.path)).toEqual([
+      "/runs/sess-b/B.zarr",
+    ]);
+    expect(controller.get().selectedTrajectoryPath).toBe("/runs/sess-b/B.zarr");
+    expect(controller.get().lastSingleResult).toBeNull();
+    expect(registry.listAll()).toHaveLength(0);
+
+    // Unmounting / clearing runtime API MUST also reset workspace state cleanly.
+    controller.clearRuntimeApiIf(sharedApi);
+    expect(controller.get().availableTrajectories).toEqual([]);
+    expect(controller.get().selectedTrajectoryPath).toBeNull();
+    expect(controller.get().spec.path).toBe("");
+  });
+
+  it("rejects late list, pipeline, and recipe saves across same-ID reopen (A@1 -> A@2) and current alias scope changes", async () => {
+    const scopeA1 = "session=A&epoch=ep-1&request_scope_epoch=inst-1%3A1";
+    const scopeA2 = "session=A&epoch=ep-2&request_scope_epoch=inst-1%3A2";
+
+    let listA1Aborted = false;
+    let pipelineA1Aborted = false;
+    let releaseListA1!: () => void;
+    let releasePipelineA1!: () => void;
+    let markListA1Entered!: () => void;
+    let markPipelineA1Entered!: () => void;
+    const listA1Gate = new Promise<void>((r) => {
+      releaseListA1 = r;
+    });
+    const pipelineA1Gate = new Promise<void>((r) => {
+      releasePipelineA1 = r;
+    });
+    const listA1Entered = new Promise<void>((r) => {
+      markListA1Entered = r;
+    });
+    const pipelineA1Entered = new Promise<void>((r) => {
+      markPipelineA1Entered = r;
+    });
+    const recipeSaveScopes: Array<string | null> = [];
+
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://reopen-postprocess.example",
+      expectedApiInstance: null,
+      sessionId: "A",
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        const scope = headers.get("x-fullmag-session-scope");
+        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : "GET")
+        ).toUpperCase();
+
+        if (url.includes("/trajectories/list")) {
+          if (scope === scopeA1) {
+            signal?.addEventListener("abort", () => {
+              listA1Aborted = true;
+            });
+            markListA1Entered();
+            await listA1Gate;
+            return new Response(
+              JSON.stringify({
+                trajectories: [
+                  {
+                    path: "/runs/a1/old-A.zarr",
+                    name: "old-A.zarr",
+                    format: "zarr_v3",
+                    size_bytes: 512,
+                    source: "session",
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              trajectories: [
+                {
+                  path: "/runs/a2/new-A.zarr",
+                  name: "new-A.zarr",
+                  format: "zarr_v3",
+                  size_bytes: 1024,
+                  source: "session",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (url.includes("/trajectories/run")) {
+          signal?.addEventListener("abort", () => {
+            pipelineA1Aborted = true;
+          });
+          markPipelineA1Entered();
+          await pipelineA1Gate;
+          return new Response(
+            JSON.stringify({
+              operation: "spectrum_fft",
+              path: "/runs/a1/old-A.zarr",
+              quantity: "m",
+              selected_array: "m",
+              summary: { peak_frequency_hz: 4.2e9 },
+              series: [],
+              synthetic_fallback: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (url.includes("/analysis/persistence/sidecar") && (method === "PUT" || method === "POST")) {
+          recipeSaveScopes.push(scope);
+          return new Response(JSON.stringify({ schema_version: "1.0", records: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+
+        return new Response(JSON.stringify({ schema_version: "1.0", records: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    api.setSessionScopeKey(scopeA1);
+
+    const context = createAnalysisContextStore();
+    const registry = createDerivedDatasetRegistry();
+    const controller = createPostprocessWorkspaceController({
+      analysisContext: context,
+      derivedRegistry: registry,
+      hasLiveSession: () => true,
+    });
+    controller.setRuntimeApi(api);
+
+    // 1. Start list + pipeline (with persist_to_results) under A@1.
+    const lateListPromise = controller.refreshTrajectoryList();
+    const latePipelinePromise = controller.runSinglePipeline({
+      specOverride: { path: "/runs/a1/old-A.zarr", persist_to_results: true },
+    });
+    await Promise.all([listA1Entered, pipelineA1Entered]);
+
+    // 2. Reopen SAME session ID "A" with new epoch A@2 (activeSessionId stays "A").
+    api.setSessionScopeKey(scopeA2);
+    expect(listA1Aborted).toBe(true);
+    expect(pipelineA1Aborted).toBe(true);
+
+    // Refresh under A@2 loads new-A.zarr.
+    const listA2 = await controller.refreshTrajectoryList();
+    expect(listA2.map((t) => t.path)).toEqual(["/runs/a2/new-A.zarr"]);
+    expect(controller.get().selectedTrajectoryPath).toBe("/runs/a2/new-A.zarr");
+
+    // 3. Release late A@1 list and pipeline -> MUST be rejected with ZERO derived dataset or recipe saves!
+    releaseListA1();
+    releasePipelineA1();
+    expect(await lateListPromise).toEqual([]);
+    expect(await latePipelinePromise).toBeNull();
+    expect(controller.get().availableTrajectories.map((t) => t.path)).toEqual([
+      "/runs/a2/new-A.zarr",
+    ]);
+    expect(controller.get().lastSingleResult).toBeNull();
+    expect(registry.listAll()).toHaveLength(0);
+    expect(recipeSaveScopes).toEqual([]);
+
+    // 4. Local `current` alias (activeSessionId === null) changing underlying scope via getDiagnosticSessionScope
+    //    WITHOUT even changing activeSessionId ALSO rejects late old-A.zarr responses!
+    let dynamicScope = scopeA1;
+    let releaseCurrentList!: () => void;
+    let markCurrentListEntered!: () => void;
+    const currentListGate = new Promise<void>((r) => {
+      releaseCurrentList = r;
+    });
+    const currentListEntered = new Promise<void>((r) => {
+      markCurrentListEntered = r;
+    });
+    const currentApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      sessionId: null,
+      getDiagnosticSessionScope: () => dynamicScope,
+      fetchImpl: async () => {
+        markCurrentListEntered();
+        await currentListGate;
+        return new Response(
+          JSON.stringify({
+            trajectories: [
+              {
+                path: "/runs/current/old-A.zarr",
+                name: "old-A.zarr",
+                format: "zarr_v3",
+                size_bytes: 256,
+                source: "session",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const currentController = createPostprocessWorkspaceController({
+      analysisContext: createAnalysisContextStore(),
+      derivedRegistry: createDerivedDatasetRegistry(),
+      hasLiveSession: () => true,
+    });
+    currentController.setRuntimeApi(currentApi);
+
+    const lateCurrentPromise = currentController.refreshTrajectoryList();
+    await currentListEntered;
+    dynamicScope = "session=B&epoch=ep-b1&request_scope_epoch=inst-1%3A9";
+    releaseCurrentList();
+    expect(await lateCurrentPromise).toEqual([]);
+    expect(currentController.get().availableTrajectories).toEqual([]);
+  });
+
+  it("drops stale A@1 scope and aborts in-flight postprocess list when /v2/sessions advances to A@2 while status is still stale", async () => {
+    const scopeA1 = sessionRequestScopeKey({
+      sessionId: "session-a",
+      sessionEpoch: "ep-a1",
+      requestScopeEpoch: "inst-1:1",
+    })!;
+    const scopeA2 = sessionRequestScopeKey({
+      sessionId: "session-a",
+      sessionEpoch: "ep-a2",
+      requestScopeEpoch: "inst-1:2",
+    })!;
+
+    const runScenario = async (sessionId: string | null) => {
+      const runtimeStore = new ResourceRuntimeStore();
+      const staleStatus = {
+        session: {
+          session_id: "session-a",
+          session_epoch: "ep-a1",
+          request_scope_epoch: "inst-1:1",
+        },
+      } as unknown as LiveStatusResource;
+      const listA1 = {
+        sessions: [
+          {
+            current: true,
+            session_id: "session-a",
+            status: "ready",
+            session_epoch: 1,
+            session_scope: scopeA1,
+          },
+        ],
+      } as unknown as SessionListResource;
+      const listA2 = {
+        sessions: [
+          {
+            current: true,
+            session_id: "session-a",
+            status: "ready",
+            session_epoch: 2,
+            session_scope: scopeA2,
+          },
+        ],
+      } as unknown as SessionListResource;
+
+      runtimeStore.updateData(SESSIONS_PATH, listA1, "rev-a1");
+      runtimeStore.updateData(SESSION_STATUS_RESOURCE_KEY, staleStatus, 1);
+
+      let listAborted = false;
+      let releaseList!: () => void;
+      let markListEntered!: () => void;
+      const listGate = new Promise<void>((r) => {
+        releaseList = r;
+      });
+      const listEntered = new Promise<void>((r) => {
+        markListEntered = r;
+      });
+
+      const api = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        baseUrl: "http://127.0.0.1:8765",
+        expectedApiInstance: null,
+        sessionId,
+        fetchImpl: async (_input, init) => {
+          init?.signal?.addEventListener("abort", () => {
+            listAborted = true;
+          });
+          markListEntered();
+          await listGate;
+          return new Response(
+            JSON.stringify({
+              trajectories: [
+                {
+                  path: "/runs/a1/old-A.zarr",
+                  name: "old-A.zarr",
+                  format: "zarr_v3",
+                  size_bytes: 256,
+                  source: "session",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+
+      const scopeSource = createCommandSessionScopeSource(
+        runtimeStore,
+        null,
+        () => api.getActiveSessionId(),
+        (listener) => api.subscribeActiveSessionId(listener),
+      );
+      api.setSessionScopeKey(scopeSource.getScopeKey());
+      expect(api.getSessionScopeKey()).toBe(scopeA1);
+      const unsub = scopeSource.subscribe(() => {
+        api.setSessionScopeKey(scopeSource.getScopeKey());
+      });
+
+      const controller = createPostprocessWorkspaceController({
+        analysisContext: createAnalysisContextStore(),
+        derivedRegistry: createDerivedDatasetRegistry(),
+        hasLiveSession: () => true,
+      });
+      controller.setRuntimeApi(api);
+
+      try {
+        const inFlight = controller.refreshTrajectoryList();
+        await listEntered;
+
+        // /v2/sessions updates to A@2 while SESSION_STATUS_RESOURCE_KEY still holds stale A@1!
+        runtimeStore.updateData(SESSIONS_PATH, listA2, "rev-a2");
+        expect(scopeSource.getScopeKey()).toBeNull();
+        expect(api.getSessionScopeKey()).toBeNull();
+        expect(listAborted).toBe(true);
+
+        releaseList();
+        expect(await inFlight).toEqual([]);
+        expect(controller.get().availableTrajectories).toEqual([]);
+      } finally {
+        unsub();
+      }
+    };
+
+    await runScenario("session-a");
+    await runScenario(null);
+  });
+
+  it("skips registry.register for delayed A@1 folder-batch after switch to A@2 without evicting A@2 cache, while preserving manual Cancel partial results on active A@1", async () => {
+    const scopeA1 = sessionRequestScopeKey({
+      sessionId: "session-a",
+      sessionEpoch: "ep-a1",
+      requestScopeEpoch: "inst-1:1",
+    })!;
+    const scopeA2 = sessionRequestScopeKey({
+      sessionId: "session-a",
+      sessionEpoch: "ep-a2",
+      requestScopeEpoch: "inst-1:2",
+    })!;
+
+    let releaseA1Batch!: () => void;
+    let markA1BatchEntered!: () => void;
+    const a1BatchGate = new Promise<void>((r) => {
+      releaseA1Batch = r;
+    });
+    const a1BatchEntered = new Promise<void>((r) => {
+      markA1BatchEntered = r;
+    });
+
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      sessionId: "session-a",
+      fetchImpl: async (input, init) => {
+        const body = (
+          input instanceof Request
+            ? await input.clone().json().catch(() => ({}))
+            : init?.body
+              ? await new Response(init.body).json().catch(() => ({}))
+              : {}
+        ) as { path?: string };
+        const reqPath = body.path ?? "/runs/batch/m0.zarr";
+        if (reqPath.includes("/a1/")) {
+          markA1BatchEntered();
+          await a1BatchGate;
+          // Simulate a response that still resolves after session switched (e.g. already buffered before abort).
+          return new Response(
+            JSON.stringify({
+              cache_key: "a1-member-key",
+              cached: false,
+              operation: "temporal_fft",
+              frequencies_hz: Array.from({ length: 128 }, (_, i) => i * 1e9),
+              psd: Array.from({ length: 128 }, () => 1.0),
+              chi_real: [],
+              chi_imag: [],
+              peaks: [{ frequency_hz: 5e9, amplitude: 1.0, fwhm_hz: 0.2e9 }],
+              k_axis_rad_per_m: [],
+              k2_axis_rad_per_m: [],
+              stft_times_s: [],
+              python_script: "",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            cache_key: `a2-member-${reqPath}`,
+            cached: false,
+            operation: "temporal_fft",
+            frequencies_hz: Array.from({ length: 128 }, (_, i) => i * 1e9),
+            psd: Array.from({ length: 128 }, () => 2.0),
+            chi_real: [],
+            chi_imag: [],
+            peaks: [{ frequency_hz: 14e9, amplitude: 2.0, fwhm_hz: 0.2e9 }],
+            k_axis_rad_per_m: [],
+            k2_axis_rad_per_m: [],
+            stft_times_s: [],
+            python_script: "",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    api.setSessionScopeKey(scopeA1);
+
+    // Tight payload cache budget: only ONE folder-batch sweep payload fits at a time.
+    const registry = createDerivedDatasetRegistry({ maxPayloadBytes: 2_600 });
+    const context = createAnalysisContextStore();
+    const controller = createPostprocessWorkspaceController({
+      analysisContext: context,
+      derivedRegistry: registry,
+      hasLiveSession: () => true,
+    });
+    controller.setRuntimeApi(api);
+
+    const sourceA1: FolderBatchAnalysisSource = {
+      kind: "folder-batch",
+      id: "folder-batch:/a1",
+      rootPath: "/a1",
+      label: "Batch A@1",
+      memberPaths: ["/a1/H_010mT.zarr"],
+      sweepParameter: { name: "H", unit: "mT", values: [10] },
+      discoveryRevision: 1,
+    };
+    const sourceA2: FolderBatchAnalysisSource = {
+      kind: "folder-batch",
+      id: "folder-batch:/a2",
+      rootPath: "/a2",
+      label: "Batch A@2",
+      memberPaths: ["/a2/H_020mT.zarr"],
+      sweepParameter: { name: "H", unit: "mT", values: [20] },
+      discoveryRevision: 1,
+    };
+
+    // 1. Start A@1 folder batch (deferred).
+    const delayedA1Promise = controller.runBatchRecipe({
+      source: sourceA1,
+      aggregationMode: "sweep-map",
+      concurrency: 1,
+      specOverride: { operation: "temporal_fft", persist_to_results: false },
+    });
+    await a1BatchEntered;
+
+    // 2. Switch live session to A@2 and run A@2's folder batch, filling the tight cache budget.
+    api.setSessionScopeKey(scopeA2);
+    const a2Outcome = await controller.runBatchRecipe({
+      source: sourceA2,
+      aggregationMode: "sweep-map",
+      concurrency: 1,
+      specOverride: { operation: "temporal_fft", persist_to_results: false },
+    });
+    expect(a2Outcome).not.toBeNull();
+    const a2DatasetId = a2Outcome!.derivedDataset.id;
+    const a2LeaseId = a2Outcome!.derivedDataset.payloadLeaseId;
+    expect(registry.getPayload(a2LeaseId)).toBeDefined();
+
+    // 3. Release delayed A@1 batch -> MUST NOT register into registry and MUST NOT evict A@2's payload!
+    releaseA1Batch();
+    expect(await delayedA1Promise).toBeNull();
+    expect(registry.listAll().map((d) => d.id)).toEqual([a2DatasetId]);
+    expect(registry.getPayload(a2LeaseId)).toBeDefined();
+
+    // 4. Manual Cancel while STILL on active A@2 preserves partial completed member for active A@2.
+    let releaseSecondMember!: () => void;
+    let markSecondMemberEntered!: () => void;
+    const secondMemberGate = new Promise<void>((r) => {
+      releaseSecondMember = r;
+    });
+    const secondMemberEntered = new Promise<void>((r) => {
+      markSecondMemberEntered = r;
+    });
+    const cancelApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      sessionId: "session-a",
+      fetchImpl: async (input, init) => {
+        const body = (
+          input instanceof Request
+            ? await input.clone().json().catch(() => ({}))
+            : init?.body
+              ? await new Response(init.body).json().catch(() => ({}))
+              : {}
+        ) as { path?: string };
+        const reqPath = body.path ?? "";
+        if (reqPath.includes("H_020mT")) {
+          markSecondMemberEntered();
+          await secondMemberGate;
+          throw new DOMException("Aborted", "AbortError");
+        }
+        return new Response(
+          JSON.stringify({
+            cache_key: "partial-member-1",
+            cached: false,
+            operation: "temporal_fft",
+            frequencies_hz: [5e9, 10e9],
+            psd: [0.2, 1.0],
+            chi_real: [],
+            chi_imag: [],
+            peaks: [],
+            k_axis_rad_per_m: [],
+            k2_axis_rad_per_m: [],
+            stft_times_s: [],
+            python_script: "",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    cancelApi.setSessionScopeKey(scopeA2);
+    const cancelRegistry = createDerivedDatasetRegistry();
+    const cancelController = createPostprocessWorkspaceController({
+      analysisContext: createAnalysisContextStore(),
+      derivedRegistry: cancelRegistry,
+      hasLiveSession: () => true,
+    });
+    cancelController.setRuntimeApi(cancelApi);
+    const partialSource: FolderBatchAnalysisSource = {
+      kind: "folder-batch",
+      id: "folder-batch:/partial",
+      rootPath: "/partial",
+      label: "Partial Active Batch",
+      memberPaths: ["/partial/H_010mT.zarr", "/partial/H_020mT.zarr"],
+      sweepParameter: { name: "H", unit: "mT", values: [10, 20] },
+      discoveryRevision: 1,
+    };
+    const partialPromise = cancelController.runBatchRecipe({
+      source: partialSource,
+      aggregationMode: "sweep-map",
+      concurrency: 1,
+      specOverride: { operation: "temporal_fft", persist_to_results: false },
+    });
+    await secondMemberEntered;
+    cancelController.cancelBatchRecipe();
+    releaseSecondMember();
+    const partialOutcome = await partialPromise;
+    expect(partialOutcome).not.toBeNull();
+    expect(partialOutcome!.cancelled).toBe(true);
+    expect(partialOutcome!.completedRows).toHaveLength(1);
+    expect(cancelRegistry.get(partialOutcome!.derivedDataset.id)).not.toBeNull();
+  });
+
+  it("supports quick speed presets (Full / Draft 50x50 / Stride ::2), device-info telemetry, and arbitrary frequency mode extraction", async () => {
+    const requestedSpecs: TrajectoryPipelineSpec[] = [];
+    const transport: TrajectoryApiTransport = {
+      async requestJson<TResponse, TBody = unknown>(
+        path: string,
+        opts: { body?: TBody },
+      ): Promise<TResponse> {
+        if (path.endsWith("/device-info")) {
+          return {
+            native_linked: true,
+            has_cuda: true,
+            has_cufft: true,
+            has_cublas: true,
+            has_cudss: false,
+            has_mkl_dfti: false,
+            has_openmp: true,
+            cpu_threads: 40,
+            cuda_device_count: 1,
+            total_vram_bytes: 16 * 1024 ** 3,
+            free_vram_bytes: 14 * 1024 ** 3,
+            device_name: "NVIDIA RTX 4080 SUPER",
+          } as TResponse;
+        }
+        if (path.endsWith("/inspect")) {
+          const req = opts.body as TrajectoryInspectRequest;
+          return {
+            ...buildFakeInspectResponse(req.path),
+            grid_shape: [200, 200, 1],
+            total_frames: 512,
+            axis_order: "soa_t_c_cell",
+          } as TResponse;
+        }
+        if (path.endsWith("/run")) {
+          const spec = opts.body as TrajectoryPipelineSpec;
+          requestedSpecs.push(spec);
+          const f0 = spec.focus_frequency_hz ?? 10.5e9;
+          return {
+            ...runLocalTrajectoryTransform(spec),
+            synthetic_fallback: false,
+            effective_grid_shape: spec.downsample_shape
+              ? [spec.downsample_shape[2], spec.downsample_shape[1], spec.downsample_shape[0]]
+              : [200, 200, 1],
+            effective_nt: 512,
+            compute_telemetry: {
+              requested_device: "auto",
+              executed_mode: "gpu_full",
+              backend_label: "cuda_cufft_full",
+              estimated_vram_bytes: 32 * 1024 * 1024,
+              free_vram_bytes: 14 * 1024 ** 3,
+              usable_vram_bytes: 10 * 1024 ** 3,
+              tile_count: 1,
+              elapsed_ms: 4.2,
+            },
+            mode_slice_2d: {
+              nx: 4,
+              ny: 4,
+              focus_frequency_hz: f0,
+              amplitude: Array(16).fill(1),
+              phase: Array(16).fill(0),
+              cell_size_m: [20e-9, 20e-9, 5e-9],
+              component: "mx",
+            },
+          } as TResponse;
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      },
+    };
+
+    const context = createAnalysisContextStore();
+    const registry = createDerivedDatasetRegistry();
+    const controller = createPostprocessWorkspaceController({
+      analysisContext: context,
+      derivedRegistry: registry,
+      clientOptions: { transport, sessionless: true },
+    });
+
+    const dev = await controller.refreshDeviceInfo();
+    expect(dev?.has_cuda).toBe(true);
+    expect(controller.get().deviceInfo?.device_name).toBe("NVIDIA RTX 4080 SUPER");
+
+    await controller.inspectTrajectoryPath("/data/sinc_10ghz/fields/m.zarr");
+
+    // Draft 50x50 preset uses canonical [tz, ty, tx] = [1, 50, 50]
+    controller.applyQuickSpeedPreset("draft_50");
+    expect(controller.get().spec.downsample_shape).toEqual([1, 50, 50]);
+    expect(controller.get().spec.strides).toBeNull();
+
+    controller.applyQuickSpeedPreset("stride_2");
+    expect(controller.get().spec.downsample_shape).toBeNull();
+    expect(controller.get().spec.strides).toEqual([1, 1, 2, 2]);
+
+    controller.applyQuickSpeedPreset("full");
+    expect(controller.get().spec.downsample_shape).toBeNull();
+    expect(controller.get().spec.strides).toBeNull();
+
+    // Arbitrary f0 mode extraction opens 2D mode pane and updates focus frequency
+    const extractedRef = await controller.extractModeAtFrequency(11.25e9);
+    expect(extractedRef).not.toBeNull();
+    expect(requestedSpecs.at(-1)?.focus_frequency_hz).toBe(11.25e9);
+    expect(context.get().focus?.frequencyHz).toBe(11.25e9);
+    expect(context.get().splitMode).toBe("split-2d");
   });
 });

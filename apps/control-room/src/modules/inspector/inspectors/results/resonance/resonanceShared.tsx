@@ -4,6 +4,7 @@ import { Activity, ExternalLink, Waves } from "lucide-react";
 import { useCallback, useContext } from "react";
 
 import {
+  buildActiveStudySourceId,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   type AnalysisFocus,
   type AnalysisSource,
@@ -13,6 +14,7 @@ import {
 } from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { KernelContext } from "@/kernel/KernelContext";
+import type { KernelApi } from "@/kernel/types";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import type { EigenDispersionPoint } from "@/shared/domain/analysis/frequencyDomainChartModels";
 import { Button } from "@/shared/ui/Button";
@@ -43,6 +45,42 @@ const DISPERSION_POINT_KINDS = new Set([
 
 export function copyCsvText(csv: string): void {
   void navigator.clipboard?.writeText(csv).catch(() => undefined);
+}
+
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mimeType = "text/csv;charset=utf-8",
+): void {
+  if (
+    typeof document !== "undefined" &&
+    typeof URL !== "undefined" &&
+    typeof URL.createObjectURL === "function"
+  ) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.rel = "noopener";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+  copyCsvText(content);
+}
+
+export function hasOverlayDisplayOverrides(
+  kernel: KernelApi | null,
+): boolean {
+  const snap = kernel?.analysisFieldOverlay?.getSnapshot?.() ?? null;
+  if (!snap) return false;
+  const phase =
+    typeof snap.visualizationPhaseRad === "number"
+      ? snap.visualizationPhaseRad
+      : 0;
+  return Math.abs(phase) > 1e-6 || Boolean(snap.animation?.animatePhase);
 }
 
 export function frequencyDomainRef(selection: Selection) {
@@ -249,11 +287,18 @@ export function OpenInAnalyzeSummaryCard({
   const handleOpen = useCallback(() => {
     if (!kernel) return;
     const existingSource = kernel.analysisContext?.get().activeSource;
+    const sessionId = kernel.api?.getActiveSessionId?.() ?? "current";
+    const runId = ref?.analysisRunId ?? "current";
     const source: AnalysisSource = existingSource ?? {
       kind: "active-study",
-      id: `active-study:${ref?.analysisRunId ?? "current"}`,
-      sessionId: "current",
-      runId: ref?.analysisRunId ?? "current",
+      id: buildActiveStudySourceId({
+        apiBaseUrl: kernel.api?.getBaseUrl?.() ?? null,
+        sessionId,
+        sessionScopeKey: kernel.api?.getSessionScopeKey?.() ?? null,
+        runId,
+      }),
+      sessionId,
+      runId,
       stageId: ref?.analysisStageId,
       status: "completed",
       label: selection.label || moduleLabel,
@@ -342,6 +387,7 @@ export function makeSimplePhysicsResultSpec({
   commitMode = "readOnly",
   extraMenuActions,
   facts,
+  hasOverrides,
   id,
   kindLabel,
   notices,
@@ -356,6 +402,7 @@ export function makeSimplePhysicsResultSpec({
   commitMode?: "readOnly" | "liveViewport";
   extraMenuActions?: InspectorSpec<ReadOnlySpectralResultDraft>["header"]["extraMenuActions"];
   facts: ReadonlyArray<{ id: string; label: string; value: string }>;
+  hasOverrides?: (draft: ReadOnlySpectralResultDraft) => boolean;
   id: string;
   kindLabel: string;
   notices?: InspectorSpec<ReadOnlySpectralResultDraft>["notices"];
@@ -396,7 +443,8 @@ export function makeSimplePhysicsResultSpec({
       commitMode === "liveViewport"
         ? {
             mode: "liveViewport",
-            hasOverrides: () => false,
+            hasOverrides: (draft) =>
+              hasOverrides ? hasOverrides(draft) : Boolean(onResetDisplay),
             onResetDisplay: () => onResetDisplay?.(),
           }
         : { mode: "readOnly" },

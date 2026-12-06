@@ -354,10 +354,13 @@ export async function runViewportExportBrowserQa(page, {
       ["position", "target", "up", "projection"].map((key) => element.getAttribute(`data-camera-${key}`)),
     );
     const cameraBefore = await readCamera();
-    const captureVariant = (label) => exportPng(page, settings, {
-      assertCanvas, expectedQuality: originalSettings.quality, label, pngDecoder,
-      canvasHandle, expectedCaptureDpr, timeout: timeoutMs,
-    });
+    const captureVariant = async (label) => {
+      await waitForRenderedFrame(page);
+      return exportPng(page, settings, {
+        assertCanvas, expectedQuality: originalSettings.quality, label, pngDecoder,
+        canvasHandle, expectedCaptureDpr, timeout: timeoutMs,
+      });
+    };
     await setExportSwitch(page, ORIENTATION_SWITCH, true, timeoutMs);
     const oriented = await captureVariant("transparent geometry with orientation widgets");
     const orientationDelta = compareOrientationWidgets(transparentWithoutAnnotations.decoded, oriented.decoded);

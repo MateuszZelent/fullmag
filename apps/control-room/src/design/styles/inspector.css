@@ -2069,6 +2069,8 @@ button.fm-inspector__commit-status--error {
 
 .fm-inspector-input {
   flex: 1;
+  width: 100%;
+  box-sizing: border-box;
   min-width: 0;
   height: var(--fm-inspector-control-height);
   border: 1px solid var(--fm-border-control);
@@ -3019,6 +3021,14 @@ button.fm-inspector__commit-status--error {
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+}
+
+/* Analyze tool panels mounted inside right inspector slots must remain scrollable. */
+.fm-inspector-view.fm-analyze-left-drawer {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
 }
 
 .fm-viewport-inspector-outlet__placeholder {

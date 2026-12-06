@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   analysisContextStore,
   ANALYZE_VIEWPORT_MODULE_ID,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
 } from "@/kernel/analysis";
+import { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { CommandRegistry } from "@/kernel/commands/CommandRegistry";
 import type { CommandContext, CommandContribution } from "@/kernel/commands/commandTypes";
 import { EventBus } from "@/kernel/events/EventBus";
@@ -334,5 +335,102 @@ describe("Modular Results Ribbon tab & re-enabled Study->Analyze commands", () =
     expect(registry.isEnabled("study.export-selected-metadata", respCtx)).toBe(true);
     const expRes = await registry.execute("study.export-selected-metadata", respCtx);
     expect(expRes.status).toBe("completed");
+  });
+
+  it("forwards context.api to openAnalyzeForSource from ribbon and study commands when moduleId is inferred", async () => {
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const registry = createTestRegistry();
+    const globalFetchSpy = vi.fn(() => {
+      throw new Error("Default local backend fetch must NOT be called when context.api is bound");
+    });
+    vi.stubGlobal("fetch", globalFetchSpy);
+
+    const observed: Array<{ url: string; auth: string | null }> = [];
+    const remoteApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      authToken: "remote-cmd-token",
+      baseUrl: "https://proxy.example/team/backend",
+      expectedApiInstance: null,
+      sessionId: "B",
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        observed.push({
+          url,
+          auth: new Headers(init?.headers).get("authorization"),
+        });
+        if (url.endsWith("/trajectories/list")) {
+          return new Response(
+            JSON.stringify({
+              trajectories: [
+                {
+                  path: "/remote/run-b/m_t.zarr",
+                  name: "m_t.zarr",
+                  format: "zarr_v3",
+                  size_bytes: 1024,
+                  source: "session",
+                  run_id: "run-b",
+                  session_id: "B",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            items: [],
+            revision: "1",
+            run_id: "run-b",
+            schema_version: "1",
+            status: "ready",
+            total_count: 0,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    try {
+      const ctx: CommandContext = {
+        api: remoteApi,
+        layout,
+        resourceData: {
+          [SESSION_STATUS_RESOURCE_KEY]: {
+            capabilities: { eigen_modes: false, frequency_response: false, binary_fields: true },
+            domain: { discretization: "fdm" },
+            run: { run_id: "run-b" },
+            session: { session_id: "B" },
+          },
+        },
+        source: "ribbon",
+      };
+
+      const ribbonRes = await registry.execute(RIBBON_RESULTS_OPEN_ANALYZE_COMMAND, ctx);
+      expect(ribbonRes.status).toBe("completed");
+      expect(analysisContextStore.get().activeModuleId).toBe("analysis.postprocess");
+
+      const beforeStudy = observed.length;
+      const studyRes = await registry.execute("study.open-dynamics-workbench", ctx);
+      expect(studyRes.status).toBe("completed");
+      expect(observed.length).toBeGreaterThan(beforeStudy);
+
+      expect(globalFetchSpy).not.toHaveBeenCalled();
+      expect(observed.map((entry) => entry.url)).toContain(
+        "https://proxy.example/team/backend/v2/sessions/B/analysis/postprocessing/trajectories/list",
+      );
+      expect(observed.some((entry) => entry.url.includes("/sessions/current/"))).toBe(false);
+      for (const entry of observed) {
+        expect(entry.auth).toBe("Bearer remote-cmd-token");
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -9,13 +9,14 @@ import {
   Trash2,
   Waves,
 } from "lucide-react";
-import { useCallback, useContext, useRef, useState, useSyncExternalStore, type JSX } from "react";
+import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type JSX } from "react";
 
 import {
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useDerivedDatasetRegistry,
   type AnalyzeModulePanelProps,
   type DerivedDataset,
+  type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 import { Badge } from "@/shared/ui/Badge";
@@ -29,7 +30,7 @@ import { formatTrajectoryFormatChip, POSTPROCESS_MODULE_ID } from "../postproces
 import {
   basenameOfPath,
   formatByteSize,
-  postprocessWorkspaceController,
+  usePostprocessWorkspaceController,
   usePostprocessWorkspaceSelector,
   type PostprocessWorkspaceController,
 } from "../postprocessWorkspaceStore";
@@ -38,18 +39,28 @@ export interface PostprocessLeftPanelProps extends AnalyzeModulePanelProps {
   readonly controller?: PostprocessWorkspaceController;
 }
 
-function useDerivedDatasetsForPostprocess(): readonly DerivedDataset[] {
-  const snapshotRef = useRef<readonly DerivedDataset[]>(derivedDatasetRegistry.listAll());
+function useDerivedDatasetsForPostprocess(
+  registry: DerivedDatasetRegistry,
+): readonly DerivedDataset[] {
+  const snapshotRef = useRef<{
+    registry: DerivedDatasetRegistry;
+    items: readonly DerivedDataset[];
+  }>({ registry, items: registry.listAll() });
 
   const subscribe = useCallback(
     (cb: () => void) =>
-      derivedDatasetRegistry.subscribe(() => {
-        snapshotRef.current = derivedDatasetRegistry.listAll();
+      registry.subscribe(() => {
+        snapshotRef.current = { registry, items: registry.listAll() };
         cb();
       }),
-    [],
+    [registry],
   );
-  const getSnapshot = useCallback(() => snapshotRef.current, []);
+  const getSnapshot = useCallback(() => {
+    if (snapshotRef.current.registry !== registry) {
+      snapshotRef.current = { registry, items: registry.listAll() };
+    }
+    return snapshotRef.current.items;
+  }, [registry]);
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
@@ -60,9 +71,12 @@ function useDerivedDatasetsForPostprocess(): readonly DerivedDataset[] {
  * - Persisted `Saved Recipes` (`AnalysisPersistenceAdapter`) with Apply / Delete.
  */
 export function PostprocessLeftPanel({
-  controller = postprocessWorkspaceController,
+  controller: explicitController,
 }: PostprocessLeftPanelProps): JSX.Element {
   const kernel = useContext(KernelContext);
+  const controller = usePostprocessWorkspaceController(explicitController);
+  const derivedRegistry = useDerivedDatasetRegistry();
+  const derivedOwnerKey = controller.getDerivedDatasetOwnerKey();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const availableTrajectories = usePostprocessWorkspaceSelector(
@@ -70,21 +84,33 @@ export function PostprocessLeftPanel({
     controller,
   );
   const listLoading = usePostprocessWorkspaceSelector((s) => s.listLoading, controller);
+  const listError = usePostprocessWorkspaceSelector((s) => s.listError, controller);
+  const deviceInfo = usePostprocessWorkspaceSelector((s) => s.deviceInfo, controller);
   const selectedPath = usePostprocessWorkspaceSelector(
     (s) => s.selectedTrajectoryPath,
     controller,
   );
   const savedRecipes = usePostprocessWorkspaceSelector((s) => s.savedRecipes, controller);
-  const allDerived = useDerivedDatasetsForPostprocess();
+  const allDerived = useDerivedDatasetsForPostprocess(derivedRegistry);
+
+  useEffect(() => {
+    if (!deviceInfo) {
+      void controller.refreshDeviceInfo();
+    }
+  }, [controller, deviceInfo]);
 
   const [manualPath, setManualPath] = useState("");
 
   const folderMembers =
     activeSource?.kind === "folder-batch" ? activeSource.memberPaths : [];
-  const derivedList = allDerived.filter((d) =>
-    d.compatibleModules.includes(POSTPROCESS_MODULE_ID) ||
-    d.recipe.kind === "single-trajectory" ||
-    d.recipe.kind === "folder-batch",
+  const derivedList = allDerived.filter(
+    (d) =>
+      (d.ownerKey === undefined ||
+        derivedOwnerKey === undefined ||
+        d.ownerKey === derivedOwnerKey) &&
+      (d.compatibleModules.includes(POSTPROCESS_MODULE_ID) ||
+        d.recipe.kind === "single-trajectory" ||
+        d.recipe.kind === "folder-batch"),
   );
 
   const handleOpenManualPath = () => {
@@ -105,7 +131,7 @@ export function PostprocessLeftPanel({
 
   return (
     <div
-      className="flex h-full min-w-0 flex-col gap-fm-3 overflow-y-auto p-fm-3 [overscroll-behavior:contain] [scrollbar-gutter:stable]"
+      className="flex min-w-0 flex-col gap-fm-3 p-fm-3"
       data-slot="postprocess-left-panel"
     >
       {/* Active Source & Manual Trajectory Opener */}
@@ -150,6 +176,15 @@ export function PostprocessLeftPanel({
             Open
           </Button>
         </div>
+
+        {listError ? (
+          <div
+            role="alert"
+            className="rounded-fm-sm border border-fm-danger bg-fm-field px-fm-2 py-1 text-fm-2xs text-fm-danger-text"
+          >
+            {listError}
+          </div>
+        ) : null}
 
         {/* Folder Batch Members (when folder-batch is active) */}
         {folderMembers.length > 0 ? (
@@ -253,7 +288,7 @@ export function PostprocessLeftPanel({
                     "flex min-w-0 flex-col gap-fm-1 rounded-fm-field border p-fm-2",
                     isSelected
                       ? "border-fm-analyze-accent bg-fm-raised"
-                      : "border-fm-subtle bg-fm-app",
+                      : "border-fm-subtle bg-[var(--fm-section-bg)]",
                   )}
                 >
                   <div className="flex min-w-0 items-center justify-between gap-fm-1">
@@ -312,7 +347,7 @@ export function PostprocessLeftPanel({
             {savedRecipes.map((recipe) => (
               <div
                 key={recipe.recordId}
-                className="flex min-w-0 items-center justify-between gap-fm-1 rounded-fm-sm border border-fm-subtle bg-fm-app px-fm-2 py-1"
+                className="flex min-w-0 items-center justify-between gap-fm-1 rounded-fm-sm border border-fm-subtle bg-[var(--fm-section-bg)] px-fm-2 py-1"
               >
                 <button
                   type="button"

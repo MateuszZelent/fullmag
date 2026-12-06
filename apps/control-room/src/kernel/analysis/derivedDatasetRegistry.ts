@@ -1,3 +1,6 @@
+import { normalizeControlRoomApiBase } from "@/kernel/api/apiRuntimeTarget";
+import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+
 import type {
   AnalysisDatasetKind,
   AnalysisSource,
@@ -5,6 +8,37 @@ import type {
   DerivedDataset,
   DerivedDatasetRecipeRef,
 } from "./analysisContextTypes";
+
+export interface DerivedDatasetOwnerIdentity {
+  readonly api?: ControlRoomApiTargetLike | null;
+  readonly apiBaseUrl?: string | null;
+  readonly sessionId?: string | null;
+  readonly sessionScopeKey?: string | null;
+}
+
+/**
+ * Builds the canonical owner key shared by Postprocess registration and downstream
+ * Analyze lookups (Eigensolve, Resonance, Dispersion, Runs, Hysteresis, Inspector)
+ * so derived datasets produced under one backend/session/generation (`A@1`) are never
+ * auto-selected or resolved by ID under a different workspace or generation (`A@2`).
+ */
+export function buildDerivedDatasetOwnerKey(
+  input?: DerivedDatasetOwnerIdentity | null,
+): string | undefined {
+  if (!input) return undefined;
+  const rawBaseUrl = input.apiBaseUrl ?? input.api?.getBaseUrl?.() ?? null;
+  const normalizedBase = rawBaseUrl
+    ? (normalizeControlRoomApiBase(rawBaseUrl) ?? rawBaseUrl.trim())
+    : null;
+  const rawSessionId = input.sessionId ?? input.api?.getActiveSessionId?.() ?? null;
+  const normalizedSession = rawSessionId?.trim() || null;
+  const rawScopeKey = input.sessionScopeKey ?? input.api?.getSessionScopeKey?.() ?? null;
+  const normalizedScope = rawScopeKey?.trim() || null;
+  if (!normalizedBase && !normalizedSession && !normalizedScope) {
+    return undefined;
+  }
+  return `owner:base=${encodeURIComponent(normalizedBase ?? "local")}:session=${encodeURIComponent(normalizedSession ?? "none")}:scope=${encodeURIComponent(normalizedScope ?? "none")}`;
+}
 
 export const DEFAULT_DERIVED_PAYLOAD_CACHE_MAX_BYTES = 256 * 1024 * 1024;
 
@@ -23,6 +57,7 @@ export interface DerivedPayloadPutResult {
 
 export interface RegisterDerivedDatasetInput<TPayload = unknown> {
   readonly id?: string;
+  readonly ownerKey?: string;
   readonly cacheKey: string;
   readonly label: string;
   readonly parentSourceId: string;
@@ -257,6 +292,7 @@ export class DerivedDatasetRegistry {
 
     const record: DerivedDataset = {
       id,
+      ...(input.ownerKey ? { ownerKey: input.ownerKey } : {}),
       cacheKey: input.cacheKey,
       label: input.label,
       parentSourceId: input.parentSourceId,
@@ -287,18 +323,41 @@ export class DerivedDatasetRegistry {
     return record;
   }
 
-  get(id: string): DerivedDataset | null {
-    return this.datasets.get(id) ?? null;
+  private matchesOwner(dataset: DerivedDataset, ownerKey?: string): boolean {
+    if (ownerKey === undefined) return true;
+    if (dataset.ownerKey === undefined) return true;
+    return dataset.ownerKey === ownerKey;
   }
 
-  listAll(): readonly DerivedDataset[] {
-    return Array.from(this.datasets.values());
+  get(id: string, ownerKey?: string): DerivedDataset | null {
+    const dataset = this.datasets.get(id) ?? null;
+    if (!dataset) return null;
+    return this.matchesOwner(dataset, ownerKey) ? dataset : null;
   }
 
-  listForSource(sourceId: string): readonly DerivedDataset[] {
+  listAll(ownerKey?: string): readonly DerivedDataset[] {
+    if (ownerKey === undefined) {
+      return Array.from(this.datasets.values());
+    }
+    return Array.from(this.datasets.values()).filter((d) => this.matchesOwner(d, ownerKey));
+  }
+
+  listForSource(sourceId: string, ownerKey?: string): readonly DerivedDataset[] {
     const results: DerivedDataset[] = [];
     for (const dataset of this.datasets.values()) {
-      if (dataset.parentSourceId === sourceId) {
+      if (dataset.parentSourceId !== sourceId) continue;
+      if (!this.matchesOwner(dataset, ownerKey)) {
+        continue;
+      }
+      results.push(dataset);
+    }
+    return results;
+  }
+
+  listForOwner(ownerKey: string): readonly DerivedDataset[] {
+    const results: DerivedDataset[] = [];
+    for (const dataset of this.datasets.values()) {
+      if (this.matchesOwner(dataset, ownerKey)) {
         results.push(dataset);
       }
     }
@@ -308,10 +367,14 @@ export class DerivedDatasetRegistry {
   listForModule(
     moduleId: AnalyzeModuleId,
     sourceId?: string,
+    ownerKey?: string,
   ): readonly DerivedDataset[] {
     const results: DerivedDataset[] = [];
     for (const dataset of this.datasets.values()) {
       if (sourceId !== undefined && dataset.parentSourceId !== sourceId) continue;
+      if (!this.matchesOwner(dataset, ownerKey)) {
+        continue;
+      }
       if (dataset.compatibleModules.includes(moduleId)) {
         results.push(dataset);
       }
@@ -323,8 +386,8 @@ export class DerivedDatasetRegistry {
     return this.payloadCache.get<T>(leaseId);
   }
 
-  getPayloadForDataset<T = unknown>(datasetId: string): T | undefined {
-    const dataset = this.datasets.get(datasetId);
+  getPayloadForDataset<T = unknown>(datasetId: string, ownerKey?: string): T | undefined {
+    const dataset = this.get(datasetId, ownerKey);
     if (!dataset) return undefined;
     return this.payloadCache.get<T>(dataset.payloadLeaseId);
   }
@@ -357,6 +420,31 @@ export class DerivedDatasetRegistry {
   evictAll(): void {
     this.payloadCache.evictAll();
     this.notify();
+  }
+
+  /**
+   * Prunes stale session-owned derived datasets on session or generation transition
+   * (`A -> B` or `A@1 -> A@2`) while keeping explicitly unowned saved-simulation records.
+   */
+  pruneForSessionTransition(nextOwnerKey?: string): number {
+    let removed = 0;
+    for (const [id, dataset] of Array.from(this.datasets.entries())) {
+      const ownerMismatched =
+        dataset.ownerKey !== undefined &&
+        (nextOwnerKey === undefined || dataset.ownerKey !== nextOwnerKey);
+      const isStaleActiveStudy =
+        dataset.parentSourceKind === "active-study" &&
+        (dataset.ownerKey === undefined || dataset.ownerKey !== nextOwnerKey);
+      if (ownerMismatched || isStaleActiveStudy) {
+        this.datasets.delete(id);
+        this.payloadCache.evict(dataset.payloadLeaseId);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.notify();
+    }
+    return removed;
   }
 
   /** Clears both cached payloads and dataset metadata entries. */

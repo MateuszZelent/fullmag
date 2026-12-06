@@ -167,7 +167,9 @@ def _assert_common_pipeline(
     assert eigen_ir["study"]["kind"] == "eigenmodes"
 
     runtime = eigen_ir["problem_meta"]["runtime_metadata"]["runtime_selection"]
-    assert runtime == {
+    assert {
+        key: value for key, value in runtime.items() if key != "parallel_execution"
+    } == {
         "backend": "fem",
         "device": "cpu",
         "gpu_count": 0,
@@ -176,6 +178,8 @@ def _assert_common_pipeline(
         "execution_mode": "strict",
         "execution_precision": "double",
     }
+    if "parallel_execution" in runtime:
+        assert isinstance(runtime["parallel_execution"], dict)
     assert eigen_ir["problem_meta"]["runtime_metadata"]["modal_solver_policy"] == {
         "residual_tolerance": EIGEN_SOLVER_RTOL,
         "max_outer_iterations": EIGEN_SOLVER_MAX_OUTER_ITERATIONS,

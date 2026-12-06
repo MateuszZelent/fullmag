@@ -433,6 +433,16 @@ pub(crate) struct ArtifactPipelineSender {
 }
 
 impl ArtifactPipelineSender {
+    pub(crate) fn requests_vortex_core(&self) -> bool {
+        self.scalars_schema.include_vortex_core
+    }
+
+    pub(crate) fn vortex_tracker_params(
+        &self,
+    ) -> Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams> {
+        self.vortex_tracker_params.as_ref()
+    }
+
     #[cfg(feature = "fem-native")]
     pub(crate) fn has_accepted_step_fields(&self) -> bool {
         !self.accepted_step_fields.is_empty()
@@ -854,6 +864,17 @@ impl ArtifactPipeline {
                     Some(&problem.problem_meta.runtime_metadata),
                 ),
             ),
+            fullmag_ir::BackendPlanIR::Fdm(_) | fullmag_ir::BackendPlanIR::Fem(_) => {
+                let (target_object_id, config) =
+                    crate::fdm::multilayer::resolve_vortex_tracker_config(Some(
+                        &problem.problem_meta.runtime_metadata,
+                    ));
+                Some(crate::fdm::multilayer::ResolvedVortexTrackerParams {
+                    target_layer_index: 0,
+                    target_object_id,
+                    config,
+                })
+            }
             _ => None,
         };
         let field_storage = configured_field_artifact_storage()?;

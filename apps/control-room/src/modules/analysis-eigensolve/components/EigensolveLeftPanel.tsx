@@ -1,24 +1,30 @@
 "use client";
 
-import { useEffect, useState, type JSX } from "react";
+import { useContext, useEffect, useState, type JSX } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalyzeModulePanelProps,
 } from "@/kernel/analysis";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
-import { eigensolveBulkModeLoader } from "../bulkModeLoader";
+import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "../bulkModeLoader";
 import {
   formatEigenNumber,
   resolveEigensolveBundle,
   selectEigenModeIntoContext,
   type EigenModeSortKey,
 } from "../eigensolveModel";
-import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore";
+import {
+  eigensolveModuleStore,
+  resolveEigensolveSelectionForOwner,
+  useEigensolveApiScope,
+  useEigensolveSelector,
+} from "../eigensolveStore";
 import { useEigensolveSessionSync } from "../useEigensolveSessionSync";
 
 const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: EigenModeSortKey }[] = [
@@ -30,41 +36,65 @@ const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: Ei
 
 export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   useEigensolveSessionSync();
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const analysisContext = useAnalysisContextStore();
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const [, setRev] = useState(0);
 
   useEffect(() => {
-    const unsubReg = derivedDatasetRegistry.subscribe(() => setRev((n) => n + 1));
+    const unsubReg = derivedRegistry.subscribe(() => setRev((n) => n + 1));
     const unsubLru = eigensolveBulkModeLoader.subscribe(() => setRev((n) => n + 1));
     return () => {
       unsubReg();
       unsubLru();
     };
-  }, []);
+  }, [derivedRegistry]);
 
   const sortBy = useEigensolveSelector((s) => s.sortBy);
-  const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
+  const rawSelectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const rawComparePairIds = useEigensolveSelector((s) => s.comparePairIds);
   const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
   const material = useEigensolveSelector((s) => s.material);
   const nativeModes = useEigensolveSelector((s) => s.nativeModes);
 
+  const scopedSourceKey = activeSource
+    ? buildModeVectorCacheKey(activeSource.id, {
+        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        sessionId: activeSessionId,
+        sessionScopeKey: activeSessionScopeKey,
+      })
+    : null;
+  const { selectedModeId } = resolveEigensolveSelectionForOwner(
+    {
+      selectionOwnerKey,
+      selectedModeId: rawSelectedModeId,
+      comparePairIds: rawComparePairIds,
+    },
+    scopedSourceKey,
+  );
   const scopedNativeModes =
-    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.modes : undefined;
+    scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.modes : undefined;
   const nativeStatus =
-    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.status : "idle";
+    scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.status : "idle";
   const nativeError =
-    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.error : null;
+    scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.error : null;
 
   const bundle = resolveEigensolveBundle({
     activeSource,
     activeDerivedDatasetId,
-    registry: derivedDatasetRegistry,
+    registry: derivedRegistry,
     loader: eigensolveBulkModeLoader,
     sortBy,
     selectedModeId,
     allowClientStiffnessEstimate,
     material,
+    api: kernelApi,
+    ...(activeSessionScopeKey ? { cacheScope: { sessionScopeKey: activeSessionScopeKey } } : {}),
     ...(scopedNativeModes && scopedNativeModes.length > 0
       ? { explicitModes: scopedNativeModes }
       : {}),
@@ -119,8 +149,8 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
                 variant={active ? "primary" : "ghost"}
                 aria-pressed={active}
                 onClick={() => {
-                  eigensolveModuleStore.patchState({ selectedModeId: mode.id });
-                  selectEigenModeIntoContext(mode, analysisContextStore);
+                  eigensolveModuleStore.setSelectedModeForOwner(scopedSourceKey, mode.id);
+                  selectEigenModeIntoContext(mode, analysisContext);
                 }}
                 style={{ justifyContent: "space-between", width: "100%", fontSize: "var(--fm-font-size-xs)" }}
               >

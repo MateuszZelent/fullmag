@@ -651,12 +651,59 @@ fn run_planned_hysteresis_with_live_preview_and_session(
             .is_some(),
         _ => false,
     } && (record_electrical || dc_bias_current != 0.0);
-    let track_vortex_in_hysteresis = mtj_electrical_active
-        && (crate::fdm::multilayer::outputs_request_vortex_core(&sampling.outputs)
-            || problem
-                .problem_meta
-                .runtime_metadata
-                .contains_key("vortex_diagnostics"));
+    let sampling_requests_vortex =
+        crate::fdm::multilayer::outputs_request_vortex_core(&sampling.outputs)
+            || sampling.table_autosave.as_ref().is_some_and(|t| {
+                t.quantities
+                    .iter()
+                    .any(|q| q == "vortex_core" || q.starts_with("vortex_core_"))
+            })
+            || sampling
+                .stage_autosave
+                .as_ref()
+                .and_then(|s| s.table.as_ref())
+                .is_some_and(|t| {
+                    t.quantities
+                        .iter()
+                        .any(|q| q == "vortex_core" || q.starts_with("vortex_core_"))
+                });
+    let track_vortex_in_hysteresis = sampling_requests_vortex
+        || problem
+            .problem_meta
+            .runtime_metadata
+            .contains_key("vortex_diagnostics");
+    let hysteresis_vortex_params = if track_vortex_in_hysteresis {
+        Some(match &plan.backend_plan {
+            BackendPlanIR::FdmMultilayer(ml) => crate::fdm::multilayer::resolve_vortex_tracker_params(
+                ml,
+                Some(&problem.problem_meta.runtime_metadata),
+            ),
+            BackendPlanIR::Fdm(_) | BackendPlanIR::Fem(_) => {
+                let (target_object_id, config) =
+                    crate::fdm::multilayer::resolve_vortex_tracker_config(Some(
+                        &problem.problem_meta.runtime_metadata,
+                    ));
+                crate::fdm::multilayer::ResolvedVortexTrackerParams {
+                    target_layer_index: 0,
+                    target_object_id,
+                    config,
+                }
+            }
+            _ => {
+                let (target_object_id, config) =
+                    crate::fdm::multilayer::resolve_vortex_tracker_config(Some(
+                        &problem.problem_meta.runtime_metadata,
+                    ));
+                crate::fdm::multilayer::ResolvedVortexTrackerParams {
+                    target_layer_index: 0,
+                    target_object_id,
+                    config,
+                }
+            }
+        })
+    } else {
+        None
+    };
     let resolved_circuit_id: Option<String> = circuit_id.map(str::to_string).or_else(|| match &plan.backend_plan {
         BackendPlanIR::FdmMultilayer(ml) => ml
             .mtj_circuit
@@ -913,7 +960,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                     true,
                 )
             } else {
-                let point_run = run_settle_at_field_with_session(
+                let point_run = run_settle_at_field_with_session_and_vortex(
                     &plan.backend_plan,
                     &fem_mesh_generation_id,
                     problem,
@@ -934,6 +981,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                     on_step,
                     &mut performance,
                     backend_session,
+                    hysteresis_vortex_params.as_ref(),
                 )?;
                 current_m = point_run.executed_run.result.final_magnetization.clone();
                 merge_hysteresis_execution_provenance(
@@ -957,7 +1005,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                     point_stats.vortex_core = v_opt.clone();
                     (e_opt, v_opt)
                 } else {
-                    (None, None)
+                    (None, point_stats.vortex_core.clone())
                 };
                 let m_avg_val = average_hysteresis_magnetization(&current_m, &averaging);
                 let per_layer = compute_per_layer_m_avg(
@@ -1369,7 +1417,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
         write_hysteresis_json_artifact(output_dir, "hysteresis_angular_family.json", &artifact)?;
     }
 
-    if record_electrical && !hysteresis_points.is_empty() {
+    if (record_electrical || track_vortex_in_hysteresis) && !hysteresis_points.is_empty() {
         write_hysteresis_electrical_observables_zarr(output_dir, &hysteresis_points)?;
     }
 
@@ -3202,6 +3250,45 @@ fn run_settle_at_field_with_session(
     performance: &mut crate::run_performance_integration::PerformanceSession,
     backend_session: &mut HysteresisBackendSession,
 ) -> Result<SettledFieldRun, RunError> {
+    run_settle_at_field_with_session_and_vortex(
+        backend_plan,
+        fem_mesh_generation_id,
+        problem,
+        initial_m,
+        H_ext,
+        hysteresis_progress,
+        pipeline,
+        until_seconds,
+        field_every_n,
+        display_selection,
+        interrupt_requested,
+        initial_snapshot,
+        on_step,
+        performance,
+        backend_session,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_settle_at_field_with_session_and_vortex(
+    backend_plan: &BackendPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    problem: &ProblemIR,
+    initial_m: &[[f64; 3]],
+    H_ext: [f64; 3],
+    hysteresis_progress: Option<HysteresisProgressContext>,
+    pipeline: Option<&SettlePipelineIR>,
+    until_seconds: f64,
+    field_every_n: u64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    initial_snapshot: bool,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
+    terminal_vortex: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+) -> Result<SettledFieldRun, RunError> {
     let steps = materialize_settle_steps(pipeline);
 
     let mut current_magnetization = initial_m.to_vec();
@@ -3365,6 +3452,7 @@ fn run_settle_at_field_with_session(
                 on_step,
                 performance,
                 backend_session,
+                terminal_vortex,
             )?;
             if executed_run
                 .result
@@ -3736,6 +3824,7 @@ fn execute_settle_step_at_field(
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
     performance: &mut crate::run_performance_integration::PerformanceSession,
     backend_session: &mut HysteresisBackendSession,
+    terminal_vortex: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 ) -> Result<ExecutedRun, RunError> {
     performance.begin_hysteresis_segment();
     let live_display_selection = (field_every_n != u64::MAX).then_some(display_selection);
@@ -3776,31 +3865,61 @@ fn execute_settle_step_at_field(
                         && mutated_fdm.fdm_gpu_charge_transports.is_empty()
                         && mutated_fdm.field_drives.is_empty() =>
                 {
-                    backend_session.fdm_cuda.execute_cuda_fdm(
-                        problem.backend_policy.requested_backend,
-                        &requested_device,
-                        problem.validation_profile.execution_mode,
-                        &mutated_fdm,
-                        until_seconds,
-                        &[],
-                        Some(live),
-                        None,
-                        None,
-                    )?
+                    if let Some(vt) = terminal_vortex {
+                        backend_session.fdm_cuda.execute_cuda_fdm_with_terminal_vortex(
+                            problem.backend_policy.requested_backend,
+                            &requested_device,
+                            problem.validation_profile.execution_mode,
+                            &mutated_fdm,
+                            until_seconds,
+                            &[],
+                            Some(live),
+                            None,
+                            None,
+                            Some(&vt.config),
+                        )?
+                    } else {
+                        backend_session.fdm_cuda.execute_cuda_fdm(
+                            problem.backend_policy.requested_backend,
+                            &requested_device,
+                            problem.validation_profile.execution_mode,
+                            &mutated_fdm,
+                            until_seconds,
+                            &[],
+                            Some(live),
+                            None,
+                            None,
+                        )?
+                    }
                 }
                 engine => {
                     backend_session.clear_fdm();
-                    dispatch::execute_fdm_in_mode(
-                        engine,
-                        problem.backend_policy.requested_backend,
-                        &requested_device,
-                        problem.validation_profile.execution_mode,
-                        &mutated_fdm,
-                        until_seconds,
-                        &[],
-                        Some(live),
-                        None,
-                    )?
+                    if let Some(vt) = terminal_vortex {
+                        dispatch::execute_fdm_in_mode_with_terminal_vortex(
+                            engine,
+                            problem.backend_policy.requested_backend,
+                            &requested_device,
+                            problem.validation_profile.execution_mode,
+                            &mutated_fdm,
+                            until_seconds,
+                            &[],
+                            Some(live),
+                            None,
+                            Some(&vt.config),
+                        )?
+                    } else {
+                        dispatch::execute_fdm_in_mode(
+                            engine,
+                            problem.backend_policy.requested_backend,
+                            &requested_device,
+                            problem.validation_profile.execution_mode,
+                            &mutated_fdm,
+                            until_seconds,
+                            &[],
+                            Some(live),
+                            None,
+                        )?
+                    }
                 }
             };
             crate::attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
@@ -3849,15 +3968,36 @@ fn execute_settle_step_at_field(
             };
             let engine_kind = fem_engine_kind(resolution.engine);
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-            if crate::native_fem::PersistentNativeFemSession::is_eligible(&mutated_fem) {
-                let mut executed = backend_session.fem_native.execute_relax_with_context(
-                    engine_kind,
+            let fem_vortex_tracker = terminal_vortex.and_then(|vt| {
+                crate::native_fem::mtj_transport::NativeFemVortexTrackerContext::from_plan(
                     &mutated_fem,
-                    &stage_context,
-                    until_seconds,
-                    Some(live),
-                    fullmag_ir::ExecutionMode::Strict,
-                )?;
+                    Some(vt),
+                )
+            });
+            #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+            if crate::native_fem::PersistentNativeFemSession::is_eligible(&mutated_fem) {
+                let mut executed = if let Some(tracker) = fem_vortex_tracker.as_ref() {
+                    backend_session
+                        .fem_native
+                        .execute_relax_with_context_and_vortex(
+                            engine_kind,
+                            &mutated_fem,
+                            &stage_context,
+                            until_seconds,
+                            Some(live),
+                            fullmag_ir::ExecutionMode::Strict,
+                            Some(tracker),
+                        )?
+                } else {
+                    backend_session.fem_native.execute_relax_with_context(
+                        engine_kind,
+                        &mutated_fem,
+                        &stage_context,
+                        until_seconds,
+                        Some(live),
+                        fullmag_ir::ExecutionMode::Strict,
+                    )?
+                };
                 crate::attach_resolved_fallback_to_executed_run(
                     &mut executed,
                     resolution.fallback,
@@ -3874,7 +4014,7 @@ fn execute_settle_step_at_field(
                     problem,
                     backend_plan,
                 )?;
-            let mut executed = fem::relax::execute_fem_relax_with_context(
+            let mut executed = fem::relax::execute_fem_relax_with_context_in_mode_and_vortex(
                 engine_kind,
                 &mutated_fem,
                 &stage_context,
@@ -3883,6 +4023,8 @@ fn execute_settle_step_at_field(
                 Some(live),
                 None,
                 Some(&physics_execution_context),
+                fullmag_ir::ExecutionMode::Strict,
+                terminal_vortex,
             )?;
             crate::attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             crate::attach_fem_crossover_decision_to_executed_run(
@@ -3973,11 +4115,21 @@ fn execute_settle_step_at_field(
                 (*on_step)(update)
             };
             let grid = [initial_magnetization.len() as u32, 1, 1];
+            let multilayer_vortex_outputs: [fullmag_ir::OutputIR; 1];
+            let multilayer_outputs: &[fullmag_ir::OutputIR] = if terminal_vortex.is_some() {
+                multilayer_vortex_outputs = [fullmag_ir::OutputIR::Scalar {
+                    name: "vortex_core_local_energy".to_string(),
+                    every_seconds: 1.0e30,
+                }];
+                &multilayer_vortex_outputs
+            } else {
+                &[]
+            };
             let mut executed = dispatch::execute_fdm_multilayer(
                 resolution.engine,
                 &mutated_ml,
                 until_seconds,
-                &[],
+                multilayer_outputs,
                 Some((
                     &grid,
                     crate::LiveFieldCadence::every_n_steps(field_every_n),
@@ -8804,6 +8956,7 @@ mod tests {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         };
 
         crate::types::reset_fem_mesh_fingerprint_count();

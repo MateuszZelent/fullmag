@@ -1,12 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useState, type JSX } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type JSX } from "react";
 import { Waves } from "lucide-react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
@@ -26,15 +28,30 @@ import { dispersionModuleStore, useDispersionSelector } from "./dispersionStore"
 import { useDispersionSessionSync } from "./useDispersionSessionSync";
 
 function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const analysisContext = useAnalysisContextStore();
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
   const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice);
   const analyticOnlyNoticeMessage = useAnalysisContextSelector((s) => s.analyticOnlyNoticeMessage);
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
   const [registryRev, setRegistryRev] = useState(0);
   const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
 
-  useEffect(() => derivedDatasetRegistry.subscribe(() => setRegistryRev((n) => n + 1)), []);
+  useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
 
   // Reset transient selected k* / f_0 slice whenever activeSource switches
   const activeSourceId = activeSource?.id ?? null;
@@ -50,6 +67,8 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const f0GHz = useDispersionSelector((s) => s.f0GHz);
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
+  const ridgeSnrThresholdDb = useDispersionSelector((s) => s.ridgeSnrThresholdDb);
+  const suppressRidgeCutoffArtifacts = useDispersionSelector((s) => s.suppressRidgeCutoffArtifacts);
 
   const nativeFourierGrid = useMemo(
     () => (nativeFourierSpectrum ? buildFourierDispersionHeatmap(nativeFourierSpectrum) : null),
@@ -62,7 +81,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       return resolveDispersionBundle({
         activeSource,
         activeDerivedDatasetId,
-        registry: derivedDatasetRegistry,
+        registry: derivedRegistry,
         material,
         uiRegime,
         analyticOverlayEnabled,
@@ -73,20 +92,29 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         nativeFourierHeatmap: nativeFourierGrid?.heatmap1D ?? null,
         nativeFourierPoints: nativeFourierGrid?.simulated1DPoints,
         nativeFourierModeCount: nativeFourierSpectrum?.modes.length ?? null,
+        api: kernelApi,
+        sessionScopeKey: activeSessionScopeKey,
+        ridgeSnrThresholdDb,
+        suppressRidgeCutoffArtifacts,
       });
     },
     [
       activeDerivedDatasetId,
+      activeSessionScopeKey,
       activeSource,
       analyticOverlayEnabled,
       angleDeg,
+      derivedRegistry,
       f0GHz,
+      kernelApi,
       material,
       nativeFourierGrid,
       nativeFourierSpectrum,
       pathKind,
       registryRev,
+      ridgeSnrThresholdDb,
       showPssw,
+      suppressRidgeCutoffArtifacts,
       uiRegime,
     ],
   );
@@ -126,7 +154,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => analysisContextStore.setAnalyticOnlyNotice(false)}
+            onClick={() => analysisContext.setAnalyticOnlyNotice(false)}
           >
             Dismiss
           </Button>
@@ -144,7 +172,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
           gap: "var(--fm-space-3)",
           minInlineSize: 0,
         }}
@@ -191,9 +219,10 @@ export const dispersionAnalysisPlugin: AnalyzeModulePlugin = {
       group: "analysis.dispersion",
       category: "Analyze",
       scope: "workspace",
-      run: () => {
-        const next = !analysisContextStore.get().analyticOverlayEnabled;
-        analysisContextStore.setAnalyticOverlayEnabled(next);
+      run: (context) => {
+        const store = context.analysisContext ?? analysisContextStore;
+        const next = !store.get().analyticOverlayEnabled;
+        store.setAnalyticOverlayEnabled(next);
         return { status: "completed" };
       },
     },

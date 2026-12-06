@@ -122,15 +122,21 @@ __global__ void metrics(DeviceMultilayerLayer l, double *out, uint64_t blocks,
            (active ? fabs(dot(m,m)-1.0)>1e-10 : dot(m,m)!=0)) v[19]=1;
         if(active) {
             const double vol=l.native_grid.dx*l.native_grid.dy*l.native_grid.dz;
-            const double w=MU0*l.material.saturation_magnetisation*vol;
+            const double ms_i=l.ms_field ? l.ms_field[i] : l.material.saturation_magnetisation;
+            const double w=MU0*ms_i*vol;
             // Exchange energy uses the same masked open or periodic
             // stencil as the field through its quadratic energy identity.
             if(exchange) v[0]=-0.5*w*dot(m,read(l.h_ex,i));
             if(demag) v[1]=-0.5*w*dot(m,read(l.h_demag,i));
             if(external) v[2]=-w*dot(m,hext);
             if(l.has_uniaxial_anisotropy) {
-                const double a=m.x*l.anisU[0]+m.y*l.anisU[1]+m.z*l.anisU[2];
-                v[3]=-vol*(l.Ku1*a*a+l.Ku2*a*a*a*a);
+                const double ku1_i=l.ku1_field ? l.ku1_field[i] : l.Ku1;
+                const double ku2_i=l.ku2_field ? l.ku2_field[i] : l.Ku2;
+                const V u_i=l.anisotropy_axis_x
+                    ? V{l.anisotropy_axis_x[i],l.anisotropy_axis_y[i],l.anisotropy_axis_z[i]}
+                    : V{l.anisU[0],l.anisU[1],l.anisU[2]};
+                const double a=m.x*u_i.x+m.y*u_i.y+m.z*u_i.z;
+                v[3]=-vol*(ku1_i*a*a+ku2_i*a*a*a*a);
             }
             if(l.has_cubic_anisotropy) {
                 const V a={l.cubic_axis1[0],l.cubic_axis1[1],l.cubic_axis1[2]};
@@ -412,10 +418,9 @@ __global__ void multilayer_layer_scalars_kernel(
     double v[SCALAR_CHANNELS] = {};
 
     const double vol = l.native_grid.dx * l.native_grid.dy * l.native_grid.dz;
-    const double ms = l.material.saturation_magnetisation;
-    const double w = MU0 * ms * vol;
-    const double alpha = l.material.damping;
-    const double gamma_bar = l.material.gyromagnetic_ratio / (1.0 + alpha * alpha);
+    const double ms_scalar = l.material.saturation_magnetisation;
+    const double alpha_scalar = l.material.damping;
+    const double gamma = l.material.gyromagnetic_ratio;
     const double precession_scale = disable_precession ? 0.0 : 1.0;
 
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
@@ -425,6 +430,16 @@ __global__ void multilayer_layer_scalars_kernel(
         if (l.active_mask && l.active_mask[i] == 0) {
             continue;
         }
+        const double ms_i =
+            (sizeof(Scalar) == sizeof(double) && l.ms_field != nullptr)
+                ? l.ms_field[i]
+                : ms_scalar;
+        const double w = MU0 * ms_i * vol;
+        const double alpha_i =
+            (sizeof(Scalar) == sizeof(double) && l.alpha_field != nullptr)
+                ? l.alpha_field[i]
+                : alpha_scalar;
+        const double gamma_bar_i = gamma / (1.0 + alpha_i * alpha_i);
         const V m = read_vec_f64<Scalar>(l.m, i);
         const V h_eff = read_vec_f64<Scalar>(l.tmp, i);
         if (l.prescribed_mel.coefficients) {
@@ -443,9 +458,21 @@ __global__ void multilayer_layer_scalars_kernel(
             v[2] += -w * dot(m, hext);
         }
         if (l.has_uniaxial_anisotropy) {
-            const double a = dot(m, u_unit);
+            const double ku1_i =
+                (sizeof(Scalar) == sizeof(double) && l.ku1_field != nullptr)
+                    ? l.ku1_field[i]
+                    : l.Ku1;
+            const double ku2_i =
+                (sizeof(Scalar) == sizeof(double) && l.ku2_field != nullptr)
+                    ? l.ku2_field[i]
+                    : l.Ku2;
+            const V u_i =
+                (sizeof(Scalar) == sizeof(double) && l.anisotropy_axis_x != nullptr)
+                    ? V{l.anisotropy_axis_x[i], l.anisotropy_axis_y[i], l.anisotropy_axis_z[i]}
+                    : u_unit;
+            const double a = dot(m, u_i);
             const double a2 = a * a;
-            v[3] += -vol * (l.Ku1 * a2 + l.Ku2 * a2 * a2);
+            v[3] += -vol * (ku1_i * a2 + ku2_i * a2 * a2);
         }
         if (l.has_cubic_anisotropy) {
             double p = dot(m, c1_unit);
@@ -464,17 +491,20 @@ __global__ void multilayer_layer_scalars_kernel(
             v[5] += -0.5 * w * dot(m, read_vec_f64<Scalar>(l.h_rotated_dmi, i));
         }
 
-        v[6] += m.x;
-        v[7] += m.y;
-        v[8] += m.z;
-        v[9] += vol * ms;
+        const bool weight_by_ms =
+            (sizeof(Scalar) == sizeof(double) && l.ms_field != nullptr);
+        const double m_cell_w = weight_by_ms ? (vol * ms_i) : 1.0;
+        v[6] += m_cell_w * m.x;
+        v[7] += m_cell_w * m.y;
+        v[8] += m_cell_w * m.z;
+        v[9] += vol * ms_i;
         v[10] += 1.0;
 
         const V cross_mh = cross_vec(m, h_eff);
         const V m_x_cross = cross_vec(m, cross_mh);
         const V rhs = scale(
-            add_vec(scale(cross_mh, precession_scale), scale(m_x_cross, alpha)),
-            -gamma_bar);
+            add_vec(scale(cross_mh, precession_scale), scale(m_x_cross, alpha_i)),
+            -gamma_bar_i);
         v[11] = fmax(v[11], length(cross_mh));
         v[12] = fmax(v[12], length(rhs));
         v[13] = fmax(v[13], length(h_eff));
@@ -532,6 +562,9 @@ __global__ void single_grid_region_scalars_kernel(
     const double * __restrict__ alpha_field,
     const double * __restrict__ ku1_field,
     const double * __restrict__ ku2_field,
+    const double * __restrict__ anis_ux,
+    const double * __restrict__ anis_uy,
+    const double * __restrict__ anis_uz,
     const double * __restrict__ kc1_field,
     const double * __restrict__ kc2_field,
     const double * __restrict__ kc3_field,
@@ -618,7 +651,10 @@ __global__ void single_grid_region_scalars_kernel(
         if (has_uniaxial_anisotropy) {
             const double ku1_i = ku1_field != nullptr ? ku1_field[idx] : Ku1;
             const double ku2_i = ku2_field != nullptr ? ku2_field[idx] : Ku2;
-            const double a = dot(m, u_unit);
+            const V u_i = anis_ux != nullptr
+                ? V{anis_ux[idx], anis_uy[idx], anis_uz[idx]}
+                : u_unit;
+            const double a = dot(m, u_i);
             const double a2 = a * a;
             v[3] += -vol_i * (ku1_i * a2 + ku2_i * a2 * a2);
         }
@@ -687,9 +723,12 @@ __global__ void single_grid_region_scalars_kernel(
             v[5] += -0.5 * w * dot(m, read_vec_f64<Scalar>(h_rot_dmi_field, idx));
         }
 
-        v[6] += m.x;
-        v[7] += m.y;
-        v[8] += m.z;
+        const bool weight_by_ms =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr);
+        const double m_cell_w = weight_by_ms ? (vol_i * ms_i) : 1.0;
+        v[6] += m_cell_w * m.x;
+        v[7] += m_cell_w * m.y;
+        v[8] += m_cell_w * m.z;
         v[9] += vol_i * ms_i;
         v[10] += 1.0;
 
@@ -1034,6 +1073,9 @@ bool context_snapshot_multilayer_scalars_v1(
                     ctx.alpha_field,
                     ctx.ku1_field,
                     ctx.ku2_field,
+                    ctx.anisotropy_axis_x,
+                    ctx.anisotropy_axis_y,
+                    ctx.anisotropy_axis_z,
                     ctx.kc1_field,
                     ctx.kc2_field,
                     ctx.kc3_field,
@@ -1095,6 +1137,9 @@ bool context_snapshot_multilayer_scalars_v1(
                     ctx.alpha_field,
                     ctx.ku1_field,
                     ctx.ku2_field,
+                    nullptr,
+                    nullptr,
+                    nullptr,
                     ctx.kc1_field,
                     ctx.kc2_field,
                     ctx.kc3_field,
@@ -1189,8 +1234,13 @@ bool context_snapshot_multilayer_scalars_v1(
         const double *row = host_dst + static_cast<size_t>(li) * SCALAR_CHANNELS;
         const uint64_t active_cells =
             row[10] > 0.0 ? static_cast<uint64_t>(std::llround(row[10])) : 0ULL;
-        const double inv_n =
-            active_cells > 0 ? (1.0 / static_cast<double>(active_cells)) : 0.0;
+        const bool weight_by_ms =
+            ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE &&
+            (ctx.has_multilayer_plan_v2
+                ? (ctx.multilayer_layers[li].ms_field != nullptr)
+                : (ctx.ms_field != nullptr));
+        const double denom = weight_by_ms ? row[9] : static_cast<double>(active_cells);
+        const double inv_denom = denom > 0.0 ? (1.0 / denom) : 0.0;
         fullmag_fdm_multilayer_layer_scalars_v1 &dst = out_layers[li];
         dst.e_ex = row[0];
         dst.e_demag = row[1];
@@ -1200,9 +1250,9 @@ bool context_snapshot_multilayer_scalars_v1(
         dst.e_dmi = row[4] + row[5];
         dst.e_total = dst.e_ex + dst.e_demag + dst.e_ext + dst.e_ani + dst.e_dmi + row[MEL_ENERGY];
         if (out_e_mel) out_e_mel[li] = row[MEL_ENERGY];
-        dst.mx = row[6] * inv_n;
-        dst.my = row[7] * inv_n;
-        dst.mz = row[8] * inv_n;
+        dst.mx = row[6] * inv_denom;
+        dst.my = row[7] * inv_denom;
+        dst.mz = row[8] * inv_denom;
         dst.m_weight = row[9];
         dst.max_torque_apm = row[11];
         dst.max_rhs_per_s = row[12];

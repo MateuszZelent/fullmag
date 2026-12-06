@@ -88,6 +88,9 @@ pub(crate) fn validate_region_owned_planning(
                 fullmag_ir::MaterialParameterNameIR::Ms
                     | fullmag_ir::MaterialParameterNameIR::Aex
                     | fullmag_ir::MaterialParameterNameIR::Alpha
+                    | fullmag_ir::MaterialParameterNameIR::Ku1
+                    | fullmag_ir::MaterialParameterNameIR::Ku2
+                    | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
             )
     });
     if has_unsupported_fields {
@@ -127,6 +130,9 @@ pub(crate) fn validate_region_owned_planning(
                     fullmag_ir::MaterialParameterNameIR::Ms
                         | fullmag_ir::MaterialParameterNameIR::Aex
                         | fullmag_ir::MaterialParameterNameIR::Alpha
+                        | fullmag_ir::MaterialParameterNameIR::Ku1
+                        | fullmag_ir::MaterialParameterNameIR::Ku2
+                        | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
                 )
             })
     });
@@ -152,6 +158,9 @@ pub(crate) fn validate_region_owned_planning(
                     fullmag_ir::MaterialParameterNameIR::Ms
                         | fullmag_ir::MaterialParameterNameIR::Aex
                         | fullmag_ir::MaterialParameterNameIR::Alpha
+                        | fullmag_ir::MaterialParameterNameIR::Ku1
+                        | fullmag_ir::MaterialParameterNameIR::Ku2
+                        | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
                 )
         }) || problem.object_regions.iter().any(|region| {
             region.enabled
@@ -161,11 +170,17 @@ pub(crate) fn validate_region_owned_planning(
                         fullmag_ir::MaterialParameterNameIR::Ms
                             | fullmag_ir::MaterialParameterNameIR::Aex
                             | fullmag_ir::MaterialParameterNameIR::Alpha
+                            | fullmag_ir::MaterialParameterNameIR::Ku1
+                            | fullmag_ir::MaterialParameterNameIR::Ku2
+                            | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
                     )
                 })
         });
         if has_cuda_region_fields {
-            if crate::routes_to_fdm_multilayer(problem) {
+            if crate::routes_to_fdm_multilayer(problem)
+                && problem.backend_policy.execution_precision
+                    == fullmag_ir::ExecutionPrecision::Single
+            {
                 for assignment in problem
                     .material_parameter_fields
                     .iter()
@@ -182,6 +197,11 @@ pub(crate) fn validate_region_owned_planning(
                         fullmag_ir::MaterialParameterNameIR::Ms => Some("ms_field"),
                         fullmag_ir::MaterialParameterNameIR::Aex => Some("a_field"),
                         fullmag_ir::MaterialParameterNameIR::Alpha => Some("alpha_field"),
+                        fullmag_ir::MaterialParameterNameIR::Ku1 => Some("ku1_field"),
+                        fullmag_ir::MaterialParameterNameIR::Ku2 => Some("ku2_field"),
+                        fullmag_ir::MaterialParameterNameIR::AnisotropyAxis => {
+                            Some("anisotropy_axis_field")
+                        }
                         _ => None,
                     };
                     if let Some(field) = field {
@@ -201,6 +221,11 @@ pub(crate) fn validate_region_owned_planning(
                             fullmag_ir::MaterialParameterNameIR::Ms => Some("ms_field"),
                             fullmag_ir::MaterialParameterNameIR::Aex => Some("a_field"),
                             fullmag_ir::MaterialParameterNameIR::Alpha => Some("alpha_field"),
+                            fullmag_ir::MaterialParameterNameIR::Ku1 => Some("ku1_field"),
+                            fullmag_ir::MaterialParameterNameIR::Ku2 => Some("ku2_field"),
+                            fullmag_ir::MaterialParameterNameIR::AnisotropyAxis => {
+                                Some("anisotropy_axis_field")
+                            }
                             _ => None,
                         };
                         if let Some(field) = field {
@@ -1016,7 +1041,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                     ));
                 } else if vortex_scalars.contains(&name.as_str()) && !enable_vortex_core {
                     errors.push(format!(
-                        "scalar output '{name}' requires a magnetic multilayer FDM lane"
+                        "scalar output '{name}' requires at least one magnetic body"
                     ));
                 } else if name == "E_ex" && !enable_exchange {
                     errors.push("scalar output 'E_ex' requires Exchange()".to_string());

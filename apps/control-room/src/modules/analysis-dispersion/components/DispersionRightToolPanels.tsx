@@ -1,11 +1,12 @@
 "use client";
 
-import { useState, type JSX } from "react";
-import { Box, Camera, Compass, Download, Layers, Sliders } from "lucide-react";
+import { useContext, useState, type JSX } from "react";
+import { Box, Camera, Compass, Download, Layers, RefreshCw, Sliders } from "lucide-react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
   type ActiveResultFieldPlane,
   type AnalyzeModulePanelProps,
   type AnalyzeRightToolPanelDescriptor,
@@ -25,30 +26,49 @@ import type { ModeScalarRepresentation } from "@/shared/domain/analysis/modeDiag
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
+import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Slider } from "@/shared/ui/Slider";
 import { Switch } from "@/shared/ui/Switch";
 import {
   DISPERSION_MATERIAL_PRESETS,
+  extractDispersionMaterialFromScene,
   formatScientificNumber,
   generateDispersionPythonSnippet,
+  resolveDispersionBundle,
+  resolveWaveguideConfinement,
   type DispersionMaterialPresetId,
   type DispersionUiRegime,
+  type WaveguideHintMode,
 } from "../dispersionModel";
 import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore";
+import { derivedDatasetRegistry } from "@/kernel/analysis";
 
 function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
+  const kernel = useContext(KernelContext);
   const uiRegime = useDispersionSelector((s) => s.uiRegime);
   const material = useDispersionSelector((s) => s.material);
   const showPssw = useDispersionSelector((s) => s.showPssw);
+  const showKittelFmr = useDispersionSelector((s) => s.showKittelFmr);
+  const showTransverseSubbands = useDispersionSelector((s) => s.showTransverseSubbands);
+  const pathKind = useDispersionSelector((s) => s.pathKind);
+  const syncedStudySummary = useDispersionSelector((s) => s.syncedStudySummary);
   const showBaseIfcs = useDispersionSelector((s) => s.showBaseIfcs);
+  const [syncingStudy, setSyncingStudy] = useState(false);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const activeDataset = activeDerivedDatasetId
+    ? derivedDatasetRegistry.get(activeDerivedDatasetId)
+    : null;
+  const isSimulated2D = activeDataset?.datasetKind === "dsf_3d" || activeDataset?.datasetKind === "dispersion_2d_ifc";
   const [presetSelection, setPresetSelection] = useState<string>("");
 
   const modelMeta = getDispersionModelMetadata(material.model);
   const isOop = uiRegime === "oop_fvmsw" || material.theta_H_deg >= 89.5;
+  const waveguide = resolveWaveguideConfinement(material, pathKind);
   const eq = solveSmitBeljersEquilibrium(
-    material.H0_mT,
+    waveguide.active ? waveguide.internalField_mT : material.H0_mT,
     isOop ? 90 : material.theta_H_deg,
     material.Ms,
     material.Ku_perp_kJpm3,
@@ -69,9 +89,9 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         )
       : null;
 
-  const updateNum = (field: keyof typeof material, raw: string, minVal?: number) => {
-    const val = Number(raw);
-    if (Number.isFinite(val) && (minVal == null || val >= minVal)) {
+  const commitNum = (field: keyof typeof material, val: number | null, minVal?: number) => {
+    if (val !== null && Number.isFinite(val) && (minVal == null || val >= minVal)) {
+      setPresetSelection("");
       dispersionModuleStore.patchMaterial({ [field]: val });
     }
   };
@@ -79,6 +99,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const updateSafNum = (field: keyof typeof material.saf, raw: string, minVal?: number) => {
     const val = Number(raw);
     if (Number.isFinite(val) && (minVal == null || val >= minVal)) {
+      setPresetSelection("");
       dispersionModuleStore.patchSaf({ [field]: val });
     }
   };
@@ -96,7 +117,9 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
     <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)" }}>
         <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Spin-Wave Model</strong>
-        <Badge variant="warning">ANALYTIC MODEL</Badge>
+        <Badge variant={isSimulated2D ? "accent" : "warning"}>
+          {isSimulated2D ? "SIMULATED 2D" : "ANALYTIC MODEL"}
+        </Badge>
       </div>
 
       {/* Native <select> for 6+ peer-reviewed spin-wave models (Modern Web Guidance forms) */}
@@ -136,35 +159,93 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         <span style={{ color: "var(--fm-text-muted)" }}>{modelMeta.citation}</span>
       </div>
 
-      {/* Material Preset Quick-Fill */}
-      <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
-        <span style={{ color: "var(--fm-text-muted)", fontWeight: 600 }}>Material Preset</span>
-        <select
-          aria-label="Material benchmark preset"
-          className="fm-analysis-plots__select"
-          style={{ maxWidth: "100%", width: "100%" }}
-          value={presetSelection}
-          onChange={(e) => {
-            const id = e.target.value as DispersionMaterialPresetId;
-            setPresetSelection(id);
-            if (id) dispersionModuleStore.applyPreset(id);
-          }}
-        >
-          <option value="">Custom parameters…</option>
-          {DISPERSION_MATERIAL_PRESETS.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.label}
-            </option>
-          ))}
-        </select>
+      {/* Material Preset Quick-Fill & Active Study Sync */}
+      <div style={{ display: "grid", gap: 6 }}>
+        <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
+          <span style={{ color: "var(--fm-text-muted)", fontWeight: 600 }}>Material Preset</span>
+          <select
+            aria-label="Material benchmark preset"
+            className="fm-analysis-plots__select"
+            style={{ maxWidth: "100%", width: "100%" }}
+            value={presetSelection}
+            onChange={(e) => {
+              const id = e.target.value as DispersionMaterialPresetId;
+              setPresetSelection(id);
+              if (id) dispersionModuleStore.applyPreset(id);
+            }}
+          >
+            <option value="">Custom parameters…</option>
+            {DISPERSION_MATERIAL_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        {kernel && typeof kernel.api?.model?.scene === "function" ? (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={syncingStudy}
+              onClick={() => {
+                setSyncingStudy(true);
+                void kernel.api.model
+                  .scene()
+                  .then((scene) => {
+                    const extracted = extractDispersionMaterialFromScene(scene);
+                    if (extracted) {
+                      setPresetSelection("");
+                      dispersionModuleStore.syncMaterialFromStudy(
+                        extracted.patch,
+                        extracted.summary,
+                        true,
+                      );
+                    }
+                  })
+                  .catch(() => {
+                    // No active live session in standalone file/folder mode
+                  })
+                  .finally(() => setSyncingStudy(false));
+              }}
+              style={{ minBlockSize: 26, gap: 4 }}
+            >
+              <RefreshCw size={12} aria-hidden="true" />
+              {syncingStudy ? "Syncing…" : "Sync from Study"}
+            </Button>
+            {syncedStudySummary ? (
+              <span
+                style={{
+                  fontSize: "var(--fm-font-size-2xs)",
+                  color: "var(--fm-text-muted)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+                title={syncedStudySummary}
+              >
+                {syncedStudySummary}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
+        <span>Show ANALYTIC MODEL overlay</span>
+        <Switch
+          checked={analyticOverlayEnabled}
+          onCheckedChange={(checked) => analysisContext.setAnalyticOverlayEnabled(checked)}
+          aria-label="Toggle ANALYTIC MODEL overlay"
+        />
       </label>
 
       <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
-        <span>Show ANALYTIC MODEL surface</span>
+        <span>Show Kittel FMR (f₀) line</span>
         <Switch
-          checked={analyticOverlayEnabled}
-          onCheckedChange={(checked) => analysisContextStore.setAnalyticOverlayEnabled(checked)}
-          aria-label="Toggle ANALYTIC MODEL overlay"
+          checked={showKittelFmr}
+          onCheckedChange={(checked) => dispersionModuleStore.patchState({ showKittelFmr: checked })}
+          aria-label="Toggle Kittel FMR line"
         />
       </label>
 
@@ -215,135 +296,246 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
       )}
 
       {/* Core Magnetic & Geometric Parameters */}
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
-        <label style={{ display: "grid", gap: 4 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>{material.model === "saf_bilayer" ? "M_s1 (kA/m)" : "M_s (kA/m)"}</span>
-          <Input
-            type="number"
+          <NumericDraftInput
             min={1}
             value={Math.round(material.Ms / 1e3)}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (Number.isFinite(v) && v > 0) dispersionModuleStore.patchMaterial({ Ms: v * 1e3 });
+            onCommit={(v) => {
+              if (v !== null && v > 0) {
+                setPresetSelection("");
+                dispersionModuleStore.patchMaterial({ Ms: v * 1e3 });
+              }
             }}
           />
         </label>
-        <label style={{ display: "grid", gap: 4 }}>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>{material.model === "saf_bilayer" ? "A_ex1 (pJ/m)" : "A_ex (pJ/m)"}</span>
-          <Input
-            type="number"
+          <NumericDraftInput
             min={0}
-            step="0.5"
             disabled={material.model === "damon_eshbach"}
-            value={Number((material.Aex * 1e12).toFixed(2))}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (Number.isFinite(v) && v >= 0) dispersionModuleStore.patchMaterial({ Aex: v * 1e-12 });
+            formatValue={(v) => String(Number(v.toFixed(2)))}
+            value={material.Aex * 1e12}
+            onCommit={(v) => {
+              if (v !== null && v >= 0) {
+                setPresetSelection("");
+                dispersionModuleStore.patchMaterial({ Aex: v * 1e-12 });
+              }
             }}
           />
         </label>
-        <label style={{ display: "grid", gap: 4 }}>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>μ₀H₀ (mT)</span>
-          <Input
-            type="number"
+          <NumericDraftInput
             min={0}
-            step="5"
             value={material.H0_mT}
-            onChange={(e) => updateNum("H0_mT", e.target.value, 0)}
+            onCommit={(v) => commitNum("H0_mT", v, 0)}
           />
         </label>
-        <label style={{ display: "grid", gap: 4 }}>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>{material.model === "saf_bilayer" ? "d₁ (nm)" : "Thickness d (nm)"}</span>
-          <Input
-            type="number"
+          <NumericDraftInput
             min={0.5}
-            step="2"
             disabled={material.model === "herring_kittel"}
             value={material.d_nm}
-            onChange={(e) => updateNum("d_nm", e.target.value, 0.5)}
+            onCommit={(v) => commitNum("d_nm", v, 0.5)}
           />
         </label>
-        <label style={{ display: "grid", gap: 4 }}>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>μ₀H_k∥ (mT)</span>
-          <Input
-            type="number"
-            step="2"
+          <NumericDraftInput
             value={material.Hk_inplane_mT}
-            onChange={(e) => updateNum("Hk_inplane_mT", e.target.value)}
+            onCommit={(v) => commitNum("Hk_inplane_mT", v)}
           />
         </label>
-        <label style={{ display: "grid", gap: 4 }}>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>K_u⊥ (kJ/m³)</span>
-          <Input
-            type="number"
-            step="10"
+          <NumericDraftInput
             value={material.Ku_perp_kJpm3}
-            onChange={(e) => updateNum("Ku_perp_kJpm3", e.target.value)}
+            onCommit={(v) => commitNum("Ku_perp_kJpm3", v)}
           />
         </label>
         {modelMeta.supportsObliqueTilt && (
-          <label style={{ display: "grid", gap: 4 }}>
+          <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
             <span>θ_H (deg)</span>
-            <Input
-              type="number"
+            <NumericDraftInput
               min={0}
               max={90}
-              step={5}
               value={material.theta_H_deg}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isFinite(v)) {
+              onCommit={(v) => {
+                if (v !== null) {
+                  setPresetSelection("");
                   dispersionModuleStore.patchMaterial({ theta_H_deg: Math.max(0, Math.min(90, v)) });
                 }
               }}
             />
           </label>
         )}
-        <label style={{ display: "grid", gap: 4 }}>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>γ/2π (GHz/T)</span>
-          <Input
-            type="number"
+          <NumericDraftInput
             min={1}
-            step="0.05"
             value={material.gamma ?? 28.02495}
-            onChange={(e) => updateNum("gamma", e.target.value, 1)}
+            onCommit={(v) => commitNum("gamma", v, 1)}
           />
         </label>
-        <label style={{ display: "grid", gap: 4 }}>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>Gilbert α</span>
-          <Input
-            type="number"
+          <NumericDraftInput
             min={0.00001}
-            step="0.001"
             value={material.alpha}
-            onChange={(e) => updateNum("alpha", e.target.value, 1e-5)}
+            onCommit={(v) => commitNum("alpha", v, 1e-5)}
           />
         </label>
         {modelMeta.supportsDmi && (
           <>
-            <label style={{ display: "grid", gap: 4 }}>
+            <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
               <span>D_int (mJ/m²)</span>
-              <Input
-                type="number"
-                step="0.1"
+              <NumericDraftInput
                 value={material.D_int_mJpm2}
-                onChange={(e) => updateNum("D_int_mJpm2", e.target.value)}
+                onCommit={(v) => commitNum("D_int_mJpm2", v)}
               />
             </label>
             {material.model !== "saf_bilayer" && (
-              <label style={{ display: "grid", gap: 4 }}>
+              <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
                 <span>D_bulk (mJ/m²)</span>
-                <Input
-                  type="number"
-                  step="0.1"
+                <NumericDraftInput
                   value={material.D_bulk_mJpm2}
-                  onChange={(e) => updateNum("D_bulk_mJpm2", e.target.value)}
+                  onCommit={(v) => commitNum("D_bulk_mJpm2", v)}
                 />
               </label>
             )}
           </>
         )}
       </div>
+
+      {/* 2D Waveguide Confinement (finite strip width w, demagnetizing internal field B_int, transverse modes n_y = 0, 2, 4, optional FDM Δx) */}
+      {material.model !== "herring_kittel" && (
+        <div
+          style={{
+            display: "grid",
+            gap: "var(--fm-space-2)",
+            padding: "var(--fm-space-2)",
+            border: "1px solid var(--fm-border-subtle)",
+            borderRadius: "var(--fm-radius-md)",
+            background: "var(--fm-bg-surface)",
+            fontSize: "var(--fm-font-size-xs)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)" }}>
+            <strong style={{ fontSize: "var(--fm-font-size-xs)" }}>Waveguide 2D Strip</strong>
+            <Badge variant={waveguide.active ? "accent" : "secondary"}>
+              {waveguide.active ? `w = ${formatScientificNumber(waveguide.widthNm!, 0, "nm")}` : "∞ Film"}
+            </Badge>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "var(--fm-space-2)" }}>
+            <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
+              <span>Width w (nm)</span>
+              <NumericDraftInput
+                allowEmpty
+                min={0}
+                placeholder="∞ (film)"
+                aria-label="Waveguide width w in nanometers"
+                value={material.waveguideWidthNm}
+                onCommit={(v) => {
+                  setPresetSelection("");
+                  dispersionModuleStore.patchMaterial({
+                    waveguideWidthNm: v != null && v > 0 ? v : null,
+                  });
+                }}
+              />
+            </label>
+            <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
+              <span>FDM Δx (nm)</span>
+              <NumericDraftInput
+                allowEmpty
+                min={0}
+                placeholder="Cont."
+                aria-label="FDM lattice spacing dx in nanometers"
+                value={material.fdmCellSizeNm ?? null}
+                onCommit={(v) => {
+                  setPresetSelection("");
+                  dispersionModuleStore.patchMaterial({
+                    fdmCellSizeNm: v != null && v > 0 ? v : undefined,
+                  });
+                }}
+              />
+            </label>
+          </div>
+
+          {waveguide.active && (
+            <>
+              <div style={{ display: "grid", gap: 4 }}>
+                <span style={{ color: "var(--fm-text-muted)", fontSize: "var(--fm-font-size-2xs)" }}>
+                  Internal Field μ₀H_int
+                </span>
+                <SegmentedControl<WaveguideHintMode>
+                  aria-label="Waveguide internal field mode"
+                  columns={2}
+                  options={[
+                    { label: "Auto Demag", value: "auto_demag" },
+                    { label: "Custom B_int", value: "custom" },
+                  ]}
+                  value={material.waveguideHintMode}
+                  onValueChange={(mode) => {
+                    dispersionModuleStore.patchMaterial({
+                      waveguideHintMode: mode,
+                      waveguideHint_mT:
+                        mode === "custom" && material.waveguideHint_mT == null
+                          ? Number(waveguide.internalField_mT.toFixed(2))
+                          : material.waveguideHint_mT,
+                    });
+                  }}
+                />
+              </div>
+
+              {material.waveguideHintMode === "custom" && (
+                <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
+                  <span>μ₀H_int (mT)</span>
+                  <NumericDraftInput
+                    min={0}
+                    aria-label="Custom waveguide internal field in mT"
+                    value={material.waveguideHint_mT ?? Number(waveguide.internalField_mT.toFixed(2))}
+                    onCommit={(v) => {
+                      if (v !== null && v >= 0) {
+                        dispersionModuleStore.patchMaterial({ waveguideHint_mT: v });
+                      }
+                    }}
+                  />
+                </label>
+              )}
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: 4,
+                  fontSize: "var(--fm-font-size-2xs)",
+                  fontVariantNumeric: "tabular-nums",
+                  color: "var(--fm-text-muted)",
+                }}
+              >
+                <span>B_demag = {formatScientificNumber(waveguide.demagField_mT, 1, "mT")}</span>
+                <span>μ₀H_int = {formatScientificNumber(waveguide.internalField_mT, 1, "mT")}</span>
+                <span>w_eff = {formatScientificNumber(waveguide.effectiveWidthNm!, 1, "nm")}</span>
+                <span>k_⊥0 = {formatScientificNumber(waveguide.kPerpFundamentalRadPerUm, 1, "rad/μm")}</span>
+              </div>
+
+              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
+                <span>Transverse modes n_y = 2, 4</span>
+                <Switch
+                  checked={showTransverseSubbands}
+                  onCheckedChange={(checked) =>
+                    dispersionModuleStore.patchState({ showTransverseSubbands: checked })
+                  }
+                  aria-label="Toggle transverse waveguide modes n_y equals 2 and 4"
+                />
+              </label>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Surface Pinning (Rado–Weertman) & Subband Controls */}
       {modelMeta.supportsPinning && (
@@ -361,30 +553,34 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             value={material.pinningMode}
             onValueChange={(pinningMode) => dispersionModuleStore.patchMaterial({ pinningMode })}
           />
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-2)" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "var(--fm-space-2)" }}>
             {material.pinningMode === "partial" && (
               <label style={{ display: "grid", gap: 4 }}>
                 <span>K_s (mJ/m²)</span>
-                <Input
-                  type="number"
+                <NumericDraftInput
                   min={0}
-                  step="0.1"
                   value={material.Ks_surf_mJpm2}
-                  onChange={(e) => updateNum("Ks_surf_mJpm2", e.target.value, 0)}
+                  onCommit={(v) => {
+                    if (v !== null) {
+                      setPresetSelection("custom");
+                      dispersionModuleStore.patchMaterial({ Ks_surf_mJpm2: v });
+                    }
+                  }}
                 />
               </label>
             )}
             <label style={{ display: "grid", gap: 4 }}>
               <span>Mode Index n</span>
-              <Input
-                type="number"
-                min={0}
+              <NumericDraftInput
+                integer
                 max={4}
-                step={1}
+                min={0}
                 value={material.subbandIndex}
-                onChange={(e) => {
-                  const v = Math.max(0, Math.min(4, Math.round(Number(e.target.value))));
-                  if (Number.isFinite(v)) dispersionModuleStore.patchMaterial({ subbandIndex: v });
+                onCommit={(v) => {
+                  if (v !== null) {
+                    setPresetSelection("custom");
+                    dispersionModuleStore.patchMaterial({ subbandIndex: v });
+                  }
                 }}
               />
             </label>
@@ -584,6 +780,8 @@ function IfcCausticsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const showSignedVg = useDispersionSelector((s) => s.showSignedVg);
   const showCaustics = useDispersionSelector((s) => s.showCaustics);
   const showDmiGhost = useDispersionSelector((s) => s.showDmiGhost);
+  const ridgeSnrThresholdDb = useDispersionSelector((s) => s.ridgeSnrThresholdDb);
+  const suppressRidgeCutoffArtifacts = useDispersionSelector((s) => s.suppressRidgeCutoffArtifacts);
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
   const selectedPoint = useDispersionSelector((s) => s.selectedPoint);
@@ -621,6 +819,38 @@ function IfcCausticsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         <Switch
           checked={showDmiGhost}
           onCheckedChange={(v) => dispersionModuleStore.patchState({ showDmiGhost: v })}
+        />
+      </label>
+
+      <div style={{ display: "grid", gap: "var(--fm-space-1)" }}>
+        <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
+          Sim Ridge SNR Floor
+        </span>
+        <SegmentedControl<string>
+          aria-label="Simulated ridge SNR threshold"
+          columns={4}
+          options={[
+            { label: "Off", value: "off" },
+            { label: "−40 dB", value: "-40" },
+            { label: "−30 dB", value: "-30" },
+            { label: "−20 dB", value: "-20" },
+          ]}
+          value={ridgeSnrThresholdDb === null ? "off" : String(ridgeSnrThresholdDb)}
+          onValueChange={(next) =>
+            dispersionModuleStore.patchState({
+              ridgeSnrThresholdDb: next === "off" ? null : Number(next),
+            })
+          }
+        />
+      </div>
+
+      <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
+        <span>Mask sinc-cutoff / DC artifact lines</span>
+        <Switch
+          checked={suppressRidgeCutoffArtifacts}
+          onCheckedChange={(v) =>
+            dispersionModuleStore.patchState({ suppressRidgeCutoffArtifacts: v })
+          }
         />
       </label>
 
@@ -688,6 +918,7 @@ function IfcCausticsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const activeField = useAnalysisContextSelector((s) => s.activeResultFieldRef);
   const spatialViz = useAnalysisContextSelector((s) => s.spatialVisualization);
   const splitMode = useAnalysisContextSelector((s) => s.splitMode);
@@ -707,7 +938,7 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           { label: "A vs B", value: "compare-ab" },
         ]}
         value={splitMode}
-        onValueChange={(next) => analysisContextStore.setSplitMode(next)}
+        onValueChange={(next) => analysisContext.setSplitMode(next)}
       />
 
       {analyticOnlyNotice && (
@@ -738,7 +969,7 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ]}
             value={activeField.representation}
             onValueChange={(representation) =>
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, representation })
+              analysisContext.setActiveResultFieldRef({ ...activeField, representation })
             }
           />
           <SegmentedControl<ActiveResultFieldPlane>
@@ -750,8 +981,8 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ]}
             value={spatialViz.plane}
             onValueChange={(plane) => {
-              analysisContextStore.patchSpatialVisualization({ plane });
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, plane });
+              analysisContext.patchSpatialVisualization({ plane });
+              analysisContext.setActiveResultFieldRef({ ...activeField, plane });
             }}
           />
         </div>
@@ -765,20 +996,45 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function DispersionExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
-  const material = useDispersionSelector((s) => s.material);
-  const uiRegime = useDispersionSelector((s) => s.uiRegime);
-  const f0GHz = useDispersionSelector((s) => s.f0GHz) ?? 14.5;
-  const pathKind = useDispersionSelector((s) => s.pathKind);
-  const [copied, setCopied] = useState(false);
+  const state = useDispersionSelector((s) => s);
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const [copyMessage, setCopyMessage] = useState<string | null>(null);
 
-  const snippet = generateDispersionPythonSnippet(material, uiRegime, f0GHz, pathKind);
+  const bundle = resolveDispersionBundle({
+    activeSource,
+    activeDerivedDatasetId,
+    registry: derivedDatasetRegistry,
+    material: state.material,
+    uiRegime: state.uiRegime,
+    analyticOverlayEnabled,
+    showPssw: state.showPssw,
+    f0GHz: state.f0GHz,
+    pathKind: state.pathKind,
+    angleDeg: state.angleDeg,
+  });
+  const effectiveF0GHz = state.f0GHz ?? bundle.defaultF0GHz;
+  const snippet = generateDispersionPythonSnippet(
+    state.material,
+    state.uiRegime,
+    effectiveF0GHz,
+    state.pathKind,
+  );
 
-  const handleCopy = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(snippet);
+  const handleCopy = async () => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(snippet);
+        setCopyMessage("Copied Python dispersion script to clipboard.");
+        setTimeout(() => setCopyMessage(null), 1800);
+        return;
+      }
+    } catch {
+      // Clipboard denied
     }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    setCopyMessage("Clipboard unavailable in this browser context.");
+    setTimeout(() => setCopyMessage(null), 2200);
   };
 
   return (
@@ -827,10 +1083,15 @@ function DispersionExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
 
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Export &amp; Python</strong>
-        <Button size="sm" variant="secondary" onClick={handleCopy}>
-          {copied ? "Copied" : "Copy Python"}
+        <Button size="sm" variant="secondary" onClick={() => void handleCopy()}>
+          {copyMessage ? "Copied" : "Copy Python"}
         </Button>
       </div>
+      {copyMessage ? (
+        <div role="status" aria-live="polite" style={{ fontSize: "var(--fm-font-size-2xs)", color: "var(--fm-text-secondary)" }}>
+          {copyMessage}
+        </div>
+      ) : null}
       <pre
         style={{
           margin: 0,

@@ -1,0 +1,462 @@
+/* ===== Catppuccin Mocha (dark) ===== */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --fm-bg-app: #0d0d16;
+  --fm-bg-chrome: #12121c;
+  --fm-bg-panel: #161622;
+  --fm-bg-panel-raised: #24243a;
+  --fm-bg-viewport: #0b0b13;
+  /* Scene gradient: starts at the panel glass tone (raised) so it continues
+     the header above it, and settles to Mocha Mantle at the bottom. */
+  --fm-bg-viewport-top: #24243a;
+  --fm-bg-viewport-bottom: #181825;
+  --fm-bg-overlay: #20202f;
+  --fm-bg-selected: #223358;
+  --fm-bg-canvas: #11111b;
+  --fm-bg-surface: #1b1b2a;
+  --fm-bg-elevated: #262638;
+  --fm-bg-muted: #1c1c2b;
+  --fm-bg-hover: #2a2b3e;
+  --fm-surface-hover: var(--fm-bg-hover); /* semantic alias: hover state surface */
+  --fm-bg-disabled: var(--fm-bg-muted);
+
+  /* Decorative dividers vs interactive WCAG 1.4.11 control boundaries (>= 3.43:1). */
+  --fm-border-subtle: rgb(205 214 244 / 0.09);
+  --fm-border-default: rgb(205 214 244 / 0.15);
+  --fm-border-control: #73778f;
+  --fm-border-strong: #7f849c;
+  --fm-border-moderate: color-mix(in oklab, var(--fm-border-default) 50%, var(--fm-border-strong));
+  --fm-border-muted: rgb(205 214 244 / 0.06);
+  --fm-border-disabled: var(--fm-border-muted);
+
+  --fm-text-primary: #cdd6f4;
+  --fm-text-secondary: #bac2de;
+  --fm-text-tertiary: #a6adc8;
+  --fm-text-muted: var(--fm-text-tertiary);
+  --fm-text-disabled: #7f849c; /* Overlay1: legible, clearly below tertiary */
+  --fm-text-inverse: #11111b;
+  --fm-text-on-accent: #11111b; /* 8.91:1 on #89b4fa */
+  --fm-switch-thumb: var(--fm-text-on-accent);
+
+  --fm-accent: #89b4fa;
+  --fm-accent-strong: #b4befe;
+  --fm-accent-soft: #2a2d52;
+
+  /* Analyze Studio domain accent (Catppuccin Mocha Mauve; WCAG AA text via --fm-mauve-text) */
+  --fm-analyze-accent: var(--fm-chart-mauve);
+  --fm-analyze-accent-text: var(--fm-mauve-text);
+  --fm-analyze-accent-soft: #2f2445;
+  --fm-workspace-surface: live;
+  --fm-surface-accent: var(--fm-accent);
+  --fm-surface-accent-text: var(--fm-accent-text);
+  --fm-surface-accent-soft: var(--fm-accent-soft);
+
+  --fm-chart-blue:    #89b4fa;
+  --fm-surface-magnetic: var(--fm-chart-blue);
+  --fm-chart-green:   #a6e3a1;
+  --fm-chart-yellow:  #f9e2af;
+  --fm-surface-antenna: var(--fm-chart-yellow);
+  --fm-chart-red:     #f38ba8;
+  --fm-chart-mauve:   #cba6f7;
+  --fm-chart-peach:   #fab387;
+  --fm-chart-teal:    #94e2d5;
+  --fm-chart-sky:     #89dceb;
+  --fm-chart-pink:    #f5c2e7;
+  --fm-chart-lavender: #b4befe;
+  --fm-chart-flamingo: #f2cdcd;
+  --fm-chart-rosewater: #f5e0dc;
+
+  /* Telemetry identity is a UI category palette, separate from chart and status roles. */
+  --fm-category-runtime: #89b4fa;
+  --fm-category-solver: #a6e3a1;
+  --fm-category-magnetization: #cba6f7;
+  --fm-category-energy: #fab387;
+
+  --fm-explorer-icon-group: var(--fm-accent-strong);
+  --fm-explorer-icon-object: var(--fm-chart-peach);
+  --fm-explorer-icon-mesh: var(--fm-chart-yellow);
+  --fm-explorer-icon-field: var(--fm-chart-teal);
+  --fm-explorer-icon-visualization: var(--fm-chart-sky);
+  --fm-explorer-icon-results: var(--fm-chart-mauve);
+  --fm-explorer-icon-material: var(--fm-chart-red);
+  --fm-explorer-icon-config: var(--fm-success);
+  --fm-explorer-icon-code: var(--fm-chart-sky);
+  --fm-explorer-icon-region: var(--fm-chart-mauve);
+  --fm-explorer-icon-quality: var(--fm-success);
+  --fm-explorer-icon-diagnostics: var(--fm-text-muted);
+  --fm-explorer-icon-run: var(--fm-success);
+  --fm-explorer-icon-folder: var(--fm-warning);
+  --fm-explorer-icon-data: var(--fm-text-muted);
+
+  --fm-region-overlay-0: #f38ba8;
+  --fm-region-overlay-1: #fab387;
+  --fm-region-overlay-2: #f9e2af;
+  --fm-region-overlay-3: #a6e3a1;
+  --fm-region-overlay-4: #94e2d5;
+  --fm-region-overlay-5: #89b4fa;
+  --fm-region-overlay-6: #cba6f7;
+  --fm-region-overlay-7: #f5c2e7;
+  --fm-periodic-source: #89b4fa;
+  --fm-periodic-node-link: #a6e3a1;
+  --fm-periodic-translation: #f9e2af;
+  --fm-periodic-unpaired: #f38ba8;
+
+  /* Status UI / icon accents (WCAG 1.4.11 >= 3.0:1). */
+  --fm-success: #a6e3a1;
+  --fm-info: #89dceb;
+  --fm-warning: #f9e2af;
+  --fm-danger: #f38ba8;
+  --fm-live: #94e2d5;
+  --fm-stale: #cba6f7;
+  --fm-degraded: #fab387;
+
+  /* Status semantic text hues (WCAG 1.4.3 >= 4.5:1 on panel, raised, selected, and 14% tint). */
+  --fm-accent-text: #89b4fa;
+  --fm-success-text: #a6e3a1;
+  --fm-warning-text: #f9e2af;
+  --fm-danger-text: #f592ad;
+  --fm-info-text: #89dceb;
+  --fm-live-text: #94e2d5;
+  --fm-stale-text: #cba6f7;
+  --fm-degraded-text: #fab387;
+  --fm-teal-text: var(--fm-live-text);
+  --fm-mauve-text: var(--fm-stale-text);
+
+  /* Vector3 component axis labels (>= 7.96:1 on --fm-field-bg). */
+  --fm-axis-x: #f38ba8;
+  --fm-axis-y: #a6e3a1;
+  --fm-axis-z: #89b4fa;
+
+  /* Viewport thumbnails stay dark in both themes (they are viewport renders). */
+  --fm-viewport-thumb-bg: #11111b;
+  --fm-viewport-thumb-text: #a6adc8; /* 7.9:1 on the thumbnail frame */
+
+  /* CodeMirror 6 script editor & syntax palette (WCAG 1.4.3 >= 4.50:1 across bg, active line, selection, diff). */
+  --fm-editor-bg: #11111b;
+  --fm-editor-gutter: #181825;
+  --fm-editor-gutter-text: #9399b2;
+  --fm-editor-active-line: rgb(137 180 250 / 0.08);
+  --fm-editor-selection: rgb(137 180 250 / 0.22);
+  --fm-editor-diff-add: rgb(166 227 161 / 0.14);
+  --fm-editor-diff-mod: rgb(249 226 175 / 0.14);
+  --fm-editor-diff-del: rgb(243 139 168 / 0.14);
+  --fm-editor-flash: rgb(137 180 250 / 0.26);
+  --fm-syntax-keyword: #cba6f7;
+  --fm-syntax-function: #89b4fa;
+  --fm-syntax-string: #a6e3a1;
+  --fm-syntax-number: #fab387;
+  --fm-syntax-constant: #f9e2af;
+  --fm-syntax-property: #89dceb;
+  --fm-syntax-comment: #a6adc8;
+  --fm-syntax-cell: #b4befe;
+  --fm-syntax-operator: #94e2d5;
+  --fm-syntax-decorator: #f5c2e7;
+
+  --fm-surface-3: #313244;
+
+  --fm-shadow-panel: 0 12px 34px rgb(0 0 0 / 40%);
+  --fm-shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 50%);
+  --fm-shadow-control: 0 1px 2px rgb(0 0 0 / 42%), inset 0 1px 0 rgb(255 255 255 / 8%);
+  --fm-shadow-control-hover: 0 2px 5px rgb(0 0 0 / 46%), inset 0 1px 0 rgb(255 255 255 / 11%);
+  --fm-shadow-control-pressed: inset 0 1px 3px rgb(0 0 0 / 55%);
+  --fm-shadow-control-inset: inset 0 1px 3px rgb(0 0 0 / 34%);
+
+  /* Viewport HUD: axis identity, tick/label ink and the halo behind WebGL text. */
+  --fm-hud-axis-x: #f38ba8;
+  --fm-hud-axis-y: #a6e3a1;
+  --fm-hud-axis-z: #89b4fa;
+  --fm-hud-label: var(--fm-text-primary);
+  --fm-hud-tick: var(--fm-text-secondary);
+  --fm-hud-halo: var(--fm-bg-viewport);
+  --fm-hud-grid: #bac2de;
+  --fm-hud-chip: #1e1e2e;
+  --fm-hud-chip-border: #7f849c;
+  --fm-hud-cube-face: #585b70;
+  --fm-hud-cube-edge: #9399b2;
+  --fm-hud-cube-shade: #11111b;
+
+  /* Visual language 2026-11: glass layers, recessed fields, raised selection, domain hues */
+  --fm-glass-bg: rgb(30 30 46 / 0.78);
+  --fm-glass-strong: rgb(36 36 56 / 0.92);
+  --fm-glass-line: rgb(205 214 244 / 0.13);
+  --fm-glass-highlight: rgb(255 255 255 / 0.07);
+  --fm-field-bg: #11111b;
+  --fm-raised-bg: #24243a;
+  --fm-section-bg: rgb(205 214 244 / 0.035);
+  --fm-viewport-glow-a: rgb(203 166 247 / 0.14);
+  --fm-viewport-glow-b: rgb(137 180 250 / 0.12);
+  /* Page backdrop behind the floating panels: the base with a soft glow. */
+  --fm-page-bg:
+    radial-gradient(1100px 700px at 18% 12%, rgb(137 180 250 / 0.13), transparent 62%),
+    radial-gradient(900px 600px at 92% 30%, rgb(203 166 247 / 0.11), transparent 62%),
+    var(--fm-bg-app);
+
+  /* Domain hues (UI/icons >= 3.0:1 and text >= 4.5:1). */
+  --fm-hue-geometry: #89b4fa;
+  --fm-hue-geometry-text: #89b4fa;
+  --fm-hue-material: #cba6f7;
+  --fm-hue-material-text: #cba6f7;
+  --fm-hue-physics: #fab387;
+  --fm-hue-physics-text: #fab387;
+  --fm-hue-study: #a6e3a1;
+  --fm-hue-study-text: #a6e3a1;
+  --fm-hue-visualization: #94e2d5;
+  --fm-hue-visualization-text: #94e2d5;
+  --fm-hue-mesh: #89dceb;
+  --fm-hue-mesh-text: #89dceb;
+  --fm-hue-definition: #f5c2e7;
+  --fm-hue-definition-text: #f5c2e7;
+}
+
+/* ===== Catppuccin Latte (light) ===== */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --fm-bg-app: #e9ecf3;
+  --fm-bg-chrome: #eef0f6;
+  --fm-bg-panel: #f5f6fa;
+  --fm-bg-panel-raised: #fafbfd;
+  --fm-bg-viewport: #dde2ec;
+  /* Scene gradient: starts at the panel glass tone (raised) so it continues
+     the header above it, and settles to Latte Mantle at the bottom. */
+  --fm-bg-viewport-top: #fafbfd;
+  --fm-bg-viewport-bottom: #e6e9ef;
+  --fm-bg-overlay: #f7f8fb;
+  --fm-bg-selected: #d5e1fa;
+  --fm-bg-canvas: #dce0e8;
+  --fm-bg-surface: #f9fafc;
+  --fm-bg-elevated: #fbfbfd;
+  --fm-bg-muted: #eceef4;
+  --fm-bg-hover: #e3e6ee;
+  --fm-surface-hover: var(--fm-bg-hover); /* semantic alias: hover state surface */
+  --fm-bg-disabled: var(--fm-bg-muted);
+
+  /* Decorative dividers vs interactive WCAG 1.4.11 control boundaries (>= 3.61:1). */
+  --fm-border-subtle: rgb(76 79 105 / 0.12);
+  --fm-border-default: rgb(76 79 105 / 0.19);
+  --fm-border-control: #76798d;
+  --fm-border-strong: #6c6f85;
+  --fm-border-moderate: color-mix(in oklab, var(--fm-border-default) 50%, var(--fm-border-strong));
+  --fm-border-muted: rgb(76 79 105 / 0.08);
+  --fm-border-disabled: var(--fm-border-muted);
+
+  --fm-text-primary: #4c4f69;
+  --fm-text-secondary: #525570; /* between Text and tertiary; AA on every surface incl. selected */
+  --fm-text-tertiary: #585c71;
+  --fm-text-muted: var(--fm-text-tertiary);
+  --fm-text-disabled: #7c7f93; /* Overlay2: legible, clearly below tertiary */
+  --fm-text-inverse: #eff1f5;
+  --fm-text-on-accent: #ffffff; /* 4.91:1 on #1e66f5 */
+  --fm-switch-thumb: var(--fm-text-on-accent);
+
+  --fm-accent: #1e66f5;
+  --fm-accent-strong: #7287fd;
+  --fm-accent-soft: #d3e5fd;
+
+  /* Analyze Studio domain accent (Catppuccin Latte Mauve; WCAG AA text via --fm-mauve-text #7218df) */
+  --fm-analyze-accent: var(--fm-chart-mauve);
+  --fm-analyze-accent-text: var(--fm-mauve-text);
+  --fm-analyze-accent-soft: #ede0fe;
+  --fm-workspace-surface: live;
+  --fm-surface-accent: var(--fm-accent);
+  --fm-surface-accent-text: var(--fm-accent-text);
+  --fm-surface-accent-soft: var(--fm-accent-soft);
+
+  --fm-chart-blue:    #1e66f5;
+  --fm-surface-magnetic: var(--fm-chart-blue);
+  --fm-chart-green:   #40a02b;
+  --fm-chart-yellow:  #df8e1d;
+  --fm-surface-antenna: var(--fm-chart-yellow);
+  --fm-chart-red:     #d20f39;
+  --fm-chart-mauve:   #8839ef;
+  --fm-chart-peach:   #fe640b;
+  --fm-chart-teal:    #179299;
+  --fm-chart-sky:     #04a5e5;
+  --fm-chart-pink:    #ea76cb;
+  --fm-chart-lavender: #7287fd;
+  --fm-chart-flamingo: #dd7878;
+  --fm-chart-rosewater: #dc8a78;
+
+  /* Keep telemetry group identity independent of status and scientific chart roles. */
+  --fm-category-runtime: #1e66f5;
+  --fm-category-solver: #40a02b;
+  --fm-category-magnetization: #8839ef;
+  --fm-category-energy: #fe640b;
+
+  --fm-explorer-icon-group: var(--fm-accent-strong);
+  --fm-explorer-icon-object: var(--fm-hue-physics);
+  --fm-explorer-icon-mesh: var(--fm-warning);
+  --fm-explorer-icon-field: var(--fm-live);
+  --fm-explorer-icon-visualization: var(--fm-info);
+  --fm-explorer-icon-results: var(--fm-stale);
+  --fm-explorer-icon-material: var(--fm-danger);
+  --fm-explorer-icon-config: var(--fm-success);
+  --fm-explorer-icon-code: var(--fm-info);
+  --fm-explorer-icon-region: var(--fm-stale);
+  --fm-explorer-icon-quality: var(--fm-success);
+  --fm-explorer-icon-diagnostics: var(--fm-text-muted);
+  --fm-explorer-icon-run: var(--fm-success);
+  --fm-explorer-icon-folder: var(--fm-warning);
+  --fm-explorer-icon-data: var(--fm-text-muted);
+
+  --fm-region-overlay-0: #d20f39;
+  --fm-region-overlay-1: #d44d00;
+  --fm-region-overlay-2: #a86808;
+  --fm-region-overlay-3: #348622;
+  --fm-region-overlay-4: #148289;
+  --fm-region-overlay-5: #1e66f5;
+  --fm-region-overlay-6: #8839ef;
+  --fm-region-overlay-7: #c4389b;
+  --fm-periodic-source: #1e66f5;
+  --fm-periodic-node-link: #348622;
+  --fm-periodic-translation: #a86808;
+  --fm-periodic-unpaired: #d20f39;
+
+  /* Status UI / icon accents calibrated to WCAG 1.4.11 (>= 3.44:1 on field, panel, raised). */
+  --fm-success: #348622;
+  --fm-info: #0284c7;
+  --fm-warning: #a86808;
+  --fm-danger: #d20f39;
+  --fm-live: #148289;
+  --fm-stale: #8839ef;
+  --fm-degraded: #d44d00;
+
+  /* Status semantic text hues calibrated to WCAG 1.4.3 (>= 4.94:1 on panel, field, selected, 12% tint). */
+  --fm-accent-text: #044ee0;
+  --fm-success-text: #256b15;
+  --fm-warning-text: #865006;
+  --fm-danger-text: #b4082d;
+  --fm-info-text: #036397;
+  --fm-live-text: #09676c;
+  --fm-stale-text: #7218df;
+  --fm-degraded-text: #a13b00;
+  --fm-teal-text: var(--fm-live-text);
+  --fm-mauve-text: var(--fm-stale-text);
+
+  /* Vector3 component axis labels (>= 5.53:1 on --fm-field-bg). */
+  --fm-axis-x: #b4082d;
+  --fm-axis-y: #256b15;
+  --fm-axis-z: #044ee0;
+
+  --fm-viewport-thumb-bg: #11111b;
+  --fm-viewport-thumb-text: #a6adc8;
+
+  /* CodeMirror 6 script editor & syntax palette (WCAG 1.4.3 >= 4.50:1 across bg, active line, selection, diff). */
+  --fm-editor-bg: #f9fafc;
+  --fm-editor-gutter: #eef0f6;
+  --fm-editor-gutter-text: #585c71;
+  --fm-editor-active-line: rgb(30 102 245 / 0.07);
+  --fm-editor-selection: rgb(30 102 245 / 0.16);
+  --fm-editor-diff-add: rgb(52 134 34 / 0.12);
+  --fm-editor-diff-mod: rgb(168 104 8 / 0.12);
+  --fm-editor-diff-del: rgb(210 15 57 / 0.12);
+  --fm-editor-flash: rgb(30 102 245 / 0.22);
+  --fm-syntax-keyword: #7218df;
+  --fm-syntax-function: #044ee0;
+  --fm-syntax-string: #256b15;
+  --fm-syntax-number: #a13b00;
+  --fm-syntax-constant: #865006;
+  --fm-syntax-property: #036397;
+  --fm-syntax-comment: #585c71;
+  --fm-syntax-cell: #3644bd;
+  --fm-syntax-operator: #09676c;
+  --fm-syntax-decorator: #9d1d78;
+
+  --fm-surface-3: #e6e9ef;
+
+  --fm-shadow-panel: 0 14px 40px rgb(76 79 105 / 10%);
+  --fm-shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 5%);
+  --fm-shadow-control: 0 1px 2px rgb(76 79 105 / 14%), inset 0 1px 0 rgb(255 255 255 / 72%);
+  --fm-shadow-control-hover: 0 2px 5px rgb(76 79 105 / 18%), inset 0 1px 0 rgb(255 255 255 / 82%);
+  --fm-shadow-control-pressed: inset 0 1px 3px rgb(76 79 105 / 20%);
+  --fm-shadow-control-inset: inset 0 1px 3px rgb(76 79 105 / 13%);
+
+  /* Stronger HUD foregrounds retain axis hues over the light viewport gradient. */
+  --fm-hud-axis-x: #a80c2e;
+  --fm-hud-axis-y: #1e4d15;
+  --fm-hud-axis-z: #1443a0;
+  --fm-hud-label: #3c3f54;
+  --fm-hud-tick: var(--fm-text-primary);
+  --fm-hud-halo: var(--fm-bg-viewport);
+  --fm-hud-grid: #5c5f77;
+  --fm-hud-chip: #eff1f5;
+  --fm-hud-chip-border: #8c8fa1;
+  --fm-hud-cube-face: #eff1f5;
+  --fm-hud-cube-edge: #8c8fa1;
+  --fm-hud-cube-shade: #4c4f69;
+
+  /* Visual language 2026-11: fields are recessed cool slate, never bright white */
+  --fm-glass-bg: rgb(246 247 251 / 0.86);
+  --fm-glass-strong: rgb(250 251 254 / 0.95);
+  --fm-glass-line: rgb(76 79 105 / 0.16);
+  --fm-glass-highlight: rgb(255 255 255 / 0.92);
+  --fm-field-bg: rgb(223 227 236 / 0.85);
+  --fm-raised-bg: #ffffff;
+  --fm-section-bg: rgb(76 79 105 / 0.035);
+  --fm-viewport-glow-a: rgb(136 57 239 / 0.16);
+  --fm-viewport-glow-b: rgb(4 165 229 / 0.18);
+  --fm-page-bg:
+    radial-gradient(1100px 700px at 18% 12%, rgb(30 102 245 / 0.12), transparent 62%),
+    radial-gradient(900px 600px at 92% 30%, rgb(136 57 239 / 0.11), transparent 62%),
+    var(--fm-bg-app);
+
+  /* Domain hues (UI/icons >= 3.44:1 and text >= 4.94:1 across field, panel, selected). */
+  --fm-hue-geometry: #1e66f5;
+  --fm-hue-geometry-text: #044ee0;
+  --fm-hue-material: #8839ef;
+  --fm-hue-material-text: #7218df;
+  --fm-hue-physics: #d44d00;
+  --fm-hue-physics-text: #a13b00;
+  --fm-hue-study: #348622;
+  --fm-hue-study-text: #256b15;
+  --fm-hue-visualization: #148289;
+  --fm-hue-visualization-text: #09676c;
+  --fm-hue-mesh: #0284c7;
+  --fm-hue-mesh-text: #036397;
+  --fm-hue-definition: #c4389b;
+  --fm-hue-definition-text: #9d1d78;
+}
+
+/* Reduced transparency: glass layers become opaque panel surfaces. */
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  [data-theme="dark"],
+  [data-theme="light"] {
+    --fm-glass-bg: var(--fm-bg-panel);
+    --fm-glass-strong: var(--fm-bg-panel);
+    --fm-glass-backdrop: none;
+    --fm-page-bg: var(--fm-bg-app);
+  }
+}
+
+.fm-inspector-alert {
+  padding: var(--fm-space-3);
+  border-radius: var(--fm-radius-sm);
+  margin: var(--fm-space-2) 0;
+}
+
+.fm-inspector-alert.fm-alert-danger {
+  border-left: 4px solid var(--fm-danger);
+  background: color-mix(in oklab, var(--fm-danger) 10%, transparent);
+}
+
+.fm-inspector-alert.fm-alert-warning {
+  border-left: 4px solid var(--fm-warning);
+  background: color-mix(in oklab, var(--fm-warning) 10%, transparent);
+}
+
+/*
+ * A theme switch repaints every surface in one style change. ThemeProvider
+ * sets this attribute for that change so no control animates from the old
+ * palette: a 120 ms color transition from Mocha to Latte briefly renders
+ * text far below AA contrast, and a state change during it restarts the
+ * transition from that washed-out intermediate color.
+ */
+:root[data-theme-switching],
+:root[data-theme-switching] *,
+:root[data-theme-switching] *::before,
+:root[data-theme-switching] *::after {
+  transition: none !important;
+}

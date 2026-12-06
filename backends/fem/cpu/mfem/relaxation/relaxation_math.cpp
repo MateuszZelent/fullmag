@@ -32,8 +32,8 @@ namespace fullmag::fem::relaxation {
 
 namespace {
 
-inline constexpr double kPreconditionerSolveRelativeTolerance = 1.0e-8;
-inline constexpr double kPreconditionerSolveAbsoluteTolerance = 1.0e-24;
+inline constexpr double kPreconditionerSolveRelativeTolerance = 1.0e-11;
+inline constexpr double kPreconditionerSolveAbsoluteTolerance = 1.0e-40;
 inline constexpr int kPreconditionerSolveMaximumIterations = 20000;
 inline constexpr double kMagnetizationUnitNormTolerance = 1.0e-8;
 
@@ -326,6 +326,19 @@ bool solve_scalar_mfem_cg_system(
     mfem::Vector &solution,
     std::string &error)
 {
+    const double rhs_norm = static_cast<double>(rhs.Norml2());
+    if (!std::isfinite(rhs_norm)) {
+        error = "direct FEM relaxation MFEM preconditioner solve received non-finite RHS";
+        return false;
+    }
+    solution.SetSize(rhs.Size());
+    solution = 0.0;
+    if (rhs_norm == 0.0) {
+        return true;
+    }
+    mfem::Vector scaled_rhs(rhs.Size());
+    scaled_rhs.Set(1.0 / rhs_norm, rhs);
+
     mfem::GSSmoother preconditioner(op);
     mfem::CGSolver solver;
     solver.SetRelTol(kPreconditionerSolveRelativeTolerance);
@@ -334,9 +347,7 @@ bool solve_scalar_mfem_cg_system(
     solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
     solver.SetPreconditioner(preconditioner);
     solver.SetOperator(op);
-    solution.SetSize(rhs.Size());
-    solution = 0.0;
-    solver.Mult(rhs, solution);
+    solver.Mult(scaled_rhs, solution);
     if (!std::isfinite(solution.Norml2())) {
         error = "direct FEM relaxation MFEM preconditioner solve produced non-finite values";
         return false;
@@ -358,6 +369,7 @@ bool solve_scalar_mfem_cg_system(
             " limit=" + std::to_string(residual_limit);
         return false;
     }
+    solution *= rhs_norm;
     return true;
 }
 

@@ -8,6 +8,7 @@ import type { PhasorConvention } from "@/shared/domain/analysis/phasorConvention
 import type {
   TrajectoryFormat,
   TrajectoryModeSlice2D,
+  TrajectoryModeVolume3D,
   TrajectoryPipelineSpec,
   TrajectoryPostprocessResult,
   TrajectoryPostprocessingClient,
@@ -46,6 +47,8 @@ export interface SavedRunAnalysisSource {
   readonly id: string;
   readonly runId: string;
   readonly projectId?: string;
+  /** Optional backend API base URL owning this saved project run. */
+  readonly apiBaseUrl?: string;
   /** Canonical absolute simulation folder path for sessionless loading. */
   readonly folderPath?: string;
   /** Workspace DB item ID for `workspace.open-results-folder`. */
@@ -181,6 +184,8 @@ export interface ActiveResultFieldRef {
   readonly studyStageResult?: StudyStageResult;
   /** Optional inline lightweight 2D trajectory mode slice metadata/preview. */
   readonly modeSlice2D?: TrajectoryModeSlice2D;
+  /** Optional inline full 3D complex vector mode volume from time-domain FFT extraction. */
+  readonly modeVolume3D?: TrajectoryModeVolume3D;
   readonly representation: ModeScalarRepresentation;
   readonly component?: "transverse_1" | "transverse_2" | "x" | "y" | "z" | "dominant";
   readonly showNodes: boolean;
@@ -298,6 +303,8 @@ export interface DerivedDatasetRecipeRef {
 export interface DerivedDataset {
   /** Deterministic identifier `"derived:<cacheKey>"`. */
   readonly id: string;
+  /** Optional workspace/backend owner key isolating derived datasets across workspaces. */
+  readonly ownerKey?: string;
   /** SHA-256 key from backend or deterministic batch recipe hash. */
   readonly cacheKey: string;
   readonly label: string;
@@ -488,10 +495,18 @@ export interface FolderBatchRunOptions {
   readonly label?: string;
   readonly sweepParamName?: string;
   readonly sweepParamUnit?: string;
+  /**
+   * Optional ownership guard evaluated directly before registering derived datasets
+   * or persisting batch recipes so superseded sessions/operations never pollute
+   * the registry or evict newer session payloads from the LRU cache.
+   */
+  readonly shouldCommitResult?: () => boolean;
 }
 
 export interface FolderBatchRunResult {
   readonly derivedDataset: DerivedDataset;
+  /** False when `shouldCommitResult` rejected registration to protect a newer owner. */
+  readonly committed?: boolean;
   readonly sweepMap?: FolderBatchSweepMapPayload;
   readonly overlayBundle?: FolderBatchOverlayBundlePayload;
   readonly completedRows: readonly FolderBatchCompletedMember[];

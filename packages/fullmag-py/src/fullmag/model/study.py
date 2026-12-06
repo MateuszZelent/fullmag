@@ -1595,10 +1595,20 @@ class Eigenmodes:
         # C-5: Fail-closed routing for finite-sample BCs and floquet_airbox consistency.
         if bc_kind in {"free", "pinned", "surface_anisotropy"} and sampling is not None:
             if sampling.get("kind") == "path":
-                raise ValueError(
-                    f"spin_wave_bc={bc_kind!r} does not support KPath dispersion sampling; "
-                    "use FloquetBC for k != 0 dispersion"
+                points = sampling.get("points") or []
+                has_nonzero_k = any(
+                    any(
+                        abs(float(c)) > 0.0
+                        for c in (point.get("k_vector") or [0.0, 0.0, 0.0])
+                    )
+                    for point in points
+                    if isinstance(point, dict)
                 )
+                if has_nonzero_k:
+                    raise ValueError(
+                        f"spin_wave_bc={bc_kind!r} does not support KPath dispersion sampling; "
+                        "use FloquetBC for k != 0 dispersion"
+                    )
             k_vec = sampling.get("k_vector", [0.0, 0.0, 0.0])
             if isinstance(k_vec, list) and any(abs(float(c)) > 0.0 for c in k_vec):
                 raise ValueError(

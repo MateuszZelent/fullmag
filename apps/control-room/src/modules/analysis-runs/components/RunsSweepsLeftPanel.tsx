@@ -13,12 +13,13 @@ import {
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
-  analysisSourceAdapterRegistry,
-  derivedDatasetRegistry,
+  buildDerivedDatasetOwnerKey,
+  getAnalysisSourceAdapterRegistryForApi,
   MAX_PINNED_COMPARE_SOURCES,
   openAnalyzeForSource,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisContextStore,
   type AnalysisDatasetDescriptor,
   type AnalyzeModulePanelProps,
@@ -70,11 +71,18 @@ export interface RunsSweepsLeftPanelProps extends AnalyzeModulePanelProps {
 
 export function RunsSweepsLeftPanel({
   initialEntries,
-  store = analysisContextStore,
+  store: explicitStore,
   client,
   onOpenSource,
 }: RunsSweepsLeftPanelProps) {
+  const store = useAnalysisContextStore(explicitStore);
+  const derivedRegistry = useDerivedDatasetRegistry();
   const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const adapterRegistry = useMemo(
+    () => getAnalysisSourceAdapterRegistryForApi(kernelApi, client, derivedRegistry),
+    [client, derivedRegistry, kernelApi],
+  );
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources, { store });
 
@@ -176,7 +184,7 @@ export function RunsSweepsLeftPanel({
     }
     let cancelled = false;
     const controller = new AbortController();
-    void analysisSourceAdapterRegistry
+    void adapterRegistry
       .listDatasets(activeSource, controller.signal)
       .then((list) => {
         if (!cancelled) setActiveDatasetsState({ sourceId: activeSource.id, items: list });
@@ -188,7 +196,7 @@ export function RunsSweepsLeftPanel({
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource]);
+  }, [activeSource, adapterRegistry]);
 
   const allEntries = useMemo(() => {
     const combined: RunShelfEntry[] = [];
@@ -224,9 +232,10 @@ export function RunsSweepsLeftPanel({
     [workspaceItems],
   );
 
+  const derivedOwnerKey = buildDerivedDatasetOwnerKey({ api: kernelApi });
   const derivedForActive = useMemo(
-    () => (activeSource ? derivedDatasetRegistry.listForSource(activeSource.id) : []),
-    [activeSource],
+    () => (activeSource ? derivedRegistry.listForSource(activeSource.id, derivedOwnerKey) : []),
+    [activeSource, derivedOwnerKey, derivedRegistry],
   );
 
   const provenanceRows = useMemo(
@@ -244,12 +253,14 @@ export function RunsSweepsLeftPanel({
         await onOpenSource(input);
       } else {
         await openAnalyzeForSource(input, {
+          adapterRegistry,
           analysisContext: store,
+          api: kernel?.api,
           layout: kernel?.layout,
         });
       }
     },
-    [kernel?.layout, onOpenSource, store],
+    [adapterRegistry, kernel?.api, kernel?.layout, onOpenSource, store],
   );
 
   const togglePinCompare = useCallback(
@@ -329,7 +340,7 @@ export function RunsSweepsLeftPanel({
         </div>
 
         {scrubbedEntry ? (
-          <div className="grid min-w-0 gap-1.5 rounded border border-[var(--fm-border-subtle)] bg-[var(--fm-bg-panel)] p-2">
+          <div className="grid min-w-0 gap-1.5 rounded border border-[var(--fm-border-subtle)] bg-[var(--fm-section-bg)] p-2">
             <div className="flex min-w-0 items-center justify-between gap-2 text-[11px] tabular-nums">
               <span className="min-w-0 truncate font-medium text-[var(--fm-text-primary)]">
                 {formatParamReadout(
@@ -374,7 +385,7 @@ export function RunsSweepsLeftPanel({
   return (
     <aside
       aria-label="Runs and Sweeps"
-      className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--fm-bg-panel)] text-[var(--fm-text-primary)]"
+      className="flex h-full min-h-0 min-w-0 flex-col bg-transparent text-[var(--fm-text-primary)]"
     >
       <div className="grid min-w-0 gap-2 border-b border-[var(--fm-border-subtle)] p-2.5">
         <div className="grid grid-cols-1 gap-1.5">

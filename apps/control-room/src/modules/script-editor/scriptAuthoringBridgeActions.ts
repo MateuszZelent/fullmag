@@ -139,6 +139,17 @@ export interface ExecuteApplyScriptDeps {
   readonly setApplyingState: (applying: boolean) => void;
 }
 
+function resolveLocalAuthoringPin(
+  api: ControlRoomApi,
+  authoringPin: string | null | undefined,
+): string | null | undefined {
+  const allowed =
+    typeof api.isLocalAuthoringPinAllowed === "function"
+      ? api.isLocalAuthoringPinAllowed()
+      : true;
+  return allowed ? authoringPin : null;
+}
+
 export async function executeApplyScript(
   input: ScriptApplyActionInput | undefined,
   deps: ExecuteApplyScriptDeps,
@@ -218,7 +229,7 @@ export async function executeApplyScript(
       },
       {
         sessionScopeKey: deps.sessionScopeKey ?? undefined,
-        authoringPin: deps.authoringPin,
+        authoringPin: resolveLocalAuthoringPin(deps.api, deps.authoringPin),
       },
     );
 
@@ -341,7 +352,7 @@ export async function executeSaveScript(
             { workspace_item_id: String(item.id) },
             {
               sessionScopeKey: scope,
-              authoringPin: deps.authoringPin,
+              authoringPin: resolveLocalAuthoringPin(deps.api, deps.authoringPin),
             },
           );
           fresh = await deps.api.model.getScript({ sessionScopeKey: scope });

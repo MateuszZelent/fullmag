@@ -986,6 +986,9 @@ mod tests {
     fn compile_fem_relax_eigen_run() -> Result<AcceptedScriptPipeline> {
         let mut base = fullmag_ir::ProblemIR::bootstrap_example();
         base.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
+        base.energy_terms.push(fullmag_ir::EnergyTermIR::Demag {
+            realization: fullmag_ir::RequestedFemDemagIR::default(),
+        });
         let mut relax = crate::script_stage_materialization::materialize_pipeline_relax(
             &base,
             &BTreeMap::from([("max_steps".into(), json!(4))]),

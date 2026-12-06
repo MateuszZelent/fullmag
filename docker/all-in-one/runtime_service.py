@@ -5333,30 +5333,239 @@ def initialize_accepted_store(
     return result
 
 
+def _api_auth_token() -> str | None:
+    token = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
+    if not token:
+        return None
+    if "\r" in token or "\n" in token:
+        _fail("FULLMAG_API_AUTH_TOKEN contains invalid header characters")
+    return token
+
+
+def _canonical_nonzero_uuid(raw: Any, label: str) -> str:
+    if not isinstance(raw, str):
+        _fail(f"{label} must be a canonical nonzero UUID")
+    value = raw.strip()
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as error:
+        raise RuntimeServiceError(f"{label} must be a canonical nonzero UUID") from error
+    if parsed.int == 0 or str(parsed) != value:
+        _fail(f"{label} must be a canonical nonzero UUID")
+    return value
+
+
+def _expected_api_instance_id(paths: RuntimePaths | None = None) -> str | None:
+    raw_env = os.environ.get("FULLMAG_API_INSTANCE_ID")
+    env_instance = (
+        _canonical_nonzero_uuid(raw_env, "FULLMAG_API_INSTANCE_ID")
+        if raw_env is not None and raw_env.strip()
+        else None
+    )
+    receipt_instance = None
+    if paths is not None:
+        receipt_path = process_receipt_path(paths)
+        if receipt_path.exists():
+            receipt = _read_json(receipt_path, "backend process-tree receipt")
+            raw_receipt = receipt.get("api_instance_id")
+            if raw_receipt is not None:
+                receipt_instance = _canonical_nonzero_uuid(
+                    raw_receipt, "backend process-tree receipt api_instance_id"
+                )
+    if (
+        env_instance is not None
+        and receipt_instance is not None
+        and env_instance != receipt_instance
+    ):
+        _fail("FULLMAG_API_INSTANCE_ID differs from backend process-tree receipt api_instance_id")
+    return env_instance or receipt_instance
+
+
+def _optional_single_header(headers: list[tuple[str, str]], name: str) -> str | None:
+    values = [value.strip() for key, value in headers if key.lower() == name.lower()]
+    if not values:
+        return None
+    if len(values) != 1 or not values[0]:
+        _fail(f"API header {name} is ambiguous or empty")
+    return values[0]
+
+
+def _read_bounded_json_response(
+    response: http.client.HTTPResponse, path: str
+) -> dict[str, Any]:
+    body = response.read(MAX_HTTP_BYTES + 1)
+    if len(body) > MAX_HTTP_BYTES:
+        _fail("API identity response exceeds its bounded size")
+    try:
+        value = json.loads(body, object_pairs_hook=_reject_duplicate_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeServiceError(f"API loopback probe failed for {path}: {error}") from error
+    if not isinstance(value, dict):
+        _fail(f"API {path} response must be a JSON object")
+    return value
+
+
 def _http_json(
-    port: int, path: str, *, timeout: float = 5.0
+    port: int,
+    path: str,
+    *,
+    timeout: float = 5.0,
+    expected_instance_id: str | None = None,
 ) -> tuple[int, list[tuple[str, str]], dict[str, Any]]:
     if not 1 <= port <= 65535 or not path.startswith("/"):
         _fail("invalid loopback API probe")
+    api_auth_token = _api_auth_token()
+    env_instance = _expected_api_instance_id()
+    if expected_instance_id is not None:
+        trusted_instance = _canonical_nonzero_uuid(
+            expected_instance_id, "expected API instance ID"
+        )
+        if env_instance is not None and env_instance != trusted_instance:
+            _fail("expected API instance ID differs from FULLMAG_API_INSTANCE_ID")
+    else:
+        trusted_instance = env_instance
+
+    if path == "/healthz":
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            connection.request(
+                "GET",
+                path,
+                headers={
+                    "Host": "localhost",
+                    "Accept": "application/json",
+                    "Connection": "close",
+                },
+            )
+            response = connection.getresponse()
+            if 300 <= response.status < 400:
+                _fail("API /healthz redirect is not allowed")
+            headers = response.getheaders()
+            value = _read_bounded_json_response(response, path)
+            if trusted_instance is not None and response.status == 200:
+                observed = _single_header(headers, "x-fullmag-api-instance")
+                if observed != trusted_instance:
+                    _fail("API /healthz x-fullmag-api-instance differs from expected API instance")
+            return response.status, headers, value
+        except RuntimeServiceError:
+            raise
+        except (OSError, http.client.HTTPException) as error:
+            raise RuntimeServiceTransportError(
+                f"API loopback probe failed for {path}: {error}"
+            ) from error
+        finally:
+            connection.close()
+
+    if api_auth_token is not None and trusted_instance is None:
+        _fail(
+            "FULLMAG_API_AUTH_TOKEN requires a trusted FULLMAG_API_INSTANCE_ID "
+            "before authenticating loopback HTTP requests"
+        )
+
+    if trusted_instance is not None:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            # 1. Confirm trusted launcher-expected API instance via unauthenticated
+            #    GET /healthz on a keep-alive TCP socket before transmitting Bearer.
+            connection.request(
+                "GET",
+                "/healthz",
+                headers={
+                    "Host": "localhost",
+                    "Accept": "application/json",
+                    "Connection": "keep-alive",
+                },
+            )
+            health_resp = connection.getresponse()
+            health_headers = health_resp.getheaders()
+            if 300 <= health_resp.status < 400:
+                _fail("API /healthz redirect is not allowed")
+            health_doc = _read_bounded_json_response(health_resp, "/healthz")
+            if health_resp.status != 200:
+                _fail(f"API /healthz identity probe returned HTTP {health_resp.status}")
+            if (
+                health_doc.get("status") != "ok"
+                or health_doc.get("service") != "fullmag-api"
+            ):
+                _fail("API /healthz did not confirm fullmag-api identity")
+            health_contract = _optional_single_header(
+                health_headers, "x-api-contract-version"
+            )
+            if health_contract is not None and health_contract != "1.0.0":
+                _fail("API /healthz returned unsupported API contract version")
+            health_instance = _single_header(health_headers, "x-fullmag-api-instance")
+            if health_instance != trusted_instance:
+                _fail(
+                    "API /healthz x-fullmag-api-instance differs from trusted expected API instance"
+                )
+            if health_resp.will_close or connection.sock is None:
+                _fail("API /healthz closed keep-alive connection before follow-up request")
+            orig_sock = connection.sock
+
+            # 2. Send the follow-up request on THAT EXACT SAME open TCP socket.
+            request_headers = {
+                "Host": "localhost",
+                "Accept": "application/json",
+                "Connection": "close",
+                "x-fullmag-api-instance": trusted_instance,
+            }
+            if api_auth_token is not None:
+                request_headers["Authorization"] = f"Bearer {api_auth_token}"
+            if connection.sock is not orig_sock:
+                _fail("API loopback keep-alive socket changed before follow-up request")
+            connection.request("GET", path, headers=request_headers)
+            if connection.sock is not orig_sock:
+                _fail("API loopback keep-alive socket reconnected during follow-up request")
+            response = connection.getresponse()
+            response_headers = response.getheaders()
+            if 300 <= response.status < 400:
+                _fail(f"API redirect for {path} is not allowed")
+            resp_instance = _optional_single_header(
+                response_headers, "x-fullmag-api-instance"
+            )
+            if response.status == 200:
+                if resp_instance != trusted_instance:
+                    _fail(
+                        f"API {path} response x-fullmag-api-instance differs from expected API instance"
+                    )
+            elif resp_instance is not None and resp_instance != trusted_instance:
+                _fail(
+                    f"API {path} response x-fullmag-api-instance differs from expected API instance"
+                )
+            value = _read_bounded_json_response(response, path)
+            return response.status, response_headers, value
+        except RuntimeServiceError:
+            raise
+        except (OSError, http.client.HTTPException) as error:
+            raise RuntimeServiceTransportError(
+                f"API loopback probe failed for {path}: {error}"
+            ) from error
+        finally:
+            connection.close()
+
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        connection.request("GET", path, headers={"Host": "localhost", "Connection": "close"})
+        connection.request(
+            "GET",
+            path,
+            headers={"Host": "localhost", "Connection": "close"},
+        )
         response = connection.getresponse()
-        body = response.read(MAX_HTTP_BYTES + 1)
-        if len(body) > MAX_HTTP_BYTES:
-            _fail("API identity response exceeds its bounded size")
-        value = json.loads(body, object_pairs_hook=_reject_duplicate_keys)
-        if not isinstance(value, dict):
-            _fail(f"API {path} response must be a JSON object")
+        if 300 <= response.status < 400:
+            _fail(f"API redirect for {path} is not allowed")
+        value = _read_bounded_json_response(response, path)
         return response.status, response.getheaders(), value
-    except OSError as error:
+    except RuntimeServiceError:
+        raise
+    except (OSError, http.client.HTTPException) as error:
         raise RuntimeServiceTransportError(
             f"API loopback probe failed for {path}: {error}"
         ) from error
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise RuntimeServiceError(f"API loopback probe failed for {path}: {error}") from error
     finally:
         connection.close()
+
+
+_DEFAULT_HTTP_JSON = _http_json
 
 
 def _single_header(headers: list[tuple[str, str]], name: str) -> str:
@@ -5397,16 +5606,38 @@ def _probe_api_identity(
             raise RuntimeServiceTransportError("API identity probe deadline expired")
         return min(timeout, remaining)
 
-    commit, snapshot = _source_identity(paths)
-    status, headers, document = _http_json(
-        port, "/v2/platform/openapi.json", timeout=request_timeout()
+    expected_instance = _expected_api_instance_id(paths)
+    if _api_auth_token() is not None and expected_instance is None:
+        _fail(
+            "FULLMAG_API_AUTH_TOKEN requires a trusted FULLMAG_API_INSTANCE_ID "
+            "before authenticating loopback HTTP requests"
+        )
+    pass_expected_kwarg = (
+        expected_instance is not None
+        and _http_json is _DEFAULT_HTTP_JSON
+        and not os.environ.get("FULLMAG_API_INSTANCE_ID", "").strip()
     )
+
+    def probe_json(probe_path: str) -> tuple[int, list[tuple[str, str]], dict[str, Any]]:
+        if pass_expected_kwarg:
+            return _http_json(
+                port,
+                probe_path,
+                timeout=request_timeout(),
+                expected_instance_id=expected_instance,
+            )
+        return _http_json(port, probe_path, timeout=request_timeout())
+
+    commit, snapshot = _source_identity(paths)
+    status, headers, document = probe_json("/v2/platform/openapi.json")
     contract_version = _single_header(headers, "x-api-contract-version")
     if status != 200 or contract_version != "1.0.0":
         _fail("API contract identity is not Fullmag v1")
     instance = _single_header(headers, "x-fullmag-api-instance")
     if not UUID_RE.fullmatch(instance):
         _fail("API instance identity is not a canonical UUID")
+    if expected_instance is not None and instance != expected_instance:
+        _fail("API instance identity differs from trusted expected API instance")
     build_identity = document.get("x-fullmag-build-identity")
     if not isinstance(build_identity, dict) or build_identity.get("git_commit") != commit:
         _fail("API build commit differs from the image")
@@ -5426,13 +5657,9 @@ def _probe_api_identity(
         or store_binding.get("binding") != expected_binding
     ):
         _fail("API accepted-store binding differs from /state")
-    profile_status, _, profile = _http_json(
-        port, "/v2/platform/compute/profiles?limit=100", timeout=request_timeout()
-    )
+    profile_status, _, profile = probe_json("/v2/platform/compute/profiles?limit=100")
     if profile_status != 200:
-        health_status, health_headers, health = _http_json(
-            port, "/v2/platform/health", timeout=request_timeout()
-        )
+        health_status, health_headers, health = probe_json("/v2/platform/health")
         if (health_status == 200 and health.get("status") == "degraded"
                 and _single_header(health_headers, "x-fullmag-api-instance") == instance
                 and _single_header(health_headers, "x-api-contract-version") == contract_version):
@@ -5473,7 +5700,10 @@ def _probe_api_liveness(
     if not isinstance(expected_instance, str) or not isinstance(expected_contract, str):
         _fail("runtime handle has incomplete API liveness identity")
     status, headers, document = _http_json(
-        port, "/v2/platform/runtime-service", timeout=timeout
+        port,
+        "/v2/platform/runtime-service",
+        timeout=timeout,
+        expected_instance_id=expected_instance,
     )
     if status != 200 or _single_header(headers, "x-api-contract-version") != expected_contract:
         _fail("API runtime-service liveness contract changed")
@@ -6408,7 +6638,11 @@ def terminal_observation_runtime_receipt(paths, *, preflight, launch, handle):
     }
     if receipt != expected:
         _fail("terminal observation receipt differs from the real target installation")
-    code, headers, run = _http_json(8081, "/v2/sessions/current/simulation/runs/current")
+    code, headers, run = _http_json(
+        8081,
+        "/v2/sessions/current/simulation/runs/current",
+        expected_instance_id=api_id,
+    )
     if (code != 200 or _single_header(headers, "x-fullmag-api-instance") != api_id
             or run.get("run_id") != proof["run_id"] or run.get("session_id") != proof["session_id"]
             or run.get("status") != outcome):

@@ -6,7 +6,7 @@ import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 import { ResourceInvalidationController } from "../resources/ResourceInvalidationController";
 
-import { RealtimeClient, type RealtimeWebSocketLike } from "./RealtimeClient";
+import { RealtimeClient, toBase64UrlNoPad, type RealtimeWebSocketLike } from "./RealtimeClient";
 import { RealtimeInvalidationBridge } from "./RealtimeInvalidationBridge";
 
 class FakeWebSocket implements RealtimeWebSocketLike {
@@ -374,5 +374,138 @@ describe("RealtimeClient", () => {
       eventsUrl,
       `${eventsUrl}?after_seq=14`,
     ]);
+  });
+
+  it("encodes authToken containing =+/ as a valid RFC 6455 base64url WebSocket subprotocol", () => {
+    const rawToken = "secret+token/with=padding==";
+    const observedProtocols: string[][] = [];
+    const client = new RealtimeClient({
+      authToken: rawToken,
+      bridge: { handleEvent: () => true },
+      createSocket: (_url, ...protocols) => {
+        observedProtocols.push(protocols);
+        return new FakeWebSocket();
+      },
+      url: `ws://127.0.0.1:8765${SESSION_EVENTS_WS_PATH}`,
+    });
+
+    client.connect();
+    expect(observedProtocols).toHaveLength(1);
+    expect(observedProtocols[0][0]).toBe("fullmag.live.v1");
+    const authProtocol = observedProtocols[0][1];
+    expect(authProtocol).toMatch(/^fullmag\.auth\.b64\.[A-Za-z0-9_-]+$/);
+    // Must not contain RFC 6455 forbidden token characters (=, /, +).
+    expect(authProtocol).not.toMatch(/[=/+]/);
+    // Verify round-trip decoding back to the original token.
+    const b64url = authProtocol.slice("fullmag.auth.b64.".length);
+    const padded = b64url.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (b64url.length % 4)) % 4);
+    expect(atob(padded)).toBe(rawToken);
+    client.close();
+  });
+
+  it("awaits resolveAuthToken before opening WebSocket and attaches fullmag.auth.b64.<b64url> across reconnects", async () => {
+    const bridgeToken = "bridge-ws-cap+token/123==";
+    const pin = "12345678-1234-4234-8234-123456789abc";
+    const observedProtocols: string[][] = [];
+    const sockets: FakeWebSocket[] = [];
+    const resolveAuthToken = vi.fn(async () => bridgeToken);
+    let reconnect: (() => void) | undefined;
+
+    const client = new RealtimeClient({
+      bridge: { handleEvent: () => true },
+      createSocket: (_url, ...protocols) => {
+        observedProtocols.push(protocols);
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      expectedApiInstance: pin,
+      resolveAuthToken,
+      scheduleReconnect: (callback) => {
+        reconnect = callback;
+        return () => {};
+      },
+      url: `ws://127.0.0.1:41234${SESSION_EVENTS_WS_PATH}`,
+    });
+
+    client.connect();
+    await vi.waitFor(() => expect(observedProtocols).toHaveLength(1));
+
+    const expectedProtocols = [
+      "fullmag.live.v1",
+      `fullmag.api-instance.${pin}`,
+      `fullmag.auth.b64.${toBase64UrlNoPad(bridgeToken)}`,
+    ];
+    expect(observedProtocols[0]).toEqual(expectedProtocols);
+
+    sockets[0]?.emit("close", "");
+    reconnect?.();
+    await vi.waitFor(() => expect(observedProtocols).toHaveLength(2));
+    expect(observedProtocols[1]).toEqual(expectedProtocols);
+    client.close();
+  });
+
+  it("does not open a socket when closed while resolveAuthToken is still pending", async () => {
+    let releaseToken: ((token: string | null) => void) | undefined;
+    const resolveAuthToken = vi.fn(
+      () =>
+        new Promise<string | null>((resolve) => {
+          releaseToken = resolve;
+        }),
+    );
+    const createSocket = vi.fn(() => new FakeWebSocket());
+    const client = new RealtimeClient({
+      bridge: { handleEvent: () => true },
+      createSocket,
+      resolveAuthToken,
+      url: `ws://127.0.0.1:41234${SESSION_EVENTS_WS_PATH}`,
+    });
+
+    client.connect();
+    await vi.waitFor(() => expect(resolveAuthToken).toHaveBeenCalledTimes(1));
+    client.close();
+    releaseToken?.("late-bridge-token");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(createSocket).not.toHaveBeenCalled();
+  });
+
+  it("applies exponential backoff across consecutive disconnects and resets after open", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const sockets: FakeWebSocket[] = [];
+    const delays: number[] = [];
+    const reconnectCallbacks: Array<() => void> = [];
+    const client = new RealtimeClient({
+      bridge: new RealtimeInvalidationBridge(resources),
+      createSocket: () => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      scheduleReconnect: (callback, delayMs) => {
+        delays.push(delayMs);
+        reconnectCallbacks.push(callback);
+        return () => {};
+      },
+      url: `ws://127.0.0.1:8765${SESSION_EVENTS_WS_PATH}`,
+    });
+
+    client.connect();
+    sockets[0].emit("close", "");
+    reconnectCallbacks[0]();
+    sockets[1].emit("close", "");
+    reconnectCallbacks[1]();
+    sockets[2].emit("close", "");
+    reconnectCallbacks[2]();
+    sockets[3].emit("open", "");
+    sockets[3].emit("close", "");
+
+    expect(delays[0]).toBe(5_000);
+    expect(delays[1]).toBeGreaterThan(delays[0]);
+    expect(delays[2]).toBeGreaterThan(delays[1]);
+    expect(delays[2]).toBeLessThanOrEqual(34_500);
+    expect(delays[3]).toBe(5_000);
+    client.close();
   });
 });

@@ -231,6 +231,19 @@ function RegionalFieldDriveInspectorPanel({ selection }: InspectorPanelProps) {
       if (waypointParseError && d.waveformKind === "piecewise_linear") {
         throw new Error(waypointParseError);
       }
+      if (d.targetKind === "region") {
+        const objRegions =
+          d.targetObjectId !== UNSELECTED_OBJECT
+            ? (selectorOptions.regionsByObject[d.targetObjectId] ?? [])
+            : [];
+        if (
+          d.targetRegionId === UNSELECTED_REGION ||
+          !d.targetRegionId.trim() ||
+          (objRegions.length > 0 && !objRegions.some((r) => r.id === d.targetRegionId))
+        ) {
+          throw new Error("Select a valid region belonging to the target object.");
+        }
+      }
       const submitted = buildCanonicalRegionalResourceFromDraft(d);
       const domainErrors = validateFieldDriveDraft(submitted);
       if (domainErrors.length > 0) {
@@ -320,7 +333,7 @@ function RegionalFieldDriveInspectorPanel({ selection }: InspectorPanelProps) {
         throw error instanceof Error ? error : new Error(msg);
       }
     },
-    [editable, kernel, model.sceneRevision, scene.data, setConflictNotice, waypointParseError],
+    [editable, kernel, model.sceneRevision, scene.data, selectorOptions.regionsByObject, setConflictNotice, waypointParseError],
   );
 
   const lockReason = !editable
@@ -389,24 +402,6 @@ function RegionalFieldDriveInspectorPanel({ selection }: InspectorPanelProps) {
     }
     return opts;
   }, [baseline.maskObjectId, baseline.targetObjectId, selectorOptions.objects]);
-
-  const regionSelectOptions = useMemo(() => {
-    const opts = [{ value: UNSELECTED_REGION, label: "Select a region" }];
-    const seen = new Set<string>();
-    for (const regions of Object.values(selectorOptions.regionsByObject)) {
-      for (const reg of regions) {
-        if (!seen.has(reg.id)) {
-          seen.add(reg.id);
-          opts.push({ value: reg.id, label: reg.label });
-        }
-      }
-    }
-    const cur = baseline.targetRegionId;
-    if (cur && cur !== UNSELECTED_REGION && !seen.has(cur)) {
-      opts.push({ value: cur, label: cur });
-    }
-    return opts;
-  }, [baseline.targetRegionId, selectorOptions.regionsByObject]);
 
   const stageOptions = useMemo(
     () =>
@@ -540,7 +535,7 @@ function RegionalFieldDriveInspectorPanel({ selection }: InspectorPanelProps) {
       sections: buildFieldDriveSections({
         existingIdsExcludingCurrent,
         objectSelectOptions,
-        regionSelectOptions,
+        regionsByObject: selectorOptions.regionsByObject,
         scene: scene.data ?? null,
         setWaypointParseError,
         stageOptions,
@@ -570,8 +565,8 @@ function RegionalFieldDriveInspectorPanel({ selection }: InspectorPanelProps) {
       kernel.resources,
       lockReason,
       objectSelectOptions,
-      regionSelectOptions,
       scene.data,
+      selectorOptions.regionsByObject,
       setConflictNotice,
       setWaypointParseError,
       stageOptions,

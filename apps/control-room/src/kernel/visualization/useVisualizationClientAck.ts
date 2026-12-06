@@ -54,13 +54,13 @@ function resolveVisualizationClientId(): string {
   }
 
   try {
-    const stored = window.localStorage.getItem(
+    const stored = window.sessionStorage.getItem(
       VISUALIZATION_CLIENT_ID_STORAGE_KEY,
     );
     if (stored) return stored;
 
     const next = makeVisualizationClientId();
-    window.localStorage.setItem(VISUALIZATION_CLIENT_ID_STORAGE_KEY, next);
+    window.sessionStorage.setItem(VISUALIZATION_CLIENT_ID_STORAGE_KEY, next);
     return next;
   } catch {
     return (

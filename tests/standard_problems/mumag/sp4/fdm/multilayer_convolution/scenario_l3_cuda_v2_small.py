@@ -16,10 +16,12 @@ SIZE = (31.25e-9, 15.625e-9, 6e-9)
 COMMON_CELLS = (8, 4, 2)
 INITIAL_M = (0.9950371902099893, 0.09950371902099893, 0.0)
 PRECISION = os.environ.get("FULLMAG_FDM_MULTILAYER_SCENARIO_PRECISION", "double")
+EXECUTION = os.environ.get("FULLMAG_FDM_EXECUTION", "cpu").strip().lower()
+DEVICE = "gpu" if EXECUTION in {"cuda", "gpu"} else "cpu"
 
 study = fm.study("mumag_sp4_fdm_multilayer_convolution_l3_cuda_v2_small")
 study.engine("fdm")
-study.device("cpu", precision=PRECISION)
+study.device(DEVICE, precision=PRECISION)
 study.mode("strict")
 study.interactive(False)
 study.fdm(
@@ -37,7 +39,7 @@ study.fdm(
 )
 study.universe(
     mode="manual",
-    size=(40e-9, 20e-9, 36e-9),
+    size=(39.0625e-9, 23.4375e-9, 36e-9),
     center=(0.0, 0.0, 12e-9),
     padding=(0.0, 0.0, 0.0),
 )

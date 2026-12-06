@@ -1342,7 +1342,8 @@ fn validate_stage_solver_state(
     }
     validate_present_positive(&stage.fixed_timestep, &format!("{context}.fixed_timestep"))?;
     if let Some(adaptive) = stage.adaptive_timestep.as_ref() {
-        validate_adaptive_state(adaptive, true, &context, &stage.integrator)?;
+        let require_maximum = stage.kind.eq_ignore_ascii_case("relax");
+        validate_adaptive_state(adaptive, require_maximum, &context, &stage.integrator)?;
     }
     Ok(())
 }
@@ -4907,6 +4908,49 @@ mod tests {
         global_solver.fixed_timestep.clear();
         validate_solver_state(&global_solver, false, "study.solver")
             .expect("non-executable global solver state may omit a timestep policy");
+
+        let run_stage: crate::ScriptBuilderStageState = serde_json::from_value(serde_json::json!({
+            "kind": "run",
+            "entrypoint_kind": "workspace",
+            "integrator": "rk45",
+            "adaptive_timestep": {
+                "dt_initial": "",
+                "dt_min": "1e-15",
+                "dt_max": "",
+                "atol": "1e-6",
+                "rtol": "1e-4",
+                "tolerance_mode": "advanced",
+                "safety": "0.9",
+                "growth_limit": "2",
+                "shrink_limit": "0.5"
+            }
+        }))
+        .expect("run stage adaptive fixture should deserialize");
+        validate_stage_solver_state(&run_stage, 0)
+            .expect("run stage inheriting global adaptive solver may omit dt_max");
+
+        let relax_stage_no_max: crate::ScriptBuilderStageState =
+            serde_json::from_value(serde_json::json!({
+                "kind": "relax",
+                "entrypoint_kind": "workspace",
+                "relax_algorithm": "llg_overdamped",
+                "integrator": "rk45",
+                "adaptive_timestep": {
+                    "dt_initial": "",
+                    "dt_min": "1e-15",
+                    "dt_max": "",
+                    "atol": "1e-6",
+                    "rtol": "1e-4",
+                    "tolerance_mode": "advanced",
+                    "safety": "0.9",
+                    "growth_limit": "2",
+                    "shrink_limit": "0.5"
+                }
+            }))
+            .expect("relax stage adaptive fixture should deserialize");
+        let err = validate_stage_solver_state(&relax_stage_no_max, 0)
+            .expect_err("adaptive relax stage without dt_max must still fail closed");
+        assert!(err.message.contains("dt_max"), "{}", err.message);
     }
 
     #[test]

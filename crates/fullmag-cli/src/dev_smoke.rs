@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::ops::{Range, RangeInclusive};
 use std::time::{Duration, Instant};
 
-use crate::control_room::{api_base_url, current_live_api_client};
+use crate::control_room::api_base_url;
 use crate::live_workspace::LocalLiveWorkspace;
 
 const DEV_SMOKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -356,16 +356,21 @@ where
     let mut last_error: Option<anyhow::Error> = None;
 
     while Instant::now() < deadline {
-        match current_live_api_client().get(&url).send() {
+        match crate::control_room::send_verified_api_request(
+            "GET",
+            &url,
+            &[],
+            None,
+            None,
+            Duration::from_secs(20),
+            crate::control_room::DEFAULT_MAX_API_RESPONSE_BYTES,
+        ) {
             Ok(response) => {
-                let status = response.status();
-                if status == reqwest::StatusCode::NOT_FOUND
-                    || status == reqwest::StatusCode::NO_CONTENT
-                {
-                    last_error = Some(anyhow!("{label} not ready yet ({status})"));
+                if response.status == 404 || response.status == 204 {
+                    last_error = Some(anyhow!("{label} not ready yet ({})", response.status));
                 } else {
                     match response.error_for_status() {
-                        Ok(success) => match success.json::<T>() {
+                        Ok(()) => match response.json::<T>() {
                             Ok(parsed) if ready(&parsed) => return Ok(parsed),
                             Ok(_) => {
                                 last_error = Some(anyhow!(
@@ -373,17 +378,17 @@ where
                                 ));
                             }
                             Err(error) => {
-                                last_error = Some(error).map(anyhow::Error::from);
+                                last_error = Some(error);
                             }
                         },
                         Err(error) => {
-                            last_error = Some(error).map(anyhow::Error::from);
+                            last_error = Some(error);
                         }
                     }
                 }
             }
             Err(error) => {
-                last_error = Some(error).map(anyhow::Error::from);
+                last_error = Some(error);
             }
         }
         std::thread::sleep(DEV_SMOKE_POLL_INTERVAL);
@@ -399,33 +404,35 @@ fn wait_for_binary_resource(path: &str, label: &str) -> Result<Vec<u8>> {
     let mut last_error: Option<anyhow::Error> = None;
 
     while Instant::now() < deadline {
-        match current_live_api_client().get(&url).send() {
+        match crate::control_room::send_verified_api_request(
+            "GET",
+            &url,
+            &[],
+            None,
+            None,
+            Duration::from_secs(20),
+            crate::control_room::DEFAULT_MAX_API_RESPONSE_BYTES,
+        ) {
             Ok(response) => {
-                let status = response.status();
-                if status == reqwest::StatusCode::NOT_FOUND
-                    || status == reqwest::StatusCode::NO_CONTENT
-                {
-                    last_error = Some(anyhow!("{label} not ready yet ({status})"));
+                if response.status == 404 || response.status == 204 {
+                    last_error = Some(anyhow!("{label} not ready yet ({})", response.status));
                 } else {
                     match response.error_for_status() {
-                        Ok(success) => match success.bytes() {
-                            Ok(bytes) if !bytes.is_empty() => return Ok(bytes.to_vec()),
-                            Ok(_) => {
-                                last_error =
-                                    Some(anyhow!("{label} responded with an empty binary payload"));
+                        Ok(()) => {
+                            if !response.body.is_empty() {
+                                return Ok(response.body);
                             }
-                            Err(error) => {
-                                last_error = Some(error).map(anyhow::Error::from);
-                            }
-                        },
+                            last_error =
+                                Some(anyhow!("{label} responded with an empty binary payload"));
+                        }
                         Err(error) => {
-                            last_error = Some(error).map(anyhow::Error::from);
+                            last_error = Some(error);
                         }
                     }
                 }
             }
             Err(error) => {
-                last_error = Some(error).map(anyhow::Error::from);
+                last_error = Some(error);
             }
         }
         std::thread::sleep(DEV_SMOKE_POLL_INTERVAL);

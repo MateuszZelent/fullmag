@@ -124,6 +124,83 @@ class WorktreeFinishTests(unittest.TestCase):
                 self.assertEqual(storage.main([action, '--state', state, '--retirement-helper-image', image]), 2)
                 resolve.assert_not_called()
 
+    def test_no_docker_state_fast_path_skips_control_volume_when_empty(self):
+        identity = {
+            'checkout_kind': 'worktree',
+            'project_name': 'fullmag-worktree-frontend-only',
+            'worktree_id': 'frontend-only',
+            'source_root': '/worktrees/frontend-only',
+        }
+        empty = SimpleNamespace(stdout=b'')
+        with patch.object(finish, 'compose_project_identity', return_value=identity), \
+                patch.object(finish, 'docker_capture', return_value=empty), \
+                patch.object(finish, 'toolchain_configuration', side_effect=AssertionError('should not read toolchain')), \
+                patch.object(finish, 'BuildControl', side_effect=AssertionError('should not create control volume')):
+            result = finish.finish({'worktree_id': 'frontend-only'}, 'task', 'owner')
+        self.assertEqual(result['state'], 'succeeded')
+        self.assertEqual(result['mode'], 'no-docker-state')
+        self.assertEqual(result['compose_project'], 'fullmag-worktree-frontend-only')
+        self.assertIsNone(result['receipt'])
+
+    def test_no_docker_state_fails_closed_when_control_volume_or_probe_error_exists(self):
+        identity = {
+            'checkout_kind': 'worktree',
+            'project_name': 'fullmag-worktree-has-vol',
+            'worktree_id': 'has-vol',
+            'source_root': '/worktrees/has-vol',
+        }
+        with patch.object(finish, 'docker_capture', side_effect=control.BuildControlError('daemon down')):
+            self.assertFalse(finish._has_no_docker_state(identity, {'worktree_id': 'has-vol'}))
+
+        def has_vol_capture(*args, **kwargs):
+            if args[:2] == ('volume', 'ls') and '--filter' not in args:
+                return SimpleNamespace(stdout=b'fullmag-shared-cargo-v1-abc\nfullmag-build-control-fullmag-worktree-has-vol-123\n')
+            return SimpleNamespace(stdout=b'')
+
+        with patch.object(finish, 'docker_capture', side_effect=has_vol_capture):
+            self.assertFalse(finish._has_no_docker_state(identity, {'worktree_id': 'has-vol'}))
+
+    def test_prune_worktree_images_only_removes_exact_worktree_tags(self):
+        calls = []
+
+        def fake_capture(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ('image', 'ls'):
+                return SimpleNamespace(stdout=(
+                    'fullmag/fullmag-worktree-demo-base:sha-111\n'
+                    'fullmag/fullmag-worktree-demo-dev:latest\n'
+                    'fullmag/fullmag-worktree-other-base:sha-222\n'
+                    'fullmag/development-dev:inputs-333\n'
+                ))
+            return SimpleNamespace(stdout='')
+
+        with patch.object(finish, 'docker_capture', side_effect=fake_capture):
+            removed = finish._prune_worktree_images('fullmag-worktree-demo')
+            self.assertEqual(removed, [
+                'fullmag/fullmag-worktree-demo-base:sha-111',
+                'fullmag/fullmag-worktree-demo-dev:latest',
+            ])
+            self.assertEqual(finish._prune_worktree_images('fullmag-master'), [])
+        rm_calls = [c for c in calls if c[:2] == ('image', 'rm')]
+        self.assertEqual(len(rm_calls), 2)
+
+    def test_cli_cleanup_ephemera_flag_validation(self):
+        arguments = ['finish', '--task-id', 'task', '--owner', 'owner', '--purpose', 'finished',
+                     '--state', 'completed', '--cleanup-ephemera']
+        with patch.object(storage, 'resolve_layout', return_value={}), \
+                patch.object(storage, 'register', return_value={'state': 'completed'}) as register, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(storage.main(arguments), 0)
+        self.assertTrue(register.call_args.kwargs['cleanup_ephemera'])
+        for bad in (
+            ['finish', '--task-id', 't', '--owner', 'o', '--purpose', 'p', '--state', 'blocked', '--cleanup-ephemera'],
+            ['register', '--task-id', 't', '--owner', 'o', '--purpose', 'p', '--cleanup-ephemera'],
+            ['inventory', '--dry-run'],
+        ):
+            with self.subTest(bad=bad), patch.object(storage, 'resolve_layout') as resolve, redirect_stderr(io.StringIO()):
+                self.assertEqual(storage.main(bad), 2)
+                resolve.assert_not_called()
+
     def test_guest_maintenance_propagates_success_and_failure(self):
         proof = {'schema':'fullmag.package-maintenance.v1', 'state':'succeeded', 'retained':['current','direct-rollback']}
         for code in (0, 1):

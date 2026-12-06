@@ -505,6 +505,7 @@ pub struct LaunchPlan {
     pub script: PathBuf,
     pub sha256: String,
     pub api_port: u16,
+    pub expected_api_instance_id: String,
     pub receipt: PathBuf,
     pub results: ResultsChoice,
     pub results_dir: PathBuf,
@@ -568,6 +569,8 @@ pub fn is_private_env(name: &str) -> bool {
                 | "FULLMAG_API_BASE"
                 | "FULLMAG_LAUNCH_INTENT"
                 | "FULLMAG_API_PORT"
+                | "FULLMAG_API_INSTANCE_ID"
+                | "FULLMAG_WINDOW_BRIDGE_BOOTSTRAP_STDIN"
         )
 }
 
@@ -872,6 +875,13 @@ pub fn ui_url(port: u16, api_instance_id: &str) -> String {
     format!("http://localhost:{port}/workspace?fullmag_api_instance={api_instance_id}")
 }
 
+/// URL of the script's workspace served through a per-run
+/// `LocalAuthorizedWindowBridge`, pinned to the verified API instance.
+pub fn bridged_ui_url(bridge_web_url: &str, api_instance_id: &str) -> String {
+    let base = bridge_web_url.trim_end_matches('/');
+    format!("{base}/workspace/?fullmag_api_instance={api_instance_id}")
+}
+
 /// Window label of a run; used for the capability pattern `script-run-*`.
 pub fn window_label(run_id: &str) -> String {
     format!("script-run-{run_id}")
@@ -918,6 +928,7 @@ mod tests {
             script: PathBuf::from(r"C:\work dir\łódź sp4.py"),
             sha256: "ab".repeat(32),
             api_port: 18123,
+            expected_api_instance_id: "11111111-1111-4111-8111-111111111111".to_string(),
             receipt: PathBuf::from(r"C:\state\script-runs\r1\receipt.json"),
             results,
             results_dir: PathBuf::from(r"C:\state\script-runs\r1\results"),
@@ -1212,6 +1223,11 @@ mod tests {
         assert_eq!(ui_endpoint(None), None);
         let id = "11111111-2222-4333-8444-555555555555";
         assert_eq!(ui_url(18123, id), format!("http://localhost:18123/workspace?fullmag_api_instance={id}"));
+        assert_eq!(
+            bridged_ui_url("http://127.0.0.1:45123/", id),
+            format!("http://127.0.0.1:45123/workspace/?fullmag_api_instance={id}")
+        );
+        assert!(is_private_env("FULLMAG_API_INSTANCE_ID"));
     }
 
     #[test]

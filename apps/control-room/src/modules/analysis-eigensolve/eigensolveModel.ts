@@ -9,6 +9,7 @@
  */
 
 import {
+  buildDerivedDatasetOwnerKey,
   mapProductKindToDatasetKind,
   type ActiveResultFieldRef,
   type AnalysisContextStore,
@@ -40,11 +41,17 @@ import {
 import {
   fetchRunScopedDatasetItems,
   fetchRunScopedDatasets,
+  type ControlRoomApiTargetLike,
   type RunScopedDatasetsQuery,
   type TrajectoryPostprocessingClient,
   type TrajectoryPostprocessingClientOptions,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
-import type { BoundedModeLruLoader, BulkModeLoadRequest } from "./bulkModeLoader";
+import {
+  buildModeVectorCacheKey,
+  type BoundedModeLruLoader,
+  type BulkModeLoadRequest,
+  type ModeVectorCacheScope,
+} from "./bulkModeLoader";
 
 export type EigenModeSortKey = "frequency" | "eta" | "veff" | "alpha_eff";
 export type StiffnessDisplayUnit = "GHz" | "mT";
@@ -141,6 +148,7 @@ export interface ResolvedEigensolveBundle {
   readonly activeDerivedDataset: DerivedDataset | null;
   readonly availableDerivedDatasets: readonly DerivedDataset[];
   readonly hasRealModes: boolean;
+  readonly cacheScope: ModeVectorCacheScope;
 }
 
 /**
@@ -758,14 +766,15 @@ let lastOverlapMemo: OverlapMemoEntry | null = null;
 function computeOverlapMatrixMemoized(
   overlapInputs: readonly ModeOverlapInput[],
   sharedWeights: ArrayLike<number> | null,
+  scopeSignature: string,
 ): ModeOverlapMatrixResult | null {
   if (overlapInputs.length < 2) return null;
-  const sig = overlapInputs
+  const sig = `${scopeSignature}##${overlapInputs
     .map(
       (m) =>
         `${String(m.id)}:${m.frequencyGHz ?? ""}:${m.linewidthFwhmGHz ?? ""}:${m.meshId ?? ""}:${m.m0Dir ? m.m0Dir.join(",") : ""}`,
     )
-    .join("|");
+    .join("|")}`;
   if (
     lastOverlapMemo &&
     lastOverlapMemo.signature === sig &&
@@ -786,6 +795,71 @@ function computeOverlapMatrixMemoized(
 }
 
 /**
+ * Builds the canonical LRU cache scope shared across bulk mode loads and bundle reads so
+ * modes with identical native IDs (`sample-0000/mode-0000`) across different runs, folders,
+ * sessions, or remote backends never collide in `BoundedModeLruLoader`.
+ */
+export function buildEigenModeVectorCacheScope(input: {
+  readonly api?: ControlRoomApiTargetLike | null;
+  readonly cacheScope?: ModeVectorCacheScope | null;
+  readonly activeSource?: AnalysisSource | null;
+  readonly mode?: Pick<
+    EigenModeEntry,
+    "runId" | "folderPath" | "stageId" | "quantityId" | "snapshotId"
+  > | null;
+}): ModeVectorCacheScope {
+  const apiBaseUrl = input.cacheScope?.apiBaseUrl ?? input.api?.getBaseUrl?.() ?? null;
+  const rawSourceSessionId =
+    input.activeSource?.kind === "active-study"
+      ? (input.activeSource.sessionId?.trim() || null)
+      : null;
+  const explicitSourceSessionId =
+    rawSourceSessionId && rawSourceSessionId !== "current" ? rawSourceSessionId : null;
+  const rawApiSessionId = input.api?.getActiveSessionId?.()?.trim() || null;
+  const explicitApiSessionId =
+    rawApiSessionId && rawApiSessionId !== "current" ? rawApiSessionId : null;
+  const sessionId =
+    input.cacheScope?.sessionId ??
+    explicitSourceSessionId ??
+    explicitApiSessionId ??
+    rawSourceSessionId ??
+    null;
+  const sessionScopeKey =
+    input.cacheScope?.sessionScopeKey?.trim() ||
+    input.api?.getSessionScopeKey?.()?.trim() ||
+    null;
+  const sourceId = input.cacheScope?.sourceId ?? input.activeSource?.id ?? null;
+  const sourceRunId =
+    input.activeSource?.kind === "saved-run" || input.activeSource?.kind === "active-study"
+      ? (input.activeSource.runId ?? null)
+      : null;
+  const sourceFolderPath =
+    input.activeSource?.kind === "saved-run" ? (input.activeSource.folderPath ?? null) : null;
+  const sourceProjectId =
+    input.activeSource?.kind === "saved-run" ? (input.activeSource.projectId ?? null) : null;
+  const runId = input.mode?.runId ?? input.cacheScope?.runId ?? sourceRunId ?? null;
+  const folderPath =
+    input.mode?.folderPath ?? input.cacheScope?.folderPath ?? sourceFolderPath ?? null;
+  const projectId = input.cacheScope?.projectId ?? sourceProjectId ?? null;
+  const stageId = input.mode?.stageId ?? input.cacheScope?.stageId ?? null;
+  const quantityId = input.mode?.quantityId ?? input.cacheScope?.quantityId ?? null;
+  const snapshotId = input.mode?.snapshotId ?? input.cacheScope?.snapshotId ?? null;
+
+  return {
+    ...(apiBaseUrl ? { apiBaseUrl } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(sessionScopeKey ? { sessionScopeKey } : {}),
+    ...(sourceId ? { sourceId } : {}),
+    ...(runId ? { runId } : {}),
+    ...(folderPath ? { folderPath } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(stageId ? { stageId } : {}),
+    ...(quantityId ? { quantityId } : {}),
+    ...(snapshotId ? { snapshotId } : {}),
+  };
+}
+
+/**
  * Parses an `eigen_spectrum` derived payload (or externally supplied native manifest modes)
  * and enriches missing fields with Verba-Korber metrics whenever its complex vector is cached
  * in LRU — strictly preserving solver-published metrics rather than overwriting them with defaults.
@@ -800,17 +874,28 @@ export function resolveEigensolveBundle(input: {
   readonly allowClientStiffnessEstimate: boolean;
   readonly material: MagnonicsMaterialParams;
   readonly explicitModes?: readonly EigenModeEntry[];
+  readonly api?: ControlRoomApiTargetLike | null;
+  readonly cacheScope?: ModeVectorCacheScope | null;
+  readonly ownerKey?: string | null;
 }): ResolvedEigensolveBundle {
   const activeSourceId = input.activeSource?.id;
+  const effectiveOwnerKey =
+    input.ownerKey?.trim() ||
+    buildDerivedDatasetOwnerKey({
+      api: input.api,
+      apiBaseUrl: input.cacheScope?.apiBaseUrl,
+      sessionId: input.cacheScope?.sessionId,
+      sessionScopeKey: input.cacheScope?.sessionScopeKey,
+    });
   const rawModuleDatasets =
     activeSourceId !== undefined
-      ? input.registry.listForModule("analysis.eigensolve", activeSourceId)
-      : input.registry.listForModule("analysis.eigensolve");
+      ? input.registry.listForModule("analysis.eigensolve", activeSourceId, effectiveOwnerKey)
+      : input.registry.listForModule("analysis.eigensolve", undefined, effectiveOwnerKey);
   const availableDerivedDatasets = rawModuleDatasets.filter((d) => d.isSynthetic !== true);
 
   let activeDerivedDataset: DerivedDataset | null = null;
   if (input.activeDerivedDatasetId) {
-    const direct = input.registry.get(input.activeDerivedDatasetId);
+    const direct = input.registry.get(input.activeDerivedDatasetId, effectiveOwnerKey);
     const matchesSource =
       activeSourceId === undefined || direct?.parentSourceId === activeSourceId;
     if (
@@ -848,10 +933,25 @@ export function resolveEigensolveBundle(input: {
     });
   }
 
+  const baseCacheScope = buildEigenModeVectorCacheScope({
+    api: input.api,
+    cacheScope: input.cacheScope,
+    activeSource: input.activeSource,
+  });
+  const resolveModeVector = (mode: EigenModeEntry): ComplexModeVector | undefined => {
+    const modeScope = buildEigenModeVectorCacheScope({
+      api: input.api,
+      cacheScope: input.cacheScope,
+      activeSource: input.activeSource,
+      mode,
+    });
+    return input.loader.getVector(mode.id, modeScope) ?? mode.inlineVector ?? undefined;
+  };
+
   // Enrich modes with client Verba-Korber diagnostics ONLY for fields not already published by the solver.
   // Never overwrite published solver metrics with defaulted m0=(0,0,1) / uniform w_i=1 calculations!
   const enrichedModes = rawModes.map((mode) => {
-    const vec = input.loader.getVector(mode.id) ?? mode.inlineVector ?? undefined;
+    const vec = resolveModeVector(mode);
     if (!vec) return mode;
     const metrics = computeGlobalModeMetrics({
       vector: vec,
@@ -883,9 +983,7 @@ export function resolveEigensolveBundle(input: {
   const selectedMode =
     sortedModes.find((m) => m.id === input.selectedModeId) ?? sortedModes[0] ?? null;
 
-  const selectedVector = selectedMode
-    ? input.loader.getVector(selectedMode.id) ?? selectedMode.inlineVector ?? undefined
-    : undefined;
+  const selectedVector = selectedMode ? resolveModeVector(selectedMode) : undefined;
 
   const stiffness = resolveSignedStiffnessState(selectedMode, selectedVector, {
     allowClientEstimate: input.allowClientStiffnessEstimate,
@@ -895,7 +993,7 @@ export function resolveEigensolveBundle(input: {
   // Build N x N Hermitian & symplectic overlap matrices (memoized across selectedModeId changes)
   const overlapInputs: ModeOverlapInput[] = [];
   for (const mode of sortedModes) {
-    const vec = input.loader.getVector(mode.id) ?? mode.inlineVector ?? undefined;
+    const vec = resolveModeVector(mode);
     if (!vec) continue;
     overlapInputs.push({
       id: mode.id,
@@ -910,7 +1008,11 @@ export function resolveEigensolveBundle(input: {
   }
 
   const sharedWeights = sortedModes.find((m) => m.weights)?.weights ?? null;
-  const overlapMatrix = computeOverlapMatrixMemoized(overlapInputs, sharedWeights);
+  const overlapMatrix = computeOverlapMatrixMemoized(
+    overlapInputs,
+    sharedWeights,
+    buildModeVectorCacheKey("__overlap__", baseCacheScope),
+  );
 
   return {
     modes: enrichedModes,
@@ -922,25 +1024,39 @@ export function resolveEigensolveBundle(input: {
     activeDerivedDataset,
     availableDerivedDatasets,
     hasRealModes: enrichedModes.length > 0,
+    cacheScope: baseCacheScope,
   };
 }
 
 /** Converts mode catalog entries into `BulkModeLoadRequest[]` for the Call E bounded LRU loader. */
 export function buildBulkLoadRequestsFromModes(
   modes: readonly EigenModeEntry[],
+  cacheScope?: ModeVectorCacheScope | null,
 ): BulkModeLoadRequest[] {
   return modes
     .filter((m) => m.hasSpatialVector || Boolean(m.inlineVector))
-    .map((m) => ({
-      modeId: m.id,
-      label: m.label,
-      ...(m.runId ? { runId: m.runId } : {}),
-      ...(m.folderPath ? { folderPath: m.folderPath } : {}),
-      ...(m.stageId ? { stageId: m.stageId } : {}),
-      ...(m.quantityId ? { quantityId: m.quantityId } : {}),
-      ...(m.snapshotId ? { snapshotId: m.snapshotId } : {}),
-      ...(m.inlineVector ? { inlineVector: m.inlineVector } : {}),
-    }));
+    .map((m) => {
+      const modeScope = buildEigenModeVectorCacheScope({
+        cacheScope,
+        mode: m,
+      });
+      return {
+        modeId: m.id,
+        cacheKey: buildModeVectorCacheKey(m.id, modeScope),
+        ...(modeScope.apiBaseUrl ? { apiBaseUrl: modeScope.apiBaseUrl } : {}),
+        ...(modeScope.sessionId ? { sessionId: modeScope.sessionId } : {}),
+        ...(modeScope.sessionScopeKey ? { sessionScopeKey: modeScope.sessionScopeKey } : {}),
+        ...(modeScope.sourceId ? { sourceId: modeScope.sourceId } : {}),
+        label: m.label,
+        ...(modeScope.runId ? { runId: modeScope.runId } : {}),
+        ...(modeScope.folderPath ? { folderPath: modeScope.folderPath } : {}),
+        ...(modeScope.projectId ? { projectId: modeScope.projectId } : {}),
+        ...(modeScope.stageId ? { stageId: modeScope.stageId } : {}),
+        ...(modeScope.quantityId ? { quantityId: modeScope.quantityId } : {}),
+        ...(modeScope.snapshotId ? { snapshotId: modeScope.snapshotId } : {}),
+        ...(m.inlineVector ? { inlineVector: m.inlineVector } : {}),
+      };
+    });
 }
 
 // Numeric Inferno LUT for pure ImageData thumbnail rendering (0 raw hex/rgb literals)
@@ -985,17 +1101,19 @@ export function generateEigensolvePythonSnippet(
   maxBytes: number,
 ): string {
   const maxMb = Math.round(maxBytes / (1024 * 1024));
+  const pyFloat = (v: number | undefined, decimals: number, fallback: string): string =>
+    v !== undefined && Number.isFinite(v) ? v.toFixed(decimals) : fallback;
   return [
     "# Fullmag Analyze Studio — Eigenmode Diagnostics & Hermitian Overlap",
     "import numpy as np",
     "",
-    `selected_mode = "${selectedMode?.label ?? "None"}"`,
-    `frequency_GHz = ${selectedMode ? selectedMode.frequencyGHz.toFixed(4) : "0.0"}`,
-    `ellipticity_E = ${selectedMode ? selectedMode.ellipticityFactor.toFixed(4) : "1.0"}`,
-    `veff_ratio = ${selectedMode ? selectedMode.veffRatio.toFixed(4) : "1.0"}`,
-    `alpha_eff = ${selectedMode ? selectedMode.alphaEff.toFixed(6) : String(DEFAULT_PERMALLOY_PARAMS.alpha)}`,
+    `selected_mode = ${JSON.stringify(selectedMode?.label ?? "None")}`,
+    `frequency_GHz = ${pyFloat(selectedMode?.frequencyGHz, 4, "0.0")}`,
+    `ellipticity_E = ${pyFloat(selectedMode?.ellipticityFactor, 4, "1.0")}`,
+    `veff_ratio = ${pyFloat(selectedMode?.veffRatio, 4, "1.0")}`,
+    `alpha_eff = ${pyFloat(selectedMode?.alphaEff, 6, String(DEFAULT_PERMALLOY_PARAMS.alpha))}`,
     `lru_cap_modes = ${maxModes}`,
-    `lru_cap_mb = ${maxMb}`,
+    `lru_cap_mib = ${maxMb}`,
     "",
     "def hermitian_overlap(m_i, m_j, weights=None):",
     "    w = 1.0 if weights is None else weights[:, None]",

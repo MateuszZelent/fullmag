@@ -22,6 +22,7 @@ import {
   MODEL_SYNCS_PATH,
   MODEL_TRANSACTIONS_PATH,
   PLATFORM_DSL_SCHEMA_PATH,
+  SCRIPT_AUTHORING_PIN_HEADER,
   SESSIONS_PATH,
   SESSION_STATUS_PATH,
   SIMULATION_COMMANDS_PATH,
@@ -156,6 +157,12 @@ function createBridgeHarness(options?: {
   readonly failCommandSubmit?: string | null;
   readonly deferApply?: boolean;
   readonly deferPatch?: boolean;
+  readonly apiOptions?: {
+    readonly allowLocalAuthoringPin?: boolean;
+    readonly authToken?: string | null;
+    readonly baseUrl?: string;
+    readonly expectedApiInstance?: string | null;
+  };
 }) {
   const initialSource = options?.initialSource ?? "import fullmag as fm\nm.Ms = 800e3\n";
   let currentOrigin = options?.origin ?? "user_file";
@@ -173,7 +180,7 @@ function createBridgeHarness(options?: {
   let currentDiskDrift = options?.initialDiskDrift ?? false;
   let releaseDeferredApply: (() => void) | null = null;
   let releaseDeferredPatch: (() => void) | null = null;
-  const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+  const calls: Array<{ method: string; path: string; body?: unknown; headers: Headers }> = [];
 
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
@@ -185,7 +192,7 @@ function createBridgeHarness(options?: {
           ? new TextDecoder().decode(init.body)
           : undefined;
     const rawBody = rawBodyText ? JSON.parse(rawBodyText) : undefined;
-    calls.push({ method, path: url.pathname, body: rawBody });
+    calls.push({ method, path: url.pathname, body: rawBody, headers: new Headers(init?.headers) });
 
     if (url.pathname === SESSIONS_PATH && method === "GET") {
       return jsonResponse({
@@ -604,7 +611,10 @@ function createBridgeHarness(options?: {
   });
 
   const api = new ControlRoomApi({
-    baseUrl: "http://127.0.0.1:8081",
+    allowLocalAuthoringPin: options?.apiOptions?.allowLocalAuthoringPin,
+    authToken: options?.apiOptions?.authToken,
+    baseUrl: options?.apiOptions?.baseUrl ?? "http://127.0.0.1:8081",
+    expectedApiInstance: options?.apiOptions?.expectedApiInstance,
     fetchImpl: fetchMock,
   });
   const bus = new EventBus<KernelEventMap>();
@@ -1850,5 +1860,91 @@ describe("ScriptAuthoringSessionBridge live wiring (Plan D)", () => {
     expect(userSyncRes.status).toBe("cancelled");
     expect(user.calls.filter((c) => c.path === MODEL_SCRIPT_APPLY_PATH)).toHaveLength(0);
     expect(user.calls.filter((c) => c.path === MODEL_SYNCS_PATH)).toHaveLength(0);
+  });
+
+  it("fetches and attaches the Tauri local authoring pin for the local sidecar client, and never fetches or sends it for a remote backend client", async () => {
+    const localSecretPin = "deadbeef0123456789abcdef01234567";
+    const remoteBearerToken = "remote-session-bearer-token-42";
+    const tauriInvokeSpy = vi.fn(async (command: string, _args?: Record<string, unknown>) => {
+      if (command === "local_compute_operator_capability") {
+        return localSecretPin;
+      }
+      return null;
+    });
+    window.__TAURI__ = { core: { invoke: tauriInvokeSpy as never } };
+
+    // 1. Local sidecar client: fetches Tauri pin with its local targetApiBase and sends x-fullmag-authoring-pin.
+    const localHarness = createBridgeHarness({
+      origin: "generated",
+      apiOptions: {
+        allowLocalAuthoringPin: true,
+        baseUrl: "http://127.0.0.1:8081",
+      },
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "local script hydration",
+    );
+    await waitForCondition(
+      () =>
+        tauriInvokeSpy.mock.calls.some(
+          ([cmd]) => cmd === "local_compute_operator_capability",
+        ),
+      "local Tauri authoring pin fetch",
+    );
+    expect(tauriInvokeSpy).toHaveBeenCalledWith("local_compute_operator_capability", {
+      targetApiBase: "http://127.0.0.1:8081",
+    });
+
+    act(() => {
+      scriptEditorStore.dispatchBufferEdit("import fullmag as fm\nm.Ms = 910e3\n");
+    });
+    const localApplyRes = await act(async () => invokeScriptApplyToScene());
+    expect(localApplyRes.status).toBe("completed");
+    const localApplyCall = localHarness.calls.find(
+      (c) => c.path === MODEL_SCRIPT_APPLY_PATH && c.method === "POST",
+    );
+    expect(localApplyCall?.headers.get(SCRIPT_AUTHORING_PIN_HEADER)).toBe(localSecretPin);
+
+    // Clean unmount before mounting remote backend bridge with the same Tauri provider still active.
+    for (const item of activeMounts.splice(0)) {
+      act(() => {
+        item.root.unmount();
+      });
+      item.host.remove();
+    }
+    scriptEditorStore.resetForSessionChange(null, { resetPreferences: true });
+    tauriInvokeSpy.mockClear();
+
+    // 2. Remote backend client: NEVER invokes Tauri for the local pin and sends ONLY remote Bearer auth.
+    const remoteHarness = createBridgeHarness({
+      origin: "generated",
+      apiOptions: {
+        allowLocalAuthoringPin: false,
+        authToken: remoteBearerToken,
+        baseUrl: "https://remote-hpc.example.org",
+        expectedApiInstance: null,
+      },
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "remote script hydration",
+    );
+
+    act(() => {
+      scriptEditorStore.dispatchBufferEdit("import fullmag as fm\nm.Ms = 920e3\n");
+    });
+    const remoteApplyRes = await act(async () => invokeScriptApplyToScene());
+    expect(remoteApplyRes.status).toBe("completed");
+
+    expect(tauriInvokeSpy).not.toHaveBeenCalled();
+    const remoteApplyCall = remoteHarness.calls.find(
+      (c) => c.path.endsWith(MODEL_SCRIPT_APPLY_PATH) && c.method === "POST",
+    );
+    expect(remoteApplyCall).toBeDefined();
+    expect(remoteApplyCall?.headers.get(SCRIPT_AUTHORING_PIN_HEADER)).toBeNull();
+    expect(remoteApplyCall?.headers.get("authorization")).toBe(
+      `Bearer ${remoteBearerToken}`,
+    );
   });
 });

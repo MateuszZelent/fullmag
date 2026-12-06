@@ -8,6 +8,7 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -854,6 +855,199 @@ class StorageTests(unittest.TestCase):
         with patch.object(storage.subprocess, "run", return_value=failed), self.assertRaises(storage.StorageError):
             storage.initialize(layout)
         self.assertFalse((self.project / "storage").exists())
+
+    def test_inventory_reports_disk_headroom(self):
+        layout = self.resolve()
+        result = storage.inventory(layout)
+        self.assertIn("disk", result)
+        for key in ("total_bytes", "used_bytes", "free_bytes", "free_gib", "used_percent", "low_disk_warning"):
+            self.assertIn(key, result["disk"])
+
+    def test_cleanup_worktree_ephemera_removes_only_target_worktree_artifacts(self):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)
+        wt_path = self.project / "worktrees" / "task-ephemera"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--quiet", "-b", "codex/task-ephemera", str(wt_path)], check=True)
+        wt_layout = storage.resolve_layout(wt_path, profile="test", environ={})
+        main_layout = self.resolve()
+        storage.initialize(wt_layout)
+
+        # Refuses main checkout strictly.
+        with self.assertRaisesRegex(storage.StorageError, "main checkout"):
+            storage.cleanup_worktree_ephemera(main_layout)
+
+        storage_root = Path(wt_layout["storage_root"])
+        wt_id = wt_layout["worktree_id"]
+        sibling_id = "other-worktree-keep"
+        # Populate target ephemera, protected user-data/results, sibling ephemera, and .next outputs.
+        for category in ("builds", "runtimes", "runs", "tmp"):
+            target_dir = storage_root / category / wt_id
+            target_dir.mkdir(parents=True, exist_ok=True)
+            (target_dir / "artifact.bin").write_bytes(b"x" * 128)
+            sibling_dir = storage_root / category / sibling_id
+            sibling_dir.mkdir(parents=True, exist_ok=True)
+            (sibling_dir / "keep.bin").write_bytes(b"y" * 64)
+        user_data = storage_root / "user-data" / "session.zarr"
+        user_data.parent.mkdir(parents=True, exist_ok=True)
+        user_data.write_text("keep-user", encoding="utf-8")
+        results_file = storage_root / "results" / "run.json"
+        results_file.parent.mkdir(parents=True, exist_ok=True)
+        results_file.write_text("{}", encoding="utf-8")
+        next_dir = wt_path / "apps" / "control-room" / ".next-qa"
+        next_dir.mkdir(parents=True, exist_ok=True)
+        (next_dir / "trace").write_bytes(b"z" * 32)
+        next_env = wt_path / "apps" / "control-room" / "next-env.d.ts"
+        next_env.write_text("// keep\n", encoding="utf-8")
+
+        dry = storage.cleanup_worktree_ephemera(wt_layout, dry_run=True)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["reclaimed_bytes"], 128 * 4 + 32)
+        self.assertTrue((storage_root / "builds" / wt_id).exists())
+
+        actual = storage.cleanup_worktree_ephemera(wt_layout, dry_run=False)
+        self.assertFalse(actual["dry_run"])
+        self.assertEqual(actual["reclaimed_bytes"], 128 * 4 + 32)
+        for category in ("builds", "runtimes", "runs", "tmp"):
+            self.assertFalse((storage_root / category / wt_id).exists())
+            self.assertTrue((storage_root / category / sibling_id / "keep.bin").exists())
+        self.assertFalse(next_dir.exists())
+        self.assertTrue(next_env.exists())
+        self.assertTrue(user_data.exists())
+        self.assertTrue(results_file.exists())
+
+    def test_remove_ephemeral_paths_recovers_host_readonly_without_docker(self):
+        storage_root = self.project / "storage"
+        target = storage_root / "runtimes" / "wt-readonly"
+        nested = target / "nested"
+        nested.mkdir(parents=True)
+        ro_file = nested / "locked.dat"
+        ro_file.write_bytes(b"x" * 16)
+        os.chmod(ro_file, stat.S_IRUSR)
+        if os.name == "posix":
+            os.chmod(nested, stat.S_IRUSR | stat.S_IXUSR)
+
+        docker_calls = []
+
+        def fake_docker(args, timeout=120):
+            docker_calls.append(args)
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+        try:
+            removed, errors = storage.remove_ephemeral_paths(
+                [(target, storage_root)], docker_runner=fake_docker
+            )
+        finally:
+            if nested.exists():
+                os.chmod(nested, stat.S_IRWXU)
+            if ro_file.exists():
+                os.chmod(ro_file, stat.S_IRUSR | stat.S_IWUSR)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(removed, [target])
+        self.assertFalse(target.exists())
+        self.assertEqual(docker_calls, [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX container UID fallback")
+    def test_remove_ephemeral_paths_uses_scoped_local_fullmag_helper_on_container_uid_permission_error(self):
+        storage_root = self.project / "storage"
+        target = storage_root / "runtimes" / "wt-container-uid"
+        (target / ".fullmag-tmp").mkdir(parents=True)
+        (target / ".fullmag-tmp" / "run.bin").write_bytes(b"y" * 32)
+        user_data = storage_root / "user-data" / "keep.zarr"
+        user_data.parent.mkdir(parents=True)
+        user_data.write_text("keep\n", encoding="utf-8")
+
+        real_rmtree = storage.shutil.rmtree
+        calls = {"rmtree": 0}
+        docker_calls = []
+
+        def flaky_rmtree(path, *args, **kwargs):
+            calls["rmtree"] += 1
+            if calls["rmtree"] <= 2:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_rmtree(path, *args, **kwargs)
+
+        def fake_docker(args, timeout=120):
+            docker_calls.append(args)
+            if args[:2] == ["image", "ls"]:
+                if args[-1] == "fullmag/development-backend":
+                    return subprocess.CompletedProcess(
+                        ["docker", *args], 0, "fullmag/development-backend:inputs-abc123\n", ""
+                    )
+                return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+            if args[:1] == ["run"]:
+                return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+        with patch.object(storage.shutil, "rmtree", side_effect=flaky_rmtree):
+            removed, errors = storage.remove_ephemeral_paths(
+                [(target, storage_root)], docker_runner=fake_docker
+            )
+
+        self.assertEqual(errors, [])
+        self.assertEqual(removed, [target.resolve()])
+        self.assertFalse(target.exists())
+        self.assertTrue(user_data.exists())
+
+        run_calls = [cmd for cmd in docker_calls if cmd[:1] == ["run"]]
+        self.assertEqual(len(run_calls), 1)
+        run_cmd = run_calls[0]
+        self.assertIn("--pull=never", run_cmd)
+        self.assertIn("--network", run_cmd)
+        self.assertIn("none", run_cmd)
+        self.assertIn("--read-only", run_cmd)
+        self.assertIn(f"{target.resolve()}:/cleanup/d0:rw", run_cmd)
+        self.assertIn("fullmag/development-backend:inputs-abc123", run_cmd)
+        self.assertNotIn(str(storage_root.resolve()) + ":", " ".join(run_cmd))
+        self.assertNotIn("user-data", " ".join(run_cmd))
+
+    @unittest.skipIf(os.name == "nt", "POSIX container UID fallback")
+    def test_purge_container_owned_dirs_rejects_foreign_images_and_root_or_symlink(self):
+        storage_root = self.project / "storage"
+        target = storage_root / "runtimes" / "wt-no-helper"
+        target.mkdir(parents=True)
+
+        def foreign_only_docker(args, timeout=120):
+            if args[:2] == ["image", "ls"]:
+                return subprocess.CompletedProcess(["docker", *args], 0, "bankcook-events:local\n", "")
+            raise AssertionError(f"Unexpected docker run call: {args}")
+
+        removed, errors = storage.purge_container_owned_dirs(
+            [(target, storage_root)], docker_runner=foreign_only_docker
+        )
+        self.assertEqual(removed, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no local Fullmag helper image", errors[0])
+
+        with self.assertRaises(storage.StorageError):
+            storage.purge_container_owned_dirs([(storage_root, storage_root)], docker_runner=foreign_only_docker)
+
+        link = storage_root / "runtimes" / "wt-link"
+        link.symlink_to(target)
+        with self.assertRaises(storage.StorageError):
+            storage.purge_container_owned_dirs([(link, storage_root)], docker_runner=foreign_only_docker)
+
+    def test_purge_container_owned_dirs_non_posix_returns_permission_error_without_docker(self):
+        storage_root = self.project / "storage"
+        # Include a colon on POSIX to prove non-POSIX paths (like C:\...) are not rejected by the Docker -v check.
+        dirname = "wt:non-posix" if os.name == "posix" else "wt-non-posix"
+        target = storage_root / "runtimes" / dirname
+        target.mkdir(parents=True)
+
+        def fail_if_called(args, timeout=120):
+            raise AssertionError(f"Docker should not run on non-POSIX: {args}")
+
+        with patch.object(storage, "_is_posix_host", return_value=False):
+            removed, errors = storage.purge_container_owned_dirs(
+                [(target, storage_root)], docker_runner=fail_if_called
+            )
+        self.assertEqual(removed, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("permission denied", errors[0].lower())
+
+        if os.name == "posix":
+            with self.assertRaisesRegex(storage.StorageError, "unsafe path"):
+                storage.purge_container_owned_dirs([(target, storage_root)], docker_runner=fail_if_called)
 
     @unittest.skipIf(os.name == "nt", "Linux mount contract")
     def test_wrong_ext4_image_is_rejected(self):

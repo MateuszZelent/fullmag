@@ -4,6 +4,7 @@ import {
   inspectTrajectory,
   listTrajectories,
   scanTrajectoryFolder,
+  type ControlRoomApiTargetLike,
   type RunScopedDatasetsQuery,
   type TrajectoryFolderScanRequest,
   type TrajectoryFolderScanResponse,
@@ -28,11 +29,13 @@ import type {
   StandaloneFileAnalysisSource,
 } from "./analysisContextTypes";
 import {
+  buildDerivedDatasetOwnerKey,
   derivedDatasetRegistry,
   type DerivedDatasetRegistry,
 } from "./derivedDatasetRegistry";
 
 export interface AnalysisSourceAdapterDeps {
+  readonly api?: ControlRoomApiTargetLike;
   readonly client?: TrajectoryPostprocessingClient;
   readonly clientOptions?: TrajectoryPostprocessingClientOptions;
   readonly derivedRegistry?: DerivedDatasetRegistry;
@@ -314,28 +317,58 @@ function summaryToDescriptor(
 
 function resolveCatalogFetcher(deps: AnalysisSourceAdapterDeps) {
   if (deps.fetchRunDatasets) return deps.fetchRunDatasets;
-  const target = deps.client ?? { sessionless: true, ...deps.clientOptions };
+  const target =
+    deps.client ?? {
+      ...(deps.api ? { api: deps.api } : {}),
+      sessionless: true,
+      ...deps.clientOptions,
+    };
   return (runId: string, query?: RunScopedDatasetsQuery, signal?: AbortSignal) =>
     fetchRunScopedDatasets(runId, query, target, { signal });
 }
 
 function resolveFolderScanner(deps: AnalysisSourceAdapterDeps) {
   if (deps.scanFolder) return deps.scanFolder;
-  const target = deps.client ?? { sessionless: true, ...deps.clientOptions };
+  const target =
+    deps.client ?? {
+      ...(deps.api ? { api: deps.api } : {}),
+      sessionless: true,
+      ...deps.clientOptions,
+    };
   return (request: TrajectoryFolderScanRequest, signal?: AbortSignal) =>
     scanTrajectoryFolder(request, target, { signal });
 }
 
 function resolveTrajectoryInspector(deps: AnalysisSourceAdapterDeps) {
   if (deps.inspectTrajectory) return deps.inspectTrajectory;
-  const target = deps.client ?? { sessionless: true, ...deps.clientOptions };
+  const target =
+    deps.client ?? {
+      ...(deps.api ? { api: deps.api } : {}),
+      sessionless: true,
+      ...deps.clientOptions,
+    };
   return (request: TrajectoryInspectRequest, signal?: AbortSignal) =>
     inspectTrajectory(request, target, { signal });
 }
 
-function resolveTrajectoryLister(deps: AnalysisSourceAdapterDeps) {
+function resolveTrajectoryLister(
+  deps: AnalysisSourceAdapterDeps,
+  sessionId?: string,
+) {
   if (deps.listSessionTrajectories) return deps.listSessionTrajectories;
-  const target = deps.client ?? deps.clientOptions;
+  const effectiveSessionId =
+    sessionId && sessionId.trim() && sessionId.trim() !== "current"
+      ? sessionId.trim()
+      : undefined;
+  const target =
+    deps.client ??
+    (deps.api || effectiveSessionId || deps.clientOptions
+      ? {
+          ...(deps.api ? { api: deps.api } : {}),
+          ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+          ...deps.clientOptions,
+        }
+      : undefined);
   return (signal?: AbortSignal) => listTrajectories(target, { signal });
 }
 
@@ -367,7 +400,7 @@ export class ActiveStudySourceAdapter
     }
 
     try {
-      const trajs = await resolveTrajectoryLister(this.deps)(signal);
+      const trajs = await resolveTrajectoryLister(this.deps, source.sessionId)(signal);
       for (const t of trajs.trajectories ?? []) {
         if (!trajectoryBelongsToActiveStudy(t, source)) continue;
         descriptors.push({
@@ -389,7 +422,15 @@ export class ActiveStudySourceAdapter
       // Optional trajectory listing failure must never block stage datasets.
     }
 
-    for (const derived of registry.listForSource(source.id)) {
+    for (const derived of registry.listForSource(
+      source.id,
+      buildDerivedDatasetOwnerKey({
+        api: this.deps.api,
+        apiBaseUrl: this.deps.clientOptions?.baseUrl,
+        sessionId: this.deps.clientOptions?.sessionId,
+        sessionScopeKey: this.deps.clientOptions?.sessionScopeKey,
+      }),
+    )) {
       descriptors.push(derivedToDescriptor(derived));
     }
 
@@ -468,7 +509,15 @@ export class SavedRunSourceAdapter implements AnalysisSourceAdapter<SavedRunAnal
       }
     }
 
-    for (const derived of registry.listForSource(source.id)) {
+    for (const derived of registry.listForSource(
+      source.id,
+      buildDerivedDatasetOwnerKey({
+        api: this.deps.api,
+        apiBaseUrl: this.deps.clientOptions?.baseUrl,
+        sessionId: this.deps.clientOptions?.sessionId,
+        sessionScopeKey: this.deps.clientOptions?.sessionScopeKey,
+      }),
+    )) {
       descriptors.push(derivedToDescriptor(derived));
     }
 
@@ -553,7 +602,15 @@ export class FolderBatchSourceAdapter
       });
     }
 
-    for (const derived of registry.listForSource(source.id)) {
+    for (const derived of registry.listForSource(
+      source.id,
+      buildDerivedDatasetOwnerKey({
+        api: this.deps.api,
+        apiBaseUrl: this.deps.clientOptions?.baseUrl,
+        sessionId: this.deps.clientOptions?.sessionId,
+        sessionScopeKey: this.deps.clientOptions?.sessionScopeKey,
+      }),
+    )) {
       descriptors.push(derivedToDescriptor(derived));
     }
 
@@ -641,7 +698,15 @@ export class StandaloneTrajectorySourceAdapter
       },
     });
 
-    for (const derived of registry.listForSource(source.id)) {
+    for (const derived of registry.listForSource(
+      source.id,
+      buildDerivedDatasetOwnerKey({
+        api: this.deps.api,
+        apiBaseUrl: this.deps.clientOptions?.baseUrl,
+        sessionId: this.deps.clientOptions?.sessionId,
+        sessionScopeKey: this.deps.clientOptions?.sessionScopeKey,
+      }),
+    )) {
       descriptors.push(derivedToDescriptor(derived));
     }
 
@@ -740,6 +805,68 @@ export function createAnalysisSourceAdapterRegistry(
     new FolderBatchSourceAdapter(deps) as AnalysisSourceAdapter<AnalysisSource>,
     new StandaloneTrajectorySourceAdapter(deps) as AnalysisSourceAdapter<AnalysisSource>,
   ]);
+}
+
+const apiScopedAdapterRegistries = new WeakMap<
+  ControlRoomApiTargetLike,
+  AnalysisSourceAdapterRegistry
+>();
+
+const apiAndDerivedScopedAdapterRegistries = new WeakMap<
+  ControlRoomApiTargetLike,
+  WeakMap<DerivedDatasetRegistry, AnalysisSourceAdapterRegistry>
+>();
+
+const derivedScopedAdapterRegistries = new WeakMap<
+  DerivedDatasetRegistry,
+  AnalysisSourceAdapterRegistry
+>();
+
+export function getAnalysisSourceAdapterRegistryForApi(
+  api?: ControlRoomApiTargetLike | null,
+  client?: TrajectoryPostprocessingClient,
+  derivedRegistry?: DerivedDatasetRegistry,
+): AnalysisSourceAdapterRegistry {
+  if (client) {
+    return createAnalysisSourceAdapterRegistry({
+      client,
+      ...(api ? { api } : {}),
+      ...(derivedRegistry ? { derivedRegistry } : {}),
+    });
+  }
+  if (!api) {
+    if (!derivedRegistry || derivedRegistry === derivedDatasetRegistry) {
+      return analysisSourceAdapterRegistry;
+    }
+    const existing = derivedScopedAdapterRegistries.get(derivedRegistry);
+    if (existing) {
+      return existing;
+    }
+    const created = createAnalysisSourceAdapterRegistry({ derivedRegistry });
+    derivedScopedAdapterRegistries.set(derivedRegistry, created);
+    return created;
+  }
+  if (derivedRegistry && derivedRegistry !== derivedDatasetRegistry) {
+    let byRegistry = apiAndDerivedScopedAdapterRegistries.get(api);
+    if (!byRegistry) {
+      byRegistry = new WeakMap<DerivedDatasetRegistry, AnalysisSourceAdapterRegistry>();
+      apiAndDerivedScopedAdapterRegistries.set(api, byRegistry);
+    }
+    const existing = byRegistry.get(derivedRegistry);
+    if (existing) {
+      return existing;
+    }
+    const created = createAnalysisSourceAdapterRegistry({ api, derivedRegistry });
+    byRegistry.set(derivedRegistry, created);
+    return created;
+  }
+  const existing = apiScopedAdapterRegistries.get(api);
+  if (existing) {
+    return existing;
+  }
+  const created = createAnalysisSourceAdapterRegistry({ api });
+  apiScopedAdapterRegistries.set(api, created);
+  return created;
 }
 
 export const analysisSourceAdapterRegistry = createAnalysisSourceAdapterRegistry();

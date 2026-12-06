@@ -1723,6 +1723,9 @@ mod tests {
             mtj_transport: None,
             mtj_circuit: None,
             tier2_spin_transport: None,
+            voronoi_realizations: Vec::new(),
+            temperature: None,
+            thermal_seed_config: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

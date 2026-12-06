@@ -1,12 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Camera, Magnet, Search } from "lucide-react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
-  analysisSourceAdapterRegistry,
+  getAnalysisSourceAdapterRegistryForApi,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisContextStore,
   type AnalyzeModulePanelProps,
 } from "@/kernel/analysis";
@@ -44,9 +46,17 @@ const BRANCH_PILLS: readonly { readonly id: HysteresisViewMode; readonly label: 
 ];
 
 export function HysteresisLeftPanel({
-  store = analysisContextStore,
+  store: explicitStore,
   viewStore: explicitViewStore,
 }: HysteresisLeftPanelProps) {
+  const store = useAnalysisContextStore(explicitStore);
+  const derivedRegistry = useDerivedDatasetRegistry();
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const adapterRegistry = useMemo(
+    () => getAnalysisSourceAdapterRegistryForApi(kernelApi, undefined, derivedRegistry),
+    [derivedRegistry, kernelApi],
+  );
   const viewStore = useActiveHysteresisViewStore(explicitViewStore);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
   const focus = useAnalysisContextSelector((s) => s.focus, { store });
@@ -78,7 +88,7 @@ export function HysteresisLeftPanel({
     }
     let cancelled = false;
     const controller = new AbortController();
-    void analysisSourceAdapterRegistry
+    void adapterRegistry
       .listDatasets(activeSource, controller.signal)
       .then((datasets) => {
         if (cancelled) return;
@@ -102,7 +112,7 @@ export function HysteresisLeftPanel({
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource, focus?.stageId, viewStore]);
+  }, [activeSource, adapterRegistry, focus?.stageId, viewStore]);
 
   const preferredStageId = useMemo(
     () => resolvePreferredStageIdForSource(settings, activeSource),
@@ -148,7 +158,7 @@ export function HysteresisLeftPanel({
   return (
     <aside
       aria-label="Hysteresis navigation"
-      className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--fm-bg-panel)] text-[var(--fm-text-primary)]"
+      className="flex h-full min-h-0 min-w-0 flex-col bg-transparent text-[var(--fm-text-primary)]"
     >
       <div className="grid min-w-0 gap-2 border-b border-[var(--fm-border-subtle)] p-2.5">
         <div className="flex min-w-0 items-center justify-between gap-2">

@@ -1086,7 +1086,9 @@ export function StageLiveTelemetryPanel({
   const parallel = stageModel.parallelExecution;
   const analyzeAction = buildStageLiveTelemetryAnalyzeAction(stageModel, {
     runId,
-    sessionId,
+    sessionId: sessionId ?? kernel?.api?.getActiveSessionId?.() ?? null,
+    sessionScopeKey: kernel?.api?.getSessionScopeKey?.() ?? null,
+    apiBaseUrl: kernel?.api?.getBaseUrl?.() ?? null,
     stageConfig,
   });
 
@@ -1104,6 +1106,7 @@ export function StageLiveTelemetryPanel({
     }
     void openAnalyzeForSource(analyzeAction.input, {
       analysisContext: kernel?.analysisContext,
+      api: kernel?.api,
       layout: kernel?.layout,
     });
   };

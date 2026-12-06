@@ -1,21 +1,24 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type JSX } from "react";
 import { Activity } from "lucide-react";
+
+import { KernelContext } from "@/kernel/KernelContext";
 
 import {
   analysisContextStore,
-  derivedDatasetRegistry,
   mapProductKindToDatasetKind,
   useAnalysisContextSelector,
+  useDerivedDatasetRegistry,
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
-import type { AntennaCouplingModeInput } from "@/shared/domain/analysis/spectroscopyFitting";
 import {
   fetchRunScopedDatasetItems,
   fetchRunScopedDatasets,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import { Badge } from "@/shared/ui/Badge";
+import { Button } from "@/shared/ui/Button";
 import { FieldFrequencyMapCard } from "./components/FieldFrequencyMapCard";
 import { FmrSusceptibilityCard } from "./components/FmrSusceptibilityCard";
 import { GilbertLinewidthCard } from "./components/GilbertLinewidthCard";
@@ -28,16 +31,31 @@ import {
 import { resonanceModuleStore, useResonanceSelector } from "./resonanceStore";
 
 function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
+  const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice);
+  const analyticOnlyNoticeMessage = useAnalysisContextSelector(
+    (s) => s.analyticOnlyNoticeMessage,
+  );
+  const nativeEigenModes = useResonanceSelector((s) => s.nativeEigenModes);
   const [registryRev, setRegistryRev] = useState(0);
-  const [nativeEigenModes, setNativeEigenModes] = useState<{
-    readonly sourceId: string | null;
-    readonly modes: readonly AntennaCouplingModeInput[];
-  }>({ sourceId: null, modes: [] });
 
-  useEffect(() => derivedDatasetRegistry.subscribe(() => setRegistryRev((n) => n + 1)), []);
+  useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
 
   const prevSourceIdRef = useRef<string | null>(activeSource?.id ?? null);
   useEffect(() => {
@@ -68,7 +86,8 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
     const controller = new AbortController();
     let alive = true;
 
-    void fetchRunScopedDatasets(runId, query, { sessionless: true }, { signal: controller.signal })
+    const clientTarget = { ...(kernelApi ? { api: kernelApi } : {}), sessionless: true };
+    void fetchRunScopedDatasets(runId, query, clientTarget, { signal: controller.signal })
       .then(async (catalog) => {
         if (!alive || controller.signal.aborted) return;
         const eigenDs = (catalog?.items ?? []).find(
@@ -77,30 +96,36 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
             ds.product_kind === "modal_eigen",
         );
         if (!eigenDs) {
-          setNativeEigenModes({ sourceId: pinnedSourceId, modes: [] });
+          resonanceModuleStore.patchState({
+            nativeEigenModes: { sourceId: pinnedSourceId, modes: [] },
+          });
           return;
         }
         const page = await fetchRunScopedDatasetItems(
           runId,
           eigenDs.dataset_id,
           { ...query, limit: 200 },
-          { sessionless: true },
+          clientTarget,
           { signal: controller.signal },
         );
         if (!alive || controller.signal.aborted) return;
         const parsed = extractAntennaModesFromEigenPayload({ modes: page?.items ?? [] });
-        setNativeEigenModes({ sourceId: pinnedSourceId, modes: parsed });
+        resonanceModuleStore.patchState({
+          nativeEigenModes: { sourceId: pinnedSourceId, modes: parsed },
+        });
       })
       .catch(() => {
         if (!alive || controller.signal.aborted) return;
-        setNativeEigenModes({ sourceId: pinnedSourceId, modes: [] });
+        resonanceModuleStore.patchState({
+          nativeEigenModes: { sourceId: pinnedSourceId, modes: [] },
+        });
       });
 
     return () => {
       alive = false;
       controller.abort();
     };
-  }, [activeSource]);
+  }, [activeSource, kernelApi]);
 
   const material = useResonanceSelector((s) => s.material);
   const antennaPreset = useResonanceSelector((s) => s.antennaPreset);
@@ -121,7 +146,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
       return resolveResonanceBundle({
         activeSource,
         activeDerivedDatasetId,
-        registry: derivedDatasetRegistry,
+        registry: derivedRegistry,
         material,
         analyticOverlayEnabled,
         antennaPreset,
@@ -130,18 +155,23 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         fitModel,
         fitChannel,
         cursorWindowGHz,
+        api: kernelApi,
+        sessionScopeKey: activeSessionScopeKey,
         ...(scopedNativeModes ? { simulatedModes: scopedNativeModes } : {}),
       });
     },
     [
       activeDerivedDatasetId,
+      activeSessionScopeKey,
       activeSource,
       analyticOverlayEnabled,
       antennaConfig,
       antennaPreset,
       cursorWindowGHz,
+      derivedRegistry,
       fitChannel,
       fitModel,
+      kernelApi,
       material,
       registryRev,
       scopedNativeModes,
@@ -161,11 +191,40 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         overscrollBehavior: "contain",
       }}
     >
+      {analyticOnlyNotice && analyticOnlyNoticeMessage && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "var(--fm-space-2)",
+            padding: "var(--fm-space-2) var(--fm-space-3)",
+            border: "1px solid var(--fm-warning)",
+            borderRadius: "var(--fm-radius-md)",
+            background: "var(--fm-bg-surface)",
+            fontSize: "var(--fm-font-size-xs)",
+            color: "var(--fm-warning-text)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)" }}>
+            <Badge variant="warning">ANALYTIC MODEL</Badge>
+            <span>{analyticOnlyNoticeMessage}</span>
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => analysisContextStore.setAnalyticOnlyNotice(false)}
+          >
+            Dismiss
+          </Button>
+        </div>
+      )}
       <FmrSusceptibilityCard bundle={bundle} />
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
           gap: "var(--fm-space-3)",
           minInlineSize: 0,
         }}
@@ -209,9 +268,10 @@ export const resonanceAnalysisPlugin: AnalyzeModulePlugin = {
       group: "analysis.resonance",
       category: "Analyze",
       scope: "workspace",
-      run: () => {
-        const next = !analysisContextStore.get().analyticOverlayEnabled;
-        analysisContextStore.setAnalyticOverlayEnabled(next);
+      run: (context) => {
+        const store = context.analysisContext ?? analysisContextStore;
+        const next = !store.get().analyticOverlayEnabled;
+        store.setAnalyticOverlayEnabled(next);
         return { status: "completed" };
       },
     },

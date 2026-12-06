@@ -5,12 +5,14 @@ import type { PhasorConvention } from "@/shared/domain/analysis/phasorConvention
 import {
   downloadExport3DResult,
   export3DModel,
+  resolveBoundsFromTargets,
   sanitizeExportFilenameStem,
   summarizeExport3DCapabilities,
   type Export3DColorMode,
   type Export3DComplexRepresentation,
   type Export3DFieldInput,
   type Export3DFormat,
+  type Export3DPlotAnnotations,
   type Export3DResult,
   type Export3DScalarPalette,
   type Export3DScalarRange,
@@ -43,6 +45,8 @@ export interface SpatialMode3DExportRequest {
   readonly filename: string;
   readonly includeVectors: boolean;
   readonly includeWireframe: boolean;
+  readonly includeAxesAndHud?: boolean;
+  readonly labelTheme?: "light" | "dark";
   readonly animate: boolean;
   readonly signal?: AbortSignal;
 }
@@ -301,6 +305,56 @@ export async function buildSpatialMode3DExportResult(
     request.format !== "vtu" &&
     caps.supportedAnimationModes.includes("phase_cycle");
 
+  let plotAnnotations: Export3DPlotAnnotations | null = null;
+  if (
+    request.includeAxesAndHud &&
+    (request.format === "glb" || request.format === "gltf")
+  ) {
+    const bounds = resolveBoundsFromTargets(targets);
+    if (bounds) {
+      const maxSpanM = Math.max(bounds.size[0], bounds.size[1], bounds.size[2], 1e-12);
+      const scaleToUnit = maxSpanM < 1e-6 ? 1e9 : maxSpanM < 1e-3 ? 1e6 : 1e3;
+      const lenUnit = maxSpanM < 1e-6 ? "nm" : maxSpanM < 1e-3 ? "μm" : "mm";
+      const freqHz = input.fieldRef?.frequencyHz ?? input.data.frequencyHz ?? null;
+      const subtitleParts = [
+        `${input.quantityId}${input.canonicalUnit ? ` (${input.canonicalUnit})` : ""}`,
+        ...(freqHz != null && Number.isFinite(freqHz)
+          ? [`f = ${(freqHz * 1e-9).toFixed(2)} GHz`]
+          : []),
+      ];
+      plotAnnotations = {
+        boxMin: bounds.min,
+        boxMax: bounds.max,
+        xAxis: {
+          label: `x (${lenUnit})`,
+          domainRange: [bounds.min[0] * scaleToUnit, bounds.max[0] * scaleToUnit],
+        },
+        yAxis: {
+          label: `y (${lenUnit})`,
+          domainRange: [bounds.min[1] * scaleToUnit, bounds.max[1] * scaleToUnit],
+        },
+        zAxis: {
+          label: `z (${lenUnit})`,
+          domainRange: [bounds.min[2] * scaleToUnit, bounds.max[2] * scaleToUnit],
+        },
+        ...(input.explicitRange
+          ? {
+              colorbar: {
+                title: input.quantityId,
+                min: input.explicitRange[0],
+                max: input.explicitRange[1],
+                unit: input.canonicalUnit,
+                palette: resolveSpatialExportPalette(input.colormap),
+              },
+            }
+          : {}),
+        headerTitle: input.fieldRef?.label ?? input.data.label ?? input.quantityId,
+        headerSubtitle: subtitleParts.join(" · "),
+        labelTheme: request.labelTheme ?? "light",
+      };
+    }
+  }
+
   return export3DModel({
     targets,
     options: {
@@ -311,6 +365,7 @@ export async function buildSpatialMode3DExportResult(
       includeWireframe: request.includeWireframe,
       includeVectors: request.includeVectors && caps.supportsVectors,
       vtkIncludeVectorData: request.includeVectors && caps.supportsVectors,
+      plotAnnotations,
       colorMode: resolveSpatialExportColorMode(
         input.component,
         input.colormap,

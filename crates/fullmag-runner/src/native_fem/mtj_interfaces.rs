@@ -74,7 +74,7 @@ fn tet_volume_abs(nodes: &[[f64; 3]], tet: [u32; 4]) -> Result<f64, RunError> {
     Ok((ab[0] * cross[0] + ab[1] * cross[1] + ab[2] * cross[2]).abs() / 6.0)
 }
 
-fn prism6_nodal_lumped_volumes(
+pub(super) fn prism6_nodal_lumped_volumes(
     nodes: &[[f64; 3]],
     elem_nodes: &[u32],
 ) -> Result<[f64; 6], RunError> {

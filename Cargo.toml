@@ -15,6 +15,7 @@ members = [
   "crates/fullmag-fem-sys",
   "crates/fullmag-ir",
   "crates/fullmag-plan",
+  "crates/fullmag-postprocess-sys",
   "crates/fullmag-py-core",
   "crates/fullmag-quantities",
   "crates/fullmag-runner",

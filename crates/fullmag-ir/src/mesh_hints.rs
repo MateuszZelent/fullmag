@@ -295,6 +295,12 @@ pub struct FdmMultilayerPlanIR {
     pub mtj_circuit: Option<crate::mtj::ResolvedFdmExternalCircuitIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier2_spin_transport: Option<crate::ResolvedSpinTransportPlanIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voronoi_realizations: Vec<crate::VoronoiRealizationProvenanceIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_seed_config: Option<crate::ThermalSeedConfig>,
     pub planner_summary: FdmMultilayerSummaryIR,
 }
 
@@ -639,6 +645,12 @@ struct FdmMultilayerPlanWireIR {
     mtj_circuit: Option<crate::mtj::ResolvedFdmExternalCircuitIR>,
     #[serde(default)]
     tier2_spin_transport: Option<crate::ResolvedSpinTransportPlanIR>,
+    #[serde(default)]
+    voronoi_realizations: Vec<crate::VoronoiRealizationProvenanceIR>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    thermal_seed_config: Option<crate::ThermalSeedConfig>,
     planner_summary: FdmMultilayerSummaryIR,
 }
 
@@ -862,6 +874,9 @@ impl<'de> Deserialize<'de> for FdmMultilayerPlanIR {
             mtj_transport: wire.mtj_transport,
             mtj_circuit: wire.mtj_circuit,
             tier2_spin_transport: wire.tier2_spin_transport,
+            voronoi_realizations: wire.voronoi_realizations,
+            temperature: wire.temperature,
+            thermal_seed_config: wire.thermal_seed_config,
             planner_summary: wire.planner_summary,
         };
         plan.validate()
@@ -1483,6 +1498,9 @@ mod multilayer_contract_tests {
             mtj_transport: None,
             mtj_circuit: None,
             tier2_spin_transport: None,
+            voronoi_realizations: Vec::new(),
+            temperature: None,
+            thermal_seed_config: None,
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

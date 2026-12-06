@@ -1057,6 +1057,12 @@ pub(crate) const SINGLE_LAYER_BB_OP_TRIAL: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER_B
 #[cfg(feature = "cuda")]
 pub(crate) const SINGLE_LAYER_BB_OP_RESTORE: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER_BB_OP_RESTORE;
 #[cfg(feature = "cuda")]
+pub(crate) const SINGLE_LAYER_BB_OP_NCG_RESET: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_RESET;
+#[cfg(feature = "cuda")]
+pub(crate) const SINGLE_LAYER_BB_OP_NCG_TRIAL: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_TRIAL;
+#[cfg(feature = "cuda")]
+pub(crate) const SINGLE_LAYER_BB_OP_NCG_UPDATE: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE;
+#[cfg(feature = "cuda")]
 pub(crate) const SINGLE_LAYER_BB_SCALAR_COUNT: usize =
     ffi::FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR_COUNT_V1 as usize;
 
@@ -1085,6 +1091,7 @@ pub(crate) struct NativeFdmBackend {
     rotated_dmi_only: bool,
     centered_aligned_multilayer: bool,
     has_elastodynamics: bool,
+    resolved_thermal_seed: Option<u64>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1291,7 +1298,55 @@ pub(crate) struct NativeFdmPreviewSnapshot {
 unsafe impl Send for NativeFdmPreviewSnapshot {}
 
 #[cfg(feature = "cuda")]
+fn splitmix64_cuda_thermal(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+#[cfg(feature = "cuda")]
+fn resolve_cuda_multilayer_thermal_seed(
+    temperature: Option<f64>,
+    seed_config: Option<&fullmag_ir::ThermalSeedConfig>,
+) -> Result<Option<u64>, RunError> {
+    let Some(temp) = temperature else {
+        return Ok(None);
+    };
+    if !temp.is_finite() || temp < 0.0 {
+        return Err(RunError {
+            message: format!("invalid multilayer CUDA thermal temperature {temp}"),
+        });
+    }
+    if temp <= 0.0 {
+        return Ok(None);
+    }
+    let seed = match seed_config.map(|cfg| (cfg.policy, cfg.seed)) {
+        Some((fullmag_ir::SeedPolicy::Fixed, Some(seed))) if seed > 0 => seed,
+        Some((fullmag_ir::SeedPolicy::Fixed, _)) => {
+            return Err(RunError {
+                message: "multilayer CUDA thermal Fixed seed policy requires positive seed > 0"
+                    .to_string(),
+            });
+        }
+        Some((fullmag_ir::SeedPolicy::SystemEntropy, _)) | None => {
+            let raw = uuid::Uuid::new_v4().as_u128();
+            let mixed = splitmix64_cuda_thermal((raw as u64) ^ ((raw >> 64) as u64));
+            if mixed == 0 {
+                0x9E3779B97F4A7C15
+            } else {
+                mixed
+            }
+        }
+    };
+    Ok(Some(seed))
+}
+
+#[cfg(feature = "cuda")]
 impl NativeFdmBackend {
+    pub(crate) fn resolved_thermal_seed(&self) -> Option<u64> {
+        self.resolved_thermal_seed
+    }
+
     unsafe extern "C" fn poll_atomic_interrupt_flag(user_data: *mut c_void) -> i32 {
         let flag = user_data.cast::<AtomicBool>();
         if flag.is_null() {
@@ -1309,22 +1364,55 @@ impl NativeFdmBackend {
         if let Some(message) = fullmag_plan::fdm_multilayer_cuda_aligned_embedding_error(plan) {
             return Err(RunError { message });
         }
+        let thermal_active = match plan.temperature {
+            Some(temp) => {
+                if !temp.is_finite() || temp < 0.0 {
+                    return Err(RunError {
+                        message: format!("invalid multilayer CUDA thermal temperature {temp}"),
+                    });
+                }
+                temp > 0.0
+            }
+            None => false,
+        };
+        if thermal_active {
+            if plan.precision != fullmag_ir::ExecutionPrecision::Double {
+                return Err(RunError {
+                    message: "fdm_cuda_multilayer_thermal_fp32_unqualified: multilayer CUDA thermal noise requires FP64 (Double) precision".to_string(),
+                });
+            }
+            if plan.integrator != fullmag_ir::IntegratorChoice::Heun
+                || plan.relaxation.is_some()
+            {
+                return Err(RunError {
+                    message: format!(
+                        "fdm_cuda_multilayer_thermal_integrator_unqualified: multilayer CUDA thermal noise requires dynamic fixed-step Heun, got {:?}",
+                        plan.integrator
+                    ),
+                });
+            }
+        }
+        let resolved_thermal_seed = resolve_cuda_multilayer_thermal_seed(
+            plan.temperature,
+            plan.thermal_seed_config.as_ref(),
+        )?;
         let centered_aligned_multilayer = plan.enable_demag
             && plan.layers.iter().any(|l| l.transfer_kind == "push_pull");
         validate_multilayer_grid_budget(
             plan,
             fullmag_fdm_demag::KernelAdmissionModel::CudaAbiV2PairPayload,
         )?;
-        for layer in &plan.layers {
-            if layer.material.ms_field.is_some()
-                || layer.material.a_field.is_some()
-                || layer.material.alpha_field.is_some()
-            {
-                return Err(RunError {
-                    message: "FDM CUDA native does not yet support cellwise material fields (Ms/Aex/alpha); use FDM CPU reference or disable region material overrides".to_string(),
-                });
-            }
+        if plan
+            .layers
+            .iter()
+            .any(fullmag_plan::fdm_layer_has_spatial_material_fields)
+            && plan.precision != fullmag_ir::ExecutionPrecision::Double
+        {
+            return Err(RunError {
+                message: "fdm_cuda_multilayer_material_field_unqualified: spatial material fields on native CUDA require Double (FP64) precision".to_string(),
+            });
         }
+
         let precision = match plan.precision {
             fullmag_ir::ExecutionPrecision::Single => {
                 ffi::fullmag_fdm_precision::FULLMAG_FDM_PRECISION_SINGLE
@@ -1406,6 +1494,9 @@ impl NativeFdmBackend {
                     },
                     has_uniaxial_anisotropy: if layer.material.uniaxial_anisotropy_ku1.is_some()
                         || layer.material.uniaxial_anisotropy_ku2.is_some()
+                        || layer.material.ku1_field.is_some()
+                        || layer.material.ku2_field.is_some()
+                        || layer.material.anisotropy_axis_field.is_some()
                     {
                         1
                     } else {
@@ -1594,6 +1685,143 @@ impl NativeFdmBackend {
                         "CUDA FDM multilayer failed to configure XY periodicity".to_string()
                     } else {
                         CStr::from_ptr(error).to_string_lossy().into_owned()
+                    }
+                };
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError { message });
+            }
+        }
+
+        let spatial_layers = plan
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| fullmag_plan::fdm_layer_has_spatial_material_fields(layer))
+            .collect::<Vec<_>>();
+        if !spatial_layers.is_empty() {
+            if plan.precision != fullmag_ir::ExecutionPrecision::Double {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError {
+                    message: "fdm_cuda_multilayer_material_field_unqualified: spatial material fields on native CUDA require Double (FP64) precision".to_string(),
+                });
+            }
+            let capabilities = unsafe { ffi::fullmag_fdm_capability_bits_v1() };
+            if (capabilities & ffi::FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1) == 0 {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError {
+                    message: "UnsupportedCapability(\"fdm_cuda_spatial_material_fields_unavailable\"): native CUDA FDM library does not advertise FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1".to_string(),
+                });
+            }
+            let mut axis_storage: Vec<Option<Vec<f64>>> = Vec::with_capacity(spatial_layers.len());
+            for &(_, layer) in &spatial_layers {
+                let expected = (layer.native_grid[0] as usize)
+                    .saturating_mul(layer.native_grid[1] as usize)
+                    .saturating_mul(layer.native_grid[2] as usize);
+                let len_bad = layer.material.ms_field.as_ref().is_some_and(|v| v.len() != expected)
+                    || layer.material.a_field.as_ref().is_some_and(|v| v.len() != expected)
+                    || layer.material.alpha_field.as_ref().is_some_and(|v| v.len() != expected)
+                    || layer.material.ku1_field.as_ref().is_some_and(|v| v.len() != expected)
+                    || layer.material.ku2_field.as_ref().is_some_and(|v| v.len() != expected)
+                    || layer.material.anisotropy_axis_field.as_ref().is_some_and(|v| v.len() != expected)
+                    || layer.material.exchange_face_x_plus.as_ref().is_some_and(|v| v.len() != expected)
+                    || layer.material.exchange_face_y_plus.as_ref().is_some_and(|v| v.len() != expected)
+                    || layer.material.exchange_face_z_plus.as_ref().is_some_and(|v| v.len() != expected);
+                let has_xp = layer.material.exchange_face_x_plus.is_some();
+                let has_yp = layer.material.exchange_face_y_plus.is_some();
+                let has_zp = layer.material.exchange_face_z_plus.is_some();
+                if len_bad || ((has_xp || has_yp || has_zp) && !(has_xp && has_yp && has_zp)) {
+                    unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                    return Err(RunError {
+                        message: format!(
+                            "multilayer layer '{}' spatial material fields have mismatched length or partial exchange faces",
+                            layer.layer_id
+                        ),
+                    });
+                }
+                axis_storage.push(layer.material.anisotropy_axis_field.as_ref().map(|axes| {
+                    axes.iter().flat_map(|axis| axis.iter().copied()).collect()
+                }));
+            }
+            let entries = spatial_layers
+                .iter()
+                .zip(&axis_storage)
+                .map(|(&(layer_index, layer), axis_flat)| {
+                    let expected = (layer.native_grid[0] as u64)
+                        * (layer.native_grid[1] as u64)
+                        * (layer.native_grid[2] as u64);
+                    ffi::fullmag_fdm_layer_spatial_material_v1 {
+                        layer_index: layer_index as u32,
+                        reserved0: 0,
+                        cell_count: expected,
+                        ms_field: layer
+                            .material
+                            .ms_field
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
+                        a_field: layer
+                            .material
+                            .a_field
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
+                        alpha_field: layer
+                            .material
+                            .alpha_field
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
+                        ku1_field: layer
+                            .material
+                            .ku1_field
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
+                        ku2_field: layer
+                            .material
+                            .ku2_field
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
+                        anisotropy_axis_xyz: axis_flat
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
+                        exchange_face_x_plus: layer
+                            .material
+                            .exchange_face_x_plus
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
+                        exchange_face_y_plus: layer
+                            .material
+                            .exchange_face_y_plus
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
+                        exchange_face_z_plus: layer
+                            .material
+                            .exchange_face_z_plus
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let descriptor = ffi::fullmag_fdm_multilayer_spatial_material_fields_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1,
+                struct_size: std::mem::size_of::<
+                    ffi::fullmag_fdm_multilayer_spatial_material_fields_desc_v1,
+                >() as u32,
+                layers: entries.as_ptr(),
+                entry_count: entries.len() as u32,
+                reserved0: 0,
+            };
+            let status = unsafe {
+                ffi::fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
+                    handle,
+                    &descriptor,
+                )
+            };
+            if status != ffi::FULLMAG_FDM_OK {
+                let message = unsafe {
+                    let err = ffi::fullmag_fdm_backend_last_error(handle);
+                    if err.is_null() {
+                        "failed to upload multilayer spatial material fields to CUDA FDM backend"
+                            .to_string()
+                    } else {
+                        CStr::from_ptr(err).to_string_lossy().into_owned()
                     }
                 };
                 unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
@@ -1958,6 +2186,35 @@ impl NativeFdmBackend {
         } else {
             None
         };
+        if let (Some(temp), Some(seed)) =
+            (plan.temperature.filter(|t| *t > 0.0), resolved_thermal_seed)
+        {
+            let descriptor = ffi::fullmag_fdm_multilayer_thermal_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_multilayer_thermal_desc_v1>()
+                    as u32,
+                temperature: temp,
+                thermal_seed: seed,
+                flags: 0,
+                reserved0: 0,
+            };
+            let status = unsafe {
+                ffi::fullmag_fdm_backend_set_multilayer_thermal_v1(handle, &descriptor)
+            };
+            if status != ffi::FULLMAG_FDM_OK {
+                let message = unsafe {
+                    let err = ffi::fullmag_fdm_backend_last_error(handle);
+                    if err.is_null() {
+                        "failed to configure multilayer thermal noise on CUDA FDM backend"
+                            .to_string()
+                    } else {
+                        CStr::from_ptr(err).to_string_lossy().into_owned()
+                    }
+                };
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError { message });
+            }
+        }
         let mut has_elastodynamics = false;
         if let Some(elasto) = plan.elastodynamics.as_ref() {
             if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
@@ -1991,6 +2248,7 @@ impl NativeFdmBackend {
                 && plan.bulk_dmi.is_none(),
             centered_aligned_multilayer,
             has_elastodynamics,
+            resolved_thermal_seed,
         })
     }
 
@@ -2121,6 +2379,52 @@ impl NativeFdmBackend {
             damping: plan.material.damping,
             gyromagnetic_ratio: plan.gyromagnetic_ratio,
         };
+
+        let cell_count = plan.initial_magnetization.len();
+        if (plan.material.ku1_field.is_some()
+            || plan.material.ku2_field.is_some()
+            || plan.material.anisotropy_axis_field.is_some())
+            && plan.precision != fullmag_ir::ExecutionPrecision::Double
+        {
+            return Err(RunError {
+                message: "fdm_cuda_heterogeneous_material_unsupported:spatial_material_requires_fp64: single-grid CUDA spatial anisotropy requires Double (FP64) precision".to_string(),
+            });
+        }
+        if plan
+            .material
+            .ku1_field
+            .as_ref()
+            .is_some_and(|v| v.len() != cell_count)
+            || plan
+                .material
+                .ku2_field
+                .as_ref()
+                .is_some_and(|v| v.len() != cell_count)
+            || plan
+                .material
+                .anisotropy_axis_field
+                .as_ref()
+                .is_some_and(|v| v.len() != cell_count)
+        {
+            return Err(RunError {
+                message: "single-grid spatial anisotropy field length disagrees with cell count"
+                    .to_string(),
+            });
+        }
+        let anisotropy_axis_flat: Option<Vec<f64>> =
+            plan.material.anisotropy_axis_field.as_ref().map(|axes| {
+                axes.iter()
+                    .flat_map(|axis| axis.iter().copied())
+                    .collect()
+            });
+        if anisotropy_axis_flat.is_some() {
+            let capabilities = unsafe { ffi::fullmag_fdm_capability_bits_v1() };
+            if (capabilities & ffi::FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1) == 0 {
+                return Err(RunError {
+                    message: "UnsupportedCapability(\"fdm_cuda_spatial_material_fields_unavailable\"): native CUDA FDM library does not advertise FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1".to_string(),
+                });
+            }
+        }
 
         let precision = match plan.precision {
             fullmag_ir::ExecutionPrecision::Single => {
@@ -2348,6 +2652,9 @@ impl NativeFdmBackend {
 
             has_uniaxial_anisotropy: if plan.material.uniaxial_anisotropy_ku1.is_some()
                 || plan.material.uniaxial_anisotropy_ku2.is_some()
+                || plan.material.ku1_field.is_some()
+                || plan.material.ku2_field.is_some()
+                || plan.material.anisotropy_axis_field.is_some()
             {
                 1
             } else {
@@ -2357,8 +2664,16 @@ impl NativeFdmBackend {
             uniaxial_anisotropy_k2: plan.material.uniaxial_anisotropy_ku2.unwrap_or(0.0),
             anisotropy_axis: plan.material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]),
 
-            ku1_field: std::ptr::null(),
-            ku2_field: std::ptr::null(),
+            ku1_field: plan
+                .material
+                .ku1_field
+                .as_ref()
+                .map_or(std::ptr::null(), |values| values.as_ptr()),
+            ku2_field: plan
+                .material
+                .ku2_field
+                .as_ref()
+                .map_or(std::ptr::null(), |values| values.as_ptr()),
 
             has_cubic_anisotropy: if plan.material.cubic_anisotropy_kc1.is_some()
                 || plan.material.cubic_anisotropy_kc2.is_some()
@@ -2641,6 +2956,33 @@ impl NativeFdmBackend {
             return Err(RunError { message });
         }
 
+        if let Some(axis_flat) = anisotropy_axis_flat.as_ref() {
+            let descriptor = ffi::fullmag_fdm_spatial_material_fields_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_spatial_material_fields_desc_v1>(
+                ) as u32,
+                anisotropy_axis_xyz: axis_flat.as_ptr(),
+                anisotropy_axis_len: axis_flat.len() as u64,
+                reserved0: 0,
+            };
+            let status = unsafe {
+                ffi::fullmag_fdm_backend_set_spatial_material_fields_v1(handle, &descriptor)
+            };
+            if status != ffi::FULLMAG_FDM_OK {
+                let message = unsafe {
+                    let err = ffi::fullmag_fdm_backend_last_error(handle);
+                    if err.is_null() {
+                        "failed to upload single-grid spatial anisotropy axes to CUDA FDM backend"
+                            .to_string()
+                    } else {
+                        CStr::from_ptr(err).to_string_lossy().into_owned()
+                    }
+                };
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError { message });
+            }
+        }
+
         if let Some(field) = static_external_field_flat.as_ref() {
             let marked = unsafe {
                 ffi::fullmag_fdm_backend_set_static_external_field_f64(
@@ -2756,6 +3098,7 @@ impl NativeFdmBackend {
                 && plan.bulk_dmi.is_none(),
             centered_aligned_multilayer: false,
             has_elastodynamics,
+            resolved_thermal_seed: None,
         })
     }
 
@@ -2921,6 +3264,7 @@ impl NativeFdmBackend {
             rotated_dmi_only: false,
             centered_aligned_multilayer: false,
             has_elastodynamics: true,
+            resolved_thermal_seed: None,
         })
     }
 
@@ -5423,6 +5767,7 @@ mod tests {
             rotated_dmi_only: false,
             centered_aligned_multilayer: false,
             has_elastodynamics: false,
+            resolved_thermal_seed: None,
         };
         let request = LivePreviewRequest {
             quantity: "frozen_spins".to_string(),
@@ -5631,15 +5976,13 @@ mod tests {
     }
 
     #[test]
-    fn cuda_rejects_heterogeneous_material_with_thermal_noise() {
+    fn cuda_accepts_heterogeneous_material_with_thermal_noise() {
         let mut plan = make_relaxation_precession_test_plan();
         plan.material.ms_field = Some(vec![7.5e5; plan.initial_magnetization.len()]);
+        plan.material.alpha_field = Some(vec![0.05; plan.initial_magnetization.len()]);
         plan.temperature = Some(300.0);
-        let error = ensure_cuda_heterogeneous_material_supported(&plan)
-        .expect_err("thermal noise does not yet combine with cellwise Ms on CUDA");
-        assert!(error
-            .message
-            .contains("fdm_cuda_heterogeneous_material_unsupported:thermal"));
+        ensure_cuda_heterogeneous_material_supported(&plan)
+            .expect("single-grid CUDA supports heterogeneous Ms/alpha with thermal noise");
     }
 
     #[test]

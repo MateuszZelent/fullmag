@@ -345,15 +345,22 @@ def admit_migrated_ledger(control, operation, daemon_id_sha256, *, fresh_generat
             "Previous group development attempt is not pinned")
     predecessor = control.read("development/attempts/" + attempt + "/group-ledger.json", optional=True)
     if predecessor is None:
-        if (getattr(control, "namespace", "") != ""
-                and control.read("development/verified.json", optional=True) is None
-                and previous.get("state") == "failed-confirmed"
-                and previous.get("private_group_storage") == "group-volume-v1"
-                and previous.get("group_ledger_relocation") is None
-                and previous.get("backend_container") is None
-                and previous.get("frontend_container") is None
-                and control.read("group-ledger-relocation/current.json", optional=True) is None):
-            return
+        pre_ledger_failed = (
+            fresh_generation is None
+            and control.read("development/verified.json", optional=True) is None
+            and previous.get("state") == "failed-confirmed"
+            and previous.get("private_group_storage") == "group-volume-v1"
+            and previous.get("group_ledger_relocation") is None
+            and previous.get("backend_container") is None
+            and previous.get("frontend_container") is None
+            and control.read("group-ledger-relocation/current.json", optional=True) is None
+            and control.read("group-ledger-generation.json", optional=True) is None
+        )
+        if pre_ledger_failed:
+            if getattr(control, "namespace", "") != "":
+                return
+            if _verify_uninitialized_root_private_history(control, operation, previous):
+                return
         require(previous.get("ledger_profile") != "group-ledger-v1", "Previous group ledger record is missing")
         return
     require(isinstance(predecessor, dict) and predecessor.get("schema") == "fullmag.docker-group-ledger.v1"
@@ -499,6 +506,123 @@ else:
    finally:os.close(fd)
  print('{"state":"'+('claimed' if mode=='commit' else 'empty')+'"}')
 """
+
+
+_UNINITIALIZED_ROOT_RETRY_SCRIPT = r"""
+shopt -s dotglob nullglob
+current_attempt="$1"
+root="/control"
+test ! -L "$root" && test -d "$root" && test "$(readlink -f "$root")" = "$root"
+for rel in development/verified.json group-ledger-relocation group-ledger-generation.json group-ledger-first-admission; do
+  test ! -L "$root/$rel" && test ! -e "$root/$rel"
+done
+if test -L "$root/private" || test -e "$root/private"; then
+  test ! -L "$root/private" && test -d "$root/private" && test "$(readlink -f "$root/private")" = "$root/private"
+  if test -L "$root/private/ledger" || test -e "$root/private/ledger"; then
+    test ! -L "$root/private/ledger" && test -d "$root/private/ledger" && test "$(readlink -f "$root/private/ledger")" = "$root/private/ledger"
+    children=("$root/private/ledger"/*)
+    if test "${#children[@]}" -gt 0; then
+      test "${#children[@]}" -eq 1
+      leaf="${children[0]}"
+      test "${leaf##*/}" = "ledger"
+      test ! -L "$leaf" && test -d "$leaf" && test "$(readlink -f "$leaf")" = "$leaf"
+      leaf_children=("$leaf"/*)
+      test "${#leaf_children[@]}" -eq 0
+    fi
+  fi
+fi
+test ! -L "$root/development" && test -d "$root/development" && test "$(readlink -f "$root/development")" = "$root/development"
+attempts="$root/development/attempts"
+test ! -L "$attempts" && test -d "$attempts" && test "$(readlink -f "$attempts")" = "$attempts"
+entries=("$attempts"/*)
+test "${#entries[@]}" -le 128
+for entry in "${entries[@]}"; do
+  name="${entry##*/}"
+  [[ "$name" =~ ^[0-9a-f]{32}$ ]]
+  test ! -L "$entry" && test -d "$entry" && test "$(readlink -f "$entry")" = "$entry"
+  for forbidden in group-ledger.json host-ledger.json compose.json; do
+    test ! -L "$entry/$forbidden" && test ! -e "$entry/$forbidden"
+  done
+  if test "$name" = "$current_attempt"; then
+    continue
+  fi
+  term="$entry/terminal.json"
+  test ! -L "$term" && test -f "$term" && test "$(stat -c %h "$term")" = "1"
+  size="$(stat -c %s "$term")"
+  test "$size" -gt 0 && test "$size" -le 262144
+  encoded="$(head -c 262145 "$term" | base64 | tr -d '\r\n')"
+  printf '%s %s\n' "$name" "$encoded"
+done
+"""
+
+
+def _verify_uninitialized_root_private_history(control, operation, previous):
+    from docker_dev_host import docker_argv
+    helper = _fresh_operation(control, operation)
+    current_attempt = operation["receipt"]["attempt"]
+    previous_attempt = previous["attempt"]
+    for attempt_id in (current_attempt, previous_attempt):
+        require(
+            isinstance(attempt_id, str) and re.fullmatch(r"[0-9a-f]{32}", attempt_id) is not None,
+            "Previous group ledger record is missing (invalid attempt identifier)",
+        )
+    result = bounded_capture(
+        docker_argv(
+            "exec", "--user", "65532:65532", helper,
+            "/bin/bash", "-euo", "pipefail", "-c", _UNINITIALIZED_ROOT_RETRY_SCRIPT,
+            "--", current_attempt,
+        ),
+        data=b"", timeout=90, maximum=4 * 1024 * 1024,
+    )
+    if result.returncode != 0 or result.stderr.strip():
+        detail = (result.stderr if result.stderr.strip() else result.stdout).decode("utf-8", "replace")[-2048:].strip()
+        raise BuildControlError(
+            "Previous group ledger record is missing" + (f" ({detail})" if detail else ""))
+    try:
+        lines = result.stdout.decode("ascii").splitlines()
+    except Exception as error:
+        raise BuildControlError("Previous group ledger record is missing (non-ascii retry probe output)") from error
+    require(bool(lines), "Previous group ledger record is missing (no prior attempts returned)")
+    seen = set()
+    for line in lines:
+        parts = line.split(" ")
+        require(len(parts) == 2 and bool(parts[0]) and bool(parts[1]),
+                "Previous group ledger record is missing (malformed retry probe line)")
+        name, encoded = parts
+        require(
+            re.fullmatch(r"[0-9a-f]{32}", name) is not None
+            and name != current_attempt
+            and name not in seen,
+            "Previous group ledger record is missing (unexpected or duplicate attempt in retry probe)",
+        )
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+            require(0 < len(raw) <= 262144, "terminal payload out of bounds")
+            doc = json.loads(raw)
+        except Exception as error:
+            raise BuildControlError("Previous group ledger record is missing (invalid prior terminal json)") from error
+        require(
+            isinstance(doc, dict)
+            and doc.get("schema") == "fullmag.docker-build-operation.v1"
+            and doc.get("phase") == "development"
+            and doc.get("state") == "failed-confirmed"
+            and doc.get("attempt") == name
+            and doc.get("compose_project") == control.project
+            and doc.get("control_volume") == control.volume
+            and isinstance(doc.get("inputs"), dict)
+            and doc["inputs"].get("source_root") == control.identity["source_root"]
+            and doc.get("private_group_storage") == "group-volume-v1"
+            and doc.get("group_ledger_relocation") is None
+            and doc.get("backend_container") is None
+            and doc.get("frontend_container") is None,
+            "Previous group ledger record is missing (prior attempt failed pre-ledger invariants)",
+        )
+        seen.add(name)
+    require(len(seen) >= 1 and previous_attempt in seen,
+            "Previous group ledger record is missing (missing matching prior attempt)")
+    require(_fresh_operation(control, operation) == helper,
+            "Previous group ledger record is missing (operation lease or consumers changed)")
+    return True
 
 
 def _fresh_operation(control, operation):

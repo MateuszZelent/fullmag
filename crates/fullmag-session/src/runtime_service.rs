@@ -2881,6 +2881,30 @@ impl RuntimeServiceConfig {
         }) {
             bail!("service compute offers support only CPU/GPU");
         }
+        if self.host_execution.is_none() {
+            for offer in self
+                .compute_resources
+                .iter()
+                .filter(|r| r.kind == crate::FmsResourceKind::Gpu)
+            {
+                let Some((_, uuid)) = offer.resource_id.rsplit_once(".gpu.") else {
+                    bail!(
+                        "runtime service v1 GPU compute offer `{}` must use a `.gpu.<nvidia-uuid>` resource_id binding",
+                        offer.resource_id
+                    );
+                };
+                if uuid.is_empty()
+                    || !uuid
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+                {
+                    bail!(
+                        "runtime service v1 GPU compute offer `{}` contains an invalid NVIDIA UUID binding",
+                        offer.resource_id
+                    );
+                }
+            }
+        }
         let compute_ids = self
             .compute_resources
             .iter()
@@ -5508,6 +5532,31 @@ mod application_configuration_tests {
         assert_eq!(config.scheduler_concurrency("compute").unwrap(), 1);
         assert_eq!(config.scheduler_concurrency("preparation").unwrap(), 1);
         assert!(config.scheduler_concurrency("unknown").is_err());
+    }
+
+    #[test]
+    fn v1_gpu_offers_require_valid_nvidia_uuid_resource_id_at_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(directory.path()).unwrap();
+
+        let mut missing_uuid = config(&store);
+        missing_uuid.compute_resources[0].kind = FmsResourceKind::Gpu;
+        missing_uuid.compute_resources[0].resource_id = "docker-all.compute.gpu".into();
+        missing_uuid.compute_resources[0].budget.gpu_memory_bytes = 2048;
+        let err = missing_uuid
+            .validate()
+            .expect_err("v1 GPU offer without .gpu.<uuid> must fail validation at startup");
+        assert!(
+            err.to_string().contains(".gpu.<nvidia-uuid>"),
+            "unexpected error: {err:#}"
+        );
+
+        let mut valid_uuid = missing_uuid;
+        valid_uuid.compute_resources[0].resource_id =
+            format!("docker-all.compute.gpu.{GPU_A}");
+        valid_uuid
+            .validate()
+            .expect("v1 GPU offer with valid .gpu.<uuid> must pass startup validation");
     }
 
     #[test]

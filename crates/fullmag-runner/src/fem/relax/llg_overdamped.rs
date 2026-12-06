@@ -179,6 +179,47 @@ pub(crate) fn execute_llg_overdamped(
     until_seconds: f64,
     time_event_schedule_s: &[f64],
     node_count: usize,
+    dt: f64,
+    dt_is_fixed: bool,
+    current_stats: StepStats,
+    live: Option<&mut LiveStepConsumer<'_>>,
+    artifacts: &mut ArtifactRecorder,
+    steps: &mut Vec<StepStats>,
+    energy_plateau: &mut RelaxationEnergyPlateauWindow,
+    field_schedules: &mut [OutputSchedule],
+    last_preview_revision: Option<u64>,
+) -> Result<LlgOverdampedExecution, RunError> {
+    execute_llg_overdamped_with_vortex(
+        backend,
+        engine,
+        plan,
+        fem_mesh_generation_id,
+        until_seconds,
+        time_event_schedule_s,
+        node_count,
+        dt,
+        dt_is_fixed,
+        current_stats,
+        live,
+        artifacts,
+        steps,
+        energy_plateau,
+        field_schedules,
+        last_preview_revision,
+        None,
+    )
+}
+
+#[cfg(feature = "fem-native")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_llg_overdamped_with_vortex(
+    backend: &mut NativeFemBackend,
+    engine: FemEngine,
+    plan: &FemPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    until_seconds: f64,
+    time_event_schedule_s: &[f64],
+    node_count: usize,
     mut dt: f64,
     dt_is_fixed: bool,
     mut current_stats: StepStats,
@@ -188,6 +229,7 @@ pub(crate) fn execute_llg_overdamped(
     energy_plateau: &mut RelaxationEnergyPlateauWindow,
     field_schedules: &mut [OutputSchedule],
     mut last_preview_revision: Option<u64>,
+    vortex_during_run: Option<&crate::native_fem::mtj_transport::NativeFemVortexTrackerContext>,
 ) -> Result<LlgOverdampedExecution, RunError> {
     let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
     let mut latest_stats: Option<StepStats> = None;
@@ -680,6 +722,9 @@ pub(crate) fn execute_llg_overdamped(
             apply_artifact_enqueue_metrics(&mut stats, metrics);
         }
         advance_due_schedules(field_schedules, stats.time);
+        if let Some(tracker) = vortex_during_run {
+            stats.vortex_core = backend.evaluate_vortex_core(plan, tracker)?;
+        }
 
         let artifact_metrics = artifacts.record_scalar(&stats)?;
         apply_artifact_enqueue_metrics(&mut stats, artifact_metrics);

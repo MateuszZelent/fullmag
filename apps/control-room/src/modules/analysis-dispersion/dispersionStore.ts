@@ -27,6 +27,13 @@ export interface DispersionModuleState {
   readonly uiRegime: DispersionUiRegime;
   readonly material: DispersionMaterialConfig;
   readonly showPssw: boolean;
+  readonly showKittelFmr: boolean;
+  readonly showBvReference: boolean;
+  readonly showTransverseSubbands: boolean;
+  readonly ridgeSnrThresholdDb: number | null;
+  readonly suppressRidgeCutoffArtifacts: boolean;
+  readonly userEditedMaterial: boolean;
+  readonly syncedStudySummary: string | null;
   readonly showBaseIfcs: boolean;
   readonly showVgArrows: boolean;
   readonly showSignedVg: boolean;
@@ -50,6 +57,13 @@ export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
     saf: { ...DEFAULT_DISPERSION_MATERIAL.saf },
   },
   showPssw: false,
+  showKittelFmr: true,
+  showBvReference: false,
+  showTransverseSubbands: true,
+  ridgeSnrThresholdDb: -30,
+  suppressRidgeCutoffArtifacts: true,
+  userEditedMaterial: false,
+  syncedStudySummary: null,
   showBaseIfcs: true,
   showVgArrows: true,
   showSignedVg: true,
@@ -169,6 +183,8 @@ export class DispersionModuleStore {
       ...this.state,
       uiRegime: nextRegime,
       showPssw: nextMaterial.model === "saf_bilayer" ? true : this.state.showPssw,
+      userEditedMaterial: true,
+      syncedStudySummary: null,
       f0GHz: null,
       selectedPoint: null,
       material: nextMaterial,
@@ -177,6 +193,8 @@ export class DispersionModuleStore {
 
   setUiRegime(uiRegime: DispersionUiRegime): void {
     if (this.state.uiRegime === uiRegime) return;
+    // SAF bilayer analytical dispersion is strictly in-plane antiparallel; do not enter OOP FVMSW.
+    if (this.state.material.model === "saf_bilayer" && uiRegime === "oop_fvmsw") return;
     const theta =
       uiRegime === "oop_fvmsw"
         ? 90
@@ -193,33 +211,88 @@ export class DispersionModuleStore {
   }
 
   patchMaterial(patch: Partial<DispersionMaterialConfig>): void {
+    const nextModel = patch.model ?? this.state.material.model;
     const nextMaterial: DispersionMaterialConfig = {
       ...this.state.material,
       ...patch,
+      theta_H_deg:
+        nextModel === "saf_bilayer"
+          ? 0
+          : (patch.theta_H_deg ?? this.state.material.theta_H_deg),
       saf: {
         ...this.state.material.saf,
         ...(patch.saf ?? {}),
       },
     };
     const nextRegime =
-      patch.theta_H_deg != null && patch.theta_H_deg >= 89.5
-        ? "oop_fvmsw"
-        : patch.theta_H_deg != null &&
-            patch.theta_H_deg < 89.5 &&
-            this.state.uiRegime === "oop_fvmsw"
+      nextModel === "saf_bilayer"
+        ? this.state.uiRegime === "oop_fvmsw"
           ? "dipolar_de_bv"
-          : this.state.uiRegime;
+          : this.state.uiRegime
+        : patch.theta_H_deg != null && patch.theta_H_deg >= 89.5
+          ? "oop_fvmsw"
+          : patch.theta_H_deg != null &&
+              patch.theta_H_deg < 89.5 &&
+              this.state.uiRegime === "oop_fvmsw"
+            ? "dipolar_de_bv"
+            : this.state.uiRegime;
     this.commit({
       ...this.state,
       uiRegime: nextRegime,
+      userEditedMaterial: true,
+      syncedStudySummary: null,
       material: nextMaterial,
     });
+  }
+
+  syncMaterialFromStudy(
+    patch: Partial<DispersionMaterialConfig>,
+    summary: string,
+    force = false,
+  ): boolean {
+    if (!force && this.state.userEditedMaterial) {
+      return false;
+    }
+    const nextModel = patch.model ?? this.state.material.model;
+    const nextMaterial: DispersionMaterialConfig = {
+      ...this.state.material,
+      ...patch,
+      theta_H_deg:
+        nextModel === "saf_bilayer"
+          ? 0
+          : (patch.theta_H_deg ?? this.state.material.theta_H_deg),
+      saf: {
+        ...this.state.material.saf,
+        ...(patch.saf ?? {}),
+      },
+    };
+    const nextRegime =
+      nextModel === "saf_bilayer"
+        ? this.state.uiRegime === "oop_fvmsw"
+          ? "dipolar_de_bv"
+          : this.state.uiRegime
+        : nextMaterial.theta_H_deg >= 89.5
+          ? "oop_fvmsw"
+          : this.state.uiRegime === "oop_fvmsw"
+            ? "dipolar_de_bv"
+            : this.state.uiRegime;
+    this.commit({
+      ...this.state,
+      uiRegime: nextRegime,
+      userEditedMaterial: false,
+      syncedStudySummary: summary,
+      f0GHz: null,
+      material: nextMaterial,
+    });
+    return true;
   }
 
   patchSaf(patch: Partial<SafBilayerParams>): void {
     this.commit({
       ...this.state,
       f0GHz: null,
+      userEditedMaterial: true,
+      syncedStudySummary: null,
       material: {
         ...this.state.material,
         saf: {

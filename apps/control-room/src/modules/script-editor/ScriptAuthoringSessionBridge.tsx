@@ -232,25 +232,45 @@ export function ScriptAuthoringSessionBridge() {
     liveSceneRevisionRef.current = liveSceneRevision;
   }, [liveSceneData, liveSceneRevision]);
 
-  // 1. Optional desktop/Tauri authoring capability pin.
+  // 1. Optional desktop/Tauri authoring capability pin (only for the local sidecar API client).
   useEffect(() => {
+    const allowed =
+      typeof kernel.api?.isLocalAuthoringPinAllowed === "function"
+        ? kernel.api.isLocalAuthoringPinAllowed()
+        : true;
+    if (!allowed) {
+      authoringPinRef.current = null;
+      return;
+    }
     const invoke = tauriInvoke();
-    if (!invoke) return;
+    if (!invoke) {
+      authoringPinRef.current = null;
+      return;
+    }
     let cancelled = false;
-    void invoke<unknown>("local_compute_operator_capability")
+    const targetApiBase =
+      typeof kernel.api?.getBaseUrl === "function"
+        ? kernel.api.getBaseUrl()
+        : undefined;
+    const invokePromise = targetApiBase
+      ? invoke<unknown>("local_compute_operator_capability", { targetApiBase })
+      : invoke<unknown>("local_compute_operator_capability");
+    void invokePromise
       .then((value) => {
         if (cancelled) return;
-        if (typeof value === "string" && value.trim().length > 0) {
-          authoringPinRef.current = value.trim();
-        }
+        authoringPinRef.current =
+          typeof value === "string" && value.trim().length > 0
+            ? value.trim()
+            : null;
       })
       .catch(() => {
         if (!cancelled) authoringPinRef.current = null;
       });
     return () => {
       cancelled = true;
+      authoringPinRef.current = null;
     };
-  }, []);
+  }, [kernel.api]);
 
   // 2. Hydrate single-source `dsl_schema.v1` catalog (ETag cached).
   useEffect(() => {
@@ -690,14 +710,18 @@ export function ScriptAuthoringSessionBridge() {
   );
 
   const applyToScene = useCallback(
-    (input?: ScriptApplyActionInput): Promise<ScriptEditorActionResult> =>
-      executeApplyScript(input, {
+    (input?: ScriptApplyActionInput): Promise<ScriptEditorActionResult> => {
+      const localPinAllowed =
+        typeof kernel.api?.isLocalAuthoringPinAllowed === "function"
+          ? kernel.api.isLocalAuthoringPinAllowed()
+          : true;
+      return executeApplyScript(input, {
         api: kernel.api,
         resources: kernel.resources,
         authoringHistory: kernel.authoringHistory,
         sessionId: sessionIdRef.current,
         sessionScopeKey: sessionScopeKeyRef.current,
-        authoringPin: authoringPinRef.current,
+        authoringPin: localPinAllowed ? authoringPinRef.current : null,
         beforeScene: liveSceneRef.current,
         consentedExactKeys: consentedExactKeysRef.current,
         consentedBindingKeys: consentedBindingKeysRef.current,
@@ -710,7 +734,8 @@ export function ScriptAuthoringSessionBridge() {
           isApplyingRef.current = applying;
           setIsApplying(applying);
         },
-      }),
+      });
+    },
     [kernel.api, kernel.authoringHistory, kernel.resources, requestR3Consent],
   );
 
@@ -720,19 +745,24 @@ export function ScriptAuthoringSessionBridge() {
   }, [applyToScene]);
 
   const saveToDisk = useCallback(
-    (input: ScriptSaveActionInput): Promise<ScriptEditorActionResult> =>
-      executeSaveScript(input, {
+    (input: ScriptSaveActionInput): Promise<ScriptEditorActionResult> => {
+      const localPinAllowed =
+        typeof kernel.api?.isLocalAuthoringPinAllowed === "function"
+          ? kernel.api.isLocalAuthoringPinAllowed()
+          : true;
+      return executeSaveScript(input, {
         api: kernel.api,
         resources: kernel.resources,
         authoringHistory: kernel.authoringHistory,
         sessionId: sessionIdRef.current,
         sessionScopeKey: sessionScopeKeyRef.current,
-        authoringPin: authoringPinRef.current,
+        authoringPin: localPinAllowed ? authoringPinRef.current : null,
         liveScene: liveSceneRef.current,
         consentedExactKeys: consentedExactKeysRef.current,
         consentedBindingKeys: consentedBindingKeysRef.current,
         refetchScript,
-      }),
+      });
+    },
     [kernel.api, kernel.authoringHistory, kernel.resources, refetchScript],
   );
 
@@ -1069,7 +1099,11 @@ export function ScriptAuthoringSessionBridge() {
           {
             signal: options?.signal,
             sessionScopeKey: scope,
-            authoringPin: authoringPinRef.current,
+            authoringPin:
+              typeof kernel.api?.isLocalAuthoringPinAllowed === "function" &&
+              !kernel.api.isLocalAuthoringPinAllowed()
+                ? null
+                : authoringPinRef.current,
           },
         );
         const committedScene = await kernel.api.model.scene({

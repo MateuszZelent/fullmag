@@ -212,6 +212,7 @@ struct DeviceMultilayerLayer {
     DeviceVectorField k2;
     DeviceVectorField k3;
     DeviceVectorField k4;
+    DeviceVectorField thermal_noise;
     uint8_t *active_mask = nullptr;
     bool has_active_mask = false;
     bool periodic_x = false;
@@ -247,6 +248,18 @@ struct DeviceMultilayerLayer {
     uint32_t *mtj_ipma_vcma_barrier_face = nullptr;
     std::vector<uint32_t> mtj_ipma_csr_src_ipma_index;
     std::vector<uint32_t> mtj_ipma_csr_src_face_index;
+    double *ms_field = nullptr;
+    double *alpha_field = nullptr;
+    double *ku1_field = nullptr;
+    double *ku2_field = nullptr;
+    double *anisotropy_axis_x = nullptr;
+    double *anisotropy_axis_y = nullptr;
+    double *anisotropy_axis_z = nullptr;
+    double *exchange_face_xp = nullptr;
+    double *exchange_face_yp = nullptr;
+    double *exchange_face_zp = nullptr;
+    bool has_exchange_faces = false;
+    std::vector<uint8_t> active_mask_host;
 };
 
 struct DeviceMultilayerMtjIecInterface {
@@ -551,6 +564,10 @@ struct Context {
     double anisU[3] = {0.0, 0.0, 1.0};
     double *ku1_field = nullptr;
     double *ku2_field = nullptr;
+    double *anisotropy_axis_x = nullptr;
+    double *anisotropy_axis_y = nullptr;
+    double *anisotropy_axis_z = nullptr;
+    std::vector<double> anisotropy_axis_host;
 
     // Cubic Anisotropy
     bool has_cubic_anisotropy = false;
@@ -1113,12 +1130,13 @@ struct Context {
     double *multilayer_scalar_host_pinned = nullptr;
     uint64_t multilayer_scalar_partial_capacity = 0;
     uint32_t multilayer_scalar_layer_capacity = 0;
-    // Lazily allocated once for single-layer PG-BB scalar reductions.
+    // Lazily allocated once for single-layer PG-BB / NCG scalar reductions.
     bool single_layer_bb_history_valid = false;
     bool single_layer_bb_evaluation_valid = false;
     double *single_layer_bb_partials = nullptr;
     double *single_layer_bb_scalars = nullptr;
     uint64_t single_layer_bb_partial_capacity = 0;
+    DeviceVectorField single_layer_ncg_dir{};
     std::vector<DeviceMultilayerLayer> multilayer_layers;
     std::vector<DeviceMultilayerTensorKernel> multilayer_kernels;
     bool has_multilayer_mtj = false;
@@ -3447,6 +3465,24 @@ bool context_upload_anisotropy_fields(
     const double *ku1,
     const double *ku2,
     uint64_t len);
+
+/// Upload spatially varying single-grid uniaxial anisotropy axis (host interleaved AoS f64 -> device SoA unit f64).
+bool context_upload_single_grid_anisotropy_axis_field(
+    Context &ctx,
+    const double *axis_xyz,
+    uint64_t cell_count);
+
+/// Validate and upload per-layer spatial material fields and exchange face coefficients (host f64 -> device f64).
+bool context_upload_layer_spatial_material_fields(
+    Context &ctx,
+    DeviceMultilayerLayer &layer,
+    const fullmag_fdm_layer_spatial_material_v1 &spec);
+
+/// Allocate and initialize per-layer FP64 thermal noise device buffers and seed on a multilayer context.
+bool context_configure_multilayer_thermal(
+    Context &ctx,
+    double temperature,
+    uint64_t thermal_seed);
 
 /// Upload spatially varying cubic anisotropy constants (host f64 -> device f64).
 bool context_upload_cubic_anisotropy_fields(

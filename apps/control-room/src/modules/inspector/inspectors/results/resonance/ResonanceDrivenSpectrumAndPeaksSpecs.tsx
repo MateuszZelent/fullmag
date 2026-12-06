@@ -47,7 +47,7 @@ import { FrequencyDomainResponseChart } from "../../../panels/FrequencyDomainCha
 import { ConnectedInspectorSpec } from "../../../panels/study/ConnectedInspectorSpec";
 import {
   frequencyDomainRef,
-  copyCsvText,
+  downloadTextFile,
   makeSimplePhysicsResultSpec,
   buildRefProvenanceRows,
   DEFAULT_SPECTRAL_RESULT_DRAFT,
@@ -121,7 +121,7 @@ function ResonanceDrivenSpectrumView({
         pt.fieldId ?? "",
       ].join(","),
     );
-    copyCsvText([header, ...rows].join("\n"));
+    downloadTextFile("frequency_response_sweep.csv", [header, ...rows].join("\n"));
   }, [chartModel.points]);
 
   const selectResponsePoint = useCallback(
@@ -482,7 +482,7 @@ function ResonanceDrivenFitsView({
         rec.r_squared ?? rec.residual_norm ?? "",
       ].join(","),
     );
-    copyCsvText([header, ...rows].join("\n"));
+    downloadTextFile("lorentzian_fits.csv", [header, ...rows].join("\n"));
   }, [fitsArray]);
 
   const hasFits = Boolean(payload);

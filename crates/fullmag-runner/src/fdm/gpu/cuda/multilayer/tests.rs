@@ -96,6 +96,9 @@ fn make_plan(enable_demag: bool, precision: ExecutionPrecision) -> FdmMultilayer
             estimated_kernel_bytes: 0,
             warnings: Vec::new(),
         },
+        voronoi_realizations: Vec::new(),
+        temperature: None,
+        thermal_seed_config: None,
     }
 }
 
@@ -192,6 +195,9 @@ fn make_touching_plan(precision: ExecutionPrecision) -> FdmMultilayerPlanIR {
             estimated_kernel_bytes: 0,
             warnings: Vec::new(),
         },
+        voronoi_realizations: Vec::new(),
+        temperature: None,
+        thermal_seed_config: None,
     }
 }
 

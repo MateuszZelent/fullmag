@@ -28,6 +28,10 @@ pub const FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1: u64 = 1_u64 << 3;
 pub const FULLMAG_FDM_PIEZOELECTRIC_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1: u64 = 1_u64 << 4;
 pub const FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1: u64 = 1_u64 << 5;
+pub const FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1: u64 = 1_u64 << 6;
+pub const FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1: u32 = 1;
+pub const FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1: u32 = 1;
+pub const FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_PLAN_DESC_ABI_V2: u32 = 2;
 pub const FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_LAYERS_ABI_V1: u32 = 1;
@@ -35,6 +39,9 @@ pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_EVALUATE: u32 = 0;
 pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_CAPTURE: u32 = 1;
 pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL: u32 = 2;
 pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_RESTORE: u32 = 3;
+pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_RESET: u32 = 4;
+pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_TRIAL: u32 = 5;
+pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE: u32 = 6;
 pub const FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR_COUNT_V1: u64 = 22;
 
 pub const FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1: u32 = 1;
@@ -380,6 +387,54 @@ pub struct fullmag_fdm_rotated_interfacial_dmi_layers_desc_v1 {
     pub struct_size: u32,
     pub layers: *const fullmag_fdm_rotated_interfacial_dmi_layer_v1,
     pub entry_count: u32,
+    pub reserved0: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_spatial_material_fields_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub anisotropy_axis_xyz: *const f64,
+    pub anisotropy_axis_len: u64,
+    pub reserved0: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_layer_spatial_material_v1 {
+    pub layer_index: u32,
+    pub reserved0: u32,
+    pub cell_count: u64,
+    pub ms_field: *const f64,
+    pub a_field: *const f64,
+    pub alpha_field: *const f64,
+    pub ku1_field: *const f64,
+    pub ku2_field: *const f64,
+    pub anisotropy_axis_xyz: *const f64,
+    pub exchange_face_x_plus: *const f64,
+    pub exchange_face_y_plus: *const f64,
+    pub exchange_face_z_plus: *const f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_multilayer_spatial_material_fields_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub layers: *const fullmag_fdm_layer_spatial_material_v1,
+    pub entry_count: u32,
+    pub reserved0: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_multilayer_thermal_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub temperature: f64,
+    pub thermal_seed: u64,
+    pub flags: u32,
     pub reserved0: u32,
 }
 
@@ -2472,6 +2527,21 @@ extern "C" {
     pub fn fullmag_fdm_backend_set_rotated_interfacial_dmi_layers_v1(
         handle: *mut fullmag_fdm_backend,
         descriptor: *const fullmag_fdm_rotated_interfacial_dmi_layers_desc_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_spatial_material_fields_v1(
+        handle: *mut fullmag_fdm_backend,
+        descriptor: *const fullmag_fdm_spatial_material_fields_desc_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
+        handle: *mut fullmag_fdm_backend,
+        descriptor: *const fullmag_fdm_multilayer_spatial_material_fields_desc_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_multilayer_thermal_v1(
+        handle: *mut fullmag_fdm_backend,
+        descriptor: *const fullmag_fdm_multilayer_thermal_desc_v1,
     ) -> i32;
 
     pub fn fullmag_fdm_backend_set_multilayer_mtj_v1(
@@ -5617,5 +5687,82 @@ mod tests {
 
         let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, u32, *mut f64, u64) -> i32 =
             fullmag_fdm_backend_copy_layer_h_oersted_f64;
+    }
+
+    #[test]
+    fn spatial_material_fields_abi_v1_layouts_match_c() {
+        assert_eq!(FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1, 1_u64 << 6);
+        assert_eq!(FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1, 1);
+        assert_eq!(FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1, 1);
+        assert_eq!(size_of::<fullmag_fdm_spatial_material_fields_desc_v1>(), 32);
+        assert_eq!(align_of::<fullmag_fdm_spatial_material_fields_desc_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_fdm_spatial_material_fields_desc_v1, anisotropy_axis_xyz),
+            8
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_spatial_material_fields_desc_v1, anisotropy_axis_len),
+            16
+        );
+        assert_eq!(size_of::<fullmag_fdm_layer_spatial_material_v1>(), 88);
+        assert_eq!(align_of::<fullmag_fdm_layer_spatial_material_v1>(), 8);
+        assert_eq!(offset_of!(fullmag_fdm_layer_spatial_material_v1, cell_count), 8);
+        assert_eq!(offset_of!(fullmag_fdm_layer_spatial_material_v1, ms_field), 16);
+        assert_eq!(offset_of!(fullmag_fdm_layer_spatial_material_v1, ku1_field), 40);
+        assert_eq!(
+            offset_of!(fullmag_fdm_layer_spatial_material_v1, anisotropy_axis_xyz),
+            56
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_layer_spatial_material_v1, exchange_face_z_plus),
+            80
+        );
+        assert_eq!(
+            size_of::<fullmag_fdm_multilayer_spatial_material_fields_desc_v1>(),
+            24
+        );
+        assert_eq!(
+            align_of::<fullmag_fdm_multilayer_spatial_material_fields_desc_v1>(),
+            8
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_spatial_material_fields_desc_v1, layers),
+            8
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_spatial_material_fields_desc_v1, entry_count),
+            16
+        );
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_spatial_material_fields_desc_v1,
+        ) -> i32 = fullmag_fdm_backend_set_spatial_material_fields_v1;
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_multilayer_spatial_material_fields_desc_v1,
+        ) -> i32 = fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1;
+    }
+
+    #[test]
+    fn multilayer_thermal_abi_v1_layout_matches_c() {
+        assert_eq!(FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1, 1);
+        assert_eq!(size_of::<fullmag_fdm_multilayer_thermal_desc_v1>(), 32);
+        assert_eq!(align_of::<fullmag_fdm_multilayer_thermal_desc_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_thermal_desc_v1, temperature),
+            8
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_thermal_desc_v1, thermal_seed),
+            16
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_thermal_desc_v1, flags),
+            24
+        );
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_multilayer_thermal_desc_v1,
+        ) -> i32 = fullmag_fdm_backend_set_multilayer_thermal_v1;
     }
 }

@@ -197,11 +197,20 @@ await page.addInitScript(({ baseUrl }) => {
   };
 }, { baseUrl: apiBase });
 
+const FDM_FIXTURE_SESSION_ID = "fdm-memory-churn-fixture";
+
+function normalizeFdmFixtureSessionPath(pathname) {
+  return pathname.replace(
+    /^\/v2\/sessions\/fdm-memory-churn-fixture(?=\/|$)/,
+    "/v2/sessions/current",
+  );
+}
+
 page.on("console", (message) => {
   if (message.type() !== "error") return;
   const text = message.text();
   if (
-    text.includes("/v2/sessions/current/events/ws") &&
+    /\/v2\/sessions\/(?:current|fdm-memory-churn-fixture)\/events\/ws/.test(text) &&
     text.includes("ERR_CONNECTION_REFUSED")
   ) {
     return;
@@ -218,15 +227,19 @@ page.on("response", (response) => {
 page.on("request", (request) => {
   if (!auditActive) return;
   const requestUrl = request.url();
+  let normalizedPath = requestUrl;
+  try {
+    normalizedPath = normalizeFdmFixtureSessionPath(new URL(requestUrl).pathname);
+  } catch {
+    normalizedPath = requestUrl;
+  }
   auditedRequests.push(`${request.method()} ${requestUrl}`);
-  if (requestUrl.includes("/v2/sessions/current/data/fields/")) {
+  if (normalizedPath.startsWith("/v2/sessions/current/data/fields/")) {
     fieldRequests.push(`${request.method()} ${requestUrl}`);
   }
   if (
-    requestUrl.includes("/v2/sessions/current/data/domain/topology") ||
-    requestUrl.includes(
-      "/v2/sessions/current/meshing/meshes/shared-domain/topology",
-    )
+    normalizedPath === "/v2/sessions/current/data/domain/topology" ||
+    normalizedPath === "/v2/sessions/current/meshing/meshes/shared-domain/topology"
   ) {
     topologyRequests.push(`${request.method()} ${requestUrl}`);
   }
@@ -2156,20 +2169,20 @@ async function installFdmFixtureApi(page, fixture, requests) {
   await page.route("**/v2/**", async (route) => {
     const request = route.request();
     const requestUrl = new URL(request.url());
-    requests.push(`${request.method()} ${requestUrl.pathname}`);
+    const path = normalizeFdmFixtureSessionPath(requestUrl.pathname);
+    requests.push(`${request.method()} ${path}`);
     if (request.method() === "OPTIONS") {
       await fulfillEmpty(route, 204);
       return;
     }
 
-    const path = requestUrl.pathname;
     if (path === "/v2/sessions") {
       await fulfillJson(route, {
         schema_version: "session-list.v1",
         sessions: [{
           current: true,
           name: "FDM memory churn fixture",
-          session_id: "fdm-memory-churn-fixture",
+          session_id: FDM_FIXTURE_SESSION_ID,
           status: "running",
         }],
       });

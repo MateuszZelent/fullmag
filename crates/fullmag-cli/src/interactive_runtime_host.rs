@@ -34,6 +34,7 @@ pub(super) struct CurrentLiveDisplaySelectionHandle {
     owner_session_id: Option<String>,
     grid_refresh_command_id: Option<String>,
     grid_refresh_command_refused: Arc<AtomicBool>,
+    publisher_scope: Option<Arc<crate::control_room::live_publisher_scope::LivePublisherScope>>,
     worker_owner: bool,
 }
 
@@ -49,6 +50,7 @@ impl Clone for CurrentLiveDisplaySelectionHandle {
             owner_session_id: self.owner_session_id.clone(),
             grid_refresh_command_id: self.grid_refresh_command_id.clone(),
             grid_refresh_command_refused: Arc::clone(&self.grid_refresh_command_refused),
+            publisher_scope: self.publisher_scope.clone(),
             worker_owner: false,
         }
     }
@@ -64,24 +66,43 @@ pub(super) enum InteractiveStageInterrupt {
 }
 
 impl CurrentLiveDisplaySelectionHandle {
+    #[allow(dead_code)]
     pub(super) fn spawn_for_session(session_id: Option<String>) -> Self {
-        Self::spawn_for_session_scoped(session_id, None)
+        Self::spawn_for_session_scoped(session_id, None, None)
     }
 
+    pub(super) fn spawn_for_session_with_scope(
+        session_id: Option<String>,
+        publisher_scope: Option<Arc<crate::control_room::live_publisher_scope::LivePublisherScope>>,
+    ) -> Self {
+        Self::spawn_for_session_scoped(session_id, None, publisher_scope)
+    }
+
+    #[allow(dead_code)]
     pub(super) fn spawn_for_grid_refresh(session_id: String, command_id: String) -> Self {
-        Self::spawn_for_session_scoped(Some(session_id), Some(command_id))
+        Self::spawn_for_session_scoped(Some(session_id), Some(command_id), None)
+    }
+
+    pub(super) fn spawn_for_grid_refresh_with_scope(
+        session_id: String,
+        command_id: String,
+        publisher_scope: Option<Arc<crate::control_room::live_publisher_scope::LivePublisherScope>>,
+    ) -> Self {
+        Self::spawn_for_session_scoped(Some(session_id), Some(command_id), publisher_scope)
     }
 
     fn spawn_for_session_scoped(
         session_id: Option<String>,
         grid_refresh_command_id: Option<String>,
+        publisher_scope: Option<Arc<crate::control_room::live_publisher_scope::LivePublisherScope>>,
     ) -> Self {
         // A headless run with the live API disabled (port 0) has no command
         // source.  Skip the poller: every request would fail immediately and
         // the loop would spin on connection errors for the whole run.
         let live_api_enabled = api_port() != 0;
         let initial_display_selection = if live_api_enabled {
-            current_live_display_selection().unwrap_or_default()
+            current_live_display_selection(session_id.as_deref(), publisher_scope.as_deref())
+                .unwrap_or_default()
         } else {
             CurrentDisplaySelection::default()
         };
@@ -101,6 +122,7 @@ impl CurrentLiveDisplaySelectionHandle {
             owner_session_id: session_id,
             grid_refresh_command_id,
             grid_refresh_command_refused: Arc::new(AtomicBool::new(false)),
+            publisher_scope,
             worker_owner: true,
         };
         if !live_api_enabled {
@@ -112,13 +134,17 @@ impl CurrentLiveDisplaySelectionHandle {
             let mut after_seq = 0u64;
             while !worker.stop.load(Ordering::Relaxed) {
                 if let Some(owner_session_id) = worker.owner_session_id.as_deref() {
-                    if current_live_session_matches(owner_session_id) == Some(false) {
+                    if current_live_session_matches(
+                        owner_session_id,
+                        worker.publisher_scope.as_deref(),
+                    ) == Some(false)
+                    {
                         worker_owner_lost.store(true, Ordering::Release);
                         worker
                             .running_interrupt_requested
                             .store(true, Ordering::Release);
                         eprintln!(
-                            "[fullmag-host] stopping command poller after current session changed (owner={owner_session_id})"
+                            "[fullmag-host] stopping command poller after owned session ended (owner={owner_session_id})"
                         );
                         worker.stop.store(true, Ordering::Release);
                         break;
@@ -133,6 +159,7 @@ impl CurrentLiveDisplaySelectionHandle {
                     1_000,
                     worker.owner_session_id.as_deref(),
                     worker.grid_refresh_command_id.as_deref(),
+                    worker.publisher_scope.as_deref(),
                 ) {
                     Ok(Some(command)) => {
                         if let Some(expected_command_id) =
@@ -170,7 +197,20 @@ impl CurrentLiveDisplaySelectionHandle {
                             break;
                         }
                     }
-                    Ok(None) => sync_display_selection_from_status(&worker.shared),
+                    Ok(None) => sync_display_selection_from_status(
+                        &worker.shared,
+                        worker.owner_session_id.as_deref(),
+                        worker.publisher_scope.as_deref(),
+                    ),
+                    Err(error) if error.downcast_ref::<LiveControlWaitConflict>().is_some() => {
+                        worker_owner_lost.store(true, Ordering::Release);
+                        worker
+                            .running_interrupt_requested
+                            .store(true, Ordering::Release);
+                        eprintln!("[fullmag-host] stopping command poller after control wait conflict: {error:#}");
+                        worker.stop.store(true, Ordering::Release);
+                        break;
+                    }
                     Err(_) => std::thread::sleep(Duration::from_millis(100)),
                 }
             }
@@ -474,8 +514,12 @@ fn synthetic_display_sync_command(selection: CurrentDisplaySelection) -> Session
     }
 }
 
-fn sync_display_selection_from_status(shared: &Arc<(Mutex<CurrentLiveControlState>, Condvar)>) {
-    let Ok(next_selection) = current_live_display_selection() else {
+fn sync_display_selection_from_status(
+    shared: &Arc<(Mutex<CurrentLiveControlState>, Condvar)>,
+    session_id: Option<&str>,
+    publisher_scope: Option<&crate::control_room::live_publisher_scope::LivePublisherScope>,
+) {
+    let Ok(next_selection) = current_live_display_selection(session_id, publisher_scope) else {
         return;
     };
 
@@ -1446,6 +1490,7 @@ mod tests {
             owner_session_id: None,
             grid_refresh_command_id: None,
             grid_refresh_command_refused: Arc::new(AtomicBool::new(false)),
+            publisher_scope: None,
             worker_owner: true,
         }
     }
@@ -1490,6 +1535,168 @@ mod tests {
             &queued_command(2, "solve"),
             "cmd-2-solve"
         ));
+    }
+
+    #[test]
+    fn control_wait_attaches_bearer_api_instance_and_session_scope_and_stops_on_conflict() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let _env_guard = crate::control_room::TEST_AUTH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_token = std::env::var_os(crate::control_room::API_AUTH_TOKEN_ENV);
+        let prev_sid = std::env::var_os("FULLMAG_ATTACHED_SESSION_ID");
+        let prev_scope =
+            std::env::var_os(crate::control_room::live_publisher_scope::ATTACHED_SCOPE_ENV);
+
+        let pinned_instance = "88888888-9999-4aaa-8bbb-cccccccccccc";
+        let scope_header_value = format!(
+            "session=sess-wait-1&epoch=sess-wait-1%40rev1&request_scope_epoch={pinned_instance}%3A7"
+        );
+        std::env::set_var(
+            crate::control_room::API_AUTH_TOKEN_ENV,
+            "control-wait-secret",
+        );
+        std::env::set_var("FULLMAG_ATTACHED_SESSION_ID", "sess-wait-1");
+        std::env::set_var(
+            crate::control_room::live_publisher_scope::ATTACHED_SCOPE_ENV,
+            &scope_header_value,
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind control/wait mock");
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    loop {
+                        let mut buf = [0u8; 4096];
+                        let n = match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if req.starts_with("GET /healthz ") {
+                            let health = r#"{"status":"ok","service":"fullmag-api"}"#;
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {pinned_instance}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
+                                health.len()
+                            );
+                            if stream.write_all(reply.as_bytes()).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        captured_srv.lock().unwrap().push(req);
+                        let resp = if idx == 0 {
+                            format!(
+                                "HTTP/1.1 204 No Content\r\nx-fullmag-api-instance: {pinned_instance}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                        } else {
+                            format!(
+                                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {pinned_instance}\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{{\"code\":\"API_INSTANCE_MISMATCH\"}}"
+                            )
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                        break;
+                    }
+                }
+            }
+        });
+
+        crate::control_room::pin_verified_api_auth_target_for_test(
+            "http",
+            "127.0.0.1",
+            port,
+            pinned_instance,
+        );
+        let scope =
+            crate::control_room::live_publisher_scope::LivePublisherScope::new("sess-wait-1");
+        let url = format!("http://127.0.0.1:{port}/v1/internal/live/current/control/wait");
+
+        let ok_res = super::wait_for_current_live_control_at_url(
+            &url,
+            0,
+            1_000,
+            Some("sess-wait-1"),
+            None,
+            Some(&scope),
+        )
+        .expect("204 control/wait should succeed");
+        assert!(ok_res.is_none());
+
+        let conflict_err = super::wait_for_current_live_control_at_url(
+            &url,
+            0,
+            1_000,
+            Some("sess-wait-1"),
+            None,
+            Some(&scope),
+        )
+        .expect_err("409 control/wait must surface typed conflict error");
+        assert!(
+            conflict_err
+                .downcast_ref::<super::LiveControlWaitConflict>()
+                .is_some(),
+            "409 conflict must return LiveControlWaitConflict: {conflict_err:#}"
+        );
+
+        server.join().unwrap();
+        crate::control_room::clear_pinned_api_auth_target_for_test();
+        match prev_token {
+            Some(v) => std::env::set_var(crate::control_room::API_AUTH_TOKEN_ENV, v),
+            None => std::env::remove_var(crate::control_room::API_AUTH_TOKEN_ENV),
+        }
+        match prev_sid {
+            Some(v) => std::env::set_var("FULLMAG_ATTACHED_SESSION_ID", v),
+            None => std::env::remove_var("FULLMAG_ATTACHED_SESSION_ID"),
+        }
+        match prev_scope {
+            Some(v) => std::env::set_var(
+                crate::control_room::live_publisher_scope::ATTACHED_SCOPE_ENV,
+                v,
+            ),
+            None => std::env::remove_var(
+                crate::control_room::live_publisher_scope::ATTACHED_SCOPE_ENV,
+            ),
+        }
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let lower = requests[0].to_ascii_lowercase();
+        assert!(
+            lower.contains("authorization: bearer control-wait-secret"),
+            "control/wait must attach Bearer token: {}",
+            requests[0]
+        );
+        let instance_header_count = requests[0]
+            .lines()
+            .filter(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with("x-fullmag-api-instance:")
+            })
+            .count();
+        assert_eq!(
+            instance_header_count, 1,
+            "control/wait must attach x-fullmag-api-instance exactly once: {}",
+            requests[0]
+        );
+        assert!(
+            lower.contains(&format!("x-fullmag-api-instance: {pinned_instance}")),
+            "control/wait missing pinned x-fullmag-api-instance: {}",
+            requests[0]
+        );
+        assert!(
+            lower.contains(&format!(
+                "x-fullmag-session-scope: {}",
+                scope_header_value.to_ascii_lowercase()
+            )),
+            "control/wait must attach x-fullmag-session-scope when bound: {}",
+            requests[0]
+        );
     }
 
     fn retained_preview_field(quantity: &str) -> fullmag_runner::LivePreviewField {
@@ -1604,6 +1811,7 @@ mod tests {
             owner_session_id: None,
             grid_refresh_command_id: None,
             grid_refresh_command_refused: Arc::new(AtomicBool::new(false)),
+            publisher_scope: None,
             worker_owner: true,
         };
 
@@ -1688,6 +1896,7 @@ mod tests {
             owner_session_id: None,
             grid_refresh_command_id: None,
             grid_refresh_command_refused: Arc::new(AtomicBool::new(false)),
+            publisher_scope: None,
             worker_owner: true,
         };
 
@@ -1810,6 +2019,226 @@ mod tests {
         assert!(ensure.contains("apply_frozen_spins_reactivation_plan(plan)"));
         assert!(!ensure.contains("current.matches_plan(plan)"));
     }
+
+    #[test]
+    fn non_current_session_matches_targets_explicit_session_status_with_scope_and_auth() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        struct AuthReset(Option<std::ffi::OsString>);
+        impl Drop for AuthReset {
+            fn drop(&mut self) {
+                crate::control_room::clear_pinned_api_auth_target_for_test();
+                match &self.0 {
+                    Some(v) => std::env::set_var("FULLMAG_API_AUTH_TOKEN", v),
+                    None => std::env::remove_var("FULLMAG_API_AUTH_TOKEN"),
+                }
+            }
+        }
+
+        let _guard = crate::control_room::TEST_AUTH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = AuthReset(std::env::var_os("FULLMAG_API_AUTH_TOKEN"));
+        let instance_id = "88888888-1111-4222-8333-444444444444";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = std::thread::spawn(move || {
+            let responses = [
+                (
+                    "200 OK",
+                    r#"{"session":{"session_id":"session-b","request_scope_epoch":"88888888-1111-4222-8333-444444444444:3"}}"#,
+                ),
+                ("404 Not Found", r#"{"code":"session_not_found"}"#),
+                ("404 Not Found", r#"{"code":"session_not_found"}"#),
+            ];
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().expect("accept status probe");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                loop {
+                    let mut buf = [0u8; 4096];
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if req.starts_with("GET /healthz ") {
+                        let health = r#"{"status":"ok","service":"fullmag-api"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
+                            health.len()
+                        );
+                        stream.write_all(reply.as_bytes()).expect("write healthz");
+                        continue;
+                    }
+                    captured_srv.lock().unwrap().push(req);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).expect("write response");
+                    break;
+                }
+            }
+        });
+
+        std::env::set_var("FULLMAG_API_AUTH_TOKEN", "session-b-match-secret");
+        crate::control_room::pin_verified_api_auth_target_for_test("http", "127.0.0.1", port, instance_id);
+
+        let bound_scope = crate::control_room::live_publisher_scope::LivePublisherScope::from_expected_scope_for_test(Some(
+            crate::control_room::live_publisher_scope::ExpectedSessionScope {
+                session_id: "session-b".to_string(),
+                session_epoch: "session-b@epoch-1".to_string(),
+                request_scope_epoch: format!("{instance_id}:3"),
+            },
+        ));
+        let unbound_scope = crate::control_room::live_publisher_scope::LivePublisherScope::from_expected_scope_for_test(None);
+        let api_base = format!("http://127.0.0.1:{port}");
+
+        assert_eq!(
+            super::current_live_session_matches_at_base(&api_base, "session-b", Some(&bound_scope)),
+            Some(true),
+            "non-current session-b must match its explicit /v2/sessions/session-b/status slot"
+        );
+        assert_eq!(
+            super::current_live_session_matches_at_base(&api_base, "session-b", Some(&bound_scope)),
+            Some(false),
+            "404 for a bound non-current session must report owner lost"
+        );
+        assert_eq!(
+            super::current_live_session_matches_at_base(&api_base, "session-b", Some(&unbound_scope)),
+            None,
+            "404 for an unbound session before first snapshot must preserve bootstrap grace"
+        );
+
+        server.join().unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        for (idx, req) in reqs.iter().enumerate() {
+            assert!(
+                req.starts_with("GET /v2/sessions/session-b/status "),
+                "request {idx} must target explicit /v2/sessions/session-b/status, got: {req}"
+            );
+            let lower = req.to_ascii_lowercase();
+            assert!(
+                lower.contains("authorization: bearer session-b-match-secret"),
+                "request {idx} must include Bearer auth: {req}"
+            );
+            assert!(
+                lower.contains(&format!("x-fullmag-api-instance: {instance_id}")),
+                "request {idx} must include pinned instance header: {req}"
+            );
+        }
+        assert!(
+            reqs[0]
+                .to_ascii_lowercase()
+                .contains("x-fullmag-session-scope: session=session-b&"),
+            "bound session-b status probe must include x-fullmag-session-scope: {}",
+            reqs[0]
+        );
+    }
+
+    #[test]
+    fn non_current_display_selection_attaches_session_scope_and_auth() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        struct AuthReset(Option<std::ffi::OsString>);
+        impl Drop for AuthReset {
+            fn drop(&mut self) {
+                crate::control_room::clear_pinned_api_auth_target_for_test();
+                match &self.0 {
+                    Some(v) => std::env::set_var("FULLMAG_API_AUTH_TOKEN", v),
+                    None => std::env::remove_var("FULLMAG_API_AUTH_TOKEN"),
+                }
+            }
+        }
+
+        let _guard = crate::control_room::TEST_AUTH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = AuthReset(std::env::var_os("FULLMAG_API_AUTH_TOKEN"));
+        let instance_id = "99999999-1111-4222-8333-555555555555";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let mut expected_selection = super::CurrentDisplaySelection::default();
+        expected_selection.revision = 42;
+        let body = serde_json::to_string(&expected_selection).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept display-selection");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            loop {
+                let mut buf = [0u8; 4096];
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if req.starts_with("GET /healthz ") {
+                    let health = r#"{"status":"ok","service":"fullmag-api"}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
+                        health.len()
+                    );
+                    stream.write_all(reply.as_bytes()).expect("write healthz");
+                    continue;
+                }
+                *captured_srv.lock().unwrap() = req;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).expect("write response");
+                break;
+            }
+        });
+
+        std::env::set_var("FULLMAG_API_AUTH_TOKEN", "session-b-display-secret");
+        crate::control_room::pin_verified_api_auth_target_for_test("http", "127.0.0.1", port, instance_id);
+
+        let bound_scope = crate::control_room::live_publisher_scope::LivePublisherScope::from_expected_scope_for_test(Some(
+            crate::control_room::live_publisher_scope::ExpectedSessionScope {
+                session_id: "session-b".to_string(),
+                session_epoch: "session-b@epoch-2".to_string(),
+                request_scope_epoch: format!("{instance_id}:5"),
+            },
+        ));
+        let url = format!("http://127.0.0.1:{port}/v1/internal/live/current/display-selection");
+        let selection = super::current_live_display_selection_at_url(
+            &url,
+            Some("session-b"),
+            Some(&bound_scope),
+        )
+        .expect("display selection request should succeed");
+
+        server.join().unwrap();
+        assert_eq!(selection.revision, 42);
+        let req = captured.lock().unwrap().clone();
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            req.starts_with("GET /v1/internal/live/current/display-selection "),
+            "unexpected display-selection request: {req}"
+        );
+        assert!(
+            lower.contains("authorization: bearer session-b-display-secret"),
+            "display-selection must include Bearer auth: {req}"
+        );
+        assert!(
+            lower.contains(&format!("x-fullmag-api-instance: {instance_id}")),
+            "display-selection must include pinned instance header: {req}"
+        );
+        assert!(
+            lower.contains("x-fullmag-session-scope: session=session-b&"),
+            "display-selection must include x-fullmag-session-scope for non-current session-b: {req}"
+        );
+    }
 }
 
 fn refresh_interactive_preview_fields(
@@ -1913,22 +2342,80 @@ fn supports_idle_preview_cache_refresh(status: InteractivePreviewStatus) -> bool
     )
 }
 
+#[derive(Debug)]
+struct LiveControlWaitConflict(String);
+
+impl std::fmt::Display for LiveControlWaitConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LiveControlWaitConflict {}
+
 fn wait_for_current_live_control(
     after_seq: u64,
     timeout_ms: u64,
     session_id: Option<&str>,
     grid_refresh_command_id: Option<&str>,
+    publisher_scope: Option<&crate::control_room::live_publisher_scope::LivePublisherScope>,
 ) -> Result<Option<SessionCommand>> {
+    let url = internal_live_api_url("control/wait");
+    wait_for_current_live_control_at_url(
+        &url,
+        after_seq,
+        timeout_ms,
+        session_id,
+        grid_refresh_command_id,
+        publisher_scope,
+    )
+}
+
+fn wait_for_current_live_control_at_url(
+    url: &str,
+    after_seq: u64,
+    timeout_ms: u64,
+    session_id: Option<&str>,
+    grid_refresh_command_id: Option<&str>,
+    publisher_scope: Option<&crate::control_room::live_publisher_scope::LivePublisherScope>,
+) -> Result<Option<SessionCommand>> {
+    crate::control_room::ensure_url_transport_security_for_auth(url)?;
     let query = current_live_control_wait_query_parameters(
         after_seq,
         timeout_ms,
         session_id,
         grid_refresh_command_id,
     );
-    let request = current_live_api_client()
-        .get(internal_live_api_url("control/wait"))
-        .query(&query);
-    let response = match request.send() {
+    let request_url = reqwest::Url::parse_with_params(url, &query)
+        .context("failed to build current live control wait URL")?
+        .to_string();
+    let pinned_instance = crate::control_room::pinned_api_auth_instance_for_url(&request_url);
+    let mut extra_headers = Vec::new();
+    let mut fallback_instance = None;
+    if let Some(scope) = publisher_scope {
+        if let Some(sid) = session_id {
+            if let Some(scope_header) = scope.current_scope_header_for_session(sid)? {
+                extra_headers.push((
+                    crate::control_room::live_publisher_scope::HEADER_NAME.to_string(),
+                    scope_header,
+                ));
+            }
+        }
+        if pinned_instance.is_none() && crate::control_room::api_auth_token_from_env().is_none() {
+            fallback_instance = scope.current_api_instance_id();
+        }
+    }
+    let request_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000))
+        .max(Duration::from_secs(20));
+    let response = match crate::control_room::send_verified_api_request(
+        "GET",
+        &request_url,
+        &extra_headers,
+        None,
+        fallback_instance.as_deref(),
+        request_timeout,
+        crate::control_room::DEFAULT_MAX_API_RESPONSE_BYTES,
+    ) {
         Ok(response) => response,
         Err(_) => {
             // A refused or reset connection returns at once; back off so an
@@ -1938,10 +2425,13 @@ fn wait_for_current_live_control(
         }
     };
 
-    match response.status() {
-        reqwest::StatusCode::NO_CONTENT => Ok(None),
-        reqwest::StatusCode::NOT_FOUND => Ok(None),
-        status if status.is_success() => response
+    match response.status {
+        204 => Ok(None),
+        404 => Ok(None),
+        409 => Err(anyhow::Error::new(LiveControlWaitConflict(
+            "current live control wait rejected with HTTP 409 Conflict (API instance or session scope mismatch)".to_string(),
+        ))),
+        status if (200..300).contains(&status) => response
             .json::<SessionCommand>()
             .context("failed to decode current live control command")
             .map(Some),
@@ -1975,28 +2465,111 @@ fn current_live_control_wait_query_parameters(
     query
 }
 
-fn current_live_session_matches(owner_session_id: &str) -> Option<bool> {
-    let response = current_live_api_client()
-        .get(format!("{}/v2/sessions/current/status", api_base_url()))
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let body = response.json::<Value>().ok()?;
-    let current_session_id = body
-        .get("session")
-        .and_then(|session| session.get("session_id"))
-        .and_then(Value::as_str)?;
-    Some(current_session_id == owner_session_id)
+fn current_live_session_matches(
+    owner_session_id: &str,
+    publisher_scope: Option<&crate::control_room::live_publisher_scope::LivePublisherScope>,
+) -> Option<bool> {
+    current_live_session_matches_at_base(&api_base_url(), owner_session_id, publisher_scope)
 }
 
-fn current_live_display_selection() -> Result<CurrentDisplaySelection> {
-    current_live_api_client()
-        .get(internal_live_api_url("display-selection"))
-        .send()
-        .context("failed to fetch current live status for display selection")?
+fn current_live_session_matches_at_base(
+    api_base: &str,
+    owner_session_id: &str,
+    publisher_scope: Option<&crate::control_room::live_publisher_scope::LivePublisherScope>,
+) -> Option<bool> {
+    let url = crate::control_room::session_status_api_url_for_base(api_base, owner_session_id);
+    if crate::control_room::ensure_url_transport_security_for_auth(&url).is_err() {
+        return None;
+    }
+    let pinned_instance = crate::control_room::pinned_api_auth_instance_for_url(&url);
+    let mut extra_headers = Vec::new();
+    let mut fallback_instance = None;
+    if let Some(scope) = publisher_scope {
+        if let Ok(Some(scope_header)) = scope.current_scope_header_for_session(owner_session_id) {
+            extra_headers.push((
+                crate::control_room::live_publisher_scope::HEADER_NAME.to_string(),
+                scope_header,
+            ));
+        }
+        if pinned_instance.is_none() && crate::control_room::api_auth_token_from_env().is_none() {
+            fallback_instance = scope.current_api_instance_id();
+        }
+    }
+    let response = crate::control_room::send_verified_api_request(
+        "GET",
+        &url,
+        &extra_headers,
+        None,
+        fallback_instance.as_deref(),
+        Duration::from_secs(20),
+        crate::control_room::DEFAULT_MAX_API_RESPONSE_BYTES,
+    )
+    .ok()?;
+    match response.status {
+        404 => {
+            if publisher_scope.is_some_and(|scope| !scope.is_bound().unwrap_or(false)) {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        409 => Some(false),
+        status if (200..300).contains(&status) => {
+            let body = response.json::<Value>().ok()?;
+            let current_session_id = body
+                .get("session")
+                .and_then(|session| session.get("session_id"))
+                .and_then(Value::as_str)?;
+            Some(current_session_id == owner_session_id)
+        }
+        _ => None,
+    }
+}
+
+fn current_live_display_selection(
+    session_id: Option<&str>,
+    publisher_scope: Option<&crate::control_room::live_publisher_scope::LivePublisherScope>,
+) -> Result<CurrentDisplaySelection> {
+    let url = internal_live_api_url("display-selection");
+    current_live_display_selection_at_url(&url, session_id, publisher_scope)
+}
+
+fn current_live_display_selection_at_url(
+    url: &str,
+    session_id: Option<&str>,
+    publisher_scope: Option<&crate::control_room::live_publisher_scope::LivePublisherScope>,
+) -> Result<CurrentDisplaySelection> {
+    crate::control_room::ensure_url_transport_security_for_auth(url)?;
+    let pinned_instance = crate::control_room::pinned_api_auth_instance_for_url(url);
+    let mut extra_headers = Vec::new();
+    let mut fallback_instance = None;
+    if let Some(scope) = publisher_scope {
+        if let Some(sid) = session_id {
+            if let Some(scope_header) = scope.current_scope_header_for_session(sid)? {
+                extra_headers.push((
+                    crate::control_room::live_publisher_scope::HEADER_NAME.to_string(),
+                    scope_header,
+                ));
+            }
+        }
+        if pinned_instance.is_none() && crate::control_room::api_auth_token_from_env().is_none() {
+            fallback_instance = scope.current_api_instance_id();
+        }
+    }
+    let response = crate::control_room::send_verified_api_request(
+        "GET",
+        url,
+        &extra_headers,
+        None,
+        fallback_instance.as_deref(),
+        Duration::from_secs(20),
+        crate::control_room::DEFAULT_MAX_API_RESPONSE_BYTES,
+    )
+    .context("failed to fetch current live status for display selection")?;
+    response
         .error_for_status()
-        .context("current live status endpoint returned error")?
+        .context("current live status endpoint returned error")?;
+    response
         .json::<CurrentDisplaySelection>()
         .context("failed to decode canonical live display selection")
 }

@@ -35,7 +35,7 @@ import {
   basenameOfPath,
   formatFrequencyGHz,
   formatScientificNumber,
-  postprocessWorkspaceController,
+  usePostprocessWorkspaceController,
   usePostprocessWorkspaceSelector,
   type PostprocessWorkspaceController,
 } from "../postprocessWorkspaceStore";
@@ -70,10 +70,11 @@ async function copyText(text: string): Promise<boolean> {
  *   and 1-click `"Open in FMR"` / `"Open in Dispersion"`.
  */
 export function FolderBatchRunnerPanel({
-  controller = postprocessWorkspaceController,
+  controller: explicitController,
   className,
 }: FolderBatchRunnerPanelProps): JSX.Element {
   const kernel = useContext(KernelContext);
+  const controller = usePostprocessWorkspaceController(explicitController);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const folderScanPathInput = usePostprocessWorkspaceSelector(
     (s) => s.folderScanPathInput,
@@ -353,6 +354,11 @@ export function FolderBatchRunnerPanel({
           placeholder="/path/to/sweep-folder"
           value={folderScanPathInput}
           onChange={(e) => controller.setFolderScanPathInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !folderScanning && folderScanPathInput.trim().length > 0) {
+              void controller.scanFolder();
+            }
+          }}
         />
         <label className="flex items-center gap-fm-1 text-fm-2xs text-fm-muted">
           <Switch

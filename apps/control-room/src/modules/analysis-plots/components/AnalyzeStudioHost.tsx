@@ -14,9 +14,9 @@ import {
 
 import {
   ANALYZE_MODULE_REGISTRY,
-  analysisContextStore,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisContextStore,
   type AnalyzeModuleId,
   type AnalyzeModuleRegistry,
@@ -138,13 +138,16 @@ export function AnalyzeStudioHost({
   kernel = null,
   store,
   registry = ANALYZE_MODULE_REGISTRY,
-  datasetRegistry = derivedDatasetRegistry,
+  datasetRegistry: explicitDatasetRegistry,
   phaseClock,
   className,
   onPluginError,
   onRoiBoxSelect,
 }: AnalyzeStudioHostProps = {}) {
-  const activeStore = store ?? kernel?.analysisContext ?? analysisContextStore;
+  const activeStore = useAnalysisContextStore(store ?? kernel?.analysisContext);
+  const datasetRegistry = useDerivedDatasetRegistry(
+    explicitDatasetRegistry ?? kernel?.derivedDatasets,
+  );
   const resolvedPhaseClock = phaseClock ?? kernel?.analysisFieldOverlay?.phaseClock ?? null;
   const sessionMode = useWorkspaceSessionMode();
 
@@ -293,12 +296,20 @@ export function AnalyzeStudioHost({
     );
   };
 
+  const handleRoiBoxSelect = useCallback(
+    (roiBox: [number, number, number, number] | null) => {
+      activeStore.patchFocus({ roiBox: roiBox ?? undefined });
+      onRoiBoxSelect?.(roiBox);
+    },
+    [activeStore, onRoiBoxSelect],
+  );
+
   const renderSpatialDetail = (spatialMode: "2d" | "3d" | "compare-ab") => (
     <div className="fm-analyze-studio__detail" data-analyze-spatial-detail={spatialMode}>
       <SpatialModeViewerPane
         datasetRegistry={datasetRegistry}
         mode={spatialMode}
-        onRoiBoxSelect={onRoiBoxSelect}
+        onRoiBoxSelect={handleRoiBoxSelect}
         phaseClock={resolvedPhaseClock}
         roiBrushingEnabled={spatialCapabilities?.supportsRoiBrushing !== false}
         store={activeStore}

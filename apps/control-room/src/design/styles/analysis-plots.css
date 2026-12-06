@@ -1,4 +1,6 @@
 .fm-analysis-plots {
+  container-type: inline-size;
+  container-name: analyze-stage;
   display: flex;
   flex-direction: column;
   gap: var(--fm-space-3);
@@ -729,7 +731,7 @@
   letter-spacing: 0.02em;
 }
 
-@media (max-width: 540px) {
+@container analyze-stage (inline-size <= 540px) {
   .fm-chart-legend {
     grid-template-columns: minmax(0, 1fr);
     padding-inline: var(--fm-space-2);
@@ -820,7 +822,7 @@
   text-transform: uppercase;
 }
 
-@media (max-width: 900px) {
+@container analyze-stage (inline-size <= 900px) {
   .fm-analysis-plots {
     padding: var(--fm-space-2);
   }
@@ -859,7 +861,7 @@
   }
 }
 
-@media (max-width: 620px) {
+@container analyze-stage (inline-size <= 620px) {
   .fm-analysis-plots__navigation {
     align-items: stretch;
     flex-direction: column;
@@ -898,7 +900,7 @@
 
 }
 
-@media (max-width: 380px) {
+@container analyze-stage (inline-size <= 380px) {
   .fm-chart-section__header,
   .fm-chart-section__status-group,
   .fm-chart-section__toolbar,
@@ -1930,24 +1932,6 @@
   }
 }
 
-@container viewport-tabs (inline-size <= 1320px) {
-  .fm-analyze-topbar {
-    gap: var(--fm-space-1);
-  }
-
-  .fm-analyze-topbar__btn {
-    padding-inline: var(--fm-space-1-5);
-  }
-
-  .fm-analyze-topbar__label-full {
-    display: none;
-  }
-
-  .fm-analyze-topbar__label-short {
-    display: inline;
-  }
-}
-
 @container workspace-topbar (inline-size <= 1320px) {
   .fm-analyze-topbar {
     gap: var(--fm-space-1);
@@ -2044,4 +2028,11 @@
   .fm-spatial-viewer__seg-btn[aria-selected="true"] {
     outline: 2px solid Highlight;
   }
+}
+
+/* Inset keyboard focus outlines inside clipped canvas frames so focus rings stay 100% visible. */
+.fm-analyze-studio canvas[tabindex]:focus-visible,
+.fm-spatial-viewer canvas[tabindex]:focus-visible {
+  outline: 2px solid var(--fm-focus-ring, var(--fm-accent));
+  outline-offset: -2px;
 }

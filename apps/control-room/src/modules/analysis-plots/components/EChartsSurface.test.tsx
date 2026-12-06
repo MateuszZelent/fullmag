@@ -343,9 +343,9 @@ describe("EChartsSurface", () => {
 
   it("stacks chart controls and preserves full scientific labels at phone width", () => {
     const styles = readFileSync(analysisStylesUrl, "utf8");
-    const phoneRules = styles.slice(styles.indexOf("@media (max-width: 380px)"));
+    const phoneRules = styles.slice(styles.indexOf("@container analyze-stage (inline-size <= 380px)"));
 
-    expect(styles).toContain("@media (max-width: 380px)");
+    expect(styles).toContain("@container analyze-stage (inline-size <= 380px)");
     expect(phoneRules).toContain(".fm-chart-section__header");
     expect(phoneRules).toContain("flex-direction: column");
     expect(phoneRules).toContain(".fm-chart-section__title");

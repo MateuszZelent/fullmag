@@ -1660,6 +1660,7 @@ pub(crate) struct NativeFemBackend {
     is_gpu_device: bool,
     has_cpu_mechanics: bool,
     has_piezo_mechanics: bool,
+    resolved_thermal_seed: Option<u64>,
     /// (core periodic map revision, local node count, map SHA-256); the map is
     /// copied and hashed again only when its native revision changes.
     local_node_map_identity: std::sync::Mutex<Option<(u64, u64, String)>>,
@@ -3378,6 +3379,7 @@ fn make_test_plan() -> fullmag_ir::FemPlanIR {
         mfem_device_string: None,
         use_consistent_mass: None,
         mtj_interfaces: None,
+        voronoi_realizations: Vec::new(),
     }
 }
 
@@ -3771,6 +3773,20 @@ fn native_fem_plan_has_uniaxial_anisotropy(plan: &fullmag_ir::FemPlanIR) -> bool
             .ku2_field
             .as_ref()
             .is_some_and(|values| !values.is_empty())
+        || plan.region_materials.iter().any(|rm| {
+            rm.material.uniaxial_anisotropy.is_some()
+                || rm.material.uniaxial_anisotropy_k2.is_some()
+                || rm
+                    .material
+                    .ku_field
+                    .as_ref()
+                    .is_some_and(|values| !values.is_empty())
+                || rm
+                    .material
+                    .ku2_field
+                    .as_ref()
+                    .is_some_and(|values| !values.is_empty())
+        })
 }
 
 fn native_fem_plan_has_cubic_anisotropy(plan: &fullmag_ir::FemPlanIR) -> bool {
@@ -4360,6 +4376,43 @@ pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub cudss_pivot_status: &'static str,
 }
 
+#[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn resolve_fem_thermal_seed_with<F>(
+    temperature: Option<f64>,
+    seed_config: Option<&fullmag_ir::ThermalSeedConfig>,
+    mut entropy: F,
+) -> Option<u64>
+where
+    F: FnMut() -> u64,
+{
+    if temperature.unwrap_or(0.0) <= 0.0 {
+        return None;
+    }
+    if let Some(seed) = seed_config.and_then(|c| c.seed).filter(|&s| s != 0) {
+        return Some(seed);
+    }
+    let mut x = entropy().wrapping_add(0x9e37_79b9_7f4a_7c15_u64);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9_u64);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb_u64);
+    x ^= x >> 31;
+    Some(if x == 0 {
+        0x9e37_79b9_7f4a_7c15_u64
+    } else {
+        x
+    })
+}
+
+#[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn resolve_fem_thermal_seed(
+    temperature: Option<f64>,
+    seed_config: Option<&fullmag_ir::ThermalSeedConfig>,
+) -> Option<u64> {
+    resolve_fem_thermal_seed_with(temperature, seed_config, || {
+        let u = uuid::Uuid::new_v4().as_u128();
+        (u as u64) ^ ((u >> 64) as u64)
+    })
+}
+
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 impl NativeFemBackend {
     pub(crate) fn install_stage_oersted_provider(
@@ -4402,6 +4455,10 @@ impl NativeFemBackend {
         self.stage_transport_provider
             .as_ref()
             .map(|provider| provider.telemetry())
+    }
+
+    pub(crate) fn resolved_thermal_seed(&self) -> Option<u64> {
+        self.resolved_thermal_seed
     }
 
     pub fn current_time(&self) -> Result<f64, RunError> {
@@ -4760,6 +4817,9 @@ impl NativeFemBackend {
                 .map(|selected| u8::from(*selected))
                 .collect::<Vec<_>>()
         });
+
+        let resolved_thermal_seed =
+            resolve_fem_thermal_seed(plan.temperature, plan.thermal_seed_config.as_ref());
 
         let mut plan_desc = ffi::fullmag_fem_plan_desc {
             mesh,
@@ -5164,11 +5224,8 @@ impl NativeFemBackend {
             mel_strain_len: 0,
             // FEM-029 fix: pass explicit GPU device index from plan.
             gpu_device_index: plan.gpu_device_index.unwrap_or(-1),
-            // FEM-021 fix: pass thermal seed from plan.
-            thermal_seed: plan
-                .thermal_seed_config
-                .as_ref()
-                .map_or(0, |c| c.seed.unwrap_or(0)),
+            // FEM-021 fix: pass resolved thermal seed from backend construction.
+            thermal_seed: resolved_thermal_seed.unwrap_or(0),
             // FEM-030 fix: pass explicit MFEM device string from plan.
             mfem_device_string: std::ptr::null(), // set below if present
             gpu_demag_mode: native_fem_gpu_demag_mode(plan),
@@ -5401,6 +5458,7 @@ impl NativeFemBackend {
             is_gpu_device,
             has_cpu_mechanics: false,
             has_piezo_mechanics: false,
+            resolved_thermal_seed,
             local_node_map_identity: std::sync::Mutex::new(None),
         };
         mtj_interfaces::configure_from_plan(backend.handle, plan)?;
@@ -9315,6 +9373,220 @@ impl NativeFemBackend {
         mtj_transport::query_electrical_summary_detail(self.handle)
     }
 
+    pub(crate) fn compute_total_energy_density_for_vortex(
+        &self,
+        plan: &fullmag_ir::FemPlanIR,
+        magnetization: &[[f64; 3]],
+    ) -> Result<Vec<f64>, RunError> {
+        let node_count = plan.mesh.nodes.len();
+        if magnetization.len() != node_count
+            || self.saturation_magnetisation_by_node.len() != node_count
+            || self.magnetic_node_mask.len() != node_count
+        {
+            return Err(RunError {
+                message: "native FEM vortex energy-density snapshot node count mismatch"
+                    .to_string(),
+            });
+        }
+        let mut values = vec![0.0_f64; node_count];
+        for (name, prefactor) in self
+            .energy_density_terms
+            .observables_for("eden_total")
+            .unwrap_or_default()
+        {
+            let obs = match name {
+                "H_ex" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EX,
+                "H_demag" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DEMAG,
+                "H_ext" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EXT,
+                "H_ani" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_ANI,
+                "H_dmi" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DMI,
+                "H_dmi_bulk" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DMI_BULK,
+                other => {
+                    return Err(RunError {
+                        message: format!(
+                            "native FEM vortex energy density encountered unsupported field '{other}'"
+                        ),
+                    });
+                }
+            };
+            let field = self.copy_field(obs, node_count)?;
+            if let Some(projection) = self.dg0_energy_projection.as_deref() {
+                accumulate_dg0_field_dot_energy_density(
+                    &mut values,
+                    magnetization,
+                    &field,
+                    projection,
+                    prefactor,
+                )?;
+            } else {
+                accumulate_energy_density_term(
+                    &mut values,
+                    magnetization,
+                    &field,
+                    &self.saturation_magnetisation_by_node,
+                    &self.magnetic_node_mask,
+                    prefactor,
+                )?;
+            }
+        }
+        if let Some(cubic) = self.cubic_energy_density.as_deref() {
+            accumulate_cubic_energy_density(
+                &mut values,
+                magnetization,
+                cubic,
+                &self.magnetic_node_mask,
+            )?;
+        }
+
+        // Uniaxial -0.5 * mu0 * Ms * (m . H_ani) evaluates to -Ku1 * a^2 - 2 * Ku2 * a^4;
+        // add +Ku2 * a^4 on active magnetic nodes to match exact -Ku1 * a^2 - Ku2 * a^4.
+        let has_global_ku2 = plan
+            .material
+            .uniaxial_anisotropy_k2
+            .is_some_and(|v| v != 0.0)
+            || plan
+                .material
+                .ku2_field
+                .as_ref()
+                .is_some_and(|vals| vals.iter().any(|&v| v != 0.0));
+        let has_region_ku2 = plan.region_materials.iter().any(|rm| {
+            rm.material.uniaxial_anisotropy_k2.is_some_and(|v| v != 0.0)
+                || rm
+                    .material
+                    .ku2_field
+                    .as_ref()
+                    .is_some_and(|vals| vals.iter().any(|&v| v != 0.0))
+        });
+        if has_global_ku2 || has_region_ku2 {
+            let normalize_or_default = |v: [f64; 3], fallback: [f64; 3]| -> [f64; 3] {
+                let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if n.is_finite() && n > 1.0e-18 {
+                    [v[0] / n, v[1] / n, v[2] / n]
+                } else {
+                    fallback
+                }
+            };
+            let default_axis = normalize_or_default(
+                plan.material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]),
+                [0.0, 0.0, 1.0],
+            );
+            let mut ku2_by_node = plan
+                .material
+                .ku2_field
+                .as_ref()
+                .filter(|vals| vals.len() == node_count)
+                .cloned()
+                .unwrap_or_else(|| {
+                    vec![
+                        plan.material.uniaxial_anisotropy_k2.unwrap_or(0.0);
+                        node_count
+                    ]
+                });
+            let mut axis_by_node: Vec<[f64; 3]> = plan
+                .anisotropy_axis_field
+                .as_ref()
+                .filter(|vals| vals.len() == node_count)
+                .map(|vals| {
+                    vals.iter()
+                        .map(|&v| normalize_or_default(v, default_axis))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![default_axis; node_count]);
+
+            if !plan.region_materials.is_empty()
+                && (plan.material.ku2_field.is_none() || plan.anisotropy_axis_field.is_none())
+            {
+                let mut marker_map = std::collections::BTreeMap::new();
+                for rm in &plan.region_materials {
+                    marker_map.insert(rm.element_marker, &rm.material);
+                }
+                let mut ku2_w_sum = vec![0.0_f64; node_count];
+                let mut vol_sum = vec![0.0_f64; node_count];
+                let mut axis_w_sum = vec![[0.0_f64; 3]; node_count];
+                for elem_idx in 0..plan.mesh.cells.types.len() {
+                    let marker = plan.mesh.element_markers.get(elem_idx).copied().unwrap_or(0);
+                    let Some(mat) = marker_map.get(&marker).copied() else {
+                        continue;
+                    };
+                    let Some(nodes) = plan.mesh.cells.item_nodes(elem_idx) else {
+                        continue;
+                    };
+                    if nodes.is_empty() {
+                        continue;
+                    }
+                    let elem_ku2 = mat.uniaxial_anisotropy_k2.unwrap_or(0.0);
+                    let elem_ax = normalize_or_default(
+                        mat.anisotropy_axis.unwrap_or(default_axis),
+                        default_axis,
+                    );
+                    let pts: Vec<[f64; 3]> = nodes
+                        .iter()
+                        .filter_map(|&nid| plan.mesh.nodes.get(nid as usize).copied())
+                        .collect();
+                    let vol = if pts.len() == nodes.len() {
+                        fullmag_ir::cell_volume(plan.mesh.cells.types[elem_idx], &pts)
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(1.0)
+                    } else {
+                        1.0
+                    };
+                    let w = vol / (nodes.len() as f64);
+                    for &nid in nodes {
+                        let idx = nid as usize;
+                        if idx < node_count {
+                            ku2_w_sum[idx] += w * elem_ku2;
+                            vol_sum[idx] += w;
+                            axis_w_sum[idx][0] += w * elem_ax[0];
+                            axis_w_sum[idx][1] += w * elem_ax[1];
+                            axis_w_sum[idx][2] += w * elem_ax[2];
+                        }
+                    }
+                }
+                for idx in 0..node_count {
+                    if vol_sum[idx] > 0.0 {
+                        if plan.material.ku2_field.is_none() {
+                            ku2_by_node[idx] = ku2_w_sum[idx] / vol_sum[idx];
+                        }
+                        if plan.anisotropy_axis_field.is_none() {
+                            axis_by_node[idx] = normalize_or_default(axis_w_sum[idx], default_axis);
+                        }
+                    }
+                }
+            }
+
+            for idx in 0..node_count {
+                if !self.magnetic_node_mask[idx] {
+                    continue;
+                }
+                let ku2_i = ku2_by_node[idx];
+                if ku2_i.is_finite() && ku2_i != 0.0 {
+                    let a = dot(magnetization[idx], axis_by_node[idx]);
+                    let a2 = a * a;
+                    values[idx] += ku2_i * a2 * a2;
+                }
+            }
+        }
+        Ok(values)
+    }
+
+    pub(crate) fn evaluate_vortex_core(
+        &self,
+        plan: &fullmag_ir::FemPlanIR,
+        tracker: &mtj_transport::NativeFemVortexTrackerContext,
+    ) -> Result<Option<fullmag_quantities::step_data::VortexCoreObservablesRow>, RunError> {
+        let m = self.copy_m(plan.mesh.nodes.len())?;
+        let e_total = self.compute_total_energy_density_for_vortex(plan, &m)?;
+        Ok(mtj_transport::compute_fem_vortex_core(
+            &plan.mesh,
+            &tracker.fl_nodes,
+            &tracker.fl_weights,
+            &m,
+            Some(&e_total),
+            &tracker.config,
+        ))
+    }
+
     #[allow(dead_code)]
     pub(crate) fn mtj_tunnel_transport_resolved_solver(&self) -> Result<Option<String>, RunError> {
         if self.mtj_transport_info.is_none() {
@@ -10795,8 +11067,30 @@ impl PersistentNativeFemSession {
         plan: &fullmag_ir::FemPlanIR,
         stage_context: &crate::types::FemStageExecutionContext,
         until_seconds: f64,
+        live: Option<crate::types::LiveStepConsumer<'a>>,
+        execution_mode: fullmag_ir::ExecutionMode,
+    ) -> Result<crate::types::ExecutedRun, RunError> {
+        self.execute_relax_with_context_and_vortex(
+            engine_kind,
+            plan,
+            stage_context,
+            until_seconds,
+            live,
+            execution_mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_relax_with_context_and_vortex<'a>(
+        &mut self,
+        engine_kind: crate::fem::engine::FemEngineKind,
+        plan: &fullmag_ir::FemPlanIR,
+        stage_context: &crate::types::FemStageExecutionContext,
+        until_seconds: f64,
         mut live: Option<crate::types::LiveStepConsumer<'a>>,
         execution_mode: fullmag_ir::ExecutionMode,
+        vortex_terminal: Option<&mtj_transport::NativeFemVortexTrackerContext>,
     ) -> Result<crate::types::ExecutedRun, RunError> {
         crate::fem::relax::algorithm::check_algorithm_support(plan.relaxation.as_ref(), engine_kind)?;
         let engine = match engine_kind {
@@ -11107,6 +11401,7 @@ impl PersistentNativeFemSession {
             } else {
                 None
             },
+            random_seed: backend.resolved_thermal_seed(),
             ..Default::default()
         };
         crate::relaxation::apply_energy_minimizer_provenance(
@@ -11243,7 +11538,7 @@ impl PersistentNativeFemSession {
             preview_handoff = outcome.preview_handoff;
         }
 
-        let executed = crate::fem::relax::finalize::finalize_native_fem_relaxation(
+        let executed = crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
             &mut backend,
             engine,
             &runtime_plan,
@@ -11271,6 +11566,8 @@ impl PersistentNativeFemSession {
                     }
                 }),
             },
+            vortex_terminal,
+            false,
         )?;
         self.resident_magnetization = Some(executed.result.final_magnetization.clone());
         self.key = Some(key);
@@ -13308,6 +13605,7 @@ mod tests {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 
@@ -17154,5 +17452,30 @@ mod tests {
                 "{integrator:?}: {telemetry}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_fem_thermal_seed_with_handles_disabled_fixed_and_system_entropy() {
+        assert_eq!(resolve_fem_thermal_seed_with(None, None, || 123), None);
+        assert_eq!(resolve_fem_thermal_seed_with(Some(0.0), None, || 123), None);
+        let fixed = fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed,
+            seed: Some(42),
+        };
+        assert_eq!(
+            resolve_fem_thermal_seed_with(Some(300.0), Some(&fixed), || 123),
+            Some(42)
+        );
+        let entropy_cfg = fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::SystemEntropy,
+            seed: None,
+        };
+        let drawn_zero = resolve_fem_thermal_seed_with(Some(300.0), Some(&entropy_cfg), || 0)
+            .expect("SystemEntropy must resolve a seed at T > 0");
+        let drawn_nonzero = resolve_fem_thermal_seed_with(Some(300.0), Some(&entropy_cfg), || 99)
+            .expect("SystemEntropy must resolve a seed at T > 0");
+        assert_ne!(drawn_zero, 0);
+        assert_ne!(drawn_nonzero, 0);
+        assert_ne!(drawn_zero, drawn_nonzero);
     }
 }

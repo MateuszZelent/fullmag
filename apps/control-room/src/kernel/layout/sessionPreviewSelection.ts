@@ -2,6 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 import { instanceTabs } from "./instanceTabs";
+import { workspaceViewGeneration } from "./localViewGeneration";
 
 let selected: string | null = null;
 let closed: string | null = null;
@@ -13,6 +14,7 @@ export const sessionPreviewSelection = {
     if (sessionId !== null) instanceTabs.activate(null);
     if (selected === sessionId) return;
     selected = sessionId;
+    workspaceViewGeneration.bump();
     for (const listener of listeners) listener();
   },
   close(sessionId: string) {
@@ -28,6 +30,11 @@ export const sessionPreviewSelection = {
   subscribe(listener: () => void) {
     listeners.add(listener);
     return () => { listeners.delete(listener); };
+  },
+  resetForTests() {
+    selected = null;
+    closed = null;
+    listeners.clear();
   },
 };
 

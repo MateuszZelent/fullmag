@@ -14,7 +14,16 @@ import { WORKSPACE_ITEM_PLAYBACK_PATH, WORKSPACE_ITEM_PLAYBACK_FRAME_PATH, WORKS
 import type { SavedPlaybackResource } from "./savedResultsPlayback";
 import { artifactFieldResponseIdentityError } from "./artifactFieldResponseIdentity";
 import { objectMeshPolicyWireRequest } from "./objectMeshPolicyWire";
+import { safeRandomUuid } from "../../shared/utils/safeRandomUuid";
 import { API_INSTANCE_HEADER, isApiInstanceId, resolveApiInstancePin } from "./apiInstancePin";
+import {
+  canonicalizeApiDiagnosticPath,
+  normalizeControlRoomApiBase,
+  resolveControlRoomApiBase,
+  resolveLocalWindowBridgeCapability,
+  rewriteSessionScopedApiPath,
+  sameControlRoomApiOrigin,
+} from "./apiRuntimeTarget";
 import {
   ANALYSIS_FREQUENCY_DOMAIN_MANIFEST_V1_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_BRANCHES_V2_PATH,
@@ -279,6 +288,7 @@ import {
   workspaceItemArchiveUrl,
   workspaceItemThumbnailUrl,
   SESSIONS_PATH,
+  SESSION_BY_ID_PATH,
   SESSION_PREVIEW_PATH,
   SESSION_PREVIEW_FROM_SCRIPT_PATH,
   SESSION_EVENTS_COMMUNICATION_POLICY_PATH,
@@ -665,8 +675,12 @@ import type {
   VisualizationStateResource,
 } from "./apiTypes";
 
-type CreateSessionRequest = components["schemas"]["CreateSessionRequest"];
-type CreateSessionResponse = components["schemas"]["CreateSessionResponse"];
+type CreateSessionRequest = components["schemas"]["CreateSessionRequest"] & {
+  replace_session_scope?: string | null;
+};
+type CreateSessionResponse = components["schemas"]["CreateSessionResponse"] & {
+  replaced_session_scope?: string | null;
+};
 
 function optionalIntegerHeader(headers: Headers, name: string): number | null {
   const raw = headers.get(name);
@@ -1189,11 +1203,25 @@ function workspaceQueryParams(query: WorkspaceItemsQuery): Record<string, unknow
 }
 
 const FULLMAG_SESSION_SCOPE_HEADER = "x-fullmag-session-scope";
+const INTERNAL_TIMEOUT_HEADER = "x-fullmag-client-timeout-ms";
+const INTERNAL_PRIORITY_HEADER = "x-fullmag-client-priority";
 
 function sessionScopeHeaders(options: RequestOptions): Record<string, string> {
-  return options.sessionScopeKey
-    ? { [FULLMAG_SESSION_SCOPE_HEADER]: options.sessionScopeKey }
-    : {};
+  const headers: Record<string, string> = {};
+  if (options.sessionScopeKey) {
+    headers[FULLMAG_SESSION_SCOPE_HEADER] = options.sessionScopeKey;
+  }
+  if (
+    typeof options.timeoutMs === "number" &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs >= 0
+  ) {
+    headers[INTERNAL_TIMEOUT_HEADER] = String(Math.trunc(options.timeoutMs));
+  }
+  if (options.priority) {
+    headers[INTERNAL_PRIORITY_HEADER] = options.priority;
+  }
+  return headers;
 }
 
 interface ComputeNodePolicyWriteOptions extends RequestOptions {
@@ -1244,16 +1272,34 @@ function delay(ms: number, signal?: AbortSignal | null): Promise<void> {
   });
 }
 
-interface ControlRoomApiOptions {
+export interface ControlRoomApiOptions {
+  /**
+   * Whether this API client targets the local sidecar owned by this window and
+   * may attach the local Tauri authoring/operator capability (`x-fullmag-authoring-pin`
+   * / `x-fullmag-operator-token`). Must be `false` for remote backends.
+   */
+  allowLocalAuthoringPin?: boolean;
+  /**
+   * Whether this API client targets the local Tauri desktop window bridge and
+   * may lazily resolve its exact-origin `local_window_bridge_capability` token
+   * over Tauri IPC when no explicit `authToken` is configured.
+   * Must be `false` for remote backends.
+   */
+  allowLocalBridgeCapability?: boolean;
+  authToken?: string | null;
+  credentialsMode?: RequestCredentials;
   expectedApiInstance?: string | null;
   baseUrl?: string;
   binaryDecodeScheduler?: BinaryDecodeScheduler;
+  defaultTimeoutMs?: number;
   diagnostics?: RequestDiagnosticsController;
   fetchImpl?: FetchLike;
   getDiagnosticSessionScope?: () => string | null;
+  subscribeSessionScope?: (listener: (scopeKey: string | null) => void) => () => void;
   maxGetRetries?: number;
   retryDelayMs?: number;
   requestIdFactory?: () => string;
+  sessionId?: string | null;
 }
 
 export interface ScriptApplyOptions extends RequestOptions {
@@ -1339,9 +1385,80 @@ export function isGuardedModelMutationPath(path: string): boolean {
   );
 }
 
+const LOCAL_LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const OPERATOR_TOKEN_HEADER = "x-fullmag-operator-token";
+
+function isLoopbackApiBase(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return LOCAL_LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function sameApiOrigin(a: string, b: string): boolean {
+  return sameControlRoomApiOrigin(a, b);
+}
+
+function resolveAllowLocalAuthoringPin(
+  explicit: boolean | undefined,
+  resolvedBaseUrl: string,
+  rawBaseUrl: string | undefined,
+): boolean {
+  if (explicit === false) {
+    return false;
+  }
+  const localBase = resolveControlRoomApiBase();
+  const matchesLocalBase = sameApiOrigin(resolvedBaseUrl, localBase);
+  if (explicit === true) {
+    return matchesLocalBase || isLoopbackApiBase(resolvedBaseUrl);
+  }
+  if (rawBaseUrl === undefined) {
+    return matchesLocalBase || isLoopbackApiBase(resolvedBaseUrl);
+  }
+  if (typeof window !== "undefined") {
+    return matchesLocalBase;
+  }
+  if (localBase !== "http://localhost") {
+    return matchesLocalBase;
+  }
+  return isLoopbackApiBase(resolvedBaseUrl);
+}
+
+function resolveAllowLocalBridgeCapability(
+  explicit: boolean | undefined,
+  resolvedBaseUrl: string,
+  rawBaseUrl: string | undefined,
+): boolean {
+  if (explicit === false) {
+    return false;
+  }
+  if (!isLoopbackApiBase(resolvedBaseUrl)) {
+    return false;
+  }
+  if (explicit === true) {
+    return true;
+  }
+  if (rawBaseUrl === undefined) {
+    return true;
+  }
+  if (typeof window !== "undefined") {
+    return sameApiOrigin(resolvedBaseUrl, resolveControlRoomApiBase());
+  }
+  return false;
+}
+
 function scriptAuthoringHeaders(
   options?: ScriptApplyOptions,
+  allowLocalAuthoringPin = true,
 ): Record<string, string> | undefined {
+  if (!allowLocalAuthoringPin) {
+    return undefined;
+  }
   const headers: Record<string, string> = {};
   if (options?.authoringPin) {
     headers[SCRIPT_AUTHORING_PIN_HEADER] = options.authoringPin;
@@ -1414,18 +1531,91 @@ function isHeldStudyRetirementPending(error: unknown): boolean {
     error.status === 503 && error.code === "accepted_held_supersession_pending";
 }
 
+function parseSessionScopeKeyIdentity(scopeKey: string | null | undefined): {
+  readonly sessionId: string;
+  readonly requestScopeEpoch: string;
+  readonly apiInstancePrefix: string | null;
+} | null {
+  if (!scopeKey) {
+    return null;
+  }
+  const params = new URLSearchParams(scopeKey);
+  const sessionId = params.get("session")?.trim() ?? "";
+  const requestScopeEpoch = params.get("request_scope_epoch")?.trim() ?? "";
+  if (!sessionId || !requestScopeEpoch) {
+    return null;
+  }
+  const colonIndex = requestScopeEpoch.lastIndexOf(":");
+  const apiInstancePrefix =
+    colonIndex > 0 ? requestScopeEpoch.slice(0, colonIndex).trim() || null : null;
+  return { sessionId, requestScopeEpoch, apiInstancePrefix };
+}
+
+function parseReplaceScopeIdentity(
+  scope: string | null | undefined,
+  fallbackSessionId: string | null,
+): {
+  readonly sessionId: string;
+  readonly requestScopeEpoch: string;
+  readonly apiInstancePrefix: string | null;
+  readonly isQueryScope: boolean;
+} | null {
+  const trimmed = scope?.trim() ?? "";
+  if (!trimmed) {
+    return null;
+  }
+  const parsedQuery = parseSessionScopeKeyIdentity(trimmed);
+  if (parsedQuery) {
+    return { ...parsedQuery, isQueryScope: true };
+  }
+  const colonIndex = trimmed.lastIndexOf(":");
+  const apiInstancePrefix =
+    colonIndex > 0 ? trimmed.slice(0, colonIndex).trim() || null : null;
+  const epochSuffix = colonIndex > 0 ? trimmed.slice(colonIndex + 1).trim() : "";
+  if (fallbackSessionId && apiInstancePrefix && epochSuffix) {
+    return {
+      sessionId: fallbackSessionId,
+      requestScopeEpoch: `${apiInstancePrefix}:${epochSuffix}`,
+      apiInstancePrefix,
+      isQueryScope: false,
+    };
+  }
+  return null;
+}
+
 export class ControlRoomApi {
   /** Unique cache namespace for this API client instance. */
-  readonly resourceCacheScope = createRequestId();
+  readonly resourceCacheScope: string;
 
+  private activeSessionId: string | null;
+  private activeSessionGeneration = 0;
+  private readonly allowLocalAuthoringPin: boolean;
+  private readonly allowLocalBridgeCapability: boolean;
+  private localBridgeCapabilityPromise: Promise<string | null> | null = null;
+  private readonly authToken: string | null;
+  private readonly credentialsMode: RequestCredentials | undefined;
+  private readonly sessionListeners = new Set<(sessionId: string | null) => void>();
+  private readonly sessionScopeListeners = new Set<(scopeKey: string | null) => void>();
+  private readonly externalSubscribeSessionScope?: (
+    listener: (scopeKey: string | null) => void,
+  ) => () => void;
+  private externalSessionScopeUnsubscribe: (() => void) | null = null;
+  private explicitSessionScopeKey: string | null = null;
+  private lastNotifiedSessionScopeKey: string | null | undefined = undefined;
   private readonly expectedApiInstance: string | null;
   private apiInstanceMismatch = false;
   private readonly baseUrl: string;
   private readonly binaryDecodeScheduler: BinaryDecodeScheduler;
+  private readonly defaultTimeoutMs: number | undefined;
   private readonly requestDiagnostics: RequestDiagnosticsController | null;
   private readonly fetchImpl: FetchLike;
+  private readonly hasCustomFetchImpl: boolean;
   private readonly getDiagnosticSessionScope: () => string | null;
   private readonly retiredSessionScopeKeys = new Set<string>();
+  private readonly retiredReplacedSessions: Array<{
+    readonly sessionId: string;
+    readonly requestScopeEpoch: string;
+  }> = [];
   private readonly maxGetRetries: number;
   private readonly retryDelayMs: number;
   private readonly requestIdFactory: () => string;
@@ -1464,19 +1654,102 @@ export class ControlRoomApi {
     list: (options?: RequestOptions) =>
       this.requestJson<SessionListResource>(SESSIONS_PATH, options),
     create: async (input: CreateSessionRequest, options?: RequestOptions) => {
-      const previousSessionScopeKey = input.replace_current
-        ? this.getDiagnosticSessionScope()
+      // Match API precedence: when `create_new_slot: true` is requested (even alongside
+      // a contradictory `replace_current: true`), no predecessor session is replaced or retired.
+      const isReplaceRequest = Boolean(input.replace_current) && input.create_new_slot !== true;
+      const explicitReplaceSessionId =
+        isReplaceRequest && typeof input.replace_session_id === "string"
+          ? input.replace_session_id.trim() || null
+          : null;
+      const explicitReplaceEpoch =
+        isReplaceRequest && typeof input.replace_session_epoch === "number"
+          ? input.replace_session_epoch
+          : null;
+      const explicitReplaceScope =
+        isReplaceRequest && typeof input.replace_session_scope === "string"
+          ? input.replace_session_scope.trim() || null
+          : null;
+      const diagnosticScopeBeforeCreate = isReplaceRequest
+        ? this.getSessionScopeKey()
         : null;
-      const response = await this.postJson<CreateSessionResponse, CreateSessionRequest>(
-        SESSIONS_PATH,
-        input,
-        options,
-      );
-      if (previousSessionScopeKey) {
-        this.retiredSessionScopeKeys.add(previousSessionScopeKey);
+      const previousSessionScopeKey =
+        isReplaceRequest && !explicitReplaceSessionId
+          ? diagnosticScopeBeforeCreate
+          : null;
+      const { data: response, apiInstanceId: postResponseApiInstanceId } =
+        await this.postJsonWithResponseMeta<CreateSessionResponse, CreateSessionRequest>(
+          SESSIONS_PATH,
+          input,
+          options,
+        );
+      if (isReplaceRequest) {
+        const serverConfirmedScope =
+          typeof response.replaced_session_scope === "string"
+            ? response.replaced_session_scope.trim() || null
+            : null;
+        if (serverConfirmedScope) {
+          const parsedServerScope = parseReplaceScopeIdentity(
+            serverConfirmedScope,
+            explicitReplaceSessionId,
+          );
+          if (parsedServerScope?.apiInstancePrefix) {
+            this.retiredReplacedSessions.push({
+              sessionId: parsedServerScope.sessionId,
+              requestScopeEpoch: parsedServerScope.requestScopeEpoch,
+            });
+          }
+          if (parsedServerScope?.isQueryScope) {
+            this.retiredSessionScopeKeys.add(serverConfirmedScope);
+          }
+        } else if (explicitReplaceSessionId) {
+          const parsedInputScope = parseReplaceScopeIdentity(
+            explicitReplaceScope,
+            explicitReplaceSessionId,
+          );
+          const parsedDiagnosticBeforeCreate = parseSessionScopeKeyIdentity(
+            diagnosticScopeBeforeCreate,
+          );
+          const diagnosticMatchesReplaced =
+            parsedDiagnosticBeforeCreate !== null &&
+            parsedDiagnosticBeforeCreate.sessionId === explicitReplaceSessionId;
+          if (parsedInputScope?.apiInstancePrefix) {
+            this.retiredReplacedSessions.push({
+              sessionId: parsedInputScope.sessionId,
+              requestScopeEpoch: parsedInputScope.requestScopeEpoch,
+            });
+            if (parsedInputScope.isQueryScope && explicitReplaceScope) {
+              this.retiredSessionScopeKeys.add(explicitReplaceScope);
+            }
+          } else if (explicitReplaceEpoch !== null) {
+            // Only retire using the API instance header captured from THIS EXACT
+            // POST response (or the pinned expectedApiInstance), never a mutable
+            // shared field that a concurrent GET could overwrite.
+            const confirmedApiInstanceId =
+              postResponseApiInstanceId ?? this.expectedApiInstance ?? null;
+            if (confirmedApiInstanceId) {
+              this.retiredReplacedSessions.push({
+                sessionId: explicitReplaceSessionId,
+                requestScopeEpoch: `${confirmedApiInstanceId}:${explicitReplaceEpoch}`,
+              });
+            } else if (
+              diagnosticMatchesReplaced &&
+              diagnosticScopeBeforeCreate
+            ) {
+              this.retiredSessionScopeKeys.add(diagnosticScopeBeforeCreate);
+            }
+          } else if (diagnosticMatchesReplaced && diagnosticScopeBeforeCreate) {
+            this.retiredSessionScopeKeys.add(diagnosticScopeBeforeCreate);
+          }
+        } else if (previousSessionScopeKey) {
+          this.retiredSessionScopeKeys.add(previousSessionScopeKey);
+        }
       }
       return response;
     },
+    delete: (sessionId: string, options?: RequestOptions) =>
+      this.deleteJson<void>(SESSION_BY_ID_PATH, options, {
+        path: { session_id: sessionId },
+      }),
     current: {
       status: (options?: RequestOptions) =>
         this.requestJson<LiveStatusResource>(SESSION_STATUS_PATH, options),
@@ -1615,7 +1888,9 @@ export class ControlRoomApi {
         { sessionScopeKey: options.sessionScopeKey, signal: options.signal },
         { path: { node_id: nodeId } },
         {
-          Authorization: `Bearer ${options.operatorCapability}`,
+          ...(this.allowLocalAuthoringPin
+            ? { [OPERATOR_TOKEN_HEADER]: options.operatorCapability }
+            : {}),
           "If-Match": `"compute-node-policy:${nodeId}:${options.expectedRevision}"`,
         },
       ),
@@ -1629,7 +1904,9 @@ export class ControlRoomApi {
         input,
         { sessionScopeKey: options.sessionScopeKey, signal: options.signal },
         undefined,
-        { Authorization: `Bearer ${options.operatorCapability}` },
+        this.allowLocalAuthoringPin
+          ? { [OPERATOR_TOKEN_HEADER]: options.operatorCapability }
+          : undefined,
       ),
     outputStorageDefaults: (options?: RequestOptions) =>
       this.requestJson<OutputStorageDefaultsResource>(PLATFORM_OUTPUT_STORAGE_PATH, options),
@@ -1646,7 +1923,9 @@ export class ControlRoomApi {
         ...sessionScopeHeaders(options ?? {}),
         ...(cached?.etag ? { "If-None-Match": cached.etag } : {}),
       };
-      const result = await this.transport.GET(PLATFORM_DSL_SCHEMA_PATH as never, {
+      const result = await this.transport.GET(
+        this.rewritePath(PLATFORM_DSL_SCHEMA_PATH) as never,
+        {
         cache: "no-store",
         headers,
         signal: options?.signal,
@@ -1726,13 +2005,16 @@ export class ControlRoomApi {
     submit: (command: StructuredCommandRequest, options?: RequestOptions) => {
       const compute = command.kind === "solve" || command.kind === "run" || command.kind === "relax";
       const key = compute ? command.client_intent_id : undefined;
-      return this.postJson<CommandResponse, StructuredCommandRequest>(
-        SIMULATION_COMMANDS_PATH,
-        command,
-        options,
-        undefined,
-        key ? { "Idempotency-Key": key } : undefined,
-      );
+      const submit = () =>
+        this.postJson<CommandResponse, StructuredCommandRequest>(
+          SIMULATION_COMMANDS_PATH,
+          command,
+          options,
+          undefined,
+          key ? { "Idempotency-Key": key } : undefined,
+        );
+      if (!key) return submit();
+      return this.retryHeldStudyRetirement(submit, options);
     },
   };
 
@@ -3178,16 +3460,10 @@ export class ControlRoomApi {
       const submit = () => this.postJson<AuthoringTransactionResponse, AuthoringTransactionRequest>(
         MODEL_TRANSACTIONS_PATH, request, options,
       );
-      try {
-        return await submit();
-      } catch (error) {
-        // This specific response is returned before scene publication. Keep the
-        // same request scope and scene CAS while the durable retirement settles.
-        if (!pinned || !isHeldStudyRetirementPending(error)) throw error;
-        options?.signal?.throwIfAborted();
-        await delayRetry(this.retryDelayMs, options?.signal);
-        return submit();
-      }
+      if (!pinned) return submit();
+      // This specific response is returned before scene publication. Keep the
+      // same request scope and scene CAS while the durable retirement settles.
+      return this.retryHeldStudyRetirement(submit, options);
     },
     applyMagnetization: async (
       target: MagnetizationApplyTarget,
@@ -3207,21 +3483,17 @@ export class ControlRoomApi {
       const submit = () => this.postJson<AuthoringTransactionResponse, AuthoringTransactionRequest>(
         MODEL_TRANSACTIONS_PATH, transaction, options, undefined, { "Idempotency-Key": operationId },
       );
-      let response: AuthoringTransactionResponse;
-      try {
-        response = await submit();
-      } catch (error) {
-        if (!(error instanceof ControlRoomApiError) ||
-          (error.code !== API_UNAVAILABLE_CODE &&
-            !isHeldStudyRetirementPending(error))) {
-          throw error;
-        }
-        // The scheduler may still be recording retirement of the held run.
-        // Replay the pinned transaction so the same cancellation and Apply are observed.
-        options.signal?.throwIfAborted();
-        await delayRetry(this.retryDelayMs, options.signal);
-        response = await submit();
-      }
+      let unavailableRetries = 0;
+      const response = await this.retryHeldStudyRetirement(submit, options, {
+        shouldRetry: (error) => {
+          if (isHeldStudyRetirementPending(error)) return true;
+          if (error instanceof ControlRoomApiError && error.code === API_UNAVAILABLE_CODE && unavailableRetries < 1) {
+            unavailableRetries += 1;
+            return true;
+          }
+          return false;
+        },
+      });
       const receipt = response.magnetization_apply;
       const regionId = pinnedTarget.kind === "region" ? pinnedTarget.region_id : null;
       if (!receipt || receipt.operation_id !== operationId ||
@@ -3725,7 +3997,7 @@ export class ControlRoomApi {
         request,
         options,
         undefined,
-        scriptAuthoringHeaders(options),
+        scriptAuthoringHeaders(options, this.allowLocalAuthoringPin),
       ),
     bindScript: (
       request: ScriptBindRequest,
@@ -3736,7 +4008,7 @@ export class ControlRoomApi {
         request,
         options,
         undefined,
-        scriptAuthoringHeaders(options),
+        scriptAuthoringHeaders(options, this.allowLocalAuthoringPin),
       ),
     saveScript: (
       request: ScriptSaveRequest,
@@ -3756,7 +4028,7 @@ export class ControlRoomApi {
         request,
         options,
         undefined,
-        scriptAuthoringHeaders(options),
+        scriptAuthoringHeaders(options, this.allowLocalAuthoringPin),
       ),
     syncAuthoringScript: (
       request: ScriptSyncRequest,
@@ -4585,25 +4857,49 @@ export class ControlRoomApi {
   };
 
   constructor({
+    allowLocalAuthoringPin,
+    allowLocalBridgeCapability,
+    authToken = null,
+    credentialsMode,
     baseUrl,
     expectedApiInstance = resolveApiInstancePin(),
     binaryDecodeScheduler = createBinaryDecodeScheduler(),
+    defaultTimeoutMs,
     diagnostics,
     fetchImpl,
     getDiagnosticSessionScope = () => null,
+    subscribeSessionScope,
     maxGetRetries = 2,
     retryDelayMs = 100,
     requestIdFactory = createRequestId,
+    sessionId = null,
   }: ControlRoomApiOptions = {}) {
     this.baseUrl = resolveBaseUrl(baseUrl);
+    this.allowLocalAuthoringPin = resolveAllowLocalAuthoringPin(
+      allowLocalAuthoringPin,
+      this.baseUrl,
+      baseUrl,
+    );
+    this.allowLocalBridgeCapability = resolveAllowLocalBridgeCapability(
+      allowLocalBridgeCapability,
+      this.baseUrl,
+      baseUrl,
+    );
+    this.activeSessionId = sanitizeSessionIdOption(sessionId);
+    this.authToken = normalizeAuthTokenOption(authToken);
+    this.credentialsMode = credentialsMode;
+    this.resourceCacheScope = `${this.baseUrl}::${this.activeSessionId ?? "default"}::${createRequestId()}`;
     if (expectedApiInstance !== null && !isApiInstanceId(expectedApiInstance)) {
       throw new ControlRoomApiError("Invalid API instance pin", 0, null, "API_INSTANCE_MISMATCH");
     }
     this.expectedApiInstance = expectedApiInstance;
     this.binaryDecodeScheduler = binaryDecodeScheduler;
+    this.defaultTimeoutMs = defaultTimeoutMs;
     this.requestDiagnostics = diagnostics ?? null;
+    this.hasCustomFetchImpl = fetchImpl !== undefined;
     this.fetchImpl = fetchImpl ?? resolveDefaultFetch();
     this.getDiagnosticSessionScope = getDiagnosticSessionScope;
+    this.externalSubscribeSessionScope = subscribeSessionScope;
     this.maxGetRetries = maxGetRetries;
     this.retryDelayMs = retryDelayMs;
     this.requestIdFactory = requestIdFactory;
@@ -4618,8 +4914,161 @@ export class ControlRoomApi {
     return this.baseUrl;
   }
 
+  isLocalAuthoringPinAllowed(): boolean {
+    return this.allowLocalAuthoringPin;
+  }
+
+  isLocalBridgeCapabilityAllowed(): boolean {
+    return this.allowLocalBridgeCapability;
+  }
+
+  /**
+   * Resolves the effective Bearer token for this client: returns an explicit
+   * `authToken` immediately, or (only for local bridged desktop clients)
+   * lazily queries Tauri IPC `local_window_bridge_capability` scoped to this
+   * client's exact `baseUrl` origin and caches the token in memory only.
+   */
+  resolveAuthToken(): Promise<string | null> {
+    if (this.authToken) {
+      return Promise.resolve(this.authToken);
+    }
+    return this.resolveLocalBridgeCapabilityToken();
+  }
+
+  private resolveLocalBridgeCapabilityToken(): Promise<string | null> {
+    if (!this.allowLocalBridgeCapability || this.authToken) {
+      return Promise.resolve(null);
+    }
+    if (this.localBridgeCapabilityPromise !== null) {
+      return this.localBridgeCapabilityPromise;
+    }
+    if (typeof window === "undefined" || typeof window.__TAURI__?.core?.invoke !== "function") {
+      return Promise.resolve(null);
+    }
+    const lookup = resolveLocalWindowBridgeCapability(this.baseUrl);
+    this.localBridgeCapabilityPromise = lookup;
+    return lookup;
+  }
+
+  getActiveSessionId(): string | null {
+    return this.activeSessionId;
+  }
+
+  getActiveSessionGeneration(): number {
+    return this.activeSessionGeneration;
+  }
+
+  private isSessionScopeKeyRetired(requestedScopeKey: string): boolean {
+    if (this.retiredSessionScopeKeys.has(requestedScopeKey)) {
+      return true;
+    }
+    if (this.retiredReplacedSessions.length === 0) {
+      return false;
+    }
+    const parsed = parseSessionScopeKeyIdentity(requestedScopeKey);
+    if (!parsed) {
+      return false;
+    }
+    return this.retiredReplacedSessions.some(
+      (entry) =>
+        entry.sessionId === parsed.sessionId &&
+        entry.requestScopeEpoch === parsed.requestScopeEpoch,
+    );
+  }
+
+  setActiveSessionId(sessionId: string | null): void {
+    const normalized = sanitizeSessionIdOption(sessionId);
+    if (this.activeSessionId === normalized) {
+      return;
+    }
+    this.activeSessionId = normalized;
+    this.activeSessionGeneration += 1;
+    for (const listener of this.sessionListeners) {
+      listener(normalized);
+    }
+    this.notifySessionScopeListenersIfChanged();
+  }
+
+  subscribeActiveSessionId(
+    listener: (sessionId: string | null) => void,
+  ): () => void {
+    this.sessionListeners.add(listener);
+    return () => {
+      this.sessionListeners.delete(listener);
+    };
+  }
+
+  getSessionScopeKey(): string | null {
+    return this.explicitSessionScopeKey ?? (this.getDiagnosticSessionScope()?.trim() || null);
+  }
+
+  setSessionScopeKey(scopeKey: string | null): void {
+    const normalized = scopeKey?.trim() || null;
+    if (this.explicitSessionScopeKey === normalized) {
+      return;
+    }
+    this.explicitSessionScopeKey = normalized;
+    this.notifySessionScopeListenersIfChanged();
+  }
+
+  subscribeSessionScope(
+    listener: (scopeKey: string | null) => void,
+  ): () => void {
+    if (this.sessionScopeListeners.size === 0) {
+      this.lastNotifiedSessionScopeKey = this.getSessionScopeKey();
+      if (this.externalSubscribeSessionScope && this.externalSessionScopeUnsubscribe === null) {
+        this.externalSessionScopeUnsubscribe = this.externalSubscribeSessionScope(() => {
+          this.notifySessionScopeListenersIfChanged();
+        });
+      }
+    }
+    this.sessionScopeListeners.add(listener);
+    return () => {
+      this.sessionScopeListeners.delete(listener);
+      if (this.sessionScopeListeners.size === 0 && this.externalSessionScopeUnsubscribe !== null) {
+        this.externalSessionScopeUnsubscribe();
+        this.externalSessionScopeUnsubscribe = null;
+        this.lastNotifiedSessionScopeKey = undefined;
+      }
+    };
+  }
+
+  private notifySessionScopeListenersIfChanged(): void {
+    if (this.sessionScopeListeners.size === 0) {
+      return;
+    }
+    const nextScopeKey = this.getSessionScopeKey();
+    if (this.lastNotifiedSessionScopeKey === nextScopeKey) {
+      return;
+    }
+    this.lastNotifiedSessionScopeKey = nextScopeKey;
+    for (const listener of [...this.sessionScopeListeners]) {
+      listener(nextScopeKey);
+    }
+  }
+
+  getAuthToken(): string | null {
+    return this.authToken;
+  }
+
+  getCredentialsMode(): RequestCredentials | undefined {
+    return this.credentialsMode;
+  }
+
+  /**
+   * Returns the caller-supplied custom `fetchImpl` if one was injected into
+   * this `ControlRoomApi` instance (or `undefined` when using the global `fetch`).
+   */
+  getFetchImpl(): FetchLike | undefined {
+    return this.hasCustomFetchImpl ? this.fetchImpl : undefined;
+  }
+
   getExpectedApiInstance(): string | null {
     return this.expectedApiInstance;
+  }
+
+  private rewritePath(path: string): string {
+    return rewriteSessionScopedApiPath(path, this.activeSessionId);
   }
 
   private requireApiInstanceCurrent(): void {
@@ -4634,7 +5083,7 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T> {
-    const result = await this.transport.GET(path as never, {
+    const result = await this.transport.GET(this.rewritePath(path) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -4649,7 +5098,7 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T | null> {
-    const result = await this.transport.GET(path as never, {
+    const result = await this.transport.GET(this.rewritePath(path) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -4669,7 +5118,7 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<PendingJsonResourceResult<T>> {
-    const result = await this.transport.GET(path as never, {
+    const result = await this.transport.GET(this.rewritePath(path) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -4721,20 +5170,20 @@ export class ControlRoomApi {
     }
   }
 
-  private async postJson<TResponse, TBody>(
+  private async postJsonWithResponseMeta<TResponse, TBody>(
     path: OpenApiV2Path,
     body: TBody,
     options: RequestOptions = {},
     params?: Record<string, unknown>,
     additionalHeaders?: Record<string, string>,
-  ): Promise<TResponse> {
+  ): Promise<{ readonly data: TResponse; readonly apiInstanceId: string | null }> {
     await this.assertBeforeModelMutationAllowed({
       method: "POST",
       path,
       body,
       params,
     });
-    const result = await this.transport.POST(path as never, {
+    const result = await this.transport.POST(this.rewritePath(path) as never, {
       body,
       cache: "no-store",
       headers: { ...sessionScopeHeaders(options), ...additionalHeaders },
@@ -4742,7 +5191,29 @@ export class ControlRoomApi {
       signal: options.signal,
     } as never);
     this.requireApiInstanceCurrent();
-    return readOpenApiResult<TResponse>(result);
+    const apiInstanceId =
+      result.response?.headers.get(API_INSTANCE_HEADER)?.trim() || null;
+    return {
+      data: readOpenApiResult<TResponse>(result),
+      apiInstanceId,
+    };
+  }
+
+  private async postJson<TResponse, TBody>(
+    path: OpenApiV2Path,
+    body: TBody,
+    options: RequestOptions = {},
+    params?: Record<string, unknown>,
+    additionalHeaders?: Record<string, string>,
+  ): Promise<TResponse> {
+    const { data } = await this.postJsonWithResponseMeta<TResponse, TBody>(
+      path,
+      body,
+      options,
+      params,
+      additionalHeaders,
+    );
+    return data;
   }
 
   private async patchJson<TResponse, TBody>(
@@ -4757,7 +5228,7 @@ export class ControlRoomApi {
       body,
       params,
     });
-    const result = await this.transport.PATCH(path as never, {
+    const result = await this.transport.PATCH(this.rewritePath(path) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -4780,7 +5251,7 @@ export class ControlRoomApi {
       body,
       params,
     });
-    const result = await this.transport.PATCH(path as never, {
+    const result = await this.transport.PATCH(this.rewritePath(path) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -4807,7 +5278,7 @@ export class ControlRoomApi {
       body,
       params,
     });
-    const result = await this.transport.PUT(path as never, {
+    const result = await this.transport.PUT(this.rewritePath(path) as never, {
       body,
       cache: "no-store",
       headers: { ...sessionScopeHeaders(options), ...additionalHeaders },
@@ -4828,7 +5299,7 @@ export class ControlRoomApi {
       path,
       params,
     });
-    const result = await this.transport.DELETE(path as never, {
+    const result = await this.transport.DELETE(this.rewritePath(path) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -4850,7 +5321,7 @@ export class ControlRoomApi {
       body,
       params,
     });
-    const result = await this.transport.DELETE(path as never, {
+    const result = await this.transport.DELETE(this.rewritePath(path) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -5465,7 +5936,7 @@ export class ControlRoomApi {
       measureBase,
       async () => {
         const headers = { ...sessionScopeHeaders(options), ...additionalHeaders };
-        const sessionScopeKey = options.sessionScopeKey ?? this.getDiagnosticSessionScope();
+        const sessionScopeKey = options.sessionScopeKey ?? this.getSessionScopeKey();
         if (options.etag) {
           headers["if-none-match"] = options.etag;
         }
@@ -5473,11 +5944,12 @@ export class ControlRoomApi {
           headers.range = options.range;
         }
 
+        const rewrittenPath = this.rewritePath(path as string);
         const requestState: {
           lastRequestPath: string;
           lastResponse: Response | null;
         } = {
-          lastRequestPath: path as string,
+          lastRequestPath: rewrittenPath,
           lastResponse: null,
         };
         let result: BinaryOpenApiTransportResult | null = null;
@@ -5485,7 +5957,7 @@ export class ControlRoomApi {
           result = await measureControlRoomApiPerformance(
             `${measureBase}.transport`,
             async () =>
-              this.transport.GET(path as never, {
+              this.transport.GET(rewrittenPath as never, {
                 cache: "no-store",
                 fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
                   requestState.lastRequestPath = pathFromUrl(
@@ -5662,6 +6134,32 @@ export class ControlRoomApi {
     );
   }
 
+  private async retryHeldStudyRetirement<T>(
+    submit: () => Promise<T>,
+    options?: RequestOptions,
+    config?: {
+      readonly maxRetries?: number;
+      readonly shouldRetry?: (error: unknown) => boolean;
+    },
+  ): Promise<T> {
+    const maxRetries = config?.maxRetries ?? HELD_STUDY_RETIREMENT_MAX_RETRIES;
+    const shouldRetry = config?.shouldRetry ?? isHeldStudyRetirementPending;
+    let attempt = 0;
+    while (true) {
+      try {
+        return await submit();
+      } catch (error) {
+        if (attempt >= maxRetries || !shouldRetry(error)) {
+          throw error;
+        }
+        attempt += 1;
+        options?.signal?.throwIfAborted();
+        const baseDelay = this.retryDelayMs > 0 ? Math.max(this.retryDelayMs, 200) : 0;
+        await delayRetry(computeRetryDelayMs(baseDelay, attempt, null), options?.signal);
+      }
+    }
+  }
+
   private async executeFetchRequest(
     url: string,
     method: string,
@@ -5673,26 +6171,56 @@ export class ControlRoomApi {
       throw new ControlRoomApiError("API instance changed; reopen Fullmag", 409, null, "API_INSTANCE_MISMATCH");
     }
     const headers = new Headers(init.headers);
+    if (!this.allowLocalAuthoringPin) {
+      headers.delete(SCRIPT_AUTHORING_PIN_HEADER);
+      headers.delete(OPERATOR_TOKEN_HEADER);
+    }
+    const rawTimeoutHeader = headers.get(INTERNAL_TIMEOUT_HEADER);
+    headers.delete(INTERNAL_TIMEOUT_HEADER);
+    const rawPriorityHeader = headers.get(INTERNAL_PRIORITY_HEADER);
+    headers.delete(INTERNAL_PRIORITY_HEADER);
     if (this.expectedApiInstance) {
       headers.set(API_INSTANCE_HEADER, this.expectedApiInstance);
     }
+    const bridgeToken =
+      this.authToken === null
+        ? await this.resolveLocalBridgeCapabilityToken()
+        : null;
+    if (bridgeToken && sameApiOrigin(url, this.baseUrl)) {
+      // Behind LocalAuthorizedWindowBridge, the exact-origin bridge capability
+      // must own `Authorization` so `/v2/...` requests never hit `403` even if
+      // `scriptAuthoringHeaders` also carried an `operatorCapability` (which
+      // remains forwarded in `x-fullmag-authoring-pin`).
+      headers.set("Authorization", `Bearer ${bridgeToken}`);
+    } else if (this.authToken && !headers.has("authorization")) {
+      headers.set("Authorization", `Bearer ${this.authToken}`);
+    }
     const requestId = this.requestIdFactory();
     const sessionScopeKey =
-      headers.get(FULLMAG_SESSION_SCOPE_HEADER) ?? this.getDiagnosticSessionScope();
+      headers.get(FULLMAG_SESSION_SCOPE_HEADER) ?? this.getSessionScopeKey();
     headers.set("x-request-id", requestId);
 
     const started = Date.now();
     const path = pathFromUrl(url);
+    const explicitTimeoutMs = parseInternalTimeoutHeader(rawTimeoutHeader);
+    const timeoutMs = resolveRequestTimeoutMs(
+      method,
+      path,
+      explicitTimeoutMs ?? this.defaultTimeoutMs,
+    );
+    const fetchPriority = parseInternalPriorityHeader(rawPriorityHeader);
     const maxAttempts = method === "GET" ? this.maxGetRetries + 1 : 1;
     let lastError: unknown = null;
     let localAbortDetail: string | null = null;
+    let lastAttemptTimedOut = false;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const attemptSignal = composeAttemptSignal(init.signal, timeoutMs);
       try {
         const requestedSessionScopeKey = headers.get(FULLMAG_SESSION_SCOPE_HEADER);
         if (
           requestedSessionScopeKey &&
-          this.retiredSessionScopeKeys.has(requestedSessionScopeKey)
+          this.isSessionScopeKeyRetired(requestedSessionScopeKey)
         ) {
           localAbortDetail = "session scope retired after current-session replacement";
           throw new DOMException(localAbortDetail, "AbortError");
@@ -5718,18 +6246,25 @@ export class ControlRoomApi {
         });
 
         const fetchImpl = this.fetchImpl;
-        const response = await fetchImpl(url, {
+        const credentials = init.credentials ?? this.credentialsMode;
+        const fetchInit: RequestInit & { priority?: "high" | "low" | "auto" } = {
           ...init,
+          ...(credentials ? { credentials } : {}),
           cache: init.cache ?? "no-store",
           headers,
           method,
-        });
+          signal: attemptSignal.signal,
+          ...(fetchPriority ? { priority: fetchPriority } : {}),
+        };
+        const response = await fetchImpl(url, fetchInit);
+        attemptSignal.cleanup();
 
         const transportUnavailable = isTransportUnavailableResponse(
           response,
           this.expectedApiInstance,
         );
-        if (!transportUnavailable && (this.apiInstanceMismatch || (this.expectedApiInstance && response.headers.get(API_INSTANCE_HEADER) !== this.expectedApiInstance))) {
+        const observedApiInstance = response.headers.get(API_INSTANCE_HEADER)?.trim() || null;
+        if (!transportUnavailable && (this.apiInstanceMismatch || (this.expectedApiInstance && observedApiInstance !== this.expectedApiInstance))) {
           this.apiInstanceMismatch = true;
           throw new ControlRoomApiError("API instance changed; reopen Fullmag", 409, response.headers.get("x-request-id"), "API_INSTANCE_MISMATCH");
         }
@@ -5751,7 +6286,8 @@ export class ControlRoomApi {
         });
         const deferred = this.requestDiagnostics &&
           !contractVersionError && !transportUnavailable &&
-          method === "GET" && path === DIAGNOSTICS_RUN_PERFORMANCE_PATH &&
+          method === "GET" &&
+          canonicalizeApiDiagnosticPath(path) === DIAGNOSTICS_RUN_PERFORMANCE_PATH &&
           response.status === 409 &&
           await hasApiErrorCode(response, PERFORMANCE_OBSERVATION_BUSY_CODE);
         this.requireApiInstanceCurrent();
@@ -5775,7 +6311,12 @@ export class ControlRoomApi {
         });
 
         if (attempt < maxAttempts && retryableGetStatus(method, response.status)) {
-          await delayRetry(this.retryDelayMs, init.signal);
+          const delay = computeRetryDelayMs(
+            this.retryDelayMs,
+            attempt,
+            response.headers.get("retry-after"),
+          );
+          await delayRetry(delay, init.signal);
           continue;
         }
 
@@ -5794,13 +6335,19 @@ export class ControlRoomApi {
 
         return response;
       } catch (error) {
+        attemptSignal.cleanup();
         if (error instanceof ControlRoomApiError) {
           throw error;
         }
 
+        const timedOut =
+          !init.signal?.aborted &&
+          (attemptSignal.didTimeout() || isTimeoutError(error));
         lastError = error;
-        if (attempt < maxAttempts && !isAbortError(error)) {
-          await delayRetry(this.retryDelayMs, init.signal);
+        lastAttemptTimedOut = timedOut;
+        if (attempt < maxAttempts && (timedOut || !isAbortError(error))) {
+          const delay = computeRetryDelayMs(this.retryDelayMs, attempt, null);
+          await delayRetry(delay, init.signal);
           continue;
         }
         break;
@@ -5811,12 +6358,14 @@ export class ControlRoomApi {
       byteLength: null,
       channel: "http",
       contentType: null,
-      detail: localAbortDetail,
+      detail:
+        localAbortDetail ??
+        (lastAttemptTimedOut && timeoutMs !== null ? `timed out after ${timeoutMs} ms` : null),
       direction: "rx",
       durationMs: Date.now() - started,
       etag: null,
       method,
-      outcome: isAbortError(lastError) ? "aborted" : "network-error",
+      outcome: !lastAttemptTimedOut && isAbortError(lastError) ? "aborted" : "network-error",
       path,
       requestId,
       resourceKey: path,
@@ -5824,8 +6373,16 @@ export class ControlRoomApi {
       status: null,
     });
 
-    if (isAbortError(lastError)) {
+    if (!lastAttemptTimedOut && isAbortError(lastError)) {
       throw lastError;
+    }
+    if (lastAttemptTimedOut) {
+      throw new ControlRoomApiError(
+        API_TIMEOUT_MESSAGE,
+        408,
+        requestId,
+        REQUEST_TIMEOUT_CODE,
+      );
     }
     throw new ControlRoomApiError(
       API_UNAVAILABLE_MESSAGE,
@@ -5837,8 +6394,16 @@ export class ControlRoomApi {
 }
 
 const API_UNAVAILABLE_CODE = "API_UNAVAILABLE";
+const REQUEST_TIMEOUT_CODE = "REQUEST_TIMEOUT";
 export const PERFORMANCE_OBSERVATION_BUSY_CODE = "performance_observation_busy";
 const API_UNAVAILABLE_MESSAGE = "Fullmag API unavailable";
+const API_TIMEOUT_MESSAGE = "Fullmag API request timed out";
+const HELD_STUDY_RETIREMENT_MAX_RETRIES = 3;
+const FAST_POLL_TIMEOUT_MS = 15_000;
+const STANDARD_REQUEST_TIMEOUT_MS = 30_000;
+const LONG_OPERATION_TIMEOUT_MS = 180_000;
+const MAX_RETRY_BACKOFF_MS = 5_000;
+const MAX_RETRY_AFTER_MS = 15_000;
 
 function isTransportUnavailableResponse(
   response: Response,
@@ -5859,6 +6424,158 @@ function isAbortError(error: unknown): boolean {
     (error instanceof DOMException && error.name === "AbortError") ||
     (error instanceof Error && error.name === "AbortError")
   );
+}
+
+function isTimeoutError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "TimeoutError") ||
+    (error instanceof Error && error.name === "TimeoutError")
+  );
+}
+
+function parseInternalTimeoutHeader(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function parseInternalPriorityHeader(
+  raw: string | null,
+): "high" | "low" | "auto" | undefined {
+  if (raw === "high" || raw === "low" || raw === "auto") return raw;
+  return undefined;
+}
+
+function resolveRequestTimeoutMs(
+  method: string,
+  path: string,
+  overrideMs: number | undefined,
+): number | null {
+  if (overrideMs === 0) return null;
+  if (typeof overrideMs === "number" && overrideMs > 0) return overrideMs;
+  const pathname = path.split("?", 1)[0];
+  if (
+    pathname === PLATFORM_HEALTH_PATH ||
+    pathname === PLATFORM_RUNTIME_SERVICE_PATH ||
+    pathname === PLATFORM_GPUS_PATH ||
+    pathname === PLATFORM_COMPUTE_NODES_PATH ||
+    pathname === SESSION_STATUS_PATH ||
+    pathname === DIAGNOSTICS_SESSION_ERRORS_PATH
+  ) {
+    return FAST_POLL_TIMEOUT_MS;
+  }
+  if (
+    pathname.includes("/analysis/") ||
+    pathname.includes("/meshing/") ||
+    pathname.includes("/simulation/commands") ||
+    pathname.includes("/simulation/preparation") ||
+    pathname.includes("/data/fields") ||
+    pathname.includes("/playback") ||
+    pathname.includes("/export") ||
+    method === "PUT"
+  ) {
+    return LONG_OPERATION_TIMEOUT_MS;
+  }
+  return STANDARD_REQUEST_TIMEOUT_MS;
+}
+
+function composeAttemptSignal(
+  userSignal: AbortSignal | null | undefined,
+  timeoutMs: number | null,
+): {
+  readonly signal: AbortSignal | undefined;
+  readonly didTimeout: () => boolean;
+  readonly cleanup: () => void;
+} {
+  if (timeoutMs === null || timeoutMs <= 0) {
+    return {
+      signal: userSignal ?? undefined,
+      didTimeout: () => false,
+      cleanup: () => {},
+    };
+  }
+
+  const abortSignalCtor = globalThis.AbortSignal as
+    | (typeof AbortSignal & {
+        timeout?: (ms: number) => AbortSignal;
+        any?: (signals: AbortSignal[]) => AbortSignal;
+      })
+    | undefined;
+
+  if (typeof abortSignalCtor?.timeout === "function") {
+    const timeoutSignal = abortSignalCtor.timeout(timeoutMs);
+    if (!userSignal) {
+      return {
+        signal: timeoutSignal,
+        didTimeout: () => timeoutSignal.aborted,
+        cleanup: () => {},
+      };
+    }
+    if (typeof abortSignalCtor.any === "function") {
+      return {
+        signal: abortSignalCtor.any([userSignal, timeoutSignal]),
+        didTimeout: () => !userSignal.aborted && timeoutSignal.aborted,
+        cleanup: () => {},
+      };
+    }
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+  }, timeoutMs);
+  const onUserAbort = () => {
+    globalThis.clearTimeout(timer);
+    controller.abort(userSignal?.reason);
+  };
+  if (userSignal) {
+    if (userSignal.aborted) {
+      onUserAbort();
+    } else {
+      userSignal.addEventListener("abort", onUserAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      globalThis.clearTimeout(timer);
+      userSignal?.removeEventListener("abort", onUserAbort);
+    },
+  };
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isNaN(timestamp)) return null;
+  return Math.max(0, timestamp - Date.now());
+}
+
+function computeRetryDelayMs(
+  baseDelayMs: number,
+  attempt: number,
+  retryAfterHeader: string | null,
+): number {
+  if (baseDelayMs <= 0) return 0;
+  const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
+  if (retryAfterMs !== null) {
+    return Math.min(Math.max(retryAfterMs, baseDelayMs), MAX_RETRY_AFTER_MS);
+  }
+  const exponential = Math.min(
+    baseDelayMs * Math.pow(2, Math.max(0, attempt - 1)),
+    MAX_RETRY_BACKOFF_MS,
+  );
+  const jitterFactor = 0.75 + 0.5 * Math.random();
+  return Math.round(exponential * jitterFactor);
 }
 
 function retryableGetStatus(method: string, status: number): boolean {
@@ -5890,9 +6607,22 @@ async function delayRetry(
   });
 }
 
+function sanitizeSessionIdOption(sessionId: string | null | undefined): string | null {
+  const trimmed = sessionId?.trim();
+  if (!trimmed || trimmed === "current") {
+    return null;
+  }
+  return trimmed;
+}
+
+function normalizeAuthTokenOption(authToken: string | null | undefined): string | null {
+  const trimmed = authToken?.trim();
+  return trimmed ? trimmed : null;
+}
+
 function resolveBaseUrl(baseUrl: string | undefined): string {
   if (baseUrl !== undefined) {
-    return baseUrl.replace(/\/$/, "");
+    return normalizeControlRoomApiBase(baseUrl) ?? baseUrl.replace(/\/+$/, "");
   }
 
   if (typeof window !== "undefined") {
@@ -5911,32 +6641,7 @@ function resolveDefaultFetch(): FetchLike {
 }
 
 function createRequestId(): string {
-  const cryptoApi = globalThis.crypto;
-  if (typeof cryptoApi?.randomUUID === "function") {
-    return cryptoApi.randomUUID();
-  }
-
-  const bytes = new Uint8Array(16);
-  if (typeof cryptoApi?.getRandomValues === "function") {
-    try {
-      cryptoApi.getRandomValues(bytes);
-    } catch {
-      fillRequestIdBytesWithMathRandom(bytes);
-    }
-  } else {
-    fillRequestIdBytesWithMathRandom(bytes);
-  }
-
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
-function fillRequestIdBytesWithMathRandom(bytes: Uint8Array): void {
-  for (let index = 0; index < bytes.length; index += 1) {
-    bytes[index] = Math.floor(Math.random() * 256);
-  }
+  return safeRandomUuid();
 }
 
 async function normalizeFetchInput(

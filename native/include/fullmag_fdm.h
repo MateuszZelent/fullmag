@@ -71,6 +71,11 @@ extern "C" {
 #define FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1 (UINT64_C(1) << 4)
 /* Variable-dz multilayer Tier-2 3D coupled (Phi, mu_s) Valet-Fert + cuDSS v1. */
 #define FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1 (UINT64_C(1) << 5)
+/* Cellwise FP64 spatial material fields & anisotropy axes (single-grid + multilayer) v1. */
+#define FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1 (UINT64_C(1) << 6)
+#define FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1 UINT32_C(1)
+#define FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1 UINT32_C(1)
+#define FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_PLAN_DESC_ABI_V2 UINT32_C(2)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_LAYERS_ABI_V1 UINT32_C(1)
@@ -547,6 +552,62 @@ typedef struct {
     uint32_t                         entry_count;
     uint32_t                         reserved0;
 } fullmag_fdm_rotated_interfacial_dmi_layers_desc_v1;
+
+/*
+ * Versioned FP64 spatial material field extensions (single-grid & multilayer).
+ * Keeps frozen v2 descriptors unchanged. Callers must check
+ * FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1 before use.
+ */
+typedef struct {
+    uint32_t      abi_version;         /* FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1 */
+    uint32_t      struct_size;         /* sizeof(fullmag_fdm_spatial_material_fields_desc_v1) */
+    const double *anisotropy_axis_xyz; /* optional; 3 * cell_count interleaved [ux,uy,uz] */
+    uint64_t      anisotropy_axis_len; /* 0 or 3 * cell_count */
+    uint64_t      reserved0;           /* must be 0 */
+} fullmag_fdm_spatial_material_fields_desc_v1;
+
+typedef struct {
+    uint32_t      layer_index;
+    uint32_t      reserved0;             /* must be 0 */
+    uint64_t      cell_count;            /* must match layer native cell_count */
+    const double *ms_field;              /* optional; cell_count */
+    const double *a_field;               /* optional; cell_count (harmonic if faces NULL) */
+    const double *alpha_field;           /* optional; cell_count */
+    const double *ku1_field;             /* optional; cell_count */
+    const double *ku2_field;             /* optional; cell_count */
+    const double *anisotropy_axis_xyz;   /* optional; 3 * cell_count */
+    const double *exchange_face_x_plus;  /* optional; cell_count (all 3 non-NULL or all NULL) */
+    const double *exchange_face_y_plus;  /* optional; cell_count */
+    const double *exchange_face_z_plus;  /* optional; cell_count */
+} fullmag_fdm_layer_spatial_material_v1;
+
+typedef struct {
+    uint32_t                                     abi_version; /* FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1 */
+    uint32_t                                     struct_size; /* sizeof(fullmag_fdm_multilayer_spatial_material_fields_desc_v1) */
+    const fullmag_fdm_layer_spatial_material_v1 *layers;
+    uint32_t                                     entry_count;
+    uint32_t                                     reserved0;   /* must be 0 */
+} fullmag_fdm_multilayer_spatial_material_fields_desc_v1;
+
+typedef struct {
+    uint32_t abi_version;  /* FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1 */
+    uint32_t struct_size;  /* sizeof(fullmag_fdm_multilayer_thermal_desc_v1) */
+    double   temperature;  /* Temperature in K (0 = disabled) */
+    uint64_t thermal_seed; /* Resolved non-zero base seed (0 -> backend derives entropy) */
+    uint32_t flags;        /* Reserved; must be 0 */
+    uint32_t reserved0;    /* Reserved; must be 0 */
+} fullmag_fdm_multilayer_thermal_desc_v1;
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fdm_spatial_material_fields_desc_v1) == 32,
+              "spatial material fields v1 ABI size changed");
+static_assert(sizeof(fullmag_fdm_layer_spatial_material_v1) == 88,
+              "layer spatial material v1 ABI size changed");
+static_assert(sizeof(fullmag_fdm_multilayer_spatial_material_fields_desc_v1) == 24,
+              "multilayer spatial material fields v1 ABI size changed");
+static_assert(sizeof(fullmag_fdm_multilayer_thermal_desc_v1) == 32,
+              "multilayer thermal v1 ABI size changed");
+#endif
 
 typedef struct {
     fullmag_fdm_grid_desc      grid;
@@ -1529,6 +1590,30 @@ int fullmag_fdm_backend_set_rotated_interfacial_dmi_layers_v1(
     const fullmag_fdm_rotated_interfacial_dmi_layers_desc_v1 *descriptor);
 
 /**
+ * Configure single-grid FP64 spatial anisotropy axes before step 0.
+ */
+int fullmag_fdm_backend_set_spatial_material_fields_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_spatial_material_fields_desc_v1 *descriptor);
+
+/**
+ * Configure per-layer FP64 spatial material fields (Ms, A, alpha, Ku1, Ku2,
+ * anisotropy axes, and exchange face stiffnesses) on a staged v2 multilayer
+ * handle before step 0.
+ */
+int fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_multilayer_spatial_material_fields_desc_v1 *descriptor);
+
+/**
+ * Configure Brown stochastic thermal sLLG (temperature and resolved seed) on a
+ * staged FP64 v2 multilayer handle before step 0.
+ */
+int fullmag_fdm_backend_set_multilayer_thermal_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_multilayer_thermal_desc_v1 *descriptor);
+
+/**
  * Configure MTJ multilayer interfaces (interlayer exchange, exchange bias,
  * interfacial PMA) on a v2 multilayer handle before the first step or energy
  * evaluation. All pointer fields inside descriptors must use host_read_only.
@@ -2153,6 +2238,9 @@ int fullmag_fdm_multilayer_snapshot_scalars_v2(
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_CAPTURE  1u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL    2u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_RESTORE  3u
+#define FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_RESET  4u
+#define FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_TRIAL  5u
+#define FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE 6u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR_COUNT_V1 22u
 
 /** Resident single-layer PG-BB scalar/vector operation (FP64 and FP32).

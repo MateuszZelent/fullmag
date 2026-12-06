@@ -14,8 +14,9 @@ use fullmag_session::{
         HostReservationIdentity, HostReservationOwner, HostResourceLedger,
         HostResourceLedgerPolicy, HostResourceReservation, HostResourceReservationState,
         HostRuntimeReadiness, HostWorkerLaunchGate, WorkerOrphanTeardownRequest,
-        HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V2, HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V3,
-        HOST_RUNTIME_READINESS_SCHEMA_V1, HOST_RUNTIME_READINESS_SCHEMA_V2,
+        HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V1, HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V2,
+        HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V3, HOST_RUNTIME_READINESS_SCHEMA_V1,
+        HOST_RUNTIME_READINESS_SCHEMA_V2,
     },
     repository_path::{checked_path, validate_store_id},
     runtime_service::{
@@ -1792,6 +1793,179 @@ fn initialize_docker_host(args: impl Iterator<Item = OsString>) -> Result<()> {
     Ok(())
 }
 
+/// Initialize a `host_resource_ledger_policy.v1` host ledger and emit a valid
+/// `runtime_service_config.v2` JSON for FDM GPU/CPU builds compiled without the
+/// native `fem-gpu` readiness ABI.
+fn initialize_fdm_host(args: impl Iterator<Item = OsString>) -> Result<()> {
+    let args = parse_docker_host_init_args(args)?;
+    let node_id = HostResourceLedger::node_id_for_host_id(&args.host_id);
+    let runtime_owner_id = HostResourceLedger::owner_id_for_host_id(&args.host_id);
+    let provisional_owner = HostInventoryOwnerDescriptor {
+        host_owner_id: runtime_owner_id.clone(),
+        host_owner_epoch: 1,
+    };
+    let provisional = fullmag_runtime_control::compute_node_probe::sample_compute_node_for_identity_without_readiness(
+        node_id,
+        runtime_owner_id,
+        1,
+        &provisional_owner,
+        None,
+    )?;
+    let allowed_cpu_ids = required_reported(
+        &provisional.cpu.os_constraints.allowed_logical_cpu_ids,
+        "OS-allowed CPU IDs",
+    )?
+    .clone();
+    let process_cpu = fullmag_runtime_control::compute_node_probe::current_process_cpu_capacity()?;
+    let consumer_cpu_ids = process_cpu.allowed_cpu_ids.clone();
+    let measured_cpu_millis = process_cpu.cpu_millis;
+    let measured_memory_bytes = *required_observation(
+        &provisional.memory.total_bytes,
+        "total host memory",
+    )?;
+    let cpu_millis = measured_cpu_millis.min(16_000).min(
+        u64::try_from(consumer_cpu_ids.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(1000),
+    );
+    let memory_bytes = measured_memory_bytes.min(64 * 1024 * 1024 * 1024);
+    let storage_bytes = std::env::var("FULLMAG_DOCKER_STORAGE_BYTES")
+        .ok()
+        .map(|value| value.parse::<u64>().context("parse FULLMAG_DOCKER_STORAGE_BYTES"))
+        .transpose()?
+        .unwrap_or(7 * 1024 * 1024 * 1024);
+    let mut gpu_vram_bytes_by_uuid = BTreeMap::new();
+    if args.device_access == DockerHostDeviceAccess::Gpu {
+        let devices = required_reported(&provisional.gpus, "NVIDIA GPU inventory")?;
+        for device in devices {
+            let vram = *required_reported(&device.vram_bytes, "GPU VRAM")?;
+            if vram > 0 {
+                gpu_vram_bytes_by_uuid.insert(device.uuid.clone(), vram);
+            }
+        }
+        if gpu_vram_bytes_by_uuid.is_empty() {
+            bail!("FDM GPU host profile requires at least one physical NVIDIA GPU");
+        }
+    }
+    let policy = HostResourceLedgerPolicy {
+        schema_version: HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V1.into(),
+        host_id: args.host_id.clone(),
+        topology_sha256: provisional.inventory_sha256.clone(),
+        revision: 1,
+        owner_epoch: 1,
+        total_budget: FmsResourceBudget {
+            cpu_millis,
+            memory_bytes,
+            gpu_memory_bytes: 0,
+            storage_bytes,
+        },
+        gpu_vram_bytes_by_uuid,
+        allowed_cpu_ids,
+    };
+    policy.validate()?;
+    let application_state_root =
+        fullmag_runtime_control::python_runtime::validated_state_override(
+            std::env::var_os("FULLMAG_STATE_ROOT").map(PathBuf::from),
+        )?
+        .context("FDM host initialization requires explicit FULLMAG_STATE_ROOT")?;
+    let ledger = fullmag_runtime_control::retry_store_writer_busy(|| {
+        HostResourceLedger::initialize_for_application(
+            &application_state_root,
+            &args.ledger_root,
+            policy.clone(),
+        )
+    })?;
+    let inventory_owner = ledger
+        .try_acquire_inventory_owner()?
+        .context("FDM host inventory owner became busy during initialization")?;
+    let snapshot = fullmag_runtime_control::compute_node_probe::sample_compute_node_for_owner(
+        &ledger,
+        inventory_owner.descriptor(),
+        None,
+    )?;
+    fullmag_runtime_control::retry_store_writer_busy(|| {
+        ledger.publish_compute_node_snapshot_with_owner(&inventory_owner, &snapshot)
+    })?;
+    let cpu_offer_id = "docker-all.compute.cpu".to_owned();
+    let prep_offer_id = "docker-all.preparation.cpu".to_owned();
+    let offer_cpu_millis = ((cpu_millis / 1000 / 4).max(1)) * 1000;
+    let offer_memory = (memory_bytes / 4).max(1);
+    let cpu_offer_cpu_millis = cpu_millis.saturating_sub(offer_cpu_millis).max(1000);
+    let cpu_offer_memory = memory_bytes.saturating_sub(offer_memory).max(1);
+    let (compute_cpu_ids, preparation_cpu_ids) = docker_host_cpu_placements(
+        &consumer_cpu_ids,
+        cpu_millis,
+        cpu_offer_cpu_millis,
+        offer_cpu_millis,
+    )?;
+    let offer_budget = |cpu_m, mem_b, gpu_b| FmsResourceBudget {
+        cpu_millis: cpu_m,
+        memory_bytes: mem_b,
+        gpu_memory_bytes: gpu_b,
+        storage_bytes,
+    };
+    let mut compute_resources = vec![FmsSchedulerResourceOffer {
+        resource_id: cpu_offer_id.clone(),
+        kind: FmsResourceKind::Cpu,
+        budget: offer_budget(cpu_offer_cpu_millis, cpu_offer_memory, 0),
+    }];
+    let mut compute_placements = BTreeMap::from([(
+        cpu_offer_id,
+        RuntimeServiceHostPlacement {
+            cpu_ids: compute_cpu_ids.clone(),
+            gpu_uuid: None,
+        },
+    )]);
+    for (uuid, vram) in &policy.gpu_vram_bytes_by_uuid {
+        let resource_id = format!("docker-all.compute.gpu-{}", uuid.trim_start_matches("GPU-"));
+        validate_store_id(&resource_id)?;
+        compute_resources.push(FmsSchedulerResourceOffer {
+            resource_id: resource_id.clone(),
+            kind: FmsResourceKind::Gpu,
+            budget: offer_budget(cpu_offer_cpu_millis, cpu_offer_memory, *vram),
+        });
+        compute_placements.insert(
+            resource_id,
+            RuntimeServiceHostPlacement {
+                cpu_ids: compute_cpu_ids.clone(),
+                gpu_uuid: Some(uuid.clone()),
+            },
+        );
+    }
+    let preparation_resources = vec![FmsPreparationResourceOffer {
+        resource_id: prep_offer_id.clone(),
+        budget: offer_budget(offer_cpu_millis, offer_memory, 0),
+    }];
+    let host_execution = RuntimeServiceHostExecution {
+        schema_version: RUNTIME_SERVICE_HOST_EXECUTION_SCHEMA_V1.into(),
+        ledger_root: args.ledger_root.clone(),
+        runtime_generation_sha256: None,
+        policy,
+        compute_max_concurrency: 1,
+        preparation_max_concurrency: 1,
+        compute_placements,
+        preparation_cpu_ids: BTreeMap::from([(prep_offer_id, preparation_cpu_ids)]),
+    };
+    let configuration = ServiceConfig {
+        schema_version: RUNTIME_SERVICE_CONFIG_SCHEMA_V2.into(),
+        store_root: args.store_root,
+        target_id: "docker-all".into(),
+        compute_pool_id: "docker-all.compute".into(),
+        preparation_pool_id: "docker-all.preparation".into(),
+        compute_resources,
+        preparation_resources,
+        worker_timeout_seconds: 31_536_000,
+        preparation_timeout_seconds: 31_536_000,
+        heartbeat_interval_milliseconds: 1000,
+        startup_timeout_seconds: 60,
+        drain_timeout_seconds: 60,
+        host_execution: Some(host_execution),
+    };
+    configuration.validate()?;
+    println!("{}", serde_json::to_string_pretty(&configuration)?);
+    Ok(())
+}
+
 const FAILED_NO_SPAWN_CANCELLATION_SCHEMA: &str = "runtime_service_failed_no_spawn_cancellation.v1";
 const FAILED_NO_SPAWN_CANCELLATION_MAX_REQUEST_BYTES: usize = 256 * 1024;
 
@@ -2735,6 +2909,9 @@ fn run() -> Result<()> {
     match args.next() {
         Some(value) if value == OsString::from("--initialize-docker-host") => {
             initialize_docker_host(args)
+        }
+        Some(value) if value == OsString::from("--initialize-fdm-host") => {
+            initialize_fdm_host(args)
         }
         Some(value) if value == OsString::from("--recover-succeeded-namespace") => {
             succeeded_namespace_recovery::run(args)

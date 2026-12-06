@@ -1,11 +1,15 @@
 "use client";
 
-import { useContext, useEffect } from "react";
+import { useCallback, useContext, useEffect, useSyncExternalStore } from "react";
 
 import { useAnalysisContextSelector } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 import { extractScenePhysicsMaterialPatch } from "@/shared/domain/analysis/sceneMaterialSync";
-import { parseNativeFourierSpectrumPayload } from "./dispersionModel";
+import {
+  extractDispersionMaterialFromScene,
+  parseNativeFourierSpectrumPayload,
+  type DispersionMaterialConfig,
+} from "./dispersionModel";
 import { dispersionModuleStore } from "./dispersionStore";
 
 let activeSyncedSourceKey: string | null = null;
@@ -14,21 +18,36 @@ let inFlightSourceKey: string | null = null;
 /**
  * Keeps `dispersionModuleStore` synchronized with the active session's native
  * FEM Fourier dispersion spectrum `I(k, f)` and scene material/field parameters
- * regardless of whether Charts, 2D, or 3D is currently mounted.
+ * regardless of whether Charts, 2D, or 3D is currently mounted, scoped to the
+ * active multi-session backend target.
  */
 export function useDispersionSessionSync(): void {
   const kernel = useContext(KernelContext);
-  const activeSourceId = useAnalysisContextSelector((s) => s.activeSource?.id ?? null);
+  const kernelApi = kernel?.api;
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const activeSourceId = activeSource?.id ?? null;
+  const activeSourceKind = activeSource?.kind ?? null;
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
 
   useEffect(() => {
-    if (!kernel) {
+    if (!kernelApi) {
       activeSyncedSourceKey = null;
       inFlightSourceKey = null;
       dispersionModuleStore.setNativeFourierSpectrum(null);
       return;
     }
 
-    const sourceKey = activeSourceId ?? "__current_session__";
+    const sourceKey = `${kernelApi.getBaseUrl()}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}`;
     const currentSpectrum = dispersionModuleStore.get().nativeFourierSpectrum;
     if (
       (activeSyncedSourceKey === sourceKey && currentSpectrum !== null) ||
@@ -43,17 +62,42 @@ export function useDispersionSessionSync(): void {
 
     const syncSceneMaterial = () => {
       if (activeSyncedSourceKey === sourceKey) return;
-      void kernel.api.model
+      if (activeSourceKind === "saved-run") return;
+      if (typeof kernelApi.model?.scene !== "function") return;
+      if (dispersionModuleStore.get().userEditedMaterial) return;
+      void kernelApi.model
         .scene({ signal: controller.signal })
         .then((scene) => {
           if (!alive || controller.signal.aborted) return;
           activeSyncedSourceKey = sourceKey;
-          const patch = extractScenePhysicsMaterialPatch(scene);
-          if (patch) {
-            dispersionModuleStore.patchMaterial({
-              model: "ks_diagonal",
-              ...patch,
-            });
+          const sceneDoc =
+            scene && typeof scene === "object" && "scene_document" in scene &&
+            (scene as Record<string, unknown>).scene_document &&
+            typeof (scene as Record<string, unknown>).scene_document === "object"
+              ? (scene as Record<string, unknown>).scene_document
+              : scene;
+          const fromDispersion = extractDispersionMaterialFromScene(sceneDoc);
+          const fromPhysics = extractScenePhysicsMaterialPatch(scene);
+          const mergedPatch: Partial<DispersionMaterialConfig> = {
+            ...(fromDispersion?.patch ?? {}),
+            ...(fromPhysics ?? {}),
+          };
+          if (Object.keys(mergedPatch).length > 0) {
+            const summary =
+              fromDispersion?.summary ||
+              [
+                mergedPatch.Ms != null ? `${Math.round(mergedPatch.Ms / 1e3)} kA/m` : null,
+                mergedPatch.Aex != null ? `${Number((mergedPatch.Aex * 1e12).toFixed(2))} pJ/m` : null,
+                mergedPatch.H0_mT != null ? `${Number(mergedPatch.H0_mT.toFixed(1))} mT` : null,
+                mergedPatch.d_nm != null ? `d=${Number(mergedPatch.d_nm.toFixed(1))} nm` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+            dispersionModuleStore.syncMaterialFromStudy(
+              { model: "ks_diagonal", ...mergedPatch },
+              summary || "Active study",
+              false,
+            );
           }
         })
         .catch(() => {
@@ -63,25 +107,29 @@ export function useDispersionSessionSync(): void {
 
     syncSceneMaterial();
 
-    void kernel.api.analysis.frequencyDomain
-      .eigenFourierSpectrumV1({ signal: controller.signal })
-      .then((resource) => {
-        if (!alive || controller.signal.aborted) return;
-        const parsed =
-          resource?.status === "ready"
-            ? parseNativeFourierSpectrumPayload(resource.payload)
-            : null;
-        dispersionModuleStore.setNativeFourierSpectrum(parsed);
-      })
-      .catch(() => {
-        if (!alive || controller.signal.aborted) return;
-        dispersionModuleStore.setNativeFourierSpectrum(null);
-      })
-      .finally(() => {
-        if (inFlightSourceKey === sourceKey) {
-          inFlightSourceKey = null;
-        }
-      });
+    if (typeof kernelApi.analysis?.frequencyDomain?.eigenFourierSpectrumV1 === "function") {
+      void kernelApi.analysis.frequencyDomain
+        .eigenFourierSpectrumV1({ signal: controller.signal })
+        .then((resource) => {
+          if (!alive || controller.signal.aborted) return;
+          const parsed =
+            resource?.status === "ready"
+              ? parseNativeFourierSpectrumPayload(resource.payload)
+              : null;
+          dispersionModuleStore.setNativeFourierSpectrum(parsed);
+        })
+        .catch(() => {
+          if (!alive || controller.signal.aborted) return;
+          dispersionModuleStore.setNativeFourierSpectrum(null);
+        })
+        .finally(() => {
+          if (inFlightSourceKey === sourceKey) {
+            inFlightSourceKey = null;
+          }
+        });
+    } else if (inFlightSourceKey === sourceKey) {
+      inFlightSourceKey = null;
+    }
 
     return () => {
       alive = false;
@@ -90,5 +138,5 @@ export function useDispersionSessionSync(): void {
         inFlightSourceKey = null;
       }
     };
-  }, [activeSourceId, kernel]);
+  }, [activeSessionScopeKey, activeSourceId, activeSourceKind, kernelApi]);
 }

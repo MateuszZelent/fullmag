@@ -236,4 +236,76 @@ describe("dispersionExport (3D model GLB/glTF/VTU/VTU.zip + 2D PNG)", () => {
     expect(ifcTransparent.ops).not.toContain("fillRect:0,0,360,320");
     expect(ifcTransparent.ops.some((op) => op.startsWith("fillText:k_z"))).toBe(false);
   });
+
+  it("embeds solid 3D axes, numeric tick labels, colorbar, and header into GLB/glTF for PPTX presentations", async () => {
+    const bundle = makeAnalyticBundle(false);
+
+    const gltfWithHud = await buildDispersion3DExportResult(bundle, {
+      format: "gltf",
+      filename: "py-dispersion-pptx",
+      coordinateMode: "normalized",
+      includeSecondaryBranch: false,
+      includeF0Plane: true,
+      includeWireframe: false,
+      includeAxesAndHud: true,
+      labelTheme: "light",
+      f0GHz: 15.0,
+      material: { ...DEFAULT_DISPERSION_MATERIAL, waveguideWidthNm: 200 },
+    });
+    const parsed = JSON.parse(gltfWithHud.text ?? "{}") as {
+      nodes?: { name?: string; extras?: { fullmag?: Record<string, unknown> } }[];
+      meshes?: unknown[];
+    };
+    const nodeNames = (parsed.nodes ?? []).map((n) => n.name ?? "");
+    expect(nodeNames).toContain("fullmag_plot_axes_hud");
+    expect(nodeNames).toContain("plot_axes_cage_rods");
+    expect(nodeNames).toContain("plot_backwall_grid");
+    expect(nodeNames).toContain("x_axis_title");
+    expect(nodeNames).toContain("y_axis_title");
+    expect(nodeNames).toContain("z_axis_title");
+    expect(nodeNames).toContain("plot_colorbar_legend");
+    expect(nodeNames).toContain("plot_header_title");
+
+    const hudNode = (parsed.nodes ?? []).find((n) => n.name === "fullmag_plot_axes_hud");
+    expect(hudNode?.extras?.fullmag).toMatchObject({
+      role: "plot_annotations_hud",
+      x_axis: "k_z (BV, rad/μm)",
+      y_axis: "k_y (DE, rad/μm)",
+      z_axis: "f (GHz)",
+    });
+
+    const glbWithHud = await buildDispersion3DExportResult(bundle, {
+      format: "glb",
+      filename: "py-dispersion-pptx",
+      coordinateMode: "normalized",
+      includeSecondaryBranch: false,
+      includeF0Plane: true,
+      includeWireframe: false,
+      includeAxesAndHud: true,
+      f0GHz: 15.0,
+      material: { ...DEFAULT_DISPERSION_MATERIAL },
+    });
+    expect(Array.from(glbWithHud.bytes.slice(0, 4))).toEqual([0x67, 0x6c, 0x54, 0x46]);
+    expect(glbWithHud.stats.meshCount).toBeGreaterThan(15);
+
+    // 3D scene cage & numeric ticks are generated and out-of-range 1D sim points are clipped cleanly
+    const scene = buildDispersion3DScene(
+      {
+        ...bundle,
+        simulated1DPoints: [
+          { kCoordRadPerUm: 0, kzRadPerUm: 0, kyRadPerUm: 0, freqGHz: 14.5, intensity: 1 },
+          { kCoordRadPerUm: 130, kzRadPerUm: 130, kyRadPerUm: 0, freqGHz: 29.0, intensity: 0.5 },
+        ],
+      },
+      520,
+      320,
+      { azimuthDeg: -38, elevationDeg: 28, zoom: 1.0 },
+      { showPssw: false, showBaseIfcs: true, f0GHz: 15.0, selectedPoint: null },
+    );
+    expect(scene.cage.kzAxis.ticks.length).toBeGreaterThanOrEqual(3);
+    expect(scene.cage.kyAxis.ticks.length).toBeGreaterThanOrEqual(3);
+    expect(scene.cage.fAxis.ticks.length).toBeGreaterThanOrEqual(3);
+    expect(scene.overlaid1DPoints).toHaveLength(1);
+    expect(scene.clipped1DPointCount).toBe(1);
+  });
 });

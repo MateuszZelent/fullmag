@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { API_INSTANCE_HEADER } from "@/kernel/api/apiInstancePin";
+import { ControlRoomApi, ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { resetBridgedDesktopOriginForTests } from "@/kernel/api/apiRuntimeTarget";
 import {
   ANALYSIS_SESSIONLESS_PATHS,
   browseWorkspaceDirectory,
@@ -276,8 +278,18 @@ describe("trajectoryPostprocessingApi", () => {
     });
     expect(zarrPy).toContain("import zarr");
     expect(zarrPy).toContain("windows.blackmanharris(nt)");
-    expect(zarrPy).toContain("np.fft.rfft");
+    expect(zarrPy).toContain("np.fft.fft(profile_txc");
+    expect(zarrPy).toContain("np.fft.ifft(k_t");
     expect(zarrPy).toContain("run_014.zarr");
+
+    const fftPy = generateTrajectoryPythonScript({
+      ...BASE_SPEC,
+      path: "runs/run_014.zarr",
+      window: "blackman_harris",
+      zero_pad_factor: 4,
+      operation: "temporal_fft",
+    });
+    expect(fftPy).toContain("np.fft.rfft");
 
     const h5Py = generateTrajectoryPythonScript({
       ...BASE_SPEC,
@@ -507,14 +519,15 @@ describe("trajectoryPostprocessingApi", () => {
     // Must NOT have a fake 2*f0 rectification peak
     expect(transRes.peaks.some((p) => Math.abs(p.frequency_hz - 2 * f0) < 0.5e9)).toBe(false);
 
-    // Python export for complex transverse must use np.fft.fft (not rfft) and valid ("kaiser", 6.0)
+    // Python export for transverse uses the 2-real-channel orthonormal tangent basis (e1, e2)
+    // matching C++/CUDA/Rust backend parity, and valid ("kaiser", 6.0) for scipy STFT.
     const transPy = generateTrajectoryPythonScript({
       ...BASE_SPEC,
       component: "transverse",
       operation: "temporal_fft",
     });
-    expect(transPy).toContain("np.fft.fft(");
-    expect(transPy).not.toContain("np.fft.rfft(");
+    expect(transPy).toContain("np.cross(m0, e1)");
+    expect(transPy).toContain("np.fft.rfft(");
 
     const kaiserStftPy = generateTrajectoryPythonScript({
       ...BASE_SPEC,
@@ -689,5 +702,610 @@ with h5py.File(${JSON.stringify(h5Path)}, "w") as f:
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("attaches local bridge capability Bearer auth to bridged /v2/analysis GET, POST, and binary calls without leaking to remote origins", async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const bridgeToken = "bridge-cap-analysis-token-xyz";
+    const invokeMock = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "local_window_bridge_capability") {
+        return args?.targetApiBase === "http://127.0.0.1:41234" ? bridgeToken : null;
+      }
+      return null;
+    });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        location: {
+          host: "127.0.0.1:41234",
+          hostname: "127.0.0.1",
+          origin: "http://127.0.0.1:41234",
+          protocol: "http:",
+        },
+        __TAURI__: { core: { invoke: invokeMock } },
+      },
+    });
+
+    interface RecordedCall {
+      url: string;
+      method: string;
+      authorization: string | null;
+      credentials: RequestCredentials | undefined;
+      bodyText: string | null;
+    }
+
+    const createSpyFetch = (records: RecordedCall[]): typeof fetch =>
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        let bodyText: string | null = null;
+        if (init?.body instanceof ArrayBuffer) {
+          bodyText = new TextDecoder().decode(init.body);
+        } else if (typeof init?.body === "string") {
+          bodyText = init.body;
+        }
+        records.push({
+          url,
+          method,
+          authorization: headers.get("authorization"),
+          credentials: init?.credentials,
+          bodyText,
+        });
+        if (url.includes("/samples/vector")) {
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        }
+        if (url.includes("/scan-folder")) {
+          return new Response(
+            JSON.stringify({ root_path: "/tmp/runs", members: [], warnings: [] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ current_path: "/tmp", parent_path: "/", entries: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+    try {
+      resetBridgedDesktopOriginForTests();
+
+      // 1. Bridged local ControlRoomApi -> GET, POST, and binary GET all carry exact-origin Bearer bridge token.
+      const localRecords: RecordedCall[] = [];
+      const localApi = new ControlRoomApi({
+        allowLocalBridgeCapability: true,
+        baseUrl: "http://127.0.0.1:41234",
+        expectedApiInstance: null,
+        fetchImpl: createSpyFetch(localRecords),
+      });
+      const bridgedClient = createTrajectoryPostprocessingClient({
+        api: localApi,
+        fetchImpl: createSpyFetch(localRecords),
+        sessionless: true,
+      });
+
+      await bridgedClient.browseWorkspaceDirectory("/tmp");
+      await bridgedClient.scanTrajectoryFolder({ folder_path: "/tmp/runs", recursive: true });
+      const binRes = await bridgedClient.fetchRunScopedVectorField({
+        runId: "run-1",
+        quantityId: "m",
+        decode: false,
+      });
+      expect(binRes.buffer.byteLength).toBe(4);
+      expect(localRecords).toHaveLength(3);
+      expect(localRecords[0]?.method).toBe("GET");
+      expect(localRecords[0]?.authorization).toBe(`Bearer ${bridgeToken}`);
+      expect(localRecords[1]?.method).toBe("POST");
+      expect(localRecords[1]?.authorization).toBe(`Bearer ${bridgeToken}`);
+      expect(localRecords[1]?.bodyText).toContain("/tmp/runs");
+      expect(localRecords[2]?.method).toBe("GET");
+      expect(localRecords[2]?.authorization).toBe(`Bearer ${bridgeToken}`);
+
+      // 2. Standalone client (no api passed, matching local 127.0.0.1:41234 origin) also attaches bridge Bearer token.
+      const standaloneRecords: RecordedCall[] = [];
+      const standaloneClient = createTrajectoryPostprocessingClient({
+        fetchImpl: createSpyFetch(standaloneRecords),
+        sessionless: true,
+      });
+      await standaloneClient.browseWorkspaceDirectory("/tmp");
+      await standaloneClient.scanTrajectoryFolder({ folder_path: "/tmp/runs" });
+      expect(standaloneRecords).toHaveLength(2);
+      expect(standaloneRecords[0]?.authorization).toBe(`Bearer ${bridgeToken}`);
+      expect(standaloneRecords[1]?.authorization).toBe(`Bearer ${bridgeToken}`);
+
+      // 3. Remote ControlRoomApi and foreign baseUrl NEVER query or leak the local bridge token.
+      invokeMock.mockClear();
+      const remoteCookieRecords: RecordedCall[] = [];
+      const remoteCookieApi = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        baseUrl: "http://localhost:9999",
+        credentialsMode: "include",
+        expectedApiInstance: null,
+        fetchImpl: createSpyFetch(remoteCookieRecords),
+      });
+      const remoteCookieClient = createTrajectoryPostprocessingClient({
+        api: remoteCookieApi,
+        fetchImpl: createSpyFetch(remoteCookieRecords),
+        sessionless: true,
+      });
+      await remoteCookieClient.browseWorkspaceDirectory("/tmp");
+      await remoteCookieClient.scanTrajectoryFolder({ folder_path: "/tmp/runs" });
+      expect(remoteCookieRecords).toHaveLength(2);
+      expect(remoteCookieRecords[0]?.authorization).toBeNull();
+      expect(remoteCookieRecords[0]?.credentials).toBe("include");
+      expect(remoteCookieRecords[1]?.authorization).toBeNull();
+      expect(remoteCookieRecords[1]?.credentials).toBe("include");
+
+      const remoteBearerRecords: RecordedCall[] = [];
+      const remoteBearerApi = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        authToken: "remote-bearer-token-999",
+        baseUrl: "https://hpc.example.org/backend_1",
+        expectedApiInstance: null,
+        fetchImpl: createSpyFetch(remoteBearerRecords),
+      });
+      const remoteBearerClient = createTrajectoryPostprocessingClient({
+        api: remoteBearerApi,
+        fetchImpl: createSpyFetch(remoteBearerRecords),
+        sessionless: true,
+      });
+      await remoteBearerClient.browseWorkspaceDirectory("/tmp");
+      expect(remoteBearerRecords[0]?.authorization).toBe("Bearer remote-bearer-token-999");
+
+      const foreignStandaloneRecords: RecordedCall[] = [];
+      const foreignStandaloneClient = createTrajectoryPostprocessingClient({
+        baseUrl: "http://localhost:9999",
+        fetchImpl: createSpyFetch(foreignStandaloneRecords),
+        sessionless: true,
+      });
+      await foreignStandaloneClient.browseWorkspaceDirectory("/tmp");
+      expect(foreignStandaloneRecords[0]?.authorization).toBeNull();
+      expect(invokeMock).not.toHaveBeenCalled();
+    } finally {
+      resetBridgedDesktopOriginForTests();
+      if (previousWindow) {
+        Object.defineProperty(globalThis, "window", previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    }
+  });
+
+  it("rewrites session-scoped trajectory endpoints to ControlRoomApi active session B while keeping sessionless routes separate", async () => {
+    const apiInstanceId = "11111111-1111-4111-8111-111111111111";
+    const calls: Array<{
+      url: string;
+      method: string;
+      authorization: string | null;
+      apiInstance: string | null;
+      credentials: RequestCredentials | undefined;
+    }> = [];
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      );
+      const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+      calls.push({
+        url,
+        method,
+        authorization: headers.get("authorization"),
+        apiInstance: headers.get(API_INSTANCE_HEADER),
+        credentials: init?.credentials,
+      });
+
+      if (url.endsWith("/list")) {
+        return new Response(JSON.stringify({ trajectories: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/inspect")) {
+        return new Response(
+          JSON.stringify({
+            format: "zarr_v3",
+            path: "runs/b.zarr",
+            selected_array: "m_t",
+            arrays: [],
+            dt_s: 2e-12,
+            uniform_sampling: true,
+            nyquist_hz: 250e9,
+            k_max_rad_per_m: 1e8,
+            cell_size_m: [4e-9, 4e-9, 5e-9],
+            time_s_preview: [0, 2e-12],
+            mean_m_preview: [[1, 1], [0, 0], [0, 0]],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/run")) {
+        return new Response(JSON.stringify(runLocalTrajectoryTransform(BASE_SPEC)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/frame")) {
+        return new Response(
+          JSON.stringify({
+            format: "zarr_v3",
+            path: "runs/b.zarr",
+            selected_array: "m_t",
+            frame_index: 0,
+            total_frames: 1,
+            time_s: 0,
+            dt_s: 2e-12,
+            grid_shape: [1, 1, 1],
+            source_grid_shape: [1, 1, 1],
+            cell_size_m: [4e-9, 4e-9, 5e-9],
+            mean_m: [1, 0, 0],
+            vectors: [1, 0, 0],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "unexpected" }), { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      authToken: "remote-token-b",
+      baseUrl: "https://proxy.example/team/backend",
+      credentialsMode: "include",
+      expectedApiInstance: apiInstanceId,
+      fetchImpl: mockFetch,
+      sessionId: "B",
+    });
+
+    // Uses ControlRoomApi's shared fetchImpl & active session without separate fetchImpl option.
+    const sessionClient = createTrajectoryPostprocessingClient({ api });
+    await sessionClient.listTrajectories();
+    await sessionClient.inspectTrajectory({ path: "runs/b.zarr" });
+    await sessionClient.runTrajectoryPipeline(BASE_SPEC);
+    await sessionClient.fetchTrajectoryFrame({ path: "runs/b.zarr", frame_index: 0 });
+
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "GET https://proxy.example/team/backend/v2/sessions/B/analysis/postprocessing/trajectories/list",
+      "POST https://proxy.example/team/backend/v2/sessions/B/analysis/postprocessing/trajectories/inspect",
+      "POST https://proxy.example/team/backend/v2/sessions/B/analysis/postprocessing/trajectories/run",
+      "POST https://proxy.example/team/backend/v2/sessions/B/analysis/postprocessing/trajectories/frame",
+    ]);
+    for (const call of calls) {
+      expect(call.url).not.toContain("/sessions/current/");
+      expect(call.authorization).toBe("Bearer remote-token-b");
+      expect(call.apiInstance).toBe(apiInstanceId);
+      expect(call.credentials).toBe("include");
+    }
+
+    // Dynamic session switch on the same ControlRoomApi rewrites subsequent requests immediately.
+    api.setActiveSessionId("C");
+    await sessionClient.listTrajectories();
+    expect(calls.at(-1)?.url).toBe(
+      "https://proxy.example/team/backend/v2/sessions/C/analysis/postprocessing/trajectories/list",
+    );
+
+    // Sessionless standalone mode stays on /v2/analysis/... routes cleanly.
+    const beforeSessionless = calls.length;
+    const standaloneClient = createTrajectoryPostprocessingClient({
+      api,
+      sessionless: true,
+    });
+    await standaloneClient.listTrajectories();
+    await standaloneClient.inspectTrajectory({ path: "runs/b.zarr" });
+    await standaloneClient.runTrajectoryPipeline(BASE_SPEC);
+    await standaloneClient.fetchTrajectoryFrame({ path: "runs/b.zarr", frame_index: 0 });
+
+    expect(calls.slice(beforeSessionless).map((c) => `${c.method} ${c.url}`)).toEqual([
+      "GET https://proxy.example/team/backend/v2/analysis/postprocessing/trajectories/list",
+      "POST https://proxy.example/team/backend/v2/analysis/postprocessing/trajectories/inspect",
+      "POST https://proxy.example/team/backend/v2/analysis/postprocessing/trajectories/run",
+      "POST https://proxy.example/team/backend/v2/analysis/postprocessing/trajectories/frame",
+    ]);
+  });
+
+  it("compares full normalized base URL including path prefix so explicit baseUrl overrides never leak credentials across reverse-proxy prefixes", async () => {
+    const teamAInstanceId = "22222222-2222-4222-8222-222222222222";
+    const teamAApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      authToken: "team-a-secret-token",
+      baseUrl: "https://proxy.example/team-a",
+      credentialsMode: "include",
+      expectedApiInstance: teamAInstanceId,
+      sessionId: "B",
+    });
+
+    interface CapturedRequest {
+      url: string;
+      authorization: string | null;
+      apiInstance: string | null;
+      credentials: RequestCredentials | undefined;
+    }
+
+    const makeFetch = (out: CapturedRequest[]): typeof fetch =>
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        out.push({
+          url,
+          authorization: headers.get("authorization"),
+          apiInstance: headers.get(API_INSTANCE_HEADER),
+          credentials: init?.credentials,
+        });
+        return new Response(JSON.stringify({ trajectories: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+
+    // 1. Different path prefix on the SAME origin (/team-b vs /team-a) MUST NOT inherit Bearer, instance pin, credentials, or sessionId.
+    const teamBCalls: CapturedRequest[] = [];
+    const teamBClient = createTrajectoryPostprocessingClient({
+      api: teamAApi,
+      baseUrl: "https://proxy.example/team-b",
+      fetchImpl: makeFetch(teamBCalls),
+    });
+    await teamBClient.listTrajectories();
+    expect(teamBCalls).toHaveLength(1);
+    expect(teamBCalls[0]?.url).toBe(
+      "https://proxy.example/team-b/v2/sessions/current/analysis/postprocessing/trajectories/list",
+    );
+    expect(teamBCalls[0]?.authorization).toBeNull();
+    expect(teamBCalls[0]?.apiInstance).toBeNull();
+    expect(teamBCalls[0]?.credentials).toBe("omit");
+
+    // 1b. Standalone explicit baseUrl override without an api reference targeting a different deployment prefix
+    // ALSO sends explicit `credentials: "omit"` (never undefined / implicit `same-origin`).
+    const standaloneRemoteCalls: CapturedRequest[] = [];
+    const standaloneRemoteClient = createTrajectoryPostprocessingClient({
+      baseUrl: "https://proxy.example/team-b",
+      fetchImpl: makeFetch(standaloneRemoteCalls),
+    });
+    await standaloneRemoteClient.listTrajectories();
+    expect(standaloneRemoteCalls).toHaveLength(1);
+    expect(standaloneRemoteCalls[0]?.credentials).toBe("omit");
+
+    // 2. Same deployment path prefix with trailing slash (/team-a/) DOES inherit credentials, instance pin, and sessionId.
+    const teamASamePrefixCalls: CapturedRequest[] = [];
+    const teamASamePrefixClient = createTrajectoryPostprocessingClient({
+      api: teamAApi,
+      baseUrl: "https://proxy.example/team-a/",
+      fetchImpl: makeFetch(teamASamePrefixCalls),
+    });
+    await teamASamePrefixClient.listTrajectories();
+    expect(teamASamePrefixCalls).toHaveLength(1);
+    expect(teamASamePrefixCalls[0]?.url).toBe(
+      "https://proxy.example/team-a/v2/sessions/B/analysis/postprocessing/trajectories/list",
+    );
+    expect(teamASamePrefixCalls[0]?.authorization).toBe("Bearer team-a-secret-token");
+    expect(teamASamePrefixCalls[0]?.apiInstance).toBe(teamAInstanceId);
+    expect(teamASamePrefixCalls[0]?.credentials).toBe("include");
+  });
+
+  it("propagates 404/409/412 from an explicitly targeted session without falling back to sessionless /v2/analysis, while keeping fallback for unpinned clients", async () => {
+    for (const status of [404, 409, 412] as const) {
+      const requestedUrls: string[] = [];
+      const pinnedApi = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        authToken: "remote-token",
+        baseUrl: "https://proxy.example/team/backend",
+        expectedApiInstance: null,
+        sessionId: "A",
+        fetchImpl: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          requestedUrls.push(url);
+          return new Response(
+            JSON.stringify({ message: `Session A error ${status}` }),
+            {
+              status,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        },
+      });
+
+      const pinnedClient = createTrajectoryPostprocessingClient({
+        api: pinnedApi,
+        sessionless: false,
+        fallbackToLocal: false,
+      });
+
+      await expect(pinnedClient.listTrajectories()).rejects.toMatchObject({
+        name: "ControlRoomApiError",
+        status,
+      });
+      await expect(
+        pinnedClient.inspectTrajectory({ path: "/runs/a/m.zarr" }),
+      ).rejects.toMatchObject({
+        name: "ControlRoomApiError",
+        status,
+      });
+      await expect(
+        pinnedClient.runTrajectoryPipeline({
+          path: "/runs/a/m.zarr",
+          component: "mz",
+          operation: "temporal_fft",
+        }),
+      ).rejects.toMatchObject({
+        name: "ControlRoomApiError",
+        status,
+      });
+      await expect(
+        pinnedClient.fetchTrajectoryFrame({
+          path: "/runs/a/m.zarr",
+          frame_index: 0,
+        }),
+      ).rejects.toMatchObject({
+        name: "ControlRoomApiError",
+        status,
+      });
+
+      // Exactly 4 session-scoped calls — ZERO fallback calls to `/v2/analysis/postprocessing/...`!
+      expect(requestedUrls).toEqual([
+        "https://proxy.example/team/backend/v2/sessions/A/analysis/postprocessing/trajectories/list",
+        "https://proxy.example/team/backend/v2/sessions/A/analysis/postprocessing/trajectories/inspect",
+        "https://proxy.example/team/backend/v2/sessions/A/analysis/postprocessing/trajectories/run",
+        "https://proxy.example/team/backend/v2/sessions/A/analysis/postprocessing/trajectories/frame",
+      ]);
+    }
+
+    // Unpinned client (no explicit sessionId, api has no active session) still falls back on 404/409.
+    const unpinnedUrls: string[] = [];
+    const unpinnedApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://proxy.example/team/backend",
+      expectedApiInstance: null,
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        unpinnedUrls.push(url);
+        if (url.includes("/v2/sessions/current/")) {
+          return new Response(JSON.stringify({ message: "No active session" }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ trajectories: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const unpinnedClient = createTrajectoryPostprocessingClient({
+      api: unpinnedApi,
+      sessionless: false,
+      fallbackToLocal: false,
+    });
+    const listed = await unpinnedClient.listTrajectories();
+    expect(listed.trajectories).toEqual([]);
+    expect(unpinnedUrls).toEqual([
+      "https://proxy.example/team/backend/v2/sessions/current/analysis/postprocessing/trajectories/list",
+      "https://proxy.example/team/backend/v2/analysis/postprocessing/trajectories/list",
+    ]);
+  });
+
+  it("suppresses sessionless fallback on 409 when using current alias with a confirmed sessionScopeKey (client option, per-call option, or api scope)", async () => {
+    const scopeKey = "session=A&epoch=ep-1&request_scope_epoch=inst-1%3A1";
+
+    const makeStaleFetch = (urls: string[], scopes: Array<string | null>): typeof fetch =>
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        urls.push(url);
+        scopes.push(headers.get("x-fullmag-session-scope"));
+        return new Response(
+          JSON.stringify({ code: "request_context_stale", message: "Stale session scope" }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+    // 1. Client-level sessionScopeKey with `current` alias (no explicit sessionId).
+    const clientOptUrls: string[] = [];
+    const clientOptScopes: Array<string | null> = [];
+    const clientWithScope = createTrajectoryPostprocessingClient({
+      baseUrl: "https://proxy.example/team/backend",
+      sessionScopeKey: scopeKey,
+      fetchImpl: makeStaleFetch(clientOptUrls, clientOptScopes),
+      sessionless: false,
+      fallbackToLocal: false,
+    });
+    await expect(clientWithScope.listTrajectories()).rejects.toMatchObject({
+      name: "ControlRoomApiError",
+      status: 409,
+    });
+    expect(clientOptUrls).toEqual([
+      "https://proxy.example/team/backend/v2/sessions/current/analysis/postprocessing/trajectories/list",
+    ]);
+    expect(clientOptScopes).toEqual([scopeKey]);
+
+    // 2. Per-call sessionScopeKey with `current` alias (no client-level sessionScopeKey or sessionId).
+    const perCallUrls: string[] = [];
+    const perCallScopes: Array<string | null> = [];
+    const clientWithoutScope = createTrajectoryPostprocessingClient({
+      baseUrl: "https://proxy.example/team/backend",
+      fetchImpl: makeStaleFetch(perCallUrls, perCallScopes),
+      sessionless: false,
+      fallbackToLocal: false,
+    });
+    await expect(
+      clientWithoutScope.listTrajectories({ sessionScopeKey: scopeKey }),
+    ).rejects.toMatchObject({
+      name: "ControlRoomApiError",
+      status: 409,
+    });
+    expect(perCallUrls).toEqual([
+      "https://proxy.example/team/backend/v2/sessions/current/analysis/postprocessing/trajectories/list",
+    ]);
+    expect(perCallScopes).toEqual([scopeKey]);
+
+    // 3. Inherited from ControlRoomApi.getSessionScopeKey() under `current` alias (sessionId: null).
+    const apiUrls: string[] = [];
+    const apiScopes: Array<string | null> = [];
+    const currentAliasApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://proxy.example/team/backend",
+      expectedApiInstance: null,
+      sessionId: null,
+      fetchImpl: makeStaleFetch(apiUrls, apiScopes),
+    });
+    currentAliasApi.setSessionScopeKey(scopeKey);
+    const apiClient = createTrajectoryPostprocessingClient({
+      api: currentAliasApi,
+      sessionless: false,
+      fallbackToLocal: false,
+    });
+    await expect(apiClient.listTrajectories()).rejects.toMatchObject({
+      name: "ControlRoomApiError",
+      status: 409,
+    });
+    expect(apiUrls).toEqual([
+      "https://proxy.example/team/backend/v2/sessions/current/analysis/postprocessing/trajectories/list",
+    ]);
+    expect(apiScopes).toEqual([scopeKey]);
   });
 });

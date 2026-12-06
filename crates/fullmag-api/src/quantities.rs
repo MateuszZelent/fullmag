@@ -709,6 +709,9 @@ mod tests {
                 warnings: Vec::new(),
             },
             elastodynamics: None,
+            voronoi_realizations: Vec::new(),
+            temperature: None,
+            thermal_seed_config: None,
         })
     }
 

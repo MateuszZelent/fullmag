@@ -22,6 +22,7 @@ import { useCallback, useContext, useMemo, useState } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  buildActiveStudySourceId,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
   type OpenAnalyzeForSourceInput,
@@ -1187,11 +1188,18 @@ function HysteresisLiveProgressSummary({
   const isRunning = Boolean(progress?.active);
 
   const handleOpenInAnalyze = useCallback(() => {
+    const sessionId = kernel.api?.getActiveSessionId?.() ?? "current";
+    const apiBaseUrl = kernel.api?.getBaseUrl?.() ?? null;
     const input: OpenAnalyzeForSourceInput = {
       source: {
         kind: "active-study",
-        id: "active-study:current",
-        sessionId: "current",
+        id: buildActiveStudySourceId({
+          apiBaseUrl,
+          sessionId,
+          sessionScopeKey: kernel.api?.getSessionScopeKey?.() ?? null,
+          runId: "current",
+        }),
+        sessionId,
         runId: "current",
         stageId,
         status: isRunning ? "partial" : "completed",
@@ -1209,6 +1217,7 @@ function HysteresisLiveProgressSummary({
     }
     void openAnalyzeForSource(input, {
       analysisContext: kernel.analysisContext,
+      api: kernel.api,
       layout: kernel.layout,
     });
   }, [isRunning, kernel, stageId]);

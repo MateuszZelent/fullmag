@@ -3,11 +3,12 @@
 import { useContext, useEffect } from "react";
 
 import {
-  analysisContextStore,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
 } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 import { extractScenePhysicsMaterialPatch } from "@/shared/domain/analysis/sceneMaterialSync";
+import { buildModeVectorCacheKey } from "./bulkModeLoader";
 import {
   loadNativeEigenModesForSource,
   selectEigenModeIntoContext,
@@ -15,36 +16,61 @@ import {
 import {
   eigensolveModuleStore,
   INITIAL_NATIVE_EIGEN_MODES_STATE,
+  useEigensolveApiScope,
 } from "./eigensolveStore";
 
 let lastSyncedMaterialSourceKey: string | null = null;
-let inFlightModesSourceId: string | null = null;
+let inFlightModesSourceKey: string | null = null;
+
+export interface UseEigensolveSessionSyncOptions {
+  /** Whether to sync live scene material parameters (Ms, H0, alpha, D_int) from `/model/scene`. */
+  readonly syncMaterial?: boolean;
+}
 
 /**
- * Synchronizes native eigenmodes, initial spatial mode selection, and scene
- * material parameters into `eigensolveModuleStore` across Charts, 2D, and 3D
- * views without redundant network fetches.
+ * Synchronizes native eigenmodes, initial spatial mode selection, and (when
+ * requested by the Mode & Stiffness panel) scene material parameters into
+ * `eigensolveModuleStore` across Charts, 2D, and 3D views without redundant
+ * network fetches, scoped to the active multi-session backend target.
  */
-export function useEigensolveSessionSync(): void {
+export function useEigensolveSessionSync(
+  options: UseEigensolveSessionSyncOptions = {},
+): void {
+  const { syncMaterial = false } = options;
   const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const analysisContext = useAnalysisContextStore();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeSourceId = activeSource?.id ?? null;
+  const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
+
+  const scopedSourceKey = activeSource
+    ? buildModeVectorCacheKey(activeSource.id, {
+        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        sessionId: activeSessionId,
+        sessionScopeKey: activeSessionScopeKey,
+      })
+    : null;
 
   // Sync scene physics parameters (Ms, H0, alpha, D_int, Aex, d_nm) into the
   // right-hand Mode & Stiffness panel instead of keeping Permalloy defaults.
+  // Skipped for offline `saved-run` sources so an unrelated live session's
+  // scene never bleeds into a saved run inspection.
   useEffect(() => {
-    if (!kernel) return;
-    const sourceKey = activeSourceId ?? "__current_session__";
-    if (lastSyncedMaterialSourceKey === sourceKey) return;
+    if (!syncMaterial) return;
+    if (activeSource?.kind === "saved-run") return;
+    if (!kernelApi || typeof kernelApi.model?.scene !== "function") return;
+    const materialKey = `${kernelApi.getBaseUrl()}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}`;
+    if (lastSyncedMaterialSourceKey === materialKey) return;
 
     const controller = new AbortController();
     let alive = true;
 
-    void kernel.api.model
+    void kernelApi.model
       .scene({ signal: controller.signal })
       .then((scene) => {
         if (!alive || controller.signal.aborted) return;
-        lastSyncedMaterialSourceKey = sourceKey;
+        lastSyncedMaterialSourceKey = materialKey;
         const patch = extractScenePhysicsMaterialPatch(scene);
         if (patch) {
           eigensolveModuleStore.patchMaterial({
@@ -66,30 +92,37 @@ export function useEigensolveSessionSync(): void {
       alive = false;
       controller.abort();
     };
-  }, [activeSourceId, kernel]);
+  }, [activeSessionScopeKey, activeSource?.kind, activeSourceId, kernelApi, syncMaterial]);
 
   // Load native eigen_spectrum manifest/items whenever a saved-run or active-study is active,
   // even when the user opens directly into 2D or 3D without mounting Charts.
   useEffect(() => {
     if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
       eigensolveModuleStore.patchState({ nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE });
-      inFlightModesSourceId = null;
+      inFlightModesSourceKey = null;
       return;
     }
 
-    const pinnedSourceId = activeSource.id;
+    const pinnedSourceId =
+      scopedSourceKey ??
+      buildModeVectorCacheKey(activeSource.id, {
+        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        sessionId: activeSessionId,
+        sessionScopeKey: activeSessionScopeKey,
+      });
+
     const current = eigensolveModuleStore.get().nativeModes;
     if (
       (current.sourceId === pinnedSourceId &&
         (current.status === "ready" || current.status === "loading")) ||
-      inFlightModesSourceId === pinnedSourceId
+      inFlightModesSourceKey === pinnedSourceId
     ) {
       return;
     }
 
     const controller = new AbortController();
     let alive = true;
-    inFlightModesSourceId = pinnedSourceId;
+    inFlightModesSourceKey = pinnedSourceId;
 
     eigensolveModuleStore.patchState({
       nativeModes: {
@@ -100,7 +133,17 @@ export function useEigensolveSessionSync(): void {
       },
     });
 
-    void loadNativeEigenModesForSource(activeSource, {}, controller.signal)
+    void loadNativeEigenModesForSource(
+      activeSource,
+      {
+        clientOptions: {
+          ...(kernelApi ? { api: kernelApi } : {}),
+          ...(activeSessionScopeKey ? { sessionScopeKey: activeSessionScopeKey } : {}),
+          sessionless: true,
+        },
+      },
+      controller.signal,
+    )
       .then((loaded) => {
         if (!alive || controller.signal.aborted) return;
         eigensolveModuleStore.patchState({
@@ -113,15 +156,16 @@ export function useEigensolveSessionSync(): void {
         });
         // Auto-select the first mode with a saved spatial vector when no spatial ref
         // is active yet so switching to 2D/3D immediately shows a real mode profile.
-        const activeRef = analysisContextStore.get().activeResultFieldRef;
+        const activeRef = analysisContext.get().activeResultFieldRef;
         if (
           loaded.modes.length > 0 &&
-          (!activeRef || activeRef.sourceId !== pinnedSourceId)
+          (!activeRef || activeRef.sourceId !== activeSource.id)
         ) {
           const initialMode =
             loaded.modes.find((m) => m.hasSpatialVector) ?? loaded.modes[0]!;
+          eigensolveModuleStore.bindSelectionOwner(pinnedSourceId);
           eigensolveModuleStore.patchState({ selectedModeId: initialMode.id });
-          selectEigenModeIntoContext(initialMode, analysisContextStore);
+          selectEigenModeIntoContext(initialMode, analysisContext);
         }
       })
       .catch((err) => {
@@ -138,17 +182,17 @@ export function useEigensolveSessionSync(): void {
         });
       })
       .finally(() => {
-        if (inFlightModesSourceId === pinnedSourceId) {
-          inFlightModesSourceId = null;
+        if (inFlightModesSourceKey === pinnedSourceId) {
+          inFlightModesSourceKey = null;
         }
       });
 
     return () => {
       alive = false;
       controller.abort();
-      if (inFlightModesSourceId === pinnedSourceId) {
-        inFlightModesSourceId = null;
+      if (inFlightModesSourceKey === pinnedSourceId) {
+        inFlightModesSourceKey = null;
       }
     };
-  }, [activeSource]);
+  }, [activeSessionId, activeSessionScopeKey, activeSource, analysisContext, kernelApi, scopedSourceKey]);
 }

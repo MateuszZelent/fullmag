@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import {
   PLATFORM_CAPABILITIES_PATH,
@@ -42,7 +42,8 @@ export function usePlatformHealthResource({
 }: PlatformHealthResourceOptions = {}) {
   const { api, resources } = useKernel();
   const load = useCallback(
-    ({ signal }: { signal: AbortSignal }) => api.platform.health({ signal }),
+    ({ signal }: { signal: AbortSignal }) =>
+      api.platform.health({ priority: "low", signal }),
     [api],
   );
   const refresh = useCallback(
@@ -68,7 +69,8 @@ export function usePlatformRuntimeServiceResource({
 }: PlatformHealthResourceOptions = {}) {
   const { api, resources } = useKernel();
   const load = useCallback(
-    ({ signal }: { signal: AbortSignal }) => api.platform.runtimeService({ signal }),
+    ({ signal }: { signal: AbortSignal }) =>
+      api.platform.runtimeService({ priority: "low", signal }),
     [api],
   );
   const refresh = useCallback(
@@ -86,18 +88,63 @@ export function usePlatformRuntimeServiceResource({
   return resource;
 }
 
+const MAX_POLL_BACKOFF_MS = 30_000;
+
 function useBoundedResourcePolling(
   status: ResourceStatus,
   refresh: () => void,
   enabled: boolean,
   intervalMs: number,
 ): void {
+  const consecutiveErrorsRef = useRef(0);
+
+  useEffect(() => {
+    if (status === "ready") {
+      consecutiveErrorsRef.current = 0;
+    } else if (status === "error") {
+      consecutiveErrorsRef.current = Math.min(consecutiveErrorsRef.current + 1, 5);
+    }
+  }, [status]);
+
   useEffect(() => {
     if (!enabled || intervalMs <= 0 || status === "idle" || status === "loading") {
       return;
     }
-    const timer = window.setTimeout(refresh, intervalMs);
-    return () => window.clearTimeout(timer);
+    const effectiveDelay =
+      status === "error"
+        ? Math.min(
+            intervalMs * Math.pow(2, Math.max(0, consecutiveErrorsRef.current - 1)),
+            MAX_POLL_BACKOFF_MS,
+          )
+        : intervalMs;
+
+    let timer: number | null = null;
+    const arm = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        timer = null;
+        return;
+      }
+      timer = window.setTimeout(() => {
+        timer = null;
+        refresh();
+      }, effectiveDelay);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refresh();
+      } else if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    arm();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [enabled, intervalMs, refresh, status]);
 }
 
@@ -105,12 +152,13 @@ export function usePlatformCapabilitiesResource({
   enabled = true,
 }: RuntimeExplorerResourceOptions = {}) {
   const { api } = useKernel();
+  const hasEndpoint = typeof api?.platform?.capabilities === "function";
   const load = useCallback(
     ({ signal }: { signal: AbortSignal }) => api.platform.capabilities({ signal }),
     [api],
   );
   return useResource<PlatformCapabilitiesResource>({
-    enabled,
+    enabled: enabled && hasEndpoint,
     load,
     resolveRevision: () => null,
     resourceKey: PLATFORM_CAPABILITIES_PATH,
@@ -130,7 +178,8 @@ export function usePlatformGpuInventoryResource({
   const { api, resources } = useKernel();
   const hasEndpoint = typeof api?.platform?.gpus === "function";
   const load = useCallback(
-    ({ signal }: { signal: AbortSignal }) => api.platform.gpus({ signal }),
+    ({ signal }: { signal: AbortSignal }) =>
+      api.platform.gpus({ priority: "low", signal }),
     [api],
   );
   const refresh = useCallback(
@@ -193,7 +242,8 @@ export function usePlatformComputeNodesResource({
 }: RuntimeExplorerResourceOptions = {}) {
   const { api } = useKernel();
   const load = useCallback(
-    ({ signal }: { signal: AbortSignal }) => api.platform.computeNodes({ signal }),
+    ({ signal }: { signal: AbortSignal }) =>
+      api.platform.computeNodes({ priority: "low", signal }),
     [api],
   );
   return useResource<ComputeNodesResource>({

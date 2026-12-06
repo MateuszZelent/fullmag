@@ -29,7 +29,7 @@ describe("AnalysisSurfaceHeader", () => {
 
     expect(css).not.toMatch(/\.fm-analysis-plots__tab(s|s-scroll)?\s*[{,]/);
     expect(css).toMatch(/\.fm-analysis-plots__surface-title\s*\{[^}]*text-overflow:\s*ellipsis/);
-    expect(css).toMatch(/@media \(max-width: 620px\)[\s\S]*?\.fm-analysis-plots__navigation\s*\{[^}]*flex-direction:\s*column/);
-    expect(css).toMatch(/@media \(max-width: 620px\)[\s\S]*?\.fm-analysis-plots__subview\s*\{[^}]*width:\s*100%/);
+    expect(css).toMatch(/@container analyze-stage \(inline-size <= 620px\)[\s\S]*?\.fm-analysis-plots__navigation\s*\{[^}]*flex-direction:\s*column/);
+    expect(css).toMatch(/@container analyze-stage \(inline-size <= 620px\)[\s\S]*?\.fm-analysis-plots__subview\s*\{[^}]*width:\s*100%/);
   });
 });

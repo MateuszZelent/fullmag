@@ -20,6 +20,7 @@ import {
   sessionErrorCategoryLabel,
   sessionErrorStore,
   useSessionErrors,
+  type RecoverableLegacyOutbox,
   type SessionErrorCategory,
   type SessionErrorEntry,
   type SessionErrorReportContext,
@@ -51,6 +52,31 @@ const FILTER_OPTIONS: ReadonlyArray<{ id: CategoryFilter; label: string }> = [
 ];
 
 const EMPTY_RECORDED_ERRORS: readonly SessionErrorEntry[] = [];
+const EMPTY_RECOVERABLE_OUTBOXES: readonly RecoverableLegacyOutbox[] = [];
+
+function legacyOutboxSourceLabel(item: RecoverableLegacyOutbox): string {
+  switch (item.sourceFormat) {
+    case "legacy-unverified-owner":
+      return "Unverified backend owner (legacy IPv6 key)";
+    case "legacy-backend-session":
+      return item.backend ? `Legacy outbox (${item.backend})` : "Legacy backend outbox";
+    case "legacy-session-only":
+      return "Legacy session outbox";
+    case "legacy-v1-entries":
+      return "Legacy v1 error log";
+  }
+}
+
+function legacyOutboxSummaryLabel(item: RecoverableLegacyOutbox): string {
+  const parts: string[] = [];
+  if (item.pendingCount > 0) {
+    parts.push(`${item.pendingCount} saved ${item.pendingCount === 1 ? "event" : "events"}`);
+  }
+  if (item.clearRequested) {
+    parts.push("pending clear");
+  }
+  return parts.join(" · ");
+}
 
 export function ExplorerErrorsPanel() {
   const recorded = useSessionErrors();
@@ -82,8 +108,20 @@ export function ExplorerErrorsPanel() {
   );
   const activeSessionId = sessionMeta?.sessionId ?? null;
   const recordedMatchesSession = recorded.sessionId === activeSessionId;
+  const activeScopeKey = recordedMatchesSession
+    ? (recorded.scopeKey ?? sessionErrorStore.getActiveScopeKey())
+    : null;
   const currentRecordedEntries = recordedMatchesSession ? recorded.entries : EMPTY_RECORDED_ERRORS;
   const currentRecordedSessionId = recordedMatchesSession ? recorded.sessionId : activeSessionId;
+  const recoverableLegacyOutboxes = useMemo(
+    () =>
+      recordedMatchesSession && activeScopeKey
+        ? (recorded.recoverableLegacyOutboxes.length > 0
+            ? recorded.recoverableLegacyOutboxes
+            : sessionErrorStore.getRecoverableLegacyOutbox(activeScopeKey))
+        : EMPTY_RECOVERABLE_OUTBOXES,
+    [activeScopeKey, recorded.recoverableLegacyOutboxes, recordedMatchesSession],
+  );
   const currentRun = useCurrentRunResource({ enabled: true });
 
   // Pull live backend/model Problems so pre-existing server failures (e.g. failed
@@ -338,6 +376,105 @@ export function ExplorerErrorsPanel() {
       </section>
 
       {syncMessage ? <p role="status">{syncMessage}</p> : null}
+
+      {recoverableLegacyOutboxes.length > 0 && activeScopeKey ? (
+        <section
+          aria-label="Recoverable legacy diagnostics"
+          className="fm-explorer-errors__recovery"
+          data-testid="legacy-outbox-recovery-banner"
+        >
+          <div className="fm-explorer-errors__recovery-head">
+            <div className="fm-explorer-errors__recovery-title">
+              <AlertTriangle
+                aria-hidden="true"
+                className="fm-explorer-errors__sev-icon--warning"
+                size={13}
+              />
+              <strong>Preserved legacy diagnostics</strong>
+            </div>
+            <Badge variant="warning">
+              {recoverableLegacyOutboxes.length}
+            </Badge>
+          </div>
+          <p className="fm-explorer-errors__recovery-note">
+            Diagnostic operations saved by an earlier version could not be automatically verified for this session epoch or backend. Recover or dismiss them explicitly.
+          </p>
+          <div className="fm-explorer-errors__recovery-items">
+            {recoverableLegacyOutboxes.map((item) => {
+              const previewEvent = item.occurrences[0] ?? null;
+              return (
+                <div
+                  className="fm-explorer-errors__recovery-item"
+                  data-legacy-format={item.sourceFormat}
+                  data-legacy-storage-id={item.storageId}
+                  key={item.storageKey}
+                >
+                  <div className="fm-explorer-errors__recovery-meta">
+                    <span className="fm-explorer-errors__recovery-source">
+                      {legacyOutboxSourceLabel(item)}
+                    </span>
+                    <span className="fm-explorer-errors__recovery-detail">
+                      {legacyOutboxSummaryLabel(item)}
+                    </span>
+                  </div>
+                  {previewEvent ? (
+                    <p className="fm-explorer-errors__recovery-preview">
+                      {previewEvent.title}: {previewEvent.message}
+                    </p>
+                  ) : null}
+                  <div className="fm-explorer-errors__recovery-actions">
+                    {item.pendingCount > 0 ? (
+                      <Button
+                        size="sm"
+                        type="button"
+                        variant="secondary"
+                        onClick={() => {
+                          sessionErrorStore.applyRecoverableLegacyOutbox(
+                            activeScopeKey,
+                            item.storageId,
+                            { includeClear: false },
+                          );
+                        }}
+                      >
+                        Recover events
+                      </Button>
+                    ) : null}
+                    {item.clearRequested ? (
+                      <Button
+                        size="sm"
+                        type="button"
+                        variant="danger"
+                        onClick={() => {
+                          sessionErrorStore.applyRecoverableLegacyOutbox(
+                            activeScopeKey,
+                            item.storageId,
+                            { includeClear: true },
+                          );
+                        }}
+                      >
+                        Apply saved clear
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant="ghost"
+                      onClick={() => {
+                        sessionErrorStore.dismissRecoverableLegacyOutbox(
+                          item.storageId,
+                          activeScopeKey,
+                        );
+                      }}
+                    >
+                      Dismiss
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
 
       <div className="fm-explorer-errors__filters">
         <div

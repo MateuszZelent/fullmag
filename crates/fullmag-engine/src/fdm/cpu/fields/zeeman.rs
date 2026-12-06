@@ -62,23 +62,51 @@ impl ExchangeLlgProblem {
         {
             #[cfg(feature = "parallel")]
             {
-                h_eff.par_iter_mut().enumerate().for_each(|(i, h)| {
-                    if self.is_active(i) {
-                        h[0] += ext[0];
-                        h[1] += ext[1];
-                        h[2] += ext[2];
-                        if let Some(value) = per_node_field.and_then(|field| field.get(i)) {
-                            h[0] += value[0];
-                            h[1] += value[1];
-                            h[2] += value[2];
-                        }
-                        if let Some(value) = static_field.and_then(|field| field.get(i)) {
-                            h[0] += value[0];
-                            h[1] += value[1];
-                            h[2] += value[2];
+                const AOS_PAR_CHUNK: usize = 4096;
+                if h_eff.len() > AOS_PAR_CHUNK {
+                    h_eff
+                        .par_chunks_mut(AOS_PAR_CHUNK)
+                        .enumerate()
+                        .for_each(|(chunk_idx, chunk)| {
+                            let base = chunk_idx * AOS_PAR_CHUNK;
+                            for (j, h) in chunk.iter_mut().enumerate() {
+                                let i = base + j;
+                                if self.is_active(i) {
+                                    h[0] += ext[0];
+                                    h[1] += ext[1];
+                                    h[2] += ext[2];
+                                    if let Some(value) = per_node_field.and_then(|field| field.get(i)) {
+                                        h[0] += value[0];
+                                        h[1] += value[1];
+                                        h[2] += value[2];
+                                    }
+                                    if let Some(value) = static_field.and_then(|field| field.get(i)) {
+                                        h[0] += value[0];
+                                        h[1] += value[1];
+                                        h[2] += value[2];
+                                    }
+                                }
+                            }
+                        });
+                } else {
+                    for (i, h) in h_eff.iter_mut().enumerate() {
+                        if self.is_active(i) {
+                            h[0] += ext[0];
+                            h[1] += ext[1];
+                            h[2] += ext[2];
+                            if let Some(value) = per_node_field.and_then(|field| field.get(i)) {
+                                h[0] += value[0];
+                                h[1] += value[1];
+                                h[2] += value[2];
+                            }
+                            if let Some(value) = static_field.and_then(|field| field.get(i)) {
+                                h[0] += value[0];
+                                h[1] += value[1];
+                                h[2] += value[2];
+                            }
                         }
                     }
-                });
+                }
             }
             #[cfg(not(feature = "parallel"))]
             {

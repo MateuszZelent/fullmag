@@ -1,15 +1,17 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useContext, useEffect, useMemo, useState, type JSX } from "react";
 import { Atom } from "lucide-react";
 
+import { KernelContext } from "@/kernel/KernelContext";
+
 import {
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useDerivedDatasetRegistry,
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
-import { eigensolveBulkModeLoader } from "./bulkModeLoader";
+import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "./bulkModeLoader";
 import { EigensolveLeftPanel } from "./components/EigensolveLeftPanel";
 import { EIGENSOLVE_RIGHT_TOOL_PANELS } from "./components/EigensolveRightToolPanels";
 import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
@@ -18,70 +20,92 @@ import { SignedStiffnessCard } from "./components/SignedStiffnessCard";
 import { resolveEigensolveBundle } from "./eigensolveModel";
 import {
   eigensolveModuleStore,
+  resolveEigensolveSelectionForOwner,
+  useEigensolveApiScope,
   useEigensolveSelector,
 } from "./eigensolveStore";
 import { useEigensolveSessionSync } from "./useEigensolveSessionSync";
 
 function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const [rev, setRev] = useState(0);
 
   useEffect(() => {
-    const unsubReg = derivedDatasetRegistry.subscribe(() => setRev((n) => n + 1));
+    const unsubReg = derivedRegistry.subscribe(() => setRev((n) => n + 1));
     const unsubLru = eigensolveBulkModeLoader.subscribe(() => setRev((n) => n + 1));
     return () => {
       unsubReg();
       unsubLru();
     };
-  }, []);
+  }, [derivedRegistry]);
 
-  const prevSourceIdRef = useRef<string | null>(activeSource?.id ?? null);
+  const scopedSourceKey = activeSource
+    ? buildModeVectorCacheKey(activeSource.id, {
+        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        sessionId: activeSessionId,
+        sessionScopeKey: activeSessionScopeKey,
+      })
+    : null;
   useEffect(() => {
-    const nextId = activeSource?.id ?? null;
-    if (prevSourceIdRef.current !== nextId) {
-      prevSourceIdRef.current = nextId;
-      eigensolveModuleStore.patchState({
-        selectedModeId: null,
-        comparePairIds: null,
-      });
-    }
-  }, [activeSource?.id]);
+    eigensolveModuleStore.bindSelectionOwner(scopedSourceKey);
+  }, [scopedSourceKey]);
 
   useEigensolveSessionSync();
 
   const sortBy = useEigensolveSelector((s) => s.sortBy);
-  const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
+  const rawSelectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const rawComparePairIds = useEigensolveSelector((s) => s.comparePairIds);
+  const { selectedModeId } = resolveEigensolveSelectionForOwner(
+    {
+      selectionOwnerKey,
+      selectedModeId: rawSelectedModeId,
+      comparePairIds: rawComparePairIds,
+    },
+    scopedSourceKey,
+  );
   const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
   const material = useEigensolveSelector((s) => s.material);
   const nativeModes = useEigensolveSelector((s) => s.nativeModes);
 
   const scopedNativeModes =
-    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.modes : undefined;
+    scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.modes : undefined;
   const nativeStatus =
-    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.status : "idle";
+    scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.status : "idle";
   const nativeError =
-    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.error : null;
+    scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.error : null;
 
   const bundle = useMemo(() => {
     void rev;
+    void activeSessionId;
     return resolveEigensolveBundle({
       activeSource,
       activeDerivedDatasetId,
-      registry: derivedDatasetRegistry,
+      registry: derivedRegistry,
       loader: eigensolveBulkModeLoader,
       sortBy,
       selectedModeId,
       allowClientStiffnessEstimate,
       material,
+      api: kernelApi,
+      ...(activeSessionScopeKey ? { cacheScope: { sessionScopeKey: activeSessionScopeKey } } : {}),
       ...(scopedNativeModes && scopedNativeModes.length > 0
         ? { explicitModes: scopedNativeModes }
         : {}),
     });
   }, [
     activeDerivedDatasetId,
+    activeSessionId,
+    activeSessionScopeKey,
     activeSource,
     allowClientStiffnessEstimate,
+    derivedRegistry,
+    kernelApi,
     material,
     rev,
     scopedNativeModes,
@@ -134,13 +158,14 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
 
       <ModeThumbnailStrip
         modes={bundle.sortedModes}
+        ownerScopeKey={scopedSourceKey}
         selectedModeId={bundle.selectedMode?.id ?? null}
       />
 
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
           gap: "var(--fm-space-3)",
           minInlineSize: 0,
         }}
@@ -149,7 +174,11 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
           stiffness={bundle.stiffness}
           selectedModeLabel={bundle.selectedMode?.label ?? null}
         />
-        <OverlapMatrixCard bundle={bundle} loader={eigensolveBulkModeLoader} />
+        <OverlapMatrixCard
+          bundle={bundle}
+          loader={eigensolveBulkModeLoader}
+          ownerScopeKey={scopedSourceKey ?? undefined}
+        />
       </div>
     </div>
   );
@@ -183,6 +212,7 @@ export const eigensolveAnalysisPlugin: AnalyzeModulePlugin = {
       scope: "workspace",
       run: () => {
         eigensolveBulkModeLoader.clear();
+        eigensolveModuleStore.cancelBulkLoadTransfer();
         eigensolveModuleStore.patchState({ bulkLoadProgress: null });
         return { status: "completed" };
       },

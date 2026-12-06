@@ -84,8 +84,13 @@ html_css_files = [
     "page-last-modified.css",
     "documentation-changelog.css",
     "fullmag-embed.css",
+    "interactive-dispersion-figures.css",
 ]
-html_js_files = ["status-navigation.js", "fullmag-embed.js"]
+html_js_files = [
+    "status-navigation.js",
+    "fullmag-embed.js",
+    "interactive-dispersion-figures.js",
+]
 
 page_last_modified_label = "Last changes:"
 page_last_modified_format = "%H:%M %d.%m.%Y"

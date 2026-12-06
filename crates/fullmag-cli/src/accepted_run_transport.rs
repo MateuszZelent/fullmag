@@ -37,10 +37,18 @@ pub(crate) fn prepare_run_json(path: &Path, project_id: &str, api_url: &str) -> 
             "run-intent",
         ],
     )?;
-    let client = Client::builder()
+    let mut client_builder = Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .build()?;
+        .redirect(reqwest::redirect::Policy::none());
+    if base.scheme().eq_ignore_ascii_case("http")
+        && base
+            .host_str()
+            .is_some_and(crate::control_room::is_loopback_host)
+    {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = client_builder.build()?;
     let (_, prepared) = response_json(
         client
             .post(url.clone())
@@ -170,9 +178,18 @@ pub(crate) fn submit_run_request(request: &Value, api_url: &str, submit_only: bo
             "materialization",
         ],
     )?;
-    let client = Client::builder()
+    let mut client_builder = Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
+    if base.scheme().eq_ignore_ascii_case("http")
+        && base
+            .host_str()
+            .is_some_and(crate::control_room::is_loopback_host)
+    {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = client_builder
         .build()
         .context("build accepted-run HTTP client")?;
 

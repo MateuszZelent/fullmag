@@ -340,6 +340,7 @@ pub(crate) async fn restore_before_listen(state: &Arc<AppState>) -> Result<(), S
         state
             .current_live_session_epoch
             .store(loaded.session_epoch, Ordering::Release);
+        state.advance_next_session_epoch_past(loaded.session_epoch);
         *current = Some(snapshot);
     }
     drop(_transition);

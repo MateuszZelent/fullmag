@@ -3433,15 +3433,38 @@ fn fdm_plan_preserves_signed_uniaxial_easy_plane_anisotropy() {
 }
 
 #[test]
-fn fdm_planner_rejects_spatial_material_fields_until_realization_exists() {
+fn fdm_planner_lowers_ku_field_and_rejects_unimplemented_spatial_fields() {
     let mut ir = ProblemIR::bootstrap_example();
-    ir.materials[0].ku_field = Some(vec![5.0e4; 8]);
+    ir.materials[0].ku_field = Some(vec![5.0e4; 3000]);
 
-    let err = plan(&ir).expect_err("FDM material field inputs must not be silently dropped");
+    let planned = plan(&ir).expect("ku_field is now lowered into FdmMaterialIR");
+    let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    assert_eq!(
+        fdm.material.ku1_field.as_deref(),
+        Some(&vec![5.0e4; 3000][..])
+    );
+
+    let mut wrong_len = ProblemIR::bootstrap_example();
+    wrong_len.materials[0].ku_field = Some(vec![5.0e4; 8]);
+    let len_err = plan(&wrong_len).expect_err("mismatched ku_field length must be rejected");
+    assert!(
+        len_err
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("ku_field length/values invalid")),
+        "unexpected length mismatch error: {:?}",
+        len_err.reasons
+    );
+
+    let mut unsupported = ProblemIR::bootstrap_example();
+    unsupported.materials[0].kc1_field = Some(vec![5.0e4; 8]);
+    let err = plan(&unsupported).expect_err("unimplemented FDM material field inputs must not be silently dropped");
     assert!(
         err.reasons.iter().any(|reason| {
             reason.contains("per-cell material fields")
-                && reason.contains("ku_field")
+                && reason.contains("kc1_field")
                 && reason.contains("FDM")
         }),
         "unexpected planner errors: {:?}",
@@ -3555,7 +3578,7 @@ fn unsupported_object_region_material_override_still_blocks_planning() {
     let mut ir = ProblemIR::bootstrap_example();
     let mut region = default_test_object_region();
     region.material_overrides = vec![fullmag_ir::RegionMaterialOverrideIR {
-        parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+        parameter: fullmag_ir::MaterialParameterNameIR::Kc1,
         value: fullmag_ir::MaterialParameterFieldIR::Constant {
             value: serde_json::json!(5.0e4),
             unit: Some("J/m^3".to_string()),
@@ -3738,7 +3761,7 @@ fn fdm_cuda_region_material_fields_plan_cellwise_ms() {
 }
 
 #[test]
-fn fdm_cuda_region_material_fields_with_thermal_noise_fail_at_planning() {
+fn fdm_cuda_region_material_fields_with_thermal_noise_plan_at_planning() {
     let mut ir = ProblemIR::bootstrap_example();
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
@@ -3757,11 +3780,12 @@ fn fdm_cuda_region_material_fields_with_thermal_noise_fail_at_planning() {
     ir.object_regions.push(region);
     ir.temperature = Some(300.0);
 
-    let err = plan(&ir).expect_err("forced CUDA must reject cellwise Ms with thermal noise");
-    assert!(err
-        .reasons
-        .iter()
-        .any(|reason| reason.starts_with("fdm_cuda_heterogeneous_material_unsupported:thermal")));
+    let planned = plan(&ir).expect("forced CUDA must accept cellwise Ms with thermal noise");
+    let fullmag_ir::BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    assert!(fdm.material.ms_field.is_some());
+    assert_eq!(fdm.temperature, Some(300.0));
 }
 
 #[test]
@@ -10424,6 +10448,60 @@ fn adaptive_fdm_rejects_brown_thermal_noise_until_sde_replay_is_qualified() {
     }));
 }
 
+#[test]
+fn fem_gpu_thermal_noise_plans_fixed_heun_and_rejects_adaptive_rk45() {
+    let mut base = ProblemIR::bootstrap_example();
+    base.backend_policy.requested_backend = BackendTarget::Fem;
+    base.backend_policy.execution_precision = ExecutionPrecision::Double;
+    attach_unit_fem_domain_mesh(&mut base);
+    base.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(),
+        serde_json::json!({"device": "cuda"}),
+    );
+    base.energy_terms.push(fullmag_ir::EnergyTermIR::ThermalNoise {
+        temperature: 300.0,
+        seed: None,
+    });
+
+    let mut fixed = base.clone();
+    let StudyIR::TimeEvolution { dynamics, .. } = &mut fixed.study else {
+        panic!("FEM thermal test requires TimeEvolution");
+    };
+    let DynamicsIR::Llg {
+        integrator,
+        fixed_timestep,
+        adaptive_timestep,
+        ..
+    } = dynamics;
+    *integrator = "heun".to_string();
+    *fixed_timestep = Some(1.0e-14);
+    *adaptive_timestep = None;
+
+    let planned = plan(&fixed).expect("FEM GPU fixed-step Heun ThermalNoise must plan cleanly");
+    let BackendPlanIR::Fem(fem) = planned.backend_plan else {
+        panic!("expected FEM plan");
+    };
+    assert_eq!(fem.temperature, Some(300.0));
+    assert_eq!(
+        fem.thermal_seed_config,
+        Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::SystemEntropy,
+            seed: None,
+        })
+    );
+
+    let mut adaptive = base;
+    set_adaptive_rk45(&mut adaptive, fullmag_ir::AdaptiveToleranceModeIR::Advanced);
+    let err = plan(&adaptive).expect_err("FEM GPU adaptive rk45 ThermalNoise must fail closed");
+    assert!(
+        err.reasons
+            .iter()
+            .any(|reason| reason.contains("FEM GPU thermal noise requires a fixed timestep")),
+        "unexpected reasons: {:?}",
+        err.reasons
+    );
+}
+
 fn select_fixed_step_abm3(ir: &mut ProblemIR) {
     let StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
         panic!("ABM3 test requires time evolution");
@@ -10635,13 +10713,122 @@ fn multilayer_planner_rejects_thermal_noise_until_rhs_coverage_exists() {
     let mut ir = stacked_two_body_multilayer_problem();
     ir.temperature = Some(300.0);
 
-    let err = plan(&ir).expect_err("multilayer thermal noise must not be silently ignored");
+    let planned = plan(&ir).expect("multilayer FP64 fixed-Heun thermal noise must plan in M3.3b");
+    let BackendPlanIR::FdmMultilayer(ml) = planned.backend_plan else {
+        panic!("expected FdmMultilayer plan");
+    };
+    assert_eq!(ml.temperature, Some(300.0));
+    assert_eq!(
+        ml.thermal_seed_config,
+        Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::SystemEntropy,
+            seed: None,
+        })
+    );
+
+    let mut with_term = stacked_two_body_multilayer_problem();
+    with_term.temperature = Some(300.0);
+    with_term
+        .energy_terms
+        .push(fullmag_ir::EnergyTermIR::ThermalNoise {
+            temperature: 300.0,
+            seed: Some(77),
+        });
+    let planned_term = plan(&with_term).expect("multilayer ThermalNoise fixed seed must plan");
+    let BackendPlanIR::FdmMultilayer(ml_term) = planned_term.backend_plan else {
+        panic!("expected FdmMultilayer plan");
+    };
+    assert_eq!(
+        ml_term.thermal_seed_config,
+        Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed,
+            seed: Some(77),
+        })
+    );
+
+    for bad_integrator in ["abm3", "rk4"] {
+        let mut bad = ir.clone();
+        if let fullmag_ir::StudyIR::TimeEvolution {
+            dynamics: fullmag_ir::DynamicsIR::Llg { integrator, .. },
+            ..
+        } = &mut bad.study
+        {
+            *integrator = bad_integrator.to_string();
+        }
+        assert!(
+            plan(&bad).is_err(),
+            "multilayer thermal noise must reject non-Heun integrator '{bad_integrator}'"
+        );
+    }
+
+    let mut adaptive = ir.clone();
+    if let fullmag_ir::StudyIR::TimeEvolution {
+        dynamics:
+            fullmag_ir::DynamicsIR::Llg {
+                integrator,
+                fixed_timestep,
+                adaptive_timestep,
+                ..
+            },
+        ..
+    } = &mut adaptive.study
+    {
+        *integrator = "rk23".to_string();
+        *fixed_timestep = None;
+        *adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+            tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::Advanced,
+            atol: 1.0e-6,
+            rtol: 1.0e-4,
+            dt_initial: Some(1.0e-15),
+            dt_min: 1.0e-16,
+            dt_max: Some(1.0e-14),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.2,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        });
+    }
     assert!(
-        err.reasons.iter().any(|reason| {
-            reason.contains("thermal_noise") && reason.contains("multilayer FDM")
+        plan(&adaptive).is_err(),
+        "multilayer thermal noise must reject adaptive timestep"
+    );
+
+    let mut fp32 = ir.clone();
+    fp32.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
+    fp32.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "cuda"}),
+    );
+    assert!(
+        plan(&fp32).is_err(),
+        "multilayer thermal noise must reject FP32"
+    );
+
+    let mut relax = stacked_two_body_multilayer_problem();
+    relax.temperature = Some(300.0);
+    relax.study = fullmag_ir::StudyIR::Relaxation {
+        algorithm: fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped,
+        dynamics: Some(fullmag_ir::DynamicsIR::Llg {
+            gyromagnetic_ratio: 2.211e5,
+            integrator: "heun".to_string(),
+            fixed_timestep: Some(1.0e-13),
+            adaptive_timestep: None,
+            field_refresh: None,
+            mechanics: None,
         }),
-        "unexpected planner errors: {:?}",
-        err.reasons
+        sampling: relax.study.sampling().clone(),
+        stop: fullmag_ir::RelaxStopIR {
+            torque_tolerance_apm: Some(1e-4),
+            energy_tolerance_j: None,
+            max_steps: Some(10),
+            max_relaxation_time_s: None,
+        },
+        mechanics: None,
+    };
+    assert!(
+        plan(&relax).is_err(),
+        "multilayer thermal noise must reject Relaxation"
     );
 }
 
@@ -10761,7 +10948,7 @@ fn multilayer_planner_materializes_region_membership_and_linear_ms_per_layer() {
 }
 
 #[test]
-fn forced_cuda_multilayer_rejects_cellwise_material_fields_with_layer_identity() {
+fn forced_cuda_multilayer_admits_fp64_and_rejects_fp32_cellwise_material_fields_with_layer_identity() {
     for (parameter, field_name, base, gradient, unit) in [
         (
             fullmag_ir::MaterialParameterNameIR::Ms,
@@ -10786,6 +10973,13 @@ fn forced_cuda_multilayer_rejects_cellwise_material_fields_with_layer_identity()
         ),
     ] {
         let mut ir = stacked_two_body_multilayer_problem();
+        ir.backend_policy
+            .discretization_hints
+            .as_mut()
+            .and_then(|hints| hints.fdm.as_mut())
+            .and_then(|fdm| fdm.demag.as_mut())
+            .expect("multilayer fixture must provide FDM demag hints")
+            .mode = "three_d".to_string();
         ir.problem_meta.runtime_metadata.insert(
             "runtime_selection".to_string(),
             serde_json::json!({"device": "cuda"}),
@@ -10806,7 +11000,14 @@ fn forced_cuda_multilayer_rejects_cellwise_material_fields_with_layer_identity()
                 conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
             });
 
-        let error = plan(&ir).expect_err("forced CUDA must reject cellwise material fields");
+        assert!(
+            plan(&ir).is_ok(),
+            "forced CUDA FP64 multilayer must admit cellwise {field_name}"
+        );
+
+        let mut fp32_ir = ir;
+        fp32_ir.backend_policy.execution_precision = ExecutionPrecision::Single;
+        let error = plan(&fp32_ir).expect_err("forced CUDA FP32 must reject cellwise material fields");
         let diagnostic = error.reasons.join("\n");
         for expected in [
             "fdm_cuda_multilayer_material_field_unqualified",
@@ -10823,7 +11024,7 @@ fn forced_cuda_multilayer_rejects_cellwise_material_fields_with_layer_identity()
 }
 
 #[test]
-fn forced_cuda_explicit_single_magnet_multilayer_uses_multilayer_material_field_reason() {
+fn forced_cuda_explicit_single_magnet_multilayer_uses_multilayer_material_field_reason_in_fp32() {
     let mut ir = ProblemIR::bootstrap_example();
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
@@ -10858,7 +11059,13 @@ fn forced_cuda_explicit_single_magnet_multilayer_uses_multilayer_material_field_
             conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
         });
 
-    let error = plan(&ir).expect_err("explicit multilayer CUDA must reject cellwise Ms");
+    assert!(
+        plan(&ir).is_ok(),
+        "explicit multilayer CUDA FP64 must admit cellwise Ms"
+    );
+
+    ir.backend_policy.execution_precision = ExecutionPrecision::Single;
+    let error = plan(&ir).expect_err("explicit multilayer CUDA FP32 must reject cellwise Ms");
     let diagnostic = error.reasons.join("\n");
     for expected in [
         "fdm_cuda_multilayer_material_field_unqualified",
@@ -19170,7 +19377,18 @@ fn fem_planner_elementwise_material_legality_distinguishes_a_from_ms() {
             include_a: false,
             gpu: false,
             configure: |fem| fem.temperature = Some(300.0),
-            expected: Some(("Ms_element_field", "thermal Brown interaction", "cpu")),
+            expected: None,
+        },
+        Case {
+            name: "GPU Ms thermal Brown",
+            include_ms: true,
+            include_a: false,
+            gpu: true,
+            configure: |fem| {
+                fem.use_consistent_mass = None;
+                fem.temperature = Some(300.0);
+            },
+            expected: None,
         },
         Case {
             name: "CPU Ms Zhang-Li STT",
@@ -22658,6 +22876,306 @@ mod mtj_m21_audit_plan_tests {
             eigen.material.ms_field.is_none() && eigen.material.a_field.is_none(),
             "conformal DG0 shared nodes must clear aliased nodal Ms/A_ex fields"
         );
+    }
+
+    #[test]
+    fn m3_2a_spatial_ku1_and_anisotropy_axis_sampled_plan_across_fdm_fem() {
+        let mut ir = ProblemIR::bootstrap_example();
+        ir.geometry.entries = vec![GeometryEntryIR::Box {
+            name: "strip".to_string(),
+            size: [20e-9, 10e-9, 4e-9],
+        }];
+        ir.backend_policy
+            .discretization_hints
+            .as_mut()
+            .unwrap()
+            .fdm
+            .as_mut()
+            .unwrap()
+            .cell = [10e-9, 5e-9, 2e-9];
+        let object_id = ir.magnets[0].object_id.clone().unwrap_or_else(|| "strip".to_string());
+        ir.materials[0].uniaxial_anisotropy = Some(1.0e4);
+        ir.materials[0].anisotropy_axis = Some([0.0, 0.0, 1.0]);
+
+        let ku1_values = vec![1.0e4, 2.0e4, 3.0e4, 4.0e4, 1.5e4, 2.5e4, 3.5e4, 4.5e4];
+        let axis_values = vec![
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0,
+            1.0, 1.0, 0.0,
+            0.0, 1.0, 1.0,
+            1.0, 0.0, 1.0,
+            2.0, 0.0, 0.0,
+            0.0, 0.0, 3.0,
+        ];
+        ir.material_field_assets.push(fullmag_ir::MaterialFieldAssetIR {
+            asset_id: "ku1_sampled".to_string(),
+            artifact_path: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+            owner_object_id: object_id.clone(),
+            source_region_id: None,
+            mesh_id: String::new(),
+            mesh_generation_id: String::new(),
+            location: fullmag_ir::MaterialFieldLocationIR::Cell,
+            component_count: 1,
+            unit: "J/m^3".to_string(),
+            values: ku1_values.clone(),
+            min: 1.0e4,
+            max: 4.5e4,
+            mean: 2.75e4,
+            provenance: fullmag_ir::MaterialFieldProvenanceIR::default(),
+        });
+        ir.material_field_assets.push(fullmag_ir::MaterialFieldAssetIR {
+            asset_id: "axis_sampled".to_string(),
+            artifact_path: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+            owner_object_id: object_id.clone(),
+            source_region_id: None,
+            mesh_id: String::new(),
+            mesh_generation_id: String::new(),
+            location: fullmag_ir::MaterialFieldLocationIR::Cell,
+            component_count: 3,
+            unit: "1".to_string(),
+            values: axis_values.clone(),
+            min: 0.0,
+            max: 3.0,
+            mean: 0.5,
+            provenance: fullmag_ir::MaterialFieldProvenanceIR::default(),
+        });
+        ir.material_parameter_fields.push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "ku1_assign".to_string(),
+            owner_object: object_id.clone(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+            value: fullmag_ir::MaterialParameterFieldIR::Sampled {
+                asset_id: "ku1_sampled".to_string(),
+                component_count: 1,
+                location: fullmag_ir::MaterialFieldLocationIR::Cell,
+                unit: "J/m^3".to_string(),
+            },
+        });
+        ir.material_parameter_fields.push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "axis_assign".to_string(),
+            owner_object: object_id.clone(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+            value: fullmag_ir::MaterialParameterFieldIR::Sampled {
+                asset_id: "axis_sampled".to_string(),
+                component_count: 3,
+                location: fullmag_ir::MaterialFieldLocationIR::Cell,
+                unit: "1".to_string(),
+            },
+        });
+
+        let planned = plan(&ir).expect("FDM sampled Ku1 and AnisotropyAxis must plan");
+        let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+            panic!("expected single-grid FDM plan");
+        };
+        assert_eq!(fdm.material.ku1_field.as_deref(), Some(ku1_values.as_slice()));
+        let axes = fdm.material.anisotropy_axis_field.as_ref().expect("axis field");
+        assert_eq!(axes.len(), 8);
+        assert!((axes[3][0] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+        assert!((axes[6][0] - 1.0).abs() < 1e-12);
+
+        // FEM on a single-body domain mesh asset with 4 vertices matching the sampled length
+        let mut fem_ir = fem_minimal_test_ir();
+        fem_ir.materials[0].uniaxial_anisotropy = Some(1.0e4);
+        fem_ir.materials[0].anisotropy_axis = Some([0.0, 0.0, 1.0]);
+        let fem_ku1 = vec![1.0e4, 2.0e4, 3.0e4, 4.0e4];
+        let fem_axis = vec![
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0,
+            1.0, 1.0, 0.0,
+        ];
+        fem_ir.material_field_assets = vec![
+            fullmag_ir::MaterialFieldAssetIR {
+                asset_id: "fem_ku1".to_string(),
+                artifact_path: None,
+                parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+                owner_object_id: object_id.clone(),
+                source_region_id: None,
+                mesh_id: String::new(),
+                mesh_generation_id: String::new(),
+                location: fullmag_ir::MaterialFieldLocationIR::Node,
+                component_count: 1,
+                unit: "J/m^3".to_string(),
+                values: fem_ku1.clone(),
+                min: 1.0e4,
+                max: 4.0e4,
+                mean: 2.5e4,
+                provenance: fullmag_ir::MaterialFieldProvenanceIR::default(),
+            },
+            fullmag_ir::MaterialFieldAssetIR {
+                asset_id: "fem_axis".to_string(),
+                artifact_path: None,
+                parameter: fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+                owner_object_id: object_id.clone(),
+                source_region_id: None,
+                mesh_id: String::new(),
+                mesh_generation_id: String::new(),
+                location: fullmag_ir::MaterialFieldLocationIR::Node,
+                component_count: 3,
+                unit: "1".to_string(),
+                values: fem_axis,
+                min: 0.0,
+                max: 1.0,
+                mean: 0.4,
+                provenance: fullmag_ir::MaterialFieldProvenanceIR::default(),
+            },
+        ];
+        fem_ir.material_parameter_fields = vec![
+            fullmag_ir::MaterialParameterAssignmentIR {
+                assignment_id: "fem_ku1_assign".to_string(),
+                owner_object: object_id.clone(),
+                region_id: None,
+                parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+                priority: 10,
+                conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+                value: fullmag_ir::MaterialParameterFieldIR::Sampled {
+                    asset_id: "fem_ku1".to_string(),
+                    component_count: 1,
+                    location: fullmag_ir::MaterialFieldLocationIR::Node,
+                    unit: "J/m^3".to_string(),
+                },
+            },
+            fullmag_ir::MaterialParameterAssignmentIR {
+                assignment_id: "fem_axis_assign".to_string(),
+                owner_object: object_id,
+                region_id: None,
+                parameter: fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+                priority: 10,
+                conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+                value: fullmag_ir::MaterialParameterFieldIR::Sampled {
+                    asset_id: "fem_axis".to_string(),
+                    component_count: 3,
+                    location: fullmag_ir::MaterialFieldLocationIR::Node,
+                    unit: "1".to_string(),
+                },
+            },
+        ];
+        let fem_planned = plan(&fem_ir).expect("FEM sampled Ku1 and AnisotropyAxis must plan");
+        let BackendPlanIR::Fem(fem) = fem_planned.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        assert_eq!(fem.material.ku_field.as_deref(), Some(fem_ku1.as_slice()));
+        let fem_axes = fem.anisotropy_axis_field.as_ref().expect("FEM axis field");
+        assert!((fem_axes[3][0] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn m3_2a_missing_sampled_asset_fails_closed() {
+        let mut ir = ProblemIR::bootstrap_example();
+        let object_id = ir.magnets[0].object_id.clone().unwrap_or_else(|| "strip".to_string());
+        ir.material_parameter_fields.push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "missing_ku1".to_string(),
+            owner_object: object_id,
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+            value: fullmag_ir::MaterialParameterFieldIR::Sampled {
+                asset_id: "does_not_exist".to_string(),
+                component_count: 1,
+                location: fullmag_ir::MaterialFieldLocationIR::Cell,
+                unit: "J/m^3".to_string(),
+            },
+        });
+        let err = plan(&ir).expect_err("missing sampled material_field_asset must fail closed");
+        assert!(
+            err.reasons.iter().any(|r| r.contains("does_not_exist")),
+            "unexpected reasons: {:?}",
+            err.reasons
+        );
+    }
+
+    #[test]
+    fn m3_2a_voronoi_granular_plan_lowers_fem_and_fdm() {
+        let mut ir = ProblemIR::bootstrap_example();
+        let object_id = ir.magnets[0].object_id.clone().unwrap_or_else(|| "strip".to_string());
+        let vf = fullmag_ir::VoronoiParameterFieldIR {
+            kind: "voronoi_granular".to_string(),
+            schema_version: "voronoi_granular_field.v1".to_string(),
+            object_id: object_id.clone(),
+            grain_size: 10.0e-9,
+            seed: 20261128,
+            ms_std: 0.05,
+            ku1_mean: 2.0e3,
+            ku1_std: 8.0e2,
+            axis_distribution: fullmag_ir::VoronoiAxisDistributionIR::UniformInPlane,
+            gb_exchange_scale: 0.80,
+            cone_angle_rad: None,
+            cone_axis: None,
+        };
+        ir.voronoi_fields.push(vf.clone());
+        let planned = plan(&ir).expect("single-grid FDM Voronoi plan must succeed");
+        let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+            panic!("expected FDM plan");
+        };
+        assert_eq!(fdm.voronoi_realizations.len(), 1);
+        assert_eq!(fdm.voronoi_realizations[0].voronoi_realization_sha256.len(), 64);
+        assert!(fdm.material.ms_field.is_some());
+        assert!(fdm.material.ku1_field.is_some());
+        assert!(fdm.material.anisotropy_axis_field.is_some());
+        assert!(fdm.material.exchange_face_x_plus.is_some());
+
+        // Forced multilayer FDM CPU works in M3.2a; forced CUDA is blocked until M3.2b; FP32 is blocked.
+        let mut ml = stacked_two_body_multilayer_problem();
+        let mut ml_vf = vf.clone();
+        ml_vf.object_id = "free".to_string();
+        ml.voronoi_fields.push(ml_vf.clone());
+        let ml_plan = plan(&ml).expect("multilayer CPU Voronoi plan must succeed in M3.2a");
+        let BackendPlanIR::FdmMultilayer(ml_ir) = ml_plan.backend_plan else {
+            panic!("expected multilayer plan");
+        };
+        assert_eq!(ml_ir.voronoi_realizations.len(), 1);
+        assert!(ml_ir.layers[0].material.ku1_field.is_some());
+        assert!(ml_ir.layers[0].material.exchange_face_x_plus.is_some());
+
+        let mut ml_cuda = cuda_three_d_identity_multilayer_problem();
+        ml_cuda.voronoi_fields.push(ml_vf.clone());
+        let ml_cuda_plan = plan(&ml_cuda).expect("FP64 multilayer CUDA Voronoi plan must succeed in M3.2b");
+        let BackendPlanIR::FdmMultilayer(ml_cuda_ir) = ml_cuda_plan.backend_plan else {
+            panic!("expected multilayer plan for FP64 CUDA");
+        };
+        assert_eq!(ml_cuda_ir.voronoi_realizations.len(), 1);
+        assert!(ml_cuda_ir.layers[0].material.ku1_field.is_some());
+        assert!(ml_cuda_ir.layers[0].material.exchange_face_x_plus.is_some());
+
+        let mut ml_fp32 = ml_cuda.clone();
+        ml_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+        assert!(plan(&ml_fp32).is_err(), "FP32 multilayer Voronoi must be rejected");
+
+        // Also check FEM Voronoi lowering on fem_minimal_test_ir() scaled to nanometer dimensions
+        let mut fem_ir = fem_minimal_test_ir();
+        if let Some(domain_asset) = fem_ir
+            .geometry_assets
+            .as_mut()
+            .and_then(|ga| ga.fem_domain_mesh_asset.as_mut())
+        {
+            if let Some(mesh) = domain_asset.mesh.as_mut() {
+                mesh.nodes = vec![
+                    [0.0, 0.0, 0.0],
+                    [40.0e-9, 0.0, 0.0],
+                    [0.0, 40.0e-9, 0.0],
+                    [0.0, 0.0, 4.0e-9],
+                ];
+            }
+        }
+        fem_ir.voronoi_fields.push(vf);
+        let fem_planned = plan(&fem_ir).expect("FEM Voronoi plan must succeed");
+        let BackendPlanIR::Fem(fem) = fem_planned.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        assert_eq!(fem.voronoi_realizations.len(), 1);
+        assert!(fem.material.ms_field.is_some());
+        assert!(fem.material.ku_field.is_some());
+        assert!(fem.anisotropy_axis_field.is_some());
+        assert!(fem.a_element_field.is_some());
     }
 }
 

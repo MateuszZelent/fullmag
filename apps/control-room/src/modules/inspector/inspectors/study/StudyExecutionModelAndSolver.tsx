@@ -1,13 +1,19 @@
 "use client";
 
-import { Timer } from "lucide-react";
+import { History, Timer } from "lucide-react";
 
-import type { SceneResource } from "@/kernel/api/apiTypes";
+import type {
+  GpuTelemetryResource,
+  PlatformCapabilitiesResource,
+  SceneResource,
+} from "@/kernel/api/apiTypes";
 import type {
   ActiveLaneCapabilitySnapshot,
 } from "@/kernel/resources/useActiveLaneCapabilities";
 import { DEFAULT_GPU_SELECTION_DRAFT } from "@/shared/compute/gpuSelectionModel";
 
+import { ProjectBatchesSection } from "../../panels/ProjectBatchesSection";
+import { ProjectRunsSection } from "../../panels/ProjectRunsSection";
 import { hasStudyExecutionProfile } from "../../panels/StudyExecutionProfileModel";
 import {
   normalizeDemagRealizationForLane,
@@ -28,6 +34,8 @@ import {
 } from "./studyShared";
 export function buildHydratedStudyExecutionBaseline({
   globalDraft,
+  gpuTelemetry,
+  platformCapabilities,
   requestedDiscretization,
   runtimeStatus,
   sceneData,
@@ -35,6 +43,8 @@ export function buildHydratedStudyExecutionBaseline({
   stageDrafts,
 }: {
   globalDraft: StudyGlobalDraft;
+  gpuTelemetry?: GpuTelemetryResource | null;
+  platformCapabilities?: PlatformCapabilitiesResource | null;
   requestedDiscretization: string | null;
   runtimeStatus: {
     capabilities?: {
@@ -55,12 +65,6 @@ export function buildHydratedStudyExecutionBaseline({
     const devicesAvailable = Array.isArray(capRecord.devices_available)
       ? (capRecord.devices_available as string[])
       : [];
-    const cudaAvailable =
-      typeof capRecord.cuda_available === "boolean"
-        ? capRecord.cuda_available
-        : devicesAvailable.some((d) => d === "gpu" || d.startsWith("cuda")) ||
-          resolvedDev === "gpu" ||
-          resolvedDev.startsWith("cuda");
     const rawDev = globalDraft.requestedDevice.toLowerCase();
     const requestedDevice: StudyExecutionDraft["requestedDevice"] =
       rawDev === "gpu" || rawDev.startsWith("cuda")
@@ -81,6 +85,39 @@ export function buildHydratedStudyExecutionBaseline({
               : "auto";
     const precision: StudyExecutionDraft["precision"] =
       globalDraft.requestedPrecision === "single" ? "single" : "double";
+    const engines = platformCapabilities?.engines;
+    const hasEngineMatrix = Array.isArray(engines) && engines.length > 0;
+    const platformSupportsSelectedGpuLane =
+      hasEngineMatrix &&
+      engines.some((engine) => {
+        const engineDevice = engine.device.toLowerCase();
+        if (engineDevice !== "gpu" && !engineDevice.startsWith("cuda")) {
+          return false;
+        }
+        if (engine.status.toLowerCase() !== "available") {
+          return false;
+        }
+        if (
+          (discretization === "fdm" || discretization === "fem") &&
+          engine.backend.toLowerCase() !== discretization
+        ) {
+          return false;
+        }
+        return engine.precision.toLowerCase() === precision;
+      });
+    const capCudaAvailable =
+      typeof capRecord.cuda_available === "boolean"
+        ? capRecord.cuda_available
+        : devicesAvailable.some((d) => d === "gpu" || d.startsWith("cuda")) ||
+          resolvedDev === "gpu" ||
+          resolvedDev.startsWith("cuda");
+    const cudaAvailable = hasEngineMatrix
+      ? platformSupportsSelectedGpuLane
+      : capCudaAvailable;
+    const detectedGpuName =
+      (typeof capRecord.gpu_name === "string" && capRecord.gpu_name) ||
+      gpuTelemetry?.devices?.find((d) => typeof d?.name === "string" && d.name.trim())?.name ||
+      null;
     const qualificationMode: StudyExecutionDraft["qualificationMode"] =
       globalDraft.requestedMode === "extended"
         ? "extended"
@@ -235,11 +272,7 @@ export function buildHydratedStudyExecutionBaseline({
       advancedSolverJson: "{}",
       cudaAvailable,
       gpuName:
-        typeof capRecord.gpu_name === "string" && capRecord.gpu_name
-          ? capRecord.gpu_name
-          : cudaAvailable
-            ? "CUDA GPU"
-            : null,
+        detectedGpuName ?? (cudaAvailable ? "CUDA GPU" : null),
       cpuThreadCap:
         typeof capRecord.cpu_thread_count === "number"
           ? capRecord.cpu_thread_count
@@ -667,4 +700,26 @@ export function buildStudyDefaultSolverSection(): InspectorSectionSpec<StudyExec
             },
           ],
         };
+}
+
+export function buildStudyExecutionRunsBatchesSection(): InspectorSectionSpec<StudyExecutionDraft> {
+  return {
+    id: "execution-runs-batches",
+    title: "Execution Runs & Parameter Batches",
+    icon: History,
+    modeTabId: "hardware",
+    defaultOpen: false,
+    rows: [
+      {
+        type: "custom" as const,
+        wide: true,
+        render: () => (
+          <div className="grid gap-3">
+            <ProjectRunsSection />
+            <ProjectBatchesSection />
+          </div>
+        ),
+      },
+    ],
+  };
 }

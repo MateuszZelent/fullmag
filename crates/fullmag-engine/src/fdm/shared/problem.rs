@@ -53,6 +53,9 @@ pub struct ExchangeLlgProblem {
     pub ms_field: Option<Vec<f64>>,
     pub a_field: Option<Vec<f64>>,
     pub alpha_field: Option<Vec<f64>>,
+    pub ku1_field: Option<Vec<f64>>,
+    pub ku2_field: Option<Vec<f64>>,
+    pub anisotropy_axis_field: Option<Vec<Vector3>>,
     /// Per-connection exchange coefficients (note 0104,
     /// `material-fdm-connection-coefficient`). `None` keeps the per-cell
     /// harmonic stencil built from `a_field`.
@@ -166,6 +169,9 @@ impl ExchangeLlgProblem {
             ms_field: None,
             a_field: None,
             alpha_field: None,
+            ku1_field: None,
+            ku2_field: None,
+            anisotropy_axis_field: None,
             exchange_faces: None,
             regional_field_drives: Vec::new(),
             slonczewski_time_expression: None,
@@ -974,6 +980,17 @@ impl ExchangeLlgProblem {
         self.thermal_step_counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Select the Brown thermal timestep used for subsequent RHS evaluations
+    /// while preserving `thermal_dt == 0.0` outside active time steps.
+    pub fn set_thermal_dt(&self, dt: f64) {
+        self.set_thermal_dt_for_attempt(dt);
+    }
+
+    /// Clear any temporary Brown thermal timestep override after a step.
+    pub fn clear_thermal_dt(&self) {
+        self.clear_thermal_dt_for_attempt();
+    }
+
     /// Select the timestep used by Brown thermal-field evaluations for the
     /// current integrator attempt. Adaptive retries replace this value before
     /// evaluating their stages, while the counter/seed remain unchanged.
@@ -1063,6 +1080,78 @@ impl ExchangeLlgProblem {
         Ok(self)
     }
 
+    pub fn with_anisotropy_fields(
+        mut self,
+        ku1_field: Option<Vec<f64>>,
+        ku2_field: Option<Vec<f64>>,
+        anisotropy_axis_field: Option<Vec<Vector3>>,
+    ) -> Result<Self> {
+        let n = self.grid.cell_count();
+        if let Some(ref field) = ku1_field {
+            if field.len() != n {
+                return Err(EngineError::new(format!(
+                    "ku1_field length {} does not match grid cell count {}",
+                    field.len(),
+                    n
+                )));
+            }
+            if field.iter().any(|&v| !v.is_finite()) {
+                return Err(EngineError::new(
+                    "ku1_field contains non-finite values".to_string(),
+                ));
+            }
+        }
+        if let Some(ref field) = ku2_field {
+            if field.len() != n {
+                return Err(EngineError::new(format!(
+                    "ku2_field length {} does not match grid cell count {}",
+                    field.len(),
+                    n
+                )));
+            }
+            if field.iter().any(|&v| !v.is_finite()) {
+                return Err(EngineError::new(
+                    "ku2_field contains non-finite values".to_string(),
+                ));
+            }
+        }
+        let normalized_axis_field = if let Some(field) = anisotropy_axis_field {
+            if field.len() != n {
+                return Err(EngineError::new(format!(
+                    "anisotropy_axis_field length {} does not match grid cell count {}",
+                    field.len(),
+                    n
+                )));
+            }
+            let mut normalized = Vec::with_capacity(n);
+            for (index, axis) in field.into_iter().enumerate() {
+                if axis.iter().any(|&v| !v.is_finite()) {
+                    return Err(EngineError::new(
+                        "anisotropy_axis_field contains non-finite components".to_string(),
+                    ));
+                }
+                let norm_val = crate::vector::norm(axis);
+                if norm_val <= 1.0e-12 {
+                    if self.is_active(index) {
+                        return Err(EngineError::new(format!(
+                            "anisotropy_axis_field contains zero-norm axis on active cell {index}"
+                        )));
+                    }
+                    normalized.push([0.0, 0.0, 1.0]);
+                } else {
+                    normalized.push(crate::vector::scale(axis, 1.0 / norm_val));
+                }
+            }
+            Some(normalized)
+        } else {
+            None
+        };
+        self.ku1_field = ku1_field;
+        self.ku2_field = ku2_field;
+        self.anisotropy_axis_field = normalized_axis_field;
+        Ok(self)
+    }
+
     /// Attach the realized exchange operator. `Uniform` keeps the scalar
     /// stencil; `Faces` replaces the per-cell harmonic stencil.
     pub fn with_exchange_operator(mut self, operator: crate::ExchangeOperator) -> Result<Self> {
@@ -1130,6 +1219,58 @@ impl ExchangeLlgProblem {
             .unwrap_or(self.material.damping)
     }
 
+    #[inline]
+    pub fn has_uniaxial_anisotropy(&self) -> bool {
+        self.terms.uniaxial_anisotropy.is_some()
+            || self.ku1_field.is_some()
+            || self.ku2_field.is_some()
+    }
+
+    #[inline]
+    pub fn has_spatial_uniaxial_anisotropy(&self) -> bool {
+        self.ku1_field.is_some()
+            || self.ku2_field.is_some()
+            || self.anisotropy_axis_field.is_some()
+    }
+
+    #[inline]
+    pub fn ku1_at(&self, i: usize) -> f64 {
+        self.ku1_field.as_ref().map_or_else(
+            || {
+                self.terms
+                    .uniaxial_anisotropy
+                    .as_ref()
+                    .map_or(0.0, |uni| uni.ku1)
+            },
+            |values| values[i],
+        )
+    }
+
+    #[inline]
+    pub fn ku2_at(&self, i: usize) -> f64 {
+        self.ku2_field.as_ref().map_or_else(
+            || {
+                self.terms
+                    .uniaxial_anisotropy
+                    .as_ref()
+                    .map_or(0.0, |uni| uni.ku2)
+            },
+            |values| values[i],
+        )
+    }
+
+    #[inline]
+    pub fn anisotropy_axis_at(&self, i: usize) -> Vector3 {
+        if let Some(axes) = self.anisotropy_axis_field.as_ref() {
+            axes[i]
+        } else if let Some(ref uni) = self.terms.uniaxial_anisotropy {
+            let n = crate::vector::norm(uni.axis).max(1e-30);
+            crate::vector::scale(uni.axis, 1.0 / n)
+        } else {
+            [0.0, 0.0, 1.0]
+        }
+    }
+
     pub fn set_demag_boundary(&mut self, boundary: FdmDemagBoundary) {
         self.demag_boundary = boundary;
     }
@@ -1175,6 +1316,9 @@ impl Clone for ExchangeLlgProblem {
             ms_field: self.ms_field.clone(),
             a_field: self.a_field.clone(),
             alpha_field: self.alpha_field.clone(),
+            ku1_field: self.ku1_field.clone(),
+            ku2_field: self.ku2_field.clone(),
+            anisotropy_axis_field: self.anisotropy_axis_field.clone(),
             exchange_faces: self.exchange_faces.clone(),
             regional_field_drives: self.regional_field_drives.clone(),
             slonczewski_time_expression: self.slonczewski_time_expression.clone(),
@@ -1200,6 +1344,9 @@ impl PartialEq for ExchangeLlgProblem {
             && self.ms_field == other.ms_field
             && self.a_field == other.a_field
             && self.alpha_field == other.alpha_field
+            && self.ku1_field == other.ku1_field
+            && self.ku2_field == other.ku2_field
+            && self.anisotropy_axis_field == other.anisotropy_axis_field
             && self.exchange_faces == other.exchange_faces
             && self.regional_field_drives == other.regional_field_drives
             && self.static_external_field == other.static_external_field

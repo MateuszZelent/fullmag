@@ -31,7 +31,8 @@ void fullmag_cuda_thermal_field_blocks(
     uint64_t step_index,
     bool use_alpha_field,
     int N,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    const double *ms_weighted_node_volumes = nullptr);
 
 } // namespace fullmag::fem
 #endif

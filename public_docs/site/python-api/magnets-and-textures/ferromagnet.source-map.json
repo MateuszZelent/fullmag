@@ -156,6 +156,16 @@
         "problem_ir": "material_parameter_fields"
       },
       {
+        "python": "Ferromagnet.voronoi_fields",
+        "type": "tuple[VoronoiParameterField, ...]",
+        "default": "()",
+        "si_unit": "$1$",
+        "validation": "at most one typed `VoronoiParameterField` per magnet",
+        "meaning": "deterministic 2D columnar Voronoi granular material fields",
+        "backend_support": "planner-dependent",
+        "problem_ir": "voronoi_fields"
+      },
+      {
         "python": "Ferromagnet.absorbing_boundary",
         "type": "AbsorbingBoundaryLayer | AbsorbingBoundaryLayers | None",
         "default": "None",

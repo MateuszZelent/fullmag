@@ -605,6 +605,9 @@ mod tests {
                 warnings: Vec::new(),
             },
             elastodynamics: None,
+            voronoi_realizations: Vec::new(),
+            temperature: None,
+            thermal_seed_config: None,
         }
     }
 
@@ -765,6 +768,7 @@ mod tests {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 

@@ -507,7 +507,7 @@ function DispersionRelationResultView({
                 value:
                   selectedVg != null
                     ? `${(selectedVg * 1e-3).toFixed(2)} km/s`
-                    : "0.00 km/s",
+                    : "—",
               },
             ]
           : []),
@@ -545,7 +545,7 @@ function DispersionRelationResultView({
                             value:
                               selectedVg != null
                                 ? `${(selectedVg * 1e-3).toFixed(2)} km/s`
-                                : "0.00 km/s",
+                                : "—",
                           },
                         ]
                       : []),

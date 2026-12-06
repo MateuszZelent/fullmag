@@ -1,5 +1,8 @@
 import { useSyncExternalStore } from "react";
 
+import { getBridgedDesktopOrigin } from "../api/apiRuntimeTarget";
+import { workspaceViewGeneration } from "./localViewGeneration";
+
 /**
  * Tabs of other Fullmag instances on this host (ADR 0069). Home and this
  * instance's own session are implicit tabs; this store keeps only the other
@@ -81,8 +84,12 @@ function publish(next: InstanceTabsSnapshot): void {
   ) {
     return;
   }
+  const activePortChanged = next.activePort !== snapshot.activePort;
   const portsChanged = next.openPorts !== snapshot.openPorts;
   snapshot = next;
+  if (activePortChanged) {
+    workspaceViewGeneration.bump();
+  }
   if (portsChanged) writeStoredPorts(next.openPorts);
   for (const listener of listeners) listener();
 }
@@ -150,12 +157,42 @@ export function isEmbeddedInstanceTab(): boolean {
   return window.name === INSTANCE_TAB_FRAME_NAME;
 }
 
-/** The origin of the instance on `port`, on the host this page was opened with. */
-export function instanceOrigin(port: number, location: Pick<Location, "hostname" | "protocol">): string {
+function rawInstanceOrigin(port: number, location: Pick<Location, "hostname" | "protocol">): string {
   // `hostname` already brackets an IPv6 literal; add them only if it did not.
   const { hostname } = location;
   const host = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
   return `${location.protocol}//${host}:${port}`;
+}
+
+/**
+ * The origin of the instance on `port`, on the host this page was opened with.
+ * When bridged behind a Tauri desktop window on `127.0.0.1`, sibling instance
+ * tabs rewrite `127.0.0.1` -> `localhost` (a distinct RFC 6265 cookie host) so
+ * the bridge's `static_cookie` is never sent to peer frames.
+ */
+export function instanceOrigin(
+  port: number,
+  location: Pick<Location, "hostname" | "protocol">,
+  options?: { readonly bridgedDesktopOrigin?: string | null },
+): string {
+  const effectiveBridged =
+    options?.bridgedDesktopOrigin !== undefined
+      ? options.bridgedDesktopOrigin
+      : getBridgedDesktopOrigin();
+  if (effectiveBridged && location.hostname.toLowerCase() === "127.0.0.1") {
+    try {
+      const bridged = new URL(effectiveBridged);
+      if (
+        bridged.hostname.toLowerCase() === "127.0.0.1" &&
+        bridged.port !== String(port)
+      ) {
+        return `${location.protocol}//localhost:${port}`;
+      }
+    } catch {
+      // Fall through to default host formatting.
+    }
+  }
+  return rawInstanceOrigin(port, location);
 }
 
 const noSubscription = () => () => {};
@@ -170,7 +207,7 @@ export type PageLocation = Pick<Location, "hostname" | "origin" | "protocol">;
 export function isPeerInstancePort(port: number, location: PageLocation): boolean {
   if (location.protocol !== "http:" && location.protocol !== "https:") return false;
   try {
-    return new URL(instanceOrigin(port, location)).origin !== location.origin;
+    return new URL(rawInstanceOrigin(port, location)).origin !== location.origin;
   } catch {
     return false;
   }

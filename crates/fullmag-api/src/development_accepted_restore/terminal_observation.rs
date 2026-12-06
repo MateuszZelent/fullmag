@@ -755,6 +755,7 @@ fn restore(
         crate::session::refresh_runtime_status(&mut snapshot);
     }
     state.current_live_session_epoch.store(loaded.identity.session_epoch, Ordering::Release);
+    state.advance_next_session_epoch_past(loaded.identity.session_epoch);
     *rebind = Some(loaded.identity);
     *current = Some(snapshot);
     Ok((installed, command, terminal_outcome.to_owned()))

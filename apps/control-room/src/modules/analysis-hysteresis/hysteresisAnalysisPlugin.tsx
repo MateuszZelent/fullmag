@@ -61,9 +61,10 @@ export const hysteresisAnalysisPlugin: AnalyzeModulePlugin = {
       group: "analysis",
       category: "Analysis",
       scope: "global",
-      run: async () => {
-        analysisContextStore.setViewSurface("charts");
-        analysisContextStore.setSplitMode("split-2d");
+      run: async (context) => {
+        const store = context.analysisContext ?? analysisContextStore;
+        store.setViewSurface("charts");
+        store.setSplitMode("split-2d");
         return {
           status: "completed",
           commandId: "analysis.hysteresis.open-field-state-2d",

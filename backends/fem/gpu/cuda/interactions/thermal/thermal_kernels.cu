@@ -57,7 +57,8 @@ __global__ void thermal_field_blocks_kernel(
     uint64_t seed,
     uint64_t step_index,
     bool use_alpha_field,
-    int N)
+    int N,
+    const double *__restrict__ ms_weighted_node_volumes)
 {
     constexpr double kMu0 = 1.2566370614359172953850573533118e-6;
     constexpr double kBoltzmann = 1.380649e-23;
@@ -65,14 +66,15 @@ __global__ void thermal_field_blocks_kernel(
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     double sigma = 0.0;
     if (i < N && (magnetic_node_mask == nullptr || magnetic_node_mask[i] != 0u)) {
-        const double ms_i = ms[i];
         const double alpha_i = use_alpha_field ? alpha[i] : uniform_alpha;
-        const double volume_i = node_volumes[i];
+        const double moment_i = (ms_weighted_node_volumes != nullptr)
+            ? ms_weighted_node_volumes[i]
+            : (ms[i] * node_volumes[i]);
         if (temperature > 0.0 && dt_seconds > 0.0 && gamma_red > 0.0 &&
-            ms_i > 0.0 && alpha_i > 0.0 && volume_i > 0.0 && seed != 0ull) {
+            moment_i > 0.0 && alpha_i > 0.0 && seed != 0ull) {
             sigma = sqrt(
                 2.0 * alpha_i * kBoltzmann * temperature /
-                (gamma_red * kMu0 * ms_i * volume_i * dt_seconds));
+                (gamma_red * kMu0 * moment_i * dt_seconds));
             const uint64_t node = static_cast<uint64_t>(i);
             h_therm_x[i] = deterministic_normal(seed, node, 0ull, step_index) * sigma;
             h_therm_y[i] = deterministic_normal(seed, node, 1ull, step_index) * sigma;
@@ -118,7 +120,8 @@ void fullmag_cuda_thermal_field_blocks(
     uint64_t step_index,
     bool use_alpha_field,
     int N,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const double *ms_weighted_node_volumes)
 {
     if (N <= 0) {
         return;
@@ -141,7 +144,8 @@ void fullmag_cuda_thermal_field_blocks(
             seed,
             step_index,
             use_alpha_field,
-            N);
+            N,
+            ms_weighted_node_volumes);
     } else {
         thermal_field_blocks_kernel<false><<<num_blocks, kBlockSize, 0, stream>>>(
             ms,
@@ -159,7 +163,8 @@ void fullmag_cuda_thermal_field_blocks(
             seed,
             step_index,
             use_alpha_field,
-            N);
+            N,
+            ms_weighted_node_volumes);
     }
 }
 

@@ -559,6 +559,16 @@ fn run_scheduler(
                 }
                 Err(error) => return Err(error),
             }
+        } else {
+            match retry_store_writer_busy(|| reconcile_store_only_unclaimed_cancellations(&store)) {
+                Ok(_) => {
+                    reconciliation_deferred_detail = None;
+                }
+                Err(error) if is_store_writer_busy(&error) => {
+                    reconciliation_deferred = true;
+                }
+                Err(error) => return Err(error),
+            }
         }
         let mut scheduling_deferred = false;
         let mut scheduled_any = false;
@@ -1593,6 +1603,68 @@ fn recover_exited_worker_tasks(
         }
     }
     Ok(recovered)
+}
+
+/// Reconcile durable unclaimed task cancellation intents in store-only (`v1`)
+/// mode where no `HostResourceLedger` is attached. Mirrors the exact unclaimed
+/// lifecycle invariants enforced by `HostResourceLedger::project_unclaimed_task_cancellation`.
+fn reconcile_store_only_unclaimed_cancellations(store: &SessionStore) -> Result<usize> {
+    let mut applied = 0usize;
+    for run_id in store.list_run_intent_ids()? {
+        let intents = store.list_task_cancellation_intents(&run_id)?;
+        if intents.is_empty() {
+            continue;
+        }
+        if store.read_run_intent(&run_id)?.is_none() {
+            continue;
+        }
+        for intent in intents {
+            let _tx = store.write_transaction()?;
+            let Some(mut catalog) = store.read_run_catalog(&intent.run_id)? else {
+                continue;
+            };
+            let Some(index) = catalog
+                .tasks
+                .iter()
+                .position(|task| task.task_id == intent.task.task_id)
+            else {
+                continue;
+            };
+            let task = &catalog.tasks[index];
+            if !matches!(
+                task.lifecycle,
+                fullmag_session::FmsTaskLifecycle::Accepted
+                    | fullmag_session::FmsTaskLifecycle::Queued
+            ) {
+                continue;
+            }
+            if task.input_fingerprint != intent.task.input_fingerprint
+                || task.attempt_id.is_some()
+                || task.resource_id.is_some()
+                || task.ownership_epoch != intent.task.ownership_epoch
+                || task.coordinator_genesis.is_some()
+                || task.coordinator_watermark.is_some()
+            {
+                continue;
+            }
+            let has_active_prep = store
+                .list_active_preparation_resource_leases()?
+                .iter()
+                .any(|lease| lease.run_id == intent.run_id && lease.task_id == intent.task.task_id);
+            if has_active_prep {
+                continue;
+            }
+            catalog.tasks[index].lifecycle = fullmag_session::FmsTaskLifecycle::Cancelled;
+            catalog.revision = catalog
+                .revision
+                .checked_add(1)
+                .context("cancellation catalog revision exhausted")?;
+            catalog.updated_at = chrono::Utc::now();
+            store.commit_run_catalog(&catalog)?;
+            applied += 1;
+        }
+    }
+    Ok(applied)
 }
 
 /// On multi-GPU hosts, order GPU offers dynamically by live telemetry score

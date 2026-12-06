@@ -1386,7 +1386,8 @@ uint64_t fullmag_fdm_capability_bits_v1(void) {
                     FULLMAG_FDM_CAPABILITY_MTJ_TRANSPORT_CIRCUIT_V1;
 #if FULLMAG_HAS_CUDA
     bits |= FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 |
-            FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1;
+            FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1 |
+            FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1;
 #if defined(FULLMAG_FDM_CUDSS_ENABLED) && FULLMAG_FDM_CUDSS_ENABLED
     bits |= FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1;
 #endif
@@ -1479,6 +1480,12 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
             "FDM FP32 sub-cell boundary correction is unavailable until field/energy parity is qualified; use double precision or boundary_correction=none";
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
+    if (plan->precision != FULLMAG_FDM_PRECISION_DOUBLE &&
+        (plan->ku1_field != nullptr || plan->ku2_field != nullptr))
+    {
+        ctx->last_error = "single_grid_spatial_anisotropy_requires_fp64_double";
+        return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+    }
     if (plan->boundary_correction == FULLMAG_FDM_BOUNDARY_FULL) {
         // Note 0400 (T1 consistency): the T1 stencil over-couples grid-aligned free faces
         // by 4/3 and counts the cut volume twice.
@@ -1548,7 +1555,10 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     ctx->active_cell_count = ctx->cell_count;
 
     // Uniaxial Anisotropy
-    ctx->has_uniaxial_anisotropy = plan->has_uniaxial_anisotropy != 0;
+    ctx->has_uniaxial_anisotropy =
+        (plan->has_uniaxial_anisotropy != 0) ||
+        (plan->ku1_field != nullptr) ||
+        (plan->ku2_field != nullptr);
     ctx->Ku1 = plan->uniaxial_anisotropy_constant;
     ctx->Ku2 = plan->uniaxial_anisotropy_k2;
     ctx->anisU[0] = plan->anisotropy_axis[0];
@@ -2234,6 +2244,22 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     ctx->periodic_z = plan->periodic_z != 0;
 
     if (ctx->has_uniaxial_anisotropy) {
+        if (plan->ku1_field != nullptr) {
+            for (uint64_t idx = 0; idx < ctx->cell_count; ++idx) {
+                if (!std::isfinite(plan->ku1_field[idx])) {
+                    ctx->last_error = "single_grid_ku1_field_non_finite";
+                    return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+                }
+            }
+        }
+        if (plan->ku2_field != nullptr) {
+            for (uint64_t idx = 0; idx < ctx->cell_count; ++idx) {
+                if (!std::isfinite(plan->ku2_field[idx])) {
+                    ctx->last_error = "single_grid_ku2_field_non_finite";
+                    return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+                }
+            }
+        }
         if (!context_upload_anisotropy_fields(*ctx, plan->ku1_field, plan->ku2_field, ctx->cell_count)) {
             return reinterpret_cast<fullmag_fdm_backend *>(ctx);
         }
@@ -2902,7 +2928,11 @@ int fullmag_fdm_backend_configure_mtj_observables_v1(
 #if FULLMAG_HAS_CUDA
     if (!handle) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
-    if (!ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+    const bool single_grid_vortex_only =
+        !ctx->has_multilayer_plan_v2 && config != nullptr &&
+        config->enabled != 0u && config->target_layer_index == 0u && ctx->cell_count > 0u;
+    if ((!ctx->has_multilayer_plan_v2 && !single_grid_vortex_only) ||
+        !ctx->gpu_workspace_setup_complete) {
         ctx->last_error = "mtj_observables_v1_requires_prepared_multilayer_v2_handle";
         return FULLMAG_FDM_ERR_INVALID;
     }
@@ -2930,7 +2960,8 @@ int fullmag_fdm_backend_snapshot_mtj_observables_v1(
 #if FULLMAG_HAS_CUDA
     if (!handle || (!out_electrical && !out_vortex)) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
-    if (!ctx->has_multilayer_plan_v2 || ctx->accepted_step_pending) {
+    if ((!ctx->has_multilayer_plan_v2 && out_electrical != nullptr) ||
+        ctx->accepted_step_pending) {
         ctx->last_error = "mtj_observables_v1_snapshot_requires_idle_multilayer_v2_handle";
         return FULLMAG_FDM_ERR_INVALID;
     }
@@ -2948,11 +2979,22 @@ int fullmag_fdm_backend_snapshot_mtj_observables_v1(
     }
 
     ReceiptSnapshotPhaseGuard snapshot_phase(*ctx);
-    if (out_vortex != nullptr &&
-        !context_endpoint_fields_are_fresh(
-            *ctx, OBSERVABLE_ENDPOINT_H_DEMAG | OBSERVABLE_ENDPOINT_H_EX)) {
-        if (!refresh_multilayer_transaction_observables(*ctx, false)) {
-            return FULLMAG_FDM_ERR_CUDA;
+    if (out_vortex != nullptr) {
+        if (ctx->has_multilayer_plan_v2) {
+            if (!context_endpoint_fields_are_fresh(
+                    *ctx, OBSERVABLE_ENDPOINT_H_DEMAG | OBSERVABLE_ENDPOINT_H_EX) &&
+                !refresh_multilayer_transaction_observables(*ctx, false)) {
+                return FULLMAG_FDM_ERR_CUDA;
+            }
+        } else {
+            const uint64_t required_mask =
+                OBSERVABLE_ENDPOINT_H_DEMAG |
+                OBSERVABLE_ENDPOINT_H_EX |
+                (ctx->has_rotated_interfacial_dmi ? OBSERVABLE_ENDPOINT_H_EFF : 0ULL);
+            if (!context_endpoint_fields_are_fresh(*ctx, required_mask) &&
+                !context_ensure_observable_fields(*ctx, required_mask)) {
+                return FULLMAG_FDM_ERR_CUDA;
+            }
         }
     }
     if (out_electrical != nullptr &&
@@ -3256,6 +3298,246 @@ int fullmag_fdm_backend_set_rotated_interfacial_dmi_layers_v1(
 #else
     (void)handle;
     (void)descriptor;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_spatial_material_fields_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_spatial_material_fields_desc_v1 *descriptor)
+{
+    if (!handle || !descriptor) return FULLMAG_FDM_ERR_INVALID;
+    if (descriptor->abi_version != FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1 ||
+        descriptor->struct_size != sizeof(*descriptor) ||
+        descriptor->reserved0 != 0) {
+#if FULLMAG_HAS_CUDA
+        reinterpret_cast<Context *>(handle)->last_error =
+            "spatial_material_fields_v1_abi_mismatch";
+#endif
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if ((descriptor->anisotropy_axis_xyz == nullptr && descriptor->anisotropy_axis_len != 0) ||
+        (descriptor->anisotropy_axis_xyz != nullptr && descriptor->anisotropy_axis_len == 0)) {
+#if FULLMAG_HAS_CUDA
+        reinterpret_cast<Context *>(handle)->last_error =
+            "spatial_material_fields_v1_axis_pointer_length_mismatch";
+#endif
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+        ctx->last_error =
+            "spatial_material_fields_v1_requires_prepared_single_grid_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending || ctx->gpu_workspace_step_active ||
+        ctx->step_count != 0 || ctx->current_time != 0.0 ||
+        ctx->gpu_workspace_observed_step_count != 0) {
+        ctx->last_error =
+            "spatial_material_fields_v1_must_be_set_before_first_step";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx->last_error =
+            "spatial_material_fields_v1_requires_fp64_double_precision";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (descriptor->anisotropy_axis_xyz != nullptr) {
+        if (ctx->cell_count == 0 ||
+            ctx->cell_count > std::numeric_limits<uint64_t>::max() / 3u ||
+            descriptor->anisotropy_axis_len != ctx->cell_count * 3u) {
+            ctx->last_error = "spatial_material_fields_v1_axis_length_mismatch";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (!context_upload_single_grid_anisotropy_axis_field(
+                *ctx, descriptor->anisotropy_axis_xyz, ctx->cell_count)) {
+            const bool cuda_fail =
+                ctx->last_error.rfind("cudaMalloc", 0) == 0 ||
+                ctx->last_error.rfind("cudaMemcpy", 0) == 0 ||
+                ctx->last_error.rfind("fdm_gpu_workspace", 0) == 0;
+            return cuda_fail ? FULLMAG_FDM_ERR_CUDA : FULLMAG_FDM_ERR_INVALID;
+        }
+        context_invalidate_observables(*ctx);
+        if (!context_refresh_observables(*ctx)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        fullmag_fdm_commit_operator_residency(*ctx);
+    }
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_multilayer_spatial_material_fields_desc_v1 *descriptor)
+{
+    if (!handle || !descriptor) return FULLMAG_FDM_ERR_INVALID;
+    if (descriptor->abi_version !=
+            FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1 ||
+        descriptor->struct_size != sizeof(*descriptor) ||
+        descriptor->reserved0 != 0 ||
+        (descriptor->entry_count != 0 && descriptor->layers == nullptr)) {
+#if FULLMAG_HAS_CUDA
+        reinterpret_cast<Context *>(handle)->last_error =
+            "multilayer_spatial_material_fields_v1_abi_mismatch";
+#endif
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    for (uint32_t i = 0; i < descriptor->entry_count; ++i) {
+        if (descriptor->layers[i].reserved0 != 0) {
+#if FULLMAG_HAS_CUDA
+            reinterpret_cast<Context *>(handle)->last_error =
+                "multilayer_spatial_material_fields_v1_entry_reserved_nonzero";
+#endif
+            return FULLMAG_FDM_ERR_ABI;
+        }
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+        ctx->last_error =
+            "multilayer_spatial_material_fields_v1_requires_prepared_multilayer_v2_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending || ctx->gpu_workspace_step_active ||
+        ctx->step_count != 0 || ctx->current_time != 0.0 ||
+        ctx->gpu_workspace_observed_step_count != 0) {
+        ctx->last_error =
+            "multilayer_spatial_material_fields_v1_must_be_set_before_first_step";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx->last_error =
+            "multilayer_spatial_material_fields_v1_requires_fp64_double_precision";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (descriptor->entry_count > ctx->multilayer_layers.size()) {
+        ctx->last_error =
+            "multilayer_spatial_material_fields_v1_entry_count_exceeds_layer_count";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+
+    std::vector<uint8_t> seen;
+    try {
+        seen.assign(ctx->multilayer_layers.size(), 0);
+    } catch (const std::exception &ex) {
+        ctx->last_error =
+            std::string("multilayer_spatial_material_fields_v1 alloc failed: ") +
+            ex.what();
+        return FULLMAG_FDM_ERR_INTERNAL;
+    } catch (...) {
+        ctx->last_error = "multilayer_spatial_material_fields_v1 alloc failed";
+        return FULLMAG_FDM_ERR_INTERNAL;
+    }
+    for (uint32_t i = 0; i < descriptor->entry_count; ++i) {
+        const auto &entry = descriptor->layers[i];
+        if (entry.layer_index >= ctx->multilayer_layers.size()) {
+            ctx->last_error =
+                "multilayer_spatial_material_fields_v1_unknown_layer_index";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (seen[entry.layer_index] != 0) {
+            ctx->last_error =
+                "multilayer_spatial_material_fields_v1_duplicate_layer_index";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        seen[entry.layer_index] = 1;
+        if (entry.cell_count != ctx->multilayer_layers[entry.layer_index].cell_count) {
+            ctx->last_error =
+                "multilayer_spatial_material_fields_v1_cell_count_mismatch";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        const bool has_xp = entry.exchange_face_x_plus != nullptr;
+        const bool has_yp = entry.exchange_face_y_plus != nullptr;
+        const bool has_zp = entry.exchange_face_z_plus != nullptr;
+        if ((has_xp || has_yp || has_zp) && !(has_xp && has_yp && has_zp)) {
+            ctx->last_error =
+                "multilayer_spatial_material_fields_v1_partial_exchange_face_pointers";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+    }
+
+    for (uint32_t i = 0; i < descriptor->entry_count; ++i) {
+        const auto &entry = descriptor->layers[i];
+        if (!context_upload_layer_spatial_material_fields(
+                *ctx, ctx->multilayer_layers[entry.layer_index], entry)) {
+            const bool cuda_fail =
+                ctx->last_error.rfind("cudaMalloc", 0) == 0 ||
+                ctx->last_error.rfind("cudaMemcpy", 0) == 0 ||
+                ctx->last_error.rfind("fdm_gpu_workspace", 0) == 0;
+            return cuda_fail ? FULLMAG_FDM_ERR_CUDA : FULLMAG_FDM_ERR_INVALID;
+        }
+    }
+
+    context_invalidate_observables(*ctx);
+    if (!refresh_multilayer_transaction_observables(*ctx, false)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    fullmag_fdm_commit_operator_residency(*ctx);
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_multilayer_thermal_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_multilayer_thermal_desc_v1 *descriptor)
+{
+    if (!handle || !descriptor) return FULLMAG_FDM_ERR_INVALID;
+    if (descriptor->abi_version != FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1 ||
+        descriptor->struct_size != sizeof(*descriptor) ||
+        descriptor->flags != 0 ||
+        descriptor->reserved0 != 0) {
+#if FULLMAG_HAS_CUDA
+        reinterpret_cast<Context *>(handle)->last_error =
+            "multilayer_thermal_v1_abi_mismatch";
+#endif
+        return FULLMAG_FDM_ERR_ABI;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+        ctx->last_error =
+            "multilayer_thermal_v1_requires_prepared_multilayer_v2_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending || ctx->gpu_workspace_step_active ||
+        ctx->step_count != 0 || ctx->current_time != 0.0 ||
+        ctx->gpu_workspace_observed_step_count != 0) {
+        ctx->last_error =
+            "multilayer_thermal_v1_must_be_set_before_first_step";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx->last_error =
+            "multilayer_thermal_v1_requires_fp64_double_precision";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (!std::isfinite(descriptor->temperature) || descriptor->temperature < 0.0) {
+        ctx->last_error = "multilayer_thermal_v1_invalid_temperature";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+
+    uint64_t resolved_seed = descriptor->thermal_seed;
+    if (descriptor->temperature > 0.0 && resolved_seed == 0) {
+        std::random_device entropy;
+        resolved_seed =
+            (static_cast<uint64_t>(entropy()) << 32) ^ static_cast<uint64_t>(entropy());
+        if (resolved_seed == 0) resolved_seed = 1;
+    }
+    if (!context_configure_multilayer_thermal(*ctx, descriptor->temperature, resolved_seed)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    fullmag_fdm_commit_operator_residency(*ctx);
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
     return FULLMAG_FDM_ERR_CUDA;
 #endif
 }
@@ -4251,7 +4533,7 @@ int fullmag_fdm_backend_single_layer_bb_v1(
 #if FULLMAG_HAS_CUDA
     if (!handle) return FULLMAG_FDM_ERR_INVALID;
     auto &ctx = *reinterpret_cast<Context *>(handle);
-    if (ctx.has_multilayer_plan_v2 || op > FULLMAG_FDM_SINGLE_LAYER_BB_OP_RESTORE) {
+    if (ctx.has_multilayer_plan_v2 || op > FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE) {
         ctx.last_error =
             "resident single-layer BB requires a single-grid context and valid operation";
         return FULLMAG_FDM_ERR_INVALID;
@@ -4297,7 +4579,9 @@ int fullmag_fdm_backend_single_layer_bb_v1(
         }
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR);
-    } else if (op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL) {
+    } else if (
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL ||
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_TRIAL) {
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR);
     }

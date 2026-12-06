@@ -1,0 +1,598 @@
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+
+import type { WorkerClaimAssignment } from "@testlab/contracts";
+import {
+  ProcessTelemetryCollector,
+  WorkerProtocolClient,
+  WorkerRunnerLoop,
+  type AttemptExecutionContext,
+  type AttemptExecutionResult,
+  type GpuProbeFn,
+} from "@testlab/worker-common";
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Stage 2 adapter interface for headless solver execution (`scenario.py`).
+ * Kept decoupled from the TestLab catalog, queue, and portal UI.
+ */
+export interface SolverTargetAdapter {
+  readonly adapterId: string;
+  readonly supportsCancel: boolean;
+  checkReady(): Promise<{ ready: boolean; detail: string }>;
+  submitAttempt(assignment: WorkerClaimAssignment): Promise<{ targetExecutionId: string }>;
+  reconcile(attemptId: string, targetExecutionId: string | null): Promise<{ state: string }>;
+  executeAttempt(ctx: AttemptExecutionContext): Promise<AttemptExecutionResult>;
+}
+
+export interface ProcessSolverAdapterOptions {
+  readonly pythonBin?: string;
+  readonly samplePeriodMs?: number;
+  readonly gpuProbe?: GpuProbeFn;
+  readonly targetSoftwareVersion?: string;
+}
+
+const PYTHON_SUPERVISOR_WRAPPER = `
+import json, os, resource, runpy, sys, traceback
+
+script_path = sys.argv[1]
+rusage_path = sys.argv[2]
+exit_code = 0
+try:
+    sys.argv = [script_path]
+    runpy.run_path(script_path, run_name="__main__")
+except SystemExit as exc:
+    code = exc.code
+    if code is None:
+        exit_code = 0
+    elif isinstance(code, int):
+        exit_code = code
+    else:
+        sys.stderr.write(str(code) + "\\n")
+        exit_code = 1
+except BaseException:
+    traceback.print_exc()
+    exit_code = 1
+finally:
+    u_self = resource.getrusage(resource.RUSAGE_SELF)
+    u_child = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu_time_s = (u_self.ru_utime + u_self.ru_stime) + (u_child.ru_utime + u_child.ru_stime)
+    # On Linux ru_maxrss is in KiB.
+    ram_peak_bytes = max(u_self.ru_maxrss, u_child.ru_maxrss) * 1024
+    try:
+        with open(rusage_path, "w", encoding="utf-8") as fh:
+            json.dump({"cpu_time_s": cpu_time_s, "ram_peak_bytes": ram_peak_bytes}, fh)
+    except Exception:
+        pass
+sys.exit(exit_code)
+`.trimStart();
+
+function walkRelativeFiles(rootDir: string, currentDir = rootDir): string[] {
+  if (!existsSync(currentDir)) return [];
+  const files: string[] = [];
+  for (const entry of readdirSync(currentDir)) {
+    const fullPath = path.join(currentDir, entry);
+    const st = statSync(fullPath);
+    if (st.isDirectory()) {
+      files.push(...walkRelativeFiles(rootDir, fullPath));
+    } else if (st.isFile()) {
+      files.push(path.relative(rootDir, fullPath).replace(/\\/g, "/"));
+    }
+  }
+  return files.sort();
+}
+
+function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (!pid) return;
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Already exited.
+    }
+  }
+}
+
+export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
+  readonly adapterId = "process-python-solver-adapter";
+  readonly supportsCancel = true;
+
+  private readonly pythonBin: string;
+  private readonly samplePeriodMs: number;
+  private readonly gpuProbe?: GpuProbeFn;
+  private cachedSoftwareVersion: string | null;
+
+  constructor(options: ProcessSolverAdapterOptions = {}) {
+    this.pythonBin = options.pythonBin ?? process.env.TESTLAB_PYTHON_BIN ?? "python3";
+    this.samplePeriodMs = options.samplePeriodMs ?? 200;
+    this.gpuProbe = options.gpuProbe;
+    this.cachedSoftwareVersion = options.targetSoftwareVersion ?? null;
+  }
+
+  async checkReady(): Promise<{ ready: boolean; detail: string }> {
+    try {
+      const { stdout, stderr } = await execFileAsync(this.pythonBin, ["--version"], {
+        timeout: 5000,
+      });
+      const version = (stdout || stderr).trim();
+      if (!this.cachedSoftwareVersion && version) {
+        this.cachedSoftwareVersion = version;
+      }
+      return { ready: true, detail: version || this.pythonBin };
+    } catch (error) {
+      return {
+        ready: false,
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async submitAttempt(_assignment: WorkerClaimAssignment): Promise<{ targetExecutionId: string }> {
+    return { targetExecutionId: `exec_${randomUUID().replace(/-/g, "").slice(0, 14)}` };
+  }
+
+  async reconcile(
+    _attemptId: string,
+    targetExecutionId: string | null,
+  ): Promise<{ state: string }> {
+    return { state: targetExecutionId ? "unknown_local_process" : "not_started" };
+  }
+
+  async executeAttempt(ctx: AttemptExecutionContext): Promise<AttemptExecutionResult> {
+    const { assignment } = ctx;
+    const scriptPath = path.join(ctx.packageDir, "scenario.py");
+    if (!existsSync(scriptPath)) {
+      await ctx.updateStage("checkout_build", "skipped", {
+        summary: "Pominięto — brak pliku scenario.py.",
+      });
+      await ctx.updateStage("readiness", "skipped", {
+        summary: "Pominięto — brak pliku wykonawczego.",
+      });
+      await ctx.updateStage("execution", "failed", {
+        summary: "Brak pliku scenario.py w pakiecie wersji.",
+      });
+      ctx.appendLog("execution", "BŁĄD: Pakiet scenariusza nie zawiera pliku scenario.py.", "stderr");
+      await ctx.flushLogs();
+      await ctx.emitEvent({
+        level: "error",
+        event_type: "solver.missing_entrypoint",
+        message: "Pakiet scenariusza nie zawiera pliku wykonawczego scenario.py.",
+      });
+      return {
+        status: "failed",
+        verdict: "incomplete",
+        verifyArtifacts: true,
+        solverCompleted: false,
+        targetExecutionId: null,
+        message: "Brak pliku scenario.py w pakiecie wersji.",
+      };
+    }
+
+    // Stage 1: Optional Fullmag checkout provisioning when targeting Fullmag Docker DEV
+    let provisionedSoftwareLabel: string | null = null;
+    let provisionedCheckoutId: string | null = null;
+    let provisionedTargetUrl: string | null = null;
+    let provisionedBackendApiUrl: string | null = null;
+    let ephemeralBackendContainer: string | null = null;
+    let ephemeralDir: string | null = null;
+    let ephemeralResultsDir: string | null = null;
+    let ephemeralTempDir: string | null = null;
+    let attachedNetwork: string | null = null;
+    let attachedContainer: string | null = null;
+
+    const cleanupFullmagIfAllocated = async (): Promise<void> => {
+      if (!provisionedCheckoutId || (!ephemeralDir && !attachedNetwork)) return;
+      const targetDir = ephemeralDir;
+      const targetContainer = ephemeralBackendContainer;
+      const targetNetwork = attachedNetwork;
+      const targetRunnerContainer = attachedContainer;
+      ephemeralDir = null;
+      attachedNetwork = null;
+      try {
+        await ctx.cleanupFullmagEphemeralDir({
+          checkoutId: provisionedCheckoutId,
+          backendContainer: targetContainer,
+          ephemeralDir: targetDir,
+          attachedNetwork: targetNetwork,
+          attachedContainer: targetRunnerContainer,
+          stageKey: "execution",
+        });
+      } catch (cleanupErr) {
+        const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        ctx.appendLog(
+          "execution",
+          `[CLEANUP] Ostrzeżenie: niepełne sprzątanie (${targetDir ?? "brak katalogu"}, sieć ${targetNetwork ?? "brak"}): ${msg}`,
+          "stderr",
+        );
+      }
+      await ctx.flushLogs();
+    };
+
+    const wantsFullmagProvision =
+      Boolean(assignment.target_checkout) ||
+      assignment.environment.capabilities.includes("fullmag-checkout-provision");
+    if (wantsFullmagProvision) {
+      const checkoutId = assignment.target_checkout || "master";
+      const provMode = assignment.provision_mode === "rebuild" ? "rebuild" : "reuse_or_build";
+      await ctx.updateStage("checkout_build", "running", {
+        title: `Budowanie i start kontenera Fullmag (${checkoutId})`,
+        summary: `Przygotowywanie grupy Docker Compose dla checkoutu '${checkoutId}'...`,
+      });
+      try {
+        const provisioned = await ctx.provisionFullmagCheckout({
+          checkoutId,
+          mode: provMode,
+          stageKey: "checkout_build",
+        });
+        provisionedCheckoutId = provisioned.checkoutId;
+        provisionedTargetUrl = provisioned.targetUrl;
+        provisionedBackendApiUrl = provisioned.backendApiUrl ?? provisioned.targetUrl;
+        ephemeralBackendContainer = provisioned.backendContainer;
+        ephemeralDir = provisioned.ephemeralDir;
+        ephemeralResultsDir = provisioned.resultsDir;
+        ephemeralTempDir = provisioned.tempDir;
+        attachedNetwork = provisioned.attachedNetwork;
+        attachedContainer = provisioned.attachedContainer;
+        provisionedSoftwareLabel = `${provisioned.checkoutId}@${provisioned.commitSha.slice(0, 8)}`;
+        await ctx.updateStage("checkout_build", "completed", {
+          summary: provisioned.reusedRunningGroup
+            ? `Użyto aktywnej grupy ${provisioned.composeProject} (${provisionedSoftwareLabel})`
+            : `Zbudowano i uruchomiono ${provisioned.composeProject} (${provisionedSoftwareLabel})`,
+          targetCommit: provisioned.commitSha || null,
+          targetSoftwareVersion: provisionedSoftwareLabel,
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        ctx.appendLog("checkout_build", `Niepowodzenie przygotowania kontenera: ${detail}`, "stderr");
+        await ctx.updateStage("checkout_build", "failed", { summary: detail.slice(0, 240) });
+        await ctx.updateStage("readiness", "skipped", { summary: "Pominięto po błędzie budowania." });
+        await ctx.updateStage("execution", "skipped", { summary: "Pominięto po błędzie budowania." });
+        await ctx.flushLogs();
+        return {
+          status: "failed",
+          verdict: "infra_error",
+          verifyArtifacts: true,
+          solverCompleted: false,
+          targetExecutionId: null,
+          message: `Błąd przygotowania kontenera Fullmag (${checkoutId}): ${detail}`,
+        };
+      }
+    } else {
+      await ctx.updateStage("checkout_build", "skipped", {
+        summary: `Środowisko neutralne (${assignment.environment.environment_id}) — bez przebudowy checkoutu`,
+      });
+    }
+
+    // Stage 2: Solver runtime readiness
+    await ctx.updateStage("readiness", "running", {
+      summary: "Sprawdzanie interpretera Python i środowiska wykonawczego...",
+    });
+    const readiness = await this.checkReady();
+    if (!readiness.ready) {
+      ctx.appendLog("readiness", `Interpreter Pythona nie jest gotowy: ${readiness.detail}`, "stderr");
+      await ctx.updateStage("readiness", "failed", { summary: readiness.detail });
+      await ctx.updateStage("execution", "skipped", { summary: "Pominięto — środowisko niegotowe." });
+      await cleanupFullmagIfAllocated();
+      await ctx.flushLogs();
+      return {
+        status: "failed",
+        verdict: "infra_error",
+        verifyArtifacts: true,
+        solverCompleted: false,
+        targetExecutionId: null,
+        message: `Interpreter Pythona nie jest gotowy: ${readiness.detail}`,
+      };
+    }
+    ctx.appendLog("readiness", `Środowisko solvera gotowe: ${readiness.detail}`, "system");
+    await ctx.updateStage("readiness", "completed", {
+      summary: `Gotowe (${provisionedSoftwareLabel ?? readiness.detail})`,
+    });
+
+    // Stage 3: Execute solver script with live stdout/stderr streaming
+    await ctx.updateStage("execution", "running", {
+      summary: `Uruchamianie scenario.py (profil: ${assignment.requested_profile})...`,
+    });
+
+    const { targetExecutionId } = await this.submitAttempt(assignment);
+    // Persist target_execution_id with Portal before launching process
+    await ctx.setTargetExecutionId(targetExecutionId);
+    await ctx.emitEvent({
+      event_type: "solver.submitted",
+      message: `Uruchomiono izolowany skrypt scenario.py (target_execution_id=${targetExecutionId}, profil=${assignment.requested_profile}).`,
+      payload: {
+        target_execution_id: targetExecutionId,
+        requested_profile: assignment.requested_profile,
+        adapter_id: this.adapterId,
+      },
+    });
+
+    const wrapperPath = path.join(ctx.workDir, "_testlab_supervisor.py");
+    const rusagePath = path.join(ctx.workDir, "_rusage.json");
+    const telemetryPath = path.join(ctx.workDir, "telemetry.jsonl");
+    writeFileSync(wrapperPath, PYTHON_SUPERVISOR_WRAPPER, "utf8");
+
+    // Strip all worker/portal credentials from the script environment.
+    const childEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      HOME: ctx.workDir,
+      TMPDIR: ctx.workDir,
+      PYTHONUNBUFFERED: "1",
+      TESTLAB_OUTPUT_DIR: ctx.outputDir,
+      TESTLAB_PACKAGE_DIR: ctx.packageDir,
+      TESTLAB_FIXTURES_DIR: path.join(ctx.packageDir, "fixtures"),
+      TESTLAB_SCENARIO_ID: assignment.scenario_id,
+      TESTLAB_VERSION_ID: assignment.version_id,
+      TESTLAB_ATTEMPT_ID: assignment.attempt_id,
+      TESTLAB_TARGET_EXECUTION_ID: targetExecutionId,
+      TESTLAB_REQUESTED_PROFILE: assignment.requested_profile,
+      ...(provisionedTargetUrl ? { TESTLAB_FULLMAG_TARGET_URL: provisionedTargetUrl } : {}),
+      ...(provisionedBackendApiUrl ? { TESTLAB_FULLMAG_API_URL: provisionedBackendApiUrl } : {}),
+      ...(ephemeralDir ? { TESTLAB_FULLMAG_EPHEMERAL_DIR: ephemeralDir } : {}),
+      ...(ephemeralResultsDir ? { TESTLAB_FULLMAG_RESULTS_DIR: ephemeralResultsDir } : {}),
+      ...(ephemeralTempDir ? { TESTLAB_FULLMAG_TEMP_DIR: ephemeralTempDir } : {}),
+    };
+
+    const telemetry = new ProcessTelemetryCollector({
+      attemptId: assignment.attempt_id,
+      targetExecutionId,
+      requestedProfile: assignment.requested_profile,
+      resolvedProfile: assignment.requested_profile,
+      samplePeriodMs: this.samplePeriodMs,
+      gpuProbe: this.gpuProbe,
+    });
+
+    const startNs = process.hrtime.bigint();
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutPartial = "";
+    let stderrPartial = "";
+    ctx.appendLog(
+      "execution",
+      `▶ Start scenario.py (target_execution_id=${targetExecutionId}, profil=${assignment.requested_profile})`,
+      "step",
+    );
+
+    let exitCode: number | null = null;
+    try {
+      exitCode = await new Promise<number | null>((resolve, reject) => {
+        const child = spawn(this.pythonBin, [wrapperPath, scriptPath, rusagePath], {
+          cwd: ctx.outputDir,
+          env: childEnv,
+          detached: process.platform !== "win32",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        if (child.pid) {
+          telemetry.start(child.pid);
+        }
+
+        child.stdout?.on("data", (chunk: Buffer) => {
+          stdoutChunks.push(chunk);
+          stdoutPartial += chunk.toString("utf8");
+          const lines = stdoutPartial.split(/\r?\n/);
+          stdoutPartial = lines.pop() ?? "";
+          for (const l of lines) {
+            if (l.length > 0) ctx.appendLog("execution", l, "stdout");
+          }
+        });
+        child.stderr?.on("data", (chunk: Buffer) => {
+          stderrChunks.push(chunk);
+          stderrPartial += chunk.toString("utf8");
+          const lines = stderrPartial.split(/\r?\n/);
+          stderrPartial = lines.pop() ?? "";
+          for (const l of lines) {
+            if (l.length > 0) ctx.appendLog("execution", l, "stderr");
+          }
+        });
+
+        const onAbort = () => {
+          killProcessGroup(child.pid, "SIGTERM");
+          const forceKill = setTimeout(() => {
+            killProcessGroup(child.pid, "SIGKILL");
+          }, 2500);
+          forceKill.unref();
+        };
+
+        if (ctx.signal.aborted) {
+          onAbort();
+        } else {
+          ctx.signal.addEventListener("abort", onAbort, { once: true });
+        }
+
+        child.on("error", (err) => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          reject(err);
+        });
+
+        child.on("close", (code) => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          resolve(code);
+        });
+      });
+    } finally {
+      await cleanupFullmagIfAllocated();
+    }
+
+    if (stdoutPartial.length > 0) ctx.appendLog("execution", stdoutPartial, "stdout");
+    if (stderrPartial.length > 0) ctx.appendLog("execution", stderrPartial, "stderr");
+
+    const solverDurationMs = Math.max(
+      1,
+      Math.round(Number((process.hrtime.bigint() - startNs) / 1_000_000n)),
+    );
+    ctx.appendLog(
+      "execution",
+      `${exitCode === 0 ? "✓" : "✗"} Zakończono scenario.py (exit=${String(exitCode)}, czas=${solverDurationMs} ms)`,
+      exitCode === 0 ? "step" : "stderr",
+    );
+    await ctx.flushLogs();
+
+    let fallbackRusage: { cpuTimeS: number; ramPeakBytes: number } | null = null;
+    if (existsSync(rusagePath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(rusagePath, "utf8")) as {
+          cpu_time_s?: number;
+          ram_peak_bytes?: number;
+        };
+        if (
+          typeof parsed.cpu_time_s === "number" &&
+          Number.isFinite(parsed.cpu_time_s) &&
+          typeof parsed.ram_peak_bytes === "number" &&
+          Number.isFinite(parsed.ram_peak_bytes)
+        ) {
+          fallbackRusage = {
+            cpuTimeS: parsed.cpu_time_s,
+            ramPeakBytes: parsed.ram_peak_bytes,
+          };
+        }
+      } catch {
+        // Ignore malformed rusage file.
+      }
+    }
+
+    const collectedTelemetry = await telemetry.stop(
+      solverDurationMs,
+      fallbackRusage,
+      telemetryPath,
+    );
+
+    // Upload telemetry.jsonl, stdout.log, stderr.log, and all produced files in outputDir
+    await ctx.uploadArtifact(
+      "telemetry.jsonl",
+      collectedTelemetry.jsonlContent,
+      "application/x-ndjson; charset=utf-8",
+      "observer",
+    );
+    await ctx.uploadArtifact(
+      "stdout.log",
+      Buffer.concat(stdoutChunks),
+      "text/plain; charset=utf-8",
+      "worker",
+    );
+    await ctx.uploadArtifact(
+      "stderr.log",
+      Buffer.concat(stderrChunks),
+      "text/plain; charset=utf-8",
+      "worker",
+    );
+
+    const outputFiles = walkRelativeFiles(ctx.outputDir);
+    for (const rel of outputFiles) {
+      await ctx.uploadFile(rel, path.join(ctx.outputDir, rel), undefined, "worker");
+    }
+
+    await ctx.emitEvent({
+      level: exitCode === 0 ? "info" : "error",
+      event_type: "solver.finished",
+      message: `Zakończono scenario.py (exit=${String(exitCode)}, czas=${solverDurationMs} ms, plików=${outputFiles.length}).`,
+      payload: {
+        target_execution_id: targetExecutionId,
+        exit_code: exitCode,
+        solver_duration_ms: solverDurationMs,
+        output_files: outputFiles,
+        telemetry_complete: collectedTelemetry.summary.telemetry_complete,
+        missing_required_metrics: collectedTelemetry.summary.missing_required_metrics,
+      },
+    });
+
+    const ok = exitCode === 0;
+    await ctx.updateStage(
+      "execution",
+      ctx.isCancelled() ? "cancelled" : ok ? "completed" : "failed",
+      {
+        summary: ctx.isCancelled()
+          ? "Anulowano przez operatora"
+          : ok
+            ? `Wykonano scenario.py w ${solverDurationMs} ms (${outputFiles.length} artefaktów)`
+            : `Skrypt scenario.py zakończył się błędem (exit=${String(exitCode)})`,
+      },
+    );
+
+    if (ctx.isCancelled()) {
+      return {
+        status: "cancelled",
+        verdict: "cancelled",
+        verifyArtifacts: true,
+        solverCompleted: false,
+        solverExitCode: exitCode,
+        resolvedProfile: assignment.requested_profile,
+        targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
+        targetExecutionId,
+        solverDurationMs,
+        telemetry: collectedTelemetry.summary,
+        message: "Wykonanie solvera zostało anulowane na żądanie operatora.",
+      };
+    }
+
+    if (ctx.isTimedOut()) {
+      return {
+        status: "failed",
+        verdict: "timed_out",
+        verifyArtifacts: true,
+        solverCompleted: false,
+        solverExitCode: exitCode,
+        targetConfirmedStopped: true,
+        resolvedProfile: assignment.requested_profile,
+        targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
+        targetExecutionId,
+        solverDurationMs,
+        telemetry: collectedTelemetry.summary,
+        message: `Przekroczono limit czasu ${assignment.timeout_s} s dla scenario.py.`,
+      };
+    }
+
+    return {
+      status: ok ? "completed" : "failed",
+      verifyArtifacts: true,
+      solverCompleted: ok,
+      solverExitCode: exitCode,
+      targetConfirmedStopped: true,
+      resolvedProfile: assignment.requested_profile,
+      targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
+      targetExecutionId,
+      solverDurationMs,
+      telemetry: collectedTelemetry.summary,
+      message: ok
+        ? `Wykonano scenario.py (${targetExecutionId}) w ${solverDurationMs} ms; werdykt poświadczony przez portal.`
+        : `Skrypt scenario.py zakończył się błędem (kod wyjścia ${String(exitCode)}).`,
+    };
+  }
+}
+
+export function createSolverWorkerClient(baseUrl: string, workerToken?: string): WorkerProtocolClient {
+  return new WorkerProtocolClient({ baseUrl, workerToken });
+}
+
+export function createSolverRunnerLoop(options: {
+  readonly baseUrl: string;
+  readonly workerId: string;
+  readonly workerToken?: string;
+  readonly environmentIds?: readonly string[];
+  readonly pollIntervalMs?: number;
+  readonly adapter?: SolverTargetAdapter;
+}): WorkerRunnerLoop {
+  const client = createSolverWorkerClient(options.baseUrl, options.workerToken);
+  const adapter = options.adapter ?? new ProcessSolverTargetAdapter();
+  return new WorkerRunnerLoop({
+    client,
+    workerId: options.workerId,
+    workerType: "runner-solver",
+    supportedModes: ["solver_headless"],
+    capabilities: ["python3", "cpu", "gpu", "cgroup-telemetry", "nvidia-telemetry", "contract-v1"],
+    environmentIds: options.environmentIds,
+    pollIntervalMs: options.pollIntervalMs,
+    executor: (ctx) => adapter.executeAttempt(ctx),
+  });
+}
+
+export const SOLVER_WORKER_DEFAULTS = {
+  worker_type: "runner-solver" as const,
+  supported_modes: ["solver_headless"] as const,
+  entrypoint: "scenario.py" as const,
+};

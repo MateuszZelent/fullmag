@@ -35,6 +35,10 @@ import {
   serializeStageEnabled,
   StageSpecHost,
 } from "../../../panels/stages/StageSharedControls";
+import {
+  createDefaultStudyStageDraft,
+  type StudyStageDraft,
+} from "../../../panels/StudyStageAuthoringModel";
 import type {
   EffectiveStudyTableAutosave,
 } from "../../../panels/stages/studyWorkflowState";
@@ -107,7 +111,9 @@ function ConnectedAddFieldDriveStageInspectorPanel({
       pipelineStripSteps={pipelineStripSteps}
       samplingContext={samplingContext}
       sceneData={sceneData}
+      selectedStageIndex={selectedStageIndex}
       selection={selection}
+      stageDrafts={stageDrafts}
       onCommitStage={(draft) =>
         commitSelectedStageDraft(
           (base) => ({
@@ -136,7 +142,9 @@ function AddFieldDriveStageInspectorPanelView({
   pipelineStripSteps,
   samplingContext,
   sceneData = null,
+  selectedStageIndex,
   selection,
+  stageDrafts,
 }: InspectorPanelProps & {
   followingRunIds?: readonly string[];
   hydratedBaseline?: AddFieldDriveDraft;
@@ -152,6 +160,8 @@ function AddFieldDriveStageInspectorPanelView({
     targetRunStageId: string | null;
   };
   sceneData?: SceneResource | null;
+  selectedStageIndex?: number;
+  stageDrafts?: readonly StudyStageDraft[];
 }) {
   const { index, stageId: fallbackId } = resolveStageMeta(selection, "add_field_drive");
   const stageId = hydratedBaseline?.stageId ?? fallbackId;
@@ -185,7 +195,7 @@ function AddFieldDriveStageInspectorPanelView({
       maskEnvelopeKind: "uniform",
       waveformKind: "sinc_pulse",
       cutoffHz: 40e9,
-      pulseCenterS: 50e-12,
+      pulseCenterS: 200e-12,
       waveformAmplitude: 1,
       sineFrequencyHz: 10e9,
       sinePhaseRad: 0,
@@ -258,7 +268,9 @@ function AddFieldDriveStageInspectorPanelView({
         }
         if (
           d.waveformKind === "sinc_pulse" &&
-          d.pulseCenterS < 6 / Math.max(d.cutoffHz, 1)
+          Number.isFinite(d.cutoffHz) &&
+          d.cutoffHz > 0 &&
+          d.pulseCenterS < 6 / d.cutoffHz
         ) {
           list.push({
             id: "sinc-truncation",
@@ -266,8 +278,24 @@ function AddFieldDriveStageInspectorPanelView({
             text: "Pulse center t₀ is shorter than 6 / fc, truncating the leading sinc lobe at t = 0.",
             quickFix: {
               label: "Set t₀ = 8 / fc",
-              onApply: (ctx) => ctx.setField("pulseCenterS", 8 / ctx.draft.cutoffHz),
+              onApply: (ctx) => {
+                if (Number.isFinite(ctx.draft.cutoffHz) && ctx.draft.cutoffHz > 0) {
+                  ctx.setField("pulseCenterS", 8 / ctx.draft.cutoffHz);
+                }
+              },
             },
+          });
+        }
+        if (
+          d.waveformKind === "sinc_pulse" &&
+          samplingContext?.durationS &&
+          samplingContext.durationS > 0 &&
+          d.pulseCenterS >= samplingContext.durationS
+        ) {
+          list.push({
+            id: "sinc-center-after-end",
+            tone: "err",
+            text: "Pulse center t₀ is at or after the target Run duration t_end; the main sinc peak will not occur during the run.",
           });
         }
         const driveCandidate = buildFieldDriveResourceFromDraft(d);
@@ -777,25 +805,57 @@ function AddFieldDriveStageInspectorPanelView({
               type: "custom",
               wide: true,
               showWhen: (d) => d.waveformKind === "sinc_pulse",
-              render: (ctx) => (
-                <div className="grid gap-2">
-                  <SincPulseChart
-                    amplitudeTesla={ctx.draft.amplitudeTesla}
-                    cutoffHz={ctx.draft.cutoffHz}
-                    durationS={samplingContext?.durationS ?? null}
-                    samplePeriodS={samplingContext?.samplePeriodS ?? null}
-                    solverDtS={samplingContext?.solverDtS ?? null}
-                    t0Seconds={ctx.draft.pulseCenterS}
-                    waveformAmplitude={ctx.draft.waveformAmplitude}
-                  />
-                  {samplingContext ? (
-                    <SamplingDiagnostics
-                      durationS={samplingContext.durationS}
-                      sampling={samplingContext.effectiveSampling}
+              render: (ctx) => {
+                let liveSamplingContext = samplingContext;
+                if (
+                  stageDrafts &&
+                  typeof selectedStageIndex === "number" &&
+                  selectedStageIndex >= 0 &&
+                  selectedStageIndex < stageDrafts.length
+                ) {
+                  const base =
+                    stageDrafts[selectedStageIndex] ??
+                    createDefaultStudyStageDraft("add_field_drive", selectedStageIndex);
+                  const liveStage: StudyStageDraft = {
+                    ...base,
+                    kind: "add_field_drive",
+                    stageId: ctx.draft.stageId,
+                    stageEnabled: serializeStageEnabled(ctx.draft.stageEnabled, base),
+                    fieldDrive: buildFieldDriveResourceFromDraft(
+                      ctx.draft,
+                      base.fieldDrive,
+                    ),
+                  };
+                  const liveDrafts = stageDrafts.map((s, idx) =>
+                    idx === selectedStageIndex ? liveStage : s,
+                  );
+                  liveSamplingContext = resolveAddFieldDriveSamplingContext({
+                    sceneData,
+                    selectedStageDraft: liveStage,
+                    selectedStageIndex,
+                    stageDrafts: liveDrafts,
+                  });
+                }
+                return (
+                  <div className="grid gap-2">
+                    <SincPulseChart
+                      amplitudeTesla={ctx.draft.amplitudeTesla}
+                      cutoffHz={ctx.draft.cutoffHz}
+                      durationS={liveSamplingContext?.durationS ?? null}
+                      samplePeriodS={liveSamplingContext?.samplePeriodS ?? null}
+                      solverDtS={liveSamplingContext?.solverDtS ?? null}
+                      t0Seconds={ctx.draft.pulseCenterS}
+                      waveformAmplitude={ctx.draft.waveformAmplitude}
                     />
-                  ) : null}
-                </div>
-              ),
+                    {liveSamplingContext ? (
+                      <SamplingDiagnostics
+                        durationS={liveSamplingContext.durationS}
+                        sampling={liveSamplingContext.effectiveSampling}
+                      />
+                    ) : null}
+                  </div>
+                );
+              },
             },
           ],
         },
@@ -821,8 +881,10 @@ function AddFieldDriveStageInspectorPanelView({
     resolvedSteps,
     samplingContext,
     sceneData,
+    selectedStageIndex,
     selectorOptions.objects,
     selectorOptions.regionsByObject,
+    stageDrafts,
     stageId,
     titleLabel,
   ]);

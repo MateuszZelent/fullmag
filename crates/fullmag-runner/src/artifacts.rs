@@ -181,6 +181,20 @@ struct MetadataExecutionProvenance<'a> {
     thermal: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     spin_torque: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voronoi_realizations: Option<&'a [fullmag_ir::VoronoiRealizationProvenanceIR]>,
+}
+
+fn plan_voronoi_realizations(
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Option<&[fullmag_ir::VoronoiRealizationProvenanceIR]> {
+    let slice = match &plan.backend_plan {
+        fullmag_ir::BackendPlanIR::Fdm(fdm) => fdm.voronoi_realizations.as_slice(),
+        fullmag_ir::BackendPlanIR::FdmMultilayer(ml) => ml.voronoi_realizations.as_slice(),
+        fullmag_ir::BackendPlanIR::Fem(fem) => fem.voronoi_realizations.as_slice(),
+        _ => &[],
+    };
+    (!slice.is_empty()).then_some(slice)
 }
 
 struct RunMetadata<'a> {
@@ -1097,17 +1111,14 @@ fn thermal_execution_provenance(
     steps: &[StepStats],
     provenance: &crate::types::ExecutionProvenance,
 ) -> Option<serde_json::Value> {
-    let (seed, is_fdm) = match &plan.backend_plan {
-        BackendPlanIR::Fem(fem) => (fem.thermal_seed_config.as_ref()?, false),
-        BackendPlanIR::Fdm(fdm) => (fdm.thermal_seed_config.as_ref()?, true),
+    let seed = match &plan.backend_plan {
+        BackendPlanIR::Fem(fem) => fem.thermal_seed_config.as_ref()?,
+        BackendPlanIR::Fdm(fdm) => fdm.thermal_seed_config.as_ref()?,
+        BackendPlanIR::FdmMultilayer(ml) => ml.thermal_seed_config.as_ref()?,
         _ => return None,
     };
-    let resolved_seed = if is_fdm {
-        provenance.random_seed.or(seed.seed)
-    } else {
-        seed.seed
-    };
-    let resolved_policy = if is_fdm && resolved_seed.is_some() {
+    let resolved_seed = provenance.random_seed.or(seed.seed);
+    let resolved_policy = if resolved_seed.is_some() {
         fullmag_ir::SeedPolicy::Fixed
     } else {
         seed.policy
@@ -2957,6 +2968,7 @@ pub(crate) fn write_artifacts(
         physics_graph: graph_provenance.as_ref(),
         thermal: thermal.as_ref(),
         spin_torque: spin_torque_provenance.as_ref(),
+        voronoi_realizations: plan_voronoi_realizations(plan),
     };
     let artifact_pipeline = streamed.map_or(serde_json::Value::Null, |summary| {
         serde_json::json!({
@@ -5642,6 +5654,23 @@ impl ScalarsCsvSchema {
             }
         }
         if let Some(table) = problem.study.sampling().table_autosave.as_ref() {
+            for qty in &table.quantities {
+                if qty.starts_with("mtj_") {
+                    has_mtj_scalar = true;
+                } else if qty.starts_with("spin_diode_") {
+                    has_spin_diode_scalar = true;
+                } else if qty.starts_with("vortex_core_") {
+                    has_vortex_scalar = true;
+                }
+            }
+        }
+        if let Some(table) = problem
+            .study
+            .sampling()
+            .stage_autosave
+            .as_ref()
+            .and_then(|stage| stage.table.as_ref())
+        {
             for qty in &table.quantities {
                 if qty.starts_with("mtj_") {
                     has_mtj_scalar = true;
@@ -8788,6 +8817,9 @@ mod tests {
                     warnings: Vec::new(),
                 },
                 elastodynamics: None,
+                voronoi_realizations: Vec::new(),
+                temperature: None,
+                thermal_seed_config: None,
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -9544,6 +9576,7 @@ mod tests {
                 mfem_device_string: None,
                 use_consistent_mass: None,
                 mtj_interfaces: None,
+                voronoi_realizations: Vec::new(),
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -10880,24 +10913,24 @@ mod tests {
         };
 
         let metadata = write_final_execution_test_metadata_without_fem_policy(
-            "cuda-fdm-ncg-realization",
-            &problem,
-            &plan,
-            provenance(crate::relaxation::CUDA_FDM_HOST_DIRECT_MINIMIZER_REALIZATION),
-        )
-        .expect("CUDA FDM NCG metadata should accept the host-orchestrated realization");
-        assert_eq!(
-            metadata["execution_provenance"]["energy_minimizer_realization"],
-            "cuda_fdm_host_tangent_gradient"
-        );
-
-        let error = write_final_execution_test_metadata_without_fem_policy(
             "cuda-fdm-ncg-native-realization",
             &problem,
             &plan,
             provenance("native_cuda_nonlinear_cg"),
         )
-        .expect_err("CUDA FDM metadata must reject the FEM GPU native realization ID");
+        .expect("CUDA FDM NCG metadata should accept the device-resident realization");
+        assert_eq!(
+            metadata["execution_provenance"]["energy_minimizer_realization"],
+            "native_cuda_nonlinear_cg"
+        );
+
+        let error = write_final_execution_test_metadata_without_fem_policy(
+            "cuda-fdm-ncg-host-realization",
+            &problem,
+            &plan,
+            provenance(crate::relaxation::CUDA_FDM_HOST_DIRECT_MINIMIZER_REALIZATION),
+        )
+        .expect_err("CUDA FDM NCG metadata must reject the host-orchestrated realization ID");
         assert!(error.to_string().contains("realization mismatch"));
     }
 
@@ -15196,5 +15229,47 @@ mod tests {
             .expect("bilayer YIG/GGG FEM frequency response semantics must not reject NM solid markers")
             .expect("P1 coupled magnetic+solid frequency response should report equilibrium semantics");
         assert_eq!(semantics.active_node_mask, vec![true, true, true, true, false]);
+    }
+
+    #[test]
+    fn thermal_execution_provenance_records_fem_system_entropy_resolved_seed() {
+        let mut exec_plan = test_fem_execution_plan();
+        if let BackendPlanIR::Fem(fem_plan) = &mut exec_plan.backend_plan {
+            fem_plan.temperature = Some(300.0);
+            fem_plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                policy: fullmag_ir::SeedPolicy::SystemEntropy,
+                seed: None,
+            });
+        } else {
+            panic!("expected FEM plan");
+        }
+        let mut prov = crate::types::ExecutionProvenance::default();
+        prov.random_seed = Some(777);
+        let value = thermal_execution_provenance(&exec_plan, &[], &prov)
+            .expect("FEM thermal provenance must be materialized");
+        assert_eq!(value["requested_seed_policy"], "system_entropy");
+        assert_eq!(value["resolved_seed_policy"], "fixed");
+        assert_eq!(value["resolved_seed"], 777);
+    }
+
+    #[test]
+    fn thermal_execution_provenance_records_fdm_multilayer_system_entropy_resolved_seed() {
+        let mut exec_plan = test_multilayer_execution_plan();
+        if let BackendPlanIR::FdmMultilayer(ml_plan) = &mut exec_plan.backend_plan {
+            ml_plan.temperature = Some(300.0);
+            ml_plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                policy: fullmag_ir::SeedPolicy::SystemEntropy,
+                seed: None,
+            });
+        } else {
+            panic!("expected FDM multilayer plan");
+        }
+        let mut prov = crate::types::ExecutionProvenance::default();
+        prov.random_seed = Some(888);
+        let value = thermal_execution_provenance(&exec_plan, &[], &prov)
+            .expect("FDM multilayer thermal provenance must be materialized");
+        assert_eq!(value["requested_seed_policy"], "system_entropy");
+        assert_eq!(value["resolved_seed_policy"], "fixed");
+        assert_eq!(value["resolved_seed"], 888);
     }
 }

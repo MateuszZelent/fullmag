@@ -6,7 +6,7 @@ use crate::artifact_pipeline::ArtifactPipelineSender;
 use crate::fdm::cpu::multilayer_reference;
 use crate::fdm::cpu::native_hpc as cpu_native_hpc;
 use crate::fdm::cpu::reference as cpu_reference;
-use crate::fdm::gpu::cuda::execute::execute_cuda_fdm;
+use crate::fdm::gpu::cuda::execute::{execute_cuda_fdm, execute_cuda_fdm_with_terminal_vortex};
 #[cfg(feature = "cuda")]
 use crate::fdm::gpu::cuda::multilayer as multilayer_cuda;
 use crate::solver_runtime::engine::FdmEngine;
@@ -66,6 +66,63 @@ pub(crate) fn execute_fdm_in_mode_with_terminal_context<'a>(
     live: Option<LiveStepConsumer<'a>>,
     artifact_writer: Option<ArtifactPipelineSender>,
     terminal: Option<crate::constraints::FdmTerminalContext<'a>>,
+) -> Result<ExecutedRun, RunError> {
+    execute_fdm_in_mode_with_terminal_context_and_vortex(
+        engine,
+        requested_backend,
+        requested_device,
+        execution_mode,
+        plan,
+        until_seconds,
+        outputs,
+        live,
+        artifact_writer,
+        terminal,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_fdm_in_mode_with_terminal_vortex<'a>(
+    engine: FdmEngine,
+    requested_backend: fullmag_ir::BackendTarget,
+    requested_device: &str,
+    execution_mode: fullmag_ir::ExecutionMode,
+    plan: &FdmPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    live: Option<LiveStepConsumer<'a>>,
+    artifact_writer: Option<ArtifactPipelineSender>,
+    terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
+) -> Result<ExecutedRun, RunError> {
+    execute_fdm_in_mode_with_terminal_context_and_vortex(
+        engine,
+        requested_backend,
+        requested_device,
+        execution_mode,
+        plan,
+        until_seconds,
+        outputs,
+        live,
+        artifact_writer,
+        None,
+        terminal_vortex,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_fdm_in_mode_with_terminal_context_and_vortex<'a>(
+    engine: FdmEngine,
+    requested_backend: fullmag_ir::BackendTarget,
+    requested_device: &str,
+    execution_mode: fullmag_ir::ExecutionMode,
+    plan: &FdmPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    live: Option<LiveStepConsumer<'a>>,
+    artifact_writer: Option<ArtifactPipelineSender>,
+    terminal: Option<crate::constraints::FdmTerminalContext<'a>>,
+    terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
 ) -> Result<ExecutedRun, RunError> {
     if terminal.is_some() && matches!(engine, FdmEngine::CpuReference) {
         // Only the existing vector field recorder is realized in this path.
@@ -165,8 +222,8 @@ pub(crate) fn execute_fdm_in_mode_with_terminal_context<'a>(
         FdmEngine::CpuNativeHpc if plan.is_elastic_only() => Err(RunError {
             message: "UnsupportedCapability(\"fdm_cpu_native_hpc_elastic_only_unsupported\"): fdm_cpu_native_hpc does not yet support elastic_only (zero-magnet) execution; use fdm_cpu_reference or cuda_fdm".to_string(),
         }),
-        FdmEngine::CpuReference => cpu_reference::execute_reference_fdm_with_terminal_context(
-            plan, until_seconds, outputs, live, artifact_writer, None, terminal,
+        FdmEngine::CpuReference => cpu_reference::execute_reference_fdm_with_terminal_context_and_vortex(
+            plan, until_seconds, outputs, live, artifact_writer, None, terminal, terminal_vortex,
         ),
         FdmEngine::CpuNativeHpc => cpu_native_hpc::execute_native_hpc_fdm(
             plan,
@@ -180,17 +237,32 @@ pub(crate) fn execute_fdm_in_mode_with_terminal_context<'a>(
             if live.is_some() {
                 crate::validate_fdm_plan_mechanics_execution_support(plan)?;
             }
-            execute_cuda_fdm(
-                requested_backend,
-                requested_device,
-                execution_mode,
-                plan,
-                until_seconds,
-                outputs,
-                live,
-                artifact_writer,
-                terminal,
-            )
+            if let Some(vortex_cfg) = terminal_vortex {
+                execute_cuda_fdm_with_terminal_vortex(
+                    requested_backend,
+                    requested_device,
+                    execution_mode,
+                    plan,
+                    until_seconds,
+                    outputs,
+                    live,
+                    artifact_writer,
+                    terminal,
+                    Some(vortex_cfg),
+                )
+            } else {
+                execute_cuda_fdm(
+                    requested_backend,
+                    requested_device,
+                    execution_mode,
+                    plan,
+                    until_seconds,
+                    outputs,
+                    live,
+                    artifact_writer,
+                    terminal,
+                )
+            }
         }
     }?;
     if let Some(artifact) = crate::regional_field_drive_artifacts::regional_field_drive_artifact(

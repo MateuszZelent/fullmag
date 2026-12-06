@@ -15,13 +15,136 @@ use fullmag_session::{
 };
 use serde::Deserialize;
 use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    fmt,
+    io::{BufRead, BufReader, Read, Write},
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 const MAX_RESPONSE: usize = 256 * 1024;
+const MAX_API_HEADER_BYTES: usize = 64 * 1024;
+const MAX_API_HEALTH_BODY_BYTES: usize = 64 * 1024;
+const MAX_API_OPENAPI_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Raw HTTP response returned by a caller-provided verified TLS transport.
+#[derive(Debug, Clone)]
+pub struct ApiHttpResponse {
+    pub status_code: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Caller-provided verified TLS transport for HTTPS API targets.
+pub trait ApiHttpsTransport: Send + Sync {
+    fn get_openapi(&self, target: &ApiConnectionTarget) -> Result<ApiHttpResponse>;
+}
+
+/// Verified API endpoint, transport, expected instance, and optional bearer token.
+#[derive(Clone)]
+pub struct ApiConnectionTarget {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub expected_instance_id: Option<String>,
+    pub bearer_token: Option<String>,
+    https_transport: Option<Arc<dyn ApiHttpsTransport>>,
+}
+
+impl PartialEq for ApiConnectionTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.scheme == other.scheme
+            && self.host == other.host
+            && self.port == other.port
+            && self.expected_instance_id == other.expected_instance_id
+            && self.bearer_token == other.bearer_token
+    }
+}
+
+impl Eq for ApiConnectionTarget {}
+
+impl fmt::Debug for ApiConnectionTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiConnectionTarget")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("expected_instance_id", &self.expected_instance_id)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("has_https_transport", &self.https_transport.is_some())
+            .finish()
+    }
+}
+
+impl ApiConnectionTarget {
+    pub fn loopback_http(port: u16) -> Self {
+        Self::new("http", "127.0.0.1", port)
+    }
+
+    pub fn new(scheme: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
+        Self {
+            scheme: scheme.into().trim().to_ascii_lowercase(),
+            host: host.into().trim().to_string(),
+            port,
+            expected_instance_id: None,
+            bearer_token: None,
+            https_transport: None,
+        }
+    }
+
+    pub fn with_expected_instance_id(mut self, expected_instance_id: Option<String>) -> Self {
+        self.expected_instance_id = expected_instance_id;
+        self
+    }
+
+    pub fn with_bearer_token(mut self, bearer_token: Option<String>) -> Self {
+        self.bearer_token = bearer_token;
+        self
+    }
+
+    pub fn with_https_transport(mut self, transport: Arc<dyn ApiHttpsTransport>) -> Self {
+        self.https_transport = Some(transport);
+        self
+    }
+
+    pub fn has_https_transport(&self) -> bool {
+        self.https_transport.is_some()
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.scheme.eq_ignore_ascii_case("https")
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_host(&self.host)
+    }
+
+    pub fn base_url(&self) -> String {
+        let host = self.host.trim();
+        let formatted_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        format!("{}://{}:{}", self.scheme.trim().to_ascii_lowercase(), formatted_host, self.port)
+    }
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    normalized == "localhost"
+        || normalized
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
 
 /// Pin an operator-selected application configuration and initialize its host
 /// ledger. This does not launch a service or qualify hardware enforcement.
@@ -394,73 +517,537 @@ fn read_stable_recovery_configuration(
     Ok((candidate, fullmag_session::hex_sha256(&first), first))
 }
 
-fn read_api_document(port: u16) -> Result<(serde_json::Value, String)> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&address, remaining(deadline)?)?;
-    stream.set_write_timeout(Some(remaining(deadline)?))?;
-    stream.write_all(
-        b"GET /v2/platform/openapi.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )?;
-    let mut response = Vec::new();
+struct RawHttpResponse {
+    status_code: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    will_close: bool,
+}
+
+fn validate_canonical_nonzero_uuid(value: &str, label: &str) -> Result<String> {
+    let trimmed = value.trim();
+    let parsed = uuid::Uuid::parse_str(trimmed).with_context(|| format!("invalid {label}"))?;
+    if parsed.is_nil() || parsed.to_string() != trimmed {
+        bail!("{label} must be a canonical nonzero UUID");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn format_http_host_header(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+fn parse_header_lines(headers_raw: &str) -> Vec<(String, String)> {
+    headers_raw
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), value.trim().to_string()))
+        })
+        .collect()
+}
+
+fn optional_single_header<'a>(headers: &'a [(String, String)], name: &str) -> Result<Option<&'a str>> {
+    let values: Vec<&str> = headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+        .collect();
+    match values.as_slice() {
+        [] => Ok(None),
+        [single] if !single.is_empty() => Ok(Some(*single)),
+        _ => bail!("API header {name} is missing, empty, or ambiguous"),
+    }
+}
+
+fn require_single_api_instance_from_headers(headers: &[(String, String)]) -> Result<String> {
+    let Some(value) = optional_single_header(headers, "x-fullmag-api-instance")? else {
+        bail!("API instance identity missing or ambiguous");
+    };
+    validate_canonical_nonzero_uuid(value, "API instance identity")
+}
+
+fn read_http_response_bounded(
+    reader: &mut BufReader<&mut TcpStream>,
+    deadline: Instant,
+    max_body_bytes: usize,
+) -> Result<RawHttpResponse> {
+    let mut header_buf = Vec::new();
+    let mut line = Vec::new();
     loop {
-        stream.set_read_timeout(Some(remaining(deadline)?))?;
-        let mut bytes = [0u8; 8192];
-        let count = stream.read(&mut bytes)?;
-        if count == 0 {
+        reader.get_mut().set_read_timeout(Some(remaining(deadline)?))?;
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            bail!("API connection closed while reading HTTP headers");
+        }
+        header_buf.extend_from_slice(&line);
+        if header_buf.len() > MAX_API_HEADER_BYTES {
+            bail!("API HTTP response headers exceed budget");
+        }
+        if header_buf.ends_with(b"\r\n\r\n") || header_buf.ends_with(b"\n\n") {
             break;
         }
-        response.extend_from_slice(&bytes[..count]);
-        if response.len() > 4 * 1024 * 1024 {
+    }
+    let headers_raw = std::str::from_utf8(&header_buf).context("API HTTP headers are not UTF-8")?;
+    let first_line = headers_raw
+        .lines()
+        .next()
+        .context("API HTTP status line missing")?;
+    let mut parts = first_line.split_whitespace();
+    let version = parts.next().context("API HTTP version missing")?;
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        bail!("API returned unsupported HTTP version '{version}'");
+    }
+    let status_code = parts
+        .next()
+        .context("API HTTP status code missing")?
+        .parse::<u16>()
+        .context("API HTTP status code is invalid")?;
+    let headers = parse_header_lines(headers_raw);
+
+    let connection_tokens: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(',').map(|t| t.trim().to_ascii_lowercase()))
+        .collect();
+    let mut will_close = if version == "HTTP/1.0" {
+        !connection_tokens.iter().any(|token| token == "keep-alive")
+    } else {
+        connection_tokens.iter().any(|token| token == "close")
+    };
+
+    let is_chunked = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        .any(|(_, v)| {
+            v.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        });
+
+    let mut body = Vec::new();
+    if is_chunked {
+        loop {
+            reader.get_mut().set_read_timeout(Some(remaining(deadline)?))?;
+            let mut size_line = String::new();
+            if reader.read_line(&mut size_line)? == 0 {
+                bail!("API chunked response truncated before chunk size");
+            }
+            let size_hex = size_line
+                .split(';')
+                .next()
+                .context("API chunk size missing")?
+                .trim();
+            let chunk_size =
+                usize::from_str_radix(size_hex, 16).context("API chunk size is invalid")?;
+            if chunk_size == 0 {
+                loop {
+                    reader.get_mut().set_read_timeout(Some(remaining(deadline)?))?;
+                    let mut trailer = String::new();
+                    let n = reader.read_line(&mut trailer)?;
+                    if n == 0 || trailer == "\r\n" || trailer == "\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            if body
+                .len()
+                .checked_add(chunk_size)
+                .is_none_or(|total| total > max_body_bytes)
+            {
+                bail!("API identity response exceeds budget");
+            }
+            let start = body.len();
+            body.resize(start + chunk_size, 0);
+            reader.get_mut().set_read_timeout(Some(remaining(deadline)?))?;
+            reader.read_exact(&mut body[start..])?;
+            let mut crlf = [0u8; 2];
+            reader.get_mut().set_read_timeout(Some(remaining(deadline)?))?;
+            reader.read_exact(&mut crlf)?;
+            if &crlf != b"\r\n" {
+                bail!("API chunked response missing CRLF terminator");
+            }
+        }
+    } else if let Some(len_str) = optional_single_header(&headers, "content-length")? {
+        let content_len = len_str
+            .parse::<usize>()
+            .context("API Content-Length is invalid")?;
+        if content_len > max_body_bytes {
             bail!("API identity response exceeds budget");
         }
+        body.resize(content_len, 0);
+        let mut offset = 0;
+        while offset < content_len {
+            reader.get_mut().set_read_timeout(Some(remaining(deadline)?))?;
+            let count = reader.read(&mut body[offset..])?;
+            if count == 0 {
+                bail!("API connection closed before full Content-Length body was read");
+            }
+            offset += count;
+        }
+    } else {
+        will_close = true;
+        loop {
+            reader.get_mut().set_read_timeout(Some(remaining(deadline)?))?;
+            let mut bytes = [0u8; 8192];
+            let count = reader.read(&mut bytes)?;
+            if count == 0 {
+                break;
+            }
+            body.extend_from_slice(&bytes[..count]);
+            if body.len() > max_body_bytes {
+                bail!("API identity response exceeds budget");
+            }
+        }
     }
-    let response = std::str::from_utf8(&response)?;
-    let (headers, body) = response
-        .split_once("\r\n\r\n")
-        .context("API identity response missing headers")?;
-    if !(headers.starts_with("HTTP/1.1 200 ") || headers.starts_with("HTTP/1.0 200 "))
-        || !headers.lines().any(|line| {
-            line.trim()
-                .eq_ignore_ascii_case("x-api-contract-version: 1.0.0")
-        })
-    {
+
+    Ok(RawHttpResponse {
+        status_code,
+        headers,
+        body,
+        will_close,
+    })
+}
+
+fn validate_openapi_response(
+    status_code: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    expected_instance: Option<&str>,
+) -> Result<(serde_json::Value, String)> {
+    if (300..400).contains(&status_code) {
+        bail!("API redirect is not allowed before service attach");
+    }
+    if status_code != 200 {
+        bail!("API OpenAPI endpoint returned HTTP {status_code} before service attach");
+    }
+    if body.len() > MAX_API_OPENAPI_BODY_BYTES {
+        bail!("API identity response exceeds budget");
+    }
+    if optional_single_header(headers, "x-api-contract-version")? != Some("1.0.0") {
         bail!("API contract version mismatch before service attach");
     }
-    let document: serde_json::Value = serde_json::from_str(body)?;
-    let instance = require_api_instance_header(headers)?;
+    let instance = require_single_api_instance_from_headers(headers)?;
+    if let Some(expected) = expected_instance {
+        if instance != expected {
+            bail!("API instance identity differs from expected launcher pin");
+        }
+    }
+    let document: serde_json::Value =
+        serde_json::from_slice(body).context("parse API OpenAPI document")?;
     Ok((document, instance))
 }
 
-fn require_api_instance_header(headers: &str) -> Result<String> {
-    let values: Vec<_> = headers
-        .lines()
-        .filter_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("x-fullmag-api-instance")
-                .then(|| value.trim())
-        })
-        .collect();
-    let [value] = values.as_slice() else {
-        bail!("API instance identity missing or ambiguous");
-    };
-    let parsed = uuid::Uuid::parse_str(value).context("invalid API instance identity")?;
-    if parsed.is_nil() || parsed.to_string() != *value {
-        bail!("API instance identity must be a canonical nonzero UUID");
+fn resolve_http_socket_addrs(
+    host: &str,
+    port: u16,
+    require_loopback: bool,
+) -> Result<Vec<SocketAddr>> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if require_loopback && !ip.is_loopback() {
+            bail!("refusing to transmit bearer token to non-loopback address '{ip}'");
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    Ok((*value).to_owned())
+    let mut addrs: Vec<SocketAddr> = (trimmed, port)
+        .to_socket_addrs()
+        .with_context(|| format!("failed to resolve API host '{trimmed}'"))?
+        .collect();
+    if require_loopback {
+        addrs.retain(|addr| addr.ip().is_loopback());
+        if addrs.is_empty() {
+            bail!("API host '{trimmed}' did not resolve to a loopback address");
+        }
+    }
+    // Deduplicate while preferring IPv4 first and retaining IPv6 fallback addresses
+    // so `localhost` works against both 127.0.0.1 and IPv6-only [::1] listeners.
+    let mut ordered = Vec::with_capacity(addrs.len() + 2);
+    for addr in addrs.iter().copied().filter(|addr| addr.is_ipv4()) {
+        if !ordered.contains(&addr) {
+            ordered.push(addr);
+        }
+    }
+    for addr in addrs.into_iter().filter(|addr| addr.is_ipv6()) {
+        if !ordered.contains(&addr) {
+            ordered.push(addr);
+        }
+    }
+    if ordered.is_empty() {
+        bail!("no socket address resolved for API host '{trimmed}'");
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        for fallback in [
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
+        ] {
+            if !ordered.contains(&fallback) {
+                ordered.push(fallback);
+            }
+        }
+    }
+    Ok(ordered)
+}
+
+fn connect_http_socket(
+    host: &str,
+    port: u16,
+    require_loopback: bool,
+    deadline: Instant,
+) -> Result<TcpStream> {
+    let addrs = resolve_http_socket_addrs(host, port, require_loopback)?;
+    let total = addrs.len();
+    let mut last_error: Option<anyhow::Error> = None;
+    for (index, addr) in addrs.into_iter().enumerate() {
+        let rem = remaining(deadline)?;
+        let attempts_left = (total - index) as u32;
+        let attempt_timeout = if attempts_left > 1 {
+            (rem / attempts_left).max(Duration::from_millis(250)).min(rem)
+        } else {
+            rem
+        };
+        match TcpStream::connect_timeout(&addr, attempt_timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                last_error = Some(
+                    anyhow::Error::new(error)
+                        .context(format!("failed to connect to API socket {addr}")),
+                );
+            }
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| anyhow::anyhow!("no socket address resolved for API host '{host}'")))
+}
+
+/// Fetch and validate `/v2/platform/openapi.json` using the verified endpoint,
+/// transport, expected instance, and authentication settings.
+pub fn read_api_document_for_target(
+    target: &ApiConnectionTarget,
+) -> Result<(serde_json::Value, String)> {
+    let scheme = target.scheme.trim().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        bail!("unsupported API target scheme '{}'", target.scheme);
+    }
+    let host = target.host.trim();
+    if host.is_empty() || host.contains(['\r', '\n']) {
+        bail!("invalid API target host");
+    }
+    if target.port == 0 {
+        bail!("API target port must be nonzero");
+    }
+    let bearer_token = match target.bearer_token.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+                bail!("API bearer token is empty or contains invalid header characters");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let expected_instance = match target.expected_instance_id.as_deref() {
+        Some(raw) => Some(validate_canonical_nonzero_uuid(
+            raw,
+            "expected API instance identity",
+        )?),
+        None => None,
+    };
+
+    if scheme == "http" && bearer_token.is_some() && !is_loopback_host(host) {
+        bail!(
+            "refusing to transmit bearer token over insecure http:// to non-loopback host '{host}'; use https://"
+        );
+    }
+
+    if scheme == "https" {
+        let Some(transport) = target.https_transport.as_ref() else {
+            bail!(
+                "HTTPS API target {} requires a verified TLS transport",
+                target.base_url()
+            );
+        };
+        let response = transport.get_openapi(target)?;
+        return validate_openapi_response(
+            response.status_code,
+            &response.headers,
+            &response.body,
+            expected_instance.as_deref(),
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let host_header = format_http_host_header(host, target.port);
+
+    if let Some(token) = bearer_token {
+        let Some(expected) = expected_instance.as_deref() else {
+            bail!(
+                "refusing to transmit bearer token over loopback http:// without a trusted expected API instance ID"
+            );
+        };
+        let mut stream = connect_http_socket(host, target.port, true, deadline)?;
+
+        // 1. Confirm expected API instance via unauthenticated /healthz on a
+        //    keep-alive TCP socket before transmitting Authorization: Bearer.
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        let health_req = format!(
+            "GET /healthz HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n"
+        );
+        stream.write_all(health_req.as_bytes())?;
+        let mut reader = BufReader::new(&mut stream);
+        let health_resp =
+            read_http_response_bounded(&mut reader, deadline, MAX_API_HEALTH_BODY_BYTES)?;
+        if (300..400).contains(&health_resp.status_code) {
+            bail!("API /healthz redirect is not allowed");
+        }
+        if health_resp.status_code != 200 {
+            bail!(
+                "API /healthz identity probe returned HTTP {}",
+                health_resp.status_code
+            );
+        }
+        let health_doc: serde_json::Value = serde_json::from_slice(&health_resp.body)
+            .context("parse API /healthz identity document")?;
+        if health_doc.get("status").and_then(serde_json::Value::as_str) != Some("ok")
+            || health_doc.get("service").and_then(serde_json::Value::as_str) != Some("fullmag-api")
+        {
+            bail!("API /healthz did not confirm fullmag-api identity");
+        }
+        if let Some(contract) =
+            optional_single_header(&health_resp.headers, "x-api-contract-version")?
+        {
+            if contract != "1.0.0" {
+                bail!("API /healthz contract version mismatch");
+            }
+        }
+        let health_instance = require_single_api_instance_from_headers(&health_resp.headers)?;
+        if health_instance != expected {
+            bail!("API /healthz x-fullmag-api-instance differs from expected launcher instance");
+        }
+        if health_resp.will_close {
+            bail!("API /healthz closed keep-alive connection before OpenAPI probe");
+        }
+
+        // 2. Send authenticated OpenAPI request on THAT EXACT SAME live socket.
+        reader
+            .get_mut()
+            .set_write_timeout(Some(remaining(deadline)?))?;
+        let openapi_req = format!(
+            "GET /v2/platform/openapi.json HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nAuthorization: Bearer {token}\r\nx-fullmag-api-instance: {expected}\r\nConnection: close\r\n\r\n"
+        );
+        reader.get_mut().write_all(openapi_req.as_bytes())?;
+        let openapi_resp =
+            read_http_response_bounded(&mut reader, deadline, MAX_API_OPENAPI_BODY_BYTES)?;
+        return validate_openapi_response(
+            openapi_resp.status_code,
+            &openapi_resp.headers,
+            &openapi_resp.body,
+            Some(expected),
+        );
+    }
+
+    let mut stream = connect_http_socket(host, target.port, false, deadline)?;
+    stream.set_write_timeout(Some(remaining(deadline)?))?;
+    let instance_line = match expected_instance.as_deref() {
+        Some(expected) => format!("x-fullmag-api-instance: {expected}\r\n"),
+        None => String::new(),
+    };
+    let request = format!(
+        "GET /v2/platform/openapi.json HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\n{instance_line}Connection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut reader = BufReader::new(&mut stream);
+    let response = read_http_response_bounded(&mut reader, deadline, MAX_API_OPENAPI_BODY_BYTES)?;
+    validate_openapi_response(
+        response.status_code,
+        &response.headers,
+        &response.body,
+        expected_instance.as_deref(),
+    )
+}
+
+fn read_api_document(port: u16) -> Result<(serde_json::Value, String)> {
+    read_api_document_for_target(&ApiConnectionTarget::loopback_http(port))
+}
+
+#[cfg(test)]
+fn require_api_instance_header(headers: &str) -> Result<String> {
+    let parsed = parse_header_lines(headers);
+    if parsed.is_empty() {
+        // Allow unit tests passing header lines without a status line.
+        let synthetic = format!("HTTP/1.1 200 OK\r\n{headers}");
+        return require_single_api_instance_from_headers(&parse_header_lines(&synthetic));
+    }
+    require_single_api_instance_from_headers(&parsed)
 }
 
 pub fn verify_api_identity(port: u16) -> Result<String> {
-    let (document, instance) = read_api_document(port)?;
+    verify_api_identity_for_target(&ApiConnectionTarget::loopback_http(port))
+}
+
+pub fn verify_api_identity_for_target(target: &ApiConnectionTarget) -> Result<String> {
+    let (document, instance) = read_api_document_for_target(target)?;
     let local = fullmag_build_info::identity();
     require_api_identity(&document, local.git_commit, local.source_snapshot_sha256)?;
     Ok(instance)
 }
 
+/// Returns `true` when an error from `verify_api_identity_for_target` represents
+/// a persistent authentication, identity, contract, or build-mismatch failure
+/// that should be surfaced directly to the user instead of being silently
+/// ignored while waiting for a child process to finish starting up.
+pub fn is_persistent_api_auth_or_identity_error(error: &anyhow::Error) -> bool {
+    let lower = format!("{error:#}").to_ascii_lowercase();
+    lower.contains("returned http 401")
+        || lower.contains("returned http 403")
+        || lower.contains("differs from expected")
+        || lower.contains("refusing to transmit bearer token")
+        || lower.contains("contract version mismatch")
+        || lower.contains("source/contract mismatch")
+        || lower.contains("did not confirm fullmag-api identity")
+        || lower.contains("redirect is not allowed")
+        || lower.contains("build identity")
+        || lower.contains("git commit")
+        || lower.contains("source snapshot")
+        || lower.contains("missing x-fullmag-api-instance")
+        || lower.contains("invalid x-fullmag-api-instance")
+}
+
+pub(crate) fn verify_api_identity_for_authoring_target(
+    target: &ApiConnectionTarget,
+) -> Result<String> {
+    let (document, instance) = read_api_document_for_target(target)?;
+    let local = fullmag_build_info::identity();
+    require_api_identity_for_authoring(
+        &document,
+        local.git_commit,
+        local.source_snapshot_sha256,
+        true,
+    )?;
+    Ok(instance)
+}
+
 pub(crate) fn verify_api_store(port: u16, expected: &Path) -> Result<String> {
-    verify_api_store_for_build(
-        port,
+    verify_api_store_for_target(&ApiConnectionTarget::loopback_http(port), expected)
+}
+
+pub(crate) fn verify_api_store_for_target(
+    target: &ApiConnectionTarget,
+    expected: &Path,
+) -> Result<String> {
+    verify_api_store_for_target_and_build(
+        target,
         expected,
         &crate::development_cold_idle::PinnedApiBuildIdentity::compiled()?,
     )
@@ -471,7 +1058,19 @@ pub(crate) fn verify_api_store_for_build(
     expected: &Path,
     expected_build: &crate::development_cold_idle::PinnedApiBuildIdentity,
 ) -> Result<String> {
-    let (document, instance) = read_api_document(port)?;
+    verify_api_store_for_target_and_build(
+        &ApiConnectionTarget::loopback_http(port),
+        expected,
+        expected_build,
+    )
+}
+
+pub(crate) fn verify_api_store_for_target_and_build(
+    target: &ApiConnectionTarget,
+    expected: &Path,
+    expected_build: &crate::development_cold_idle::PinnedApiBuildIdentity,
+) -> Result<String> {
+    let (document, instance) = read_api_document_for_target(target)?;
     require_api_identity(
         &document,
         expected_build.git_commit(),
@@ -495,12 +1094,27 @@ fn require_api_store_binding(document: &serde_json::Value, expected: &Path) -> R
 }
 
 fn require_api_identity(document: &serde_json::Value, commit: &str, snapshot: &str) -> Result<()> {
+    require_api_identity_for_authoring(document, commit, snapshot, false)
+}
+
+fn require_api_identity_for_authoring(
+    document: &serde_json::Value,
+    commit: &str,
+    snapshot: &str,
+    allow_unknown_snapshot: bool,
+) -> Result<()> {
+    let remote_snapshot = document["x-fullmag-build-identity"]["source_snapshot_sha256"].as_str();
+    let snapshot_ok = if snapshot == "unknown" {
+        allow_unknown_snapshot && remote_snapshot == Some("unknown")
+    } else {
+        snapshot.len() == 64
+            && snapshot.bytes().all(|b| b.is_ascii_hexdigit())
+            && remote_snapshot == Some(snapshot)
+    };
     if commit.len() != 40
         || !commit.bytes().all(|b| b.is_ascii_hexdigit())
-        || snapshot.len() != 64
-        || !snapshot.bytes().all(|b| b.is_ascii_hexdigit())
         || document["x-fullmag-build-identity"]["git_commit"].as_str() != Some(commit)
-        || document["x-fullmag-build-identity"]["source_snapshot_sha256"].as_str() != Some(snapshot)
+        || !snapshot_ok
         || !document["paths"]
             .as_object()
             .is_some_and(|paths| paths.contains_key("/v2/sessions/current/model/scene"))
@@ -1588,5 +2202,332 @@ mod tests {
             validate_drain_response(br#"{"status":"draining"}"#, "fresh", &expected, &config)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn read_api_document_for_target_verifies_protected_loopback_on_single_keepalive_socket() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+        use std::thread;
+
+        let expected_instance = "11111111-2222-4333-8444-555555555555";
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let connections_srv = Arc::clone(&connections);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut conn_reqs = Vec::new();
+            loop {
+                let mut buf = [0u8; 4096];
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                conn_reqs.push(req.clone());
+                let lower = req.to_ascii_lowercase();
+                if req.starts_with("GET /healthz ") {
+                    let body = r#"{"status":"ok","service":"fullmag-api"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {expected_instance}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if req.starts_with("GET /v2/platform/openapi.json ") {
+                    if !lower.contains("authorization: bearer rc-secret-token") {
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = stream.write_all(resp.as_bytes());
+                        break;
+                    }
+                    let body = r#"{"paths":{"/v2/sessions/current/model/scene":{}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {expected_instance}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                } else {
+                    break;
+                }
+            }
+            connections_srv.lock().unwrap().push(conn_reqs);
+        });
+
+        let target = ApiConnectionTarget::loopback_http(port)
+            .with_expected_instance_id(Some(expected_instance.to_string()))
+            .with_bearer_token(Some("rc-secret-token".to_string()));
+        let (doc, observed_instance) = read_api_document_for_target(&target)
+            .expect("protected loopback target with expected instance must succeed");
+        server.join().unwrap();
+
+        assert_eq!(observed_instance, expected_instance);
+        assert!(doc["paths"]["/v2/sessions/current/model/scene"].is_object());
+        let recorded = connections.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "must use a single TCP connection");
+        assert_eq!(recorded[0].len(), 2, "must send /healthz then OpenAPI on the same socket");
+        assert!(recorded[0][0].starts_with("GET /healthz "));
+        assert!(
+            !recorded[0][0].to_ascii_lowercase().contains("authorization:"),
+            "/healthz must be unauthenticated: {}",
+            recorded[0][0]
+        );
+        assert!(recorded[0][1].starts_with("GET /v2/platform/openapi.json "));
+        assert!(recorded[0][1]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer rc-secret-token"));
+        assert!(recorded[0][1]
+            .to_ascii_lowercase()
+            .contains(&format!("x-fullmag-api-instance: {expected_instance}")));
+
+        // Refuse without connecting when expected_instance_id is missing or host is non-loopback http.
+        let missing_expected = ApiConnectionTarget::loopback_http(port)
+            .with_bearer_token(Some("rc-secret-token".to_string()));
+        let err = read_api_document_for_target(&missing_expected)
+            .expect_err("loopback http with bearer must require expected instance");
+        assert!(err.to_string().contains("expected API instance"));
+
+        let remote_http = ApiConnectionTarget::new("http", "192.0.2.55", 8081)
+            .with_expected_instance_id(Some(expected_instance.to_string()))
+            .with_bearer_token(Some("rc-secret-token".to_string()));
+        let err = read_api_document_for_target(&remote_http)
+            .expect_err("non-loopback http with bearer must fail closed");
+        assert!(err.to_string().contains("https://"));
+
+        // Refuse without sending Bearer when /healthz instance mismatches or closes keep-alive.
+        for (label, healthz_inst, conn_hdr) in [
+            ("mismatch", "99999999-8888-4777-8666-555555555555", "keep-alive"),
+            ("close", expected_instance, "close"),
+        ] {
+            let guard_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            guard_listener.set_nonblocking(true).unwrap();
+            let guard_port = guard_listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen_srv = Arc::clone(&seen);
+            let srv = thread::spawn(move || {
+                while !stop_srv.load(Ordering::Acquire) {
+                    match guard_listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                            loop {
+                                let mut buf = [0u8; 4096];
+                                let n = match stream.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => n,
+                                };
+                                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                seen_srv.lock().unwrap().push(req);
+                                let body = r#"{"status":"ok","service":"fullmag-api"}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {healthz_inst}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                if stream.write_all(resp.as_bytes()).is_err() || conn_hdr == "close" {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let guarded = ApiConnectionTarget::loopback_http(guard_port)
+                .with_expected_instance_id(Some(expected_instance.to_string()))
+                .with_bearer_token(Some("must-not-leak".to_string()));
+            assert!(
+                read_api_document_for_target(&guarded).is_err(),
+                "{label}: probe must fail closed"
+            );
+            stop.store(true, Ordering::Release);
+            srv.join().unwrap();
+
+            let seen_reqs = seen.lock().unwrap();
+            assert_eq!(seen_reqs.len(), 1, "{label}: expected only /healthz, got {seen_reqs:?}");
+            assert!(seen_reqs[0].starts_with("GET /healthz "));
+            assert!(!seen_reqs[0].to_ascii_lowercase().contains("authorization:"));
+        }
+    }
+
+    #[test]
+    fn read_api_document_for_target_routes_https_via_tls_transport_never_plaintext_loopback() {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+        use std::thread;
+
+        let expected_instance = "22222222-3333-4444-8555-666666666666";
+        // Bind a plaintext listener on 127.0.0.1:port to prove an HTTPS target using the
+        // same port NEVER touches 127.0.0.1 over plaintext TCP!
+        let plaintext_trap = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        plaintext_trap.set_nonblocking(true).unwrap();
+        let port = plaintext_trap.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let trap_hit = Arc::new(AtomicBool::new(false));
+        let trap_hit_srv = Arc::clone(&trap_hit);
+        let trap_thread = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match plaintext_trap.accept() {
+                    Ok(_) => {
+                        trap_hit_srv.store(true, Ordering::Release);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Without a TLS transport, HTTPS must fail closed without touching 127.0.0.1.
+        let no_tls = ApiConnectionTarget::new("https", "remote.fullmag.invalid", port)
+            .with_expected_instance_id(Some(expected_instance.to_string()))
+            .with_bearer_token(Some("https-secret".to_string()));
+        let err = read_api_document_for_target(&no_tls)
+            .expect_err("HTTPS target without TLS transport must fail closed");
+        assert!(err.to_string().contains("TLS transport"));
+
+        struct MockHttpsTransport {
+            seen: Arc<Mutex<Vec<ApiConnectionTarget>>>,
+            instance: String,
+        }
+
+        impl ApiHttpsTransport for MockHttpsTransport {
+            fn get_openapi(&self, target: &ApiConnectionTarget) -> Result<ApiHttpResponse> {
+                self.seen.lock().unwrap().push(target.clone());
+                Ok(ApiHttpResponse {
+                    status_code: 200,
+                    headers: vec![
+                        ("x-api-contract-version".to_string(), "1.0.0".to_string()),
+                        ("x-fullmag-api-instance".to_string(), self.instance.clone()),
+                    ],
+                    body: br#"{"paths":{"/v2/sessions/current/model/scene":{}}}"#.to_vec(),
+                })
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let https_target = ApiConnectionTarget::new("https", "remote.fullmag.invalid", port)
+            .with_expected_instance_id(Some(expected_instance.to_string()))
+            .with_bearer_token(Some("https-secret".to_string()))
+            .with_https_transport(Arc::new(MockHttpsTransport {
+                seen: Arc::clone(&seen),
+                instance: expected_instance.to_string(),
+            }));
+        let (doc, instance) = read_api_document_for_target(&https_target)
+            .expect("HTTPS target with verified TLS transport must succeed");
+
+        stop.store(true, Ordering::Release);
+        trap_thread.join().unwrap();
+
+        assert!(
+            !trap_hit.load(Ordering::Acquire),
+            "HTTPS target MUST NEVER open a plaintext TCP connection to 127.0.0.1"
+        );
+        assert_eq!(instance, expected_instance);
+        assert!(doc["paths"]["/v2/sessions/current/model/scene"].is_object());
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].scheme, "https");
+        assert_eq!(recorded[0].host, "remote.fullmag.invalid");
+        assert_eq!(recorded[0].port, port);
+        assert_eq!(recorded[0].bearer_token.as_deref(), Some("https-secret"));
+        assert_eq!(recorded[0].expected_instance_id.as_deref(), Some(expected_instance));
+    }
+
+    #[test]
+    fn resolve_http_socket_addrs_orders_ipv4_before_ipv6_and_includes_ipv6_loopback_for_localhost() {
+        let addrs = resolve_http_socket_addrs("localhost", 8081, true)
+            .expect("localhost must resolve to loopback addresses");
+        let v4 = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8081);
+        let v6 = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 8081);
+        assert!(addrs.iter().all(|addr| addr.ip().is_loopback()));
+        let v4_pos = addrs.iter().position(|addr| *addr == v4).expect("127.0.0.1 present");
+        let v6_pos = addrs.iter().position(|addr| *addr == v6).expect("[::1] present");
+        assert!(v4_pos < v6_pos, "IPv4 loopback must be ordered before IPv6 loopback: {addrs:?}");
+
+        let explicit_v6 = resolve_http_socket_addrs("[::1]", 8081, true)
+            .expect("explicit [::1] must resolve");
+        assert_eq!(explicit_v6, vec![v6]);
+    }
+
+    #[test]
+    fn read_api_document_for_target_connects_localhost_to_ipv6_only_listener() {
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+        use std::thread;
+
+        let listener = match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => return,
+            Err(error) => panic!("failed to bind IPv6 loopback listener: {error}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        let expected_instance = "dddddddd-1111-4222-8333-eeeeeeeeeeee";
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requests_srv = Arc::clone(&requests);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept IPv6 localhost connection");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            loop {
+                let mut buf = [0u8; 4096];
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                requests_srv.lock().unwrap().push(req.clone());
+                let (status, body, conn) = if req.starts_with("GET /healthz ") {
+                    ("200 OK", r#"{"status":"ok","service":"fullmag-api"}"#, "keep-alive")
+                } else if req.starts_with("GET /v2/platform/openapi.json ") {
+                    ("200 OK", r#"{"paths":{"/v2/sessions/current/model/scene":{}}}"#, "close")
+                } else {
+                    ("404 Not Found", "{}", "close")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {expected_instance}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(resp.as_bytes()).is_err() || conn == "close" {
+                    break;
+                }
+            }
+        });
+
+        let target = ApiConnectionTarget::new("http", "localhost", port)
+            .with_expected_instance_id(Some(expected_instance.to_string()))
+            .with_bearer_token(Some("ipv6-localhost-secret".to_string()));
+        let (doc, instance) = read_api_document_for_target(&target)
+            .expect("http://localhost must fall back to IPv6 [::1] listener");
+        server.join().unwrap();
+
+        assert_eq!(instance, expected_instance);
+        assert!(doc["paths"]["/v2/sessions/current/model/scene"].is_object());
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "must reuse single IPv6 keep-alive socket: {recorded:?}");
+        assert!(recorded[0].starts_with("GET /healthz "));
+        assert!(!recorded[0].to_ascii_lowercase().contains("authorization:"));
+        assert!(recorded[1].starts_with("GET /v2/platform/openapi.json "));
+        assert!(recorded[1]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer ipv6-localhost-secret"));
     }
 }
