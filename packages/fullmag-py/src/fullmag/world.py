@@ -1925,37 +1925,6 @@ class MagnetHandle:
         )
         return self
 
-
-class MagnetMaterialFieldsProxy:
-    """Authoring proxy for ``magnet.material_fields.add(...)``."""
-
-    def __init__(self, owner: MagnetHandle) -> None:
-        self._owner = owner
-
-    def add(
-        self,
-        field_spec: VoronoiParameterField | MaterialParameterAssignment,
-    ) -> MagnetHandle:
-        self._owner._assert_active_context()
-        if isinstance(field_spec, VoronoiParameterField):
-            if self._owner._voronoi_fields:
-                raise ValueError(
-                    f"Magnet '{self._owner._name}' already has a voronoi_granular field"
-                )
-            self._owner._voronoi_fields.append(field_spec)
-            return self._owner
-        if isinstance(field_spec, MaterialParameterAssignment):
-            self._owner._material_parameter_assignments.append(field_spec)
-            return self._owner
-        raise TypeError(
-            "magnet.material_fields.add(...) expects a VoronoiParameterField "
-            "or MaterialParameterAssignment"
-        )
-
-    def all(self) -> tuple[VoronoiParameterField | MaterialParameterAssignment, ...]:
-        self._owner._assert_active_context()
-        return tuple([*self._owner._voronoi_fields, *self._owner._material_parameter_assignments])
-
     def surface(self, selector: str) -> CouplingEndpoint:
         self._assert_active_context()
         return CouplingEndpoint.surface(self._name, selector)
@@ -2182,6 +2151,37 @@ class MagnetMaterialFieldsProxy:
             format=format,
             dataset=dataset,
         )
+
+
+class MagnetMaterialFieldsProxy:
+    """Authoring proxy for ``magnet.material_fields.add(...)``."""
+
+    def __init__(self, owner: MagnetHandle) -> None:
+        self._owner = owner
+
+    def add(
+        self,
+        field_spec: VoronoiParameterField | MaterialParameterAssignment,
+    ) -> MagnetHandle:
+        self._owner._assert_active_context()
+        if isinstance(field_spec, VoronoiParameterField):
+            if self._owner._voronoi_fields:
+                raise ValueError(
+                    f"Magnet '{self._owner._name}' already has a voronoi_granular field"
+                )
+            self._owner._voronoi_fields.append(field_spec)
+            return self._owner
+        if isinstance(field_spec, MaterialParameterAssignment):
+            self._owner._material_parameter_assignments.append(field_spec)
+            return self._owner
+        raise TypeError(
+            "magnet.material_fields.add(...) expects a VoronoiParameterField "
+            "or MaterialParameterAssignment"
+        )
+
+    def all(self) -> tuple[VoronoiParameterField | MaterialParameterAssignment, ...]:
+        self._owner._assert_active_context()
+        return tuple([*self._owner._voronoi_fields, *self._owner._material_parameter_assignments])
 
 
 class MagnetizationHandle:

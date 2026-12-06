@@ -2025,6 +2025,7 @@ mod tests {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         });
 
         let stage_asset = fullmag_runner::StageFemMeshAsset::build_from_backend_plan(&plan)

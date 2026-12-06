@@ -4014,31 +4014,18 @@ fn execute_settle_step_at_field(
                     problem,
                     backend_plan,
                 )?;
-            let mut executed = if let Some(vt) = terminal_vortex {
-                fem::relax::execute_fem_relax_with_context_in_mode_and_vortex(
-                    engine_kind,
-                    &mutated_fem,
-                    &stage_context,
-                    until_seconds,
-                    &[],
-                    Some(live),
-                    None,
-                    Some(&physics_execution_context),
-                    fullmag_ir::ExecutionMode::Strict,
-                    Some(vt),
-                )?
-            } else {
-                fem::relax::execute_fem_relax_with_context(
-                    engine_kind,
-                    &mutated_fem,
-                    &stage_context,
-                    until_seconds,
-                    &[],
-                    Some(live),
-                    None,
-                    Some(&physics_execution_context),
-                )?
-            };
+            let mut executed = fem::relax::execute_fem_relax_with_context_in_mode_and_vortex(
+                engine_kind,
+                &mutated_fem,
+                &stage_context,
+                until_seconds,
+                &[],
+                Some(live),
+                None,
+                Some(&physics_execution_context),
+                fullmag_ir::ExecutionMode::Strict,
+                terminal_vortex,
+            )?;
             crate::attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             crate::attach_fem_crossover_decision_to_executed_run(
                 &mut executed,

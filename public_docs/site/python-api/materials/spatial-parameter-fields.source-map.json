@@ -398,6 +398,16 @@
         "problem_ir": "`material_parameter_fields[].value.unit`"
       },
       {
+        "python": "MaterialParameterField.sampled.values",
+        "type": "Sequence[float] | None",
+        "default": "None",
+        "si_unit": "parameter-dependent",
+        "validation": "optional finite flat values array whose length is a positive multiple of `component_count`",
+        "meaning": "inline sampled values attached to `material_field_assets` during lowering",
+        "backend_support": "FDM/FEM CPU/GPU when supplied inline; external asset loading rejected",
+        "problem_ir": "`material_field_assets[].values`"
+      },
+      {
         "python": "fm.fields.function.source",
         "type": "str | Callable",
         "default": "required",
