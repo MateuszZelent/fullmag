@@ -4400,6 +4400,7 @@ fn execute_native_fem(
         } else {
             None
         },
+        random_seed: backend.resolved_thermal_seed(),
         ..Default::default()
     };
     apply_energy_minimizer_provenance(&mut provenance, plan.relaxation.as_ref());

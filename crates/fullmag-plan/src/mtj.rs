@@ -834,17 +834,6 @@ pub fn validate_mtj_problem_legality(
                         ));
                     }
                 } else {
-                    if problem.temperature.unwrap_or(0.0) > 0.0 {
-                        errors.push(format!(
-                            "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel_barriers[{idx}] ('{}') thermal noise coupling requires Milestone 3",
-                            tb.id
-                        ));
-                        if forced_gpu {
-                            errors.push(format!(
-                                "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for thermal FEM broken_h1_robin without Milestone 3 support",
-                            ));
-                        }
-                    }
                     let is_explicit_euler = problem
                         .study
                         .optional_dynamics()
@@ -6228,10 +6217,72 @@ mod tests {
             err_fp32.reasons
         );
 
-        // Forced GPU + thermal noise (>0 K) must fail closed until Milestone 3.
-        let mut thermal = ir.clone();
-        thermal.temperature = Some(300.0);
-        let err_therm = plan(&thermal).expect_err("FEM GPU thermal broken_h1_robin must fail closed");
+        // Forced GPU + fixed-step Heun thermal noise (>0 K) plans legally on FEM GPU (M3.3a).
+        let mut thermal_fixed = ir.clone();
+        thermal_fixed.temperature = Some(300.0);
+        if let StudyIR::TimeEvolution {
+            dynamics:
+                DynamicsIR::Llg {
+                    integrator,
+                    fixed_timestep,
+                    adaptive_timestep,
+                    ..
+                },
+            ..
+        } = &mut thermal_fixed.study
+        {
+            *integrator = "heun".to_string();
+            *fixed_timestep = Some(5.0e-15);
+            *adaptive_timestep = None;
+        } else {
+            panic!("expected StudyIR::TimeEvolution");
+        }
+        let therm_exec = plan(&thermal_fixed).expect("FEM GPU fixed-step Heun thermal broken_h1_robin must plan");
+        let fullmag_ir::BackendPlanIR::Fem(therm_fem_plan) = therm_exec.backend_plan else {
+            panic!("expected BackendPlanIR::Fem");
+        };
+        assert_eq!(therm_fem_plan.temperature, Some(300.0));
+        assert_eq!(
+            therm_fem_plan.thermal_seed_config,
+            Some(fullmag_ir::ThermalSeedConfig {
+                policy: fullmag_ir::SeedPolicy::SystemEntropy,
+                seed: None,
+            })
+        );
+
+        // Forced GPU + adaptive rk45 thermal noise must fail closed without silent CPU fallback.
+        let mut thermal_adaptive = ir.clone();
+        thermal_adaptive.temperature = Some(300.0);
+        if let StudyIR::TimeEvolution {
+            dynamics:
+                DynamicsIR::Llg {
+                    integrator,
+                    fixed_timestep,
+                    adaptive_timestep,
+                    ..
+                },
+            ..
+        } = &mut thermal_adaptive.study
+        {
+            *integrator = "rk45".to_string();
+            *fixed_timestep = None;
+            *adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+                tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::Advanced,
+                atol: 1.0e-6,
+                rtol: 1.0e-4,
+                dt_initial: Some(1.0e-15),
+                dt_min: 1.0e-16,
+                dt_max: Some(1.0e-14),
+                safety: 0.9,
+                growth_limit: 2.0,
+                shrink_limit: 0.2,
+                max_spin_rotation: None,
+                norm_tolerance: None,
+            });
+        } else {
+            panic!("expected StudyIR::TimeEvolution");
+        }
+        let err_therm = plan(&thermal_adaptive).expect_err("FEM GPU adaptive thermal broken_h1_robin must fail closed");
         assert!(
             err_therm
                 .reasons

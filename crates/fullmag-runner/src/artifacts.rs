@@ -1111,17 +1111,13 @@ fn thermal_execution_provenance(
     steps: &[StepStats],
     provenance: &crate::types::ExecutionProvenance,
 ) -> Option<serde_json::Value> {
-    let (seed, is_fdm) = match &plan.backend_plan {
-        BackendPlanIR::Fem(fem) => (fem.thermal_seed_config.as_ref()?, false),
-        BackendPlanIR::Fdm(fdm) => (fdm.thermal_seed_config.as_ref()?, true),
+    let seed = match &plan.backend_plan {
+        BackendPlanIR::Fem(fem) => fem.thermal_seed_config.as_ref()?,
+        BackendPlanIR::Fdm(fdm) => fdm.thermal_seed_config.as_ref()?,
         _ => return None,
     };
-    let resolved_seed = if is_fdm {
-        provenance.random_seed.or(seed.seed)
-    } else {
-        seed.seed
-    };
-    let resolved_policy = if is_fdm && resolved_seed.is_some() {
+    let resolved_seed = provenance.random_seed.or(seed.seed);
+    let resolved_policy = if resolved_seed.is_some() {
         fullmag_ir::SeedPolicy::Fixed
     } else {
         seed.policy
@@ -15230,5 +15226,26 @@ mod tests {
             .expect("bilayer YIG/GGG FEM frequency response semantics must not reject NM solid markers")
             .expect("P1 coupled magnetic+solid frequency response should report equilibrium semantics");
         assert_eq!(semantics.active_node_mask, vec![true, true, true, true, false]);
+    }
+
+    #[test]
+    fn thermal_execution_provenance_records_fem_system_entropy_resolved_seed() {
+        let mut exec_plan = test_fem_execution_plan();
+        if let BackendPlanIR::Fem(fem_plan) = &mut exec_plan.backend_plan {
+            fem_plan.temperature = Some(300.0);
+            fem_plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                policy: fullmag_ir::SeedPolicy::SystemEntropy,
+                seed: None,
+            });
+        } else {
+            panic!("expected FEM plan");
+        }
+        let mut prov = crate::types::ExecutionProvenance::default();
+        prov.random_seed = Some(777);
+        let value = thermal_execution_provenance(&exec_plan, &[], &prov)
+            .expect("FEM thermal provenance must be materialized");
+        assert_eq!(value["requested_seed_policy"], "system_entropy");
+        assert_eq!(value["resolved_seed_policy"], "fixed");
+        assert_eq!(value["resolved_seed"], 777);
     }
 }

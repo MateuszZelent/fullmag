@@ -8,6 +8,7 @@
 #include "cpu/mfem/interactions/thermal_brown_sampler.hpp"
 
 #include "context.hpp"
+#include "core/fem_material_runtime.hpp"
 #include "cpu/mfem/interactions/thermal_brown_sigma.hpp"
 #include "fem_common.hpp"
 
@@ -122,10 +123,26 @@ void refresh_thermal_brown_field(Context &ctx)
         return;
     }
 
+    std::vector<double> ms_weighted_mass;
+    bool use_ms_weighted_mass = false;
+    if (ctx.material_fields.runtime.has_value()) {
+        ms_weighted_mass = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        use_ms_weighted_mass =
+            ms_weighted_mass.size() == static_cast<size_t>(ctx.mesh.n_nodes);
+    } else if (!ctx.material_fields.Ms_element_field.empty()) {
+        std::string mass_error;
+        if (compute_ms_weighted_nodal_mass(ctx, ms_weighted_mass, mass_error) &&
+            ms_weighted_mass.size() == static_cast<size_t>(ctx.mesh.n_nodes)) {
+            use_ms_weighted_mass = true;
+        }
+    }
+
     const bool has_per_node_volume = !ctx.mesh.node_volumes.empty();
     const double average_volume =
-        has_per_node_volume ? 0.0 : average_magnetic_node_volume(ctx);
-    if (!has_per_node_volume && !(average_volume > 0.0)) {
+        (use_ms_weighted_mass || has_per_node_volume)
+            ? 0.0
+            : average_magnetic_node_volume(ctx);
+    if (!use_ms_weighted_mass && !has_per_node_volume && !(average_volume > 0.0)) {
         ctx.thermal_brown.sigma = 0.0;
         std::fill(ctx.thermal_brown.h_xyz.begin(), ctx.thermal_brown.h_xyz.end(), 0.0);
         ctx.thermal_brown.last_refresh_time = ctx.state.current_time;
@@ -181,19 +198,30 @@ void refresh_thermal_brown_field(Context &ctx)
             ctx.material_fields.alpha_field,
             node,
             ctx.material_fields.material.damping);
-        const double saturation_magnetisation = scalar_field_value(
-            ctx.material_fields.Ms_field,
-            node,
-            ctx.material_fields.material.saturation_magnetisation);
-        const double volume =
-            has_per_node_volume ? ctx.mesh.node_volumes[node] : average_volume;
-        const double sigma = thermal_brown_sigma(
-            ctx.thermal_brown.temperature,
-            damping,
-            ctx.material_fields.material.gyromagnetic_ratio,
-            saturation_magnetisation,
-            volume,
-            ctx.adaptive_dt.current_dt);
+        double sigma = 0.0;
+        if (use_ms_weighted_mass) {
+            sigma = thermal_brown_sigma(
+                ctx.thermal_brown.temperature,
+                damping,
+                ctx.material_fields.material.gyromagnetic_ratio,
+                1.0,
+                ms_weighted_mass[node],
+                ctx.adaptive_dt.current_dt);
+        } else {
+            const double saturation_magnetisation = scalar_field_value(
+                ctx.material_fields.Ms_field,
+                node,
+                ctx.material_fields.material.saturation_magnetisation);
+            const double volume =
+                has_per_node_volume ? ctx.mesh.node_volumes[node] : average_volume;
+            sigma = thermal_brown_sigma(
+                ctx.thermal_brown.temperature,
+                damping,
+                ctx.material_fields.material.gyromagnetic_ratio,
+                saturation_magnetisation,
+                volume,
+                ctx.adaptive_dt.current_dt);
+        }
         max_sigma = std::max(max_sigma, sigma);
 
         if (sigma == 0.0) {

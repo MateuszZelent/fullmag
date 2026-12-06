@@ -3761,7 +3761,7 @@ fn fdm_cuda_region_material_fields_plan_cellwise_ms() {
 }
 
 #[test]
-fn fdm_cuda_region_material_fields_with_thermal_noise_fail_at_planning() {
+fn fdm_cuda_region_material_fields_with_thermal_noise_plan_at_planning() {
     let mut ir = ProblemIR::bootstrap_example();
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
@@ -3780,11 +3780,12 @@ fn fdm_cuda_region_material_fields_with_thermal_noise_fail_at_planning() {
     ir.object_regions.push(region);
     ir.temperature = Some(300.0);
 
-    let err = plan(&ir).expect_err("forced CUDA must reject cellwise Ms with thermal noise");
-    assert!(err
-        .reasons
-        .iter()
-        .any(|reason| reason.starts_with("fdm_cuda_heterogeneous_material_unsupported:thermal")));
+    let planned = plan(&ir).expect("forced CUDA must accept cellwise Ms with thermal noise");
+    let fullmag_ir::BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    assert!(fdm.material.ms_field.is_some());
+    assert_eq!(fdm.temperature, Some(300.0));
 }
 
 #[test]
@@ -10445,6 +10446,60 @@ fn adaptive_fdm_rejects_brown_thermal_noise_until_sde_replay_is_qualified() {
             && reason.contains("Brown thermal noise")
             && reason.contains("fixed-step Heun")
     }));
+}
+
+#[test]
+fn fem_gpu_thermal_noise_plans_fixed_heun_and_rejects_adaptive_rk45() {
+    let mut base = ProblemIR::bootstrap_example();
+    base.backend_policy.requested_backend = BackendTarget::Fem;
+    base.backend_policy.execution_precision = ExecutionPrecision::Double;
+    attach_unit_fem_domain_mesh(&mut base);
+    base.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(),
+        serde_json::json!({"device": "cuda"}),
+    );
+    base.energy_terms.push(fullmag_ir::EnergyTermIR::ThermalNoise {
+        temperature: 300.0,
+        seed: None,
+    });
+
+    let mut fixed = base.clone();
+    let StudyIR::TimeEvolution { dynamics, .. } = &mut fixed.study else {
+        panic!("FEM thermal test requires TimeEvolution");
+    };
+    let DynamicsIR::Llg {
+        integrator,
+        fixed_timestep,
+        adaptive_timestep,
+        ..
+    } = dynamics;
+    *integrator = "heun".to_string();
+    *fixed_timestep = Some(1.0e-14);
+    *adaptive_timestep = None;
+
+    let planned = plan(&fixed).expect("FEM GPU fixed-step Heun ThermalNoise must plan cleanly");
+    let BackendPlanIR::Fem(fem) = planned.backend_plan else {
+        panic!("expected FEM plan");
+    };
+    assert_eq!(fem.temperature, Some(300.0));
+    assert_eq!(
+        fem.thermal_seed_config,
+        Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::SystemEntropy,
+            seed: None,
+        })
+    );
+
+    let mut adaptive = base;
+    set_adaptive_rk45(&mut adaptive, fullmag_ir::AdaptiveToleranceModeIR::Advanced);
+    let err = plan(&adaptive).expect_err("FEM GPU adaptive rk45 ThermalNoise must fail closed");
+    assert!(
+        err.reasons
+            .iter()
+            .any(|reason| reason.contains("FEM GPU thermal noise requires a fixed timestep")),
+        "unexpected reasons: {:?}",
+        err.reasons
+    );
 }
 
 fn select_fixed_step_abm3(ir: &mut ProblemIR) {
@@ -19213,7 +19268,18 @@ fn fem_planner_elementwise_material_legality_distinguishes_a_from_ms() {
             include_a: false,
             gpu: false,
             configure: |fem| fem.temperature = Some(300.0),
-            expected: Some(("Ms_element_field", "thermal Brown interaction", "cpu")),
+            expected: None,
+        },
+        Case {
+            name: "GPU Ms thermal Brown",
+            include_ms: true,
+            include_a: false,
+            gpu: true,
+            configure: |fem| {
+                fem.use_consistent_mass = None;
+                fem.temperature = Some(300.0);
+            },
+            expected: None,
         },
         Case {
             name: "CPU Ms Zhang-Li STT",

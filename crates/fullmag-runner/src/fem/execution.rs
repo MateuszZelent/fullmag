@@ -387,6 +387,7 @@ fn execute_native_fem(
         }),
         fem_poisson_demag: fem_poisson_demag_provenance(plan, initial_stats),
         fem_bem_demag,
+        random_seed: backend.resolved_thermal_seed(),
         ..Default::default()
     };
     if backend.has_cpu_mechanics() {

@@ -1517,8 +1517,6 @@ impl FdmPlanIR {
             .is_some_and(|tier| tier != "none")
         {
             Some("boundary_correction")
-        } else if self.temperature.unwrap_or(0.0) > 0.0 {
-            Some("thermal")
         } else if self.current_density.is_some()
             || self.sot_current_density.is_some()
             || !self.spin_transport_plans.is_empty()
@@ -3519,7 +3517,7 @@ mod tests {
 
         let mut plan = cellwise_ms();
         plan.temperature = Some(300.0);
-        assert!(owner(&plan).starts_with("fdm_cuda_heterogeneous_material_unsupported:thermal"));
+        assert_eq!(plan.cuda_heterogeneous_material_error(), None);
 
         let mut plan = cellwise_ms();
         plan.sot_current_density = Some(1e10);

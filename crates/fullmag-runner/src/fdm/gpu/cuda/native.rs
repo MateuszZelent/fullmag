@@ -5862,15 +5862,13 @@ mod tests {
     }
 
     #[test]
-    fn cuda_rejects_heterogeneous_material_with_thermal_noise() {
+    fn cuda_accepts_heterogeneous_material_with_thermal_noise() {
         let mut plan = make_relaxation_precession_test_plan();
         plan.material.ms_field = Some(vec![7.5e5; plan.initial_magnetization.len()]);
+        plan.material.alpha_field = Some(vec![0.05; plan.initial_magnetization.len()]);
         plan.temperature = Some(300.0);
-        let error = ensure_cuda_heterogeneous_material_supported(&plan)
-        .expect_err("thermal noise does not yet combine with cellwise Ms on CUDA");
-        assert!(error
-            .message
-            .contains("fdm_cuda_heterogeneous_material_unsupported:thermal"));
+        ensure_cuda_heterogeneous_material_supported(&plan)
+            .expect("single-grid CUDA supports heterogeneous Ms/alpha with thermal noise");
     }
 
     #[test]
