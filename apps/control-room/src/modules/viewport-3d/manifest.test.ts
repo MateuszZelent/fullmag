@@ -355,4 +355,70 @@ describe("viewport3dManifest", () => {
     await registry.execute("viewport-3d.dynamic-camera-peel-reset", { source: "test" });
     expect(viewport3dStore.getSnapshot().widgets.dynamicCameraPeel.enabled).toBe(false);
   });
+
+  it("bridges axis-aligned 3D trim planes into 2D View and supports ribbon box-axis commands", async () => {
+    viewport3dStore.resetForTest();
+    const registry = registerViewportCommands();
+    const patches: unknown[] = [];
+    let activeModule: string | null = null;
+    const layout = {
+      setActiveViewportMainModule: (id: string) => {
+        activeModule = id;
+      },
+      setFocusedSlot: () => undefined,
+    };
+    const visualizationSync = {
+      flushNow: async () => undefined,
+      queuePatch: (patch: unknown) => {
+        patches.push(patch);
+      },
+    };
+
+    // Disabled when trim is off
+    expect(registry.isEnabled("viewport-3d.trim-open-in-2d", { source: "test" })).toBe(false);
+
+    // Enable Half X -> bridges to YZ at 0.5
+    await registry.execute("viewport-3d.trim-preset-half-x", { source: "test" });
+    expect(registry.isActive("viewport-3d.trim-preset-half-x", { source: "test" })).toBe(true);
+    expect(registry.isEnabled("viewport-3d.trim-open-in-2d", { source: "test" })).toBe(true);
+    const result = await registry.execute("viewport-3d.trim-open-in-2d", {
+      layout: layout as never,
+      source: "test",
+      visualizationSync: visualizationSync as never,
+    });
+    expect(result.status).toBe("completed");
+    expect(activeModule).toBe("field-map");
+    expect(patches).toEqual([
+      {
+        planar: {
+          crop: null,
+          default_slice: {
+            operator: { kind: "plane_sample" },
+            plane: "yz",
+            position_fraction: 0.5,
+          },
+          source: { kind: "default" },
+        },
+      },
+    ]);
+
+    // Ribbon box-axis toggle, bound update, and axis reset
+    await registry.execute("viewport-3d.trim-toggle-axis", {
+      input: { axis: "y" },
+      source: "ribbon",
+    });
+    expect(viewport3dStore.getSnapshot().widgets.trim.mode).toBe("box");
+    expect(viewport3dStore.getSnapshot().widgets.trim.boxMax[1]).toBeCloseTo(0.5, 5);
+    await registry.execute("viewport-3d.trim-set-box-bound", {
+      input: { axis: "y", bound: "min", percent: 20 },
+      source: "ribbon",
+    });
+    expect(viewport3dStore.getSnapshot().widgets.trim.boxMin[1]).toBeCloseTo(0.2, 5);
+    await registry.execute("viewport-3d.trim-reset-axis", {
+      input: { axis: "y" },
+      source: "ribbon",
+    });
+    expect(viewport3dStore.getSnapshot().widgets.trim.boxMin[1]).toBe(0);
+    expect(viewport3dStore.getSnapshot().widgets.trim.boxMax[1]).toBe(1);
+  });
 });

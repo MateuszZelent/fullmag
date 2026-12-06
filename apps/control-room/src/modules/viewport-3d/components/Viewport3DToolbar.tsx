@@ -353,7 +353,11 @@ export function Viewport3DToolbar({
               className="fm-viewport-3d-toolbar__trim-content"
               side="bottom"
             >
-              <Viewport3DTrimPopover hasSelectedObject={hasSelectedObject} />
+              <Viewport3DTrimPopover
+                hasSelectedObject={hasSelectedObject}
+                onInspectIn2D={() => onCommand("viewport-3d.trim-open-in-2d")}
+                projection={projection}
+              />
             </PopoverContent>
           </Popover>
 
