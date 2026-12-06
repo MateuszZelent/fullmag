@@ -14,8 +14,8 @@
 #include "cpu/frequency_domain/modal_shared_domain_provider_status.hpp"
 #include "cpu/frequency_domain/slepc_modal_eigen.hpp"
 #include "frequency_domain/modal_gpu_krylov.hpp"
-#if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
 #include "fem_common.hpp"
+#if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
 #include "gpu/frequency_domain/modal_augmented_pencil.hpp"
 #include "gpu/frequency_domain/modal_augmented_window.hpp"
 #endif
