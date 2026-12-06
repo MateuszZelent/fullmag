@@ -23,10 +23,20 @@ export function SamplingDiagnostics({
       ? sampling.samplePeriodS
       : sampling.everySeconds
     : null;
-  const clock = durationS && periodS
-    ? resolveHalfOpenSamplingClock(durationS, periodS)
+  const validPeriodS =
+    periodS !== null && Number.isFinite(periodS) && periodS > 0 ? periodS : null;
+  const clock = durationS && validPeriodS
+    ? resolveHalfOpenSamplingClock(durationS, validPeriodS)
     : null;
   const auto = sampling?.autoSampling ?? null;
+  const samplingFrequencyHz =
+    auto?.status === "ready"
+      ? auto.samplingFrequencyHz
+      : validPeriodS !== null
+        ? 1 / validPeriodS
+        : null;
+  const nyquistHz =
+    clock?.nyquistHz ?? (validPeriodS !== null ? 1 / (2 * validPeriodS) : null);
   const automatic = sampling?.samplingMode === "auto_sinc_cutoff";
   const isUnresolved = automatic && auto?.status === "unresolved";
   const stateClass = isUnresolved
@@ -71,11 +81,15 @@ export function SamplingDiagnostics({
         <PlanGroup title="Clock">
           <Metric
             label="t_sampling"
-            value={periodS ? formatEngineering(periodS, "s") : "not available"}
+            value={validPeriodS ? formatEngineering(validPeriodS, "s") : "not available"}
           />
           <Metric
             label="Sampling frequency"
-            value={auto?.status === "ready" ? formatEngineering(auto.samplingFrequencyHz, "Hz") : "not available"}
+            value={
+              samplingFrequencyHz !== null
+                ? formatEngineering(samplingFrequencyHz, "Hz")
+                : "not available"
+            }
           />
           <Metric label="Duration" value={durationS ? formatEngineering(durationS, "s") : "not available"} />
           <Metric label="N" value={clock ? String(clock.sampleCount) : "not available"} />
@@ -105,7 +119,7 @@ export function SamplingDiagnostics({
                 : "not available"
             }
           />
-          <Metric label="Nyquist limit" value={clock ? formatEngineering(clock.nyquistHz, "Hz") : "not available"} />
+          <Metric label="Nyquist limit" value={nyquistHz !== null ? formatEngineering(nyquistHz, "Hz") : "not available"} />
           <Metric label="df" value={clock ? formatEngineering(clock.frequencyResolutionHz, "Hz") : "not available"} />
         </PlanGroup>
       </div>

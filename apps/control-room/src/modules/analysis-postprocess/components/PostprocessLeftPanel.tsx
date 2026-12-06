@@ -9,7 +9,7 @@ import {
   Trash2,
   Waves,
 } from "lucide-react";
-import { useCallback, useContext, useRef, useState, useSyncExternalStore, type JSX } from "react";
+import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type JSX } from "react";
 
 import {
   useAnalysisContextSelector,
@@ -84,12 +84,20 @@ export function PostprocessLeftPanel({
     controller,
   );
   const listLoading = usePostprocessWorkspaceSelector((s) => s.listLoading, controller);
+  const listError = usePostprocessWorkspaceSelector((s) => s.listError, controller);
+  const deviceInfo = usePostprocessWorkspaceSelector((s) => s.deviceInfo, controller);
   const selectedPath = usePostprocessWorkspaceSelector(
     (s) => s.selectedTrajectoryPath,
     controller,
   );
   const savedRecipes = usePostprocessWorkspaceSelector((s) => s.savedRecipes, controller);
   const allDerived = useDerivedDatasetsForPostprocess(derivedRegistry);
+
+  useEffect(() => {
+    if (!deviceInfo) {
+      void controller.refreshDeviceInfo();
+    }
+  }, [controller, deviceInfo]);
 
   const [manualPath, setManualPath] = useState("");
 
@@ -123,7 +131,7 @@ export function PostprocessLeftPanel({
 
   return (
     <div
-      className="flex h-full min-w-0 flex-col gap-fm-3 overflow-y-auto p-fm-3 [overscroll-behavior:contain] [scrollbar-gutter:stable]"
+      className="flex min-w-0 flex-col gap-fm-3 p-fm-3"
       data-slot="postprocess-left-panel"
     >
       {/* Active Source & Manual Trajectory Opener */}
@@ -168,6 +176,15 @@ export function PostprocessLeftPanel({
             Open
           </Button>
         </div>
+
+        {listError ? (
+          <div
+            role="alert"
+            className="rounded-fm-sm border border-fm-danger bg-fm-field px-fm-2 py-1 text-fm-2xs text-fm-danger-text"
+          >
+            {listError}
+          </div>
+        ) : null}
 
         {/* Folder Batch Members (when folder-batch is active) */}
         {folderMembers.length > 0 ? (
@@ -271,7 +288,7 @@ export function PostprocessLeftPanel({
                     "flex min-w-0 flex-col gap-fm-1 rounded-fm-field border p-fm-2",
                     isSelected
                       ? "border-fm-analyze-accent bg-fm-raised"
-                      : "border-fm-subtle bg-fm-app",
+                      : "border-fm-subtle bg-[var(--fm-section-bg)]",
                   )}
                 >
                   <div className="flex min-w-0 items-center justify-between gap-fm-1">
@@ -330,7 +347,7 @@ export function PostprocessLeftPanel({
             {savedRecipes.map((recipe) => (
               <div
                 key={recipe.recordId}
-                className="flex min-w-0 items-center justify-between gap-fm-1 rounded-fm-sm border border-fm-subtle bg-fm-app px-fm-2 py-1"
+                className="flex min-w-0 items-center justify-between gap-fm-1 rounded-fm-sm border border-fm-subtle bg-[var(--fm-section-bg)] px-fm-2 py-1"
               >
                 <button
                   type="button"

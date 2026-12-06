@@ -74,7 +74,9 @@ bench = false
 [features]
 default = []
 openapi-codegen = []
-cuda = ["fullmag-runner/cuda"]
+postprocess-native-cpu = ["fullmag-postprocess-sys/build-native-cpu"]
+postprocess-native-cuda = ["fullmag-postprocess-sys/build-native"]
+cuda = ["fullmag-runner/cuda", "postprocess-native-cuda"]
 fem-native = ["fullmag-runner/fem-native"]
 fem-gpu = ["fem-native", "fullmag-runner/fem-gpu"]
 stage-autosave-hdf5 = ["fullmag-runner/stage-autosave-hdf5", "dep:hdf5"]
@@ -102,6 +104,7 @@ fullmag-application = { path = "../fullmag-application" }
 fullmag-antenna-artifacts = { path = "../fullmag-antenna-artifacts" }
 fullmag-ir = { path = "../fullmag-ir", features = ["openapi"] }
 fullmag-plan = { path = "../fullmag-plan" }
+fullmag-postprocess-sys = { path = "../fullmag-postprocess-sys" }
 fullmag-quantities = { path = "../fullmag-quantities" }
 fullmag-runner = { path = "../fullmag-runner" }
 fullmag-script-cst = { path = "../fullmag-script-cst", features = ["utoipa"] }
@@ -118,6 +121,7 @@ uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 flate2 = "1"
 hdf5 = { version = "0.8", optional = true }
+rayon = "1.10"
 rustfft = "6.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

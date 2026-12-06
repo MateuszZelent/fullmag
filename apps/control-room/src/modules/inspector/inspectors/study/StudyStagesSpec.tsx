@@ -41,7 +41,10 @@ import {
   resolveStudyWorkflowStateBefore,
   validateStudyWorkflow,
 } from "../../panels/stages/studyWorkflowState";
-import { ConnectedInspectorSpec } from "../../panels/study/ConnectedInspectorSpec";
+import {
+  ConnectedInspectorSpec,
+  formatTimeCompact,
+} from "../../panels/study/ConnectedInspectorSpec";
 import {
   useKernelStudyAuthoring,
   useKernelStudyRuntimeTelemetry,
@@ -184,12 +187,23 @@ function StudyStagesInspectorPanelView({
     }
     const wf = resolveStudyWorkflowStateBefore(stageDrafts, stageDrafts.length);
     const activeDrives = stageDrafts
-      .filter((d) => d.kind === "add_field_drive" && d.fieldDrive.enabled)
+      .filter(
+        (d) =>
+          d.stageEnabled !== false &&
+          d.kind === "add_field_drive" &&
+          d.fieldDrive.enabled,
+      )
       .map((d) => `${d.fieldDrive.name || d.stageId} (${d.fieldDrive.waveform.kind})`);
     return {
       drives: activeDrives.length > 0 ? activeDrives.join(", ") : "None configured",
       clock: wf.tableAutosave
-        ? `${wf.tableAutosave.samplePeriodS ?? "auto"} s (${wf.tableAutosave.sourceStageId})`
+        ? `${
+            wf.tableAutosave.samplePeriodS !== null &&
+            Number.isFinite(wf.tableAutosave.samplePeriodS) &&
+            wf.tableAutosave.samplePeriodS > 0
+              ? formatTimeCompact(wf.tableAutosave.samplePeriodS)
+              : "auto"
+          } (${wf.tableAutosave.sourceStageId})`
         : "OFF",
       fft: wf.fftResponse
         ? `${wf.fftResponse.analysis} · ${wf.fftResponse.responseComponent} (${wf.fftResponse.sourceStageId})`

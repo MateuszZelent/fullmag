@@ -1796,7 +1796,9 @@ pub(crate) async fn retire_superseded_live_start(
 
         // The host cancellation projector owns fencing and releasing any
         // preparation owner. Do not wait while holding the session writer.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let wait_timeout = held_supersession_wait_timeout();
+        let deadline = std::time::Instant::now() + wait_timeout;
+        let mut poll_ms: u64 = 25;
         loop {
             let catalog = read_catalog()?;
             if catalog.tasks.iter().all(|task| task.lifecycle == fullmag_session::FmsTaskLifecycle::Cancelled)
@@ -1805,18 +1807,39 @@ pub(crate) async fn retire_superseded_live_start(
             {
                 return Ok(());
             }
-            if std::time::Instant::now() >= deadline {
+            let now = std::time::Instant::now();
+            if now >= deadline {
                 return Err(ApiError::with_status_and_code(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "accepted_held_supersession_pending",
                     "held Study cancellation is still being confirmed; retry the same command",
                 ));
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            let remaining = deadline.saturating_duration_since(now);
+            let sleep_dur = std::time::Duration::from_millis(poll_ms).min(remaining);
+            std::thread::sleep(sleep_dur);
+            poll_ms = (poll_ms * 2).min(100);
         }
     })
     .await
     .map_err(|error| ApiError::internal(format!("held replacement task failed: {error}")))?
+}
+
+const DEFAULT_HELD_SUPERSESSION_TIMEOUT_MS: u64 = 15_000;
+const MIN_HELD_SUPERSESSION_TIMEOUT_MS: u64 = 1_000;
+const MAX_HELD_SUPERSESSION_TIMEOUT_MS: u64 = 120_000;
+
+fn held_supersession_wait_timeout() -> std::time::Duration {
+    let raw = std::env::var("FULLMAG_HELD_SUPERSESSION_TIMEOUT_MS").ok();
+    held_supersession_wait_timeout_from_raw(raw.as_deref())
+}
+
+fn held_supersession_wait_timeout_from_raw(raw: Option<&str>) -> std::time::Duration {
+    let ms = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| value.clamp(MIN_HELD_SUPERSESSION_TIMEOUT_MS, MAX_HELD_SUPERSESSION_TIMEOUT_MS))
+        .unwrap_or(DEFAULT_HELD_SUPERSESSION_TIMEOUT_MS);
+    std::time::Duration::from_millis(ms)
 }
 
 fn request_accepted_stop_for_catalog(
@@ -7592,5 +7615,29 @@ study.stages.add_run(until=1e-12)
             false,
         )
         .expect("inspection validator must accept multi-stage S2_applied RunSpec");
+    }
+
+    #[test]
+    fn held_supersession_wait_timeout_parses_clamps_and_defaults() {
+        assert_eq!(
+            held_supersession_wait_timeout_from_raw(None),
+            std::time::Duration::from_millis(DEFAULT_HELD_SUPERSESSION_TIMEOUT_MS),
+        );
+        assert_eq!(
+            held_supersession_wait_timeout_from_raw(Some("invalid")),
+            std::time::Duration::from_millis(DEFAULT_HELD_SUPERSESSION_TIMEOUT_MS),
+        );
+        assert_eq!(
+            held_supersession_wait_timeout_from_raw(Some("250")),
+            std::time::Duration::from_millis(MIN_HELD_SUPERSESSION_TIMEOUT_MS),
+        );
+        assert_eq!(
+            held_supersession_wait_timeout_from_raw(Some("999999")),
+            std::time::Duration::from_millis(MAX_HELD_SUPERSESSION_TIMEOUT_MS),
+        );
+        assert_eq!(
+            held_supersession_wait_timeout_from_raw(Some("22500")),
+            std::time::Duration::from_millis(22_500),
+        );
     }
 }

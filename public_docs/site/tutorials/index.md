@@ -9,12 +9,16 @@ owner: fullmag-public-docs
 (public-docs-tutorials-root)=
 # Tutorials
 
-Build models and run your first relaxation in Control Room. Start with a solver walkthrough or choose a tutorial for a particular modeling task.
+Build models and run micromagnetic studies in Control Room, from static relaxation walkthroughs to full GPU spin-wave dispersion analysis. Start with a solver walkthrough or choose a tutorial for a particular modeling task.
 
 ## First simulations
 
 - {doc}`control-room-fdm-relaxation` uses a structured finite-difference grid.
 - {doc}`control-room-fem-relaxation` uses a finite-element mesh and an airbox.
+
+## Spin-wave dynamics and spectral analysis
+
+- {doc}`control-room-spin-wave-dispersion` walks step-by-step through a GPU FDM Damon–Eshbach spin-wave dispersion study in a Permalloy waveguide—including absorbing boundary layers, a broadband `sinc` antenna, continuous HDF5 streaming, GPU `cuFFT` postprocessing, interactive 2D/3D dispersion plots, and analytical Kalinikos–Slavin waveguide validation.
 
 ## Geometry, textures, and meshing
 
@@ -29,6 +33,7 @@ Build models and run your first relaxation in Control Room. Start with a solver 
 
 control-room-fdm-relaxation
 control-room-fem-relaxation
+control-room-spin-wave-dispersion
 control-room-perforated-film
 control-room-3d-transforms
 control-room-magnetic-textures

@@ -20,7 +20,8 @@ export function formatEngineering(value: number, unit = ""): string {
   if (prefix === undefined) return formatScientific(value, unit);
 
   const scaled = Number((value / 10 ** exponent).toPrecision(4));
-  return `${scaled}${unit ? ` ${prefix}${unit}` : ""}`;
+  const suffix = `${prefix}${unit}`;
+  return suffix ? `${scaled} ${suffix}` : `${scaled}`;
 }
 
 export function formatScientific(value: number, unit = ""): string {

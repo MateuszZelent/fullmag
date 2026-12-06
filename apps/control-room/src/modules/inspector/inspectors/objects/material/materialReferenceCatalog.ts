@@ -147,8 +147,11 @@ export const REFERENCE_MATERIALS_CATALOG: readonly BuiltInReferenceMaterial[] = 
     aex: 30e-12,
     alpha: 0.01,
     landeG: 2.18,
-    ku1: 4.5e5,
-    ku2: 1.5e5,
+    // Fullmag cosine convention: E_u = -Ku1 cos^2(theta) - Ku2 cos^4(theta).
+    // Literature sin^2(theta) constants for hcp Co are Ku1_sin = 4.5e5 J/m^3,
+    // Ku2_sin = 1.5e5 J/m^3 => Ku1 = Ku1_sin + 2*Ku2_sin = 7.5e5, Ku2 = -Ku2_sin = -1.5e5.
+    ku1: 7.5e5,
+    ku2: -1.5e5,
     kc1: 0,
     kc2: 0,
     dind: 0,

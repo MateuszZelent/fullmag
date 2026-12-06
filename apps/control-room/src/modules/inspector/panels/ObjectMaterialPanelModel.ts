@@ -1,3 +1,4 @@
+import { safeRandomUuid } from "@/shared/utils/safeRandomUuid";
 import type {
   AuthoringTransactionResponse,
   MaterialClass,
@@ -167,7 +168,7 @@ export function materialAssetFromLibraryEntry(entry: MaterialCatalogSelection): 
   const { name, source } = materialCatalogSelectionSnapshot(entry);
   const materialClass = resolveMaterialClass("id" in entry ? entry : source);
   return {
-    materialId: `mat:${crypto.randomUUID()}`,
+    materialId: `mat:${safeRandomUuid()}`,
     ...(materialClass !== "ferromagnet" ? { materialClass } : {}),
     name,
     properties: cloneMaterialProperties(source.properties),
@@ -179,7 +180,7 @@ export function materialAssetFromLibraryEntry(entry: MaterialCatalogSelection): 
 export function independentMaterialAsset(material: MaterialResource): MaterialAssetAssignment {
   const materialClass = resolveMaterialClass(material);
   return {
-    materialId: `mat:${crypto.randomUUID()}`,
+    materialId: `mat:${safeRandomUuid()}`,
     ...(materialClass !== "ferromagnet" ? { materialClass } : {}),
     name: `${material.name} copy`,
     properties: cloneMaterialProperties(material.properties),

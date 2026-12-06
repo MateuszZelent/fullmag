@@ -21,6 +21,7 @@ import {
 } from "@/kernel/visualization/planarSectionModel";
 import { DIRECTION_COLORMAP, isDirectionColormap } from "@/shared/visualization/directionColor";
 import { Button } from "@/shared/ui/Button";
+import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 
 import { FieldRow } from "../primitives/FieldRow";
@@ -106,11 +107,6 @@ function quantityComponentSupportsVectors(
 ): boolean {
   const outputKind = quantity?.components.find((option) => option.value === component)?.outputKind;
   return outputKind === undefined ? quantity?.vector ?? false : outputKind === "vector";
-}
-
-function numberValue(raw: string): number | null {
-  const value = Number(raw);
-  return Number.isFinite(value) ? value : null;
 }
 
 function defaultScalarColormap(current: string): string {
@@ -309,9 +305,8 @@ export function PlanarTargetFieldSection({
     }, { flush: true });
   };
 
-  const updateManualRange = (field: "min" | "max", raw: string) => {
-    const value = numberValue(raw);
-    if (value === null) {
+  const updateManualRangeNumber = (field: "min" | "max", value: number | null) => {
+    if (value === null || !Number.isFinite(value)) {
       setValidationError("Range limits must be finite SI values.");
       return;
     }
@@ -488,24 +483,26 @@ export function PlanarTargetFieldSection({
         </div>
         {range.mode === "manual" ? (
           <div className="fm-planar-crop-grid">
-            <FormField
-              disabled={disabled}
-              error={validationError ?? undefined}
-              inline={false}
-              label="Range minimum"
-              type="number"
-              value={range.min ?? ""}
-              onChange={(event) => updateManualRange("min", event.currentTarget.value)}
-            />
-            <FormField
-              disabled={disabled}
-              error={validationError ?? undefined}
-              inline={false}
-              label="Range maximum"
-              type="number"
-              value={range.max ?? ""}
-              onChange={(event) => updateManualRange("max", event.currentTarget.value)}
-            />
+            <label className="fm-inspector-form-field">
+              <span className="fm-inspector-form-field__label">Range minimum</span>
+              <NumericDraftInput
+                aria-label="Range minimum"
+                commitOnChange
+                disabled={disabled}
+                value={typeof range.min === "number" ? range.min : null}
+                onCommit={(next) => updateManualRangeNumber("min", next)}
+              />
+            </label>
+            <label className="fm-inspector-form-field">
+              <span className="fm-inspector-form-field__label">Range maximum</span>
+              <NumericDraftInput
+                aria-label="Range maximum"
+                commitOnChange
+                disabled={disabled}
+                value={typeof range.max === "number" ? range.max : null}
+                onCommit={(next) => updateManualRangeNumber("max", next)}
+              />
+            </label>
           </div>
         ) : null}
         <PlanarSliderRow

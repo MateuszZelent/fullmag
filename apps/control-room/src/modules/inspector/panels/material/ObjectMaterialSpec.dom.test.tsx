@@ -458,8 +458,9 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
   it("ships 9+ curated reference materials and preserves Ku2, Bk, and nullable vs zero DMI helpers", () => {
     expect(REFERENCE_MATERIALS_CATALOG.length).toBeGreaterThanOrEqual(9);
     const cobalt = REFERENCE_MATERIALS_CATALOG.find((m) => m.id === "preset-cobalt");
-    expect(cobalt?.ku1).toBe(4.5e5);
-    expect(cobalt?.ku2).toBe(1.5e5);
+    // Cosine convention E_u = -Ku1 cos^2(theta) - Ku2 cos^4(theta) converted from hcp Co sin^2(theta) constants (4.5e5, 1.5e5)
+    expect(cobalt?.ku1).toBe(7.5e5);
+    expect(cobalt?.ku2).toBe(-1.5e5);
 
     const payload = buildUniaxialInteractionPayload({
       uniaxialEnabled: true,
@@ -477,8 +478,14 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
       },
     });
 
-    // Bk = 2 * Ku1 / Ms: for Ku1 = 4.5e5 J/m^3, Ms = 1.5e6 A/m -> 0.6 T
+    // Bk = 2 * (Ku1 + 2 * Ku2) / Ms:
+    // - with Ku2 = 0: 2 * 4.5e5 / 1.5e6 = 0.6 T
+    // - with hcp Co cosine constants (7.5e5, -1.5e5): 2 * (7.5e5 - 3.0e5) / 1.42e6 = 0.6338 T
     expect(computeAnisotropyFieldTesla(1.5e6, 4.5e5)).toBeCloseTo(0.6, 6);
+    expect(computeAnisotropyFieldTesla(1.42e6, 7.5e5, -1.5e5)).toBeCloseTo(
+      (2 * 4.5e5) / 1.42e6,
+      6,
+    );
     expect(computeAnisotropyFieldTesla(null, 4.5e5)).toBeNull();
     expect(computeAnisotropyFieldTesla(0, 4.5e5)).toBeNull();
 
@@ -540,9 +547,11 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
 
     expect(mounted.host.textContent).toContain("First-order uniaxial constant");
     expect(mounted.host.textContent).toContain("Second-order uniaxial constant");
-    expect(mounted.host.textContent).toContain("Anisotropy field (Bk = 2\u00b7Ku1/Ms)");
-    // Bk = 2 * (-2.0e5) / 1.42e6 = -0.2817 T (-281.7 mT)
-    expect(mounted.host.textContent).toContain("-281.7 mT");
+    expect(mounted.host.textContent).toContain(
+      "Anisotropy field (Bk = 2\u00b7(Ku1 + 2\u00b7Ku2)/Ms)",
+    );
+    // Bk = 2 * (-2.0e5 + 2 * 1.5e5) / 1.42e6 = +0.1408 T (+140.8 mT)
+    expect(mounted.host.textContent).toContain("140.8 mT");
     // Cosine convention: Ku1 = -2e5, Ku2 = +1.5e5 => Easy plane (NOT easy cone)
     expect(mounted.host.textContent).toContain("Easy plane");
     expect(mounted.host.textContent).toContain("Shared across 2 objects");
@@ -609,8 +618,8 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
                   kind: "uniaxial_anisotropy",
                   enabled: true,
                   params: expect.objectContaining({
-                    ku1: 4.5e5,
-                    ku2: 1.5e5,
+                    ku1: 7.5e5,
+                    ku2: -1.5e5,
                   }),
                 }),
               ]),

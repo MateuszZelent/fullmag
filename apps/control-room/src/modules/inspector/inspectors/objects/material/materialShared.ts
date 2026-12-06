@@ -119,16 +119,18 @@ export function computeExchangeLengthMeters(ms: number, aex: number): number | n
 export function computeAnisotropyFieldTesla(
   ms: number | null | undefined,
   ku1: number,
+  ku2 = 0,
 ): number | null {
   if (
     typeof ms !== "number" ||
     !Number.isFinite(ms) ||
     ms <= 0 ||
-    !Number.isFinite(ku1)
+    !Number.isFinite(ku1) ||
+    !Number.isFinite(ku2)
   ) {
     return null;
   }
-  return (2 * ku1) / ms;
+  return (2 * (ku1 + 2 * ku2)) / ms;
 }
 
 export function formatAnisotropyFieldReadout(draft: {
@@ -136,8 +138,11 @@ export function formatAnisotropyFieldReadout(draft: {
   msSet: boolean;
   ms: number;
   ku1: number;
+  ku2?: number;
 }): string {
-  const bkTesla = draft.msSet ? computeAnisotropyFieldTesla(draft.ms, draft.ku1) : null;
+  const bkTesla = draft.msSet
+    ? computeAnisotropyFieldTesla(draft.ms, draft.ku1, draft.ku2 ?? 0)
+    : null;
   if (bkTesla === null) {
     return "Requires active Ms > 0";
   }

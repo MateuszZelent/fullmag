@@ -166,7 +166,7 @@ export function OverlapMatrixCard({
           </h3>
           <Badge variant="secondary">
             Cache {lruStats.entryCount}/{lruStats.maxModes} · {formatEigenNumber(usedMB, 1)}/
-            {formatEigenNumber(maxMB, 0)} MB
+            {formatEigenNumber(maxMB, 0)} MiB
           </Badge>
         </div>
 
@@ -189,7 +189,7 @@ export function OverlapMatrixCard({
       </header>
 
       {/* Call E streaming progress bar & cap indicator */}
-      {progress && (progress.running || progress.skippedByCap > 0 || progress.cancelled) && (
+      {progress && (progress.running || progress.skippedByCap > 0 || progress.cancelled || progress.failed > 0) && (
         <div
           role="status"
           style={{
@@ -201,7 +201,7 @@ export function OverlapMatrixCard({
             fontVariantNumeric: "tabular-nums",
           }}
         >
-          <div style={{ display: "flex", justifyContent: "space-between" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "var(--fm-space-2)" }}>
             <span>
               {progress.cancelled
                 ? "Bulk mode load cancelled"
@@ -209,10 +209,15 @@ export function OverlapMatrixCard({
                   ? `Loading spatial mode vectors: ${progress.loaded}/${progress.requestedWithinCap}`
                   : `Loaded ${progress.loaded}/${progress.requestedWithinCap} modes`}
             </span>
+            {progress.failed > 0 && (
+              <span role="alert" style={{ color: "var(--fm-danger-text)" }}>
+                {progress.failed} mode {progress.failed === 1 ? "vector" : "vectors"} failed to load
+              </span>
+            )}
             {progress.skippedByCap > 0 && (
               <span style={{ color: "var(--fm-warning-text)" }}>
                 {progress.skippedByCap} skipped by LRU cap ({progress.maxModes} modes /{" "}
-                {formatEigenNumber(progress.maxBytes / (1024 * 1024), 0)} MB)
+                {formatEigenNumber(progress.maxBytes / (1024 * 1024), 0)} MiB)
               </span>
             )}
           </div>
@@ -288,22 +293,26 @@ export function OverlapMatrixCard({
               fontVariantNumeric: "tabular-nums",
             }}
           >
-            <div />
-            {overlap.ids.map((id, colIdx) => (
-              <div
-                key={`col-${String(id)}`}
-                style={{ textAlign: "center", color: "var(--fm-text-muted)", fontWeight: 600 }}
-              >
-                ν{colIdx}
-              </div>
-            ))}
+            <div role="row" style={{ display: "contents" }}>
+              <div role="columnheader" aria-label="Mode index" />
+              {overlap.ids.map((id, colIdx) => (
+                <div
+                  key={`col-${String(id)}`}
+                  role="columnheader"
+                  style={{ textAlign: "center", color: "var(--fm-text-muted)", fontWeight: 600 }}
+                >
+                  ν{colIdx}
+                </div>
+              ))}
+            </div>
 
             {overlap.matrix.map((row, i) => {
               const idA = String(overlap.ids[i] ?? i);
               const modeA = modeById.get(idA);
               return (
-                <div key={`row-${idA}`} style={{ display: "contents" }}>
+                <div key={`row-${idA}`} role="row" style={{ display: "contents" }}>
                   <div
+                    role="rowheader"
                     style={{
                       display: "flex",
                       alignItems: "center",
@@ -320,47 +329,56 @@ export function OverlapMatrixCard({
                     const sympVal = overlap.symplecticMatrix[i]?.[j];
                     const sympMissing = !Number.isFinite(sympVal);
                     const pct = isFiniteVal ? Math.round(Math.max(0, Math.min(1, val)) * 100) : 0;
+                    // Cap tint at 32% so --fm-text-primary preserves >= 4.5:1 WCAG AA contrast in light & dark themes.
+                    const tintPct = Math.round(pct * 0.32);
                     const cellText = isFiniteVal ? formatEigenNumber(val, 2) : "incompat.";
                     return (
-                      <button
-                        key={`cell-${idA}-${idB}`}
-                        type="button"
-                        disabled={!isFiniteVal}
-                        title={
-                          !isFiniteVal
-                            ? `Incompatible mode spaces (${idA} vs ${idB})`
-                            : sympMissing
-                              ? `Hermitian |⟨i|j⟩| = ${formatEigenNumber(val, 3)}; symplectic norm unavailable (no norm)`
-                              : `Hermitian |⟨i|j⟩| = ${formatEigenNumber(val, 3)}, symplectic = ${formatEigenNumber(sympVal, 3)}`
-                        }
-                        aria-label={
-                          isFiniteVal
-                            ? `Compare mode ${idA} and mode ${idB}, overlap ${formatEigenNumber(val, 2)}`
-                            : `Incompatible mode spaces ${idA} and ${idB}`
-                        }
-                        onClick={() => {
-                          if (!isFiniteVal || !modeA || !modeB) return;
-                          eigensolveModuleStore.setComparePairForOwner(effectiveOwnerScopeKey, [
-                            modeA.id,
-                            modeB.id,
-                          ]);
-                          openOverlapComparisonPair(modeA, modeB, analysisContext);
-                        }}
-                        style={{
-                          height: 30,
-                          border: "1px solid var(--fm-border-subtle)",
-                          borderRadius: "var(--fm-radius-sm)",
-                          background: isFiniteVal
-                            ? `color-mix(in srgb, var(--fm-analyze-accent, var(--fm-chart-mauve)) ${pct}%, var(--fm-bg-canvas))`
-                            : "var(--fm-bg-canvas)",
-                          color: isFiniteVal ? "var(--fm-text-primary)" : "var(--fm-text-muted)",
-                          cursor: isFiniteVal ? "pointer" : "not-allowed",
-                          fontVariantNumeric: "tabular-nums",
-                          fontSize: 10,
-                        }}
-                      >
-                        {cellText}
-                      </button>
+                      <div key={`cell-${idA}-${idB}`} role="gridcell" style={{ display: "flex" }}>
+                        <button
+                          type="button"
+                          disabled={!isFiniteVal}
+                          title={
+                            !isFiniteVal
+                              ? `Incompatible mode spaces (${idA} vs ${idB})`
+                              : sympMissing
+                                ? `Hermitian |⟨i|j⟩| = ${formatEigenNumber(val, 3)}; symplectic norm unavailable (no norm)`
+                                : `Hermitian |⟨i|j⟩| = ${formatEigenNumber(val, 3)}, symplectic = ${formatEigenNumber(sympVal, 3)}`
+                          }
+                          aria-label={
+                            isFiniteVal
+                              ? `Compare mode ${idA} and mode ${idB}, overlap ${formatEigenNumber(val, 2)}`
+                              : `Incompatible mode spaces ${idA} and ${idB}`
+                          }
+                          onClick={() => {
+                            if (!isFiniteVal || !modeA || !modeB) return;
+                            eigensolveModuleStore.setComparePairForOwner(effectiveOwnerScopeKey, [
+                              modeA.id,
+                              modeB.id,
+                            ]);
+                            openOverlapComparisonPair(modeA, modeB, analysisContext);
+                          }}
+                          style={{
+                            width: "100%",
+                            height: 30,
+                            border: `1px solid ${
+                              isFiniteVal && pct >= 50
+                                ? "var(--fm-analyze-accent, var(--fm-accent))"
+                                : "var(--fm-border-subtle)"
+                            }`,
+                            borderRadius: "var(--fm-radius-sm)",
+                            background: isFiniteVal
+                              ? `color-mix(in srgb, var(--fm-analyze-accent, var(--fm-chart-mauve)) ${tintPct}%, var(--fm-bg-canvas))`
+                              : "var(--fm-bg-canvas)",
+                            color: isFiniteVal ? "var(--fm-text-primary)" : "var(--fm-text-muted)",
+                            fontWeight: isFiniteVal && pct >= 50 ? 600 : 500,
+                            cursor: isFiniteVal ? "pointer" : "not-allowed",
+                            fontVariantNumeric: "tabular-nums",
+                            fontSize: 10,
+                          }}
+                        >
+                          {cellText}
+                        </button>
+                      </div>
                     );
                   })}
                 </div>

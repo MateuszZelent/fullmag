@@ -63,7 +63,7 @@ export interface FieldDriveSpecDraft extends Record<string, unknown> {
   spatialCenterM: number;
   spatialWidthEnabled: boolean;
   spatialWidthM: number;
-  spatialWindow: "none" | "hann";
+  spatialWindow: "none" | "hann" | "hamming" | "blackman";
   maskObjectId: string;
   maskEnvelopeKind: "uniform" | "sinc";
   /* Gaussian plane wave spatial parameters */
@@ -279,7 +279,10 @@ export function buildFieldDrivePreviewChartOption(
           ? Math.max(2 * draft.timeCenterS, 10 / maxFreq, 1e-9)
           : Math.max(4 / maxFreq, 1e-9);
 
-  const sampleCount = 128;
+  const sampleCount = Math.min(
+    2048,
+    Math.max(128, Math.ceil(2.5 * 2 * maxFreq * tSpanS)),
+  );
   const dtS = tSpanS / sampleCount;
   const timesNs: number[] = [];
   const signalMt: number[] = [];
@@ -304,13 +307,13 @@ export function buildFieldDrivePreviewChartOption(
       },
       yAxis: {
         type: "value",
-        name: "|B| (mT)",
+        name: "B(t) (mT)",
         axisLabel: { fontSize: 12 },
         splitLine: { lineStyle: { opacity: 0.18 } },
       },
       series: [
         {
-          name: "|B_ext|(t)",
+          name: "B_ext(t)",
           type: "line",
           showSymbol: false,
           smooth: draft.waveformKind !== "pulse" && draft.waveformKind !== "piecewise_linear",
@@ -647,8 +650,12 @@ export function hydrateRegionalDraftFromResource(
   const spatialWidthM = spatialWidthEnabled
     ? Number(sincSource?.width_m)
     : 500e-9;
-  const spatialWindow: "none" | "hann" =
-    sincSource?.window === "hann" ? "hann" : "none";
+  const spatialWindow: "none" | "hann" | "hamming" | "blackman" =
+    sincSource?.window === "hann" ||
+    sincSource?.window === "hamming" ||
+    sincSource?.window === "blackman"
+      ? sincSource.window
+      : "none";
 
   const maskObjectId =
     spatialKind === "geometry_mask" && typeof spRec?.object_id === "string" && spRec.object_id

@@ -40,10 +40,12 @@ import {
   generateTrajectoryPythonScript,
   inferTrajectoryFormat,
   type ControlRoomApiTargetLike,
+  type PostprocessDeviceInfo,
   type TrajectoryFileSummary,
   type TrajectoryFolderScanResponse,
   type TrajectoryInspectResponse,
   type TrajectoryModeSlice2D,
+  type TrajectoryModeVolume3D,
   type TrajectoryPipelineSpec,
   type TrajectoryPostprocessResult,
   type TrajectoryPostprocessingClient,
@@ -155,11 +157,36 @@ export function isActiveSimulationPartialSource(
   );
 }
 
+function mapSliceComponentToFieldRefComponent(
+  comp?: string | null,
+): ActiveResultFieldRef["component"] {
+  switch (comp) {
+    case "mx":
+    case "x":
+      return "x";
+    case "my":
+    case "y":
+      return "y";
+    case "mz":
+    case "z":
+      return "z";
+    case "transverse_1":
+    case "e1":
+      return "transverse_1";
+    case "transverse_2":
+    case "e2":
+      return "transverse_2";
+    default:
+      return "dominant";
+  }
+}
+
 export function buildTrajectoryModeSliceFieldRef(params: {
   readonly sourceId: string;
   readonly path: string;
   readonly cacheKey: string;
   readonly modeSlice2D: TrajectoryModeSlice2D;
+  readonly modeVolume3D?: TrajectoryModeVolume3D;
   readonly payloadLeaseId: string;
   readonly label?: string;
   readonly representation?: ModeScalarRepresentation;
@@ -181,9 +208,13 @@ export function buildTrajectoryModeSliceFieldRef(params: {
     modeIndex: params.modeIndex,
     payloadLeaseId: params.payloadLeaseId,
     modeSlice2D: params.modeSlice2D,
+    ...(params.modeVolume3D ? { modeVolume3D: params.modeVolume3D } : {}),
     representation: params.representation ?? "amplitude",
+    component: mapSliceComponentToFieldRefComponent(params.modeSlice2D.component),
+    // Time-domain mode extraction uses forward DFT exp(-i*omega*t), so physical time evolution is Re[m_tilde * exp(+i*omega*t)].
+    phasorConvention: "exp_plus_i_omega_t",
     showNodes: params.showNodes ?? true,
-    showArrows: params.showArrows ?? false,
+    showArrows: params.showArrows ?? Boolean(params.modeVolume3D),
     plane: params.plane ?? "xy",
     sliceFraction: params.sliceFraction ?? 0.5,
   };
@@ -198,15 +229,40 @@ export function createDefaultTrajectorySpec(
     array_name: null,
     t_start_s: null,
     t_end_s: null,
+    frame_start: null,
+    frame_end: null,
     baseline: "initial",
+    reference_m0_path: null,
+    detrend: "none",
     roi_crop_absorber: true,
     roi_box: normalizeRoiBox(roiBox),
+    z_range: null,
+    strides: null,
+    downsample_shape: null,
     window: "hann",
+    window_param: null,
+    remove_dc_bin: false,
+    f_min_hz: null,
+    f_max_hz: null,
     zero_pad_factor: 2,
     component: "mz",
+    fft_method: "coherent_mean",
     operation: "temporal_fft",
     axis_angle_deg: 0,
     focus_frequency_hz: null,
+    focus_frequencies_hz: [],
+    extract_mode_3d: false,
+    space_window: "rect",
+    space_window_param: null,
+    k_zero_pad_factor: 1,
+    orth_avg_mode: "coherent_magnetization",
+    fold_period_m: null,
+    fold_agg: "sum",
+    apply_als_baseline: false,
+    als_lambda: null,
+    als_p: null,
+    compute_device: "auto",
+    vram_budget_mb: null,
     persist_to_results: true,
     stft_window_samples: 64,
     stft_hop_samples: 16,
@@ -223,6 +279,7 @@ export interface PostprocessWorkspaceState {
   readonly inspectError: string | null;
   readonly inspectMeta: TrajectoryInspectResponse | null;
   readonly inspectElapsedMs: number | null;
+  readonly deviceInfo: PostprocessDeviceInfo | null;
   readonly spec: TrajectoryPipelineSpec;
   readonly runningSingle: boolean;
   readonly runSingleError: string | null;
@@ -258,6 +315,7 @@ export const DEFAULT_POSTPROCESS_WORKSPACE_STATE: PostprocessWorkspaceState = {
   inspectError: null,
   inspectMeta: null,
   inspectElapsedMs: null,
+  deviceInfo: null,
   spec: createDefaultTrajectorySpec(),
   runningSingle: false,
   runSingleError: null,
@@ -764,6 +822,19 @@ export class PostprocessWorkspaceController {
       };
     }
 
+    const contextFreqHz = ctx.focus?.frequencyHz;
+    if (
+      typeof contextFreqHz === "number" &&
+      Number.isFinite(contextFreqHz) &&
+      contextFreqHz > 0 &&
+      Math.abs((this.state.spec.focus_frequency_hz ?? -1) - contextFreqHz) > 1e3
+    ) {
+      nextPatch.spec = {
+        ...(nextPatch.spec ?? this.state.spec),
+        focus_frequency_hz: contextFreqHz,
+      };
+    }
+
     const source = ctx.activeSource;
     if (source?.kind === "standalone-file") {
       if (this.state.selectedTrajectoryPath !== source.path) {
@@ -961,6 +1032,7 @@ export class PostprocessWorkspaceController {
         inspectError: null,
         inspectMeta: meta,
         inspectElapsedMs: elapsedMs,
+        deviceInfo: meta.device_info ?? this.state.deviceInfo,
         spec: {
           ...currentSpec,
           path: trimmed,
@@ -1100,7 +1172,7 @@ export class PostprocessWorkspaceController {
           : result.operation === "dispersion_1d"
             ? "S(k, f)"
             : result.operation === "dispersion_3d"
-              ? "3D S(k_z, k_y, f)"
+              ? "3D S(k_x, k_y, f)"
               : result.operation === "stft"
                 ? "STFT"
                 : "Core Q(t)";
@@ -1144,11 +1216,13 @@ export class PostprocessWorkspaceController {
         }
 
         if (result.operation === "temporal_fft" && result.mode_slice_2d && !isSynthetic) {
+          const modeVol = result.mode_volumes_3d?.[0];
           const modeFieldRef = buildTrajectoryModeSliceFieldRef({
             sourceId: pinnedSource.id,
             path: effectivePath,
             cacheKey: result.cache_key,
             modeSlice2D: result.mode_slice_2d,
+            ...(modeVol ? { modeVolume3D: modeVol } : {}),
             payloadLeaseId: derivedDataset.payloadLeaseId,
             modeIndex: initialPeakIndex ?? 0,
           });
@@ -1259,6 +1333,9 @@ export class PostprocessWorkspaceController {
     const runRevision = this.singleRunRevision;
 
     let modeSlice = last.mode_slice_2d;
+    let modeVolume3D = last.mode_volumes_3d?.find(
+      (v) => Math.abs(v.focus_frequency_hz - peak.frequency_hz) <= Math.max(1e6, 1e-4 * peak.frequency_hz),
+    );
     let activeCacheKey = last.cache_key;
     let leaseId =
       (this.state.lastSingleDerivedDatasetId
@@ -1289,6 +1366,7 @@ export class PostprocessWorkspaceController {
         }
         if (peakResult.mode_slice_2d) {
           modeSlice = peakResult.mode_slice_2d;
+          modeVolume3D = peakResult.mode_volumes_3d?.[0] ?? modeVolume3D;
           activeCacheKey = peakResult.cache_key;
           leaseId =
             ownerToken.workspaceOwnerKey !== "default"
@@ -1325,6 +1403,7 @@ export class PostprocessWorkspaceController {
       path: effectivePath,
       cacheKey: activeCacheKey,
       modeSlice2D: modeSlice,
+      ...(modeVolume3D ? { modeVolume3D } : {}),
       payloadLeaseId: leaseId,
       modeIndex: peakIndex,
       representation: existingRef?.representation ?? "amplitude",
@@ -1353,6 +1432,118 @@ export class PostprocessWorkspaceController {
     });
 
     return fieldRef;
+  }
+
+  /**
+   * Extract and visualize the 2D/3D spatial mode at ANY arbitrary frequency `frequencyHz`
+   * (e.g. typed into Inspector or clicked on the PSD spectrum).
+   */
+  async extractModeAtFrequency(
+    frequencyHz: number,
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly extract3D?: boolean;
+      readonly ensureSpatialPane?: boolean;
+    },
+  ): Promise<ActiveResultFieldRef | null> {
+    if (!Number.isFinite(frequencyHz) || frequencyHz < 0) {
+      return null;
+    }
+    const effectivePath = this.state.spec.path || this.state.selectedTrajectoryPath || "";
+    if (!effectivePath) return null;
+    const store = this.getContextStore();
+    const pinnedSource = buildEffectiveSourceForSingle(store.get().activeSource, effectivePath);
+    const modeSpec: TrajectoryPipelineSpec = {
+      ...this.state.spec,
+      path: effectivePath,
+      operation: "temporal_fft",
+      focus_frequency_hz: frequencyHz,
+      extract_mode_3d: options?.extract3D ?? this.state.spec.extract_mode_3d ?? false,
+    };
+    try {
+      const res = await this.getClient().runTrajectoryPipeline(modeSpec, {
+        signal: options?.signal,
+      });
+      if (res.synthetic_fallback === true || !res.mode_slice_2d) {
+        return null;
+      }
+      const modeVol = res.mode_volumes_3d?.[0];
+      const leaseId = `lease:${res.cache_key}:mode:${Math.round(frequencyHz)}`;
+      this.getDerivedRegistry().putPayload(leaseId, modeVol ?? res.mode_slice_2d);
+      const existingRef = store.get().activeResultFieldRef;
+      const fieldRef = buildTrajectoryModeSliceFieldRef({
+        sourceId: pinnedSource.id,
+        path: effectivePath,
+        cacheKey: res.cache_key,
+        modeSlice2D: res.mode_slice_2d,
+        ...(modeVol ? { modeVolume3D: modeVol } : {}),
+        payloadLeaseId: leaseId,
+        representation: existingRef?.representation ?? "amplitude",
+        showNodes: existingRef?.showNodes ?? true,
+        showArrows: existingRef?.showArrows ?? Boolean(modeVol),
+        plane: existingRef?.plane ?? "xy",
+        sliceFraction: existingRef?.sliceFraction ?? 0.5,
+      });
+      store.setActiveResultFieldRef(fieldRef);
+      store.patchFocus({ frequencyHz });
+      if (options?.ensureSpatialPane !== false && store.get().splitMode === "solo") {
+        store.setSplitMode(modeVol && modeVol.nz > 1 ? "split-3d" : "split-2d");
+      }
+      this.commit({
+        ...this.state,
+        spec: {
+          ...this.state.spec,
+          focus_frequency_hz: frequencyHz,
+        },
+      });
+      return fieldRef;
+    } catch (error) {
+      this.commit({
+        ...this.state,
+        runSingleError: errorMessage(error),
+      });
+      return null;
+    }
+  }
+
+  applyQuickSpeedPreset(preset: "full" | "draft_50" | "stride_2"): void {
+    const grid = this.state.inspectMeta?.grid_shape;
+    const nx = grid?.[0] ?? 200;
+    const ny = grid?.[1] ?? 200;
+    const nz = grid?.[2] ?? 1;
+    if (preset === "full") {
+      this.updateSpec({
+        strides: null,
+        downsample_shape: null,
+      });
+      return;
+    }
+    if (preset === "draft_50") {
+      this.updateSpec({
+        strides: null,
+        downsample_shape: [Math.max(1, nz), Math.min(50, ny), Math.min(50, nx)],
+      });
+      return;
+    }
+    this.updateSpec({
+      strides: [1, 1, ny > 1 ? 2 : 1, nx > 1 ? 2 : 1],
+      downsample_shape: null,
+    });
+  }
+
+  async refreshDeviceInfo(signal?: AbortSignal): Promise<PostprocessDeviceInfo | null> {
+    const client = this.getClient();
+    if (!client.fetchPostprocessDeviceInfo) return this.state.deviceInfo;
+    try {
+      const info = await client.fetchPostprocessDeviceInfo({ signal });
+      this.commit({
+        ...this.state,
+        deviceInfo: info,
+      });
+      return info;
+    } catch {
+      return this.state.deviceInfo;
+    }
   }
 
   getSinglePythonScript(): string {
