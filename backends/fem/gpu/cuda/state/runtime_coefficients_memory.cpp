@@ -21,6 +21,11 @@ bool gpu_runtime_coefficients_allocate(
     std::string &error)
 {
     if (!gpu_device_allocate_double(mesh_metrics.node_volumes, node_count, device_bytes, error) ||
+        !gpu_device_allocate_double(
+            mesh_metrics.ms_weighted_node_volumes,
+            node_count,
+            device_bytes,
+            error) ||
         !gpu_device_allocate_double(materials.ms, node_count, device_bytes, error) ||
         !gpu_device_allocate_double(materials.a, node_count, device_bytes, error) ||
         !gpu_device_allocate_double(materials.alpha, node_count, device_bytes, error) ||
@@ -66,6 +71,8 @@ void gpu_runtime_coefficients_free(
     FemGpuMeshRegionDeviceState &mesh_regions)
 {
     gpu_device_free_double(mesh_metrics.node_volumes);
+    gpu_device_free_double(mesh_metrics.ms_weighted_node_volumes);
+    mesh_metrics.ms_weighted_node_volumes_uploaded = false;
     gpu_device_free_double(materials.ms);
     gpu_device_free_double(materials.a);
     gpu_device_free_double(materials.alpha);

@@ -482,8 +482,14 @@ fn plan_has_spatial_material_fields(plan: &FdmMultilayerPlanIR) -> bool {
         .any(fullmag_plan::fdm_layer_has_spatial_material_fields)
 }
 
+fn plan_has_thermal_noise(plan: &FdmMultilayerPlanIR) -> bool {
+    plan.temperature.is_some_and(|t| t > 0.0)
+}
+
 fn plan_requires_v2_device_resident_multilayer(plan: &FdmMultilayerPlanIR) -> bool {
-    plan_has_mtj_interfaces(plan) || plan_has_spatial_material_fields(plan)
+    plan_has_mtj_interfaces(plan)
+        || plan_has_spatial_material_fields(plan)
+        || plan_has_thermal_noise(plan)
 }
 
 fn cuda_multilayer_kernel_admission_model(
@@ -699,6 +705,14 @@ fn resolve_cuda_multilayer_execution_shape(
 fn validate_device_resident_cuda_multilayer_lane(
     plan: &FdmMultilayerPlanIR,
 ) -> Result<(), RunError> {
+    if plan.temperature.is_some_and(|t| !t.is_finite() || t < 0.0) {
+        return Err(RunError {
+            message: format!(
+                "fdm_cuda_device_resident_multilayer_invalid_temperature: {:?}",
+                plan.temperature
+            ),
+        });
+    }
     // The v2 multilayer ABI has no frozen-mask/reference payload.  Keep the
     // D-07 device-resident lane fail-closed and route constrained plans to the
     // staged assisted lane (or the native single-grid plan, which carries the
@@ -719,11 +733,12 @@ fn validate_device_resident_cuda_multilayer_lane(
         if (plan.mtj_transport.is_some()
             || plan.mtj_circuit.is_some()
             || plan.tier2_spin_transport.is_some()
-            || plan_has_spatial_material_fields(plan))
+            || plan_has_spatial_material_fields(plan)
+            || plan_has_thermal_noise(plan))
             && plan.precision != ExecutionPrecision::Double
         {
             return Err(RunError {
-                message: "fdm_cuda_device_resident_multilayer_fp32_not_qualified: MTJ coupled transport/circuit and spatial-material device-resident lane requires precision='double'".to_string(),
+                message: "fdm_cuda_device_resident_multilayer_fp32_not_qualified: MTJ coupled transport/circuit, spatial-material, and thermal device-resident lane requires precision='double'".to_string(),
             });
         }
         if !matches!(
@@ -735,6 +750,13 @@ fn validate_device_resident_cuda_multilayer_lane(
         {
             return Err(RunError {
                 message: "fdm_cuda_device_resident_multilayer_integrator_not_qualified: MTJ device-resident lane requires fixed-step Heun, RK4, or RK23".to_string(),
+            });
+        }
+        if plan_has_thermal_noise(plan)
+            && (plan.integrator != IntegratorChoice::Heun || plan.relaxation.is_some())
+        {
+            return Err(RunError {
+                message: "fdm_cuda_device_resident_multilayer_thermal_integrator_not_qualified: thermal device-resident multilayer lane requires dynamic fixed-step Heun".to_string(),
             });
         }
         let Some(first_layer) = plan.layers.first() else {
@@ -1292,6 +1314,11 @@ fn execute_cuda_assisted_multilayer_double(
     demag_runtime: Option<MultilayerDemagRuntime>,
     mut native_demag: Option<NativeMultilayerDemagOperator>,
 ) -> Result<ExecutedRun, RunError> {
+    if plan_has_thermal_noise(plan) {
+        return Err(RunError {
+            message: "fdm_cuda_multilayer_thermal_lane_unqualified: thermal multilayer noise is supported only on the FP64 device-resident v2 Heun lane".to_string(),
+        });
+    }
     let device_info = gpu_contexts
         .first()
         .and_then(|gpu| gpu.backend.device_info().ok());
@@ -1588,6 +1615,11 @@ fn execute_cuda_assisted_multilayer_single(
     demag_runtime: Option<MultilayerDemagRuntimeF32>,
     mut native_demag: Option<NativeMultilayerDemagOperator>,
 ) -> Result<ExecutedRun, RunError> {
+    if plan_has_thermal_noise(plan) {
+        return Err(RunError {
+            message: "fdm_cuda_multilayer_thermal_lane_unqualified: thermal multilayer noise is supported only on the FP64 device-resident v2 Heun lane".to_string(),
+        });
+    }
     let device_info = gpu_contexts
         .first()
         .and_then(|gpu| gpu.backend.device_info().ok());
@@ -1910,6 +1942,7 @@ fn execute_native_device_resident_cuda_multilayer(
         device_info.clone(),
         stage_telemetry.clone(),
         transfer_counters,
+        backend.resolved_thermal_seed(),
     )?;
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)
@@ -2348,6 +2381,7 @@ fn execute_native_device_resident_cuda_multilayer(
         device_info,
         stage_telemetry,
         transfer_counters,
+        backend.resolved_thermal_seed(),
     )?;
     if let Some(elasto) = plan.elastodynamics.as_ref().filter(|e| e.has_piezoelectricity) {
         let pz = backend.get_piezo_scalars()?;
@@ -2425,6 +2459,7 @@ fn device_resident_multilayer_provenance(
     device_info: Option<DeviceInfo>,
     stage_telemetry: Option<FdmMultilayerStageTelemetry>,
     transfer_counters: DeviceResidentMultilayerTransferCounters,
+    resolved_thermal_seed: Option<u64>,
 ) -> Result<ExecutionProvenance, RunError> {
     let timestep_policy = crate::resolve_timestep_policy(
         Some(plan.integrator),
@@ -2457,6 +2492,7 @@ fn device_resident_multilayer_provenance(
         timestep_policy: Some(timestep_policy),
         fdm_multilayer_transfer_telemetry: Some(transfer_counters.telemetry(plan.precision)),
         fdm_multilayer_stage_telemetry: stage_telemetry,
+        random_seed: resolved_thermal_seed,
         ..Default::default()
     })
 }
@@ -2699,6 +2735,7 @@ impl PersistentCudaMultilayerMtjSession {
             self.device_info.clone(),
             self.stage_telemetry.clone(),
             self.transfer_counters,
+            self.backend.resolved_thermal_seed(),
         )
     }
 }
@@ -4829,6 +4866,11 @@ fn execute_native_stacked_cuda_multilayer(
     mut live: Option<(&[u32; 3], crate::LiveFieldCadence, Option<&serde_json::Value>, &mut dyn FnMut(StepUpdate) -> StepAction)>,
     artifact_writer: Option<ArtifactPipelineSender>,
 ) -> Result<ExecutedRun, RunError> {
+    if plan_has_thermal_noise(plan) {
+        return Err(RunError {
+            message: "fdm_cuda_multilayer_thermal_lane_unqualified: thermal multilayer noise is supported only on the FP64 device-resident v2 Heun lane".to_string(),
+        });
+    }
     crate::fdm::reject_adaptive_multilayer_plan(plan)?;
     let mut backend = NativeFdmBackend::create_for_multilayer_grid(&native.combined_plan)?;
     let preview_contexts = native
@@ -7349,6 +7391,7 @@ mod tests {
             None,
             None,
             DeviceResidentMultilayerTransferCounters::default(),
+            None,
         )
         .expect("device-resident plan should resolve cuFFT provenance");
         let receipt = provenance
@@ -7559,6 +7602,8 @@ mod tests {
                 warnings: Vec::new(),
             },
             voronoi_realizations: Vec::new(),
+            temperature: None,
+            thermal_seed_config: None,
         };
         let admission_model = cuda_multilayer_kernel_admission_model(&plan);
         populate_kernel_summary(&mut plan, admission_model);
@@ -7858,7 +7903,7 @@ mod tests {
         }
         counters.finish_host_snapshot();
 
-        let provenance = device_resident_multilayer_provenance(&plan, None, None, counters)
+        let provenance = device_resident_multilayer_provenance(&plan, None, None, counters, None)
             .expect("bounded device-resident provenance must resolve");
         assert_eq!(
             provenance.execution_engine,
@@ -8289,6 +8334,8 @@ mod tests {
                 warnings: Vec::new(),
             },
             voronoi_realizations: Vec::new(),
+            temperature: None,
+            thermal_seed_config: None,
         };
         let admission_model = cuda_multilayer_kernel_admission_model(&plan);
         populate_kernel_summary(&mut plan, admission_model);

@@ -1091,6 +1091,7 @@ pub(crate) struct NativeFdmBackend {
     rotated_dmi_only: bool,
     centered_aligned_multilayer: bool,
     has_elastodynamics: bool,
+    resolved_thermal_seed: Option<u64>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1297,7 +1298,55 @@ pub(crate) struct NativeFdmPreviewSnapshot {
 unsafe impl Send for NativeFdmPreviewSnapshot {}
 
 #[cfg(feature = "cuda")]
+fn splitmix64_cuda_thermal(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+#[cfg(feature = "cuda")]
+fn resolve_cuda_multilayer_thermal_seed(
+    temperature: Option<f64>,
+    seed_config: Option<&fullmag_ir::ThermalSeedConfig>,
+) -> Result<Option<u64>, RunError> {
+    let Some(temp) = temperature else {
+        return Ok(None);
+    };
+    if !temp.is_finite() || temp < 0.0 {
+        return Err(RunError {
+            message: format!("invalid multilayer CUDA thermal temperature {temp}"),
+        });
+    }
+    if temp <= 0.0 {
+        return Ok(None);
+    }
+    let seed = match seed_config.map(|cfg| (cfg.policy, cfg.seed)) {
+        Some((fullmag_ir::SeedPolicy::Fixed, Some(seed))) if seed > 0 => seed,
+        Some((fullmag_ir::SeedPolicy::Fixed, _)) => {
+            return Err(RunError {
+                message: "multilayer CUDA thermal Fixed seed policy requires positive seed > 0"
+                    .to_string(),
+            });
+        }
+        Some((fullmag_ir::SeedPolicy::SystemEntropy, _)) | None => {
+            let raw = uuid::Uuid::new_v4().as_u128();
+            let mixed = splitmix64_cuda_thermal((raw as u64) ^ ((raw >> 64) as u64));
+            if mixed == 0 {
+                0x9E3779B97F4A7C15
+            } else {
+                mixed
+            }
+        }
+    };
+    Ok(Some(seed))
+}
+
+#[cfg(feature = "cuda")]
 impl NativeFdmBackend {
+    pub(crate) fn resolved_thermal_seed(&self) -> Option<u64> {
+        self.resolved_thermal_seed
+    }
+
     unsafe extern "C" fn poll_atomic_interrupt_flag(user_data: *mut c_void) -> i32 {
         let flag = user_data.cast::<AtomicBool>();
         if flag.is_null() {
@@ -1315,6 +1364,38 @@ impl NativeFdmBackend {
         if let Some(message) = fullmag_plan::fdm_multilayer_cuda_aligned_embedding_error(plan) {
             return Err(RunError { message });
         }
+        let thermal_active = match plan.temperature {
+            Some(temp) => {
+                if !temp.is_finite() || temp < 0.0 {
+                    return Err(RunError {
+                        message: format!("invalid multilayer CUDA thermal temperature {temp}"),
+                    });
+                }
+                temp > 0.0
+            }
+            None => false,
+        };
+        if thermal_active {
+            if plan.precision != fullmag_ir::ExecutionPrecision::Double {
+                return Err(RunError {
+                    message: "fdm_cuda_multilayer_thermal_fp32_unqualified: multilayer CUDA thermal noise requires FP64 (Double) precision".to_string(),
+                });
+            }
+            if plan.integrator != fullmag_ir::IntegratorChoice::Heun
+                || plan.relaxation.is_some()
+            {
+                return Err(RunError {
+                    message: format!(
+                        "fdm_cuda_multilayer_thermal_integrator_unqualified: multilayer CUDA thermal noise requires dynamic fixed-step Heun, got {:?}",
+                        plan.integrator
+                    ),
+                });
+            }
+        }
+        let resolved_thermal_seed = resolve_cuda_multilayer_thermal_seed(
+            plan.temperature,
+            plan.thermal_seed_config.as_ref(),
+        )?;
         let centered_aligned_multilayer = plan.enable_demag
             && plan.layers.iter().any(|l| l.transfer_kind == "push_pull");
         validate_multilayer_grid_budget(
@@ -2105,6 +2186,35 @@ impl NativeFdmBackend {
         } else {
             None
         };
+        if let (Some(temp), Some(seed)) =
+            (plan.temperature.filter(|t| *t > 0.0), resolved_thermal_seed)
+        {
+            let descriptor = ffi::fullmag_fdm_multilayer_thermal_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_multilayer_thermal_desc_v1>()
+                    as u32,
+                temperature: temp,
+                thermal_seed: seed,
+                flags: 0,
+                reserved0: 0,
+            };
+            let status = unsafe {
+                ffi::fullmag_fdm_backend_set_multilayer_thermal_v1(handle, &descriptor)
+            };
+            if status != ffi::FULLMAG_FDM_OK {
+                let message = unsafe {
+                    let err = ffi::fullmag_fdm_backend_last_error(handle);
+                    if err.is_null() {
+                        "failed to configure multilayer thermal noise on CUDA FDM backend"
+                            .to_string()
+                    } else {
+                        CStr::from_ptr(err).to_string_lossy().into_owned()
+                    }
+                };
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError { message });
+            }
+        }
         let mut has_elastodynamics = false;
         if let Some(elasto) = plan.elastodynamics.as_ref() {
             if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
@@ -2138,6 +2248,7 @@ impl NativeFdmBackend {
                 && plan.bulk_dmi.is_none(),
             centered_aligned_multilayer,
             has_elastodynamics,
+            resolved_thermal_seed,
         })
     }
 
@@ -2987,6 +3098,7 @@ impl NativeFdmBackend {
                 && plan.bulk_dmi.is_none(),
             centered_aligned_multilayer: false,
             has_elastodynamics,
+            resolved_thermal_seed: None,
         })
     }
 
@@ -3152,6 +3264,7 @@ impl NativeFdmBackend {
             rotated_dmi_only: false,
             centered_aligned_multilayer: false,
             has_elastodynamics: true,
+            resolved_thermal_seed: None,
         })
     }
 
@@ -5654,6 +5767,7 @@ mod tests {
             rotated_dmi_only: false,
             centered_aligned_multilayer: false,
             has_elastodynamics: false,
+            resolved_thermal_seed: None,
         };
         let request = LivePreviewRequest {
             quantity: "frozen_spins".to_string(),
@@ -5862,15 +5976,13 @@ mod tests {
     }
 
     #[test]
-    fn cuda_rejects_heterogeneous_material_with_thermal_noise() {
+    fn cuda_accepts_heterogeneous_material_with_thermal_noise() {
         let mut plan = make_relaxation_precession_test_plan();
         plan.material.ms_field = Some(vec![7.5e5; plan.initial_magnetization.len()]);
+        plan.material.alpha_field = Some(vec![0.05; plan.initial_magnetization.len()]);
         plan.temperature = Some(300.0);
-        let error = ensure_cuda_heterogeneous_material_supported(&plan)
-        .expect_err("thermal noise does not yet combine with cellwise Ms on CUDA");
-        assert!(error
-            .message
-            .contains("fdm_cuda_heterogeneous_material_unsupported:thermal"));
+        ensure_cuda_heterogeneous_material_supported(&plan)
+            .expect("single-grid CUDA supports heterogeneous Ms/alpha with thermal noise");
     }
 
     #[test]

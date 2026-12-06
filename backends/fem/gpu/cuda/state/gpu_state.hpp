@@ -239,6 +239,14 @@ bool gpu_state_upload_runtime_coefficients(
     TransferAudit &audit,
     std::string &error);
 
+/* Upload the variational Ms-weighted nodal magnetic moments W_i = sum_e Ms_e int_e N_i dV. */
+bool gpu_state_upload_ms_weighted_node_volumes(
+    FemGpuState &state,
+    const double *ms_weighted_node_volumes,
+    uint64_t ms_weighted_node_volumes_len,
+    TransferAudit &audit,
+    std::string &error);
+
 /* Upload the optional canonical Slonczewski target-node mask. */
 bool gpu_state_upload_stt_target_mask(
     FemGpuState &state,

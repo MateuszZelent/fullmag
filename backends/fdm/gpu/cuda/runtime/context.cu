@@ -2558,6 +2558,8 @@ static bool free_multilayer_plan_v2(Context &ctx) {
         free_vector_field(layer.h_dmi);
         rotated_dmi_released =
             free_tracked_vector_field(ctx, layer.h_rotated_dmi) && rotated_dmi_released;
+        rotated_dmi_released =
+            free_tracked_vector_field(ctx, layer.thermal_noise) && rotated_dmi_released;
         free_vector_field(layer.h_ani);
         free_vector_field(layer.tmp);
         free_vector_field(layer.k1);
@@ -5990,6 +5992,71 @@ bool context_upload_layer_spatial_material_fields(
     if (next_ku1 != nullptr || next_ku2 != nullptr || next_ax != nullptr) {
         layer.has_uniaxial_anisotropy = true;
     }
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
+    }
+    return true;
+}
+
+bool context_configure_multilayer_thermal(
+    Context &ctx,
+    double temperature,
+    uint64_t thermal_seed)
+{
+    const bool setup_extension =
+        ctx.gpu_workspace_setup_complete &&
+        !ctx.gpu_workspace_step_active &&
+        ctx.gpu_workspace_observed_step_count == 0;
+    auto rollback_layers = [&]() {
+        for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+            (void)free_tracked_vector_field(ctx, layer.thermal_noise);
+        }
+    };
+
+    if (temperature <= 0.0) {
+        rollback_layers();
+        ctx.temperature = 0.0;
+        ctx.thermal_seed = 0;
+        ctx.thermal_noise_cache_valid = false;
+        if (setup_extension) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+        return true;
+    }
+
+    for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+        const bool already_allocated =
+            layer.thermal_noise.x != nullptr &&
+            layer.thermal_noise.y != nullptr &&
+            layer.thermal_noise.z != nullptr;
+        if (!already_allocated) {
+            (void)free_tracked_vector_field(ctx, layer.thermal_noise);
+            if (!alloc_vector_field_cells(
+                    ctx, layer.thermal_noise, layer.cell_count, "cudaMalloc(layer.thermal_noise)")) {
+                rollback_layers();
+                if (setup_extension) {
+                    context_mark_gpu_workspace_setup_complete(ctx);
+                }
+                return false;
+            }
+        }
+        const size_t bytes = static_cast<size_t>(layer.cell_count) * sizeof(double);
+        cudaError_t err = cudaMemset(layer.thermal_noise.x, 0, bytes);
+        if (err == cudaSuccess) err = cudaMemset(layer.thermal_noise.y, 0, bytes);
+        if (err == cudaSuccess) err = cudaMemset(layer.thermal_noise.z, 0, bytes);
+        if (err != cudaSuccess) {
+            set_cuda_error(ctx, "cudaMemset(layer.thermal_noise)", err);
+            rollback_layers();
+            if (setup_extension) {
+                context_mark_gpu_workspace_setup_complete(ctx);
+            }
+            return false;
+        }
+    }
+
+    ctx.temperature = temperature;
+    ctx.thermal_seed = thermal_seed;
+    ctx.thermal_noise_cache_valid = false;
     if (setup_extension) {
         context_mark_gpu_workspace_setup_complete(ctx);
     }

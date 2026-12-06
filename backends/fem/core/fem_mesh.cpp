@@ -1394,11 +1394,21 @@ bool validate_supported_physics_topology(
     const bool elementwise_fields_ok =
         (plan.ms_element_field_len == 0u && plan.a_element_field_len == 0u) ||
         certified_dg0_allowed;
+    const bool precession_disabled =
+        plan.has_precession_enabled != 0 && plan.precession_enabled == 0;
+    const bool certified_v3_thermal_allowed =
+        (has_material_interface_facets || pure_prism_mtj_split_body_only) &&
+        !precession_disabled &&
+        plan.thermal_seed != 0u &&
+        std::isfinite(plan.temperature) && plan.temperature > 0.0 &&
+        !(mfem_device == "cuda" && plan.adaptive_config != nullptr);
+    const bool thermal_ok =
+        (plan.temperature == 0.0) || certified_v3_thermal_allowed;
     const bool no_other_extended_physics =
         body_owned_nodal_material_fields && elementwise_fields_ok &&
         plan.has_zhang_li_stt == 0 && plan.has_slonczewski_stt == 0 &&
         plan.has_oersted_cylinder == 0 && plan.oersted_field_len == 0u &&
-        plan.temperature == 0.0 && plan.has_magnetoelastic == 0;
+        thermal_ok && plan.has_magnetoelastic == 0;
     const bool mtj_body_only_no_demag =
         pure_prism_cell_family &&
         (has_material_interface_facets || pure_prism_mtj_split_body_only) &&
@@ -1417,9 +1427,10 @@ bool validate_supported_physics_topology(
     // A conforming shared domain made entirely from prism6 cells does not
     // need the pyramid transition that forces the Poisson potential to P1.
     // Both explicit CPU and CUDA devices are qualified with P2 Poisson demag
-    // and unified CSR DMI; unrelated extended physics (Zhang-Li/Slonczewski
-    // STT, Oersted, thermal, magnetoelastic, DG0 Ms, periodic, FEM-BEM)
-    // remains fail-closed via common_scope.
+    // and unified CSR DMI; dynamic fixed-step (and CPU) Brown thermal noise
+    // with a resolved nonzero seed is admitted on certified v3 MTJ split
+    // meshes, while v1/v2 mixed P1 and uncertified thermal/extended terms
+    // remain fail-closed via common_scope.
     const bool pure_prism_markers_ok =
         pure_prism_markers_cover_magnetic_and_air ||
         (mtj_body_only_no_demag && pure_prism_has_magnetic_markers);

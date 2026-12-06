@@ -9,6 +9,9 @@
 
 #include "context.hpp"
 #include "cpu/mfem/interactions/thermal_brown.hpp"
+#if FULLMAG_HAS_CUDA_RUNTIME
+#include "gpu/cuda/interactions/thermal/thermal_kernels.hpp"
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -560,6 +563,241 @@ void thermal_plan_import_sets_temperature_seed_and_initializes_buffer() {
           "Brown plan import initializes thermal field buffer");
 }
 
+void setup_two_tet_dg0_context(
+    fullmag::fem::Context &ctx,
+    bool second_tet_magnetic,
+    double ms_tet0,
+    double ms_tet1)
+{
+    const double l = 1.0e-8;
+    ctx.mesh.n_nodes = 5;
+    ctx.mesh.n_elements = 2;
+    ctx.mesh.nodes_xyz = {
+        0.0, 0.0, 0.0,
+        l, 0.0, 0.0,
+        0.0, l, 0.0,
+        0.0, 0.0, l,
+        0.0, 0.0, -l,
+    };
+    ctx.mesh.cell_types = {FULLMAG_FEM_CELL_TET4, FULLMAG_FEM_CELL_TET4};
+    ctx.mesh.cell_offsets = {0u, 4u, 8u};
+    ctx.mesh.cell_nodes = {0u, 1u, 2u, 3u, 0u, 2u, 1u, 4u};
+    ctx.mesh.magnetic_element_mask = {1u, static_cast<uint8_t>(second_tet_magnetic ? 1u : 0u)};
+    ctx.mesh.magnetic_node_mask = {1u, 1u, 1u, 1u, static_cast<uint8_t>(second_tet_magnetic ? 1u : 0u)};
+
+    ctx.material_fields.material.saturation_magnetisation = ms_tet0;
+    ctx.material_fields.material.damping = 0.05;
+    ctx.material_fields.material.gyromagnetic_ratio = 2.2127615e5;
+    ctx.material_fields.material.exchange_stiffness = 1.3e-11;
+    ctx.material_fields.Ms_element_field = {ms_tet0, ms_tet1};
+
+    ctx.thermal_brown.temperature = 300.0;
+    ctx.thermal_brown.seed = 20261206ull;
+    ctx.adaptive_dt.current_dt = 5.0e-14;
+    ctx.state.step_count = 3u;
+    ctx.state.current_time = 1.5e-13;
+}
+
+double recover_node_sigma(const fullmag::fem::Context &ctx, size_t node) {
+    for (size_t c = 0; c < 3u; ++c) {
+        const double xi = ctx.thermal_brown.xi_xyz[node * 3u + c];
+        if (std::fabs(xi) > 1.0e-6) {
+            return ctx.thermal_brown.h_xyz[node * 3u + c] / xi;
+        }
+    }
+    check(false, "expected non-zero unit-normal draw at active node");
+    return 0.0;
+}
+
+void dg0_thermal_uses_variational_ms_weighted_nodal_mass_without_nonmagnetic_dilution() {
+    const double l = 1.0e-8;
+    const double tet_vol = (l * l * l) / 6.0;
+    const double node_vol = tet_vol * 0.25;
+
+    // Case A: 1 magnetic tet + 1 adjacent nonmagnetic tet (e.g. air/insulator sharing face 0-1-2).
+    {
+        fullmag::fem::Context ctx;
+        setup_two_tet_dg0_context(ctx, false, 800.0e3, 400.0e3);
+        fullmag::fem::initialize_thermal_brown_field(ctx);
+        fullmag::fem::refresh_thermal_brown_field(ctx);
+
+        const double expected_w = 800.0e3 * node_vol;
+        const double expected_sigma = fullmag::fem::thermal_brown_sigma(
+            ctx.thermal_brown.temperature,
+            ctx.material_fields.material.damping,
+            ctx.material_fields.material.gyromagnetic_ratio,
+            1.0,
+            expected_w,
+            ctx.adaptive_dt.current_dt);
+
+        check_relative(recover_node_sigma(ctx, 0u), expected_sigma, 1.0e-12,
+                       "shared interface node ignores adjacent nonmagnetic tet");
+        check_relative(recover_node_sigma(ctx, 3u), expected_sigma, 1.0e-12,
+                       "interior magnetic node matches exact W_i");
+        check_near(ctx.thermal_brown.h_xyz[12], 0.0, 0.0, "nonmagnetic vertex Hx zeroed");
+        check_near(ctx.thermal_brown.h_xyz[13], 0.0, 0.0, "nonmagnetic vertex Hy zeroed");
+        check_near(ctx.thermal_brown.h_xyz[14], 0.0, 0.0, "nonmagnetic vertex Hz zeroed");
+    }
+
+    // Case B: 2 adjacent magnetic tets with distinct Ms share interface nodes (0, 1, 2).
+    {
+        fullmag::fem::Context ctx;
+        setup_two_tet_dg0_context(ctx, true, 800.0e3, 1200.0e3);
+        fullmag::fem::initialize_thermal_brown_field(ctx);
+        fullmag::fem::refresh_thermal_brown_field(ctx);
+
+        const double w_shared = (800.0e3 + 1200.0e3) * node_vol;
+        const double w_node3 = 800.0e3 * node_vol;
+        const double w_node4 = 1200.0e3 * node_vol;
+        const double sigma_shared = fullmag::fem::thermal_brown_sigma(
+            ctx.thermal_brown.temperature,
+            ctx.material_fields.material.damping,
+            ctx.material_fields.material.gyromagnetic_ratio,
+            1.0,
+            w_shared,
+            ctx.adaptive_dt.current_dt);
+        const double sigma_node3 = fullmag::fem::thermal_brown_sigma(
+            ctx.thermal_brown.temperature,
+            ctx.material_fields.material.damping,
+            ctx.material_fields.material.gyromagnetic_ratio,
+            1.0,
+            w_node3,
+            ctx.adaptive_dt.current_dt);
+        const double sigma_node4 = fullmag::fem::thermal_brown_sigma(
+            ctx.thermal_brown.temperature,
+            ctx.material_fields.material.damping,
+            ctx.material_fields.material.gyromagnetic_ratio,
+            1.0,
+            w_node4,
+            ctx.adaptive_dt.current_dt);
+
+        check_relative(recover_node_sigma(ctx, 0u), sigma_shared, 1.0e-12,
+                       "interface node sums Ms_e * V_e across both magnetic elements");
+        check_relative(recover_node_sigma(ctx, 3u), sigma_node3, 1.0e-12,
+                       "first region corner uses region-1 Ms");
+        check_relative(recover_node_sigma(ctx, 4u), sigma_node4, 1.0e-12,
+                       "second region corner uses region-2 Ms");
+    }
+}
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+void gpu_thermal_kernel_matches_brown_variance_replay_mask_and_dg0_moment() {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        return;
+    }
+
+    constexpr int kN = 8192;
+    const double ms_val = 800.0e3;
+    const double alpha_val = 0.04;
+    const double vol_val = 2.0e-25;
+    const double gamma_red = 2.2127615e5;
+    const double temperature = 300.0;
+    const double dt = 5.0e-14;
+    const uint64_t seed = 0x51a7e123456789abull;
+
+    std::vector<double> h_ms(kN, ms_val);
+    std::vector<double> h_alpha(kN, alpha_val);
+    std::vector<double> h_vol(kN, vol_val);
+    std::vector<double> h_w_ms(kN, 2.0 * ms_val * vol_val);
+    std::vector<uint8_t> h_mask(kN, 1u);
+    h_mask[0] = 0u;
+    h_mask[kN - 1] = 0u;
+
+    double *d_ms = nullptr, *d_alpha = nullptr, *d_vol = nullptr, *d_w_ms = nullptr;
+    double *d_hx = nullptr, *d_hy = nullptr, *d_hz = nullptr;
+    uint8_t *d_mask = nullptr;
+    auto check_cuda = [](cudaError_t rc, const char *msg) {
+        if (rc != cudaSuccess) {
+            std::fprintf(stderr, "FAIL: %s: %s\n", msg, cudaGetErrorString(rc));
+            std::exit(1);
+        }
+    };
+    check_cuda(cudaMalloc(&d_ms, kN * sizeof(double)), "malloc d_ms");
+    check_cuda(cudaMalloc(&d_alpha, kN * sizeof(double)), "malloc d_alpha");
+    check_cuda(cudaMalloc(&d_vol, kN * sizeof(double)), "malloc d_vol");
+    check_cuda(cudaMalloc(&d_w_ms, kN * sizeof(double)), "malloc d_w_ms");
+    check_cuda(cudaMalloc(&d_hx, kN * sizeof(double)), "malloc d_hx");
+    check_cuda(cudaMalloc(&d_hy, kN * sizeof(double)), "malloc d_hy");
+    check_cuda(cudaMalloc(&d_hz, kN * sizeof(double)), "malloc d_hz");
+    check_cuda(cudaMalloc(&d_mask, kN * sizeof(uint8_t)), "malloc d_mask");
+
+    check_cuda(cudaMemcpy(d_ms, h_ms.data(), kN * sizeof(double), cudaMemcpyHostToDevice), "cpy ms");
+    check_cuda(cudaMemcpy(d_alpha, h_alpha.data(), kN * sizeof(double), cudaMemcpyHostToDevice), "cpy alpha");
+    check_cuda(cudaMemcpy(d_vol, h_vol.data(), kN * sizeof(double), cudaMemcpyHostToDevice), "cpy vol");
+    check_cuda(cudaMemcpy(d_w_ms, h_w_ms.data(), kN * sizeof(double), cudaMemcpyHostToDevice), "cpy w_ms");
+    check_cuda(cudaMemcpy(d_mask, h_mask.data(), kN * sizeof(uint8_t), cudaMemcpyHostToDevice), "cpy mask");
+
+    fullmag::fem::fullmag_cuda_thermal_field_blocks(
+        d_ms, d_alpha, d_vol, d_mask, d_hx, d_hy, d_hz, nullptr,
+        gamma_red, alpha_val, temperature, dt, seed, 11ull, true, kN, nullptr, nullptr);
+    check_cuda(cudaDeviceSynchronize(), "sync step 11");
+    std::vector<double> hx1(kN), hy1(kN), hz1(kN);
+    check_cuda(cudaMemcpy(hx1.data(), d_hx, kN * sizeof(double), cudaMemcpyDeviceToHost), "dl hx1");
+    check_cuda(cudaMemcpy(hy1.data(), d_hy, kN * sizeof(double), cudaMemcpyDeviceToHost), "dl hy1");
+    check_cuda(cudaMemcpy(hz1.data(), d_hz, kN * sizeof(double), cudaMemcpyDeviceToHost), "dl hz1");
+
+    // Nonmagnetic boundary nodes stay zeroed.
+    check_near(hx1[0], 0.0, 0.0, "gpu nonmagnetic node 0 Hx");
+    check_near(hy1[0], 0.0, 0.0, "gpu nonmagnetic node 0 Hy");
+    check_near(hz1[0], 0.0, 0.0, "gpu nonmagnetic node 0 Hz");
+    check_near(hx1[kN - 1], 0.0, 0.0, "gpu nonmagnetic last node Hx");
+
+    // Empirical mean & variance over 3 * (kN - 2) samples.
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(kN - 2) * 3u);
+    for (int i = 1; i < kN - 1; ++i) {
+        samples.push_back(hx1[i]);
+        samples.push_back(hy1[i]);
+        samples.push_back(hz1[i]);
+    }
+    const double expected_sigma = fullmag::fem::thermal_brown_sigma(
+        temperature, alpha_val, gamma_red, ms_val, vol_val, dt);
+    const double emp_var = sample_variance(samples);
+    check_relative(emp_var, expected_sigma * expected_sigma, 0.05, "gpu thermal variance matches Brown FDT");
+
+    // Replay bitwise identical for same seed and step_index.
+    fullmag::fem::fullmag_cuda_thermal_field_blocks(
+        d_ms, d_alpha, d_vol, d_mask, d_hx, d_hy, d_hz, nullptr,
+        gamma_red, alpha_val, temperature, dt, seed, 11ull, true, kN, nullptr, nullptr);
+    check_cuda(cudaDeviceSynchronize(), "sync replay");
+    std::vector<double> hx_replay(kN);
+    check_cuda(cudaMemcpy(hx_replay.data(), d_hx, kN * sizeof(double), cudaMemcpyDeviceToHost), "dl replay");
+    check(hx_replay == hx1, "gpu thermal kernel replay is bitwise identical");
+
+    // Variational W_i override scales field by 1/sqrt(W_new / W_old).
+    fullmag::fem::fullmag_cuda_thermal_field_blocks(
+        d_ms, d_alpha, d_vol, d_mask, d_hx, d_hy, d_hz, nullptr,
+        gamma_red, alpha_val, temperature, dt, seed, 11ull, true, kN, nullptr, d_w_ms);
+    check_cuda(cudaDeviceSynchronize(), "sync dg0 override");
+    std::vector<double> hx_dg0(kN);
+    check_cuda(cudaMemcpy(hx_dg0.data(), d_hx, kN * sizeof(double), cudaMemcpyDeviceToHost), "dl dg0");
+    const double inv_sqrt2 = 1.0 / std::sqrt(2.0);
+    for (int i = 1; i < kN - 1; ++i) {
+        check_near(hx_dg0[i], hx1[i] * inv_sqrt2, 1.0e-12 * expected_sigma,
+                   "gpu variational W_i scales H_therm by 1/sqrt(2)");
+    }
+
+    // Distinct step_index draws a fresh field.
+    fullmag::fem::fullmag_cuda_thermal_field_blocks(
+        d_ms, d_alpha, d_vol, d_mask, d_hx, d_hy, d_hz, nullptr,
+        gamma_red, alpha_val, temperature, dt, seed, 12ull, true, kN, nullptr, nullptr);
+    check_cuda(cudaDeviceSynchronize(), "sync step 12");
+    std::vector<double> hx_next(kN);
+    check_cuda(cudaMemcpy(hx_next.data(), d_hx, kN * sizeof(double), cudaMemcpyDeviceToHost), "dl next");
+    check(hx_next != hx1, "gpu thermal kernel step advance produces distinct field");
+
+    cudaFree(d_ms);
+    cudaFree(d_alpha);
+    cudaFree(d_vol);
+    cudaFree(d_w_ms);
+    cudaFree(d_hx);
+    cudaFree(d_hy);
+    cudaFree(d_hz);
+    cudaFree(d_mask);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -575,5 +813,9 @@ int main() {
     disabled_or_invalid_state_clears_thermal_field();
     thermal_field_adds_to_effective_field();
     thermal_plan_import_sets_temperature_seed_and_initializes_buffer();
+    dg0_thermal_uses_variational_ms_weighted_nodal_mass_without_nonmagnetic_dilution();
+#if FULLMAG_HAS_CUDA_RUNTIME
+    gpu_thermal_kernel_matches_brown_variance_replay_mask_and_dg0_moment();
+#endif
     return 0;
 }
