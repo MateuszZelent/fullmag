@@ -200,6 +200,10 @@ int main()
           native_result.error_message.c_str());
     check(std::strstr(native_result.result_json.c_str(), "\"modes\":[") != nullptr,
           "native modal result must expose a multi-mode array");
-    check(std::strstr(native_result.result_json.c_str(), "\"mode_phi_real\":[") != nullptr,
-          "native modal result must expose reconstructed potential components");
+    check(std::strstr(native_result.result_json.c_str(),
+                      "\"mode_vector_transport\":\"typed_abi_v18\"") != nullptr,
+          "native modal result must advertise typed_abi_v18 vector transport");
+    check(native_result.modal_eigen.phi_dof_count == 2 &&
+              native_result.modal_eigen.mode_phi_complex.size() == 2,
+          "native modal result must expose reconstructed potential components via typed ABI");
 }

@@ -830,6 +830,76 @@ bool run_ksp_case(
     return ok;
 }
 
+bool fp64_roundoff_floor_accepts_tiny_recursive_and_rejects_degraded()
+{
+    auto probe_case = [](double mismatch_rel, bool expect_accept) -> bool {
+        Mat matrix = nullptr;
+        Vec rhs = nullptr;
+        Vec sol = nullptr;
+        KSP ksp = nullptr;
+        detail::FloquetShiftedKspTrueConvergenceContext *context = nullptr;
+        bool ok = true;
+        auto cleanup = [&]() {
+            if (ksp != nullptr) (void)KSPDestroy(&ksp);
+            if (context != nullptr) {
+                (void)detail::clear_floquet_shifted_ksp_true_convergence_context(context);
+                delete context;
+                context = nullptr;
+            }
+            if (sol != nullptr) (void)VecDestroy(&sol);
+            if (rhs != nullptr) (void)VecDestroy(&rhs);
+            if (matrix != nullptr) (void)MatDestroy(&matrix);
+        };
+        ok = check_petsc(MatCreateSeqAIJ(PETSC_COMM_SELF, 4, 4, 1, nullptr, &matrix), "create 4x4 A") && ok;
+        for (PetscInt i = 0; ok && i < 4; ++i) {
+            ok = check_petsc(MatSetValue(matrix, i, i, 1.0 + mismatch_rel, INSERT_VALUES), "set diag") && ok;
+        }
+        ok = ok && check_petsc(MatAssemblyBegin(matrix, MAT_FINAL_ASSEMBLY), "asm begin");
+        ok = ok && check_petsc(MatAssemblyEnd(matrix, MAT_FINAL_ASSEMBLY), "asm end");
+        ok = ok && check_petsc(VecCreateSeq(PETSC_COMM_SELF, 4, &rhs), "create rhs");
+        ok = ok && check_petsc(VecCreateSeq(PETSC_COMM_SELF, 4, &sol), "create sol");
+        ok = ok && check_petsc(VecSet(rhs, 1.0), "set rhs");
+        ok = ok && check_petsc(VecSet(sol, 1.0), "set sol");
+        ok = ok && check_petsc(KSPCreate(PETSC_COMM_SELF, &ksp), "create ksp");
+        ok = ok && check_petsc(KSPSetOperators(ksp, matrix, matrix), "set ops");
+        ok = ok && check_petsc(KSPSetType(ksp, KSPGMRES), "set gmres");
+        ok = ok && check_petsc(KSPSetPCSide(ksp, PC_RIGHT), "set right pc");
+        ok = ok && check_petsc(KSPSetNormType(ksp, KSP_NORM_UNPRECONDITIONED), "set unprecond norm");
+        ok = ok && check_petsc(KSPSetInitialGuessNonzero(ksp, PETSC_TRUE), "set nonzero guess");
+        // Immediate iter-0 ATOL convergence (atol=100) binds ksp->vec_rhs = rhs
+        // and ksp->vec_sol = sol (= 1) with a non-negative build_reason without
+        // altering sol, so A*sol - rhs = mismatch_rel * 1 exactly!
+        ok = ok && check_petsc(KSPSetTolerances(ksp, 1.0e-13, 100.0, PETSC_DEFAULT, 1), "set seed tols");
+        PC pc = nullptr;
+        ok = ok && check_petsc(KSPGetPC(ksp, &pc), "get pc");
+        ok = ok && check_petsc(PCSetType(pc, PCNONE), "set pc none");
+        ok = ok && check_petsc(KSPSetUp(ksp), "setup ksp");
+        ok = ok && check_petsc(KSPSolve(ksp, rhs, sol), "seed ksp rhs/sol");
+        ok = ok && check_petsc(KSPSetTolerances(ksp, 1.0e-13, 0.0, PETSC_DEFAULT, 100), "set probe tols");
+        ok = ok && check_petsc(
+            detail::create_floquet_shifted_ksp_true_convergence_context(ksp, &context),
+            "create true convergence context");
+        KSPConvergedReason reason = KSP_CONVERGED_ITERATING;
+        // Record initial norm at iter 0, then feed machine-zero recursive residual at iter 2.
+        ok = ok && check_petsc(
+            detail::floquet_shifted_true_convergence_test(ksp, 0, 2.0, &reason, context),
+            "iter 0");
+        ok = ok && check_petsc(
+            detail::floquet_shifted_true_convergence_test(ksp, 2, 1.0e-40, &reason, context),
+            "iter 2");
+        if (expect_accept) {
+            ok = ok && check(reason > 0,
+                             "fp64 roundoff floor (2.5e-13 true residual, 1e-40 recursive) must converge");
+        } else {
+            ok = ok && check(reason == KSP_CONVERGED_ITERATING,
+                             "genuinely degraded true residual (1e-8) must remain rejected");
+        }
+        cleanup();
+        return ok;
+    };
+    return probe_case(2.5e-13, true) && probe_case(1.0e-8, false);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -852,6 +922,7 @@ int main(int argc, char **argv)
     ok = run_ksp_case(KSPFGMRES, false, 30, true) && ok;
     ok = run_ksp_case(KSPGMRES, true, 30, true) && ok;
     ok = run_ksp_case(KSPGMRES, false, 1, false) && ok;
+    ok = fp64_roundoff_floor_accepts_tiny_recursive_and_rejects_degraded() && ok;
 
     error = PetscFinalize();
     if (error != 0) {

@@ -180,6 +180,58 @@ void linearization_copy_uses_llg_demag_and_effective_fields() {
           "linearization effective-field copy must use the magnetic-domain LLG field");
 }
 
+void linearization_copy_supports_cubic_anisotropy_and_dmi_fields() {
+    fullmag::fem::Context ctx;
+    ctx.mesh.n_nodes = 2;
+    ctx.anisotropy.h_cubic_xyz = {101.0, 102.0, 103.0, 104.0, 105.0, 106.0};
+    ctx.dmi.h_interfacial_xyz = {201.0, 202.0, 203.0, 204.0, 205.0, 206.0};
+    ctx.dmi.h_bulk_xyz = {301.0, 302.0, 303.0, 304.0, 305.0, 306.0};
+
+    double out[6] = {};
+    std::string error;
+    check(
+        fullmag::fem::context_copy_linearization_field_f64(
+            ctx,
+            FULLMAG_FEM_OBSERVABLE_H_ANI_CUBIC,
+            out,
+            6,
+            error) == FULLMAG_FEM_OK,
+        "linearization cubic anisotropy field copy should succeed");
+    check(out[0] == 101.0 && out[5] == 106.0,
+          "linearization cubic anisotropy copy must return h_cubic_xyz");
+
+    check(
+        fullmag::fem::context_copy_linearization_field_f64(
+            ctx,
+            FULLMAG_FEM_OBSERVABLE_H_DMI,
+            out,
+            6,
+            error) == FULLMAG_FEM_OK,
+        "linearization interfacial DMI field copy should succeed");
+    check(out[0] == 201.0 && out[5] == 206.0,
+          "linearization interfacial DMI copy must return h_interfacial_xyz");
+
+    check(
+        fullmag::fem::context_copy_linearization_field_f64(
+            ctx,
+            FULLMAG_FEM_OBSERVABLE_H_DMI_BULK,
+            out,
+            6,
+            error) == FULLMAG_FEM_OK,
+        "linearization bulk DMI field copy should succeed");
+    check(out[0] == 301.0 && out[5] == 306.0,
+          "linearization bulk DMI copy must return h_bulk_xyz");
+
+    check(
+        fullmag::fem::context_copy_linearization_field_f64(
+            ctx,
+            FULLMAG_FEM_OBSERVABLE_H_THERM,
+            out,
+            6,
+            error) == FULLMAG_FEM_ERR_INVALID,
+        "unsupported observable must remain rejected by linearization field copy");
+}
+
 void upload_magnetization_updates_host_state_and_invalidates_runtime_caches() {
     fullmag::fem::Context ctx;
     ctx.mesh.n_nodes = 2;
@@ -338,6 +390,7 @@ int main(int argc, char **argv) {
     context_state_io_is_owned_by_runtime_module();
     observable_copy_prefers_visual_demag_and_effective_fields();
     linearization_copy_uses_llg_demag_and_effective_fields();
+    linearization_copy_supports_cubic_anisotropy_and_dmi_fields();
     upload_magnetization_updates_host_state_and_invalidates_runtime_caches();
     upload_rejects_zero_active_magnetization();
     torque_observable_is_computed_in_native_state_io();

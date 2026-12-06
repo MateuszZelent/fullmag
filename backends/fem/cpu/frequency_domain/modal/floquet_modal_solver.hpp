@@ -70,6 +70,7 @@ FloquetModalCandidateFinalization finalize_certified_floquet_candidates(
 struct FloquetSharedDomainSparseModalOperator {
     const PoissonAirboxSharedDomainComplexCsrMatrix *a_qq = nullptr;
     const PoissonAirboxSharedDomainComplexCsrMatrix *b_qq = nullptr;
+    const PoissonAirboxSharedDomainComplexCsrMatrix *d_qq = nullptr;
     const PoissonAirboxSharedDomainComplexCsrMatrix *p = nullptr;
     const PoissonAirboxSharedDomainComplexCsrMatrix *a_qphi = nullptr;
     const PoissonAirboxSharedDomainComplexCsrMatrix *a_phiq = nullptr;
@@ -84,6 +85,7 @@ struct FloquetSharedDomainSparseModalOperator {
     double mu0_T_m_A = 0.0;
     const char *boundary_kind = nullptr;
     const char *gauge_policy = nullptr;
+    bool perturbative_damping = false;
 };
 
 // Independently certify the exported GPU mode on the original phase-constrained
