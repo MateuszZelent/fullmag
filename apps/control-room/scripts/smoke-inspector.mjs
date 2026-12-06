@@ -2183,31 +2183,39 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
     const distance = Math.hypot(...position.map((value, index) => value - target[index]));
     return Number.isFinite(distance) && distance > 0 && distance < maximumDistance;
   }, axisLength * 100, { timeout: 10_000 });
-  // Fitting includes the empty scene bounds. At that distance the thin
-  // production handle can be under one device pixel away from a missed hit.
-  // Zoom with native wheel input before Move so the test uses a real hit
-  // without depending on Chromium's fractional pointer-coordinate rounding.
+  // Fit frames the scene, not just the Film. OrbitControls applies one
+  // 0.95x dolly step per wheel event, independent of the delta magnitude.
+  // Wait on a measured decrease in camera distance for each native event.
   const projectedShaftRadius = (diagnostics) => {
     const distance = Math.hypot(...diagnostics.cameraPosition.map(
       (coordinate, axis) => coordinate - diagnostics.cameraTarget[axis]));
     return (axisLength * 0.035 * diagnostics.canvasRect.height) /
       (2 * Math.tan(42 * Math.PI / 360) * distance);
   };
+  const minimumShaftRadius = 2;
   let framed = await readViewportProjectionDiagnostics(page);
-  for (let attempt = 0; attempt < 8 && projectedShaftRadius(framed) < 2; attempt += 1) {
+  const initialRadius = projectedShaftRadius(framed);
+  let wheelCount = 0;
+  while (projectedShaftRadius(framed) < minimumShaftRadius && wheelCount < 40) {
     const rect = framed.canvasRect;
+    const distance = Math.hypot(...framed.cameraPosition.map(
+      (coordinate, axis) => coordinate - framed.cameraTarget[axis]));
     await page.mouse.move(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    await page.mouse.wheel(0, -700);
+    await page.mouse.wheel(0, -100);
+    wheelCount += 1;
     await page.waitForFunction((previous) => {
-      const current = document.querySelector(".fm-viewport-3d")
-        ?.getAttribute("data-camera-position")?.trim().split(/\s+/).map(Number);
-      return current?.length === 3 && current.some(
-        (coordinate, axis) => Math.abs(coordinate - previous[axis]) > 1e-12);
-    }, framed.cameraPosition, { timeout: 5_000 });
+      const viewport = document.querySelector(".fm-viewport-3d");
+      const position = viewport?.getAttribute("data-camera-position")?.trim().split(/\s+/).map(Number);
+      const target = viewport?.getAttribute("data-camera-target")?.trim().split(/\s+/).map(Number);
+      if (position?.length !== 3 || target?.length !== 3) return false;
+      return Math.hypot(...position.map((coordinate, axis) => coordinate - target[axis])) <
+        previous * 0.99;
+    }, distance, { timeout: 5_000 });
     framed = await readViewportProjectionDiagnostics(page);
   }
-  assert(projectedShaftRadius(framed) >= 2,
-    "The production X-axis handle is too small for a stable native pointer hit.");
+  assert(projectedShaftRadius(framed) >= minimumShaftRadius,
+    `The production X-axis handle is too small for a stable native pointer hit: ` +
+      `${initialRadius.toFixed(2)} → ${projectedShaftRadius(framed).toFixed(2)} CSS px after ${wheelCount} steps.`);
   const moveAction = page.locator('button[data-action-id="builder-tool-move"]');
   await moveAction.waitFor({ state: "visible", timeout: 60_000 });
   await moveAction.click();
