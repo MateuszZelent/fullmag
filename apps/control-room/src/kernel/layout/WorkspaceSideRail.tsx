@@ -120,6 +120,7 @@ function LeftRailSessionErrorBridge({
   );
   const problemsProjection = useProblemsProjection({
     enabled: Boolean(activeSessionId),
+    includeGeometryDiagnostics: false,
     includeResourceGaps: false,
   });
   const problemRows = activeSessionId

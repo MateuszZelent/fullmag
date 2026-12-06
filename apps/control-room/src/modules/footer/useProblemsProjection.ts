@@ -28,6 +28,7 @@ function resourceState(
 
 export interface UseProblemsProjectionOptions {
   readonly enabled?: boolean;
+  readonly includeGeometryDiagnostics?: boolean;
   readonly includeResourceGaps?: boolean;
 }
 
@@ -35,6 +36,7 @@ export function useProblemsProjection(
   options: UseProblemsProjectionOptions = {},
 ): ProblemsProjectionModel {
   const enabled = options.enabled ?? true;
+  const includeGeometryDiagnostics = options.includeGeometryDiagnostics ?? true;
   const includeResourceGaps = options.includeResourceGaps ?? true;
 
   const commandsRevision = useSessionStatusSelector(
@@ -48,7 +50,9 @@ export function useProblemsProjection(
         : { resources: { commands_revision: commandsRevision } },
     ),
   });
-  const geometryDiagnostics = useGeometryDiagnosticsResource({ enabled });
+  const geometryDiagnostics = useGeometryDiagnosticsResource({
+    enabled: enabled && includeGeometryDiagnostics,
+  });
   const latestSuccessfulMesh = useMeshBuildLatestSuccessful({ enabled });
   const meshBuild = useMeshBuildCurrent({ enabled });
   const preparation = useSimulationPreparation({ enabled });

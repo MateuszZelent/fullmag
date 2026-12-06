@@ -185,6 +185,7 @@ function FooterModuleContent({ kernel }: ModuleProps) {
   const sessionErrors = useSessionErrors();
   const problemsProjection = useProblemsProjection({
     enabled: Boolean(status),
+    includeGeometryDiagnostics: false,
     includeResourceGaps: false,
   });
   const recorderBadge = useRecorderBadgeState(kernel.diagnosticRecorder);
