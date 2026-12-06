@@ -1660,6 +1660,7 @@ pub(crate) struct NativeFemBackend {
     is_gpu_device: bool,
     has_cpu_mechanics: bool,
     has_piezo_mechanics: bool,
+    resolved_thermal_seed: Option<u64>,
     /// (core periodic map revision, local node count, map SHA-256); the map is
     /// copied and hashed again only when its native revision changes.
     local_node_map_identity: std::sync::Mutex<Option<(u64, u64, String)>>,
@@ -4375,6 +4376,43 @@ pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub cudss_pivot_status: &'static str,
 }
 
+#[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn resolve_fem_thermal_seed_with<F>(
+    temperature: Option<f64>,
+    seed_config: Option<&fullmag_ir::ThermalSeedConfig>,
+    mut entropy: F,
+) -> Option<u64>
+where
+    F: FnMut() -> u64,
+{
+    if temperature.unwrap_or(0.0) <= 0.0 {
+        return None;
+    }
+    if let Some(seed) = seed_config.and_then(|c| c.seed).filter(|&s| s != 0) {
+        return Some(seed);
+    }
+    let mut x = entropy().wrapping_add(0x9e37_79b9_7f4a_7c15_u64);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9_u64);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb_u64);
+    x ^= x >> 31;
+    Some(if x == 0 {
+        0x9e37_79b9_7f4a_7c15_u64
+    } else {
+        x
+    })
+}
+
+#[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn resolve_fem_thermal_seed(
+    temperature: Option<f64>,
+    seed_config: Option<&fullmag_ir::ThermalSeedConfig>,
+) -> Option<u64> {
+    resolve_fem_thermal_seed_with(temperature, seed_config, || {
+        let u = uuid::Uuid::new_v4().as_u128();
+        (u as u64) ^ ((u >> 64) as u64)
+    })
+}
+
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 impl NativeFemBackend {
     pub(crate) fn install_stage_oersted_provider(
@@ -4417,6 +4455,10 @@ impl NativeFemBackend {
         self.stage_transport_provider
             .as_ref()
             .map(|provider| provider.telemetry())
+    }
+
+    pub(crate) fn resolved_thermal_seed(&self) -> Option<u64> {
+        self.resolved_thermal_seed
     }
 
     pub fn current_time(&self) -> Result<f64, RunError> {
@@ -4775,6 +4817,9 @@ impl NativeFemBackend {
                 .map(|selected| u8::from(*selected))
                 .collect::<Vec<_>>()
         });
+
+        let resolved_thermal_seed =
+            resolve_fem_thermal_seed(plan.temperature, plan.thermal_seed_config.as_ref());
 
         let mut plan_desc = ffi::fullmag_fem_plan_desc {
             mesh,
@@ -5179,11 +5224,8 @@ impl NativeFemBackend {
             mel_strain_len: 0,
             // FEM-029 fix: pass explicit GPU device index from plan.
             gpu_device_index: plan.gpu_device_index.unwrap_or(-1),
-            // FEM-021 fix: pass thermal seed from plan.
-            thermal_seed: plan
-                .thermal_seed_config
-                .as_ref()
-                .map_or(0, |c| c.seed.unwrap_or(0)),
+            // FEM-021 fix: pass resolved thermal seed from backend construction.
+            thermal_seed: resolved_thermal_seed.unwrap_or(0),
             // FEM-030 fix: pass explicit MFEM device string from plan.
             mfem_device_string: std::ptr::null(), // set below if present
             gpu_demag_mode: native_fem_gpu_demag_mode(plan),
@@ -5416,6 +5458,7 @@ impl NativeFemBackend {
             is_gpu_device,
             has_cpu_mechanics: false,
             has_piezo_mechanics: false,
+            resolved_thermal_seed,
             local_node_map_identity: std::sync::Mutex::new(None),
         };
         mtj_interfaces::configure_from_plan(backend.handle, plan)?;
@@ -11358,6 +11401,7 @@ impl PersistentNativeFemSession {
             } else {
                 None
             },
+            random_seed: backend.resolved_thermal_seed(),
             ..Default::default()
         };
         crate::relaxation::apply_energy_minimizer_provenance(
@@ -17408,5 +17452,30 @@ mod tests {
                 "{integrator:?}: {telemetry}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_fem_thermal_seed_with_handles_disabled_fixed_and_system_entropy() {
+        assert_eq!(resolve_fem_thermal_seed_with(None, None, || 123), None);
+        assert_eq!(resolve_fem_thermal_seed_with(Some(0.0), None, || 123), None);
+        let fixed = fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed,
+            seed: Some(42),
+        };
+        assert_eq!(
+            resolve_fem_thermal_seed_with(Some(300.0), Some(&fixed), || 123),
+            Some(42)
+        );
+        let entropy_cfg = fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::SystemEntropy,
+            seed: None,
+        };
+        let drawn_zero = resolve_fem_thermal_seed_with(Some(300.0), Some(&entropy_cfg), || 0)
+            .expect("SystemEntropy must resolve a seed at T > 0");
+        let drawn_nonzero = resolve_fem_thermal_seed_with(Some(300.0), Some(&entropy_cfg), || 99)
+            .expect("SystemEntropy must resolve a seed at T > 0");
+        assert_ne!(drawn_zero, 0);
+        assert_ne!(drawn_nonzero, 0);
+        assert_ne!(drawn_zero, drawn_nonzero);
     }
 }

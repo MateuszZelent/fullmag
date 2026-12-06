@@ -550,6 +550,31 @@ if(FULLMAG_ENABLE_CUDA)
     set_tests_properties(fdm_mtj_m3_2b_spatial_material_cuda_runtime PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
     )
+
+    add_executable(mtj_m3_3b_multilayer_thermal_cuda_contract
+        tests/mtj_m3_3b_multilayer_thermal_cuda_contract.cpp
+    )
+    target_include_directories(mtj_m3_3b_multilayer_thermal_cuda_contract PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(mtj_m3_3b_multilayer_thermal_cuda_contract PRIVATE
+        fullmag_fdm
+        CUDA::cudart
+    )
+    set_target_properties(mtj_m3_3b_multilayer_thermal_cuda_contract PROPERTIES
+        BUILD_RPATH "$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(mtj_m3_3b_multilayer_thermal_cuda_contract PRIVATE
+            -Wall -Wextra -Wpedantic -Werror
+        )
+    endif()
+    add_test(NAME fdm_mtj_m3_3b_multilayer_thermal_cuda_contract
+             COMMAND mtj_m3_3b_multilayer_thermal_cuda_contract)
+    set_tests_properties(fdm_mtj_m3_3b_multilayer_thermal_cuda_contract PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
 endif()
 
 add_executable(mtj_m3_2b_spatial_material_abi_contract

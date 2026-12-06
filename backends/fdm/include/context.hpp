@@ -212,6 +212,7 @@ struct DeviceMultilayerLayer {
     DeviceVectorField k2;
     DeviceVectorField k3;
     DeviceVectorField k4;
+    DeviceVectorField thermal_noise;
     uint8_t *active_mask = nullptr;
     bool has_active_mask = false;
     bool periodic_x = false;
@@ -3476,6 +3477,12 @@ bool context_upload_layer_spatial_material_fields(
     Context &ctx,
     DeviceMultilayerLayer &layer,
     const fullmag_fdm_layer_spatial_material_v1 &spec);
+
+/// Allocate and initialize per-layer FP64 thermal noise device buffers and seed on a multilayer context.
+bool context_configure_multilayer_thermal(
+    Context &ctx,
+    double temperature,
+    uint64_t thermal_seed);
 
 /// Upload spatially varying cubic anisotropy constants (host f64 -> device f64).
 bool context_upload_cubic_anisotropy_fields(

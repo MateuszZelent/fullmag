@@ -719,6 +719,8 @@ mod tests {
             },
             elastodynamics: None,
             voronoi_realizations: Vec::new(),
+            temperature: None,
+            thermal_seed_config: None,
         };
         let topology_tokens = fullmag_ir::fdm_multilayer_topology_tokens(&plan.mode, &plan.layers);
         plan.grid_certificate = Some(
