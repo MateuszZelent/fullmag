@@ -1679,6 +1679,8 @@ export class PostprocessWorkspaceController {
         persistence,
         sweepParamName: effectiveSource.sweepParameter?.name,
         sweepParamUnit: effectiveSource.sweepParameter?.unit,
+        shouldCommitResult: () =>
+          this.isOwnerCurrent(ownerToken) && this.batchRevision === revision,
         onProgress: (progress) => {
           if (!this.isOwnerCurrent(ownerToken) || this.batchRevision !== revision) return;
           this.commit({
@@ -1688,7 +1690,11 @@ export class PostprocessWorkspaceController {
         },
       });
 
-      if (!this.isOwnerCurrent(ownerToken) || this.batchRevision !== revision) {
+      if (
+        outcome.committed === false ||
+        !this.isOwnerCurrent(ownerToken) ||
+        this.batchRevision !== revision
+      ) {
         return null;
       }
 

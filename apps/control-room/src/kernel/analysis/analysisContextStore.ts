@@ -11,6 +11,7 @@ import {
 
 import type {
   ActiveResultFieldRef,
+  ActiveStudyAnalysisSource,
   AnalysisContextState,
   AnalysisFocus,
   AnalysisSource,
@@ -109,6 +110,7 @@ export class AnalysisContextStore {
   private state: AnalysisContextState;
   private readonly initialState: AnalysisContextState;
   private readonly listeners = new Set<AnalysisContextListener>();
+  private resetGeneration = 0;
 
   constructor(initialPatch?: Partial<AnalysisContextState>) {
     this.initialState = {
@@ -132,6 +134,14 @@ export class AnalysisContextStore {
     return this.state;
   }
 
+  getResetGeneration(): number {
+    return this.resetGeneration;
+  }
+
+  bumpResetGeneration(): void {
+    this.resetGeneration += 1;
+  }
+
   subscribe(listener: AnalysisContextListener): () => void {
     this.listeners.add(listener);
     return () => {
@@ -140,6 +150,7 @@ export class AnalysisContextStore {
   }
 
   reset(): void {
+    this.resetGeneration += 1;
     this.commit({
       ...this.initialState,
       pinnedCompareSources: [...this.initialState.pinnedCompareSources],
@@ -148,10 +159,40 @@ export class AnalysisContextStore {
   }
 
   /**
+   * Preserves an explicit non-live source (e.g. `saved-run`, `standalone-file`, `folder-batch`)
+   * across live-session switches while bumping `resetGeneration` to invalidate in-flight
+   * live-session opens and stripping any stale `active-study` compare pins or pruned datasets.
+   */
+  clearLiveSessionArtifacts(options?: {
+    readonly retainedDatasetIds?: ReadonlySet<string>;
+  }): void {
+    this.resetGeneration += 1;
+    const nextPinned = this.state.pinnedCompareSources.filter(
+      (source) => source.kind !== "active-study",
+    );
+    const datasetPruned =
+      this.state.activeDerivedDatasetId !== null &&
+      options?.retainedDatasetIds !== undefined &&
+      !options.retainedDatasetIds.has(this.state.activeDerivedDatasetId);
+    if (
+      nextPinned.length === this.state.pinnedCompareSources.length &&
+      !datasetPruned
+    ) {
+      return;
+    }
+    this.commit({
+      ...this.state,
+      pinnedCompareSources: nextPinned,
+      ...(datasetPruned ? { activeDerivedDatasetId: null, focus: null } : {}),
+    });
+  }
+
+  /**
    * Atomically swaps the full store snapshot (used when switching between
    * independent Analyze session tabs or returning to a live simulation tab).
    */
   replaceState(nextState: AnalysisContextState): void {
+    this.resetGeneration += 1;
     this.commit({
       ...DEFAULT_ANALYSIS_CONTEXT_STATE,
       ...nextState,
@@ -512,6 +553,137 @@ export function buildActiveStudySourceId(options: {
     encodeURIComponent(runId),
   ];
   return parts.join(":");
+}
+
+export interface ActiveStudySourceIdentity {
+  readonly apiBaseUrl: string | null;
+  readonly sessionId: string | null;
+  readonly sessionScopeKey: string | null;
+}
+
+/**
+ * Extracts normalized `(apiBaseUrl, sessionId, sessionScopeKey)` embedded in an
+ * `active-study` source built by `buildActiveStudySourceId`.
+ */
+export function extractActiveStudySourceIdentity(
+  source: Pick<ActiveStudyAnalysisSource, "id" | "sessionId">,
+): ActiveStudySourceIdentity {
+  const segments = source.id.split(":");
+  let sessionScopeKey: string | null = null;
+  const nonScopeSegments: string[] = [];
+  for (const segment of segments) {
+    if (segment.startsWith("scope=")) {
+      const encoded = segment.slice("scope=".length);
+      try {
+        const decoded = decodeURIComponent(encoded).trim();
+        if (decoded.length > 0) {
+          sessionScopeKey = decoded;
+        }
+      } catch {
+        const raw = encoded.trim();
+        if (raw.length > 0) {
+          sessionScopeKey = raw;
+        }
+      }
+    } else {
+      nonScopeSegments.push(segment);
+    }
+  }
+
+  let apiBaseUrl: string | null = null;
+  if (nonScopeSegments[0] === "active-study" && nonScopeSegments.length >= 4) {
+    try {
+      const decoded = decodeURIComponent(nonScopeSegments[1] ?? "").trim();
+      if (decoded.length > 0) {
+        apiBaseUrl = normalizeControlRoomApiBase(decoded) ?? decoded;
+      }
+    } catch {
+      // Ignore malformed base segment.
+    }
+  }
+
+  const sessionId = source.sessionId?.trim() || null;
+  return { apiBaseUrl, sessionId, sessionScopeKey };
+}
+
+/**
+ * Returns true when `source` is an explicit disk/project source (`saved-run`,
+ * `standalone-file`, or `folder-batch`) that is independent of ephemeral live-session
+ * state and belongs to `backendBaseUrl` (when `apiBaseUrl` is stamped).
+ */
+export function isExplicitNonLiveSourceForBackend(
+  source: AnalysisSource | null,
+  backendBaseUrl?: string | null,
+): boolean {
+  if (!source) return false;
+  if (source.kind === "standalone-file" || source.kind === "folder-batch") {
+    return true;
+  }
+  if (source.kind === "saved-run") {
+    const sourceBase = source.apiBaseUrl
+      ? (normalizeControlRoomApiBase(source.apiBaseUrl) ?? source.apiBaseUrl.trim())
+      : null;
+    const normalizedBackend = backendBaseUrl
+      ? (normalizeControlRoomApiBase(backendBaseUrl) ?? backendBaseUrl.trim())
+      : null;
+    if (sourceBase && normalizedBackend && sourceBase !== normalizedBackend) {
+      return false;
+    }
+    return Boolean(
+      source.runId?.trim() ||
+        source.folderPath?.trim() ||
+        source.workspaceItemId?.trim(),
+    );
+  }
+  return false;
+}
+
+/**
+ * Returns true when `source` is an `active-study` source belonging to the same backend
+ * whose embedded scope or session identity disagrees with the confirmed live session scope.
+ */
+export function isStaleActiveStudySource(
+  source: AnalysisSource | null,
+  liveScope: {
+    readonly apiBaseUrl?: string | null;
+    readonly sessionId?: string | null;
+    readonly sessionScopeKey?: string | null;
+    readonly confirmedNoSession?: boolean;
+    readonly requireExplicitScope?: boolean;
+  },
+): boolean {
+  if (!source || source.kind !== "active-study") {
+    return false;
+  }
+  const embedded = extractActiveStudySourceIdentity(source);
+  const normalizedLiveBase = liveScope.apiBaseUrl
+    ? (normalizeControlRoomApiBase(liveScope.apiBaseUrl) ?? liveScope.apiBaseUrl.trim())
+    : null;
+  if (embedded.apiBaseUrl && normalizedLiveBase && embedded.apiBaseUrl !== normalizedLiveBase) {
+    return false;
+  }
+  if (liveScope.confirmedNoSession) {
+    return true;
+  }
+  const normalizedLiveScope = liveScope.sessionScopeKey?.trim() || null;
+  if (normalizedLiveScope) {
+    if (embedded.sessionScopeKey) {
+      return embedded.sessionScopeKey !== normalizedLiveScope;
+    }
+    if (liveScope.requireExplicitScope) {
+      return true;
+    }
+  }
+  const normalizedLiveSessionId = liveScope.sessionId?.trim() || null;
+  if (
+    normalizedLiveSessionId &&
+    embedded.sessionId &&
+    embedded.sessionId !== "current" &&
+    embedded.sessionId !== normalizedLiveSessionId
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export interface UseAnalysisContextSelectorOptions<T> {

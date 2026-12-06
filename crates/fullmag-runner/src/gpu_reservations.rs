@@ -454,6 +454,64 @@ fn apply_pending_owner_releases(doc: &mut GpuReservationLedgerDoc, now: u64) -> 
     (removed, true)
 }
 
+fn flush_and_prune_rollbacks_on_release<F>(
+    doc: &mut GpuReservationLedgerDoc,
+    mem_rb_snapshot: Vec<PendingHandoffRollback>,
+    mut matches_released: F,
+) -> (bool, Vec<String>)
+where
+    F: FnMut(&GpuReservationRecord) -> bool,
+{
+    let flushed_ids: Vec<String> = mem_rb_snapshot
+        .iter()
+        .map(|rb| rb.recovery_id.clone())
+        .collect();
+    let mut changed = !flushed_ids.is_empty();
+    for rb in mem_rb_snapshot {
+        upsert_pending_handoff_rollback(&mut doc.pending_handoff_rollbacks, rb);
+    }
+    let mut remove_targets: Vec<(GpuReservationOwnerKind, String, PendingReservationTarget)> =
+        Vec::new();
+    for entry in &mut doc.pending_handoff_rollbacks {
+        let before = entry.restore_records.len();
+        entry.restore_records.retain(|rec| !matches_released(rec));
+        if entry.restore_records.len() != before {
+            changed = true;
+            remove_targets.push((
+                entry.owner_kind,
+                entry.new_owner_id.clone(),
+                entry.remove_target.clone(),
+            ));
+        }
+    }
+    if !remove_targets.is_empty() {
+        let before_res = doc.reservations.len();
+        doc.reservations.retain(|r| {
+            !remove_targets.iter().any(|(kind, owner_id, target)| {
+                r.owner_kind == *kind
+                    && r.owner_id == *owner_id
+                    && target.matches_record(r)
+            })
+        });
+        if doc.reservations.len() != before_res {
+            changed = true;
+        }
+    }
+    let before_rb = doc.pending_handoff_rollbacks.len();
+    doc.pending_handoff_rollbacks.retain(|entry| {
+        let remove_still_active = doc.reservations.iter().any(|r| {
+            r.owner_kind == entry.owner_kind
+                && r.owner_id == entry.new_owner_id
+                && entry.remove_target.matches_record(r)
+        });
+        !entry.restore_records.is_empty() || remove_still_active
+    });
+    if doc.pending_handoff_rollbacks.len() != before_rb {
+        changed = true;
+    }
+    (changed, flushed_ids)
+}
+
 fn prune_pending_handoff_rollbacks_matching<F>(
     list: &mut Vec<PendingHandoffRollback>,
     active_reservations: &[GpuReservationRecord],
@@ -1940,7 +1998,7 @@ impl GpuReservationRegistry {
             r.reservation_id == reservation_id
                 && expected_owner_id.map_or(true, |owner| r.owner_id == owner)
         };
-        let (removed, _satisfied_ids, _mem_active_snapshot) = self.with_locked_doc_with_commit(
+        let (removed, _satisfied_ids, _flushed_rb_ids) = self.with_locked_doc_with_commit(
             true,
             |doc| {
                 let mut changed = prune_stale_records(doc, now);
@@ -1950,27 +2008,19 @@ impl GpuReservationRegistry {
                     doc.updated_at_unix_ms = now;
                     doc.reservations.remove(idx)
                 });
-                let pruned_rollbacks = prune_pending_handoff_rollbacks_matching(
-                    &mut doc.pending_handoff_rollbacks,
-                    &doc.reservations,
-                    matches_record,
-                );
-                let mut mem_rb_after_prune: Vec<PendingHandoffRollback> = {
+                let mem_rb_snapshot: Vec<PendingHandoffRollback> = {
                     let mem_rb = self
                         .pending_handoff_rollbacks_mem
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     mem_rb.clone()
                 };
-                let mem_active_snapshot = (!mem_rb_after_prune.is_empty()).then(|| doc.reservations.clone());
-                if !mem_rb_after_prune.is_empty() {
-                    prune_pending_handoff_rollbacks_matching(
-                        &mut mem_rb_after_prune,
-                        &doc.reservations,
-                        matches_record,
-                    );
-                }
-                let cleared_pending = prune_satisfied_pending_releases(doc, &mem_rb_after_prune);
+                let (pruned_rollbacks, flushed_rb_ids) = flush_and_prune_rollbacks_on_release(
+                    doc,
+                    mem_rb_snapshot,
+                    matches_record,
+                );
+                let cleared_pending = prune_satisfied_pending_releases(doc, &[]);
                 if pruned_rollbacks || cleared_pending {
                     changed = true;
                     doc.updated_at_unix_ms = now;
@@ -1982,14 +2032,14 @@ impl GpuReservationRegistry {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     mem.iter()
                         .filter(|pending| {
-                            !doc_has_record_matching_pending(doc, &mem_rb_after_prune, pending)
+                            !doc_has_record_matching_pending(doc, &[], pending)
                         })
                         .map(|pending| pending.request_id.clone())
                         .collect()
                 };
-                Ok(((removed, satisfied_ids, mem_active_snapshot), changed))
+                Ok(((removed, satisfied_ids, flushed_rb_ids), changed))
             },
-            |(_removed, satisfied_ids, mem_active_snapshot)| {
+            |(_removed, satisfied_ids, flushed_rb_ids)| {
                 if !satisfied_ids.is_empty() {
                     let mut mem = self
                         .pending_releases_mem
@@ -1999,16 +2049,14 @@ impl GpuReservationRegistry {
                         !satisfied_ids.iter().any(|id| id == &existing.request_id)
                     });
                 }
-                if let Some(active_snapshot) = mem_active_snapshot.as_deref() {
+                if !flushed_rb_ids.is_empty() {
                     let mut mem_rb = self
                         .pending_handoff_rollbacks_mem
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    prune_pending_handoff_rollbacks_matching(
-                        &mut mem_rb,
-                        active_snapshot,
-                        matches_record,
-                    );
+                    mem_rb.retain(|existing| {
+                        !flushed_rb_ids.iter().any(|id| id == &existing.recovery_id)
+                    });
                 }
             },
         )?;
@@ -2131,27 +2179,19 @@ impl GpuReservationRegistry {
                         && targets.iter().any(|t| t.matches_record(r)))
                 });
                 let removed = before.saturating_sub(doc.reservations.len());
-                let pruned_rollbacks = prune_pending_handoff_rollbacks_matching(
-                    &mut doc.pending_handoff_rollbacks,
-                    &doc.reservations,
-                    matches_release,
-                );
-                let mut mem_rb_after_prune: Vec<PendingHandoffRollback> = {
+                let mem_rb_snapshot: Vec<PendingHandoffRollback> = {
                     let mem_rb = self
                         .pending_handoff_rollbacks_mem
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     mem_rb.clone()
                 };
-                let mem_active_snapshot = (!mem_rb_after_prune.is_empty()).then(|| doc.reservations.clone());
-                if !mem_rb_after_prune.is_empty() {
-                    prune_pending_handoff_rollbacks_matching(
-                        &mut mem_rb_after_prune,
-                        &doc.reservations,
-                        matches_release,
-                    );
-                }
-                let cleared_pending = prune_satisfied_pending_releases(doc, &mem_rb_after_prune);
+                let (pruned_rollbacks, flushed_rb_ids) = flush_and_prune_rollbacks_on_release(
+                    doc,
+                    mem_rb_snapshot,
+                    matches_release,
+                );
+                let cleared_pending = prune_satisfied_pending_releases(doc, &[]);
                 if removed > 0 || pruned_rollbacks || cleared_pending {
                     changed = true;
                     doc.updated_at_unix_ms = now;
@@ -2163,14 +2203,14 @@ impl GpuReservationRegistry {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     mem.iter()
                         .filter(|pending| {
-                            !doc_has_record_matching_pending(doc, &mem_rb_after_prune, pending)
+                            !doc_has_record_matching_pending(doc, &[], pending)
                         })
                         .map(|p| p.request_id.clone())
                         .collect()
                 };
-                Ok(((removed, cleared_ids, mem_active_snapshot), changed))
+                Ok(((removed, cleared_ids, flushed_rb_ids), changed))
             },
-            |(_removed, cleared_ids, mem_active_snapshot)| {
+            |(_removed, cleared_ids, flushed_rb_ids)| {
                 if !cleared_ids.is_empty() {
                     let mut mem = self
                         .pending_releases_mem
@@ -2180,21 +2220,19 @@ impl GpuReservationRegistry {
                         !cleared_ids.iter().any(|id| id == &existing.request_id)
                     });
                 }
-                if let Some(active_snapshot) = mem_active_snapshot.as_deref() {
+                if !flushed_rb_ids.is_empty() {
                     let mut mem_rb = self
                         .pending_handoff_rollbacks_mem
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    prune_pending_handoff_rollbacks_matching(
-                        &mut mem_rb,
-                        active_snapshot,
-                        matches_release,
-                    );
+                    mem_rb.retain(|existing| {
+                        !flushed_rb_ids.iter().any(|id| id == &existing.recovery_id)
+                    });
                 }
             },
         );
         match result {
-            Ok((removed, _cleared_ids, _mem_active_snapshot)) => Ok(removed),
+            Ok((removed, _cleared_ids, _flushed_rb_ids)) => Ok(removed),
             Err(error) => Err(ReleaseByOwnerAttemptError {
                 error,
                 captured_targets: captured_targets
@@ -2225,7 +2263,7 @@ impl GpuReservationRegistry {
                 && r.owner_id == owner_id
                 && targets.iter().any(|t| t.matches_record(r))
         };
-        let (removed, _cleared_ids, _mem_active_snapshot) = self.with_locked_doc_with_commit(
+        let (removed, _cleared_ids, _flushed_rb_ids) = self.with_locked_doc_with_commit(
             true,
             |doc| {
                 let mut changed = prune_stale_records(doc, now);
@@ -2233,27 +2271,19 @@ impl GpuReservationRegistry {
                 let before = doc.reservations.len();
                 doc.reservations.retain(|r| !matches_target(r));
                 let removed = before.saturating_sub(doc.reservations.len());
-                let pruned_rollbacks = prune_pending_handoff_rollbacks_matching(
-                    &mut doc.pending_handoff_rollbacks,
-                    &doc.reservations,
-                    matches_target,
-                );
-                let mut mem_rb_after_prune: Vec<PendingHandoffRollback> = {
+                let mem_rb_snapshot: Vec<PendingHandoffRollback> = {
                     let mem_rb = self
                         .pending_handoff_rollbacks_mem
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     mem_rb.clone()
                 };
-                let mem_active_snapshot = (!mem_rb_after_prune.is_empty()).then(|| doc.reservations.clone());
-                if !mem_rb_after_prune.is_empty() {
-                    prune_pending_handoff_rollbacks_matching(
-                        &mut mem_rb_after_prune,
-                        &doc.reservations,
-                        matches_target,
-                    );
-                }
-                let cleared_pending = prune_satisfied_pending_releases(doc, &mem_rb_after_prune);
+                let (pruned_rollbacks, flushed_rb_ids) = flush_and_prune_rollbacks_on_release(
+                    doc,
+                    mem_rb_snapshot,
+                    matches_target,
+                );
+                let cleared_pending = prune_satisfied_pending_releases(doc, &[]);
                 if removed > 0 || pruned_rollbacks || cleared_pending {
                     changed = true;
                     doc.updated_at_unix_ms = now;
@@ -2265,14 +2295,14 @@ impl GpuReservationRegistry {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     mem.iter()
                         .filter(|pending| {
-                            !doc_has_record_matching_pending(doc, &mem_rb_after_prune, pending)
+                            !doc_has_record_matching_pending(doc, &[], pending)
                         })
                         .map(|p| p.request_id.clone())
                         .collect()
                 };
-                Ok(((removed, cleared_ids, mem_active_snapshot), changed))
+                Ok(((removed, cleared_ids, flushed_rb_ids), changed))
             },
-            |(_removed, cleared_ids, mem_active_snapshot)| {
+            |(_removed, cleared_ids, flushed_rb_ids)| {
                 if !cleared_ids.is_empty() {
                     let mut mem = self
                         .pending_releases_mem
@@ -2282,16 +2312,14 @@ impl GpuReservationRegistry {
                         !cleared_ids.iter().any(|id| id == &existing.request_id)
                     });
                 }
-                if let Some(active_snapshot) = mem_active_snapshot.as_deref() {
+                if !flushed_rb_ids.is_empty() {
                     let mut mem_rb = self
                         .pending_handoff_rollbacks_mem
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    prune_pending_handoff_rollbacks_matching(
-                        &mut mem_rb,
-                        active_snapshot,
-                        matches_target,
-                    );
+                    mem_rb.retain(|existing| {
+                        !flushed_rb_ids.iter().any(|id| id == &existing.recovery_id)
+                    });
                 }
             },
         )?;
@@ -2362,34 +2390,26 @@ impl GpuReservationRegistry {
         let matches_instance = |r: &GpuReservationRecord| {
             r.api_instance_id.as_deref() == Some(api_instance_id)
         };
-        let (removed, _cleared_ids, _mem_active_snapshot) = self.with_locked_doc_with_commit(
+        let (removed, _cleared_ids, _flushed_rb_ids) = self.with_locked_doc_with_commit(
             true,
             |doc| {
                 let mut changed = prune_stale_records(doc, now);
                 let before = doc.reservations.len();
                 doc.reservations.retain(|r| !matches_instance(r));
                 let removed = before.saturating_sub(doc.reservations.len());
-                let pruned_rollbacks = prune_pending_handoff_rollbacks_matching(
-                    &mut doc.pending_handoff_rollbacks,
-                    &doc.reservations,
-                    matches_instance,
-                );
-                let mut mem_rb_after_prune: Vec<PendingHandoffRollback> = {
+                let mem_rb_snapshot: Vec<PendingHandoffRollback> = {
                     let mem_rb = self
                         .pending_handoff_rollbacks_mem
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     mem_rb.clone()
                 };
-                let mem_active_snapshot = (!mem_rb_after_prune.is_empty()).then(|| doc.reservations.clone());
-                if !mem_rb_after_prune.is_empty() {
-                    prune_pending_handoff_rollbacks_matching(
-                        &mut mem_rb_after_prune,
-                        &doc.reservations,
-                        matches_instance,
-                    );
-                }
-                let cleared_pending = prune_satisfied_pending_releases(doc, &mem_rb_after_prune);
+                let (pruned_rollbacks, flushed_rb_ids) = flush_and_prune_rollbacks_on_release(
+                    doc,
+                    mem_rb_snapshot,
+                    matches_instance,
+                );
+                let cleared_pending = prune_satisfied_pending_releases(doc, &[]);
                 if removed > 0 || pruned_rollbacks || cleared_pending {
                     changed = true;
                     doc.updated_at_unix_ms = now;
@@ -2401,14 +2421,14 @@ impl GpuReservationRegistry {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     mem.iter()
                         .filter(|pending| {
-                            !doc_has_record_matching_pending(doc, &mem_rb_after_prune, pending)
+                            !doc_has_record_matching_pending(doc, &[], pending)
                         })
                         .map(|p| p.request_id.clone())
                         .collect()
                 };
-                Ok(((removed, cleared_ids, mem_active_snapshot), changed))
+                Ok(((removed, cleared_ids, flushed_rb_ids), changed))
             },
-            |(_removed, cleared_ids, mem_active_snapshot)| {
+            |(_removed, cleared_ids, flushed_rb_ids)| {
                 if !cleared_ids.is_empty() {
                     let mut mem = self
                         .pending_releases_mem
@@ -2418,16 +2438,14 @@ impl GpuReservationRegistry {
                         !cleared_ids.iter().any(|id| id == &existing.request_id)
                     });
                 }
-                if let Some(active_snapshot) = mem_active_snapshot.as_deref() {
+                if !flushed_rb_ids.is_empty() {
                     let mut mem_rb = self
                         .pending_handoff_rollbacks_mem
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    prune_pending_handoff_rollbacks_matching(
-                        &mut mem_rb,
-                        active_snapshot,
-                        matches_instance,
-                    );
+                    mem_rb.retain(|existing| {
+                        !flushed_rb_ids.iter().any(|id| id == &existing.recovery_id)
+                    });
                 }
             },
         )?;
@@ -4522,18 +4540,22 @@ mod tests {
             )
             .unwrap();
 
-        // 3. Reopen ledger fresh from disk and reconcile: BOTH GPU_A and GPU_B must be free!
+        // 3. Reopen ledger fresh from disk: BOTH GPU_A and abandoned GPU_B are
+        //    already freed atomically inside the direct release transaction, and
+        //    reconcile keeps both free (session-a NEVER resurrects)!
         let reopened = GpuReservationRegistry::open(&ledger_path);
-        let pending_rbs = reopened.pending_handoff_rollbacks();
-        assert_eq!(pending_rbs.len(), 1);
         assert!(
-            pending_rbs[0].restore_records.is_empty(),
-            "session-a restore record must be pruned on disk before delete confirms"
+            reopened.list_active().unwrap().is_empty(),
+            "direct release must execute remove_target for abandoned GPU_B and prune session-a"
+        );
+        assert!(
+            reopened.pending_handoff_rollbacks().is_empty(),
+            "fully executed handoff rollback must be cleared from disk"
         );
         let _ = reopened.reconcile_pending_releases().unwrap();
         assert!(
             reopened.list_active().unwrap().is_empty(),
-            "both GPU_A and GPU_B must be free after reconcile; session-a must NEVER resurrect"
+            "both GPU_A and GPU_B must remain free after reconcile; session-a must NEVER resurrect"
         );
         assert!(reopened.pending_handoff_rollbacks().is_empty());
 
@@ -4707,5 +4729,113 @@ mod tests {
             "session-a MUST NEVER be resurrected and aborted GPU_B must be freed"
         );
         assert!(handle_2.pending_handoff_rollbacks().is_empty());
+    }
+
+    #[test]
+    fn succeeding_direct_release_executes_ram_handoff_rollback_remove_target_without_touching_other_owner()
+    {
+        const GPU_C: &str = "GPU-33333333-3333-3333-3333-333333333333";
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = dir.path().join("gpu-reservations.v1.json");
+        let handle_1 = GpuReservationRegistry::open(&ledger_path);
+
+        // 1. Session A holds GPU_A, and unrelated Session C holds GPU_C.
+        let lease_a = handle_1
+            .reserve(GpuReservationRequest {
+                gpu_uuid: GPU_A.into(),
+                gpu_name: "RTX 4090".into(),
+                gpu_ordinal_hint: Some(0),
+                owner_kind: GpuReservationOwnerKind::Session,
+                owner_id: "session-a".into(),
+                owner_label: "Session A".into(),
+                api_instance_id: Some("inst-1".into()),
+                owner_generation: Some("inst-1:1".into()),
+                ttl_ms: Some(60_000),
+                replace_owner_reservations: true,
+            })
+            .unwrap();
+        let lease_c = handle_1
+            .reserve(GpuReservationRequest {
+                gpu_uuid: GPU_C.into(),
+                gpu_name: "RTX 4090".into(),
+                gpu_ordinal_hint: Some(2),
+                owner_kind: GpuReservationOwnerKind::Session,
+                owner_id: "session-c".into(),
+                owner_label: "Session C".into(),
+                api_instance_id: Some("inst-2".into()),
+                owner_generation: Some("inst-2:9".into()),
+                ttl_ms: Some(60_000),
+                replace_owner_reservations: true,
+            })
+            .unwrap();
+
+        // 2. Handoff A -> B reserves GPU_B and drops A from disk, then rollback write fails so
+        //    `remove_target: B@GPU_B` + `restore_records: [A@GPU_A]` sit ONLY in handle_1's RAM.
+        let handoff_b = handle_1
+            .reserve_with_scoped_owner_handoff_detailed(
+                GpuReservationRequest {
+                    gpu_uuid: GPU_B.into(),
+                    gpu_name: "RTX 4090".into(),
+                    gpu_ordinal_hint: Some(1),
+                    owner_kind: GpuReservationOwnerKind::Session,
+                    owner_id: "session-b".into(),
+                    owner_label: "Session B".into(),
+                    api_instance_id: Some("inst-1".into()),
+                    owner_generation: Some("inst-1:2".into()),
+                    ttl_ms: Some(60_000),
+                    replace_owner_reservations: true,
+                },
+                Some((
+                    GpuReservationOwnerKind::Session,
+                    "session-a",
+                    OwnerReleaseScope::from_scope_epoch("inst-1:1"),
+                )),
+                None,
+            )
+            .unwrap();
+        handle_1.fail_next_pending_write_for_test();
+        assert!(handle_1
+            .record_handoff_rollback_recovery(PendingHandoffRollback {
+                recovery_id: "rb-ram-remove-target".into(),
+                owner_kind: GpuReservationOwnerKind::Session,
+                new_owner_id: "session-b".into(),
+                remove_target: PendingReservationTarget::from_record(&handoff_b.record),
+                restore_records: vec![lease_a.clone()],
+                conflict_detail: Some("storage outage during rollback write".into()),
+                recorded_at_unix_ms: now_unix_ms(),
+            })
+            .is_err());
+
+        // 3. Public DELETE of session-a SUCCEEDS directly (no release failure!).
+        let _ = handle_1
+            .release_by_owner_capturing_targets_with_extra(
+                GpuReservationOwnerKind::Session,
+                "session-a",
+                None,
+                OwnerReleaseScope::from_scope_epoch("inst-1:1"),
+                &[],
+            )
+            .expect("direct release of session-a must succeed");
+
+        // 4. Reopen ledger independently from disk WITHOUT calling reconcile:
+        //    BOTH old GPU_A and abandoned new GPU_B must be free, while Session C on GPU_C is untouched!
+        let fresh = GpuReservationRegistry::open(&ledger_path);
+        let active = fresh.list_active().unwrap();
+        assert_eq!(
+            active.len(),
+            1,
+            "only unrelated Session C should remain active, got {active:?}"
+        );
+        assert_eq!(active[0].reservation_id, lease_c.reservation_id);
+        assert_eq!(active[0].owner_id, "session-c");
+        assert_eq!(active[0].gpu_uuid, GPU_C);
+        assert!(
+            fresh.pending_handoff_rollbacks().is_empty(),
+            "abandoned rollback must be completely executed and cleared"
+        );
+        assert!(
+            handle_1.pending_handoff_rollbacks().is_empty(),
+            "handle_1 RAM rollback queue must be cleared on commit"
+        );
     }
 }

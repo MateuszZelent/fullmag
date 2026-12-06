@@ -1179,7 +1179,20 @@ def render_loaded_problem_as_script(
         lines.extend(mesh_lines)
 
     lines.append("")
-    lines.extend(runtime_solver._render_solver(base_problem, overrides=overrides, surface=surface))
+    solver_lines = runtime_solver._render_solver(
+        base_problem, overrides=overrides, surface=surface
+    )
+    lines.extend(solver_lines)
+    base_global_solver_call = (
+        solver_lines[1]
+        if len(solver_lines) >= 2 and solver_lines[0] == "# Solver"
+        else None
+    )
+    base_dynamics = (
+        getattr(base_problem.study, "dynamics", None)
+        if base_problem.study is not None
+        else None
+    )
 
     output_lines = outputs_monitors._render_outputs(base_problem, magnet_vars, surface=surface)
     if output_lines:
@@ -1309,6 +1322,8 @@ def render_loaded_problem_as_script(
         source_preparation_assets=source_preparation_assets,
         stage_level_constraints=stage_level_constraints,
         selections_by_id=selections_by_id,
+        base_dynamics=base_dynamics,
+        base_global_solver_call=base_global_solver_call,
     )
     if stage_lines:
         lines.append("")

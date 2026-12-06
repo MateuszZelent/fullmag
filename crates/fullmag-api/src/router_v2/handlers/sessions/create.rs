@@ -537,7 +537,11 @@ pub async fn delete_session(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let _registry_transition = state.session_registry_transition.lock().await;
+    // Acquire `session_registry_transition` BEFORE spawning so cancellation
+    // before lock acquisition spawns nothing, and cancellation after spawning
+    // keeps both registry and session locks held until GPU release + session
+    // teardown finish atomically (blocking freeze/retirement or concurrent ops).
+    let registry_transition = state.session_registry_transition.clone().lock_owned().await;
     let target_ctx = if let Some(ctx) = state.get_live_session(&session_id) {
         Some(ctx)
     } else {
@@ -577,7 +581,7 @@ pub async fn delete_session(
         ));
     };
 
-    let _session_transition = ctx.current_live_session_transition.lock().await;
+    let session_transition = ctx.current_live_session_transition.clone().lock_owned().await;
     let request_scope_epoch = {
         let live_guard = ctx.current_live_state.read().await;
         let Some(snapshot) = live_guard
@@ -597,8 +601,33 @@ pub async fn delete_session(
         scope_epoch
     };
 
-    let target_state = state.with_live_session(ctx.clone());
     let adopted_target = ctx.active_gpu_reservation_target.read().await.clone();
+    tokio::spawn(async move {
+        delete_session_detached(
+            state,
+            ctx,
+            session_id,
+            request_scope_epoch,
+            adopted_target,
+            registry_transition,
+            session_transition,
+        )
+        .await
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("session deletion task failed: {err}")))?
+}
+
+async fn delete_session_detached(
+    state: Arc<AppState>,
+    ctx: Arc<crate::types::LiveSessionContext>,
+    session_id: String,
+    request_scope_epoch: String,
+    adopted_target: Option<fullmag_runner::gpu_reservations::PendingReservationTarget>,
+    _registry_transition: tokio::sync::OwnedMutexGuard<()>,
+    _session_transition: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<StatusCode, ApiError> {
+    let target_state = state.with_live_session(ctx.clone());
     // Require either successful release (or 0 leases) OR durable persistence of
     // exact target leases matching ONLY `request_scope_epoch` (plus any exact
     // adopted legacy lease recorded on `ctx`) BEFORE removing the session from
@@ -613,6 +642,16 @@ pub async fn delete_session(
     if let SessionGpuReleaseOutcome::FailedNotDurable { error, .. } = gpu_outcome {
         return Err(error);
     }
+
+    #[cfg(test)]
+    {
+        let maybe_hook = state.after_delete_gpu_release_hook.lock().await.take();
+        if let Some(hook) = maybe_hook {
+            hook.entered.notify_one();
+            hook.resume.notified().await;
+        }
+    }
+
     let retired_epoch = state.allocate_live_session_epoch()?;
     clear_current_live_session_non_gpu_resources(&target_state).await;
     *ctx.current_live_state.write().await = None;

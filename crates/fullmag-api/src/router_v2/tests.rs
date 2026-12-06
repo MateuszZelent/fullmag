@@ -729,8 +729,10 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         fail_next_replace_after_handoff_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fail_next_retirement_final_validation_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fail_next_retirement_sidecar_write_sync_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        fail_next_retirement_sidecar_rollback_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fail_next_retirement_sidecar_clear_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         after_create_gpu_handoff_hook: Arc::new(tokio::sync::Mutex::new(None)),
+        after_delete_gpu_release_hook: Arc::new(tokio::sync::Mutex::new(None)),
         before_generated_script_refresh_commit_hook: Arc::new(tokio::sync::Mutex::new(None)),
         bound_session,
     })
@@ -3558,8 +3560,10 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         fail_next_replace_after_handoff_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fail_next_retirement_final_validation_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fail_next_retirement_sidecar_write_sync_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        fail_next_retirement_sidecar_rollback_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fail_next_retirement_sidecar_clear_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         after_create_gpu_handoff_hook: Arc::new(tokio::sync::Mutex::new(None)),
+        after_delete_gpu_release_hook: Arc::new(tokio::sync::Mutex::new(None)),
         before_generated_script_refresh_commit_hook: Arc::new(tokio::sync::Mutex::new(None)),
         bound_session,
     });
@@ -70447,9 +70451,9 @@ async fn stage_local_fixed_timestep_and_multi_stage_distinct_timesteps_survive_u
                 "film.alpha = 0.02\n",
                 "film.m = fm.texture.uniform(1, 0, 0)\n",
                 "study.stages.add_relax(algorithm=\"llg_overdamped\", tolT=1e-4, dt=2e-15)\n",
-                "study.stages.add_relax(algorithm=\"llg_overdamped\", tolT=1e-5, dt=1e-13)\n",
+                "study.stages.add_relax(algorithm=\"llg_overdamped\", tolT=1e-5, dt=8e-15)\n",
             ),
-            vec![Some(2e-15_f64), Some(1e-13_f64)],
+            vec![Some(2e-15_f64), Some(8e-15_f64)],
         ),
         (
             "two_stage_local_dt_and_default_stage.py",
@@ -70584,13 +70588,24 @@ async fn stage_local_fixed_timestep_and_multi_stage_distinct_timesteps_survive_u
         let exported_scene: fullmag_authoring::SceneDocument =
             serde_json::from_str(&scene_str).unwrap();
         assert_eq!(exported_scene.study.stages.len(), expected_dts.len());
-        if expected_dts.iter().any(Option::is_none) {
-            assert!(
-                exported_scene.study.solver.fixed_timestep.trim().is_empty(),
-                "{file_name}: global solver.fixed_timestep must stay empty when a stage has no fixed dt, got '{}'",
-                exported_scene.study.solver.fixed_timestep
-            );
-        }
+        // P1 #1: global solver MUST stay `auto` with NO fixed timestep even when
+        // every existing stage had its own explicit local fixed timestep!
+        assert!(
+            exported_scene.study.solver.integrator.trim().is_empty()
+                || exported_scene
+                    .study
+                    .solver
+                    .integrator
+                    .trim()
+                    .eq_ignore_ascii_case("auto"),
+            "{file_name}: global solver.integrator must remain auto, got '{}'",
+            exported_scene.study.solver.integrator
+        );
+        assert!(
+            exported_scene.study.solver.fixed_timestep.trim().is_empty(),
+            "{file_name}: global solver.fixed_timestep must stay empty, got '{}'",
+            exported_scene.study.solver.fixed_timestep
+        );
         for (idx, expected_dt) in expected_dts.iter().enumerate() {
             let actual_dt: Option<f64> = match &exported_scene.study.stages[idx].fixed_timestep {
                 fullmag_authoring::SceneStageF64::Number(v) => Some(*v),
@@ -70613,6 +70628,65 @@ async fn stage_local_fixed_timestep_and_multi_stage_distinct_timesteps_survive_u
                     "{file_name}: stage {idx} dt expected {expected:?}, got {actual:?}"
                 ),
             }
+        }
+        // P1 #1 regression: appending a 3rd stage `add_run(stage_id="third", until=1e-10)`
+        // to BOTH the original script AND exported `project/main.py` MUST yield `auto`
+        // with NO fixed timestep on the appended stage and global solver!
+        if file_name == "two_stage_distinct_dts.py" {
+            let mut exported_main_py = String::new();
+            archive
+                .by_name("project/main.py")
+                .unwrap()
+                .read_to_string(&mut exported_main_py)
+                .unwrap();
+            let append_third = "\nstudy.stages.add_run(stage_id=\"third\", until=1e-10)\n";
+            let orig_with_third = format!("{source_code}{append_third}");
+            let rewritten_with_third = format!("{exported_main_py}{append_third}");
+            let orig_exported = crate::script::export_scene_document_from_source_snapshot(
+                &repo_root,
+                &workspace_dir,
+                &user_dir.join("orig_with_third.py"),
+                orig_with_third.as_bytes(),
+            )
+            .expect("export original script with appended third stage");
+            let rew_exported = crate::script::export_scene_document_from_source_snapshot(
+                &repo_root,
+                &workspace_dir,
+                &user_dir.join("rew_with_third.py"),
+                rewritten_with_third.as_bytes(),
+            )
+            .expect("export rewritten script with appended third stage");
+            assert_eq!(orig_exported.scene_document.study.stages.len(), 3);
+            assert_eq!(rew_exported.scene_document.study.stages.len(), 3);
+            let orig_third = &orig_exported.scene_document.study.stages[2];
+            let rew_third = &rew_exported.scene_document.study.stages[2];
+            assert_eq!(orig_third.integrator.trim(), "auto");
+            assert_eq!(rew_third.integrator.trim(), "auto");
+            assert!(
+                matches!(
+                    &orig_third.fixed_timestep,
+                    fullmag_authoring::SceneStageF64::LegacyText(s) if s.trim().is_empty()
+                ),
+                "original appended 3rd stage must have no fixed_timestep"
+            );
+            assert!(
+                matches!(
+                    &rew_third.fixed_timestep,
+                    fullmag_authoring::SceneStageF64::LegacyText(s) if s.trim().is_empty()
+                ),
+                "rewritten appended 3rd stage must have no fixed_timestep, got {:?}",
+                rew_third.fixed_timestep
+            );
+            assert!(
+                rew_exported
+                    .scene_document
+                    .study
+                    .solver
+                    .fixed_timestep
+                    .trim()
+                    .is_empty(),
+                "global solver must still have no fixed_timestep after appending 3rd stage"
+            );
         }
     }
 
@@ -71177,6 +71251,677 @@ async fn create_session_rejects_contradictory_flags_and_survives_http_future_can
     assert_eq!(leases_after_rb.len(), 1);
     assert_eq!(leases_after_rb[0].owner_id, session_b);
     assert_eq!(leases_after_rb[0].gpu_uuid, GPU_B);
+}
+
+#[tokio::test]
+async fn inheriting_run_stage_follows_global_max_error_switch_atol_override_and_inspector_revision_sync()
+{
+    use base64::Engine as _;
+    use std::fs;
+    use std::io::{Cursor, Read};
+
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-r10-p1-2-inheriting-run-{}",
+        crate::uuid_v4_hex()
+    ));
+    let workspace_dir = root.join("workspace");
+    let user_dir = root.join("user-scripts");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    fs::create_dir_all(&user_dir).unwrap();
+
+    let seed_script = user_dir.join("global_rk45_with_inheriting_run.py");
+    fs::write(
+        &seed_script,
+        concat!(
+            "import fullmag as fm\n",
+            "study = fm.study(\"global_rk45_with_inheriting_run\")\n",
+            "study.engine(\"fdm\")\n",
+            "film = study.geometry(fm.Box(80e-9, 60e-9, 20e-9), name=\"film\")\n",
+            "film.Ms = 800e3\n",
+            "film.Aex = 13e-12\n",
+            "film.alpha = 0.02\n",
+            "film.m = fm.texture.uniform(1, 0, 0)\n",
+            "study.solver(integrator=\"rk45\", adaptive_timestep=fm.AdaptiveTimestep(atol=1e-6, rtol=1e-4, dt_min=1e-15))\n",
+            "study.stages.add_run(1e-12)\n",
+        ),
+    )
+    .unwrap();
+
+    let repo_root = crate::script::repo_root();
+    let base_scene =
+        crate::script::load_scene_document_state(&repo_root, &workspace_dir, &seed_script)
+            .expect("export initial SceneDocument with inheriting add_run");
+
+    let stage_f64 = |val: &fullmag_authoring::SceneStageF64| -> f64 {
+        match val {
+            fullmag_authoring::SceneStageF64::Number(v) => *v,
+            fullmag_authoring::SceneStageF64::LegacyText(s) => s.trim().parse().unwrap(),
+        }
+    };
+
+    // Helper: create a fresh user_file session seeded with `seed_script` + `base_scene`.
+    let make_session = |label: &str| {
+        let repo_root = repo_root.clone();
+        let workspace_dir = workspace_dir.clone();
+        let root = root.clone();
+        let seed_script = seed_script.clone();
+        let mut seed_scene = base_scene.clone();
+        seed_scene.revision = 1;
+        let label = label.to_string();
+        async move {
+            let mut state = test_app_state();
+            {
+                let state_mut = Arc::get_mut(&mut state).expect("unique test state");
+                state_mut.repo_root = repo_root;
+                state_mut.current_workspace_root = workspace_dir;
+                state_mut.current_command_journal_store_root =
+                    Some(root.join(format!("store-{label}")));
+            }
+            let app = crate::router_v2::build_v2_app(state.clone());
+            let create_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v2/sessions")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "name": label,
+                                "backend": "fdm",
+                                "device": "cpu",
+                                "precision": "double"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create_resp.status(), StatusCode::CREATED);
+            let sid = body_json(create_resp).await["session_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            {
+                let ctx = state.get_live_session(&sid).unwrap();
+                seed_scene.scene.id = sid.clone();
+                let mut guard = ctx.current_live_state.write().await;
+                let snap = guard.as_mut().unwrap();
+                snap.session.script_path = seed_script.display().to_string();
+                snap.scene_document = Some(seed_scene);
+            }
+            (state, app, sid)
+        }
+    };
+
+    // ── (a) Switch global solver to `max_error=5e-7` via POST /model/syncs -> export .fms & reload ──
+    {
+        let (_state, app, sid) = make_session("max-error-switch").await;
+        let sync_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v2/sessions/{sid}/model/syncs"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "overrides": {
+                                "solver": {
+                                    "adaptive_timestep": {
+                                        "tolerance_mode": "max_error",
+                                        "atol": 5e-7
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = sync_resp.status();
+        let body = body_json(sync_resp).await;
+        assert_eq!(status, StatusCode::OK, "max_error switch failed: {body}");
+
+        let exp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v2/sessions/{sid}/persistence/exports"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "profile": "compact" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp.status(), StatusCode::OK);
+        let export_bytes = base64::engine::general_purpose::STANDARD
+            .decode(body_json(exp).await["fms_base64"].as_str().unwrap())
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(export_bytes)).unwrap();
+        let mut main_py = String::new();
+        archive
+            .by_name("project/main.py")
+            .unwrap()
+            .read_to_string(&mut main_py)
+            .unwrap();
+        assert!(
+            !main_py.contains("fm.AdaptiveTimestep("),
+            "inheriting add_run must NOT emit stale fm.AdaptiveTimestep:\n{main_py}"
+        );
+        let reloaded = crate::script::export_scene_document_from_source_snapshot(
+            &repo_root,
+            &workspace_dir,
+            &user_dir.join("reloaded_max_error.py"),
+            main_py.as_bytes(),
+        )
+        .expect("reload exported max_error main.py");
+        let global_max_err: f64 = reloaded
+            .scene_document
+            .study
+            .solver
+            .max_err
+            .parse()
+            .unwrap();
+        assert!((global_max_err - 5e-7).abs() < 1e-12);
+        assert!(reloaded.scene_document.study.solver.adaptive_timestep.is_none());
+        let run_adapt = reloaded.scene_document.study.stages[0]
+            .adaptive_timestep
+            .as_ref()
+            .expect("add_run stage adaptive_timestep");
+        assert_eq!(run_adapt.tolerance_mode, "max_error");
+        assert!((stage_f64(&run_adapt.atol) - 5e-7).abs() < 1e-12);
+        assert!((stage_f64(&run_adapt.rtol)).abs() < 1e-15);
+    }
+
+    // ── (b) Partial global `atol=3e-7` override via POST /model/syncs ──
+    {
+        let (_state, app, sid) = make_session("partial-atol-override").await;
+        let sync_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v2/sessions/{sid}/model/syncs"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "overrides": {
+                                "solver": {
+                                    "adaptive_timestep": {
+                                        "atol": 3e-7
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = sync_resp.status();
+        let body = body_json(sync_resp).await;
+        assert_eq!(status, StatusCode::OK, "partial atol sync failed: {body}");
+
+        let exp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v2/sessions/{sid}/persistence/exports"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "profile": "compact" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp.status(), StatusCode::OK);
+        let export_bytes = base64::engine::general_purpose::STANDARD
+            .decode(body_json(exp).await["fms_base64"].as_str().unwrap())
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(export_bytes)).unwrap();
+        let mut main_py = String::new();
+        archive
+            .by_name("project/main.py")
+            .unwrap()
+            .read_to_string(&mut main_py)
+            .unwrap();
+        let reloaded = crate::script::export_scene_document_from_source_snapshot(
+            &repo_root,
+            &workspace_dir,
+            &user_dir.join("reloaded_partial_atol.py"),
+            main_py.as_bytes(),
+        )
+        .expect("reload exported partial-atol main.py");
+        let global_adapt = reloaded
+            .scene_document
+            .study
+            .solver
+            .adaptive_timestep
+            .as_ref()
+            .expect("global adaptive_timestep");
+        assert!((global_adapt.atol.parse::<f64>().unwrap() - 3e-7).abs() < 1e-12);
+        assert!((global_adapt.rtol.parse::<f64>().unwrap() - 1e-4).abs() < 1e-12);
+        let run_adapt = reloaded.scene_document.study.stages[0]
+            .adaptive_timestep
+            .as_ref()
+            .expect("run stage adaptive_timestep");
+        assert!((stage_f64(&run_adapt.atol) - 3e-7).abs() < 1e-12);
+        assert!((stage_f64(&run_adapt.rtol) - 1e-4).abs() < 1e-12);
+    }
+
+    // ── (c) Inspector PATCH /model/scene + revision-only sync (user_file, NO overrides) ──
+    {
+        let (_state, app, sid) = make_session("inspector-revision-sync").await;
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/v2/sessions/{sid}/model/scene"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "merge_patch": {
+                                "study": {
+                                    "solver": {
+                                        "adaptive_timestep": {
+                                            "atol": "2.5e-7"
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patch_body = body_json(patch_resp).await;
+        let patched_rev = patch_body["revision"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("expected revision in PATCH response: {patch_body}"));
+
+        let rev_sync = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v2/sessions/{sid}/model/syncs"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "expected_scene_revision": patched_rev
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = rev_sync.status();
+        let body = body_json(rev_sync).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "Inspector revision-only sync failed: {body}"
+        );
+
+        let exp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v2/sessions/{sid}/persistence/exports"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "profile": "compact" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp.status(), StatusCode::OK);
+        let export_bytes = base64::engine::general_purpose::STANDARD
+            .decode(body_json(exp).await["fms_base64"].as_str().unwrap())
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(export_bytes)).unwrap();
+        let mut main_py = String::new();
+        archive
+            .by_name("project/main.py")
+            .unwrap()
+            .read_to_string(&mut main_py)
+            .unwrap();
+        let reloaded = crate::script::export_scene_document_from_source_snapshot(
+            &repo_root,
+            &workspace_dir,
+            &user_dir.join("reloaded_inspector_sync.py"),
+            main_py.as_bytes(),
+        )
+        .expect("reload exported inspector-sync main.py");
+        let global_adapt = reloaded
+            .scene_document
+            .study
+            .solver
+            .adaptive_timestep
+            .as_ref()
+            .expect("global adaptive_timestep after inspector sync");
+        assert!((global_adapt.atol.parse::<f64>().unwrap() - 2.5e-7).abs() < 1e-12);
+        assert!((global_adapt.rtol.parse::<f64>().unwrap() - 1e-4).abs() < 1e-12);
+        let run_adapt = reloaded.scene_document.study.stages[0]
+            .adaptive_timestep
+            .as_ref()
+            .expect("run stage adaptive_timestep after inspector sync");
+        assert!((stage_f64(&run_adapt.atol) - 2.5e-7).abs() < 1e-12);
+        assert!((stage_f64(&run_adapt.rtol) - 1e-4).abs() < 1e-12);
+    }
+
+    // ── (d) Global fix_dt=2e-15 -> 3e-15 preserves distinct stage-local add_run (8e-15)
+    //        while updating an inheriting add_run (2e-15 -> 3e-15) ──
+    {
+        let distinct_script = user_dir.join("global_2fs_with_local_8fs_and_inheriting_run.py");
+        fs::write(
+            &distinct_script,
+            concat!(
+                "import fullmag as fm\n",
+                "study = fm.study(\"global_2fs_with_local_8fs_and_inheriting_run\")\n",
+                "study.engine(\"fdm\")\n",
+                "film = study.geometry(fm.Box(80e-9, 60e-9, 20e-9), name=\"film\")\n",
+                "film.Ms = 800e3\n",
+                "film.Aex = 13e-12\n",
+                "film.alpha = 0.02\n",
+                "film.m = fm.texture.uniform(1, 0, 0)\n",
+                "study.solver(integrator=\"rk45\", fix_dt=8e-15)\n",
+                "study.stages.add_run(1e-12, stage_id=\"stage_local\")\n",
+                "study.solver(integrator=\"rk45\", fix_dt=2e-15)\n",
+                "study.stages.add_run(1e-12, stage_id=\"stage_inheriting\")\n",
+            ),
+        )
+        .unwrap();
+        let mut distinct_scene = crate::script::load_scene_document_state(
+            &repo_root,
+            &workspace_dir,
+            &distinct_script,
+        )
+        .expect("export distinct stage-local + inheriting run SceneDocument");
+        distinct_scene.revision = 1;
+
+        let mut state = test_app_state();
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("unique test state");
+            state_mut.repo_root = repo_root.clone();
+            state_mut.current_workspace_root = workspace_dir.clone();
+            state_mut.current_command_journal_store_root =
+                Some(root.join("store-distinct-local-fs"));
+        }
+        let app = crate::router_v2::build_v2_app(state.clone());
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v2/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "distinct-local-fs",
+                            "backend": "fdm",
+                            "device": "cpu",
+                            "precision": "double"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let sid = body_json(create_resp).await["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let ctx = state.get_live_session(&sid).unwrap();
+            distinct_scene.scene.id = sid.clone();
+            let mut guard = ctx.current_live_state.write().await;
+            let snap = guard.as_mut().unwrap();
+            snap.session.script_path = distinct_script.display().to_string();
+            snap.scene_document = Some(distinct_scene);
+        }
+
+        let sync_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v2/sessions/{sid}/model/syncs"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "overrides": {
+                                "solver": {
+                                    "fixed_timestep": 3e-15
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = sync_resp.status();
+        let body = body_json(sync_resp).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "global 2e-15 -> 3e-15 sync with distinct stage-local 8e-15 failed: {body}"
+        );
+
+        let exp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v2/sessions/{sid}/persistence/exports"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "profile": "compact" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp.status(), StatusCode::OK);
+        let export_bytes = base64::engine::general_purpose::STANDARD
+            .decode(body_json(exp).await["fms_base64"].as_str().unwrap())
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(export_bytes)).unwrap();
+        let mut main_py = String::new();
+        archive
+            .by_name("project/main.py")
+            .unwrap()
+            .read_to_string(&mut main_py)
+            .unwrap();
+        let reloaded = crate::script::export_scene_document_from_source_snapshot(
+            &repo_root,
+            &workspace_dir,
+            &user_dir.join("reloaded_distinct_local_fs.py"),
+            main_py.as_bytes(),
+        )
+        .expect("reload exported distinct-local-fs main.py");
+        let global_dt: f64 = reloaded
+            .scene_document
+            .study
+            .solver
+            .fixed_timestep
+            .parse()
+            .expect("global fixed_timestep");
+        assert!(
+            (global_dt - 3e-15).abs() <= 1e-22,
+            "global fixed_timestep must update to 3e-15, got {global_dt}\n{main_py}"
+        );
+        let local_dt = stage_f64(&reloaded.scene_document.study.stages[0].fixed_timestep);
+        assert!(
+            (local_dt - 8e-15).abs() <= 1e-22,
+            "distinct stage-local add_run must preserve 8e-15, got {local_dt}\n{main_py}"
+        );
+        let inheriting_dt = stage_f64(&reloaded.scene_document.study.stages[1].fixed_timestep);
+        assert!(
+            (inheriting_dt - 3e-15).abs() <= 1e-22,
+            "inheriting add_run must follow global update to 3e-15, got {inheriting_dt}\n{main_py}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn delete_session_survives_http_future_cancellation_after_gpu_release_closing_ws_and_removing_session()
+{
+    use fullmag_runner::gpu_inventory::GpuInventoryDevice;
+    use fullmag_runner::gpu_reservations::GpuReservationRegistry;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::Notify;
+
+    const GPU_A: &str = "GPU-aaaaaaaa-1111-2222-3333-444444444444";
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_path = dir.path().join("gpu-reservations.v1.json");
+    let mut state = test_app_state();
+    Arc::get_mut(&mut state)
+        .expect("unique test state")
+        .gpu_reservations = GpuReservationRegistry::open(&ledger_path);
+    *state.test_gpu_inventory_override.lock().unwrap() = Some(vec![GpuInventoryDevice {
+        uuid: GPU_A.to_string(),
+        host_index: 0,
+        cuda_ordinal: Some(0),
+        name: "NVIDIA RTX A".to_string(),
+        pci_bus_id: "0000:01:00.0".to_string(),
+        compute_capability: "8.6".to_string(),
+        compute_capability_major: 8,
+        compute_capability_minor: 6,
+        memory_total_bytes: 24 * 1024 * 1024 * 1024,
+        memory_free_bytes: 23 * 1024 * 1024 * 1024,
+        memory_used_bytes: 1024 * 1024 * 1024,
+        utilization_gpu_percent: 1.0,
+        utilization_memory_percent: 5.0,
+        temperature_c: Some(40.0),
+        arch_compatible: true,
+        arch_compatibility_reason: None,
+        policy_allowed: true,
+        reservation: None,
+    }]);
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Cancel Delete Target",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "gpu_selection": {
+                            "selector": "required",
+                            "device_uuids": [GPU_A],
+                            "allocation_mode": "session_reserved"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let session_a = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ctx_a = state.get_live_session(&session_a).unwrap();
+    let initial_epoch = ctx_a.current_live_session_epoch.load(Ordering::Acquire);
+    let closed_rx = ctx_a.closed_tx.subscribe();
+    assert!(!*closed_rx.borrow(), "WS close signal must start false");
+    assert_eq!(
+        GpuReservationRegistry::open(&ledger_path)
+            .list_active()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Arm pause hook right after GPU ledger release completes and BEFORE epoch bump / WS close / removal.
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    *state.after_delete_gpu_release_hook.lock().await =
+        Some(crate::types::AfterCreateGpuHandoffHook {
+            entered: entered.clone(),
+            resume: resume.clone(),
+        });
+
+    let app_for_delete = app.clone();
+    let sid_a = session_a.clone();
+    let delete_http_task = tokio::spawn(async move {
+        app_for_delete
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v2/sessions/{sid_a}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+    });
+
+    // Wait until GPU release finishes and detached task pauses before teardown.
+    entered.notified().await;
+    // Cancel the HTTP DELETE future mid-flight!
+    delete_http_task.abort();
+    let _ = delete_http_task.await;
+    // Detached task MUST STILL hold `session_registry_transition` until teardown completes!
+    assert!(
+        state.session_registry_transition.try_lock().is_err(),
+        "detached DELETE task must keep session_registry_transition locked after HTTP cancel"
+    );
+
+    // Release pause and wait deterministically for detached teardown to drop the registry lock.
+    resume.notify_one();
+    {
+        let _sync = state.session_registry_transition.lock().await;
+    }
+
+    assert!(
+        state.get_live_session(&session_a).is_none(),
+        "detached DELETE must remove session from registry even after HTTP cancel"
+    );
+    assert!(
+        ctx_a.current_live_state.read().await.is_none(),
+        "detached DELETE must clear current_live_state"
+    );
+    assert!(
+        ctx_a.current_live_session_epoch.load(Ordering::Acquire) > initial_epoch,
+        "detached DELETE must bump session epoch"
+    );
+    assert!(
+        *closed_rx.borrow(),
+        "detached DELETE must close WebSocket channel (`closed_tx = true`)"
+    );
+    assert!(
+        GpuReservationRegistry::open(&ledger_path)
+            .list_active()
+            .unwrap()
+            .is_empty(),
+        "GPU lease must remain released in ledger"
+    );
 }
 
 #[path = "tests_multi_gpu.rs"]

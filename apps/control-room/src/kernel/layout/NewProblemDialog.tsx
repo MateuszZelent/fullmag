@@ -287,7 +287,9 @@ export function NewProblemDialog({
   const hasManualOutputParent = Boolean(overrides.output_parent?.trim());
   const hasDirtyProject =
     projectDocument.state === "ready" && projectDocument.resource.dirty;
-  const replaceCurrent = hasActiveSession && sessionMode === "replace";
+  // Preserve explicit Replace mode across transient identity loss (never silently
+  // flipping an open Replace form to create_new_slot=true while identity reloads).
+  const replaceCurrent = sessionMode === "replace";
   const targetSessionId =
     activeSessionIdentity?.sessionId ??
     (typeof kernel.api.getActiveSessionId === "function"
@@ -304,11 +306,28 @@ export function NewProblemDialog({
   const parsedScopeEpoch = scopeEpochTail ? Number(scopeEpochTail.trim()) : Number.NaN;
   const currentReplaceEpoch =
     Number.isSafeInteger(parsedScopeEpoch) && parsedScopeEpoch >= 0 ? parsedScopeEpoch : null;
+  const hasConfirmedReplaceTarget = Boolean(
+    hasActiveSession && activeSessionIdentity && targetSessionId && currentReplaceScope,
+  );
+  const liveIdentityKey = hasConfirmedReplaceTarget
+    ? `${targetSessionId}\u0000${currentReplaceScope}\u0000${currentReplaceEpoch ?? ""}`
+    : null;
+  const [lastLiveIdentityKey, setLastLiveIdentityKey] = useState<string | null>(liveIdentityKey);
+  if (lastLiveIdentityKey !== liveIdentityKey) {
+    setLastLiveIdentityKey(liveIdentityKey);
+    if (confirmedReplaceTarget !== null) {
+      setConfirmedReplaceTarget(null);
+    }
+  }
+  const replaceIdentityUnavailable = replaceCurrent && !hasConfirmedReplaceTarget;
   const replaceConfirmed =
     confirmedReplaceTarget !== null &&
     confirmedReplaceTarget.confirmedForReplace === replaceCurrent &&
-    confirmedReplaceTarget.scope === currentReplaceScope &&
-    confirmedReplaceTarget.sessionId === targetSessionId;
+    (!replaceCurrent ||
+      (hasConfirmedReplaceTarget &&
+        confirmedReplaceTarget.scope === currentReplaceScope &&
+        confirmedReplaceTarget.sessionId === targetSessionId &&
+        confirmedReplaceTarget.sessionEpoch === currentReplaceEpoch));
   const gpuReservationOwnerId = replaceCurrent ? targetSessionId : null;
   const mustConfirmReplacement = replaceCurrent || hasDirtyProject;
   const disabled = pending || browsing || creationAccepted;
@@ -346,6 +365,7 @@ export function NewProblemDialog({
     pendingOrBrowsing: pending || browsing,
     projectDocumentLoading: projectDocument.state === "loading",
     replaceConfirmed,
+    replaceIdentityUnavailable,
     storageDefaultsStatus: defaults.status,
     tempError,
     tempParentExplicit: settings.temp_parent,
@@ -446,7 +466,15 @@ export function NewProblemDialog({
 
   const create = async () => {
     if (!canCreate || !execution.creationDevice) return;
-    if (replaceCurrent && !replaceConfirmed) return;
+    if (
+      replaceCurrent &&
+      (!replaceConfirmed ||
+        !hasConfirmedReplaceTarget ||
+        !confirmedReplaceTarget?.scope ||
+        !confirmedReplaceTarget.sessionId)
+    ) {
+      return;
+    }
     setPending(true);
     setError(null);
     try {
@@ -1130,7 +1158,7 @@ export function NewProblemDialog({
                 </p>
               </div>
             </aside>
-            {hasActiveSession && !creationAccepted ? (
+            {(hasActiveSession || replaceCurrent) && !creationAccepted ? (
               <div className="fm-new-problem__field fm-new-problem__replacement">
                 <span>Active simulation</span>
                 <SegmentedControl
@@ -1155,10 +1183,10 @@ export function NewProblemDialog({
               >
                 <Checkbox
                   checked={replaceConfirmed}
-                  disabled={disabled}
+                  disabled={disabled || replaceIdentityUnavailable}
                   id="fm-new-problem-replace"
                   onChange={(event) => {
-                    if (event.target.checked) {
+                    if (event.target.checked && !replaceIdentityUnavailable) {
                       setConfirmedReplaceTarget({
                         scope: currentReplaceScope,
                         sessionId: targetSessionId,

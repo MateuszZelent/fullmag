@@ -4,6 +4,7 @@ import { useSavedRunSelection } from "./saved-results/useSavedRun";
 import { SavedRunController } from "./saved-results/SavedRunController";
 import { openSavedRun } from "./saved-results/openSavedRun";
 import { SavedResultsPlaybackController } from "./saved-results/SavedResultsPlaybackController";
+import { analyzeSessionTabs } from "./layout/analyzeSessionTabs";
 import { homeView } from "./layout/homeView";
 import { sessionPreviewSelection } from "./layout/sessionPreviewSelection";
 
@@ -119,6 +120,8 @@ import {
   createAnalysisContextStore,
   createDerivedDatasetRegistry,
   createOpenAnalyzeForSourceCommand,
+  isExplicitNonLiveSourceForBackend,
+  isStaleActiveStudySource,
 } from "./analysis";
 import { ANALYSIS_FIELD_OVERLAY_COMMANDS } from "./visualization/analysisFieldOverlayCommandContributions";
 import { POSTPROCESSING_DEFINITION_COMMANDS } from "./analysis-modules/postprocessingCommandContributions";
@@ -1369,6 +1372,7 @@ export function KernelProvider({
   useEffect(() => {
     let previousSessionId: string | null = kernel.api.getActiveSessionId();
     let lastConfirmedScopeKey: string | null = kernel.api.getSessionScopeKey();
+    const isExplicitRemote = Boolean(connection?.baseUrl);
     const sessionsKey = resourceRuntimeKeyForClientScope(
       SESSIONS_PATH,
       kernel.api.resourceCacheScope,
@@ -1378,14 +1382,67 @@ export function KernelProvider({
       kernel.api.resourceCacheScope,
     );
 
-    const resetSessionAnalysisState = (nextScopeKey?: string | null) => {
-      kernel.analysisContext?.reset();
-      kernel.derivedDatasets?.pruneForSessionTransition(
-        buildDerivedDatasetOwnerKey({
-          api: kernel.api,
-          ...(nextScopeKey !== undefined ? { sessionScopeKey: nextScopeKey } : {}),
-        }),
+    const reconcileSessionAnalysisState = (options: {
+      readonly nextScopeKey?: string | null;
+      readonly transition: boolean;
+      readonly confirmedNoSession?: boolean;
+    }) => {
+      const effectiveScopeKey =
+        options.nextScopeKey !== undefined
+          ? options.nextScopeKey
+          : kernel.api.getSessionScopeKey();
+      const apiBaseUrl = kernel.api.getBaseUrl();
+      const activeSessionId = kernel.api.getActiveSessionId();
+
+      if (
+        options.transition ||
+        effectiveScopeKey !== null ||
+        options.confirmedNoSession
+      ) {
+        kernel.derivedDatasets?.pruneForSessionTransition(
+          buildDerivedDatasetOwnerKey({
+            api: kernel.api,
+            ...(effectiveScopeKey !== undefined
+              ? { sessionScopeKey: effectiveScopeKey }
+              : {}),
+          }),
+        );
+      }
+
+      const retainedDatasetIds = new Set(
+        kernel.derivedDatasets?.listAll().map((dataset) => dataset.id) ?? [],
       );
+
+      analyzeSessionTabs.reconcileLiveSessionScope({
+        apiBaseUrl,
+        sessionId: activeSessionId,
+        sessionScopeKey: effectiveScopeKey,
+        confirmedNoSession: options.confirmedNoSession,
+        isRemote: isExplicitRemote,
+      });
+
+      const activeSource = kernel.analysisContext?.get().activeSource ?? null;
+      if (isExplicitNonLiveSourceForBackend(activeSource, apiBaseUrl)) {
+        // Preserve explicit project saved-run (`project-readonly`) and disk sources
+        // across live-session switches while bumping resetGeneration and clearing
+        // stale live-session compare pins or pruned datasets.
+        if (options.transition) {
+          kernel.analysisContext?.clearLiveSessionArtifacts({
+            retainedDatasetIds,
+          });
+        }
+        return;
+      }
+
+      const staleActiveStudy = isStaleActiveStudySource(activeSource, {
+        apiBaseUrl,
+        sessionId: activeSessionId,
+        sessionScopeKey: effectiveScopeKey,
+        confirmedNoSession: options.confirmedNoSession,
+      });
+      if (options.transition || staleActiveStudy) {
+        kernel.analysisContext?.reset();
+      }
     };
 
     const reconcileCollectionAgainstStatus = () => {
@@ -1404,30 +1461,51 @@ export function KernelProvider({
       if (recoveryRevision) {
         kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, recoveryRevision);
       }
+      const liveSessions = collection.sessions.filter(
+        (session) => session.status !== "preview",
+      );
+      if (liveSessions.length === 0) {
+        const hadScope = lastConfirmedScopeKey !== null;
+        lastConfirmedScopeKey = null;
+        reconcileSessionAnalysisState({
+          nextScopeKey: null,
+          transition: hadScope,
+          confirmedNoSession: true,
+        });
+        return;
+      }
       const listTargetScope = sessionCollectionTargetScope(collection, activeId);
-      if (
-        listTargetScope !== null &&
-        lastConfirmedScopeKey !== null &&
-        listTargetScope !== lastConfirmedScopeKey
-      ) {
+      if (listTargetScope !== null) {
+        const scopeChanged =
+          lastConfirmedScopeKey !== null && listTargetScope !== lastConfirmedScopeKey;
+        const firstConfirmed = lastConfirmedScopeKey === null;
         lastConfirmedScopeKey = listTargetScope;
-        resetSessionAnalysisState(listTargetScope);
+        if (scopeChanged || firstConfirmed) {
+          reconcileSessionAnalysisState({
+            nextScopeKey: listTargetScope,
+            transition: scopeChanged,
+          });
+        }
       }
     };
 
     const unsubSessionId = kernel.api.subscribeActiveSessionId((nextSessionId) => {
       const activeSource = kernel.analysisContext?.get().activeSource ?? null;
-      const shouldReset =
-        (previousSessionId !== null && previousSessionId !== nextSessionId) ||
-        (nextSessionId !== null &&
-          activeSource?.kind === "active-study" &&
-          activeSource.sessionId !== nextSessionId);
+      const sessionChanged =
+        previousSessionId !== null && previousSessionId !== nextSessionId;
+      const staleForNextSession =
+        nextSessionId !== null &&
+        activeSource?.kind === "active-study" &&
+        activeSource.sessionId !== nextSessionId;
       if (previousSessionId !== nextSessionId) {
         lastConfirmedScopeKey = kernel.api.getSessionScopeKey();
       }
       previousSessionId = nextSessionId;
-      if (shouldReset) {
-        resetSessionAnalysisState();
+      if (sessionChanged || staleForNextSession) {
+        reconcileSessionAnalysisState({
+          nextScopeKey: kernel.api.getSessionScopeKey(),
+          transition: sessionChanged,
+        });
       }
     });
     const unsubSessionScope = kernel.api.subscribeSessionScope((nextScopeKey) => {
@@ -1437,21 +1515,37 @@ export function KernelProvider({
       }
       const scopeChanged =
         lastConfirmedScopeKey !== null && lastConfirmedScopeKey !== nextScopeKey;
+      const firstConfirmed = lastConfirmedScopeKey === null;
       lastConfirmedScopeKey = nextScopeKey;
-      if (scopeChanged) {
-        resetSessionAnalysisState(nextScopeKey);
+      if (scopeChanged || firstConfirmed) {
+        reconcileSessionAnalysisState({
+          nextScopeKey,
+          transition: scopeChanged,
+        });
       }
     });
     const unsubSessionsList = sharedResourceRuntimeStore.subscribe(
       sessionsKey,
       reconcileCollectionAgainstStatus,
     );
+
+    // Reconcile immediately on mount if a confirmed scope or sessions list is already cached
+    // (e.g. purging stale `active-study` tabs restored from `sessionStorage`).
+    if (lastConfirmedScopeKey !== null) {
+      reconcileSessionAnalysisState({
+        nextScopeKey: lastConfirmedScopeKey,
+        transition: false,
+      });
+    } else {
+      reconcileCollectionAgainstStatus();
+    }
+
     return () => {
       unsubSessionId();
       unsubSessionScope();
       unsubSessionsList();
     };
-  }, [kernel]);
+  }, [connection?.baseUrl, kernel]);
 
   useEffect(() => {
     if (connection?.sessionId !== undefined) {

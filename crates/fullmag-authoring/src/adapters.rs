@@ -1204,18 +1204,7 @@ fn solver_override_value(solver: &crate::ScriptBuilderSolverState) -> Value {
     } else if let Some(adaptive) = solver.adaptive_timestep.as_ref() {
         value.insert(
             "adaptive_timestep".to_string(),
-            serde_json::json!({
-                "atol": parse_optional_text_f64(&adaptive.atol),
-                "rtol": parse_optional_text_f64(&adaptive.rtol),
-                "dt_initial": parse_optional_text_f64(&adaptive.dt_initial),
-                "dt_min": parse_optional_text_f64(&adaptive.dt_min),
-                "dt_max": parse_optional_text_f64(&adaptive.dt_max),
-                "safety": parse_optional_text_f64(&adaptive.safety),
-                "growth_limit": parse_optional_text_f64(&adaptive.growth_limit),
-                "shrink_limit": parse_optional_text_f64(&adaptive.shrink_limit),
-                "max_spin_rotation": parse_optional_text_f64(&adaptive.max_spin_rotation),
-                "norm_tolerance": parse_optional_text_f64(&adaptive.norm_tolerance),
-            }),
+            adaptive_timestep_override_value(adaptive),
         );
     } else if [
         &solver.dt_initial,

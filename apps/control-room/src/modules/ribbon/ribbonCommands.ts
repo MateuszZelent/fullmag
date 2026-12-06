@@ -834,6 +834,7 @@ async function openRibbonAnalyzeTarget(
     return { status: "failed", message: "Workspace layout is unavailable." };
   }
   const analysisContext = getRibbonAnalysisContext(context);
+  const capturedContextScope = context.sessionScopeKey ?? null;
   const source = resolveRibbonAnalysisSource(context);
   const outcome = await openAnalyzeForSource(
     {
@@ -848,8 +849,23 @@ async function openRibbonAnalyzeTarget(
       ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
       ...(context.api ? { api: context.api } : {}),
       layout: context.layout,
+      shouldApply: () => {
+        if (context.signal?.aborted) return false;
+        const liveScope = context.api?.getSessionScopeKey?.() ?? null;
+        if (capturedContextScope && liveScope && capturedContextScope !== liveScope) {
+          return false;
+        }
+        return true;
+      },
     },
   );
+  if (outcome.cancelled) {
+    return {
+      status: "cancelled",
+      commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+      message: "Cancelled opening Analyze Studio because the active session changed.",
+    };
+  }
   return {
     status: "completed",
     commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,

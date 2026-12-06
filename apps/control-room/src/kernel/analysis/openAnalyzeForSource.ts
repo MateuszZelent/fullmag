@@ -10,6 +10,7 @@ import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajecto
 import {
   analysisContextStore,
   buildActiveStudySourceId,
+  extractActiveStudySourceIdentity,
   type AnalysisContextStore,
 } from "./analysisContextStore";
 import type {
@@ -212,6 +213,8 @@ export interface OpenAnalyzeForSourceDeps {
   readonly derivedRegistry?: DerivedDatasetRegistry;
   readonly adapterRegistry?: AnalysisSourceAdapterRegistry;
   readonly layout?: OpenAnalyzeForSourceLayoutLike;
+  /** Optional guard evaluated directly before applying the resolved open target. */
+  readonly shouldApply?: () => boolean;
   readonly onOpened?: (result: {
     readonly source: AnalysisSource;
     readonly moduleId: AnalyzeModuleId;
@@ -221,7 +224,11 @@ export interface OpenAnalyzeForSourceDeps {
 export interface OpenAnalyzeForSourceOutcome {
   readonly source: AnalysisSource;
   readonly moduleId: AnalyzeModuleId;
+  /** True when the open was cancelled because owner/session/context changed before commit. */
+  readonly cancelled?: boolean;
 }
+
+const openSequenceByStore = new WeakMap<AnalysisContextStore, number>();
 
 function isValidAnalysisSource(value: unknown): value is AnalysisSource {
   if (!value || typeof value !== "object") return false;
@@ -285,7 +292,38 @@ export async function openAnalyzeForSource(
   deps: OpenAnalyzeForSourceDeps = {},
 ): Promise<OpenAnalyzeForSourceOutcome> {
   const store = deps.analysisContext ?? analysisContextStore;
+  const capturedResetGeneration = store.getResetGeneration();
+  const capturedOpenSequence = (openSequenceByStore.get(store) ?? 0) + 1;
+  openSequenceByStore.set(store, capturedOpenSequence);
+  const capturedBaseUrl = deps.api?.getBaseUrl?.() ?? null;
+  const capturedSessionId = deps.api?.getActiveSessionId?.() ?? null;
+  const capturedSessionScopeKey = deps.api?.getSessionScopeKey?.() ?? null;
   const normalizedSource = normalizeActiveStudySourceForApi(input.source, deps.api);
+  const embeddedActiveStudyScope =
+    normalizedSource.kind === "active-study"
+      ? extractActiveStudySourceIdentity(normalizedSource).sessionScopeKey
+      : null;
+
+  const isTargetStillCurrent = (): boolean => {
+    if (store.getResetGeneration() !== capturedResetGeneration) return false;
+    if (openSequenceByStore.get(store) !== capturedOpenSequence) return false;
+    if (deps.api) {
+      if ((deps.api.getBaseUrl?.() ?? null) !== capturedBaseUrl) return false;
+      if ((deps.api.getActiveSessionId?.() ?? null) !== capturedSessionId) return false;
+      const liveScopeKey = deps.api.getSessionScopeKey?.() ?? null;
+      if (liveScopeKey !== capturedSessionScopeKey) return false;
+      if (
+        embeddedActiveStudyScope &&
+        liveScopeKey &&
+        embeddedActiveStudyScope !== liveScopeKey
+      ) {
+        return false;
+      }
+    }
+    if (deps.shouldApply && !deps.shouldApply()) return false;
+    return true;
+  };
+
   const adapters =
     deps.adapterRegistry ??
     getAnalysisSourceAdapterRegistryForApi(deps.api, undefined, deps.derivedRegistry);
@@ -301,6 +339,14 @@ export async function openAnalyzeForSource(
       capabilities = null;
     }
     moduleId = resolveDefaultModuleForSource(normalizedSource, capabilities);
+  }
+
+  if (!isTargetStillCurrent()) {
+    return {
+      source: normalizedSource,
+      moduleId,
+      cancelled: true,
+    };
   }
 
   store.applyOpenTarget({
@@ -368,7 +414,19 @@ export function createOpenAnalyzeForSourceCommand(
         ...(derivedRegistry ? { derivedRegistry } : {}),
         ...(api ? { api } : {}),
         ...(layout ? { layout } : {}),
+        shouldApply: () => {
+          if (context.signal?.aborted) return false;
+          if (deps.shouldApply && !deps.shouldApply()) return false;
+          return true;
+        },
       });
+      if (outcome.cancelled) {
+        return {
+          status: "cancelled",
+          commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+          message: "Cancelled opening Analyze Studio because the active session changed.",
+        };
+      }
       return {
         status: "completed",
         commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,

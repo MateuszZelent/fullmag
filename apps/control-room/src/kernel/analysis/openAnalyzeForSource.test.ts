@@ -421,4 +421,150 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
     expect(adaptersA).not.toBe(adaptersB);
     expect(getAnalysisSourceAdapterRegistryForApi(apiA, undefined, derivedA)).toBe(adaptersA);
   });
+
+  it("cancels delayed Open in Analyze Studio capability resolution after session reset or scope transition to A@2", async () => {
+    const scopeA1 = "session=session-a&epoch=ep-a1&request_scope_epoch=inst-1%3A1";
+    const scopeA2 = "session=session-a&epoch=ep-a2&request_scope_epoch=inst-1%3A2";
+
+    let releaseCapabilities!: () => void;
+    let markCapabilitiesEntered!: () => void;
+    const capabilitiesGate = new Promise<void>((resolve) => {
+      releaseCapabilities = resolve;
+    });
+    const capabilitiesEntered = new Promise<void>((resolve) => {
+      markCapabilitiesEntered = resolve;
+    });
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      sessionId: "session-a",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    api.setSessionScopeKey(scopeA1);
+
+    const store = createAnalysisContextStore();
+    const setActiveViewportMainModule = vi.fn();
+    const onOpened = vi.fn();
+
+    const delayedAdapters = createAnalysisSourceAdapterRegistry({
+      fetchRunDatasets: async () => {
+        markCapabilitiesEntered();
+        await capabilitiesGate;
+        return {
+          items: [
+            {
+              dataset_id: "ds-fft",
+              kind: "temporal_fft",
+              label: "FFT",
+              revision: "1",
+            },
+          ],
+          revision: "1",
+          run_id: "run-1",
+          schema_version: "1",
+          status: "ready",
+          total_count: 1,
+        } as never;
+      },
+      listSessionTrajectories: async () => ({ trajectories: [] }),
+    });
+
+    const sourceA1 = {
+      kind: "active-study" as const,
+      id: buildActiveStudySourceId({
+        apiBaseUrl: api.getBaseUrl(),
+        sessionId: "session-a",
+        sessionScopeKey: scopeA1,
+        runId: "run-1",
+      }),
+      sessionId: "session-a",
+      runId: "run-1",
+      status: "completed" as const,
+      label: "Study A@1",
+    };
+
+    const delayedOpenPromise = openAnalyzeForSource(
+      { source: sourceA1 },
+      {
+        api,
+        analysisContext: store,
+        adapterRegistry: delayedAdapters,
+        layout: { setActiveViewportMainModule },
+        onOpened,
+      },
+    );
+    await capabilitiesEntered;
+
+    // Live session transitions A@1 -> A@2 and resets analysisContext before capabilities return!
+    api.setSessionScopeKey(scopeA2);
+    store.reset();
+
+    releaseCapabilities();
+    const outcome = await delayedOpenPromise;
+
+    expect(outcome.cancelled).toBe(true);
+    expect(store.get().activeSource).toBeNull();
+    expect(setActiveViewportMainModule).not.toHaveBeenCalled();
+    expect(onOpened).not.toHaveBeenCalled();
+
+    // Also verify RIBBON_RESULTS_OPEN_ANALYZE_COMMAND returns cancelled when delayed under A@1 -> A@2.
+    const { RIBBON_COMMANDS, RIBBON_RESULTS_OPEN_ANALYZE_COMMAND } = await import(
+      "@/modules/ribbon/ribbonCommands"
+    );
+    const openAnalyzeCmd = RIBBON_COMMANDS.find(
+      (cmd) => cmd.id === RIBBON_RESULTS_OPEN_ANALYZE_COMMAND,
+    )!;
+    let releaseRibbonFetch!: () => void;
+    let markRibbonFetchEntered!: () => void;
+    const ribbonFetchGate = new Promise<void>((resolve) => {
+      releaseRibbonFetch = resolve;
+    });
+    const ribbonFetchEntered = new Promise<void>((resolve) => {
+      markRibbonFetchEntered = resolve;
+    });
+    const ribbonApi = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      sessionId: "session-a",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      fetchImpl: async () => {
+        markRibbonFetchEntered();
+        await ribbonFetchGate;
+        return new Response(
+          JSON.stringify({ items: [], revision: "1", run_id: "current", schema_version: "1", status: "ready", total_count: 0 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    ribbonApi.setSessionScopeKey(scopeA1);
+    const ribbonStore = createAnalysisContextStore();
+    const ribbonLayout = {
+      get: () => ({ activeViewportMainModuleId: "viewport-3d" }),
+      setActiveViewportMainModule: vi.fn(),
+      setFocusedSlot: vi.fn(),
+    };
+
+    const ribbonPromise = Promise.resolve(
+      openAnalyzeCmd.run({
+        api: ribbonApi,
+        analysisContext: ribbonStore,
+        derivedDatasets: createDerivedDatasetRegistry(),
+        layout: ribbonLayout,
+        sessionScopeKey: scopeA1,
+        source: "ribbon",
+      } as never),
+    );
+    await ribbonFetchEntered;
+    ribbonApi.setSessionScopeKey(scopeA2);
+    ribbonStore.reset();
+    releaseRibbonFetch();
+
+    const ribbonResult = await ribbonPromise;
+    expect(ribbonResult.status).toBe("cancelled");
+    expect(ribbonStore.get().activeSource).toBeNull();
+    expect(ribbonLayout.setActiveViewportMainModule).not.toHaveBeenCalled();
+  });
 });

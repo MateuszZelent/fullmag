@@ -635,6 +635,83 @@ describe("NewProblemDialog", () => {
     }
   });
 
+  it("preserves explicit Replace mode during transient null identity and permanently invalidates consent until re-checked", async () => {
+    const scopeA1Identity = {
+      requestScopeEpoch: "api-1:1",
+      sessionEpoch: "epoch-a-1",
+      sessionId: "session-active-a",
+    };
+    testMockState.identity = scopeA1Identity;
+    const create = vi.fn(async () => createResponse(2, "session-new"));
+    const { body, rerender, dispose } = await mountDialog({ create, hasActiveSession: true });
+
+    try {
+      await act(async () => findRadio(body, "Replace current").click());
+
+      const createButton = findButton(body, "Create simulation");
+      const getCheckbox = () =>
+        findElement(
+          body,
+          (element) => element.getAttribute("id") === "fm-new-problem-replace",
+          "replacement confirmation checkbox",
+        );
+
+      // 1. Confirm Replace for A@1.
+      const checkbox1 = getCheckbox();
+      Object.assign(checkbox1, { checked: true });
+      await act(async () => {
+        checkbox1.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(createButton.disabled).toBe(false);
+
+      // 2. Transient identity loss (AND hasActiveSession dropping to false, matching AppMenuBar):
+      //    MUST keep Replace mode, disable Create, and NEVER silently submit create_new_slot=true!
+      testMockState.identity = null;
+      await rerender({ hasActiveSession: false });
+      await settle();
+
+      expect(createButton.disabled).toBe(true);
+      expect((getCheckbox() as TestElement & { checked?: boolean }).checked).toBe(false);
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).not.toHaveBeenCalled();
+
+      // 3. Same A@1 identity returns: prior consent MUST STILL be permanently cleared until re-checked!
+      testMockState.identity = scopeA1Identity;
+      await rerender({ hasActiveSession: true });
+      await settle();
+
+      expect((getCheckbox() as TestElement & { checked?: boolean }).checked).toBe(false);
+      expect(createButton.disabled).toBe(true);
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).not.toHaveBeenCalled();
+
+      // 4. Explicitly re-checking consent for A@1 re-enables Create and submits Replace for A@1.
+      const checkbox2 = getCheckbox();
+      Object.assign(checkbox2, { checked: true });
+      await act(async () => {
+        checkbox2.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(createButton.disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create_new_slot: false,
+          replace_current: true,
+          replace_session_id: "session-active-a",
+          replace_session_epoch: 1,
+          replace_session_scope: sessionRequestScopeKey(scopeA1Identity),
+        }),
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
   it("renders name and replacement confirmation through shared primitives", async () => {
     const { body, dispose } = await mountDialog({
       create: async () => createResponse(1),
@@ -1167,10 +1244,11 @@ async function mountDialog({
     selection,
   } as unknown as KernelApi;
   const onOpenChange = vi.fn();
+  let currentHasActiveSession = hasActiveSession;
   const renderDialog = () => (
     <KernelContext.Provider value={kernel}>
       <NewProblemDialog
-        hasActiveSession={hasActiveSession}
+        hasActiveSession={currentHasActiveSession}
         open
         onOpenChange={onOpenChange}
       />
@@ -1186,7 +1264,10 @@ async function mountDialog({
     layout,
     onOpenChange,
     selection,
-    rerender: async () => {
+    rerender: async (overrides?: { readonly hasActiveSession?: boolean }) => {
+      if (overrides?.hasActiveSession !== undefined) {
+        currentHasActiveSession = overrides.hasActiveSession;
+      }
       await act(async () => root.render(renderDialog()));
     },
     dispose: async () => {

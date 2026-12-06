@@ -1205,6 +1205,104 @@ class CanonicalLlgSolverContractTests(unittest.TestCase):
                     },
                 )
 
+    def test_stage_local_relax_dt_preserves_global_solver_and_inheriting_run_follows_global_switch(
+        self,
+    ) -> None:
+        # P1 #1: two add_relax stages (2e-15, 8e-15) with global auto/no fixed step ->
+        # unrelated PBC rewrite must NOT pollute global solver for an appended 3rd stage.
+        relax_src = textwrap.dedent(
+            """
+            import fullmag as fm
+            study = fm.study("two_relax_no_global_dt")
+            study.engine("fdm")
+            film = study.geometry(fm.Box(80e-9, 60e-9, 20e-9), name="film")
+            film.Ms = 800e3
+            film.Aex = 13e-12
+            film.alpha = 0.02
+            film.m = fm.texture.uniform(1, 0, 0)
+            study.stages.add_relax(algorithm="llg_overdamped", tolT=1e-4, dt=2e-15)
+            study.stages.add_relax(algorithm="llg_overdamped", tolT=1e-5, dt=8e-15)
+            """
+        )
+        with TemporaryDirectory() as tmp_dir:
+            p = Path(tmp_dir) / "two_relax.py"
+            p.write_text(relax_src, encoding="utf-8")
+            loaded = fm.load_problem_from_script(p, lightweight_assets=True)
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            overrides = builder_overrides_from_scene_document(scene)
+            overrides["pbc"] = {
+                "axes": ["periodic", "periodic", "open"],
+                "demag": "truncated_images",
+                "image_counts": [2, 2, 0],
+            }
+            rewritten = rewrite_loaded_problem_script(loaded, overrides=overrides)[
+                "rendered_source"
+            ]
+            append_third = '\nstudy.stages.add_run(stage_id="third", until=1e-10)\n'
+            p_orig = Path(tmp_dir) / "orig_third.py"
+            p_rew = Path(tmp_dir) / "rew_third.py"
+            p_orig.write_text(relax_src + append_third, encoding="utf-8")
+            p_rew.write_text(rewritten + append_third, encoding="utf-8")
+            orig_doc = build_scene_document_from_builder(
+                export_builder_draft(fm.load_problem_from_script(p_orig, lightweight_assets=True))
+            )
+            rew_doc = build_scene_document_from_builder(
+                export_builder_draft(fm.load_problem_from_script(p_rew, lightweight_assets=True))
+            )
+            self.assertEqual(rew_doc["study"]["solver"]["integrator"], "auto")
+            self.assertEqual(rew_doc["study"]["solver"].get("fixed_timestep", ""), "")
+            self.assertEqual(orig_doc["study"]["stages"][2]["integrator"], "auto")
+            self.assertEqual(rew_doc["study"]["stages"][2]["integrator"], "auto")
+            self.assertEqual(rew_doc["study"]["stages"][2].get("fixed_timestep", ""), "")
+
+        # P1 #2: global rk45 advanced + inheriting plain add_run -> switch to max_error=5e-7
+        # even when SceneDocument still carries the pre-switch stage snapshot.
+        run_src = textwrap.dedent(
+            """
+            import fullmag as fm
+            study = fm.study("inheriting_run_max_error")
+            study.engine("fdm")
+            film = study.geometry(fm.Box(80e-9, 60e-9, 20e-9), name="film")
+            film.Ms = 800e3
+            film.Aex = 13e-12
+            film.alpha = 0.02
+            film.m = fm.texture.uniform(1, 0, 0)
+            study.solver(
+                integrator="rk45",
+                adaptive_timestep=fm.AdaptiveTimestep(atol=1e-6, rtol=1e-4, dt_min=1e-15),
+            )
+            study.stages.add_run(1e-12)
+            """
+        )
+        with TemporaryDirectory() as tmp_dir:
+            p = Path(tmp_dir) / "inheriting_run.py"
+            p.write_text(run_src, encoding="utf-8")
+            loaded = fm.load_problem_from_script(p, lightweight_assets=True)
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            overrides = builder_overrides_from_scene_document(scene)
+            overrides["solver"] = {
+                "integrator": "rk45",
+                "adaptive_timestep": {
+                    "tolerance_mode": "max_error",
+                    "atol": 5e-7,
+                    "dt_min": 1e-15,
+                },
+            }
+            rewritten = rewrite_loaded_problem_script(loaded, overrides=overrides)[
+                "rendered_source"
+            ]
+            p_out = Path(tmp_dir) / "inheriting_run_out.py"
+            p_out.write_text(rewritten, encoding="utf-8")
+            reloaded_doc = build_scene_document_from_builder(
+                export_builder_draft(fm.load_problem_from_script(p_out, lightweight_assets=True))
+            )
+            self.assertAlmostEqual(float(reloaded_doc["study"]["solver"]["max_err"]), 5e-7, places=14)
+            self.assertIsNone(reloaded_doc["study"]["solver"].get("adaptive_timestep"))
+            run_stage = reloaded_doc["study"]["stages"][0]
+            self.assertEqual(run_stage["adaptive_timestep"]["tolerance_mode"], "max_error")
+            self.assertAlmostEqual(float(run_stage["adaptive_timestep"]["atol"]), 5e-7, places=14)
+            self.assertAlmostEqual(float(run_stage["adaptive_timestep"]["rtol"]), 0.0, places=14)
+
 
 if __name__ == "__main__":
     unittest.main()

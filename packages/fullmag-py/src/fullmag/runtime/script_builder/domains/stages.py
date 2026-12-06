@@ -511,6 +511,8 @@ def _render_stages(
     source_preparation_assets=None,
     stage_level_constraints: Sequence[Mapping[str, object]] = (),
     selections_by_id: Mapping[str, Mapping[str, object]] | None = None,
+    base_dynamics=None,
+    base_global_solver_call: str | None = None,
 ) -> list[str]:
     if not stages:
         return []
@@ -531,8 +533,29 @@ def _render_stages(
         for object_id, name in magnet_names.items()
         if name in magnet_vars
     }
-    previous_dynamics_signature: dict[str, object] | None = None
+    base_dynamics_signature: dict[str, object] | None = (
+        base_dynamics.to_ir() if base_dynamics is not None else None
+    )
+    reset_solver_call = f"{_surface_call(surface, 'solver')}()"
+    active_solver_call: str | None = base_global_solver_call
     active_field = initial_field
+
+    def _emit_solver_transition(target_call: str) -> None:
+        nonlocal active_solver_call
+        if target_call == active_solver_call:
+            return
+        # Switching away from an earlier non-default `solver(...)` call to
+        # another call that omits fields (e.g. clearing `fix_dt` or
+        # `integrator`) requires a clean reset `solver()` first because
+        # omitted kwargs in `world.solver(...)` inherit prior state.
+        if (
+            active_solver_call is not None
+            and active_solver_call != reset_solver_call
+            and target_call != reset_solver_call
+        ):
+            lines.append(reset_solver_call)
+        lines.append(target_call)
+        active_solver_call = target_call
     for index, stage in enumerate(stages):
         stage_override = _stage_override_for(stage_overrides, index=index, stage=stage)
         lines.extend(_render_execution_intent(stage.problem.runtime_metadata, overrides=stage_override, surface=surface))
@@ -852,17 +875,29 @@ def _render_stages(
             continue
         if isinstance(study, (FieldOnly, AntennaFieldSolve)):
             continue
-        stage_dynamics = stage.problem.study.dynamics
-        dynamics_signature = (
-            stage_dynamics.to_ir() if stage_dynamics is not None else None
-        )
-        if (previous_dynamics_signature is not None and dynamics_signature != previous_dynamics_signature) or (
-            isinstance(study, TimeEvolution) and "adaptive_timestep" in stage_override
-        ):
+        # `Relaxation` stages carry their own stage-local solver/dt/adaptive
+        # kwargs directly on `add_relax(...)` / `relax(...)`, so they must NEVER
+        # mutate the global `study.solver(...)` state before or after the stage.
+        if not isinstance(study, Relaxation):
+            stage_dynamics = stage.problem.study.dynamics
             if stage_dynamics is not None:
-                stage_solver_override = dict(solver_override)
+                dynamics_signature = stage_dynamics.to_ir()
+                stage_had_distinct_script_solver = (
+                    base_dynamics_signature is not None
+                    and dynamics_signature != base_dynamics_signature
+                )
                 timestep_policy_keys = (
                     "fixed_timestep",
+                    "adaptive_timestep",
+                    "dt_initial",
+                    "dt_min",
+                    "dt_max",
+                    "max_err",
+                )
+                stage_solver_keys = (
+                    "integrator",
+                    "fixed_timestep",
+                    "demag_interval_s",
                     "adaptive_timestep",
                     "dt_initial",
                     "dt_min",
@@ -880,50 +915,89 @@ def _render_stages(
                     _number_or_none(stage_override.get(key)) is not None
                     for key in ("dt_initial", "dt_min", "dt_max", "max_err")
                 )
-                # A stage policy replaces the inherited study policy as one
-                # choice. Keep conflicting stage-authored choices intact so
-                # _render_solver_call still rejects them as ambiguous.
-                if has_stage_fixed_policy and not (
-                    has_stage_adaptive_policy or has_stage_convenience_policy
+
+                def _apply_stage_solver_policy(
+                    base_map: dict[str, object],
+                ) -> dict[str, object]:
+                    merged = dict(base_map)
+                    # A stage policy replaces the inherited study policy as one
+                    # choice. Keep conflicting stage-authored choices intact so
+                    # _render_solver_call still rejects them as ambiguous.
+                    if has_stage_fixed_policy and not (
+                        has_stage_adaptive_policy or has_stage_convenience_policy
+                    ):
+                        for key in timestep_policy_keys:
+                            if key != "fixed_timestep":
+                                merged.pop(key, None)
+                    elif has_stage_adaptive_policy and not (
+                        has_stage_fixed_policy or has_stage_convenience_policy
+                    ):
+                        for key in timestep_policy_keys:
+                            if key != "adaptive_timestep":
+                                merged.pop(key, None)
+                    elif has_stage_convenience_policy and not (
+                        has_stage_fixed_policy or has_stage_adaptive_policy
+                    ):
+                        for key in timestep_policy_keys:
+                            if key not in {"dt_initial", "dt_min", "dt_max", "max_err"}:
+                                merged.pop(key, None)
+                    elif (
+                        "adaptive_timestep" in stage_override
+                        and stage_override["adaptive_timestep"] is None
+                    ):
+                        for key in timestep_policy_keys:
+                            merged.pop(key, None)
+                    for key in stage_solver_keys:
+                        if key not in stage_override:
+                            continue
+                        # Omit competing `None` keys when another timestep policy
+                        # was selected on the stage (e.g. `SceneDocument` projects
+                        # both `fixed_timestep: null` and `adaptive_timestep: {...}`).
+                        if stage_override[key] is None and (
+                            (has_stage_fixed_policy and key in timestep_policy_keys and key != "fixed_timestep")
+                            or (has_stage_adaptive_policy and key in timestep_policy_keys and key != "adaptive_timestep")
+                            or (has_stage_convenience_policy and key in timestep_policy_keys and key not in {"dt_initial", "dt_min", "dt_max", "max_err"})
+                        ):
+                            continue
+                        merged[key] = stage_override[key]
+                    return merged
+
+                has_any_stage_solver_key = any(
+                    key in stage_override for key in stage_solver_keys
+                )
+                stage_override_modifies_dynamics = False
+                if has_any_stage_solver_key:
+                    loaded_stage_call = _render_solver_call(
+                        stage_dynamics, {}, surface=surface
+                    )
+                    stage_only_override = _apply_stage_solver_policy({})
+                    overridden_stage_call = _render_solver_call(
+                        stage_dynamics, stage_only_override, surface=surface
+                    )
+                    stage_override_modifies_dynamics = (
+                        overridden_stage_call != loaded_stage_call
+                    )
+
+                if (
+                    not stage_had_distinct_script_solver
+                    and not stage_override_modifies_dynamics
                 ):
-                    for key in timestep_policy_keys:
-                        if key != "fixed_timestep":
-                            stage_solver_override.pop(key, None)
-                elif has_stage_adaptive_policy and not (
-                    has_stage_fixed_policy or has_stage_convenience_policy
-                ):
-                    for key in timestep_policy_keys:
-                        if key != "adaptive_timestep":
-                            stage_solver_override.pop(key, None)
-                elif has_stage_convenience_policy and not (
-                    has_stage_fixed_policy or has_stage_adaptive_policy
-                ):
-                    for key in timestep_policy_keys:
-                        if key not in {"dt_initial", "dt_min", "dt_max", "max_err"}:
-                            stage_solver_override.pop(key, None)
-                elif "adaptive_timestep" in stage_override and stage_override["adaptive_timestep"] is None:
-                    for key in timestep_policy_keys:
-                        stage_solver_override.pop(key, None)
-                for key in (
-                    "integrator",
-                    "fixed_timestep",
-                    "demag_interval_s",
-                    "adaptive_timestep",
-                    "dt_initial",
-                    "dt_min",
-                    "dt_max",
-                    "max_err",
-                ):
-                    if key in stage_override:
-                        stage_solver_override[key] = stage_override[key]
-                lines.append(
-                    _render_solver_call(
+                    target_solver_call = base_global_solver_call
+                else:
+                    stage_solver_override = _apply_stage_solver_policy(solver_override)
+                    target_solver_call = _render_solver_call(
                         stage_dynamics,
                         stage_solver_override,
                         surface=surface,
                     )
-                )
-        previous_dynamics_signature = dynamics_signature
+
+                if target_solver_call is not None:
+                    _emit_solver_transition(target_solver_call)
+                elif (
+                    active_solver_call is not None
+                    and active_solver_call != reset_solver_call
+                ):
+                    _emit_solver_transition(reset_solver_call)
 
         if isinstance(study, Eigenmodes):
             raw_count = stage_override.get("eigen_count")
@@ -1485,6 +1559,8 @@ def _render_stages(
             [run_call], _run_damping(stage, base_damping), magnet_vars_by_id
         ))
     _render_external_field_change(lines, active_field, base_field, surface)
+    if base_global_solver_call is not None:
+        _emit_solver_transition(base_global_solver_call)
     return lines
 
 

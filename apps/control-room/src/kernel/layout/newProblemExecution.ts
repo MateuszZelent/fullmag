@@ -74,6 +74,7 @@ export interface NewProblemBlockingInput {
   readonly pendingOrBrowsing: boolean;
   readonly projectDocumentLoading: boolean;
   readonly replaceConfirmed: boolean;
+  readonly replaceIdentityUnavailable?: boolean;
   readonly storageDefaultsStatus: ResourceStatus;
   readonly tempError: string | null;
   readonly tempParentExplicit: string | null;
@@ -598,7 +599,15 @@ export function resolveNewProblemBlockingReasons(
     });
   }
 
-  if (input.mustConfirmReplacement && !input.replaceConfirmed) {
+  if (input.replaceIdentityUnavailable) {
+    reasons.push({
+      detail:
+        "Wait for the active simulation identity to finish loading before replacing it, or switch to Open as new concurrent session.",
+      id: "replace-identity-unavailable",
+      message: "Waiting for the active simulation identity before replacing…",
+      severity: "info",
+    });
+  } else if (input.mustConfirmReplacement && !input.replaceConfirmed) {
     reasons.push({
       detail:
         "Use the “Replace the active simulation and its unsaved project changes” checkbox before creating a new simulation.",

@@ -431,6 +431,9 @@ async fn retire_current_live_checked(
                 &current_fence.session_id,
                 &proof.request_scope_epoch,
                 existing_commitment.as_ref(),
+                acquisition
+                    .as_mut()
+                    .expect("retirement acquisition must remain held"),
             )
             .await?;
         } else {
@@ -614,6 +617,9 @@ async fn retire_current_live_checked(
         &current_fence.session_id,
         &proof.request_scope_epoch,
         None,
+        acquisition
+            .as_mut()
+            .expect("retirement acquisition must remain held"),
     )
     .await?;
     acquisition
@@ -1614,26 +1620,56 @@ fn sync_directory_strict(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+struct WritePendingGpuReleaseError {
+    error: anyhow::Error,
+    /// True when `fs::rename` already placed the sidecar in the directory and
+    /// rollback (`remove_file` + `sync_directory_strict`) was either not
+    /// applicable (`existed_before == true`) or itself failed, leaving on-disk
+    /// retirement state uncertain. Callers MUST keep `pending_retirement_fence`
+    /// armed for this exact `operation_id` whenever `uncertain_on_disk` is true.
+    uncertain_on_disk: bool,
+}
+
 fn write_pending_gpu_release(
     state: &AppState,
     archive_root: &Path,
     record: &PendingRetirementGpuRelease,
-) -> Result<()> {
-    let target = pending_gpu_release_path(archive_root, &record.operation_id)?;
+) -> std::result::Result<(), WritePendingGpuReleaseError> {
+    let target = pending_gpu_release_path(archive_root, &record.operation_id).map_err(|error| {
+        WritePendingGpuReleaseError {
+            error,
+            uncertain_on_disk: false,
+        }
+    })?;
     let archive_dir = target
         .parent()
-        .context("pending GPU release sidecar has no parent directory")?;
-    let bytes = serde_json::to_vec_pretty(record)?;
+        .context("pending GPU release sidecar has no parent directory")
+        .map_err(|error| WritePendingGpuReleaseError {
+            error,
+            uncertain_on_disk: false,
+        })?;
+    let bytes = serde_json::to_vec_pretty(record).map_err(|error| WritePendingGpuReleaseError {
+        error: error.into(),
+        uncertain_on_disk: false,
+    })?;
     if bytes.len() > MAX_PENDING_GPU_RELEASE_BYTES {
-        bail!("pending GPU release sidecar exceeds its byte bound");
+        return Err(WritePendingGpuReleaseError {
+            error: anyhow::anyhow!("pending GPU release sidecar exceeds its byte bound"),
+            uncertain_on_disk: false,
+        });
     }
     let tmp_name = format!(
         ".{}.pending-gpu-release.{}.tmp",
         record.operation_id,
         crate::uuid_v4_hex()
     );
-    let tmp_path = fullmag_session::repository_path::checked_path(archive_dir, &tmp_name)?;
-    {
+    let tmp_path = fullmag_session::repository_path::checked_path(archive_dir, &tmp_name).map_err(
+        |error| WritePendingGpuReleaseError {
+            error,
+            uncertain_on_disk: false,
+        },
+    )?;
+    let write_tmp_result = (|| -> Result<()> {
         let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -1641,12 +1677,25 @@ fn write_pending_gpu_release(
             .with_context(|| format!("create temporary sidecar '{}'", tmp_path.display()))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_tmp_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(WritePendingGpuReleaseError {
+            error,
+            uncertain_on_disk: false,
+        });
     }
     let existed_before = target.exists();
-    fs::rename(&tmp_path, &target).with_context(|| {
+    if let Err(error) = fs::rename(&tmp_path, &target).with_context(|| {
         let _ = fs::remove_file(&tmp_path);
         format!("commit pending GPU release sidecar '{}'", target.display())
-    })?;
+    }) {
+        return Err(WritePendingGpuReleaseError {
+            error,
+            uncertain_on_disk: existed_before,
+        });
+    }
     let sync_result = (|| -> Result<()> {
         #[cfg(test)]
         if state
@@ -1659,11 +1708,47 @@ fn write_pending_gpu_release(
         let _ = state;
         sync_directory_strict(archive_dir)
     })();
-    if let Err(err) = sync_result {
-        if !existed_before {
-            let _ = fs::remove_file(&target);
+    if let Err(sync_err) = sync_result {
+        if existed_before {
+            return Err(WritePendingGpuReleaseError {
+                error: sync_err,
+                uncertain_on_disk: true,
+            });
         }
-        return Err(err);
+        // Only reopen admission if BOTH removing the newly renamed sidecar AND
+        // fsyncing the parent directory succeed cleanly; if EITHER fails, the
+        // on-disk decision state is uncertain and the fence MUST stay armed.
+        let rollback_result = (|| -> Result<()> {
+            #[cfg(test)]
+            if state
+                .fail_next_retirement_sidecar_rollback_for_test
+                .swap(false, Ordering::AcqRel)
+            {
+                bail!("injected retirement sidecar rollback remove/sync failure");
+            }
+            match fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("rollback pending GPU release sidecar '{}'", target.display())
+                    });
+                }
+            }
+            sync_directory_strict(archive_dir)
+        })();
+        return match rollback_result {
+            Ok(()) => Err(WritePendingGpuReleaseError {
+                error: sync_err,
+                uncertain_on_disk: false,
+            }),
+            Err(rollback_err) => Err(WritePendingGpuReleaseError {
+                error: anyhow::anyhow!(
+                    "{sync_err:#}; additionally failed to roll back newly renamed retirement sidecar: {rollback_err:#}"
+                ),
+                uncertain_on_disk: true,
+            }),
+        };
     }
     Ok(())
 }
@@ -1717,6 +1802,7 @@ async fn commit_retirement_decision_with_gpu_targets(
     retired_session_id: &str,
     retired_request_scope_epoch: &str,
     existing_sidecar: Option<&PendingRetirementGpuRelease>,
+    acquisition: &mut crate::router_v2::handlers::platform::development_restart::WorkspaceRestartAcquisition,
 ) -> Result<(), ApiError> {
     let adopted_target = state.active_gpu_reservation_target.read().await.clone();
     let (targets, targets_captured) = match existing_sidecar {
@@ -1755,14 +1841,19 @@ async fn commit_retirement_decision_with_gpu_targets(
         targets_captured,
         retirement_committed: true,
     };
-    write_pending_gpu_release(state, archive_root, &commitment).map_err(|error| {
-        ApiError::conflict_with_code(
+    if let Err(write_err) = write_pending_gpu_release(state, archive_root, &commitment) {
+        if write_err.uncertain_on_disk {
+            acquisition.arm_pending_retirement(operation_id);
+        }
+        return Err(ApiError::conflict_with_code(
             "live_retirement_commitment_failed",
             format!(
-                "failed to persist durable retirement commitment before GPU release: {error:#}"
+                "failed to persist durable retirement commitment before GPU release: {:#}",
+                write_err.error
             ),
-        )
-    })
+        ));
+    }
+    Ok(())
 }
 
 async fn ensure_retirement_gpu_released(
@@ -1845,8 +1936,8 @@ async fn ensure_retirement_gpu_released(
                 write_pending_gpu_release(state, archive_root, &sidecar_record)
             {
                 return Err(ApiError::internal(format!(
-                    "live_retirement_gpu_release_failed: {}; additionally failed to persist retirement pending GPU release sidecar: {sidecar_err:#}",
-                    error.message
+                    "live_retirement_gpu_release_failed: {}; additionally failed to persist retirement pending GPU release sidecar: {:#}",
+                    error.message, sidecar_err.error
                 )));
             }
             Err(ApiError::internal(format!(

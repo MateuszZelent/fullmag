@@ -238,6 +238,7 @@ export function OpenSavedRunForm({ kernel }: { kernel: KernelApi }) {
                     activeSource: {
                       kind: "saved-run",
                       id: `saved-run:${trimmedProject}:${trimmedRun}`,
+                      apiBaseUrl: kernel.api.getBaseUrl(),
                       projectId: trimmedProject,
                       runId: trimmedRun,
                       label: trimmedRun,

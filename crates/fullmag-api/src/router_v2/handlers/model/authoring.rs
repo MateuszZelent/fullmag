@@ -4086,9 +4086,39 @@ fn apply_scene_merge_patch(
     let mut scene_value = serde_json::to_value(scene).map_err(|error| {
         ApiError::internal(format!("failed to serialize scene document: {error}"))
     })?;
+    let patch_study = merge_patch.get("study").and_then(Value::as_object);
+    let patched_global_solver_only = patch_study.is_some_and(|study| {
+        study.contains_key("solver") && !study.contains_key("stages")
+    });
+    let inheriting_run_stage_indices: Vec<usize> = if patched_global_solver_only {
+        scene
+            .study
+            .stages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, stage)| {
+                (stage.kind.eq_ignore_ascii_case("run")
+                    && crate::script::stage_matches_global_solver(stage, &scene.study.solver))
+                .then_some(idx)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     merge_patch_value(&mut scene_value, merge_patch);
-    serde_json::from_value(scene_value)
-        .map_err(|error| ApiError::bad_request(format!("invalid scene patch payload: {error}")))
+    let mut patched: SceneDocument = serde_json::from_value(scene_value)
+        .map_err(|error| ApiError::bad_request(format!("invalid scene patch payload: {error}")))?;
+    if !inheriting_run_stage_indices.is_empty() {
+        for idx in inheriting_run_stage_indices {
+            if let Some(stage) = patched.study.stages.get_mut(idx) {
+                crate::script::sync_inheriting_stage_from_global_solver(
+                    stage,
+                    &patched.study.solver,
+                );
+            }
+        }
+    }
+    Ok(patched)
 }
 
 fn assign_scene_execution(

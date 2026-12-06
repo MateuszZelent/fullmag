@@ -6,8 +6,10 @@ import {
   AnalysisContextStore,
   analysisContextStore,
   DEFAULT_ANALYSIS_CONTEXT_STATE,
+  isStaleActiveStudySource,
   MAX_PINNED_COMPARE_SOURCES,
 } from "../analysis/analysisContextStore";
+import { normalizeControlRoomApiBase } from "../api/apiRuntimeTarget";
 import type {
   AnalysisContextState,
   AnalysisSource,
@@ -73,6 +75,14 @@ const EMPTY_SNAPSHOT: AnalyzeSessionTabsSnapshot = {
   activeTabId: null,
 };
 
+export interface ReconcileAnalyzeTabsLiveScopeInput {
+  readonly apiBaseUrl?: string | null;
+  readonly sessionId?: string | null;
+  readonly sessionScopeKey?: string | null;
+  readonly confirmedNoSession?: boolean;
+  readonly isRemote?: boolean;
+}
+
 const listeners = new Set<Listener>();
 let snapshot: AnalyzeSessionTabsSnapshot = EMPTY_SNAPSHOT;
 let nextOrdinal = 1;
@@ -83,6 +93,81 @@ let liveSessionBackup: LiveSessionAnalysisBackup | null = null;
 let storeSyncUnsubscribe: (() => void) | null = null;
 let viewportModuleReader: (() => string | null) | null = null;
 let viewportModuleWriter: ((moduleId: string) => void) | null = null;
+const lastKnownLiveScopeByBackend = new Map<
+  string,
+  {
+    readonly apiBaseUrl: string | null;
+    readonly sessionId: string | null;
+    readonly sessionScopeKey: string | null;
+    readonly confirmedNoSession: boolean;
+  }
+>();
+
+function normalizeBackendKey(apiBaseUrl?: string | null): string {
+  if (!apiBaseUrl) return "__default__";
+  return normalizeControlRoomApiBase(apiBaseUrl) ?? apiBaseUrl.trim();
+}
+
+function sanitizeTabForKnownScopes(
+  tab: AnalyzeSessionTab,
+  allTabs: readonly AnalyzeSessionTab[],
+  scopes: Iterable<{
+    readonly apiBaseUrl?: string | null;
+    readonly sessionId?: string | null;
+    readonly sessionScopeKey?: string | null;
+    readonly confirmedNoSession?: boolean;
+  }>,
+): { readonly tab: AnalyzeSessionTab; readonly changed: boolean; readonly detached: boolean } {
+  let activeSourceStale = false;
+  let nextPinned = tab.analysisState.pinnedCompareSources;
+  let pinnedChanged = false;
+
+  for (const scope of scopes) {
+    const strictScope = { ...scope, requireExplicitScope: true };
+    if (isStaleActiveStudySource(tab.analysisState.activeSource, strictScope)) {
+      activeSourceStale = true;
+    }
+    const filtered = nextPinned.filter(
+      (source) => !isStaleActiveStudySource(source, strictScope),
+    );
+    if (filtered.length !== nextPinned.length) {
+      nextPinned = filtered;
+      pinnedChanged = true;
+    }
+  }
+
+  if (activeSourceStale) {
+    return {
+      changed: true,
+      detached: true,
+      tab: {
+        ...tab,
+        mode: "empty-session",
+        title: tab.customTitle ? tab.title : defaultUntitledAnalyzeTitle(allTabs, tab.id),
+        analysisState: cloneAnalysisState({
+          ...DEFAULT_ANALYSIS_CONTEXT_STATE,
+          pinnedCompareSources: nextPinned,
+        }),
+      },
+    };
+  }
+
+  if (pinnedChanged) {
+    return {
+      changed: true,
+      detached: false,
+      tab: {
+        ...tab,
+        analysisState: cloneAnalysisState({
+          ...tab.analysisState,
+          pinnedCompareSources: nextPinned,
+        }),
+      },
+    };
+  }
+
+  return { tab, changed: false, detached: false };
+}
 
 function cloneAnalysisState(state: AnalysisContextState): AnalysisContextState {
   return {
@@ -236,7 +321,21 @@ function ensureRestored(): void {
   const stored = readStoredTabs();
   if (stored && stored.tabs.length > 0) {
     nextOrdinal = stored.nextOrdinal;
-    snapshot = { tabs: stored.tabs, activeTabId: null };
+    let restoredTabs = stored.tabs;
+    let mutated = false;
+    if (lastKnownLiveScopeByBackend.size > 0) {
+      const sanitized = restoredTabs.map((tab) =>
+        sanitizeTabForKnownScopes(tab, restoredTabs, lastKnownLiveScopeByBackend.values()),
+      );
+      if (sanitized.some((entry) => entry.changed)) {
+        restoredTabs = sanitized.map((entry) => entry.tab);
+        mutated = true;
+      }
+    }
+    snapshot = { tabs: restoredTabs, activeTabId: null };
+    if (mutated) {
+      writeStoredTabs(restoredTabs);
+    }
   }
 }
 
@@ -461,13 +560,27 @@ export const analyzeSessionTabs = {
     }
 
     const preservedTabs = captureCurrentActiveTab();
-    const freshTarget =
+    let freshTarget =
       preservedTabs.find((tab) => tab.id === tabId) ?? target;
+    let nextTabs = preservedTabs;
+    if (lastKnownLiveScopeByBackend.size > 0) {
+      const sanitized = sanitizeTabForKnownScopes(
+        freshTarget,
+        preservedTabs,
+        lastKnownLiveScopeByBackend.values(),
+      );
+      if (sanitized.changed) {
+        freshTarget = sanitized.tab;
+        nextTabs = preservedTabs.map((tab) =>
+          tab.id === freshTarget.id ? freshTarget : tab,
+        );
+      }
+    }
     applyTabIntoStores(freshTarget);
     instanceTabs.activate(null);
     sessionPreviewSelection.select(null);
     homeView.close();
-    publish({ tabs: preservedTabs, activeTabId: freshTarget.id });
+    publish({ tabs: nextTabs, activeTabId: freshTarget.id });
     return true;
   },
 
@@ -552,6 +665,63 @@ export const analyzeSessionTabs = {
     };
   },
 
+  /**
+   * Reconciles all Analyze tabs (including tabs restored from `sessionStorage` and
+   * the live-session backup) against a confirmed live session scope:
+   * - Explicit non-live tabs (`saved-run` `project-readonly`, `standalone-file`,
+   *   `folder-batch`) are preserved untouched.
+   * - Stale `active-study` tabs whose embedded scope disagrees with the live session
+   *   are detached to `empty-session` before analyzers can read them.
+   */
+  reconcileLiveSessionScope: (input: ReconcileAnalyzeTabsLiveScopeInput): boolean => {
+    if (input.isRemote) return false;
+    const scopeRecord = {
+      apiBaseUrl: input.apiBaseUrl ?? null,
+      sessionId: input.sessionId ?? null,
+      sessionScopeKey: input.sessionScopeKey ?? null,
+      confirmedNoSession: Boolean(input.confirmedNoSession),
+    };
+    lastKnownLiveScopeByBackend.set(normalizeBackendKey(scopeRecord.apiBaseUrl), scopeRecord);
+    ensureRestored();
+
+    if (
+      liveSessionBackup &&
+      isStaleActiveStudySource(liveSessionBackup.analysisState.activeSource, scopeRecord)
+    ) {
+      liveSessionBackup = {
+        ...liveSessionBackup,
+        analysisState: cloneAnalysisState({
+          ...DEFAULT_ANALYSIS_CONTEXT_STATE,
+          pinnedCompareSources: liveSessionBackup.analysisState.pinnedCompareSources.filter(
+            (source) => !isStaleActiveStudySource(source, scopeRecord),
+          ),
+        }),
+      };
+    }
+
+    let anyChanged = false;
+    let activeUpdatedTab: AnalyzeSessionTab | null = null;
+    const nextTabs = snapshot.tabs.map((tab) => {
+      const result = sanitizeTabForKnownScopes(tab, snapshot.tabs, [scopeRecord]);
+      if (result.changed) {
+        anyChanged = true;
+        if (tab.id === snapshot.activeTabId) {
+          activeUpdatedTab = result.tab;
+        }
+      }
+      return result.tab;
+    });
+
+    if (!anyChanged) {
+      return false;
+    }
+    if (activeUpdatedTab) {
+      applyTabIntoStores(activeUpdatedTab);
+    }
+    publish({ ...snapshot, tabs: nextTabs });
+    return true;
+  },
+
   resetForTests: (): void => {
     storeSyncUnsubscribe?.();
     storeSyncUnsubscribe = null;
@@ -564,6 +734,7 @@ export const analyzeSessionTabs = {
     liveSessionBackup = null;
     viewportModuleReader = null;
     viewportModuleWriter = null;
+    lastKnownLiveScopeByBackend.clear();
     listeners.clear();
     if (typeof window !== "undefined") {
       try {

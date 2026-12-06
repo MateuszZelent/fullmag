@@ -1296,6 +1296,12 @@ def _canonical_scene_stage(raw_stage: object) -> object:
     stage.pop("relax_algorithm", None)
     if had_algorithm:
         stage["algorithm"] = algorithm
+    if isinstance(stage.get("adaptive_timestep"), dict):
+        stage["adaptive_timestep"] = {
+            key: value
+            for key, value in stage["adaptive_timestep"].items()
+            if value is not None
+        }
     return stage
 
 

@@ -1491,4 +1491,221 @@ describe("TrajectoryPostprocessPlugin (Task 6)", () => {
     await runScenario("session-a");
     await runScenario(null);
   });
+
+  it("skips registry.register for delayed A@1 folder-batch after switch to A@2 without evicting A@2 cache, while preserving manual Cancel partial results on active A@1", async () => {
+    const scopeA1 = sessionRequestScopeKey({
+      sessionId: "session-a",
+      sessionEpoch: "ep-a1",
+      requestScopeEpoch: "inst-1:1",
+    })!;
+    const scopeA2 = sessionRequestScopeKey({
+      sessionId: "session-a",
+      sessionEpoch: "ep-a2",
+      requestScopeEpoch: "inst-1:2",
+    })!;
+
+    let releaseA1Batch!: () => void;
+    let markA1BatchEntered!: () => void;
+    const a1BatchGate = new Promise<void>((r) => {
+      releaseA1Batch = r;
+    });
+    const a1BatchEntered = new Promise<void>((r) => {
+      markA1BatchEntered = r;
+    });
+
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      sessionId: "session-a",
+      fetchImpl: async (input, init) => {
+        const body = (
+          input instanceof Request
+            ? await input.clone().json().catch(() => ({}))
+            : init?.body
+              ? await new Response(init.body).json().catch(() => ({}))
+              : {}
+        ) as { path?: string };
+        const reqPath = body.path ?? "/runs/batch/m0.zarr";
+        if (reqPath.includes("/a1/")) {
+          markA1BatchEntered();
+          await a1BatchGate;
+          // Simulate a response that still resolves after session switched (e.g. already buffered before abort).
+          return new Response(
+            JSON.stringify({
+              cache_key: "a1-member-key",
+              cached: false,
+              operation: "temporal_fft",
+              frequencies_hz: Array.from({ length: 128 }, (_, i) => i * 1e9),
+              psd: Array.from({ length: 128 }, () => 1.0),
+              chi_real: [],
+              chi_imag: [],
+              peaks: [{ frequency_hz: 5e9, amplitude: 1.0, fwhm_hz: 0.2e9 }],
+              k_axis_rad_per_m: [],
+              k2_axis_rad_per_m: [],
+              stft_times_s: [],
+              python_script: "",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            cache_key: `a2-member-${reqPath}`,
+            cached: false,
+            operation: "temporal_fft",
+            frequencies_hz: Array.from({ length: 128 }, (_, i) => i * 1e9),
+            psd: Array.from({ length: 128 }, () => 2.0),
+            chi_real: [],
+            chi_imag: [],
+            peaks: [{ frequency_hz: 14e9, amplitude: 2.0, fwhm_hz: 0.2e9 }],
+            k_axis_rad_per_m: [],
+            k2_axis_rad_per_m: [],
+            stft_times_s: [],
+            python_script: "",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    api.setSessionScopeKey(scopeA1);
+
+    // Tight payload cache budget: only ONE folder-batch sweep payload fits at a time.
+    const registry = createDerivedDatasetRegistry({ maxPayloadBytes: 2_600 });
+    const context = createAnalysisContextStore();
+    const controller = createPostprocessWorkspaceController({
+      analysisContext: context,
+      derivedRegistry: registry,
+      hasLiveSession: () => true,
+    });
+    controller.setRuntimeApi(api);
+
+    const sourceA1: FolderBatchAnalysisSource = {
+      kind: "folder-batch",
+      id: "folder-batch:/a1",
+      rootPath: "/a1",
+      label: "Batch A@1",
+      memberPaths: ["/a1/H_010mT.zarr"],
+      sweepParameter: { name: "H", unit: "mT", values: [10] },
+      discoveryRevision: 1,
+    };
+    const sourceA2: FolderBatchAnalysisSource = {
+      kind: "folder-batch",
+      id: "folder-batch:/a2",
+      rootPath: "/a2",
+      label: "Batch A@2",
+      memberPaths: ["/a2/H_020mT.zarr"],
+      sweepParameter: { name: "H", unit: "mT", values: [20] },
+      discoveryRevision: 1,
+    };
+
+    // 1. Start A@1 folder batch (deferred).
+    const delayedA1Promise = controller.runBatchRecipe({
+      source: sourceA1,
+      aggregationMode: "sweep-map",
+      concurrency: 1,
+      specOverride: { operation: "temporal_fft", persist_to_results: false },
+    });
+    await a1BatchEntered;
+
+    // 2. Switch live session to A@2 and run A@2's folder batch, filling the tight cache budget.
+    api.setSessionScopeKey(scopeA2);
+    const a2Outcome = await controller.runBatchRecipe({
+      source: sourceA2,
+      aggregationMode: "sweep-map",
+      concurrency: 1,
+      specOverride: { operation: "temporal_fft", persist_to_results: false },
+    });
+    expect(a2Outcome).not.toBeNull();
+    const a2DatasetId = a2Outcome!.derivedDataset.id;
+    const a2LeaseId = a2Outcome!.derivedDataset.payloadLeaseId;
+    expect(registry.getPayload(a2LeaseId)).toBeDefined();
+
+    // 3. Release delayed A@1 batch -> MUST NOT register into registry and MUST NOT evict A@2's payload!
+    releaseA1Batch();
+    expect(await delayedA1Promise).toBeNull();
+    expect(registry.listAll().map((d) => d.id)).toEqual([a2DatasetId]);
+    expect(registry.getPayload(a2LeaseId)).toBeDefined();
+
+    // 4. Manual Cancel while STILL on active A@2 preserves partial completed member for active A@2.
+    let releaseSecondMember!: () => void;
+    let markSecondMemberEntered!: () => void;
+    const secondMemberGate = new Promise<void>((r) => {
+      releaseSecondMember = r;
+    });
+    const secondMemberEntered = new Promise<void>((r) => {
+      markSecondMemberEntered = r;
+    });
+    const cancelApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      sessionId: "session-a",
+      fetchImpl: async (input, init) => {
+        const body = (
+          input instanceof Request
+            ? await input.clone().json().catch(() => ({}))
+            : init?.body
+              ? await new Response(init.body).json().catch(() => ({}))
+              : {}
+        ) as { path?: string };
+        const reqPath = body.path ?? "";
+        if (reqPath.includes("H_020mT")) {
+          markSecondMemberEntered();
+          await secondMemberGate;
+          throw new DOMException("Aborted", "AbortError");
+        }
+        return new Response(
+          JSON.stringify({
+            cache_key: "partial-member-1",
+            cached: false,
+            operation: "temporal_fft",
+            frequencies_hz: [5e9, 10e9],
+            psd: [0.2, 1.0],
+            chi_real: [],
+            chi_imag: [],
+            peaks: [],
+            k_axis_rad_per_m: [],
+            k2_axis_rad_per_m: [],
+            stft_times_s: [],
+            python_script: "",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    cancelApi.setSessionScopeKey(scopeA2);
+    const cancelRegistry = createDerivedDatasetRegistry();
+    const cancelController = createPostprocessWorkspaceController({
+      analysisContext: createAnalysisContextStore(),
+      derivedRegistry: cancelRegistry,
+      hasLiveSession: () => true,
+    });
+    cancelController.setRuntimeApi(cancelApi);
+    const partialSource: FolderBatchAnalysisSource = {
+      kind: "folder-batch",
+      id: "folder-batch:/partial",
+      rootPath: "/partial",
+      label: "Partial Active Batch",
+      memberPaths: ["/partial/H_010mT.zarr", "/partial/H_020mT.zarr"],
+      sweepParameter: { name: "H", unit: "mT", values: [10, 20] },
+      discoveryRevision: 1,
+    };
+    const partialPromise = cancelController.runBatchRecipe({
+      source: partialSource,
+      aggregationMode: "sweep-map",
+      concurrency: 1,
+      specOverride: { operation: "temporal_fft", persist_to_results: false },
+    });
+    await secondMemberEntered;
+    cancelController.cancelBatchRecipe();
+    releaseSecondMember();
+    const partialOutcome = await partialPromise;
+    expect(partialOutcome).not.toBeNull();
+    expect(partialOutcome!.cancelled).toBe(true);
+    expect(partialOutcome!.completedRows).toHaveLength(1);
+    expect(cancelRegistry.get(partialOutcome!.derivedDataset.id)).not.toBeNull();
+  });
 });

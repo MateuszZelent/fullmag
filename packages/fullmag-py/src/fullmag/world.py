@@ -11261,6 +11261,30 @@ def solver(
         Electron ``g``-factor. When provided, Fullmag derives
         ``gamma = mu0 * g * mu_B / hbar``.
     """
+    if all(
+        value is None
+        for value in (
+            fix_dt,
+            dt_initial,
+            dt_max,
+            max_err,
+            adaptive_timestep,
+            dt,
+            max_error,
+            dt_min,
+            integrator,
+            gamma,
+            g,
+            demag_interval_s,
+        )
+    ):
+        _state._fixed_timestep = None
+        _state._adaptive_timestep_policy = None
+        _state._integrator = "auto"
+        _state._demag_interval_s = None
+        _state._gamma = None
+        return
+
     if gamma is not None and g is not None:
         raise ValueError("solver() accepts either gamma=... or g=..., not both")
     if dt is not None and (fix_dt is not None or dt_initial is not None or max_err is not None):

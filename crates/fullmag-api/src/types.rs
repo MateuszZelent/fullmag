@@ -438,6 +438,11 @@ pub(crate) struct AppState {
     /// `write_pending_gpu_release` so tests verify retirement aborts before GPU release.
     #[cfg(test)]
     pub fail_next_retirement_sidecar_write_sync_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only fault injector forcing rollback remove/sync failure inside
+    /// `write_pending_gpu_release` after a directory fsync failure so tests verify
+    /// `pending_retirement_fence` stays armed whenever on-disk state is uncertain.
+    #[cfg(test)]
+    pub fail_next_retirement_sidecar_rollback_for_test: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only fault injector forcing remove/sync failure inside
     /// `clear_pending_gpu_release` so tests verify the retirement fence stays armed
     /// until retry on an empty workspace clears the sidecar.
@@ -448,6 +453,11 @@ pub(crate) struct AppState {
     /// the Axum HTTP future mid-flight and verify detached completion/compensation.
     #[cfg(test)]
     pub after_create_gpu_handoff_hook: Arc<Mutex<Option<AfterCreateGpuHandoffHook>>>,
+    /// Test-only hook invoked inside `DELETE /v2/sessions/{id}` right after GPU
+    /// ledger release completes and before epoch bump / WS close / session removal,
+    /// allowing tests to cancel the Axum HTTP future mid-flight and verify detached teardown.
+    #[cfg(test)]
+    pub after_delete_gpu_release_hook: Arc<Mutex<Option<AfterCreateGpuHandoffHook>>>,
     /// Test-only hook invoked inside `GET /model/script` right between rendering
     /// a stale generated canonical script and acquiring the CAS commit write lock,
     /// allowing deterministic interleaving with concurrent `POST /model/script/save`.
