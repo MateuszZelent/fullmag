@@ -1114,6 +1114,7 @@ fn thermal_execution_provenance(
     let seed = match &plan.backend_plan {
         BackendPlanIR::Fem(fem) => fem.thermal_seed_config.as_ref()?,
         BackendPlanIR::Fdm(fdm) => fdm.thermal_seed_config.as_ref()?,
+        BackendPlanIR::FdmMultilayer(ml) => ml.thermal_seed_config.as_ref()?,
         _ => return None,
     };
     let resolved_seed = provenance.random_seed.or(seed.seed);
@@ -8817,6 +8818,8 @@ mod tests {
                 },
                 elastodynamics: None,
                 voronoi_realizations: Vec::new(),
+                temperature: None,
+                thermal_seed_config: None,
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -15247,5 +15250,26 @@ mod tests {
         assert_eq!(value["requested_seed_policy"], "system_entropy");
         assert_eq!(value["resolved_seed_policy"], "fixed");
         assert_eq!(value["resolved_seed"], 777);
+    }
+
+    #[test]
+    fn thermal_execution_provenance_records_fdm_multilayer_system_entropy_resolved_seed() {
+        let mut exec_plan = test_multilayer_execution_plan();
+        if let BackendPlanIR::FdmMultilayer(ml_plan) = &mut exec_plan.backend_plan {
+            ml_plan.temperature = Some(300.0);
+            ml_plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                policy: fullmag_ir::SeedPolicy::SystemEntropy,
+                seed: None,
+            });
+        } else {
+            panic!("expected FDM multilayer plan");
+        }
+        let mut prov = crate::types::ExecutionProvenance::default();
+        prov.random_seed = Some(888);
+        let value = thermal_execution_provenance(&exec_plan, &[], &prov)
+            .expect("FDM multilayer thermal provenance must be materialized");
+        assert_eq!(value["requested_seed_policy"], "system_entropy");
+        assert_eq!(value["resolved_seed_policy"], "fixed");
+        assert_eq!(value["resolved_seed"], 888);
     }
 }

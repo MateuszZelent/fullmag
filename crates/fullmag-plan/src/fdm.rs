@@ -5286,12 +5286,9 @@ pub(crate) fn plan_fdm_multilayer(
         );
     }
     let has_elastic_thermal_bath = crate::mechanics::problem_has_elastic_thermal_bath(problem);
-    if problem.temperature.unwrap_or(0.0) > 0.0 && !has_elastic_thermal_bath {
-        errors.push(
-            "thermal_noise is not executable in the current public multilayer FDM path; staged CPU/GPU multilayer RHS coverage is not implemented yet"
-                .to_string(),
-        );
-    }
+    let mut thermal_temperature = problem.temperature;
+    let mut has_thermal_noise = false;
+    let mut thermal_seed_config: Option<ThermalSeedConfig> = None;
     if problem.couplings.iter().any(|coupling| {
         coupling.enabled
             && !(coupling.kind == fullmag_ir::CouplingKindIR::InterlayerExchange
@@ -5422,15 +5419,44 @@ pub(crate) fn plan_fdm_multilayer(
             fullmag_ir::EnergyTermIR::Magnetoelastic { .. } => {
                 has_magnetoelastic = true;
             }
-            fullmag_ir::EnergyTermIR::ThermalNoise { .. } if has_elastic_thermal_bath => {}
-            other => {
-                errors.push(format!(
-                    "energy term '{:?}' is semantic-only in the current public multilayer FDM path",
-                    other
-                ));
+            fullmag_ir::EnergyTermIR::ThermalNoise { temperature, seed } => {
+                if has_thermal_noise {
+                    errors.push("ThermalNoise is declared more than once".to_string());
+                }
+                has_thermal_noise = true;
+                if let Some(problem_temperature) = thermal_temperature {
+                    if (problem_temperature - *temperature).abs() > 1.0e-6 {
+                        errors.push(
+                            "ThermalNoise temperature disagrees with Problem temperature"
+                                .to_string(),
+                        );
+                    }
+                }
+                thermal_temperature = Some(*temperature);
+                if *seed == Some(0) {
+                    errors.push(
+                        "ThermalNoise seed must be positive; use system entropy for an unspecified seed"
+                            .to_string(),
+                    );
+                }
+                thermal_seed_config = Some(ThermalSeedConfig {
+                    policy: if seed.is_some() {
+                        SeedPolicy::Fixed
+                    } else {
+                        SeedPolicy::SystemEntropy
+                    },
+                    seed: *seed,
+                });
             }
         }
     }
+    if thermal_temperature.is_some_and(|t| t > 0.0) && thermal_seed_config.is_none() {
+        thermal_seed_config = Some(ThermalSeedConfig {
+            policy: SeedPolicy::SystemEntropy,
+            seed: None,
+        });
+    }
+    let thermal_active = thermal_temperature.is_some_and(|t| t > 0.0) || has_thermal_noise;
     if interfacial_dmi.is_none() {
         interfacial_dmi = resolve_multilayer_material_dmi_scalar(
             problem,
@@ -5544,7 +5570,7 @@ pub(crate) fn plan_fdm_multilayer(
         false,
         has_any_mechanics && !problem.study.disables_mechanics(),
         crate::validate::MechanicalOutputMode::for_problem(problem, resolved_backend),
-        has_elastic_thermal_bath,
+        has_elastic_thermal_bath || has_thermal_noise,
         false,
         !problem.field_drives.is_empty(),
         // Keep transport output declarations legal across stages whose
@@ -6565,9 +6591,17 @@ pub(crate) fn plan_fdm_multilayer(
                 }),
         );
     }
+    let requested_auto_integrator = problem.study.optional_dynamics().is_some_and(|dynamics| {
+        let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
+        integrator == "auto"
+    });
+    if thermal_active && !has_elastic_thermal_bath && requested_auto_integrator {
+        integrator = Some(IntegratorChoice::Heun);
+    }
     let native_cuda_lane = runtime_requests_cuda(problem)
         && !projected_bb
         && !has_mtj_interfaces
+        && !(thermal_active && !has_elastic_thermal_bath)
         && requested_strategy == "auto"
         && integrator != Some(IntegratorChoice::Heun)
         && fdm_multilayer_cuda_native_single_grid_eligible_with_body_local_dmi(
@@ -6576,12 +6610,39 @@ pub(crate) fn plan_fdm_multilayer(
                 || rotated_interfacial_dmi.is_some_and(|d| d != 0.0)
                 || bulk_dmi.is_some_and(|d| d != 0.0),
         );
-    let requested_auto_integrator = problem.study.optional_dynamics().is_some_and(|dynamics| {
-        let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-        integrator == "auto"
-    });
     if !native_cuda_lane && requested_auto_integrator {
         integrator = Some(IntegratorChoice::Heun);
+    }
+    if thermal_active && !has_elastic_thermal_bath {
+        let has_mtj_cuda_intent =
+            runtime_requests_cuda(problem) && problem.tunnel_barriers.iter().any(|tb| tb.enabled);
+        if problem.backend_policy.execution_precision != ExecutionPrecision::Double {
+            errors.push(
+                "multilayer FDM Brown thermal noise requires double precision (FP64); FP32 stochastic sLLG is unsupported"
+                    .to_string(),
+            );
+            if has_mtj_cuda_intent {
+                errors.push(format!(
+                    "{}: forced GPU multilayer MTJ thermal noise requires FP64 double precision",
+                    crate::mtj::ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN
+                ));
+            }
+        }
+        if relaxation.is_some()
+            || integrator != Some(IntegratorChoice::Heun)
+            || adaptive_timestep.is_some()
+        {
+            errors.push(
+                "multilayer FDM Brown thermal noise requires fixed-step Heun time evolution (Stratonovich sLLG); ABM3, RK4, RK23, RK45, adaptive_timestep, and Relaxation are unsupported"
+                    .to_string(),
+            );
+            if has_mtj_cuda_intent {
+                errors.push(format!(
+                    "{}: forced GPU multilayer MTJ thermal noise requires fixed-step Heun",
+                    crate::mtj::ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN
+                ));
+            }
+        }
     }
     let staged_cpu_abm3 = !runtime_requests_cuda(problem)
         && integrator == Some(IntegratorChoice::Abm3)
@@ -6715,6 +6776,16 @@ pub(crate) fn plan_fdm_multilayer(
         mtj_circuit: resolved_mtj.mtj_circuit,
         tier2_spin_transport,
         voronoi_realizations,
+        temperature: if has_elastic_thermal_bath {
+            None
+        } else {
+            thermal_temperature
+        },
+        thermal_seed_config: if has_elastic_thermal_bath {
+            None
+        } else {
+            thermal_seed_config
+        },
         planner_summary: FdmMultilayerSummaryIR {
             requested_strategy: requested_strategy.to_string(),
             selected_strategy: "multilayer_convolution".to_string(),

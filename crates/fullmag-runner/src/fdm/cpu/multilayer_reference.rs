@@ -253,6 +253,41 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             message: "public multilayer FDM CPU runner supports only double precision".to_string(),
         });
     }
+    let thermal_active = match plan.temperature {
+        Some(temp) => {
+            if !temp.is_finite() || temp < 0.0 {
+                return Err(RunError {
+                    message: format!("invalid multilayer FDM thermal temperature {temp}"),
+                });
+            }
+            temp > 0.0
+        }
+        None => false,
+    };
+    if thermal_active {
+        if direct_multilayer_bb || plan.relaxation.is_some() {
+            return Err(RunError {
+                message: "thermal relaxation is unsupported on public multilayer FDM CPU runner"
+                    .to_string(),
+            });
+        }
+        if plan.integrator != IntegratorChoice::Heun {
+            return Err(RunError {
+                message: format!(
+                    "multilayer FDM CPU thermal sLLG requires fixed-step Heun integrator, got {:?}",
+                    plan.integrator
+                ),
+            });
+        }
+        if checkpoint.is_some() {
+            return Err(RunError {
+                message: "thermal multilayer FDM CPU execution does not support ABM3 checkpoints"
+                    .to_string(),
+            });
+        }
+    }
+    let resolved_thermal_seed =
+        resolve_multilayer_thermal_seed(plan.temperature, plan.thermal_seed_config.as_ref())?;
     let integrator = match plan.integrator {
         IntegratorChoice::Heun => fullmag_engine::TimeIntegrator::Heun,
         IntegratorChoice::Rk4 => fullmag_engine::TimeIntegrator::RK4,
@@ -262,7 +297,12 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     };
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
 
-    let (contexts, mut states) = build_contexts_and_states(plan, integrator, pure_damping_relax)?;
+    let (contexts, mut states) = build_contexts_and_states(
+        plan,
+        integrator,
+        pure_damping_relax,
+        resolved_thermal_seed,
+    )?;
     let mut mtj_driver = super::multilayer_mtj_driver::MultilayerMtjDriver::from_plan(plan)?;
     let demag_runtime = if plan.enable_demag {
         Some(build_multilayer_demag_runtime(plan)?)
@@ -452,6 +492,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         fdm_cpu_native_hpc: None,
         gpu_selection: None,
     };
+    provenance.random_seed = resolved_thermal_seed;
     if direct_multilayer_bb {
         crate::relaxation::apply_energy_minimizer_provenance(
             &mut provenance,
@@ -804,18 +845,22 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             let dt_step = dt.min(until_seconds - t_step_start);
             let wall_start = Instant::now();
             // Stage-synchronized multilayer magnetic + mechanical stepping happens INSIDE step_multilayer!
-            step_multilayer(
-                &contexts,
-                &mut states,
-                demag_runtime.as_ref(),
-                dt_step,
-                plan.integrator,
-                frozen_spins.as_ref(),
-                abm3_history.as_mut(),
-                mech_coupled.as_mut(),
-                mtj_driver.as_mut(),
-                tier2_driver.as_mut(),
-            )?;
+            {
+                let _thermal_guard =
+                    MultilayerThermalStepGuard::enter(&contexts, dt_step, step_count);
+                step_multilayer(
+                    &contexts,
+                    &mut states,
+                    demag_runtime.as_ref(),
+                    dt_step,
+                    plan.integrator,
+                    frozen_spins.as_ref(),
+                    abm3_history.as_mut(),
+                    mech_coupled.as_mut(),
+                    mtj_driver.as_mut(),
+                    tier2_driver.as_mut(),
+                )?;
+            }
             let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
             last_accepted_dt = dt_step;
             step_count += 1;
@@ -1508,13 +1553,36 @@ impl PersistentCpuMultilayerMtjSession {
         pure_damping_relax: bool,
         tracker: crate::fdm::multilayer::ResolvedVortexTrackerParams,
     ) -> Result<Self, RunError> {
+        if plan.temperature.is_some_and(|t| !t.is_finite() || t < 0.0) {
+            return Err(RunError {
+                message: format!(
+                    "invalid multilayer thermal temperature {:?}",
+                    plan.temperature
+                ),
+            });
+        }
+        if plan.temperature.is_some_and(|t| t > 0.0)
+            && (plan.integrator != IntegratorChoice::Heun || plan.relaxation.is_some())
+        {
+            return Err(RunError {
+                message: "persistent CPU multilayer thermal sLLG requires dynamic fixed-step Heun"
+                    .to_string(),
+            });
+        }
+        let resolved_thermal_seed =
+            resolve_multilayer_thermal_seed(plan.temperature, plan.thermal_seed_config.as_ref())?;
         let integrator = match plan.integrator {
             IntegratorChoice::Heun => fullmag_engine::TimeIntegrator::Heun,
             IntegratorChoice::Rk4 => fullmag_engine::TimeIntegrator::RK4,
             IntegratorChoice::Rk23 => fullmag_engine::TimeIntegrator::RK23,
             _ => fullmag_engine::TimeIntegrator::Heun,
         };
-        let (contexts, states) = build_contexts_and_states(plan, integrator, pure_damping_relax)?;
+        let (contexts, states) = build_contexts_and_states(
+            plan,
+            integrator,
+            pure_damping_relax,
+            resolved_thermal_seed,
+        )?;
         let original_dampings = contexts
             .iter()
             .map(|c| c.problem.material.damping)
@@ -1573,6 +1641,7 @@ impl PersistentCpuMultilayerMtjSession {
                 .then(|| "multilayer_tensor_fft_newell".to_string()),
             fft_backend,
             fdm_fft_execution,
+            random_seed: resolved_thermal_seed,
             ..Default::default()
         };
         Ok(Self {
@@ -1756,19 +1825,31 @@ impl PersistentCpuMultilayerMtjSession {
         integrator: IntegratorChoice,
         include_vortex: bool,
     ) -> Result<StepStats, RunError> {
+        if self.plan.temperature.is_some_and(|t| t > 0.0) && integrator != IntegratorChoice::Heun {
+            return Err(RunError {
+                message: format!(
+                    "persistent CPU multilayer thermal sLLG requires Heun integrator, got {:?}",
+                    integrator
+                ),
+            });
+        }
         let wall_start = Instant::now();
-        step_multilayer(
-            &self.contexts,
-            &mut self.states,
-            self.demag_runtime.as_ref(),
-            dt_s,
-            integrator,
-            self.frozen_spins.as_ref(),
-            None,
-            None,
-            self.mtj_driver.as_mut(),
-            None,
-        )?;
+        {
+            let _thermal_guard =
+                MultilayerThermalStepGuard::enter(&self.contexts, dt_s, self.step_count);
+            step_multilayer(
+                &self.contexts,
+                &mut self.states,
+                self.demag_runtime.as_ref(),
+                dt_s,
+                integrator,
+                self.frozen_spins.as_ref(),
+                None,
+                None,
+                self.mtj_driver.as_mut(),
+                None,
+            )?;
+        }
         let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
         self.step_count += 1;
         let observables = observe_multilayer_with_mtj(
@@ -2468,7 +2549,7 @@ pub(crate) fn observe_accepted_state(
         IntegratorChoice::Abm3 => fullmag_engine::TimeIntegrator::ABM3,
     };
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
-    let (contexts, mut states) = build_contexts_and_states(plan, integrator, pure_damping_relax)?;
+    let (contexts, mut states) = build_contexts_and_states(plan, integrator, pure_damping_relax, None)?;
     for state in &mut states {
         state.time_seconds = time_seconds;
     }
@@ -2526,7 +2607,7 @@ fn snapshot_fields(
         IntegratorChoice::Abm3 => fullmag_engine::TimeIntegrator::ABM3,
     };
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
-    let (contexts, states) = build_contexts_and_states(plan, integrator, pure_damping_relax)?;
+    let (contexts, states) = build_contexts_and_states(plan, integrator, pure_damping_relax, None)?;
     let demag_runtime = if plan.enable_demag {
         Some(build_multilayer_demag_runtime(plan)?)
     } else {
@@ -3002,10 +3083,90 @@ fn build_multilayer_scalar_fields(
     Ok(fields)
 }
 
+fn splitmix64_u64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+fn resolve_multilayer_thermal_seed(
+    temperature: Option<f64>,
+    seed_config: Option<&fullmag_ir::ThermalSeedConfig>,
+) -> Result<Option<u64>, RunError> {
+    let Some(temp) = temperature else {
+        return Ok(None);
+    };
+    if !temp.is_finite() || temp < 0.0 {
+        return Err(RunError {
+            message: format!("invalid multilayer thermal temperature {temp}"),
+        });
+    }
+    if temp <= 0.0 {
+        return Ok(None);
+    }
+    let seed = match seed_config.map(|cfg| (cfg.policy, cfg.seed)) {
+        Some((fullmag_ir::SeedPolicy::Fixed, Some(seed))) if seed > 0 => seed,
+        Some((fullmag_ir::SeedPolicy::Fixed, _)) => {
+            return Err(RunError {
+                message: "multilayer thermal Fixed seed policy requires positive seed > 0"
+                    .to_string(),
+            });
+        }
+        Some((fullmag_ir::SeedPolicy::SystemEntropy, _)) | None => {
+            let raw = uuid::Uuid::new_v4().as_u128();
+            let mixed = splitmix64_u64((raw as u64) ^ ((raw >> 64) as u64));
+            if mixed == 0 {
+                0x9E3779B97F4A7C15
+            } else {
+                mixed
+            }
+        }
+    };
+    Ok(Some(seed))
+}
+
+fn multilayer_layer_thermal_seed(base_seed: u64, layer_index: usize) -> u64 {
+    let z = splitmix64_u64(
+        base_seed ^ ((layer_index as u64).wrapping_add(1).wrapping_mul(0x9E3779B97F4A7C15)),
+    );
+    if z == 0 {
+        0x9E3779B97F4A7C15
+    } else {
+        z
+    }
+}
+
+struct MultilayerThermalStepGuard<'a> {
+    contexts: &'a [LayerContext],
+}
+
+impl<'a> MultilayerThermalStepGuard<'a> {
+    fn enter(contexts: &'a [LayerContext], dt: f64, step_index: u64) -> Self {
+        for ctx in contexts {
+            if ctx.problem.temperature > 0.0 {
+                ctx.problem.restore_thermal_step(step_index);
+                ctx.problem.set_thermal_dt(dt);
+            }
+        }
+        Self { contexts }
+    }
+}
+
+impl Drop for MultilayerThermalStepGuard<'_> {
+    fn drop(&mut self) {
+        for ctx in self.contexts {
+            if ctx.problem.temperature > 0.0 {
+                ctx.problem.clear_thermal_dt();
+            }
+        }
+    }
+}
+
 fn build_contexts_and_states(
     plan: &FdmMultilayerPlanIR,
     integrator: fullmag_engine::TimeIntegrator,
     pure_damping_relax: bool,
+    resolved_thermal_seed: Option<u64>,
 ) -> Result<(Vec<LayerContext>, Vec<ExchangeLlgState>), RunError> {
     let mut contexts = Vec::with_capacity(plan.layers.len());
     let mut states = Vec::with_capacity(plan.layers.len());
@@ -3018,7 +3179,7 @@ fn build_contexts_and_states(
     let fixed_forms = fullmag_engine::fdm::cpu::elastodynamics::prescribed::multilayer_forms(plan)
         .map_err(|e| RunError { message: format!("FDM multilayer prescribed magnetoelasticity: {e}") })?;
     let mut fixed_forms = fixed_forms.map(Vec::into_iter);
-    for layer in &plan.layers {
+    for (layer_index, layer) in plan.layers.iter().enumerate() {
         let grid = GridShape::new(
             layer.native_grid[0] as usize,
             layer.native_grid[1] as usize,
@@ -3155,6 +3316,13 @@ fn build_contexts_and_states(
             plan.periodicity.as_ref(),
             plan.enable_demag,
         )?);
+        if let (Some(temp), Some(base_seed)) =
+            (plan.temperature.filter(|t| *t > 0.0), resolved_thermal_seed)
+        {
+            problem.temperature = temp;
+            problem.thermal_seed = multilayer_layer_thermal_seed(base_seed, layer_index);
+            problem.clear_thermal_dt();
+        }
         let state = problem
             .new_state(layer.initial_magnetization.clone())
             .map_err(|error| RunError {
@@ -3791,6 +3959,16 @@ fn step_multilayer(
     mtj_driver: Option<&mut super::multilayer_mtj_driver::MultilayerMtjDriver>,
     tier2_driver: Option<&mut super::multilayer_tier2_driver::MultilayerTier2Driver>,
 ) -> Result<(), RunError> {
+    if contexts.iter().any(|ctx| ctx.problem.temperature > 0.0)
+        && integrator != IntegratorChoice::Heun
+    {
+        return Err(RunError {
+            message: format!(
+                "multilayer FDM CPU thermal sLLG requires Heun integrator, got {:?}",
+                integrator
+            ),
+        });
+    }
     if integrator == IntegratorChoice::Abm3 {
         if mech_coupled.is_some() {
             return Err(RunError {
@@ -4806,6 +4984,7 @@ fn llg_rhs_multilayer_with_extra_and_mtj(
                         context.magnet_name, error
                     ),
                 })?;
+        context.problem.thermal_field_add_into(&mut local_effective);
         let mut local_demag = layer_demag.remove(0);
         zero_outside_active(&mut local_demag, context.problem.active_mask.as_deref());
         let local_oersted = mtj_coupling
@@ -5269,6 +5448,8 @@ mod tests {
             },
             elastodynamics: None,
             voronoi_realizations: Vec::new(),
+            temperature: None,
+            thermal_seed_config: None,
         };
         let topology_tokens = fullmag_ir::fdm_multilayer_topology_tokens(&plan.mode, &plan.layers);
         plan.grid_certificate = Some(
@@ -5739,7 +5920,7 @@ mod tests {
         );
         let frozen = frozen_spins_state(mask.clone(), &reference);
         let (contexts, states) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("multilayer demag contexts should build");
         let runtime = build_multilayer_demag_runtime(&plan).expect("demag runtime should build");
         let baseline = states
@@ -5808,7 +5989,7 @@ mod tests {
             Some((0..16).map(|i| 0.03 + i as f64 * 0.01).collect());
 
         let (contexts, _) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("native per-layer material fields should construct contexts");
 
         assert_eq!(contexts[0].problem.ms_at(0), 700e3);
@@ -5834,7 +6015,7 @@ mod tests {
                 .collect(),
         );
         let (contexts, _) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("native alpha field should construct context");
         let magnetization = vec![[1.0, 0.0, 0.0]; 16];
         let field = vec![[0.0, 1.0, 0.0]; 16];
@@ -5882,7 +6063,7 @@ mod tests {
                 .collect(),
         );
         let (contexts, states) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("native Ms field should construct contexts");
         let runtime = build_multilayer_demag_runtime(&plan).expect("demag runtime should build");
         let observables = observe_multilayer(&contexts, &states, Some(&runtime))
@@ -6109,7 +6290,7 @@ mod tests {
             "unequal layer thickness must not reuse the common-thickness kernel"
         );
         let (contexts, states) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("unequal-thickness contexts should build");
         let fields = compute_demag_fields(&contexts, &states, Some(&runtime))
             .expect("unequal-thickness demag fields should compute");
@@ -6124,7 +6305,7 @@ mod tests {
     fn multilayer_live_preview_publishes_native_payloads_with_explicit_layout() {
         let plan = make_plan(true);
         let (contexts, states) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("test multilayer contexts should build");
         let demag = build_multilayer_demag_runtime(&plan).expect("test demag runtime should build");
         let observables = observe_multilayer(&contexts, &states, Some(&demag))
@@ -6482,7 +6663,7 @@ mod tests {
         }
 
         let (contexts, states) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("DMI multilayer contexts should build");
         let observables =
             observe_multilayer(&contexts, &states, None).expect("DMI observables should compute");
@@ -6525,7 +6706,7 @@ mod tests {
         }
 
         let (contexts, states) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("rotated-DMI multilayer contexts should build");
         assert!(contexts
             .iter()
@@ -6584,7 +6765,7 @@ mod tests {
         }
 
         let (contexts, states) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("layer-scoped rotated-DMI contexts should build");
         assert_eq!(
             contexts[0].problem.terms.rotated_interfacial_dmi,
@@ -6624,7 +6805,7 @@ mod tests {
         }
 
         let (contexts, states) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("anisotropy multilayer contexts should build");
         let observables = observe_multilayer(&contexts, &states, None)
             .expect("anisotropy observables should compute");
@@ -6653,7 +6834,7 @@ mod tests {
         plan.layers[0].material.anisotropy_axis = Some([0.0, 0.0, 1.0]);
 
         let (contexts, states) =
-            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false)
+            build_contexts_and_states(&plan, fullmag_engine::TimeIntegrator::Heun, false, None)
                 .expect("ku2-only multilayer contexts should build");
         let observables = observe_multilayer(&contexts, &states, None)
             .expect("ku2-only anisotropy observables should compute");

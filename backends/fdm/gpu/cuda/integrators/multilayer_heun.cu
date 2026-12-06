@@ -11,6 +11,7 @@
 #include "fsal_policy.hpp"
 
 #include <cuda_runtime.h>
+#include <curand_kernel.h>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -31,6 +32,63 @@ namespace {
 
 constexpr int BLOCK_SIZE = 256;
 constexpr double MU0 = 4.0 * 3.141592653589793238462643383279502884 * 1.0e-7;
+constexpr double KB_BOLTZMANN = 1.380649e-23;
+
+inline uint64_t multilayer_layer_thermal_seed(uint64_t base_seed, uint64_t layer_index) {
+    uint64_t z = base_seed ^ (layer_index + 1ULL) * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return z == 0ULL ? 0x9E3779B97F4A7C15ULL : z;
+}
+
+inline uint64_t multilayer_step_thermal_seed(uint64_t layer_seed, uint64_t thermal_step) {
+    uint64_t z = layer_seed ^ (thermal_step + 1ULL) * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return z == 0ULL ? 0x9E3779B97F4A7C15ULL : z;
+}
+
+__global__ void generate_multilayer_thermal_noise_fp64_kernel(
+    double * __restrict__ th_x,
+    double * __restrict__ th_y,
+    double * __restrict__ th_z,
+    const uint8_t * __restrict__ active_mask,
+    uint64_t n,
+    double thermal_base_prefactor,
+    double alpha_scalar,
+    const double * __restrict__ alpha_field,
+    double ms_scalar,
+    const double * __restrict__ ms_field,
+    uint64_t step_seed)
+{
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    if (active_mask && active_mask[idx] == 0) {
+        th_x[idx] = 0.0;
+        th_y[idx] = 0.0;
+        th_z[idx] = 0.0;
+        return;
+    }
+    const double alpha_i = alpha_field != nullptr ? alpha_field[idx] : alpha_scalar;
+    const double ms_i = ms_field != nullptr ? ms_field[idx] : ms_scalar;
+    const double sigma =
+        (thermal_base_prefactor > 0.0 && alpha_i > 0.0 && ms_i > 0.0)
+            ? sqrt(thermal_base_prefactor * alpha_i / ms_i)
+            : 0.0;
+    if (sigma <= 0.0) {
+        th_x[idx] = 0.0;
+        th_y[idx] = 0.0;
+        th_z[idx] = 0.0;
+        return;
+    }
+    curandStatePhilox4_32_10_t state;
+    curand_init(step_seed, static_cast<unsigned long long>(idx), 0ULL, &state);
+    th_x[idx] = sigma * curand_normal_double(&state);
+    th_y[idx] = sigma * curand_normal_double(&state);
+    th_z[idx] = sigma * curand_normal_double(&state);
+}
 
 template <typename Scalar>
 __device__ __forceinline__ Scalar scalar_inv_norm(Scalar x, Scalar y, Scalar z) {
@@ -170,7 +228,10 @@ __global__ void multilayer_llg_rhs_kernel(
     double d_bulk,
     double inv_2dx_d,
     double inv_2dy_d,
-    double inv_2dz_d)
+    double inv_2dz_d,
+    const double * __restrict__ h_th_x,
+    const double * __restrict__ h_th_y,
+    const double * __restrict__ h_th_z)
 {
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -340,6 +401,11 @@ __global__ void multilayer_llg_rhs_kernel(
         h1 += h_oe_y[idx];
         h2 += h_oe_z[idx];
     }
+    if (use_spatial_f64 && h_th_x != nullptr) {
+        h0 += static_cast<Scalar>(h_th_x[idx]);
+        h1 += static_cast<Scalar>(h_th_y[idx]);
+        h2 += static_cast<Scalar>(h_th_z[idx]);
+    }
 
     const Scalar px = m1 * h2 - m2 * h1;
     const Scalar py = m2 * h0 - m0 * h2;
@@ -480,6 +546,83 @@ bool layer_launch_grid(Context &ctx, uint64_t n, const char *operation, int &gri
     }
     grid = static_cast<int>(blocks);
     return true;
+}
+
+bool ensure_multilayer_thermal_noise_fp64(
+    Context &ctx,
+    double dt,
+    const char *operation)
+{
+    if (ctx.temperature <= 0.0 || dt <= 0.0) {
+        return true;
+    }
+    const uint64_t dt_bits = endpoint_cache_double_bits(dt);
+    const uint64_t temp_bits = endpoint_cache_double_bits(ctx.temperature);
+    const bool cache_hit =
+        ctx.thermal_noise_cache_valid &&
+        ctx.thermal_noise_cached_step_index == ctx.accepted_step_index &&
+        ctx.thermal_noise_cached_dt_bits == dt_bits &&
+        ctx.thermal_noise_cached_temperature_bits == temp_bits &&
+        ctx.thermal_noise_cached_seed == ctx.thermal_seed;
+    if (cache_hit) {
+        return true;
+    }
+    if (!context_begin_compute_stream_work(ctx, operation)) {
+        return false;
+    }
+    cudaStream_t stream = context_compute_stream(ctx);
+    for (size_t li = 0; li < ctx.multilayer_layers.size(); ++li) {
+        DeviceMultilayerLayer &layer = ctx.multilayer_layers[li];
+        if (layer.thermal_noise.x == nullptr ||
+            layer.thermal_noise.y == nullptr ||
+            layer.thermal_noise.z == nullptr) {
+            ctx.last_error = std::string(operation) +
+                ": multilayer thermal noise buffers are not allocated";
+            context_end_compute_stream_work(ctx, operation);
+            return false;
+        }
+        int grid = 0;
+        if (!layer_launch_grid(ctx, layer.cell_count, operation, grid)) {
+            context_end_compute_stream_work(ctx, operation);
+            return false;
+        }
+        const double cell_volume =
+            layer.native_grid.dx * layer.native_grid.dy * layer.native_grid.dz;
+        const double gamma = layer.material.gyromagnetic_ratio;
+        const double prefactor = (cell_volume > 0.0 && gamma > 0.0)
+            ? (2.0 * KB_BOLTZMANN * ctx.temperature / (gamma * MU0 * cell_volume * dt))
+            : 0.0;
+        const uint64_t layer_seed =
+            multilayer_layer_thermal_seed(ctx.thermal_seed, static_cast<uint64_t>(li));
+        const uint64_t step_seed =
+            multilayer_step_thermal_seed(layer_seed, ctx.accepted_step_index);
+        generate_multilayer_thermal_noise_fp64_kernel<<<grid, BLOCK_SIZE, 0, stream>>>(
+            static_cast<double *>(layer.thermal_noise.x),
+            static_cast<double *>(layer.thermal_noise.y),
+            static_cast<double *>(layer.thermal_noise.z),
+            layer.active_mask,
+            layer.cell_count,
+            prefactor,
+            layer.material.damping,
+            layer.alpha_field,
+            layer.material.saturation_magnetisation,
+            layer.ms_field,
+            step_seed);
+        ctx.thermal_rng_draws += 3ULL * layer.cell_count;
+    }
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, operation, err);
+        context_end_compute_stream_work(ctx, operation);
+        return false;
+    }
+    fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_THERMAL);
+    ctx.thermal_noise_cache_valid = true;
+    ctx.thermal_noise_cached_step_index = ctx.accepted_step_index;
+    ctx.thermal_noise_cached_dt_bits = dt_bits;
+    ctx.thermal_noise_cached_temperature_bits = temp_bits;
+    ctx.thermal_noise_cached_seed = ctx.thermal_seed;
+    return context_end_compute_stream_work(ctx, operation);
 }
 
 template <typename Scalar>
@@ -666,7 +809,13 @@ bool save_original_and_predict(Context &ctx, double dt, const char *operation) {
             ctx.D_bulk,
             inv_2dx,
             inv_2dy,
-            inv_2dz);
+            inv_2dz,
+            (std::is_same<Scalar, double>::value && ctx.temperature > 0.0)
+                ? static_cast<const double *>(layer.thermal_noise.x) : nullptr,
+            (std::is_same<Scalar, double>::value && ctx.temperature > 0.0)
+                ? static_cast<const double *>(layer.thermal_noise.y) : nullptr,
+            (std::is_same<Scalar, double>::value && ctx.temperature > 0.0)
+                ? static_cast<const double *>(layer.thermal_noise.z) : nullptr);
 
         if constexpr (std::is_same<Scalar, double>::value) {
             if (!elastodynamics::elasto_add_barnett_torque_multilayer_layer_fp64(
@@ -865,7 +1014,13 @@ bool correct_from_predicted(Context &ctx, double dt, const char *operation) {
             ctx.D_bulk,
             inv_2dx,
             inv_2dy,
-            inv_2dz);
+            inv_2dz,
+            (std::is_same<Scalar, double>::value && ctx.temperature > 0.0)
+                ? static_cast<const double *>(layer.thermal_noise.x) : nullptr,
+            (std::is_same<Scalar, double>::value && ctx.temperature > 0.0)
+                ? static_cast<const double *>(layer.thermal_noise.y) : nullptr,
+            (std::is_same<Scalar, double>::value && ctx.temperature > 0.0)
+                ? static_cast<const double *>(layer.thermal_noise.z) : nullptr);
 
         if constexpr (std::is_same<Scalar, double>::value) {
             if (!elastodynamics::elasto_add_barnett_torque_multilayer_layer_fp64(
@@ -969,8 +1124,19 @@ void launch_multilayer_heun_step_impl(
         ctx.last_error = std::string(operation) + " requires dt_seconds > 0";
         return;
     }
+    if constexpr (!std::is_same<Scalar, double>::value) {
+        if (ctx.temperature > 0.0) {
+            ctx.last_error = "multilayer CUDA thermal noise requires FP64 double precision";
+            return;
+        }
+    }
 
     ctx.last_error.clear();
+    if constexpr (std::is_same<Scalar, double>::value) {
+        if (ctx.temperature > 0.0 && !ensure_multilayer_thermal_noise_fp64(ctx, dt, operation)) {
+            return;
+        }
+    }
     const double t_n = ctx.current_time;
     const bool reuse_demag =
         ctx.enable_demag &&

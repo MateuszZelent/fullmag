@@ -5464,6 +5464,8 @@ mod tests {
             },
             elastodynamics: None,
             voronoi_realizations: Vec::new(),
+            temperature: None,
+            thermal_seed_config: None,
         });
         (problem, plan)
     }

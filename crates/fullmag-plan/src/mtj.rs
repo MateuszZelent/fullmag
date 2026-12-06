@@ -947,12 +947,6 @@ pub fn validate_mtj_problem_legality(
                     tb.id
                 ));
             } else {
-                if problem.temperature.unwrap_or(0.0) > 0.0 {
-                    errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel_barriers[{idx}] ('{}') thermal noise coupling requires Milestone 3",
-                        tb.id
-                    ));
-                }
                 match &tb.surface_selector {
                     SurfaceSelectorIR::MultilayerFacePair {
                         lower_object_id,
@@ -4662,14 +4656,41 @@ mod tests {
             .iter()
             .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)));
 
-        // Thermal MTJ rejected until Milestone 3
+        // Thermal MTJ plans cleanly on FP64 fixed-step Heun in M3.3b and rejects non-Heun/FP32.
         let mut thermal = mtj_m12_three_layer_problem();
         thermal.temperature = Some(300.0);
-        let err = plan(&thermal).expect_err("T > 0 MTJ transport must fail");
-        assert!(err
-            .reasons
-            .iter()
-            .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)));
+        let thermal_exec = plan(&thermal).expect("T > 0 FP64 fixed-Heun MTJ transport must plan");
+        let fullmag_ir::BackendPlanIR::FdmMultilayer(thermal_ml) = thermal_exec.backend_plan else {
+            panic!("expected FdmMultilayer plan");
+        };
+        assert_eq!(thermal_ml.temperature, Some(300.0));
+        assert_eq!(
+            thermal_ml.thermal_seed_config,
+            Some(fullmag_ir::ThermalSeedConfig {
+                policy: fullmag_ir::SeedPolicy::SystemEntropy,
+                seed: None,
+            })
+        );
+        for bad_integrator in ["abm3", "rk4"] {
+            let mut bad = thermal.clone();
+            if let StudyIR::TimeEvolution {
+                dynamics: DynamicsIR::Llg { integrator, .. },
+                ..
+            } = &mut bad.study
+            {
+                *integrator = bad_integrator.to_string();
+            }
+            assert!(
+                plan(&bad).is_err(),
+                "thermal MTJ with integrator '{bad_integrator}' must fail closed"
+            );
+        }
+        let mut thermal_fp32 = thermal.clone();
+        thermal_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+        assert!(
+            plan(&thermal_fp32).is_err(),
+            "thermal MTJ with FP32 must fail closed"
+        );
 
         // ABM3 integrator rejected for MTJ transport
         let mut abm3 = mtj_m12_three_layer_problem();

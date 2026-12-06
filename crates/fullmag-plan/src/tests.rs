@@ -10713,13 +10713,122 @@ fn multilayer_planner_rejects_thermal_noise_until_rhs_coverage_exists() {
     let mut ir = stacked_two_body_multilayer_problem();
     ir.temperature = Some(300.0);
 
-    let err = plan(&ir).expect_err("multilayer thermal noise must not be silently ignored");
+    let planned = plan(&ir).expect("multilayer FP64 fixed-Heun thermal noise must plan in M3.3b");
+    let BackendPlanIR::FdmMultilayer(ml) = planned.backend_plan else {
+        panic!("expected FdmMultilayer plan");
+    };
+    assert_eq!(ml.temperature, Some(300.0));
+    assert_eq!(
+        ml.thermal_seed_config,
+        Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::SystemEntropy,
+            seed: None,
+        })
+    );
+
+    let mut with_term = stacked_two_body_multilayer_problem();
+    with_term.temperature = Some(300.0);
+    with_term
+        .energy_terms
+        .push(fullmag_ir::EnergyTermIR::ThermalNoise {
+            temperature: 300.0,
+            seed: Some(77),
+        });
+    let planned_term = plan(&with_term).expect("multilayer ThermalNoise fixed seed must plan");
+    let BackendPlanIR::FdmMultilayer(ml_term) = planned_term.backend_plan else {
+        panic!("expected FdmMultilayer plan");
+    };
+    assert_eq!(
+        ml_term.thermal_seed_config,
+        Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed,
+            seed: Some(77),
+        })
+    );
+
+    for bad_integrator in ["abm3", "rk4"] {
+        let mut bad = ir.clone();
+        if let fullmag_ir::StudyIR::TimeEvolution {
+            dynamics: fullmag_ir::DynamicsIR::Llg { integrator, .. },
+            ..
+        } = &mut bad.study
+        {
+            *integrator = bad_integrator.to_string();
+        }
+        assert!(
+            plan(&bad).is_err(),
+            "multilayer thermal noise must reject non-Heun integrator '{bad_integrator}'"
+        );
+    }
+
+    let mut adaptive = ir.clone();
+    if let fullmag_ir::StudyIR::TimeEvolution {
+        dynamics:
+            fullmag_ir::DynamicsIR::Llg {
+                integrator,
+                fixed_timestep,
+                adaptive_timestep,
+                ..
+            },
+        ..
+    } = &mut adaptive.study
+    {
+        *integrator = "rk23".to_string();
+        *fixed_timestep = None;
+        *adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+            tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::Advanced,
+            atol: 1.0e-6,
+            rtol: 1.0e-4,
+            dt_initial: Some(1.0e-15),
+            dt_min: 1.0e-16,
+            dt_max: Some(1.0e-14),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.2,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        });
+    }
     assert!(
-        err.reasons.iter().any(|reason| {
-            reason.contains("thermal_noise") && reason.contains("multilayer FDM")
+        plan(&adaptive).is_err(),
+        "multilayer thermal noise must reject adaptive timestep"
+    );
+
+    let mut fp32 = ir.clone();
+    fp32.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
+    fp32.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "cuda"}),
+    );
+    assert!(
+        plan(&fp32).is_err(),
+        "multilayer thermal noise must reject FP32"
+    );
+
+    let mut relax = stacked_two_body_multilayer_problem();
+    relax.temperature = Some(300.0);
+    relax.study = fullmag_ir::StudyIR::Relaxation {
+        algorithm: fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped,
+        dynamics: Some(fullmag_ir::DynamicsIR::Llg {
+            gyromagnetic_ratio: 2.211e5,
+            integrator: "heun".to_string(),
+            fixed_timestep: Some(1.0e-13),
+            adaptive_timestep: None,
+            field_refresh: None,
+            mechanics: None,
         }),
-        "unexpected planner errors: {:?}",
-        err.reasons
+        sampling: relax.study.sampling().clone(),
+        stop: fullmag_ir::RelaxStopIR {
+            torque_tolerance_apm: Some(1e-4),
+            energy_tolerance_j: None,
+            max_steps: Some(10),
+            max_relaxation_time_s: None,
+        },
+        mechanics: None,
+    };
+    assert!(
+        plan(&relax).is_err(),
+        "multilayer thermal noise must reject Relaxation"
     );
 }
 
