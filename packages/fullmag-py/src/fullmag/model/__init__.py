@@ -264,6 +264,7 @@ from .structure import (
     Region,
     RegionMaterialOverride,
     RegionTextureOverride,
+    VoronoiParameterField,
 )
 from .study import AntennaFieldSolve, BiasCurrentSweep, FieldOnly, Eigenmodes, FemEigenSolverPolicy, FieldAutosave, FloquetBC, FrequencyResponse, FrequencyResponseSolverPolicy, GammaResponseAnalysis, IvSweep, PeriodicBC, RelaxStop, Relaxation, RfFrequencySweep, StageAutosave, TableAutosave, TimeEvolution, FieldOrientation, MeasurementAxis, HysteresisAngularVariant, HysteresisAngularFamily, SaturationProbe, HysteresisStorage, MinorLoop, FieldSegment, PiecewiseFieldSchedule, FieldWindow, AdaptiveRefinement, SettleStep, RelaxStep, MinimizeStep, DynamicsSettleStep, SettleBranch, SettlePipeline, SettleTree, Hysteresis
 from .study import FiniteKResponseAnalysis
@@ -428,6 +429,7 @@ __all__ = [
     "Material",
     "MaterialParameterAssignment",
     "MaterialParameterField",
+    "VoronoiParameterField",
     "MechanicalBoundaryCondition",
     "MechanicalLoad",
     "MicrostripAntenna",

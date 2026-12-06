@@ -1413,6 +1413,7 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
                 "absorbing_boundary": geometry.get("absorbing_boundary"),
                 "allocated_region_ids": allocated_region_ids,
                 "material_parameter_fields": geometry.get("material_parameter_fields") or [],
+                "voronoi_fields": geometry.get("voronoi_fields") or [],
                 "visualization_hint": geometry.get("visualization_hint") or {},
                 "visible": object_id not in hidden_object_ids,
                 "locked": False,
@@ -1880,6 +1881,7 @@ def build_builder_from_scene_document(
             "object_regions": obj.get("regions") or [],
             "allocated_region_ids": obj.get("allocated_region_ids") or [],
             "material_parameter_fields": obj.get("material_parameter_fields") or [],
+            "voronoi_fields": obj.get("voronoi_fields") or [],
             "visualization_hint": obj.get("visualization_hint") or {},
         }
         if not is_auxiliary:

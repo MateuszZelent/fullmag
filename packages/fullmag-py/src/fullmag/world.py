@@ -206,6 +206,7 @@ from fullmag.model.structure import (
     MaterialParameterField,
     ObjectRegion,
     Region,
+    VoronoiParameterField,
 )
 from fullmag.model.problem import (
     BackendTarget,
@@ -1453,6 +1454,7 @@ class MagnetHandle:
         self._allocated_region_ids: list[str] = []
         self._next_region_id_index = 1
         self._material_parameter_assignments: list[MaterialParameterAssignment] = []
+        self._voronoi_fields: list[VoronoiParameterField] = []
         self.regions = RegionRegistry(self)
         self._elasticity: Elasticity | None = None
         self._magnetoelastic: MagnetoelasticCoupling | None = None
@@ -1488,6 +1490,11 @@ class MagnetHandle:
     def object_id(self) -> str | None:
         self._assert_active_context()
         return self._object_id
+
+    @property
+    def material_fields(self) -> "MagnetMaterialFieldsProxy":
+        self._assert_active_context()
+        return MagnetMaterialFieldsProxy(self)
 
     @property
     def elasticity(self) -> Elasticity | None:
@@ -1780,6 +1787,7 @@ class MagnetHandle:
             object_regions=object_regions,
             allocated_region_ids=tuple(self._allocated_region_ids),
             material_parameter_fields=tuple(self._material_parameter_assignments),
+            voronoi_fields=tuple(self._voronoi_fields),
             absorbing_boundary=self._absorbing_boundary,
         )
 
@@ -1916,6 +1924,37 @@ class MagnetHandle:
             )
         )
         return self
+
+
+class MagnetMaterialFieldsProxy:
+    """Authoring proxy for ``magnet.material_fields.add(...)``."""
+
+    def __init__(self, owner: MagnetHandle) -> None:
+        self._owner = owner
+
+    def add(
+        self,
+        field_spec: VoronoiParameterField | MaterialParameterAssignment,
+    ) -> MagnetHandle:
+        self._owner._assert_active_context()
+        if isinstance(field_spec, VoronoiParameterField):
+            if self._owner._voronoi_fields:
+                raise ValueError(
+                    f"Magnet '{self._owner._name}' already has a voronoi_granular field"
+                )
+            self._owner._voronoi_fields.append(field_spec)
+            return self._owner
+        if isinstance(field_spec, MaterialParameterAssignment):
+            self._owner._material_parameter_assignments.append(field_spec)
+            return self._owner
+        raise TypeError(
+            "magnet.material_fields.add(...) expects a VoronoiParameterField "
+            "or MaterialParameterAssignment"
+        )
+
+    def all(self) -> tuple[VoronoiParameterField | MaterialParameterAssignment, ...]:
+        self._owner._assert_active_context()
+        return tuple([*self._owner._voronoi_fields, *self._owner._material_parameter_assignments])
 
     def surface(self, selector: str) -> CouplingEndpoint:
         self._assert_active_context()

@@ -45,7 +45,8 @@ pub use mtj::{
     ResolvedFemMtjInterfacesIR, ResolvedFemMtjTransportIR, ResolvedFemTunnelBarrierIR,
     SurfaceSelectorIR, TunnelBarrierFormulationIR,
     TunnelBarrierInterfaceIR, TunnelBreakdownPolicyIR, TunnelRefreshModeIR,
-    VoronoiAxisDistributionIR, VoronoiParameterFieldIR, MTJ_SCHEMA_VERSION,
+    VoronoiAxisDistributionIR, VoronoiParameterFieldIR, VoronoiRealizationProvenanceIR,
+    MTJ_SCHEMA_VERSION,
 };
 pub mod output_storage;
 pub mod object_binding;
@@ -617,6 +618,12 @@ pub struct ProblemIR {
     /// Authored MTJ external electrical circuits (§3.4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_circuits: Vec<ExternalCircuitIR>,
+    /// Deterministic 2D columnar Voronoi granular parameter generators per object.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voronoi_fields: Vec<VoronoiParameterFieldIR>,
+    /// Authored inline sampled material field assets referenced by `MaterialParameterFieldIR::Sampled`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub material_field_assets: Vec<crate::plan::MaterialFieldAssetIR>,
 }
 
 impl<'de> Deserialize<'de> for ProblemIR {
@@ -739,6 +746,10 @@ impl<'de> Deserialize<'de> for ProblemIR {
             tunnel_barriers: Vec<TunnelBarrierInterfaceIR>,
             #[serde(default)]
             external_circuits: Vec<ExternalCircuitIR>,
+            #[serde(default)]
+            voronoi_fields: Vec<VoronoiParameterFieldIR>,
+            #[serde(default)]
+            material_field_assets: Vec<crate::plan::MaterialFieldAssetIR>,
         }
 
         let wire = ProblemIRWire::deserialize(value).map_err(D::Error::custom)?;
@@ -802,6 +813,8 @@ impl<'de> Deserialize<'de> for ProblemIR {
             interfacial_anisotropies: wire.interfacial_anisotropies,
             tunnel_barriers: wire.tunnel_barriers,
             external_circuits: wire.external_circuits,
+            voronoi_fields: wire.voronoi_fields,
+            material_field_assets: wire.material_field_assets,
         })
     }
 }
@@ -975,6 +988,8 @@ impl ProblemIR {
             interfacial_anisotropies: vec![],
             tunnel_barriers: vec![],
             external_circuits: vec![],
+            voronoi_fields: vec![],
+            material_field_assets: vec![],
         }
     }
 
@@ -5289,6 +5304,103 @@ fn validate_mtj_problem_extensions(problem: &ProblemIR, errors: &mut Vec<String>
                 "external_circuits[{idx}] references unknown tunnel_barrier_id '{}'",
                 circ.tunnel_barrier_id
             ));
+        }
+    }
+
+    let mut magnet_owner_index: BTreeMap<&str, usize> = BTreeMap::new();
+    for (mag_idx, magnet) in problem.magnets.iter().enumerate() {
+        magnet_owner_index.insert(magnet.name.as_str(), mag_idx);
+        if let Some(oid) = magnet.object_id.as_deref() {
+            magnet_owner_index.insert(oid, mag_idx);
+        }
+    }
+    let mut voronoi_seen_magnets = std::collections::HashSet::new();
+    for (idx, vf) in problem.voronoi_fields.iter().enumerate() {
+        vf.validate(&format!("voronoi_fields[{idx}]"), errors);
+        match magnet_owner_index.get(vf.object_id.as_str()).copied() {
+            Some(mag_idx) => {
+                if !voronoi_seen_magnets.insert(mag_idx) {
+                    errors.push(format!(
+                        "voronoi_fields[{idx}] duplicate voronoi_granular field for magnet '{}'",
+                        vf.object_id
+                    ));
+                }
+            }
+            None => {
+                errors.push(format!(
+                    "voronoi_fields[{idx}].object_id '{}' does not reference a known magnet",
+                    vf.object_id
+                ));
+            }
+        }
+    }
+
+    let mut seen_asset_ids = std::collections::HashSet::new();
+    for (idx, asset) in problem.material_field_assets.iter().enumerate() {
+        if asset.asset_id.trim().is_empty() {
+            errors.push(format!("material_field_assets[{idx}].asset_id must not be empty"));
+        } else if !seen_asset_ids.insert(asset.asset_id.as_str()) {
+            errors.push(format!(
+                "duplicate material_field_assets asset_id '{}'",
+                asset.asset_id
+            ));
+        }
+        if asset.owner_object_id.trim().is_empty() {
+            errors.push(format!(
+                "material_field_assets[{idx}].owner_object_id must not be empty"
+            ));
+        }
+        let expected_components = if asset.parameter == MaterialParameterNameIR::AnisotropyAxis {
+            3
+        } else {
+            1
+        };
+        if asset.component_count != expected_components {
+            errors.push(format!(
+                "material_field_assets[{idx}].component_count must be {expected_components} for {:?}, got {}",
+                asset.parameter, asset.component_count
+            ));
+        }
+        if asset.values.is_empty() {
+            errors.push(format!("material_field_assets[{idx}].values must not be empty"));
+        } else if asset.values.len() % expected_components as usize != 0 {
+            errors.push(format!(
+                "material_field_assets[{idx}].values length {} must be a multiple of {}",
+                asset.values.len(),
+                expected_components
+            ));
+        } else if asset.values.iter().any(|v| !v.is_finite()) {
+            errors.push(format!(
+                "material_field_assets[{idx}].values must all be finite"
+            ));
+        } else {
+            match asset.parameter {
+                MaterialParameterNameIR::Ms if asset.values.iter().any(|v| *v <= 0.0) => {
+                    errors.push(format!(
+                        "material_field_assets[{idx}].values for Ms must all be > 0"
+                    ));
+                }
+                MaterialParameterNameIR::Aex | MaterialParameterNameIR::Alpha
+                    if asset.values.iter().any(|v| *v < 0.0) =>
+                {
+                    errors.push(format!(
+                        "material_field_assets[{idx}].values for {:?} must all be >= 0",
+                        asset.parameter
+                    ));
+                }
+                MaterialParameterNameIR::AnisotropyAxis => {
+                    for (vi, chunk) in asset.values.chunks_exact(3).enumerate() {
+                        let norm_sq = chunk[0] * chunk[0] + chunk[1] * chunk[1] + chunk[2] * chunk[2];
+                        if !norm_sq.is_finite() || norm_sq <= 1e-24 {
+                            errors.push(format!(
+                                "material_field_assets[{idx}].values[{vi}] vector must have norm > 1e-12"
+                            ));
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }

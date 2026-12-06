@@ -911,6 +911,7 @@ fn relax_source_plan_from_eigen(plan: &FemEigenPlanIR) -> fullmag_ir::FemPlanIR 
         mfem_device_string: None,
         use_consistent_mass: None,
         mtj_interfaces: plan.mtj_interfaces.clone(),
+        voronoi_realizations: Vec::new(),
     }
 }
 

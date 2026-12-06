@@ -5610,6 +5610,7 @@ mod tests {
             dmi_interface_normal: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 

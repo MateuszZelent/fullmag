@@ -3433,15 +3433,38 @@ fn fdm_plan_preserves_signed_uniaxial_easy_plane_anisotropy() {
 }
 
 #[test]
-fn fdm_planner_rejects_spatial_material_fields_until_realization_exists() {
+fn fdm_planner_lowers_ku_field_and_rejects_unimplemented_spatial_fields() {
     let mut ir = ProblemIR::bootstrap_example();
-    ir.materials[0].ku_field = Some(vec![5.0e4; 8]);
+    ir.materials[0].ku_field = Some(vec![5.0e4; 3000]);
 
-    let err = plan(&ir).expect_err("FDM material field inputs must not be silently dropped");
+    let planned = plan(&ir).expect("ku_field is now lowered into FdmMaterialIR");
+    let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    assert_eq!(
+        fdm.material.ku1_field.as_deref(),
+        Some(&vec![5.0e4; 3000][..])
+    );
+
+    let mut wrong_len = ProblemIR::bootstrap_example();
+    wrong_len.materials[0].ku_field = Some(vec![5.0e4; 8]);
+    let len_err = plan(&wrong_len).expect_err("mismatched ku_field length must be rejected");
+    assert!(
+        len_err
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("ku_field length/values invalid")),
+        "unexpected length mismatch error: {:?}",
+        len_err.reasons
+    );
+
+    let mut unsupported = ProblemIR::bootstrap_example();
+    unsupported.materials[0].kc1_field = Some(vec![5.0e4; 8]);
+    let err = plan(&unsupported).expect_err("unimplemented FDM material field inputs must not be silently dropped");
     assert!(
         err.reasons.iter().any(|reason| {
             reason.contains("per-cell material fields")
-                && reason.contains("ku_field")
+                && reason.contains("kc1_field")
                 && reason.contains("FDM")
         }),
         "unexpected planner errors: {:?}",
@@ -3555,7 +3578,7 @@ fn unsupported_object_region_material_override_still_blocks_planning() {
     let mut ir = ProblemIR::bootstrap_example();
     let mut region = default_test_object_region();
     region.material_overrides = vec![fullmag_ir::RegionMaterialOverrideIR {
-        parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+        parameter: fullmag_ir::MaterialParameterNameIR::Kc1,
         value: fullmag_ir::MaterialParameterFieldIR::Constant {
             value: serde_json::json!(5.0e4),
             unit: Some("J/m^3".to_string()),
@@ -22617,5 +22640,299 @@ mod mtj_m21_audit_plan_tests {
             eigen.material.ms_field.is_none() && eigen.material.a_field.is_none(),
             "conformal DG0 shared nodes must clear aliased nodal Ms/A_ex fields"
         );
+    }
+
+    #[test]
+    fn m3_2a_spatial_ku1_and_anisotropy_axis_sampled_plan_across_fdm_fem() {
+        let mut ir = ProblemIR::bootstrap_example();
+        ir.geometry.entries = vec![GeometryEntryIR::Box {
+            name: "strip".to_string(),
+            size: [20e-9, 10e-9, 4e-9],
+        }];
+        ir.backend_policy
+            .discretization_hints
+            .as_mut()
+            .unwrap()
+            .fdm
+            .as_mut()
+            .unwrap()
+            .cell = [10e-9, 5e-9, 2e-9];
+        let object_id = ir.magnets[0].object_id.clone().unwrap_or_else(|| "strip".to_string());
+        ir.materials[0].uniaxial_anisotropy = Some(1.0e4);
+        ir.materials[0].anisotropy_axis = Some([0.0, 0.0, 1.0]);
+
+        let ku1_values = vec![1.0e4, 2.0e4, 3.0e4, 4.0e4, 1.5e4, 2.5e4, 3.5e4, 4.5e4];
+        let axis_values = vec![
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0,
+            1.0, 1.0, 0.0,
+            0.0, 1.0, 1.0,
+            1.0, 0.0, 1.0,
+            2.0, 0.0, 0.0,
+            0.0, 0.0, 3.0,
+        ];
+        ir.material_field_assets.push(fullmag_ir::MaterialFieldAssetIR {
+            asset_id: "ku1_sampled".to_string(),
+            artifact_path: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+            owner_object_id: object_id.clone(),
+            source_region_id: None,
+            mesh_id: String::new(),
+            mesh_generation_id: String::new(),
+            location: fullmag_ir::MaterialFieldLocationIR::Cell,
+            component_count: 1,
+            unit: "J/m^3".to_string(),
+            values: ku1_values.clone(),
+            min: 1.0e4,
+            max: 4.5e4,
+            mean: 2.75e4,
+            provenance: fullmag_ir::MaterialFieldProvenanceIR::default(),
+        });
+        ir.material_field_assets.push(fullmag_ir::MaterialFieldAssetIR {
+            asset_id: "axis_sampled".to_string(),
+            artifact_path: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+            owner_object_id: object_id.clone(),
+            source_region_id: None,
+            mesh_id: String::new(),
+            mesh_generation_id: String::new(),
+            location: fullmag_ir::MaterialFieldLocationIR::Cell,
+            component_count: 3,
+            unit: "1".to_string(),
+            values: axis_values.clone(),
+            min: 0.0,
+            max: 3.0,
+            mean: 0.5,
+            provenance: fullmag_ir::MaterialFieldProvenanceIR::default(),
+        });
+        ir.material_parameter_fields.push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "ku1_assign".to_string(),
+            owner_object: object_id.clone(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+            value: fullmag_ir::MaterialParameterFieldIR::Sampled {
+                asset_id: "ku1_sampled".to_string(),
+                component_count: 1,
+                location: fullmag_ir::MaterialFieldLocationIR::Cell,
+                unit: "J/m^3".to_string(),
+            },
+        });
+        ir.material_parameter_fields.push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "axis_assign".to_string(),
+            owner_object: object_id.clone(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+            value: fullmag_ir::MaterialParameterFieldIR::Sampled {
+                asset_id: "axis_sampled".to_string(),
+                component_count: 3,
+                location: fullmag_ir::MaterialFieldLocationIR::Cell,
+                unit: "1".to_string(),
+            },
+        });
+
+        let planned = plan(&ir).expect("FDM sampled Ku1 and AnisotropyAxis must plan");
+        let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+            panic!("expected single-grid FDM plan");
+        };
+        assert_eq!(fdm.material.ku1_field.as_deref(), Some(ku1_values.as_slice()));
+        let axes = fdm.material.anisotropy_axis_field.as_ref().expect("axis field");
+        assert_eq!(axes.len(), 8);
+        assert!((axes[3][0] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+        assert!((axes[6][0] - 1.0).abs() < 1e-12);
+
+        // FEM on a single-body domain mesh asset with 4 vertices matching the sampled length
+        let mut fem_ir = fem_minimal_test_ir();
+        fem_ir.materials[0].uniaxial_anisotropy = Some(1.0e4);
+        fem_ir.materials[0].anisotropy_axis = Some([0.0, 0.0, 1.0]);
+        let fem_ku1 = vec![1.0e4, 2.0e4, 3.0e4, 4.0e4];
+        let fem_axis = vec![
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0,
+            1.0, 1.0, 0.0,
+        ];
+        fem_ir.material_field_assets = vec![
+            fullmag_ir::MaterialFieldAssetIR {
+                asset_id: "fem_ku1".to_string(),
+                artifact_path: None,
+                parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+                owner_object_id: object_id.clone(),
+                source_region_id: None,
+                mesh_id: String::new(),
+                mesh_generation_id: String::new(),
+                location: fullmag_ir::MaterialFieldLocationIR::Node,
+                component_count: 1,
+                unit: "J/m^3".to_string(),
+                values: fem_ku1.clone(),
+                min: 1.0e4,
+                max: 4.0e4,
+                mean: 2.5e4,
+                provenance: fullmag_ir::MaterialFieldProvenanceIR::default(),
+            },
+            fullmag_ir::MaterialFieldAssetIR {
+                asset_id: "fem_axis".to_string(),
+                artifact_path: None,
+                parameter: fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+                owner_object_id: object_id.clone(),
+                source_region_id: None,
+                mesh_id: String::new(),
+                mesh_generation_id: String::new(),
+                location: fullmag_ir::MaterialFieldLocationIR::Node,
+                component_count: 3,
+                unit: "1".to_string(),
+                values: fem_axis,
+                min: 0.0,
+                max: 1.0,
+                mean: 0.4,
+                provenance: fullmag_ir::MaterialFieldProvenanceIR::default(),
+            },
+        ];
+        fem_ir.material_parameter_fields = vec![
+            fullmag_ir::MaterialParameterAssignmentIR {
+                assignment_id: "fem_ku1_assign".to_string(),
+                owner_object: object_id.clone(),
+                region_id: None,
+                parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+                priority: 10,
+                conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+                value: fullmag_ir::MaterialParameterFieldIR::Sampled {
+                    asset_id: "fem_ku1".to_string(),
+                    component_count: 1,
+                    location: fullmag_ir::MaterialFieldLocationIR::Node,
+                    unit: "J/m^3".to_string(),
+                },
+            },
+            fullmag_ir::MaterialParameterAssignmentIR {
+                assignment_id: "fem_axis_assign".to_string(),
+                owner_object: object_id,
+                region_id: None,
+                parameter: fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+                priority: 10,
+                conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+                value: fullmag_ir::MaterialParameterFieldIR::Sampled {
+                    asset_id: "fem_axis".to_string(),
+                    component_count: 3,
+                    location: fullmag_ir::MaterialFieldLocationIR::Node,
+                    unit: "1".to_string(),
+                },
+            },
+        ];
+        let fem_planned = plan(&fem_ir).expect("FEM sampled Ku1 and AnisotropyAxis must plan");
+        let BackendPlanIR::Fem(fem) = fem_planned.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        assert_eq!(fem.material.ku_field.as_deref(), Some(fem_ku1.as_slice()));
+        let fem_axes = fem.anisotropy_axis_field.as_ref().expect("FEM axis field");
+        assert!((fem_axes[3][0] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn m3_2a_missing_sampled_asset_fails_closed() {
+        let mut ir = ProblemIR::bootstrap_example();
+        let object_id = ir.magnets[0].object_id.clone().unwrap_or_else(|| "strip".to_string());
+        ir.material_parameter_fields.push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "missing_ku1".to_string(),
+            owner_object: object_id,
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+            value: fullmag_ir::MaterialParameterFieldIR::Sampled {
+                asset_id: "does_not_exist".to_string(),
+                component_count: 1,
+                location: fullmag_ir::MaterialFieldLocationIR::Cell,
+                unit: "J/m^3".to_string(),
+            },
+        });
+        let err = plan(&ir).expect_err("missing sampled material_field_asset must fail closed");
+        assert!(
+            err.reasons.iter().any(|r| r.contains("does_not_exist")),
+            "unexpected reasons: {:?}",
+            err.reasons
+        );
+    }
+
+    #[test]
+    fn m3_2a_voronoi_granular_plan_lowers_fem_and_fdm() {
+        let mut ir = ProblemIR::bootstrap_example();
+        let object_id = ir.magnets[0].object_id.clone().unwrap_or_else(|| "strip".to_string());
+        let vf = fullmag_ir::VoronoiParameterFieldIR {
+            kind: "voronoi_granular".to_string(),
+            schema_version: "voronoi_granular_field.v1".to_string(),
+            object_id: object_id.clone(),
+            grain_size: 10.0e-9,
+            seed: 20261128,
+            ms_std: 0.05,
+            ku1_mean: 2.0e3,
+            ku1_std: 8.0e2,
+            axis_distribution: fullmag_ir::VoronoiAxisDistributionIR::UniformInPlane,
+            gb_exchange_scale: 0.80,
+            cone_angle_rad: None,
+            cone_axis: None,
+        };
+        ir.voronoi_fields.push(vf.clone());
+        let planned = plan(&ir).expect("single-grid FDM Voronoi plan must succeed");
+        let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+            panic!("expected FDM plan");
+        };
+        assert_eq!(fdm.voronoi_realizations.len(), 1);
+        assert_eq!(fdm.voronoi_realizations[0].voronoi_realization_sha256.len(), 64);
+        assert!(fdm.material.ms_field.is_some());
+        assert!(fdm.material.ku1_field.is_some());
+        assert!(fdm.material.anisotropy_axis_field.is_some());
+        assert!(fdm.material.exchange_face_x_plus.is_some());
+
+        // Forced multilayer FDM CPU works in M3.2a; forced CUDA is blocked until M3.2b; FP32 is blocked.
+        let mut ml = stacked_two_body_multilayer_problem();
+        let mut ml_vf = vf.clone();
+        ml_vf.object_id = "free".to_string();
+        ml.voronoi_fields.push(ml_vf.clone());
+        let ml_plan = plan(&ml).expect("multilayer CPU Voronoi plan must succeed in M3.2a");
+        let BackendPlanIR::FdmMultilayer(ml_ir) = ml_plan.backend_plan else {
+            panic!("expected multilayer plan");
+        };
+        assert_eq!(ml_ir.voronoi_realizations.len(), 1);
+        assert!(ml_ir.layers[0].material.ku1_field.is_some());
+        assert!(ml_ir.layers[0].material.exchange_face_x_plus.is_some());
+
+        let mut ml_cuda = cuda_three_d_identity_multilayer_problem();
+        ml_cuda.voronoi_fields.push(ml_vf.clone());
+        assert_cuda_multilayer_rejects_reason(&ml_cuda, "fdm_cuda_multilayer_material_field_unqualified");
+
+        let mut ml_fp32 = ml_cuda.clone();
+        ml_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+        assert!(plan(&ml_fp32).is_err(), "FP32 multilayer Voronoi must be rejected");
+
+        // Also check FEM Voronoi lowering on fem_minimal_test_ir() scaled to nanometer dimensions
+        let mut fem_ir = fem_minimal_test_ir();
+        if let Some(domain_asset) = fem_ir
+            .geometry_assets
+            .as_mut()
+            .and_then(|ga| ga.fem_domain_mesh_asset.as_mut())
+        {
+            if let Some(mesh) = domain_asset.mesh.as_mut() {
+                mesh.nodes = vec![
+                    [0.0, 0.0, 0.0],
+                    [40.0e-9, 0.0, 0.0],
+                    [0.0, 40.0e-9, 0.0],
+                    [0.0, 0.0, 4.0e-9],
+                ];
+            }
+        }
+        fem_ir.voronoi_fields.push(vf);
+        let fem_planned = plan(&fem_ir).expect("FEM Voronoi plan must succeed");
+        let BackendPlanIR::Fem(fem) = fem_planned.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        assert_eq!(fem.voronoi_realizations.len(), 1);
+        assert!(fem.material.ms_field.is_some());
+        assert!(fem.material.ku_field.is_some());
+        assert!(fem.anisotropy_axis_field.is_some());
+        assert!(fem.a_element_field.is_some());
     }
 }

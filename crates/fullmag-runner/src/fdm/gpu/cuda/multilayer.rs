@@ -4744,6 +4744,7 @@ fn build_native_stacked_cuda_plan(
             oersted_time_dep_t_off: 0.0,
             oersted_realization: None,
             elastodynamics: None,
+            voronoi_realizations: Vec::new(),
         },
         layers,
         global_grid,
@@ -5414,6 +5415,7 @@ fn single_layer_cuda_plan(plan: &FdmMultilayerPlanIR, layer: &FdmLayerPlanIR) ->
         oersted_time_dep_t_off: 0.0,
         oersted_realization: None,
         elastodynamics: None,
+        voronoi_realizations: Vec::new(),
     }
 }
 
@@ -7492,6 +7494,7 @@ mod tests {
                 estimated_kernel_bytes: 0,
                 warnings: Vec::new(),
             },
+            voronoi_realizations: Vec::new(),
         };
         let admission_model = cuda_multilayer_kernel_admission_model(&plan);
         populate_kernel_summary(&mut plan, admission_model);
@@ -8170,6 +8173,7 @@ mod tests {
                 estimated_kernel_bytes: 0,
                 warnings: Vec::new(),
             },
+            voronoi_realizations: Vec::new(),
         };
         let admission_model = cuda_multilayer_kernel_admission_model(&plan);
         populate_kernel_summary(&mut plan, admission_model);

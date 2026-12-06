@@ -88,6 +88,9 @@ pub(crate) fn validate_region_owned_planning(
                 fullmag_ir::MaterialParameterNameIR::Ms
                     | fullmag_ir::MaterialParameterNameIR::Aex
                     | fullmag_ir::MaterialParameterNameIR::Alpha
+                    | fullmag_ir::MaterialParameterNameIR::Ku1
+                    | fullmag_ir::MaterialParameterNameIR::Ku2
+                    | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
             )
     });
     if has_unsupported_fields {
@@ -127,6 +130,9 @@ pub(crate) fn validate_region_owned_planning(
                     fullmag_ir::MaterialParameterNameIR::Ms
                         | fullmag_ir::MaterialParameterNameIR::Aex
                         | fullmag_ir::MaterialParameterNameIR::Alpha
+                        | fullmag_ir::MaterialParameterNameIR::Ku1
+                        | fullmag_ir::MaterialParameterNameIR::Ku2
+                        | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
                 )
             })
     });
@@ -152,6 +158,9 @@ pub(crate) fn validate_region_owned_planning(
                     fullmag_ir::MaterialParameterNameIR::Ms
                         | fullmag_ir::MaterialParameterNameIR::Aex
                         | fullmag_ir::MaterialParameterNameIR::Alpha
+                        | fullmag_ir::MaterialParameterNameIR::Ku1
+                        | fullmag_ir::MaterialParameterNameIR::Ku2
+                        | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
                 )
         }) || problem.object_regions.iter().any(|region| {
             region.enabled
@@ -161,6 +170,9 @@ pub(crate) fn validate_region_owned_planning(
                         fullmag_ir::MaterialParameterNameIR::Ms
                             | fullmag_ir::MaterialParameterNameIR::Aex
                             | fullmag_ir::MaterialParameterNameIR::Alpha
+                            | fullmag_ir::MaterialParameterNameIR::Ku1
+                            | fullmag_ir::MaterialParameterNameIR::Ku2
+                            | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
                     )
                 })
         });
@@ -182,6 +194,11 @@ pub(crate) fn validate_region_owned_planning(
                         fullmag_ir::MaterialParameterNameIR::Ms => Some("ms_field"),
                         fullmag_ir::MaterialParameterNameIR::Aex => Some("a_field"),
                         fullmag_ir::MaterialParameterNameIR::Alpha => Some("alpha_field"),
+                        fullmag_ir::MaterialParameterNameIR::Ku1 => Some("ku1_field"),
+                        fullmag_ir::MaterialParameterNameIR::Ku2 => Some("ku2_field"),
+                        fullmag_ir::MaterialParameterNameIR::AnisotropyAxis => {
+                            Some("anisotropy_axis_field")
+                        }
                         _ => None,
                     };
                     if let Some(field) = field {
@@ -201,6 +218,11 @@ pub(crate) fn validate_region_owned_planning(
                             fullmag_ir::MaterialParameterNameIR::Ms => Some("ms_field"),
                             fullmag_ir::MaterialParameterNameIR::Aex => Some("a_field"),
                             fullmag_ir::MaterialParameterNameIR::Alpha => Some("alpha_field"),
+                            fullmag_ir::MaterialParameterNameIR::Ku1 => Some("ku1_field"),
+                            fullmag_ir::MaterialParameterNameIR::Ku2 => Some("ku2_field"),
+                            fullmag_ir::MaterialParameterNameIR::AnisotropyAxis => {
+                                Some("anisotropy_axis_field")
+                            }
                             _ => None,
                         };
                         if let Some(field) = field {

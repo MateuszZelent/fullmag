@@ -181,6 +181,20 @@ struct MetadataExecutionProvenance<'a> {
     thermal: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     spin_torque: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voronoi_realizations: Option<&'a [fullmag_ir::VoronoiRealizationProvenanceIR]>,
+}
+
+fn plan_voronoi_realizations(
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Option<&[fullmag_ir::VoronoiRealizationProvenanceIR]> {
+    let slice = match &plan.backend_plan {
+        fullmag_ir::BackendPlanIR::Fdm(fdm) => fdm.voronoi_realizations.as_slice(),
+        fullmag_ir::BackendPlanIR::FdmMultilayer(ml) => ml.voronoi_realizations.as_slice(),
+        fullmag_ir::BackendPlanIR::Fem(fem) => fem.voronoi_realizations.as_slice(),
+        _ => &[],
+    };
+    (!slice.is_empty()).then_some(slice)
 }
 
 struct RunMetadata<'a> {
@@ -2957,6 +2971,7 @@ pub(crate) fn write_artifacts(
         physics_graph: graph_provenance.as_ref(),
         thermal: thermal.as_ref(),
         spin_torque: spin_torque_provenance.as_ref(),
+        voronoi_realizations: plan_voronoi_realizations(plan),
     };
     let artifact_pipeline = streamed.map_or(serde_json::Value::Null, |summary| {
         serde_json::json!({
@@ -8788,6 +8803,7 @@ mod tests {
                     warnings: Vec::new(),
                 },
                 elastodynamics: None,
+                voronoi_realizations: Vec::new(),
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -9544,6 +9560,7 @@ mod tests {
                 mfem_device_string: None,
                 use_consistent_mass: None,
                 mtj_interfaces: None,
+                voronoi_realizations: Vec::new(),
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),

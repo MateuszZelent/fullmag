@@ -3377,6 +3377,7 @@ fn make_test_plan() -> fullmag_ir::FemPlanIR {
         mfem_device_string: None,
         use_consistent_mass: None,
         mtj_interfaces: None,
+        voronoi_realizations: Vec::new(),
     }
 }
 
@@ -13307,6 +13308,7 @@ mod tests {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 

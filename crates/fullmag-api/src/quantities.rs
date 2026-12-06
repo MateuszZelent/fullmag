@@ -709,6 +709,7 @@ mod tests {
                 warnings: Vec::new(),
             },
             elastodynamics: None,
+            voronoi_realizations: Vec::new(),
         })
     }
 

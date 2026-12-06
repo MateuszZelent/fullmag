@@ -1169,11 +1169,36 @@ pub fn validate_mtj_problem_legality(
 
     for (idx, field) in problem.material_parameter_fields.iter().enumerate() {
         if let MaterialParameterFieldIR::Sampled { asset_id, .. } = &field.value {
-            if asset_id.starts_with("voronoi:") {
+            if asset_id.starts_with("voronoi:")
+                && !problem
+                    .material_field_assets
+                    .iter()
+                    .any(|asset| asset.asset_id == *asset_id)
+            {
                 errors.push(format!(
-                    "{ERR_MTJ_VORONOI_SAMPLED_FIELD_UNSUPPORTED}: material_parameter_fields[{idx}] Voronoi sampled asset '{asset_id}' requires Milestone 3",
+                    "{ERR_MTJ_VORONOI_SAMPLED_FIELD_UNSUPPORTED}: material_parameter_fields[{idx}] Voronoi sampled asset '{asset_id}' requires resolved MaterialFieldAssetIR in problem.material_field_assets",
                 ));
             }
+        }
+    }
+    if !problem.voronoi_fields.is_empty() {
+        if problem.backend_policy.execution_precision == ExecutionPrecision::Single
+            && resolved_backend == BackendTarget::Fdm
+            && crate::routes_to_fdm_multilayer(problem)
+        {
+            errors.push(format!(
+                "{ERR_MTJ_VORONOI_SAMPLED_FIELD_UNSUPPORTED}: multilayer FDM Voronoi granular fields require Double precision (FP64)",
+            ));
+        }
+        if resolved_backend == BackendTarget::Fdm
+            && crate::routes_to_fdm_multilayer(problem)
+            && problem.backend_policy.execution_precision == ExecutionPrecision::Double
+            && forced_gpu
+        {
+            // Lifted in M3.2b once multilayer CUDA spatial fields are implemented.
+            errors.push(format!(
+                "fdm_cuda_multilayer_material_field_unqualified: forced CUDA multilayer execution cannot consume Voronoi fields until M3.2b GPU support is enabled"
+            ));
         }
     }
 

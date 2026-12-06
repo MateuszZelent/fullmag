@@ -5463,6 +5463,7 @@ mod tests {
                 estimated_pair_kernels: 1, estimated_unique_kernels: 1, estimated_kernel_bytes: 0, warnings: vec![],
             },
             elastodynamics: None,
+            voronoi_realizations: Vec::new(),
         });
         (problem, plan)
     }

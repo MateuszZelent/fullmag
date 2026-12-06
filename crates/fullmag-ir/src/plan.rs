@@ -1134,6 +1134,9 @@ pub struct FdmPlanIR {
     /// Full multi-domain elastodynamics / quasistatic mechanics plan for FDM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elastodynamics: Option<FdmElastodynamicsPlanIR>,
+    /// Voronoi granular realization provenance for this plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voronoi_realizations: Vec<crate::VoronoiRealizationProvenanceIR>,
 }
 
 fn default_true_plan() -> bool {
@@ -1574,6 +1577,18 @@ pub struct FdmMaterialIR {
     pub a_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha_field: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ku1_field: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ku2_field: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anisotropy_axis_field: Option<Vec<[f64; 3]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_face_x_plus: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_face_y_plus: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_face_z_plus: Option<Vec<f64>>,
     // ── Uniaxial anisotropy ──
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uniaxial_anisotropy_ku1: Option<f64>,
@@ -2067,6 +2082,9 @@ pub struct FemPlanIR {
     /// Milestone 2.1 resolved FEM MTJ surface/interface interactions (IEC, EB, iPMA/VCMA).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtj_interfaces: Option<crate::ResolvedFemMtjInterfacesIR>,
+    /// Voronoi granular realization provenance for this plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voronoi_realizations: Vec<crate::VoronoiRealizationProvenanceIR>,
 }
 
 /// Empty, non-executable FEM plan scaffold for programmatic builders.
@@ -2152,6 +2170,7 @@ impl Default for FemPlanIR {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 }
@@ -3602,10 +3621,11 @@ pub struct MaterialFieldStatisticsIR {
     pub mean: f64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialFieldSourceKind {
     Parent,
+    #[default]
     Override,
     Gradient,
 }
@@ -3619,19 +3639,25 @@ pub struct MaterialFieldAssetIR {
     pub owner_object_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_region_id: Option<String>,
+    #[serde(default)]
     pub mesh_id: String,
+    #[serde(default)]
     pub mesh_generation_id: String,
     pub location: MaterialFieldLocationIR,
     pub component_count: u32,
     pub unit: String,
     pub values: Vec<f64>,
+    #[serde(default)]
     pub min: f64,
+    #[serde(default)]
     pub max: f64,
+    #[serde(default)]
     pub mean: f64,
+    #[serde(default)]
     pub provenance: MaterialFieldProvenanceIR,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct MaterialFieldProvenanceIR {
     pub source_kind: MaterialFieldSourceKind,
     pub algorithm: String,

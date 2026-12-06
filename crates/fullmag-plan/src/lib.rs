@@ -55,6 +55,7 @@ pub mod study_lowering;
 mod surface_selectors;
 mod util;
 mod validate;
+mod voronoi;
 
 pub mod boundary_geometry;
 
