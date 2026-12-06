@@ -420,11 +420,44 @@ pub(crate) fn finalize_native_fem_relaxation(
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
     initial_magnetization: Vec<[f64; 3]>,
+    field_schedules: Vec<OutputSchedule>,
+    live: Option<&mut LiveStepConsumer<'_>>,
+    artifacts: ArtifactRecorder,
+    steps: Vec<StepStats>,
+    finalization: NativeFemRelaxationFinalization,
+) -> Result<ExecutedRun, RunError> {
+    finalize_native_fem_relaxation_with_vortex(
+        backend,
+        engine,
+        plan,
+        fem_mesh_generation_id,
+        node_count,
+        initial_magnetization,
+        field_schedules,
+        live,
+        artifacts,
+        steps,
+        finalization,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_native_fem_relaxation_with_vortex(
+    backend: &mut NativeFemBackend,
+    engine: FemEngine,
+    plan: &FemPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    node_count: usize,
+    initial_magnetization: Vec<[f64; 3]>,
     mut field_schedules: Vec<OutputSchedule>,
     mut live: Option<&mut LiveStepConsumer<'_>>,
     artifacts: ArtifactRecorder,
     mut steps: Vec<StepStats>,
     finalization: NativeFemRelaxationFinalization,
+    vortex_terminal: Option<&crate::native_fem::mtj_transport::NativeFemVortexTrackerContext>,
+    vortex_during_run: bool,
 ) -> Result<ExecutedRun, RunError> {
     // Modal certification covers a narrower static physics contract than
     // time-domain execution. Keep that gate on the certificate itself; a
@@ -537,6 +570,11 @@ pub(crate) fn finalize_native_fem_relaxation(
         // provenance. The artifact writer marks same-step observations as
         // non-accepted, so this cannot inflate accepted-step telemetry.
         ensure_fem_object_scalars(&mut terminal_stats, plan);
+        if terminal_stats.vortex_core.is_none() {
+            if let Some(tracker) = vortex_terminal.filter(|_| vortex_during_run) {
+                terminal_stats.vortex_core = backend.evaluate_vortex_core(plan, tracker)?;
+            }
+        }
         artifacts.record_scalar(&terminal_stats)?;
         steps.push(terminal_stats);
     }
@@ -574,6 +612,31 @@ pub(crate) fn finalize_native_fem_relaxation(
     // before any synchronous or asynchronous field snapshot selects H_eff.
     // This is required for strict GPU runs without device Poisson demag too.
     let _refreshed_final_snapshot_stats = backend.snapshot_step_stats(node_count)?;
+    if let Some(tracker) = vortex_terminal {
+        let missing_final = final_stats.vortex_core.is_none();
+        let missing_last = steps
+            .last()
+            .is_none_or(|last| last.vortex_core.is_none());
+        if missing_final || missing_last {
+            let vc = backend.evaluate_vortex_core(plan, tracker)?;
+            if final_stats.vortex_core.is_none() {
+                final_stats.vortex_core = vc.clone();
+            }
+            if let Some(last) = steps.last_mut() {
+                if last.vortex_core.is_none() {
+                    last.vortex_core = vc;
+                }
+            } else if !finalization.cancelled && !finalization.paused {
+                let mut refreshed = _refreshed_final_snapshot_stats.clone();
+                ensure_fem_object_scalars(&mut refreshed, plan);
+                refreshed.vortex_core = vc;
+                if vortex_during_run {
+                    artifacts.record_scalar(&refreshed)?;
+                }
+                steps.push(refreshed);
+            }
+        }
+    }
 
     if let Some(live) = live.as_mut() {
         let mut publication =

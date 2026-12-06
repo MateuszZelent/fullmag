@@ -11,24 +11,23 @@ use fullmag_quantities::step_data::{MtjElectricalObservablesRow, VortexCoreObser
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedVortexTrackerParams {
     pub target_layer_index: usize,
+    pub target_object_id: Option<String>,
     pub config: VortexTrackerConfig,
 }
 
-pub(crate) fn resolve_vortex_tracker_params(
-    plan: &FdmMultilayerPlanIR,
+pub(crate) fn resolve_vortex_tracker_config(
     runtime_metadata: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
-) -> ResolvedVortexTrackerParams {
-    let mut target_layer_index = plan.layers.len().saturating_sub(1);
+) -> (Option<String>, VortexTrackerConfig) {
+    let mut target_object_id = None;
     let mut config = VortexTrackerConfig::default();
     if let Some(vortex_meta) = runtime_metadata.and_then(|meta| meta.get("vortex_diagnostics")) {
         if let Some(target_id) = vortex_meta
             .get("target_object_id")
             .and_then(serde_json::Value::as_str)
         {
-            if let Some(idx) = plan.layers.iter().position(|layer| {
-                layer.object_id == target_id || layer.magnet_name == target_id
-            }) {
-                target_layer_index = idx;
+            let trimmed = target_id.trim();
+            if !trimmed.is_empty() {
+                target_object_id = Some(trimmed.to_string());
             }
         }
         if let Some(v) = vortex_meta
@@ -63,8 +62,25 @@ pub(crate) fn resolve_vortex_tracker_params(
             config.local_energy_aperture_m = v;
         }
     }
+    (target_object_id, config)
+}
+
+pub(crate) fn resolve_vortex_tracker_params(
+    plan: &FdmMultilayerPlanIR,
+    runtime_metadata: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+) -> ResolvedVortexTrackerParams {
+    let mut target_layer_index = plan.layers.len().saturating_sub(1);
+    let (target_object_id, config) = resolve_vortex_tracker_config(runtime_metadata);
+    if let Some(ref target_id) = target_object_id {
+        if let Some(idx) = plan.layers.iter().position(|layer| {
+            layer.object_id == *target_id || layer.magnet_name == *target_id
+        }) {
+            target_layer_index = idx;
+        }
+    }
     ResolvedVortexTrackerParams {
         target_layer_index,
+        target_object_id,
         config,
     }
 }

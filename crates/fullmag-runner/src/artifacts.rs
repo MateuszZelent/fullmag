@@ -5667,6 +5667,23 @@ impl ScalarsCsvSchema {
                 }
             }
         }
+        if let Some(table) = problem
+            .study
+            .sampling()
+            .stage_autosave
+            .as_ref()
+            .and_then(|stage| stage.table.as_ref())
+        {
+            for qty in &table.quantities {
+                if qty.starts_with("mtj_") {
+                    has_mtj_scalar = true;
+                } else if qty.starts_with("spin_diode_") {
+                    has_spin_diode_scalar = true;
+                } else if qty.starts_with("vortex_core_") {
+                    has_vortex_scalar = true;
+                }
+            }
+        }
         let has_vortex_meta = problem
             .problem_meta
             .runtime_metadata

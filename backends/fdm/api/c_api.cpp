@@ -2928,7 +2928,11 @@ int fullmag_fdm_backend_configure_mtj_observables_v1(
 #if FULLMAG_HAS_CUDA
     if (!handle) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
-    if (!ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+    const bool single_grid_vortex_only =
+        !ctx->has_multilayer_plan_v2 && config != nullptr &&
+        config->enabled != 0u && config->target_layer_index == 0u && ctx->cell_count > 0u;
+    if ((!ctx->has_multilayer_plan_v2 && !single_grid_vortex_only) ||
+        !ctx->gpu_workspace_setup_complete) {
         ctx->last_error = "mtj_observables_v1_requires_prepared_multilayer_v2_handle";
         return FULLMAG_FDM_ERR_INVALID;
     }
@@ -2956,7 +2960,8 @@ int fullmag_fdm_backend_snapshot_mtj_observables_v1(
 #if FULLMAG_HAS_CUDA
     if (!handle || (!out_electrical && !out_vortex)) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
-    if (!ctx->has_multilayer_plan_v2 || ctx->accepted_step_pending) {
+    if ((!ctx->has_multilayer_plan_v2 && out_electrical != nullptr) ||
+        ctx->accepted_step_pending) {
         ctx->last_error = "mtj_observables_v1_snapshot_requires_idle_multilayer_v2_handle";
         return FULLMAG_FDM_ERR_INVALID;
     }
@@ -2974,11 +2979,22 @@ int fullmag_fdm_backend_snapshot_mtj_observables_v1(
     }
 
     ReceiptSnapshotPhaseGuard snapshot_phase(*ctx);
-    if (out_vortex != nullptr &&
-        !context_endpoint_fields_are_fresh(
-            *ctx, OBSERVABLE_ENDPOINT_H_DEMAG | OBSERVABLE_ENDPOINT_H_EX)) {
-        if (!refresh_multilayer_transaction_observables(*ctx, false)) {
-            return FULLMAG_FDM_ERR_CUDA;
+    if (out_vortex != nullptr) {
+        if (ctx->has_multilayer_plan_v2) {
+            if (!context_endpoint_fields_are_fresh(
+                    *ctx, OBSERVABLE_ENDPOINT_H_DEMAG | OBSERVABLE_ENDPOINT_H_EX) &&
+                !refresh_multilayer_transaction_observables(*ctx, false)) {
+                return FULLMAG_FDM_ERR_CUDA;
+            }
+        } else {
+            const uint64_t required_mask =
+                OBSERVABLE_ENDPOINT_H_DEMAG |
+                OBSERVABLE_ENDPOINT_H_EX |
+                (ctx->has_rotated_interfacial_dmi ? OBSERVABLE_ENDPOINT_H_EFF : 0ULL);
+            if (!context_endpoint_fields_are_fresh(*ctx, required_mask) &&
+                !context_ensure_observable_fields(*ctx, required_mask)) {
+                return FULLMAG_FDM_ERR_CUDA;
+            }
         }
     }
     if (out_electrical != nullptr &&

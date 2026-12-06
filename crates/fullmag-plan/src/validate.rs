@@ -1041,7 +1041,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                     ));
                 } else if vortex_scalars.contains(&name.as_str()) && !enable_vortex_core {
                     errors.push(format!(
-                        "scalar output '{name}' requires a magnetic multilayer FDM lane"
+                        "scalar output '{name}' requires at least one magnetic body"
                     ));
                 } else if name == "E_ex" && !enable_exchange {
                     errors.push("scalar output 'E_ex' requires Exchange()".to_string());

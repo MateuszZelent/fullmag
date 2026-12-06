@@ -5210,7 +5210,7 @@ pub(crate) fn plan_fem(
         !problem.spin_transport_modules.is_empty(),
         has_fem_mtj_tunnel_transport,
         has_fem_mtj_circuit_rf,
-        has_fem_mtj_tunnel_transport,
+        !problem.magnets.is_empty(),
         &mut errors,
     );
     if problem.backend_policy.execution_precision != ExecutionPrecision::Double {

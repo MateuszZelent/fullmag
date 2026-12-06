@@ -993,101 +993,352 @@ pub(super) fn query_electrical_summary_detail(
     ))
 }
 
-/// Polarity-agnostic FEM free-layer vortex core tracker matching FDM observable schema.
+/// Resolve magnetic body node volume weights `(node_index, volume_m3)` per `object_id`
+/// and choose the default free-layer / top magnetic object ID.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn compute_fem_body_node_weights(
+    plan: &FemPlanIR,
+    preferred_top_object_id: Option<&str>,
+) -> (BTreeMap<String, Vec<(usize, f64)>>, String) {
+    let mut marker_to_object: BTreeMap<u32, String> = BTreeMap::new();
+    if let Some(cert) = plan
+        .mesh_build_report
+        .as_ref()
+        .and_then(|r| r.mixed_layer_topology_certificate_v3.as_ref())
+    {
+        for reg in &cert.magnetic_regions {
+            marker_to_object.insert(reg.body_marker, reg.object_id.clone());
+        }
+    }
+    if marker_to_object.is_empty() {
+        for seg in &plan.object_segments {
+            if seg.object_id != "__air__" {
+                if let Some(&m) = plan.mesh.element_markers.get(seg.element_start as usize) {
+                    if m != 0 {
+                        marker_to_object
+                            .entry(m)
+                            .or_insert_with(|| seg.object_id.clone());
+                    }
+                }
+            }
+        }
+    }
+    if marker_to_object.is_empty() {
+        for rm in &plan.region_materials {
+            if rm.element_marker != 0 && rm.material.saturation_magnetisation > 0.0 {
+                marker_to_object
+                    .entry(rm.element_marker)
+                    .or_insert_with(|| rm.object_id.clone());
+            }
+        }
+    }
+    let fallback_standalone_object = if marker_to_object.is_empty() {
+        Some(preferred_top_object_id.unwrap_or("free").to_string())
+    } else {
+        None
+    };
+    let (nm_markers_vec, _) = non_magnetic_solid_markers_and_objects(plan);
+    let nm_markers: BTreeSet<u32> = nm_markers_vec.into_iter().collect();
+
+    let mut per_body: BTreeMap<String, BTreeMap<usize, f64>> = BTreeMap::new();
+    for (elem_idx, cell_type) in plan.mesh.cells.types.iter().copied().enumerate() {
+        let marker = plan.mesh.element_markers.get(elem_idx).copied().unwrap_or(1);
+        if marker == 0 || nm_markers.contains(&marker) {
+            continue;
+        }
+        let is_mag = plan
+            .ms_element_field
+            .as_ref()
+            .and_then(|f| f.get(elem_idx).copied())
+            .map_or(true, |ms| ms > 0.0);
+        if !is_mag {
+            continue;
+        }
+        let obj_id = if let Some(id) = marker_to_object.get(&marker) {
+            id.as_str()
+        } else if let Some(ref fallback_id) = fallback_standalone_object {
+            fallback_id.as_str()
+        } else {
+            continue;
+        };
+        let Some(nodes) = plan.mesh.cells.item_nodes(elem_idx) else {
+            continue;
+        };
+        if nodes.is_empty() {
+            continue;
+        }
+        if cell_type == fullmag_ir::FemCellTypeIR::Prism6 && nodes.len() == 6 {
+            if let Ok(vols) =
+                super::mtj_interfaces::prism6_nodal_lumped_volumes(&plan.mesh.nodes, nodes)
+            {
+                let entry = per_body.entry(obj_id.to_string()).or_default();
+                for (idx, &nid) in nodes.iter().enumerate() {
+                    *entry.entry(nid as usize).or_insert(0.0) += vols[idx].max(0.0);
+                }
+                continue;
+            }
+        }
+        let pts: Vec<[f64; 3]> = nodes
+            .iter()
+            .filter_map(|&nid| plan.mesh.nodes.get(nid as usize).copied())
+            .collect();
+        let vol = if pts.len() == nodes.len() {
+            fullmag_ir::cell_volume(cell_type, &pts)
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let w_node = vol / (nodes.len() as f64);
+        let entry = per_body.entry(obj_id.to_string()).or_default();
+        for &nid in nodes {
+            *entry.entry(nid as usize).or_insert(0.0) += w_node;
+        }
+    }
+
+    let mut body_node_weights = BTreeMap::new();
+    let mut best_z_id = String::new();
+    let mut best_z = f64::NEG_INFINITY;
+    for (obj_id, w_map) in per_body {
+        let mut z_sum = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        let mut vec_pairs = Vec::with_capacity(w_map.len());
+        for (nid, w) in w_map {
+            let wt = if w > 0.0 { w } else { 1.0 };
+            if let Some(p) = plan.mesh.nodes.get(nid) {
+                z_sum += wt * p[2];
+                w_sum += wt;
+            }
+            vec_pairs.push((nid, wt));
+        }
+        let mean_z = if w_sum > 0.0 { z_sum / w_sum } else { 0.0 };
+        if mean_z > best_z {
+            best_z = mean_z;
+            best_z_id = obj_id.clone();
+        }
+        body_node_weights.insert(obj_id, vec_pairs);
+    }
+
+    let default_id = preferred_top_object_id
+        .filter(|id| body_node_weights.contains_key(*id))
+        .map(str::to_string)
+        .unwrap_or(best_z_id);
+    (body_node_weights, default_id)
+}
+
+/// Precomputed nodal volume weights and configuration for FEM online vortex core tracking.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+#[derive(Debug, Clone)]
+pub(crate) struct NativeFemVortexTrackerContext {
+    pub fl_nodes: Vec<usize>,
+    pub fl_weights: Vec<f64>,
+    pub config: fullmag_engine::mtj_observables::VortexTrackerConfig,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+impl NativeFemVortexTrackerContext {
+    pub(crate) fn from_plan(
+        plan: &FemPlanIR,
+        params: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    ) -> Option<Self> {
+        let preferred_obj = params
+            .and_then(|p| p.target_object_id.as_deref())
+            .or_else(|| {
+                plan.mtj_interfaces
+                    .as_ref()
+                    .and_then(|m| m.tunnel_transport.as_ref())
+                    .and_then(|t| t.tunnel_barriers.first())
+                    .map(|b| b.plus_object_id.as_str())
+            });
+        let (body_node_weights, default_body) = compute_fem_body_node_weights(plan, preferred_obj);
+        let (fl_nodes, fl_weights): (Vec<usize>, Vec<f64>) = body_node_weights
+            .get(&default_body)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .unzip();
+        if fl_nodes.is_empty() {
+            return None;
+        }
+        Some(Self {
+            fl_nodes,
+            fl_weights,
+            config: params.map(|p| p.config).unwrap_or_default(),
+        })
+    }
+}
+
+/// Polarity-agnostic FEM free-layer vortex core tracker and moving-aperture
+/// `VortexCoreLocalEnergy` evaluator matching `docs/physics/1040 §2.3` Eqs. (100)–(119).
 pub(crate) fn compute_fem_vortex_core(
     mesh: &MeshIR,
     fl_nodes: &[usize],
     fl_weights: &[f64],
     m_xyz: &[[f64; 3]],
+    e_total_density_j_per_m3: Option<&[f64]>,
+    config: &fullmag_engine::mtj_observables::VortexTrackerConfig,
 ) -> Option<fullmag_quantities::step_data::VortexCoreObservablesRow> {
-    if fl_nodes.is_empty() || fl_nodes.len() != fl_weights.len() {
+    if fl_nodes.is_empty()
+        || fl_nodes.len() != fl_weights.len()
+        || !config.min_abs_mz.is_finite()
+        || config.min_abs_mz < 0.0
+        || !config.weight_power.is_finite()
+        || config.weight_power <= 0.0
+        || !config.chirality_r_in_m.is_finite()
+        || config.chirality_r_in_m < 0.0
+        || !config.local_energy_aperture_m.is_finite()
+        || config.local_energy_aperture_m <= 0.0
+    {
         return None;
     }
-    let mut peak_node = None;
-    let mut max_abs_mz = -1.0_f64;
-    let mut total_w = 0.0_f64;
-    let mut x_sum = 0.0_f64;
-    let mut y_sum = 0.0_f64;
-    for (&nid, &w) in fl_nodes.iter().zip(fl_weights.iter()) {
-        let p = mesh.nodes.get(nid)?;
-        let m = m_xyz.get(nid)?;
-        let abs_mz = m[2].abs();
-        if abs_mz.is_finite() && abs_mz > max_abs_mz {
-            max_abs_mz = abs_mz;
-            peak_node = Some(nid);
-        }
-        let wi = w.max(0.0);
-        total_w += wi;
-        x_sum += wi * p[0];
-        y_sum += wi * p[1];
-    }
-    let i_max = peak_node?;
-    if !max_abs_mz.is_finite() || total_w <= 0.0 {
-        return None;
-    }
-    let p_peak = mesh.nodes[i_max];
-    let polarity = if m_xyz[i_max][2] >= 0.0 { 1 } else { -1 };
-    let x_mean = x_sum / total_w;
-    let y_mean = y_sum / total_w;
-    let mut r_domain = 0.0_f64;
     for &nid in fl_nodes {
-        let p = mesh.nodes[nid];
-        r_domain = r_domain.max((p[0] - x_mean).hypot(p[1] - y_mean));
+        if nid >= mesh.nodes.len() || nid >= m_xyz.len() {
+            return None;
+        }
+    }
+    if let Some(eden) = e_total_density_j_per_m3 {
+        if eden.len() < m_xyz.len() {
+            return None;
+        }
     }
 
-    let cluster_radius = 0.6 * r_domain.max(1.0e-9);
-    let mz_thresh = 0.5 * max_abs_mz;
-    let mut core_w_sum = 0.0_f64;
-    let mut core_x_sum = 0.0_f64;
-    let mut core_y_sum = 0.0_f64;
-    let mut core_samples: Vec<(f64, f64, f64)> = Vec::new();
-    for (&nid, &w) in fl_nodes.iter().zip(fl_weights.iter()) {
+    let expelled = || fullmag_quantities::step_data::VortexCoreObservablesRow {
+        x_m: f64::NAN,
+        y_m: f64::NAN,
+        polarity: 0,
+        chirality: 0,
+        core_radius_m: f64::NAN,
+        core_local_energy_j: f64::NAN,
+        multi_core_detected: false,
+    };
+
+    let q = config.weight_power;
+    let mut peak_abs_mz = -1.0_f64;
+    let mut peak_mz = 0.0_f64;
+    let mut sum_w_pos = 0.0_f64;
+    let mut sum_wx_pos = 0.0_f64;
+    let mut sum_wy_pos = 0.0_f64;
+    let mut sum_w_neg = 0.0_f64;
+    let mut sum_wx_neg = 0.0_f64;
+    let mut sum_wy_neg = 0.0_f64;
+
+    for (&nid, &vol) in fl_nodes.iter().zip(fl_weights.iter()) {
         let p = mesh.nodes[nid];
         let m = m_xyz[nid];
-        let signed_mz = m[2] * (polarity as f64);
-        let dist_peak = (p[0] - p_peak[0]).hypot(p[1] - p_peak[1]);
-        if signed_mz > 0.0 && m[2].abs() >= mz_thresh && dist_peak <= cluster_radius {
-            let weight = w.max(1.0e-30) * m[2].powi(4);
-            core_w_sum += weight;
-            core_x_sum += weight * p[0];
-            core_y_sum += weight * p[1];
-            core_samples.push((p[0], p[1], weight));
+        let mz = m[2];
+        if !mz.is_finite() || !vol.is_finite() || vol <= 0.0 {
+            continue;
+        }
+        let abs_mz = mz.abs();
+        if abs_mz > peak_abs_mz {
+            peak_abs_mz = abs_mz;
+            peak_mz = mz;
+        }
+        if mz > 0.0 {
+            let w = vol * mz.powf(q);
+            sum_w_pos += w;
+            sum_wx_pos += w * p[0];
+            sum_wy_pos += w * p[1];
+        } else if mz < 0.0 {
+            let w = vol * (-mz).powf(q);
+            sum_w_neg += w;
+            sum_wx_neg += w * p[0];
+            sum_wy_neg += w * p[1];
         }
     }
-    let (x_c, y_c) = if core_w_sum > 0.0 {
-        (core_x_sum / core_w_sum, core_y_sum / core_w_sum)
-    } else {
-        (p_peak[0], p_peak[1])
-    };
-    let core_radius_m = if core_w_sum > 0.0 {
-        let r2_sum: f64 = core_samples
-            .iter()
-            .map(|&(x, y, wt)| wt * ((x - x_c).powi(2) + (y - y_c).powi(2)))
-            .sum();
-        (r2_sum / core_w_sum).max(0.0).sqrt()
-    } else {
-        0.0
-    };
 
-    let multi_core_r_min = (3.0 * core_radius_m).max(15.0e-9);
-    let mut multi_core_detected = false;
-    let r_chirality_min = core_radius_m.max(5.0e-9);
-    let mut azim_sum = 0.0_f64;
-    for (&nid, &w) in fl_nodes.iter().zip(fl_weights.iter()) {
+    if !peak_abs_mz.is_finite() || peak_abs_mz < config.min_abs_mz || peak_abs_mz < 1.0e-30 {
+        return Some(expelled());
+    }
+
+    let polarity = if peak_mz > 0.0 { 1 } else { -1 };
+    let (total_w, sum_wx, sum_wy) = if polarity > 0 {
+        (sum_w_pos, sum_wx_pos, sum_wy_pos)
+    } else {
+        (sum_w_neg, sum_wx_neg, sum_wy_neg)
+    };
+    if !total_w.is_finite() || total_w < 1.0e-30 {
+        return Some(expelled());
+    }
+    let x_c = sum_wx / total_w;
+    let y_c = sum_wy / total_w;
+
+    let r_in_sq = config.chirality_r_in_m * config.chirality_r_in_m;
+    let r_ap_sq = config.local_energy_aperture_m * config.local_energy_aperture_m;
+    let pol_f = f64::from(polarity);
+
+    let mut sum_w_r2 = 0.0_f64;
+    let mut circ_num = 0.0_f64;
+    let mut circ_den = 0.0_f64;
+    let mut has_energy = false;
+    let mut core_local_energy_j = 0.0_f64;
+
+    for (&nid, &vol) in fl_nodes.iter().zip(fl_weights.iter()) {
+        if !vol.is_finite() || vol <= 0.0 {
+            continue;
+        }
         let p = mesh.nodes[nid];
         let m = m_xyz[nid];
         let dx = p[0] - x_c;
         let dy = p[1] - y_c;
-        let r = dx.hypot(dy);
-        if r > multi_core_r_min && m[2].abs() >= 0.65 {
-            multi_core_detected = true;
+        let r_sq = dx * dx + dy * dy;
+
+        let pmz = pol_f * m[2];
+        if pmz > 0.0 && pmz.is_finite() {
+            sum_w_r2 += vol * pmz.powf(q) * r_sq;
         }
-        if r > r_chirality_min {
-            let azim = (dx * m[1] - dy * m[0]) / r;
-            azim_sum += w.max(0.0) * azim;
+
+        if r_sq >= r_in_sq {
+            let r = r_sq.sqrt();
+            let m_perp = m[0].hypot(m[1]);
+            circ_num += vol * (dx * m[1] - dy * m[0]);
+            circ_den += vol * r * m_perp;
+        }
+
+        if r_sq <= r_ap_sq {
+            if let Some(eden) = e_total_density_j_per_m3 {
+                let ed = eden[nid];
+                if ed.is_finite() {
+                    core_local_energy_j += ed * vol;
+                    has_energy = true;
+                }
+            }
         }
     }
-    let chirality = if azim_sum >= 0.0 { 1 } else { -1 };
+
+    let core_radius_m = (sum_w_r2 / total_w).max(0.0).sqrt();
+    let chirality = if circ_den > 1.0e-30 {
+        if circ_num >= 0.0 {
+            1
+        } else {
+            -1
+        }
+    } else {
+        0
+    };
+    let core_local_energy_j = if e_total_density_j_per_m3.is_some() && !has_energy {
+        0.0
+    } else {
+        core_local_energy_j
+    };
+
+    let r_sep = (3.0 * core_radius_m).max(2.0 * config.chirality_r_in_m);
+    let r_sep_sq = r_sep * r_sep;
+    let mut multi_core_detected = false;
+    for (&nid, &vol) in fl_nodes.iter().zip(fl_weights.iter()) {
+        if !vol.is_finite() || vol <= 0.0 {
+            continue;
+        }
+        let p = mesh.nodes[nid];
+        let m = m_xyz[nid];
+        let dx = p[0] - x_c;
+        let dy = p[1] - y_c;
+        if dx * dx + dy * dy > r_sep_sq && m[2].abs() >= config.min_abs_mz {
+            multi_core_detected = true;
+            break;
+        }
+    }
 
     Some(fullmag_quantities::step_data::VortexCoreObservablesRow {
         x_m: x_c,
@@ -1095,7 +1346,131 @@ pub(crate) fn compute_fem_vortex_core(
         polarity,
         chirality,
         core_radius_m,
-        core_local_energy_j: 0.0,
+        core_local_energy_j,
         multi_core_detected,
     })
+}
+
+#[cfg(test)]
+mod fem_vortex_tests {
+    use super::*;
+    use fullmag_engine::mtj_observables::VortexTrackerConfig;
+
+    fn sample_vortex_mesh_and_state(
+        center: [f64; 2],
+        polarity: f64,
+        chirality: f64,
+        core_radius_m: f64,
+        e_den_peak: f64,
+    ) -> (MeshIR, Vec<usize>, Vec<f64>, Vec<[f64; 3]>, Vec<f64>) {
+        let mut nodes = Vec::new();
+        let mut fl_nodes = Vec::new();
+        let mut fl_weights = Vec::new();
+        let mut m_xyz = Vec::new();
+        let mut e_den = Vec::new();
+
+        // 25x25 non-uniformly weighted planar grid in [-48 nm, +48 nm]^2 (step 4 nm)
+        let n = 25usize;
+        for iy in 0..n {
+            let y = -48.0e-9 + 4.0e-9 * (iy as f64);
+            for ix in 0..n {
+                let x = -48.0e-9 + 4.0e-9 * (ix as f64);
+                let nid = nodes.len();
+                nodes.push([x, y, 5.0e-9]);
+                fl_nodes.push(nid);
+                // Non-uniform nodal weights to verify volume weighting
+                let is_boundary = ix == 0 || ix + 1 == n || iy == 0 || iy + 1 == n;
+                fl_weights.push(if is_boundary { 0.5e-24 } else { 1.0e-24 });
+
+                let dx = x - center[0];
+                let dy = y - center[1];
+                let r = dx.hypot(dy);
+                let mz = polarity * (-((r / core_radius_m).powi(2))).exp();
+                let m_perp = (1.0 - mz * mz).max(0.0).sqrt();
+                let (mx, my) = if r > 1.0e-18 {
+                    (-chirality * dy / r * m_perp, chirality * dx / r * m_perp)
+                } else {
+                    (0.0, 0.0)
+                };
+                m_xyz.push([mx, my, mz]);
+                e_den.push(e_den_peak * (-((r / 12.0e-9).powi(2))).exp());
+            }
+        }
+        let mesh = MeshIR {
+            nodes,
+            ..Default::default()
+        };
+        (mesh, fl_nodes, fl_weights, m_xyz, e_den)
+    }
+
+    #[test]
+    fn fem_vortex_core_tracks_both_polarities_chiralities_and_moving_aperture_energy() {
+        let cfg = VortexTrackerConfig::default();
+        for &(pol, chi) in &[(1.0, 1.0), (-1.0, -1.0)] {
+            let (mesh, fl_nodes, fl_weights, m_xyz, e_den) =
+                sample_vortex_mesh_and_state([8.0e-9, -8.0e-9], pol, chi, 11.0e-9, 2.5e5);
+            let row = compute_fem_vortex_core(
+                &mesh,
+                &fl_nodes,
+                &fl_weights,
+                &m_xyz,
+                Some(&e_den),
+                &cfg,
+            )
+            .expect("vortex row");
+            assert_eq!(row.polarity, pol as i32);
+            assert_eq!(row.chirality, chi as i32);
+            assert!((row.x_m - 8.0e-9).abs() < 1.0e-9, "x_m={}", row.x_m);
+            assert!((row.y_m + 8.0e-9).abs() < 1.0e-9, "y_m={}", row.y_m);
+            assert!(
+                row.core_radius_m.is_finite()
+                    && row.core_radius_m > 4.5e-9
+                    && row.core_radius_m < 7.5e-9,
+                "core_radius_m={}",
+                row.core_radius_m
+            );
+            assert!(row.core_local_energy_j.is_finite() && row.core_local_energy_j > 0.0);
+            assert!(!row.multi_core_detected);
+        }
+    }
+
+    #[test]
+    fn fem_vortex_core_reports_expelled_nan_and_multi_core() {
+        let cfg = VortexTrackerConfig::default();
+        let (mesh, fl_nodes, fl_weights, mut m_xyz, e_den) =
+            sample_vortex_mesh_and_state([0.0, 0.0], 1.0, 1.0, 10.0e-9, 1.0e5);
+        for m in &mut m_xyz {
+            *m = [1.0, 0.0, 0.05];
+        }
+        let expelled = compute_fem_vortex_core(
+            &mesh,
+            &fl_nodes,
+            &fl_weights,
+            &m_xyz,
+            Some(&e_den),
+            &cfg,
+        )
+        .expect("expelled row");
+        assert_eq!(expelled.polarity, 0);
+        assert_eq!(expelled.chirality, 0);
+        assert!(expelled.x_m.is_nan() && expelled.y_m.is_nan());
+        assert!(expelled.core_radius_m.is_nan() && expelled.core_local_energy_j.is_nan());
+        assert!(!expelled.multi_core_detected);
+
+        let (mesh2, fl_nodes2, fl_weights2, mut m_xyz2, e_den2) =
+            sample_vortex_mesh_and_state([-30.0e-9, 0.0], 1.0, 1.0, 7.0e-9, 1.0e5);
+        // Inject a secondary out-of-plane peak far from (-30 nm, 0)
+        let far_nid = fl_nodes2[fl_nodes2.len() - 1];
+        m_xyz2[far_nid] = [0.0, 0.0, -0.95];
+        let multi = compute_fem_vortex_core(
+            &mesh2,
+            &fl_nodes2,
+            &fl_weights2,
+            &m_xyz2,
+            Some(&e_den2),
+            &cfg,
+        )
+        .expect("multi-core row");
+        assert!(multi.multi_core_detected);
+    }
 }

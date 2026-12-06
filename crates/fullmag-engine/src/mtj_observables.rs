@@ -7,7 +7,7 @@
 //! and `packages/fullmag-py/src/fullmag/analysis/vortex.py` bit-for-bit in FP64.
 
 use crate::circuit::MtjCircuitStageSnapshot;
-use crate::{CubicAnisotropyConfig, UniaxialAnisotropyConfig, MU0};
+use crate::{CubicAnisotropyConfig, UniaxialAnisotropyConfig, Vector3, MU0};
 
 /// Default minimum peak `|m_z|` required to classify a vortex core (`docs/physics/1040` §2.3).
 pub const DEFAULT_VORTEX_MIN_ABS_MZ: f64 = 0.5;
@@ -79,6 +79,10 @@ pub struct VortexLayerFieldView<'a> {
     pub h_demag_apm: Option<&'a [[f64; 3]]>,
     pub external_field_apm: Option<[f64; 3]>,
     pub uniaxial_anisotropy: Option<UniaxialAnisotropyConfig>,
+    pub ms_field: Option<&'a [f64]>,
+    pub ku1_field: Option<&'a [f64]>,
+    pub ku2_field: Option<&'a [f64]>,
+    pub anisotropy_axis_field: Option<&'a [Vector3]>,
     pub cubic_anisotropy: Option<CubicAnisotropyConfig>,
     pub h_dmi_apm: Option<&'a [[f64; 3]]>,
     pub h_rotated_dmi_apm: Option<&'a [[f64; 3]]>,
@@ -297,6 +301,12 @@ pub fn evaluate_vortex_core_observables(
         .uniaxial_anisotropy
         .as_ref()
         .map(|u| (normalize_axis(u.axis), u.ku1, u.ku2));
+    let has_uniaxial = uni_u.is_some()
+        || layer.ku1_field.is_some()
+        || layer.ku2_field.is_some();
+    let default_uni_u = uni_u.map_or([0.0, 0.0, 1.0], |(u, _, _)| u);
+    let default_ku1 = uni_u.map_or(0.0, |(_, ku1, _)| ku1);
+    let default_ku2 = uni_u.map_or(0.0, |(_, _, ku2)| ku2);
     let cub_axes = layer.cubic_anisotropy.as_ref().map(|c| {
         let c1 = normalize_axis(c.axis1);
         let c2 = normalize_axis(c.axis2);
@@ -305,7 +315,6 @@ pub fn evaluate_vortex_core_observables(
     });
 
     let vol = dx * dy * dz;
-    let w_mag = MU0 * layer.ms_apm * vol;
     let r_in_sq = config.chirality_r_in_m * config.chirality_r_in_m;
     let r_ap_sq = config.local_energy_aperture_m * config.local_energy_aperture_m;
     let pol_f = f64::from(polarity);
@@ -348,6 +357,11 @@ pub fn evaluate_vortex_core_observables(
                     if let Some(e_den) = layer.e_total_j_per_m3.filter(|s| s.len() >= cell_count) {
                         core_local_energy_j += e_den[idx] * vol;
                     } else {
+                        let ms_i = layer
+                            .ms_field
+                            .and_then(|f| f.get(idx).copied())
+                            .unwrap_or(layer.ms_apm);
+                        let w_mag = MU0 * ms_i * vol;
                         let mut cell_e = 0.0_f64;
                         if let Some(h_ex) = layer.h_ex_apm.filter(|s| s.len() >= cell_count) {
                             cell_e += -0.5 * w_mag * dot3(m, h_ex[idx]);
@@ -358,10 +372,23 @@ pub fn evaluate_vortex_core_observables(
                         if let Some(h_ext) = layer.external_field_apm {
                             cell_e += -w_mag * dot3(m, h_ext);
                         }
-                        if let Some((u_unit, ku1, ku2)) = uni_u {
-                            let a = dot3(m, u_unit);
+                        if has_uniaxial {
+                            let ku1_i = layer
+                                .ku1_field
+                                .and_then(|f| f.get(idx).copied())
+                                .unwrap_or(default_ku1);
+                            let ku2_i = layer
+                                .ku2_field
+                                .and_then(|f| f.get(idx).copied())
+                                .unwrap_or(default_ku2);
+                            let u_i = layer
+                                .anisotropy_axis_field
+                                .and_then(|f| f.get(idx).copied())
+                                .map(normalize_axis)
+                                .unwrap_or(default_uni_u);
+                            let a = dot3(m, u_i);
                             let a2 = a * a;
-                            cell_e += -vol * (ku1 * a2 + ku2 * a2 * a2);
+                            cell_e += -vol * (ku1_i * a2 + ku2_i * a2 * a2);
                         }
                         if let Some((c1, c2, c3, kc1, kc2, kc3)) = cub_axes {
                             let p = dot3(m, c1);
@@ -578,6 +605,10 @@ mod tests {
                     h_demag_apm: None,
                     external_field_apm: None,
                     uniaxial_anisotropy: None,
+                    ms_field: None,
+                    ku1_field: None,
+                    ku2_field: None,
+                    anisotropy_axis_field: None,
                     cubic_anisotropy: None,
                     h_dmi_apm: None,
                     h_rotated_dmi_apm: None,
@@ -628,6 +659,10 @@ mod tests {
             h_demag_apm: None,
             external_field_apm: None,
             uniaxial_anisotropy: None,
+            ms_field: None,
+            ku1_field: None,
+            ku2_field: None,
+            anisotropy_axis_field: None,
             cubic_anisotropy: None,
             h_dmi_apm: None,
             h_rotated_dmi_apm: None,
@@ -672,6 +707,10 @@ mod tests {
             h_demag_apm: None,
             external_field_apm: None,
             uniaxial_anisotropy: None,
+            ms_field: None,
+            ku1_field: None,
+            ku2_field: None,
+            anisotropy_axis_field: None,
             cubic_anisotropy: None,
             h_dmi_apm: None,
             h_rotated_dmi_apm: None,
@@ -726,6 +765,10 @@ mod tests {
             h_demag_apm: Some(&h_demag),
             external_field_apm: Some(h_ext),
             uniaxial_anisotropy: Some(uni.clone()),
+            ms_field: None,
+            ku1_field: None,
+            ku2_field: None,
+            anisotropy_axis_field: None,
             cubic_anisotropy: None,
             h_dmi_apm: None,
             h_rotated_dmi_apm: None,
@@ -779,6 +822,102 @@ mod tests {
         }
         assert!(
             (res_fields.core_local_energy_j - expected).abs() <= 1.0e-14 * expected.abs() + 1.0e-30
+        );
+    }
+
+    #[test]
+    fn vortex_core_local_energy_respects_spatial_ms_ku1_ku2_and_axis_fields() {
+        let nx = 24;
+        let ny = 24;
+        let nz = 1;
+        let dx = 4.0e-9;
+        let dy = 4.0e-9;
+        let dz = 7.0e-9;
+        let vol = dx * dy * dz;
+        let n = nx * ny * nz;
+        let (m, mask, origin_xy) = synthetic_vortex_disk(
+            nx,
+            ny,
+            nz,
+            dx,
+            dy,
+            45.0e-9,
+            [6.0e-9, -4.0e-9],
+            8.0e-9,
+            1,
+            1,
+            0.0,
+        );
+        let h_ex: Vec<[f64; 3]> = (0..n)
+            .map(|i| [1.2e4 + 50.0 * (i as f64), -0.8e4, 0.4e4])
+            .collect();
+        let h_demag: Vec<[f64; 3]> = (0..n)
+            .map(|i| [-3.0e3, 2.5e3 - 15.0 * (i as f64), -1.0e4])
+            .collect();
+        let h_ext = [1.5e3, -2.5e3, 0.0];
+        let ms_field: Vec<f64> = (0..n).map(|i| 7.2e5 + 400.0 * (i as f64)).collect();
+        let ku1_field: Vec<f64> = (0..n).map(|i| 1.0e3 + 8.0 * (i as f64)).collect();
+        let ku2_field: Vec<f64> = (0..n).map(|i| 2.0e2 + 2.0 * (i as f64)).collect();
+        let axis_field: Vec<Vector3> = (0..n)
+            .map(|i| {
+                let phi = 0.07 * (i as f64);
+                [phi.cos(), phi.sin(), 0.25]
+            })
+            .collect();
+        let cfg = VortexTrackerConfig::default();
+
+        let view = VortexLayerFieldView {
+            grid: [nx, ny, nz],
+            cell_size_m: [dx, dy, dz],
+            origin_xy_m: origin_xy,
+            ms_apm: 5.5e5, // Intentionally distinct from spatial ms_field to ensure override applies.
+            m: &m,
+            active_mask: Some(&mask),
+            e_total_j_per_m3: None,
+            h_ex_apm: Some(&h_ex),
+            h_demag_apm: Some(&h_demag),
+            external_field_apm: Some(h_ext),
+            uniaxial_anisotropy: None,
+            ms_field: Some(&ms_field),
+            ku1_field: Some(&ku1_field),
+            ku2_field: Some(&ku2_field),
+            anisotropy_axis_field: Some(&axis_field),
+            cubic_anisotropy: None,
+            h_dmi_apm: None,
+            h_rotated_dmi_apm: None,
+        };
+        let obs = evaluate_vortex_core_observables(&view, &cfg, 0.0);
+
+        let mut expected = 0.0_f64;
+        for iy in 0..ny {
+            let y = origin_xy[1] + (iy as f64 + 0.5) * dy;
+            for ix in 0..nx {
+                let x = origin_xy[0] + (ix as f64 + 0.5) * dx;
+                let idx = ix + nx * iy;
+                if !mask[idx] {
+                    continue;
+                }
+                if (x - obs.x_m).hypot(y - obs.y_m) <= cfg.local_energy_aperture_m {
+                    let mv = m[idx];
+                    let w_mag = MU0 * ms_field[idx] * vol;
+                    let u = normalize_axis(axis_field[idx]);
+                    let a = dot3(mv, u);
+                    let a2 = a * a;
+                    expected += -0.5 * w_mag * dot3(mv, h_ex[idx])
+                        - 0.5 * w_mag * dot3(mv, h_demag[idx])
+                        - w_mag * dot3(mv, h_ext)
+                        - vol * (ku1_field[idx] * a2 + ku2_field[idx] * a2 * a2);
+                }
+            }
+        }
+        assert!(obs.core_local_energy_j.is_finite());
+        assert!(obs.core_local_energy_j.abs() > 0.0);
+        assert!(
+            (obs.core_local_energy_j - expected).abs()
+                <= 1.0e-14 * expected.abs() + 1.0e-30,
+            "obs={} expected={}",
+            obs.core_local_energy_j,
+            expected
         );
     }
 }

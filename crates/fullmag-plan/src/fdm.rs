@@ -3205,7 +3205,7 @@ pub(crate) fn plan_fdm(
         }
     };
 
-    validate_executable_outputs(
+    validate_executable_outputs_with_mtj(
         &problem.study.sampling().outputs,
         enable_exchange,
         enable_demag,
@@ -3229,6 +3229,9 @@ pub(crate) fn plan_fdm(
         // (for example during zero-current relaxation), so validation must
         // still accept the declarations for later active stages.
         !problem.spin_transport_modules.is_empty(),
+        false,
+        false,
+        !problem.magnets.is_empty(),
         &mut errors,
     );
     if problem.study.sampling().outputs.iter().any(|output| {

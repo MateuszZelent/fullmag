@@ -435,6 +435,7 @@ pub(crate) fn record_cuda_due_outputs(
     capture_ledger: &mut CudaFieldCaptureLedger,
     artifacts: &mut ArtifactRecorder,
     gpu_transport: Option<&mut GpuM1TransportSession<NativeGpuM1TransportAbi>>,
+    track_vortex: bool,
 ) -> Result<(), RunError> {
     let output_ir_due = scalar_schedules
         .iter()
@@ -451,12 +452,15 @@ pub(crate) fn record_cuda_due_outputs(
     } else {
         stats.clone()
     };
-    if let Some(sampled_stats) = select_due_scalar_stats(
+    if let Some(mut sampled_stats) = select_due_scalar_stats(
         output_ir_due,
         stage_table_due,
         &sampled_stats,
         stage_table_stats,
     )? {
+        if track_vortex && sampled_stats.vortex_core.is_none() {
+            sampled_stats.vortex_core = backend.snapshot_mtj_observables_v1(false, true)?.1;
+        }
         let published = super::canonical_fdm_publication_stats(plan, sampled_stats);
         artifacts.record_scalar(&published)?;
         steps.push(published);
@@ -568,6 +572,7 @@ pub(crate) fn record_cuda_final_outputs(
     capture_ledger: &mut CudaFieldCaptureLedger,
     artifacts: &mut ArtifactRecorder,
     gpu_transport: Option<&mut GpuM1TransportSession<NativeGpuM1TransportAbi>>,
+    track_vortex: bool,
 ) -> Result<(), RunError> {
     let Some(latest_stats) = latest_stats else {
         return Ok(());
@@ -578,9 +583,17 @@ pub(crate) fn record_cuda_final_outputs(
     if need_scalar {
         let mut final_stats = latest_stats.clone();
         backend.apply_average_m_to_step_stats(&mut final_stats)?;
+        if track_vortex && final_stats.vortex_core.is_none() {
+            final_stats.vortex_core = backend.snapshot_mtj_observables_v1(false, true)?.1;
+        }
         let published = super::canonical_fdm_publication_stats(plan, final_stats);
         artifacts.record_scalar(&published)?;
         steps.push(published);
+    } else if track_vortex && steps.last().is_some_and(|s| s.vortex_core.is_none()) {
+        let vc = backend.snapshot_mtj_observables_v1(false, true)?.1;
+        if let Some(last) = steps.last_mut() {
+            last.vortex_core = vc;
+        }
     }
     let _ = scalar_schedules;
 

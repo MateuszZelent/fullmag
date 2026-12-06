@@ -65,7 +65,9 @@ pub(crate) use crate::solver_runtime::selection::{
 };
 #[cfg(test)]
 pub(crate) use crate::solvers::fdm::execute::execute_fdm;
-pub(crate) use crate::solvers::fdm::execute::{execute_fdm_in_mode, execute_fdm_multilayer};
+pub(crate) use crate::solvers::fdm::execute::{
+    execute_fdm_in_mode, execute_fdm_in_mode_with_terminal_vortex, execute_fdm_multilayer,
+};
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 use crate::types::FemPoissonDemagProvenance;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -2933,6 +2935,7 @@ fn execute_pure_elastic_native_fem(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_fem_with_context_in_mode<'a>(
     engine: FemEngine,
     plan: &FemPlanIR,
@@ -2946,6 +2949,37 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
     >,
     execution_mode: ExecutionMode,
 ) -> Result<ExecutedRun, RunError> {
+    execute_fem_with_context_in_mode_and_vortex(
+        engine,
+        plan,
+        stage_context,
+        until_seconds,
+        outputs,
+        live,
+        artifact_writer,
+        physics_execution_context,
+        execution_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
+    engine: FemEngine,
+    plan: &FemPlanIR,
+    stage_context: &FemStageExecutionContext,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    live: Option<LiveStepConsumer<'a>>,
+    artifact_writer: Option<ArtifactPipelineSender>,
+    physics_execution_context: Option<
+        &crate::physics_graph_execution::PhysicsGraphExecutionContext,
+    >,
+    execution_mode: ExecutionMode,
+    vortex_terminal_override: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+) -> Result<ExecutedRun, RunError> {
+    #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+    let _ = vortex_terminal_override;
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     let _ = physics_execution_context;
     let normalized_plan = normalized_fem_plan_for_runtime(plan)?;
@@ -3153,6 +3187,7 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
                 live,
                 artifact_writer,
                 execution_mode,
+                vortex_terminal_override,
             )
         }
         FemEngine::NativeGpu => {
@@ -3166,6 +3201,7 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
                 live,
                 artifact_writer,
                 execution_mode,
+                vortex_terminal_override,
             )
         }
     }?;
@@ -4076,6 +4112,7 @@ fn record_native_fem_initial_field_snapshots(
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+#[allow(clippy::too_many_arguments)]
 fn execute_native_fem(
     engine: FemEngine,
     plan: &FemPlanIR,
@@ -4085,6 +4122,7 @@ fn execute_native_fem(
     mut live: Option<LiveStepConsumer<'_>>,
     artifact_writer: Option<ArtifactPipelineSender>,
     execution_mode: ExecutionMode,
+    vortex_terminal_override: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 ) -> Result<ExecutedRun, RunError> {
     #[cfg(not(feature = "fem-gpu"))]
     if engine == FemEngine::NativeGpu {
@@ -4259,10 +4297,38 @@ fn execute_native_fem(
             )?)
         };
     let dt_is_fixed = plan.fixed_timestep.is_some();
+    let requests_vortex_during_run = artifact_writer
+        .as_ref()
+        .is_some_and(ArtifactPipelineSender::requests_vortex_core)
+        || crate::fdm::multilayer::outputs_request_vortex_core(outputs);
+    let resolved_vortex_params_owned = artifact_writer
+        .as_ref()
+        .and_then(ArtifactPipelineSender::vortex_tracker_params)
+        .cloned()
+        .or_else(|| vortex_terminal_override.cloned());
+    let vortex_during_run = if requests_vortex_during_run {
+        crate::native_fem::mtj_transport::NativeFemVortexTrackerContext::from_plan(
+            plan,
+            resolved_vortex_params_owned.as_ref(),
+        )
+    } else {
+        None
+    };
+    let vortex_terminal = vortex_during_run.clone().or_else(|| {
+        vortex_terminal_override.and_then(|params| {
+            crate::native_fem::mtj_transport::NativeFemVortexTrackerContext::from_plan(
+                plan,
+                Some(params),
+            )
+        })
+    });
     let mut steps = Vec::new();
     let current_stats = if needs_initial_snapshot {
         let mut stats = backend.snapshot_step_stats(node_count)?;
         ensure_fem_object_scalars(&mut stats, plan);
+        if let Some(tracker) = vortex_during_run.as_ref() {
+            stats.vortex_core = backend.evaluate_vortex_core(plan, tracker)?;
+        }
         stats
     } else {
         StepStats::default()
@@ -4437,7 +4503,7 @@ fn execute_native_fem(
             crate::fem::relax::algorithm::is_direct_minimizer(control.algorithm)
         });
     if let Some(native_step_control) = native_relaxation_step {
-        let outcome = crate::fem::relax::direct_minimizer::execute_direct_minimizer(
+        let outcome = crate::fem::relax::direct_minimizer::execute_direct_minimizer_with_vortex(
             &mut backend,
             engine,
             plan,
@@ -4449,6 +4515,7 @@ fn execute_native_fem(
             &mut artifacts,
             &mut steps,
             last_preview_revision,
+            vortex_during_run.as_ref(),
         )?;
         latest_stats = outcome.latest_stats;
         terminal_stats = outcome.terminal_stats;
@@ -4462,7 +4529,7 @@ fn execute_native_fem(
             .as_ref()
             .expect("LLG execution requires a resolved timestep policy")
             .initial_dt();
-        let outcome = crate::fem::relax::llg_overdamped::execute_llg_overdamped(
+        let outcome = crate::fem::relax::llg_overdamped::execute_llg_overdamped_with_vortex(
             &mut backend,
             engine,
             plan,
@@ -4482,6 +4549,7 @@ fn execute_native_fem(
             &mut energy_plateau,
             &mut field_schedules,
             last_preview_revision,
+            vortex_during_run.as_ref(),
         )?;
         latest_stats = outcome.latest_stats;
         terminal_stats = None;
@@ -4491,7 +4559,7 @@ fn execute_native_fem(
         preview_handoff = outcome.preview_handoff;
     }
 
-    crate::fem::relax::finalize::finalize_native_fem_relaxation(
+    crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
         &mut backend,
         engine,
         plan,
@@ -4519,6 +4587,8 @@ fn execute_native_fem(
                 }
             }),
         },
+        vortex_terminal.as_ref(),
+        requests_vortex_during_run,
     )
 }
 
@@ -4616,6 +4686,7 @@ pub(crate) fn fem_poisson_demag_provenance(
 }
 
 #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+#[allow(clippy::too_many_arguments)]
 fn execute_native_fem(
     _engine: FemEngine,
     _plan: &FemPlanIR,
@@ -4625,6 +4696,7 @@ fn execute_native_fem(
     _live: Option<LiveStepConsumer<'_>>,
     _artifact_writer: Option<ArtifactPipelineSender>,
     _execution_mode: ExecutionMode,
+    _vortex_terminal_override: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 ) -> Result<ExecutedRun, RunError> {
     Err(RunError {
         message:

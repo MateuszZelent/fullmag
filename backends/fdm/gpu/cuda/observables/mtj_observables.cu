@@ -788,10 +788,6 @@ bool context_configure_multilayer_mtj_observables_v1(
     bool &out_abi_error)
 {
     out_abi_error = false;
-    if (!ctx.has_multilayer_plan_v2 || ctx.multilayer_layers.empty()) {
-        ctx.last_error = "mtj_observables_v1 requires a prepared multilayer v2 handle";
-        return false;
-    }
     if (config == nullptr) {
         out_abi_error = true;
         ctx.last_error = "mtj_vortex_tracker_config_v1 pointer is null";
@@ -812,11 +808,25 @@ bool context_configure_multilayer_mtj_observables_v1(
         return false;
     }
 
+    const bool is_multilayer = ctx.has_multilayer_plan_v2 && !ctx.multilayer_layers.empty();
+    const bool single_grid_vortex = !ctx.has_multilayer_plan_v2 && ctx.cell_count > 0u &&
+        config->enabled != 0u && config->target_layer_index == 0u;
+    if (!is_multilayer && !single_grid_vortex) {
+        ctx.last_error =
+            "mtj_observables_v1 requires a prepared multilayer v2 or single-grid handle";
+        return false;
+    }
+
     const bool vortex_enabled = config->enabled != 0u;
     uint32_t max_blocks = 0u;
     if (vortex_enabled) {
-        if (config->target_layer_index >= ctx.multilayer_layers.size()) {
+        if (is_multilayer && config->target_layer_index >= ctx.multilayer_layers.size()) {
             ctx.last_error = "mtj_vortex_tracker_config_v1.target_layer_index out of range";
+            return false;
+        }
+        if (!is_multilayer && config->target_layer_index != 0u) {
+            ctx.last_error =
+                "mtj_vortex_tracker_config_v1.target_layer_index out of range for single-grid";
             return false;
         }
         if (!std::isfinite(config->min_abs_mz) ||
@@ -843,7 +853,9 @@ bool context_configure_multilayer_mtj_observables_v1(
             ctx.last_error = "mtj_vortex_tracker_config_v1 origin coordinates must be finite";
             return false;
         }
-        const uint64_t layer_cells = ctx.multilayer_layers[config->target_layer_index].cell_count;
+        const uint64_t layer_cells = is_multilayer
+            ? ctx.multilayer_layers[config->target_layer_index].cell_count
+            : ctx.cell_count;
         if (layer_cells == 0u) {
             ctx.last_error = "mtj_vortex_tracker_config_v1 target layer has zero cells";
             return false;
@@ -952,8 +964,14 @@ bool context_snapshot_multilayer_mtj_observables_v1(
     }
     MultilayerMtjObservablesState &obs = *ctx.mtj_observables;
 
+    const bool is_multilayer = ctx.has_multilayer_plan_v2;
     MtjDeviceObservableView mtj_view{};
     if (out_electrical != nullptr) {
+        if (!is_multilayer) {
+            ctx.last_error =
+                "snapshot_mtj_observables_v1 electrical output requires multilayer v2 handle";
+            return false;
+        }
         mtj_view = context_mtj_observable_view(ctx);
         if (!mtj_view.valid || mtj_view.d_circuit_stage_state == nullptr) {
             ctx.last_error =
@@ -962,7 +980,9 @@ bool context_snapshot_multilayer_mtj_observables_v1(
         }
     }
     if (out_vortex != nullptr) {
-        if (!obs.vortex_enabled || obs.target_layer_index >= ctx.multilayer_layers.size()) {
+        if (!obs.vortex_enabled ||
+            (is_multilayer && obs.target_layer_index >= ctx.multilayer_layers.size()) ||
+            (!is_multilayer && ctx.cell_count == 0u)) {
             ctx.last_error =
                 "snapshot_mtj_observables_v1 vortex output requires vortex tracking enabled in configure_mtj_observables_v1";
             return false;
@@ -986,17 +1006,33 @@ bool context_snapshot_multilayer_mtj_observables_v1(
     }
 
     if (out_vortex != nullptr) {
-        const DeviceMultilayerLayer &layer = ctx.multilayer_layers[obs.target_layer_index];
+        const DeviceMultilayerLayer *layer = is_multilayer
+            ? &ctx.multilayer_layers[obs.target_layer_index]
+            : nullptr;
+        const bool is_fp64 = (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE);
+        const double *ms_fld = (layer != nullptr) ? layer->ms_field : ctx.ms_field;
+        const double *ku1_fld = (layer != nullptr) ? layer->ku1_field : ctx.ku1_field;
+        const double *ku2_fld = (layer != nullptr) ? layer->ku2_field : ctx.ku2_field;
+        const double *ax_x = (layer != nullptr) ? layer->anisotropy_axis_x : ctx.anisotropy_axis_x;
+        const double *ax_y = (layer != nullptr) ? layer->anisotropy_axis_y : ctx.anisotropy_axis_y;
+        const double *ax_z = (layer != nullptr) ? layer->anisotropy_axis_z : ctx.anisotropy_axis_z;
+        const bool has_uni =
+            ((layer != nullptr) ? layer->has_uniaxial_anisotropy : ctx.has_uniaxial_anisotropy) ||
+            (is_fp64 && (ku1_fld != nullptr || ku2_fld != nullptr));
+        const bool has_cub =
+            (layer != nullptr) ? layer->has_cubic_anisotropy : ctx.has_cubic_anisotropy;
+        const bool has_rot_dmi =
+            (layer != nullptr) ? layer->has_rotated_interfacial_dmi : ctx.has_rotated_interfacial_dmi;
         double u[3] = {0.0, 0.0, 0.0};
         double c1[3] = {0.0, 0.0, 0.0};
         double c2[3] = {0.0, 0.0, 0.0};
         double c3[3] = {0.0, 0.0, 0.0};
-        if (layer.has_uniaxial_anisotropy) {
-            normalize_axis_host(layer.anisU, u);
+        if (has_uni) {
+            normalize_axis_host((layer != nullptr) ? layer->anisU : ctx.anisU, u);
         }
-        if (layer.has_cubic_anisotropy) {
-            normalize_axis_host(layer.cubic_axis1, c1);
-            normalize_axis_host(layer.cubic_axis2, c2);
+        if (has_cub) {
+            normalize_axis_host((layer != nullptr) ? layer->cubic_axis1 : ctx.cubic_axis1, c1);
+            normalize_axis_host((layer != nullptr) ? layer->cubic_axis2 : ctx.cubic_axis2, c2);
             c3[0] = c1[1] * c2[2] - c1[2] * c2[1];
             c3[1] = c1[2] * c2[0] - c1[0] * c2[2];
             c3[2] = c1[0] * c2[1] - c1[1] * c2[0];
@@ -1006,31 +1042,40 @@ bool context_snapshot_multilayer_mtj_observables_v1(
         const Vec3d c1_unit{c1[0], c1[1], c1[2]};
         const Vec3d c2_unit{c2[0], c2[1], c2[2]};
         const Vec3d c3_unit{c3[0], c3[1], c3[2]};
-        const int has_conv_dmi = (ctx.has_interfacial_dmi || ctx.has_bulk_dmi) ? 1 : 0;
+        const int has_conv_dmi =
+            (is_multilayer && (ctx.has_interfacial_dmi || ctx.has_bulk_dmi)) ? 1 : 0;
         const uint32_t blocks = obs.max_blocks;
+        const DeviceVectorField &m_field = (layer != nullptr) ? layer->m : ctx.m;
+        const uint8_t *active_mask_ptr = (layer != nullptr) ? layer->active_mask : ctx.active_mask;
+        const uint64_t cell_count = (layer != nullptr) ? layer->cell_count : ctx.cell_count;
+        const uint32_t nx = (layer != nullptr) ? layer->native_grid.nx : ctx.nx;
+        const uint32_t ny = (layer != nullptr) ? layer->native_grid.ny : ctx.ny;
+        const double dx = (layer != nullptr) ? layer->native_grid.dx : ctx.dx;
+        const double dy = (layer != nullptr) ? layer->native_grid.dy : ctx.dy;
+        const double dz = (layer != nullptr) ? layer->native_grid.dz : ctx.dz;
 
-        if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+        if (is_fp64) {
             vortex_pass1_reduce_kernel<double><<<blocks, kObsBlockSize, 0, stream>>>(
-                reinterpret_cast<const double *>(layer.m.z),
-                layer.active_mask,
-                layer.cell_count,
-                layer.native_grid.nx,
-                layer.native_grid.ny,
-                layer.native_grid.dx,
-                layer.native_grid.dy,
+                reinterpret_cast<const double *>(m_field.z),
+                active_mask_ptr,
+                cell_count,
+                nx,
+                ny,
+                dx,
+                dy,
                 obs.origin_x_m,
                 obs.origin_y_m,
                 obs.weight_power,
                 obs.d_pass1_partials);
         } else {
             vortex_pass1_reduce_kernel<float><<<blocks, kObsBlockSize, 0, stream>>>(
-                reinterpret_cast<const float *>(layer.m.z),
-                layer.active_mask,
-                layer.cell_count,
-                layer.native_grid.nx,
-                layer.native_grid.ny,
-                layer.native_grid.dx,
-                layer.native_grid.dy,
+                reinterpret_cast<const float *>(m_field.z),
+                active_mask_ptr,
+                cell_count,
+                nx,
+                ny,
+                dx,
+                dy,
                 obs.origin_x_m,
                 obs.origin_y_m,
                 obs.weight_power,
@@ -1044,36 +1089,35 @@ bool context_snapshot_multilayer_mtj_observables_v1(
             obs.d_pass1_summary);
 
         VortexLayerDeviceParams layer_params{};
-        layer_params.m = layer.m;
-        layer_params.h_ex = layer.h_ex;
-        layer_params.h_demag = layer.h_demag;
-        layer_params.h_dmi = layer.h_dmi;
-        layer_params.h_rotated_dmi = layer.h_rotated_dmi;
-        layer_params.active_mask = layer.active_mask;
-        layer_params.cell_count = layer.cell_count;
-        layer_params.nx = layer.native_grid.nx;
-        layer_params.ny = layer.native_grid.ny;
-        layer_params.dx = layer.native_grid.dx;
-        layer_params.dy = layer.native_grid.dy;
-        layer_params.dz = layer.native_grid.dz;
-        layer_params.ms = layer.material.saturation_magnetisation;
-        layer_params.has_uniaxial_anisotropy = layer.has_uniaxial_anisotropy ? 1 : 0;
-        layer_params.Ku1 = layer.Ku1;
-        layer_params.Ku2 = layer.Ku2;
-        layer_params.has_cubic_anisotropy = layer.has_cubic_anisotropy ? 1 : 0;
-        layer_params.Kc1 = layer.Kc1;
-        layer_params.Kc2 = layer.Kc2;
-        layer_params.Kc3 = layer.Kc3;
-        layer_params.has_rotated_interfacial_dmi = layer.has_rotated_interfacial_dmi ? 1 : 0;
-        const bool is_fp64 = (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE);
-        layer_params.ms_field = is_fp64 ? layer.ms_field : nullptr;
-        layer_params.ku1_field = is_fp64 ? layer.ku1_field : nullptr;
-        layer_params.ku2_field = is_fp64 ? layer.ku2_field : nullptr;
-        layer_params.anis_ux = is_fp64 ? layer.anisotropy_axis_x : nullptr;
-        layer_params.anis_uy = is_fp64 ? layer.anisotropy_axis_y : nullptr;
-        layer_params.anis_uz = is_fp64 ? layer.anisotropy_axis_z : nullptr;
+        layer_params.m = m_field;
+        layer_params.h_ex = (layer != nullptr) ? layer->h_ex : ctx.h_ex;
+        layer_params.h_demag = (layer != nullptr) ? layer->h_demag : ctx.h_demag;
+        layer_params.h_dmi = (layer != nullptr) ? layer->h_dmi : DeviceVectorField{};
+        layer_params.h_rotated_dmi = (layer != nullptr) ? layer->h_rotated_dmi : ctx.h_rotated_dmi;
+        layer_params.active_mask = active_mask_ptr;
+        layer_params.cell_count = cell_count;
+        layer_params.nx = nx;
+        layer_params.ny = ny;
+        layer_params.dx = dx;
+        layer_params.dy = dy;
+        layer_params.dz = dz;
+        layer_params.ms = (layer != nullptr) ? layer->material.saturation_magnetisation : ctx.Ms;
+        layer_params.has_uniaxial_anisotropy = has_uni ? 1 : 0;
+        layer_params.Ku1 = (layer != nullptr) ? layer->Ku1 : ctx.Ku1;
+        layer_params.Ku2 = (layer != nullptr) ? layer->Ku2 : ctx.Ku2;
+        layer_params.has_cubic_anisotropy = has_cub ? 1 : 0;
+        layer_params.Kc1 = (layer != nullptr) ? layer->Kc1 : ctx.Kc1;
+        layer_params.Kc2 = (layer != nullptr) ? layer->Kc2 : ctx.Kc2;
+        layer_params.Kc3 = (layer != nullptr) ? layer->Kc3 : ctx.Kc3;
+        layer_params.has_rotated_interfacial_dmi = has_rot_dmi ? 1 : 0;
+        layer_params.ms_field = is_fp64 ? ms_fld : nullptr;
+        layer_params.ku1_field = is_fp64 ? ku1_fld : nullptr;
+        layer_params.ku2_field = is_fp64 ? ku2_fld : nullptr;
+        layer_params.anis_ux = is_fp64 ? ax_x : nullptr;
+        layer_params.anis_uy = is_fp64 ? ax_y : nullptr;
+        layer_params.anis_uz = is_fp64 ? ax_z : nullptr;
 
-        if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+        if (is_fp64) {
             vortex_pass2_reduce_kernel<double><<<blocks, kObsBlockSize, 0, stream>>>(
                 layer_params,
                 obs.d_pass1_summary,
@@ -1120,32 +1164,32 @@ bool context_snapshot_multilayer_mtj_observables_v1(
             ctx.current_time,
             obs.d_out_vortex);
 
-        if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+        if (is_fp64) {
             vortex_pass3_multicore_kernel<double><<<blocks, kObsBlockSize, 0, stream>>>(
-                reinterpret_cast<const double *>(layer.m.z),
-                layer.active_mask,
+                reinterpret_cast<const double *>(m_field.z),
+                active_mask_ptr,
                 obs.d_pass1_summary,
                 obs.d_out_vortex,
-                layer.cell_count,
-                layer.native_grid.nx,
-                layer.native_grid.ny,
-                layer.native_grid.dx,
-                layer.native_grid.dy,
+                cell_count,
+                nx,
+                ny,
+                dx,
+                dy,
                 obs.origin_x_m,
                 obs.origin_y_m,
                 obs.min_abs_mz,
                 obs.chirality_r_in_m);
         } else {
             vortex_pass3_multicore_kernel<float><<<blocks, kObsBlockSize, 0, stream>>>(
-                reinterpret_cast<const float *>(layer.m.z),
-                layer.active_mask,
+                reinterpret_cast<const float *>(m_field.z),
+                active_mask_ptr,
                 obs.d_pass1_summary,
                 obs.d_out_vortex,
-                layer.cell_count,
-                layer.native_grid.nx,
-                layer.native_grid.ny,
-                layer.native_grid.dx,
-                layer.native_grid.dy,
+                cell_count,
+                nx,
+                ny,
+                dx,
+                dy,
                 obs.origin_x_m,
                 obs.origin_y_m,
                 obs.min_abs_mz,

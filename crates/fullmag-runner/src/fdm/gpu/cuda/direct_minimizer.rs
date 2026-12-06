@@ -344,6 +344,7 @@ fn execute_resident_projected_gradient_bb(
     energy_plateau: &mut RelaxationEnergyPlateauWindow,
     mut last_preview_revision: Option<u64>,
     mut live_observations: Option<&mut FdmLiveObservationScheduler>,
+    track_vortex: bool,
 ) -> Result<CudaDirectMinimizerOutcome, RunError> {
     let mut latest_stats = Some(current_stats.clone());
     let mut cancelled = false;
@@ -706,7 +707,7 @@ fn execute_resident_projected_gradient_bb(
         current_eval = trial_eval;
         accepted_steps = accepted_steps.saturating_add(1);
 
-        let accepted_stats = build_resident_step_stats(
+        let mut accepted_stats = build_resident_step_stats(
             backend,
             &current_eval,
             accepted_steps,
@@ -717,6 +718,9 @@ fn execute_resident_projected_gradient_bb(
             step_scalar_bytes,
             step_scalar_syncs,
         );
+        if track_vortex {
+            accepted_stats.vortex_core = backend.snapshot_mtj_observables_v1(false, true)?.1;
+        }
 
         artifacts.observe_energy_evaluation();
         artifacts.record_scalar(&accepted_stats)?;
@@ -756,6 +760,7 @@ pub(crate) fn execute_direct_minimizer(
     energy_plateau: &mut RelaxationEnergyPlateauWindow,
     mut last_preview_revision: Option<u64>,
     mut live_observations: Option<&mut FdmLiveObservationScheduler>,
+    track_vortex: bool,
 ) -> Result<CudaDirectMinimizerOutcome, RunError> {
     if direct_minimizer.algorithm == DirectMinimizerAlgorithm::ProjectedGradientBb {
         return execute_resident_projected_gradient_bb(
@@ -770,6 +775,7 @@ pub(crate) fn execute_direct_minimizer(
             energy_plateau,
             last_preview_revision,
             live_observations,
+            track_vortex,
         );
     }
 
@@ -1115,6 +1121,9 @@ pub(crate) fn execute_direct_minimizer(
             f64::from(evaluation_counts.rhs),
         );
         scalar_metrics.insert("accepted_steps".to_string(), state.accepted_steps as f64);
+        if track_vortex {
+            accepted_stats.vortex_core = backend.snapshot_mtj_observables_v1(false, true)?.1;
+        }
 
         artifacts.observe_energy_evaluation();
         artifacts.record_scalar(&accepted_stats)?;

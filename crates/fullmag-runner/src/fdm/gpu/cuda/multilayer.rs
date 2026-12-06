@@ -476,6 +476,16 @@ fn plan_has_mtj_interfaces(plan: &FdmMultilayerPlanIR) -> bool {
         || plan.tier2_spin_transport.is_some()
 }
 
+fn plan_has_spatial_material_fields(plan: &FdmMultilayerPlanIR) -> bool {
+    plan.layers
+        .iter()
+        .any(fullmag_plan::fdm_layer_has_spatial_material_fields)
+}
+
+fn plan_requires_v2_device_resident_multilayer(plan: &FdmMultilayerPlanIR) -> bool {
+    plan_has_mtj_interfaces(plan) || plan_has_spatial_material_fields(plan)
+}
+
 fn cuda_multilayer_kernel_admission_model(
     plan: &FdmMultilayerPlanIR,
 ) -> fullmag_fdm_demag::KernelAdmissionModel {
@@ -484,7 +494,7 @@ fn cuda_multilayer_kernel_admission_model(
         .as_ref()
         .is_some_and(|control| control.algorithm == RelaxationAlgorithmIR::ProjectedGradientBb);
     if !projected_gradient_bb
-        && !plan_has_mtj_interfaces(plan)
+        && !plan_requires_v2_device_resident_multilayer(plan)
         && plan.planner_summary.requested_strategy == "auto"
         && plan.integrator != IntegratorChoice::Heun
         && fullmag_plan::fdm_multilayer_cuda_native_single_grid_eligible_with_body_local_dmi(
@@ -571,7 +581,7 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
             artifact_writer,
         );
     }
-    if plan_has_mtj_interfaces(plan) {
+    if plan_requires_v2_device_resident_multilayer(plan) {
         return Err(RunError {
             message: format!(
                 "mtj_strict_gpu_residency_violation: MTJ multilayer plan is ineligible for device-resident CUDA execution ({})",
@@ -700,19 +710,20 @@ fn validate_device_resident_cuda_multilayer_lane(
     }
     // The local CUDA field operator needs no demag embedding. Both native floating
     // types support fixed Heun/RK4/RK23; preserve the other device admission gates.
-    if prescribed_mode(plan) && !plan.enable_demag && !plan_has_mtj_interfaces(plan)
+    if prescribed_mode(plan) && !plan.enable_demag && !plan_requires_v2_device_resident_multilayer(plan)
         && !plan.layers.is_empty() && plan.fixed_timestep.is_some_and(|dt| dt.is_finite() && dt > 0.0)
         && matches!(plan.integrator, IntegratorChoice::Heun | IntegratorChoice::Rk4 | IntegratorChoice::Rk23) {
         return Ok(());
     }
-    if plan_has_mtj_interfaces(plan) {
+    if plan_requires_v2_device_resident_multilayer(plan) {
         if (plan.mtj_transport.is_some()
             || plan.mtj_circuit.is_some()
-            || plan.tier2_spin_transport.is_some())
+            || plan.tier2_spin_transport.is_some()
+            || plan_has_spatial_material_fields(plan))
             && plan.precision != ExecutionPrecision::Double
         {
             return Err(RunError {
-                message: "fdm_cuda_device_resident_multilayer_fp32_not_qualified: MTJ coupled transport/circuit device-resident lane requires precision='double'".to_string(),
+                message: "fdm_cuda_device_resident_multilayer_fp32_not_qualified: MTJ coupled transport/circuit and spatial-material device-resident lane requires precision='double'".to_string(),
             });
         }
         if !matches!(
@@ -841,7 +852,7 @@ pub(crate) fn validate_accepted_fdm_multilayer_cuda_lane(
     if validate_device_resident_cuda_multilayer_lane(plan).is_ok() {
         return Ok(());
     }
-    if plan_has_mtj_interfaces(plan) {
+    if plan_requires_v2_device_resident_multilayer(plan) {
         return Err(RunError {
             message: format!(
                 "mtj_strict_gpu_residency_violation: MTJ multilayer plan is ineligible for device-resident CUDA execution ({})",
@@ -3353,7 +3364,7 @@ fn validate_accepted_multilayer_observation_cuda_lane(
             validate_device_resident_cuda_multilayer_lane(plan)?;
         }
         "cuda_native_multilayer_single_grid" => {
-            if plan_has_mtj_interfaces(plan) {
+            if plan_requires_v2_device_resident_multilayer(plan) {
                 return Err(RunError {
                     message: "mtj_strict_gpu_residency_violation: MTJ multilayer execution requires cuda_native_multilayer_convolution".into(),
                 });
@@ -3367,7 +3378,7 @@ fn validate_accepted_multilayer_observation_cuda_lane(
             }
         }
         "cuda_assisted_multilayer" => {
-            if plan_has_mtj_interfaces(plan) {
+            if plan_requires_v2_device_resident_multilayer(plan) {
                 return Err(RunError {
                     message: "mtj_strict_gpu_residency_violation: MTJ multilayer execution requires cuda_native_multilayer_convolution".into(),
                 });
@@ -7670,6 +7681,30 @@ mod tests {
             .unwrap_err()
             .message
             .contains("mode_not_qualified"));
+    }
+
+    #[test]
+    fn device_resident_cuda_multilayer_lane_routes_spatial_material_fields_to_v2_fp64() {
+        let mut plan = make_bounded_device_resident_plan();
+        plan.planner_summary.requested_strategy = "auto".to_string();
+        plan.integrator = IntegratorChoice::Rk4;
+        plan.layers[0].material.ms_field = Some(vec![800e3; 16]);
+        let admission_model = cuda_multilayer_kernel_admission_model(&plan);
+        assert_eq!(
+            admission_model,
+            fullmag_fdm_demag::KernelAdmissionModel::CudaAbiV2PairPayload
+        );
+        populate_kernel_summary(&mut plan, admission_model);
+        validate_device_resident_cuda_multilayer_lane(&plan)
+            .expect("FP64 Rk4 spatial-material multilayer plan must use v2 device-resident lane");
+
+        let mut fp32 = plan.clone();
+        fp32.precision = ExecutionPrecision::Single;
+        fp32.precision_policy = fullmag_ir::FdmPrecisionPolicyIR::resolve(ExecutionPrecision::Single);
+        assert!(validate_device_resident_cuda_multilayer_lane(&fp32)
+            .unwrap_err()
+            .message
+            .contains("fdm_cuda_device_resident_multilayer_fp32_not_qualified"));
     }
 
     #[test]
