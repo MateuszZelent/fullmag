@@ -222,7 +222,11 @@ export interface ResolvedDispersionBundle {
   readonly ifcGrid: DispersionGrid2D;
   readonly isAnalyticModel: boolean;
   readonly analyticVisible: boolean;
-  readonly provenanceBadge: "ANALYTIC MODEL" | "SIMULATED 2D" | "ANALYTIC MODEL + 1D SIM";
+  readonly provenanceBadge:
+    | "ANALYTIC MODEL"
+    | "SIMULATED 2D"
+    | "ANALYTIC MODEL + 1D SIM"
+    | "SIMULATED FEM + KS";
   readonly provenanceSummary: string;
   readonly activeDerivedDataset: DerivedDataset | null;
   readonly availableDerivedDatasets: readonly DerivedDataset[];
@@ -230,6 +234,8 @@ export interface ResolvedDispersionBundle {
   readonly simulated1DHeatmap: Dispersion1DHeatmapData | null;
   readonly simulatedModeSlice2D: TrajectoryModeSlice2D | null;
   readonly hasSimulated2DGrid: boolean;
+  readonly hasSimulatedFourierSpectrum: boolean;
+  readonly simulatedFourierModeCount: number;
   readonly hasSimulatedSpatialMode: boolean;
   readonly fMinGHz: number;
   readonly fMaxGHz: number;
@@ -483,6 +489,7 @@ export interface ResolveDispersionBundleInput {
   readonly ifcGridSize?: number;
   readonly nativeFourierHeatmap?: Dispersion1DHeatmapData | null;
   readonly nativeFourierPoints?: readonly Dispersion1DSimulatedPoint[];
+  readonly nativeFourierModeCount?: number | null;
 }
 
 function isSyntheticPayload(payload: unknown): boolean {
@@ -643,18 +650,28 @@ export function resolveDispersionBundle(
         ? [...input.nativeFourierPoints]
         : [];
   const effectiveHeatmap1D = parsed.heatmap1D ?? input.nativeFourierHeatmap ?? null;
+  const simulatedFourierModeCount =
+    typeof input.nativeFourierModeCount === "number" && input.nativeFourierModeCount > 0
+      ? input.nativeFourierModeCount
+      : 0;
+  const hasSimulatedFourierSpectrum =
+    !hasSimulated2DGrid && simulatedFourierModeCount > 0 && effectiveHeatmap1D !== null;
 
   const provenanceBadge = hasSimulated2DGrid
     ? "SIMULATED 2D"
-    : effectivePoints1D.length > 0
-      ? "ANALYTIC MODEL + 1D SIM"
-      : "ANALYTIC MODEL";
+    : hasSimulatedFourierSpectrum
+      ? "SIMULATED FEM + KS"
+      : effectivePoints1D.length > 0
+        ? "ANALYTIC MODEL + 1D SIM"
+        : "ANALYTIC MODEL";
 
   const provenanceSummary = hasSimulated2DGrid
     ? `2D simulated dispersion grid (${activeDerivedDataset?.label ?? "derived"})`
-    : effectivePoints1D.length > 0
-      ? `${modelMeta.name} analytic surface with ${effectivePoints1D.length} simulated dispersion modes`
-      : `${modelMeta.name} analytic dispersion model`;
+    : hasSimulatedFourierSpectrum
+      ? `Simulated FEM Fourier spectrum (${simulatedFourierModeCount} modes) with ${modelMeta.name} analytic overlay`
+      : effectivePoints1D.length > 0
+        ? `${modelMeta.name} analytic surface with ${effectivePoints1D.length} simulated dispersion modes`
+        : `${modelMeta.name} analytic dispersion model`;
 
   return {
     uiRegime: input.uiRegime,
@@ -675,6 +692,8 @@ export function resolveDispersionBundle(
     simulated1DHeatmap: effectiveHeatmap1D,
     simulatedModeSlice2D: parsed.modeSlice2D,
     hasSimulated2DGrid,
+    hasSimulatedFourierSpectrum,
+    simulatedFourierModeCount,
     hasSimulatedSpatialMode: parsed.modeSlice2D !== null,
     fMinGHz: surfaceGrid.fMinGHz,
     fMaxGHz: surfaceGrid.fMaxGHz,

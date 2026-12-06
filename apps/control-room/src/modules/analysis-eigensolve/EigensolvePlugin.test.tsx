@@ -433,5 +433,40 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(manifestModes[0]!.frequencyGHz).toBeCloseTo(9.8, 5);
     expect(manifestModes[0]!.imaginaryFrequencyGHz).toBeCloseTo(0.098, 6);
     expect(manifestModes[0]!.alphaEff).toBeCloseTo(0.01, 5);
+
+    // Run-scoped eigenmode field_ref routes on quantityId = field_id ("analysis:eigen:...")
+    // and never passes snapshotId (which is reserved for hysteresis snapshots).
+    const eigenItemModes = parseNativeEigenModesPayload(
+      {
+        items: [
+          {
+            item_id: "sample-0000/mode-0000",
+            item_kind: "eigen_mode",
+            label: "Mode 1",
+            frequency_hz: 1.0173e9,
+            field_ref: {
+              field_id: "analysis:eigen:sample-0000:mode-0000",
+              quantity_id: "m",
+              status: "ready",
+            },
+          },
+          {
+            item_id: "sample-0000/mode-0002",
+            item_kind: "eigen_mode",
+            label: "Mode 3",
+            frequency_hz: 1.0915e9,
+            field_ref: null,
+          },
+        ],
+      },
+      { runId: "current", discretization: "fem" },
+    );
+    expect(eigenItemModes).toHaveLength(2);
+    expect(eigenItemModes[0]!.quantityId).toBe("analysis:eigen:sample-0000:mode-0000");
+    expect(eigenItemModes[0]!.snapshotId).toBeUndefined();
+    expect(eigenItemModes[0]!.hasSpatialVector).toBe(true);
+    expect(eigenItemModes[1]!.quantityId).toBeUndefined();
+    expect(eigenItemModes[1]!.snapshotId).toBeUndefined();
+    expect(eigenItemModes[1]!.hasSpatialVector).toBe(false);
   });
 });

@@ -15,15 +15,12 @@ import { EIGENSOLVE_RIGHT_TOOL_PANELS } from "./components/EigensolveRightToolPa
 import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
 import { OverlapMatrixCard } from "./components/OverlapMatrixCard";
 import { SignedStiffnessCard } from "./components/SignedStiffnessCard";
-import {
-  loadNativeEigenModesForSource,
-  resolveEigensolveBundle,
-} from "./eigensolveModel";
+import { resolveEigensolveBundle } from "./eigensolveModel";
 import {
   eigensolveModuleStore,
-  INITIAL_NATIVE_EIGEN_MODES_STATE,
   useEigensolveSelector,
 } from "./eigensolveStore";
+import { useEigensolveSessionSync } from "./useEigensolveSessionSync";
 
 function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
@@ -51,57 +48,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     }
   }, [activeSource?.id]);
 
-  // Load native eigen_spectrum manifest/items whenever a saved-run or active-study is active
-  // so opening a persisted eigensolve run works even when derivedDatasetRegistry is empty.
-  useEffect(() => {
-    if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
-      eigensolveModuleStore.patchState({ nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE });
-      return;
-    }
-    const pinnedSourceId = activeSource.id;
-    const controller = new AbortController();
-    let alive = true;
-
-    eigensolveModuleStore.patchState({
-      nativeModes: {
-        sourceId: pinnedSourceId,
-        status: "loading",
-        modes: [],
-        error: null,
-      },
-    });
-
-    void loadNativeEigenModesForSource(activeSource, {}, controller.signal)
-      .then((loaded) => {
-        if (!alive || controller.signal.aborted) return;
-        eigensolveModuleStore.patchState({
-          nativeModes: {
-            sourceId: pinnedSourceId,
-            status: "ready",
-            modes: loaded.modes,
-            error: null,
-          },
-        });
-      })
-      .catch((err) => {
-        if (!alive || controller.signal.aborted) return;
-        const message =
-          err instanceof Error ? err.message : "Failed to load eigenmode spectrum manifest.";
-        eigensolveModuleStore.patchState({
-          nativeModes: {
-            sourceId: pinnedSourceId,
-            status: "error",
-            modes: [],
-            error: message,
-          },
-        });
-      });
-
-    return () => {
-      alive = false;
-      controller.abort();
-    };
-  }, [activeSource]);
+  useEigensolveSessionSync();
 
   const sortBy = useEigensolveSelector((s) => s.sortBy);
   const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);

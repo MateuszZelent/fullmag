@@ -1677,6 +1677,36 @@ fn build_stage_execution(
     ))
 }
 
+fn read_completed_modal_solver_summary(
+    analysis_root: &std::path::Path,
+) -> Option<(bool, Option<u64>, Option<f64>, Option<f64>)> {
+    let generation = fullmag_runner::artifact_generation::capture(analysis_root).ok()?;
+    let (value, _) =
+        crate::router_v2::handlers::analysis::results::read_result_artifact_snapshot_in_generation(
+            analysis_root,
+            "eigen/diagnostics/solver.v1.json",
+            generation.as_ref(),
+        )
+        .ok()
+        .flatten()?;
+    let accepted_mode_count = value.get("accepted_mode_count").and_then(serde_json::Value::as_u64);
+    let block_residuals = value.get("block_residuals");
+    let certified = block_residuals
+        .and_then(|r| r.get("certified"))
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| value.get("complete").and_then(serde_json::Value::as_bool))
+        .unwrap_or(accepted_mode_count.is_some_and(|n| n > 0));
+    let eps_full = block_residuals
+        .and_then(|r| r.get("eps_full"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite());
+    let tolerance = block_residuals
+        .and_then(|r| r.get("certification_tolerance"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite());
+    Some((certified, accepted_mode_count, eps_full, tolerance))
+}
+
 fn associate_completed_modal_manifest_ref(
     stage_execution: &mut crate::types::StageExecutionState,
     modal: &CompletedModalEigenProjection,
@@ -1701,6 +1731,33 @@ fn associate_completed_modal_manifest_ref(
     }) {
         stage.artifact_refs.push(MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH.to_owned());
     }
+    stage.progress_percent = Some(100.0);
+    if let Some((certified, accepted_mode_count, eps_full, tolerance)) =
+        read_completed_modal_solver_summary(&modal.analysis_root)
+    {
+        stage.converged = certified;
+        if let Some(count) = accepted_mode_count {
+            stage.progress_label = Some(format!("{count} modes"));
+            stage.progress_detail = Some(match eps_full {
+                Some(eps) => format!("{count} certified modes · max residual {eps:.2e}"),
+                None => format!("{count} modes published"),
+            });
+        } else if stage.progress_label.is_none() {
+            stage.progress_label = Some("Completed".to_owned());
+        }
+        if let Some(eps) = eps_full {
+            stage.metric_name = Some("max_residual_l2".to_owned());
+            stage.metric_value = Some(eps);
+        }
+        if let Some(tol) = tolerance {
+            stage.threshold = Some(tol);
+        }
+    } else {
+        stage.converged = true;
+        if stage.progress_label.is_none() {
+            stage.progress_label = Some("Completed".to_owned());
+        }
+    }
     Ok(())
 }
 
@@ -1712,7 +1769,7 @@ fn preserve_verified_modal_manifest_refs(
         stage.kind.as_deref() == Some("eigenmodes")
             && stage.status == crate::types::StageLifecycleState::Completed
     }) {
-        let has_verified_ref = previous.stages.iter().any(|prior| {
+        let prior = previous.stages.iter().find(|prior| {
             prior.stage_id == stage.stage_id
                 && prior.kind.as_deref() == Some("eigenmodes")
                 && prior.status == crate::types::StageLifecycleState::Completed
@@ -1720,12 +1777,29 @@ fn preserve_verified_modal_manifest_refs(
                     reference == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH
                 })
         });
-        if has_verified_ref
-            && !stage.artifact_refs.iter().any(|reference| {
+        if let Some(prior) = prior {
+            if !stage.artifact_refs.iter().any(|reference| {
                 reference == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH
-            })
-        {
-            stage.artifact_refs.push(MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH.to_owned());
+            }) {
+                stage.artifact_refs.push(MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH.to_owned());
+            }
+            stage.converged = prior.converged;
+            stage.progress_percent = prior.progress_percent.or(Some(100.0));
+            if stage.progress_label.is_none() {
+                stage.progress_label = prior.progress_label.clone();
+            }
+            if stage.progress_detail.is_none() {
+                stage.progress_detail = prior.progress_detail.clone();
+            }
+            if stage.metric_name.is_none() {
+                stage.metric_name = prior.metric_name.clone();
+            }
+            if stage.metric_value.is_none() {
+                stage.metric_value = prior.metric_value;
+            }
+            if stage.threshold.is_none() {
+                stage.threshold = prior.threshold;
+            }
         }
     }
 }

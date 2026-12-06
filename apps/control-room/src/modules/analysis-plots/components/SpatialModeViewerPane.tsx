@@ -75,6 +75,7 @@ import {
   type ModeComponentSelector,
   type ModeScalarRepresentation,
 } from "@/shared/domain/analysis/modeDiagnostics";
+import { asDecodedComplexFieldVector } from "@/kernel/api/codecs/fieldVectorCodec";
 import {
   fetchRunScopedMesh,
   fetchRunScopedVectorField,
@@ -283,14 +284,19 @@ function useResolvedSpatialField(
           return;
         }
         if (!ref.runId || !ref.quantityId) return;
+        const isAnalysisComplexField =
+          ref.sourceKind === "eigen-mode" ||
+          ref.quantityId.startsWith("analysis:eigen:") ||
+          ref.quantityId.startsWith("analysis:frequency-response:");
         const fieldResp = await fetchRunScopedVectorField(
           {
             runId: ref.runId,
             quantityId: ref.quantityId,
+            ...(isAnalysisComplexField ? { view: "complex" } : {}),
             folderPath: ref.folderPath,
             projectId: ref.projectId,
             stageId: ref.stageId,
-            snapshotId: ref.snapshotId,
+            snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
             component: ref.component,
             decode: true,
           },
@@ -307,7 +313,7 @@ function useResolvedSpatialField(
                 folderPath: ref.folderPath,
                 projectId: ref.projectId,
                 stageId: ref.stageId,
-                snapshotId: ref.snapshotId,
+                snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
                 decode: true,
               },
               undefined,
@@ -345,12 +351,16 @@ function useResolvedSpatialField(
         if (decoded) {
           const isComplex =
             "dtype" in decoded && (decoded as { dtype?: string }).dtype === "complex128";
-          const resolved = isComplex
-            ? spatialFieldFromDecodedComplex(
-                decoded as unknown as Parameters<typeof spatialFieldFromDecodedComplex>[0],
-                topology,
-                { label: ref.label, frequencyHz: ref.frequencyHz },
-              )
+          const decodedComplex = isComplex
+            ? (decoded as unknown as Parameters<typeof spatialFieldFromDecodedComplex>[0])
+            : isAnalysisComplexField
+              ? asDecodedComplexFieldVector(decoded)
+              : null;
+          const resolved = decodedComplex
+            ? spatialFieldFromDecodedComplex(decodedComplex, topology, {
+                label: ref.label,
+                frequencyHz: ref.frequencyHz,
+              })
             : spatialFieldFromDecodedRealVector(decoded, topology, {
                 label: ref.label,
                 frequencyHz: ref.frequencyHz,
@@ -1296,8 +1306,12 @@ export function SpatialModeViewerPane({
         ) : !primaryResolved.data ? (
           <AnalyzeStateNotice
             compact
-            message="Field reference is active, awaiting spatial sample payload from run data-plane."
-            state="partial"
+            message={
+              primaryRef?.sourceKind === "eigen-mode" && !primaryRef.quantityId
+                ? `Spatial mode field was not saved for ${primaryRef.label} (spectrum-only mode). Select a mode with a saved spatial profile or include its index in study.save("mode", indices=...).`
+                : "Field reference is active, awaiting spatial sample payload from run data-plane."
+            }
+            state={primaryRef?.sourceKind === "eigen-mode" && !primaryRef.quantityId ? "missing" : "partial"}
           />
         ) : mode === "compare-ab" ? (
           <div className="fm-spatial-viewer__compare-grid">

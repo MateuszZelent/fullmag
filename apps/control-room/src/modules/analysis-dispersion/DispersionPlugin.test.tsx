@@ -443,5 +443,27 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     expect(grid.modePeaks[0]!.kCoordRadPerUm).toBeCloseTo(0, 6);
     expect(Math.abs(grid.modePeaks[1]!.kCoordRadPerUm)).toBeCloseTo(20, 6);
     expect(grid.simulated1DPoints.length).toBeGreaterThanOrEqual(2);
+
+    // Bundle provenance uses true eigenmode count (2), not symmetric ±k marker count (3).
+    const emptyReg = createDerivedDatasetRegistry();
+    const fourierBundle = resolveDispersionBundle({
+      activeSource: null,
+      activeDerivedDatasetId: null,
+      registry: emptyReg,
+      material: { ...DEFAULT_DISPERSION_MATERIAL, ...cofebSp4!.patch },
+      uiRegime: "dipolar_de_bv",
+      analyticOverlayEnabled: true,
+      showPssw: false,
+      f0GHz: null,
+      pathKind: "de_bv_angle",
+      angleDeg: 0,
+      nativeFourierHeatmap: grid.heatmap1D,
+      nativeFourierPoints: grid.simulated1DPoints,
+      nativeFourierModeCount: parsed!.modes.length,
+    });
+    expect(fourierBundle.hasSimulatedFourierSpectrum).toBe(true);
+    expect(fourierBundle.simulatedFourierModeCount).toBe(2);
+    expect(fourierBundle.provenanceBadge).toBe("SIMULATED FEM + KS");
+    expect(fourierBundle.provenanceSummary).toContain("2 modes");
   });
 });

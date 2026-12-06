@@ -118,14 +118,18 @@ async function defaultRunScopedVectorFetcher(
       `Cannot stream spatial vector for mode "${request.modeId}" without runId and quantityId.`,
     );
   }
+  const isAnalysisComplexField =
+    request.quantityId.startsWith("analysis:eigen:") ||
+    request.quantityId.startsWith("analysis:frequency-response:");
   const response = await fetchRunScopedVectorField(
     {
       runId: request.runId,
       quantityId: request.quantityId,
+      ...(isAnalysisComplexField ? { view: "complex" } : {}),
       ...(request.folderPath ? { folderPath: request.folderPath } : {}),
       ...(request.projectId ? { projectId: request.projectId } : {}),
       ...(request.stageId ? { stageId: request.stageId } : {}),
-      ...(request.snapshotId ? { snapshotId: request.snapshotId } : {}),
+      ...(!isAnalysisComplexField && request.snapshotId ? { snapshotId: request.snapshotId } : {}),
       decode: true,
     },
     clientOptions,
