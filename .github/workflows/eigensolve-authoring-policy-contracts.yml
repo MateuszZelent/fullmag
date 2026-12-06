@@ -1,6 +1,7 @@
 name: eigensolve-authoring-policy-contracts
 
 on:
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read

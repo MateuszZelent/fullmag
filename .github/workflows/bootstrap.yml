@@ -696,6 +696,18 @@ jobs:
     if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'native-receipt')) }}
     uses: ./.github/workflows/eigensolve-native-receipt-contracts.yml
 
+  eigensolve-api-source-contracts:
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
+    uses: ./.github/workflows/eigensolve-api-source-contracts.yml
+
+  eigensolve-authoring-policy-contracts:
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
+    uses: ./.github/workflows/eigensolve-authoring-policy-contracts.yml
+
+  eigensolve-spectrum-scope-contracts:
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
+    uses: ./.github/workflows/eigensolve-spectrum-scope-contracts.yml
+
   automatic-results:
     if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'full') }}
     runs-on: ubuntu-latest
@@ -734,6 +746,9 @@ jobs:
       - fem-floquet-count-slepc-contract
       - runner-retention-contracts
       - native-receipt-contracts
+      - eigensolve-api-source-contracts
+      - eigensolve-authoring-policy-contracts
+      - eigensolve-spectrum-scope-contracts
     steps:
       - name: Require successful execution of every extended bootstrap profile
         env:

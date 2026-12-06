@@ -74,6 +74,9 @@ class GatePlanTests(unittest.TestCase):
             ".github/workflows/bootstrap.yml",
             ".github/workflows/fem-positive-mass-contract.yml",
             ".github/workflows/eigensolve-native-receipt-contracts.yml",
+            ".github/workflows/eigensolve-api-source-contracts.yml",
+            ".github/workflows/eigensolve-authoring-policy-contracts.yml",
+            ".github/workflows/eigensolve-spectrum-scope-contracts.yml",
         ):
             with self.subTest(path=path):
                 self.assertTrue(ci_required.bootstrap_qualification_required([path]))

@@ -1,5 +1,6 @@
 name: eigensolve-spectrum-scope-contracts
 on:
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
