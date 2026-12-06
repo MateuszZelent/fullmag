@@ -2960,9 +2960,27 @@ void initialize_native_count_fixture(FloquetContourSharedDomainFixture &fixture)
     if (!solved) {
         std::fprintf(stderr, "FAIL: native static Poisson solve: %s\n", error.c_str());
     }
-    check(solved && static_h_demag.size() == 3u * node_count &&
-              std::isfinite(static_demag_energy_j) && static_demag_energy_j > 0.0,
-          "native static Poisson owner returns nonzero H_demag and positive energy");
+    const auto max_abs_field = [](const std::vector<double> &field) {
+        double largest = 0.0;
+        for (const double value : field) {
+            check(std::isfinite(value), "native static H_demag contains only finite values");
+            largest = std::max(largest, std::abs(value));
+        }
+        return largest;
+    };
+    check(solved && static_h_demag.size() == 3u * node_count,
+          "native static Poisson owner returns the full-node field");
+    // All four exterior vertices of the magnetic tetrahedron belong to one
+    // scalar class. Every test potential thus has the same constant trace on
+    // its boundary, and uniform M has zero reduced source by the divergence
+    // theorem. Interior subdivision cannot change this identity.
+    constexpr double field_zero_tolerance = 1.0e-12 * saturation_a_per_m;
+    constexpr double energy_zero_tolerance =
+        1.0e-12 * mu0_t_m_a * saturation_a_per_m * saturation_a_per_m;
+    check(max_abs_field(static_h_demag) <= field_zero_tolerance &&
+              std::isfinite(static_demag_energy_j) &&
+              std::abs(static_demag_energy_j) <= energy_zero_tolerance,
+          "uniform magnetization in the periodic count fixture has zero static field and energy");
     auto *potential_grid =
         static_cast<mfem::GridFunction *>(context.poisson_demag.gf_potential);
     check(potential_grid != nullptr,
@@ -2998,8 +3016,30 @@ void initialize_native_count_fixture(FloquetContourSharedDomainFixture &fixture)
               "native static phi0 contains only finite nodal values");
         max_abs_phi0 = std::max(max_abs_phi0, std::abs(fixture.phi0[node]));
     }
-    check(max_abs_phi0 > 0.0,
-          "native static Poisson fixture must not substitute a zero-potential assumption");
+    // The fixture uses a one-metre reference tetrahedron.
+    check(max_abs_phi0 <= field_zero_tolerance,
+          "uniform magnetization has zero static potential in the ungauged Robin solve");
+
+    // Positive control on the same operator: reverse one interior unit spin.
+    // The source is then nonzero. Record only the preceding uniform
+    // equilibrium in the modal payload, never this intentionally perturbed state.
+    constexpr std::size_t interior_node = 4;
+    check(interior_node < magnetic_node_count,
+          "native count fixture has an interior node for the Poisson control");
+    unit_magnetization[3u * interior_node + 2u] = -1.0;
+    std::vector<double> control_field;
+    double control_energy_j = 0.0;
+    const bool control_solved = fullmag::fem::context_compute_demag_poisson(
+        context, unit_magnetization, control_field, control_energy_j,
+        false, nullptr, error);
+    if (!control_solved) {
+        std::fprintf(stderr, "FAIL: native static Poisson positive control: %s\n",
+                     error.c_str());
+    }
+    check(control_solved && control_field.size() == 3u * node_count &&
+              max_abs_field(control_field) > field_zero_tolerance &&
+              std::isfinite(control_energy_j) && control_energy_j > energy_zero_tolerance,
+          "the same native static Poisson owner produces a nonzero field and positive energy for a nonuniform source");
     std::fill(fixture.descriptor_alpha.begin(), fixture.descriptor_alpha.end(), 0.0);
     context_destroy_poisson(context);
 
