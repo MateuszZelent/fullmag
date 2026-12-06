@@ -30,6 +30,7 @@ import {
 } from "./api/binaryDecodeScheduler";
 import { ControlRoomApi, ControlRoomApiError } from "./api/ControlRoomApi";
 import {
+  canonicalizeApiDiagnosticPath,
   resolveControlRoomApiBase,
   resolveControlRoomWebSocketUrl,
   sessionEventsWsPath,
@@ -222,7 +223,37 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
 
   const modules = new ModuleRegistry();
   const resources = new ResourceInvalidationController(bus);
+  let previousActiveSessionId = api.getActiveSessionId();
   api.subscribeActiveSessionId((nextSessionId) => {
+    const prevSessionId = previousActiveSessionId;
+    previousActiveSessionId = nextSessionId;
+    // Pinning from implicit `null` (`current`) to the exact session already
+    // loaded (or advertised as `current` during initial page startup, e.g.
+    // after reloading `/session/<id>`) must not discard and double-fetch every
+    // cached session resource. Any real session switch or mismatched target
+    // still invalidates immediately.
+    if (prevSessionId === null && nextSessionId !== null) {
+      const status = sharedResourceRuntimeStore.getSnapshot<LiveStatusResource>(
+        resourceRuntimeKeyForClientScope(
+          SESSION_STATUS_RESOURCE_KEY,
+          api.resourceCacheScope,
+        ),
+      ).data;
+      if (status?.session?.session_id === nextSessionId) {
+        return;
+      }
+      if (!status) {
+        const collection = sharedResourceRuntimeStore.getSnapshot<SessionListResource>(
+          resourceRuntimeKeyForClientScope(SESSIONS_PATH, api.resourceCacheScope),
+        ).data;
+        const currentSession = collection?.sessions.find(
+          (entry) => entry.current && entry.status !== "preview",
+        );
+        if (currentSession?.session_id === nextSessionId) {
+          return;
+        }
+      }
+    }
     const revision = `active-session:${nextSessionId ?? "current"}:${Date.now()}`;
     resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
     resources.invalidatePrefix(SESSION_CURRENT_PATH, revision);
@@ -1153,11 +1184,15 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
           try {
             const resource = await kernel.api.diagnostics.appendSessionErrors(batch, requestOptions);
             if (!active) return;
-            sessionErrorStore.acknowledgeAppend(
+            const acknowledged = sessionErrorStore.acknowledgeAppend(
               errorScopeKey,
               batch.events.map((event) => event.eventId),
               resource,
             );
+            if (!acknowledged) {
+              sessionErrorStore.markSyncFailed(errorScopeKey);
+              return;
+            }
           } catch (error) {
             if (active && error instanceof ControlRoomApiError &&
               error.code === "session_error_history_cleared" && !recoveredClearGenerationConflict) {
@@ -1236,7 +1271,7 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
   useEffect(() => {
     const apiBaseUrl = kernel.api.getBaseUrl();
     const unsubscribeRequests = kernel.diagnostics.subscribeRecords((entry) => {
-      const diagnosticPath = entry.path.split("?", 1)[0];
+      const diagnosticPath = canonicalizeApiDiagnosticPath(entry.path);
       if (diagnosticPath === DIAGNOSTICS_SESSION_ERRORS_PATH) return;
       if (!isRequestDiagnosticFailure(entry)) return;
       if ((entry.sessionScopeKey ?? null) !== (kernel.commands.getSessionScopeKey() ?? null)) return;
@@ -1278,6 +1313,9 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
     const unsubscribeResourceFailures = kernel.bus.on(
       "resource:load-failed",
       (payload) => {
+        if (canonicalizeApiDiagnosticPath(payload.resourceKey) === DIAGNOSTICS_SESSION_ERRORS_PATH) {
+          return;
+        }
         const activeScopeKey = kernel.commands.getSessionScopeKey() ?? null;
         const originScopeKey = sessionScopeKeyFromResourceKey(payload.resourceKey) ?? activeScopeKey;
         if (originScopeKey !== activeScopeKey) return;

@@ -268,4 +268,79 @@ describe("analysis preference hydration", () => {
       dom.restore();
     }
   });
+
+  it("inherits display preferences (but never selectedDatasetRef) from the base key when a scoped key is empty", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const values = new Map<string, string>();
+    values.set(
+      ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY,
+      serializeAnalysisViewPreferences({
+        activeSurface: "dispersion",
+        descriptorPreferences: {},
+        schemaVersion: 2,
+        selectedDatasetRef: "dataset://legacy/should-not-leak",
+      })!,
+    );
+    Object.defineProperty(globalThis.window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => values.set(key, value),
+      },
+    });
+
+    const listeners = new Set<() => void>();
+    let activeSession = "legacy-fallback-session-a";
+    const kernel = {
+      api: {
+        getBaseUrl: () => "https://legacy-fallback.example/backend",
+        getActiveSessionId: () => activeSession,
+        subscribeActiveSessionId: (listener: () => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      },
+    } as unknown as KernelApi;
+
+    function SurfaceAndDatasetProbe() {
+      const prefs = useAnalysisViewPreferencesHydration();
+      useEffect(() => {
+        mountedPreferences = prefs;
+      }, [prefs]);
+      return (
+        <span>{`${prefs.preferences.activeSurface}|${prefs.preferences.selectedDatasetRef ?? "none"}`}</span>
+      );
+    }
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () =>
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <SurfaceAndDatasetProbe />
+          </KernelContext.Provider>,
+        ),
+      );
+      expect(container.textContent).toBe("dispersion|none");
+
+      // Session-scoped mutation stays isolated to session A and never writes to the base key.
+      await act(async () => {
+        mountedPreferences?.setActiveSurface("resonance-fmr");
+        mountedPreferences?.setSelectedDatasetRef("dataset://session-a/run-2");
+      });
+      expect(container.textContent).toBe("resonance-fmr|dataset://session-a/run-2");
+
+      // Session B sees the base display preference ("dispersion") and never session A's dataset or surface.
+      await act(async () => {
+        activeSession = "legacy-fallback-session-b";
+        listeners.forEach((listener) => listener());
+      });
+      expect(container.textContent).toBe("dispersion|none");
+    } finally {
+      mountedPreferences = null;
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
 });

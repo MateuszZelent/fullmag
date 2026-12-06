@@ -2348,9 +2348,16 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
     });
   });
 
-  await page.route("**/v2/sessions/current/**", async (route) => {
+  const fixtureSessionPrefix = `/v2/sessions/${encodeURIComponent(FIXTURE_SESSION_ID)}`;
+  const handleSessionFixtureRoute = async (route) => {
     const request = route.request();
     const url = new URL(request.url());
+    if (
+      url.pathname === fixtureSessionPrefix ||
+      url.pathname.startsWith(`${fixtureSessionPrefix}/`)
+    ) {
+      url.pathname = `/v2/sessions/current${url.pathname.slice(fixtureSessionPrefix.length)}`;
+    }
     const cors = {
       "access-control-expose-headers": "x-api-contract-version",
       "access-control-allow-origin": "*",
@@ -2713,7 +2720,9 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
       return;
     }
     await fulfillMissingFixtureResource(route, cors);
-  });
+  };
+  await page.route("**/v2/sessions/current/**", handleSessionFixtureRoute);
+  await page.route(`**${fixtureSessionPrefix}/**`, handleSessionFixtureRoute);
   return referenceImportState;
 }
 

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ControlRoomApi } from "../api/ControlRoomApi";
 import {
+  canonicalizeApiDiagnosticPath,
   canonicalizeSessionResourcePath,
   joinControlRoomApiUrl,
   normalizeControlRoomApiBase,
@@ -46,6 +47,14 @@ describe("path-prefix-safe URL & session path helpers", () => {
     expect(canonicalizeSessionResourcePath("/v2/sessions/previews/preview-1")).toBe(
       "/v2/sessions/previews/preview-1",
     );
+    expect(
+      canonicalizeApiDiagnosticPath(
+        "/@mateuszz/fullmag/backend_1/v2/sessions/sess-42/diagnostics/session-errors?retry=1",
+      ),
+    ).toBe("/v2/sessions/current/diagnostics/session-errors");
+    expect(
+      canonicalizeApiDiagnosticPath("/v2/sessions/sess-42/diagnostics/performance"),
+    ).toBe("/v2/sessions/current/diagnostics/performance");
   });
 });
 

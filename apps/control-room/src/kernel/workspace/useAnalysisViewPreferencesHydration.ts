@@ -67,13 +67,29 @@ function getScopeStore(scopeKey: string): ScopeStore {
 function hydrateScope(store: ScopeStore): void {
   if (store.hydrated || typeof window === "undefined") return;
   store.hydrated = true;
-  const raw = storage()?.getItem(store.storageKey) ?? null;
-  const parsed = parseStoredAnalysisViewPreferences(raw);
+  const local = storage();
+  const scopedRaw = local?.getItem(store.storageKey) ?? null;
+  if (scopedRaw !== null) {
+    const parsed = parseStoredAnalysisViewPreferences(scopedRaw);
+    store.snapshot = {
+      isHydrated: true,
+      preferences: store.persistSelectedDatasetRef
+        ? parsed
+        : { ...parsed, selectedDatasetRef: null },
+    };
+    return;
+  }
+  // When a session-scoped key has no stored entry yet, inherit display-only
+  // defaults (activeSurface / subviews / display units) from the legacy base
+  // key if present, while NEVER inheriting session-specific selectedDatasetRef.
+  const legacyRaw =
+    store.storageKey !== ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY
+      ? (local?.getItem(ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY) ?? null)
+      : null;
+  const parsed = parseStoredAnalysisViewPreferences(legacyRaw);
   store.snapshot = {
     isHydrated: true,
-    preferences: store.persistSelectedDatasetRef
-      ? parsed
-      : { ...parsed, selectedDatasetRef: null },
+    preferences: { ...parsed, selectedDatasetRef: null },
   };
 }
 

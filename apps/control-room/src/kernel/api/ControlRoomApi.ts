@@ -16,6 +16,7 @@ import { artifactFieldResponseIdentityError } from "./artifactFieldResponseIdent
 import { objectMeshPolicyWireRequest } from "./objectMeshPolicyWire";
 import { API_INSTANCE_HEADER, isApiInstanceId, resolveApiInstancePin } from "./apiInstancePin";
 import {
+  canonicalizeApiDiagnosticPath,
   normalizeControlRoomApiBase,
   resolveControlRoomApiBase,
   resolveLocalWindowBridgeCapability,
@@ -6222,7 +6223,8 @@ export class ControlRoomApi {
         });
         const deferred = this.requestDiagnostics &&
           !contractVersionError && !transportUnavailable &&
-          method === "GET" && path === DIAGNOSTICS_RUN_PERFORMANCE_PATH &&
+          method === "GET" &&
+          canonicalizeApiDiagnosticPath(path) === DIAGNOSTICS_RUN_PERFORMANCE_PATH &&
           response.status === 409 &&
           await hasApiErrorCode(response, PERFORMANCE_OBSERVATION_BUSY_CODE);
         this.requireApiInstanceCurrent();

@@ -1475,6 +1475,27 @@ pub(crate) fn restore_pending_retirement_fence_on_startup(
     let Some(archive_root) = state.submit_store_root.as_deref() else {
         return Ok(None);
     };
+    if !archive_root.is_absolute() {
+        bail!(
+            "retirement store root '{}' must be absolute",
+            archive_root.display()
+        );
+    }
+    match fs::symlink_metadata(archive_root) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            bail!(
+                "retirement store root '{}' is not a regular directory",
+                archive_root.display()
+            );
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("inspect retirement store root '{}'", archive_root.display())
+            });
+        }
+    }
     let archive_dir = fullmag_session::repository_path::checked_path(archive_root, ARCHIVE_ROOT)?;
     match fs::symlink_metadata(&archive_dir) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -2512,6 +2533,51 @@ mod tests {
             .expect_err("non-UTF-8 Unix pending retirement sidecar filename must fail closed");
         assert!(
             err.to_string().contains("not valid UTF-8"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn startup_retirement_fence_restore_allows_nonexistent_fresh_store_root() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let nonexistent_store_root = tempdir.path().join("fresh-state-root").join("store");
+        assert!(!nonexistent_store_root.exists());
+
+        let mut state = crate::router_v2::tests::test_app_state();
+        Arc::get_mut(&mut state)
+            .expect("unique test state")
+            .submit_store_root = Some(nonexistent_store_root);
+
+        let restored = restore_pending_retirement_fence_on_startup(&state)
+            .expect("fresh nonexistent store root must not fail startup");
+        assert_eq!(restored, None);
+
+        let (diagnostic_only, reason) = crate::initialize_startup_admission_fences(&state);
+        assert!(
+            !diagnostic_only,
+            "fresh nonexistent store root must not force runtime-diagnostic-only mode"
+        );
+        assert_eq!(reason, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_retirement_fence_restore_rejects_symlinked_store_root() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let real_dir = tempdir.path().join("real-store");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_root = tempdir.path().join("linked-store");
+        std::os::unix::fs::symlink(&real_dir, &link_root).unwrap();
+
+        let mut state = crate::router_v2::tests::test_app_state();
+        Arc::get_mut(&mut state)
+            .expect("unique test state")
+            .submit_store_root = Some(link_root);
+
+        let err = restore_pending_retirement_fence_on_startup(&state)
+            .expect_err("symlinked store root must fail closed");
+        assert!(
+            err.to_string().contains("is not a regular directory"),
             "unexpected error: {err:#}"
         );
     }

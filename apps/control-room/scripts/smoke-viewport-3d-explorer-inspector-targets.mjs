@@ -660,7 +660,16 @@ async function verifyAirboxIndependentVisualization(browser, url) {
   }
 }
 
+function normalizeTargetSmokeSessionPath(pathname, sessionId) {
+  const prefix = `/v2/sessions/${encodeURIComponent(sessionId)}`;
+  if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
+    return `/v2/sessions/current${pathname.slice(prefix.length)}`;
+  }
+  return pathname;
+}
+
 async function installAirboxIndependentFixtureResources(page, fixture) {
+  const sessionId = fixture.status.session.session_id;
   await page.route("**/v2/platform/health", (route) =>
     fulfillJson(route, { active_session: true, status: "ok" }),
   );
@@ -675,25 +684,28 @@ async function installAirboxIndependentFixtureResources(page, fixture) {
       schema_version: "dsl_schema.v1",
     }),
   );
-  await page.route("**/v2/sessions/current/data/quantities", (route) =>
-    fulfillJson(route, quantityCatalogFixture()),
-  );
-  await page.route("**/v2/sessions/current/meshing/builds/current", (route) =>
-    fulfillJson(route, fixture.meshBuild),
-  );
-  await page.route("**/v2/sessions/current/meshing/builds/latest-successful", (route) =>
-    fulfillJson(route, {
-      geometry_realization_revision: 1,
-      revision: 1,
-      source_scene_revision: 1,
-    }),
-  );
-  await page.route("**/v2/sessions/current/simulation/preparation", (route) =>
-    fulfillJson(route, fixture.preparation),
-  );
-  await page.route("**/v2/sessions/current/model/geometry/validation", (route) =>
-    fulfillJson(route, { diagnostics: [], dirty: false, scene_revision: 1, status: "ready" }),
-  );
+  for (const [suffix, handler] of [
+    ["/data/quantities", (route) => fulfillJson(route, quantityCatalogFixture())],
+    ["/meshing/builds/current", (route) => fulfillJson(route, fixture.meshBuild)],
+    [
+      "/meshing/builds/latest-successful",
+      (route) =>
+        fulfillJson(route, {
+          geometry_realization_revision: 1,
+          revision: 1,
+          source_scene_revision: 1,
+        }),
+    ],
+    ["/simulation/preparation", (route) => fulfillJson(route, fixture.preparation)],
+    [
+      "/model/geometry/validation",
+      (route) =>
+        fulfillJson(route, { diagnostics: [], dirty: false, scene_revision: 1, status: "ready" }),
+    ],
+  ]) {
+    await page.route(`**/v2/sessions/current${suffix}`, handler);
+    await page.route(`**/v2/sessions/${encodeURIComponent(sessionId)}${suffix}`, handler);
+  }
 }
 
 async function installFixtureConfig(page) {
@@ -726,10 +738,11 @@ async function installFixtureApi(page, fixture) {
       ],
     });
   });
-  await page.route("**/v2/sessions/current/**", async (route) => {
+  const sessionId = fixture.status.session.session_id;
+  const handleSessionRoute = async (route) => {
     const request = route.request();
     const requestUrl = new URL(request.url());
-    const path = requestUrl.pathname;
+    const path = normalizeTargetSmokeSessionPath(requestUrl.pathname, sessionId);
     fixture.requests.push(`${request.method()} ${path}${requestUrl.search}`);
     if (request.method() === "OPTIONS") return fulfillEmpty(route, 204);
     if (path === "/v2/sessions/current/visualization/state" && request.method() === "PATCH") {
@@ -893,7 +906,9 @@ async function installFixtureApi(page, fixture) {
     if (path === "/v2/sessions/current/data/quantities") return fulfillJson(route, quantityCatalogFixture());
     if (path === "/v2/sessions/current/data/fields") return fulfillJson(route, fieldCatalogFixture());
     return fulfillEmpty(route, 204);
-  });
+  };
+  await page.route("**/v2/sessions/current/**", handleSessionRoute);
+  await page.route(`**/v2/sessions/${encodeURIComponent(sessionId)}/**`, handleSessionRoute);
 }
 
 async function selectVisualizationNode(page, objectId, regionId) {

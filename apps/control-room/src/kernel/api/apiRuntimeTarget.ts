@@ -91,6 +91,13 @@ export function canonicalizeSessionResourcePath(path: string): string {
   return `${SESSION_CURRENT_PREFIX}${match[3]}`;
 }
 
+export function canonicalizeApiDiagnosticPath(rawPath: string): string {
+  const withoutQuery = rawPath.split("?", 1)[0] ?? rawPath;
+  const v2Index = withoutQuery.indexOf("/v2/");
+  const apiPath = v2Index >= 0 ? withoutQuery.slice(v2Index) : withoutQuery;
+  return canonicalizeSessionResourcePath(apiPath);
+}
+
 export function sessionEventsWsPath(sessionId?: string | null): string {
   return rewriteSessionScopedApiPath("/v2/sessions/current/events/ws", sessionId);
 }
