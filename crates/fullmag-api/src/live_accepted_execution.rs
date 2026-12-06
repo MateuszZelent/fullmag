@@ -3894,7 +3894,7 @@ fn accepted_gpu_scope_error(step_id: &str) -> ApiError {
     ApiError::unprocessable_with_code(
         "accepted_gpu_scope_unsupported",
         format!(
-            "accepted GPU execution for study step `{step_id}` requires TimeEvolution, LLG-overdamped Relaxation, explicit FEM ProjectedGradientBb, or explicit FDM ProjectedGradientBb lowered to the qualified native CUDA multilayer scope",
+            "accepted GPU execution for study step `{step_id}` requires TimeEvolution, LLG-overdamped Relaxation, explicit FEM ProjectedGradientBb, strict FP64 FEM Eigenmodes, or explicit FDM ProjectedGradientBb lowered to the qualified native CUDA multilayer scope",
         ),
     )
 }
@@ -3942,6 +3942,12 @@ fn bounded_gpu_scope(problem: &fullmag_ir::ProblemIR) -> bool {
             problem.backend_policy.requested_backend,
             fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
         ),
+        fullmag_ir::StudyIR::Eigenmodes { .. } => {
+            problem.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && problem.backend_policy.execution_precision
+                    == fullmag_ir::ExecutionPrecision::Double
+                && problem.validation_profile.execution_mode == fullmag_ir::ExecutionMode::Strict
+        }
         _ => false,
     }
 }
