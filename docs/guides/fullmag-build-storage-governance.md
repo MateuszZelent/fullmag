@@ -428,6 +428,39 @@ albo `blocked`, z przyczyną i konkretnym następnym krokiem. Jawne polecenie
 zachowania worktree jest wyjątkiem i musi być zapisane. Nie przedstawiaj
 samej gotowości kodu ani PR jako ukończenia pełnego cyklu.
 
+### Wieloagentowa izolacja (Antigravity + Codex) i higiena dysku
+
+Przy równoległej pracy wielu wątków **Antigravity** oraz **Codex** każdy wątek
+utrzymuje własne worktree `<project-root>/worktrees/<task-id>`, własną gałąź
+oraz niezależną grupę Docker Compose `fullmag-worktree-<worktree_id>` z własnym
+portem loopback. Główny checkout `<project-root>/fullmag` pozostaje referencyjnym
+`master` i nie jest współdzielonym miejscem równoległych edycji.
+
+Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
+
+1. `scripts/fullmag_storage.py finish --state completed --cleanup-ephemera`
+   (domyślne w `just worktree-finish ... completed`) po udanym wycofaniu prywatnych
+   wolumenów Dockera i nieużywanych tagów obrazów `fullmag/fullmag-worktree-<worktree_id>-*`
+   usuwa również efemeryczne katalogi hostowe przypisane wyłącznie do tego
+   `<worktree_id>`: `storage/builds/<id>`, `storage/runtimes/<id>`,
+   `storage/runs/<id>`, `storage/tmp/<id>` oraz `apps/control-room/.next*`.
+   Dane użytkownika (`storage/user-data`, `storage/results`), ustawienia,
+   indeksy oraz współdzielone wolumeny `fullmag-shared-*` pozostają chronione.
+   Tę samą procedurę można wywołać osobno (także z `--dry-run`) przez
+   `just worktree-cleanup-ephemera` np. przy anulowaniu eksperymentu.
+2. `scripts/docker_cache_retirement.py` klasyfikuje jawne montowania WSL2 UNC
+   (`\\wsl.localhost\<distro>\<path>` oraz `\\wsl$\<distro>\<path>`) z obcych
+   dystrybucji użytkownika (np. `Ubuntu2`) poprzez normalizację do ścieżki POSIX
+   i weryfikację kolizji względem `mountpoint` wolumenów Fullmaga. Dzięki temu
+   niezależne usługi użytkownika na Docker Desktop nie blokują fałszywie zamknięcia
+   worktree Fullmaga, natomiast dystrybucje wewnętrzne Dockera (`docker-desktop`,
+   `docker-desktop-data`), nieznane udziały sieciowe UNC oraz ścieżki z traversal
+   (`..`) pozostają w twardym trybie *fail-closed*.
+3. `scripts/fullmag_storage.py inventory` oraz raport cleanupu zwracają sekcję
+   `disk` z wolnym miejscem (`free_gib`, `used_percent`, `low_disk_warning` przy
+   `< 20 GiB` wolnego miejsca lub `>= 90%` zajętości). Przy aktywnym ostrzeżeniu
+   agent zgłasza niski zapas dysku przed rozpoczęciem ciężkich buildów.
+
 ### Zakończenie źródłowego worktree bez historycznego Compose
 
 Stary, scalony worktree może nie zawierać `compose.toolchain.yaml`. Aktualny
