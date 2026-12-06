@@ -1,0 +1,20 @@
+@layer fm-tokens, fm-base, fm-primitives, fm-components, fm-modules, tl-overrides;
+
+@import "./control-room/fonts.css" layer(fm-tokens);
+@import "./control-room/tokens.css" layer(fm-tokens);
+@import "./control-room/theme.css" layer(fm-tokens);
+
+@import "./control-room/base.css" layer(fm-base);
+@import "./control-room/layout.css" layer(fm-base);
+@import "./control-room/slots.css" layer(fm-base);
+
+@import "./control-room/primitives.css" layer(fm-primitives);
+@import "./control-room/header.css" layer(fm-components);
+@import "./control-room/ribbon.css" layer(fm-components);
+@import "./control-room/explorer.css" layer(fm-components);
+@import "./control-room/inspector.css" layer(fm-components);
+
+@import "./control-room/status-bar.css" layer(fm-modules);
+@import "./control-room/footer.css" layer(fm-modules);
+
+@import "./testlab.css" layer(tl-overrides);

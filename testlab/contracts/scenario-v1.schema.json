@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://testlab.internal/contracts/scenario-v1.schema.json",
+  "title": "TestLab Scenario Manifest v1 (testlab/v1)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "scenario_id",
+    "title",
+    "mode",
+    "entrypoint",
+    "target",
+    "profile",
+    "timeout_s",
+    "inputs",
+    "steps",
+    "assertions"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "testlab/v1"
+    },
+    "scenario_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 160
+    },
+    "goal": {
+      "type": "string",
+      "maxLength": 2000
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["solver_headless", "ui"]
+    },
+    "ui_scope": {
+      "type": "string",
+      "enum": ["interface_only", "interface_and_solver"]
+    },
+    "entrypoint": {
+      "type": "string",
+      "enum": ["scenario.py", "scenario.spec.ts"]
+    },
+    "target": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "profile": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "timeout_s": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "sha256"],
+        "additionalProperties": false,
+        "properties": {
+          "input_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "path": { "type": "string", "minLength": 1, "maxLength": 260 },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "source": { "type": "string", "enum": ["fixture", "artifact_store"] },
+          "description": { "type": "string", "maxLength": 500 }
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["step_id", "action"],
+        "additionalProperties": false,
+        "properties": {
+          "step_id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
+          "action": { "type": "string", "minLength": 1, "maxLength": 1000 }
+        }
+      }
+    },
+    "assertions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["assertion_id", "step_id", "kind", "locator", "expected"],
+            "additionalProperties": false,
+            "properties": {
+              "assertion_id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
+              "step_id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "ui.visible" },
+              "locator": { "$ref": "#/$defs/uiLocator" },
+              "expected": { "type": "boolean" },
+              "description": { "type": "string", "maxLength": 500 }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["assertion_id", "step_id", "kind", "locator", "expected"],
+            "additionalProperties": false,
+            "properties": {
+              "assertion_id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
+              "step_id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "ui.text" },
+              "locator": { "$ref": "#/$defs/uiLocator" },
+              "expected": { "type": "string", "minLength": 1 },
+              "description": { "type": "string", "maxLength": 500 }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["assertion_id", "step_id", "kind", "locator", "expected"],
+            "additionalProperties": false,
+            "properties": {
+              "assertion_id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
+              "step_id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "ui.value" },
+              "locator": { "$ref": "#/$defs/uiLocator" },
+              "expected": { "type": ["string", "number"] },
+              "description": { "type": "string", "maxLength": 500 }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["assertion_id", "step_id", "kind"],
+            "additionalProperties": false,
+            "properties": {
+              "assertion_id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
+              "step_id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "solver.completed" },
+              "expected_profile": { "type": "string", "minLength": 1 },
+              "description": { "type": "string", "maxLength": 500 }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "assertion_id",
+              "step_id",
+              "kind",
+              "actual",
+              "reference",
+              "unit",
+              "atol",
+              "rtol"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "assertion_id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
+              "step_id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "numeric.close" },
+              "actual": {
+                "type": "object",
+                "required": ["artifact", "field"],
+                "additionalProperties": false,
+                "properties": {
+                  "artifact": { "type": "string", "minLength": 1 },
+                  "field": { "type": "string", "minLength": 1 }
+                }
+              },
+              "reference": {
+                "type": "object",
+                "required": ["field"],
+                "additionalProperties": false,
+                "properties": {
+                  "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+                  "field": { "type": "string", "minLength": 1 },
+                  "source": { "type": "string", "maxLength": 240 }
+                }
+              },
+              "unit": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "atol": { "type": "number", "minimum": 0 },
+              "rtol": { "type": "number", "minimum": 0 },
+              "description": { "type": "string", "maxLength": 500 }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "mode": { "const": "ui" } } },
+      "then": {
+        "required": ["ui_scope"],
+        "properties": {
+          "entrypoint": { "const": "scenario.spec.ts" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "mode": { "const": "solver_headless" } } },
+      "then": {
+        "not": { "required": ["ui_scope"] },
+        "properties": {
+          "entrypoint": { "const": "scenario.py" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "uiLocator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["test_id"],
+          "additionalProperties": false,
+          "properties": {
+            "test_id": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["role"],
+          "additionalProperties": false,
+          "properties": {
+            "role": { "type": "string", "minLength": 1 },
+            "name": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    }
+  }
+}

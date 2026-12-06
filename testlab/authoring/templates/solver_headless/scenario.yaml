@@ -1,0 +1,30 @@
+schema_version: testlab/v1
+scenario_id: solver-template
+title: Szablon formatu solvera bez UI
+goal: Neutralny szablon uruchomienia skryptu solvera i porownania wyniku liczbowego ze wzorcem.
+mode: solver_headless
+entrypoint: scenario.py
+target: solver-runtime-cpu
+profile: solver-cpu-default
+timeout_s: 120
+inputs: []
+steps:
+  - step_id: s1
+    action: Uruchom neutralny skrypt obliczeniowy przez zarejestrowany adapter i zapisz wynik.
+assertions:
+  - assertion_id: a1
+    step_id: s1
+    kind: solver.completed
+    expected_profile: solver-cpu-default
+  - assertion_id: a2
+    step_id: s1
+    kind: numeric.close
+    actual:
+      artifact: result_summary.json
+      field: scalar_value
+    reference:
+      field: scalar_value
+      source: neutral-reference-v1
+    unit: "1"
+    atol: 1e-6
+    rtol: 1e-4

@@ -1,0 +1,68 @@
+# syntax=docker/dockerfile:1.7
+
+FROM node:24-slim AS builder
+WORKDIR /app
+
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+
+COPY package.json package-lock.json tsconfig.base.json ./
+COPY contracts/package.json ./contracts/
+COPY authoring/cli/package.json ./authoring/cli/
+COPY portal/orchestration/package.json ./portal/orchestration/
+COPY portal/verification/package.json ./portal/verification/
+COPY portal/api/package.json ./portal/api/
+COPY portal/web/package.json ./portal/web/
+COPY workers/common/package.json ./workers/common/
+COPY workers/playwright/package.json ./workers/playwright/
+COPY workers/solver/package.json ./workers/solver/
+COPY workers/ui/package.json ./workers/ui/
+
+RUN npm ci --no-audit --no-fund
+
+COPY contracts ./contracts
+COPY portal ./portal
+COPY workers ./workers
+COPY authoring ./authoring
+
+RUN npm run build
+
+FROM builder AS test
+RUN npm run typecheck && npm test
+
+FROM node:24-slim AS runtime
+WORKDIR /app
+
+ENV NODE_ENV=production \
+    TESTLAB_HOST=0.0.0.0 \
+    TESTLAB_PORT=8080 \
+    TESTLAB_DB_PATH=/var/lib/testlab/db/testlab.sqlite \
+    TESTLAB_ARTIFACTS_DIR=/var/lib/testlab/artifacts \
+    TESTLAB_WEB_DIST_DIR=/app/portal/web/dist
+
+RUN mkdir -p /var/lib/testlab/db /var/lib/testlab/artifacts \
+    && chown -R node:node /var/lib/testlab
+
+COPY --from=builder /app/package.json ./package.json
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/contracts/package.json ./contracts/package.json
+COPY --from=builder /app/contracts/scenario-v1.schema.json ./contracts/scenario-v1.schema.json
+COPY --from=builder /app/contracts/dist ./contracts/dist
+COPY --from=builder /app/portal/verification/package.json ./portal/verification/package.json
+COPY --from=builder /app/portal/verification/dist ./portal/verification/dist
+COPY --from=builder /app/portal/orchestration/package.json ./portal/orchestration/package.json
+COPY --from=builder /app/portal/orchestration/dist ./portal/orchestration/dist
+COPY --from=builder /app/workers/common/package.json ./workers/common/package.json
+COPY --from=builder /app/workers/common/dist ./workers/common/dist
+COPY --from=builder /app/portal/api/package.json ./portal/api/package.json
+COPY --from=builder /app/portal/api/dist ./portal/api/dist
+COPY --from=builder /app/authoring/cli/package.json ./authoring/cli/package.json
+COPY --from=builder /app/authoring/cli/dist ./authoring/cli/dist
+COPY --from=builder /app/portal/web/dist ./portal/web/dist
+
+USER node
+EXPOSE 8080
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
+  CMD node -e "fetch('http://127.0.0.1:8080/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "portal/api/dist/main.js"]
