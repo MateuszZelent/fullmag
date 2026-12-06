@@ -57,8 +57,7 @@ describe("compute performance audit script", () => {
     expect(auditScript).toContain("SESSION_STATUS_RECOMMENDED_FETCHES");
     expect(auditScript).toContain("useSessionStatusSelector");
     expect(auditScript).toContain("checkHeaderSessionStatusSelector");
-    expect(auditScript).toContain("selectHeaderSessionSource");
-    expect(auditScript).toContain("headerSessionSourceEquals");
+    expect(auditScript).toContain("useSessionResourceIdentity");
     expect(auditScript).toContain("checkRuntimeControlSessionStatusSelector");
     expect(auditScript).toContain("checkSimulationStartupOverlaySessionStatusSelector");
     expect(auditScript).toContain("selectSimulationStartupOverlayResourceState");
