@@ -3,6 +3,7 @@
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
 #include "gpu/frequency_domain/modal_augmented_pencil.hpp"
 #include "gpu/frequency_domain/modal_augmented_trace.hpp"
+#include "gpu/frequency_domain/modal_augmented_window.hpp"
 #include "gpu/frequency_domain/modal_cudss_shift.hpp"
 #include <cudss.h>
 #include <iomanip>
@@ -81,6 +82,18 @@ extern "C" PetscErrorCode PetscObjectGetId(PetscObject, PetscObjectId *);
 #include <vector>
 
 namespace fullmag::fem::frequency_domain {
+
+namespace detail {
+namespace {
+std::atomic<bool> g_gpu_modal_test_eps_solve_error_once{false};
+} // namespace
+
+void set_gpu_modal_test_eps_solve_error_once(bool enabled) noexcept
+{
+    g_gpu_modal_test_eps_solve_error_once.store(enabled, std::memory_order_relaxed);
+}
+} // namespace detail
+
 namespace {
 
 using Complex = std::complex<double>;
@@ -115,6 +128,22 @@ bool is_non_hermitian_gpu_problem(
 }
 
 bool destroy_cached_gpu_context_locked() noexcept;
+#if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+gpu::AugmentedModalGpuSession *&cached_cudss_modal_session() noexcept
+{
+    static gpu::AugmentedModalGpuSession *session = nullptr;
+    return session;
+}
+
+void release_cached_cudss_modal_session_locked() noexcept
+{
+    gpu::AugmentedModalGpuSession *session = cached_cudss_modal_session();
+    if (session != nullptr) {
+        delete session;
+        cached_cudss_modal_session() = nullptr;
+    }
+}
+#endif
 #if PETSC_VERSION_LT(3, 13, 0)
 PetscErrorCode set_mat_shell_vec_type_compat(Mat, VecType)
 {
@@ -259,6 +288,51 @@ double inner_linear_tolerance(double certified_residual_tolerance) noexcept
         std::min(
             1.0e-7,
             1.0e-1 * transformed_eigensolver_tolerance(certified_residual_tolerance)));
+}
+
+double poisson_inner_linear_tolerance(double certified_residual_tolerance) noexcept
+{
+    // Tighten the inner Poisson CG solve by 1e-2 relative to the outer FGMRES
+    // tolerance so the matrix-free Schur complement action remains accurate
+    // even for tightly clustered thin-film eigenmodes (R-5).
+    return std::max(
+        1.0e-13,
+        1.0e-2 * inner_linear_tolerance(certified_residual_tolerance));
+}
+
+bool configure_gpu_boomeramg_options(PC pc) noexcept
+{
+    if (pc == nullptr) {
+        return false;
+    }
+    constexpr const char *kPrefix = "fullmag_gpu_boomeramg_";
+    const auto set_opt = [](const char *name, const char *value) noexcept {
+        return PetscOptionsSetValue(nullptr, name, value) == PETSC_SUCCESS;
+    };
+    // Configure GPU-native HYPRE BoomerAMG (R-5): PMIS coarsening, extended+i
+    // interpolation capped at P_max=4, l1-scaled Jacobi smoother on all levels
+    // including the coarse grid (relax type 18 on cycle 3, avoiding host
+    // Gaussian elimination D2H transfers on the coarse level).
+    if (!set_opt("-fullmag_gpu_boomeramg_pc_hypre_boomeramg_coarsen_type", "PMIS") ||
+        !set_opt("-fullmag_gpu_boomeramg_pc_hypre_boomeramg_interp_type", "ext+i") ||
+        !set_opt("-fullmag_gpu_boomeramg_pc_hypre_boomeramg_P_max", "4") ||
+        !set_opt("-fullmag_gpu_boomeramg_pc_hypre_boomeramg_strong_threshold", "0.25") ||
+        !set_opt("-fullmag_gpu_boomeramg_pc_hypre_boomeramg_max_coarse_size", "96") ||
+        !set_opt("-fullmag_gpu_boomeramg_pc_hypre_boomeramg_relax_type_all", "l1scaled-Jacobi") ||
+        !set_opt("-fullmag_gpu_boomeramg_pc_hypre_boomeramg_relax_type_coarse", "l1scaled-Jacobi")) {
+        return false;
+    }
+    const char *prev_prefix = nullptr;
+    if (PCGetOptionsPrefix(pc, &prev_prefix) != PETSC_SUCCESS) {
+        return false;
+    }
+    const std::string saved_prefix = prev_prefix != nullptr ? prev_prefix : "";
+    const bool applied =
+        PCSetOptionsPrefix(pc, kPrefix) == PETSC_SUCCESS &&
+        PCSetFromOptions(pc) == PETSC_SUCCESS;
+    const bool restored =
+        PCSetOptionsPrefix(pc, saved_prefix.empty() ? nullptr : saved_prefix.c_str()) == PETSC_SUCCESS;
+    return applied && restored;
 }
 
 bool &owns_slepc_initialization()
@@ -836,6 +910,9 @@ PetscErrorCode gpu_modal_ksp_convergence_test(
     }
     PetscCall(KSPConvergedDefault(
         ksp, iteration, residual_norm, reason, context->default_context));
+    if (!control->armed || !control->progress_enabled || (iteration & 7) != 0) {
+        PetscFunctionReturn(PETSC_SUCCESS);
+    }
     if (!context->progress_throttle.should_emit()) {
         PetscFunctionReturn(PETSC_SUCCESS);
     }
@@ -1050,10 +1127,11 @@ bool configure_schur_context(
              : context->phi_count == 1
                  ? PCSetType(pc, PCJACOBI) != PETSC_SUCCESS
                  : PCSetType(pc, PCHYPRE) != PETSC_SUCCESS ||
-                     PCHYPRESetType(pc, "boomeramg") != PETSC_SUCCESS) ||
+                     PCHYPRESetType(pc, "boomeramg") != PETSC_SUCCESS ||
+                     !configure_gpu_boomeramg_options(pc)) ||
         KSPSetTolerances(
             context->poisson_ksp,
-            inner_linear_tolerance(problem.residual_tolerance),
+            poisson_inner_linear_tolerance(problem.residual_tolerance),
             1.0e-50,
             PETSC_DEFAULT,
             std::max<PetscInt>(256, static_cast<PetscInt>(problem.max_linear_iterations))) != PETSC_SUCCESS ||
@@ -2445,16 +2523,9 @@ PetscErrorCode scatter_split_input(GpuSplitContext *context, Vec x)
     PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-PetscErrorCode split_schur_matmult(Mat matrix, Vec x, Vec y)
+PetscErrorCode assemble_split_output(GpuSplitContext *context, Vec y)
 {
-    void *raw = nullptr;
     PetscFunctionBeginUser;
-    PetscCall(MatShellGetContext(matrix, &raw));
-    PetscCheck(raw != nullptr, PETSC_COMM_SELF, PETSC_ERR_ARG_NULL, "missing GPU K0 shell context");
-    auto *context = static_cast<GpuSplitContext *>(raw);
-    PetscCall(scatter_split_input(context, x));
-    PetscCall(apply_schur(context->schur, context->q_real, context->y_real));
-    PetscCall(apply_schur(context->schur, context->q_imag, context->y_imag));
     PetscCall(VecSet(y, 0.0));
     PetscCall(VecScatterBegin(
         context->real_scatter, context->y_real, y, INSERT_VALUES, SCATTER_REVERSE));
@@ -2465,6 +2536,20 @@ PetscErrorCode split_schur_matmult(Mat matrix, Vec x, Vec y)
     PetscCall(VecScatterEnd(
         context->imag_scatter, context->y_imag, y, INSERT_VALUES, SCATTER_REVERSE));
     PetscCall(VecScale(y, context->operator_scale));
+    PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode split_schur_matmult(Mat matrix, Vec x, Vec y)
+{
+    void *raw = nullptr;
+    PetscFunctionBeginUser;
+    PetscCall(MatShellGetContext(matrix, &raw));
+    PetscCheck(raw != nullptr, PETSC_COMM_SELF, PETSC_ERR_ARG_NULL, "missing GPU K0 shell context");
+    auto *context = static_cast<GpuSplitContext *>(raw);
+    PetscCall(scatter_split_input(context, x));
+    PetscCall(apply_schur(context->schur, context->q_real, context->y_real));
+    PetscCall(apply_schur(context->schur, context->q_imag, context->y_imag));
+    PetscCall(assemble_split_output(context, y));
     PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -2805,17 +2890,19 @@ bool create_gpu_solver_state(
     const PetscInt maximum_ncv = dimension >= 4
         ? (dimension - 1)
         : dimension;
-    const PetscInt capacity_nev = problem.validation_only_adapter
+    const bool use_lapack_validation =
+        !is_non_hermitian_gpu_problem(problem) && problem.validation_only_adapter;
+    const PetscInt capacity_nev = use_lapack_validation
         ? dimension
         : std::min<PetscInt>(
               maximum_nev,
               std::max(nev, active_window_min_nev_capacity));
-    const PetscInt solver_nev = problem.validation_only_adapter
+    const PetscInt solver_nev = use_lapack_validation
         ? dimension
         : std::min<PetscInt>(nev, maximum_nev);
     state.dimension = dimension;
     state.nev_capacity = capacity_nev;
-    state.ncv_capacity = problem.validation_only_adapter
+    state.ncv_capacity = use_lapack_validation
         ? dimension
         : std::min<PetscInt>(
               maximum_ncv,
@@ -2980,7 +3067,7 @@ bool create_gpu_solver_state(
             (!state.is_non_hermitian && problem.validation_only_adapter)
                 ? STSHIFT
                 : STSINVERT) == PETSC_SUCCESS &&
-        (state.materialized_eigensolver_operator ||
+        (!state.is_non_hermitian ||
          STSetMatMode(state.st, ST_MATMODE_SHELL) == PETSC_SUCCESS) &&
         STSetShift(state.st, target_eigenvalue) == PETSC_SUCCESS &&
         (use_direct_preonly ||
@@ -2988,12 +3075,14 @@ bool create_gpu_solver_state(
         STGetKSP(state.st, &state.st_ksp) == PETSC_SUCCESS &&
         KSPSetType(
             state.st_ksp,
-            use_direct_preonly ? KSPPREONLY : KSPGMRES) == PETSC_SUCCESS &&
+            use_direct_preonly ? KSPPREONLY : KSPFGMRES) == PETSC_SUCCESS &&
         (use_direct_preonly ||
-         (KSPGMRESSetRestart(
-              state.st_ksp, std::min<PetscInt>(dimension, 128)) == PETSC_SUCCESS &&
+         (KSPSetPCSide(state.st_ksp, PC_RIGHT) == PETSC_SUCCESS &&
+          KSPSetNormType(state.st_ksp, KSP_NORM_UNPRECONDITIONED) == PETSC_SUCCESS &&
+          KSPGMRESSetRestart(
+               state.st_ksp, std::min<PetscInt>(dimension, 128)) == PETSC_SUCCESS &&
           KSPGMRESSetCGSRefinementType(
-              state.st_ksp, KSP_GMRES_CGS_REFINE_ALWAYS) == PETSC_SUCCESS)) &&
+               state.st_ksp, KSP_GMRES_CGS_REFINE_ALWAYS) == PETSC_SUCCESS)) &&
         KSPGetPC(state.st_ksp, &state.st_pc) == PETSC_SUCCESS &&
         KSPSetTolerances(
             state.st_ksp,
@@ -3033,7 +3122,8 @@ bool create_gpu_solver_state(
                     PCFactorSetMatSolverType(
                         state.st_pc, MATSOLVERCUSPARSE) == PETSC_SUCCESS
                 : PCSetType(state.st_pc, PCHYPRE) == PETSC_SUCCESS &&
-                    PCHYPRESetType(state.st_pc, "boomeramg") == PETSC_SUCCESS;
+                    PCHYPRESetType(state.st_pc, "boomeramg") == PETSC_SUCCESS &&
+                    configure_gpu_boomeramg_options(state.st_pc);
         }
     }
     if (!configured) {
@@ -3118,10 +3208,12 @@ bool configure_gpu_solver_request(
     const PetscInt maximum_nev = state.dimension >= 6
         ? (state.dimension - 3)
         : std::max<PetscInt>(1, state.dimension - 2);
-    const PetscInt solver_nev = problem.validation_only_adapter
+    const bool use_lapack_validation =
+        !state.is_non_hermitian && problem.validation_only_adapter;
+    const PetscInt solver_nev = use_lapack_validation
         ? state.dimension
         : std::min<PetscInt>(nev, maximum_nev);
-    const PetscInt desired_ncv = problem.validation_only_adapter
+    const PetscInt desired_ncv = use_lapack_validation
         ? state.dimension
         : std::min(
               state.ncv_capacity,
@@ -3146,7 +3238,7 @@ bool configure_gpu_solver_request(
                 512, static_cast<PetscInt>(problem.max_linear_iterations))) == PETSC_SUCCESS &&
         KSPSetTolerances(
             persistent->schur.poisson_ksp,
-            inner_linear_tolerance(problem.residual_tolerance),
+            poisson_inner_linear_tolerance(problem.residual_tolerance),
             1.0e-50,
             PETSC_DEFAULT,
             std::max<PetscInt>(
@@ -3387,7 +3479,10 @@ FrequencyDomainStatus fail(
 bool validate_problem(
     const PoissonAirboxEigenBlockProblem &problem,
     PoissonAirboxModalEigenResult *result,
-    const char **failure_reason) noexcept
+    const char **failure_reason,
+    bool allow_internal_refinement_count = false,
+    bool allow_zero_target = false,
+    bool for_cudss_augmented = false) noexcept
 {
     if (failure_reason != nullptr) {
         *failure_reason = "gpu_k0_scope_mismatch";
@@ -3416,7 +3511,8 @@ bool validate_problem(
     const bool nearest_target = string_equals(problem.target_kind, "nearest_frequency");
     const bool window_target = string_equals(problem.target_kind, "frequency_window");
     const bool valid_nearest_target = nearest_target &&
-        std::isfinite(problem.target_frequency_hz) && problem.target_frequency_hz > 0.0;
+        std::isfinite(problem.target_frequency_hz) &&
+        (allow_zero_target ? problem.target_frequency_hz >= 0.0 : problem.target_frequency_hz > 0.0);
     const bool valid_window_target = window_target &&
         std::isfinite(problem.frequency_min_hz) &&
         std::isfinite(problem.frequency_max_hz) &&
@@ -3431,37 +3527,64 @@ bool validate_problem(
         string_equals(
             problem.eigenvalue_convention,
             "lambda_imag_positive_frequency");
+    const std::uint32_t max_requested_count = for_cudss_augmented
+        ? 512u
+        : (allow_internal_refinement_count ? 128u : 64u);
     const bool valid_requested_count = problem.requested_mode_count > 0u &&
-        problem.requested_mode_count <= 64u;
+        problem.requested_mode_count <= max_requested_count;
     const bool valid_iteration_budgets = problem.max_outer_iterations > 0u &&
         problem.max_linear_iterations > 0u;
     const bool certificate_v6 =
         string_equals(problem.periodic_mesh_certificate_schema, "periodic_mesh_certificate.v6");
+    const bool robin_outer =
+        string_equals(problem.outer_boundary_kind, "poisson_robin") ||
+        string_equals(problem.outer_boundary_kind, "poisson_robin_local") ||
+        string_equals(problem.outer_boundary_kind, "poisson_dtn_robin");
+    const bool dirichlet_outer =
+        string_equals(problem.outer_boundary_kind, "poisson_dirichlet");
+    const bool coercive_boundary =
+        (robin_outer && std::isfinite(problem.robin_beta) && problem.robin_beta > 0.0 &&
+         string_equals(problem.gauge_policy, "none") &&
+         string_equals(problem.gauge_reason, "coercive_outer_boundary")) ||
+        (dirichlet_outer && std::isfinite(problem.robin_beta) && problem.robin_beta >= 0.0 &&
+         string_equals(problem.gauge_policy, "none") &&
+         (string_equals(problem.gauge_reason, "coercive_outer_boundary") ||
+          string_equals(problem.gauge_reason, "dirichlet_outer_boundary")));
+    const bool valid_phi_mean_weights =
+        problem.phi_dof_count >= 2u &&
+        problem.phi_mean_weights != nullptr &&
+        problem.phi_mean_weights_count == problem.phi_dof_count;
+    const bool pure_neumann_k0_boundary =
+        for_cudss_augmented &&
+        string_equals(problem.outer_boundary_kind, "pure_neumann") &&
+        string_equals(problem.gauge_policy, "mean_zero_augmented") &&
+        valid_phi_mean_weights;
     const bool periodic_demag_identity =
         string_equals(problem.demag_kind, "periodic_airbox_k0") &&
         (production_scope || validation_scope) &&
-        problem.magnetic_pair_count > 0u && problem.airbox_pair_count > 0u;
+        problem.magnetic_pair_count > 0u && problem.airbox_pair_count > 0u &&
+        (coercive_boundary || pure_neumann_k0_boundary);
     // The isolated open-airbox K0 lane is production-only. The shared-domain
     // importer has already accepted the certificate-bound identity maps,
-    // rejected periodic pair/seam metadata, and bound the exterior Robin
-    // boundary before this adapter receives its operator blocks.
+    // rejected periodic pair/seam metadata, and bound the coercive exterior
+    // boundary (Robin or Dirichlet) before this adapter receives its blocks.
     const bool open_demag_identity =
         string_equals(problem.demag_kind, "open_airbox_k0") &&
         production_scope && !problem.validation_only_adapter && certificate_v6 &&
         problem.magnetic_pair_count == 0u && problem.airbox_pair_count == 0u &&
-        string_equals(problem.outer_boundary_kind, "poisson_robin");
+        coercive_boundary;
     const bool valid_demag_identity =
         periodic_demag_identity || open_demag_identity;
     const bool structural_invalid =
         problem.abi_version != kPoissonAirboxEigenBlockProblemAbiVersion ||
         problem.struct_size < sizeof(PoissonAirboxEigenBlockProblem) ||
         (!production_scope && !validation_scope) ||
+        !problem.k0_only ||
+        (for_cudss_augmented && !problem.alpha_zero_required) ||
+        !problem.real_fem_blocks ||
         !valid_demag_identity || !certificate_v6 ||
-        !string_equals(problem.outer_boundary_kind, "poisson_robin") ||
-        !std::isfinite(problem.robin_beta) || problem.robin_beta <= 0.0 ||
-        !string_equals(problem.gauge_policy, "none") ||
-        !string_equals(problem.gauge_reason, "coercive_outer_boundary") ||
-        problem.q_dof_count < 2u || problem.phi_dof_count == 0u ||
+        problem.q_dof_count < 2u || (problem.q_dof_count % 2u) != 0u ||
+        problem.phi_dof_count == 0u ||
         problem.q_dof_count > static_cast<std::uint64_t>(std::numeric_limits<PetscInt>::max()) / 2u ||
         problem.phi_dof_count > static_cast<std::uint64_t>(std::numeric_limits<PetscInt>::max()) ||
         !std::isfinite(problem.residual_tolerance) || problem.residual_tolerance <= 0.0 ||
@@ -3501,7 +3624,7 @@ bool validate_problem(
         copy_message(
             result->error_message,
             sizeof(result->error_message),
-            "GPU PETSc/SLEPc K0 requires a certified shared-domain Robin descriptor");
+            "GPU PETSc/SLEPc K0 requires a certified shared-domain descriptor");
         return false;
     }
     return true;
@@ -3838,7 +3961,13 @@ void write_success_diagnostics(
     }
 }
 
-FrequencyDomainStatus solve_gpu_frequency_window(
+FrequencyDomainStatus solve_gpu_single_shift_locked(
+    const PoissonAirboxEigenBlockProblem &problem,
+    PoissonAirboxModalEigenResult *out_result,
+    bool allow_internal_refinement_count,
+    bool allow_zero_target) noexcept;
+
+FrequencyDomainStatus solve_gpu_frequency_window_locked(
     const PoissonAirboxEigenBlockProblem &problem,
     PoissonAirboxModalEigenResult *out_result) noexcept
 {
@@ -4162,9 +4291,11 @@ FrequencyDomainStatus solve_gpu_frequency_window(
             PoissonAirboxModalEigenResult &shifted_result =
                 *shifted_result_storage;
             const FrequencyDomainStatus shifted_status =
-                solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
+                solve_gpu_single_shift_locked(
                     shifted,
-                    &shifted_result);
+                    &shifted_result,
+                    pass_index > 0u,
+                    problem.frequency_min_hz == 0.0);
             const auto subwindow_finished_at = std::chrono::steady_clock::now();
             const double subwindow_elapsed_seconds =
                 std::chrono::duration<double>(
@@ -4469,10 +4600,13 @@ FrequencyDomainStatus solve_gpu_frequency_window(
         pass_completed_subwindow_count[1] == pass_planned_subwindow_count[1] &&
         pass_failed_subwindow_count[1] == 0u &&
         !pass_cancelled[1];
+    const bool lower_margin_valid = problem.frequency_min_hz == 0.0
+        ? lower_coverage_margin_hz >= 0.0
+        : lower_coverage_margin_hz > 0.0;
     const bool coverage_margins_positive =
         std::isfinite(lower_coverage_margin_hz) &&
         std::isfinite(upper_coverage_margin_hz) &&
-        lower_coverage_margin_hz > 0.0 &&
+        lower_margin_valid &&
         upper_coverage_margin_hz > 0.0;
     bool refinement_disagreement = false;
     const char *perturbation_result = "stable";
@@ -5037,6 +5171,9 @@ bool finish_modal_gpu_native_scope_v1(
     {
         const std::lock_guard<std::mutex> lock(
             fullmag::fem::runtime::petsc_slepc_process_mutex());
+#if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+        release_cached_cudss_modal_session_locked();
+#endif
         GpuPersistentContext *cached = cached_gpu_context();
         if (cached != nullptr && cached->stage_owner_token == token) {
             if (!destroy_cached_gpu_context_locked()) {
@@ -5094,19 +5231,23 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
     if (result == nullptr) {
         return FrequencyDomainStatus::validation_error;
     }
+    const auto safe_cstr = [](const char *value, const char *fallback = "") noexcept -> const char * {
+        return (value != nullptr && value[0] != '\0') ? value : fallback;
+    };
     const char *adapter = floquet != nullptr ? kAugmentedFloquetGpuAdapter : kAugmentedRobinGpuAdapter;
     const char *operator_kind = floquet != nullptr
         ? "augmented_floquet_cudss_cuda" : "augmented_robin_cudss_cuda";
     const auto report_failure = [&](FrequencyDomainStatus status, const char *reason) {
+        const char *safe_reason = safe_cstr(reason, "unknown");
         result->status = status;
-        std::snprintf(result->error_message, sizeof(result->error_message), "%s", reason);
+        std::snprintf(result->error_message, sizeof(result->error_message), "%s", safe_reason);
         std::snprintf(result->diagnostics_json, sizeof(result->diagnostics_json),
             "{\"schema_version\":\"frequency_domain_modal_diagnostics.v1\","
             "\"study_product\":\"modal_eigen\",\"status\":\"%s\",\"complete\":false,"
             "\"reason\":\"%s\",\"execution_lane\":\"production_gpu\","
             "\"solver_adapter\":\"%s\",\"fallback_used\":false}",
             status == FrequencyDomainStatus::interrupted ? "interrupted" : "failed",
-            reason, adapter);
+            safe_reason, adapter);
         return result->status;
     };
     try {
@@ -5149,7 +5290,8 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
                 problem.production_shared_domain && !problem.validation_only_adapter &&
                 gpu::k0_airbox_augmented_pencil_eligible(problem, mu0);
             if ((!open_k0 && !periodic_k0) ||
-                !std::isfinite(mu0) || mu0 <= 0.0 || !validate_problem(problem, result, &failure)) {
+                !std::isfinite(mu0) || mu0 <= 0.0 ||
+                !validate_problem(problem, result, &failure, false, false, /*for_cudss_augmented=*/true)) {
                 return report_failure(FrequencyDomainStatus::validation_error,
                     failure != nullptr ? failure : "cudss_robin_problem_invalid");
             }
@@ -5159,10 +5301,11 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
             }
         }
 
-        // CUPTI tags are process-wide. Keep the public solve and its CUDA
-        // observations within one native stage even for two API callers.
-        static std::mutex stage_mutex;
-        std::unique_lock<std::mutex> exclusive(stage_mutex, std::defer_lock);
+        // CUPTI tags and GPU solver sessions are process-wide. Unify with the
+        // PETSc/SLEPc process mutex so concurrent GPU modal calls never overlap
+        // CUPTI capture windows (R-9).
+        std::unique_lock<std::mutex> exclusive(
+            fullmag::fem::runtime::petsc_slepc_process_mutex(), std::defer_lock);
         while (!exclusive.try_lock()) {
             if (poisson_airbox_modal_cancel_requested(problem)) {
                 return report_failure(FrequencyDomainStatus::interrupted,
@@ -5170,25 +5313,39 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+        auto *&session = cached_cudss_modal_session();
+        if (session == nullptr) {
+            auto created = gpu::AugmentedModalGpuSession::create(&failure);
+            if (!created) {
+                return report_failure(FrequencyDomainStatus::operator_error,
+                    failure != nullptr ? failure : "cudss_session_init_failed");
+            }
+            session = created.release();
+        }
         const auto setup_begin = fullmag::fem::cuda_trace::host_activity_timestamp_ns();
         const auto solve_begin = std::chrono::steady_clock::now();
-        const auto k0_solve = periodic_k0
-            ? (is_window ? gpu::solve_k0_airbox_augmented_window : gpu::solve_k0_airbox_augmented_nearest)
-            : (is_window ? gpu::solve_open_airbox_augmented_window : gpu::solve_open_airbox_augmented_nearest);
         auto solved = floquet != nullptr
             ? (is_window
-                ? gpu::solve_floquet_airbox_augmented_window(
-                    problem, *floquet, result->operator_scale, result->mass_scale,
+                ? gpu::solve_floquet_airbox_augmented_window_with_session(
+                    *session, problem, *floquet, result->operator_scale, result->mass_scale,
                     result->angular_frequency_scale, mu0, &failure)
-                : gpu::solve_floquet_airbox_augmented_nearest(
-                    problem, *floquet, result->operator_scale, result->mass_scale,
+                : gpu::solve_floquet_airbox_augmented_nearest_with_session(
+                    *session, problem, *floquet, result->operator_scale, result->mass_scale,
                     result->angular_frequency_scale, mu0, &failure))
-            : k0_solve(problem, result->operator_scale, result->mass_scale,
-                       result->angular_frequency_scale, mu0, &failure);
+            : (is_window
+                ? gpu::solve_k0_airbox_augmented_window_with_session(
+                    *session, problem, result->operator_scale, result->mass_scale,
+                    result->angular_frequency_scale, mu0, &failure, periodic_k0)
+                : gpu::solve_k0_airbox_augmented_nearest_with_session(
+                    *session, problem, result->operator_scale, result->mass_scale,
+                    result->angular_frequency_scale, mu0, &failure, periodic_k0));
         if (!solved) {
+            const bool cancelled = poisson_airbox_modal_cancel_requested(problem);
+            if (!cancelled) {
+                release_cached_cudss_modal_session_locked();
+            }
             return report_failure(
-                poisson_airbox_modal_cancel_requested(problem)
-                    ? FrequencyDomainStatus::interrupted : FrequencyDomainStatus::solve_error,
+                cancelled ? FrequencyDomainStatus::interrupted : FrequencyDomainStatus::solve_error,
                 failure != nullptr ? failure :
                     (floquet != nullptr ? "cudss_floquet_solve_failed" : "cudss_robin_solve_failed"));
         }
@@ -5267,8 +5424,7 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
         }
 
         // The existing V20 scope binds the actual schedule to the stage's
-        // session digest. This adapter owns one local factor per shift and no
-        // PETSc cached context. Record the scope only after checked teardown.
+        // session digest. Record the scope only after checked per-shift teardown.
         auto *scope = active_modal_gpu_native_scope.get();
         if (scope != nullptr && resources_observed && evidence.device_residency_verified &&
             scope->subsolve_count == 0 && !scope->gpu_context_acquired) {
@@ -5280,18 +5436,18 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
                 op.add_double("ky_rad_per_m", (*k_rad_per_m)[1]);
                 op.add_double("kz_rad_per_m", (*k_rad_per_m)[2]);
             }
-            op.add_string("mesh_generation_identity", problem.mesh_generation_identity);
-            op.add_string("equilibrium_digest", problem.equilibrium_digest);
-            op.add_string("bias_field_sample_signature", problem.bias_field_sample_signature);
-            op.add_string("boundary_gauge_digest", problem.boundary_gauge_digest);
-            op.add_string("operator_input_digest", problem.operator_input_digest);
+            op.add_string("mesh_generation_identity", safe_cstr(problem.mesh_generation_identity));
+            op.add_string("equilibrium_digest", safe_cstr(problem.equilibrium_digest));
+            op.add_string("bias_field_sample_signature", safe_cstr(problem.bias_field_sample_signature));
+            op.add_string("boundary_gauge_digest", safe_cstr(problem.boundary_gauge_digest));
+            op.add_string("operator_input_digest", safe_cstr(problem.operator_input_digest));
             op.add_double("mu0", mu0);
             op.add_double("operator_scale", result->operator_scale);
             op.add_double("mass_scale", result->mass_scale);
             op.add_u64("magnetic_dofs", problem.q_dof_count);
             op.add_u64("potential_dofs", problem.phi_dof_count);
             if (digest_builder_to_sha256(op, &scope->operator_key_sha256)) {
-                scope->target_schedule_digest.add_string("target_kind", problem.target_kind);
+                scope->target_schedule_digest.add_string("target_kind", safe_cstr(problem.target_kind));
                 scope->target_schedule_digest.add_double("target_hz", problem.target_frequency_hz);
                 scope->target_schedule_digest.add_double("lower_hz", problem.frequency_min_hz);
                 scope->target_schedule_digest.add_double("upper_hz", problem.frequency_max_hz);
@@ -5319,19 +5475,43 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
         result->full_residual_accepted_count = result->accepted_mode_count;
         result->window_complete = is_window && !solved->truncated_by_requested_count;
         result->positive_frequency_branch_found = !result->accepted_modes.empty();
-        result->full_residual_certified = true;
+        double max_full_residual = 0.0;
+        double max_magnetic_residual = 0.0;
+        double max_poisson_residual = 0.0;
+        double max_magnetic_l2 = 0.0;
+        double max_poisson_l2 = 0.0;
+        double max_gauge_err = 0.0;
+        double max_gauge_mean = 0.0;
+        bool all_within_tol = !result->accepted_modes.empty();
+        for (const auto &m : result->accepted_modes) {
+            max_full_residual = std::max(max_full_residual, m.relative_residual);
+            max_magnetic_residual = std::max(max_magnetic_residual, m.magnetic_block_backward_error);
+            max_poisson_residual = std::max(max_poisson_residual, m.poisson_block_backward_error);
+            max_magnetic_l2 = std::max(max_magnetic_l2, m.magnetic_residual_l2);
+            max_poisson_l2 = std::max(max_poisson_l2, m.poisson_residual_l2);
+            max_gauge_err = std::max(max_gauge_err, m.gauge_constraint_backward_error);
+            max_gauge_mean = std::max(max_gauge_mean, m.gauge_mean_abs);
+            if (!std::isfinite(m.relative_residual) || m.relative_residual > problem.residual_tolerance) {
+                all_within_tol = false;
+            }
+        }
+        result->full_residual_certified = all_within_tol;
         if (!result->accepted_modes.empty()) {
             const auto &mode = result->accepted_modes.front();
             result->eigenvalue_real = mode.eigenvalue_real;
             result->eigenvalue_imag = mode.eigenvalue_imag;
             result->frequency_hz = mode.frequency_hz;
             result->omega_rad_s = mode.omega_rad_s;
-            result->eigen_residual_relative = mode.relative_residual;
-            result->reconstructed_full_descriptor_backward_error = mode.relative_residual;
-            result->full_residual_reconstruction_relative_error = mode.relative_residual;
-            result->magnetic_block_backward_error = mode.magnetic_block_backward_error;
-            result->poisson_block_backward_error = mode.poisson_block_backward_error;
-            result->poisson_constraint_relative_residual = mode.poisson_block_backward_error;
+            result->eigen_residual_relative = max_full_residual;
+            result->full_residual_reconstruction_relative_error = max_full_residual;
+            result->reconstructed_full_descriptor_backward_error = max_full_residual;
+            result->magnetic_block_backward_error = max_magnetic_residual;
+            result->poisson_block_backward_error = max_poisson_residual;
+            result->poisson_constraint_relative_residual = max_poisson_residual;
+            result->magnetic_residual_l2 = max_magnetic_l2;
+            result->poisson_residual_l2 = max_poisson_l2;
+            result->gauge_constraint_backward_error = max_gauge_err;
+            result->gauge_mean_abs = max_gauge_mean;
             if (std::isfinite(problem.expected_reference_frequency_hz) && problem.expected_reference_frequency_hz > 0.0) {
                 result->relative_reference_frequency_error =
                     std::abs(mode.frequency_hz / problem.expected_reference_frequency_hz - 1.0);
@@ -5349,6 +5529,12 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
         result->cudss_matrix_view_code = FULLMAG_FEM_CUDSS_MVIEW_LOWER;
         const char *spectrum_completeness = !is_window ? "selected_only" :
             result->window_complete ? "certified_window" : "incomplete_window";
+        char gauge_err_json[48]{};
+        if (floquet != nullptr) {
+            std::snprintf(gauge_err_json, sizeof(gauge_err_json), "null");
+        } else {
+            std::snprintf(gauge_err_json, sizeof(gauge_err_json), "%.17g", result->gauge_constraint_backward_error);
+        }
         std::snprintf(result->diagnostics_json, sizeof(result->diagnostics_json),
             "{\"schema_version\":\"frequency_domain_modal_diagnostics.v1\",\"study_product\":\"modal_eigen\","
             "\"status\":\"ok\",\"complete\":true,\"execution_lane\":\"production_gpu\","
@@ -5363,9 +5549,11 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
             "\"accepted_mode_count\":%u,\"truncated_by_requested_count\":%s,"
             "\"cudss_certification_and_ritz_seconds\":%.17g,"
             "\"cudss_certified_inertia_factorizations\":%zu,\"cudss_reused_inertia_probes\":%zu,"
-            "\"cudss_symbolic_analysis_count\":%zu,\"cudss_warm_solve_count\":%zu,"
+            "\"cudss_symbolic_analysis_count\":%zu,\"cudss_symbolic_analysis_reused\":%s,"
+            "\"cudss_warm_solve_count\":%zu,"
             "\"magnetic_block_backward_error\":%.17g,\"poisson_block_backward_error\":%.17g,"
-            "\"gauge_constraint_backward_error\":%s,\"residual_tolerance\":%.17g,\"full_residual_certified\":true,"
+            "\"gauge_constraint_backward_error\":%s,\"gauge_mean_abs\":%.17g,"
+            "\"residual_tolerance\":%.17g,\"full_residual_certified\":%s,"
             "\"production_solver_available\":true,\"production_native_solver_available\":true,"
             "\"production_implication\":true,\"production_shared_domain\":true,\"validation_only\":false,"
             "\"fallback_used\":false,\"cpu_fallback\":\"disabled\","
@@ -5376,17 +5564,21 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
             adapter, adapter,
             result->positive_frequency_branch_found ? "true" : "false",
             spectrum_completeness, result->window_complete ? "true" : "false",
-            problem.demag_kind, floquet != nullptr ? problem.outer_boundary_kind : "poisson_robin",
-            problem.robin_beta, floquet != nullptr ? problem.gauge_policy : "none",
-            floquet != nullptr ? problem.gauge_reason : "coercive_outer_boundary",
-            problem.target_kind, result->window_complete ? "true" : "false",
+            safe_cstr(problem.demag_kind),
+            safe_cstr(problem.outer_boundary_kind, floquet != nullptr ? "" : "poisson_robin"),
+            problem.robin_beta,
+            safe_cstr(problem.gauge_policy, "none"),
+            safe_cstr(problem.gauge_reason, floquet != nullptr ? "" : "coercive_outer_boundary"),
+            safe_cstr(problem.target_kind), result->window_complete ? "true" : "false",
             static_cast<unsigned long long>(solved->certified_mode_count), result->accepted_mode_count,
             solved->truncated_by_requested_count ? "true" : "false", certification_and_ritz_seconds,
             solved->certified_inertia_factorizations, solved->reused_inertia_probes,
-            solved->cudss_analysis_count, solved->cudss_warm_solve_count,
+            solved->cudss_analysis_count, solved->cudss_analysis_reused ? "true" : "false",
+            solved->cudss_warm_solve_count,
             result->magnetic_block_backward_error,
-            result->poisson_block_backward_error, floquet != nullptr ? "null" : "0",
-            problem.residual_tolerance, operator_kind,
+            result->poisson_block_backward_error, gauge_err_json, result->gauge_mean_abs,
+            problem.residual_tolerance, result->full_residual_certified ? "true" : "false",
+            operator_kind,
             evidence.device_residency_verified ? "true" : "false", evidence.device_residency_verified ? "true" : "false",
             resources_observed ? "true" : "false");
         if (is_window) {
@@ -5454,9 +5646,13 @@ FrequencyDomainStatus solve_floquet_airbox_modal_eigen_gpu_augmented(
 }
 #endif
 
-FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
+namespace {
+
+FrequencyDomainStatus solve_gpu_single_shift_locked(
     const PoissonAirboxEigenBlockProblem &problem,
-    PoissonAirboxModalEigenResult *out_result) noexcept
+    PoissonAirboxModalEigenResult *out_result,
+    bool allow_internal_refinement_count,
+    bool allow_zero_target) noexcept
 {
     if (out_result == nullptr) {
         return FrequencyDomainStatus::validation_error;
@@ -5468,7 +5664,13 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
     out_result->~PoissonAirboxModalEigenResult();
     ::new (static_cast<void *>(out_result)) PoissonAirboxModalEigenResult();
     const char *validation_failure_reason = "gpu_k0_scope_mismatch";
-    if (!validate_problem(problem, out_result, &validation_failure_reason)) {
+    if (!validate_problem(
+            problem,
+            out_result,
+            &validation_failure_reason,
+            allow_internal_refinement_count,
+            allow_zero_target,
+            false)) {
         return fail(
             out_result,
             FrequencyDomainStatus::validation_error,
@@ -5492,15 +5694,6 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
             "cudss_general_shift_unavailable");
     }
 #endif
-    const bool requested_frequency_window =
-        string_equals(problem.target_kind, "frequency_window") &&
-        problem.frequency_min_hz >= 0.0 &&
-        problem.frequency_max_hz > problem.frequency_min_hz;
-    if (requested_frequency_window) {
-        return solve_gpu_frequency_window(problem, out_result);
-    }
-    const std::lock_guard<std::mutex> lock(
-        fullmag::fem::runtime::petsc_slepc_process_mutex());
     if (fullmag::fem::runtime::petsc_slepc_process_is_unsafe_locked()) {
         return fail(
             out_result,
@@ -5796,7 +5989,11 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
         PetscInt iterations = 0;
         PetscInt converged = 0;
         EPSConvergedReason eps_reason = EPS_CONVERGED_ITERATING;
-        if (PetscPushErrorHandler(PetscReturnErrorHandler, nullptr) != PETSC_SUCCESS) {
+        if (PetscPushErrorHandler(
+                gpu_k0_petsc_debug_enabled()
+                    ? PetscTraceBackErrorHandler
+                    : PetscReturnErrorHandler,
+                nullptr) != PETSC_SUCCESS) {
             cleanup();
             return fail_after_solver_cleanup(
                 out_result,
@@ -5839,10 +6036,14 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
                     trace_config,
                     &eps_trace_token);
         }
+        PetscInt shift_linear_iterations_before = 0;
+        if (st_ksp != nullptr) {
+            (void)KSPGetTotalIterations(st_ksp, &shift_linear_iterations_before);
+        }
         host_phases.eps_begin_ns = fullmag::fem::cuda_trace::host_activity_timestamp_ns();
         const PetscErrorCode eps_solve_status =
-            std::getenv("FULLMAG_N3_W2_FOCUSED") != nullptr &&
-                std::getenv("FULLMAG_N3_W2_TEST_EPSSOLVE_ERROR") != nullptr
+            detail::g_gpu_modal_test_eps_solve_error_once.exchange(
+                false, std::memory_order_relaxed)
             ? PETSC_ERR_USER
             : EPSSolve(eps);
         host_phases.eps_end_ns = fullmag::fem::cuda_trace::host_activity_timestamp_ns();
@@ -5912,8 +6113,12 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
             KSPConvergedReason failed_shift_reason = KSP_CONVERGED_ITERATING;
             (void)KSPGetTotalIterations(st_ksp, &failed_shift_iterations);
             (void)KSPGetConvergedReason(st_ksp, &failed_shift_reason);
+            const PetscInt delta_failed_shift_iterations =
+                failed_shift_iterations >= shift_linear_iterations_before
+                    ? failed_shift_iterations - shift_linear_iterations_before
+                    : failed_shift_iterations;
             out_result->shift_linear_iteration_count = static_cast<std::uint64_t>(
-                std::max<PetscInt>(0, failed_shift_iterations));
+                std::max<PetscInt>(0, delta_failed_shift_iterations));
             out_result->operator_apply_count = schur->operator_apply_count -
                 operator_apply_before;
             out_result->poisson_solve_count = schur->poisson_solve_count -
@@ -6060,8 +6265,12 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
         PetscInt shift_linear_iterations = 0;
         if (st_ksp != nullptr &&
             KSPGetTotalIterations(st_ksp, &shift_linear_iterations) == PETSC_SUCCESS) {
+            const PetscInt delta_shift_iterations =
+                shift_linear_iterations >= shift_linear_iterations_before
+                    ? shift_linear_iterations - shift_linear_iterations_before
+                    : shift_linear_iterations;
             out_result->shift_linear_iteration_count = static_cast<std::uint64_t>(
-                std::max<PetscInt>(0, shift_linear_iterations));
+                std::max<PetscInt>(0, delta_shift_iterations));
         }
 
         // Preserve converged Ritz pairs on cancellation without ever rebinding
@@ -6070,6 +6279,49 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
             persistent->solve_control.cancel_poll_enabled = false;
             persistent->solve_control.progress_enabled = false;
         }
+
+        struct DeviceComplexPhiPair {
+            Vec real = nullptr;
+            Vec imag = nullptr;
+
+            DeviceComplexPhiPair() = default;
+            DeviceComplexPhiPair(const DeviceComplexPhiPair &) = delete;
+            DeviceComplexPhiPair &operator=(const DeviceComplexPhiPair &) = delete;
+            DeviceComplexPhiPair(DeviceComplexPhiPair &&other) noexcept
+                : real(other.real), imag(other.imag)
+            {
+                other.real = nullptr;
+                other.imag = nullptr;
+            }
+            DeviceComplexPhiPair &operator=(DeviceComplexPhiPair &&other) noexcept
+            {
+                if (this != &other) {
+                    if (!fullmag::fem::runtime::petsc_slepc_process_is_unsafe_locked()) {
+                        (void)close();
+                    }
+                    real = other.real;
+                    imag = other.imag;
+                    other.real = nullptr;
+                    other.imag = nullptr;
+                }
+                return *this;
+            }
+
+            bool close() noexcept
+            {
+                if (!destroy_petsc_handle_checked(real, VecDestroy)) {
+                    return false;
+                }
+                return destroy_petsc_handle_checked(imag, VecDestroy);
+            }
+
+            ~DeviceComplexPhiPair()
+            {
+                if (!fullmag::fem::runtime::petsc_slepc_process_is_unsafe_locked()) {
+                    (void)close();
+                }
+            }
+        };
 
         struct Candidate {
             PetscInt index = -1;
@@ -6081,6 +6333,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
             double slepc_reported_backward_error = std::numeric_limits<double>::quiet_NaN();
             double slepc_reported_relative_error = std::numeric_limits<double>::quiet_NaN();
             PoissonAirboxModalResidualMetrics metrics{};
+            DeviceComplexPhiPair phi{};
         };
         std::vector<Candidate> candidates;
         candidates.reserve(static_cast<std::size_t>(std::max<PetscInt>(0, converged)));
@@ -6094,6 +6347,8 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
         PoissonAirboxModalResidualMetrics best_metrics{};
         best_metrics.reconstructed_full_descriptor_backward_error =
             std::numeric_limits<double>::infinity();
+        const double imag_rel_tol = std::max(1.0e-6, 10.0 * problem.residual_tolerance);
+        const double imag_abs_tol = imag_rel_tol * std::max(angular_frequency_scale, 1.0);
         for (PetscInt index = 0; index < converged; ++index) {
             PetscScalar kr = 0.0;
             PetscScalar ki = 0.0;
@@ -6102,6 +6357,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
             }
             PetscReal slepc_backward_raw = 0.0;
             const bool have_slepc_backward_error =
+                solver.materialized_eigensolver_operator &&
                 EPSComputeError(eps, index, EPS_ERROR_BACKWARD, &slepc_backward_raw) == PETSC_SUCCESS &&
                 std::isfinite(static_cast<double>(slepc_backward_raw)) &&
                 slepc_backward_raw >= 0.0;
@@ -6125,8 +6381,8 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
                     : static_cast<double>(PetscRealPart(ki))) *
                 angular_frequency_scale;
             if (!solver.is_non_hermitian) {
-                if (!std::isfinite(omega) ||
-                    std::abs(imaginary) > std::max(1.0e-10, 1.0e-10 * std::abs(omega))) {
+                if (!std::isfinite(omega) || !std::isfinite(imaginary) ||
+                    std::abs(imaginary) > std::max(imag_abs_tol, imag_rel_tol * std::abs(omega))) {
                     continue;
                 }
             } else if (!std::isfinite(omega) || !std::isfinite(imaginary)) {
@@ -6154,10 +6410,23 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
             PoissonAirboxModalResidualMetrics metrics{};
             FrequencyDomainStatus residual_status = FrequencyDomainStatus::operator_error;
             if (!solver.is_non_hermitian) {
+                // Compute the Schur action and phi lift ONCE per converged eigenpair,
+                // then assemble action_probe directly from y_real/y_imag and cache
+                // phi_real/phi_imag on accepted candidates (eliminating triple
+                // redundant Poisson solves, R-5).
                 PetscReal action_norm = 0.0;
                 PetscReal mass_norm = 0.0;
                 PetscReal residual_norm = 0.0;
-                PetscErrorCode residual_error = MatMult(shell, xr, persistent->action_probe);
+                PetscErrorCode residual_error = scatter_split_input(split, xr);
+                if (residual_error == PETSC_SUCCESS) {
+                    residual_error = apply_schur(schur, split->q_real, split->y_real, split->phi_real);
+                }
+                if (residual_error == PETSC_SUCCESS) {
+                    residual_error = apply_schur(schur, split->q_imag, split->y_imag, split->phi_imag);
+                }
+                if (residual_error == PETSC_SUCCESS) {
+                    residual_error = assemble_split_output(split, persistent->action_probe);
+                }
                 if (residual_error == PETSC_SUCCESS) {
                     residual_error = MatMult(mass, xr, persistent->mass_action_probe);
                 }
@@ -6184,12 +6453,6 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
                 action_residual = residual_norm /
                     (action_norm + std::abs(eigenvalue) * mass_norm + 1.0e-300);
                 best_action_residual = std::min(best_action_residual, action_residual);
-
-                if (scatter_split_input(split, xr) != PETSC_SUCCESS ||
-                    apply_schur(schur, split->q_real, split->y_real, split->phi_real) != PETSC_SUCCESS ||
-                    apply_schur(schur, split->q_imag, split->y_imag, split->phi_imag) != PETSC_SUCCESS) {
-                    continue;
-                }
                 if (gpu_k0_petsc_debug_enabled()) {
                     PetscReal q_real_norm = 0.0;
                     PetscReal q_imag_norm = 0.0;
@@ -6299,17 +6562,26 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
                 metrics.reconstructed_full_descriptor_backward_error > problem.residual_tolerance) {
                 continue;
             }
+            DeviceComplexPhiPair cached_phi{};
+            if (VecDuplicate(split->phi_real, &cached_phi.real) != PETSC_SUCCESS ||
+                VecDuplicate(split->phi_imag, &cached_phi.imag) != PETSC_SUCCESS ||
+                VecCopy(split->phi_real, cached_phi.real) != PETSC_SUCCESS ||
+                VecCopy(split->phi_imag, cached_phi.imag) != PETSC_SUCCESS) {
+                continue;
+            }
             ++out_result->full_residual_accepted_count;
-            candidates.push_back(Candidate{
-                index,
-                lambda_real,
-                omega,
-                kinematics.frequency_hz,
-                selected_imag_sign,
-                action_residual,
-                metrics.slepc_reported_backward_error,
-                metrics.slepc_reported_relative_error,
-                metrics});
+            Candidate accepted{};
+            accepted.index = index;
+            accepted.lambda_real = lambda_real;
+            accepted.omega = omega;
+            accepted.frequency = kinematics.frequency_hz;
+            accepted.imag_sign = selected_imag_sign;
+            accepted.action_residual = action_residual;
+            accepted.slepc_reported_backward_error = metrics.slepc_reported_backward_error;
+            accepted.slepc_reported_relative_error = metrics.slepc_reported_relative_error;
+            accepted.metrics = metrics;
+            accepted.phi = std::move(cached_phi);
+            candidates.push_back(std::move(accepted));
         }
         if (candidates.empty()) {
             out_result->slepc_reported_backward_error =
@@ -6400,7 +6672,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
         std::vector<Candidate> independent_candidates;
         selected_basis.reserve(publication_limit);
         independent_candidates.reserve(publication_limit);
-        for (const Candidate &candidate : candidates) {
+        for (Candidate &candidate : candidates) {
             PetscScalar candidate_kr = 0.0;
             PetscScalar candidate_ki = 0.0;
             if (EPSGetEigenpair(
@@ -6502,7 +6774,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
                     "gpu_mode_rank_selection_failed");
             }
             selected_basis.push_back(std::move(basis));
-            independent_candidates.push_back(candidate);
+            independent_candidates.push_back(std::move(candidate));
             if (independent_candidates.size() >= publication_limit) {
                 break;
             }
@@ -6516,17 +6788,19 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
                 "GPU K0 found no independent physical mode",
                 "gpu_no_independent_physical_mode");
         }
-        for (const Candidate &candidate : candidates) {
+        for (Candidate &candidate : candidates) {
             PetscScalar candidate_kr = 0.0;
             PetscScalar candidate_ki = 0.0;
             if (EPSGetEigenpair(eps, candidate.index, &candidate_kr, &candidate_ki, xr, xi) !=
                     PETSC_SUCCESS ||
                 scatter_complex_split_input(split, xr, xi, candidate.imag_sign) !=
                     PETSC_SUCCESS ||
-                apply_schur(schur, split->q_real, split->y_real, split->phi_real) !=
-                    PETSC_SUCCESS ||
-                apply_schur(schur, split->q_imag, split->y_imag, split->phi_imag) !=
-                    PETSC_SUCCESS) {
+                (solver.is_non_hermitian
+                     ? (apply_schur(schur, split->q_real, split->y_real, split->phi_real) !=
+                            PETSC_SUCCESS ||
+                        apply_schur(schur, split->q_imag, split->y_imag, split->phi_imag) !=
+                            PETSC_SUCCESS)
+                     : (candidate.phi.real == nullptr || candidate.phi.imag == nullptr))) {
                 cleanup();
                 return fail(
                     out_result,
@@ -6551,11 +6825,11 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
                     &q_imag,
                     &out_result->final_d2h_transfer_count) ||
                 !copy_cuda_vector_to_host(
-                    split->phi_real,
+                    candidate.phi.real,
                     &phi_real,
                     &out_result->final_d2h_transfer_count) ||
                 !copy_cuda_vector_to_host(
-                    split->phi_imag,
+                    candidate.phi.imag,
                     &phi_imag,
                     &out_result->final_d2h_transfer_count)) {
                 cleanup();
@@ -6589,6 +6863,17 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
                 mode.full_vector.emplace_back(phi_real[component], phi_imag[component]);
             }
             out_result->accepted_modes.push_back(std::move(mode));
+        }
+        for (Candidate &candidate : candidates) {
+            if (!candidate.phi.close()) {
+                out_result->accepted_modes.clear();
+                cleanup();
+                return fail(
+                    out_result,
+                    FrequencyDomainStatus::operator_error,
+                    "GPU K0 accepted-mode cached potential cleanup failed; runtime quarantined",
+                    "gpu_petsc_cleanup_failed");
+            }
         }
         for (DeviceComplexBasisVector &basis : selected_basis) {
             if (!basis.close()) {
@@ -6807,6 +7092,46 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
 #endif
 }
 
+} // namespace
+
+FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
+    const PoissonAirboxEigenBlockProblem &problem,
+    PoissonAirboxModalEigenResult *out_result) noexcept
+{
+    if (out_result == nullptr) {
+        return FrequencyDomainStatus::validation_error;
+    }
+    const std::lock_guard<std::mutex> lock(
+        fullmag::fem::runtime::petsc_slepc_process_mutex());
+    latest_persistence_snapshot() = GpuPersistenceSnapshot{};
+    out_result->~PoissonAirboxModalEigenResult();
+    ::new (static_cast<void *>(out_result)) PoissonAirboxModalEigenResult();
+    const char *validation_failure_reason = "gpu_k0_scope_mismatch";
+    if (!validate_problem(problem, out_result, &validation_failure_reason)) {
+        return fail(
+            out_result,
+            FrequencyDomainStatus::validation_error,
+            out_result->error_message,
+            validation_failure_reason);
+    }
+#if !defined(PETSC_HAVE_CUDA) || !defined(PETSC_HAVE_HYPRE)
+    return fail(
+        out_result,
+        FrequencyDomainStatus::unavailable,
+        "GPU K0 requires PETSc CUDA and hypre support",
+        "petsc_cuda_hypre_unavailable");
+#else
+    const bool requested_frequency_window =
+        string_equals(problem.target_kind, "frequency_window") &&
+        problem.frequency_min_hz >= 0.0 &&
+        problem.frequency_max_hz > problem.frequency_min_hz;
+    if (requested_frequency_window) {
+        return solve_gpu_frequency_window_locked(problem, out_result);
+    }
+    return solve_gpu_single_shift_locked(problem, out_result, false, false);
+#endif
+}
+
 FrequencyDomainStatus finalize_poisson_airbox_modal_eigen_gpu_petsc_slepc_runtime() noexcept
 {
 #if !FULLMAG_FEM_WITH_SLEPC
@@ -6814,6 +7139,12 @@ FrequencyDomainStatus finalize_poisson_airbox_modal_eigen_gpu_petsc_slepc_runtim
 #else
     const std::lock_guard<std::mutex> lock(
         fullmag::fem::runtime::petsc_slepc_process_mutex());
+#if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+    release_cached_cudss_modal_session_locked();
+#endif
+    if (!owns_slepc_initialization() && cached_gpu_context() == nullptr) {
+        return FrequencyDomainStatus::ok;
+    }
     if (fullmag::fem::runtime::petsc_slepc_process_is_unsafe_locked()) {
         return FrequencyDomainStatus::operator_error;
     }

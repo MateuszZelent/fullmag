@@ -1052,6 +1052,7 @@ fn generic_manifest_reports_the_union_of_requested_spectrum_scopes() {
         fullmag_ir::OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope,
+            fourier_projection: None,
         }
     };
     let mode = fullmag_ir::OutputIR::EigenMode {

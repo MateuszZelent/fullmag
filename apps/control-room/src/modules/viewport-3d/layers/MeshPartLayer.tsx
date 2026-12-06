@@ -100,6 +100,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   selectedObjectId = null,
   suppressedInterfaceFaceKeys,
   suppressedInterfaceKey = "",
+  suppressedInterfaceSpatialInvQuantStep = null,
   topologyModel,
   tracker,
   vectorStyle,
@@ -129,6 +130,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   selectedObjectId?: string | null;
   suppressedInterfaceFaceKeys?: ReadonlySet<string> | null;
   suppressedInterfaceKey?: string;
+  suppressedInterfaceSpatialInvQuantStep?: number | null;
   topologyModel: Viewport3DTopologyRenderModel | null;
   tracker: Viewport3DResourceTracker;
   vectorStyle: VectorFieldLayerVectorStyle;
@@ -212,9 +214,16 @@ export const MeshPartLayer = memo(function MeshPartLayer({
         ? suppressSharedFemInterfaceTriangles(
             surfaceIndices,
             suppressedInterfaceFaceKeys,
+            topologyModel?.positions ?? null,
+            suppressedInterfaceSpatialInvQuantStep,
           )
         : surfaceIndices,
-    [surfaceIndices, suppressedInterfaceFaceKeys],
+    [
+      surfaceIndices,
+      suppressedInterfaceFaceKeys,
+      suppressedInterfaceSpatialInvQuantStep,
+      topologyModel?.positions,
+    ],
   );
   const surfaceGeometryProjection = resolveMeshPartSurfaceGeometryProjection(
     renderSettings,
@@ -1060,6 +1069,8 @@ export const MeshPartLayer = memo(function MeshPartLayer({
           fieldBufferId={modalGlyphInput.fieldBufferId}
           glyphs={modalGlyphInput.glyphs}
           opacity={modalLayer.appearance.opacity}
+          peelAlphaActive={peelAlphaActive}
+          peelApply={targetTrim.peelActive}
           phase={
             modeCompositionPhase ??
             modalLayer.phase_rad + modalLayer.animation.phase_offset_rad
@@ -1067,6 +1078,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
           sessionIdentity={sessionIdentity}
           style={vectorStyleFromSettings(renderSettings, vectorStyle)}
           tracker={tracker}
+          trimApply={targetTrim.trimActive}
         />
       ) : viewport3DVectorLayersEnabledFromBrowserConfig() &&
         renderPlan.vectors.visible &&
@@ -1078,9 +1090,12 @@ export const MeshPartLayer = memo(function MeshPartLayer({
           fieldBufferId={requestedFieldBufferId}
           opacity={renderPlan.vectors.opacity}
           pass={vectorLayerInput.complexGlyphs}
+          peelAlphaActive={peelAlphaActive}
+          peelApply={targetTrim.peelActive}
           sessionIdentity={sessionIdentity}
           style={vectorStyleFromSettings(renderSettings, vectorStyle)}
           tracker={tracker}
+          trimApply={targetTrim.trimActive}
         />
       ) : viewport3DVectorLayersEnabledFromBrowserConfig() &&
         renderPlan.vectors.visible ? (

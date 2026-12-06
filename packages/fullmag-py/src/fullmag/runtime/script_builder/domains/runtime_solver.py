@@ -1467,12 +1467,23 @@ def _render_demag(
         "",
         "auto",
     }
-    if enabled and not explicit_realization:
+    air_box_policy = getattr(problem, "air_box_policy", None)
+    robin_beta_mode = air_box_policy.robin_beta_mode if air_box_policy is not None else None
+    robin_beta_factor = air_box_policy.robin_beta_factor if air_box_policy is not None else None
+    has_robin_override = robin_beta_mode is not None or robin_beta_factor is not None
+    if enabled and not explicit_realization and not has_robin_override:
         return []
     lines = ["# Outer boundary / demag"]
-    if explicit_realization:
+    if explicit_realization or has_robin_override:
+        demag_args: list[str] = []
+        if explicit_realization:
+            demag_args.append(f"realization={_py_repr(realization)}")
+        if robin_beta_mode is not None:
+            demag_args.append(f"robin_beta_mode={_py_repr(robin_beta_mode)}")
+        if robin_beta_factor is not None:
+            demag_args.append(f"robin_beta_factor={_py_float_roundtrip(robin_beta_factor)}")
         lines.append(
-            f"{_surface_call(surface, 'demag')}(realization={_py_repr(realization)})"
+            f"{_surface_call(surface, 'demag')}({', '.join(demag_args)})"
         )
     if not enabled:
         lines.append(f"{_surface_call(surface, 'disable_demag')}()")

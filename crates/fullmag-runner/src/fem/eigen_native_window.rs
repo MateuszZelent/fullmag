@@ -37,6 +37,7 @@ use super::eigen_physical_potential::{
 };
 use super::eigen_policy::{
     native_cpu_modal_window_has_bloch_floquet_payload_path, native_modal_damping_policy,
+    native_modal_effective_alpha,
     native_modal_equilibrium_source_kind, native_modal_floquet_periodic_pairs,
     native_modal_frequency_max_hz, native_modal_frequency_min_hz, native_modal_k_vector,
     native_modal_solver_policy, native_modal_spin_wave_bc_kind, native_modal_target_frequency_hz,
@@ -725,9 +726,12 @@ pub(super) fn execute_native_modal_window(
         );
         object.insert(
             "outer_boundary_kind".to_string(),
-            serde_json::json!("poisson_robin"),
+            serde_json::json!(identity.outer_boundary_kind),
         );
-        object.insert("boundary_kind".to_string(), serde_json::json!("robin"));
+        object.insert(
+            "boundary_kind".to_string(),
+            serde_json::json!(identity.boundary_kind),
+        );
         object.insert(
             "boundary_marker".to_string(),
             serde_json::json!(identity.boundary_marker),
@@ -1087,7 +1091,7 @@ pub(super) fn execute_native_modal_window(
         equilibrium_source_kind: native_modal_equilibrium_source_kind(&plan.equilibrium),
         gamma_rad_s_t: plan.gyromagnetic_ratio / MU0,
         mu0_t_m_a: MU0,
-        alpha: plan.material.damping,
+        alpha: native_modal_effective_alpha(plan),
         include_exchange: plan.enable_exchange,
         include_demag: plan.enable_demag,
         demag_realization: resolved_demag_realization(plan).map(|value| value.provenance_name()),
@@ -1306,9 +1310,10 @@ pub(super) fn execute_native_modal_window(
                 message: "k0_poisson_airbox_gpu_attestation_missing".to_string(),
             });
         }
-        super::eigen_native_result::validate_native_open_airbox_k0_result_identity(
+        super::eigen_native_result::validate_native_open_airbox_k0_result_identity_with_kind(
             &native_result.result_json,
             Some(&native_result.diagnostics_json),
+            &identity.boundary_kind,
             &identity.boundary_gauge_digest,
             identity.boundary_marker,
             identity.robin_beta,
@@ -2054,7 +2059,7 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
         equilibrium_source_kind: native_modal_equilibrium_source_kind(&plan.equilibrium),
         gamma_rad_s_t: plan.gyromagnetic_ratio / MU0,
         mu0_t_m_a: MU0,
-        alpha: plan.material.damping,
+        alpha: native_modal_effective_alpha(plan),
         include_exchange: plan.enable_exchange,
         include_demag: plan.enable_demag,
         demag_realization: resolved_demag_realization(plan).map(|value| value.provenance_name()),
@@ -3076,6 +3081,8 @@ struct NativePoissonAirboxExecutionContract {
 #[derive(Debug, Clone)]
 struct NativeOpenAirboxBoundaryIdentity {
     boundary_gauge_digest: String,
+    boundary_kind: String,
+    outer_boundary_kind: &'static str,
     boundary_marker: u32,
     robin_beta: f64,
 }
@@ -3084,16 +3091,24 @@ fn native_open_airbox_boundary_identity(
     problem: &native_fem::NativeModalEigenSharedDomainProblem<'_>,
 ) -> Result<NativeOpenAirboxBoundaryIdentity, RunError> {
     let binding = &problem.certificate_binding_v6;
+    let supported_kind = matches!(
+        problem.boundary_kind.as_str(),
+        "robin" | "robin_local" | "dirichlet"
+    );
+    let beta_valid = if problem.boundary_kind == "dirichlet" {
+        problem.robin_beta.is_finite() && problem.robin_beta >= 0.0
+    } else {
+        problem.robin_beta.is_finite() && problem.robin_beta > 0.0
+    };
     if !problem.mesh.periodic_node_pairs.is_empty()
         || !problem.mesh.periodic_boundary_pairs.is_empty()
         || problem.magnetic_pair_count != 0
         || problem.airbox_pair_count != 0
-        || problem.boundary_kind != "robin"
-        || binding.boundary_kind != "robin"
+        || !supported_kind
+        || binding.boundary_kind != problem.boundary_kind
         || problem.boundary_marker != binding.boundary_marker
         || problem.robin_beta.to_bits() != binding.robin_beta.to_bits()
-        || !problem.robin_beta.is_finite()
-        || problem.robin_beta <= 0.0
+        || !beta_valid
         || !binding.boundary_gauge_digest.starts_with("sha256:")
         || binding.boundary_gauge_digest.len() != 71
     {
@@ -3104,6 +3119,11 @@ fn native_open_airbox_boundary_identity(
     }
     Ok(NativeOpenAirboxBoundaryIdentity {
         boundary_gauge_digest: binding.boundary_gauge_digest.clone(),
+        outer_boundary_kind:
+            super::eigen_shared_domain_geometry::shared_domain_outer_boundary_kind_label(
+                &problem.boundary_kind,
+            ),
+        boundary_kind: problem.boundary_kind.clone(),
         boundary_marker: problem.boundary_marker,
         robin_beta: problem.robin_beta,
     })
@@ -3127,8 +3147,11 @@ fn verified_open_airbox_diagnostics_json(
     for (key, value) in [
         ("demag_kind", serde_json::json!("open_airbox_k0")),
         ("magnetostatic_bc", serde_json::json!("open_airbox_k0")),
-        ("outer_boundary_kind", serde_json::json!("poisson_robin")),
-        ("boundary_kind", serde_json::json!("robin")),
+        (
+            "outer_boundary_kind",
+            serde_json::json!(identity.outer_boundary_kind),
+        ),
+        ("boundary_kind", serde_json::json!(identity.boundary_kind)),
         (
             "boundary_marker",
             serde_json::json!(identity.boundary_marker),
@@ -3467,7 +3490,10 @@ fn insert_native_poisson_airbox_hardened_contract(
             .get("outer_boundary_kind")
             .and_then(|value| value.as_str())
             .unwrap_or_default();
-        if outer_boundary_kind == "poisson_robin" {
+        if matches!(
+            outer_boundary_kind,
+            "poisson_robin" | "poisson_robin_local" | "poisson_dtn_robin"
+        ) {
             let robin_beta = diagnostics
                 .get("robin_beta")
                 .and_then(|value| value.as_f64())
@@ -3814,13 +3840,23 @@ mod tests {
         assert!(!contract.production_periodic_airbox_claim);
         assert_eq!(contract.validated_scope, None);
 
-        let mut cpu_plan = plan.clone();
-        cpu_plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+        // O-2: GPU Floquet cuDSS admits FrequencyWindow; Lowest remains rejected.
+        let mut window_plan = plan.clone();
+        window_plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
             frequency_min_hz: 1.0e8,
             frequency_max_hz: 5.0e9,
         };
         assert!(native_poisson_airbox_execution_contract(
-            &cpu_plan,
+            &window_plan,
+            "floquet_airbox_gpu_augmented_cudss",
+            true,
+        )
+        .is_ok());
+
+        let mut lowest_plan = plan.clone();
+        lowest_plan.target = fullmag_ir::EigenTargetIR::Lowest;
+        assert!(native_poisson_airbox_execution_contract(
+            &lowest_plan,
             "floquet_airbox_gpu_augmented_cudss",
             true,
         )

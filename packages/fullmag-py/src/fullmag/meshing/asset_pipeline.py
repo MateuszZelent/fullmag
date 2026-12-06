@@ -52,6 +52,7 @@ from ._gmsh_swept import (
     _fresh_scoped_layer_plane_attempt_options,
     _has_component_scoped_size_fields,
     _is_box_cylinder_ring,
+    _layered_box_airbox_bounds,
     _mixed_v2_transition_shell_parameters_m,
     _mixed_v2_body_aabb,
     CoaxialStackLayerSpec,
@@ -3593,11 +3594,12 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     box_layered_geo_direct = (
         len(geometries) == 1 and isinstance(geometries[0], Box)
         and airbox is not None
+        and airbox.grading_mode == "geometric"
         and surface_mesh_options.mesh_strategy == "thin_film_tetrahedral"
         and not per_object_recipes and not object_regions
-        # Layered GEO has no lateral transition shell. Use the same bounds
-        # admission as its generator before excluding the generic OCC route.
-        and _coincident_ring_airbox_bounds(geometries[0], airbox) is not None
+        # Layered GEO supports exact-cell periodic airboxes and strictly
+        # containing lateral+vertical airboxes around a single Box.
+        and _layered_box_airbox_bounds(geometries[0], airbox) is not None
     )
     single_geometry_occ_direct = (
         coaxial_swept_v3_direct

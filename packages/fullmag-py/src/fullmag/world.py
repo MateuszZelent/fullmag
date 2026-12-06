@@ -100,6 +100,7 @@ from fullmag.model.current_transport import (
     CurrentTransport,
 )
 from fullmag.model.energy import (
+    AirBoxPolicy,
     BulkDMI,
     Constant,
     Demag,
@@ -161,7 +162,7 @@ from fullmag.model.mechanics import (
     coupling_to_catalog_properties,
     elasticity_to_catalog_properties,
 )
-from fullmag.model.outputs import SaveEigenDiagnostics, SaveField, SaveScalar, SaveSpectrum, SaveMode, SaveDispersion, SaveResponse, Snapshot, parse_snapshot_quantity
+from fullmag.model.outputs import FourierProjection, SaveEigenDiagnostics, SaveField, SaveScalar, SaveSpectrum, SaveMode, SaveDispersion, SaveResponse, Snapshot, parse_snapshot_quantity
 from fullmag.model.planar_monitor import (
     PlanarMonitor,
     StudyMonitorRegistry,
@@ -3670,6 +3671,7 @@ class _WorldState:
     _exchange_enabled: bool = True
     _demag_enabled: bool = True
     _demag_realization: str | None = None
+    _air_box_policy: AirBoxPolicy | None = None
     _thermal_noise: ThermalNoise | None = None
     _parameters: ParameterLibrary = field(default_factory=ParameterLibrary)
 
@@ -8522,8 +8524,17 @@ class StudyBuilder:
         model: str | None = None,
         variant: str | None = None,
         realization: str | None = None,
+        robin_beta_mode: str | None = None,
+        robin_beta_factor: float | None = None,
     ) -> "StudyBuilder":
-        demag(enabled=enabled, model=model, variant=variant, realization=realization)
+        demag(
+            enabled=enabled,
+            model=model,
+            variant=variant,
+            realization=realization,
+            robin_beta_mode=robin_beta_mode,
+            robin_beta_factor=robin_beta_factor,
+        )
         return self
 
     def exchange(self, *, enabled: bool = True) -> "StudyBuilder":
@@ -8710,6 +8721,7 @@ class StudyBuilder:
         include_branch_table: bool = True,
         spectrum_quantity: str = "eigenfrequency",
         spectrum_scope: str = "per_sample",
+        fourier_projection: FourierProjection | Mapping[str, object] | None = None,
         include_tracking: bool = True,
         include_residuals: bool = True,
         include_overlaps: bool = True,
@@ -8729,6 +8741,7 @@ class StudyBuilder:
             include_branch_table=include_branch_table,
             spectrum_quantity=spectrum_quantity,
             spectrum_scope=spectrum_scope,
+            fourier_projection=fourier_projection,
             include_tracking=include_tracking,
             include_residuals=include_residuals,
             include_overlaps=include_overlaps,
@@ -9179,22 +9192,38 @@ def demag(
     model: str | None = None,
     variant: str | None = None,
     realization: str | None = None,
+    robin_beta_mode: str | None = None,
+    robin_beta_factor: float | None = None,
 ) -> None:
     """Configure the demag model / realization for the flat API.
 
     New API::
 
         demag(model="airbox")
-        demag(model="airbox", variant="robin")
+        demag(model="airbox", variant="robin", robin_beta_mode="local_dipole")
 
     Legacy API (still works)::
 
-        demag(realization="poisson_robin")
+        demag(realization="poisson_robin", robin_beta_mode="local_dipole")
     """
     # Validate by constructing a Demag instance
     d = Demag(model=model, variant=variant, realization=realization)
+    resolved = d._resolved_realization()
+    if robin_beta_mode is not None or robin_beta_factor is not None:
+        if resolved not in {"auto", "poisson_robin"}:
+            raise ValueError(
+                "robin_beta_mode and robin_beta_factor require a Robin airbox "
+                f"demag realization, got {resolved!r}"
+            )
+        policy = AirBoxPolicy(
+            robin_beta_mode=robin_beta_mode,
+            robin_beta_factor=robin_beta_factor,
+        )
+        _state._air_box_policy = policy
+    elif resolved not in {"auto", "poisson_robin"}:
+        _state._air_box_policy = None
     _state._demag_enabled = bool(enabled)
-    _state._demag_realization = d._resolved_realization()
+    _state._demag_realization = resolved
 
 
 def exchange(*, enabled: bool = True) -> None:
@@ -11639,6 +11668,7 @@ def save(
     include_branch_table: bool = True,
     spectrum_quantity: str = "eigenfrequency",
     spectrum_scope: str = "per_sample",
+    fourier_projection: FourierProjection | Mapping[str, object] | None = None,
     include_tracking: bool = True,
     include_residuals: bool = True,
     include_overlaps: bool = True,
@@ -11664,13 +11694,23 @@ def save(
         combined with indices or branches; does not request extra eigenpairs.
     sample_indices, sample_labels : sequence, optional
         Optional sample selectors for ``"mode"`` output.
+    fourier_projection : FourierProjection or dict, optional
+        Optional FEM-volume-weighted Fourier projection specification for
+        ``"spectrum"`` output (computes ``I(k, f_n)`` without saving full 3D
+        eigenvectors).
     """
     if type(all_modes) is not bool:
         raise ValueError("all_modes must be a boolean")
     if all_modes and quantity != "mode":
         raise ValueError("all_modes applies only to mode output")
+    if fourier_projection is not None and quantity != "spectrum":
+        raise ValueError("fourier_projection applies only to spectrum output")
     if quantity == "spectrum":
-        output = SaveSpectrum(quantity=spectrum_quantity, scope=spectrum_scope)
+        output = SaveSpectrum(
+            quantity=spectrum_quantity,
+            scope=spectrum_scope,
+            fourier_projection=fourier_projection,
+        )
         _state._outputs_explicit = True
         _state._outputs.append(output)
         return
@@ -12139,7 +12179,12 @@ def _build_problem(
     if s._magnets and s._exchange_enabled:
         energy.append(Exchange())
     if s._magnets and s._demag_enabled:
-        energy.append(Demag(realization=s._demag_realization))
+        energy.append(
+            Demag(
+                realization=s._demag_realization,
+                air_box_policy=s._air_box_policy,
+            )
+        )
     # The legacy study surface lowers uniform material DMI to one explicit
     # global term. Mixed per-object values cannot be represented that way.
     if dind is not None:

@@ -4243,6 +4243,307 @@ pub(super) fn classify_polarization(
     }
 }
 
+/// Streaming FEM-volume-weighted Fourier projector (O-8):
+///   F_{n,alpha}(k) = sum_{a in Omega_m} V_a * delta_m_{n,alpha}(r_a) * exp(-i k . r_a)
+///   I_alpha(k, f_n) = |F_{n,alpha}(k)|^2
+///   I_total(k, f_n) = sum_{alpha in components} I_alpha(k, f_n)
+///
+/// Processes one mode at a time with O(N_k) working memory so full 3D eigenvectors
+/// can be released immediately when `OutputIR::EigenMode` is not requested.
+pub(super) struct StreamingFourierProjector {
+    config: fullmag_ir::EigenFourierProjectionIR,
+    k_vectors: Vec<[f64; 3]>,
+    component_indices: Vec<usize>,
+    magnetic_nodes: Vec<(usize, f64, [f64; 3])>,
+    modes: Vec<serde_json::Value>,
+}
+
+impl StreamingFourierProjector {
+    pub(super) fn from_outputs(
+        outputs: &[OutputIR],
+        mesh: &fullmag_ir::MeshIR,
+        magnetic_node_volumes: &[f64],
+    ) -> Result<Option<Self>, RunError> {
+        let Some(config) = outputs.iter().find_map(|output| match output {
+            OutputIR::EigenSpectrum {
+                fourier_projection: Some(projection),
+                ..
+            } => Some(projection.clone()),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let errors = config.validation_errors("eigen_spectrum.fourier_projection");
+        if !errors.is_empty() {
+            return Err(RunError {
+                message: format!(
+                    "invalid eigen_spectrum.fourier_projection: {}",
+                    errors.join("; ")
+                ),
+            });
+        }
+        let k_vectors = config.resolve_k_vectors().map_err(|message| RunError {
+            message: format!("invalid eigen_spectrum.fourier_projection k_grid: {message}"),
+        })?;
+        if k_vectors.is_empty() {
+            return Err(RunError {
+                message: "eigen_spectrum.fourier_projection resolved zero k-vectors".to_string(),
+            });
+        }
+        let component_indices = config
+            .components
+            .iter()
+            .map(|label| match label.as_str() {
+                "x" | "mx" => Ok(0_usize),
+                "y" | "my" => Ok(1_usize),
+                "z" | "mz" => Ok(2_usize),
+                other => Err(RunError {
+                    message: format!("unsupported fourier_projection component '{other}'"),
+                }),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let magnetic_nodes = magnetic_node_volumes
+            .iter()
+            .enumerate()
+            .filter_map(|(node_idx, &vol)| {
+                if vol.is_finite() && vol > 0.0 {
+                    mesh.nodes.get(node_idx).copied().map(|pos| (node_idx, vol, pos))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        Ok(Some(Self {
+            config,
+            k_vectors,
+            component_indices,
+            magnetic_nodes,
+            modes: Vec::new(),
+        }))
+    }
+
+    pub(super) fn project_mode(
+        &mut self,
+        mode_index: usize,
+        frequency_hz: f64,
+        frequency_imag_hz: f64,
+        real: &[Vector3],
+        imag: &[Vector3],
+    ) {
+        let nk = self.k_vectors.len();
+        let nc = self.component_indices.len();
+        let mut accum_re = vec![vec![0.0_f64; nk]; nc];
+        let mut accum_im = vec![vec![0.0_f64; nk]; nc];
+
+        match &self.config.k_grid {
+            fullmag_ir::EigenFourierKGridIR::Line { count, .. } => {
+                let k_start = self.k_vectors[0];
+                let k_end = self.k_vectors[nk - 1];
+                let denom = (*count).saturating_sub(1).max(1) as f64;
+                let dk = [
+                    (k_end[0] - k_start[0]) / denom,
+                    (k_end[1] - k_start[1]) / denom,
+                    (k_end[2] - k_start[2]) / denom,
+                ];
+                for &(node_idx, vol, pos) in &self.magnetic_nodes {
+                    let r_vec = real[node_idx];
+                    let i_vec = imag[node_idx];
+                    let mut w_re = [0.0_f64; 3];
+                    let mut w_im = [0.0_f64; 3];
+                    let mut nonzero = false;
+                    for (ci, &comp) in self.component_indices.iter().enumerate() {
+                        w_re[ci] = vol * r_vec[comp];
+                        w_im[ci] = vol * i_vec[comp];
+                        nonzero |= w_re[ci] != 0.0 || w_im[ci] != 0.0;
+                    }
+                    if !nonzero {
+                        continue;
+                    }
+                    let theta0 = -(k_start[0] * pos[0] + k_start[1] * pos[1] + k_start[2] * pos[2]);
+                    let dtheta = -(dk[0] * pos[0] + dk[1] * pos[1] + dk[2] * pos[2]);
+                    let (step_im, step_re) = dtheta.sin_cos();
+                    let (mut p_im, mut p_re) = theta0.sin_cos();
+                    for j in 0..nk {
+                        if j > 0 {
+                            if j % 64 == 0 {
+                                let theta = theta0 + (j as f64) * dtheta;
+                                let (s, c) = theta.sin_cos();
+                                p_re = c;
+                                p_im = s;
+                            } else {
+                                let next_re = p_re * step_re - p_im * step_im;
+                                let next_im = p_re * step_im + p_im * step_re;
+                                p_re = next_re;
+                                p_im = next_im;
+                            }
+                        }
+                        for ci in 0..nc {
+                            accum_re[ci][j] += w_re[ci] * p_re - w_im[ci] * p_im;
+                            accum_im[ci][j] += w_re[ci] * p_im + w_im[ci] * p_re;
+                        }
+                    }
+                }
+            }
+            fullmag_ir::EigenFourierKGridIR::Explicit { .. } => {
+                for &(node_idx, vol, pos) in &self.magnetic_nodes {
+                    let r_vec = real[node_idx];
+                    let i_vec = imag[node_idx];
+                    let mut w_re = [0.0_f64; 3];
+                    let mut w_im = [0.0_f64; 3];
+                    let mut nonzero = false;
+                    for (ci, &comp) in self.component_indices.iter().enumerate() {
+                        w_re[ci] = vol * r_vec[comp];
+                        w_im[ci] = vol * i_vec[comp];
+                        nonzero |= w_re[ci] != 0.0 || w_im[ci] != 0.0;
+                    }
+                    if !nonzero {
+                        continue;
+                    }
+                    for (j, k) in self.k_vectors.iter().enumerate() {
+                        let theta = -(k[0] * pos[0] + k[1] * pos[1] + k[2] * pos[2]);
+                        let (p_im, p_re) = theta.sin_cos();
+                        for ci in 0..nc {
+                            accum_re[ci][j] += w_re[ci] * p_re - w_im[ci] * p_im;
+                            accum_im[ci][j] += w_re[ci] * p_im + w_im[ci] * p_re;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut intensity_total = vec![0.0_f64; nk];
+        let mut intensity_by_component = serde_json::Map::new();
+        for (ci, label) in self.config.components.iter().enumerate() {
+            let mut comp_intensity = Vec::with_capacity(nk);
+            for j in 0..nk {
+                let re = accum_re[ci][j];
+                let im = accum_im[ci][j];
+                let power = re * re + im * im;
+                comp_intensity.push(power);
+                intensity_total[j] += power;
+            }
+            intensity_by_component.insert(label.clone(), serde_json::json!(comp_intensity));
+        }
+
+        let mut mode_entry = serde_json::json!({
+            "mode_index": mode_index,
+            "frequency_hz": frequency_hz,
+            "frequency_imag_hz": frequency_imag_hz,
+            "intensity_total": intensity_total,
+            "intensity_by_component": serde_json::Value::Object(intensity_by_component),
+        });
+        if self.config.include_complex_amplitudes {
+            let mut amps_re = serde_json::Map::new();
+            let mut amps_im = serde_json::Map::new();
+            for (ci, label) in self.config.components.iter().enumerate() {
+                amps_re.insert(label.clone(), serde_json::json!(accum_re[ci]));
+                amps_im.insert(label.clone(), serde_json::json!(accum_im[ci]));
+            }
+            if let Some(obj) = mode_entry.as_object_mut() {
+                obj.insert(
+                    "amplitudes_real_by_component".to_string(),
+                    serde_json::Value::Object(amps_re),
+                );
+                obj.insert(
+                    "amplitudes_imag_by_component".to_string(),
+                    serde_json::Value::Object(amps_im),
+                );
+            }
+        }
+        self.modes.push(mode_entry);
+    }
+
+    pub(super) fn into_artifact(self) -> Result<AuxiliaryArtifact, RunError> {
+        let payload = serde_json::json!({
+            "schema_version": "eigen_fourier_spectrum.v1",
+            "weighting": "fem_volume",
+            "components": self.config.components,
+            "k_vectors_rad_per_m": self.k_vectors,
+            "modes": self.modes,
+        });
+        json_artifact("eigen/fourier_spectrum.v1.json", &payload)
+    }
+}
+
+#[cfg(test)]
+mod fourier_projection_tests {
+    use super::*;
+
+    #[test]
+    fn o8_streaming_fourier_projection_recovers_analytic_plane_wave_peak_and_schema() {
+        let n_nodes = 16_usize;
+        let dx = 10.0e-9;
+        let nodes: Vec<[f64; 3]> = (0..n_nodes).map(|i| [i as f64 * dx, 0.0, 0.0]).collect();
+        let volumes = vec![1.0e-24; n_nodes];
+        let total_volume = n_nodes as f64 * 1.0e-24;
+        let k0 = 2.0 * std::f64::consts::PI / (8.0 * dx);
+        let mesh = fullmag_ir::MeshIR {
+            mesh_name: "fourier_bar".to_string(),
+            nodes: nodes.clone(),
+            cells: fullmag_ir::FemConnectivityIR::empty(),
+            element_markers: Vec::new(),
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        let outputs = vec![OutputIR::EigenSpectrum {
+            quantity: "eigenfrequency".to_string(),
+            scope: None,
+            fourier_projection: Some(fullmag_ir::EigenFourierProjectionIR {
+                k_grid: fullmag_ir::EigenFourierKGridIR::Line {
+                    direction: [1.0, 0.0, 0.0],
+                    k_min_rad_per_m: 0.0,
+                    k_max_rad_per_m: 2.0 * k0,
+                    count: 9,
+                },
+                components: vec!["y".to_string(), "z".to_string()],
+                weighting: "fem_volume".to_string(),
+                include_complex_amplitudes: true,
+            }),
+        }];
+        let mut projector = StreamingFourierProjector::from_outputs(&outputs, &mesh, &volumes)
+            .expect("valid fourier_projection")
+            .expect("projector created");
+        // Traveling wave delta_m_y(x) = exp(+i k0 x), delta_m_z = 0
+        let real: Vec<Vector3> = nodes
+            .iter()
+            .map(|p| [0.0, (k0 * p[0]).cos(), 0.0])
+            .collect();
+        let imag: Vec<Vector3> = nodes
+            .iter()
+            .map(|p| [0.0, (k0 * p[0]).sin(), 0.0])
+            .collect();
+        projector.project_mode(0, 5.2e9, 0.0, &real, &imag);
+        drop(real);
+        drop(imag);
+        let artifact = projector.into_artifact().expect("artifact serializes");
+        assert_eq!(artifact.relative_path, "eigen/fourier_spectrum.v1.json");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&artifact.bytes).expect("valid json");
+        assert_eq!(parsed["schema_version"], "eigen_fourier_spectrum.v1");
+        assert_eq!(parsed["weighting"], "fem_volume");
+        assert_eq!(parsed["components"], serde_json::json!(["y", "z"]));
+        let intensities = parsed["modes"][0]["intensity_total"]
+            .as_array()
+            .expect("intensity_total array");
+        assert_eq!(intensities.len(), 9);
+        // k = k0 is at index 4 (midpoint of [0, 2*k0] with 9 samples)
+        let peak_val = intensities[4].as_f64().unwrap();
+        let expected_peak = total_volume * total_volume;
+        assert!(
+            (peak_val - expected_peak).abs() < 1e-12 * expected_peak,
+            "expected peak {expected_peak:e}, got {peak_val:e}"
+        );
+        // Orthogonal grid points (index 0: k=0, index 8: k=2*k0) vanish identically
+        assert!(intensities[0].as_f64().unwrap() < 1e-24 * expected_peak);
+        assert!(intensities[8].as_f64().unwrap() < 1e-24 * expected_peak);
+        assert!(parsed["modes"][0]["amplitudes_real_by_component"]["y"].is_array());
+        assert!(parsed["modes"][0]["amplitudes_imag_by_component"]["y"].is_array());
+    }
+}
+
 #[cfg(test)]
 mod floquet_potential_tests {
     use super::*;

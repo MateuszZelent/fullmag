@@ -3752,11 +3752,18 @@ pub(crate) fn build_air_box_config(
         .unwrap_or_else(|| AIRBOX_DEFAULT_SHAPE.to_string());
 
     let robin_beta_mode = if bc_kind == "robin" {
-        Some(
-            policy
-                .and_then(|p| p.robin_beta_mode.clone())
-                .unwrap_or_else(|| AIRBOX_DEFAULT_ROBIN_BETA_MODE.to_string()),
-        )
+        let mode = policy
+            .and_then(|p| p.robin_beta_mode.clone())
+            .unwrap_or_else(|| AIRBOX_DEFAULT_ROBIN_BETA_MODE.to_string());
+        if !matches!(
+            mode.as_str(),
+            "legacy" | "dipole" | "user" | "local_dipole"
+        ) {
+            return Err(format!(
+                "air_box_policy.robin_beta_mode='{mode}' is unsupported; expected 'legacy', 'dipole', 'local_dipole', or 'user'"
+            ));
+        }
+        Some(mode)
     } else {
         None
     };

@@ -2418,7 +2418,8 @@ int fullmag_fem_get_frequency_domain_modal_abi_layout_v4(
     constexpr std::size_t acceptance_field_count =
         sizeof(acceptance_offsets) / sizeof(acceptance_offsets[0]);
     out_layout->v3.v2.modal_shared_domain_payload_size =
-        sizeof(FullmagFemModalSharedDomainPayload);
+        offsetof(FullmagFemModalSharedDomainPayload, acceptance_certificate_sha256) +
+        sizeof(const char *);
     out_layout->v3.v2.modal_shared_domain_payload_field_count +=
         acceptance_field_count;
     std::copy(
@@ -2493,6 +2494,70 @@ int fullmag_fem_get_frequency_domain_modal_abi_layout_v5(
     out_layout->v4.v3.v2.abi_version =
         FULLMAG_FEM_FREQUENCY_DOMAIN_MODAL_ABI_LAYOUT_V5;
     out_layout->v4.v3.v2.modal_abi_schema = 5u;
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_get_frequency_domain_modal_abi_layout_v6(
+    fullmag_fem_frequency_domain_modal_abi_layout_v6 *out_layout
+) {
+    static_assert(
+        FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_COUNT <= 8u,
+        "modal IEC pair manifest capacity must cover FullmagFemModalIecPair");
+    static_assert(
+        FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_COUNT <= 64u,
+        "modal interactions extension manifest capacity must cover V1");
+    if (out_layout == nullptr ||
+        out_layout->v5.v4.v3.v2.struct_size <
+            sizeof(fullmag_fem_frequency_domain_modal_abi_layout_v6)) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_get_frequency_domain_modal_abi_layout_v6 requires its full v6 struct");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_layout = {};
+    out_layout->v5.v4.v3.v2.struct_size =
+        sizeof(fullmag_fem_frequency_domain_modal_abi_layout_v5);
+    if (fullmag_fem_get_frequency_domain_modal_abi_layout_v5(&out_layout->v5) !=
+        FULLMAG_FEM_OK) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+#define FULLMAG_FEM_V6_IEC_PAIR_OFFSET(member) \
+    offsetof(FullmagFemModalIecPair, member),
+    constexpr std::uint64_t iec_pair_offsets[] = {
+        FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_LIST(FULLMAG_FEM_V6_IEC_PAIR_OFFSET)
+    };
+#undef FULLMAG_FEM_V6_IEC_PAIR_OFFSET
+#define FULLMAG_FEM_V6_INTERACTIONS_OFFSET(member) \
+    offsetof(FullmagFemModalInteractionsExtensionV1, member),
+    constexpr std::uint64_t interactions_offsets[] = {
+        FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_LIST(
+            FULLMAG_FEM_V6_INTERACTIONS_OFFSET)
+    };
+#undef FULLMAG_FEM_V6_INTERACTIONS_OFFSET
+    out_layout->modal_shared_domain_payload_full_size =
+        sizeof(FullmagFemModalSharedDomainPayload);
+    out_layout->modal_shared_domain_payload_interactions_extension_offset =
+        offsetof(FullmagFemModalSharedDomainPayload, interactions_extension);
+    out_layout->modal_iec_pair_size = sizeof(FullmagFemModalIecPair);
+    out_layout->modal_iec_pair_align = alignof(FullmagFemModalIecPair);
+    out_layout->modal_iec_pair_field_count = FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_COUNT;
+    std::copy(
+        iec_pair_offsets,
+        iec_pair_offsets + FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_COUNT,
+        out_layout->modal_iec_pair_field_offsets);
+    out_layout->modal_interactions_extension_v1_size =
+        sizeof(FullmagFemModalInteractionsExtensionV1);
+    out_layout->modal_interactions_extension_v1_align =
+        alignof(FullmagFemModalInteractionsExtensionV1);
+    out_layout->modal_interactions_extension_v1_field_count =
+        FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_COUNT;
+    std::copy(
+        interactions_offsets,
+        interactions_offsets + FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_COUNT,
+        out_layout->modal_interactions_extension_v1_field_offsets);
+    out_layout->v5.v4.v3.v2.abi_version =
+        FULLMAG_FEM_FREQUENCY_DOMAIN_MODAL_ABI_LAYOUT_V6;
+    out_layout->v5.v4.v3.v2.modal_abi_schema = 6u;
     fullmag_fem_clear_global_error();
     return FULLMAG_FEM_OK;
 }
@@ -3593,14 +3658,17 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
                 "native FEM shared-domain payload is missing certificate-bound reduction maps",
                 "missing_certificate_map_binding_data");
         }
-        // open_airbox_k0 (note 0830): both pair counts are zero, the mesh has
-        // no periodic pairs and the whole outer boundary is Robin.
+        // open_airbox_k0 (note 0830 + R-3): both pair counts are zero, the mesh has
+        // no periodic pairs, and the outer boundary uses a coercive BC (robin,
+        // robin_local, or dirichlet).
         const bool open_airbox_identity =
             payload->magnetic_pair_count == 0u && payload->airbox_pair_count == 0u &&
             payload->mesh != nullptr && payload->mesh->periodic_node_pairs_len == 0u &&
             payload->mesh->periodic_boundary_pair_markers_len == 0u &&
             payload->boundary_kind != nullptr &&
-            std::strcmp(payload->boundary_kind, "robin") == 0;
+            (std::strcmp(payload->boundary_kind, "robin") == 0 ||
+             std::strcmp(payload->boundary_kind, "robin_local") == 0 ||
+             std::strcmp(payload->boundary_kind, "dirichlet") == 0);
         if ((!open_airbox_identity &&
              (payload->magnetic_pair_count == 0u || payload->airbox_pair_count == 0u)) ||
             (request->poisson_airbox_magnetic_pair_count != 0u &&
@@ -3969,7 +4037,10 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
                 FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD |
                 FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY |
                 FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI |
-                FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DEMAG;
+                FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DEMAG |
+                FULLMAG_FEM_MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY |
+                FULLMAG_FEM_MODAL_LINEARIZATION_TERM_IEC |
+                FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DAMPING;
             const std::uint32_t allowed_term_mask =
                 kKnownTermMask |
                 (mtj_extension != nullptr ? FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS : 0u);
@@ -4045,17 +4116,35 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
                     "linearization_descriptor_saturation_invalid");
             }
 
+            constexpr std::size_t kV20PayloadSize =
+                offsetof(FullmagFemModalSharedDomainPayload, interactions_extension) +
+                sizeof(payload->interactions_extension);
+            const FullmagFemModalInteractionsExtensionV1 *interactions_ext =
+                (payload->struct_size >= kV20PayloadSize)
+                    ? payload->interactions_extension
+                    : nullptr;
+            const bool has_interactions_extension = interactions_ext != nullptr;
+            const bool ext_has_spatial_aex = has_interactions_extension &&
+                interactions_ext->exchange_stiffness_per_node_j_per_m != nullptr &&
+                interactions_ext->exchange_stiffness_per_node_count == descriptor->node_count;
+
             const bool has_anisotropy =
                 (descriptor->term_presence_mask &
                  FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY) != 0u;
             if (has_anisotropy) {
-                if (!exact_array(
-                        descriptor->uniaxial_axis_xyz,
-                        descriptor->uniaxial_axis_xyz_count,
-                        xyz_count) ||
-                    descriptor->uniaxial_anisotropy_field_a_per_m == nullptr ||
-                    (descriptor->uniaxial_anisotropy_field_count != 1u &&
-                     descriptor->uniaxial_anisotropy_field_count != descriptor->node_count)) {
+                const bool has_legacy_uniaxial =
+                    descriptor->uniaxial_axis_xyz != nullptr ||
+                    descriptor->uniaxial_axis_xyz_count != 0u ||
+                    descriptor->uniaxial_anisotropy_field_a_per_m != nullptr ||
+                    descriptor->uniaxial_anisotropy_field_count != 0u;
+                if ((!has_interactions_extension || has_legacy_uniaxial) &&
+                    (!exact_array(
+                         descriptor->uniaxial_axis_xyz,
+                         descriptor->uniaxial_axis_xyz_count,
+                         xyz_count) ||
+                     descriptor->uniaxial_anisotropy_field_a_per_m == nullptr ||
+                     (descriptor->uniaxial_anisotropy_field_count != 1u &&
+                      descriptor->uniaxial_anisotropy_field_count != descriptor->node_count))) {
                     return validation_error(
                         "native FEM linearization descriptor has invalid anisotropy views",
                         "linearization_descriptor_anisotropy_invalid",
@@ -4078,7 +4167,7 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
             const bool has_exchange =
                 (descriptor->term_presence_mask &
                  FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE) != 0u;
-            if ((has_exchange && payload->exchange_material_view == nullptr) ||
+            if ((has_exchange && payload->exchange_material_view == nullptr && !ext_has_spatial_aex) ||
                 (has_exchange && payload->exchange_material_view != nullptr &&
                  (descriptor->exchange_edges != nullptr || descriptor->exchange_edge_count != 0u)) ||
                 (!has_exchange &&
@@ -4095,21 +4184,27 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
             const bool has_dmi =
                 (descriptor->term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI) != 0u;
             if (has_dmi) {
-                const bool dmi_ms_valid =
-                    optional_array(descriptor->dmi_ms_field, descriptor->dmi_ms_field_count) &&
-                    (descriptor->dmi_ms_field_count == 0u ||
-                     descriptor->dmi_ms_field_count == descriptor->node_count);
-                if (descriptor->dmi_elements == nullptr || descriptor->dmi_element_count == 0u ||
-                    descriptor->dmi_lumped_mass == nullptr ||
-                    descriptor->dmi_lumped_mass_count == 0u || !dmi_ms_valid ||
-                    (!std::isfinite(descriptor->dmi_uniform_ms) ||
-                     (descriptor->dmi_ms_field_count == 0u && descriptor->dmi_uniform_ms <= 0.0))) {
-                    return validation_error(
-                        "native FEM linearization descriptor has invalid DMI views",
-                        "linearization_descriptor_dmi_invalid",
-                        FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_INVALID,
-                        "",
-                        "linearization_descriptor_dmi_invalid");
+                const bool has_legacy_dmi =
+                    descriptor->dmi_elements != nullptr || descriptor->dmi_element_count != 0u ||
+                    descriptor->dmi_lumped_mass != nullptr ||
+                    descriptor->dmi_lumped_mass_count != 0u;
+                if (!has_interactions_extension || has_legacy_dmi) {
+                    const bool dmi_ms_valid =
+                        optional_array(descriptor->dmi_ms_field, descriptor->dmi_ms_field_count) &&
+                        (descriptor->dmi_ms_field_count == 0u ||
+                         descriptor->dmi_ms_field_count == descriptor->node_count);
+                    if (descriptor->dmi_elements == nullptr || descriptor->dmi_element_count == 0u ||
+                        descriptor->dmi_lumped_mass == nullptr ||
+                        descriptor->dmi_lumped_mass_count == 0u || !dmi_ms_valid ||
+                        (!std::isfinite(descriptor->dmi_uniform_ms) ||
+                         (descriptor->dmi_ms_field_count == 0u && descriptor->dmi_uniform_ms <= 0.0))) {
+                        return validation_error(
+                            "native FEM linearization descriptor has invalid DMI views",
+                            "linearization_descriptor_dmi_invalid",
+                            FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_INVALID,
+                            "",
+                            "linearization_descriptor_dmi_invalid");
+                    }
                 }
             } else if (descriptor->dmi_elements != nullptr || descriptor->dmi_element_count != 0u ||
                        descriptor->dmi_lumped_mass != nullptr ||
@@ -4201,7 +4296,8 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
             if (fullmag::fem::frequency_domain::validate_linearization_descriptor_contract(
                     *descriptor,
                     descriptor->node_count,
-                    shared_descriptor_error) != fd::FrequencyDomainStatus::ok) {
+                    shared_descriptor_error,
+                    has_interactions_extension) != fd::FrequencyDomainStatus::ok) {
                 return validation_error(
                     "native FEM linearization descriptor failed the shared contract",
                     shared_descriptor_error[0] != '\0'

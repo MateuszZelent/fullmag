@@ -360,19 +360,17 @@ FrequencyDomainStatus assemble_floquet_bloch_scalar_tangent_source(
                 request.scalar_space->GetFE(element);
             mfem::ElementTransformation *transformation =
                 mesh->GetElementTransformation(element);
-            int quadrature_order = 2 * finite_element->GetOrder();
-            if (has_saturation_field) {
-                // The shifted source contains Ms_h * N_test * N_trial.
-                // Match the shared-domain positive P1 tet5/prism4 policy and
-                // use at least 3*p otherwise. Higher-order/curved geometry
-                // still requires its own convergence qualification.
-                quadrature_order = 3 * finite_element->GetOrder();
-                const int minimum_order = finite_element->GetGeomType() ==
-                    mfem::Geometry::TETRAHEDRON ? 5 :
-                    (finite_element->GetGeomType() == mfem::Geometry::PRISM ? 4 : 0);
-                if (quadrature_order < minimum_order) {
-                    quadrature_order = minimum_order;
-                }
+            // R-11: Always match the shared-domain positive P1 tet5/prism4
+            // quadrature policy for both uniform and field Ms so non-affine
+            // prism6 meshes are consistent between k=0 and k!=0.
+            int quadrature_order = has_saturation_field
+                ? 3 * finite_element->GetOrder()
+                : 2 * finite_element->GetOrder();
+            const int minimum_order = finite_element->GetGeomType() ==
+                mfem::Geometry::TETRAHEDRON ? 5 :
+                (finite_element->GetGeomType() == mfem::Geometry::PRISM ? 4 : 0);
+            if (quadrature_order < minimum_order) {
+                quadrature_order = minimum_order;
             }
             const mfem::IntegrationRule &rule = mfem::IntRules.Get(
                 finite_element->GetGeomType(), quadrature_order);

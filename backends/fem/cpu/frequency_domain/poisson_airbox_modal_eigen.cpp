@@ -471,13 +471,15 @@ FrequencyDomainStatus validate_problem(
             problem,
             result,
             FrequencyDomainStatus::validation_error,
-            "PA-E2 Poisson-airbox modal eigensolver requires ABI version 3",
+            "PA-E2 Poisson-airbox modal eigensolver requires ABI version 6",
             "poisson_airbox_eigen_unsupported_abi");
     }
     const bool robin = string_equals(problem.outer_boundary_kind, "poisson_robin");
+    const bool dtn_robin = string_equals(problem.outer_boundary_kind, "poisson_dtn_robin");
+    const bool robin_local = string_equals(problem.outer_boundary_kind, "poisson_robin_local");
     const bool dirichlet = string_equals(problem.outer_boundary_kind, "poisson_dirichlet");
     const bool pure_neumann = string_equals(problem.outer_boundary_kind, "pure_neumann");
-    if (!robin && !dirichlet && !pure_neumann) {
+    if (!robin && !dtn_robin && !robin_local && !dirichlet && !pure_neumann) {
         return fail(
             problem,
             result,
@@ -485,16 +487,19 @@ FrequencyDomainStatus validate_problem(
             "PA-E2 Poisson-airbox modal eigensolver requires a supported outer boundary kind",
             "poisson_airbox_eigen_unsupported_outer_boundary");
     }
-    if (!std::isfinite(problem.robin_beta) ||
-        (robin ? !(problem.robin_beta > 0.0) : problem.robin_beta != 0.0)) {
+    const bool valid_robin_beta = std::isfinite(problem.robin_beta) &&
+        ((robin || dtn_robin)
+             ? (problem.robin_beta > 0.0)
+             : (robin_local ? (problem.robin_beta >= 0.0) : (problem.robin_beta == 0.0)));
+    if (!valid_robin_beta) {
         return fail(
             problem,
             result,
             FrequencyDomainStatus::validation_error,
-            "PA-E2 Poisson-airbox modal eigensolver requires positive robin_beta only for poisson_robin",
+            "PA-E2 Poisson-airbox modal eigensolver requires valid robin_beta for the selected boundary kind",
             "poisson_airbox_eigen_invalid_robin_beta");
     }
-    if ((robin || dirichlet) && !string_equals(problem.gauge_policy, "none")) {
+    if ((robin || dtn_robin || robin_local || dirichlet) && !string_equals(problem.gauge_policy, "none")) {
         return fail(
             problem,
             result,
@@ -532,7 +537,7 @@ FrequencyDomainStatus validate_problem(
             "PA-E2 Poisson-airbox modal eigensolver requires a supported assembled operator",
             "poisson_airbox_eigen_unsupported_assembly_kind");
     }
-    if ((robin || dirichlet) &&
+    if ((robin || dtn_robin || robin_local || dirichlet) &&
         (problem.phi_mean_weights != nullptr || problem.phi_mean_weights_count != 0)) {
         return fail(
             problem,
@@ -602,16 +607,17 @@ FrequencyDomainStatus validate_problem(
                 "poisson_airbox_eigen_requires_mean_zero_gauge");
         }
     }
-    // open_airbox_k0: isolated body, Robin on the whole outer boundary, no
-    // periodic seams; only the production shared-domain assembly may claim it.
+    // open_airbox_k0: isolated body, coercive BC (robin, robin_local, dirichlet)
+    // on the outer boundary, no periodic seams; only the production shared-domain
+    // assembly may claim it (R-3).
     const bool open_airbox = string_equals(problem.demag_kind, "open_airbox_k0");
     if (!string_equals(problem.demag_kind, "periodic_airbox_k0") &&
-        !(open_airbox && shared_domain && robin)) {
+        !(open_airbox && shared_domain && (robin || robin_local || dirichlet))) {
         return fail(
             problem,
             result,
             FrequencyDomainStatus::validation_error,
-            "PA-E2 Poisson-airbox modal eigensolver requires demag_kind=periodic_airbox_k0 or a Robin shared-domain open_airbox_k0",
+            "PA-E2 Poisson-airbox modal eigensolver requires demag_kind=periodic_airbox_k0 or a coercive shared-domain open_airbox_k0",
             "poisson_airbox_eigen_requires_periodic_airbox_k0");
     }
     if (!string_equals(problem.phasor_convention, "exp_plus_i_omega_t") ||
@@ -633,7 +639,10 @@ FrequencyDomainStatus validate_problem(
             "PA-E2 Poisson-airbox modal residual evaluator requires a supported CPU/GPU SLEPc adapter",
             "poisson_airbox_eigen_solver_adapter_mismatch");
     }
+    const bool gpu_adapter =
+        string_equals(problem.solver_adapter, "k0_poisson_airbox_gpu_petsc_slepc");
     if (!problem.k0_only ||
+        (!problem.alpha_zero_required && gpu_adapter) ||
         !problem.symmetric_mesh_certificate_required ||
         !problem.periodic_mesh_certificate_required ||
         !problem.real_fem_blocks) {
@@ -1395,6 +1404,15 @@ FrequencyDomainStatus evaluate_poisson_airbox_modal_residuals(
         }
         full_vector[static_cast<std::size_t>(index)] = Complex{real, imag};
     }
+    // Reject collapsed/zero magnetic eigenvectors before residual evaluation:
+    // dividing a zero residual by the regularization denominator 1e-30 would
+    // otherwise falsely certify q = 0 with relative residual 0.0.
+    const double q_l2_norm = complex_l2_norm(slice(full_vector, 0, problem.q_dof_count));
+    if (!std::isfinite(q_l2_norm) ||
+        !(q_l2_norm > std::sqrt(std::numeric_limits<double>::epsilon()))) {
+        *out_metrics = PoissonAirboxModalResidualMetrics{};
+        return FrequencyDomainStatus::operator_error;
+    }
     const ResidualMetrics residuals = compute_residual_metrics(
         problem,
         full_vector,
@@ -2066,6 +2084,36 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
                 candidate.slepc_residual,
                 &metrics) != FrequencyDomainStatus::ok ||
             metrics.reconstructed_full_descriptor_backward_error > problem.residual_tolerance) {
+            continue;
+        }
+        // Collapse real-split J-copies (q and i*q represent the same physical
+        // complex eigenmode) using magnetic tangent-block overlap.
+        const std::size_t q_len = static_cast<std::size_t>(problem.q_dof_count);
+        bool is_j_duplicate = false;
+        for (const AcceptedCandidate &existing : accepted_candidates) {
+            const double freq_tol = std::max(
+                1.0,
+                1.0e-8 * std::max(std::abs(existing.candidate.frequency_hz),
+                                  std::abs(candidate.frequency_hz)));
+            if (std::abs(existing.candidate.frequency_hz - candidate.frequency_hz) > freq_tol) {
+                continue;
+            }
+            Complex overlap{0.0, 0.0};
+            double norm_a_sq = 0.0;
+            double norm_b_sq = 0.0;
+            for (std::size_t idx = 0u; idx < q_len; ++idx) {
+                overlap += std::conj(existing.candidate.full_vector[idx]) *
+                    candidate.full_vector[idx];
+                norm_a_sq += std::norm(existing.candidate.full_vector[idx]);
+                norm_b_sq += std::norm(candidate.full_vector[idx]);
+            }
+            const double denom = std::sqrt(norm_a_sq * norm_b_sq);
+            if (denom > 0.0 && (std::abs(overlap) / denom) >= 0.90) {
+                is_j_duplicate = true;
+                break;
+            }
+        }
+        if (is_j_duplicate) {
             continue;
         }
         accepted_candidates.push_back(AcceptedCandidate{std::move(candidate), metrics});

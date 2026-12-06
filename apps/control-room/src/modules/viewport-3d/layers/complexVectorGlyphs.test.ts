@@ -235,4 +235,48 @@ describe("scalar surface phase uniform binding", () => {
     expect(material.uniforms.fmScalarMin?.value).toBe(-2);
     expect(material.uniforms.fmScalarMax?.value).toBe(2);
   });
+
+  it("wires 3D trim and dynamic camera peel uniforms and fragment hook into complex vector glyph shaders", () => {
+    const material = createComplexVectorGlyphMaterial({
+      depthTest: true,
+      depthWrite: true,
+      side: FrontSide,
+    });
+    expect(material.vertexShader).toContain("vFmTrimWorldPos");
+    expect(material.fragmentShader).toContain("fmEvaluateTrimAndPeel");
+    expect(material.uniforms.uFmTrimApply).toBeDefined();
+    expect(material.uniforms.uFmPeelApply).toBeDefined();
+
+    const glyphs = buildComplexVectorGlyphsFromSegments({
+      anchorMode: "center",
+      buildKey: "trim-glyphs",
+      complexField: complexField(),
+      nodeIndices: [0, 1],
+      positions: [0, 0, 0, 1e-9, 0, 0],
+      sampleIndices: [0, 1],
+      segments: new Float32Array([
+        0, 0, 0, 1e-9, 0, 0, 1,
+        1e-9, 0, 0, 2e-9, 0, 0, 1,
+      ]),
+    });
+    expect(glyphs).not.toBeNull();
+
+    updateComplexVectorGlyphMaterial(material, glyphs!, {
+      colorMode: "orientation",
+      colorRange: { max: 1, min: 0 },
+      headLengthRatio: 0.28,
+      headRadiusRatio: 0.1,
+      monoColor: "#ffffff",
+      opacity: 1,
+      palette: "viridis",
+      peelAlphaActive: true,
+      peelApply: true,
+      phase: 0,
+      shaftRadiusRatio: 0.035,
+      trimApply: false,
+    });
+    expect(material.transparent).toBe(true);
+    expect(material.uniforms.uFmTrimApply?.value).toBe(0);
+    expect(material.uniforms.uFmPeelApply?.value).toBe(1);
+  });
 });

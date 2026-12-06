@@ -15,6 +15,10 @@
 
 namespace fd = fullmag::fem::frequency_domain;
 
+namespace fullmag::fem::frequency_domain::detail {
+void set_gpu_modal_test_eps_solve_error_once(bool enabled) noexcept;
+} // namespace fullmag::fem::frequency_domain::detail
+
 namespace {
 
 void check(bool condition, const char *message)
@@ -329,7 +333,7 @@ void window_progress(void *user_data, const char *progress_json)
              contains(progress_json, "\"linear_ksp_type\":\"cg\""));
         control->saw_gpu_shift_ksp = control->saw_gpu_shift_ksp ||
             (contains(progress_json, "\"linear_solver_role\":\"shift_invert\"") &&
-             contains(progress_json, "\"linear_ksp_type\":\"gmres\""));
+             contains(progress_json, "\"linear_ksp_type\":\"fgmres\""));
     }
     if (control->cancel_after_base &&
         contains(progress_json, "\"solver_phase\":\"frequency_window_base_complete\"")) {
@@ -404,8 +408,8 @@ void GpuWindowPositiveLowerBoundUsesPositiveExteriorProbe()
               &first_shift_hz,
               &last_shift_hz),
           "GPU refinement probes must preserve the zero-lower-bound window");
-    check(first_shift_hz < 0.0,
-          "zero-lower-bound window must retain its historical negative exterior probe");
+    check(first_shift_hz == 0.0,
+          "zero-lower-bound window must keep a non-negative lower exterior probe at 0.0 Hz");
 
     check(!fd::compute_modal_window_refinement_shift_bounds(
               std::numeric_limits<double>::denorm_min(),
@@ -1120,16 +1124,16 @@ void ProductionGpuRequiresCompleteCanonicalIdentityBeforeAllocation()
         open_with_pairs,
         "open-airbox GPU K0 must reject periodic pair counts");
 
-    fd::PoissonAirboxEigenBlockProblem open_without_robin = production;
-    open_without_robin.demag_kind = "open_airbox_k0";
-    open_without_robin.magnetic_pair_count = 0u;
-    open_without_robin.airbox_pair_count = 0u;
-    open_without_robin.outer_boundary_kind = "poisson_dirichlet";
+    fd::PoissonAirboxEigenBlockProblem open_without_coercive = production;
+    open_without_coercive.demag_kind = "open_airbox_k0";
+    open_without_coercive.magnetic_pair_count = 0u;
+    open_without_coercive.airbox_pair_count = 0u;
+    open_without_coercive.outer_boundary_kind = "pure_neumann";
     expect_demag_identity_rejection(
-        open_without_robin,
-        "open-airbox GPU K0 must require an exterior Robin boundary");
+        open_without_coercive,
+        "open-airbox GPU K0 must require a coercive exterior boundary (Robin or Dirichlet)");
 
-    fd::PoissonAirboxEigenBlockProblem open_with_old_certificate = open_without_robin;
+    fd::PoissonAirboxEigenBlockProblem open_with_old_certificate = open_without_coercive;
     open_with_old_certificate.outer_boundary_kind = "poisson_robin";
     open_with_old_certificate.periodic_mesh_certificate_schema =
         "periodic_mesh_certificate.v5";
@@ -1184,13 +1188,11 @@ void EpsSolveErrorFailsClosedWithoutPersistenceClaim()
     problem.progress_user_data = &failed_callbacks;
     problem.progress_callback = &lifetime_progress;
 
-    check(setenv("FULLMAG_N3_W2_TEST_EPSSOLVE_ERROR", "1", 1) == 0,
-          "EPSSolve failure hook must be set");
+    fd::detail::set_gpu_modal_test_eps_solve_error_once(true);
     fd::PoissonAirboxModalEigenResult failed{};
     const fd::FrequencyDomainStatus status =
         fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(problem, &failed);
-    check(unsetenv("FULLMAG_N3_W2_TEST_EPSSOLVE_ERROR") == 0,
-          "EPSSolve failure hook must be cleared");
+    fd::detail::set_gpu_modal_test_eps_solve_error_once(false);
 
     check(status == fd::FrequencyDomainStatus::solve_error,
           "EPSSolve error must fail the GPU modal request closed");
@@ -1517,16 +1519,13 @@ int main()
     // The canonical just recipe executes this binary without a focused-test
     // environment variable, so the persistence and cuDSS augmented contracts
     // remain part of its default runtime gate as well.
+    verify_gpu_projected_pencil();
     verify_gpu_augmented_modal_pencil();
     verify_gpu_floquet_modal_pencil();
-    check(setenv("FULLMAG_N3_W2_FOCUSED", "embedded", 1) == 0,
-          "embedded GPU N3-W2 test scope must be enabled");
     PersistentGpuSolverGraphIsReusedForIdenticalSignature();
     PersistentGpuSolverInvalidatesCanonicalIdentityClasses();
     PersistentGpuCallbacksNeverRetainPreviousSolveUserData();
     FrequencyWindowReusesSlepcSolverGraphAcrossSubwindows();
-    check(unsetenv("FULLMAG_N3_W2_FOCUSED") == 0,
-          "embedded GPU N3-W2 test scope must be cleared");
     constexpr double two_pi = 6.283185307179586476925286766559;
     // Production weak-form matrices carry SI volume scaling.  A common
     // pencil scale must not change the physical eigenfrequency or prevent
@@ -1872,6 +1871,142 @@ int main()
     check(std::strstr(gpu.executed_subwindows_json, "\"subwindow_index\":15") != nullptr,
           "GPU frequency-window solve must record every executed subwindow");
 
+    // ---- TDD Audit Tests: C-4 (f_min == 0.0 & count in [33, 64]) & R-5 (validate_problem) ----
+    {
+        // R-5: validate_problem must reject !k0_only, !real_fem_blocks, odd q_dof_count;
+        // alpha_zero_required=false is admitted on the non-Hermitian CUDSS_MTYPE_GENERAL lane (MTJ M2.1).
+        auto bad = scaled_problem;
+        bad.k0_only = false;
+        gpu = {};
+        check(fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(bad, &gpu) ==
+                  fd::FrequencyDomainStatus::validation_error,
+              "R-5: GPU K0 must reject k0_only=false");
+        bad = scaled_problem;
+        bad.q_dof_count = 3u;
+        gpu = {};
+        check(fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(bad, &gpu) ==
+                  fd::FrequencyDomainStatus::validation_error,
+              "R-5: GPU K0 must reject odd q_dof_count");
+        bad = scaled_problem;
+        bad.alpha_zero_required = false;
+        gpu = {};
+        check(fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(bad, &gpu) ==
+                  fd::FrequencyDomainStatus::ok,
+              "R-5/MTJ alpha_zero_required=false solve failed");
+        check(std::strstr(gpu.diagnostics_json, "\"non_hermitian\":true") != nullptr,
+              "R-5/MTJ: alpha_zero_required=false must route to non-Hermitian GPU lane");
+        bad = scaled_problem;
+        bad.real_fem_blocks = false;
+        gpu = {};
+        check(fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(bad, &gpu) ==
+                  fd::FrequencyDomainStatus::validation_error,
+              "R-5: GPU K0 must reject real_fem_blocks=false");
+
+        // C-1 & R-5: poisson_dirichlet must be accepted on GPU PETSc/SLEPc K0
+        auto dirichlet_prob = scaled_problem;
+        dirichlet_prob.outer_boundary_kind = "poisson_dirichlet";
+        dirichlet_prob.robin_beta = 0.0;
+        gpu = {};
+        check(fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(dirichlet_prob, &gpu) ==
+                  fd::FrequencyDomainStatus::ok,
+              "C-1 dirichlet_prob solve failed");
+        check(gpu.accepted_mode_count == 1 && gpu.full_residual_certified,
+              "C-1: GPU PETSc/SLEPc K0 must accept poisson_dirichlet boundary");
+
+        // R-5: shift_linear_iteration_count must report per-solve delta, not cumulative total
+        {
+            const WindowSpectrumFixture prod_fixture = make_window_spectrum_fixture(
+                {1.0e9, 2.0e9, 3.0e9});
+            auto prod_prob = nearest_problem(prod_fixture);
+            prod_prob.assembly_kind = "mfem_weak_form_shared_domain";
+            prod_prob.production_shared_domain = true;
+            prod_prob.validation_only_adapter = false;
+            prod_prob.mesh_generation_identity = "r5-shift-iter-mesh";
+            prod_prob.equilibrium_digest = "r5-shift-iter-eq";
+            prod_prob.bias_field_sample_signature = "r5-shift-iter-bias";
+            prod_prob.boundary_gauge_digest = "r5-shift-iter-gauge";
+            prod_prob.operator_input_digest = "r5-shift-iter-op";
+            fd::PoissonAirboxModalEigenResult first_run{}, second_run{}, third_run{};
+            check(fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(prod_prob, &first_run) ==
+                      fd::FrequencyDomainStatus::ok,
+                  "R-5 prod_prob first_run failed");
+            check(fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(prod_prob, &second_run) ==
+                      fd::FrequencyDomainStatus::ok,
+                  "R-5 prod_prob second_run failed");
+            check(fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(prod_prob, &third_run) ==
+                      fd::FrequencyDomainStatus::ok,
+                  "R-5 prod_prob third_run failed");
+            check(first_run.shift_linear_iteration_count > 0u &&
+                      second_run.shift_linear_iteration_count > 0u &&
+                      third_run.shift_linear_iteration_count > 0u &&
+                      third_run.shift_linear_iteration_count <
+                          first_run.shift_linear_iteration_count + second_run.shift_linear_iteration_count,
+                  "R-5: shift_linear_iteration_count must not accumulate cumulatively across solves");
+        }
+
+        // C-4: frequency_min_hz == 0.0 must succeed on GPU PETSc/SLEPc frequency_window
+        auto zero_min = scaled_problem;
+        zero_min.target_kind = "frequency_window";
+        zero_min.frequency_min_hz = 0.0;
+        zero_min.frequency_max_hz = 3.0e9;
+        zero_min.target_frequency_hz = 1.5e9;
+        zero_min.requested_mode_count = 1;
+        gpu = {};
+        check(fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(zero_min, &gpu) ==
+                  fd::FrequencyDomainStatus::ok,
+              gpu.error_message);
+        check(gpu.accepted_mode_count == 1 && gpu.frequency_hz > 0.0 && gpu.frequency_hz <= 3.0e9,
+              "C-4: GPU PETSc/SLEPc frequency_window with f_min==0.0 must certify positive mode");
+
+        // C-4: requested_mode_count in [33, 64] (test 36 on a 40-mode / 80-DOF fixture) must not crash
+        constexpr std::uint64_t big_blocks = 40;
+        constexpr std::uint64_t big_dofs = 2 * big_blocks;
+        std::vector<double> ba_qq(big_dofs * big_dofs, 0.0), ba_qphi(big_dofs * big_dofs, 0.0);
+        std::vector<double> ba_phiq(big_dofs * big_dofs, 0.0), ba_phiphi(big_dofs * big_dofs, 0.0);
+        std::vector<double> bb_qq(big_dofs * big_dofs, 0.0);
+        for (std::uint64_t blk = 0; blk < big_blocks; ++blk) {
+            const std::uint64_t i0 = 2 * blk, i1 = i0 + 1;
+            const double w = two_pi * (1.0e9 + 0.05e9 * static_cast<double>(blk));
+            ba_qq[i0 * big_dofs + i1] = -pencil_scale * w;
+            ba_qq[i1 * big_dofs + i0] = pencil_scale * w;
+            ba_qphi[i0 * big_dofs + i0] = -pencil_scale * 1.0e7;
+            ba_qphi[i0 * big_dofs + i1] = pencil_scale * 1.0e7;
+            ba_phiq[i0 * big_dofs + i1] = -pencil_scale;
+            ba_phiq[i1 * big_dofs + i1] = pencil_scale;
+            ba_phiphi[i0 * big_dofs + i0] = 2.0 * pencil_scale;
+            ba_phiphi[i0 * big_dofs + i1] = -pencil_scale;
+            ba_phiphi[i1 * big_dofs + i0] = -pencil_scale;
+            ba_phiphi[i1 * big_dofs + i1] = 2.0 * pencil_scale;
+            bb_qq[i0 * big_dofs + i0] = pencil_scale;
+            bb_qq[i1 * big_dofs + i1] = pencil_scale;
+        }
+        const CsrOwned big_a_qq = dense_to_csr(big_dofs, big_dofs, ba_qq.data());
+        const CsrOwned big_a_qphi = dense_to_csr(big_dofs, big_dofs, ba_qphi.data());
+        const CsrOwned big_a_phiq = dense_to_csr(big_dofs, big_dofs, ba_phiq.data());
+        const CsrOwned big_a_phiphi = dense_to_csr(big_dofs, big_dofs, ba_phiphi.data());
+        const CsrOwned big_b_qq = dense_to_csr(big_dofs, big_dofs, bb_qq.data());
+        auto big_prob = scaled_problem;
+        big_prob.q_dof_count = big_dofs;
+        big_prob.phi_dof_count = big_dofs;
+        big_prob.A_qq = big_a_qq.view();
+        big_prob.A_qphi = big_a_qphi.view();
+        big_prob.A_phiq = big_a_phiq.view();
+        big_prob.A_phiphi = big_a_phiphi.view();
+        big_prob.B_qq = big_b_qq.view();
+        big_prob.target_kind = "frequency_window";
+        big_prob.frequency_min_hz = 0.5e9;
+        big_prob.frequency_max_hz = 3.5e9;
+        big_prob.target_frequency_hz = 2.0e9;
+        big_prob.requested_mode_count = 36;
+        gpu = {};
+        check(fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(big_prob, &gpu) ==
+                  fd::FrequencyDomainStatus::ok,
+              gpu.error_message);
+        check(gpu.accepted_mode_count == 36,
+              "C-4: GPU PETSc/SLEPc frequency_window with requested_mode_count=36 must return 36 modes");
+        std::fprintf(stderr, "C-4 & R-5 GPU PETSc/SLEPc audit tests passed!\n");
+    }
+
     // A complete window may not silently publish fewer modes than requested.
     problem.requested_mode_count = 6;
     gpu = {};
@@ -1923,4 +2058,8 @@ int main()
         fd::finalize_poisson_airbox_modal_eigen_gpu_petsc_slepc_runtime() ==
             fd::FrequencyDomainStatus::ok,
         "owned GPU SLEPc runtime finalization must succeed");
+    check(
+        fd::finalize_poisson_airbox_modal_eigen_gpu_petsc_slepc_runtime() ==
+            fd::FrequencyDomainStatus::ok,
+        "idempotent GPU runtime finalization without owned SLEPc/cached context must succeed");
 }

@@ -65,6 +65,13 @@ pub(super) fn native_modal_damping_policy(damping_policy: EigenDampingPolicyIR) 
     }
 }
 
+pub(super) fn native_modal_effective_alpha(plan: &FemEigenPlanIR) -> f64 {
+    match plan.damping_policy {
+        EigenDampingPolicyIR::Ignore => 0.0,
+        EigenDampingPolicyIR::Include => plan.material.damping,
+    }
+}
+
 pub(super) fn native_modal_target_kind(target: &fullmag_ir::EigenTargetIR) -> &'static str {
     match target {
         fullmag_ir::EigenTargetIR::Lowest => "lowest",
@@ -158,14 +165,16 @@ pub(super) fn native_modal_floquet_periodic_pairs<'a>(
 }
 
 /// Isolated-body K0 request (note 0830, "Otwarte pudełko powietrza"): the
-/// whole outer airbox boundary is Robin and the mesh has no periodic seams.
+/// outer airbox boundary is Robin / local Robin / Dirichlet and the mesh has no periodic seams.
 pub(crate) fn open_airbox_k0_modal_requested(plan: &FemEigenPlanIR) -> bool {
     plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0
         && plan.enable_demag
         && plan.operator.include_demag
         && matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
-        && matches!(plan.damping_policy, EigenDampingPolicyIR::Ignore)
-        && matches!(plan.spin_wave_bc.kind(), SpinWaveBoundaryKindIR::Free)
+        && matches!(
+            plan.spin_wave_bc.kind(),
+            SpinWaveBoundaryKindIR::Free | SpinWaveBoundaryKindIR::SurfaceAnisotropy
+        )
         && is_gamma_k_sampling(plan.k_sampling.as_ref())
         && plan.air_box_config.is_some()
         && plan.mesh.periodic_node_pairs.is_empty()
@@ -180,7 +189,6 @@ pub(super) fn shared_domain_k0_modal_requested(plan: &FemEigenPlanIR) -> bool {
         && plan.operator.include_demag
         && (matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
             || k0_kittel_periodic_airbox_validation_requested(plan))
-        && matches!(plan.damping_policy, EigenDampingPolicyIR::Ignore)
         && (matches!(plan.spin_wave_bc.kind(), SpinWaveBoundaryKindIR::Periodic)
             || k0_kittel_periodic_airbox_validation_requested(plan))
         && (is_gamma_k_sampling(plan.k_sampling.as_ref())

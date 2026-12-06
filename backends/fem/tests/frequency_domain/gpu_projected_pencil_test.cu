@@ -226,12 +226,111 @@ void verify_physical(const char *input_path)
 
 void verify_gpu_projected_pencil()
 {
-    for (const int dimension : {1, 2, 11, 40, 65}) {
+    for (const int dimension : {1, 2, 11, 40, 65, 128}) {
         verify_synthetic(dimension);
     }
     verify(Matrix(1), Matrix{1.0}, {0.0});
     verify(Matrix{1.0, 0.0, 0.0, 1.0}, Matrix{1.0, 0.0, 0.0, -1.0}, {0.0, 0.0},
            gpu::ProjectedPencilStatus::not_positive_definite);
+    // R-2: Subnormal positive pivot must not overflow 1/sqrt(pivot) into invalid_pencil.
+    verify(Matrix{1.0, 0.0, 0.0, 1.0}, Matrix{1.0, 0.0, 0.0, 1.0e-315}, {0.0, 0.0},
+           gpu::ProjectedPencilStatus::not_positive_definite);
+    // R-2: Deflated mode handles zero/Goldstone and soft-negative directions cleanly
+    // while recovering exact positive-energy eigenvalues.
+    {
+        // 3x3 diagonal pencil: B = diag(-0.02, 2.0, 5.0), A = diag(0.5, 4.0, -10.0)
+        // Active positive modes: mu = 4/2 = 2.0 and -10/5 = -2.0 (sorted: -2.0, 2.0, deflated 0.0).
+        const int n = 3;
+        const std::size_t extent = 9;
+        Matrix a(extent), b(extent);
+        a[0] = 0.5; a[4] = 4.0; a[8] = -10.0;
+        b[0] = -0.02; b[4] = 2.0; b[8] = 5.0;
+        const auto in_a = as_double2(a);
+        const auto in_b = as_double2(b);
+        DeviceBuffer<double2> da(extent), db(extent), wa(extent), wb(extent), dx(extent);
+        DeviceBuffer<double> dval(n);
+        DeviceBuffer<gpu::ProjectedPencilStatus> dstat(1);
+        cudaStream_t stream = nullptr;
+        check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        check_cuda(cudaMemcpyAsync(da.data, in_a.data(), extent * sizeof(double2), cudaMemcpyHostToDevice, stream));
+        check_cuda(cudaMemcpyAsync(db.data, in_b.data(), extent * sizeof(double2), cudaMemcpyHostToDevice, stream));
+        check_cuda(gpu::launch_projected_pencil(
+            n, da.data, db.data, wa.data, wb.data, dx.data, dval.data, dstat.data, stream, /*allow_deflation=*/true));
+        check_cuda(cudaStreamSynchronize(stream));
+        check_cuda(cudaStreamDestroy(stream));
+        gpu::ProjectedPencilStatus st{};
+        std::vector<double> vals(n);
+        check_cuda(cudaMemcpy(&st, dstat.data, sizeof(st), cudaMemcpyDeviceToHost));
+        check_cuda(cudaMemcpy(vals.data(), dval.data, n * sizeof(double), cudaMemcpyDeviceToHost));
+        check(st == gpu::ProjectedPencilStatus::converged, "R-2 deflated projected pencil must converge");
+        check(std::abs(vals[0] - (-2.0)) < 1e-12 && std::abs(vals[1] - 2.0) < 1e-12 && vals[2] == 0.0,
+              "R-2 deflated projected pencil returned wrong eigenvalues");
+        std::fprintf(stderr, "GPU projected pencil R-2 deflated Goldstone/soft-mode test passed!\n");
+    }
+    // #65-2: Stiff diagonal-scale pencil (cond(B) = 1e9, matching 7 GHz vs 10^6 GHz thin-film
+    // exchange modes in M_H = V^H H V). Symmetric diagonal equilibration must preserve <1e-12
+    // accuracy on the small-B subspace instead of flooring at ~1e-5.
+    {
+        constexpr int n = 8;
+        constexpr std::size_t extent = n * n;
+        Matrix a(extent), b(extent);
+        // First 4 columns have B_ii ~ 1e-9 (low-freq target modes with large |theta| ~ 1e3),
+        // last 4 columns have B_ii ~ 1.0 (stiff exchange modes with tiny |theta| ~ 1e-6).
+        const double b_diag[n] = {1.0e-9, 2.0e-9, 3.0e-9, 4.0e-9, 0.25, 0.5, 0.75, 1.0};
+        const double exact_mu[n] = {-2500.0, -800.0, 1.0e-6, 2.0e-6, 3.0e-6, 4.0e-6, 1200.0, 4000.0};
+        const double target_mu[n] = {4000.0, 1200.0, -800.0, -2500.0, 1.0e-6, 2.0e-6, 3.0e-6, 4.0e-6};
+        // Mix softly with a small Hermitian off-diagonal coupling preserving SPD B.
+        for (int i = 0; i < n; ++i) {
+            b[i + n * i] = b_diag[i];
+            a[i + n * i] = target_mu[i] * b_diag[i];
+        }
+        // Apply a small 2x2 unitary mixing inside the low-B block and high-B block
+        // to exercise full Jacobi rotation paths without changing eigenvalues.
+        auto mix_pair = [&](Matrix &mat, int p, int q, double angle) {
+            const double c = std::cos(angle), s = std::sin(angle);
+            Matrix tmp = mat;
+            for (int row = 0; row < n; ++row) {
+                tmp[row + n * p] = c * mat[row + n * p] + s * mat[row + n * q];
+                tmp[row + n * q] = -s * mat[row + n * p] + c * mat[row + n * q];
+            }
+            mat = tmp;
+            for (int col = 0; col < n; ++col) {
+                mat[p + n * col] = c * tmp[p + n * col] + s * tmp[q + n * col];
+                mat[q + n * col] = -s * tmp[p + n * col] + c * tmp[q + n * col];
+            }
+        };
+        mix_pair(a, 0, 1, 0.35);
+        mix_pair(b, 0, 1, 0.35);
+        mix_pair(a, 2, 3, -0.42);
+        mix_pair(b, 2, 3, -0.42);
+        mix_pair(a, 4, 5, 0.28);
+        mix_pair(b, 4, 5, 0.28);
+
+        const auto in_a = as_double2(a);
+        const auto in_b = as_double2(b);
+        DeviceBuffer<double2> da(extent), db(extent), wa(extent), wb(extent), dx(extent);
+        DeviceBuffer<double> dval(n);
+        DeviceBuffer<gpu::ProjectedPencilStatus> dstat(1);
+        cudaStream_t stream = nullptr;
+        check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        check_cuda(cudaMemcpyAsync(da.data, in_a.data(), extent * sizeof(double2), cudaMemcpyHostToDevice, stream));
+        check_cuda(cudaMemcpyAsync(db.data, in_b.data(), extent * sizeof(double2), cudaMemcpyHostToDevice, stream));
+        check_cuda(gpu::launch_projected_pencil(
+            n, da.data, db.data, wa.data, wb.data, dx.data, dval.data, dstat.data, stream, /*allow_deflation=*/true));
+        check_cuda(cudaStreamSynchronize(stream));
+        check_cuda(cudaStreamDestroy(stream));
+        gpu::ProjectedPencilStatus st{};
+        std::vector<double> vals(n);
+        check_cuda(cudaMemcpy(&st, dstat.data, sizeof(st), cudaMemcpyDeviceToHost));
+        check_cuda(cudaMemcpy(vals.data(), dval.data, n * sizeof(double), cudaMemcpyDeviceToHost));
+        check(st == gpu::ProjectedPencilStatus::converged, "#65-2 stiff projected pencil must converge");
+        for (int j = 0; j < n; ++j) {
+            const double scale_ref = std::max(1.0, std::abs(exact_mu[j]));
+            check(std::abs(vals[j] - exact_mu[j]) <= 1.0e-12 * scale_ref,
+                  "#65-2 stiff projected pencil lost accuracy on small-B modes");
+        }
+        std::fprintf(stderr, "GPU projected pencil #65-2 stiff cond(B)=1e9 equilibration test passed!\n");
+    }
     if (const char *path = std::getenv("FULLMAG_GPU_PROJECTED_PENCIL_INPUT")) {
         verify_physical(path);
     }

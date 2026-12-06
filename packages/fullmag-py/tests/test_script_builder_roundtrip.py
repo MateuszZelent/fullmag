@@ -583,6 +583,7 @@ class ScriptBuilderEigenOutputRoundTripTests(unittest.TestCase):
         study.stages.add_eigenmodes(
             stage_id="dispersion",
             count=4,
+            bc=fm.FloquetBC(["x_faces"]),
             k_sampling=fm.KPath(
                 points=[
                     fm.KPoint("Left", (-60.0e6, 0.0, 0.0)),
@@ -596,6 +597,7 @@ class ScriptBuilderEigenOutputRoundTripTests(unittest.TestCase):
         study.stages.add_eigenmodes(
             stage_id="spectrum-only-path",
             count=4,
+            bc=fm.FloquetBC(["x_faces"]),
             k_sampling=fm.KPath(
                 points=[
                     fm.KPoint("Left", (-60.0e6, 0.0, 0.0)),

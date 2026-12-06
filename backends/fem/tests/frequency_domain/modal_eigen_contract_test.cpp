@@ -47,6 +47,8 @@
 #include <vector>
 
 namespace fullmag::fem::frequency_domain::detail {
+double resolve_native_floquet_residual_tolerance(
+    double requested_residual_tolerance) noexcept;
 bool native_floquet_best_effort_budget_partials_are_publishable(
     bool native_floquet_sparse,
     int completeness_policy,
@@ -1374,10 +1376,12 @@ void modal_abi_layout_publishes_versioned_modal_structs()
         offsetof(FullmagFemModalSharedDomainPayload, acceptance_threshold),
         offsetof(FullmagFemModalSharedDomainPayload, acceptance_certificate_sha256),
     };
+    constexpr std::uint64_t v19_payload_size =
+        offsetof(FullmagFemModalSharedDomainPayload, acceptance_certificate_sha256) +
+        sizeof(const char *);
     check(v4.v3.v2.abi_version == FULLMAG_FEM_FREQUENCY_DOMAIN_MODAL_ABI_LAYOUT_V4 &&
               v4.v3.v2.modal_abi_schema == 4u &&
-              v4.v3.v2.modal_shared_domain_payload_size ==
-                  sizeof(FullmagFemModalSharedDomainPayload) &&
+              v4.v3.v2.modal_shared_domain_payload_size == v19_payload_size &&
               v4.v3.v2.modal_shared_domain_payload_field_count == 65u &&
               v4.modal_acceptance_certificate_field_count == 6u,
           "modal v4 manifest publishes the complete ABI v19 payload");
@@ -1389,6 +1393,33 @@ void modal_abi_layout_publishes_versioned_modal_structs()
     }
     check(v4.modal_acceptance_certificate_field_offsets[6] == 0u,
           "modal v4 acceptance manifest zero-fills unused capacity");
+
+    fullmag_fem_frequency_domain_modal_abi_layout_v6 short_v6{};
+    short_v6.v5.v4.v3.v2.struct_size = sizeof(short_v6) - 1u;
+    check(fullmag_fem_get_frequency_domain_modal_abi_layout_v6(&short_v6) ==
+              FULLMAG_FEM_ERR_INVALID,
+          "modal v6 ABI layout query rejects a short caller struct_size");
+
+    fullmag_fem_frequency_domain_modal_abi_layout_v6 v6{};
+    v6.v5.v4.v3.v2.struct_size = sizeof(v6);
+    check(fullmag_fem_get_frequency_domain_modal_abi_layout_v6(&v6) == FULLMAG_FEM_OK,
+          "modal v6 ABI layout query succeeds");
+    check(v6.v5.v4.v3.v2.abi_version == FULLMAG_FEM_FREQUENCY_DOMAIN_MODAL_ABI_LAYOUT_V6 &&
+              v6.v5.v4.v3.v2.modal_abi_schema == 6u &&
+              v6.modal_shared_domain_payload_full_size ==
+                  sizeof(FullmagFemModalSharedDomainPayload) &&
+              v6.modal_shared_domain_payload_interactions_extension_offset ==
+                  offsetof(FullmagFemModalSharedDomainPayload, interactions_extension) &&
+              v6.modal_iec_pair_size == sizeof(FullmagFemModalIecPair) &&
+              v6.modal_iec_pair_align == alignof(FullmagFemModalIecPair) &&
+              v6.modal_iec_pair_field_count == FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_COUNT &&
+              v6.modal_interactions_extension_v1_size ==
+                  sizeof(FullmagFemModalInteractionsExtensionV1) &&
+              v6.modal_interactions_extension_v1_align ==
+                  alignof(FullmagFemModalInteractionsExtensionV1) &&
+              v6.modal_interactions_extension_v1_field_count ==
+                  FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_COUNT,
+          "modal v6 manifest publishes FullmagFemModalInteractionsExtensionV1 layout");
 }
 
 FullmagFemModalSharedDomainPayload certificate_payload()
@@ -3537,22 +3568,26 @@ void modal_shared_domain_provider_failure_status_is_consistent()
     }
     fixture.payload.magnetic_a_qq_csr = magnetic_stiffness.view();
 
-    const std::size_t provider_node_count = fixture.nodes.size() / 3u;
-    std::vector<double> unsupported_uniaxial_axes(3u * provider_node_count, 0.0);
-    std::vector<double> unsupported_uniaxial_fields(provider_node_count, 1.0);
-    for (std::size_t node = 0u; node < provider_node_count; ++node) {
-        unsupported_uniaxial_axes[3u * node + 2u] = 1.0;
-    }
+    // DMI without interactions_extension v1 passes descriptor validation when
+    // valid legacy DMI spans are supplied, and fails closed as unavailable.
+    fullmag_fem_frequency_domain_dmi_element legacy_dmi_element{};
+    legacy_dmi_element.node_indices[0] = 0u;
+    legacy_dmi_element.node_indices[1] = 1u;
+    legacy_dmi_element.node_indices[2] = 2u;
+    legacy_dmi_element.node_indices[3] = 3u;
+    legacy_dmi_element.weight = 1.0;
+    legacy_dmi_element.d = 1.0e-3;
+    legacy_dmi_element.normal[2] = 1.0;
+    const std::vector<double> legacy_dmi_lumped_mass(fixture.nodes.size() / 3u, 1.0);
     fixture.descriptor.term_presence_mask |=
-        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY;
-    fixture.descriptor.anisotropy_term_digest =
+        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI;
+    fixture.descriptor.dmi_term_digest =
         fixture.descriptor.linearization_state_digest;
-    fixture.descriptor.uniaxial_axis_xyz = unsupported_uniaxial_axes.data();
-    fixture.descriptor.uniaxial_axis_xyz_count = unsupported_uniaxial_axes.size();
-    fixture.descriptor.uniaxial_anisotropy_field_a_per_m =
-        unsupported_uniaxial_fields.data();
-    fixture.descriptor.uniaxial_anisotropy_field_count =
-        unsupported_uniaxial_fields.size();
+    fixture.descriptor.dmi_elements = &legacy_dmi_element;
+    fixture.descriptor.dmi_element_count = 1u;
+    fixture.descriptor.dmi_lumped_mass = legacy_dmi_lumped_mass.data();
+    fixture.descriptor.dmi_lumped_mass_count = legacy_dmi_lumped_mass.size();
+    fixture.descriptor.dmi_uniform_ms = 8.0e5;
 
     constexpr std::array<double, 16> stiffness{{
         1.0, 0.0, 0.0, 0.0,
@@ -3694,22 +3729,28 @@ void modal_shared_domain_damping_policy_fails_before_all_aliases()
         0.0, 0.0, 1.0, 0.0,
     }};
 
-    const std::size_t provider_node_count = fixture.nodes.size() / 3u;
-    std::vector<double> unsupported_uniaxial_axes(3u * provider_node_count, 0.0);
-    std::vector<double> unsupported_uniaxial_fields(provider_node_count, 1.0);
-    for (std::size_t node = 0u; node < provider_node_count; ++node) {
-        unsupported_uniaxial_axes[3u * node + 2u] = 1.0;
-    }
+    fixture.payload.magnetic_a_qq_csr = magnetic_stiffness.view();
+
+    // DMI without interactions_extension v1 passes descriptor validation when
+    // valid legacy DMI spans are supplied, and fails closed as unavailable.
+    fullmag_fem_frequency_domain_dmi_element legacy_dmi_element{};
+    legacy_dmi_element.node_indices[0] = 0u;
+    legacy_dmi_element.node_indices[1] = 1u;
+    legacy_dmi_element.node_indices[2] = 2u;
+    legacy_dmi_element.node_indices[3] = 3u;
+    legacy_dmi_element.weight = 1.0;
+    legacy_dmi_element.d = 1.0e-3;
+    legacy_dmi_element.normal[2] = 1.0;
+    const std::vector<double> legacy_dmi_lumped_mass(fixture.nodes.size() / 3u, 1.0);
     fixture.descriptor.term_presence_mask |=
-        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY;
-    fixture.descriptor.anisotropy_term_digest =
+        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI;
+    fixture.descriptor.dmi_term_digest =
         fixture.descriptor.linearization_state_digest;
-    fixture.descriptor.uniaxial_axis_xyz = unsupported_uniaxial_axes.data();
-    fixture.descriptor.uniaxial_axis_xyz_count = unsupported_uniaxial_axes.size();
-    fixture.descriptor.uniaxial_anisotropy_field_a_per_m =
-        unsupported_uniaxial_fields.data();
-    fixture.descriptor.uniaxial_anisotropy_field_count =
-        unsupported_uniaxial_fields.size();
+    fixture.descriptor.dmi_elements = &legacy_dmi_element;
+    fixture.descriptor.dmi_element_count = 1u;
+    fixture.descriptor.dmi_lumped_mass = legacy_dmi_lumped_mass.data();
+    fixture.descriptor.dmi_lumped_mass_count = legacy_dmi_lumped_mass.size();
+    fixture.descriptor.dmi_uniform_ms = 8.0e5;
     FullmagFemModalEigenRequest shared_legacy_request =
         make_floquet_contour_request(fixture, nullptr, nullptr);
     shared_legacy_request.target_kind = "nearest_frequency";
@@ -3742,50 +3783,129 @@ void modal_shared_domain_damping_policy_fails_before_all_aliases()
     fullmag_fem_frequency_domain_result_destroy(&shared_ignore_result);
     fixture.descriptor.term_presence_mask =
         FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD;
-    fixture.descriptor.anisotropy_term_digest = nullptr;
-    fixture.descriptor.uniaxial_axis_xyz = nullptr;
-    fixture.descriptor.uniaxial_axis_xyz_count = 0u;
-    fixture.descriptor.uniaxial_anisotropy_field_a_per_m = nullptr;
-    fixture.descriptor.uniaxial_anisotropy_field_count = 0u;
+    fixture.descriptor.dmi_term_digest = nullptr;
+    fixture.descriptor.dmi_elements = nullptr;
+    fixture.descriptor.dmi_element_count = 0u;
+    fixture.descriptor.dmi_lumped_mass = nullptr;
+    fixture.descriptor.dmi_lumped_mass_count = 0u;
+    fixture.descriptor.dmi_uniform_ms = 0.0;
 
-    const double alphas[] = {0.0, 0.025};
-    for (double alpha : alphas) {
+    // C-2: Exact damping on CPU shared-domain operators is now admitted (not
+    // rejected as unavailable), while GPU cuDSS without the first-order
+    // perturbative flag remains fail-closed unavailable.
+    {
         FullmagFemModalEigenRequest k0_request =
             make_floquet_contour_request(fixture, nullptr, nullptr);
         k0_request.floquet_k_vector_rad_per_m[0] = 0.0;
         k0_request.floquet_k_vector_rad_per_m[1] = 0.0;
         k0_request.floquet_k_vector_rad_per_m[2] = 0.0;
-        k0_request.operator_request.alpha = alpha;
+        k0_request.operator_request.alpha = 0.025;
         k0_request.operator_request.damping_policy = "include";
         FullmagFemFrequencyDomainResult k0_result =
             fullmag_fem_modal_eigen_solve(&k0_request);
-        check_shared_domain_damping_unavailable(
-            k0_result, FULLMAG_FEM_MODAL_EXECUTION_PRODUCTION_CPU,
-            alpha == 0.0 ? "K0 zero-alpha" : "K0 positive-alpha");
+        check(k0_result.status != FULLMAG_FEM_FD_UNAVAILABLE &&
+                  !contains(k0_result.diagnostics_json,
+                            "\"reason\":\"shared_domain_exact_damping_unavailable\""),
+              "CPU K0 shared-domain Include damping is admitted");
         fullmag_fem_frequency_domain_result_destroy(&k0_result);
 
         FullmagFemModalEigenRequest sparse_request =
             make_floquet_contour_request(fixture, nullptr, nullptr);
-        sparse_request.operator_request.alpha = alpha;
+        sparse_request.target_kind = "nearest_frequency";
+        sparse_request.target_frequency_hz = 0.16;
+        sparse_request.frequency_min_hz = 0.0;
+        sparse_request.frequency_max_hz = 0.0;
+        sparse_request.eigensolver_family = 1;
+        sparse_request.operator_request.alpha = 0.025;
         sparse_request.operator_request.damping_policy = "include";
         FullmagFemFrequencyDomainResult sparse_result =
             fullmag_fem_modal_eigen_solve(&sparse_request);
-        check_shared_domain_damping_unavailable(
-            sparse_result, FULLMAG_FEM_MODAL_EXECUTION_PRODUCTION_CPU,
-            alpha == 0.0 ? "Floquet sparse zero-alpha" : "Floquet sparse positive-alpha");
+        check(sparse_result.status != FULLMAG_FEM_FD_UNAVAILABLE &&
+                  !contains(sparse_result.diagnostics_json,
+                            "\"reason\":\"shared_domain_exact_damping_unavailable\""),
+              "CPU Floquet sparse shared-domain Include damping is admitted");
         fullmag_fem_frequency_domain_result_destroy(&sparse_result);
 
-        FullmagFemModalEigenRequest dense_request = make_floquet_contour_request(
-            fixture, dense_stiffness.data(), dense_gyrotropic.data(), 4u);
-        dense_request.operator_request.alpha = alpha;
-        dense_request.operator_request.damping_policy = "include";
-        FullmagFemFrequencyDomainResult dense_result =
-            fullmag_fem_modal_eigen_solve(&dense_request);
-        check_shared_domain_damping_unavailable(
-            dense_result, FULLMAG_FEM_MODAL_EXECUTION_PRODUCTION_CPU,
-            alpha == 0.0 ? "Floquet dense zero-alpha" : "Floquet dense positive-alpha");
-        fullmag_fem_frequency_domain_result_destroy(&dense_result);
+        // Phase 3 E2E #2: C ABI api.cpp must accept new ABI v6 term flags
+        // (TERM_SURFACE_ANISOTROPY | TERM_IEC | TERM_DAMPING) and interactions_extension
+        // DMI/anisotropy terms without rejecting with linearization_descriptor_*_invalid.
+        FullmagFemModalInteractionsExtensionV1 ext_v6{};
+        ext_v6.abi_version = FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION;
+        ext_v6.struct_size = sizeof(ext_v6);
+        ext_v6.schema_version = FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_SCHEMA;
+        ext_v6.uniform_kc1_j_per_m3 = 2.0e4;
+        ext_v6.cubic_axis1_xyz[0] = 1.0;
+        ext_v6.cubic_axis2_xyz[1] = 1.0;
+        ext_v6.uniform_interfacial_dmi_j_per_m2 = 1.5e-3;
+        ext_v6.dmi_interface_normal_xyz[2] = 1.0;
+        ext_v6.surface_anisotropy_ks_j_per_m2 = 1.0e-4;
+        ext_v6.surface_anisotropy_axis_xyz[2] = 1.0;
+
+        FullmagFemModalLinearizationDescriptor v6_desc = fixture.descriptor;
+        v6_desc.term_presence_mask =
+            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD |
+            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY |
+            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI |
+            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY |
+            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DAMPING;
+        v6_desc.anisotropy_term_digest = v6_desc.linearization_state_digest;
+        v6_desc.dmi_term_digest = v6_desc.linearization_state_digest;
+        v6_desc.uniaxial_axis_xyz = nullptr;
+        v6_desc.uniaxial_axis_xyz_count = 0u;
+        v6_desc.uniaxial_anisotropy_field_a_per_m = nullptr;
+        v6_desc.uniaxial_anisotropy_field_count = 0u;
+        v6_desc.dmi_elements = nullptr;
+        v6_desc.dmi_element_count = 0u;
+        v6_desc.dmi_lumped_mass = nullptr;
+        v6_desc.dmi_lumped_mass_count = 0u;
+
+        FullmagFemModalSharedDomainPayload v6_payload = fixture.payload;
+        v6_payload.struct_size = sizeof(FullmagFemModalSharedDomainPayload);
+        v6_payload.linearization_descriptor = &v6_desc;
+        v6_payload.interactions_extension = &ext_v6;
+
+        FullmagFemModalEigenRequest v6_req =
+            make_floquet_contour_request(fixture, nullptr, nullptr);
+        v6_req.shared_domain_payload = &v6_payload;
+        v6_req.floquet_k_vector_rad_per_m[0] = 0.0;
+        v6_req.floquet_k_vector_rad_per_m[1] = 0.0;
+        v6_req.floquet_k_vector_rad_per_m[2] = 0.0;
+        v6_req.operator_request.alpha = 0.025;
+        v6_req.operator_request.damping_policy = "include";
+        FullmagFemFrequencyDomainResult v6_res =
+            fullmag_fem_modal_eigen_solve(&v6_req);
+        check(v6_res.status != FULLMAG_FEM_FD_VALIDATION_ERROR &&
+                  !contains(v6_res.diagnostics_json, "linearization_descriptor_term_mask_invalid") &&
+                  !contains(v6_res.diagnostics_json, "linearization_descriptor_anisotropy_invalid") &&
+                  !contains(v6_res.diagnostics_json, "linearization_descriptor_dmi_invalid") &&
+                  !contains(v6_res.diagnostics_json, "linearization_descriptor_contract_invalid"),
+              "C ABI api.cpp must accept ABI v6 TERM_DAMPING|SURFACE_ANISOTROPY|DMI|ANISOTROPY with interactions_extension");
+        fullmag_fem_frequency_domain_result_destroy(&v6_res);
     }
+
+    FullmagFemModalEigenRequest gpu_floquet_request =
+        make_floquet_contour_request(fixture, nullptr, nullptr);
+    gpu_floquet_request.target_kind = "nearest_frequency";
+    gpu_floquet_request.target_frequency_hz = 0.16;
+    gpu_floquet_request.frequency_min_hz = 0.0;
+    gpu_floquet_request.frequency_max_hz = 0.0;
+    gpu_floquet_request.eigensolver_family = 1;
+    gpu_floquet_request.execution_target = FULLMAG_FEM_MODAL_EXECUTION_PRODUCTION_GPU;
+    gpu_floquet_request.operator_request.alpha = 0.025;
+    gpu_floquet_request.operator_request.damping_policy = "include";
+    FullmagFemFrequencyDomainResultV20 gpu_floquet_envelope{};
+    gpu_floquet_envelope.abi_version = FULLMAG_FEM_FREQUENCY_DOMAIN_RESULT_V20_ABI_VERSION;
+    gpu_floquet_envelope.struct_size = sizeof(gpu_floquet_envelope);
+    check(fullmag_fem_modal_eigen_solve_v20(&gpu_floquet_request, &gpu_floquet_envelope) ==
+              FULLMAG_FEM_OK,
+          "v20 accepts a GPU Floquet shared-domain Include request for an unavailable result");
+    check_shared_domain_damping_unavailable(
+        gpu_floquet_envelope.scientific_result_v18,
+        FULLMAG_FEM_MODAL_EXECUTION_PRODUCTION_GPU,
+        "GPU Floquet exact Include");
+    fullmag_fem_frequency_domain_result_v20_destroy(&gpu_floquet_envelope);
+    (void)dense_stiffness;
+    (void)dense_gyrotropic;
 
     FullmagFemModalEigenRequest gpu_request =
         make_floquet_contour_request(fixture, nullptr, nullptr);
@@ -8706,15 +8826,35 @@ void native_floquet_best_effort_budget_partial_policy_is_narrow()
     };
     const std::uint8_t partials_with_certified_modes[] = {1u, 1u};
     const std::uint8_t one_partial_missing_mode[] = {1u, 0u};
-    const char *mixed_partial_reasons[] = {
+    const char *mixed_budget_and_dimension_reasons[] = {
         "floquet_nev_refill_outer_iteration_budget_exhausted",
         "floquet_nev_refill_dimension_limit_reached",
+    };
+    const char *residual_rejected_partial_reasons[] = {
+        "floquet_nev_refill_outer_iteration_budget_exhausted",
+        "floquet_original_descriptor_residual_not_met",
+    };
+    const char *unsupported_partial_reasons[] = {
+        "floquet_nev_refill_dimension_limit_reached",
+        "floquet_slepc_no_converged_eigenpairs",
     };
 
     check(fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
               true, 0, 1, 1u, false, 2u, budget_partial_reasons,
               partials_with_certified_modes),
           "best_effort publishes the requested unique mode when every outer-budget partial contributes a certified global-window mode");
+    check(fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 0, 1, 1u, false, 2u, mixed_budget_and_dimension_reasons,
+              partials_with_certified_modes),
+          "best_effort publishes when partials mix outer-iteration budget and legal dimension-limit reasons and every partial contributes a certified global-window mode");
+    check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 0, 1, 1u, false, 2u, mixed_budget_and_dimension_reasons,
+              one_partial_missing_mode),
+          "mixed budget/dimension partials still reject a partial shift without its own certified global-window mode");
+    check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 1, 1, 1u, false, 2u, mixed_budget_and_dimension_reasons,
+              partials_with_certified_modes),
+          "certified_count remains fail-closed on mixed budget/dimension partials");
     check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
               true, 0, 2, 1u, false, 2u, budget_partial_reasons,
               partials_with_certified_modes),
@@ -8732,9 +8872,13 @@ void native_floquet_best_effort_budget_partial_policy_is_narrow()
               partials_with_certified_modes),
           "a hard subwindow failure or cancellation is never waived by best_effort");
     check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
-              true, 0, 1, 1u, false, 2u, mixed_partial_reasons,
+              true, 0, 1, 1u, false, 2u, residual_rejected_partial_reasons,
               partials_with_certified_modes),
-          "mixed or otherwise unsupported partial reasons remain fail-closed");
+          "residual-rejected partials must remain fail-closed");
+    check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 0, 1, 1u, false, 2u, unsupported_partial_reasons,
+              partials_with_certified_modes),
+          "other unsupported partial reasons must remain fail-closed");
     check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
               true, 0, 1, 1u, false, 0u, nullptr, nullptr),
           "a completed pool without an EPS-budget partial does not use this exception");
@@ -8742,6 +8886,12 @@ void native_floquet_best_effort_budget_partial_policy_is_narrow()
               false, 0, 1, 1u, false, 2u, budget_partial_reasons,
               partials_with_certified_modes),
           "the exception is restricted to native Floquet sparse windows");
+    check(fd::detail::resolve_native_floquet_residual_tolerance(0.0) == 1.0e-10,
+          "omitted ABI residual_tolerance=0.0 must resolve to the 1e-10 Floquet default gate");
+    check(fd::detail::resolve_native_floquet_residual_tolerance(1.0e-8) == 1.0e-8,
+          "explicit positive residual_tolerance must be preserved");
+    check(fd::detail::resolve_native_floquet_residual_tolerance(-1.0) == -1.0,
+          "negative residual_tolerance must stay fail-closed without defaulting");
 }
 
 void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnostics(

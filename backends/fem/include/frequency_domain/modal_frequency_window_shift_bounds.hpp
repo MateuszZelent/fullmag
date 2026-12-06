@@ -10,7 +10,8 @@ namespace fullmag::fem::frequency_domain {
 // Compute the first and last refinement shifts used to probe outside a
 // requested frequency interval.  For a strictly positive lower bound, keep
 // the lower probe strictly positive and representably below that bound.  A
-// zero lower bound retains the historical symmetric negative probe.
+// zero lower bound keeps the lower probe at 0.0 Hz (non-negative) so neither
+// CPU nor GPU shift validation rejects a negative target frequency.
 inline bool compute_modal_window_refinement_shift_bounds(
     double frequency_min_hz,
     double frequency_max_hz,
@@ -36,7 +37,7 @@ inline bool compute_modal_window_refinement_shift_bounds(
         return false;
     }
 
-    double lower_shift_hz = frequency_min_hz - half_spacing_hz;
+    double lower_shift_hz = 0.0;
     if (frequency_min_hz > 0.0) {
         const double lower_offset_hz =
             std::min(frequency_min_hz / 2.0, half_spacing_hz);

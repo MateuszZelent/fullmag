@@ -888,6 +888,7 @@ mod tests {
         let spectrum = |scope| OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope,
+            fourier_projection: None,
         };
 
         assert_eq!(
@@ -1045,6 +1046,7 @@ mod tests {
             let outputs = [OutputIR::EigenSpectrum {
                 quantity: quantity.to_string(),
                 scope: None,
+                fourier_projection: None,
             }];
             let before = outputs.clone();
 
@@ -1060,6 +1062,7 @@ mod tests {
         let outputs = [OutputIR::EigenSpectrum {
             quantity: " eigenfrequency ".to_string(),
             scope: None,
+            fourier_projection: None,
         }];
         let selection = select_eigen_outputs(&path_result, &outputs).unwrap();
         assert!(selection.has_spectrum_output());
@@ -1073,6 +1076,7 @@ mod tests {
                 OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 },
                 OutputIR::DispersionCurve {
                     name: " bands ".to_string(),

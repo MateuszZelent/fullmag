@@ -3776,6 +3776,26 @@ function buildMeshViewAction(
       layers?.points?.opacity ??
       1,
   );
+  const commandContext = context.commandContext ?? { source: "ribbon" as const };
+  const trimEnabled = Boolean(
+    context.commands?.isActive("viewport-3d.trim-toggle", commandContext),
+  );
+  const peelEnabled = Boolean(
+    context.commands?.isActive(
+      "viewport-3d.dynamic-camera-peel-toggle",
+      commandContext,
+    ),
+  );
+  const trimAxisActive = (axis: "x" | "y" | "z") =>
+    Boolean(
+      context.commands?.isActive("viewport-3d.trim-toggle-axis", {
+        ...commandContext,
+        input: { axis },
+      }),
+    );
+  const trimOpenIn2DEnabled = Boolean(
+    context.commands?.isEnabled("viewport-3d.trim-open-in-2d", commandContext),
+  );
   return {
     id: "view-render-layers",
     icon: icon(Layers3),
@@ -3822,29 +3842,123 @@ function buildMeshViewAction(
         type: "submenu",
         id: "layers:trim",
         label: "3D trim",
-          preview: true,
         nodes: [
-          { type: "checkbox", id: "trim:enabled", label: "TRIM enabled", checked: false },
+          {
+            type: "checkbox",
+            id: "trim:enabled",
+            label: "TRIM enabled",
+            checked: trimEnabled,
+            commandId: "viewport-3d.trim-toggle",
+          },
+          {
+            type: "checkbox",
+            id: "trim:camera-peel",
+            label: "Dynamic camera peel",
+            checked: peelEnabled,
+            commandId: "viewport-3d.dynamic-camera-peel-toggle",
+          },
+          {
+            type: "item",
+            id: "trim:open-in-2d",
+            label: "Inspect slice in 2D View",
+            disabled: !trimOpenIn2DEnabled,
+            commandId: "viewport-3d.trim-open-in-2d",
+          },
+          { type: "separator", id: "trim:s-presets" },
+          {
+            type: "item",
+            id: "trim:preset-half-x",
+            label: "Half X",
+            commandId: "viewport-3d.trim-preset-half-x",
+          },
+          {
+            type: "item",
+            id: "trim:preset-half-y",
+            label: "Half Y",
+            commandId: "viewport-3d.trim-preset-half-y",
+          },
+          {
+            type: "item",
+            id: "trim:preset-half-z",
+            label: "Half Z",
+            commandId: "viewport-3d.trim-preset-half-z",
+          },
+          {
+            type: "item",
+            id: "trim:preset-octant",
+            label: "Octant cutaway",
+            commandId: "viewport-3d.trim-preset-octant",
+          },
           { type: "separator", id: "trim:s0" },
-          { type: "label", id: "trim:x:label", label: "X axis", badge: "off" },
-          { type: "checkbox", id: "trim:x:enabled", label: "X trim", checked: false },
-          { type: "slider", id: "trim:x:min", label: "X min", value: 0, min: 0, max: 100, step: 1, unit: "%", disabled: true },
-          { type: "slider", id: "trim:x:max", label: "X max", value: 100, min: 0, max: 100, step: 1, unit: "%", disabled: true },
-          { type: "item", id: "trim:x:reset", label: "Reset X" },
-          { type: "separator", id: "trim:x:sep" },
-          { type: "label", id: "trim:y:label", label: "Y axis", badge: "off" },
-          { type: "checkbox", id: "trim:y:enabled", label: "Y trim", checked: false },
-          { type: "slider", id: "trim:y:min", label: "Y min", value: 0, min: 0, max: 100, step: 1, unit: "%", disabled: true },
-          { type: "slider", id: "trim:y:max", label: "Y max", value: 100, min: 0, max: 100, step: 1, unit: "%", disabled: true },
-          { type: "item", id: "trim:y:reset", label: "Reset Y" },
-          { type: "separator", id: "trim:y:sep" },
-          { type: "label", id: "trim:z:label", label: "Z axis", badge: "off" },
-          { type: "checkbox", id: "trim:z:enabled", label: "Z trim", checked: false },
-          { type: "slider", id: "trim:z:min", label: "Z min", value: 0, min: 0, max: 100, step: 1, unit: "%", disabled: true },
-          { type: "slider", id: "trim:z:max", label: "Z max", value: 100, min: 0, max: 100, step: 1, unit: "%", disabled: true },
-          { type: "item", id: "trim:z:reset", label: "Reset Z" },
+          ...(["x", "y", "z"] as const).flatMap((axis, idx) => {
+            const labelAxis = axis.toUpperCase();
+            const axisActive = trimAxisActive(axis);
+            return [
+              {
+                type: "label" as const,
+                id: `trim:${axis}:label`,
+                label: `${labelAxis} axis`,
+                badge: axisActive ? "on" : "off",
+              },
+              {
+                type: "checkbox" as const,
+                id: `trim:${axis}:enabled`,
+                label: `${labelAxis} trim`,
+                checked: axisActive,
+                commandId: "viewport-3d.trim-toggle-axis",
+                commandInput: () => ({ axis }),
+              },
+              {
+                type: "slider" as const,
+                id: `trim:${axis}:min`,
+                label: `${labelAxis} min`,
+                value: 0,
+                min: 0,
+                max: 100,
+                step: 1,
+                unit: "%",
+                commandId: "viewport-3d.trim-set-box-bound",
+                commandInput: (value: number) => ({
+                  axis,
+                  bound: "min",
+                  percent: value,
+                }),
+              },
+              {
+                type: "slider" as const,
+                id: `trim:${axis}:max`,
+                label: `${labelAxis} max`,
+                value: 100,
+                min: 0,
+                max: 100,
+                step: 1,
+                unit: "%",
+                commandId: "viewport-3d.trim-set-box-bound",
+                commandInput: (value: number) => ({
+                  axis,
+                  bound: "max",
+                  percent: value,
+                }),
+              },
+              {
+                type: "item" as const,
+                id: `trim:${axis}:reset`,
+                label: `Reset ${labelAxis}`,
+                commandId: "viewport-3d.trim-reset-axis",
+                commandInput: { axis },
+              },
+              ...(idx < 2
+                ? [{ type: "separator" as const, id: `trim:${axis}:sep` }]
+                : []),
+            ];
+          }),
           { type: "separator", id: "trim:s1" },
-          { type: "item", id: "trim:reset-all", label: "Reset all" },
+          {
+            type: "item",
+            id: "trim:reset-all",
+            label: "Reset all",
+            commandId: "viewport-3d.trim-reset",
+          },
         ],
       },
     ],

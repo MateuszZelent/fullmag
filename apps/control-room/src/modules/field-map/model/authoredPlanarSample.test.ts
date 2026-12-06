@@ -449,4 +449,105 @@ describe("buildAuthoredPlanarSample", () => {
     expect(selectedRegionSample!.scalar[centerIdx]).toBeCloseTo(1, 5);
     expect(objectSample!.scalar[centerIdx]).toBeCloseTo(0, 5);
   });
+
+  it("exposes discrete bilayer layer_stops_m, resolves seam slices deterministically, and cuts both layers cleanly in XZ cross-section", () => {
+    const bilayerScene = {
+      revision: 11,
+      magnetization_assets: [
+        {
+          id: "mag-bottom",
+          kind: "preset_texture",
+          name: "Bottom +X",
+          preset_kind: "uniform",
+          preset_version: 2,
+          preset_params: { direction: [1, 0, 0] },
+        },
+        {
+          id: "mag-top",
+          kind: "preset_texture",
+          name: "Top +Z",
+          preset_kind: "uniform",
+          preset_version: 2,
+          preset_params: { direction: [0, 0, 1] },
+        },
+      ],
+      objects: [
+        {
+          id: "layer-bottom",
+          name: "Bottom",
+          role: "magnet",
+          visible: true,
+          magnetization_ref: "mag-bottom",
+          geometry: {
+            geometry_kind: "box",
+            geometry_params: { size: [100e-9, 100e-9, 2e-9] },
+          },
+          transform: { translation: [0, 0, 1e-9] }, // z in [0, 2nm]
+        },
+        {
+          id: "layer-top",
+          name: "Top",
+          role: "magnet",
+          visible: true,
+          magnetization_ref: "mag-top",
+          geometry: {
+            geometry_kind: "box",
+            geometry_params: { size: [100e-9, 100e-9, 2e-9] },
+          },
+          transform: { translation: [0, 0, 3e-9] }, // z in [2nm, 4nm]
+        },
+      ],
+    } as unknown as SceneResource;
+
+    // 1. XY slice at default positionFraction = 0.5 lands on exact seam z = 2nm
+    const seamSample = buildAuthoredPlanarSample({
+      scene: bilayerScene,
+      plane: "xy",
+      positionFraction: 0.5,
+      resolution: [32, 32],
+      component: "z",
+    });
+    expect(seamSample).not.toBeNull();
+    expect(seamSample!.meta.section?.layer_count).toBe(2);
+    expect(seamSample!.meta.section?.layer_stops_m).toHaveLength(2);
+    expect(seamSample!.meta.section?.layer_stops_m[0]).toBeCloseTo(1e-9, 15);
+    expect(seamSample!.meta.section?.layer_stops_m[1]).toBeCloseTo(3e-9, 15);
+    // Touching bilayer interface is not a volume overlap
+    expect(seamSample!.meta.overlap_count).toBe(0);
+    // Seamless integration with resolvePlanarSectionGeometryFromMeta exposes discrete stops
+    const sectionGeom = resolvePlanarSectionGeometryFromMeta(
+      seamSample!.meta.section,
+      "xy",
+    );
+    expect(sectionGeom?.stops).toHaveLength(2);
+    // Deterministic upper-layer tie-break at fraction >= 0.5 -> mz = +1
+    expect(seamSample!.scalar[16 * 32 + 16]).toBeCloseTo(1, 5);
+
+    // 2. XY slice at bottom midplane (0.25 -> z = 1nm) strictly samples bottom layer (+X, mz = 0)
+    const bottomSample = buildAuthoredPlanarSample({
+      scene: bilayerScene,
+      plane: "xy",
+      positionFraction: 0.25,
+      resolution: [32, 32],
+      component: "x",
+    });
+    expect(bottomSample!.scalar[16 * 32 + 16]).toBeCloseTo(1, 5);
+
+    // 3. XZ cross-section cuts vertically through BOTH layers simultaneously
+    const xzSample = buildAuthoredPlanarSample({
+      scene: bilayerScene,
+      plane: "xz",
+      positionFraction: 0.5,
+      resolution: [32, 32],
+      component: "z",
+    });
+    expect(xzSample).not.toBeNull();
+    const [nx, ny] = xzSample!.meta.resolution as [number, number];
+    const bottomRow = Math.floor(ny * 0.25);
+    const topRow = Math.floor(ny * 0.75);
+    const midCol = Math.floor(nx / 2);
+    // Bottom half of XZ cross-section has mz ≈ 0 (in-plane +X); top half has mz ≈ 1 (+Z)
+    expect(xzSample!.scalar[bottomRow * nx + midCol]).toBeCloseTo(0, 5);
+    expect(xzSample!.scalar[topRow * nx + midCol]).toBeCloseTo(1, 5);
+  });
 });

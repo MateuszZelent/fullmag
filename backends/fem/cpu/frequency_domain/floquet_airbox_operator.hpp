@@ -67,6 +67,8 @@ enum class FloquetAirboxBoundaryKind : std::uint32_t {
     robin = 1,
     dirichlet = 2,
     pure_neumann = 3,
+    dtn_robin = 4,
+    robin_local = 5,
 };
 
 /*
@@ -98,6 +100,9 @@ struct FloquetAirboxSharedDomainBlockRequest {
     double tangent_frame_tolerance = 1.0e-8;
     FloquetAirboxBoundaryKind boundary_kind = FloquetAirboxBoundaryKind::unknown;
     double robin_beta = 0.0;
+    double robin_local_scale = 2.0;
+    bool has_robin_origin = false;
+    std::array<double, 3> robin_origin_xyz{};
     mfem::Array<int> *robin_boundary_marker = nullptr;
 };
 

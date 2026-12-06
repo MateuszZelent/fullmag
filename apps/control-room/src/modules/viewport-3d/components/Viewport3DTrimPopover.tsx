@@ -1,7 +1,7 @@
 "use client";
 
-import { useId } from "react";
-import { RotateCcw } from "lucide-react";
+import { useEffect, useId, useState } from "react";
+import { ArrowUpRight, RotateCcw } from "lucide-react";
 
 import { Button } from "@/shared/ui/Button";
 import { Separator } from "@/shared/ui/Separator";
@@ -12,6 +12,7 @@ import {
   DEFAULT_VIEWPORT_3D_DYNAMIC_CAMERA_PEEL_STATE,
   DEFAULT_VIEWPORT_3D_TRIM_STATE,
   applyViewport3DTrimPreset,
+  resolveViewport3DTrimAxisAlignedPlanarSlice,
   sameViewport3DDynamicCameraPeelState,
   sameViewport3DTrimState,
   type Viewport3DDynamicPeelMode,
@@ -26,6 +27,8 @@ import { useViewport3DCommandState, viewport3dStore } from "../viewport3dStore";
 
 export interface Viewport3DTrimPopoverProps {
   hasSelectedObject: boolean;
+  onInspectIn2D?: () => void;
+  projection?: "perspective" | "orthographic";
 }
 
 const TRIM_PRESETS: readonly {
@@ -145,6 +148,8 @@ function formatTrimModeBadge(mode: Viewport3DTrimMode): string {
 
 export function Viewport3DTrimPopover({
   hasSelectedObject,
+  onInspectIn2D,
+  projection = "perspective",
 }: Viewport3DTrimPopoverProps) {
   const idPrefix = useId();
   const { widgets } = useViewport3DCommandState();
@@ -159,13 +164,28 @@ export function Viewport3DTrimPopover({
     peel,
     DEFAULT_VIEWPORT_3D_DYNAMIC_CAMERA_PEEL_STATE,
   );
+  const planarSliceMatch = resolveViewport3DTrimAxisAlignedPlanarSlice(trim);
+  const liveStatusText = formatTrimStatus(trim, peel.enabled);
+  const [announcedStatus, setAnnouncedStatus] = useState(liveStatusText);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setAnnouncedStatus(liveStatusText);
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [liveStatusText]);
 
   return (
     <div className="fm-viewport-3d-trim" data-testid="viewport-trim-popover">
-      <section aria-label="3D Trim and Cutaway" className="fm-viewport-3d-trim__section">
+      <div
+        aria-labelledby={`${idPrefix}-trim-heading`}
+        className="fm-viewport-3d-trim__section"
+      >
         <div className="fm-viewport-3d-trim__header">
           <div className="fm-viewport-3d-trim__title-group">
-            <h3 className="fm-viewport-3d-trim__title">3D Trim</h3>
+            <h3 className="fm-viewport-3d-trim__title" id={`${idPrefix}-trim-heading`}>
+              3D Trim
+            </h3>
             <span
               className="fm-viewport-3d-trim__badge"
               data-active={trimActive ? "true" : "false"}
@@ -260,6 +280,9 @@ export function Viewport3DTrimPopover({
               const disabled = value === "selected" && !hasSelectedObject;
               return (
                 <Button
+                  aria-describedby={
+                    disabled ? `${idPrefix}-scope-hint` : undefined
+                  }
                   aria-pressed={trim.scope === value}
                   className="fm-viewport-3d-trim__segment-btn"
                   data-testid={`viewport-trim-scope-${value}`}
@@ -276,7 +299,7 @@ export function Viewport3DTrimPopover({
             })}
           </div>
           {!hasSelectedObject ? (
-            <p className="fm-viewport-3d-trim__hint">
+            <p className="fm-viewport-3d-trim__hint" id={`${idPrefix}-scope-hint`}>
               Select an object in the scene to trim it independently.
             </p>
           ) : null}
@@ -548,11 +571,12 @@ export function Viewport3DTrimPopover({
                 <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-cap-label`}>
                   Interior cap
                 </span>
-                <span className="fm-viewport-3d-trim__hint">
+                <span className="fm-viewport-3d-trim__hint" id={`${idPrefix}-cap-hint`}>
                   Fill cut faces with magnetic texture or field values.
                 </span>
               </div>
               <Switch
+                aria-describedby={`${idPrefix}-cap-hint`}
                 aria-labelledby={`${idPrefix}-cap-label`}
                 checked={trim.showCap}
                 data-testid="viewport-trim-cap-toggle"
@@ -567,11 +591,12 @@ export function Viewport3DTrimPopover({
                 <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-guide-label`}>
                   Cut guide
                 </span>
-                <span className="fm-viewport-3d-trim__hint">
+                <span className="fm-viewport-3d-trim__hint" id={`${idPrefix}-guide-hint`}>
                   Show translucent cut plane and drag handle in 3D.
                 </span>
               </div>
               <Switch
+                aria-describedby={`${idPrefix}-guide-hint`}
                 aria-labelledby={`${idPrefix}-guide-label`}
                 checked={trim.showGuide}
                 data-testid="viewport-trim-guide-toggle"
@@ -580,19 +605,35 @@ export function Viewport3DTrimPopover({
                 }
               />
             </div>
+
+            {onInspectIn2D && planarSliceMatch ? (
+              <Button
+                className="fm-viewport-3d-trim__inspect-2d"
+                data-testid="viewport-trim-open-2d"
+                onClick={onInspectIn2D}
+                size="sm"
+                type="button"
+                variant="secondary"
+              >
+                <ArrowUpRight aria-hidden="true" size={14} />
+                Inspect {planarSliceMatch.plane.toUpperCase()} slice in 2D View
+              </Button>
+            ) : null}
           </>
         ) : null}
-      </section>
+      </div>
 
       <Separator />
 
-      <section
-        aria-label="Dynamic Camera Peel"
+      <div
+        aria-labelledby={`${idPrefix}-peel-heading`}
         className="fm-viewport-3d-trim__section"
       >
         <div className="fm-viewport-3d-trim__header">
           <div className="fm-viewport-3d-trim__title-group">
-            <h3 className="fm-viewport-3d-trim__title">Camera Peel</h3>
+            <h3 className="fm-viewport-3d-trim__title" id={`${idPrefix}-peel-heading`}>
+              Camera Peel
+            </h3>
             <span
               className="fm-viewport-3d-trim__badge"
               data-active={peel.enabled ? "true" : "false"}
@@ -627,8 +668,9 @@ export function Viewport3DTrimPopover({
         </div>
 
         <p className="fm-viewport-3d-trim__hint">
-          Approach an object to smoothly peel away its nearest layers with a
-          transparency gradient.
+          {projection === "orthographic"
+            ? "Zoom in to smoothly peel away nearest layers with a transparency gradient in orthographic view."
+            : "Approach an object to smoothly peel away its nearest layers with a transparency gradient."}
         </p>
 
         {peel.enabled ? (
@@ -774,11 +816,12 @@ export function Viewport3DTrimPopover({
                 <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-peel-rim-label`}>
                   Fade edge highlight
                 </span>
-                <span className="fm-viewport-3d-trim__hint">
+                <span className="fm-viewport-3d-trim__hint" id={`${idPrefix}-peel-rim-hint`}>
                   Subtle luminous cue along the peeling front only.
                 </span>
               </div>
               <Switch
+                aria-describedby={`${idPrefix}-peel-rim-hint`}
                 aria-labelledby={`${idPrefix}-peel-rim-label`}
                 checked={peel.highlightRim}
                 data-testid="viewport-peel-rim-toggle"
@@ -789,14 +832,13 @@ export function Viewport3DTrimPopover({
             </div>
           </>
         ) : null}
-      </section>
+      </div>
 
       <div
-        aria-live="polite"
         className="fm-viewport-3d-trim__sr-only"
         role="status"
       >
-        {formatTrimStatus(trim, peel.enabled)}
+        {announcedStatus}
       </div>
     </div>
   );

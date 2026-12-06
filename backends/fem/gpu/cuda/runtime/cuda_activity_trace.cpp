@@ -203,6 +203,8 @@ struct ActivityTrace {
     uint64_t next_phase_token = 1;
     uint64_t phase_start_ns = 0;
     uint64_t phase_end_ns = 0;
+    uint64_t max_seen_correlation_id = 0;
+    uint64_t phase_pre_open_max_correlation_id = 0;
     uint64_t phase_flags = 0;
     uint64_t phase_untimed_metadata_records = 0;
     uint64_t phase_full_vector_bytes = 0;
@@ -512,6 +514,9 @@ void measure_phase_event(ActivityTrace &trace, const PhaseEvent &event) noexcept
 
 void append_phase_candidate(ActivityTrace &trace, const Event &event) {
     std::lock_guard<std::mutex> lock(trace.phase_mutex);
+    if (event.correlation_id > trace.max_seen_correlation_id) {
+        trace.max_seen_correlation_id = event.correlation_id;
+    }
     if (trace.phase_lifecycle != kPhaseOpen && trace.phase_lifecycle != kPhaseClosing) return;
     if (std::strcmp(event.kind, "cuda_event_metadata") == 0) {
         ++trace.phase_untimed_metadata_records;
@@ -522,12 +527,28 @@ void append_phase_candidate(ActivityTrace &trace, const Event &event) {
         trace.phase_flags |= fullmag::fem::cuda_trace::modal_eps_trace_unclassified;
         return;
     }
-    if (event.start_ns < trace.phase_start_ns ||
-        (trace.phase_end_ns != 0 && event.start_ns >= trace.phase_end_ns)) return;
 
     uint8_t phase_kind = 0;
     if (!phase_kind_for_event(event, &phase_kind)) {
         trace.phase_flags |= fullmag::fem::cuda_trace::modal_eps_trace_unclassified;
+        return;
+    }
+    // Device-clock records (kernels, memcpys, memsets) carry GPU-to-CPU
+    // interpolated timestamps that can lead or lag CLOCK_MONOTONIC by >100 ms
+    // under WSL2/WDDM. Because begin_modal_eps_solve_v1 synchronizes, flushes,
+    // and drains all pre-phase GPU activity before entering kPhaseOpen (and
+    // records phase_pre_open_max_correlation_id), correlation-ordered delivery
+    // during kPhaseOpen/kPhaseClosing binds device-clock records to the phase
+    // without losing records to GPU-clock interpolation skew.
+    const bool device_clock_event =
+        phase_kind == kPhaseKernel || phase_kind == kPhaseMemcpy || phase_kind == kPhaseMemset;
+    if (device_clock_event) {
+        if (event.correlation_id != 0 &&
+            event.correlation_id <= trace.phase_pre_open_max_correlation_id) {
+            return;
+        }
+    } else if (event.start_ns < trace.phase_start_ns ||
+               (trace.phase_end_ns != 0 && event.start_ns >= trace.phase_end_ns)) {
         return;
     }
     size_t name_length = 0;
@@ -690,7 +711,9 @@ void measure_phase_event(ActivityTrace &trace, const PhaseEvent &event) noexcept
     auto *report = &trace.phase_metrics;
     auto &observed_device_id = trace.phase_observed_device_id;
     auto &host_vector_size_ambiguous = trace.phase_host_vector_size_ambiguous;
-    if (trace.phase_lifecycle == kPhaseOpen) {
+    const bool device_clock_event =
+        event.kind == kPhaseKernel || event.kind == kPhaseMemcpy || event.kind == kPhaseMemset;
+    if (trace.phase_lifecycle == kPhaseOpen && !device_clock_event) {
         trace.phase_latest_open_record_end_ns =
             std::max(trace.phase_latest_open_record_end_ns, event.end_ns);
     }
@@ -699,8 +722,10 @@ void measure_phase_event(ActivityTrace &trace, const PhaseEvent &event) noexcept
         return;
     }
 
-    const uint64_t duration = clipped_duration(event, trace.phase_start_ns,
-        trace.phase_end_ns == 0 ? event.end_ns : trace.phase_end_ns);
+    const uint64_t duration = device_clock_event
+        ? (event.end_ns > event.start_ns ? event.end_ns - event.start_ns : 0)
+        : clipped_duration(event, trace.phase_start_ns,
+            trace.phase_end_ns == 0 ? event.end_ns : trace.phase_end_ns);
     switch (event.kind) {
         case kPhaseKernel:
             report->phase_coverage |= modal_eps_coverage_kernel;
@@ -1576,16 +1601,67 @@ bool begin_modal_eps_solve_v1(
             return false;
         }
 
+        {
+            std::lock_guard<std::mutex> phase_lock(g_trace.phase_mutex);
+            if (g_trace.phase_lifecycle == kPhaseOpen || g_trace.phase_lifecycle == kPhaseClosing) {
+                token->flags = modal_eps_trace_unsupported;
+                return false;
+            }
+        }
+
+        // Drain all pre-phase GPU work and CUPTI buffers while phase_lifecycle
+        // is not open so already-completed setup transfers (whose GPU-to-CPU
+        // interpolated timestamps can lead CLOCK_MONOTONIC on WSL2/WDDM) cannot
+        // bleed into the timed iteration window.
+        (void)cudaDeviceSynchronize();
+        {
+            const auto flush_started = std::chrono::steady_clock::now();
+            increment(g_trace.normal_flush_calls);
+            CUptiResult flush_result = CUPTI_ERROR_NOT_INITIALIZED;
+            {
+                std::lock_guard<std::mutex> flush_lock(g_trace.flush_mutex);
+                if (g_trace.active.load(std::memory_order_acquire) &&
+                    g_trace.callbacks_accepting.load(std::memory_order_acquire)) {
+                    flush_result = g_cupti.cuptiActivityFlushAll(0);
+                }
+            }
+            increment(g_trace.normal_flush_ns, static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - flush_started).count()));
+            if (flush_result != CUPTI_SUCCESS) {
+                increment(g_trace.normal_flush_errors);
+                increment(g_trace.counts.api_errors);
+                g_trace.collector_poisoned.store(true, std::memory_order_release);
+                token->flags = modal_eps_trace_lost | modal_eps_trace_flush_failed;
+                return false;
+            }
+            const uint64_t target_completed = read_count(g_trace.buffers_completed);
+            const auto drain_deadline = std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(kPhaseDrainTimeoutMs);
+            std::unique_lock<std::mutex> wait_lock(g_trace.wait_mutex);
+            if (!g_trace.changed.wait_until(wait_lock, drain_deadline, [&] {
+                    return read_count(g_trace.buffers_processed) >= target_completed &&
+                        slots_idle(g_trace);
+                })) {
+                token->flags = modal_eps_trace_lost | modal_eps_trace_flush_failed;
+                return false;
+            }
+        }
+
         std::lock_guard<std::mutex> phase_lock(g_trace.phase_mutex);
         if (g_trace.phase_lifecycle == kPhaseOpen || g_trace.phase_lifecycle == kPhaseClosing) {
             token->flags = modal_eps_trace_unsupported;
             return false;
         }
-        const uint64_t start_ns = monotonic_timestamp();
+        uint64_t start_ns = monotonic_timestamp();
         const uint64_t capture_token = g_trace.token.load(std::memory_order_acquire);
         if (start_ns == 0) {
             token->flags = modal_eps_trace_lost | modal_eps_trace_invalid_window;
             return false;
+        }
+        if (g_trace.phase_end_ns > start_ns &&
+            g_trace.phase_end_ns - start_ns <= 250000000ULL) {
+            start_ns = g_trace.phase_end_ns;
         }
         if (capture_token == 0 ||
             start_ns < g_trace.start_timestamp_ns.load(std::memory_order_acquire)) {
@@ -1600,6 +1676,7 @@ bool begin_modal_eps_solve_v1(
         g_trace.phase_token = phase_token;
         g_trace.phase_start_ns = start_ns;
         g_trace.phase_end_ns = 0;
+        g_trace.phase_pre_open_max_correlation_id = g_trace.max_seen_correlation_id;
         g_trace.phase_flags = 0;
         g_trace.phase_untimed_metadata_records = 0;
         g_trace.phase_full_vector_bytes = config.full_vector_bytes;
@@ -1639,7 +1716,11 @@ bool end_modal_eps_solve_v1(
                 report->flags = modal_eps_trace_unsupported;
                 return false;
             }
-            const uint64_t end_ns = monotonic_timestamp();
+            uint64_t end_ns = monotonic_timestamp();
+            if (end_ns != 0 && g_trace.phase_latest_open_record_end_ns > end_ns &&
+                g_trace.phase_latest_open_record_end_ns - end_ns <= 250000000ULL) {
+                end_ns = g_trace.phase_latest_open_record_end_ns;
+            }
             if (end_ns == 0 || end_ns <= g_trace.phase_start_ns) {
                 g_trace.phase_flags |= modal_eps_trace_invalid_window;
                 if (end_ns == 0) g_trace.phase_flags |= modal_eps_trace_lost;

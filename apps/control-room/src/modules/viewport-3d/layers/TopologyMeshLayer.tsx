@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import { resolveCanonicalQuantityId } from "@/kernel/api/quantityIds";
 import { useViewport3DTrimAndPeelState } from "../viewport3dStore";
+import { isTargetAffectedByViewport3DTrim } from "../viewport3dTrimModel";
 import type { LivePhaseUniform } from "@/kernel/visualization/livePhaseUniform";
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
 import type { SessionResourceIdentity } from "@/kernel/resources/sessionResourceIdentity";
@@ -179,14 +180,28 @@ export function TopologyMeshLayer({
   ]);
 
   const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
-  const effectiveCutOpen = cutOpen || trim.mode !== "off" || peel.enabled;
+  const trimActive = trim.mode !== "off";
+  const peelActive = peel.enabled;
+  // Uncut or scene-scope capped trim keeps shared opaque-opaque interfaces strictly
+  // internal, so both sides are suppressed. For selected-scope trim, suppress only
+  // the trimmed part so untouched neighbors retain their exposed interface face.
+  // For uncapped trim, dynamic peel, or legacy clip, suppress only the secondary
+  // owner so each interface triangle renders once with zero Z-fighting.
+  const interfaceSuppressionMode:
+    | "both-opaque"
+    | "selected-trimmed-only"
+    | "dedupe-secondary" =
+    cutOpen || peelActive || (trimActive && !trim.showCap)
+      ? "dedupe-secondary"
+      : trimActive && trim.scope === "selected"
+        ? "selected-trimmed-only"
+        : "both-opaque";
 
   const sharedFemInterface = useMemo(() => {
-    if (effectiveCutOpen || magneticPartDescriptors.length < 2) {
+    if (magneticPartDescriptors.length < 2) {
       return {
-        opaqueInterfaceKey: "",
+        opaqueIds: "",
         shared: null,
-        transparentInterfaceKey: "",
       };
     }
     const visibleSurfaceParts = magneticPartDescriptors
@@ -198,23 +213,23 @@ export function TopologyMeshLayer({
       }));
     if (visibleSurfaceParts.length < 2) {
       return {
-        opaqueInterfaceKey: "",
+        opaqueIds: "",
         shared: null,
-        transparentInterfaceKey: "",
       };
     }
-    const shared = buildSharedFemInterfaceFaceKeys(visibleSurfaceParts);
+    const shared = buildSharedFemInterfaceFaceKeys(
+      visibleSurfaceParts,
+      topologyModel?.positions ?? null,
+    );
     const opaqueIds = visibleSurfaceParts
       .filter((entry) => entry.opaque)
       .map((entry) => entry.partId)
       .join(",");
     return {
-      opaqueInterfaceKey: shared.opaqueToOpaque.size > 0 ? `oo:${opaqueIds}` : "",
+      opaqueIds,
       shared,
-      transparentInterfaceKey:
-        shared.opaqueSurfaceFaces.size > 0 ? `to:${opaqueIds}` : "",
     };
-  }, [effectiveCutOpen, magneticPartDescriptors]);
+  }, [magneticPartDescriptors, topologyModel?.positions]);
 
   if (magneticPartDescriptors.length) {
     return (
@@ -227,16 +242,49 @@ export function TopologyMeshLayer({
           replacementVisible,
           surfaceOpaque,
         }) => {
-          const suppressedInterfaceFaceKeys = sharedFemInterface.shared
-            ? surfaceOpaque
-              ? sharedFemInterface.shared.opaqueToOpaque
-              : sharedFemInterface.shared.opaqueSurfaceFaces
-            : null;
-          const suppressedInterfaceKey = sharedFemInterface.shared
-            ? surfaceOpaque
-              ? sharedFemInterface.opaqueInterfaceKey
-              : sharedFemInterface.transparentInterfaceKey
-            : "";
+          const partTrim = isTargetAffectedByViewport3DTrim({
+            objectId: partModel.part.object_id ?? partModel.part.geometry_id ?? null,
+            peel,
+            selectedObjectId,
+            trim,
+          });
+          let suppressedInterfaceFaceKeys: ReadonlySet<string> | null = null;
+          let suppressedInterfaceKey = "";
+          if (sharedFemInterface.shared) {
+            if (!surfaceOpaque) {
+              suppressedInterfaceFaceKeys =
+                sharedFemInterface.shared.opaqueSurfaceFaces;
+              suppressedInterfaceKey =
+                suppressedInterfaceFaceKeys.size > 0
+                  ? `to:${sharedFemInterface.opaqueIds}`
+                  : "";
+            } else if (interfaceSuppressionMode === "both-opaque") {
+              suppressedInterfaceFaceKeys =
+                sharedFemInterface.shared.opaqueToOpaque;
+              suppressedInterfaceKey =
+                suppressedInterfaceFaceKeys.size > 0
+                  ? `oo:${sharedFemInterface.opaqueIds}`
+                  : "";
+            } else if (interfaceSuppressionMode === "selected-trimmed-only") {
+              if (partTrim.trimActive) {
+                suppressedInterfaceFaceKeys =
+                  sharedFemInterface.shared.opaqueToOpaque;
+                suppressedInterfaceKey =
+                  suppressedInterfaceFaceKeys.size > 0
+                    ? `os:${partModel.part.id}:${sharedFemInterface.opaqueIds}`
+                    : "";
+              }
+            } else {
+              const secondary =
+                sharedFemInterface.shared.secondaryOpaqueByPart.get(
+                  partModel.part.id,
+                ) ?? null;
+              if (secondary?.size) {
+                suppressedInterfaceFaceKeys = secondary;
+                suppressedInterfaceKey = `od:${partModel.part.id}:${sharedFemInterface.opaqueIds}`;
+              }
+            }
+          }
           return (
             <MeshPartLayer
               adoptionRegistry={adoptionRegistry}
@@ -290,6 +338,9 @@ export function TopologyMeshLayer({
               settings={partSettings}
               suppressedInterfaceFaceKeys={suppressedInterfaceFaceKeys}
               suppressedInterfaceKey={suppressedInterfaceKey}
+              suppressedInterfaceSpatialInvQuantStep={
+                sharedFemInterface.shared?.spatialInvQuantStep ?? null
+              }
               topologyModel={topologyModel}
               tracker={tracker}
               vectorColorMode={vectorColorMode}

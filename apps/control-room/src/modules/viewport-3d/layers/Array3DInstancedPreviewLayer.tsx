@@ -1,9 +1,12 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import {
+  DoubleSide,
   Euler,
+  FrontSide,
   InstancedMesh,
+  type Material,
   Matrix4,
   Quaternion,
   Vector3,
@@ -21,6 +24,12 @@ import { computeSceneGeometryBoundsMeters } from "@/shared/domain/geometry/scene
 
 import type { Viewport3DResourceTracker } from "../viewport3dDiagnostics";
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
+import { useViewport3DTrimAndPeelState } from "../viewport3dStore";
+import { isTargetAffectedByViewport3DTrim } from "../viewport3dTrimModel";
+import {
+  applyViewport3DTrimShaderPatch,
+  syncViewport3DMaterialProgramFlags,
+} from "../viewport3dTrimShader";
 import type {
   Viewport3DPrimitiveObject,
   Viewport3DPrimitiveRenderModel,
@@ -153,14 +162,42 @@ export function buildArray3DInstanceMatrices(
 function Array3DInstancedItem({
   colors,
   descriptor,
+  selectedObjectId = null,
   tracker,
 }: {
   colors: Viewport3DColors;
   descriptor: Array3DPreviewDescriptor;
+  selectedObjectId?: string | null;
   tracker: Viewport3DResourceTracker;
 }) {
   const meshRef = useRef<InstancedMesh | null>(null);
+  const materialRef = useRef<Material | null>(null);
   const invalidate = useBatchedInvalidate();
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
+  const targetTrim = useMemo(
+    () =>
+      isTargetAffectedByViewport3DTrim({
+        objectId: descriptor.objectId,
+        peel,
+        selectedObjectId,
+        trim,
+      }),
+    [descriptor.objectId, peel, selectedObjectId, trim],
+  );
+  const peelAlphaActive = targetTrim.peelActive && peel.style === "alpha";
+  const transparent = descriptor.isCutter || peelAlphaActive;
+  const side = targetTrim.cutOpen ? DoubleSide : FrontSide;
+  const attachMaterial = useCallback(
+    (material: Material | null) => {
+      materialRef.current = material;
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
+    },
+    [targetTrim.peelActive, targetTrim.trimActive],
+  );
   const geometry = useMemo(() => {
     const next = createPreviewChildBufferGeometry(descriptor.childGeometry);
     return tracker.track("geometry", next);
@@ -174,6 +211,10 @@ function Array3DInstancedItem({
     () => () => tracker.release("geometry", geometry),
     [geometry, tracker],
   );
+
+  useLayoutEffect(() => {
+    syncViewport3DMaterialProgramFlags(materialRef.current);
+  }, [side, transparent]);
 
   useLayoutEffect(() => {
     const mesh = meshRef.current;
@@ -206,10 +247,12 @@ function Array3DInstancedItem({
             ? (colors.antenna ?? colors.danger ?? colors.accent)
             : colors.accent
         }
-        depthWrite={!descriptor.isCutter}
+        depthWrite={!transparent}
         opacity={descriptor.isCutter ? 0.22 : 0.9}
+        ref={attachMaterial}
         roughness={0.55}
-        transparent={descriptor.isCutter}
+        side={side}
+        transparent={transparent}
       />
     </instancedMesh>
   );
@@ -218,11 +261,13 @@ function Array3DInstancedItem({
 export function Array3DInstancedPreviewLayer({
   colors,
   primitiveModel,
+  selectedObjectId = null,
   suppressedSolidObjectIds,
   tracker,
 }: {
   colors: Viewport3DColors;
   primitiveModel: Viewport3DPrimitiveRenderModel | null;
+  selectedObjectId?: string | null;
   suppressedSolidObjectIds?: ReadonlySet<string>;
   tracker: Viewport3DResourceTracker;
 }) {
@@ -245,6 +290,7 @@ export function Array3DInstancedPreviewLayer({
           key={descriptor.key}
           colors={colors}
           descriptor={descriptor}
+          selectedObjectId={selectedObjectId}
           tracker={tracker}
         />
       ))}

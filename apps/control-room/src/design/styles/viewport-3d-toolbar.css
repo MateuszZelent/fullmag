@@ -411,6 +411,14 @@
   line-height: var(--fm-line-height-control);
 }
 
+.fm-viewport-3d-trim__inspect-2d {
+  width: 100%;
+  min-height: var(--fm-control-height-compact);
+  justify-content: center;
+  gap: var(--fm-space-1-5);
+  margin-top: var(--fm-space-1);
+}
+
 .fm-viewport-3d-trim__preset-btn:focus-visible,
 .fm-viewport-3d-trim__segment-btn:focus-visible,
 .fm-viewport-3d-trim__flip-btn:focus-visible,

@@ -115,6 +115,8 @@ enum OutputV04Wire {
         quantity: String,
         #[serde(default)]
         scope: Option<EigenSpectrumScopeIR>,
+        #[serde(default)]
+        fourier_projection: Option<crate::EigenFourierProjectionIR>,
     },
     EigenMode {
         field: String,
@@ -205,7 +207,15 @@ impl From<OutputV04Wire> for OutputIR {
                 every_seconds,
                 layer,
             },
-            OutputV04Wire::EigenSpectrum { quantity, scope } => Self::EigenSpectrum { quantity, scope },
+            OutputV04Wire::EigenSpectrum {
+                quantity,
+                scope,
+                fourier_projection,
+            } => Self::EigenSpectrum {
+                quantity,
+                scope,
+                fourier_projection,
+            },
             OutputV04Wire::EigenMode {
                 field,
                 all_modes,

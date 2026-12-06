@@ -28,6 +28,12 @@ import {
   VIEWPORT_3D_ORIENTATION_COLOR_GLSL,
 } from "../viewport3dScalarSurfaceShader";
 import { normalizeViewport3DVectorColorMode } from "../viewport3dVectorColoring";
+import {
+  createViewport3DScalarShaderTrimUniforms,
+  syncViewport3DMaterialTrimGate,
+  VIEWPORT_3D_TRIM_FRAGMENT_PARS_GLSL,
+  VIEWPORT_3D_TRIM_VERTEX_PARS_GLSL,
+} from "../viewport3dTrimShader";
 
 /**
  * Vector glyphs for a complex (phasor) field whose phase is applied on the GPU.
@@ -411,10 +417,13 @@ export interface ComplexVectorGlyphMaterialOptions {
   monoColor: string;
   opacity: number;
   palette: string | null | undefined;
+  peelAlphaActive?: boolean;
+  peelApply?: boolean;
   /** Shared live phase cell, or a static phase for non-animated glyphs. */
   phase: LivePhaseUniform | number;
   phasorConvention?: string | null;
   shaftRadiusRatio: number;
+  trimApply?: boolean;
   wavevectorKf?: readonly [number, number, number] | null;
 }
 
@@ -460,6 +469,7 @@ export function createComplexVectorGlyphMaterial({
       fmSpatialPhaseSign: { value: -1 },
       fmTemporalPhaseSign: { value: 1 },
       fmWavevectorKf: { value: [0, 0, 0] },
+      ...createViewport3DScalarShaderTrimUniforms(),
     },
     vertexShader: COMPLEX_VECTOR_GLYPH_VERTEX_SHADER,
   });
@@ -499,11 +509,15 @@ export function updateComplexVectorGlyphMaterial(
   uniforms.fmFloquetActive!.value = options.wavevectorKf ? 1 : 0;
   uniforms.fmWavevectorKf!.value = options.wavevectorKf ? [...options.wavevectorKf] : [0, 0, 0];
   uniforms.fmCellOrigin!.value = options.cellOrigin ? [...options.cellOrigin] : [0, 0, 0];
-  const transparent = options.opacity < 0.99;
+  const transparent = options.opacity < 0.99 || Boolean(options.peelAlphaActive);
   if (material.transparent !== transparent) {
     material.transparent = transparent;
     material.needsUpdate = true;
   }
+  syncViewport3DMaterialTrimGate(material, {
+    peelApply: options.peelApply ?? true,
+    trimApply: options.trimApply ?? true,
+  });
 }
 
 function bindComplexVectorGlyphPhase(
@@ -561,6 +575,7 @@ uniform float fmHeadLengthRatio;
 uniform float fmHeadRadiusRatio;
 uniform float fmShaftRadiusRatio;
 varying vec3 vGlyphVector;
+${VIEWPORT_3D_TRIM_VERTEX_PARS_GLSL}
 
 const float FM_GLYPH_PI = 3.141592653589793;
 const float FM_GLYPH_TWO_PI = 6.283185307179586;
@@ -605,6 +620,7 @@ void main() {
     + direction * (partStart + (position.y + 0.5) * partLength)
     + tangent * (position.x * radius)
     + bitangent * (position.z * radius);
+  vFmTrimWorldPos = (modelMatrix * vec4(world, 1.0)).xyz;
   vec4 mvPosition = modelViewMatrix * vec4(world, 1.0);
   #include <clipping_planes_vertex>
   gl_Position = projectionMatrix * mvPosition;
@@ -623,6 +639,7 @@ uniform float fmScalarMax;
 uniform vec3 fmMonoColor;
 uniform float fmOpacity;
 varying vec3 vGlyphVector;
+${VIEWPORT_3D_TRIM_FRAGMENT_PARS_GLSL}
 
 ${VIEWPORT_3D_ORIENTATION_COLOR_GLSL}
 
@@ -651,7 +668,9 @@ void main() {
     float t = span > 0.0 ? clamp((value - fmScalarMin) / span, 0.0, 1.0) : 0.5;
     color = srgbToLinearVec3(paletteColor(t));
   }
-  gl_FragColor = vec4(color, fmOpacity);
+  float alpha = fmOpacity;
+  fmEvaluateTrimAndPeel(color, alpha);
+  gl_FragColor = vec4(color, alpha);
   #include <colorspace_fragment>
 }
 `;

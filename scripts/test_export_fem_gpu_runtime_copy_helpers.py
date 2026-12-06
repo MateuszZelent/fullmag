@@ -1568,15 +1568,19 @@ def test_managed_host_runtime_build_uses_glibc_231_cuda_baseline() -> None:
     )
 
 
-def test_managed_runtime_selects_distribution_slepc_development_package() -> None:
+def test_managed_runtime_excludes_conflicting_distribution_petsc_slepc_packages() -> None:
     dockerfile = (REPO_ROOT / "docker" / "fem-gpu" / "Dockerfile").read_text(
         encoding="utf-8"
     )
+    _deps_stage, runtime_stage = dockerfile.split(
+        "FROM cuda-base-normalized AS fem-gpu-dev", 1
+    )
 
-    assert "slepc_dev_package=libslepc-real-dev" in dockerfile
-    assert "apt-cache show \"${slepc_dev_package}\"" in dockerfile
-    assert "slepc_dev_package=libslepc-real3.12-dev" in dockerfile
-    assert '"${slepc_dev_package}"' in dockerfile
+    assert "libpetsc-real-dev" not in runtime_stage
+    assert "libslepc-real-dev" not in runtime_stage
+    assert "libslepc-real3.12-dev" not in runtime_stage
+    assert "ENV PETSC_DIR=${INSTALL_PREFIX}" in runtime_stage
+    assert "ENV SLEPC_DIR=${INSTALL_PREFIX}" in runtime_stage
 
 
 def test_managed_host_runtime_builds_abi3_python_on_glibc_baseline() -> None:

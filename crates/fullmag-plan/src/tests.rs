@@ -7873,6 +7873,7 @@ fn rotated_interfacial_dmi_rejects_eigen_and_frequency_domain_execution() {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -11552,6 +11553,7 @@ fn fem_eigen_backend_with_mesh_asset_plans_successfully() {
                 fullmag_ir::OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 },
                 fullmag_ir::OutputIR::EigenMode {
                     field: "mode".to_string(),
@@ -11729,6 +11731,7 @@ fn fem_eigen_carries_k0_kittel_validation_from_runtime_metadata() {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -11947,6 +11950,7 @@ fn fem_eigen_allows_k0_kittel_synthetic_demag_factor_floquet_path() {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -12135,6 +12139,7 @@ fn k0_periodic_airbox_fem_eigen_ir() -> ProblemIR {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -12208,6 +12213,7 @@ fn branch_selector_fem_eigen_ir(k_sampling: Option<fullmag_ir::KSamplingIR>) -> 
     sampling.outputs = vec![fullmag_ir::OutputIR::EigenSpectrum {
         quantity: "eigenfrequency".to_string(),
         scope: None,
+        fourier_projection: None,
     }];
     ir
 }
@@ -12259,6 +12265,7 @@ fn set_eigen_mode_outputs(ir: &mut ProblemIR, outputs: Vec<fullmag_ir::OutputIR>
     sampling.outputs = vec![fullmag_ir::OutputIR::EigenSpectrum {
         quantity: "eigenfrequency".to_string(),
         scope: None,
+        fourier_projection: None,
     }];
     sampling.outputs.extend(outputs);
 }
@@ -13137,6 +13144,7 @@ fn fem_eigen_shared_domain_region_samples_equilibrium_once_per_object() {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -13245,6 +13253,7 @@ fn fem_eigen_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mo
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -13356,6 +13365,7 @@ fn fem_eigen_auto_demag_resolves_to_poisson_robin_on_shared_domain_mesh_with_air
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -13464,6 +13474,7 @@ fn fem_eigen_periodic_bc_requires_periodic_node_pairs() {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -13566,6 +13577,7 @@ fn fem_eigen_periodic_bc_with_pairs_plans_successfully() {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -13665,6 +13677,7 @@ fn fem_eigen_floquet_bc_with_pairs_and_k_sampling_plans_successfully() {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -13790,6 +13803,7 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -13862,21 +13876,22 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
         ("cubic anisotropy", 1),
         ("nodal Ku1", 2),
     ] {
-        let mut unsupported = uniform_ku1_ir.clone();
+        let mut extended = uniform_ku1_ir.clone();
         match mutate {
-            0 => unsupported.materials[0].uniaxial_anisotropy_k2 = Some(1.0),
-            1 => unsupported.materials[0].cubic_anisotropy_kc1 = Some(1.0),
-            _ => unsupported.materials[0].ku_field = Some(vec![161_950.0; 8]),
+            0 => extended.materials[0].uniaxial_anisotropy_k2 = Some(1.0),
+            1 => extended.materials[0].cubic_anisotropy_kc1 = Some(1.0),
+            _ => extended.materials[0].ku_field = Some(vec![161_950.0; 8]),
         }
-        let error = plan(&unsupported)
-            .unwrap_err();
-        assert!(
-            error.reasons.iter().any(|reason| {
-                reason.contains("floquet_airbox_dynamic_demag_unsupported_local_interaction")
-                    && reason.contains("anisotropy")
-            }),
-            "{name} remains unsupported: {:?}",
-            error.reasons
+        let planned_extended = plan(&extended)
+            .unwrap_or_else(|err| panic!("C-2: {name} must now be admitted on Floquet airbox: {err:?}"));
+        let ext_res = planned_extended
+            .provenance
+            .fem_eigen_execution_resolution
+            .as_ref()
+            .expect("C-2 extended interaction keeps explicit execution provenance");
+        assert_eq!(
+            ext_res.resolved_engine,
+            fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc
         );
     }
 
@@ -13890,11 +13905,19 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
             frequency_hz: 2.0e9,
         };
     }
-    let gpu_error = plan(&explicit_gpu_ku1)
-        .expect_err("explicit GPU must keep rejecting the new CPU-only Ku1 lane");
-    assert!(gpu_error.reasons.iter().any(|reason|
-        reason.contains("floquet_airbox_dynamic_demag_gpu_requires_effective_alpha_zero_and_supported_local_terms")
-            && reason.contains("fallback=none")));
+    let gpu_ku1_plan = plan(&explicit_gpu_ku1)
+        .expect("C-2/O-2: explicit GPU Floquet must admit uniform Ku1");
+    let gpu_ku1_res = gpu_ku1_plan
+        .provenance
+        .fem_eigen_execution_resolution
+        .as_ref()
+        .expect("GPU Ku1 plan must publish execution resolution");
+    assert_eq!(
+        gpu_ku1_res.resolved_engine,
+        fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov
+    );
+    assert_eq!(gpu_ku1_res.resolved_device, fullmag_ir::ExecutionDevice::Gpu);
+    assert!(!gpu_ku1_res.fallback_used);
 
     let mut policy_ir = ir.clone();
     policy_ir.problem_meta.runtime_metadata.insert(
@@ -14000,41 +14023,44 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
         fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc);
     assert!(!inactive_resolution.fallback_used);
 
-    let mut tiny_active_anisotropy = inactive_anisotropy.clone();
-    tiny_active_anisotropy.materials[0].uniaxial_anisotropy = Some(1.0e-40);
-    let tiny_error = plan(&tiny_active_anisotropy)
-        .expect_err("even a tiny nonzero anisotropy must remain unsupported");
-    assert!(tiny_error.reasons.iter().any(|reason|
-        reason.contains("floquet_airbox_dynamic_demag_unsupported_local_interaction")
-            && reason.contains("anisotropy")));
-    tiny_active_anisotropy.materials[0].uniaxial_anisotropy = Some(0.0);
-    tiny_active_anisotropy.materials[0].kc3_field.as_mut().unwrap()[7] = -1.0e-40;
-    let tiny_field_error = plan(&tiny_active_anisotropy)
-        .expect_err("even one nonzero nodal anisotropy must remain unsupported");
-    assert!(tiny_field_error.reasons.iter().any(|reason|
-        reason.contains("floquet_airbox_dynamic_demag_unsupported_local_interaction")
-            && reason.contains("anisotropy")));
+    // C-2: all conservative local interactions (anisotropy, spatial fields, DMI) are now admitted.
+    let mut active_anisotropy = inactive_anisotropy.clone();
+    active_anisotropy.materials[0].uniaxial_anisotropy = Some(1.0e5);
+    let active_ani_plan = plan(&active_anisotropy)
+        .expect("C-2: Floquet airbox Schur lane must admit Ku1 alongside ms_field");
+    assert_eq!(
+        active_ani_plan
+            .provenance
+            .fem_eigen_execution_resolution
+            .as_ref()
+            .unwrap()
+            .resolved_engine,
+        fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc
+    );
+    active_anisotropy.materials[0].uniaxial_anisotropy = Some(0.0);
+    active_anisotropy.materials[0].kc3_field.as_mut().unwrap()[7] = -1.0e3;
+    let nodal_kc3_plan = plan(&active_anisotropy)
+        .expect("C-2: Floquet airbox Schur lane must admit nodal Kc3");
+    assert_eq!(
+        nodal_kc3_plan
+            .provenance
+            .fem_eigen_execution_resolution
+            .as_ref()
+            .unwrap()
+            .resolved_engine,
+        fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc
+    );
 
-    let mut unsupported_anisotropy = ir.clone();
-    unsupported_anisotropy.materials[0].uniaxial_anisotropy = Some(1.0e5);
-    unsupported_anisotropy.materials[0].anisotropy_axis = Some([0.0, 0.0, 1.0]);
-    let anisotropy_error = plan(&unsupported_anisotropy)
-        .expect_err("Floquet airbox Schur lane must reject unsupported anisotropy during planning");
-    assert!(anisotropy_error.reasons.iter().any(|reason| {
-        reason.contains("floquet_airbox_dynamic_demag_unsupported_local_interaction")
-            && reason.contains("anisotropy")
-    }));
-
-    let mut unsupported_dmi = ir.clone();
-    unsupported_dmi
+    let mut active_bulk_dmi = ir.clone();
+    active_bulk_dmi
         .energy_terms
         .push(fullmag_ir::EnergyTermIR::BulkDmi { d: 1.0e-3 });
-    let dmi_error = plan(&unsupported_dmi)
-        .expect_err("Floquet airbox Schur lane must reject unsupported DMI during planning");
-    assert!(dmi_error.reasons.iter().any(|reason| {
-        reason.contains("floquet_airbox_dynamic_demag_unsupported_local_interaction")
-            && reason.contains("DMI")
-    }));
+    let bulk_dmi_plan = plan(&active_bulk_dmi)
+        .expect("C-2: Floquet airbox Schur lane must admit bulk DMI");
+    match bulk_dmi_plan.backend_plan {
+        BackendPlanIR::FemEigen(fem) => assert_eq!(fem.bulk_dmi, Some(1.0e-3)),
+        other => panic!("expected FEM eigen plan, got {other:?}"),
+    }
 
     let mut zero_scalar_dmi = ir.clone();
     zero_scalar_dmi.energy_terms.extend([
@@ -14054,37 +14080,29 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
         other => panic!("expected FEM eigen plan, got {other:?}"),
     }
 
-    let mut unsupported_interfacial_dmi = ir.clone();
-    unsupported_interfacial_dmi
+    let mut active_interfacial_dmi = ir.clone();
+    active_interfacial_dmi
         .energy_terms
         .push(fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 1.0e-3,
             interface_normal: None,
         });
-    let interfacial_dmi_error = plan(&unsupported_interfacial_dmi)
-        .expect_err("Floquet airbox Schur lane must reject nonzero interfacial DMI");
-    assert!(interfacial_dmi_error.reasons.iter().any(|reason| {
-        reason.contains("floquet_airbox_dynamic_demag_unsupported_local_interaction")
-            && reason.contains("DMI")
-    }));
+    let interfacial_dmi_plan = plan(&active_interfacial_dmi)
+        .expect("C-2: Floquet airbox Schur lane must admit nonzero interfacial DMI");
+    match interfacial_dmi_plan.backend_plan {
+        BackendPlanIR::FemEigen(fem) => assert_eq!(fem.interfacial_dmi, Some(1.0e-3)),
+        other => panic!("expected FEM eigen plan, got {other:?}"),
+    }
 
     let mut nodal_interfacial_dmi = ir.clone();
-    nodal_interfacial_dmi.materials[0].dind_field = Some(vec![0.0; 8]);
-    let nodal_interfacial_dmi_error = plan(&nodal_interfacial_dmi)
-        .expect_err("Floquet airbox Schur lane must continue rejecting nodal interfacial DMI");
-    assert!(nodal_interfacial_dmi_error.reasons.iter().any(|reason| {
-        reason.contains("floquet_airbox_dynamic_demag_unsupported_local_interaction")
-            && reason.contains("DMI")
-    }));
+    nodal_interfacial_dmi.materials[0].dind_field = Some(vec![1.0e-3; 8]);
+    let _ = plan(&nodal_interfacial_dmi)
+        .expect("C-2: Floquet airbox Schur lane must admit nodal interfacial DMI");
 
     let mut nodal_bulk_dmi = ir.clone();
-    nodal_bulk_dmi.materials[0].dbulk_field = Some(vec![0.0; 8]);
-    let nodal_bulk_dmi_error = plan(&nodal_bulk_dmi)
-        .expect_err("Floquet airbox Schur lane must continue rejecting nodal bulk DMI");
-    assert!(nodal_bulk_dmi_error.reasons.iter().any(|reason| {
-        reason.contains("floquet_airbox_dynamic_demag_unsupported_local_interaction")
-            && reason.contains("DMI")
-    }));
+    nodal_bulk_dmi.materials[0].dbulk_field = Some(vec![1.0e-3; 8]);
+    let _ = plan(&nodal_bulk_dmi)
+        .expect("C-2: Floquet airbox Schur lane must admit nodal bulk DMI");
 
     if let fullmag_ir::StudyIR::Eigenmodes { k_sampling, .. } = &mut ir.study {
         *k_sampling = Some(fullmag_ir::KSamplingIR::Path {
@@ -14117,12 +14135,19 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
         "runtime_selection".to_string(),
         serde_json::json!({"device": "gpu", "precision": "double"}),
     );
-    let gpu_error = plan(&forced_gpu)
-        .expect_err("forced GPU must not silently select the CPU-only Floquet provider");
-    assert!(gpu_error.reasons.iter().any(|reason| {
-        reason.contains("bounded strict double-precision CPU lane")
-            && reason.contains("explicit GPU Single-k nearest P1 Hermitian lane")
-    }));
+    let gpu_planned = plan(&forced_gpu)
+        .expect("O-2: forced GPU must resolve to the GPU Floquet provider without CPU fallback");
+    let gpu_res = gpu_planned
+        .provenance
+        .fem_eigen_execution_resolution
+        .as_ref()
+        .expect("GPU Floquet path must publish execution resolution");
+    assert_eq!(gpu_res.resolved_device, fullmag_ir::ExecutionDevice::Gpu);
+    assert_eq!(
+        gpu_res.resolved_engine,
+        fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov
+    );
+    assert!(!gpu_res.fallback_used);
 
     ir.problem_meta.runtime_metadata.insert(
         "dispersion_validation".to_string(),
@@ -14308,6 +14333,7 @@ fn fem_eigen_floquet_dynamic_demag_explicit_gpu_single_k_nearest_contract() {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -14341,13 +14367,18 @@ fn fem_eigen_floquet_dynamic_demag_explicit_gpu_single_k_nearest_contract() {
 
     let mut nonzero_alpha = ir.clone();
     nonzero_alpha.materials[0].damping = 0.01;
-    let alpha_error = plan(&nonzero_alpha)
-        .expect_err("explicit GPU Floquet lane must reject nonzero material alpha");
-    assert!(alpha_error.reasons.iter().any(|reason| {
-        reason.contains(
-            "fem_eigen.floquet_airbox_dynamic_demag_gpu_requires_effective_alpha_zero_and_supported_local_terms",
-        )
-    }));
+    let alpha_plan = plan(&nonzero_alpha)
+        .expect("O-2/C-2: explicit GPU Floquet lane admits nonzero material alpha");
+    let alpha_res = alpha_plan
+        .provenance
+        .fem_eigen_execution_resolution
+        .as_ref()
+        .expect("GPU Floquet nonzero alpha plan must publish execution resolution");
+    assert_eq!(
+        alpha_res.resolved_engine,
+        fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov
+    );
+    assert_eq!(alpha_res.resolved_device, fullmag_ir::ExecutionDevice::Gpu);
 
     let mut trivial_phase = ir.clone();
     if let fullmag_ir::StudyIR::Eigenmodes { k_sampling, .. } = &mut trivial_phase.study {
@@ -14373,7 +14404,7 @@ fn fem_eigen_floquet_dynamic_demag_explicit_gpu_single_k_nearest_contract() {
         .order = 2;
     let p2_error = plan(&p2_order).expect_err("explicit GPU Floquet lane must reject FE order > 1");
     assert!(p2_error.reasons.iter().any(|reason| {
-        reason.contains("explicit GPU Single-k nearest P1 Hermitian lane")
+        reason.contains("explicit GPU P1 Floquet lane")
     }));
 
     let mut cpu_override = ir.clone();
@@ -14463,6 +14494,7 @@ fn fem_eigen_surface_anisotropy_requires_positive_ks_and_axis() {
             outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -21067,6 +21099,7 @@ mod eigen_spectrum_quantity_validation_tests {
         OutputIR::EigenSpectrum {
             quantity: quantity.to_string(),
             scope: None,
+            fourier_projection: None,
         }
     }
 
@@ -21124,10 +21157,14 @@ fn eigen_spectrum_distinct_scopes_plan_without_losing_authored_intent() {
     let mut ir = branch_selector_fem_eigen_ir(None);
     let outputs = vec![
         fullmag_ir::OutputIR::EigenSpectrum {
-            quantity: "eigenfrequency".into(), scope: Some(EigenSpectrumScopeIR::PerSample),
+            quantity: "eigenfrequency".into(),
+            scope: Some(EigenSpectrumScopeIR::PerSample),
+            fourier_projection: None,
         },
         fullmag_ir::OutputIR::EigenSpectrum {
-            quantity: "eigenfrequency".into(), scope: Some(EigenSpectrumScopeIR::Global),
+            quantity: "eigenfrequency".into(),
+            scope: Some(EigenSpectrumScopeIR::Global),
+            fourier_projection: None,
         },
     ];
     if let fullmag_ir::StudyIR::Eigenmodes { sampling, .. } = &mut ir.study {
@@ -21151,7 +21188,9 @@ fn eigen_spectrum_same_effective_scope_remains_duplicate() {
         let mut ir = branch_selector_fem_eigen_ir(None);
         if let fullmag_ir::StudyIR::Eigenmodes { sampling, .. } = &mut ir.study {
             sampling.outputs = scopes.into_iter().map(|scope| fullmag_ir::OutputIR::EigenSpectrum {
-                quantity: "eigenfrequency".into(), scope,
+                quantity: "eigenfrequency".into(),
+                scope,
+                fourier_projection: None,
             }).collect();
         }
         let errors = plan(&ir).expect_err("duplicates of the same effective scope remain invalid");
@@ -22547,6 +22586,7 @@ mod mtj_m21_audit_plan_tests {
                 outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 }],
             },
             mode_tracking: None,
@@ -22596,6 +22636,7 @@ mod mtj_m21_audit_plan_tests {
                 outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 }],
             },
             mode_tracking: None,
@@ -22618,4 +22659,642 @@ mod mtj_m21_audit_plan_tests {
             "conformal DG0 shared nodes must clear aliased nodal Ms/A_ex fields"
         );
     }
+}
+
+fn fem_eigen_shared_domain_open_airbox_test_problem(periodic: bool) -> ProblemIR {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.backend_policy.requested_backend = BackendTarget::Fem;
+    ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
+        fdm: None,
+        fem: Some(fullmag_ir::FemHintsIR {
+            gpu_bb_preconditioner: None,
+            order: 1,
+            hmax: 2e-9,
+            mesh: Some("meshes/unit_tet.msh".to_string()),
+            demag_solver_policy: None,
+        }),
+        hybrid: None,
+    });
+    let mut mesh = fullmag_ir::MeshIR {
+        mesh_name: if periodic { "strip_air_pbc" } else { "strip_air_open" }.to_string(),
+        nodes: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [-2.0, -2.0, -2.0],
+            [2.0, -2.0, -2.0],
+            [-2.0, 2.0, -2.0],
+            [-2.0, -2.0, 2.0],
+        ],
+        cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3], [4, 5, 6, 7]]),
+        element_markers: vec![1, 0],
+        facets: if periodic {
+            fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 1, 2], [4, 5, 6]])
+        } else {
+            fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![])
+        },
+        boundary_markers: if periodic { vec![10, 11] } else { vec![] },
+        periodic_boundary_pairs: if periodic {
+            vec![fullmag_ir::MeshPeriodicBoundaryPairIR {
+                pair_id: "x_faces".to_string(),
+                source_marker: None,
+                destination_marker: None,
+                marker_a: 10,
+                marker_b: 11,
+                translation: Some([1.0, 0.0, 0.0]),
+                tolerance: None,
+                axis_hint: None,
+                orientation: None,
+                pairing_policy: None,
+            }]
+        } else {
+            Vec::new()
+        },
+        periodic_node_pairs: if periodic {
+            vec![fullmag_ir::MeshPeriodicNodePairIR {
+                pair_id: "x_faces".to_string(),
+                node_a: 0,
+                node_b: 1,
+            }]
+        } else {
+            Vec::new()
+        },
+        per_domain_quality: std::collections::HashMap::new(),
+    };
+    complete_test_airbox_boundaries(&mut mesh);
+    ir.geometry_assets = Some(fullmag_ir::GeometryAssetsIR {
+        fdm_grid_assets: vec![],
+        fem_mesh_assets: vec![],
+        fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
+            mesh_source: Some("meshes/unit_tet.msh".to_string()),
+            mesh: Some(mesh),
+            region_markers: vec![fullmag_ir::FemDomainRegionMarkerIR {
+                geometry_name: "strip".to_string(),
+                marker: 1,
+            }],
+            object_region_markers: Vec::new(),
+            build_report: None,
+        }),
+    });
+    ir.energy_terms = vec![
+        fullmag_ir::EnergyTermIR::Exchange,
+        fullmag_ir::EnergyTermIR::Demag {
+            realization: fullmag_ir::RequestedFemDemagIR::Auto,
+        },
+    ];
+    ir.study = fullmag_ir::StudyIR::Eigenmodes {
+        dynamics: ir.study.dynamics().clone(),
+        operator: fullmag_ir::EigenOperatorConfigIR {
+            kind: fullmag_ir::EigenOperatorIR::Full2x2,
+            include_demag: true,
+        },
+        count: 4,
+        target: fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: 0.0,
+            frequency_max_hz: 20.0e9,
+        },
+        equilibrium: fullmag_ir::EquilibriumSourceIR::Provided,
+        k_sampling: Some(fullmag_ir::KSamplingIR::Single {
+            k_vector: if periodic { [0.25, 0.0, 0.0] } else { [0.0, 0.0, 0.0] },
+        }),
+        bias_field_sweep: None,
+        normalization: fullmag_ir::EigenNormalizationIR::UnitL2,
+        damping_policy: fullmag_ir::EigenDampingPolicyIR::Ignore,
+        spin_wave_bc: if periodic {
+            fullmag_ir::SpinWaveBoundaryConditionIR::Config(fullmag_ir::SpinWaveBoundaryConfigIR {
+                kind: fullmag_ir::SpinWaveBoundaryKindIR::Floquet,
+                boundary_pair_id: Some("x_faces".to_string()),
+                pair_ids: Vec::new(),
+                phase_convention: fullmag_ir::PhaseConventionIR::default(),
+                surface_anisotropy_ks: None,
+                surface_anisotropy_axis: None,
+            })
+        } else {
+            fullmag_ir::SpinWaveBoundaryConditionIR::default()
+        },
+        magnetostatic_bc: if periodic {
+            fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+        } else {
+            fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0
+        },
+        sampling: fullmag_ir::SamplingIR {
+            table_autosave: None,
+            stage_autosave: None,
+            outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
+                quantity: "eigenfrequency".to_string(),
+                scope: None,
+                fourier_projection: None,
+            }],
+        },
+        mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
+    };
+    ir
+}
+
+#[test]
+fn fem_eigen_c7_rejects_active_stt_sot_and_allows_zero_or_disabled() {
+    let base = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    plan(&base).expect("clean open_airbox_k0 problem plans");
+
+    let mut active_zl = base.clone();
+    active_zl.spin_torque_modules.push(fullmag_ir::SpinTorqueModuleIR::ZhangLi {
+        schema_version: None,
+        id: None,
+        target: None,
+        formula_version: "zhang_li.legacy_fullmag.v0".to_string(),
+        operator_version: None,
+        current_density: Some([1.0e11, 0.0, 0.0]),
+        current_source: None,
+        degree: 0.7,
+        beta: 0.02,
+        lande_g: None,
+    });
+    let err = plan(&active_zl).expect_err("C-7: active Zhang-Li STT must fail planning");
+    assert!(err.reasons.iter().any(|r| r.contains("spin_torque")), "{err:?}");
+
+    let mut zero_zl = active_zl.clone();
+    if let fullmag_ir::SpinTorqueModuleIR::ZhangLi { current_density, .. } = &mut zero_zl.spin_torque_modules[0] {
+        *current_density = Some([0.0, 0.0, 0.0]);
+    }
+    plan(&zero_zl).expect("C-7: J == 0 Zhang-Li STT must be allowed");
+
+    let mut active_sot = base.clone();
+    active_sot.spin_torque_modules.push(fullmag_ir::SpinTorqueModuleIR::PrescribedSot {
+        schema_version: "prescribed_sot.v1".to_string(),
+        id: "sot".to_string(),
+        target: Some(fullmag_ir::RegionRefIR {
+            object_id: "strip".to_string(),
+            region_id: None,
+        }),
+        formula: fullmag_ir::PrescribedSotFormulaIR::FullmagV1 {
+            drive: fullmag_ir::PrescribedSotV1DriveIR::SignedScalar {
+                current_density_apm2: 5.0e10,
+                sigma_hat: [0.0, 1.0, 0.0],
+                envelope: None,
+            },
+            xi_dl: 0.1,
+            xi_fl: 0.0,
+            free_layer_thickness_m: 2.0e-9,
+        },
+    });
+    let sot_err = plan(&active_sot).expect_err("C-7: active SOT must fail planning");
+    assert!(sot_err.reasons.iter().any(|r| r.contains("spin_torque")), "{sot_err:?}");
+
+    let mut zero_sot = active_sot;
+    if let fullmag_ir::SpinTorqueModuleIR::PrescribedSot {
+        formula:
+            fullmag_ir::PrescribedSotFormulaIR::FullmagV1 {
+                drive:
+                    fullmag_ir::PrescribedSotV1DriveIR::SignedScalar {
+                        current_density_apm2,
+                        ..
+                    },
+                ..
+            },
+        ..
+    } = &mut zero_sot.spin_torque_modules[0]
+    {
+        *current_density_apm2 = 0.0;
+    }
+    plan(&zero_sot).expect("C-7: J == 0 SOT must be allowed");
+
+    let mut legacy_stt = base;
+    legacy_stt.current_density = Some([1.0e10, 0.0, 0.0]);
+    legacy_stt.stt_degree = Some(0.5);
+    legacy_stt.stt_beta = Some(0.05);
+    let legacy_err = plan(&legacy_stt).expect_err("C-7: non-zero legacy STT must fail planning");
+    assert!(legacy_err.reasons.iter().any(|r| r.contains("stt") || r.contains("spin_torque")), "{legacy_err:?}");
+}
+
+#[test]
+fn fem_eigen_c5_rejects_invalid_bc_k_combinations_and_auto_promotes_finite_demag_k0() {
+    let mut open_auto = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    if let fullmag_ir::StudyIR::Eigenmodes { magnetostatic_bc, .. } = &mut open_auto.study {
+        *magnetostatic_bc = fullmag_ir::MagnetostaticBoundaryConditionIR::Open;
+    }
+    let promoted = plan(&open_auto).expect("C-5: isolated finite film with Open+Free+Demag+Full2x2+k=0 auto-promotes to OpenAirboxK0");
+    match &promoted.backend_plan {
+        BackendPlanIR::FemEigen(fem) => {
+            assert_eq!(fem.magnetostatic_bc, fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0);
+        }
+        other => panic!("expected FemEigen, got {other:?}"),
+    }
+
+    let mut nonzero_free = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    if let fullmag_ir::StudyIR::Eigenmodes { k_sampling, .. } = &mut nonzero_free.study {
+        *k_sampling = Some(fullmag_ir::KSamplingIR::Single { k_vector: [1.0e6, 0.0, 0.0] });
+    }
+    let err = plan(&nonzero_free).expect_err("C-5: Free BC with k != 0 must fail");
+    assert!(err.reasons.iter().any(|r| r.contains("nonzero_k")), "{err:?}");
+
+    let mut bad_floquet = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    if let fullmag_ir::StudyIR::Eigenmodes { magnetostatic_bc, .. } = &mut bad_floquet.study {
+        *magnetostatic_bc = fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox;
+    }
+    let err2 = plan(&bad_floquet).expect_err("C-5: (FloquetAirbox, Free) must fail");
+    assert!(err2.reasons.iter().any(|r| r.contains("floquet_airbox")), "{err2:?}");
+}
+
+#[test]
+fn fem_eigen_r3_r10_o2_c2_admits_dirichlet_local_robin_override_gpu_kpath_window_and_ku1() {
+    // R-3: poisson_dirichlet + local_dipole Robin + C-2 uniform Ku1 on open_airbox_k0
+    let mut open_dir = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    open_dir.energy_terms = vec![
+        fullmag_ir::EnergyTermIR::Exchange,
+        fullmag_ir::EnergyTermIR::Demag {
+            realization: fullmag_ir::RequestedFemDemagIR::PoissonDirichlet,
+        },
+    ];
+    open_dir.materials[0].uniaxial_anisotropy = Some(1.6e5);
+    open_dir.materials[0].anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    if let fullmag_ir::StudyIR::Eigenmodes { damping_policy, .. } = &mut open_dir.study {
+        *damping_policy = fullmag_ir::EigenDampingPolicyIR::Include;
+    }
+    open_dir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "gpu"}),
+    );
+    open_dir.problem_meta.runtime_metadata.insert(
+        "modal_solver_policy".to_string(),
+        serde_json::json!({"max_linear_iterations": 8}),
+    );
+    let planned_dir = plan(&open_dir)
+        .expect("R-3/R-10/C-2: open_airbox_k0 admits PoissonDirichlet, Ku1, Include damping, GPU, and solver_policy");
+    let res_dir = planned_dir.provenance.fem_eigen_execution_resolution.as_ref().unwrap();
+    assert_eq!(res_dir.resolved_device, fullmag_ir::ExecutionDevice::Gpu);
+    assert_eq!(res_dir.resolved_engine, fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov);
+
+    // R-10: runtime_device_override honored in open_airbox_k0
+    let mut open_override = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    open_override.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "auto"}),
+    );
+    open_override.problem_meta.runtime_metadata.insert(
+        "runtime_device_override".to_string(),
+        serde_json::json!({"device": "gpu", "source": "managed_launcher"}),
+    );
+    let planned_override = plan(&open_override)
+        .expect("R-10: open_airbox_k0 must honor runtime_device_override=gpu when requested=auto");
+    let res_override = planned_override.provenance.fem_eigen_execution_resolution.as_ref().unwrap();
+    assert_eq!(res_override.resolved_device, fullmag_ir::ExecutionDevice::Gpu);
+
+    // O-2: GPU Floquet FrequencyWindow (with f_min == 0) + KPath + solver_policy + Ku1
+    let mut gpu_floquet = fem_eigen_shared_domain_open_airbox_test_problem(true);
+    gpu_floquet.materials[0].uniaxial_anisotropy = Some(1.6e5);
+    gpu_floquet.materials[0].anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    gpu_floquet.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "gpu"}),
+    );
+    gpu_floquet.problem_meta.runtime_metadata.insert(
+        "modal_solver_policy".to_string(),
+        serde_json::json!({"max_linear_iterations": 12}),
+    );
+    if let fullmag_ir::StudyIR::Eigenmodes { k_sampling, target, .. } = &mut gpu_floquet.study {
+        *target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: 0.0,
+            frequency_max_hz: 25.0e9,
+        };
+        *k_sampling = Some(fullmag_ir::KSamplingIR::Path {
+            points: vec![
+                fullmag_ir::KPointIR { label: Some("G".to_string()), k_vector: [0.0, 0.0, 0.0] },
+                fullmag_ir::KPointIR { label: Some("X".to_string()), k_vector: [0.25, 0.0, 0.0] },
+            ],
+            samples_per_segment: vec![3],
+            closed: false,
+        });
+    }
+    let planned_gpu_kpath = plan(&gpu_floquet)
+        .expect("O-2/R-10/C-2: GPU Floquet admits FrequencyWindow(f_min=0), KPath, solver_policy, and Ku1");
+    let res_gpu = planned_gpu_kpath.provenance.fem_eigen_execution_resolution.as_ref().unwrap();
+    assert_eq!(res_gpu.resolved_device, fullmag_ir::ExecutionDevice::Gpu);
+    assert_eq!(res_gpu.resolved_engine, fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov);
+}
+
+#[test]
+fn fem_eigen_spatial_graded_ms_and_aex_matches_relax_plan_fields() {
+    let mut eigen_ir = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    eigen_ir.materials[0].uniaxial_anisotropy = Some(1.0e5);
+    eigen_ir.materials[0].anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    // Redundant uniform ku_field matching scalar Ku1 must collapse to None on both plans.
+    eigen_ir.materials[0].ku_field = Some(vec![1.0e5; 8]);
+    eigen_ir.material_parameter_fields.push(
+        fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "graded_ms".to_string(),
+            owner_object: "strip".to_string(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ms,
+            value: fullmag_ir::MaterialParameterFieldIR::Linear {
+                base: 800_000.0,
+                gradient: [50_000.0, 0.0, 0.0],
+                frame: fullmag_ir::RegionFrameIR::World,
+                unit: Some("A/m".to_string()),
+            },
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
+        },
+    );
+    eigen_ir.material_parameter_fields.push(
+        fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "graded_aex".to_string(),
+            owner_object: "strip".to_string(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Aex,
+            value: fullmag_ir::MaterialParameterFieldIR::Linear {
+                base: 1.3e-11,
+                gradient: [2.0e-12, 0.0, 0.0],
+                frame: fullmag_ir::RegionFrameIR::World,
+                unit: Some("J/m".to_string()),
+            },
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
+        },
+    );
+    eigen_ir.material_parameter_fields.push(
+        fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "graded_alpha".to_string(),
+            owner_object: "strip".to_string(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Alpha,
+            value: fullmag_ir::MaterialParameterFieldIR::Linear {
+                base: 0.02,
+                gradient: [0.01, 0.0, 0.0],
+                frame: fullmag_ir::RegionFrameIR::World,
+                unit: None,
+            },
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
+        },
+    );
+
+    let mut relax_ir = eigen_ir.clone();
+    relax_ir.study = fullmag_ir::StudyIR::Relaxation {
+        algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+        dynamics: None,
+        stop: fullmag_ir::RelaxStopIR {
+            torque_tolerance_apm: Some(1.0e-3),
+            energy_tolerance_j: None,
+            max_steps: Some(10),
+            max_relaxation_time_s: None,
+        },
+        sampling: fullmag_ir::ProblemIR::bootstrap_example()
+            .study
+            .sampling()
+            .clone(),
+        mechanics: None,
+    };
+
+    let planned_relax = plan(&relax_ir).expect("graded FEM relax plan must succeed");
+    let planned_eigen = plan(&eigen_ir).expect("graded FEM eigen plan must succeed");
+    let fullmag_ir::BackendPlanIR::Fem(relax_plan) = planned_relax.backend_plan else {
+        panic!("expected Fem relax plan");
+    };
+    let fullmag_ir::BackendPlanIR::FemEigen(eigen_plan) = planned_eigen.backend_plan else {
+        panic!("expected FemEigen plan");
+    };
+    assert!(
+        relax_plan.material.ms_field.is_some(),
+        "relax plan must materialize spatial Ms field"
+    );
+    assert!(
+        relax_plan.material.a_field.is_some(),
+        "relax plan must materialize spatial Aex field"
+    );
+    assert!(
+        relax_plan.material.alpha_field.is_some(),
+        "relax plan must materialize spatial Alpha field"
+    );
+    assert_eq!(
+        eigen_plan.material.ms_field, relax_plan.material.ms_field,
+        "FemEigenPlanIR must materialize the exact same nodal Ms field as FemPlanIR"
+    );
+    assert_eq!(
+        eigen_plan.material.a_field, relax_plan.material.a_field,
+        "FemEigenPlanIR must materialize the exact same nodal Aex field as FemPlanIR"
+    );
+    assert_eq!(
+        eigen_plan.material.alpha_field, relax_plan.material.alpha_field,
+        "FemEigenPlanIR must materialize the exact same nodal Alpha field as FemPlanIR"
+    );
+    assert_eq!(
+        eigen_plan.material.dind_field, relax_plan.material.dind_field,
+        "FemEigenPlanIR must match FemPlanIR dind_field"
+    );
+    assert_eq!(
+        eigen_plan.material.dbulk_field, relax_plan.material.dbulk_field,
+        "FemEigenPlanIR must match FemPlanIR dbulk_field"
+    );
+    assert_eq!(
+        eigen_plan.material.ku_field, None,
+        "uniform ku_field equal to scalar Ku1 must collapse to None on eigen plan"
+    );
+    assert_eq!(
+        eigen_plan.material.ku_field, relax_plan.material.ku_field,
+        "FemEigenPlanIR must match FemPlanIR normalized ku_field"
+    );
+    let ms = eigen_plan.material.ms_field.as_ref().unwrap();
+    assert!(
+        (ms[1] - ms[0]).abs() > 1.0e4,
+        "spatial Ms gradient along x must produce distinct nodal values: {ms:?}"
+    );
+    let aex = eigen_plan.material.a_field.as_ref().unwrap();
+    assert!(
+        (aex[1] - aex[0]).abs() > 1.0e-12,
+        "spatial Aex gradient along x must produce distinct nodal values: {aex:?}"
+    );
+    let alpha = eigen_plan.material.alpha_field.as_ref().unwrap();
+    assert!(
+        (alpha[1] - alpha[0]).abs() > 5.0e-3,
+        "spatial Alpha gradient along x must produce distinct nodal values: {alpha:?}"
+    );
+}
+
+#[test]
+fn fem_eigen_heterogeneous_magnets_match_relax_material_fields() {
+    let mut relax_ir = ProblemIR::bootstrap_example();
+    relax_ir.backend_policy.requested_backend = BackendTarget::Fem;
+    relax_ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Double;
+    relax_ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
+        fdm: None,
+        fem: Some(fullmag_ir::FemHintsIR {
+            gpu_bb_preconditioner: None,
+            order: 1,
+            hmax: 2e-9,
+            mesh: Some("meshes/strip.msh".to_string()),
+            demag_solver_policy: None,
+        }),
+        hybrid: None,
+    });
+    relax_ir.energy_terms = vec![
+        fullmag_ir::EnergyTermIR::Exchange,
+        fullmag_ir::EnergyTermIR::Zeeman {
+            b: [0.0, 0.0, 0.1],
+        },
+    ];
+    relax_ir.geometry.entries.push(GeometryEntryIR::Box {
+        name: "second".to_string(),
+        size: [20e-9, 10e-9, 5e-9],
+    });
+    relax_ir.regions.push(RegionIR {
+        name: "second".to_string(),
+        geometry: "second".to_string(),
+    });
+    relax_ir.materials[0].damping = 0.01;
+    relax_ir.materials[0].interfacial_dmi = Some(1.0e-3);
+    relax_ir.materials[0].bulk_dmi = Some(-0.5e-3);
+    relax_ir.materials.push(fullmag_ir::MaterialIR {
+        name: "Co".to_string(),
+        saturation_magnetisation: 1.4e6,
+        exchange_stiffness: 2.5e-11,
+        damping: 0.05,
+        uniaxial_anisotropy: None,
+        uniaxial_anisotropy_k2: None,
+        anisotropy_axis: None,
+        cubic_anisotropy_kc1: None,
+        cubic_anisotropy_kc2: None,
+        cubic_anisotropy_kc3: None,
+        cubic_anisotropy_axis1: None,
+        cubic_anisotropy_axis2: None,
+        interfacial_dmi: Some(2.0e-3),
+        bulk_dmi: Some(-1.5e-3),
+        ms_field: None,
+        a_field: None,
+        alpha_field: None,
+        ku_field: None,
+        ku2_field: None,
+        kc1_field: None,
+        kc2_field: None,
+        kc3_field: None,
+        dind_field: None,
+        dbulk_field: None,
+    });
+    relax_ir.magnets.push(MagnetIR {
+        object_id: None,
+        name: "second".to_string(),
+        region: "second".to_string(),
+        material: "Co".to_string(),
+        initial_magnetization: Some(InitialMagnetizationIR::Uniform {
+            value: [0.0, 0.0, 1.0],
+        }),
+        absorbing_boundary: None,
+    });
+    relax_ir.geometry_assets = Some(fullmag_ir::GeometryAssetsIR {
+        fdm_grid_assets: vec![],
+        fem_mesh_assets: vec![
+            fullmag_ir::FemMeshAssetIR {
+                geometry_name: "strip".to_string(),
+                mesh_source: None,
+                mesh: Some(fullmag_ir::MeshIR {
+                    mesh_name: "strip".to_string(),
+                    nodes: vec![
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ],
+                    cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+                    element_markers: vec![1],
+                    facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 1, 2]]),
+                    boundary_markers: vec![1],
+                    periodic_boundary_pairs: Vec::new(),
+                    periodic_node_pairs: Vec::new(),
+                    per_domain_quality: std::collections::HashMap::new(),
+                }),
+            },
+            fullmag_ir::FemMeshAssetIR {
+                geometry_name: "second".to_string(),
+                mesh_source: None,
+                mesh: Some(fullmag_ir::MeshIR {
+                    mesh_name: "second".to_string(),
+                    nodes: vec![
+                        [0.0, 0.0, 2.0],
+                        [1.0, 0.0, 2.0],
+                        [0.0, 1.0, 2.0],
+                        [0.0, 0.0, 3.0],
+                    ],
+                    cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+                    element_markers: vec![1],
+                    facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 1, 2]]),
+                    boundary_markers: vec![1],
+                    periodic_boundary_pairs: Vec::new(),
+                    periodic_node_pairs: Vec::new(),
+                    per_domain_quality: std::collections::HashMap::new(),
+                }),
+            },
+        ],
+        fem_domain_mesh_asset: None,
+    });
+
+    let mut eigen_ir = relax_ir.clone();
+    eigen_ir.study = fullmag_ir::StudyIR::Eigenmodes {
+        dynamics: relax_ir.study.dynamics().clone(),
+        operator: fullmag_ir::EigenOperatorConfigIR {
+            kind: fullmag_ir::EigenOperatorIR::Full2x2,
+            include_demag: false,
+        },
+        count: 4,
+        target: fullmag_ir::EigenTargetIR::Lowest,
+        equilibrium: fullmag_ir::EquilibriumSourceIR::Provided,
+        k_sampling: None,
+        bias_field_sweep: None,
+        normalization: fullmag_ir::EigenNormalizationIR::UnitL2,
+        damping_policy: fullmag_ir::EigenDampingPolicyIR::Ignore,
+        spin_wave_bc: fullmag_ir::SpinWaveBoundaryConditionIR::default(),
+        magnetostatic_bc: fullmag_ir::MagnetostaticBoundaryConditionIR::Open,
+        sampling: fullmag_ir::SamplingIR {
+            table_autosave: None,
+            stage_autosave: None,
+            outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
+                quantity: "eigenfrequency".to_string(),
+                scope: None,
+                fourier_projection: None,
+            }],
+        },
+        mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
+    };
+
+    let fullmag_ir::BackendPlanIR::Fem(relax_plan) =
+        plan(&relax_ir).expect("heterogeneous FEM relax plan").backend_plan
+    else {
+        panic!("expected Fem plan");
+    };
+    let fullmag_ir::BackendPlanIR::FemEigen(eigen_plan) =
+        plan(&eigen_ir).expect("heterogeneous FEM eigen plan").backend_plan
+    else {
+        panic!("expected FemEigen plan");
+    };
+
+    assert!(eigen_plan.material.ms_field.is_some());
+    assert!(eigen_plan.material.a_field.is_some());
+    assert!(eigen_plan.material.alpha_field.is_some());
+    assert!(eigen_plan.material.dind_field.is_some());
+    assert!(eigen_plan.material.dbulk_field.is_some());
+    assert_eq!(eigen_plan.material.ms_field, relax_plan.material.ms_field);
+    assert_eq!(eigen_plan.material.a_field, relax_plan.material.a_field);
+    assert_eq!(
+        eigen_plan.material.alpha_field,
+        relax_plan.material.alpha_field
+    );
+    assert_eq!(
+        eigen_plan.material.dind_field,
+        relax_plan.material.dind_field
+    );
+    assert_eq!(
+        eigen_plan.material.dbulk_field,
+        relax_plan.material.dbulk_field
+    );
+    assert_eq!(eigen_plan.interfacial_dmi, relax_plan.interfacial_dmi);
+    assert_eq!(eigen_plan.bulk_dmi, relax_plan.bulk_dmi);
+    assert_eq!(
+        eigen_plan.dmi_interface_normal,
+        relax_plan.dmi_interface_normal
+    );
 }

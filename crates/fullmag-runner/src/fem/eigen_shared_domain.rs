@@ -1,15 +1,14 @@
-use super::eigen_capability::{
-    native_cpu_modal_window_has_floquet_dynamic_demag_path,
-    native_shared_domain_cpu_modal_supported,
-};
 use super::eigen_certificate::{
     build_owned_modal_certificate_v6_binding, modal_v6_error, MODAL_CERTIFICATE_BINDING_ACCEPTED,
 };
 use super::eigen_constants::{
-    MODAL_LINEARIZATION_TERM_ANISOTROPY,
-    MODAL_LINEARIZATION_TERM_DEMAG, MODAL_LINEARIZATION_TERM_EXCHANGE,
-    MODAL_LINEARIZATION_TERM_FIELD, SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_DETAIL,
-    SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_REASON, GAMMA_K_TOLERANCE_RAD_PER_M,
+    MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN,
+    MODAL_INTERACTIONS_FLAG_HAS_ROBIN_ORIGIN, MODAL_INTERACTIONS_FLAG_LOCAL_ROBIN,
+    MODAL_LINEARIZATION_TERM_ANISOTROPY, MODAL_LINEARIZATION_TERM_DAMPING,
+    MODAL_LINEARIZATION_TERM_DEMAG, MODAL_LINEARIZATION_TERM_DMI,
+    MODAL_LINEARIZATION_TERM_EXCHANGE, MODAL_LINEARIZATION_TERM_FIELD,
+    MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY, SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_DETAIL,
+    SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_REASON,
 };
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 use fullmag_fem_sys as ffi;
@@ -497,11 +496,10 @@ use super::eigen_equilibrium_contract::{
     validate_certified_equilibrium_fields, AcceptedFemEigenEquilibriumHandoff,
     AcceptedFemRelaxStageHandoff, LoadedEquilibriumArtifact,
 };
-use super::eigen_math::vector_norm;
+use super::eigen_math::{normalize_vector, vector_norm};
 use super::eigen_policy::{
     k0_kittel_periodic_airbox_validation_requested, native_modal_target_frequency_hz,
     open_airbox_k0_modal_requested, resolved_demag_realization,
-    shared_domain_k0_modal_requested,
 };
 use super::eigen_projection::tangent_bases;
 use super::eigen_reduction::validate_shared_domain_tangent_frame_transport;
@@ -1477,19 +1475,29 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
         .into_iter()
         .flat_map(|(e1, e2)| e1.into_iter().chain(e2))
         .collect::<Vec<_>>();
-    let alpha_per_node = match plan.material.alpha_field.as_ref() {
-        Some(alpha) if alpha.len() == topology.n_nodes => alpha.clone(),
-        Some(alpha) => {
-            return Err(RunError {
-                message: format!(
-                    "shared-domain native alpha field length {} does not match mesh node count {}",
-                    alpha.len(),
-                    topology.n_nodes
-                ),
-            });
+    let include_damping = matches!(plan.damping_policy, fullmag_ir::EigenDampingPolicyIR::Include);
+    let alpha_per_node = if !include_damping {
+        vec![0.0; topology.n_nodes]
+    } else {
+        match plan.material.alpha_field.as_ref() {
+            Some(alpha) if alpha.len() == topology.n_nodes => alpha.clone(),
+            Some(alpha) => {
+                return Err(RunError {
+                    message: format!(
+                        "shared-domain native alpha field length {} does not match mesh node count {}",
+                        alpha.len(),
+                        topology.n_nodes
+                    ),
+                });
+            }
+            None => vec![plan.material.damping; topology.n_nodes],
         }
-        None => vec![plan.material.damping; topology.n_nodes],
     };
+    let has_active_damping = include_damping
+        && alpha_per_node
+            .iter()
+            .zip(topology.magnetic_node_volumes.iter())
+            .any(|(&alpha, &vol)| vol > 0.0 && alpha > 0.0);
     let demag_model = resolved_demag_realization(plan)
         .filter(|realization| realization.is_poisson())
         .ok_or_else(|| RunError {
@@ -1498,6 +1506,12 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
         })?
         .model_name()
         .to_string();
+    let a_field_values = plan.material.a_field.clone().unwrap_or_default();
+    if !a_field_values.is_empty() && a_field_values.len() != topology.n_nodes {
+        return Err(RunError {
+            message: "shared-domain modal nodal A_ex field does not match the mesh".to_string(),
+        });
+    }
     let exchange_term_digest = plan
         .enable_exchange
         .then(|| {
@@ -1506,6 +1520,8 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
                 &(
                     plan.material.exchange_stiffness,
                     plan.material.saturation_magnetisation,
+                    a_field_values.as_slice(),
+                    ms_values.as_slice(),
                 ),
             )
         })
@@ -1514,40 +1530,183 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
         "linearization_field_term",
         &external_field_h_ext0_xyz,
     )?);
-    let (uniaxial_axis_xyz, uniaxial_anisotropy_field_a_per_m) = if let Some((ku, normalized)) =
-        super::equilibrium_identity::constant_uniaxial_descriptor(&plan.material)?.filter(|(ku, _)| *ku != 0.0)
-    {
-        if !ms_values.is_empty() {
-            return Err(RunError {
-                message: "shared-domain constant anisotropy field requires uniform Ms".to_string(),
-            });
+
+    // C-2: Full uniaxial + cubic anisotropy (uniform + nodal), DMI (bulk + interfacial,
+    // uniform + nodal), surface anisotropy Ks, spatial A_ex(r), and R-3/C-1 boundary flags.
+    let uniform_ku1 = plan.material.uniaxial_anisotropy.unwrap_or(0.0);
+    let uniform_ku2 = plan.material.uniaxial_anisotropy_k2.unwrap_or(0.0);
+    let ku1_per_node = plan.material.ku_field.clone().unwrap_or_default();
+    let ku2_per_node = plan.material.ku2_field.clone().unwrap_or_default();
+    let uniform_uniaxial_axis =
+        normalize_vector(plan.material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]));
+    let uniform_kc1 = plan.material.cubic_anisotropy_kc1.unwrap_or(0.0);
+    let uniform_kc2 = plan.material.cubic_anisotropy_kc2.unwrap_or(0.0);
+    let uniform_kc3 = plan.material.cubic_anisotropy_kc3.unwrap_or(0.0);
+    let kc1_per_node = plan.material.kc1_field.clone().unwrap_or_default();
+    let kc2_per_node = plan.material.kc2_field.clone().unwrap_or_default();
+    let kc3_per_node = plan.material.kc3_field.clone().unwrap_or_default();
+    let cubic_axis1 =
+        normalize_vector(plan.material.cubic_anisotropy_axis1.unwrap_or([1.0, 0.0, 0.0]));
+    let cubic_axis2 =
+        normalize_vector(plan.material.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]));
+    let has_any_anisotropy = uniform_ku1 != 0.0
+        || uniform_ku2 != 0.0
+        || uniform_kc1 != 0.0
+        || uniform_kc2 != 0.0
+        || uniform_kc3 != 0.0
+        || ku1_per_node.iter().any(|&v| v != 0.0)
+        || ku2_per_node.iter().any(|&v| v != 0.0)
+        || kc1_per_node.iter().any(|&v| v != 0.0)
+        || kc2_per_node.iter().any(|&v| v != 0.0)
+        || kc3_per_node.iter().any(|&v| v != 0.0);
+
+    // Populate legacy v19 uniform-Ku1 view whenever uniform Ku1 is active with uniform Ms
+    // (preserves full backwards compatibility with legacy v19 native code paths).
+    let (uniaxial_axis_xyz, uniaxial_anisotropy_field_a_per_m) = if ms_values.is_empty() {
+        if let Some((ku, normalized)) =
+            constant_uniaxial_descriptor(&plan.material)?.filter(|(ku, _)| *ku != 0.0)
+        {
+            let field = 2.0 * (ku / (MU0 * plan.material.saturation_magnetisation));
+            if !field.is_finite() {
+                return Err(RunError {
+                    message: "shared-domain uniaxial field is not finite".to_string(),
+                });
+            }
+            (
+                (0..topology.n_nodes)
+                    .flat_map(|_| normalized)
+                    .collect::<Vec<f64>>(),
+                vec![field],
+            )
+        } else {
+            (Vec::new(), Vec::new())
         }
-        let field = 2.0 * (ku / (MU0 * plan.material.saturation_magnetisation));
-        if !field.is_finite() {
-            return Err(RunError {
-                message: "shared-domain uniaxial field is not finite".to_string(),
-            });
-        }
-        (
-            (0..topology.n_nodes)
-                .flat_map(|_| normalized)
-                .collect::<Vec<f64>>(),
-            vec![field],
-        )
     } else {
         (Vec::new(), Vec::new())
     };
-    let anisotropy_term_digest = if uniaxial_anisotropy_field_a_per_m.is_empty() {
+    let anisotropy_term_digest = if !has_any_anisotropy {
         None
     } else {
         Some(shared_domain_content_digest(
-            "linearization_uniaxial_term",
+            "linearization_anisotropy_term",
             &(
-                uniaxial_axis_xyz.as_slice(),
-                uniaxial_anisotropy_field_a_per_m.as_slice(),
+                uniform_ku1,
+                uniform_ku2,
+                uniform_uniaxial_axis,
+                ku1_per_node.as_slice(),
+                ku2_per_node.as_slice(),
+                uniform_kc1,
+                uniform_kc2,
+                uniform_kc3,
+                cubic_axis1,
+                cubic_axis2,
+                kc1_per_node.as_slice(),
+                kc2_per_node.as_slice(),
+                kc3_per_node.as_slice(),
             ),
         )?)
     };
+
+    let uniform_interfacial_dmi = plan
+        .interfacial_dmi
+        .or(plan.material.interfacial_dmi)
+        .unwrap_or(0.0);
+    let uniform_bulk_dmi = plan.bulk_dmi.or(plan.material.bulk_dmi).unwrap_or(0.0);
+    let dmi_interface_normal =
+        normalize_vector(plan.dmi_interface_normal.unwrap_or([0.0, 0.0, 1.0]));
+    let interfacial_dmi_per_node = plan.material.dind_field.clone().unwrap_or_default();
+    let bulk_dmi_per_node = plan.material.dbulk_field.clone().unwrap_or_default();
+    let has_any_dmi = uniform_interfacial_dmi != 0.0
+        || uniform_bulk_dmi != 0.0
+        || interfacial_dmi_per_node.iter().any(|&v| v != 0.0)
+        || bulk_dmi_per_node.iter().any(|&v| v != 0.0);
+    let dmi_term_digest = if !has_any_dmi {
+        None
+    } else {
+        Some(shared_domain_content_digest(
+            "linearization_dmi_term",
+            &(
+                uniform_interfacial_dmi,
+                uniform_bulk_dmi,
+                dmi_interface_normal,
+                interfacial_dmi_per_node.as_slice(),
+                bulk_dmi_per_node.as_slice(),
+            ),
+        )?)
+    };
+
+    let surface_anisotropy_ks = plan.spin_wave_bc.surface_anisotropy_ks().unwrap_or(0.0);
+    let surface_anisotropy_axis = plan
+        .spin_wave_bc
+        .surface_anisotropy_axis()
+        .map(normalize_vector)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let has_surface_anisotropy = surface_anisotropy_ks != 0.0;
+
+    let mut extension_flags = 0_u32;
+    let mut robin_origin_xyz = [0.0_f64; 3];
+    if boundary_kind == "robin_local" {
+        extension_flags |=
+            MODAL_INTERACTIONS_FLAG_LOCAL_ROBIN | MODAL_INTERACTIONS_FLAG_HAS_ROBIN_ORIGIN;
+        let mut total_vol = 0.0;
+        for (node_idx, &vol) in topology.magnetic_node_volumes.iter().enumerate() {
+            if vol > 0.0 {
+                let p = plan.mesh.nodes[node_idx];
+                robin_origin_xyz[0] += vol * p[0];
+                robin_origin_xyz[1] += vol * p[1];
+                robin_origin_xyz[2] += vol * p[2];
+                total_vol += vol;
+            }
+        }
+        if total_vol > 0.0 {
+            robin_origin_xyz[0] /= total_vol;
+            robin_origin_xyz[1] /= total_vol;
+            robin_origin_xyz[2] /= total_vol;
+        }
+    }
+    if boundary_kind == "dtn_robin" {
+        extension_flags |= MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN;
+    }
+
+    let need_interactions_extension = extension_flags != 0
+        || !a_field_values.is_empty()
+        || has_any_anisotropy
+        || has_any_dmi
+        || has_surface_anisotropy
+        || has_active_damping;
+    let interactions_extension = need_interactions_extension.then(|| {
+        native_fem::NativeModalInteractionsExtension {
+            flags: extension_flags,
+            exchange_stiffness_per_node_j_per_m: a_field_values.clone(),
+            uniform_ku1_j_per_m3: uniform_ku1,
+            uniform_ku2_j_per_m3: uniform_ku2,
+            ku1_per_node_j_per_m3: ku1_per_node,
+            ku2_per_node_j_per_m3: ku2_per_node,
+            uniform_uniaxial_axis_xyz: uniform_uniaxial_axis,
+            uniaxial_axis_per_node_xyz: Vec::new(),
+            uniform_kc1_j_per_m3: uniform_kc1,
+            uniform_kc2_j_per_m3: uniform_kc2,
+            uniform_kc3_j_per_m3: uniform_kc3,
+            kc1_per_node_j_per_m3: kc1_per_node,
+            kc2_per_node_j_per_m3: kc2_per_node,
+            kc3_per_node_j_per_m3: kc3_per_node,
+            cubic_axis1_xyz: cubic_axis1,
+            cubic_axis2_xyz: cubic_axis2,
+            uniform_interfacial_dmi_j_per_m2: uniform_interfacial_dmi,
+            uniform_bulk_dmi_j_per_m2: uniform_bulk_dmi,
+            uniform_rotated_interfacial_dmi_j_per_m2: 0.0,
+            dmi_interface_normal_xyz: dmi_interface_normal,
+            interfacial_dmi_per_node_j_per_m2: interfacial_dmi_per_node,
+            bulk_dmi_per_node_j_per_m2: bulk_dmi_per_node,
+            surface_anisotropy_ks_j_per_m2: surface_anisotropy_ks,
+            surface_anisotropy_axis_xyz: surface_anisotropy_axis,
+            surface_anisotropy_boundary_marker: 0,
+            iec_pairs: Vec::new(),
+            robin_origin_xyz,
+            static_demag_p1_transverse_torque_tolerance_a_per_m: 0.0,
+        }
+    });
+
     let demag_term_digest = Some(shared_domain_content_digest(
         "linearization_demag_term",
         &(
@@ -1564,7 +1723,26 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
         0
     }) | MODAL_LINEARIZATION_TERM_FIELD
         | MODAL_LINEARIZATION_TERM_DEMAG
-        | if anisotropy_term_digest.is_some() { MODAL_LINEARIZATION_TERM_ANISOTROPY } else { 0 }
+        | if anisotropy_term_digest.is_some() {
+            MODAL_LINEARIZATION_TERM_ANISOTROPY
+        } else {
+            0
+        }
+        | if dmi_term_digest.is_some() {
+            MODAL_LINEARIZATION_TERM_DMI
+        } else {
+            0
+        }
+        | if has_surface_anisotropy {
+            MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY
+        } else {
+            0
+        }
+        | if has_active_damping {
+            MODAL_LINEARIZATION_TERM_DAMPING
+        } else {
+            0
+        }
         | mtj_term_mask;
     let base_operator_input = (
         linearization_state.linearization_state_digest.as_str(),
@@ -1581,8 +1759,14 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
         linearization_h_eff0_xyz.as_slice(),
         external_field_h_ext0_xyz.as_slice(),
         alpha_per_node.as_slice(),
-        ms_values.as_slice(),
-        plan.material.saturation_magnetisation,
+        (ms_values.as_slice(), plan.material.saturation_magnetisation),
+        (
+            dmi_term_digest.as_deref(),
+            extension_flags,
+            surface_anisotropy_ks,
+            surface_anisotropy_axis,
+            robin_origin_xyz,
+        ),
     );
     let operator_input_digest = if let Some((_, ref mtj_interfaces_digest)) = mtj_signature {
         shared_domain_content_digest(
@@ -1644,9 +1828,11 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
         exchange_term_digest,
         field_term_digest,
         anisotropy_term_digest,
+        dmi_term_digest,
         uniaxial_axis_xyz,
         uniaxial_anisotropy_field_a_per_m,
         demag_term_digest,
+        interactions_extension,
         operator_input_digest: operator_input_digest.clone(),
         demag_provider_signature: Some(operator_input_digest),
         exchange_stiffness_j_per_m: plan
@@ -1786,36 +1972,6 @@ pub(super) fn full_physical_magnetic_reduction_map(topology: &MeshTopology) -> R
     }
 }
 
-fn shared_domain_floquet_uniform_ku1_admitted(plan: &FemEigenPlanIR) -> bool {
-    if !plan
-        .material
-        .uniaxial_anisotropy
-        .is_some_and(|coefficient| coefficient != 0.0)
-        || plan.material.ku_field.is_some()
-        || !constant_uniaxial_descriptor(&plan.material)
-            .is_ok_and(|descriptor| descriptor.is_some())
-        || plan.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
-    {
-        return false;
-    }
-
-    let nonzero_cpu_floquet =
-        native_cpu_modal_window_has_floquet_dynamic_demag_path(plan);
-    let normalized_gamma_cpu_k0 = matches!(
-        plan.spin_wave_bc.kind(),
-        fullmag_ir::SpinWaveBoundaryKindIR::Periodic
-    ) && matches!(
-        plan.k_sampling.as_ref(),
-        Some(fullmag_ir::KSamplingIR::Single { k_vector })
-            if k_vector.iter().all(|value| {
-                value.is_finite() && value.abs() <= GAMMA_K_TOLERANCE_RAD_PER_M
-            })
-    ) && shared_domain_k0_modal_requested(plan)
-        && native_shared_domain_cpu_modal_supported(plan);
-
-    nonzero_cpu_floquet || normalized_gamma_cpu_k0
-}
-
 pub(super) fn validate_shared_domain_modal_scope(
     plan: &FemEigenPlanIR,
     topology: &MeshTopology,
@@ -1889,43 +2045,50 @@ pub(super) fn validate_shared_domain_modal_scope(
             });
         }
     }
-    let active_ku1 = plan
-        .material
-        .uniaxial_anisotropy
-        .is_some_and(|coefficient| coefficient != 0.0);
-    let unsupported_anisotropy = [
-        plan.material.uniaxial_anisotropy_k2,
-        plan.material.cubic_anisotropy_kc1,
-        plan.material.cubic_anisotropy_kc2,
-        plan.material.cubic_anisotropy_kc3,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|value| value != 0.0)
-        || [
-            &plan.material.ku_field,
-            &plan.material.ku2_field,
-            &plan.material.kc1_field,
-            &plan.material.kc2_field,
-            &plan.material.kc3_field,
-        ]
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|value| *value != 0.0)
-        || (active_ku1 && !shared_domain_floquet_uniform_ku1_admitted(plan));
-    let unsupported_local_term = unsupported_anisotropy
-        || (plan.material.a_field.is_some() && plan.mtj_interfaces.is_none())
-        || plan.material.dind_field.is_some()
-        || plan.material.dbulk_field.is_some()
-        || plan.interfacial_dmi.is_some()
-        || plan.bulk_dmi.is_some()
-        || plan.spin_wave_bc.surface_anisotropy_ks().is_some();
-    if unsupported_local_term {
-        return Err(RunError {
-            message: "shared-domain modal production scope currently accepts exchange, Zeeman, and dynamic demag only; anisotropy and DMI tangent terms are not yet certified"
-                .to_string(),
-        });
+    // C-2: Validate finiteness and nodal field lengths across all admitted micromagnetic
+    // interactions (uniaxial Ku1/Ku2, cubic Kc1..3, spatial A_ex/Ms/Ku/Kc/DMI fields,
+    // interfacial/bulk DMI, surface anisotropy Ks).
+    let check_nodal_field = |label: &str, field: Option<&Vec<f64>>| -> Result<(), RunError> {
+        if let Some(values) = field {
+            if values.len() != topology.n_nodes || values.iter().any(|v| !v.is_finite()) {
+                return Err(RunError {
+                    message: format!(
+                        "shared-domain modal production scope invalid nodal field '{label}' (len={}, nodes={})",
+                        values.len(),
+                        topology.n_nodes
+                    ),
+                });
+            }
+        }
+        Ok(())
+    };
+    check_nodal_field("ms_field", plan.material.ms_field.as_ref())?;
+    check_nodal_field("a_field", plan.material.a_field.as_ref())?;
+    check_nodal_field("alpha_field", plan.material.alpha_field.as_ref())?;
+    check_nodal_field("ku_field", plan.material.ku_field.as_ref())?;
+    check_nodal_field("ku2_field", plan.material.ku2_field.as_ref())?;
+    check_nodal_field("kc1_field", plan.material.kc1_field.as_ref())?;
+    check_nodal_field("kc2_field", plan.material.kc2_field.as_ref())?;
+    check_nodal_field("kc3_field", plan.material.kc3_field.as_ref())?;
+    check_nodal_field("dind_field", plan.material.dind_field.as_ref())?;
+    check_nodal_field("dbulk_field", plan.material.dbulk_field.as_ref())?;
+    for (label, value) in [
+        ("uniaxial_anisotropy", plan.material.uniaxial_anisotropy),
+        ("uniaxial_anisotropy_k2", plan.material.uniaxial_anisotropy_k2),
+        ("cubic_anisotropy_kc1", plan.material.cubic_anisotropy_kc1),
+        ("cubic_anisotropy_kc2", plan.material.cubic_anisotropy_kc2),
+        ("cubic_anisotropy_kc3", plan.material.cubic_anisotropy_kc3),
+        ("interfacial_dmi", plan.interfacial_dmi),
+        ("bulk_dmi", plan.bulk_dmi),
+        ("surface_anisotropy_ks", plan.spin_wave_bc.surface_anisotropy_ks()),
+    ] {
+        if value.is_some_and(|v| !v.is_finite()) {
+            return Err(RunError {
+                message: format!(
+                    "shared-domain modal production scope requires finite {label}"
+                ),
+            });
+        }
     }
     validate_shared_domain_mtj_interfaces(plan, topology)?;
     Ok(())
@@ -3114,6 +3277,7 @@ mod mtj_ffi_bridge {
             acceptance_metric_value: problem.acceptance_metric_value,
             acceptance_threshold: problem.acceptance_threshold,
             acceptance_certificate_sha256: acceptance_certificate_sha256.as_ptr(),
+            interactions_extension: std::ptr::null(),
         };
 
         let exec_target = match request.execution_target {
