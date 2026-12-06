@@ -17,8 +17,19 @@ import {
 } from "@/shared/domain/physics/interactions";
 import {
   DEFAULT_SHAPE_NORMAL,
+  normalizeElasticKinematics,
+  normalizeFiniteStrainConstitutiveModel,
+  validateFiniteStrainElasticityCompatibility,
   validateShapeNormal,
 } from "@/shared/domain/material/elasticMath";
+import {
+  defaultPermittivityUpper6,
+  defaultPiezoelectricEVoigt,
+  parseCrystalRotationSo3,
+  parsePermittivityUpper6,
+  parsePiezoEVoigt3x6,
+  validatePiezoelectricModuleDraft,
+} from "@/shared/domain/physics/piezoelectricPresets";
 
 import type { SceneObjectItem as SceneObject } from "../../../panels/model-roots/SpecInspectorHost";
 import {
@@ -135,7 +146,9 @@ export function hydratePhysicsModuleBaseline(input: {
     : null;
   const sceneMechanicsFallback =
     scopeKind === "object" &&
-    (moduleKind === "elasticity" || moduleKind === "magnetoelastic")
+    (moduleKind === "elasticity" ||
+      moduleKind === "magnetoelastic" ||
+      moduleKind === "piezoelectricity")
       ? findSceneMechanicsModule(scene, objectId ?? sceneObj?.id, moduleKind)
       : null;
   const fetchedResource =
@@ -395,7 +408,18 @@ export function hydratePhysicsModuleBaseline(input: {
       DEFAULT_VISCOSITY_VOIGT_21_PA_S,
     ),
     elasticThermalBathEnabled: params.thermal_bath_enabled === true,
+    elasticKinematics: normalizeElasticKinematics(params.kinematics),
+    elasticConstitutiveModel: normalizeFiniteStrainConstitutiveModel(
+      params.constitutive_model,
+    ),
     rawElasticityParams: moduleKind === "elasticity" ? clonedRawParams : null,
+    piezoEVoigtCPerM2:
+      parsePiezoEVoigt3x6(params.e_voigt_c_per_m2) ?? defaultPiezoelectricEVoigt(),
+    piezoEpsilonSUpperFPerM:
+      parsePermittivityUpper6(params.epsilon_s_upper_f_per_m) ?? defaultPermittivityUpper6(),
+    piezoFreeChargeDensityCPerM3: readFinite(params.free_charge_density_c_per_m3, 0),
+    piezoCrystalRotationSo3: parseCrystalRotationSo3(params.crystal_rotation_so3) ?? null,
+    rawPiezoelectricParams: moduleKind === "piezoelectricity" ? clonedRawParams : null,
     c11: readFinite(stiffnessRec?.c11_pa ?? params.c11, 269e9),
     c12: readFinite(stiffnessRec?.c12_pa ?? params.c12, 107.7e9),
     c13: readFinite(stiffnessRec?.c13_pa, 107.7e9),
@@ -525,6 +549,20 @@ export function evaluatePhysicsModuleConflictOrLaneError(
     ) {
       return "Mass-proportional damping η_m must be non-negative.";
     }
+    const finiteStrainError = validateFiniteStrainElasticityCompatibility(
+      d.elasticKinematics,
+      d.elasticConstitutiveModel,
+      d.elasticSymmetry,
+    );
+    if (finiteStrainError) return finiteStrainError;
+  }
+  if (d.moduleKind === "piezoelectricity" && d.present && d.enabled) {
+    const piezoError = validatePiezoelectricModuleDraft({
+      eVoigtCPerM2: d.piezoEVoigtCPerM2,
+      epsilonSUpperFPerM: d.piezoEpsilonSUpperFPerM,
+      freeChargeDensityCPerM3: d.piezoFreeChargeDensityCPerM3,
+    });
+    if (piezoError) return piezoError;
   }
   if (d.moduleKind === "magnetoelastic" && d.present && d.enabled) {
     const normalError = validateShapeNormal(d.melShapeNormal, d.melIncludeShapeRotation);

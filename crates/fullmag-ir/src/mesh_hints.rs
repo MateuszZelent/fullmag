@@ -293,6 +293,8 @@ pub struct FdmMultilayerPlanIR {
     pub mtj_transport: Option<crate::mtj::ResolvedFdmMtjTransportPlanIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtj_circuit: Option<crate::mtj::ResolvedFdmExternalCircuitIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier2_spin_transport: Option<crate::ResolvedSpinTransportPlanIR>,
     pub planner_summary: FdmMultilayerSummaryIR,
 }
 
@@ -635,6 +637,8 @@ struct FdmMultilayerPlanWireIR {
     mtj_transport: Option<crate::mtj::ResolvedFdmMtjTransportPlanIR>,
     #[serde(default)]
     mtj_circuit: Option<crate::mtj::ResolvedFdmExternalCircuitIR>,
+    #[serde(default)]
+    tier2_spin_transport: Option<crate::ResolvedSpinTransportPlanIR>,
     planner_summary: FdmMultilayerSummaryIR,
 }
 
@@ -857,6 +861,7 @@ impl<'de> Deserialize<'de> for FdmMultilayerPlanIR {
             interfacial_anisotropies: wire.interfacial_anisotropies,
             mtj_transport: wire.mtj_transport,
             mtj_circuit: wire.mtj_circuit,
+            tier2_spin_transport: wire.tier2_spin_transport,
             planner_summary: wire.planner_summary,
         };
         plan.validate()
@@ -1477,6 +1482,7 @@ mod multilayer_contract_tests {
             interfacial_anisotropies: Vec::new(),
             mtj_transport: None,
             mtj_circuit: None,
+            tier2_spin_transport: None,
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

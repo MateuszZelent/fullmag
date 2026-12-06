@@ -1028,3 +1028,21 @@ Development-build Milestone 2 CPU and CUDA RTX 3080 contract suites (`B1` SAF,
 but no source-bound managed release qualification receipt exists yet, so
 `fem_cpu_public` and `fem_gpu_public` remain `implemented` with
 `validation_state = "unvalidated"` and `validated_workloads = []`.
+
+### Tier-2 coupled charge-spin transport, volumetric MgO reference, and solved-antenna circuit drive (Milestone 3.1)
+
+Milestone 3.1 appends three FP64 capability rows in
+`docs/specs/capability-matrix-v0.json` without modifying Milestone 1 or
+Milestone 2 rows:
+
+| Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
+|---|---|---|---|---|---|---|
+| `mtj.tier2_valet_fert_transport.m3_1.v1` | `reference_executable` | `implemented` | `implemented` | `implemented` | `unvalidated` | 3D coupled $(\Phi,\boldsymbol{\mu}_s)$ Valet–Fert drift-diffusion (`fdm_charge_spin_multilayer_fv.v1`, `fem_charge_spin_broken_h1_mortar.v1`) with reciprocal SHE/ISHE, AMR/AHE, Onsager-symmetric `MixingConductance`, `SpinMemoryLossReservoir`, optional MgO `TunnelBarrier` (`BrokenH1Robin`), and self-consistent Gilbert torque $\mathbf{T}_G$ on variable-`dz` multilayer FDM (CPU & CUDA `cuDSS`, zero warm H2D/D2H) and swept-prism FEM (CPU & CUDA `cuDSS`); `Relaxation` with STT, FP32, and forced GPU without GPU fail closed. |
+| `mtj.tunnel_barrier.volumetric_ref.fem_m3_1.v1` | `unsupported` | `unsupported` | `implemented` | `implemented` | `unvalidated` | Swept-prism FEM FP64 Formulation 2B explicit meshed MgO spacer volumetric reference (`fem_charge_tunnel_volumetric_sigma_eff.v1`) verifying convergence against Formulation 2A (`BrokenH1Robin`) on CPU and GPU; FDM, FP32, and `Relaxation` fail closed. |
+| `mtj.external_circuit.solved_antenna_drive.m3_1.v1` | `unsupported` | `unsupported` | `implemented` | `implemented` | `unvalidated` | Coupling of solved `0950` antenna drive (`mtj_solved_antenna_drive_0950.v1`) into swept-prism FEM FP64 `ExternalCircuit` DAE (`series_rectenna`, `two_terminal_with_field_line`) on FEM CPU and GPU; FDM, FP32, and missing antenna stage fail closed. |
+
+Development-build Milestone 3.1 CPU and CUDA suites (swept-prism FEM Tier-2
+`B1`–`B4` + 2A↔2B, variable-`dz` multilayer FDM CPU↔CUDA `cuDSS` parity `<= 1e-10`
+with zero warm-step H2D/D2H transfers, and FDM↔FEM cross-backend parity `< 1%`)
+pass, while no source-bound managed release qualification receipt exists yet;
+accordingly `validation_state = "unvalidated"` and `validated_workloads = []`.

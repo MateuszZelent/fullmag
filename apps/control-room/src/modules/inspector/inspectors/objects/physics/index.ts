@@ -21,6 +21,11 @@ export {
   CouplingInspectorPanel,
 } from "./DemagAndCouplingSpecs";
 export {
+  PiezoelectricModuleCard,
+  type PiezoelectricModuleCardProps,
+  type PiezoelectricModuleCardValue,
+} from "./PiezoelectricModuleCard";
+export {
   applyThermalOrPbcStudyPatch,
   buildObjectTransportAndSpinLinks,
   buildThermalElasticAndPbcRows,

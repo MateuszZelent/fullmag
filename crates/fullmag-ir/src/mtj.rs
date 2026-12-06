@@ -720,6 +720,14 @@ pub struct ResolvedFemTunnelBarrierIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_epsilon_m: Option<f64>,
     pub barrier_formulation: TunnelBarrierFormulationIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_spacer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_thickness_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub barrier_element_indices: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub barrier_element_facet_indices: Vec<u32>,
     pub reaction_on_reference: bool,
     pub interface_topology_digest: String,
 }
@@ -815,6 +823,8 @@ pub enum ResolvedFdmMtjFieldLineBasisIR {
         drive_id: String,
         projection_ref: String,
         port_mode_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        projected_per_layer_m_inv: Option<Vec<Vec<[f64; 3]>>>,
     },
     /// Analytic flat-strip transfer factor `h_FL = (1/(pi*w))*atan(w/(2*h)) * direction_unit`.
     AnalyticStrip(ResolvedFdmMtjAnalyticFieldLineStripIR),
@@ -1095,10 +1105,7 @@ impl ExternalCircuitIR {
             .filter(|v| !v.is_null());
         let has_independent_waveform = raw_env.is_some() || peak_current_a.is_some();
         let envelope = raw_env
-            .map(|v| {
-                serde_json::from_value::<crate::TimeEnvelopeIR>(v.clone())
-                    .map_err(|err| format!("invalid field_line_drive time_envelope: {err}"))
-            })
+            .map(|v| parse_field_line_time_envelope(v))
             .transpose()?;
         Ok(Some(ParsedFieldLineDriveIR {
             drive_id,
@@ -1108,6 +1115,58 @@ impl ExternalCircuitIR {
             envelope,
         }))
     }
+}
+
+/// Convert a [`crate::TimeDependenceIR`] waveform to an equivalent unit-peak [`crate::TimeEnvelopeIR`].
+pub fn time_dependence_to_envelope(dep: crate::TimeDependenceIR) -> crate::TimeEnvelopeIR {
+    match dep {
+        crate::TimeDependenceIR::Constant => crate::TimeEnvelopeIR::Constant { value: 1.0 },
+        crate::TimeDependenceIR::Sinusoidal {
+            frequency_hz,
+            phase_rad,
+            offset,
+        } => crate::TimeEnvelopeIR::Sinusoidal {
+            amplitude: 1.0,
+            frequency_hz,
+            phase_rad,
+            offset,
+        },
+        crate::TimeDependenceIR::Pulse { t_on, t_off } => crate::TimeEnvelopeIR::Pulse {
+            amplitude: 1.0,
+            t_on_s: t_on,
+            t_off_s: t_off,
+        },
+        crate::TimeDependenceIR::PiecewiseLinear { points } => {
+            crate::TimeEnvelopeIR::PiecewiseLinear {
+                points: points
+                    .into_iter()
+                    .map(|p| crate::TimeEnvelopePointIR {
+                        time_s: p[0],
+                        value: p[1],
+                    })
+                    .collect(),
+            }
+        }
+        crate::TimeDependenceIR::SincPulse {
+            cutoff_hz,
+            t0,
+            amplitude,
+        } => crate::TimeEnvelopeIR::Sinc {
+            amplitude,
+            center_s: t0,
+            bandwidth_hz: cutoff_hz,
+            offset: 0.0,
+        },
+    }
+}
+
+fn parse_field_line_time_envelope(value: &Value) -> Result<crate::TimeEnvelopeIR, String> {
+    if let Ok(env) = serde_json::from_value::<crate::TimeEnvelopeIR>(value.clone()) {
+        return Ok(env);
+    }
+    serde_json::from_value::<crate::TimeDependenceIR>(value.clone())
+        .map(time_dependence_to_envelope)
+        .map_err(|err| format!("invalid field_line_drive time_envelope: {err}"))
 }
 
 fn default_true() -> bool {

@@ -1,8 +1,8 @@
 use crate::fdm::shared::types::{EngineError, Result};
 
-pub(super) type Vector3 = [f64; 3];
-pub(super) type Matrix3 = [[f64; 3]; 3];
-pub(super) type Block4 = [[f64; 4]; 4];
+pub(crate) type Vector3 = [f64; 3];
+pub(crate) type Matrix3 = [[f64; 3]; 3];
+pub(crate) type Block4 = [[f64; 4]; 4];
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct LocalInverseBlock {
@@ -38,7 +38,7 @@ impl BlockDiagonalPreconditioner {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct BlockLineScratch {
+pub(crate) struct BlockLineScratch {
     rhs: Vec<[f64; 4]>,
     solution: Vec<[f64; 4]>,
 }
@@ -53,7 +53,7 @@ impl BlockLineScratch {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct BlockLineSystem {
+pub(crate) struct BlockLineSystem {
     pub indices: Vec<usize>,
     pub diagonal: Vec<Block4>,
     pub lower: Vec<Block4>,
@@ -69,7 +69,7 @@ struct FactoredBlockLine {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct BlockLinePreconditioner {
+pub(crate) struct BlockLinePreconditioner {
     lines: Vec<FactoredBlockLine>,
 }
 
@@ -232,7 +232,7 @@ pub(super) fn inverse3(matrix: Matrix3) -> Option<Matrix3> {
     ])
 }
 
-fn inverse4(matrix: Block4) -> Option<Block4> {
+pub(crate) fn inverse4(matrix: Block4) -> Option<Block4> {
     let mut augmented = [[0.0; 8]; 4];
     for row in 0..4 {
         augmented[row][..4].copy_from_slice(&matrix[row]);
@@ -269,7 +269,7 @@ fn inverse4(matrix: Block4) -> Option<Block4> {
     Some(inverse)
 }
 
-fn multiply4(left: Block4, right: Block4) -> Block4 {
+pub(crate) fn multiply4(left: Block4, right: Block4) -> Block4 {
     let mut result = [[0.0; 4]; 4];
     for row in 0..4 {
         for column in 0..4 {
@@ -352,7 +352,7 @@ pub(super) fn relative_spin_state_update(new: &[f64], old: &[f64], count: usize)
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct GmresWorkspace {
+pub(crate) struct GmresWorkspace {
     residual: Vec<f64>,
     applied: Vec<f64>,
     basis: Vec<f64>,
@@ -398,7 +398,7 @@ impl GmresWorkspace {
     }
 }
 
-pub(super) fn restarted_gmres_into<F>(
+pub(crate) fn restarted_gmres_into<F>(
     rhs: &[f64],
     restart: usize,
     max_iterations: usize,
@@ -575,7 +575,7 @@ where
     Ok((solution, iterations))
 }
 
-pub(super) fn norm(values: &[f64]) -> f64 {
+pub(crate) fn norm(values: &[f64]) -> f64 {
     values.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
 

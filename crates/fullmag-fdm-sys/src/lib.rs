@@ -6,6 +6,7 @@
 #![allow(non_camel_case_types)]
 
 pub mod gpu_transport_abi_v1;
+pub mod tier2_spin_transport;
 
 use std::ffi::c_void;
 use std::os::raw::c_char;
@@ -26,6 +27,7 @@ pub const FULLMAG_FDM_MAGNETIC_MATERIAL_STATIONARY: u8 = 0x80;
 pub const FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1: u64 = 1_u64 << 3;
 pub const FULLMAG_FDM_PIEZOELECTRIC_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1: u64 = 1_u64 << 4;
+pub const FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1: u64 = 1_u64 << 5;
 pub const FULLMAG_FDM_PLAN_DESC_ABI_V2: u32 = 2;
 pub const FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_LAYERS_ABI_V1: u32 = 1;

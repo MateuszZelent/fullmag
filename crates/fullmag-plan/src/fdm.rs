@@ -4784,6 +4784,17 @@ fn fdm_multilayer_projected_bb_geometry_error(plan: &FdmMultilayerPlanIR) -> Opt
         values.len() == layer.initial_magnetization.len() && values.iter().enumerate().all(|(index, value)|
             layer.native_active_mask.as_ref().is_some_and(|mask| mask.get(index).copied() == Some(false))
                 || *value == layer.material.saturation_magnetisation)));
+    if plan
+        .tier2_spin_transport
+        .as_ref()
+        .and_then(|t| t.fdm_multilayer_tier2.as_ref())
+        .is_some_and(|t| t.apply_torque_in_rk)
+    {
+        return Some(
+            "mtj_relaxation_nonconservative_stt_forbidden: projected_gradient_bb relaxation forbids non-conservative Tier-2 spin-transport torque"
+                .to_string(),
+        );
+    }
     if !algorithm_ok || !plan.enable_demag || plan.mode != "three_d"
         || plan.planner_summary.resolved_mode != "three_d"
         || plan.precision != fullmag_ir::ExecutionPrecision::Double
@@ -5087,10 +5098,25 @@ pub(crate) fn plan_fdm_multilayer(
         );
     }
     reject_fdm_spatial_material_fields(problem, "multilayer FDM", &mut errors);
-    let mtj_transport_active = crate::mtj::has_mtj_m1_2_fdm_transport(problem);
+    let tier2_spin_transport_active =
+        crate::spin_transport::is_fdm_multilayer_tier2_request(problem);
+    let tier2_drift_diffusion_torque_only = tier2_spin_transport_active
+        && active_transport_graph.has_active_torque_modules
+        && crate::spin_transport::has_only_tier2_drift_diffusion_torque_modules(
+            problem,
+            &active_transport_graph,
+        );
+    let mtj_transport_active =
+        crate::mtj::has_mtj_m1_2_fdm_transport(problem) && !tier2_spin_transport_active;
     let mtj_interface_cpp_only = mtj_transport_active
         && active_transport_graph.has_active_torque_modules
         && crate::spin_torque::has_only_mtj_interface_cpp_spin_torque_modules(problem)?;
+    if !active_transport_graph.spin_module_ids.is_empty() && !tier2_spin_transport_active {
+        errors.push(
+            "multilayer FDM requires Tier-2 operator_version='fdm_charge_spin_multilayer_fv.v1'; legacy single-grid spin transport modules cannot execute across layers"
+                .to_string(),
+        );
+    }
     if problem.current_density.is_some()
         || problem.stt_degree.is_some()
         || problem.stt_beta.is_some()
@@ -5099,7 +5125,9 @@ pub(crate) fn plan_fdm_multilayer(
         || problem.stt_epsilon_prime.is_some()
         || problem.stt_thickness.is_some()
         || problem.stt_fixed_layer_position.is_some()
-        || (active_transport_graph.has_active_torque_modules && !mtj_interface_cpp_only)
+        || (active_transport_graph.has_active_torque_modules
+            && !mtj_interface_cpp_only
+            && !tier2_drift_diffusion_torque_only)
     {
         errors.push(
             "spin_torque is not executable in the current public multilayer FDM path; staged CPU/GPU multilayer RHS coverage is not implemented yet"
@@ -5273,7 +5301,8 @@ pub(crate) fn plan_fdm_multilayer(
         || has_any_mechanics
         || has_referenced_material_anisotropy(problem)
         || crate::mtj::has_mtj_m1_fdm_interfaces(problem)
-        || mtj_transport_active)
+        || mtj_transport_active
+        || tier2_spin_transport_active)
     {
         errors.push(
             "the current executable multilayer FDM path requires Exchange, Demag, Zeeman, RotatedInterfacialDmi, or nonzero anisotropy in a referenced material"
@@ -6092,8 +6121,9 @@ pub(crate) fn plan_fdm_multilayer(
             }
         })
         .collect::<Vec<_>>();
-    let has_mtj_interfaces =
-        crate::mtj::has_mtj_m1_fdm_interfaces(problem) || mtj_transport_active;
+    let has_mtj_interfaces = crate::mtj::has_mtj_m1_fdm_interfaces(problem)
+        || mtj_transport_active
+        || tier2_spin_transport_active;
     let native_cuda_single_grid = runtime_requests_cuda(problem)
         && !projected_bb
         && !has_mtj_interfaces
@@ -6186,7 +6216,8 @@ pub(crate) fn plan_fdm_multilayer(
     }
     let staged_cpu_abm3 = !runtime_requests_cuda(problem)
         && integrator == Some(IntegratorChoice::Abm3)
-        && !mtj_transport_active;
+        && !mtj_transport_active
+        && !tier2_spin_transport_active;
     if !projected_bb && !native_cuda_lane
         && !staged_cpu_abm3
         && !matches!(
@@ -6213,6 +6244,12 @@ pub(crate) fn plan_fdm_multilayer(
         return Err(PlanError { reasons: errors });
     }
     let resolved_mtj = crate::mtj::resolve_fdm_multilayer_mtj_interfaces(problem, &layers)?;
+    let tier2_spin_transport = crate::spin_transport::resolve_fdm_multilayer_tier2_spin_transport(
+        problem,
+        &layers,
+        gyromagnetic_ratio,
+        &active_transport_graph,
+    )?;
 
     let grid_certificate = FdmGridCertificateIR::new_with_topology_tokens(
         common_origin,
@@ -6307,6 +6344,7 @@ pub(crate) fn plan_fdm_multilayer(
         interfacial_anisotropies: resolved_mtj.interfacial_anisotropies,
         mtj_transport: resolved_mtj.mtj_transport,
         mtj_circuit: resolved_mtj.mtj_circuit,
+        tier2_spin_transport,
         planner_summary: FdmMultilayerSummaryIR {
             requested_strategy: requested_strategy.to_string(),
             selected_strategy: "multilayer_convolution".to_string(),

@@ -14,6 +14,7 @@ import { normalizeVector3 } from "../../../panels/model-roots/SpecInspectorHost"
 import {
   buildCanonicalElasticityModuleIR,
   buildCanonicalMagnetoelasticModuleIR,
+  buildCanonicalPiezoelectricModuleIR,
   buildConstitutiveMergePatch,
   buildUniaxialInteractionPayload,
   orthogonalizeAxisGramSchmidt,
@@ -245,6 +246,8 @@ export interface AtomicMaterialCommitPatchInput {
   readonly effectiveElasticityActive: boolean;
   readonly needsMagnetoelasticModuleSync: boolean;
   readonly effectiveMagnetoelasticActive: boolean;
+  readonly needsPiezoelectricModuleSync?: boolean;
+  readonly effectivePiezoelectricActive?: boolean;
   readonly effectiveUniaxialDraft: UnifiedObjectMaterialDraft;
   readonly uniaxialChanged: boolean;
   readonly effectiveCubicEnabled: boolean;
@@ -287,6 +290,8 @@ export function buildAtomicMaterialCommitMergePatch(
     effectiveElasticityActive,
     needsMagnetoelasticModuleSync,
     effectiveMagnetoelasticActive,
+    needsPiezoelectricModuleSync = false,
+    effectivePiezoelectricActive = false,
     effectiveUniaxialDraft,
     uniaxialChanged,
     effectiveCubicEnabled,
@@ -373,6 +378,33 @@ export function buildAtomicMaterialCommitMergePatch(
     );
     interactionTouched = true;
     invalidatedInteractionKinds.add("magnetoelastic");
+  }
+
+  const existingPiezoModule =
+    (sceneData.piezoelectric_modules ?? [])
+      .map(asJsonObject)
+      .find((entry) => entry?.object_id === objectId) ?? null;
+  const canonicalPiezoModule =
+    needsPiezoelectricModuleSync && effectivePiezoelectricActive
+      ? buildCanonicalPiezoelectricModuleIR(
+          objectId,
+          {
+            eVoigtCPerM2: draft.piezoEVoigtCPerM2,
+            epsilonSUpperFPerM: draft.piezoEpsilonSUpperFPerM,
+            freeChargeDensityCPerM3: draft.piezoFreeChargeDensityCPerM3,
+            crystalRotationSo3: draft.piezoCrystalRotationSo3,
+          },
+          existingPiezoModule,
+        )
+      : null;
+  if (needsPiezoelectricModuleSync) {
+    const preserved = (sceneData.piezoelectric_modules ?? []).filter(
+      (entry) => asJsonObject(entry)?.object_id !== objectId,
+    );
+    mergePatch.piezoelectric_modules = cloneJsonValue(
+      canonicalPiezoModule ? [...preserved, canonicalPiezoModule] : preserved,
+    );
+    interactionTouched = true;
   }
 
   const dmiParamsChanged =

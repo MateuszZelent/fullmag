@@ -16,6 +16,7 @@ import {
 import type { InspectorRowSpec } from "../../../template";
 import { ElasticityModuleCard } from "./ElasticityModuleCard";
 import { MagnetoelasticModuleCard } from "./MagnetoelasticModuleCard";
+import { PiezoelectricModuleCard } from "./PiezoelectricModuleCard";
 import { asJsonRecord, type PhysicsModuleDraft } from "./physicsShared";
 
 function buildStiffnessFromDraft(draft: PhysicsModuleDraft): JsonObject {
@@ -117,14 +118,22 @@ export function buildElasticityAndMagnetoelasticObjectParams(
 ): JsonObject | null {
   if (draft.moduleKind === "elasticity") {
     const preserved = draft.rawElasticityParams
-      ? (JSON.parse(JSON.stringify(draft.rawElasticityParams)) as JsonObject)
+      ? (structuredClone(draft.rawElasticityParams) as JsonObject)
       : {};
+    delete preserved.kinematics;
+    delete preserved.constitutive_model;
     return {
       ...preserved,
       density_kg_m3: draft.elasticDensityKgM3,
       stiffness: buildStiffnessFromDraft(draft),
       damping: buildDampingFromDraft(draft),
       thermal_bath_enabled: draft.elasticThermalBathEnabled,
+      ...(draft.elasticKinematics !== "small_strain"
+        ? { kinematics: draft.elasticKinematics }
+        : {}),
+      ...(draft.elasticConstitutiveModel !== "saint_venant_kirchhoff"
+        ? { constitutive_model: draft.elasticConstitutiveModel }
+        : {}),
     };
   }
   if (draft.moduleKind === "magnetoelastic") {
@@ -303,6 +312,8 @@ export function buildThermalElasticAndPbcRows(
             massProportionalEtaPerS: d.elasticMassProportionalEtaPerS,
             kelvinVoigtViscosityPaS: d.elasticKelvinVoigtViscosityPaS,
             thermalBathEnabled: d.elasticThermalBathEnabled,
+            kinematics: d.elasticKinematics,
+            constitutiveModel: d.elasticConstitutiveModel,
             hasCrystalRotation: d.rawElasticityParams?.crystal_rotation_so3 != null,
             hasAbsorbingBoundary: d.rawElasticityParams?.absorbing_boundary != null,
             displacementOrder:
@@ -351,6 +362,42 @@ export function buildThermalElasticAndPbcRows(
             }
             if (patch.thermalBathEnabled !== undefined) {
               setField("elasticThermalBathEnabled", patch.thermalBathEnabled);
+            }
+            if (patch.kinematics !== undefined) {
+              setField("elasticKinematics", patch.kinematics);
+            }
+            if (patch.constitutiveModel !== undefined) {
+              setField("elasticConstitutiveModel", patch.constitutiveModel);
+            }
+          }}
+        />
+      ),
+    },
+    /* Coupled Piezoelectricity interactive module card */
+    {
+      type: "custom",
+      wide: true,
+      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "piezoelectricity",
+      render: ({ draft: d, setField }) => (
+        <PiezoelectricModuleCard
+          value={{
+            eVoigtCPerM2: d.piezoEVoigtCPerM2,
+            epsilonSUpperFPerM: d.piezoEpsilonSUpperFPerM,
+            freeChargeDensityCPerM3: d.piezoFreeChargeDensityCPerM3,
+            crystalRotationSo3: d.piezoCrystalRotationSo3,
+          }}
+          onChange={(patch) => {
+            if (patch.eVoigtCPerM2 !== undefined) {
+              setField("piezoEVoigtCPerM2", patch.eVoigtCPerM2);
+            }
+            if (patch.epsilonSUpperFPerM !== undefined) {
+              setField("piezoEpsilonSUpperFPerM", patch.epsilonSUpperFPerM);
+            }
+            if (patch.freeChargeDensityCPerM3 !== undefined) {
+              setField("piezoFreeChargeDensityCPerM3", patch.freeChargeDensityCPerM3);
+            }
+            if (patch.crystalRotationSo3 !== undefined) {
+              setField("piezoCrystalRotationSo3", patch.crystalRotationSo3);
             }
           }}
         />

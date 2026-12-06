@@ -5456,6 +5456,7 @@ mod tests {
             interfacial_anisotropies: Vec::new(),
             mtj_transport: None,
             mtj_circuit: None,
+            tier2_spin_transport: None,
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".into(), selected_strategy: "multilayer_convolution".into(),
                 requested_mode: "three_d".into(), resolved_mode: "three_d".into(), eligibility: "eligible".into(),

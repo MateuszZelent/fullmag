@@ -62,6 +62,8 @@ typedef uint64_t fullmag_mtj_feature_bits_v1;
 #define FULLMAG_MTJ_FEAT_VORONOI_GRANULAR     (UINT64_C(1) << 8)
 #define FULLMAG_MTJ_FEAT_CHECKPOINT_V1        (UINT64_C(1) << 9)
 #define FULLMAG_MTJ_KNOWN_FEATURES_V1         ((UINT64_C(1) << 10) - UINT64_C(1))
+#define FULLMAG_MTJ_FEAT_VOLUMETRIC_BARRIER_2B (UINT64_C(1) << 10)
+#define FULLMAG_MTJ_KNOWN_FEATURES_V2         ((UINT64_C(1) << 11) - UINT64_C(1))
 #endif
 
 #define FULLMAG_FEM_MTJ_INTERFACES_ABI_VERSION 1u

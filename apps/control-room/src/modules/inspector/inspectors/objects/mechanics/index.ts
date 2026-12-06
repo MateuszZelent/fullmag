@@ -13,3 +13,18 @@ export {
   type AcousticDriveEditorDraft,
   type AcousticEnvelopeOption,
 } from "./AcousticDrivesSpec";
+export {
+  buildElectricBcFromDraft,
+  ElectricBoundaryConditionInspectorPanel,
+  ElectricBoundaryConditionsInspectorPanel,
+  hydrateElectricBcDraft,
+  type ElectricBcEditorDraft,
+  type ElectricEnvelopeOption,
+} from "./ElectricBoundaryConditionsSpec";
+export {
+  buildMechanicalInterfaceFromDraft,
+  hydrateMechanicalInterfaceDraft,
+  MechanicalInterfaceInspectorPanel,
+  MechanicalInterfacesInspectorPanel,
+  type MechanicalInterfaceEditorDraft,
+} from "./MechanicalInterfacesSpec";

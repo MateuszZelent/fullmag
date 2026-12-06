@@ -5,7 +5,15 @@ import type {
   MaterialMagnetoelasticKind,
   MaterialMechanicalDamping,
 } from "@/kernel/api/apiTypes";
-import type { Matrix3x3 } from "@/shared/domain/material/elasticMath";
+import type {
+  ElasticKinematicsKind,
+  FiniteStrainConstitutiveModelKind,
+  Matrix3x3,
+} from "@/shared/domain/material/elasticMath";
+import type {
+  PermittivityUpper6,
+  PiezoEVoigt3x6,
+} from "@/shared/domain/physics/piezoelectricPresets";
 
 import type { MaterialAssignmentAfterCreateError } from "../../../panels/ObjectMaterialPanelModel";
 
@@ -75,6 +83,14 @@ export interface UnifiedObjectMaterialDraft {
   kelvinVoigtPaS: readonly number[];
   rayleighAlphaR: number;
   rayleighBetaR: number;
+  elasticKinematics: ElasticKinematicsKind;
+  finiteStrainConstitutiveModel: FiniteStrainConstitutiveModelKind;
+  // Piezoelectricity (v2.2 ObjectPiezoelectricModuleIR)
+  piezoelectricEnabled: boolean;
+  piezoEVoigtCPerM2: PiezoEVoigt3x6;
+  piezoEpsilonSUpperFPerM: PermittivityUpper6;
+  piezoFreeChargeDensityCPerM3: number;
+  piezoCrystalRotationSo3: Matrix3x3 | null;
   magnetoelasticEnabled: boolean;
   magnetoelasticKind: MaterialMagnetoelasticKind;
   lambdaS: number;

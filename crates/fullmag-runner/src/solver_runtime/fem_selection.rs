@@ -224,7 +224,11 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
                     .to_string(),
         });
     }
-    if !plan.spin_transport_plans.is_empty() {
+    if plan
+        .spin_transport_plans
+        .iter()
+        .any(|p| p.fem_tier2_broken_h1.is_none())
+    {
         let policy = std::env::var("FULLMAG_FEM_EXECUTION")
             .unwrap_or_else(|_| runtime_fem_policy(problem).to_string());
         if fem_policy_requires_gpu(&policy) {

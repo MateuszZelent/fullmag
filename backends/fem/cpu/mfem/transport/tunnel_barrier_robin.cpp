@@ -108,6 +108,198 @@ struct RobinIntegrals {
     double max_abs_delta_phi_v = 0.0;
 };
 
+struct VolumetricBarrierElement {
+    uint32_t elem_idx = 0u;
+    uint32_t facet_idx = 0u;
+    std::array<uint32_t, 6> dofs{};
+    std::array<double, 36> k_unit{};
+    std::array<double, 6> flux_vec{};
+};
+
+inline void compute_facet_cos_theta_and_dphi(
+    size_t f,
+    const std::vector<std::array<uint32_t, 3>> &minus_facets,
+    const std::vector<std::array<uint32_t, 3>> &plus_facets,
+    const std::vector<double> &unit_m_xyz,
+    const double *potential_v_or_null,
+    double &out_cos_theta,
+    double &out_delta_phi) noexcept
+{
+    const auto &m_tri = minus_facets[f];
+    const auto &p_tri = plus_facets[f];
+    std::array<double, 3> mm{{0.0, 0.0, 0.0}};
+    std::array<double, 3> mp{{0.0, 0.0, 0.0}};
+    double phi_m = 0.0;
+    double phi_p = 0.0;
+    for (size_t a = 0u; a < 3u; ++a) {
+        const size_t mb = static_cast<size_t>(m_tri[a]) * 3u;
+        const size_t pb = static_cast<size_t>(p_tri[a]) * 3u;
+        for (size_t c = 0u; c < 3u; ++c) {
+            mm[c] += unit_m_xyz[mb + c];
+            mp[c] += unit_m_xyz[pb + c];
+        }
+        if (potential_v_or_null != nullptr) {
+            phi_m += potential_v_or_null[static_cast<size_t>(m_tri[a])];
+            phi_p += potential_v_or_null[static_cast<size_t>(p_tri[a])];
+        }
+    }
+    const double norm_m = std::sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
+    const double norm_p = std::sqrt(mp[0] * mp[0] + mp[1] * mp[1] + mp[2] * mp[2]);
+    double cos_theta = 1.0;
+    if (norm_m > 1.0e-15 && norm_p > 1.0e-15) {
+        cos_theta =
+            (mm[0] * mp[0] + mm[1] * mp[1] + mm[2] * mp[2]) / (norm_m * norm_p);
+    }
+    out_cos_theta = std::clamp(cos_theta, -1.0, 1.0);
+    out_delta_phi = (potential_v_or_null != nullptr) ? ((phi_m - phi_p) / 3.0) : 0.0;
+}
+
+void assemble_volumetric_2b_terms(
+    uint32_t n_nodes,
+    const std::vector<bool> &active_dof,
+    const std::vector<std::array<uint32_t, 3>> &minus_facets,
+    const std::vector<std::array<uint32_t, 3>> &plus_facets,
+    const std::vector<double> &facet_areas,
+    double total_area,
+    double barrier_thickness_m,
+    const std::vector<VolumetricBarrierElement> &bar_elems,
+    const std::vector<double> &unit_m_xyz,
+    const fullmag_mtj_tunnel_barrier_desc_v1 &barrier,
+    const mfem::Vector *phi_or_null,
+    bool assemble_matrix,
+    mfem::Vector *residual_out,
+    mfem::SparseMatrix *matrix_out,
+    RobinIntegrals &integrals)
+{
+    integrals = {};
+    if (residual_out != nullptr) {
+        *residual_out = 0.0;
+    }
+    if (assemble_matrix && matrix_out != nullptr) {
+        for (uint32_t d = 0u; d < n_nodes; ++d) {
+            if (!active_dof[d]) {
+                matrix_out->Add(static_cast<int>(d), static_cast<int>(d), 1.0);
+            }
+        }
+    }
+
+    const size_t n_facets = minus_facets.size();
+    std::vector<double> facet_sigma_eff(n_facets, 0.0);
+    std::vector<double> facet_sigma_jac(n_facets, 0.0);
+    const double *phi_ptr = (phi_or_null != nullptr) ? phi_or_null->HostRead() : nullptr;
+    double weighted_delta_phi_sum = 0.0;
+
+    for (size_t f = 0u; f < n_facets; ++f) {
+        double cos_theta = 1.0;
+        double delta_phi = 0.0;
+        compute_facet_cos_theta_and_dphi(
+            f, minus_facets, plus_facets, unit_m_xyz, phi_ptr, cos_theta, delta_phi);
+        const BdrConductanceEval bdr = eval_bdr_conductance(
+            barrier.g_p_s_per_m2,
+            barrier.g_ap_s_per_m2,
+            barrier.v_half_v,
+            barrier.bdr_c1_p_per_v,
+            barrier.bdr_c2_p_per_v2,
+            barrier.bdr_c1_ap_per_v,
+            barrier.bdr_c2_ap_per_v2,
+            cos_theta,
+            delta_phi);
+        facet_sigma_eff[f] = barrier_thickness_m * bdr.g_chord;
+        const double g_jac =
+            (std::isfinite(bdr.g_diff) && bdr.g_diff > 0.0) ? bdr.g_diff : bdr.g_chord;
+        facet_sigma_jac[f] = barrier_thickness_m * g_jac;
+        if (phi_ptr != nullptr) {
+            weighted_delta_phi_sum += facet_areas[f] * delta_phi;
+            integrals.max_abs_delta_phi_v =
+                std::max(integrals.max_abs_delta_phi_v, std::abs(delta_phi));
+        }
+    }
+
+    for (const auto &el : bar_elems) {
+        const double sigma_eff = facet_sigma_eff[el.facet_idx];
+        const double sigma_jac = facet_sigma_jac[el.facet_idx];
+        if (phi_ptr != nullptr && residual_out != nullptr) {
+            double phi_e[6]{};
+            for (int a = 0; a < 6; ++a) {
+                phi_e[a] = phi_ptr[static_cast<size_t>(el.dofs[a])];
+            }
+            double i_e = 0.0;
+            for (int a = 0; a < 6; ++a) {
+                double k_phi_a = 0.0;
+                for (int b = 0; b < 6; ++b) {
+                    k_phi_a += el.k_unit[static_cast<size_t>(a * 6 + b)] * phi_e[b];
+                }
+                (*residual_out)[static_cast<int>(el.dofs[a])] += sigma_eff * k_phi_a;
+                i_e += el.flux_vec[a] * phi_e[a];
+            }
+            integrals.current_a += sigma_eff * i_e;
+        }
+        if (assemble_matrix && matrix_out != nullptr) {
+            for (int a = 0; a < 6; ++a) {
+                for (int b = 0; b < 6; ++b) {
+                    matrix_out->Add(
+                        static_cast<int>(el.dofs[a]),
+                        static_cast<int>(el.dofs[b]),
+                        sigma_jac * el.k_unit[static_cast<size_t>(a * 6 + b)]);
+                }
+            }
+        }
+    }
+
+    if (assemble_matrix && matrix_out != nullptr) {
+        matrix_out->Finalize();
+    }
+    if (total_area > 0.0) {
+        integrals.mean_delta_phi_v = weighted_delta_phi_sum / total_area;
+    }
+}
+
+double assemble_volumetric_2b_tangent_conductance(
+    const std::vector<std::array<uint32_t, 3>> &minus_facets,
+    const std::vector<std::array<uint32_t, 3>> &plus_facets,
+    double barrier_thickness_m,
+    const std::vector<VolumetricBarrierElement> &bar_elems,
+    const std::vector<double> &unit_m_xyz,
+    const fullmag_mtj_tunnel_barrier_desc_v1 &barrier,
+    const mfem::Vector *phi_or_null,
+    const mfem::Vector &psi) noexcept
+{
+    const size_t n_facets = minus_facets.size();
+    std::vector<double> facet_sigma_jac(n_facets, 0.0);
+    const double *phi_ptr = (phi_or_null != nullptr) ? phi_or_null->HostRead() : nullptr;
+    for (size_t f = 0u; f < n_facets; ++f) {
+        double cos_theta = 1.0;
+        double delta_phi = 0.0;
+        compute_facet_cos_theta_and_dphi(
+            f, minus_facets, plus_facets, unit_m_xyz, phi_ptr, cos_theta, delta_phi);
+        const BdrConductanceEval bdr = eval_bdr_conductance(
+            barrier.g_p_s_per_m2,
+            barrier.g_ap_s_per_m2,
+            barrier.v_half_v,
+            barrier.bdr_c1_p_per_v,
+            barrier.bdr_c2_p_per_v2,
+            barrier.bdr_c1_ap_per_v,
+            barrier.bdr_c2_ap_per_v2,
+            cos_theta,
+            delta_phi);
+        const double g_jac =
+            (std::isfinite(bdr.g_diff) && bdr.g_diff > 0.0) ? bdr.g_diff : bdr.g_chord;
+        facet_sigma_jac[f] = barrier_thickness_m * g_jac;
+    }
+
+    const double *psi_ptr = psi.HostRead();
+    double g_tan = 0.0;
+    for (const auto &el : bar_elems) {
+        const double sigma_jac = facet_sigma_jac[el.facet_idx];
+        double dot = 0.0;
+        for (int a = 0; a < 6; ++a) {
+            dot += el.flux_vec[a] * psi_ptr[static_cast<size_t>(el.dofs[a])];
+        }
+        g_tan += sigma_jac * dot;
+    }
+    return g_tan;
+}
+
 void assemble_robin_terms(
     uint32_t n_nodes,
     const std::vector<bool> &active_dof,
@@ -394,14 +586,19 @@ struct TunnelTopologyInputs {
     uint32_t linear_max_iters = 2000u;
     uint32_t newton_max_iters = 30u;
     double newton_rel_tol = 1.0e-10;
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric = nullptr;
 };
 
 } // namespace
 
 struct TunnelBarrierRobinSession {
     uint32_t n_nodes = 0u;
+    bool is_volumetric_2b = false;
+    double barrier_thickness_m = 0.0;
+    std::vector<VolumetricBarrierElement> bar_elems;
     std::vector<double> element_sigma_spm;
     std::vector<bool> active_dof;
+    std::vector<bool> m_validation_dof;
     std::vector<bool> is_essential;
     std::vector<int> essential_dofs;
     std::vector<uint32_t> minus_term_nodes;
@@ -698,44 +895,29 @@ struct TunnelBarrierRobinSession {
                     (p0[1] + p1[1] + p2[1]) / 3.0,
                     (p0[2] + p1[2] + p2[2]) / 3.0};
             };
-            for (size_t f = 0u; f < minus_facets.size(); ++f) {
-                const auto c_m = tri_centroid(minus_facets[f]);
-                const auto c_p = tri_centroid(plus_facets[f]);
-                const double gx = c_p[0] - c_m[0];
-                const double gy = c_p[1] - c_m[1];
-                const double gz = c_p[2] - c_m[2];
-                const double gap_sq = gx * gx + gy * gy + gz * gz;
-                if (!(gap_sq > 1.0e-28)) {
-                    continue;
+            std::vector<double> facet_current_2b;
+            if (is_volumetric_2b && !bar_elems.empty()) {
+                std::vector<double> unit_m_local(target_len, 0.0);
+                for (size_t i = 0u; i < static_cast<size_t>(n_nodes); ++i) {
+                    const size_t b = i * 3u;
+                    const double mx = m_xyz[b + 0u];
+                    const double my = m_xyz[b + 1u];
+                    const double mz = m_xyz[b + 2u];
+                    const double nrm = std::sqrt(mx * mx + my * my + mz * mz);
+                    if (nrm > 1.0e-12) {
+                        unit_m_local[b + 0u] = mx / nrm;
+                        unit_m_local[b + 1u] = my / nrm;
+                        unit_m_local[b + 2u] = mz / nrm;
+                    } else {
+                        unit_m_local[b + 2u] = 1.0;
+                    }
                 }
-                const auto &m_tri = minus_facets[f];
-                const auto &p_tri = plus_facets[f];
-                const double area = facet_areas[f];
-                double i_facet = 0.0;
-                for (size_t q_idx = 0u; q_idx < 7u; ++q_idx) {
-                    const auto &lam = quad.bary[q_idx];
-                    const double wq_area = quad.weights[q_idx] * area;
-                    std::array<double, 3> mm{{0.0, 0.0, 0.0}};
-                    std::array<double, 3> mp{{0.0, 0.0, 0.0}};
-                    double phi_m = 0.0;
-                    double phi_p = 0.0;
-                    for (size_t a = 0u; a < 3u; ++a) {
-                        const size_t mb = static_cast<size_t>(m_tri[a]) * 3u;
-                        const size_t pb = static_cast<size_t>(p_tri[a]) * 3u;
-                        for (size_t c = 0u; c < 3u; ++c) {
-                            mm[c] += lam[a] * m_xyz[mb + c];
-                            mp[c] += lam[a] * m_xyz[pb + c];
-                        }
-                        phi_m += lam[a] * potential_v[static_cast<size_t>(m_tri[a])];
-                        phi_p += lam[a] * potential_v[static_cast<size_t>(p_tri[a])];
-                    }
-                    const double nm = std::sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
-                    const double np = std::sqrt(mp[0] * mp[0] + mp[1] * mp[1] + mp[2] * mp[2]);
+                std::vector<double> facet_sigma_eff(minus_facets.size(), 0.0);
+                for (size_t f = 0u; f < minus_facets.size(); ++f) {
                     double cos_theta = 1.0;
-                    if (nm > 1.0e-15 && np > 1.0e-15) {
-                        cos_theta = (mm[0] * mp[0] + mm[1] * mp[1] + mm[2] * mp[2]) / (nm * np);
-                    }
-                    const double delta_phi = phi_m - phi_p;
+                    double delta_phi = 0.0;
+                    compute_facet_cos_theta_and_dphi(
+                        f, minus_facets, plus_facets, unit_m_local, potential_v.data(), cos_theta, delta_phi);
                     const BdrConductanceEval bdr = eval_bdr_conductance(
                         barrier.g_p_s_per_m2,
                         barrier.g_ap_s_per_m2,
@@ -746,7 +928,71 @@ struct TunnelBarrierRobinSession {
                         barrier.bdr_c2_ap_per_v2,
                         cos_theta,
                         delta_phi);
-                    i_facet += wq_area * bdr.g_chord * delta_phi;
+                    facet_sigma_eff[f] = barrier_thickness_m * bdr.g_chord;
+                }
+                facet_current_2b.assign(minus_facets.size(), 0.0);
+                for (const auto &el : bar_elems) {
+                    double i_e = 0.0;
+                    for (int a = 0; a < 6; ++a) {
+                        i_e += el.flux_vec[a] * potential_v[static_cast<size_t>(el.dofs[a])];
+                    }
+                    facet_current_2b[el.facet_idx] += facet_sigma_eff[el.facet_idx] * i_e;
+                }
+            }
+            for (size_t f = 0u; f < minus_facets.size(); ++f) {
+                const auto c_m = tri_centroid(minus_facets[f]);
+                const auto c_p = tri_centroid(plus_facets[f]);
+                const double gx = c_p[0] - c_m[0];
+                const double gy = c_p[1] - c_m[1];
+                const double gz = c_p[2] - c_m[2];
+                const double gap_sq = gx * gx + gy * gy + gz * gz;
+                if (!(gap_sq > 1.0e-28)) {
+                    continue;
+                }
+                double i_facet = 0.0;
+                if (is_volumetric_2b) {
+                    i_facet = facet_current_2b[f];
+                } else {
+                    const auto &m_tri = minus_facets[f];
+                    const auto &p_tri = plus_facets[f];
+                    const double area = facet_areas[f];
+                    for (size_t q_idx = 0u; q_idx < 7u; ++q_idx) {
+                        const auto &lam = quad.bary[q_idx];
+                        const double wq_area = quad.weights[q_idx] * area;
+                        std::array<double, 3> mm{{0.0, 0.0, 0.0}};
+                        std::array<double, 3> mp{{0.0, 0.0, 0.0}};
+                        double phi_m = 0.0;
+                        double phi_p = 0.0;
+                        for (size_t a = 0u; a < 3u; ++a) {
+                            const size_t mb = static_cast<size_t>(m_tri[a]) * 3u;
+                            const size_t pb = static_cast<size_t>(p_tri[a]) * 3u;
+                            for (size_t c = 0u; c < 3u; ++c) {
+                                mm[c] += lam[a] * m_xyz[mb + c];
+                                mp[c] += lam[a] * m_xyz[pb + c];
+                            }
+                            phi_m += lam[a] * potential_v[static_cast<size_t>(m_tri[a])];
+                            phi_p += lam[a] * potential_v[static_cast<size_t>(p_tri[a])];
+                        }
+                        const double nm = std::sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
+                        const double np = std::sqrt(mp[0] * mp[0] + mp[1] * mp[1] + mp[2] * mp[2]);
+                        double cos_theta = 1.0;
+                        if (nm > 1.0e-15 && np > 1.0e-15) {
+                            cos_theta =
+                                (mm[0] * mp[0] + mm[1] * mp[1] + mm[2] * mp[2]) / (nm * np);
+                        }
+                        const double delta_phi = phi_m - phi_p;
+                        const BdrConductanceEval bdr = eval_bdr_conductance(
+                            barrier.g_p_s_per_m2,
+                            barrier.g_ap_s_per_m2,
+                            barrier.v_half_v,
+                            barrier.bdr_c1_p_per_v,
+                            barrier.bdr_c2_p_per_v2,
+                            barrier.bdr_c1_ap_per_v,
+                            barrier.bdr_c2_ap_per_v2,
+                            cos_theta,
+                            delta_phi);
+                        i_facet += wq_area * bdr.g_chord * delta_phi;
+                    }
                 }
                 SrcVolumeCurrent gap_src{};
                 gap_src.pos = {
@@ -836,7 +1082,9 @@ struct TunnelBarrierRobinSession {
             const double mz = node_m_xyz[b + 2u];
             const double nrm = std::sqrt(mx * mx + my * my + mz * mz);
             if (!std::isfinite(mx) || !std::isfinite(my) || !std::isfinite(mz) || nrm <= 1.0e-12) {
-                if (active_dof[i]) {
+                const bool require_mag =
+                    !m_validation_dof.empty() ? m_validation_dof[i] : active_dof[i];
+                if (require_mag) {
                     return set_invalid(
                         error,
                         error_code_out,
@@ -889,7 +1137,8 @@ struct TunnelBarrierRobinSession {
         multiphysics::SparseSolveConfig cfg;
         cfg.kind = multiphysics::SparseMatrixKind::Spd;
         cfg.execution_target = multiphysics::SparseExecutionTarget::Cpu;
-        cfg.cpu_backend = multiphysics::SparseCpuBackendPolicy::Hypre;
+        cfg.cpu_backend = is_volumetric_2b ? multiphysics::SparseCpuBackendPolicy::Auto
+                                           : multiphysics::SparseCpuBackendPolicy::Hypre;
         cfg.relative_tolerance = linear_rel_tol;
         cfg.absolute_tolerance = 0.0;
         cfg.maximum_iterations = static_cast<int>(linear_max_iters);
@@ -906,7 +1155,9 @@ struct TunnelBarrierRobinSession {
                 error,
                 error_code_out,
                 FULLMAG_FEM_ERR_INTERNAL,
-                "FEM MTJ tunnel Robin hypre PCG+BoomerAMG linear solve did not converge");
+                is_volumetric_2b
+                    ? "FEM MTJ volumetric 2B sparse linear solve did not converge"
+                    : "FEM MTJ tunnel Robin hypre PCG+BoomerAMG linear solve did not converge");
         }
         // One defect-correction sweep reuses the assembled Hypre hierarchy cleanly
         // across high bulk/barrier conductivity contrast.
@@ -926,6 +1177,77 @@ struct TunnelBarrierRobinSession {
             delta_out[ess_d] = 0.0;
         }
         return true;
+    }
+
+    void assemble_barrier_terms(
+        const fullmag_mtj_tunnel_barrier_desc_v1 &barrier,
+        const mfem::Vector *phi_or_null,
+        bool assemble_matrix,
+        mfem::Vector *residual_out,
+        mfem::SparseMatrix *matrix_out,
+        RobinIntegrals &integrals) const
+    {
+        if (is_volumetric_2b) {
+            assemble_volumetric_2b_terms(
+                n_nodes,
+                active_dof,
+                minus_facets,
+                plus_facets,
+                facet_areas,
+                total_area,
+                barrier_thickness_m,
+                bar_elems,
+                unit_m_xyz,
+                barrier,
+                phi_or_null,
+                assemble_matrix,
+                residual_out,
+                matrix_out,
+                integrals);
+        } else {
+            assemble_robin_terms(
+                n_nodes,
+                active_dof,
+                minus_facets,
+                plus_facets,
+                facet_areas,
+                total_area,
+                unit_m_xyz,
+                barrier,
+                quad,
+                phi_or_null,
+                assemble_matrix,
+                residual_out,
+                matrix_out,
+                integrals);
+        }
+    }
+
+    double assemble_barrier_tangent_conductance(
+        const fullmag_mtj_tunnel_barrier_desc_v1 &barrier,
+        const mfem::Vector *phi_or_null,
+        const mfem::Vector &psi) const noexcept
+    {
+        if (is_volumetric_2b) {
+            return assemble_volumetric_2b_tangent_conductance(
+                minus_facets,
+                plus_facets,
+                barrier_thickness_m,
+                bar_elems,
+                unit_m_xyz,
+                barrier,
+                phi_or_null,
+                psi);
+        }
+        return assemble_tangent_conductance(
+            minus_facets,
+            plus_facets,
+            facet_areas,
+            unit_m_xyz,
+            barrier,
+            quad,
+            phi_or_null,
+            psi);
     }
 
     bool run_newton_loop(
@@ -951,16 +1273,8 @@ struct TunnelBarrierRobinSession {
 
         for (uint32_t it = 0u; it <= newton_max_iters; ++it) {
             mfem::SparseMatrix r_jac(vsize, vsize);
-            assemble_robin_terms(
-                n_nodes,
-                active_dof,
-                minus_facets,
-                plus_facets,
-                facet_areas,
-                total_area,
-                unit_m_xyz,
+            assemble_barrier_terms(
                 barrier,
-                quad,
                 &phi,
                 it < newton_max_iters,
                 &r_vec,
@@ -1021,16 +1335,8 @@ struct TunnelBarrierRobinSession {
             for (int ls = 0; ls < 12; ++ls) {
                 phi_cand = phi;
                 phi_cand.Add(alpha, delta_phi);
-                assemble_robin_terms(
-                    n_nodes,
-                    active_dof,
-                    minus_facets,
-                    plus_facets,
-                    facet_areas,
-                    total_area,
-                    unit_m_xyz,
+                assemble_barrier_terms(
                     barrier,
-                    quad,
                     &phi_cand,
                     false,
                     &r_cand,
@@ -1113,16 +1419,8 @@ struct TunnelBarrierRobinSession {
                 if (out_tangent_conductance_s != nullptr) {
                     mfem::SparseMatrix r_unit(vsize, vsize);
                     RobinIntegrals robin_unit{};
-                    assemble_robin_terms(
-                        n_nodes,
-                        active_dof,
-                        minus_facets,
-                        plus_facets,
-                        facet_areas,
-                        total_area,
-                        unit_m_xyz,
+                    assemble_barrier_terms(
                         barrier,
-                        quad,
                         nullptr,
                         true,
                         nullptr,
@@ -1152,13 +1450,8 @@ struct TunnelBarrierRobinSession {
                     phi_cand = phi_dir;
                     phi_cand += delta_phi;
                     clamp_dirichlet(phi_cand, 1.0, 0.0);
-                    const double g_tan = assemble_tangent_conductance(
-                        minus_facets,
-                        plus_facets,
-                        facet_areas,
-                        unit_m_xyz,
+                    const double g_tan = assemble_barrier_tangent_conductance(
                         barrier,
-                        quad,
                         nullptr,
                         phi_cand);
                     *out_tangent_conductance_s = g_tan;
@@ -1174,16 +1467,8 @@ struct TunnelBarrierRobinSession {
 
             mfem::SparseMatrix r_picard(vsize, vsize);
             RobinIntegrals robin_tmp{};
-            assemble_robin_terms(
-                n_nodes,
-                active_dof,
-                minus_facets,
-                plus_facets,
-                facet_areas,
-                total_area,
-                unit_m_xyz,
+            assemble_barrier_terms(
                 barrier,
-                quad,
                 nullptr,
                 true,
                 nullptr,
@@ -1276,16 +1561,8 @@ struct TunnelBarrierRobinSession {
                 }
             }
 
-            assemble_robin_terms(
-                n_nodes,
-                active_dof,
-                minus_facets,
-                plus_facets,
-                facet_areas,
-                total_area,
-                unit_m_xyz,
+            assemble_barrier_terms(
                 barrier,
-                quad,
                 &phi,
                 false,
                 &r_vec,
@@ -1345,16 +1622,8 @@ struct TunnelBarrierRobinSession {
                 } else {
                     mfem::SparseMatrix r_jac(vsize, vsize);
                     RobinIntegrals robin_jac{};
-                    assemble_robin_terms(
-                        n_nodes,
-                        active_dof,
-                        minus_facets,
-                        plus_facets,
-                        facet_areas,
-                        total_area,
-                        unit_m_xyz,
+                    assemble_barrier_terms(
                         barrier,
-                        quad,
                         &phi,
                         true,
                         nullptr,
@@ -1385,13 +1654,8 @@ struct TunnelBarrierRobinSession {
                     phi_cand = phi_dir;
                     phi_cand += delta_phi;
                     clamp_dirichlet(phi_cand, 1.0, 0.0);
-                    *out_tangent_conductance_s = assemble_tangent_conductance(
-                        minus_facets,
-                        plus_facets,
-                        facet_areas,
-                        unit_m_xyz,
+                    *out_tangent_conductance_s = assemble_barrier_tangent_conductance(
                         barrier,
-                        quad,
                         &phi,
                         phi_cand);
                 }
@@ -1428,11 +1692,45 @@ bool build_session_from_inputs(
     const auto &mesh_state = *in.mesh_state;
     const auto &barrier = *in.barrier;
 
-    if (barrier.barrier_formulation != FULLMAG_MTJ_BARRIER_BROKEN_H1_ROBIN) {
+    const bool is_volumetric_2b =
+        (barrier.barrier_formulation == FULLMAG_MTJ_BARRIER_VOLUMETRIC_SIGMA);
+    if (barrier.barrier_formulation != FULLMAG_MTJ_BARRIER_BROKEN_H1_ROBIN && !is_volumetric_2b) {
         return set_invalid(
             error,
             error_code_out,
-            "FEM broken-H1 Robin transport supports barrier_formulation=broken_h1_robin (0) only");
+            "FEM MTJ transport supports barrier_formulation broken_h1_robin (0) or volumetric_effective_sigma (1) only");
+    }
+    if (!is_volumetric_2b && in.volumetric != nullptr) {
+        return set_invalid(
+            error,
+            error_code_out,
+            "volumetric descriptor must be null when barrier_formulation is broken_h1_robin");
+    }
+    if (is_volumetric_2b) {
+        if (in.volumetric == nullptr) {
+            return set_invalid(
+                error,
+                error_code_out,
+                "barrier_formulation=volumetric_effective_sigma requires volumetric barrier descriptor");
+        }
+        if (!validate_mtj_abi_prefix_v1(
+                in.volumetric->prefix,
+                FULLMAG_FEM_MTJ_VOLUMETRIC_BARRIER_DESC_V1_MIN_SIZE_V1,
+                FULLMAG_MTJ_KNOWN_FEATURES_V2,
+                "fullmag_fem_mtj_volumetric_barrier_desc_v1",
+                error)) {
+            return set_invalid(error, error_code_out, error);
+        }
+        if (!std::isfinite(in.volumetric->barrier_thickness_m) ||
+            in.volumetric->barrier_thickness_m <= 0.0 ||
+            in.volumetric->barrier_element_count == 0u ||
+            in.volumetric->barrier_element_indices == nullptr ||
+            in.volumetric->barrier_element_facet_indices == nullptr) {
+            return set_invalid(
+                error,
+                error_code_out,
+                "volumetric barrier descriptor requires barrier_thickness_m > 0, element_count > 0, and non-null index arrays");
+        }
     }
     if (mesh_state.n_nodes == 0u || mesh_state.n_elements == 0u) {
         return set_invalid(error, error_code_out, "tunnel robin mesh has no nodes or elements");
@@ -1476,8 +1774,11 @@ bool build_session_from_inputs(
 
     auto session = std::make_shared<TunnelBarrierRobinSession>();
     session->n_nodes = n_nodes;
+    session->is_volumetric_2b = is_volumetric_2b;
+    session->barrier_thickness_m = is_volumetric_2b ? in.volumetric->barrier_thickness_m : 0.0;
     session->element_sigma_spm.resize(n_elements);
     session->active_dof.assign(static_cast<size_t>(n_nodes), false);
+    session->m_validation_dof.assign(static_cast<size_t>(n_nodes), false);
 
     for (uint32_t e = 0u; e < n_elements; ++e) {
         const double sig = in.element_sigma_spm[e];
@@ -1497,6 +1798,71 @@ bool build_session_from_inputs(
                 return set_invalid(error, error_code_out, "mesh cell node out of bounds");
             }
             session->active_dof[static_cast<size_t>(v)] = true;
+            session->m_validation_dof[static_cast<size_t>(v)] = true;
+        }
+    }
+
+    std::array<double, 3> stack_n{{0.0, 0.0, 1.0}};
+    if (is_volumetric_2b) {
+        const double nx = barrier.stack_normal_unit[0];
+        const double ny = barrier.stack_normal_unit[1];
+        const double nz = barrier.stack_normal_unit[2];
+        const double nrm = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) || nrm <= 1.0e-12) {
+            return set_invalid(
+                error,
+                error_code_out,
+                "volumetric 2B barrier requires finite nonzero stack_normal_unit");
+        }
+        stack_n = {nx / nrm, ny / nrm, nz / nrm};
+
+        const uint64_t bar_count = in.volumetric->barrier_element_count;
+        session->bar_elems.reserve(static_cast<size_t>(bar_count));
+        std::unordered_set<uint32_t> seen_bar_elems;
+        seen_bar_elems.reserve(static_cast<size_t>(bar_count));
+        for (uint64_t bi = 0u; bi < bar_count; ++bi) {
+            const uint32_t elem_idx = in.volumetric->barrier_element_indices[bi];
+            const uint32_t facet_idx = in.volumetric->barrier_element_facet_indices[bi];
+            if (elem_idx >= n_elements) {
+                return set_invalid(
+                    error, error_code_out, "volumetric barrier_element_indices entry out of range");
+            }
+            if (facet_idx >= in.facet_count) {
+                return set_invalid(
+                    error,
+                    error_code_out,
+                    "volumetric barrier_element_facet_indices entry out of range");
+            }
+            if (!seen_bar_elems.insert(elem_idx).second) {
+                return set_invalid(
+                    error, error_code_out, "volumetric barrier_element_indices contains duplicate");
+            }
+            if (session->element_sigma_spm[elem_idx] != 0.0) {
+                return set_invalid(
+                    error,
+                    error_code_out,
+                    "volumetric barrier element unexpectedly carries nonzero bulk element_sigma_spm");
+            }
+            const uint32_t begin = mesh_state.cell_offsets[elem_idx];
+            const uint32_t end = mesh_state.cell_offsets[elem_idx + 1u];
+            if (end - begin != 6u ||
+                mesh_state.cell_types[elem_idx] != FULLMAG_FEM_CELL_PRISM6) {
+                return set_invalid(
+                    error, error_code_out, "volumetric barrier element must be a Prism6 cell");
+            }
+            VolumetricBarrierElement be{};
+            be.elem_idx = elem_idx;
+            be.facet_idx = facet_idx;
+            for (uint32_t a = 0u; a < 6u; ++a) {
+                const uint32_t v = mesh_state.cell_nodes[begin + a];
+                if (v >= n_nodes) {
+                    return set_invalid(
+                        error, error_code_out, "volumetric barrier element node out of range");
+                }
+                be.dofs[a] = v;
+                session->active_dof[static_cast<size_t>(v)] = true;
+            }
+            session->bar_elems.push_back(be);
         }
     }
 
@@ -1597,6 +1963,57 @@ bool build_session_from_inputs(
             session->mfem_mesh.get(), session->fec.get());
         if (!verify_mfem_local_node_ordering(mesh_state, *session->fes, error)) {
             return set_error(error, error_code_out, FULLMAG_FEM_ERR_INTERNAL, error);
+        }
+
+        if (is_volumetric_2b) {
+            const double inv_tb = 1.0 / session->barrier_thickness_m;
+            for (auto &be : session->bar_elems) {
+                const int e = static_cast<int>(be.elem_idx);
+                const mfem::FiniteElement *fe = session->fes->GetFE(e);
+                mfem::ElementTransformation *T = session->mfem_mesh->GetElementTransformation(e);
+                if (fe == nullptr || T == nullptr ||
+                    fe->GetGeomType() != mfem::Geometry::PRISM) {
+                    return set_invalid(
+                        error,
+                        error_code_out,
+                        "volumetric 2B barrier element must have MFEM Prism geometry");
+                }
+                mfem::Array<int> mfem_dofs;
+                session->fes->GetElementDofs(e, mfem_dofs);
+                if (mfem_dofs.Size() != 6) {
+                    return set_invalid(
+                        error,
+                        error_code_out,
+                        "volumetric 2B barrier element must have 6 H1-P1 DOFs");
+                }
+                for (int a = 0; a < 6; ++a) {
+                    be.dofs[static_cast<size_t>(a)] = static_cast<uint32_t>(mfem_dofs[a]);
+                }
+                const mfem::IntegrationRule &ir =
+                    mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder());
+                mfem::DenseMatrix dshape(6, 3);
+                be.k_unit.fill(0.0);
+                be.flux_vec.fill(0.0);
+                for (int q_idx = 0; q_idx < ir.GetNPoints(); ++q_idx) {
+                    const mfem::IntegrationPoint &ip = ir.IntPoint(q_idx);
+                    T->SetIntPoint(&ip);
+                    const double w_det_j = ip.weight * std::abs(T->Weight());
+                    fe->CalcPhysDShape(*T, dshape);
+                    for (int a = 0; a < 6; ++a) {
+                        const double gx_a = dshape(a, 0);
+                        const double gy_a = dshape(a, 1);
+                        const double gz_a = dshape(a, 2);
+                        const double gn =
+                            gx_a * stack_n[0] + gy_a * stack_n[1] + gz_a * stack_n[2];
+                        be.flux_vec[static_cast<size_t>(a)] -= inv_tb * w_det_j * gn;
+                        for (int b = 0; b < 6; ++b) {
+                            const double dot =
+                                gx_a * dshape(b, 0) + gy_a * dshape(b, 1) + gz_a * dshape(b, 2);
+                            be.k_unit[static_cast<size_t>(a * 6 + b)] += w_det_j * dot;
+                        }
+                    }
+                }
+            }
         }
 
         session->sigma_coeff = std::make_unique<ElementConductivityCoefficient>(
@@ -1793,7 +2210,8 @@ bool solve_tunnel_barrier_robin_cpu(
     const FemMeshRuntimeState &mesh_state,
     TunnelBarrierRobinSolution &out,
     std::string &error,
-    int *error_code_out)
+    int *error_code_out,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric)
 {
     out = {};
     error.clear();
@@ -1822,6 +2240,7 @@ bool solve_tunnel_barrier_robin_cpu(
     inputs.linear_max_iters = problem.linear_max_iters;
     inputs.newton_max_iters = problem.newton_max_iters;
     inputs.newton_rel_tol = problem.newton_rel_tol;
+    inputs.volumetric = volumetric;
 
     std::shared_ptr<TunnelBarrierRobinSession> session;
     if (!build_session_from_inputs(inputs, session, error, error_code_out)) {
@@ -1850,7 +2269,8 @@ bool configure_tunnel_transport(
     Context &ctx,
     const fullmag_fem_mtj_tunnel_transport_config_v1 *config,
     std::string &error,
-    int *error_code_out)
+    int *error_code_out,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric)
 {
     error.clear();
     if (error_code_out != nullptr) {
@@ -1900,7 +2320,7 @@ bool configure_tunnel_transport(
     if (!validate_mtj_abi_prefix_v1(
             config->prefix,
             FULLMAG_FEM_MTJ_TUNNEL_TRANSPORT_CONFIG_V1_MIN_SIZE_V1,
-            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            FULLMAG_MTJ_KNOWN_FEATURES_V2,
             "fullmag_fem_mtj_tunnel_transport_config_v1",
             error)) {
         return set_invalid(error, error_code_out, error);
@@ -1912,10 +2332,18 @@ bool configure_tunnel_transport(
     if (!validate_mtj_abi_prefix_v1(
             config->barrier->prefix,
             FULLMAG_MTJ_TUNNEL_BARRIER_DESC_V1_MIN_SIZE_V1,
-            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            FULLMAG_MTJ_KNOWN_FEATURES_V2,
             "fullmag_mtj_tunnel_barrier_desc_v1",
             error)) {
         return set_invalid(error, error_code_out, error);
+    }
+    if (volumetric == nullptr &&
+        ((config->prefix.required_features & FULLMAG_MTJ_FEAT_VOLUMETRIC_BARRIER_2B) != 0u ||
+         (config->barrier->prefix.required_features & FULLMAG_MTJ_FEAT_VOLUMETRIC_BARRIER_2B) != 0u)) {
+        return set_invalid(
+            error,
+            error_code_out,
+            "FULLMAG_MTJ_FEAT_VOLUMETRIC_BARRIER_2B requires non-null volumetric descriptor");
     }
 
     const auto &barrier = *config->barrier;
@@ -1971,6 +2399,7 @@ bool configure_tunnel_transport(
     inputs.linear_max_iters = config->linear_max_iters;
     inputs.newton_max_iters = config->newton_max_iters;
     inputs.newton_rel_tol = config->newton_rel_tol;
+    inputs.volumetric = volumetric;
 
     std::shared_ptr<TunnelBarrierRobinSession> session;
     if (!build_session_from_inputs(inputs, session, error, error_code_out)) {
@@ -2113,9 +2542,14 @@ bool configure_tunnel_transport(
         TunnelBarrierGpuBuildInput build_in{};
         build_in.n_nodes = session->n_nodes;
         build_in.active_dof.resize(session->n_nodes, 0u);
+        build_in.m_validation_dof.resize(session->n_nodes, 0u);
         build_in.is_essential.resize(session->n_nodes, 0u);
         for (uint32_t d = 0u; d < session->n_nodes; ++d) {
             build_in.active_dof[d] = session->active_dof[d] ? 1u : 0u;
+            build_in.m_validation_dof[d] =
+                session->m_validation_dof.empty()
+                    ? build_in.active_dof[d]
+                    : (session->m_validation_dof[d] ? 1u : 0u);
             build_in.is_essential[d] = session->is_essential[d] ? 1u : 0u;
         }
         build_in.minus_term_nodes = session->minus_term_nodes.data();
@@ -2206,6 +2640,24 @@ bool configure_tunnel_transport(
                 gf.dy = dy;
                 gf.dz = dz;
                 build_in.gap_facets.push_back(gf);
+            }
+        }
+        build_in.is_volumetric_2b = session->is_volumetric_2b;
+        build_in.barrier_thickness_m = session->barrier_thickness_m;
+        if (session->is_volumetric_2b) {
+            const size_t nb = session->bar_elems.size();
+            build_in.bar_elem_dofs.reserve(nb * 6u);
+            build_in.bar_elem_facet_idx.reserve(nb);
+            build_in.bar_elem_k_unit.reserve(nb * 36u);
+            build_in.bar_elem_flux_vec.reserve(nb * 6u);
+            for (const auto &be : session->bar_elems) {
+                build_in.bar_elem_dofs.insert(
+                    build_in.bar_elem_dofs.end(), be.dofs.begin(), be.dofs.end());
+                build_in.bar_elem_facet_idx.push_back(be.facet_idx);
+                build_in.bar_elem_k_unit.insert(
+                    build_in.bar_elem_k_unit.end(), be.k_unit.begin(), be.k_unit.end());
+                build_in.bar_elem_flux_vec.insert(
+                    build_in.bar_elem_flux_vec.end(), be.flux_vec.begin(), be.flux_vec.end());
             }
         }
         build_in.stt = tt.interface_stt_enabled ? &tt.stt : nullptr;
@@ -3193,7 +3645,8 @@ bool solve_tunnel_barrier_robin_cpu(
     const FemMeshRuntimeState &,
     TunnelBarrierRobinSolution &out,
     std::string &error,
-    int *error_code_out)
+    int *error_code_out,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *)
 {
     out = {};
     error = "FEM MTJ broken-H1 Robin solver requires FULLMAG_USE_MFEM_STACK=ON";
@@ -3207,7 +3660,8 @@ bool configure_tunnel_transport(
     Context &,
     const fullmag_fem_mtj_tunnel_transport_config_v1 *config,
     std::string &error,
-    int *error_code_out)
+    int *error_code_out,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *)
 {
     if (config == nullptr) {
         return true;

@@ -53,6 +53,8 @@ set(FEM_SOURCES
     cpu/mfem/transport/steady_transport_c_api.cpp
     cpu/mfem/transport/tunnel_barrier_robin_c_api.cpp
     cpu/mfem/transport/tunnel_barrier_robin.cpp
+    cpu/mfem/transport/tier2_spin_transport_c_api.cpp
+    cpu/mfem/transport/tier2_spin_transport.cpp
     cpu/mfem/transport/mtj_circuit_bridge.cpp
     ${FULLMAG_BACKENDS_ROOT}/fdm/core/circuit_network.cpp
     cpu/mfem/workflows/antenna_field_solve/frozen_surface_rt0.cpp
@@ -403,6 +405,7 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/transport/mtj_circuit_gpu_bridge.cu
             gpu/cuda/transport/interface_stt_gpu.cu
             gpu/cuda/transport/tunnel_barrier_robin_gpu.cu
+            gpu/cuda/transport/tier2_spin_transport_gpu.cu
             gpu/cuda/interactions/oersted/oersted_kernels.cu
             gpu/cuda/interactions/oersted/direct_tetra_farfield_kernels.cu
             gpu/cuda/interactions/stt/stt_kernels.cu
@@ -2575,6 +2578,27 @@ target_include_directories(fem_mtj_tunnel_barrier_robin_contract PRIVATE
     ${CMAKE_SOURCE_DIR}/include
 )
 add_test(NAME fem_mtj_tunnel_barrier_robin_contract COMMAND fem_mtj_tunnel_barrier_robin_contract)
+
+add_executable(fem_tier2_spin_transport_contract tests/tier2_spin_transport_contract.cpp)
+target_link_libraries(fem_tier2_spin_transport_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_tier2_spin_transport_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_tier2_spin_transport_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_tier2_spin_transport_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_tier2_spin_transport_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_tier2_spin_transport_contract COMMAND fem_tier2_spin_transport_contract)
 
 add_executable(fem_mtj_interface_stt_contract tests/mtj_interface_stt_contract.cpp)
 target_link_libraries(fem_mtj_interface_stt_contract PRIVATE fullmag_fem)

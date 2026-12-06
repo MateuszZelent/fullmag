@@ -23,6 +23,7 @@ conditions, and numerical solvers, see
 | **Isolated phonons (`elastic_only`)** | Pure-elastic bulk, Lamb, Rayleigh, Love, and Sezawa waves with zero `Ferromagnet` objects (`0` magnets) | `FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU` — `Eigenmodes`, `FrequencyResponse`, `Quasistatic`, and 4 time-domain integrators (`Verlet`, `IMEX-z`, `Generalized-α`, `Central Difference`) | {doc}`isolated-phonons/index` |
 | **Coupled magnon–polarons (`G4`–`G7`)** | YIG Turov–Shavrov gap (`stress_free` vs. `clamped`), $5\,\mathrm{GHz}$ magnon–polaron anticrossing, YIG/GGG HBAR cavity pumping (FDM & FEM `FrequencyResponse`), and Melcher rotational birefringence | `FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU` — `Quasistatic`, `Elastodynamics`, `Eigenmodes`, and `FrequencyResponse` | {doc}`coupled-magnon-polarons/index` |
 | **Advanced v2.1 magnetoelastic physics (`G9`–`G11`)** | Barnett gyromagnetic & Einstein–de Haas conservation (`G9`), Nanson surface-tilt shape rotation & Xu *et al.* chiral SAW (`G10`), and near-incompressible Taylor–Hood `P2/P1` / mixed $u$–$p$ elasticity (`G11`) | `FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU` — `Quasistatic`, `Elastodynamics`, `Eigenmodes` (1D Floquet), and `FrequencyResponse` | {doc}`v21-advanced-physics/index` |
+| **Piezoelectricity, compliant interfaces & finite-strain elasticity (`G12`–`G13`)** | Coupled 2D/3D piezoelectricity, 5-preset 8×8 Stroh SAW & `Ni / YZ-LiNbO3` SAW–FMR (`G12`), FEM Taylor–Hood `P2/P1` spectral (`G13.1`), Schoenberg linear-slip interfaces (`G13.2`), and finite-strain Green–Lagrange SVK / Neo-Hookean elasticity (`G13.3`) | `FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU` — `Quasistatic`, `Elastodynamics`, `Eigenmodes`, and `FrequencyResponse` | {doc}`v22-piezo-nonlinear/index` |
 
 ## Additional validation scripts in the repository
 
@@ -42,4 +43,5 @@ conditions, and numerical solvers, see
 isolated-phonons/index
 coupled-magnon-polarons/index
 v21-advanced-physics/index
+v22-piezo-nonlinear/index
 ```

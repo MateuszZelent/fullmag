@@ -294,6 +294,8 @@ export type ModelScopeSelectionKind =
   | "physics.field-drives"
   | "physics.mechanical-bcs"
   | "physics.acoustic-drives"
+  | "physics.electric-bcs"
+  | "physics.mechanical-interfaces"
   | "physics.scope.global"
   | "physics.scope.cross-object"
   | "physics.scope.unresolved"
@@ -662,6 +664,22 @@ export type SelectionRef =
       kind: "physics.acoustic-drives" | "physics.acoustic-drive";
       nodeId: string;
       type: "acoustic-drive";
+    }
+  | {
+      defaultKind?: string;
+      draft?: boolean;
+      electricBcIndex?: number;
+      kind: "physics.electric-bcs" | "physics.electric-bc";
+      nodeId: string;
+      type: "electric-bc";
+    }
+  | {
+      defaultKind?: string;
+      draft?: boolean;
+      kind: "physics.mechanical-interfaces" | "physics.mechanical-interface";
+      mechanicalInterfaceId?: string;
+      nodeId: string;
+      type: "mechanical-interface";
     }
   | {
       chartId: string;
@@ -1440,6 +1458,24 @@ export function selectionRefEquals(
         left.kind === right.kind &&
         left.nodeId === right.nodeId &&
         left.acousticDriveId === right.acousticDriveId &&
+        left.draft === right.draft &&
+        left.defaultKind === right.defaultKind
+      );
+    case "electric-bc":
+      return (
+        right.type === "electric-bc" &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.electricBcIndex === right.electricBcIndex &&
+        left.draft === right.draft &&
+        left.defaultKind === right.defaultKind
+      );
+    case "mechanical-interface":
+      return (
+        right.type === "mechanical-interface" &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.mechanicalInterfaceId === right.mechanicalInterfaceId &&
         left.draft === right.draft &&
         left.defaultKind === right.defaultKind
       );

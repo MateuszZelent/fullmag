@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 
+import { quantitySymbolParts } from "@/modules/field-map/model/planarQuantitySymbol";
+
 import type { QuantityCatalogResource } from "./apiTypes";
 import {
   classifyQuantityPhysicsGroup,
@@ -311,5 +313,49 @@ describe("quantity catalog visualization selector", () => {
     expect(resolveDefaultQuantityForObjectRole("solid", "elastic_solid", ["m", "pressure"])).toBe(
       "pressure",
     );
+  });
+
+  it("registers Magnetoelastic v2.2 piezoelectric and finite-strain quantities with exact aliases, units, shapes, groups, and symbols", () => {
+    expect(resolveCanonicalQuantityId("phi_e")).toBe("phi_e");
+    expect(resolveCanonicalQuantityId("piezo_phi")).toBe("phi_e");
+    expect(isMechanicalQuantityId("piezo_phi")).toBe(true);
+    expect(classifyQuantityPhysicsGroup("piezo_phi")).toBe("mechanical");
+    expect(isScalarSpatialQuantityId("phi_e")).toBe(true);
+    expect(isScalarSpatialQuantityId("piezo_phi")).toBe(true);
+    expect(quantityUnitForColorbar("piezo_phi")).toBe("V");
+    expect(quantityDisplayName("phi_e")).toContain("φ_e");
+    expect(quantitySymbolParts("piezo_phi")).toEqual({ base: "φ", sub: "e" });
+
+    expect(resolveCanonicalQuantityId("e_field")).toBe("e_field");
+    expect(resolveCanonicalQuantityId("E_field")).toBe("e_field");
+    expect(isMechanicalQuantityId("E_field")).toBe(true);
+    expect(isScalarSpatialQuantityId("e_field")).toBe(false);
+    expect(quantityUnitForColorbar("E_field")).toBe("V/m");
+    expect(quantitySymbolParts("E_field")).toEqual({ base: "E" });
+
+    expect(resolveCanonicalQuantityId("d_field")).toBe("d_field");
+    expect(resolveCanonicalQuantityId("D_field")).toBe("d_field");
+    expect(isMechanicalQuantityId("D_field")).toBe(true);
+    expect(isScalarSpatialQuantityId("d_field")).toBe(false);
+    expect(quantityUnitForColorbar("D_field")).toBe("C/m²");
+    expect(quantitySymbolParts("D_field")).toEqual({ base: "D" });
+
+    expect(resolveCanonicalQuantityId("gl_strain")).toBe("gl_strain");
+    expect(isMechanicalQuantityId("gl_strain")).toBe(true);
+    expect(isScalarSpatialQuantityId("gl_strain")).toBe(false);
+    expect(quantityUnitForColorbar("gl_strain")).toBe("1");
+    expect(quantitySymbolParts("gl_strain")).toEqual({ base: "E", sub: "GL" });
+
+    expect(resolveCanonicalQuantityId("pk2_stress")).toBe("pk2_stress");
+    expect(isMechanicalQuantityId("pk2_stress")).toBe(true);
+    expect(isScalarSpatialQuantityId("pk2_stress")).toBe(false);
+    expect(quantityUnitForColorbar("pk2_stress")).toBe("Pa");
+    expect(quantitySymbolParts("pk2_stress")).toEqual({ base: "S", sub: "PK2" });
+
+    expect(resolveCanonicalQuantityId("pk1_stress")).toBe("pk1_stress");
+    expect(isMechanicalQuantityId("pk1_stress")).toBe(true);
+    expect(isScalarSpatialQuantityId("pk1_stress")).toBe(false);
+    expect(quantityUnitForColorbar("pk1_stress")).toBe("Pa");
+    expect(quantitySymbolParts("pk1_stress")).toEqual({ base: "P", sub: "PK1" });
   });
 });

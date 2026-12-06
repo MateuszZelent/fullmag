@@ -6,6 +6,7 @@
 set(FDM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fdm.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/mtj_abi_v1.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/mtj_tier2_abi_v1.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_cuda_wait_mode.h
 )
 
@@ -35,6 +36,7 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/transport/charge/device_solver.cu
         gpu/cuda/transport/charge/multilayer_tunnel_solver.cu
         gpu/cuda/transport/charge/cudss_solver.cpp
+        gpu/cuda/transport/tier2_multilayer_solver.cu
         gpu/cuda/transport/spin/device_solver.cu
         gpu/cuda/transport/spin/sparse_solver.cu
         gpu/cuda/runtime/context.cu
@@ -497,6 +499,30 @@ if(FULLMAG_ENABLE_CUDA)
     endif()
     add_test(NAME mtj_m12_cuda_runtime_contract COMMAND mtj_m12_cuda_runtime_contract)
     set_tests_properties(mtj_m12_cuda_runtime_contract PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+
+    add_executable(mtj_m3_1d_tier2_cuda_contract
+        tests/mtj_m3_1d_tier2_cuda_contract.cpp
+    )
+    target_include_directories(mtj_m3_1d_tier2_cuda_contract PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(mtj_m3_1d_tier2_cuda_contract PRIVATE
+        fullmag_fdm
+        CUDA::cudart
+    )
+    set_target_properties(mtj_m3_1d_tier2_cuda_contract PROPERTIES
+        BUILD_RPATH "$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(mtj_m3_1d_tier2_cuda_contract PRIVATE
+            -Wall -Wextra -Wpedantic -Werror
+        )
+    endif()
+    add_test(NAME mtj_m3_1d_tier2_cuda_contract COMMAND mtj_m3_1d_tier2_cuda_contract)
+    set_tests_properties(mtj_m3_1d_tier2_cuda_contract PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
     )
 endif()

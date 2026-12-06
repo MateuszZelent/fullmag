@@ -140,6 +140,10 @@ export type ExplorerNodeKind =
   | "physics.mechanical-bc"
   | "physics.acoustic-drives"
   | "physics.acoustic-drive"
+  | "physics.electric-bcs"
+  | "physics.electric-bc"
+  | "physics.mechanical-interfaces"
+  | "physics.mechanical-interface"
   | "physics.module"
   | "physics.structured-current-closure"
   | "physics.structured-current-source-cut"
@@ -465,6 +469,8 @@ export interface ExplorerNode {
   couplingId?: string;
   mechanicalBcIndex?: number;
   acousticDriveId?: string;
+  electricBcIndex?: number;
+  mechanicalInterfaceId?: string;
   currentTransportId?: string;
   physicsModuleId?: string;
   physicsModuleKind?: string;
@@ -621,6 +627,23 @@ export interface ModelTreeAcousticDriveSnapshot {
   badge: string;
 }
 
+export interface ModelTreeElectricBcSnapshot {
+  index: number;
+  kind: string;
+  label: string;
+  objectId?: string;
+  badge: string;
+}
+
+export interface ModelTreeMechanicalInterfaceSnapshot {
+  id: string;
+  kind: string;
+  label: string;
+  objectA: string;
+  objectB: string;
+  badge: string;
+}
+
 export interface ModelTreeSnapshot {
   /** DomainMeta remains available when a derived presentation is loading or degraded. */
   domainMeta?: DomainMetaResource | null;
@@ -633,6 +656,8 @@ export interface ModelTreeSnapshot {
   fieldDrives?: readonly ModelTreeFieldDriveSnapshot[];
   mechanicalBcs?: readonly ModelTreeMechanicalBcSnapshot[];
   acousticDrives?: readonly ModelTreeAcousticDriveSnapshot[];
+  electricBcs?: readonly ModelTreeElectricBcSnapshot[];
+  mechanicalInterfaces?: readonly ModelTreeMechanicalInterfaceSnapshot[];
   crossSections?: ModelTreeCrossSectionSnapshot | null;
   materials?: readonly ModelTreeMaterialSnapshot[];
   mesh?: ModelTreeMeshSnapshot | null;

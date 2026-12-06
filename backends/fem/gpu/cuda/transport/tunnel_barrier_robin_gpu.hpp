@@ -33,6 +33,7 @@ struct TunnelGapFacetInput {
 struct TunnelBarrierGpuBuildInput {
     uint32_t n_nodes = 0u;
     std::vector<uint8_t> active_dof;
+    std::vector<uint8_t> m_validation_dof;
     std::vector<uint8_t> is_essential;
     const uint32_t *minus_term_nodes = nullptr;
     size_t minus_term_node_count = 0u;
@@ -72,6 +73,14 @@ struct TunnelBarrierGpuBuildInput {
     std::vector<uint32_t> lead_elem_idx;
     std::vector<uint8_t> lead_is_top;
     std::vector<TunnelGapFacetInput> gap_facets;
+
+    // Physical-spacer 2B volumetric barrier topology (empty when 2A)
+    bool is_volumetric_2b = false;
+    double barrier_thickness_m = 0.0;
+    std::vector<uint32_t> bar_elem_dofs;
+    std::vector<uint32_t> bar_elem_facet_idx;
+    std::vector<double> bar_elem_k_unit;
+    std::vector<double> bar_elem_flux_vec;
 
     const InterfaceSttRuntimeState *stt = nullptr;
 };

@@ -14,6 +14,7 @@ export {
   buildBaselineMaterialDraft,
   buildCanonicalElasticityModuleIR,
   buildCanonicalMagnetoelasticModuleIR,
+  buildCanonicalPiezoelectricModuleIR,
   buildConstitutiveMergePatch,
   buildUniaxialInteractionPayload,
   type BuiltInReferenceMaterial,
@@ -26,6 +27,8 @@ export {
   resolveMaterialPropertiesFromDraft,
   type UnifiedObjectMaterialDraft,
   validateBornCubicStability,
+  validateDraftFiniteStrainCompatibility,
+  validateDraftPiezoelectricModule,
 } from "./materialShared";
 export {
   buildMaterialHeaderFacts,

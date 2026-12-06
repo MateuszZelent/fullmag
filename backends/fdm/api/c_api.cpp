@@ -1387,6 +1387,9 @@ uint64_t fullmag_fdm_capability_bits_v1(void) {
 #if FULLMAG_HAS_CUDA
     bits |= FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 |
             FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1;
+#if defined(FULLMAG_FDM_CUDSS_ENABLED) && FULLMAG_FDM_CUDSS_ENABLED
+    bits |= FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1;
+#endif
 #endif
     return bits;
 }
@@ -2649,6 +2652,10 @@ int fullmag_fdm_backend_set_multilayer_mtj_transport_v1(
         ctx->last_error = "mtj_transport_v1_must_be_set_before_first_step";
         return FULLMAG_FDM_ERR_INVALID;
     }
+    if (ctx->tier2_transport != nullptr) {
+        ctx->last_error = "cannot combine M1.2 mtj_transport with Tier-2 spin transport";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
     bool abi_error = false;
     if (!context_configure_multilayer_mtj_transport_v1(*ctx, desc, abi_error)) {
         return abi_error ? FULLMAG_FDM_ERR_ABI : FULLMAG_FDM_ERR_INVALID;
@@ -2658,6 +2665,105 @@ int fullmag_fdm_backend_set_multilayer_mtj_transport_v1(
 #else
     (void)handle;
     (void)desc;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_multilayer_tier2_transport_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_tier2_transport_desc_v1 *desc)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+        ctx->last_error = "tier2_transport_v1_requires_prepared_multilayer_v2_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending || ctx->step_count != 0 || ctx->current_time != 0.0) {
+        ctx->last_error = "tier2_transport_v1_must_be_set_before_first_step";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->mtj_transport != nullptr) {
+        ctx->last_error = "cannot combine Tier-2 spin transport with M1.2 mtj_transport";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    bool abi_error = false;
+    if (!context_configure_multilayer_tier2_transport_v1(*ctx, desc, abi_error)) {
+        return abi_error ? FULLMAG_FDM_ERR_ABI : FULLMAG_FDM_ERR_INVALID;
+    }
+    fullmag_fdm_commit_operator_residency(*ctx);
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)desc;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_evaluate_multilayer_tier2_transport_v1(
+    fullmag_fdm_backend *handle,
+    double evaluation_time_s,
+    double *out_potential_v,
+    uint64_t potential_len,
+    double *out_mu_s_xyz,
+    uint64_t mu_s_len,
+    double *out_torque_g_xyz,
+    uint64_t torque_len,
+    fullmag_fdm_tier2_interface_obs_v1 *out_iface_obs,
+    uint64_t iface_obs_len,
+    fullmag_fdm_tier2_telemetry_v1 *out_telemetry)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->accepted_step_pending) {
+        ctx->last_error = "evaluate_multilayer_tier2_transport_v1 requires idle handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    bool abi_error = false;
+    if (!context_evaluate_multilayer_tier2_transport_v1(
+            *ctx, evaluation_time_s,
+            out_potential_v, potential_len,
+            out_mu_s_xyz, mu_s_len,
+            out_torque_g_xyz, torque_len,
+            out_iface_obs, iface_obs_len,
+            out_telemetry, abi_error)) {
+        return abi_error ? FULLMAG_FDM_ERR_ABI : FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle; (void)evaluation_time_s;
+    (void)out_potential_v; (void)potential_len;
+    (void)out_mu_s_xyz; (void)mu_s_len;
+    (void)out_torque_g_xyz; (void)torque_len;
+    (void)out_iface_obs; (void)iface_obs_len;
+    (void)out_telemetry;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_get_multilayer_tier2_telemetry_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_tier2_interface_obs_v1 *out_iface_obs,
+    uint64_t iface_obs_len,
+    fullmag_fdm_tier2_telemetry_v1 *out_telemetry)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->accepted_step_pending) {
+        ctx->last_error = "get_multilayer_tier2_telemetry_v1 requires idle handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    bool abi_error = false;
+    if (!context_get_multilayer_tier2_telemetry_v1(
+            *ctx, out_iface_obs, iface_obs_len, out_telemetry, abi_error)) {
+        return abi_error ? FULLMAG_FDM_ERR_ABI : FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle; (void)out_iface_obs; (void)iface_obs_len; (void)out_telemetry;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
 }
@@ -4122,6 +4228,10 @@ int fullmag_fdm_backend_multilayer_bb(
     auto &ctx = *reinterpret_cast<Context *>(handle);
     if (!ctx.has_multilayer_plan_v2 || ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE || op > 3) {
         ctx.last_error = "resident multilayer BB requires a staged FP64 plan and valid operation";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (context_tier2_has_torque(ctx)) {
+        ctx.last_error = "mtj_relaxation_nonconservative_stt_forbidden";
         return FULLMAG_FDM_ERR_INVALID;
     }
     if (op == 0 && !refresh_multilayer_transaction_observables(ctx, true))

@@ -122,6 +122,10 @@ export const RIBBON_PHYSICS_CREATE_MECHANICAL_BC_COMMAND =
   "ribbon.physics.create-mechanical-bc";
 export const RIBBON_PHYSICS_CREATE_ACOUSTIC_DRIVE_COMMAND =
   "ribbon.physics.create-acoustic-drive";
+export const RIBBON_PHYSICS_CREATE_ELECTRIC_BC_COMMAND =
+  "ribbon.physics.create-electric-bc";
+export const RIBBON_PHYSICS_CREATE_MECHANICAL_INTERFACE_COMMAND =
+  "ribbon.physics.create-mechanical-interface";
 export const RIBBON_CROSS_SECTION_BEGIN_DRAFT_COMMAND =
   "ribbon.cross-section.begin-draft";
 export const RIBBON_GEOMETRY_MOVE_SELECTED_COMMAND = "geometry.move-selected";
@@ -703,6 +707,30 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
       ? null
       : "Selection controller is not available.",
     run: createAcousticDriveFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_ELECTRIC_BC_COMMAND,
+    title: "Create Electric Boundary Condition",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createElectricBcFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_MECHANICAL_INTERFACE_COMMAND,
+    title: "Create Mechanical Interface",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createMechanicalInterfaceFromCommand,
   },
   {
     id: RIBBON_PHYSICS_CREATE_MASK_ANTENNA_COMMAND,
@@ -1927,6 +1955,74 @@ function createAcousticDriveFromCommand(context: CommandContext): CommandResult 
         kind: "physics.acoustic-drive",
         nodeId,
         type: "acoustic-drive",
+      },
+    },
+    context.source,
+  );
+  return { status: "completed" };
+}
+
+function createElectricBcFromCommand(context: CommandContext): CommandResult {
+  if (!context.selection) {
+    return {
+      message: "Selection controller is not available.",
+      status: "failed",
+    };
+  }
+  const inputRec = asRecord(context.input);
+  const defaultKind =
+    typeof inputRec?.kind === "string" && inputRec.kind.trim().length > 0
+      ? inputRec.kind.trim()
+      : undefined;
+  const current = context.selection.get() as Selection | null;
+  const objectId = current?.objectId ?? null;
+  const nodeId = defaultKind
+    ? `model:physics:electric-bcs:draft:${defaultKind}`
+    : "model:physics:electric-bcs:draft";
+  context.selection.set(
+    {
+      kind: "physics.electric-bc",
+      label: "New electric BC",
+      nodeId,
+      objectId,
+      ref: {
+        ...(defaultKind ? { defaultKind } : {}),
+        draft: true,
+        kind: "physics.electric-bc",
+        nodeId,
+        type: "electric-bc",
+      },
+    },
+    context.source,
+  );
+  return { status: "completed" };
+}
+
+function createMechanicalInterfaceFromCommand(context: CommandContext): CommandResult {
+  if (!context.selection) {
+    return {
+      message: "Selection controller is not available.",
+      status: "failed",
+    };
+  }
+  const inputRec = asRecord(context.input);
+  const defaultKind =
+    typeof inputRec?.kind === "string" && inputRec.kind.trim().length > 0
+      ? inputRec.kind.trim()
+      : "schoenberg_linear_slip";
+  const nodeId = `model:physics:mechanical-interfaces:draft:${defaultKind}`;
+  context.selection.set(
+    {
+      kind: "physics.mechanical-interface",
+      label: "New Schoenberg interface",
+      nodeId,
+      objectId: null,
+      ref: {
+        defaultKind,
+        draft: true,
+        kind: "physics.mechanical-interface",
+        nodeId,
+        type: "mechanical-interface",
       },
     },
     context.source,

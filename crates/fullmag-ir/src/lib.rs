@@ -1665,6 +1665,11 @@ impl ProblemIR {
                         .iter()
                         .map(|magnet| magnet.name.as_str())
                         .collect();
+                    let transport_object_names: BTreeSet<&str> = self
+                        .spin_transport_modules
+                        .iter()
+                        .flat_map(|m| m.domain.iter().map(|r| r.object_id.as_str()))
+                        .collect();
                     for magnet in &self.magnets {
                         if default_cell.is_none() && !per_magnet.contains_key(&magnet.name) {
                             errors.push(format!(
@@ -1674,7 +1679,9 @@ impl ProblemIR {
                         }
                     }
                     for override_name in per_magnet.keys() {
-                        if !magnet_names.contains(override_name.as_str()) {
+                        if !magnet_names.contains(override_name.as_str())
+                            && !transport_object_names.contains(override_name.as_str())
+                        {
                             errors.push(format!(
                                 "fdm.per_magnet contains override for unknown magnet '{}'",
                                 override_name
