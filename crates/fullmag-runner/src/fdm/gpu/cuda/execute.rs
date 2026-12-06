@@ -2007,6 +2007,9 @@ fn execute_cuda_fdm_impl(
         provenance.energy_minimizer_realization =
             cuda_fdm_direct_minimizer_realization(direct_minimizer.control.algorithm)
                 .map(str::to_string);
+    } else if plan.relaxation.is_some() {
+        provenance.energy_minimizer_realization =
+            Some(crate::relaxation::NATIVE_LLG_TIME_INTEGRATOR_REALIZATION.to_string());
     }
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)

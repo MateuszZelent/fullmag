@@ -1057,6 +1057,12 @@ pub(crate) const SINGLE_LAYER_BB_OP_TRIAL: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER_B
 #[cfg(feature = "cuda")]
 pub(crate) const SINGLE_LAYER_BB_OP_RESTORE: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER_BB_OP_RESTORE;
 #[cfg(feature = "cuda")]
+pub(crate) const SINGLE_LAYER_BB_OP_NCG_RESET: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_RESET;
+#[cfg(feature = "cuda")]
+pub(crate) const SINGLE_LAYER_BB_OP_NCG_TRIAL: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_TRIAL;
+#[cfg(feature = "cuda")]
+pub(crate) const SINGLE_LAYER_BB_OP_NCG_UPDATE: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE;
+#[cfg(feature = "cuda")]
 pub(crate) const SINGLE_LAYER_BB_SCALAR_COUNT: usize =
     ffi::FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR_COUNT_V1 as usize;
 

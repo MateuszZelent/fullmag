@@ -11,7 +11,7 @@ constexpr int kThreads = 256;
 // monopolize the device for the CPU oracle's 20,000-iteration ceiling.
 // A limit hit is an explicit failure, never acceptance or a CPU fallback.
 constexpr int kMaximumIterations = 2048;
-constexpr double kInternalRelativeTolerance = 1e-10;
+constexpr double kInternalRelativeTolerance = 1e-11;
 constexpr double kCertificateRelativeTolerance = 1e-8;
 
 __device__ double *component(FemGpuComponentField f, int c)

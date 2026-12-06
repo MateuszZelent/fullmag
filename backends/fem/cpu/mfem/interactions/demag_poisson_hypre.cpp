@@ -337,6 +337,7 @@ bool solve_demag_poisson_hypre(
                 }
                 pcg->SetMaxIter(static_cast<int>(ctx.demag.solver.max_iterations));
                 pcg->SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
+                HYPRE_PCGSetTwoNorm(static_cast<HYPRE_Solver>(*pcg), 1);
                 pcg->SetOperator(*staged_A);
                 pcg->SetPreconditioner(*staged_preconditioner);
                 break;
@@ -442,62 +443,10 @@ bool solve_demag_poisson_hypre(
 
     trace_hypre_error("input vector staging");
     const auto solver_apply_wall_start = FemSteadyClock::now();
-    try {
-        solver->Mult(b_par, x_par);
-        trace_hypre_error("solver Mult");
-    } catch (const std::exception &ex) {
-        ctx.poisson_demag.last_solver_apply_wall_time_ns =
-            elapsed_ns(solver_apply_wall_start);
-        const bool restored = rollback_rejected_candidate();
-        error = std::string("Hypre Poisson solver apply failed: ") + ex.what();
-        if (!restored) {
-            error += "; accepted solution rollback failed";
-        }
-        return false;
-    } catch (...) {
-        ctx.poisson_demag.last_solver_apply_wall_time_ns =
-            elapsed_ns(solver_apply_wall_start);
-        const bool restored = rollback_rejected_candidate();
-        error = "Hypre Poisson solver apply failed with an unknown error";
-        if (!restored) {
-            error += "; accepted solution rollback failed";
-        }
-        return false;
-    }
-    ctx.poisson_demag.last_solver_apply_wall_time_ns = elapsed_ns(solver_apply_wall_start);
-
     mfem::real_t final_residual = 0.0;
     int iterations = 0;
     bool solver_reported_converged = false;
     const char *solver_kind = "cpu_poisson_hypre/unknown";
-    switch (ctx.demag.solver.solver) {
-    case FULLMAG_FEM_LINEAR_SOLVER_CG: {
-        auto *pcg = static_cast<mfem::HyprePCG *>(ctx.poisson_demag.cached_hypre_solver);
-        pcg->GetNumIterations(iterations);
-        pcg->GetFinalResidualNorm(final_residual);
-        HYPRE_Int converged = 0;
-        HYPRE_PCGGetConverged(static_cast<HYPRE_Solver>(*pcg), &converged);
-        solver_reported_converged = converged != 0;
-        solver_kind = "cpu_poisson_hypre/cg";
-        break;
-    }
-    case FULLMAG_FEM_LINEAR_SOLVER_GMRES: {
-        auto *gmres = static_cast<mfem::HypreGMRES *>(ctx.poisson_demag.cached_hypre_solver);
-        gmres->GetNumIterations(iterations);
-        gmres->GetFinalResidualNorm(final_residual);
-        HYPRE_Int converged = 0;
-        HYPRE_GMRESGetConverged(static_cast<HYPRE_Solver>(*gmres), &converged);
-        solver_reported_converged = converged != 0;
-        solver_kind = "cpu_poisson_hypre/gmres";
-        break;
-    }
-    default:
-        iterations = 0;
-        final_residual = 0.0;
-        break;
-    }
-    trace_hypre_error("solver result getters");
-    ctx.poisson_demag.last_iterations = iterations;
     const double rhs_norm = b_par.Norml2();
     trace_hypre_error("RHS norm");
     bool residual_independently_certified = false;
@@ -511,29 +460,109 @@ bool solve_demag_poisson_hypre(
         }
         return false;
     }
-    try {
-        active_operator->Mult(x_par, poisson_hypre_workspace->residual);
-        trace_hypre_error("independent operator Mult");
-        poisson_hypre_workspace->residual.Add(-1.0, b_par);
-        absolute_residual = poisson_hypre_workspace->residual.Norml2();
-        trace_hypre_error("independent residual norm");
-    } catch (const std::exception &ex) {
-        error = std::string("Hypre Poisson residual certification failed: ") + ex.what();
-        if (!rollback_rejected_candidate()) {
-            error += "; accepted solution rollback failed";
+
+    constexpr int kMaxResidualReplacementRestarts = 2;
+    const int max_total_iterations = static_cast<int>(ctx.demag.solver.max_iterations);
+    for (int attempt = 0; attempt <= kMaxResidualReplacementRestarts; ++attempt) {
+        try {
+            solver->Mult(b_par, x_par);
+            trace_hypre_error("solver Mult");
+        } catch (const std::exception &ex) {
+            ctx.poisson_demag.last_solver_apply_wall_time_ns =
+                elapsed_ns(solver_apply_wall_start);
+            const bool restored = rollback_rejected_candidate();
+            error = std::string("Hypre Poisson solver apply failed: ") + ex.what();
+            if (!restored) {
+                error += "; accepted solution rollback failed";
+            }
+            return false;
+        } catch (...) {
+            ctx.poisson_demag.last_solver_apply_wall_time_ns =
+                elapsed_ns(solver_apply_wall_start);
+            const bool restored = rollback_rejected_candidate();
+            error = "Hypre Poisson solver apply failed with an unknown error";
+            if (!restored) {
+                error += "; accepted solution rollback failed";
+            }
+            return false;
         }
-        return false;
-    } catch (...) {
-        error = "Hypre Poisson residual certification failed with an unknown error";
-        if (!rollback_rejected_candidate()) {
-            error += "; accepted solution rollback failed";
+
+        int attempt_iterations = 0;
+        switch (ctx.demag.solver.solver) {
+        case FULLMAG_FEM_LINEAR_SOLVER_CG: {
+            auto *pcg = static_cast<mfem::HyprePCG *>(ctx.poisson_demag.cached_hypre_solver);
+            pcg->GetNumIterations(attempt_iterations);
+            pcg->GetFinalResidualNorm(final_residual);
+            HYPRE_Int converged = 0;
+            HYPRE_PCGGetConverged(static_cast<HYPRE_Solver>(*pcg), &converged);
+            solver_reported_converged = converged != 0;
+            solver_kind = "cpu_poisson_hypre/cg";
+            break;
         }
-        return false;
+        case FULLMAG_FEM_LINEAR_SOLVER_GMRES: {
+            auto *gmres = static_cast<mfem::HypreGMRES *>(ctx.poisson_demag.cached_hypre_solver);
+            gmres->GetNumIterations(attempt_iterations);
+            gmres->GetFinalResidualNorm(final_residual);
+            HYPRE_Int converged = 0;
+            HYPRE_GMRESGetConverged(static_cast<HYPRE_Solver>(*gmres), &converged);
+            solver_reported_converged = converged != 0;
+            solver_kind = "cpu_poisson_hypre/gmres";
+            break;
+        }
+        default:
+            attempt_iterations = 0;
+            final_residual = 0.0;
+            break;
+        }
+        trace_hypre_error("solver result getters");
+        iterations += attempt_iterations;
+
+        try {
+            active_operator->Mult(x_par, poisson_hypre_workspace->residual);
+            trace_hypre_error("independent operator Mult");
+            poisson_hypre_workspace->residual.Add(-1.0, b_par);
+            absolute_residual = poisson_hypre_workspace->residual.Norml2();
+            trace_hypre_error("independent residual norm");
+        } catch (const std::exception &ex) {
+            ctx.poisson_demag.last_solver_apply_wall_time_ns =
+                elapsed_ns(solver_apply_wall_start);
+            error = std::string("Hypre Poisson residual certification failed: ") + ex.what();
+            if (!rollback_rejected_candidate()) {
+                error += "; accepted solution rollback failed";
+            }
+            return false;
+        } catch (...) {
+            ctx.poisson_demag.last_solver_apply_wall_time_ns =
+                elapsed_ns(solver_apply_wall_start);
+            error = "Hypre Poisson residual certification failed with an unknown error";
+            if (!rollback_rejected_candidate()) {
+                error += "; accepted solution rollback failed";
+            }
+            return false;
+        }
+        final_residual = rhs_norm > 0.0
+            ? static_cast<mfem::real_t>(absolute_residual / rhs_norm)
+            : static_cast<mfem::real_t>(absolute_residual);
+        residual_independently_certified = std::isfinite(absolute_residual);
+
+        // Residual-replacement restart: Hypre PCG stops on its recursive
+        // residual, which can drift from the true Euclidean residual ||Ax-b||/||b||
+        // under tight rtol (<= 1e-12). Restarting from the current x_par resets
+        // the recursive residual to the true residual while staying within the
+        // original iteration budget.
+        const bool needs_restart =
+            attempt < kMaxResidualReplacementRestarts &&
+            solver_reported_converged &&
+            residual_independently_certified &&
+            static_cast<double>(final_residual) > ctx.demag.solver.relative_tolerance &&
+            iterations < max_total_iterations &&
+            attempt_iterations > 0;
+        if (!needs_restart) {
+            break;
+        }
     }
-    final_residual = rhs_norm > 0.0
-        ? static_cast<mfem::real_t>(absolute_residual / rhs_norm)
-        : static_cast<mfem::real_t>(absolute_residual);
-    residual_independently_certified = std::isfinite(absolute_residual);
+    ctx.poisson_demag.last_solver_apply_wall_time_ns = elapsed_ns(solver_apply_wall_start);
+    ctx.poisson_demag.last_iterations = iterations;
     ctx.poisson_demag.last_residual = static_cast<double>(final_residual);
 
     DemagLinearSolveResult result;
