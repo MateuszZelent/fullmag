@@ -849,7 +849,7 @@ class UninitializedRootPrivateRetryTests(unittest.TestCase):
         from bootstrap_docker_toolchain import control_volume_name
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name) / "control"
+        self.root = Path(temporary.name).resolve() / "control"
         self.role = self.root / "private/ledger"
         self.role.mkdir(parents=True)
         self.attempts = self.root / "development/attempts"
@@ -915,19 +915,14 @@ class UninitializedRootPrivateRetryTests(unittest.TestCase):
         }
 
     def transport(self, argv, *, data, **kwargs):
-        import io
-        import traceback
-        from subprocess import CompletedProcess
+        import shlex
+        import subprocess
         self.assertIn("exec", argv)
         self.assertIn("helper", argv)
-        code = argv[-1].replace("Path('/control')", "Path(" + repr(str(self.root)) + ")")
-        output = io.StringIO()
-        try:
-            with patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(data))), patch("sys.stdout", output):
-                exec(compile(code, "<uninitialized-root-retry>", "exec"), {})
-        except Exception:
-            return CompletedProcess(argv, 1, output.getvalue().encode(), traceback.format_exc().encode())
-        return CompletedProcess(argv, 0, output.getvalue().encode(), b"")
+        self.assertIn("/bin/bash", argv)
+        self.assertNotIn("python3", argv)
+        code = argv[argv.index("-c") + 1].replace('root="/control"', "root=" + shlex.quote(str(self.root)))
+        return subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", code, "--", argv[-1]], capture_output=True)
 
     def admit(self):
         from contextlib import ExitStack
@@ -972,6 +967,11 @@ class UninitializedRootPrivateRetryTests(unittest.TestCase):
     def test_refuses_non_empty_or_unexpected_private_ledger_leaf(self):
         (self.role / "ledger").mkdir()
         (self.role / "ledger/HOST_RESOURCE_LEDGER.json").write_text("{}")
+        with self.assertRaisesRegex(BuildControlError, "Previous group ledger record is missing"):
+            self.admit()
+        self.fixture()
+        (self.role / "ledger").mkdir()
+        (self.role / "ledger/.hidden").write_text("x")
         with self.assertRaisesRegex(BuildControlError, "Previous group ledger record is missing"):
             self.admit()
         self.fixture()
