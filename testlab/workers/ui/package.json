@@ -1,0 +1,17 @@
+{
+  "name": "@testlab/worker-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "dependencies": {
+    "@testlab/contracts": "0.1.0",
+    "@testlab/playwright": "0.1.0",
+    "@testlab/worker-common": "0.1.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

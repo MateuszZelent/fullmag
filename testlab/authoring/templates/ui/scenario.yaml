@@ -1,0 +1,20 @@
+schema_version: testlab/v1
+scenario_id: ui-template
+title: Szablon formatu UI
+goal: Neutralny szablon weryfikacji interfejsu uzytkownika przez Playwright.
+mode: ui
+ui_scope: interface_only
+entrypoint: scenario.spec.ts
+target: application-ui
+profile: chromium-headless
+timeout_s: 60
+inputs: []
+steps:
+  - step_id: s1
+    action: Wykonaj akcje w otwartym widoku i potwierdz obserwowany skutek.
+assertions:
+  - assertion_id: a1
+    step_id: s1
+    kind: ui.visible
+    locator: { test_id: observed-result }
+    expected: true

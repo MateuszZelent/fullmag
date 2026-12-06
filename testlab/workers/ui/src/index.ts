@@ -1,0 +1,1093 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import type {
+  AttemptEvidenceRecord,
+  AttemptTelemetrySummary,
+  TelemetrySampleRow,
+  WorkerClaimAssignment,
+} from "@testlab/contracts";
+import {
+  WorkerProtocolClient,
+  WorkerRunnerLoop,
+  type AttemptExecutionContext,
+  type AttemptExecutionResult,
+} from "@testlab/worker-common";
+
+export interface ObservedSolverExecution {
+  readonly targetExecutionId: string | null;
+  readonly status: string;
+  readonly resolvedProfile: string | null;
+  readonly solverDurationMs: number | null;
+  readonly resultSummary: Record<string, unknown> | null;
+  readonly telemetryJsonl: string | null;
+  readonly telemetrySummary: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null;
+}
+
+/**
+ * Stage 2 adapter interface for Playwright UI execution (`scenario.spec.ts`)
+ * and independent solver-evidence observation in `interface_and_solver` scope.
+ */
+export interface UiTargetObserverAdapter {
+  readonly adapterId: string;
+  readApplicationVersion(targetUrl: string): Promise<string | null>;
+  resolveSolverExecutionLink(
+    assignment: WorkerClaimAssignment,
+    sessionId?: string,
+  ): Promise<ObservedSolverExecution>;
+}
+
+export class HttpUiTargetObserverAdapter implements UiTargetObserverAdapter {
+  readonly adapterId = "http-ui-target-observer";
+  private readonly overrideTargetUrl?: string;
+
+  constructor(options: { overrideTargetUrl?: string } = {}) {
+    this.overrideTargetUrl = options.overrideTargetUrl;
+  }
+
+  private resolveTargetUrl(assignment: WorkerClaimAssignment): string {
+    return (
+      this.overrideTargetUrl ??
+      process.env.TESTLAB_UI_TARGET_URL ??
+      assignment.environment.target_url ??
+      "http://target-app.internal:8080"
+    ).replace(/\/+$/, "");
+  }
+
+  async readApplicationVersion(targetUrl: string): Promise<string | null> {
+    const base = targetUrl.replace(/\/+$/, "");
+    // 1. Fullmag Control Room backend health (`/v2/platform/health` is routed straight to Rust API in <5ms,
+    //    avoiding triggering Next.js dev compilation of `/_not-found` on missing `/api/health`).
+    try {
+      const res = await fetch(`${base}/v2/platform/health`, {
+        headers: { Accept: "application/json" },
+      });
+      if (res.ok) {
+        const ct = res.headers.get("content-type") ?? "";
+        if (ct.includes("application/json")) {
+          const body = (await res.json()) as {
+            version?: string;
+            build_version?: string;
+            commit?: string;
+            status?: string;
+          };
+          return (
+            body.build_version ??
+            body.version ??
+            body.commit ??
+            (body.status ? `fullmag:${body.status}` : "fullmag-control-room")
+          );
+        }
+      }
+    } catch {
+      // Fall through to neutral TestLab target app check.
+    }
+    // 2. Neutral TestLab target app (`/api/health`)
+    try {
+      const res = await fetch(`${base}/api/health`, {
+        headers: { Accept: "application/json" },
+      });
+      if (res.ok) {
+        const ct = res.headers.get("content-type") ?? "";
+        if (ct.includes("application/json")) {
+          const body = (await res.json()) as { version?: string; software_version?: string };
+          if (body.software_version || body.version) {
+            return body.software_version ?? body.version ?? null;
+          }
+        }
+      }
+    } catch {
+      // Fallback: check frontend root responsiveness.
+    }
+    try {
+      const res = await fetch(`${base}/`, { redirect: "manual" });
+      if (res.status >= 200 && res.status < 400) {
+        return "ui-target-online";
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  async resolveSolverExecutionLink(
+    assignment: WorkerClaimAssignment,
+    sessionId?: string,
+  ): Promise<ObservedSolverExecution> {
+    const baseUrl = this.resolveTargetUrl(assignment);
+    const sid = sessionId ?? assignment.attempt_id;
+    const deadline = Date.now() + Math.min(15_000, assignment.timeout_s * 500);
+    const url = `${baseUrl}/api/testlab/executions/latest?session=${encodeURIComponent(sid)}`;
+
+    let lastSeen: Record<string, unknown> | null = null;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(url, { headers: { Accept: "application/json" } });
+        if (res.ok) {
+          const body = (await res.json()) as { execution?: Record<string, unknown> | null };
+          if (body.execution && typeof body.execution.target_execution_id === "string") {
+            lastSeen = body.execution;
+            const status = String(body.execution.status ?? "");
+            if (status === "completed" || status === "failed") {
+              break;
+            }
+          } else {
+            // No execution registered for this browser session; stop quickly after brief grace period.
+            break;
+          }
+        }
+      } catch {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+
+    if (!lastSeen || typeof lastSeen.target_execution_id !== "string") {
+      return {
+        targetExecutionId: null,
+        status: "not_found",
+        resolvedProfile: null,
+        solverDurationMs: null,
+        resultSummary: null,
+        telemetryJsonl: null,
+        telemetrySummary: null,
+      };
+    }
+
+    const targetExecutionId = lastSeen.target_execution_id;
+    const rawTelemetryRows = Array.isArray(lastSeen.telemetry_rows)
+      ? (lastSeen.telemetry_rows as Array<Record<string, unknown>>)
+      : [];
+    let telemetryJsonl: string | null = null;
+    let telemetrySha: string | null = null;
+    if (rawTelemetryRows.length > 0) {
+      const boundRows: TelemetrySampleRow[] = rawTelemetryRows.map((row) => ({
+        attempt_id: assignment.attempt_id,
+        target_execution_id: targetExecutionId,
+        t_ms: Number(row.t_ms ?? 0),
+        metric: String(row.metric ?? "unknown"),
+        scope: (row.scope as TelemetrySampleRow["scope"]) ?? "process",
+        value: typeof row.value === "number" ? row.value : null,
+        unit: String(row.unit ?? ""),
+        ...(typeof row.device_id === "string" ? { device_id: row.device_id } : {}),
+        ...(typeof row.unavailable_reason === "string"
+          ? { unavailable_reason: row.unavailable_reason }
+          : {}),
+      }));
+      telemetryJsonl = `${boundRows.map((r) => JSON.stringify(r)).join("\n")}\n`;
+      telemetrySha = createHash("sha256").update(telemetryJsonl, "utf8").digest("hex");
+    }
+
+    const rawSummary =
+      lastSeen.telemetry_summary && typeof lastSeen.telemetry_summary === "object"
+        ? (lastSeen.telemetry_summary as Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at">)
+        : null;
+
+    const telemetrySummary: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null =
+      rawSummary
+        ? {
+            ...rawSummary,
+            target_execution_id: targetExecutionId,
+            telemetry_jsonl_path: telemetryJsonl ? "telemetry.jsonl" : rawSummary.telemetry_jsonl_path,
+            telemetry_jsonl_sha256: telemetrySha ?? rawSummary.telemetry_jsonl_sha256,
+          }
+        : null;
+
+    return {
+      targetExecutionId,
+      status: String(lastSeen.status ?? "unknown"),
+      resolvedProfile:
+        typeof lastSeen.resolved_profile === "string" ? lastSeen.resolved_profile : null,
+      solverDurationMs:
+        typeof lastSeen.solver_duration_ms === "number" ? lastSeen.solver_duration_ms : null,
+      resultSummary:
+        lastSeen.result_summary && typeof lastSeen.result_summary === "object"
+          ? (lastSeen.result_summary as Record<string, unknown>)
+          : null,
+      telemetryJsonl,
+      telemetrySummary,
+    };
+  }
+}
+
+function findWorkspaceNodeModules(): string {
+  let cursor = path.dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 8; i += 1) {
+    const candidate = path.join(cursor, "node_modules");
+    if (existsSync(path.join(candidate, "@playwright", "test"))) {
+      return candidate;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  throw new Error("Unable to locate node_modules containing @playwright/test.");
+}
+
+function walkFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const results: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      results.push(...walkFiles(full));
+    } else if (st.isFile()) {
+      results.push(full);
+    }
+  }
+  return results.sort();
+}
+
+function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (!pid) return;
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Already terminated.
+    }
+  }
+}
+
+interface LoopbackTargetProxy {
+  readonly baseUrl: string;
+  readonly close: () => Promise<void>;
+}
+
+async function startLoopbackTargetProxy(upstreamUrl: string): Promise<LoopbackTargetProxy | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(upstreamUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" || parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") {
+    return null;
+  }
+  const upstreamHost = parsed.hostname;
+  const upstreamPort = Number(parsed.port || "80");
+
+  const sockets = new Set<net.Socket>();
+  const server = http.createServer((req, res) => {
+    const addr = server.address();
+    const localPort = addr && typeof addr === "object" ? addr.port : 80;
+    const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    headers.host = `127.0.0.1:${localPort}`;
+    const proxyReq = http.request(
+      {
+        hostname: upstreamHost,
+        port: upstreamPort,
+        method: req.method,
+        path: req.url,
+        headers,
+      },
+      (proxyRes) => {
+        res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+        proxyRes.pipe(res);
+      },
+    );
+    proxyReq.on("error", (err) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "text/plain" });
+      }
+      res.end(`Loopback proxy error: ${err.message}`);
+    });
+    req.pipe(proxyReq);
+  });
+
+  server.on("connection", (sock) => {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+  });
+
+  server.on("upgrade", (req, clientSocket, head) => {
+    const addr = server.address();
+    const localPort = addr && typeof addr === "object" ? addr.port : 80;
+    const upstreamSocket = net.connect(upstreamPort, upstreamHost, () => {
+      const headerLines: string[] = [`${req.method ?? "GET"} ${req.url ?? "/"} HTTP/1.1`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const key = req.rawHeaders[i]!;
+        const val = req.rawHeaders[i + 1] ?? "";
+        if (key.toLowerCase() === "host") {
+          headerLines.push(`Host: 127.0.0.1:${localPort}`);
+        } else {
+          headerLines.push(`${key}: ${val}`);
+        }
+      }
+      upstreamSocket.write(`${headerLines.join("\r\n")}\r\n\r\n`);
+      if (head && head.length > 0) upstreamSocket.write(head);
+      upstreamSocket.pipe(clientSocket);
+      clientSocket.pipe(upstreamSocket);
+    });
+    sockets.add(upstreamSocket);
+    upstreamSocket.on("close", () => sockets.delete(upstreamSocket));
+    upstreamSocket.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upstreamSocket.destroy());
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const localPort = addr && typeof addr === "object" ? addr.port : 0;
+  return {
+    baseUrl: `http://127.0.0.1:${localPort}`,
+    close: async () => {
+      for (const s of sockets) {
+        try {
+          s.destroy();
+        } catch {}
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+export interface PlaywrightUiExecutorOptions {
+  readonly observer?: UiTargetObserverAdapter;
+  readonly overrideTargetUrl?: string;
+}
+
+export class PlaywrightUiExecutor {
+  private readonly observer: UiTargetObserverAdapter;
+  private readonly overrideTargetUrl?: string;
+
+  constructor(options: PlaywrightUiExecutorOptions = {}) {
+    this.observer =
+      options.observer ??
+      new HttpUiTargetObserverAdapter({ overrideTargetUrl: options.overrideTargetUrl });
+    this.overrideTargetUrl = options.overrideTargetUrl;
+  }
+
+  async executeAttempt(ctx: AttemptExecutionContext): Promise<AttemptExecutionResult> {
+    const { assignment } = ctx;
+    const specPath = path.join(ctx.packageDir, "scenario.spec.ts");
+    if (!existsSync(specPath)) {
+      await ctx.updateStage("checkout_build", "skipped", {
+        summary: "Pominięto — brak pliku scenario.spec.ts w pakiecie.",
+      });
+      await ctx.updateStage("readiness", "skipped", {
+        summary: "Pominięto — brak pliku wykonawczego.",
+      });
+      await ctx.updateStage("execution", "failed", {
+        summary: "Pakiet wersji nie zawiera pliku scenario.spec.ts (szkic nieopublikowany).",
+      });
+      ctx.appendLog(
+        "execution",
+        "BŁĄD: Pakiet scenariusza UI nie zawiera pliku scenario.spec.ts. Użyj `testlab publish` lub dołącz plik wykonawczy przed uruchomieniem.",
+        "stderr",
+      );
+      await ctx.flushLogs();
+      await ctx.emitEvent({
+        level: "error",
+        event_type: "ui.missing_entrypoint",
+        message: "Pakiet scenariusza UI nie zawiera pliku scenario.spec.ts.",
+      });
+      return {
+        status: "failed",
+        verdict: "incomplete",
+        verifyArtifacts: true,
+        message: "Brak pliku scenario.spec.ts w pakiecie wersji.",
+      };
+    }
+
+    // ── Stage 1: Target checkout build / container provisioning ──
+    let targetUrl = (
+      this.overrideTargetUrl ??
+      process.env.TESTLAB_UI_TARGET_URL ??
+      assignment.environment.target_url ??
+      "http://target-app.internal:8080"
+    ).replace(/\/+$/, "");
+    let resolvedCommitSha: string | null = null;
+    let provisionedLabel: string | null = null;
+    let provisionedCheckoutId: string | null = null;
+    let ephemeralBackendContainer: string | null = null;
+    let ephemeralDir: string | null = null;
+    let ephemeralResultsDir: string | null = null;
+    let ephemeralTempDir: string | null = null;
+    let attachedNetwork: string | null = null;
+    let attachedContainer: string | null = null;
+
+    const cleanupEphemeralIfAllocated = async (): Promise<void> => {
+      if (!provisionedCheckoutId || (!ephemeralDir && !attachedNetwork)) return;
+      const targetDir = ephemeralDir;
+      const targetContainer = ephemeralBackendContainer;
+      const targetNetwork = attachedNetwork;
+      const targetRunnerContainer = attachedContainer;
+      ephemeralDir = null;
+      attachedNetwork = null;
+      try {
+        await ctx.cleanupFullmagEphemeralDir({
+          checkoutId: provisionedCheckoutId,
+          backendContainer: targetContainer,
+          ephemeralDir: targetDir,
+          attachedNetwork: targetNetwork,
+          attachedContainer: targetRunnerContainer,
+          stageKey: "execution",
+        });
+      } catch (cleanupErr) {
+        const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        ctx.appendLog(
+          "execution",
+          `[CLEANUP] Ostrzeżenie: niepełne sprzątanie (${targetDir ?? "brak katalogu"}, sieć ${targetNetwork ?? "brak"}): ${msg}`,
+          "stderr",
+        );
+      }
+      await ctx.flushLogs();
+    };
+
+    const wantsFullmagProvision =
+      Boolean(assignment.target_checkout) ||
+      assignment.environment.capabilities.includes("fullmag-checkout-provision");
+
+    if (wantsFullmagProvision && !this.overrideTargetUrl) {
+      const checkoutId = assignment.target_checkout || "master";
+      const provMode =
+        assignment.provision_mode === "rebuild" ? "rebuild" : "reuse_or_build";
+      await ctx.updateStage("checkout_build", "running", {
+        title: `Budowanie i start kontenera Fullmag (${checkoutId})`,
+        summary: `Przygotowywanie grupy Docker Compose dla checkoutu '${checkoutId}'...`,
+      });
+      try {
+        const provisioned = await ctx.provisionFullmagCheckout({
+          checkoutId,
+          mode: provMode,
+          stageKey: "checkout_build",
+        });
+        targetUrl = provisioned.targetUrl.replace(/\/+$/, "");
+        resolvedCommitSha = provisioned.commitSha || null;
+        provisionedCheckoutId = provisioned.checkoutId;
+        ephemeralBackendContainer = provisioned.backendContainer;
+        ephemeralDir = provisioned.ephemeralDir;
+        ephemeralResultsDir = provisioned.resultsDir;
+        ephemeralTempDir = provisioned.tempDir;
+        attachedNetwork = provisioned.attachedNetwork;
+        attachedContainer = provisioned.attachedContainer;
+        provisionedLabel = `${provisioned.checkoutId}@${provisioned.commitSha.slice(0, 8)}`;
+        await ctx.updateStage("checkout_build", "completed", {
+          summary: provisioned.reusedRunningGroup
+            ? `Użyto aktywnej grupy ${provisioned.composeProject} (${provisionedLabel})`
+            : `Zbudowano i uruchomiono ${provisioned.composeProject} (${provisionedLabel})`,
+          targetCommit: resolvedCommitSha,
+          targetSoftwareVersion: provisionedLabel,
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        ctx.appendLog("checkout_build", `Niepowodzenie przygotowania kontenera: ${detail}`, "stderr");
+        await ctx.updateStage("checkout_build", "failed", {
+          summary: detail.slice(0, 240),
+        });
+        await ctx.updateStage("readiness", "skipped", {
+          summary: "Pominięto po błędzie budowania kontenera celu.",
+        });
+        await ctx.updateStage("execution", "skipped", {
+          summary: "Pominięto po błędzie budowania kontenera celu.",
+        });
+        await ctx.flushLogs();
+        return {
+          status: "failed",
+          verdict: "infra_error",
+          verifyArtifacts: true,
+          message: `Błąd przygotowania kontenera Fullmag (${checkoutId}): ${detail}`,
+        };
+      }
+    } else {
+      ctx.appendLog(
+        "checkout_build",
+        `Środowisko '${assignment.environment.environment_id}' korzysta z działającego celu: ${targetUrl}`,
+        "system",
+      );
+      await ctx.updateStage("checkout_build", "skipped", {
+        summary: `Cel gotowy pod adresem ${targetUrl} (bez przebudowy checkoutu)`,
+      });
+    }
+
+    // ── Stage 2: Target readiness & healthcheck ──
+    await ctx.updateStage("readiness", "running", {
+      summary: `Sprawdzanie dostępności ${targetUrl}...`,
+    });
+    ctx.appendLog("readiness", `Sprawdzanie gotowości celu HTTP pod adresem ${targetUrl}...`, "system");
+    let appVersion = await this.observer.readApplicationVersion(targetUrl);
+    if (!appVersion && provisionedLabel) {
+      // Allow a brief warmup window when Fullmag frontend/backend just came up.
+      for (let attempt = 0; attempt < 15 && !appVersion && !ctx.signal.aborted; attempt += 1) {
+        await new Promise((r) => setTimeout(r, 1000));
+        appVersion = await this.observer.readApplicationVersion(targetUrl);
+      }
+    }
+    const effectiveSoftwareVersion = provisionedLabel
+      ? `${provisionedLabel}${appVersion && !appVersion.startsWith("ui-target") ? ` (${appVersion})` : ""}`
+      : appVersion;
+
+    if (!effectiveSoftwareVersion) {
+      ctx.appendLog(
+        "readiness",
+        `Cel pod adresem ${targetUrl} nie odpowiedział poprawnie na healthcheck.`,
+        "stderr",
+      );
+      await ctx.updateStage("readiness", "failed", {
+        summary: `Cel ${targetUrl} jest nieosiągalny`,
+      });
+      await ctx.updateStage("execution", "skipped", {
+        summary: "Pominięto — cel UI nie przeszedł healthchecku.",
+      });
+      await cleanupEphemeralIfAllocated();
+      await ctx.flushLogs();
+      return {
+        status: "failed",
+        verdict: "infra_error",
+        verifyArtifacts: true,
+        message: `Cel UI pod adresem ${targetUrl} jest nieosiągalny.`,
+      };
+    }
+
+    ctx.appendLog(
+      "readiness",
+      `Cel gotowy: ${targetUrl} · wykryta wersja oprogramowania: ${effectiveSoftwareVersion}`,
+      "system",
+    );
+    await ctx.updateStage("readiness", "completed", {
+      summary: `Gotowy (${effectiveSoftwareVersion})`,
+      targetCommit: resolvedCommitSha,
+      targetSoftwareVersion: effectiveSoftwareVersion,
+    });
+
+    // ── Stage 3: Playwright Chromium Execution with live logs & CDP screencast ──
+    await ctx.updateStage("execution", "running", {
+      summary: `Uruchamianie Playwright Chromium przeciwko ${targetUrl}...`,
+    });
+    const nodeModulesDir = findWorkspaceNodeModules();
+    const playwrightCli = path.join(nodeModulesDir, "@playwright", "test", "cli.js");
+
+    // Link immutable node_modules inside attempt workDir so `@testlab/playwright` resolves naturally.
+    const localModulesLink = path.join(ctx.workDir, "node_modules");
+    if (!existsSync(localModulesLink)) {
+      symlinkSync(nodeModulesDir, localModulesLink, "dir");
+    }
+
+    const manifestJsonPath = path.join(ctx.workDir, "manifest.pinned.json");
+    const observerLogPath = path.join(ctx.workDir, "observer_log.jsonl");
+    const liveActionLogPath = path.join(ctx.workDir, "live-actions.jsonl");
+    const liveFramePath = path.join(ctx.workDir, "live-frame.jpg");
+    const liveReporterPath = path.join(ctx.workDir, "_testlab_live_reporter.mjs");
+    const pwOutputDir = path.join(ctx.workDir, "pw-results");
+    const pwReportPath = path.join(ctx.workDir, "pw-report.json");
+    const pwConfigPath = path.join(ctx.workDir, "playwright.config.mjs");
+
+    writeFileSync(manifestJsonPath, JSON.stringify(assignment.manifest, null, 2), "utf8");
+    writeFileSync(observerLogPath, "", "utf8");
+    writeFileSync(liveActionLogPath, "", "utf8");
+
+    const liveReporterSource = `
+import { appendFileSync } from "node:fs";
+const outPath = ${JSON.stringify(liveActionLogPath)};
+function emit(action, stream = "step", step = null) {
+  try {
+    appendFileSync(outPath, JSON.stringify({ step, action, stream, ts: new Date().toISOString() }) + "\\n", "utf8");
+  } catch {}
+}
+export default class TestLabLiveReporter {
+  onTestBegin(test) {
+    emit("▶ Start testu Playwright: " + test.title, "system");
+  }
+  onStepBegin(_test, _result, step) {
+    if (
+      (step.category === "test.step" || step.category === "pw:api") &&
+      !step.title.startsWith("cdpSession.") &&
+      !step.title.includes("first().evaluate")
+    ) {
+      emit("  → [" + step.category + "] " + step.title, "step", step.title);
+    }
+  }
+  onStepEnd(_test, _result, step) {
+    if (step.error) {
+      emit("  ✗ Błąd kroku [" + step.title + "]: " + (step.error.message || "").split("\\n")[0], "stderr", step.title);
+    } else if (step.category === "test.step") {
+      emit("  ✓ Zakończono krok " + step.title + " (" + step.duration + " ms)", "step", step.title);
+    }
+  }
+  onTestEnd(test, result) {
+    emit(
+      (result.status === "passed" ? "✓" : "✗") + " Test " + test.title + " zakończony statusem: " + result.status + " (" + result.duration + " ms)",
+      result.status === "passed" ? "system" : "stderr"
+    );
+  }
+}
+`.trimStart();
+    writeFileSync(liveReporterPath, liveReporterSource, "utf8");
+
+    // Start local 127.0.0.1 loopback HTTP+WS proxy when target is a Docker bridge IP so Next.js
+    // `allowedDevOrigins` and Chromium Secure Context (`crypto.subtle`, WebGL, HMR, WS) work natively.
+    const loopbackProxy = await startLoopbackTargetProxy(targetUrl);
+    const browserBaseUrl = loopbackProxy ? loopbackProxy.baseUrl : targetUrl;
+    if (loopbackProxy) {
+      ctx.appendLog(
+        "execution",
+        `Uruchomiono lokalny proxy loopback ${browserBaseUrl} → ${targetUrl} (Next.js allowedDevOrigins + Chromium Secure Context).`,
+        "system",
+      );
+    }
+
+    const configSource = `
+export default {
+  testDir: ${JSON.stringify(ctx.packageDir)},
+  testMatch: ["scenario.spec.ts"],
+  retries: 0,
+  workers: 1,
+  timeout: ${Math.max(5000, assignment.timeout_s * 1000)},
+  outputDir: ${JSON.stringify(pwOutputDir)},
+  reporter: [
+    ["json", { outputFile: ${JSON.stringify(pwReportPath)} }],
+    [${JSON.stringify(liveReporterPath)}],
+    ["list"]
+  ],
+  use: {
+    baseURL: ${JSON.stringify(browserBaseUrl)},
+    headless: true,
+    trace: "on",
+    screenshot: "only-on-failure",
+    viewport: { width: 1920, height: 1080 }
+  },
+  projects: [
+    {
+      name: "chromium",
+      use: { browserName: "chromium" }
+    }
+  ]
+};
+`.trimStart();
+    writeFileSync(pwConfigPath, configSource, "utf8");
+
+    const sessionId = assignment.attempt_id;
+    ctx.appendLog(
+      "execution",
+      `Uruchamianie Playwright Chromium (test=${assignment.scenario_id}, baseURL=${targetUrl}, zakres=${assignment.ui_scope})...`,
+      "system",
+    );
+    await ctx.emitEvent({
+      event_type: "ui.playwright_started",
+      message: `Uruchomiono Playwright Chromium dla ${assignment.version_id} przeciwko ${targetUrl} (zakres=${assignment.ui_scope}).`,
+      payload: {
+        target_url: targetUrl,
+        ui_scope: assignment.ui_scope,
+        session_id: sessionId,
+        target_software_version: effectiveSoftwareVersion,
+      },
+    });
+
+    // Stripped environment: never expose TESTLAB_WORKER_TOKEN or portal credentials to spec code.
+    const childEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      HOME: ctx.workDir,
+      TMPDIR: ctx.workDir,
+      NODE_PATH: nodeModulesDir,
+      PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? "/ms-playwright",
+      TESTLAB_MANIFEST_JSON_PATH: manifestJsonPath,
+      TESTLAB_OBSERVER_LOG_PATH: observerLogPath,
+      TESTLAB_LIVE_FRAME_PATH: liveFramePath,
+      TESTLAB_LIVE_ACTION_LOG_PATH: liveActionLogPath,
+      TESTLAB_BROWSER_SESSION_ID: sessionId,
+      TESTLAB_ATTEMPT_ID: assignment.attempt_id,
+      TESTLAB_TARGET_OBSERVER_URL: targetUrl,
+      TESTLAB_ASSERTION_TIMEOUT_MS: String(Math.min(15_000, assignment.timeout_s * 500)),
+      ...(ephemeralDir ? { TESTLAB_FULLMAG_EPHEMERAL_DIR: ephemeralDir } : {}),
+      ...(ephemeralResultsDir ? { TESTLAB_FULLMAG_RESULTS_DIR: ephemeralResultsDir } : {}),
+      ...(ephemeralTempDir ? { TESTLAB_FULLMAG_TEMP_DIR: ephemeralTempDir } : {}),
+    };
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutPartial = "";
+    let stderrPartial = "";
+    let actionLogOffset = 0;
+    let lastFrameMtimeMs = 0;
+
+    const drainLiveActions = () => {
+      try {
+        if (!existsSync(liveActionLogPath)) return;
+        const st = statSync(liveActionLogPath);
+        if (st.size <= actionLogOffset) return;
+        const raw = readFileSync(liveActionLogPath, "utf8");
+        const slice = raw.slice(actionLogOffset);
+        actionLogOffset = raw.length;
+        for (const line of slice.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const evt = JSON.parse(trimmed) as { action?: string; stream?: "step" | "system" | "stderr" };
+            if (evt.action) {
+              ctx.appendLog("execution", evt.action, evt.stream ?? "step");
+            }
+          } catch {
+            ctx.appendLog("execution", trimmed, "step");
+          }
+        }
+      } catch {
+        // Ignore transient concurrent read.
+      }
+    };
+
+    let pushingFrame = false;
+    const pollLiveFrame = () => {
+      if (pushingFrame || !existsSync(liveFramePath)) return;
+      try {
+        const st = statSync(liveFramePath);
+        if (st.mtimeMs <= lastFrameMtimeMs || st.size === 0) return;
+        lastFrameMtimeMs = st.mtimeMs;
+        const imgBuf = readFileSync(liveFramePath);
+        let meta: {
+          url?: string | null;
+          active_step?: string | null;
+          active_action?: string | null;
+          width?: number | null;
+          height?: number | null;
+          captured_at?: string;
+        } = {};
+        const metaPath = `${liveFramePath}.meta.json`;
+        if (existsSync(metaPath)) {
+          try {
+            meta = JSON.parse(readFileSync(metaPath, "utf8")) as typeof meta;
+          } catch {
+            // Ignore partial meta read.
+          }
+        }
+        pushingFrame = true;
+        void ctx
+          .pushLiveFrame({
+            contentBase64: imgBuf.toString("base64"),
+            mimeType: "image/jpeg",
+            width: meta.width ?? 1920,
+            height: meta.height ?? 1080,
+            url: meta.url ?? targetUrl,
+            activeStep: meta.active_step ?? null,
+            activeAction: meta.active_action ?? null,
+            capturedAt: meta.captured_at,
+          })
+          .finally(() => {
+            pushingFrame = false;
+          });
+      } catch {
+        // Ignore transient frame race.
+      }
+    };
+
+    const livePollTimer = setInterval(() => {
+      drainLiveActions();
+      pollLiveFrame();
+    }, 200);
+    livePollTimer.unref();
+
+    let exitCode: number | null = null;
+    try {
+      exitCode = await new Promise<number | null>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [playwrightCli, "test", "--config", pwConfigPath],
+          {
+            cwd: ctx.workDir,
+            env: childEnv,
+            detached: process.platform !== "win32",
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+
+        child.stdout?.on("data", (chunk: Buffer) => {
+          stdoutChunks.push(chunk);
+          stdoutPartial += chunk.toString("utf8");
+          const lines = stdoutPartial.split(/\r?\n/);
+          stdoutPartial = lines.pop() ?? "";
+          for (const l of lines) {
+            if (l.trim()) ctx.appendLog("execution", l, "stdout");
+          }
+        });
+        child.stderr?.on("data", (chunk: Buffer) => {
+          stderrChunks.push(chunk);
+          stderrPartial += chunk.toString("utf8");
+          const lines = stderrPartial.split(/\r?\n/);
+          stderrPartial = lines.pop() ?? "";
+          for (const l of lines) {
+            if (l.trim()) ctx.appendLog("execution", l, "stderr");
+          }
+        });
+
+        const onAbort = () => {
+          killProcessGroup(child.pid, "SIGTERM");
+          const forceKill = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 2500);
+          forceKill.unref();
+        };
+
+        if (ctx.signal.aborted) {
+          onAbort();
+        } else {
+          ctx.signal.addEventListener("abort", onAbort, { once: true });
+        }
+
+        child.on("error", (err) => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          reject(err);
+        });
+
+        child.on("close", (code) => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          resolve(code);
+        });
+      });
+    } finally {
+      clearInterval(livePollTimer);
+      if (stdoutPartial.trim()) ctx.appendLog("execution", stdoutPartial, "stdout");
+      if (stderrPartial.trim()) ctx.appendLog("execution", stderrPartial, "stderr");
+      drainLiveActions();
+      pollLiveFrame();
+      if (loopbackProxy) {
+        await loopbackProxy.close().catch(() => {});
+      }
+      // ALWAYS remove the Fullmag isolated test directory on disk, regardless of pass/fail/abort.
+      await cleanupEphemeralIfAllocated();
+      await ctx.flushLogs();
+    }
+
+    if (existsSync(liveFramePath)) {
+      try {
+        await ctx.uploadFile("final-viewport.jpg", liveFramePath, "image/jpeg", "observer");
+      } catch {
+        // Best-effort final viewport snapshot upload.
+      }
+    }
+
+    await ctx.uploadArtifact(
+      "stdout.log",
+      Buffer.concat(stdoutChunks),
+      "text/plain; charset=utf-8",
+      "worker",
+    );
+    await ctx.uploadArtifact(
+      "stderr.log",
+      Buffer.concat(stderrChunks),
+      "text/plain; charset=utf-8",
+      "worker",
+    );
+
+    if (existsSync(pwReportPath)) {
+      await ctx.uploadFile("playwright-report.json", pwReportPath, "application/json; charset=utf-8", "observer");
+    }
+
+    // Collect trace.zip and screenshots produced by Playwright
+    let traceArtifactPath: string | null = null;
+    let traceArtifactSha: string | null = null;
+    const pwFiles = walkFiles(pwOutputDir);
+    let screenshotIdx = 0;
+    for (const fullFile of pwFiles) {
+      const base = path.basename(fullFile).toLowerCase();
+      if (base === "trace.zip") {
+        try {
+          const uploaded = await ctx.uploadFile("trace.zip", fullFile, "application/zip", "observer");
+          traceArtifactPath = uploaded.relative_path;
+          traceArtifactSha = uploaded.sha256;
+        } catch (traceErr) {
+          const msg = traceErr instanceof Error ? traceErr.message : String(traceErr);
+          ctx.appendLog("execution", `Ostrzeżenie: pominięto upload trace.zip (${msg}).`, "stderr");
+        }
+      } else if (base.endsWith(".png")) {
+        screenshotIdx += 1;
+        try {
+          await ctx.uploadFile(
+            `screenshots/failure-${screenshotIdx}.png`,
+            fullFile,
+            "image/png",
+            "observer",
+          );
+        } catch {
+          // Best-effort failure screenshot upload.
+        }
+      }
+    }
+
+    // Parse trusted observer log produced by @testlab/playwright `lab.check(...)`
+    const observerRaw = existsSync(observerLogPath) ? readFileSync(observerLogPath, "utf8") : "";
+    await ctx.uploadArtifact(
+      "observer_log.jsonl",
+      observerRaw,
+      "application/x-ndjson; charset=utf-8",
+      "observer",
+    );
+
+    const evidence: Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[] = [];
+    for (const line of observerRaw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as Omit<
+          AttemptEvidenceRecord,
+          "evidence_id" | "attempt_id"
+        >;
+        evidence.push({
+          ...parsed,
+          artifact_path: parsed.artifact_path ?? traceArtifactPath,
+          artifact_sha256: parsed.artifact_sha256 ?? traceArtifactSha,
+        });
+      } catch {
+        // Ignore corrupted observer line.
+      }
+    }
+
+    // For `interface_and_solver`, independently read solver execution proof & telemetry from target observer.
+    let targetExecutionId: string | null = null;
+    let solverCompleted = false;
+    let solverDurationMs: number | null = null;
+    let resolvedProfile: string = assignment.requested_profile;
+    let telemetrySummary: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null = null;
+
+    if (assignment.ui_scope === "interface_and_solver") {
+      const linked = await this.observer.resolveSolverExecutionLink(assignment, sessionId);
+      targetExecutionId = linked.targetExecutionId;
+      solverCompleted = linked.status === "completed" && Boolean(targetExecutionId);
+      solverDurationMs = linked.solverDurationMs;
+      if (linked.resolvedProfile) {
+        resolvedProfile = linked.resolvedProfile;
+      }
+      if (targetExecutionId) {
+        await ctx.setTargetExecutionId(targetExecutionId);
+      }
+      if (linked.resultSummary) {
+        await ctx.uploadArtifact(
+          "result_summary.json",
+          JSON.stringify(linked.resultSummary, null, 2),
+          "application/json; charset=utf-8",
+          "observer",
+        );
+      }
+      if (linked.telemetryJsonl) {
+        await ctx.uploadArtifact(
+          "telemetry.jsonl",
+          linked.telemetryJsonl,
+          "application/x-ndjson; charset=utf-8",
+          "observer",
+        );
+      }
+      telemetrySummary = linked.telemetrySummary;
+    }
+
+    await ctx.emitEvent({
+      level: exitCode === 0 ? "info" : "warn",
+      event_type: "ui.playwright_finished",
+      message: `Zakończono Playwright Chromium (exit=${String(exitCode)}, zaobserwowanych asercji=${evidence.length}, trace=${traceArtifactPath ? "tak" : "nie"}, target_execution_id=${targetExecutionId ?? "brak"}).`,
+      payload: {
+        exit_code: exitCode,
+        observed_assertions: evidence.map((e) => ({ id: e.assertion_id, passed: e.passed })),
+        trace_artifact: traceArtifactPath,
+        target_execution_id: targetExecutionId,
+      },
+    });
+
+    const ok = exitCode === 0;
+    await ctx.updateStage(
+      "execution",
+      ctx.isCancelled() ? "cancelled" : ok ? "completed" : "failed",
+      {
+        summary: ctx.isCancelled()
+          ? "Anulowano przez operatora"
+          : ok
+            ? `Playwright zakończony sukcesem (${evidence.length} zaobserwowanych asercji)`
+            : `Playwright zakończony błędem (exit=${String(exitCode)})`,
+      },
+    );
+
+    if (ctx.isCancelled()) {
+      return {
+        status: "cancelled",
+        verdict: "cancelled",
+        verifyArtifacts: true,
+        targetSoftwareVersion: effectiveSoftwareVersion ?? undefined,
+        targetExecutionId,
+        evidence,
+        telemetry: telemetrySummary,
+        message: "Wykonanie UI zostało anulowane przez operatora.",
+      };
+    }
+
+    if (ctx.isTimedOut()) {
+      return {
+        status: "failed",
+        verdict: "timed_out",
+        verifyArtifacts: true,
+        targetConfirmedStopped: true,
+        targetSoftwareVersion: effectiveSoftwareVersion ?? undefined,
+        targetExecutionId,
+        evidence,
+        telemetry: telemetrySummary,
+        message: `Przekroczono limit czasu ${assignment.timeout_s} s dla scenario.spec.ts.`,
+      };
+    }
+
+    return {
+      status: ok ? "completed" : "failed",
+      verifyArtifacts: true,
+      solverCompleted,
+      resolvedProfile,
+      targetSoftwareVersion: effectiveSoftwareVersion ?? undefined,
+      targetExecutionId,
+      solverDurationMs,
+      evidence,
+      telemetry: telemetrySummary,
+      message: ok
+        ? `Zakończono test UI (${assignment.ui_scope}); ślad trace.zip i obserwacje przekazano do weryfikatora portalu.`
+        : `Test Playwright zakończył się błędem (kod wyjścia ${String(exitCode)}).`,
+    };
+  }
+}
+
+export function createUiWorkerClient(baseUrl: string, workerToken?: string): WorkerProtocolClient {
+  return new WorkerProtocolClient({ baseUrl, workerToken });
+}
+
+export function createUiRunnerLoop(options: {
+  readonly baseUrl: string;
+  readonly workerId: string;
+  readonly workerToken?: string;
+  readonly environmentIds?: readonly string[];
+  readonly pollIntervalMs?: number;
+  readonly overrideTargetUrl?: string;
+  readonly observer?: UiTargetObserverAdapter;
+}): WorkerRunnerLoop {
+  const client = createUiWorkerClient(options.baseUrl, options.workerToken);
+  const executor = new PlaywrightUiExecutor({
+    observer: options.observer,
+    overrideTargetUrl: options.overrideTargetUrl,
+  });
+  return new WorkerRunnerLoop({
+    client,
+    workerId: options.workerId,
+    workerType: "runner-ui",
+    supportedModes: ["ui"],
+    capabilities: ["chromium", "playwright", "trace-zip", "solver-evidence-read", "contract-v1"],
+    environmentIds: options.environmentIds,
+    pollIntervalMs: options.pollIntervalMs,
+    executor: (ctx) => executor.executeAttempt(ctx),
+  });
+}
+
+export const UI_WORKER_DEFAULTS = {
+  worker_type: "runner-ui" as const,
+  supported_modes: ["ui"] as const,
+  entrypoint: "scenario.spec.ts" as const,
+};
