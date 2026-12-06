@@ -1414,6 +1414,10 @@ def _make_host_tree_writable(target):
                 pass
 
 
+def _is_posix_host():
+    return os.name == "posix"
+
+
 def purge_container_owned_dirs(targets, *, docker_runner=None, batch_size=24):
     """Empty validated container-UID-owned directories via a read-only, networkless local Fullmag helper."""
     validated = []
@@ -1432,17 +1436,19 @@ def purge_container_owned_dirs(targets, *, docker_runner=None, batch_size=24):
         resolved = target.resolve()
         if resolved == allowed_root.resolve():
             raise StorageError(f"Refusing container cleanup of root directory: {target}")
-        if any(ch in str(resolved) for ch in (":", "\n", "\r", "\x00")):
-            raise StorageError(f"Refusing container cleanup of unsafe path: {resolved}")
         validated.append(resolved)
 
     if not validated:
         return [], errors
 
-    if os.name != "posix":
+    if not _is_posix_host():
         for target in validated:
             errors.append(f"remove {target}: permission denied")
         return [], errors
+
+    for target in validated:
+        if any(ch in str(target) for ch in (":", "\n", "\r", "\x00")):
+            raise StorageError(f"Refusing container cleanup of unsafe path: {target}")
 
     runner = docker_runner or _default_docker_runner
     helper = _select_local_fullmag_cleanup_image(docker_runner=runner)

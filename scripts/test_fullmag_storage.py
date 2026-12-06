@@ -1027,6 +1027,28 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(storage.StorageError):
             storage.purge_container_owned_dirs([(link, storage_root)], docker_runner=foreign_only_docker)
 
+    def test_purge_container_owned_dirs_non_posix_returns_permission_error_without_docker(self):
+        storage_root = self.project / "storage"
+        # Include a colon on POSIX to prove non-POSIX paths (like C:\...) are not rejected by the Docker -v check.
+        dirname = "wt:non-posix" if os.name == "posix" else "wt-non-posix"
+        target = storage_root / "runtimes" / dirname
+        target.mkdir(parents=True)
+
+        def fail_if_called(args, timeout=120):
+            raise AssertionError(f"Docker should not run on non-POSIX: {args}")
+
+        with patch.object(storage, "_is_posix_host", return_value=False):
+            removed, errors = storage.purge_container_owned_dirs(
+                [(target, storage_root)], docker_runner=fail_if_called
+            )
+        self.assertEqual(removed, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("permission denied", errors[0].lower())
+
+        if os.name == "posix":
+            with self.assertRaisesRegex(storage.StorageError, "unsafe path"):
+                storage.purge_container_owned_dirs([(target, storage_root)], docker_runner=fail_if_called)
+
     @unittest.skipIf(os.name == "nt", "Linux mount contract")
     def test_wrong_ext4_image_is_rejected(self):
         with patch.object(storage, "filesystem_type", return_value="cifs"):
