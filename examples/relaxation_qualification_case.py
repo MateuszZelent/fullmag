@@ -124,7 +124,7 @@ study.solver(dt=1e-13, g=2.115)
 relax = study.stages.add_relax(
     stage_id="relax",
     algorithm=ALGORITHM,
-    tolA=2000.0,
+    tolA=2500.0,
     max_steps=4096,
     dt=1.5e-13 if ALGORITHM == "llg_overdamped" else None,
 )
