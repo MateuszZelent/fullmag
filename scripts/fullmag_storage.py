@@ -18,6 +18,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import shutil
 import socket
 import stat
 import subprocess
@@ -42,6 +43,8 @@ WINDOWS_WORKSPACE_STORAGE_PROFILES = {
 HOST_LEDGER_PROFILE = "host-ledger-v1"
 HOST_LEDGER_IMAGE_NAME = "fullmag-host-ledger-v1.ext4"
 HOST_LEDGER_SIZE_BYTES = 128 * 1024 * 1024
+LOW_DISK_FREE_BYTES = 20 * 1024 * 1024 * 1024
+LOW_DISK_USED_PERCENT = 90.0
 PATH_OVERRIDES = {
     "FULLMAG_WINDOWS_BUILD_ROOT": "build_root",
     "FULLMAG_WINDOWS_CACHE_ROOT": "cache_root",
@@ -1307,8 +1310,133 @@ def run_windows_workspace_build(
     )
 
 
+def disk_headroom(path):
+    """Report filesystem capacity and low-disk warning for the given path."""
+    target = Path(path)
+    while not target.exists() and target.parent != target:
+        target = target.parent
+    usage = shutil.disk_usage(target)
+    used_percent = round((usage.used / usage.total) * 100.0, 2) if usage.total else 0.0
+    free_gib = round(usage.free / (1024 ** 3), 2)
+    return {
+        "path": str(target),
+        "total_bytes": usage.total,
+        "used_bytes": usage.used,
+        "free_bytes": usage.free,
+        "free_gib": free_gib,
+        "used_percent": used_percent,
+        "low_disk_warning": usage.free < LOW_DISK_FREE_BYTES or used_percent >= LOW_DISK_USED_PERCENT,
+    }
+
+
+def _tree_bytes(path):
+    """Sum regular file bytes under path without following symlinks."""
+    if path.is_symlink():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat(follow_symlinks=False).st_size
+        except OSError:
+            return 0
+    total = 0
+    for root, dirs, files in os.walk(path, followlinks=False):
+        dirs[:] = [d for d in dirs if not Path(root, d).is_symlink()]
+        for name in files:
+            candidate = Path(root, name)
+            try:
+                if not candidate.is_symlink():
+                    total += candidate.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+    return total
+
+
+def _is_main_checkout(layout):
+    repo = Path(layout["repo_root"]).resolve()
+    registrations = worktree_records(layout["repo_root"])
+    if not registrations:
+        return True
+    main_repo = Path(registrations[0]["worktree"]).resolve()
+    return repo == main_repo
+
+
+def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True):
+    """Remove only ephemeral builds, runtimes, runs, tmp, and .next* outputs owned by one non-main worktree.
+
+    Never touches user-data, results, settings, shared cache, index, or any sibling worktree.
+    """
+    if _is_main_checkout(layout):
+        raise StorageError("Ephemeral cleanup cannot target the main checkout")
+    wt = layout.get("worktree_id")
+    if not isinstance(wt, str) or not wt or "/" in wt or "\\" in wt or wt in (".", ".."):
+        raise StorageError(f"Invalid worktree_id for ephemeral cleanup: {wt!r}")
+    storage_root = Path(layout["storage_root"])
+    build_storage_root = Path(layout["build_storage_root"])
+    repo_root = Path(layout["repo_root"])
+    disk_before = disk_headroom(storage_root)
+
+    candidates = []
+    seen = set()
+
+    def _add_storage_candidate(base, category):
+        parent = base / category
+        target = parent / wt
+        key = os.path.normcase(str(target))
+        if key in seen or not target.exists():
+            return
+        if target.is_symlink():
+            raise StorageError(f"Refusing to delete symlinked worktree ephemeral path: {target}")
+        validate_path(target, base, f"worktree ephemeral {category}")
+        if target.parent.resolve() != parent.resolve() or target.name != wt:
+            raise StorageError(f"Worktree ephemeral path escaped expected parent: {target}")
+        seen.add(key)
+        candidates.append((category, target))
+
+    for base in (storage_root, build_storage_root):
+        for category in ("builds", "runtimes", "runs", "tmp"):
+            _add_storage_candidate(base, category)
+
+    if include_next:
+        control_room = repo_root / "apps" / "control-room"
+        if control_room.is_dir() and not control_room.is_symlink():
+            for entry in sorted(control_room.iterdir()):
+                if entry.name == ".next" or entry.name.startswith(".next-"):
+                    if entry.is_symlink():
+                        raise StorageError(f"Refusing to delete symlinked Next.js output: {entry}")
+                    if entry.parent.resolve() != control_room.resolve():
+                        raise StorageError(f"Next.js cleanup path escaped control-room: {entry}")
+                    key = os.path.normcase(str(entry))
+                    if key not in seen:
+                        seen.add(key)
+                        candidates.append(("control-room-next", entry))
+
+    removed = []
+    reclaimed_bytes = 0
+    with build_lock(layout):
+        for category, target in candidates:
+            size_bytes = _tree_bytes(target)
+            if not dry_run:
+                if target.is_dir():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+            reclaimed_bytes += size_bytes
+            removed.append({"category": category, "path": str(target), "bytes": size_bytes})
+
+    disk_after = disk_headroom(storage_root)
+    return {
+        "schema": "fullmag.worktree-ephemera-cleanup.v1",
+        "worktree_id": wt,
+        "dry_run": dry_run,
+        "removed": removed,
+        "reclaimed_bytes": reclaimed_bytes,
+        "disk_before": disk_before,
+        "disk_after": disk_after,
+    }
+
+
 def register(layout, task_id, owner, purpose, state="active", *, retirement_resume=None,
-             retirement_helper_image=None):
+             retirement_helper_image=None, cleanup_ephemera=False):
     if not task_id.strip() or not owner.strip() or not purpose.strip():
         raise StorageError("Task id, owner and purpose must be nonempty")
     if retirement_resume is not None and (state != "completed"
@@ -1316,8 +1444,11 @@ def register(layout, task_id, owner, purpose, state="active", *, retirement_resu
         raise StorageError("Retirement resume requires completed state and an exact attempt@receipt_sha256")
     if retirement_helper_image is not None and state != "completed":
         raise StorageError("A retirement helper image is only valid for completed state")
+    if cleanup_ephemera and state != "completed":
+        raise StorageError("--cleanup-ephemera is only valid for completed state")
     initialize(layout)
     path = validate_path(Path(layout["storage_root"]) / "index" / f"{layout['worktree_id']}.json", layout["storage_root"], "worktree registry")
+    ephemera = None
     with build_lock(layout):
         previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         if previous and previous.get("task_id") != task_id and (previous.get("state") == "active" or state != "active"):
@@ -1343,6 +1474,11 @@ def register(layout, task_id, owner, purpose, state="active", *, retirement_resu
         if cleanup is not None:
             record["docker_cache_retirement"] = cleanup
         atomic_json(path, record)
+    if cleanup_ephemera and state == "completed":
+        ephemera = cleanup_worktree_ephemera(layout)
+        with build_lock(layout):
+            record["ephemera_cleanup"] = ephemera
+            atomic_json(path, record)
     return record
 
 
@@ -1373,6 +1509,7 @@ def inventory(layout):
         if path.exists():
             legacy.append({"path": str(path), "state": "legacy-unclassified", "deletion_approved": False})
     return {"storage_root": str(root), "build_storage_root": layout["build_storage_root"],
+            "disk": disk_headroom(root),
             "worktree_count": len(checkouts), "unregistered_count": sum(item["state"] == "unregistered" for item in checkouts),
             "worktrees": checkouts, "records": records, "legacy": legacy,
             "note": "Inventory is not a deletion plan. Dirty files, unique commits, processes and mounts require a separate check."}
@@ -1380,12 +1517,15 @@ def inventory(layout):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("resolve", "validate", "run", "run-windows-workspace", "run-windows-workspace-build", "register", "finish", "inventory", "prepare-links", "assert-lock"))
+    parser.add_argument("action", choices=("resolve", "validate", "run", "run-windows-workspace", "run-windows-workspace-build", "register", "finish", "cleanup-ephemera", "inventory", "prepare-links", "assert-lock"))
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--profile")
     parser.add_argument("--host-ledger-profile", choices=(HOST_LEDGER_PROFILE,))
     parser.add_argument("--format", choices=("json", "sh"), default="json")
     parser.add_argument("--create", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--cleanup-ephemera", action="store_true",
+                        help="after finish --state completed succeeds, also remove this worktree's ephemeral builds/runtimes/runs/tmp and .next* outputs")
     parser.add_argument("--path")
     parser.add_argument("--frontend", action="store_true")
     parser.add_argument("--workspace-frontend", choices=("static", "dev"))
@@ -1414,6 +1554,10 @@ def main(argv=None):
             raise StorageError("--retirement-resume is only valid for finish")
         if args.retirement_helper_image is not None and (args.action != "finish" or args.state != "completed"):
             raise StorageError("--retirement-helper-image is only valid for finish --state completed")
+        if args.cleanup_ephemera and (args.action != "finish" or args.state != "completed"):
+            raise StorageError("--cleanup-ephemera is only valid for finish --state completed")
+        if args.dry_run and args.action != "cleanup-ephemera":
+            raise StorageError("--dry-run is only valid for cleanup-ephemera")
         if args.workspace_request_id is not None:
             validate_workspace_request_id(args.workspace_request_id)
             if args.action != "run-windows-workspace-build":
@@ -1486,7 +1630,10 @@ def main(argv=None):
             layout = register(layout, args.task_id, args.owner, args.purpose,
                               "active" if args.action == "register" else args.state,
                               retirement_resume=args.retirement_resume,
-                              retirement_helper_image=args.retirement_helper_image)
+                              retirement_helper_image=args.retirement_helper_image,
+                              cleanup_ephemera=args.cleanup_ephemera)
+        elif args.action == "cleanup-ephemera":
+            layout = cleanup_worktree_ephemera(layout, dry_run=args.dry_run)
         elif args.action == "inventory":
             layout = inventory(layout)
         elif args.create:

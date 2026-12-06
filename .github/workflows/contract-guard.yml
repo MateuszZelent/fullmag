@@ -33,6 +33,7 @@ jobs:
           python -B -m unittest
           test_docker_group_storage test_docker_group_backend_cache
           test_docker_group_ledger test_docker_cache_retirement
+          test_docker_worktree_finish test_worktree_lifecycle
           test_docker_compose_identity.SourceOnlyComposeIdentityTests
           test_backend_group_cache_cleanup test_docker_group_frontend_seed
           test_docker_dev_defaults test_bootstrap_docker_toolchain
