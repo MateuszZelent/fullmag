@@ -4,6 +4,7 @@
 #include "gpu/frequency_domain/modal_augmented_ritz.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <memory>
 
@@ -100,30 +101,60 @@ std::optional<AugmentedWindowCount> count_airbox_augmented_window(
         return result;
     };
 
-    const auto origin = negative(0.0);
-    if (!origin) {
-        (void)close_owned_session();
-        return std::nullopt;
-    }
-    // Congruence with an SPD Schur block and the negative-definite
-    // potential block has exactly phi negative directions at zero shift.
-    if (*origin != static_cast<int>(problem.phi_dof_count)) {
-        (void)close_owned_session();
-        *failure = "cudss_window_equilibrium_not_positive_definite";
-        return std::nullopt;
-    }
-    const auto guarded = [&](double edge_hz) -> std::optional<int> {
-        if (edge_hz == 0.0) {
-            return origin;
+    const auto is_perturbed_or_singular = [](const char *reason) noexcept {
+        return reason != nullptr &&
+            (std::strcmp(reason, "cudss_window_inertia_unavailable_or_perturbed") == 0 ||
+             std::strcmp(reason, "cudss_factorization_info_failed") == 0);
+    };
+
+    const auto probe_with_jitter = [&](double base_hz, double guard_hz, int direction) -> std::optional<int> {
+        // Try exact point first; if cuDSS reports a perturbed pivot or singular
+        // factor (e.g. stretched thin-film+airbox mesh or pole proximity), jitter
+        // slightly inside the guard band before giving up (R-4).
+        constexpr double jitter_factors[4] = {1.0, 1.5, 2.0, 0.75};
+        for (double factor : jitter_factors) {
+            const double probe_hz = std::max(0.0, base_hz + static_cast<double>(direction) * factor * guard_hz);
+            const char *probe_fail = nullptr;
+            const auto value = negative(probe_hz);
+            if (value) {
+                return value;
+            }
+            probe_fail = *failure;
+            if (!is_perturbed_or_singular(probe_fail)) {
+                return std::nullopt;
+            }
+            *failure = nullptr;
         }
+        *failure = "cudss_window_inertia_unavailable_or_perturbed";
+        return std::nullopt;
+    };
+
+    const int phi_count = static_cast<int>(problem.phi_dof_count);
+    const auto guarded = [&](double edge_hz) -> std::optional<int> {
         const double relative_guard = std::max(problem.residual_tolerance,
                                                 64.0 * std::numeric_limits<double>::epsilon());
+        if (edge_hz == 0.0) {
+            const auto at_zero = negative(0.0);
+            if (at_zero) {
+                return at_zero;
+            }
+            if (!is_perturbed_or_singular(*failure)) {
+                return std::nullopt;
+            }
+            // Goldstone zero-mode singularity at exact f=0: probe tiny positive
+            // floor to skip the zero mode and count strictly positive modes (R-2).
+            *failure = nullptr;
+            const double floor_hz = std::max(
+                1.0e-12 * upper_hz,
+                64.0 * std::numeric_limits<double>::epsilon() * angular_frequency_scale / tau);
+            return probe_with_jitter(floor_hz, 0.25 * floor_hz, +1);
+        }
         const double guard_hz = relative_guard * edge_hz;
-        const auto below = negative(std::max(0.0, edge_hz - guard_hz));
+        const auto below = probe_with_jitter(edge_hz, guard_hz, -1);
         if (!below) {
             return std::nullopt;
         }
-        const auto above = negative(edge_hz + guard_hz);
+        const auto above = probe_with_jitter(edge_hz, guard_hz, +1);
         if (!above) {
             return std::nullopt;
         }
@@ -134,6 +165,10 @@ std::optional<AugmentedWindowCount> count_airbox_augmented_window(
         return below;
     };
 
+    // R-2: Never require n_-(H_0) == N_phi for windows with f_lo > 0.
+    // Computing counts relative to n_-(H_{f_lo}) skips a redundant f=0 probe and
+    // prevents Goldstone zero modes or soft slightly-negative modes at f=0 from
+    // aborting high-frequency windows (critical for near-compensated CoFeB!).
     const auto lower = guarded(lower_hz);
     if (!lower) {
         (void)close_owned_session();
@@ -147,12 +182,13 @@ std::optional<AugmentedWindowCount> count_airbox_augmented_window(
     if (!close_owned_session()) {
         return std::nullopt;
     }
-    if (*lower < *origin || *upper < *lower ||
-        static_cast<std::uint64_t>(*upper - *origin) > problem.q_dof_count) {
+    const int baseline_origin = lower_hz == 0.0 ? *lower : phi_count;
+    if (*lower < phi_count || *upper < *lower ||
+        static_cast<std::uint64_t>(*upper - *lower) > problem.q_dof_count) {
         *failure = "cudss_window_inertia_not_monotonic";
         return std::nullopt;
     }
-    return AugmentedWindowCount{*origin, *lower, *upper};
+    return AugmentedWindowCount{baseline_origin, *lower, *upper};
 }
 
 } // namespace

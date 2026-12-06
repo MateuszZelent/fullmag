@@ -60,6 +60,7 @@ struct CertifiedOpenAirboxWindow {
     std::size_t cudss_analysis_count = 0;
     std::size_t cudss_factorization_count = 0;
     std::size_t cudss_warm_solve_count = 0;
+    bool cudss_analysis_reused = false;
     bool truncated_by_requested_count = false;
 };
 
@@ -90,6 +91,32 @@ std::optional<CertifiedOpenAirboxWindow> solve_floquet_airbox_augmented_window(
     const char **failure);
 
 std::optional<CertifiedOpenAirboxWindow> solve_floquet_airbox_augmented_nearest(
+    const PoissonAirboxEigenBlockProblem &problem, const FloquetAirboxAugmentedPencilView &blocks,
+    double operator_scale, double mass_scale, double angular_frequency_scale, double mu0,
+    const char **failure);
+
+// Session-backed variants enabling cross-KPath cuDSS symbolic factorization &
+// workspace reuse across multiple calls sharing sparsity pattern (O-3).
+std::optional<CertifiedOpenAirboxWindow> solve_k0_airbox_augmented_window_with_session(
+    AugmentedModalGpuSession &session,
+    const PoissonAirboxEigenBlockProblem &problem, double operator_scale,
+    double mass_scale, double angular_frequency_scale, double mu0, const char **failure,
+    bool allow_periodic_k0 = true);
+
+std::optional<CertifiedOpenAirboxWindow> solve_k0_airbox_augmented_nearest_with_session(
+    AugmentedModalGpuSession &session,
+    const PoissonAirboxEigenBlockProblem &problem, double operator_scale,
+    double mass_scale, double angular_frequency_scale, double mu0, const char **failure,
+    bool allow_periodic_k0 = true);
+
+std::optional<CertifiedOpenAirboxWindow> solve_floquet_airbox_augmented_window_with_session(
+    AugmentedModalGpuSession &session,
+    const PoissonAirboxEigenBlockProblem &problem, const FloquetAirboxAugmentedPencilView &blocks,
+    double operator_scale, double mass_scale, double angular_frequency_scale, double mu0,
+    const char **failure);
+
+std::optional<CertifiedOpenAirboxWindow> solve_floquet_airbox_augmented_nearest_with_session(
+    AugmentedModalGpuSession &session,
     const PoissonAirboxEigenBlockProblem &problem, const FloquetAirboxAugmentedPencilView &blocks,
     double operator_scale, double mass_scale, double angular_frequency_scale, double mu0,
     const char **failure);

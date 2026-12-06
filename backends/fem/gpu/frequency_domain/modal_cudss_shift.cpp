@@ -84,6 +84,7 @@ struct CudssModalShift::Impl {
     WorkspacePhase phase = WorkspacePhase::factorization;
     std::vector<Workspace> solve_workspace;
     std::optional<int> negative_inertia;
+    std::int32_t last_perturbed_pivots = 0;
     std::size_t block_elements = 0;
     std::uint64_t dimension = 0;
     std::size_t nnz = 0;
@@ -360,6 +361,7 @@ struct CudssModalShift::Impl {
     {
         phase = WorkspacePhase::factorization;
         negative_inertia = std::nullopt;
+        last_perturbed_pivots = 0;
         solve_prepared = false;
         if (cudssExecute(handle, CUDSS_PHASE_FACTORIZATION, config, data, matrix,
                          solution_descriptor, rhs_descriptor) != CUDSS_STATUS_SUCCESS ||
@@ -377,11 +379,14 @@ struct CudssModalShift::Impl {
             std::int32_t perturbed_pivots = 0;
             std::array<std::int32_t, 2> inertia{};
             if (cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &perturbed_pivots, sizeof(perturbed_pivots), &written)
-                    == CUDSS_STATUS_SUCCESS && written == sizeof(perturbed_pivots) && perturbed_pivots == 0 &&
-                cudssDataGet(handle, data, CUDSS_DATA_INERTIA, inertia.data(), sizeof(inertia), &written)
-                    == CUDSS_STATUS_SUCCESS && written == sizeof(inertia) && inertia[0] >= 0 && inertia[1] >= 0 &&
-                static_cast<std::int64_t>(inertia[0]) + inertia[1] == static_cast<std::int64_t>(dimension)) {
-                negative_inertia = inertia[1];
+                    == CUDSS_STATUS_SUCCESS && written == sizeof(perturbed_pivots)) {
+                last_perturbed_pivots = perturbed_pivots;
+                if (perturbed_pivots == 0 &&
+                    cudssDataGet(handle, data, CUDSS_DATA_INERTIA, inertia.data(), sizeof(inertia), &written)
+                        == CUDSS_STATUS_SUCCESS && written == sizeof(inertia) && inertia[0] >= 0 && inertia[1] >= 0 &&
+                    static_cast<std::int64_t>(inertia[0]) + inertia[1] == static_cast<std::int64_t>(dimension)) {
+                    negative_inertia = inertia[1];
+                }
             }
         }
         if (!prepare_for_solve) {
@@ -422,11 +427,17 @@ struct CudssModalShift::Impl {
             return "cudss_workspace_initialization_failed";
         }
         const int disabled = 0;
-        for (const auto property : {CUDSS_CONFIG_HYBRID_MEMORY_MODE, CUDSS_CONFIG_HYBRID_EXECUTE_MODE,
-                                    CUDSS_CONFIG_IR_N_STEPS}) {
+        for (const auto property : {CUDSS_CONFIG_HYBRID_MEMORY_MODE, CUDSS_CONFIG_HYBRID_EXECUTE_MODE}) {
             if (cudssConfigSet(config, property, &disabled, sizeof(disabled)) != CUDSS_STATUS_SUCCESS) {
                 return "cudss_device_policy_failed";
             }
+        }
+        // R-4: Enable 1 step of cuDSS iterative refinement to tighten backward error
+        // on ill-conditioned stretched thin-film + airbox meshes while remaining
+        // fully device-resident and CUDA-Graph capturable.
+        const int ir_steps = 1;
+        if (cudssConfigSet(config, CUDSS_CONFIG_IR_N_STEPS, &ir_steps, sizeof(ir_steps)) != CUDSS_STATUS_SUCCESS) {
+            return "cudss_device_policy_failed";
         }
         if (const char *failure = setup_matrix_and_analyze(
                 pencil, block_columns, device_budget_cap_bytes, force_general)) {
@@ -632,6 +643,7 @@ std::size_t CudssModalShift::warm_solve_count() const noexcept { return state_->
 std::size_t CudssModalShift::last_csr_upload_count() const noexcept { return state_->last_csr_upload_count; }
 std::size_t CudssModalShift::last_csr_upload_bytes() const noexcept { return state_->last_csr_upload_bytes; }
 std::optional<int> CudssModalShift::negative_inertia() const noexcept { return state_->negative_inertia; }
+std::int32_t CudssModalShift::last_perturbed_pivots() const noexcept { return state_->last_perturbed_pivots; }
 bool CudssModalShift::enqueue() noexcept { return state_->solve_prepared && state_->solve(); }
 
 bool CudssModalShift::prepare_device_replay(const char **failure)
