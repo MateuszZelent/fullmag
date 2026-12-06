@@ -25,6 +25,8 @@ const BOUNDED_PYTHON_HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 const BOUNDED_SOURCE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Code of a bounded helper that hit its deadline and was killed and reaped.
 pub(crate) const PYTHON_HELPER_TIMEOUT_CODE: &str = "python_helper_timeout";
+/// Code of a cancellable progress helper killed in response to user cancellation.
+pub(crate) const PYTHON_HELPER_CANCELLED_CODE: &str = "python_helper_cancelled";
 const BOUNDED_PYTHON_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const BOUNDED_PYTHON_HELPER_LOG_LIMIT: u64 = 1024 * 1024;
 // A direct applied-script run config realizes the solver's geometry assets
@@ -5184,6 +5186,10 @@ enum PythonHelperOutputPolicy<'a> {
     Progress {
         sender: &'a tokio::sync::mpsc::Sender<PythonHelperProgress>,
     },
+    ProgressCancellable {
+        sender: &'a tokio::sync::mpsc::Sender<PythonHelperProgress>,
+        cancel: &'a PythonHelperCancelHandle,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5237,6 +5243,25 @@ fn run_python_helper_with_progress(
     )
 }
 
+pub(crate) fn run_python_helper_with_progress_cancellable(
+    repo_root: &Path,
+    args: &[String],
+    sender: &tokio::sync::mpsc::Sender<PythonHelperProgress>,
+    cancel: &PythonHelperCancelHandle,
+) -> Result<Output, ApiError> {
+    if cancel.is_cancelled() {
+        return Err(ApiError::conflict_with_code(
+            PYTHON_HELPER_CANCELLED_CODE,
+            "Python helper cancelled",
+        ));
+    }
+    run_python_helper_with_policy(
+        repo_root,
+        args,
+        PythonHelperOutputPolicy::ProgressCancellable { sender, cancel },
+    )
+}
+
 fn run_python_helper_with_policy(
     repo_root: &Path,
     args: &[String],
@@ -5281,7 +5306,11 @@ fn run_python_helper_with_policy_and_extra_pythonpath(
         // Large mesh exports use stdout as a JSON data channel. Keep it
         // buffered; progress events already flush stderr explicitly.
         command.env_remove("PYTHONUNBUFFERED");
-        if matches!(policy, PythonHelperOutputPolicy::Progress { .. }) {
+        if matches!(
+            policy,
+            PythonHelperOutputPolicy::Progress { .. }
+                | PythonHelperOutputPolicy::ProgressCancellable { .. }
+        ) {
             command.env("FULLMAG_PROGRESS", "1");
         }
         command.env("FULLMAG_FEM_MESH_CACHE_DIR", &fem_mesh_cache_dir);
@@ -5341,8 +5370,135 @@ fn run_python_helper_with_policy_and_extra_pythonpath(
                     ApiError::internal(format!("Python helper progress capture failed: {error}"))
                 })
             }
+            PythonHelperOutputPolicy::ProgressCancellable { sender, cancel } => {
+                run_cancellable_progress_python_helper(command, sender, cancel)
+            }
         }
     }
+}
+
+struct ChildPidGuard {
+    slot: Arc<std::sync::Mutex<Option<u32>>>,
+}
+
+impl ChildPidGuard {
+    fn new(slot: Arc<std::sync::Mutex<Option<u32>>>, pid: u32) -> Self {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pid);
+        Self { slot }
+    }
+}
+
+impl Drop for ChildPidGuard {
+    fn drop(&mut self) {
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+fn run_cancellable_progress_python_helper(
+    mut command: ProcessCommand,
+    sender: &tokio::sync::mpsc::Sender<PythonHelperProgress>,
+    cancel: &PythonHelperCancelHandle,
+) -> Result<Output, ApiError> {
+    if cancel.is_cancelled() {
+        return Err(ApiError::conflict_with_code(
+            PYTHON_HELPER_CANCELLED_CODE,
+            "Python helper cancelled",
+        ));
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        ApiError::internal(format!("Python helper progress capture failed: {error}"))
+    })?;
+    let pid_guard = ChildPidGuard::new(Arc::clone(&cancel.child_pid), child.id());
+    if cancel.is_cancelled() {
+        let _ = stop_bounded_helper(&mut child);
+        drop(pid_guard);
+        return Err(ApiError::conflict_with_code(
+            PYTHON_HELPER_CANCELLED_CODE,
+            "Python helper cancelled",
+        ));
+    }
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = stop_bounded_helper(&mut child);
+        drop(pid_guard);
+        return Err(ApiError::internal("Python helper stdout pipe was unavailable"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = stop_bounded_helper(&mut child);
+        drop(pid_guard);
+        return Err(ApiError::internal("Python helper stderr pipe was unavailable"));
+    };
+
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.read_to_end(&mut bytes);
+        (result, bytes)
+    });
+    let sender = sender.clone();
+    let stderr_reader =
+        thread::spawn(move || read_progress_stderr_with_interval(stderr, sender, None));
+
+    let status = loop {
+        if cancel.is_cancelled() {
+            let _ = stop_bounded_helper(&mut child);
+            drop(pid_guard);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(ApiError::conflict_with_code(
+                PYTHON_HELPER_CANCELLED_CODE,
+                "Python helper cancelled",
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let (lock, cvar) = &*cancel.cancel_notify;
+                let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !*guard && !cancel.is_cancelled() {
+                    let _ = cvar.wait_timeout(guard, BOUNDED_PYTHON_HELPER_POLL_INTERVAL);
+                }
+            }
+            Err(error) => {
+                let _ = stop_bounded_helper(&mut child);
+                drop(pid_guard);
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(ApiError::internal(format!(
+                    "Python helper status polling failed: {error}"
+                )));
+            }
+        }
+    };
+    drop(pid_guard);
+    if cancel.is_cancelled() {
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+        return Err(ApiError::conflict_with_code(
+            PYTHON_HELPER_CANCELLED_CODE,
+            "Python helper cancelled",
+        ));
+    }
+    let stdout_result = stdout_reader
+        .join()
+        .map_err(|_| ApiError::internal("Python helper stdout reader panicked"))?;
+    let stderr_result = stderr_reader
+        .join()
+        .map_err(|_| ApiError::internal("Python helper stderr reader panicked"))?;
+    let (stdout_read_result, stdout) = stdout_result;
+    let stderr = stderr_result.map_err(|error| {
+        ApiError::internal(format!("Python helper progress stderr read failed: {error}"))
+    })?;
+    stdout_read_result.map_err(|error| {
+        ApiError::internal(format!("Python helper progress stdout read failed: {error}"))
+    })?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn run_progress_python_helper(
@@ -5400,6 +5556,14 @@ fn read_progress_stderr(
     stderr: impl Read,
     sender: tokio::sync::mpsc::Sender<PythonHelperProgress>,
 ) -> io::Result<Vec<u8>> {
+    read_progress_stderr_with_interval(stderr, sender, Some(STREAMED_PYTHON_PROGRESS_INTERVAL))
+}
+
+fn read_progress_stderr_with_interval(
+    stderr: impl Read,
+    sender: tokio::sync::mpsc::Sender<PythonHelperProgress>,
+    min_interval: Option<Duration>,
+) -> io::Result<Vec<u8>> {
     let mut reader = BufReader::new(stderr);
     let mut stderr_tail = VecDeque::with_capacity(STREAMED_PYTHON_HELPER_STDERR_TAIL_LIMIT);
     let mut stderr_bytes = 0usize;
@@ -5423,8 +5587,9 @@ fn read_progress_stderr(
         let Some(progress) = parse_python_progress_line(&line) else {
             continue;
         };
-        let ready_to_send = last_sent
-            .is_none_or(|last: Instant| last.elapsed() >= STREAMED_PYTHON_PROGRESS_INTERVAL);
+        let ready_to_send = min_interval.is_none_or(|interval| {
+            last_sent.is_none_or(|last: Instant| last.elapsed() >= interval)
+        });
         if ready_to_send {
             // The stderr reader must always drain the child pipe. If the
             // bounded UI queue is full, keep only the newest event and retry
@@ -7264,5 +7429,79 @@ mod python_command_env_tests {
             pbc_err.code.as_deref(),
             Some("sync_override_reverted_scene_field")
         );
+    }
+
+    #[test]
+    fn cancellable_progress_helper_streams_progress_and_kills_child_on_cancel() {
+        let repo = super::repo_root();
+        let cancel_ok = crate::types::PythonHelperCancelHandle::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let script = r#"
+import os, sys
+assert os.environ.get("FULLMAG_PROGRESS") == "1"
+print("[fullmag-progress] Gmsh: applying mesh options", file=sys.stderr, flush=True)
+print("[fullmag-progress] Gmsh: generating 3D tetrahedral mesh", file=sys.stderr, flush=True)
+print("[fullmag-progress] Gmsh: extracting quality metrics", file=sys.stderr, flush=True)
+print("ok", flush=True)
+"#;
+        let output = super::run_python_helper_with_progress_cancellable(
+            &repo,
+            &["-c".to_string(), script.to_string()],
+            &tx,
+            &cancel_ok,
+        )
+        .expect("cancellable progress helper should succeed without cancellation");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+        let mut messages = Vec::new();
+        while let Ok(progress) = rx.try_recv() {
+            messages.push(progress.message);
+        }
+        assert_eq!(
+            messages,
+            vec![
+                "Gmsh: applying mesh options".to_string(),
+                "Gmsh: generating 3D tetrahedral mesh".to_string(),
+                "Gmsh: extracting quality metrics".to_string(),
+            ]
+        );
+        assert!(cancel_ok.child_pid.lock().unwrap().is_none());
+
+        // Now verify cancelling a long-running child kills it promptly and returns PYTHON_HELPER_CANCELLED_CODE.
+        let cancel_abort = crate::types::PythonHelperCancelHandle::new();
+        let cancel_trigger = cancel_abort.clone();
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+        let sleeper = r#"
+import sys, time
+print("[fullmag-progress] Gmsh: generating 3D tetrahedral mesh", file=sys.stderr, flush=True)
+time.sleep(30)
+"#;
+        let start = std::time::Instant::now();
+        let trigger_thread = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if rx2.try_recv().is_ok() {
+                    cancel_trigger.request_cancel();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            cancel_trigger.request_cancel();
+        });
+        let err = super::run_python_helper_with_progress_cancellable(
+            &repo,
+            &["-c".to_string(), sleeper.to_string()],
+            &tx2,
+            &cancel_abort,
+        )
+        .expect_err("cancelled helper must return error");
+        let _ = trigger_thread.join();
+        assert_eq!(err.code.as_deref(), Some(super::PYTHON_HELPER_CANCELLED_CODE));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "cancelled child should be killed promptly, took {:?}",
+            start.elapsed()
+        );
+        assert!(cancel_abort.child_pid.lock().unwrap().is_none());
     }
 }

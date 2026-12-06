@@ -21,8 +21,9 @@ use crate::router_v2::handlers::simulation::commands::{
     scene_object_geometry_entry, scene_per_geometry_mesh_options, study_universe_for_problem_patch,
 };
 use crate::types::{
-    AppState, CommandLifecycleState, CurrentLiveRequestContext, CurrentLiveSnapshotRequest,
-    SessionStateResponse,
+    ActiveGeometryMeshBuildHandle, AppState, CommandCompletionState, CommandLifecycleState,
+    CurrentLiveRequestContext, CurrentLiveSnapshotRequest, EngineLogEntry,
+    PythonHelperCancelHandle, SessionStateResponse,
 };
 
 const GEOMETRY_MESH_BUILD_SCHEMA: &str = "fullmag.geometry_mesh_build.v1";
@@ -34,6 +35,187 @@ const MAX_GEOMETRY_REUSE_BYTES: u64 = 256 * 1024 * 1024;
 /// Exit code of `fullmag.meshing.geometry_mesh_build` for an authored input
 /// that cannot be meshed; its message is shown to the user unchanged.
 const USER_FACING_EXIT_CODE: i32 = 2;
+/// Canonical 10-phase FEM mesh build pipeline matching Control Room `CANONICAL_MESH_BUILD_PHASES`.
+pub(crate) const CANONICAL_MESH_BUILD_PHASES: &[(&str, &str)] = &[
+    ("queued", "Queued"),
+    ("scene_snapshot", "Scene Snapshot"),
+    ("geometry_realization", "Geometry Realization"),
+    ("policy_resolution", "Policy Resolution"),
+    ("size_field_planning", "Size Field Planning"),
+    ("gmsh_meshing", "Gmsh Meshing"),
+    ("mesh_extraction", "Mesh Extraction"),
+    ("quality_analysis", "Quality Analysis"),
+    ("resource_publish", "Resource Publish"),
+    ("viewport_delivery", "Viewport Delivery"),
+];
+
+pub(crate) fn canonical_phase_index(phase_id: &str) -> Option<usize> {
+    CANONICAL_MESH_BUILD_PHASES
+        .iter()
+        .position(|(id, _)| *id == phase_id)
+}
+
+pub(crate) fn canonical_mesh_pipeline_running(
+    active_phase_id: &str,
+    detail: Option<&str>,
+    progress_label: Option<&str>,
+) -> Value {
+    let active_idx = canonical_phase_index(active_phase_id).unwrap_or(2);
+    let stages: Vec<Value> = CANONICAL_MESH_BUILD_PHASES
+        .iter()
+        .enumerate()
+        .map(|(index, (id, label))| {
+            let status = if index < active_idx {
+                "completed"
+            } else if index == active_idx {
+                "running"
+            } else {
+                "pending"
+            };
+            let mut stage = Map::new();
+            stage.insert("id".into(), json!(id));
+            stage.insert("label".into(), json!(label));
+            stage.insert("status".into(), json!(status));
+            if index == active_idx {
+                if let Some(detail) = detail.filter(|value| !value.trim().is_empty()) {
+                    stage.insert("detail".into(), json!(detail));
+                }
+                if let Some(progress_label) =
+                    progress_label.filter(|value| !value.trim().is_empty())
+                {
+                    stage.insert("progress_label".into(), json!(progress_label));
+                }
+            }
+            Value::Object(stage)
+        })
+        .collect();
+    Value::Array(stages)
+}
+
+pub(crate) fn canonical_mesh_pipeline_completed() -> Value {
+    let stages: Vec<Value> = CANONICAL_MESH_BUILD_PHASES
+        .iter()
+        .map(|(id, label)| {
+            let mut stage = Map::new();
+            stage.insert("id".into(), json!(id));
+            stage.insert("label".into(), json!(label));
+            stage.insert("status".into(), json!("completed"));
+            if *id == "resource_publish" {
+                stage.insert(
+                    "detail".into(),
+                    json!("geometry-only shared-domain mesh published"),
+                );
+            } else if *id == "viewport_delivery" {
+                stage.insert(
+                    "detail".into(),
+                    json!("mesh resource published for viewport delivery"),
+                );
+            }
+            Value::Object(stage)
+        })
+        .collect();
+    Value::Array(stages)
+}
+
+pub(crate) fn canonical_mesh_pipeline_terminal(
+    terminal_phase_id: &str,
+    terminal_status: &str,
+    detail: Option<&str>,
+) -> Value {
+    let terminal_idx = canonical_phase_index(terminal_phase_id).unwrap_or(5);
+    let stages: Vec<Value> = CANONICAL_MESH_BUILD_PHASES
+        .iter()
+        .enumerate()
+        .map(|(index, (id, label))| {
+            let status = if index < terminal_idx {
+                "completed"
+            } else if index == terminal_idx {
+                terminal_status
+            } else {
+                "pending"
+            };
+            let mut stage = Map::new();
+            stage.insert("id".into(), json!(id));
+            stage.insert("label".into(), json!(label));
+            stage.insert("status".into(), json!(status));
+            if index == terminal_idx {
+                if let Some(detail) = detail.filter(|value| !value.trim().is_empty()) {
+                    stage.insert("detail".into(), json!(detail));
+                }
+            }
+            Value::Object(stage)
+        })
+        .collect();
+    Value::Array(stages)
+}
+
+pub(crate) fn active_phase_id_from_mesh_workspace(mesh_workspace: Option<&Value>) -> &'static str {
+    let Some(stages) = mesh_workspace
+        .and_then(|workspace| workspace.get("mesh_pipeline_status"))
+        .and_then(Value::as_array)
+    else {
+        return "gmsh_meshing";
+    };
+    for stage in stages {
+        let Some(id) = stage.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let status = stage
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(status, "running" | "active" | "in_progress") {
+            if let Some(index) = canonical_phase_index(id) {
+                return CANONICAL_MESH_BUILD_PHASES[index].0;
+            }
+        }
+    }
+    let mut last_completed: Option<usize> = None;
+    for stage in stages {
+        let Some(id) = stage.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if stage.get("status").and_then(Value::as_str) == Some("completed") {
+            if let Some(index) = canonical_phase_index(id) {
+                last_completed = Some(last_completed.map_or(index, |prev| prev.max(index)));
+            }
+        }
+    }
+    if let Some(index) = last_completed {
+        let next = (index + 1).min(CANONICAL_MESH_BUILD_PHASES.len() - 1);
+        return CANONICAL_MESH_BUILD_PHASES[next].0;
+    }
+    "gmsh_meshing"
+}
+
+pub(crate) fn phase_id_for_gmsh_progress(label: &str, message: &str) -> &'static str {
+    let combined = format!("{label} {message}").to_ascii_lowercase();
+    if combined.contains("resource_publish") || combined.contains("publishing shared-domain mesh") {
+        "resource_publish"
+    } else if combined.contains("quality")
+        || combined.contains("jacobian")
+        || combined.contains("sicn")
+        || combined.contains("gamma")
+    {
+        "quality_analysis"
+    } else if combined.contains("extract") || combined.contains("cached shared-domain") {
+        "mesh_extraction"
+    } else if combined.contains("size field") || combined.contains("size_field") {
+        "size_field_planning"
+    } else if combined.contains("mesh option") || combined.contains("policy") {
+        "policy_resolution"
+    } else if combined.contains("importing")
+        || combined.contains("classifying")
+        || combined.contains("building occ")
+        || combined.contains("generating box geometry")
+        || combined.contains("generating cylinder geometry")
+        || combined.contains("adding airbox")
+    {
+        "geometry_realization"
+    } else {
+        "gmsh_meshing"
+    }
+}
 /// ScriptBuilderMeshState stores these sizes as authored text.
 const TEXT_NUMERIC_POLICY_KEYS: [&str; 12] = [
     "hmax",
@@ -543,9 +725,11 @@ fn helper_error_message(stderr: &[u8]) -> String {
         })
 }
 
-fn run_geometry_mesh_build(
+fn run_geometry_mesh_build_with_progress(
     repo_root: &Path,
     payload: &Value,
+    progress_sender: &tokio::sync::mpsc::Sender<crate::script::PythonHelperProgress>,
+    cancel: &PythonHelperCancelHandle,
 ) -> Result<GeometryMeshBuildOutput, ApiError> {
     let payload_text = serde_json::to_string(payload).map_err(|error| {
         ApiError::internal(format!("failed to encode mesh build input: {error}"))
@@ -558,7 +742,12 @@ fn run_geometry_mesh_build(
         "import io, sys; sys.stdin = io.StringIO({payload_literal}); \
          from fullmag.meshing.geometry_mesh_build import main; main()"
     );
-    let output = crate::script::run_python_helper(repo_root, &["-c".to_string(), script])?;
+    let output = crate::script::run_python_helper_with_progress_cancellable(
+        repo_root,
+        &["-c".to_string(), script],
+        progress_sender,
+        cancel,
+    )?;
     if !output.status.success() {
         let message = helper_error_message(&output.stderr);
         return Err(if output.status.code() == Some(USER_FACING_EXIT_CODE) {
@@ -724,11 +913,7 @@ fn geometry_mesh_publication(
         },
         "effective_airbox_target": summary["effective_airbox_target"],
         "effective_per_object_targets": summary["effective_per_object_targets"],
-        "mesh_pipeline_status": [{
-            "id": "remesh",
-            "status": "completed",
-            "detail": "geometry-only shared-domain mesh published",
-        }],
+        "mesh_pipeline_status": canonical_mesh_pipeline_completed(),
         "mesh_history": history,
         "last_build_summary": summary,
     });
@@ -745,15 +930,395 @@ fn geometry_mesh_publication(
     })
 }
 
+struct ActiveGeometryMeshBuildGuard {
+    builds: Arc<std::sync::Mutex<std::collections::HashMap<(String, u64), ActiveGeometryMeshBuildHandle>>>,
+    key: (String, u64),
+    command_id: String,
+}
+
+impl ActiveGeometryMeshBuildGuard {
+    fn new(
+        state: &AppState,
+        context: &CurrentLiveRequestContext,
+        command_id: &str,
+    ) -> Self {
+        Self {
+            builds: Arc::clone(&state.active_geometry_mesh_builds),
+            key: (context.session_id.clone(), context.session_epoch),
+            command_id: command_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for ActiveGeometryMeshBuildGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .builds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map
+            .get(&self.key)
+            .is_some_and(|handle| handle.command_id == self.command_id)
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn remove_active_geometry_mesh_build_handle(
+    state: &AppState,
+    context: &CurrentLiveRequestContext,
+    command_id: &str,
+) {
+    let key = (context.session_id.clone(), context.session_epoch);
+    let mut map = state
+        .active_geometry_mesh_builds
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if map
+        .get(&key)
+        .is_some_and(|handle| handle.command_id == command_id)
+    {
+        map.remove(&key);
+    }
+}
+
+/// Publish the initial in-flight `active_build`, 10-phase canonical
+/// `mesh_pipeline_status`, queued `EngineLogEntry`, and active cancel handle
+/// synchronously under `current_live_session_transition` before returning ACK.
+pub(crate) async fn begin_geometry_mesh_build_under_transition(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    command_id: &str,
+    scene_revision: u64,
+) -> Result<ActiveGeometryMeshBuildHandle, ApiError> {
+    let now_ms = crate::session::unix_time_millis_now();
+    let handle = ActiveGeometryMeshBuildHandle::new(command_id.to_owned());
+    let realtime_snapshot = {
+        let mut current = state.current_live_state.write().await;
+        let snapshot = current
+            .as_mut()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        crate::ensure_current_live_request_context(
+            snapshot,
+            context,
+            state
+                .current_live_session_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+        )?;
+        let mut workspace_map = snapshot
+            .mesh_workspace
+            .as_deref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        workspace_map.insert("status".into(), json!("running"));
+        workspace_map.insert(
+            "active_build".into(),
+            json!({
+                "command_id": command_id,
+                "build_id": command_id,
+                "status": "running",
+                "source_scene_revision": scene_revision,
+                "mesh_target": "study_domain",
+                "started_at_unix_ms": now_ms,
+            }),
+        );
+        workspace_map.insert("last_build_error".into(), Value::Null);
+        workspace_map.insert(
+            "mesh_pipeline_status".into(),
+            canonical_mesh_pipeline_running(
+                "geometry_realization",
+                Some("Realizing authored geometry for shared-domain meshing"),
+                Some("Geometry Realization"),
+            ),
+        );
+        snapshot.mesh_workspace = Some(Value::Object(workspace_map).into());
+        snapshot.mesh_build_revision = snapshot.mesh_build_revision.wrapping_add(1).max(1);
+        snapshot.engine_log.push(EngineLogEntry {
+            timestamp_unix_ms: now_ms,
+            level: "info".to_string(),
+            message: format!("Mesh build queued for scene revision {scene_revision}."),
+            source: Some("mesh_build".to_string()),
+            phase_id: Some("queued".to_string()),
+            command_id: Some(command_id.to_string()),
+        });
+        snapshot.clone()
+    };
+    {
+        let mut map = state
+            .active_geometry_mesh_builds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(
+            (context.session_id.clone(), context.session_epoch),
+            handle.clone(),
+        );
+    }
+    let display_revision = state.current_display_selection.read().await.revision;
+    let realtime_state = crate::current_live_realtime_state_from_snapshot(
+        state,
+        &realtime_snapshot,
+        display_revision,
+    )
+    .await;
+    if let Err(error) =
+        crate::publish_current_live_realtime_batch_changed(state, &realtime_state, false, 0).await
+    {
+        tracing::warn!(command_id = %command_id, error = %error,
+            "failed to broadcast initial mesh_build realtime state");
+    }
+    Ok(handle)
+}
+
+pub(crate) async fn record_geometry_mesh_progress(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    command_id: &str,
+    phase_id: &str,
+    progress_label: &str,
+    message: &str,
+) {
+    let now_ms = crate::session::unix_time_millis_now();
+    let updated_snapshot = {
+        let mut current = state.current_live_state.write().await;
+        let Some(snapshot) = current.as_mut() else {
+            return;
+        };
+        if crate::ensure_current_live_request_context(
+            snapshot,
+            context,
+            state
+                .current_live_session_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .is_err()
+        {
+            return;
+        }
+        let active_matches = snapshot
+            .mesh_workspace
+            .as_deref()
+            .and_then(|workspace| workspace.get("active_build"))
+            .and_then(|active| active.get("command_id"))
+            .and_then(Value::as_str)
+            == Some(command_id);
+        if !active_matches {
+            return;
+        }
+        let mut workspace_map = snapshot
+            .mesh_workspace
+            .as_deref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        workspace_map.insert(
+            "mesh_pipeline_status".into(),
+            canonical_mesh_pipeline_running(phase_id, Some(message), Some(progress_label)),
+        );
+        snapshot.mesh_workspace = Some(Value::Object(workspace_map).into());
+        snapshot.mesh_build_revision = snapshot.mesh_build_revision.wrapping_add(1).max(1);
+        snapshot.engine_log.push(EngineLogEntry {
+            timestamp_unix_ms: now_ms,
+            level: "info".to_string(),
+            message: message.to_string(),
+            source: Some("gmsh".to_string()),
+            phase_id: Some(phase_id.to_string()),
+            command_id: Some(command_id.to_string()),
+        });
+        snapshot.clone()
+    };
+    let display_revision = state.current_display_selection.read().await.revision;
+    let realtime_state = crate::current_live_realtime_state_from_snapshot(
+        state,
+        &updated_snapshot,
+        display_revision,
+    )
+    .await;
+    let _ =
+        crate::publish_current_live_realtime_batch_changed(state, &realtime_state, false, 0).await;
+}
+
+/// Atomically transition an active geometry-only mesh build command to its
+/// terminal outcome (`Completed`, `Failed`, or `Cancelled`), updating the
+/// command journal, `mesh_workspace`, `engine_log`, and realtime subscribers.
+///
+/// Returns `Ok(true)` if the record transitioned from `Accepted` to terminal,
+/// or `Ok(false)` if the record was already terminal.
+pub(crate) async fn finalize_geometry_mesh_build_terminal_under_transition(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    command_id: &str,
+    cancelled: bool,
+    error_message: Option<String>,
+) -> Result<bool, ApiError> {
+    remove_active_geometry_mesh_build_handle(state, context, command_id);
+    let now_ms = crate::session::unix_time_millis_now();
+    let snapshot_before = state
+        .current_live_state
+        .read()
+        .await
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("no current workspace"))?;
+    crate::ensure_current_live_request_context(
+        &snapshot_before,
+        context,
+        state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire),
+    )?;
+    let transitioned = crate::live_command_journal::mutate(state, &snapshot_before, |ledger| {
+        let record = ledger
+            .iter_mut()
+            .find(|record| record.command.command_id == command_id)
+            .ok_or_else(|| ApiError::conflict("mesh build command record missing"))?;
+        if record.status != CommandLifecycleState::Accepted {
+            return Ok((false, false));
+        }
+        if cancelled {
+            record.status = CommandLifecycleState::Completed;
+            record.completion_status = Some(CommandCompletionState::Cancelled);
+            record.completed_at_unix_ms = Some(now_ms);
+            record.error = Some("Mesh build cancelled.".to_string());
+        } else if let Some(err) = error_message.as_ref() {
+            record.status = CommandLifecycleState::Failed;
+            record.completion_status = Some(CommandCompletionState::Failed);
+            record.completed_at_unix_ms = Some(now_ms);
+            record.error = Some(err.clone());
+        } else {
+            record.status = CommandLifecycleState::Completed;
+            record.completion_status = Some(CommandCompletionState::Completed);
+            record.completed_at_unix_ms = Some(now_ms);
+            record.error = None;
+        }
+        Ok((true, true))
+    })
+    .await?;
+
+    if !transitioned {
+        return Ok(false);
+    }
+
+    let final_snapshot = if cancelled || error_message.is_some() {
+        let mut current = state.current_live_state.write().await;
+        let snapshot = current
+            .as_mut()
+            .ok_or_else(|| ApiError::not_found("no current workspace"))?;
+        let active_phase = active_phase_id_from_mesh_workspace(snapshot.mesh_workspace.as_deref());
+        let mut workspace_map = snapshot
+            .mesh_workspace
+            .as_deref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        workspace_map.insert("active_build".into(), Value::Null);
+        if cancelled {
+            workspace_map.insert("status".into(), json!("cancelled"));
+            workspace_map.insert("last_build_error".into(), Value::Null);
+            workspace_map.insert(
+                "mesh_pipeline_status".into(),
+                canonical_mesh_pipeline_terminal(
+                    active_phase,
+                    "cancelled",
+                    Some("Mesh build cancelled."),
+                ),
+            );
+            workspace_map.insert(
+                "last_build_attempt".into(),
+                json!({
+                    "kind": "mesh_build_cancelled",
+                    "command_id": command_id,
+                    "build_id": command_id,
+                    "status": "cancelled",
+                    "completed_at_unix_ms": now_ms,
+                }),
+            );
+            snapshot.engine_log.push(EngineLogEntry {
+                timestamp_unix_ms: now_ms,
+                level: "warn".to_string(),
+                message: "Mesh build cancelled.".to_string(),
+                source: Some("mesh_build".to_string()),
+                phase_id: Some(active_phase.to_string()),
+                command_id: Some(command_id.to_string()),
+            });
+        } else if let Some(err) = error_message.as_ref() {
+            workspace_map.insert("status".into(), json!("failed"));
+            workspace_map.insert("last_build_error".into(), json!(err));
+            workspace_map.insert(
+                "mesh_pipeline_status".into(),
+                canonical_mesh_pipeline_terminal(active_phase, "failed", Some(err)),
+            );
+            workspace_map.insert(
+                "last_build_attempt".into(),
+                json!({
+                    "kind": "mesh_build_failed",
+                    "command_id": command_id,
+                    "build_id": command_id,
+                    "status": "failed",
+                    "error": err,
+                    "completed_at_unix_ms": now_ms,
+                }),
+            );
+            snapshot.engine_log.push(EngineLogEntry {
+                timestamp_unix_ms: now_ms,
+                level: "error".to_string(),
+                message: format!("Mesh build failed: {err}"),
+                source: Some("mesh_build".to_string()),
+                phase_id: Some(active_phase.to_string()),
+                command_id: Some(command_id.to_string()),
+            });
+        }
+        snapshot.mesh_workspace = Some(Value::Object(workspace_map).into());
+        snapshot.mesh_build_revision = snapshot.mesh_build_revision.wrapping_add(1).max(1);
+        snapshot.clone()
+    } else {
+        state
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .cloned()
+            .unwrap_or(snapshot_before)
+    };
+
+    let display_revision = state.current_display_selection.read().await.revision;
+    let realtime =
+        crate::current_live_realtime_state_from_snapshot(state, &final_snapshot, display_revision)
+            .await;
+    let completed = !cancelled && error_message.is_none();
+    crate::publish_current_live_realtime_batch_changed(state, &realtime, completed, 0).await?;
+    Ok(true)
+}
+
 /// Mesh the current scene and publish the result into the live read model.
 /// The caller owns the command journal record; this function only produces
 /// the mesh and fails without mutating the workspace when meshing fails.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn build_and_publish_geometry_mesh(
     state: &Arc<AppState>,
     context: &CurrentLiveRequestContext,
     command_id: &str,
     scene: SceneDocument,
 ) -> Result<(), ApiError> {
+    let handle = ActiveGeometryMeshBuildHandle::new(command_id.to_owned());
+    build_and_publish_geometry_mesh_with_handle(state, context, command_id, scene, handle).await
+}
+
+pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    command_id: &str,
+    scene: SceneDocument,
+    handle: ActiveGeometryMeshBuildHandle,
+) -> Result<(), ApiError> {
+    let _active_guard = ActiveGeometryMeshBuildGuard::new(state, context, command_id);
+    if handle.cancel.is_cancelled() {
+        return Err(ApiError::conflict_with_code(
+            crate::script::PYTHON_HELPER_CANCELLED_CODE,
+            "Mesh build cancelled.",
+        ));
+    }
     let (previous_history, source_asset_root) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
@@ -785,6 +1350,36 @@ pub(crate) async fn build_and_publish_geometry_mesh(
         "shared_domain": scene.study.shared_domain_mesh,
         "objects": payload["mesh_options"]["per_geometry"],
     });
+    let (progress_tx, mut progress_rx) =
+        tokio::sync::mpsc::channel::<crate::script::PythonHelperProgress>(128);
+    let progress_state = Arc::clone(state);
+    let progress_context = context.clone();
+    let progress_command_id = command_id.to_owned();
+    let progress_cancel = handle.cancel.clone();
+    let progress_task = tokio::spawn(async move {
+        let mut max_phase_idx = canonical_phase_index("geometry_realization").unwrap_or(2);
+        while let Some(progress) = progress_rx.recv().await {
+            if progress_cancel.is_cancelled() {
+                break;
+            }
+            let mapped = phase_id_for_gmsh_progress(&progress.label, &progress.message);
+            if let Some(idx) = canonical_phase_index(mapped) {
+                if idx > max_phase_idx {
+                    max_phase_idx = idx;
+                }
+            }
+            let active_phase = CANONICAL_MESH_BUILD_PHASES[max_phase_idx].0;
+            record_geometry_mesh_progress(
+                &progress_state,
+                &progress_context,
+                &progress_command_id,
+                active_phase,
+                &progress.label,
+                &progress.message,
+            )
+            .await;
+        }
+    });
     let workspace_root = state.current_workspace_root.clone();
     let repo_root = state.repo_root.clone();
     let store_root = state.submit_store_root.clone();
@@ -792,12 +1387,38 @@ pub(crate) async fn build_and_publish_geometry_mesh(
     let build_command_id = command_id.to_owned();
     let source_scene_revision = scene.revision;
     let captured_input = input_sha256.clone();
-    let publication = tokio::task::spawn_blocking(move || {
+    let blocking_cancel = handle.cancel.clone();
+    let blocking_result = tokio::task::spawn_blocking(move || {
+        if blocking_cancel.is_cancelled() {
+            return Err(ApiError::conflict_with_code(
+                crate::script::PYTHON_HELPER_CANCELLED_CODE,
+                "Mesh build cancelled.",
+            ));
+        }
         let frozen_scene = crate::imported_geometry_sources::snapshot_pinned_stl_sources(
             &repo_root, &workspace_root, Some(&source_asset_root), &scene,
         )?;
         let frozen_payload = geometry_only_mesh_payload(&frozen_scene)?;
-        let output = run_geometry_mesh_build(&repo_root, &frozen_payload)?;
+        let _ = progress_tx.try_send(crate::script::PythonHelperProgress {
+            label: "Policy Resolution".to_string(),
+            message: "Resolved shared-domain mesh policy; launching Gmsh mesher.".to_string(),
+        });
+        let output = run_geometry_mesh_build_with_progress(
+            &repo_root,
+            &frozen_payload,
+            &progress_tx,
+            &blocking_cancel,
+        )?;
+        if blocking_cancel.is_cancelled() {
+            return Err(ApiError::conflict_with_code(
+                crate::script::PYTHON_HELPER_CANCELLED_CODE,
+                "Mesh build cancelled.",
+            ));
+        }
+        let _ = progress_tx.try_send(crate::script::PythonHelperProgress {
+            label: "Resource Publish".to_string(),
+            message: "Publishing shared-domain mesh resource.".to_string(),
+        });
         let mut publication = geometry_mesh_publication(
             output,
             &build_command_id,
@@ -816,11 +1437,19 @@ pub(crate) async fn build_and_publish_geometry_mesh(
         }
         Ok::<_, ApiError>((publication.fem_mesh, publication.mesh_workspace))
     })
-    .await
-    .map_err(|error| ApiError::internal(format!("geometry mesh build task failed: {error}")))??;
+    .await;
+    let _ = progress_task.await;
+    let publication = blocking_result
+        .map_err(|error| ApiError::internal(format!("geometry mesh build task failed: {error}")))??;
 
     let damping_snapshot = {
         let _transition = state.current_live_session_transition.lock().await;
+        if handle.cancel.is_cancelled() {
+            return Err(ApiError::conflict_with_code(
+                crate::script::PYTHON_HELPER_CANCELLED_CODE,
+                "Mesh build cancelled.",
+            ));
+        }
         if !state
             .current_command_ledger
             .lock()
@@ -860,6 +1489,8 @@ pub(crate) async fn build_and_publish_geometry_mesh(
             ));
         }
         let validated_scene_revision = current_scene.revision;
+        let node_count = publication.0.nodes.len();
+        let element_count = publication.0.cell_count();
         // This is the selected geometry domain, even if the preceding run
         // used an FDM execution plan. Retain unrelated metadata and history,
         // and keep/restore FEM authoring capabilities so post-mesh study
@@ -899,6 +1530,16 @@ pub(crate) async fn build_and_publish_geometry_mesh(
                 fem_mesh: Some(publication.0),
             },
         )?;
+        published.engine_log.push(EngineLogEntry {
+            timestamp_unix_ms: crate::session::unix_time_millis_now(),
+            level: "info".to_string(),
+            message: format!(
+                "Mesh build completed: {node_count} nodes, {element_count} elements."
+            ),
+            source: Some("mesh_build".to_string()),
+            phase_id: Some("resource_publish".to_string()),
+            command_id: Some(command_id.to_string()),
+        });
         crate::session::clear_mesh_dirty_tags_for_built_scene(
             &mut published,
             validated_scene_revision,
@@ -1314,5 +1955,329 @@ mod tests {
             post_mesh_build_capabilities_value(&fdm_snapshot, &fem_scene),
             Value::Null
         );
+    }
+
+    #[test]
+    fn geometry_mesh_publication_emits_ten_canonical_completed_phases() {
+        let mut mesh = MeshIR::default();
+        mesh.mesh_name = MESH_NAME.into();
+        mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1e-8, 0.0, 0.0],
+            [0.0, 1e-8, 0.0],
+            [0.0, 0.0, 1e-8],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        mesh.element_markers = vec![1];
+        let output = GeometryMeshBuildOutput {
+            schema: GEOMETRY_MESH_BUILD_SCHEMA.into(),
+            mesh,
+            region_markers: vec![FemDomainRegionMarkerIR {
+                geometry_name: "py".into(),
+                marker: 1,
+            }],
+            object_region_markers: Vec::new(),
+            quality: None,
+            quality_data_artifact: None,
+            mesh_statistics: None,
+            mesh_provenance: None,
+        };
+        let publication = geometry_mesh_publication(
+            output,
+            "cmd-canonical-1",
+            4,
+            "sha-input",
+            Vec::new(),
+            json!({}),
+        )
+        .expect("geometry mesh publication should succeed");
+
+        let stages = publication.mesh_workspace["mesh_pipeline_status"]
+            .as_array()
+            .expect("mesh_pipeline_status must be an array");
+        let expected_ids = [
+            "queued",
+            "scene_snapshot",
+            "geometry_realization",
+            "policy_resolution",
+            "size_field_planning",
+            "gmsh_meshing",
+            "mesh_extraction",
+            "quality_analysis",
+            "resource_publish",
+            "viewport_delivery",
+        ];
+        let actual_ids: Vec<&str> = stages
+            .iter()
+            .filter_map(|stage| stage.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(actual_ids, expected_ids);
+        assert!(stages
+            .iter()
+            .all(|stage| stage.get("status").and_then(Value::as_str) == Some("completed")));
+        assert!(publication.mesh_workspace["active_build"].is_null());
+    }
+
+    #[tokio::test]
+    async fn in_flight_geometry_mesh_build_publishes_active_build_streams_logs_and_cancels_via_http() {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let context = crate::capture_current_live_request_context(&state)
+            .await
+            .expect("live request context");
+        state.register_or_rekey_live_session(
+            None,
+            context.session_id.clone(),
+            state.bound_session.clone(),
+            true,
+        );
+        let command_id = "cmd-live-mesh-cancel-1".to_string();
+        {
+            let mut ledger = state.current_command_ledger.lock().await;
+            let command: crate::types::SessionCommand = serde_json::from_value(json!({
+                "seq": 1,
+                "command_id": command_id,
+                "kind": "remesh",
+                "created_at_unix_ms": 1_700_000_000_000_u64,
+            }))
+            .expect("test remesh command should deserialize");
+            ledger.push_back(crate::types::TrackedCommandRecord {
+                command,
+                request_id: None,
+                status: CommandLifecycleState::Accepted,
+                dispatched_at_unix_ms: None,
+                completed_at_unix_ms: None,
+                completion_status: None,
+                error: None,
+            });
+        }
+
+        let handle = begin_geometry_mesh_build_under_transition(&state, &context, &command_id, 5)
+            .await
+            .expect("initial mesh build publication should succeed");
+
+        // Verify initial active_build, canonical phases, and queued engine_log entry.
+        let app = crate::router_v2::build_v2_app(Arc::clone(&state));
+        let active_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/sessions/current/meshing/builds/current")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(active_resp.status(), StatusCode::OK);
+        let active_bytes = axum::body::to_bytes(active_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let active_json: Value = serde_json::from_slice(&active_bytes).unwrap();
+        assert_eq!(active_json["active_build"]["command_id"], command_id);
+        assert_eq!(active_json["active_build"]["build_id"], command_id);
+        assert_eq!(active_json["active_build"]["status"], "running");
+        assert_eq!(active_json["active_build"]["source_scene_revision"], 5);
+        assert_eq!(active_json["active_build"]["mesh_target"], "study_domain");
+        assert_eq!(active_json["mesh_pipeline_status"][0]["id"], "queued");
+        assert_eq!(active_json["mesh_pipeline_status"][0]["status"], "completed");
+        assert_eq!(active_json["mesh_pipeline_status"][1]["id"], "scene_snapshot");
+        assert_eq!(active_json["mesh_pipeline_status"][1]["status"], "completed");
+        assert_eq!(
+            active_json["mesh_pipeline_status"][2]["id"],
+            "geometry_realization"
+        );
+        assert_eq!(active_json["mesh_pipeline_status"][2]["status"], "running");
+        assert_eq!(active_json["mesh_pipeline_status"][3]["status"], "pending");
+
+        // Stream Gmsh progress events and confirm phase progression + engine_log entries.
+        record_geometry_mesh_progress(
+            &state,
+            &context,
+            &command_id,
+            phase_id_for_gmsh_progress("Gmsh", "Gmsh: generating 3D tetrahedral mesh"),
+            "Gmsh",
+            "Gmsh: generating 3D tetrahedral mesh",
+        )
+        .await;
+        record_geometry_mesh_progress(
+            &state,
+            &context,
+            &command_id,
+            phase_id_for_gmsh_progress("Extraction", "Gmsh: extracting mesh data"),
+            "Extraction",
+            "Gmsh: extracting mesh data",
+        )
+        .await;
+        {
+            let guard = state.current_live_state.read().await;
+            let snapshot = guard.as_ref().unwrap();
+            assert!(snapshot.engine_log.iter().any(|entry| {
+                entry.source.as_deref() == Some("mesh_build")
+                    && entry.phase_id.as_deref() == Some("queued")
+                    && entry.command_id.as_deref() == Some(command_id.as_str())
+            }));
+            assert!(snapshot.engine_log.iter().any(|entry| {
+                entry.source.as_deref() == Some("gmsh")
+                    && entry.phase_id.as_deref() == Some("gmsh_meshing")
+                    && entry.message.contains("tetrahedral")
+            }));
+            assert!(snapshot.engine_log.iter().any(|entry| {
+                entry.source.as_deref() == Some("gmsh")
+                    && entry.phase_id.as_deref() == Some("mesh_extraction")
+            }));
+        }
+
+        // Cancel via explicit session_id endpoint!
+        let cancel_uri = format!(
+            "/v2/sessions/{}/meshing/builds/current/cancel",
+            context.session_id
+        );
+        let cancel_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&cancel_uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+        let cancel_bytes = axum::body::to_bytes(cancel_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cancel_json: Value = serde_json::from_slice(&cancel_bytes).unwrap();
+        assert_eq!(cancel_json["cancelled"], true);
+        assert_eq!(cancel_json["command_id"], command_id);
+        assert_eq!(cancel_json["status"], "cancelled");
+        assert!(
+            handle.cancel.is_cancelled(),
+            "cancel endpoint must trigger the cancel flag"
+        );
+
+        // Verify post-cancel workspace, command ledger, and second cancel returning 409.
+        {
+            let guard = state.current_live_state.read().await;
+            let snapshot = guard.as_ref().unwrap();
+            let ws = snapshot.mesh_workspace.as_deref().unwrap();
+            assert!(ws["active_build"].is_null());
+            assert_eq!(ws["status"], "cancelled");
+            let stages = ws["mesh_pipeline_status"].as_array().unwrap();
+            assert_eq!(stages[6]["id"], "mesh_extraction");
+            assert_eq!(stages[6]["status"], "cancelled");
+            assert!(snapshot.engine_log.iter().any(|entry| {
+                entry.source.as_deref() == Some("mesh_build")
+                    && entry.level == "warn"
+                    && entry.message.contains("cancelled")
+            }));
+        }
+        {
+            let ledger = state.current_command_ledger.lock().await;
+            let rec = ledger
+                .iter()
+                .find(|r| r.command.command_id == command_id)
+                .unwrap();
+            assert_eq!(rec.status, CommandLifecycleState::Completed);
+            assert_eq!(rec.completion_status, Some(CommandCompletionState::Cancelled));
+        }
+
+        let second_cancel = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&cancel_uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_cancel.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn geometry_mesh_build_failure_clears_active_build_and_marks_failed_phase() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let context = crate::capture_current_live_request_context(&state)
+            .await
+            .expect("live request context");
+        state.register_or_rekey_live_session(
+            None,
+            context.session_id.clone(),
+            state.bound_session.clone(),
+            true,
+        );
+        let command_id = "cmd-live-mesh-fail-1".to_string();
+        {
+            let mut ledger = state.current_command_ledger.lock().await;
+            let command: crate::types::SessionCommand = serde_json::from_value(json!({
+                "seq": 1,
+                "command_id": command_id,
+                "kind": "remesh",
+                "created_at_unix_ms": 1_700_000_000_000_u64,
+            }))
+            .expect("test remesh command should deserialize");
+            ledger.push_back(crate::types::TrackedCommandRecord {
+                command,
+                request_id: None,
+                status: CommandLifecycleState::Accepted,
+                dispatched_at_unix_ms: None,
+                completed_at_unix_ms: None,
+                completion_status: None,
+                error: None,
+            });
+        }
+        let _handle = begin_geometry_mesh_build_under_transition(&state, &context, &command_id, 6)
+            .await
+            .unwrap();
+        record_geometry_mesh_progress(
+            &state,
+            &context,
+            &command_id,
+            "gmsh_meshing",
+            "Gmsh",
+            "Gmsh: generating 3D tetrahedral mesh",
+        )
+        .await;
+
+        let _transition = state.current_live_session_transition.lock().await;
+        let transitioned = finalize_geometry_mesh_build_terminal_under_transition(
+            &state,
+            &context,
+            &command_id,
+            false,
+            Some("Gmsh surface triangulation failed".to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(transitioned);
+
+        let guard = state.current_live_state.read().await;
+        let snapshot = guard.as_ref().unwrap();
+        let ws = snapshot.mesh_workspace.as_deref().unwrap();
+        assert!(ws["active_build"].is_null());
+        assert_eq!(ws["status"], "failed");
+        assert_eq!(ws["last_build_error"], "Gmsh surface triangulation failed");
+        let stages = ws["mesh_pipeline_status"].as_array().unwrap();
+        assert_eq!(stages[5]["id"], "gmsh_meshing");
+        assert_eq!(stages[5]["status"], "failed");
+        assert_eq!(stages[6]["status"], "pending");
+        assert!(state
+            .active_geometry_mesh_builds
+            .lock()
+            .unwrap()
+            .is_empty());
+        let ledger = state.current_command_ledger.lock().await;
+        let rec = ledger
+            .iter()
+            .find(|r| r.command.command_id == command_id)
+            .unwrap();
+        assert_eq!(rec.status, CommandLifecycleState::Failed);
+        assert_eq!(rec.completion_status, Some(CommandCompletionState::Failed));
     }
 }

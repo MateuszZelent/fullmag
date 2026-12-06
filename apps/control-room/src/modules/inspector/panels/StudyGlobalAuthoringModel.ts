@@ -896,7 +896,7 @@ export function resolveFdmGridPreview(
     const geometryExtent = geometryExtentForFdmPreview(object);
     if (!geometryExtent || geometryExtent.some((value) => value <= 0)) continue;
     const counts = geometryExtent.map((extent, index) =>
-      Math.max(1, Math.ceil(extent / cell[index])),
+      Math.max(1, Math.ceil(extent / cell[index] - 1e-9)),
     ) as FdmGridVector;
     const extent = counts.map((count, index) =>
       Number((count * cell[index]).toPrecision(15)),

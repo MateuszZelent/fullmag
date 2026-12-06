@@ -1,4 +1,5 @@
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import { femMeshAirboxBlockReason } from "@/shared/domain/mesh/meshPreflightChecks";
 import {
   resolveArtifactAssessment,
   type ArtifactAssessmentState,
@@ -854,6 +855,11 @@ export function evaluateFemMeshReadinessGuide(
     });
   }
 
+  const airboxBlockReason =
+    sceneObjects.length > 0
+      ? femMeshAirboxBlockReason(input.scene, input.universePolicy)
+      : null;
+
   const airboxStep: FemMeshGuideStep = (() => {
     if (sceneObjects.length === 0) {
       return {
@@ -871,6 +877,25 @@ export function evaluateFemMeshReadinessGuide(
         status: "blocked",
         statusLabel: "Blocked",
         summary: "Requires scene geometry",
+        title: "3. Airbox & Exterior Domain Policy",
+      };
+    }
+
+    if (airboxBlockReason !== null) {
+      return {
+        actionLabel: "Configure Airbox Padding",
+        actionTarget: {
+          kind: "select-node",
+          selection: buildAirboxMeshParametersSelection(),
+          tab: "mesh",
+        },
+        detail: airboxBlockReason,
+        id: "airbox-domain",
+        optional: false,
+        parameterChips: airboxChips,
+        status: "blocked",
+        statusLabel: "Required",
+        summary: "Positive Airbox padding required for demagnetization",
         title: "3. Airbox & Exterior Domain Policy",
       };
     }
@@ -1213,7 +1238,9 @@ export function evaluateFemMeshReadinessGuide(
     qualityStep,
   ];
 
-  const requiredSteps = [geometryStep, materialsStep, buildStep];
+  const requiredSteps = airboxStep.optional
+    ? [geometryStep, materialsStep, buildStep]
+    : [geometryStep, materialsStep, airboxStep, buildStep];
   const completedRequiredSteps = requiredSteps.filter(
     (s) => s.status === "ready",
   ).length;
@@ -1223,9 +1250,10 @@ export function evaluateFemMeshReadinessGuide(
 
   // Determine overall status & next recommended step
   const nextRecommendedStep: FemMeshGuideStep | null = (() => {
-    // Priority 1: Blocking geometry or material issues
+    // Priority 1: Blocking geometry, material, or required Airbox issues
     if (geometryStep.status !== "ready") return geometryStep;
     if (materialsStep.status !== "ready") return materialsStep;
+    if (!airboxStep.optional && airboxStep.status !== "ready") return airboxStep;
     // Priority 2: Build is failed, stale, or missing
     if (buildStep.status !== "ready") return buildStep;
     // Priority 3: Quality gate failed or warning
@@ -1282,6 +1310,15 @@ export function evaluateFemMeshReadinessGuide(
         };
       }
       if (buildStep.status === "missing") {
+        if (airboxBlockReason !== null) {
+          return {
+            headline:
+              "Configure positive Airbox padding before building the FEM mesh",
+            overallStatus: "blocked",
+            overallStatusLabel: "Airbox Required",
+            subheadline: airboxBlockReason,
+          };
+        }
         return {
           headline:
             materialsStep.status !== "ready"

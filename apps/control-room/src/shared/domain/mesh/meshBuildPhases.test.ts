@@ -74,4 +74,22 @@ describe("mesh build phases", () => {
     expect(meshBuildPhaseStatusIsActive(phases[0], 0, phases)).toBe(true);
     expect(meshBuildPhaseStatusIsActive(phases[1], 1, phases)).toBe(false);
   });
+
+  it("maps legacy non-canonical completed phases cleanly without padding 10 fake pending canonical phases", () => {
+    const phases = normalizeMeshBuildPhases([
+      { id: "remesh", status: "completed", duration_ms: 420 },
+    ]);
+
+    expect(phases).toEqual([
+      {
+        detail: "",
+        durationMs: 420,
+        id: "remesh",
+        label: "Remesh",
+        progressLabel: null,
+        progressPercent: null,
+        status: "completed",
+      },
+    ]);
+  });
 });

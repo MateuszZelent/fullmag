@@ -652,6 +652,16 @@ def _build_perimeter_refinement_fields(
 # Legacy Box-only fields (pre-Commit 2 path)
 # ===================================================================
 
+def _entry_hmax(entry: Mapping[str, object] | None) -> float | None:
+    if not isinstance(entry, Mapping):
+        return None
+    for key in ("hmax", "maximum_element_size", "bulk_hmax"):
+        value = _coerce_positive_float(entry.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 def _legacy_box_size_fields(
     geometries: list[Geometry],
     *,
@@ -684,7 +694,7 @@ def _legacy_box_size_fields(
         if bounds_min is None or bounds_max is None:
             continue
         entry = override_by_name.get(geometry.geometry_name)
-        target_hmax = _coerce_positive_float(entry.get("hmax") if entry else None)
+        target_hmax = _entry_hmax(entry)
         if target_hmax is None:
             target_hmax = default_hmax
         if target_hmax >= default_hmax:
@@ -1395,7 +1405,7 @@ def _build_field_stack(
                 )
             parent_hmax = (
                 _coerce_positive_float(recipe_hmax)
-                or _coerce_positive_float(owner_override.get("hmax"))
+                or _entry_hmax(owner_override)
                 or default_hmax
             )
 

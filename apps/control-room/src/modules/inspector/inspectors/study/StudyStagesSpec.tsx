@@ -232,7 +232,7 @@ function StudyStagesInspectorPanelView({
         statePill: (d) => {
           const items = parseStagesDraftList(d.stagesJson);
           return items.length > 0
-            ? { tone: "ok", label: `${items.length} stages` }
+            ? { tone: "ok", label: `${items.length} ${items.length === 1 ? "stage" : "stages"}` }
             : { tone: "warn", label: "Empty" };
         },
       },
@@ -286,7 +286,10 @@ function StudyStagesInspectorPanelView({
           title: "Stage sequence",
           icon: Workflow,
           defaultOpen: true,
-          summary: (d) => `${parseStagesDraftList(d.stagesJson).length} ordered stages`,
+          summary: (d) => {
+            const count = parseStagesDraftList(d.stagesJson).length;
+            return `${count} ordered ${count === 1 ? "stage" : "stages"}`;
+          },
           rows: [
             {
               key: "stagesJson",
@@ -467,7 +470,7 @@ function StudyStagesInspectorPanelView({
                     </div>
 
                     {items.map((item, idx) => (
-                      <div key={item.rowKey} className="fm-region-precedence-card">
+                      <div key={item.rowKey} className="fm-region-precedence-card fm-study-stage-card">
                         <span aria-hidden="true" className="fm-stage-drag-handle">
                           <GripVertical size={14} />
                         </span>
@@ -478,7 +481,7 @@ function StudyStagesInspectorPanelView({
                           </div>
                           <div className="fm-region-precedence-card__meta">{item.summary}</div>
                         </div>
-                        <div className="fm-inspector-header-actions">
+                        <div className="fm-stage-card-actions">
                           <Switch
                             aria-label={`Include ${item.label} in study`}
                             checked={item.enabled}
@@ -491,75 +494,77 @@ function StudyStagesInspectorPanelView({
                               )
                             }
                           />
-                          <Button
-                            aria-label={`Duplicate ${item.label}`}
-                            disabled={
-                              isCanonicalPipeline ||
-                              item.kind === "antenna_field_solve"
-                            }
-                            size="icon"
-                            type="button"
-                            variant="ghost"
-                            onClick={() => duplicate(idx)}
-                          >
-                            <Copy aria-hidden="true" size={14} />
-                          </Button>
-                          <Button
-                            aria-label={`Move ${item.label} up`}
-                            disabled={isCanonicalPipeline || idx === 0}
-                            size="icon"
-                            type="button"
-                            variant="ghost"
-                            onClick={() => move(idx, -1)}
-                          >
-                            <ArrowUp aria-hidden="true" size={14} />
-                          </Button>
-                          <Button
-                            aria-label={`Move ${item.label} down`}
-                            disabled={
-                              isCanonicalPipeline || idx === items.length - 1
-                            }
-                            size="icon"
-                            type="button"
-                            variant="ghost"
-                            onClick={() => move(idx, 1)}
-                          >
-                            <ArrowDown aria-hidden="true" size={14} />
-                          </Button>
-                          <Button
-                            size="sm"
-                            type="button"
-                            variant="ghost"
-                            onClick={() =>
-                              ctx.selectNode({
-                                kind: resolveStageInspectKind(item.kind),
-                                label: `${item.label} ${idx + 1}`,
-                                nodeId: `model:study:stages:stage:${item.stageId}`,
-                                objectId: null,
-                                ref: {
-                                  kind: "study.stage.action",
+                          <div className="fm-stage-card-actions__buttons">
+                            <Button
+                              aria-label={`Duplicate ${item.label}`}
+                              disabled={
+                                isCanonicalPipeline ||
+                                item.kind === "antenna_field_solve"
+                              }
+                              size="icon"
+                              type="button"
+                              variant="ghost"
+                              onClick={() => duplicate(idx)}
+                            >
+                              <Copy aria-hidden="true" size={14} />
+                            </Button>
+                            <Button
+                              aria-label={`Move ${item.label} up`}
+                              disabled={isCanonicalPipeline || idx === 0}
+                              size="icon"
+                              type="button"
+                              variant="ghost"
+                              onClick={() => move(idx, -1)}
+                            >
+                              <ArrowUp aria-hidden="true" size={14} />
+                            </Button>
+                            <Button
+                              aria-label={`Move ${item.label} down`}
+                              disabled={
+                                isCanonicalPipeline || idx === items.length - 1
+                              }
+                              size="icon"
+                              type="button"
+                              variant="ghost"
+                              onClick={() => move(idx, 1)}
+                            >
+                              <ArrowDown aria-hidden="true" size={14} />
+                            </Button>
+                            <Button
+                              size="sm"
+                              type="button"
+                              variant="ghost"
+                              onClick={() =>
+                                ctx.selectNode({
+                                  kind: resolveStageInspectKind(item.kind),
+                                  label: `${item.label} ${idx + 1}`,
                                   nodeId: `model:study:stages:stage:${item.stageId}`,
-                                  stageId: item.stageId,
-                                  stageIndex: idx,
-                                  type: "study-stage",
-                                },
-                              })
-                            }
-                          >
-                            Inspect →
-                          </Button>
-                          <Button
-                            aria-label={`Remove ${item.label}`}
-                            disabled={isCanonicalPipeline}
-                            size="icon"
-                            type="button"
-                            variant="ghost"
-                            onClick={() =>
-                              commitItems(items.filter((_, i) => i !== idx))
-                            }
-                          >
-                            <Trash2 aria-hidden="true" size={14} />
-                          </Button>
+                                  objectId: null,
+                                  ref: {
+                                    kind: "study.stage.action",
+                                    nodeId: `model:study:stages:stage:${item.stageId}`,
+                                    stageId: item.stageId,
+                                    stageIndex: idx,
+                                    type: "study-stage",
+                                  },
+                                })
+                              }
+                            >
+                              Inspect →
+                            </Button>
+                            <Button
+                              aria-label={`Remove ${item.label}`}
+                              disabled={isCanonicalPipeline}
+                              size="icon"
+                              type="button"
+                              variant="ghost"
+                              onClick={() =>
+                                commitItems(items.filter((_, i) => i !== idx))
+                              }
+                            >
+                              <Trash2 aria-hidden="true" size={14} />
+                            </Button>
+                          </div>
                         </div>
                       </div>
                     ))}

@@ -86,6 +86,7 @@ import { DiagnosticRecorderFooterPanel } from "./DiagnosticRecorderFooterPanel";
 import { ProblemsPanel } from "./OperationsProblemsPanel";
 import { RunProgressPanel } from "./RunProgressPanel";
 import { TransportLogTable } from "./TransportLogTable";
+import { useProblemsProjection } from "./useProblemsProjection";
 
 const FOOTER_PANEL_CLASS_NAME =
   "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden [&>*]:h-full [&>*]:min-h-0 [&>*]:min-w-0 [&>*]:flex-1";
@@ -180,33 +181,49 @@ function FooterModuleContent({ kernel }: ModuleProps) {
     ? `eigensolve:${eigensolveStage.identityKey}`
     : null;
 
-  // Lightweight in-memory signals for live tab-strip indicators (zero extra network requests).
+  // Canonical live signals for tab-strip indicators (shared cached resources, zero extra fetches).
   const sessionErrors = useSessionErrors();
+  const problemsProjection = useProblemsProjection({
+    enabled: Boolean(status),
+    includeResourceGaps: false,
+  });
   const recorderBadge = useRecorderBadgeState(kernel.diagnosticRecorder);
   const logErrorCount = useLogErrorCount(kernel);
-  const failedStageCount = useMemo(
-    () => (stageExecution.data?.stages ?? []).filter((stage) => stage.status === "failed").length,
+  const failedStages = useMemo(
+    () => (stageExecution.data?.stages ?? []).filter((stage) => stage.status === "failed"),
     [stageExecution.data],
   );
-  const problemErrorCount = useMemo(
-    () =>
-      sessionErrors.entries.filter((entry) => entry.severity === "error").length +
-      failedStageCount,
-    [failedStageCount, sessionErrors.entries],
-  );
-  const problemWarningCount = useMemo(
-    () => sessionErrors.entries.filter((entry) => entry.severity === "warning").length,
-    [sessionErrors.entries],
-  );
+  const failedStageCount = failedStages.length;
+  const unprojectedFailedStageCount = useMemo(() => {
+    if (failedStages.length === 0) return 0;
+    const projectedStageIds = new Set(
+      problemsProjection.rows
+        .filter((row) => row.severity === "error" && row.stageId)
+        .map((row) => row.stageId!),
+    );
+    const hasProjectedExecutionError = problemsProjection.rows.some(
+      (row) =>
+        row.severity === "error" &&
+        (row.source === "Command" || row.source === "Preparation"),
+    );
+    if (hasProjectedExecutionError && projectedStageIds.size === 0) {
+      return 0;
+    }
+    return failedStages.filter((stage) => !projectedStageIds.has(stage.stage_id)).length;
+  }, [failedStages, problemsProjection.rows]);
+  const problemErrorCount = problemsProjection.errorCount + unprojectedFailedStageCount;
+  const problemWarningCount = problemsProjection.warningCount;
   const problemBadgeCount = problemErrorCount > 0 ? problemErrorCount : problemWarningCount;
   const problemBadgeTone = problemErrorCount > 0 ? "danger" : "warning";
-  const backendErrorCount = useMemo(
-    () =>
-      sessionErrors.entries.filter(
-        (entry) => entry.category === "backend" && entry.severity === "error",
-      ).length,
-    [sessionErrors.entries],
-  );
+  const activeSessionId = status?.sessionId ?? null;
+  const backendErrorCount = useMemo(() => {
+    if (activeSessionId && sessionErrors.sessionId !== activeSessionId) {
+      return 0;
+    }
+    return sessionErrors.entries.filter(
+      (entry) => entry.category === "backend" && entry.severity === "error",
+    ).length;
+  }, [activeSessionId, sessionErrors.entries, sessionErrors.sessionId]);
   const operationsState = resolveOperationsIndicatorState(
     status?.solver.state ?? null,
     stageExecution.data?.runtime_state ?? null,

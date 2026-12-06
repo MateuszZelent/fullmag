@@ -186,6 +186,10 @@ export default function StatusBarModule() {
     (status) => status.data?.domain.generation_id ?? null,
     { enabled: liveEnabled },
   );
+  const domainSourceSceneRevision = useSessionStatusSelector(
+    (status) => status.data?.domain?.source_scene_revision ?? null,
+    { enabled: liveEnabled },
+  );
   const meshRevision = useSessionStatusSelector(
     (status) => status.data?.resources.mesh_revision ?? null,
     { enabled: liveEnabled },
@@ -327,8 +331,10 @@ export default function StatusBarModule() {
     activeBuildStatus:
       typeof activeBuild?.status === "string" ? activeBuild.status : null,
     domainGenerationId: mounted ? domainGenerationId : null,
-    manifestSourceSceneRevision: femMeshActive
-      ? meshManifest.data?.source_scene_revision
+    manifestSourceSceneRevision: mounted
+      ? (femMeshActive
+          ? (meshManifest.data?.source_scene_revision ?? domainSourceSceneRevision)
+          : domainSourceSceneRevision)
       : null,
     meshBuildRevision: mounted ? meshBuildRevision : null,
     meshRevision: mounted ? meshRevision : null,

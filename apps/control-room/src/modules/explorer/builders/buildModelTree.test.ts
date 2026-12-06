@@ -1145,6 +1145,60 @@ describe("buildModelTree", () => {
     );
   });
 
+  it("clears stale object mesh:dirty tag when shared-domain manifest matches current scene revision and covers the object", () => {
+    const baseScene = {
+      objects: [
+        {
+          geometry: { geometry_kind: "Box", geometry_params: { size: [1e-7, 1e-7, 5e-9] } },
+          id: "py-layer",
+          name: "Py Layer",
+          tags: ["mesh:dirty"],
+        },
+      ],
+      revision: 7,
+    };
+
+    const currentSnapshot = modelTreeSnapshotFromScene(baseScene, {
+      domainDiscretization: "fem",
+      meshManifest: {
+        mesh_id: "mesh-1",
+        mesh_name: "shared-domain-v1",
+        source_scene_revision: 7,
+        object_segments: [{ object_id: "py-layer" } as never],
+      } as never,
+    });
+    const currentNodes = flattenExplorerNodes(buildModelTree(currentSnapshot));
+    expect(currentNodes.find((n) => n.id === "model:object:py-layer")?.status).toBe("mesh-ready");
+    expect(currentNodes.find((n) => n.id === "model:object:py-layer:mesh")?.status).toBe("mesh-ready");
+
+    // Validated scene revision match via mesh_parts also resolves to mesh-ready.
+    const validatedSnapshot = modelTreeSnapshotFromScene(baseScene, {
+      domainDiscretization: "fem",
+      meshManifest: {
+        mesh_id: "mesh-1",
+        mesh_name: "shared-domain-v1",
+        source_scene_revision: 6,
+        validated_for_scene_revision: 7,
+        mesh_parts: [{ id: "part-py", object_id: "py-layer" } as never],
+      } as never,
+    });
+    const validatedNodes = flattenExplorerNodes(buildModelTree(validatedSnapshot));
+    expect(validatedNodes.find((n) => n.id === "model:object:py-layer")?.status).toBe("mesh-ready");
+
+    // Outdated manifest revision keeps mesh:dirty as mesh-stale.
+    const staleSnapshot = modelTreeSnapshotFromScene(baseScene, {
+      domainDiscretization: "fem",
+      meshManifest: {
+        mesh_id: "mesh-1",
+        mesh_name: "shared-domain-v1",
+        source_scene_revision: 5,
+        object_segments: [{ object_id: "py-layer" } as never],
+      } as never,
+    });
+    const staleNodes = flattenExplorerNodes(buildModelTree(staleSnapshot));
+    expect(staleNodes.find((n) => n.id === "model:object:py-layer")?.status).toBe("mesh-stale");
+  });
+
   it("combines Study and object flags for Exchange and Demag snapshots", () => {
     const scenarios = [
       {

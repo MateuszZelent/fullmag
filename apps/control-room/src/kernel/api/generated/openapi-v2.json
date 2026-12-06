@@ -10589,6 +10589,14 @@
           },
           "generation_id": {
             "type": "string"
+          },
+          "source_scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -26573,6 +26581,25 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "MeshBuildCancelResponse": {
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          },
+          "command_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cancelled",
+          "command_id",
+          "status"
+        ],
         "type": "object"
       },
       "MeshBuildCommandRequest": {
@@ -79520,6 +79547,63 @@
         ]
       }
     },
+    "/v2/sessions/current/meshing/builds/current/cancel": {
+      "post": {
+        "operationId": "meshing_post_sessions_current_meshing_builds_current_cancel",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshBuildCancelResponse"
+                }
+              }
+            },
+            "description": "Active geometry-only mesh build cancelled"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "No active mesh build is running for this session"
+          }
+        },
+        "tags": [
+          "meshing"
+        ]
+      }
+    },
     "/v2/sessions/current/meshing/builds/latest-successful": {
       "get": {
         "operationId": "meshing_get_sessions_current_meshing_builds_latest_successful",
@@ -108924,6 +109008,72 @@
           },
           "404": {
             "description": "No active workspace or mesh summary"
+          }
+        },
+        "tags": [
+          "meshing"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/meshing/builds/current/cancel": {
+      "post": {
+        "operationId": "meshing_post_sessions_session_id_meshing_builds_current_cancel",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshBuildCancelResponse"
+                }
+              }
+            },
+            "description": "Active geometry-only mesh build cancelled"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "No active mesh build is running for this session"
           }
         },
         "tags": [

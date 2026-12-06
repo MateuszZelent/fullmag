@@ -140,6 +140,56 @@ pub enum PendingGpuReservationReconcile {
     },
 }
 
+/// Process-local cancellation handle for a running Python helper subprocess.
+#[derive(Debug, Clone)]
+pub(crate) struct PythonHelperCancelHandle {
+    pub cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    pub cancel_notify: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    pub child_pid: Arc<std::sync::Mutex<Option<u32>>>,
+}
+
+impl PythonHelperCancelHandle {
+    pub(crate) fn new() -> Self {
+        Self {
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel_notify: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            child_pid: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn request_cancel(&self) {
+        self.cancel_flag.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.cancel_notify;
+        let mut notified = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *notified = true;
+        cvar.notify_all();
+    }
+}
+
+/// Process-local handle for an in-flight geometry-only FEM mesh build.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveGeometryMeshBuildHandle {
+    pub command_id: String,
+    pub cancel: PythonHelperCancelHandle,
+}
+
+impl ActiveGeometryMeshBuildHandle {
+    pub(crate) fn new(command_id: String) -> Self {
+        Self {
+            command_id,
+            cancel: PythonHelperCancelHandle::new(),
+        }
+    }
+
+    pub(crate) fn request_cancel(&self) {
+        self.cancel.request_cancel();
+    }
+}
+
 /// Per-session live state isolated from other concurrent live sessions in the
 /// same `fullmag-api` process.
 #[derive(Debug, Clone)]
@@ -247,6 +297,10 @@ pub(crate) struct LiveSessionContext {
     /// renewal without ever overwriting an unrelated newer generation's lease.
     pub active_gpu_reservation_target:
         Arc<RwLock<Option<fullmag_runner::gpu_reservations::PendingReservationTarget>>>,
+    /// Process-local cancel handles for active geometry-only FEM mesh builds keyed
+    /// by `(session_id, session_epoch)`. Cleaned up on build completion or drop.
+    pub active_geometry_mesh_builds:
+        Arc<std::sync::Mutex<HashMap<(String, u64), ActiveGeometryMeshBuildHandle>>>,
 }
 
 impl LiveSessionContext {
@@ -327,6 +381,20 @@ impl LiveSessionContext {
             last_synced_canonical_script: Arc::new(RwLock::new(None)),
             pending_gpu_reservation_reconcile: Arc::new(RwLock::new(None)),
             active_gpu_reservation_target: Arc::new(RwLock::new(None)),
+            active_geometry_mesh_builds: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) fn cancel_all_active_geometry_mesh_builds(&self) {
+        let handles: Vec<ActiveGeometryMeshBuildHandle> = {
+            let mut map = self
+                .active_geometry_mesh_builds
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.drain().map(|(_, handle)| handle).collect()
+        };
+        for handle in handles {
+            handle.request_cancel();
         }
     }
 }

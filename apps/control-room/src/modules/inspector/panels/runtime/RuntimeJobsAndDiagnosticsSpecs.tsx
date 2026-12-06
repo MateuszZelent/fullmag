@@ -10,11 +10,13 @@ import {
   HardDrive,
   Info,
   RefreshCw,
+  Square,
   Terminal,
 } from "lucide-react";
 import { useCallback, useContext, useMemo, useState, useSyncExternalStore } from "react";
 
 import { SESSION_CURRENT_PATH } from "@/kernel/api/apiPaths";
+import { createCommandContext } from "@/kernel/commands/commandContext";
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   runtimeExplorerDetailStore,
@@ -1073,6 +1075,7 @@ export function RuntimeExecutionJobView({
 
 export function RuntimeCommandJobView({ selection }: InspectorPanelProps) {
   const detail = useSelectionRuntimeDetail(selection);
+  const kernel = useContext(KernelContext);
   const [draft, setDraft] = useState<RuntimeViewDraft>(DEFAULT_DRAFT);
 
   if (!detail) {
@@ -1084,12 +1087,49 @@ export function RuntimeCommandJobView({ selection }: InspectorPanelProps) {
     );
   }
 
+  const commandKindFact =
+    detail.facts
+      .find((fact) => fact.label.trim().toLowerCase() === "command")
+      ?.value.trim()
+      .toLowerCase() ?? "";
+  const labelKind = (selection.label ?? "").split("·")[0]?.trim().toLowerCase() ?? "";
+  const commandKind = commandKindFact || labelKind;
+  const lifecycle = (detail.lifecycleStatus ?? "").trim().toLowerCase();
+  const isActiveMeshCommand =
+    (commandKind === "mesh_build" || commandKind === "remesh") &&
+    (lifecycle === "accepted" || lifecycle === "running" || lifecycle === "queued");
+
+  const handleCancelMeshBuild = async () => {
+    if (!kernel?.commands?.execute) return;
+    await kernel.commands.execute(
+      "mesh.cancel-build",
+      createCommandContext("inspector", kernel, {
+        sourceDetail: "jobs.command",
+      }),
+    );
+  };
+
   const sections: InspectorSectionSpec<RuntimeViewDraft>[] = [
     {
       id: "command-execution",
       title: "Command Execution",
       icon: Terminal,
       defaultOpen: true,
+      ...(isActiveMeshCommand
+        ? {
+            footer: () => (
+              <Button
+                size="sm"
+                type="button"
+                variant="danger"
+                onClick={() => void handleCancelMeshBuild()}
+              >
+                <Square aria-hidden="true" size={12} />
+                <span>Cancel mesh build</span>
+              </Button>
+            ),
+          }
+        : {}),
       rows: [
         { type: "readonly", label: "Command key", mono: true, format: () => detail.key },
         { type: "readonly", label: "Owner", mono: true, format: () => ownerIdentity(detail.owner) },

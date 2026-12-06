@@ -410,6 +410,7 @@ function securityHeaders() {
 export const CONTROL_ROOM_SYNC_COMMAND_PROXY_TIMEOUT_MS = (30 + 90 + 1800) * 1000 + 250;
 
 const nextConfig: NextConfig = {
+  devIndicators: false,
   experimental: {
     proxyTimeout: CONTROL_ROOM_SYNC_COMMAND_PROXY_TIMEOUT_MS,
     proxyClientMaxBodySize: CONTROL_ROOM_JSON_BODY_LIMIT_BYTES,

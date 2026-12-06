@@ -655,6 +655,10 @@ export const MESHING_BUILDS_CURRENT_PATH = openApiV2Path(
   "/v2/sessions/current/meshing/builds/current",
 );
 
+/** Pending OpenAPI export: POST cancels the active mesh build for the session. */
+export const MESH_BUILD_CURRENT_CANCEL_PATH =
+  "/v2/sessions/current/meshing/builds/current/cancel" as const;
+
 export const MESHING_BUILDS_LATEST_SUCCESSFUL_PATH = openApiV2Path(
   "/v2/sessions/current/meshing/builds/latest-successful",
 );

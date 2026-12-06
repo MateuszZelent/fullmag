@@ -453,6 +453,50 @@ describe("StudyGlobalAuthoringModel", () => {
     });
   });
 
+  it("avoids floating-point ceiling off-by-one for exact multiples (300 nm / 5 nm -> 60 cells)", () => {
+    const draft = createStudyGlobalDraft({
+      study: {
+        requested_backend: "fdm",
+        fdm: {
+          default_cell: [5 * 1e-9, 5 * 1e-9, 5 * 1e-9],
+        },
+      },
+    });
+    const sizeX = 300 * 1e-9; // 3.0000000000000004e-7 in IEEE 754 (what nm -> m conversion produces)
+    const sizeY = 300 * 1e-9;
+    const sizeZ = 5 * 1e-9;
+    expect(
+      resolveFdmGridPreview(
+        {
+          objects: [
+            {
+              id: "py_layer",
+              role: "magnet",
+              geometry: {
+                geometry_kind: "Box",
+                geometry_params: { size: [sizeX, sizeY, sizeZ] },
+              },
+            },
+          ],
+        },
+        draft,
+      ),
+    ).toEqual({
+      lane: "fdm",
+      entries: [
+        {
+          objectId: "py_layer",
+          cell: [5e-9, 5e-9, 5e-9],
+          geometryExtent: [sizeX, sizeY, sizeZ],
+          extent: [3e-7, 3e-7, 5e-9],
+          counts: [60, 60, 1],
+          cellCount: 3600,
+        },
+      ],
+      totalCellCount: 3600,
+    });
+  });
+
   it("creates a global study draft from scene study settings", () => {
     expect(
       createStudyGlobalDraft({

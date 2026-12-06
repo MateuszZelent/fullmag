@@ -172,6 +172,8 @@ pub struct DomainSummary {
     pub generation_id: String,
     pub discretization: String,
     pub cell_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_scene_revision: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

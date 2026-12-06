@@ -344,6 +344,7 @@ async fn create_session_detached(
             old_ctx
                 .current_live_session_epoch
                 .store(retired_epoch, Ordering::Release);
+            old_ctx.cancel_all_active_geometry_mesh_builds();
             old_ctx.closed_tx.send_replace(true);
             state.cancel_session_projector(&old_id);
             state.evict_session_router(&old_id);
@@ -657,6 +658,7 @@ async fn delete_session_detached(
     *ctx.current_live_state.write().await = None;
     ctx.current_live_session_epoch
         .store(retired_epoch, Ordering::Release);
+    ctx.cancel_all_active_geometry_mesh_builds();
     ctx.closed_tx.send_replace(true);
     state.remove_live_session(&session_id);
     // Propagate any GPU reservation release failure even when the durable

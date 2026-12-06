@@ -79,6 +79,41 @@ describe("FdmGridBuildConfirmContent", () => {
     expect(error.message).toBe("The requested FDM cell count could not be converted to a cell size.");
     expect(error.action).toContain("Cell count N");
     expect(error.message).not.toContain("Traceback");
+
+    const incompletePhysics = conciseFdmGridBuildError(
+      "scene_incomplete_physics: Problem requires at least one interaction or material anisotropy",
+    );
+    expect(incompletePhysics.action).toMatch(/Exchange|Demag|anisotropy/i);
+    expect(incompletePhysics.action).toMatch(/Physics|Study/i);
+    expect(incompletePhysics.action).not.toContain("Review the FDM grid settings");
+
+    const incompletePyErr = conciseFdmGridBuildError(
+      "IncompletePhysicsError: Problem requires at least one interaction or material anisotropy",
+    );
+    expect(incompletePyErr.action).toMatch(/Exchange|Demag|anisotropy/i);
+  });
+
+  it("renders a blocking preflight alert when FDM physics terms are missing", () => {
+    const html = renderToStaticMarkup(
+      <FdmGridBuildConfirmContent
+        commandId="grid.build-fdm"
+        commandStatus="ready"
+        gridShape={[60, 60, 1]}
+        gridSpacing={[5e-9, 5e-9, 5e-9]}
+        mode="pre-build"
+        objectsCount={1}
+        physicsBlockReason="Enable at least one interaction (Exchange or Demag) or material anisotropy in Physics or Study before building the FDM grid."
+        ready={true}
+        onApplyBuild={() => undefined}
+        onCancel={() => undefined}
+        onConfigurePhysics={() => undefined}
+      />,
+    );
+
+    expect(html).toContain('role="alert"');
+    expect(html).toMatch(/Physics|Study/i);
+    expect(html).toContain("Configure Physics");
+    expect(html).toContain('disabled=""');
   });
 
   it("handles loading and post-build completed states", () => {
