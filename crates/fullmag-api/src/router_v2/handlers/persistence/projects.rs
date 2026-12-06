@@ -2979,7 +2979,7 @@ fn known_omitted_scene_default(path: &[&str], value: &Value) -> bool {
             "region_name" | "magnetization_ref" | "object_mesh" | "mesh_override"
             | "absorbing_boundary" | "notes"))
             || (empty_array && matches!(*field, "physics_stack" | "regions"
-                | "allocated_region_ids" | "material_parameter_fields" | "tags"))
+                | "allocated_region_ids" | "material_parameter_fields" | "voronoi_fields" | "tags"))
             || (empty_object && matches!(*field, "region_overrides" | "visualization_hint")),
         ["magnetization_assets", "*"] => value.is_null() && matches!(*field,
             "dataset" | "preset_kind" | "preset_params" | "preset_version"
