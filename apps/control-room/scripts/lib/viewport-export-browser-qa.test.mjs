@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 
-import { readViewportInspectorState } from "./viewport-export-browser-qa.mjs";
+import { readStableViewportPngReference, readViewportInspectorState } from "./viewport-export-browser-qa.mjs";
 
 function makePage({ context, open, selectedTab }) {
   const button = {
@@ -77,4 +77,33 @@ test("readViewportInspectorState preserves the selected view section while the p
   );
 
   assert.deepEqual(state, { context: "view", open: false, section: "Appearance" });
+});
+
+
+function referenceWithRed(red) {
+  return { decoded: { width: 1, height: 1, data: Uint8Array.of(red, 70, 180, 190) } };
+}
+
+test("PNG framing uses two matching unaligned captures, not the first transitional raster", async () => {
+  const first = referenceWithRed(80);
+  const settled = referenceWithRed(58);
+  const chosen = referenceWithRed(58);
+  const samples = [first, settled, chosen];
+  const labels = [];
+  const result = await readStableViewportPngReference(async (label) => {
+    labels.push(label);
+    return samples.shift();
+  });
+  assert.equal(result.reference, chosen);
+  assert.equal(result.attempts, 3);
+  assert.equal(labels.length, 3);
+});
+
+test("PNG framing fails when the unaligned reference keeps changing", async () => {
+  let index = 0;
+  await assert.rejects(
+    () => readStableViewportPngReference(async () => referenceWithRed((index += 20))),
+    /did not stabilize before axis framing after 6 captures/,
+  );
+  assert.equal(index, 120);
 });
