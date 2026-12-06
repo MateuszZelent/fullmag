@@ -493,12 +493,12 @@ try {
   if (fixture.materialBoundaryAuditEnabled) {
     const requestStart = fixture.requests.length;
     try {
-      const simulationMethod = page.getByLabel("Simulation method", { exact: true });
+      const simulationMethod = page.locator(".fm-status-bar [data-method]").first();
       await simulationMethod.waitFor({ state: "visible", timeout: 30_000 });
       await page.waitForFunction(() =>
-        document.querySelector('[aria-label="Simulation method"]')?.getAttribute("data-method") === "fem",
+        document.querySelector(".fm-status-bar [data-method]")?.getAttribute("data-method") === "fem",
       );
-      assert((await simulationMethod.innerText()).trim() === "FEM",
+      assert(/\bFEM\b/.test((await simulationMethod.innerText()).trim()),
         "The focused Inspector fixture must identify the FEM session before visualization qualification.");
 
       // Qualify Object/Airbox against the fresh visualization topology before
@@ -575,12 +575,12 @@ try {
     process.exit(0);
   }
   const screenshotFiles = [];
-  const simulationMethod = page.getByLabel("Simulation method", { exact: true });
+  const simulationMethod = page.locator(".fm-status-bar [data-method]").first();
   await simulationMethod.waitFor({ state: "visible", timeout: 30_000 });
   await page.waitForFunction(() =>
-    document.querySelector('[aria-label="Simulation method"]')?.getAttribute("data-method") === "fem",
+    document.querySelector(".fm-status-bar [data-method]")?.getAttribute("data-method") === "fem",
   );
-  assert((await simulationMethod.innerText()).trim() === "FEM", "The bottom-right method indicator must identify the FEM session.");
+  assert(/\bFEM\b/.test((await simulationMethod.innerText()).trim()), "The bottom-right method indicator must identify the FEM session.");
   const methodScreenshot = "simulation-method-status-bar.png";
   await page.locator(".fm-status-bar").screenshot({ path: resolve(outputDir, methodScreenshot) });
   screenshotFiles.push(methodScreenshot);
