@@ -19,6 +19,25 @@ jobs:
           python-version: '3.11'
       - name: Install Python authoring runtime used by planner fixtures
         run: python -m pip install -e packages/fullmag-py
+      - name: Resolve storage for runner artifact fixtures
+        run: |
+          python -B - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          result = subprocess.run(
+              [sys.executable, "-B", "scripts/fullmag_storage.py", "resolve",
+               "--profile", "ci-rust-contracts", "--create"],
+              check=True, capture_output=True, text=True,
+          )
+          layout = json.loads(result.stdout)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(
+                  f"FULLMAG_PROJECT_STORAGE_ROOT={layout['storage_root']}\n"
+              )
+          PY
       - name: Preserve exact source identity
         run: git rev-parse HEAD
       - name: Verify authored scopes and unchanged legacy ProblemIR wire format
