@@ -1,3 +1,4 @@
+import { switchThemeThroughUi } from "./app-menu-browser.mjs";
 import { ensureViewportSettingsSection, getViewportSettingsRegion, readViewportInspectorState, restoreViewportInspectorState, selectViewportInspectorContext } from "./viewport-export-browser-qa.mjs";
 import { createHash } from "node:crypto";
 import { visitSequentially } from "./visitSequentially.mjs";
@@ -840,23 +841,6 @@ async function readAndAssertHudDomLayout(page) {
       height: round(rect.height),
     })),
   };
-}
-
-async function switchThemeThroughUi(page, targetTheme, timeout) {
-  const currentPreference = await page.locator("html").getAttribute("data-theme-preference");
-  if (currentPreference === targetTheme) return;
-  const group = page.getByRole("radiogroup", { name: /^Color theme:/ });
-  await group.waitFor({ state: "visible", timeout });
-  if (await group.count() !== 1) throw new Error("Expected one visible color theme control");
-  const label = { dark: "Dark", light: "Light", system: "System" }[targetTheme];
-  await group.getByRole("radio", { name: label, exact: true }).click({ timeout });
-  await page.waitForFunction(
-    (theme) => document.documentElement.dataset.themePreference === theme &&
-      document.documentElement.dataset.theme === (theme === "system"
-        ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : theme),
-    targetTheme,
-    { timeout },
-  );
 }
 
 async function readThemeMode(page) {
