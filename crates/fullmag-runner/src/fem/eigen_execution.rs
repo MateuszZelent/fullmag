@@ -44,10 +44,11 @@ use super::eigen_output::{
     normalization_label, reference_modal_method_evidence, requested_mode_indices_for_result,
     solver_capabilities, solver_kind_label,
     solver_limitations, solver_notes, spin_wave_bc_json, spin_wave_bc_label,
-    write_eigen_v2_bundle_with_outputs,
+    write_eigen_v2_bundle_with_outputs, StreamingFourierProjector,
 };
 use super::eigen_policy::{
-    native_modal_damping_policy, native_modal_equilibrium_source_kind,
+    native_modal_damping_policy, native_modal_effective_alpha,
+    native_modal_equilibrium_source_kind,
     native_modal_frequency_max_hz, native_modal_frequency_min_hz, native_modal_k_vector,
     native_modal_solver_policy, native_modal_spin_wave_bc_kind, native_modal_target_frequency_hz,
     native_modal_target_kind, resolved_demag_realization, shared_domain_k0_modal_requested,
@@ -1395,7 +1396,9 @@ pub(crate) fn execute_gpu_fem_eigen_with_handoff_and_progress_and_producer_ident
         );
     }
 
-    if native_gpu_shared_domain_modal_supported(plan) {
+    if native_gpu_shared_domain_modal_supported(plan)
+        || native_gpu_modal_window_has_floquet_dynamic_demag_path(plan)
+    {
         return execute_fem_eigen_inner(
             plan,
             outputs,
@@ -1423,7 +1426,7 @@ pub(crate) fn execute_gpu_fem_eigen_with_handoff_and_progress_and_producer_ident
         equilibrium_source_kind: native_modal_equilibrium_source_kind(&plan.equilibrium),
         gamma_rad_s_t: plan.gyromagnetic_ratio / MU0,
         mu0_t_m_a: MU0,
-        alpha: plan.material.damping,
+        alpha: native_modal_effective_alpha(plan),
         include_exchange: plan.enable_exchange,
         include_demag: plan.enable_demag,
         demag_realization: resolved_demag_realization(plan).map(|value| value.provenance_name()),
@@ -2586,6 +2589,9 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         interrupt_after_materialization!(action, "writing_artifacts");
     }
 
+    let mut fourier_projector =
+        StreamingFourierProjector::from_outputs(outputs, &plan.mesh, &topology.magnetic_node_volumes)?;
+
     for mode_index in 0..total_modes {
         let (
             eigenvalue_real,
@@ -2705,6 +2711,9 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         };
         let frequency_hz = angular_frequency_real / (2.0 * std::f64::consts::PI);
         let frequency_imag_hz = angular_frequency_imag / (2.0 * std::f64::consts::PI);
+        if let Some(projector) = fourier_projector.as_mut() {
+            projector.project_mode(mode_index, frequency_hz, frequency_imag_hz, &real, &imag);
+        }
         let damping_included = matches!(plan.damping_policy, EigenDampingPolicyIR::Include);
         let phasor_convention = if damping_included {
             "exp_i_omega_t"
@@ -2927,6 +2936,9 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
 
     if wants_spectrum {
         auxiliary_artifacts.push(json_artifact("eigen/spectrum.json", &summary_payload)?);
+    }
+    if let Some(projector) = fourier_projector {
+        auxiliary_artifacts.push(projector.into_artifact()?);
     }
     auxiliary_artifacts.push(json_artifact(
         "eigen/metadata/eigen_summary.json",

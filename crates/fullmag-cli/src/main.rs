@@ -2598,6 +2598,7 @@ mod tests {
                 outputs: vec![fullmag_ir::OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 }],
             },
             include_mechanics: false,

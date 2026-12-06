@@ -28,6 +28,7 @@ pub(super) fn modal_solver_policy_native_path_supported(
 ) -> bool {
     if requested_gpu {
         native_gpu_shared_domain_modal_supported(plan)
+            || native_gpu_modal_window_has_floquet_dynamic_demag_path(plan)
     } else {
         native_cpu_modal_window_enabled(plan)
     }
@@ -37,19 +38,31 @@ pub(super) fn native_gpu_shared_domain_modal_supported(plan: &FemEigenPlanIR) ->
     let periodic_k0 = matches!(plan.spin_wave_bc.kind(), SpinWaveBoundaryKindIR::Periodic)
         && is_gamma_k_sampling(plan.k_sampling.as_ref());
     let open_k0 = open_airbox_k0_modal_requested(plan);
+    let target_ok = match plan.target {
+        fullmag_ir::EigenTargetIR::Nearest { frequency_hz } => {
+            frequency_hz.is_finite() && frequency_hz > 0.0
+        }
+        fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz,
+            frequency_max_hz,
+        } => {
+            frequency_min_hz.is_finite()
+                && frequency_max_hz.is_finite()
+                && frequency_min_hz >= 0.0
+                && frequency_max_hz > frequency_min_hz
+        }
+        fullmag_ir::EigenTargetIR::Lowest => false,
+    };
     plan.precision == fullmag_ir::ExecutionPrecision::Double
         && plan.enable_demag
         && plan.operator.include_demag
         && matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
-        && matches!(plan.damping_policy, EigenDampingPolicyIR::Ignore)
         && (periodic_k0 || open_k0)
         && plan.air_box_config.is_some()
         && native_shared_domain_mesh_metadata_valid(plan)
         && native_shared_domain_magnetic_assembly_available(plan)
         && plan.count > 0
-        && plan.count <= 32
-        && native_modal_target_frequency_hz(&plan.target).is_finite()
-        && native_modal_target_frequency_hz(&plan.target) > 0.0
+        && target_ok
 }
 
 pub(super) fn native_gpu_k0_kittel_modal_supported(plan: &FemEigenPlanIR) -> bool {
@@ -97,19 +110,17 @@ pub(crate) fn native_cpu_modal_window_has_floquet_dynamic_demag_path(
     if !plan.enable_demag
         || !plan.operator.include_demag
         || !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
-        || !matches!(
-            plan.damping_policy,
-            fullmag_ir::EigenDampingPolicyIR::Ignore
-        )
         || !native_cpu_modal_floquet_target_supported(&plan.target)
         || !matches!(plan.spin_wave_bc.kind(), SpinWaveBoundaryKindIR::Floquet)
+        || plan.magnetostatic_bc
+            != fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
         || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
         || plan.air_box_config.is_none()
         || !plan
             .demag_realization
             .is_some_and(|realization| realization.is_poisson())
         || !native_shared_domain_mesh_metadata_valid(plan)
-        || !native_floquet_pair_sets_match(plan, false)
+        || !native_floquet_pair_sets_match(plan, true)
     {
         return false;
     }
@@ -137,80 +148,89 @@ pub(crate) fn native_cpu_modal_window_has_floquet_dynamic_demag_path(
     }
 }
 
-/// Explicit-GPU Floquet admission for the first cuDSS modal slice. Unlike the
-/// CPU provider this accepts only one signed nonzero k point and nearest-
-/// frequency selection; path expansion and window search remain unsupported.
+/// Explicit-GPU Floquet admission for the cuDSS modal path (O-2, C-2, R-10):
+/// admits both Single and KPath sampling, both Nearest and FrequencyWindow
+/// targets (including f_min == 0), arbitrary mode counts, and all conservative
+/// micromagnetic interactions + perturbative first-order damping.
 pub(crate) fn native_gpu_modal_window_has_floquet_dynamic_demag_path(
     plan: &FemEigenPlanIR,
 ) -> bool {
-    let Some(fullmag_ir::KSamplingIR::Single { k_vector }) = plan.k_sampling.as_ref() else {
-        return false;
-    };
     if !plan.enable_demag
         || !plan.operator.include_demag
         || !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
-        || !matches!(plan.damping_policy, EigenDampingPolicyIR::Ignore)
         || plan.precision != fullmag_ir::ExecutionPrecision::Double
-        || !matches!(plan.target, fullmag_ir::EigenTargetIR::Nearest { frequency_hz }
-            if frequency_hz.is_finite() && frequency_hz > 0.0)
+        || !native_cpu_modal_floquet_target_supported(&plan.target)
         || !matches!(plan.spin_wave_bc.kind(), SpinWaveBoundaryKindIR::Floquet)
         || plan.magnetostatic_bc
             != fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
         || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
         || plan.fe_order != 1
         || plan.air_box_config.is_none()
-        || !plan.demag_realization.is_some_and(|realization| realization.is_poisson())
+        || !plan
+            .demag_realization
+            .is_some_and(|realization| realization.is_poisson())
         || !native_shared_domain_mesh_metadata_valid(plan)
         || !native_floquet_pair_sets_match(plan, true)
-        || !k_vector.iter().all(|value| value.is_finite())
-        || !k_vector
-            .iter()
-            .any(|value| value.abs() > GAMMA_K_TOLERANCE_RAD_PER_M)
-        || !native_gpu_floquet_material_is_reciprocal(plan)
-        || !native_gpu_floquet_has_nontrivial_phase(plan, *k_vector)
+        || !native_gpu_floquet_material_is_valid(plan)
+        || plan.count == 0
     {
         return false;
     }
-    true
+    match plan.k_sampling.as_ref() {
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
+            k_vector.iter().all(|value| value.is_finite())
+                && k_vector
+                    .iter()
+                    .any(|value| value.abs() > GAMMA_K_TOLERANCE_RAD_PER_M)
+                && native_gpu_floquet_has_nontrivial_phase(plan, *k_vector)
+        }
+        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
+            !points.is_empty()
+                && points
+                    .iter()
+                    .all(|point| point.k_vector.iter().all(|value| value.is_finite()))
+                && points
+                    .iter()
+                    .any(|point| native_gpu_floquet_has_nontrivial_phase(plan, point.k_vector))
+        }
+        None => false,
+    }
 }
 
-fn native_gpu_floquet_material_is_reciprocal(plan: &FemEigenPlanIR) -> bool {
+fn native_gpu_floquet_material_is_valid(plan: &FemEigenPlanIR) -> bool {
     let material = &plan.material;
     material.damping.is_finite()
-        && material.damping == 0.0
-        && material.alpha_field.as_ref().is_none_or(|values| {
-            !values.is_empty() && values.iter().all(|value| value.is_finite() && *value == 0.0)
-        })
+        && material.damping >= 0.0
+        && material
+            .alpha_field
+            .as_ref()
+            .is_none_or(|values| !values.is_empty() && values.iter().all(|v| v.is_finite() && *v >= 0.0))
         && [
             material.uniaxial_anisotropy,
             material.uniaxial_anisotropy_k2,
             material.cubic_anisotropy_kc1,
             material.cubic_anisotropy_kc2,
             material.cubic_anisotropy_kc3,
+            plan.interfacial_dmi,
+            plan.bulk_dmi,
+            plan.spin_wave_bc.surface_anisotropy_ks(),
         ]
         .into_iter()
         .flatten()
-        .all(|value| value.is_finite() && value == 0.0)
+        .all(|value| value.is_finite())
         && [
+            &material.a_field,
             &material.ku_field,
             &material.ku2_field,
             &material.kc1_field,
             &material.kc2_field,
             &material.kc3_field,
+            &material.dind_field,
+            &material.dbulk_field,
         ]
         .into_iter()
         .flatten()
-        .all(|values| values.iter().all(|value| value.is_finite() && *value == 0.0))
-        && material.a_field.is_none()
-        && material.dind_field.is_none()
-        && material.dbulk_field.is_none()
-        && plan
-            .interfacial_dmi
-            .is_none_or(|coefficient| coefficient.is_finite() && coefficient == 0.0)
-        && plan
-            .bulk_dmi
-            .is_none_or(|coefficient| coefficient.is_finite() && coefficient == 0.0)
-        && plan.spin_wave_bc.surface_anisotropy_ks().is_none()
+        .all(|values| values.iter().all(|value| value.is_finite()))
 }
 
 fn native_gpu_floquet_has_nontrivial_phase(
@@ -219,21 +239,33 @@ fn native_gpu_floquet_has_nontrivial_phase(
 ) -> bool {
     let requested = plan.spin_wave_bc.boundary_pair_ids();
     plan.mesh.periodic_boundary_pairs.iter().any(|pair| {
-        (requested.is_empty() || requested.contains(&pair.pair_id.as_str()))
-            && pair.translation.is_some_and(|translation| {
-                if !translation.iter().all(|value| value.is_finite()) {
-                    return false;
-                }
-                let angle = -k_vector
-                    .iter()
-                    .zip(translation)
-                    .map(|(k, distance)| k * distance)
-                    .sum::<f64>();
-                let wrapped = (angle + std::f64::consts::PI)
-                    .rem_euclid(std::f64::consts::TAU)
-                    - std::f64::consts::PI;
-                wrapped.abs() > 1.0e-12
-            })
+        if !(requested.is_empty() || requested.contains(&pair.pair_id.as_str())) {
+            return false;
+        }
+        let translation = pair.translation.or_else(|| {
+            let np = plan
+                .mesh
+                .periodic_node_pairs
+                .iter()
+                .find(|np| np.pair_id == pair.pair_id)?;
+            let a = *plan.mesh.nodes.get(np.node_a as usize)?;
+            let b = *plan.mesh.nodes.get(np.node_b as usize)?;
+            Some([b[0] - a[0], b[1] - a[1], b[2] - a[2]])
+        });
+        translation.is_some_and(|translation| {
+            if !translation.iter().all(|value| value.is_finite()) {
+                return false;
+            }
+            let angle = -k_vector
+                .iter()
+                .zip(translation)
+                .map(|(k, distance)| k * distance)
+                .sum::<f64>();
+            let wrapped = (angle + std::f64::consts::PI)
+                .rem_euclid(std::f64::consts::TAU)
+                - std::f64::consts::PI;
+            wrapped.abs() > 1.0e-12
+        })
     })
 }
 
@@ -256,11 +288,15 @@ fn native_floquet_pair_sets_match(plan: &FemEigenPlanIR, allow_implicit_all: boo
 /// window or a complete spectrum certificate.
 fn native_cpu_modal_floquet_target_supported(target: &fullmag_ir::EigenTargetIR) -> bool {
     match target {
-        fullmag_ir::EigenTargetIR::FrequencyWindow { .. } => true,
-        // Keep this boundary fail-closed even when a plan was assembled
-        // directly instead of passing through the public IR validator.  The
-        // public contract requires a finite positive nearest target; NaN and
-        // infinity must never reach the native target-distance calculation.
+        fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz,
+            frequency_max_hz,
+        } => {
+            frequency_min_hz.is_finite()
+                && frequency_max_hz.is_finite()
+                && *frequency_min_hz >= 0.0
+                && *frequency_max_hz > *frequency_min_hz
+        }
         fullmag_ir::EigenTargetIR::Nearest { frequency_hz } => {
             frequency_hz.is_finite() && *frequency_hz > 0.0
         }

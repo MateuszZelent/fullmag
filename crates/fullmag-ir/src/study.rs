@@ -2187,6 +2187,8 @@ pub enum OutputIR {
         quantity: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scope: Option<EigenSpectrumScopeIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fourier_projection: Option<crate::EigenFourierProjectionIR>,
     },
     EigenMode {
         field: String,

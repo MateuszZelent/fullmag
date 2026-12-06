@@ -10,7 +10,21 @@ pub(super) const TANGENT_FRAME_IDENTITY_TOLERANCE: f64 = PERIODIC_TANGENT_TRANSP
 pub(super) const MODAL_LINEARIZATION_TERM_EXCHANGE: u32 = 1 << 0;
 pub(super) const MODAL_LINEARIZATION_TERM_FIELD: u32 = 1 << 1;
 pub(super) const MODAL_LINEARIZATION_TERM_ANISOTROPY: u32 = 1 << 2;
+pub(super) const MODAL_LINEARIZATION_TERM_DMI: u32 = 1 << 3;
 pub(super) const MODAL_LINEARIZATION_TERM_DEMAG: u32 = 1 << 4;
+pub(super) const MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY: u32 = 1 << 5;
+#[allow(dead_code)]
+pub(super) const MODAL_LINEARIZATION_TERM_IEC: u32 = 1 << 6;
+pub(super) const MODAL_LINEARIZATION_TERM_DAMPING: u32 = 1 << 7;
+pub(super) const MODAL_INTERACTIONS_FLAG_LOCAL_ROBIN: u32 = 1 << 0;
+pub(super) const MODAL_INTERACTIONS_FLAG_HAS_ROBIN_ORIGIN: u32 = 1 << 1;
+#[allow(dead_code)]
+pub(super) const MODAL_INTERACTIONS_FLAG_DAMPING_PERTURBATIVE_FIRST_ORDER: u32 = 1 << 2;
+#[allow(dead_code)]
+pub(super) const MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE: u32 = 1 << 3;
+#[allow(dead_code)]
+pub(super) const MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE: u32 = 1 << 4;
+pub(super) const MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN: u32 = 1 << 5;
 pub(crate) const SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_REASON: &str =
     "k0_poisson_airbox_real_fem_assembly_unavailable";
 pub(super) const SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_DETAIL: &str =

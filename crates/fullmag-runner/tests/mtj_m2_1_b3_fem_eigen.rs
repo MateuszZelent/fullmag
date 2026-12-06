@@ -3712,6 +3712,7 @@ mod native_b3_fem_eigen_tests {
             acceptance_metric_value: eq.max_torque_apm,
             acceptance_threshold: (eq.max_torque_apm * 1.1).max(2.0),
             acceptance_certificate_sha256: acc_cert_sha.as_ptr(),
+            interactions_extension: std::ptr::null(),
         };
 
         let solve_req = ffi::mtj_eigen::FullmagFemModalMtjSolveRequestV1 {
@@ -4424,6 +4425,7 @@ st.stages.add_eigenmodes(
                 outputs: vec![OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 }],
                 table_autosave: None,
                 stage_autosave: None,

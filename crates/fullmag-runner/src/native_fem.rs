@@ -78,6 +78,7 @@ pub(crate) use frequency_domain::{
     NativeModalEigenPoissonAirboxBlockProblem, NativeModalEigenRequest,
     NativeModalEigenSharedDomainProblem, NativeModalEigenSparseOperatorProblem, NativeModalEigenTypedResult,
     NativeModalExecutionTarget, NativeModalGpuAttestation, NativeModalGpuOperatorKind,
+    NativeModalIecPair, NativeModalInteractionsExtension,
 };
 #[allow(unused_imports)]
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]

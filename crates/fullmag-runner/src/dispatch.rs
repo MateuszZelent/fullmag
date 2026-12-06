@@ -7465,6 +7465,7 @@ mod tests {
         let no_dispersion = vec![OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }];
         assert_eq!(
             eigen_path_public_mode_indices(&no_dispersion, 2),
@@ -7544,6 +7545,7 @@ mod tests {
             &[OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         )
         .expect_err("provided equilibrium without a certified handoff must fail closed");
@@ -9371,6 +9373,7 @@ mod tests {
             &[OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         )
         .expect("K0-3a synthetic demag factor path should bypass Floquet dynamic-demag guard");
@@ -9763,6 +9766,7 @@ mod tests {
                 OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 },
                 OutputIR::DispersionCurve {
                     name: "dispersion".to_string(),
