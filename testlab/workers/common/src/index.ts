@@ -190,6 +190,8 @@ export class WorkerProtocolClient {
       gpu_access?: "auto" | "disabled" | "required";
       ephemeral_dir?: string | null;
       backend_container?: string | null;
+      attached_network?: string | null;
+      attached_container?: string | null;
     },
   ): Promise<{ job_id: string; status: string }> {
     const { data } = await this.requestJson<{ job: { job_id: string; status: string } }>(

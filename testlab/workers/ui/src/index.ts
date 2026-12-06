@@ -425,24 +425,31 @@ export class PlaywrightUiExecutor {
     let ephemeralDir: string | null = null;
     let ephemeralResultsDir: string | null = null;
     let ephemeralTempDir: string | null = null;
+    let attachedNetwork: string | null = null;
+    let attachedContainer: string | null = null;
 
     const cleanupEphemeralIfAllocated = async (): Promise<void> => {
-      if (!ephemeralDir || !ephemeralBackendContainer || !provisionedCheckoutId) return;
+      if (!provisionedCheckoutId || (!ephemeralDir && !attachedNetwork)) return;
       const targetDir = ephemeralDir;
       const targetContainer = ephemeralBackendContainer;
+      const targetNetwork = attachedNetwork;
+      const targetRunnerContainer = attachedContainer;
       ephemeralDir = null;
+      attachedNetwork = null;
       try {
         await ctx.cleanupFullmagEphemeralDir({
           checkoutId: provisionedCheckoutId,
           backendContainer: targetContainer,
           ephemeralDir: targetDir,
+          attachedNetwork: targetNetwork,
+          attachedContainer: targetRunnerContainer,
           stageKey: "execution",
         });
       } catch (cleanupErr) {
         const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
         ctx.appendLog(
           "execution",
-          `[CLEANUP] Ostrzeżenie: nie udało się usunąć katalogu ${targetDir} w kontenerze ${targetContainer}: ${msg}`,
+          `[CLEANUP] Ostrzeżenie: niepełne sprzątanie (${targetDir ?? "brak katalogu"}, sieć ${targetNetwork ?? "brak"}): ${msg}`,
           "stderr",
         );
       }
@@ -474,6 +481,8 @@ export class PlaywrightUiExecutor {
         ephemeralDir = provisioned.ephemeralDir;
         ephemeralResultsDir = provisioned.resultsDir;
         ephemeralTempDir = provisioned.tempDir;
+        attachedNetwork = provisioned.attachedNetwork;
+        attachedContainer = provisioned.attachedContainer;
         provisionedLabel = `${provisioned.checkoutId}@${provisioned.commitSha.slice(0, 8)}`;
         await ctx.updateStage("checkout_build", "completed", {
           summary: provisioned.reusedRunningGroup

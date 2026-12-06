@@ -21,6 +21,7 @@ import { WorkerProtocolClient } from "./index.js";
 
 export interface ProvisionedTargetResult {
   readonly targetUrl: string;
+  readonly backendApiUrl: string | null;
   readonly hostUrl: string | null;
   readonly checkoutId: string;
   readonly branch: string;
@@ -31,6 +32,8 @@ export interface ProvisionedTargetResult {
   readonly ephemeralDir: string | null;
   readonly resultsDir: string | null;
   readonly tempDir: string | null;
+  readonly attachedNetwork: string | null;
+  readonly attachedContainer: string | null;
 }
 
 export interface AttemptExecutionContext {
@@ -79,8 +82,10 @@ export interface AttemptExecutionContext {
   }) => Promise<ProvisionedTargetResult>;
   readonly cleanupFullmagEphemeralDir: (options: {
     checkoutId: string;
-    backendContainer: string;
-    ephemeralDir: string;
+    backendContainer?: string | null;
+    ephemeralDir?: string | null;
+    attachedNetwork?: string | null;
+    attachedContainer?: string | null;
     stageKey?: AttemptStageKey;
   }) => Promise<void>;
   readonly uploadArtifact: (
@@ -491,6 +496,8 @@ export class WorkerRunnerLoop {
             const evt = state.result;
             const ready: ProvisionedTargetResult = {
               targetUrl: String(evt.target_url ?? ""),
+              backendApiUrl:
+                typeof evt.backend_api_url === "string" ? evt.backend_api_url : null,
               hostUrl: typeof evt.host_url === "string" ? evt.host_url : null,
               checkoutId: String(evt.checkout_id ?? options.checkoutId),
               branch: String(evt.branch ?? options.checkoutId),
@@ -502,6 +509,10 @@ export class WorkerRunnerLoop {
               ephemeralDir: typeof evt.ephemeral_dir === "string" ? evt.ephemeral_dir : null,
               resultsDir: typeof evt.results_dir === "string" ? evt.results_dir : null,
               tempDir: typeof evt.temp_dir === "string" ? evt.temp_dir : null,
+              attachedNetwork:
+                typeof evt.attached_network === "string" ? evt.attached_network : null,
+              attachedContainer:
+                typeof evt.attached_container === "string" ? evt.attached_container : null,
             };
             if (!ready.targetUrl) {
               throw new Error("Provisioner nie zwrócił docelowego adresu URL kontenera Fullmag.");
@@ -520,8 +531,10 @@ export class WorkerRunnerLoop {
             worker_id: this.options.workerId,
             checkout_id: options.checkoutId,
             mode: "cleanup",
-            backend_container: options.backendContainer,
-            ephemeral_dir: options.ephemeralDir,
+            backend_container: options.backendContainer ?? null,
+            ephemeral_dir: options.ephemeralDir ?? null,
+            attached_network: options.attachedNetwork ?? null,
+            attached_container: options.attachedContainer ?? null,
           });
           const deadline = Date.now() + 20_000;
           while (Date.now() < deadline) {

@@ -19,6 +19,15 @@ import path from "node:path";
 const PORTAL_URL = (process.env.TESTLAB_PORTAL_URL || "http://127.0.0.1:4180").replace(/\/+$/, "");
 const TOKEN = (process.env.TESTLAB_PROVISIONER_TOKEN || "testlab-local-provisioner-token-v1").trim();
 const RUNNER_UI_CONTAINER = process.env.TESTLAB_RUNNER_UI_CONTAINER || "testlab-runner-ui-1";
+const RUNNER_SOLVER_CONTAINER = process.env.TESTLAB_RUNNER_SOLVER_CONTAINER || "testlab-runner-solver-1";
+const SAFE_NETWORK_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
+
+function resolveRunnerContainerForWorker(workerId) {
+  if (typeof workerId === "string" && workerId.trim().startsWith("runner-solver")) {
+    return RUNNER_SOLVER_CONTAINER;
+  }
+  return RUNNER_UI_CONTAINER;
+}
 const POLL_MS = Math.max(500, Number(process.env.TESTLAB_PROVISIONER_POLL_MS || "1000"));
 const MAIN_REPO = resolveMainRepo(process.env.FULLMAG_MAIN_REPO || "/home/kkingstoun/git/fullmag");
 
@@ -178,10 +187,13 @@ function resolveContainerNetworkIp(containerName, networkName) {
   return null;
 }
 
-function attachRunnerToNetwork(networkName) {
+function attachRunnerToNetwork(networkName, runnerContainer = RUNNER_UI_CONTAINER) {
   if (!networkName) return;
+  if (!SAFE_NETWORK_NAME_RE.test(networkName) || !SAFE_CONTAINER_NAME_RE.test(runnerContainer)) {
+    throw new Error(`Niebezpieczna nazwa sieci lub kontenera: ${networkName} / ${runnerContainer}`);
+  }
   try {
-    execFileSync("docker", ["network", "connect", networkName, RUNNER_UI_CONTAINER], {
+    execFileSync("docker", ["network", "connect", networkName, runnerContainer], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 10_000,
@@ -189,8 +201,33 @@ function attachRunnerToNetwork(networkName) {
   } catch (err) {
     const stderr = err?.stderr ? String(err.stderr) : String(err?.message || "");
     if (!stderr.includes("already exists in network")) {
-      throw new Error(`Nie udało się podłączyć ${RUNNER_UI_CONTAINER} do sieci ${networkName}: ${stderr.trim()}`);
+      throw new Error(`Nie udało się podłączyć ${runnerContainer} do sieci ${networkName}: ${stderr.trim()}`);
     }
+  }
+}
+
+function detachRunnerFromNetwork(networkName, runnerContainer = RUNNER_UI_CONTAINER) {
+  if (!networkName) return false;
+  if (!SAFE_NETWORK_NAME_RE.test(networkName) || !SAFE_CONTAINER_NAME_RE.test(runnerContainer)) {
+    throw new Error(`Niebezpieczna nazwa sieci lub kontenera przy odłączaniu: ${networkName} / ${runnerContainer}`);
+  }
+  try {
+    execFileSync("docker", ["network", "disconnect", networkName, runnerContainer], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    });
+    return true;
+  } catch (err) {
+    const stderr = err?.stderr ? String(err.stderr) : String(err?.message || "");
+    if (
+      stderr.includes("is not connected") ||
+      stderr.includes("No such network") ||
+      stderr.includes("not found")
+    ) {
+      return false;
+    }
+    throw new Error(`Nie udało się odłączyć ${runnerContainer} od sieci ${networkName}: ${stderr.trim()}`);
   }
 }
 
@@ -261,19 +298,60 @@ async function executeProvisionJob(job) {
     if (isCleanup) {
       const containerName = String(job.backend_container || "").trim();
       const ephemeralDir = String(job.ephemeral_dir || "").trim();
-      if (!containerName || !ephemeralDir) {
-        throw new Error("Brak backend_container lub ephemeral_dir w zadaniu czyszczenia.");
+      const attachedNetwork = String(job.attached_network || "").trim();
+      const attachedContainer =
+        String(job.attached_container || "").trim() || resolveRunnerContainerForWorker(job.worker_id);
+      if (!ephemeralDir && !attachedNetwork) {
+        throw new Error("Brak ephemeral_dir oraz attached_network w zadaniu czyszczenia.");
       }
-      cleanupEphemeralWorkspaceInContainer(containerName, ephemeralDir);
-      pushLog(
-        `[CLEANUP] Usunięto izolowany katalog testowy ${ephemeralDir} z kontenera ${containerName} i potwierdzono brak pozostałości na dysku.`,
-        "system",
-        "execution",
-      );
+      const errors = [];
+      let cleanedDir = false;
+      let detachedNetwork = false;
+      if (containerName && ephemeralDir) {
+        try {
+          cleanupEphemeralWorkspaceInContainer(containerName, ephemeralDir);
+          cleanedDir = true;
+          pushLog(
+            `[CLEANUP] Usunięto izolowany katalog testowy ${ephemeralDir} z kontenera ${containerName} i potwierdzono brak pozostałości na dysku.`,
+            "system",
+            "execution",
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(msg);
+          pushLog(`[CLEANUP] Błąd czyszczenia katalogu ${ephemeralDir}: ${msg}`, "stderr", "execution");
+        }
+      }
+      if (attachedNetwork) {
+        try {
+          detachedNetwork = detachRunnerFromNetwork(attachedNetwork, attachedContainer);
+          pushLog(
+            detachedNetwork
+              ? `[CLEANUP] Odłączono ${attachedContainer} od sieci ${attachedNetwork}.`
+              : `[CLEANUP] Kontener ${attachedContainer} nie był już podłączony do sieci ${attachedNetwork}.`,
+            "system",
+            "execution",
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(msg);
+          pushLog(`[CLEANUP] Błąd odłączania sieci ${attachedNetwork}: ${msg}`, "stderr", "execution");
+        }
+      }
       await flushLogs();
+      if (errors.length > 0) {
+        throw new Error(errors.join("; "));
+      }
       await portalFetch(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
         status: "ready",
-        result: { cleaned: true, ephemeral_dir: ephemeralDir, backend_container: containerName },
+        result: {
+          cleaned: cleanedDir,
+          detached_network: detachedNetwork,
+          ephemeral_dir: ephemeralDir || null,
+          backend_container: containerName || null,
+          attached_network: attachedNetwork || null,
+          attached_container: attachedContainer || null,
+        },
       });
       return;
     }
@@ -391,17 +469,24 @@ async function executeProvisionJob(job) {
       );
     }
 
+    const runnerContainer = resolveRunnerContainerForWorker(job.worker_id);
     const containerIp = resolveContainerNetworkIp(frontendContainer, frontendNetwork);
     const targetHost = containerIp || frontendContainer;
+    const backendIp = backendContainer
+      ? resolveContainerNetworkIp(backendContainer, frontendNetwork)
+      : null;
+    const backendApiUrl = backendContainer
+      ? `http://${backendIp || backendContainer}:8081`
+      : `http://${targetHost}:8080`;
     pushLog(
-      `[PROVISIONER] Podłączanie ${RUNNER_UI_CONTAINER} do sieci ${frontendNetwork} (cel: http://${targetHost}:8080 · kontener ${frontendContainer})...`,
+      `[PROVISIONER] Podłączanie ${runnerContainer} do sieci ${frontendNetwork} (cel: http://${targetHost}:8080 · kontener ${frontendContainer})...`,
       "system",
     );
-    attachRunnerToNetwork(frontendNetwork);
+    attachRunnerToNetwork(frontendNetwork, runnerContainer);
 
     const targetUrl = `http://${targetHost}:8080`;
     pushLog(
-      `[PROVISIONER] Środowisko Fullmag gotowe → ${targetUrl} (host: http://127.0.0.1:${frontendPort ?? "—"})`,
+      `[PROVISIONER] Środowisko Fullmag gotowe → ${targetUrl} (API: ${backendApiUrl}, host: http://127.0.0.1:${frontendPort ?? "—"})`,
       "system",
     );
     await flushLogs();
@@ -415,11 +500,14 @@ async function executeProvisionJob(job) {
         compose_project: target.compose_project,
         host_url: frontendPort ? `http://127.0.0.1:${frontendPort}` : null,
         target_url: targetUrl,
+        backend_api_url: backendApiUrl,
         reused_running_group: reused,
         backend_container: backendContainer ?? null,
         ephemeral_dir: ephemeralDir,
         results_dir: ephemeralDir ? `${ephemeralDir}/results` : null,
         temp_dir: ephemeralDir ? `${ephemeralDir}/temp` : null,
+        attached_network: frontendNetwork,
+        attached_container: runnerContainer,
       },
     });
   } catch (err) {

@@ -176,6 +176,44 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
 
     // Stage 1: Optional Fullmag checkout provisioning when targeting Fullmag Docker DEV
     let provisionedSoftwareLabel: string | null = null;
+    let provisionedCheckoutId: string | null = null;
+    let provisionedTargetUrl: string | null = null;
+    let provisionedBackendApiUrl: string | null = null;
+    let ephemeralBackendContainer: string | null = null;
+    let ephemeralDir: string | null = null;
+    let ephemeralResultsDir: string | null = null;
+    let ephemeralTempDir: string | null = null;
+    let attachedNetwork: string | null = null;
+    let attachedContainer: string | null = null;
+
+    const cleanupFullmagIfAllocated = async (): Promise<void> => {
+      if (!provisionedCheckoutId || (!ephemeralDir && !attachedNetwork)) return;
+      const targetDir = ephemeralDir;
+      const targetContainer = ephemeralBackendContainer;
+      const targetNetwork = attachedNetwork;
+      const targetRunnerContainer = attachedContainer;
+      ephemeralDir = null;
+      attachedNetwork = null;
+      try {
+        await ctx.cleanupFullmagEphemeralDir({
+          checkoutId: provisionedCheckoutId,
+          backendContainer: targetContainer,
+          ephemeralDir: targetDir,
+          attachedNetwork: targetNetwork,
+          attachedContainer: targetRunnerContainer,
+          stageKey: "execution",
+        });
+      } catch (cleanupErr) {
+        const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        ctx.appendLog(
+          "execution",
+          `[CLEANUP] Ostrzeżenie: niepełne sprzątanie (${targetDir ?? "brak katalogu"}, sieć ${targetNetwork ?? "brak"}): ${msg}`,
+          "stderr",
+        );
+      }
+      await ctx.flushLogs();
+    };
+
     const wantsFullmagProvision =
       Boolean(assignment.target_checkout) ||
       assignment.environment.capabilities.includes("fullmag-checkout-provision");
@@ -192,6 +230,15 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           mode: provMode,
           stageKey: "checkout_build",
         });
+        provisionedCheckoutId = provisioned.checkoutId;
+        provisionedTargetUrl = provisioned.targetUrl;
+        provisionedBackendApiUrl = provisioned.backendApiUrl ?? provisioned.targetUrl;
+        ephemeralBackendContainer = provisioned.backendContainer;
+        ephemeralDir = provisioned.ephemeralDir;
+        ephemeralResultsDir = provisioned.resultsDir;
+        ephemeralTempDir = provisioned.tempDir;
+        attachedNetwork = provisioned.attachedNetwork;
+        attachedContainer = provisioned.attachedContainer;
         provisionedSoftwareLabel = `${provisioned.checkoutId}@${provisioned.commitSha.slice(0, 8)}`;
         await ctx.updateStage("checkout_build", "completed", {
           summary: provisioned.reusedRunningGroup
@@ -231,6 +278,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       ctx.appendLog("readiness", `Interpreter Pythona nie jest gotowy: ${readiness.detail}`, "stderr");
       await ctx.updateStage("readiness", "failed", { summary: readiness.detail });
       await ctx.updateStage("execution", "skipped", { summary: "Pominięto — środowisko niegotowe." });
+      await cleanupFullmagIfAllocated();
       await ctx.flushLogs();
       return {
         status: "failed",
@@ -283,6 +331,11 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       TESTLAB_ATTEMPT_ID: assignment.attempt_id,
       TESTLAB_TARGET_EXECUTION_ID: targetExecutionId,
       TESTLAB_REQUESTED_PROFILE: assignment.requested_profile,
+      ...(provisionedTargetUrl ? { TESTLAB_FULLMAG_TARGET_URL: provisionedTargetUrl } : {}),
+      ...(provisionedBackendApiUrl ? { TESTLAB_FULLMAG_API_URL: provisionedBackendApiUrl } : {}),
+      ...(ephemeralDir ? { TESTLAB_FULLMAG_EPHEMERAL_DIR: ephemeralDir } : {}),
+      ...(ephemeralResultsDir ? { TESTLAB_FULLMAG_RESULTS_DIR: ephemeralResultsDir } : {}),
+      ...(ephemeralTempDir ? { TESTLAB_FULLMAG_TEMP_DIR: ephemeralTempDir } : {}),
     };
 
     const telemetry = new ProcessTelemetryCollector({
@@ -305,61 +358,66 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       "step",
     );
 
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      const child = spawn(this.pythonBin, [wrapperPath, scriptPath, rusagePath], {
-        cwd: ctx.outputDir,
-        env: childEnv,
-        detached: process.platform !== "win32",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+    let exitCode: number | null = null;
+    try {
+      exitCode = await new Promise<number | null>((resolve, reject) => {
+        const child = spawn(this.pythonBin, [wrapperPath, scriptPath, rusagePath], {
+          cwd: ctx.outputDir,
+          env: childEnv,
+          detached: process.platform !== "win32",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
 
-      if (child.pid) {
-        telemetry.start(child.pid);
-      }
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutChunks.push(chunk);
-        stdoutPartial += chunk.toString("utf8");
-        const lines = stdoutPartial.split(/\r?\n/);
-        stdoutPartial = lines.pop() ?? "";
-        for (const l of lines) {
-          if (l.length > 0) ctx.appendLog("execution", l, "stdout");
+        if (child.pid) {
+          telemetry.start(child.pid);
         }
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderrChunks.push(chunk);
-        stderrPartial += chunk.toString("utf8");
-        const lines = stderrPartial.split(/\r?\n/);
-        stderrPartial = lines.pop() ?? "";
-        for (const l of lines) {
-          if (l.length > 0) ctx.appendLog("execution", l, "stderr");
+
+        child.stdout?.on("data", (chunk: Buffer) => {
+          stdoutChunks.push(chunk);
+          stdoutPartial += chunk.toString("utf8");
+          const lines = stdoutPartial.split(/\r?\n/);
+          stdoutPartial = lines.pop() ?? "";
+          for (const l of lines) {
+            if (l.length > 0) ctx.appendLog("execution", l, "stdout");
+          }
+        });
+        child.stderr?.on("data", (chunk: Buffer) => {
+          stderrChunks.push(chunk);
+          stderrPartial += chunk.toString("utf8");
+          const lines = stderrPartial.split(/\r?\n/);
+          stderrPartial = lines.pop() ?? "";
+          for (const l of lines) {
+            if (l.length > 0) ctx.appendLog("execution", l, "stderr");
+          }
+        });
+
+        const onAbort = () => {
+          killProcessGroup(child.pid, "SIGTERM");
+          const forceKill = setTimeout(() => {
+            killProcessGroup(child.pid, "SIGKILL");
+          }, 2500);
+          forceKill.unref();
+        };
+
+        if (ctx.signal.aborted) {
+          onAbort();
+        } else {
+          ctx.signal.addEventListener("abort", onAbort, { once: true });
         }
+
+        child.on("error", (err) => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          reject(err);
+        });
+
+        child.on("close", (code) => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          resolve(code);
+        });
       });
-
-      const onAbort = () => {
-        killProcessGroup(child.pid, "SIGTERM");
-        const forceKill = setTimeout(() => {
-          killProcessGroup(child.pid, "SIGKILL");
-        }, 2500);
-        forceKill.unref();
-      };
-
-      if (ctx.signal.aborted) {
-        onAbort();
-      } else {
-        ctx.signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      child.on("error", (err) => {
-        ctx.signal.removeEventListener("abort", onAbort);
-        reject(err);
-      });
-
-      child.on("close", (code) => {
-        ctx.signal.removeEventListener("abort", onAbort);
-        resolve(code);
-      });
-    });
+    } finally {
+      await cleanupFullmagIfAllocated();
+    }
 
     if (stdoutPartial.length > 0) ctx.appendLog("execution", stdoutPartial, "stdout");
     if (stderrPartial.length > 0) ctx.appendLog("execution", stderrPartial, "stderr");

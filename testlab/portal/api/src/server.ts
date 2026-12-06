@@ -188,6 +188,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     gpu_access: "auto" | "disabled" | "required";
     ephemeral_dir: string | null;
     backend_container: string | null;
+    attached_network: string | null;
+    attached_container: string | null;
     status: "pending" | "running" | "ready" | "failed";
     result: Record<string, unknown> | null;
     error: string | null;
@@ -1192,6 +1194,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               gpu_access?: "auto" | "disabled" | "required";
               ephemeral_dir?: string | null;
               backend_container?: string | null;
+              attached_network?: string | null;
+              attached_container?: string | null;
             }>(req);
             assertBoundWorkerIdentity(binding, body.worker_id);
             const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
@@ -1222,6 +1226,14 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               backend_container:
                 typeof body.backend_container === "string" && body.backend_container.trim()
                   ? body.backend_container.trim()
+                  : null,
+              attached_network:
+                typeof body.attached_network === "string" && body.attached_network.trim()
+                  ? body.attached_network.trim()
+                  : null,
+              attached_container:
+                typeof body.attached_container === "string" && body.attached_container.trim()
+                  ? body.attached_container.trim()
                   : null,
               status: "pending",
               result: null,
