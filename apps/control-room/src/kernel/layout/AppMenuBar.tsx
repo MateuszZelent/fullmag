@@ -72,7 +72,9 @@ const THEME_COMMAND_PREFERENCE: Record<string, ThemePreference> = {
 };
 
 function isThemeMenuCommand(commandId: string): boolean {
-  return commandId === "view.theme" || commandId in THEME_COMMAND_PREFERENCE;
+  // The compact header wraps Color Theme in the top-level View submenu.
+  // Keep that route reachable without enabling other session-only children.
+  return commandId === "view" || commandId === "view.theme" || commandId in THEME_COMMAND_PREFERENCE;
 }
 
 function subscribeToHydration(): () => void {
