@@ -269,8 +269,7 @@ qualification matrices:
 
 ## Not yet qualified
 
-- Universal 16-cell four-lane relaxation production matrix (`FM-RELAX-017` clean-tree release receipts; audited 2026-12-05 on `2e2c150e8`, remains `BLOCKED` on canonical workload `8.0e5` Tesla unit defect, zero-field square $D_{4h}$ `exchange_demag` convergence `> 512` steps, and FP32 PGBB floor).
-- Time-domain NIST µMAG SP4 reversal (`not_evaluated` / `unvalidated`; coarse baseline `projected_gradient_bb` FEM relaxation smoke passed clean-tree on CPU & GPU on 2026-12-05) and FEM SP5 convergence sweep.
+- Full 3-mesh/2-airbox CPU+GPU `5 ns` time-domain NIST µMAG SP4 FEM qualification (`just verify-fem-standard-problem-4 --qualifying` remains `unvalidated` / `partial`; clean-tree 2026-12-06 RTX 4080 SUPER `coarse/baseline` GPU `1 ns` receipts passed S-state `pgbb`/`ncg` `0.999918`, `case-a` crossing `138.185 ps` + NIST envelope + map `0.999855`, and `case-b` map `0.998315`, while `coarse` $h=3\;\mathrm{nm}$ `case-b` showed a `0.125 ps` phase lead and full `medium`/`fine` `5 ns` convergence + CPU↔GPU parity remain open) and FEM SP5 $h/\Delta t$ convergence qualification (full $1\;\mathrm{ns}$ FEM GPU diagnostic executed at $h_{\max}=8\;\mathrm{nm}$).
 - COMSOL nonzero-$k$ spin-wave dispersion runtime execution and multi-$k$ GPU Floquet workflow qualification.
 - Full-matrix `box500` managed FEM GPU strict-residency rerun and automated cross-backend FDM $\leftrightarrow$ FEM differential suite.
 - Unified clean-tree release receipt for `frozen_spins.v1`.
