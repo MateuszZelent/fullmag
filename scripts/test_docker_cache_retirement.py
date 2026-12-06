@@ -511,16 +511,57 @@ class RetirementTests(unittest.TestCase):
         self.assertEqual(len(self.docker.removed), 4)
         self.assertIn(self.shared_name, self.docker.volumes)
 
+    def test_unrelated_user_wsl_unc_binds_do_not_block_retirement(self):
+        self.docker.containers["3" * 64] = {
+            "Id": "3" * 64, "Name": "/bankcook-events-events-1",
+            "Config": {"Labels": None},
+            "Mounts": [{"Type": "bind", "Source": source} for source in (
+                r"\\wsl.localhost\Ubuntu2\home\kkingstoun\git\mzelent.pl\bankcook\.runtime\state",
+                r"\\wsl$\Ubuntu\home\user\other-project\data",
+                "//wsl.localhost/Ubuntu2/home/kkingstoun/other/",
+            )],
+        }
+        result = self._retire(lambda keys, operation: {"state": "succeeded", "unit_keys": keys})
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(len(self.docker.removed), 4)
+        self.assertIn(self.shared_name, self.docker.volumes)
+
+    def test_user_wsl_unc_bind_aliasing_docker_volumes_still_blocks(self):
+        private = self.docker.volumes[self.backend_profile["volume_names"][backend_cache.BUILD_VOLUME_ROLE]]
+        shared = self.docker.volumes[self.shared_name]
+        private_win = r"\\wsl.localhost\Ubuntu2" + private["Mountpoint"].replace("/", "\\")
+        for source in (
+            private_win,
+            r"\\wsl.localhost\Ubuntu2\var\lib\docker\volumes",
+            "//wsl$/Ubuntu2" + shared["Mountpoint"] + "/artifacts",
+        ):
+            with self.subTest(source=source):
+                self.docker.containers["3" * 64] = {
+                    "Id": "3" * 64, "Name": "/sneaky-wsl-consumer",
+                    "Config": {"Labels": None},
+                    "Mounts": [{"Type": "bind", "Source": source}],
+                }
+                with self.assertRaisesRegex(retirement.CacheRetirementError, "sneaky-wsl-consumer.*bind-aliases"):
+                    self._retire(lambda keys, operation: {"state": "succeeded", "unit_keys": keys})
+                self.assertEqual(self.docker.removed, [])
+                self.assertNotIn(retirement.PLAN_PATH, self.control.records)
+
     def test_unknown_bind_path_formats_block_before_plan_or_deletion(self):
         for source in (None, "", r"relative\path", "relative/path",
                        r"\\wsl.localhost\docker-desktop\var\lib\docker\volumes",
-                       "//wsl.localhost/docker-desktop/var/lib/docker/volumes"):
+                       "//wsl.localhost/docker-desktop/var/lib/docker/volumes",
+                       r"\\wsl.localhost\docker-desktop-data\version-pack-data",
+                       r"\\fileserver\share\data",
+                       "//fileserver/share/data",
+                       r"\\wsl.localhost\Ubuntu2\home\..\etc",
+                       r"\\wsl.localhost\Ubuntu2"):
             with self.subTest(source=source):
                 self.docker.containers["3" * 64] = {
-                    "Id": "3" * 64, "Config": {"Labels": None},
+                    "Id": "3" * 64, "Name": "/ambiguous-container",
+                    "Config": {"Labels": None},
                     "Mounts": [{"Type": "bind", "Source": source}],
                 }
-                with self.assertRaisesRegex(retirement.CacheRetirementError, "bind-source inventory is ambiguous"):
+                with self.assertRaisesRegex(retirement.CacheRetirementError, "ambiguous-container.*bind-source inventory is ambiguous"):
                     self._retire(lambda keys, operation: {"state": "succeeded", "unit_keys": keys})
                 self.assertEqual(self.docker.removed, [])
                 self.assertNotIn(retirement.PLAN_PATH, self.control.records)

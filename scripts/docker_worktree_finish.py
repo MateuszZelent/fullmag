@@ -69,6 +69,32 @@ print(json.dumps(result))
     return proof
 
 
+def _prune_worktree_images(compose_project):
+    """Remove per-worktree derived image tags (fullmag/<compose_project>-*) safely without -f."""
+    if not isinstance(compose_project, str) or not compose_project.startswith('fullmag-worktree-'):
+        return []
+    prefix = f'fullmag/{compose_project}-'
+    try:
+        listed = docker_capture(
+            'image', 'ls', '--format', '{{.Repository}}:{{.Tag}}',
+            '--filter', f'reference={prefix}*',
+        ).stdout
+    except (BuildControlError, OSError):
+        return []
+    removed = []
+    for raw in listed.splitlines():
+        ref = raw.strip()
+        if not ref or not ref.startswith(prefix) or ref.endswith(':<none>'):
+            continue
+        try:
+            docker_capture('image', 'rm', ref)
+            removed.append(ref)
+        except (BuildControlError, OSError):
+            # Keep any tag still referenced by an active container or external pin.
+            continue
+    return sorted(set(removed))
+
+
 def finish(layout, task_id, owner, *, resume=None, helper_image=None):
     """Called under storage's worktree lock after exact registry owner validation."""
     from docker_backend_volume_cache import _safe_project_id
@@ -95,6 +121,13 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None):
     result = retire(control, layout, task_id, owner, resume=resume,
         retire_namespaces=lambda keys, operation: _retire_groups(
             control, selected, cache_project_id, keys, operation))
-    return {'state': result['state'], 'compose_project': control.project,
-            'control_helper_image': control.image,
-            'receipt': 'docker-volume://'+control.volume+'/'+control.subpath('cache-retirement/result.json')}
+    removed_images = _prune_worktree_images(control.project) if result.get('state') == 'succeeded' else []
+    receipt = {
+        'state': result['state'],
+        'compose_project': control.project,
+        'control_helper_image': control.image,
+        'receipt': 'docker-volume://' + control.volume + '/' + control.subpath('cache-retirement/result.json'),
+    }
+    if removed_images:
+        receipt['removed_worktree_images'] = removed_images
+    return receipt

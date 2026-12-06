@@ -124,6 +124,47 @@ class WorktreeFinishTests(unittest.TestCase):
                 self.assertEqual(storage.main([action, '--state', state, '--retirement-helper-image', image]), 2)
                 resolve.assert_not_called()
 
+    def test_prune_worktree_images_only_removes_exact_worktree_tags(self):
+        calls = []
+
+        def fake_capture(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ('image', 'ls'):
+                return SimpleNamespace(stdout=(
+                    'fullmag/fullmag-worktree-demo-base:sha-111\n'
+                    'fullmag/fullmag-worktree-demo-dev:latest\n'
+                    'fullmag/fullmag-worktree-other-base:sha-222\n'
+                    'fullmag/development-dev:inputs-333\n'
+                ))
+            return SimpleNamespace(stdout='')
+
+        with patch.object(finish, 'docker_capture', side_effect=fake_capture):
+            removed = finish._prune_worktree_images('fullmag-worktree-demo')
+            self.assertEqual(removed, [
+                'fullmag/fullmag-worktree-demo-base:sha-111',
+                'fullmag/fullmag-worktree-demo-dev:latest',
+            ])
+            self.assertEqual(finish._prune_worktree_images('fullmag-master'), [])
+        rm_calls = [c for c in calls if c[:2] == ('image', 'rm')]
+        self.assertEqual(len(rm_calls), 2)
+
+    def test_cli_cleanup_ephemera_flag_validation(self):
+        arguments = ['finish', '--task-id', 'task', '--owner', 'owner', '--purpose', 'finished',
+                     '--state', 'completed', '--cleanup-ephemera']
+        with patch.object(storage, 'resolve_layout', return_value={}), \
+                patch.object(storage, 'register', return_value={'state': 'completed'}) as register, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(storage.main(arguments), 0)
+        self.assertTrue(register.call_args.kwargs['cleanup_ephemera'])
+        for bad in (
+            ['finish', '--task-id', 't', '--owner', 'o', '--purpose', 'p', '--state', 'blocked', '--cleanup-ephemera'],
+            ['register', '--task-id', 't', '--owner', 'o', '--purpose', 'p', '--cleanup-ephemera'],
+            ['inventory', '--dry-run'],
+        ):
+            with self.subTest(bad=bad), patch.object(storage, 'resolve_layout') as resolve, redirect_stderr(io.StringIO()):
+                self.assertEqual(storage.main(bad), 2)
+                resolve.assert_not_called()
+
     def test_guest_maintenance_propagates_success_and_failure(self):
         proof = {'schema':'fullmag.package-maintenance.v1', 'state':'succeeded', 'retained':['current','direct-rollback']}
         for code in (0, 1):
