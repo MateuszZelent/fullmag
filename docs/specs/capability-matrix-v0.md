@@ -772,7 +772,7 @@ closed. Users do not need to author a backend-specific demag realization to ente
 | Variable-width 3D microstrip/CPW layout | planned | planned | planned | **planned** | Ordered width/gap stations along current flow, explicit signal/return conductors, and rigid 3D placement; the current constant-width preview does not qualify. |
 | `AntennaFieldSolve` Tier 1 | artifact consumer planned | CPU solver planned; GPU unsupported | explicit state transfer planned | **planned** | Native FEM CPU owns the first H1 conduction plus adaptive 3D Biot-Savart solve. `mqs_2p5d_az` does not qualify. |
 | `SolvedAntennaDrive` | planned | planned | planned | **planned** | Immutable per-ampere basis multiplied by canonical waveform; lane promotion requires stale-artifact rejection and field/LLG parity. |
-| `ThermalNoise` | ✅ exec | planned | planned | **public-executable** (single-grid FDM) | CPU/GPU single-grid FDM execute Brown thermal noise where configured. Public multilayer FDM rejects thermal noise explicitly until staged CPU/GPU multilayer RHS coverage exists, rather than dropping it from `FdmMultilayerPlanIR`. |
+| `ThermalNoise` | ✅ exec (single-grid & multilayer FP64 fixed-step Heun) | ✅ exec (FP64 dynamic Heun + DG0 $W_i$; GPU `CAP-THERM-GPU-001` closed for dynamic fixed-step Heun) | planned | **implemented (`unvalidated` release receipt pending)** | Single-grid FDM CPU/GPU, variable-$\Delta z_l$ multilayer FDM CPU/GPU (per-cell `ms_field`/`alpha_field`), and FEM CPU/GPU (Tet4 and `mixed_certificate_v3` Prism6 MTJ stacks via variational DG0 $W_i$) execute Brown thermal sLLG in FP64 fixed-step Heun with `SystemEntropy` resolved nonzero seed provenance and zero warm-step H2D/D2H transfers. Multilayer `FP32`/`RK4`/`ABM3`/adaptive, FEM GPU `FP32`/adaptive, `Relaxation`/`Eigenmodes`, and direct FDM `H_therm` output fail closed without CPU fallback. |
 | `Magnetoelastic` | `validated` (FP64, `G1`–`G8` + `elastic_only`) | `validated` (FP64, `G1`–`G8` + `elastic_only`) | planned | **`validated`** (FP64 FDM/FEM across all 4 lanes; Hybrid planned) | Bidirectional small-strain magnetoelasticity, multi-domain $\Omega_{\text{FM}}\cup\Omega_{\text{NM}}$ elastodynamics, Langevin FDT, coupled magnon–polaron eigenmodes & harmonic response, and 0-magnet `elastic_only` mode qualified by `G1`–`G8` + 4-rank MPI (`docs/reports/2026-11-26-magnetoelastic-phonon-qualification-report.md`); see `docs/physics/0700-shared-magnetoelastic-semantics.md`, `0710`, `0720`, `0725` |
 | `LLG` (Heun) | ✅ exec | ✅ exec | planned | **public-executable** (FDM/FEM) | Heun stepper in `fullmag-engine` |
 | LLG explicit fixed | see LLG time-domain evidence overlay | see LLG time-domain evidence overlay | `unsupported` | lane-specific | Existing fixed execution is retained, but `fix_dt` API/IR round-trip is not complete until Task 5. |
@@ -1062,4 +1062,22 @@ Development-build Milestone 3.2 CPU and CUDA RTX 3080 contract suites
 `mtj_m3_2c_b5_voronoi_vortex_energy` at $T=0$) pass across all four lanes, while
 thermal sLLG ($T = 300\;\mathrm{K}$, B5 $P_{\mathrm{rf}}^t$ sweeps) awaits M3.3 and
 no source-bound managed release qualification receipt exists yet; accordingly
+`validation_state = "unvalidated"` and `validated_workloads = []`.
+
+### Four-lane thermal Brown sLLG and B5 300 K parity (Milestone 3.3)
+
+Milestone 3.3 appends one FP64 capability row in
+`docs/specs/capability-matrix-v0.json` without modifying Milestone 1,
+Milestone 2, Milestone 3.1, or Milestone 3.2 rows:
+
+| Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
+|---|---|---|---|---|---|---|
+| `mtj.thermal_sllg_four_lane.m3_3.v1` | `reference_executable` | `implemented` | `implemented` | `implemented` | `unvalidated` | FP64 fixed-step Stratonovich Heun thermal Brown sLLG across variable-$\Delta z_l$ multilayer FDM (CPU & CUDA Philox with SplitMix64 layer/step keys and per-cell `ms_field`/`alpha_field`, zero warm-step H2D/D2H) and swept-prism/Tet4 FEM (CPU `mt19937_64` & CUDA `splitmix64` `CAP-THERM-GPU-001` using variational DG0 $W_i = \sum_e M_{s,e}\int_e N_i\,\mathrm dV$ on Tet4 and `mixed_certificate_v3` Prism6 MTJ stacks), preserving `SystemEntropy` resolved nonzero seed provenance and zero silent CPU fallback; multilayer `FP32`/`RK4`/`ABM3`/adaptive, FEM GPU `FP32`/adaptive, and `Relaxation`/`Eigenmodes` fail closed. |
+
+Development-build Milestone 3.3 CPU and CUDA RTX 3080 contract suites
+(`mtj_m3_3b_multilayer_fdm_thermal`, `mtj_m3_3c_four_lane_thermal_fdt_b5`
+Boltzmann equipartition FDT $R \in [0.9987, 1.0206]$ & B5 $300\;\mathrm{K}$ Voronoi
+vortex + Prism6 MTJ parity, plus `fem_mesh_contract` and `thermal_brown_contract`)
+pass across all four lanes, while Control Room API v2 wiring (`M3.4`) and formal
+source-bound managed release qualification receipts remain pending; accordingly
 `validation_state = "unvalidated"` and `validated_workloads = []`.
