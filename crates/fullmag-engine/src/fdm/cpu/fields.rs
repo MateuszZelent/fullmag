@@ -688,6 +688,27 @@ impl ExchangeLlgProblem {
         let n = magnetization.len();
         debug_assert!(h_eff.len() >= n);
         debug_assert!(out.len() >= n);
+        #[cfg(feature = "parallel")]
+        {
+            const AOS_PAR_CHUNK: usize = 4096;
+            if n > AOS_PAR_CHUNK {
+                out[..n]
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, out_chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, slot) in out_chunk.iter_mut().enumerate() {
+                            let i = base + j;
+                            *slot = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                        }
+                    });
+            } else {
+                for i in 0..n {
+                    out[i] = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                }
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
         for i in 0..n {
             out[i] = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
         }
@@ -769,9 +790,22 @@ impl ExchangeLlgProblem {
 
         #[cfg(feature = "parallel")]
         {
-            h_eff.par_iter_mut().enumerate().for_each(|(i, h)| {
-                compute_noise(i, h);
-            });
+            const AOS_PAR_CHUNK: usize = 4096;
+            if h_eff.len() > AOS_PAR_CHUNK {
+                h_eff
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, h) in chunk.iter_mut().enumerate() {
+                            compute_noise(base + j, h);
+                        }
+                    });
+            } else {
+                for (i, h) in h_eff.iter_mut().enumerate() {
+                    compute_noise(i, h);
+                }
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {
@@ -938,9 +972,22 @@ impl ExchangeLlgProblem {
 
         #[cfg(feature = "parallel")]
         {
-            h_eff[..n].par_iter_mut().enumerate().for_each(|(i, h)| {
-                fused_cell(i, h);
-            });
+            const AOS_PAR_CHUNK: usize = 4096;
+            if n > AOS_PAR_CHUNK {
+                h_eff[..n]
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, h) in chunk.iter_mut().enumerate() {
+                            fused_cell(base + j, h);
+                        }
+                    });
+            } else {
+                for i in 0..n {
+                    fused_cell(i, &mut h_eff[i]);
+                }
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {
@@ -1305,12 +1352,23 @@ impl ExchangeLlgProblem {
         #[cfg(feature = "parallel")]
         {
             use rayon::prelude::*;
-            rhs_out[..n]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, out)| {
-                    *out = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
-                });
+            const AOS_PAR_CHUNK: usize = 4096;
+            if n > AOS_PAR_CHUNK {
+                rhs_out[..n]
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, out) in chunk.iter_mut().enumerate() {
+                            let i = base + j;
+                            *out = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                        }
+                    });
+            } else {
+                for i in 0..n {
+                    rhs_out[i] = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                }
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {
@@ -1407,12 +1465,23 @@ impl ExchangeLlgProblem {
         #[cfg(feature = "parallel")]
         {
             use rayon::prelude::*;
-            rhs_out[..n]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, out)| {
-                    *out = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
-                });
+            const AOS_PAR_CHUNK: usize = 4096;
+            if n > AOS_PAR_CHUNK {
+                rhs_out[..n]
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, out) in chunk.iter_mut().enumerate() {
+                            let i = base + j;
+                            *out = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                        }
+                    });
+            } else {
+                for i in 0..n {
+                    rhs_out[i] = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                }
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {

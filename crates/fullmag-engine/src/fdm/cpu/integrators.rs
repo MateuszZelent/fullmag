@@ -1788,14 +1788,26 @@ impl ExchangeLlgProblem {
         {
             let (stage, m0, k0) = (&mut bufs.m_stage[..n], &bufs.m0[..n], &bufs.k[0][..n]);
             #[cfg(feature = "parallel")]
-            stage
-                .par_iter_mut()
-                .zip(m0.par_iter())
-                .zip(k0.par_iter())
-                .try_for_each(|((s, m), k)| -> Result<()> {
-                    *s = self.project_stage(add(*m, scale(*k, dt)))?;
-                    Ok(())
-                })?;
+            {
+                const AOS_PAR_CHUNK: usize = 4096;
+                if n > AOS_PAR_CHUNK {
+                    stage
+                        .par_chunks_mut(AOS_PAR_CHUNK)
+                        .zip(m0.par_chunks(AOS_PAR_CHUNK))
+                        .zip(k0.par_chunks(AOS_PAR_CHUNK))
+                        .try_for_each(|((s_chunk, m_chunk), k_chunk)| -> Result<()> {
+                            for j in 0..s_chunk.len() {
+                                s_chunk[j] =
+                                    self.project_stage(add(m_chunk[j], scale(k_chunk[j], dt)))?;
+                            }
+                            Ok(())
+                        })?;
+                } else {
+                    for i in 0..n {
+                        stage[i] = self.project_stage(add(m0[i], scale(k0[i], dt)))?;
+                    }
+                }
+            }
             #[cfg(not(feature = "parallel"))]
             for i in 0..n {
                 stage[i] = self.project_stage(add(m0[i], scale(k0[i], dt)))?;
@@ -1820,14 +1832,28 @@ impl ExchangeLlgProblem {
                 &bufs.k[1][..n],
             );
             #[cfg(feature = "parallel")]
-            mag.par_iter_mut()
-                .zip(m0.par_iter())
-                .zip(k0.par_iter())
-                .zip(k1.par_iter())
-                .try_for_each(|(((m, m0), k0), k1)| -> Result<()> {
-                    *m = self.project_stage(add(*m0, scale(add(*k0, *k1), 0.5 * dt)))?;
-                    Ok(())
-                })?;
+            {
+                const AOS_PAR_CHUNK: usize = 4096;
+                if n > AOS_PAR_CHUNK {
+                    mag.par_chunks_mut(AOS_PAR_CHUNK)
+                        .zip(m0.par_chunks(AOS_PAR_CHUNK))
+                        .zip(k0.par_chunks(AOS_PAR_CHUNK))
+                        .zip(k1.par_chunks(AOS_PAR_CHUNK))
+                        .try_for_each(|(((m_chunk, m0_chunk), k0_chunk), k1_chunk)| -> Result<()> {
+                            for j in 0..m_chunk.len() {
+                                m_chunk[j] = self.project_stage(add(
+                                    m0_chunk[j],
+                                    scale(add(k0_chunk[j], k1_chunk[j]), 0.5 * dt),
+                                ))?;
+                            }
+                            Ok(())
+                        })?;
+                } else {
+                    for i in 0..n {
+                        mag[i] = self.project_stage(add(m0[i], scale(add(k0[i], k1[i]), 0.5 * dt)))?;
+                    }
+                }
+            }
             #[cfg(not(feature = "parallel"))]
             for i in 0..n {
                 mag[i] = self.project_stage(add(m0[i], scale(add(k0[i], k1[i]), 0.5 * dt)))?;
