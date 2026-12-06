@@ -13,7 +13,7 @@ import {
 
 import { Camera } from "lucide-react";
 
-import { analysisContextStore } from "@/kernel/analysis";
+import { useAnalysisContextStore } from "@/kernel/analysis";
 import { minMaxFinite, resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
 import {
   canvasToPngBlob,
@@ -57,6 +57,7 @@ const DISPLAY_OPTIONS: readonly { label: string; value: FieldMapDisplayMode }[] 
  * - Pure Canvas2D ImageData numeric LUT rendering (0 WebGL, flat theme tokens only)
  */
 export function FieldFrequencyMapCard({ bundle }: FieldFrequencyMapCardProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 420, h: 255 });
@@ -357,7 +358,7 @@ export function FieldFrequencyMapCard({ bundle }: FieldFrequencyMapCardProps): J
       selectedParamDisplay: clampedX,
       selectedFreqGHz: clampedF,
     });
-    handleFieldMapPointPick(fieldT, clampedF, bundle, analysisContextStore);
+    handleFieldMapPointPick(fieldT, clampedF, bundle, analysisContext);
   };
 
   const handleClick = (event: MouseEvent<HTMLCanvasElement>) => {

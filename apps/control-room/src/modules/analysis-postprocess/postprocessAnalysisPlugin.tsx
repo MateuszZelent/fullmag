@@ -1,8 +1,9 @@
 "use client";
 
 import { SlidersHorizontal } from "lucide-react";
-import { useEffect, type JSX } from "react";
+import { useCallback, useContext, useEffect, useSyncExternalStore, type JSX } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
   useAnalysisContextSelector,
@@ -25,7 +26,8 @@ import {
   POSTPROCESS_SPATIAL_CAPABILITIES,
 } from "./postprocessMetadata";
 import {
-  postprocessWorkspaceController,
+  getPostprocessWorkspaceControllerForContext,
+  usePostprocessWorkspaceController,
   type PostprocessWorkspaceController,
 } from "./postprocessWorkspaceStore";
 
@@ -34,16 +36,51 @@ export interface PostprocessCenterWorkspaceProps extends AnalyzeModuleWorkspaceP
 }
 
 export function PostprocessCenterWorkspace({
-  controller = postprocessWorkspaceController,
+  controller: explicitController,
 }: PostprocessCenterWorkspaceProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api ?? null;
+  const controller = usePostprocessWorkspaceController(explicitController);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const focusRoiBox = useAnalysisContextSelector((s) => s.focus?.roiBox ?? null);
+  const activeSessionId = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeActiveSessionId
+          ? kernelApi.subscribeActiveSessionId(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getActiveSessionId?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
+
+  useEffect(() => {
+    controller.setRuntimeApi(kernelApi);
+    return () => {
+      if (kernelApi !== null) {
+        controller.clearRuntimeApiIf(kernelApi);
+      }
+    };
+  }, [controller, kernelApi]);
 
   useEffect(() => {
     controller.syncFromAnalysisContext();
-  }, [activeSource, controller, focusRoiBox]);
+  }, [activeSource, activeSessionId, activeSessionScopeKey, controller, focusRoiBox]);
 
   useEffect(() => {
+    controller.setRuntimeApi(kernelApi);
     const abortController = new AbortController();
     if (activeSource?.kind === "standalone-file") {
       void controller.inspectTrajectoryPath(
@@ -71,7 +108,7 @@ export function PostprocessCenterWorkspace({
     return () => {
       abortController.abort();
     };
-  }, [activeSource, controller]);
+  }, [activeSource, activeSessionId, activeSessionScopeKey, controller, kernelApi]);
 
   const isFolderBatch = activeSource?.kind === "folder-batch";
 
@@ -104,13 +141,31 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
     group: "analysis",
     category: "Analysis",
     scope: "workspace",
-    isEnabled: () => postprocessWorkspaceController.get().spec.path.trim().length > 0,
-    disabledReason: () =>
-      postprocessWorkspaceController.get().spec.path.trim().length > 0
+    isEnabled: (context) =>
+      getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+        context.derivedDatasets,
+      )
+        .get()
+        .spec.path.trim().length > 0,
+    disabledReason: (context) =>
+      getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+        context.derivedDatasets,
+      )
+        .get()
+        .spec.path.trim().length > 0
         ? null
         : "Select a .zarr or .h5 trajectory first.",
-    run: async () => {
-      const outcome = await postprocessWorkspaceController.runSinglePipeline();
+    run: async (context) => {
+      const controller = getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+        context.derivedDatasets,
+      );
+      if (context.api) {
+        controller.setRuntimeApi(context.api);
+      }
+      const outcome = await controller.runSinglePipeline();
       return outcome
         ? {
             status: "completed",
@@ -121,7 +176,7 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
             status: "failed",
             commandId: "postprocess.run-pipeline",
             message:
-              postprocessWorkspaceController.get().runSingleError ??
+              controller.get().runSingleError ??
               "Trajectory pipeline execution failed.",
           };
     },
@@ -133,13 +188,23 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
     group: "analysis",
     category: "Analysis",
     scope: "workspace",
-    isEnabled: () => analysisContextStore.get().activeSource?.kind === "folder-batch",
-    disabledReason: () =>
-      analysisContextStore.get().activeSource?.kind === "folder-batch"
+    isEnabled: (context) =>
+      (context.analysisContext ?? analysisContextStore).get().activeSource?.kind ===
+      "folder-batch",
+    disabledReason: (context) =>
+      (context.analysisContext ?? analysisContextStore).get().activeSource?.kind ===
+      "folder-batch"
         ? null
         : "Open or scan a trajectory folder batch first.",
-    run: async () => {
-      const outcome = await postprocessWorkspaceController.runBatchRecipe();
+    run: async (context) => {
+      const controller = getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+        context.derivedDatasets,
+      );
+      if (context.api) {
+        controller.setRuntimeApi(context.api);
+      }
+      const outcome = await controller.runBatchRecipe();
       return outcome
         ? {
             status: outcome.cancelled ? "cancelled" : "completed",
@@ -150,7 +215,7 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
             status: "failed",
             commandId: "postprocess.run-folder-batch",
             message:
-              postprocessWorkspaceController.get().batchError ??
+              controller.get().batchError ??
               "Folder batch execution failed.",
           };
     },
@@ -163,11 +228,16 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
     category: "Analysis",
     scope: "workspace",
     isEnabled: () => true,
-    run: async () => {
-      const isBatch = analysisContextStore.get().activeSource?.kind === "folder-batch";
+    run: async (context) => {
+      const controller = getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+      );
+      const isBatch =
+        (context.analysisContext ?? analysisContextStore).get().activeSource?.kind ===
+        "folder-batch";
       const script = isBatch
-        ? postprocessWorkspaceController.getFolderBatchPythonScript()
-        : postprocessWorkspaceController.getSinglePythonScript();
+        ? controller.getFolderBatchPythonScript()
+        : controller.getSinglePythonScript();
       try {
         if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(script);
@@ -175,7 +245,7 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
       } catch {
         // Non-browser execution
       }
-      postprocessWorkspaceController.setCopyStatusMessage(
+      controller.setCopyStatusMessage(
         "Copied Python (zarr/h5py) script.",
       );
       return {
@@ -192,19 +262,37 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
     group: "analysis",
     category: "Analysis",
     scope: "workspace",
-    isEnabled: () =>
-      postprocessWorkspaceController.get().lastSingleDerivedDatasetId !== null ||
-      postprocessWorkspaceController.get().lastBatchResult !== null,
-    disabledReason: () =>
-      postprocessWorkspaceController.get().lastSingleDerivedDatasetId !== null ||
-      postprocessWorkspaceController.get().lastBatchResult !== null
+    isEnabled: (context) => {
+      const state = getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+      ).get();
+      return state.lastSingleDerivedDatasetId !== null || state.lastBatchResult !== null;
+    },
+    disabledReason: (context) => {
+      const state = getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+      ).get();
+      return state.lastSingleDerivedDatasetId !== null || state.lastBatchResult !== null
         ? null
-        : "Run a dispersion or folder batch pipeline first.",
+        : "Run a dispersion or folder batch pipeline first.";
+    },
     run: async (context) => {
-      const outcome = await postprocessWorkspaceController.openInTargetModule(
+      const controller = getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+      );
+      const outcome = await controller.openInTargetModule(
         "analysis.dispersion",
         {
-          openAnalyzeDeps: context.layout ? { layout: context.layout } : undefined,
+          openAnalyzeDeps:
+            context.api || context.layout || context.analysisContext
+              ? {
+                  ...(context.analysisContext
+                    ? { analysisContext: context.analysisContext }
+                    : {}),
+                  ...(context.api ? { api: context.api } : {}),
+                  ...(context.layout ? { layout: context.layout } : {}),
+                }
+              : undefined,
         },
       );
       return outcome
@@ -227,19 +315,37 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
     group: "analysis",
     category: "Analysis",
     scope: "workspace",
-    isEnabled: () =>
-      postprocessWorkspaceController.get().lastSingleDerivedDatasetId !== null ||
-      postprocessWorkspaceController.get().lastBatchResult !== null,
-    disabledReason: () =>
-      postprocessWorkspaceController.get().lastSingleDerivedDatasetId !== null ||
-      postprocessWorkspaceController.get().lastBatchResult !== null
+    isEnabled: (context) => {
+      const state = getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+      ).get();
+      return state.lastSingleDerivedDatasetId !== null || state.lastBatchResult !== null;
+    },
+    disabledReason: (context) => {
+      const state = getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+      ).get();
+      return state.lastSingleDerivedDatasetId !== null || state.lastBatchResult !== null
         ? null
-        : "Run a temporal FFT or folder batch pipeline first.",
+        : "Run a temporal FFT or folder batch pipeline first.";
+    },
     run: async (context) => {
-      const outcome = await postprocessWorkspaceController.openInTargetModule(
+      const controller = getPostprocessWorkspaceControllerForContext(
+        context.analysisContext,
+      );
+      const outcome = await controller.openInTargetModule(
         "analysis.resonance",
         {
-          openAnalyzeDeps: context.layout ? { layout: context.layout } : undefined,
+          openAnalyzeDeps:
+            context.api || context.layout || context.analysisContext
+              ? {
+                  ...(context.analysisContext
+                    ? { analysisContext: context.analysisContext }
+                    : {}),
+                  ...(context.api ? { api: context.api } : {}),
+                  ...(context.layout ? { layout: context.layout } : {}),
+                }
+              : undefined,
         },
       );
       return outcome

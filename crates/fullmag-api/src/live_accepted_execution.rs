@@ -6303,6 +6303,7 @@ mod applied_script_compute {
             unpatched_scene_drift: false,
             dependency_fingerprints,
             generated_canonical: false,
+            generated_scene_sha256: None,
         };
         (scene, snapshot)
     }

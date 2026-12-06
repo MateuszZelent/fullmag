@@ -105,7 +105,9 @@ export const analysisPlotsManifest: ModuleManifest = {
             // Preserve backward-compatible table action identities alongside AnalysisContextStore.
             analysisWorkspaceStore.setActiveSurface(input.surface);
             analysisWorkspaceStore.setSelectedDatasetRef(input.tableId);
-            analysisContextStore.patchFocus({ datasetId: input.datasetRef });
+            (context.analysisContext ?? analysisContextStore).patchFocus({
+              datasetId: input.datasetRef,
+            });
           }
           context.layout?.setActiveViewportMainModule("analysis-plots");
           context.layout?.setFocusedSlot("viewport-main");

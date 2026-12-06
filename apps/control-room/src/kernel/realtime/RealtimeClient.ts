@@ -24,9 +24,16 @@ interface RealtimeBridge {
 }
 
 interface RealtimeClientOptions {
+  authToken?: string | null;
+  /**
+   * Optional async token resolver invoked before opening a socket when no
+   * static `authToken` is configured (e.g. local Tauri desktop window bridge
+   * exact-origin capability).
+   */
+  resolveAuthToken?: () => Promise<string | null>;
   beforeConnect?: () => Promise<boolean>;
   bridge: RealtimeBridge;
-  createSocket?: (url: string, protocol: string, instanceProtocol?: string) => RealtimeWebSocketLike;
+  createSocket?: (url: string, protocol: string, ...extraProtocols: string[]) => RealtimeWebSocketLike;
   diagnostics?: RequestDiagnosticsController;
   expectedRequestScopeEpoch?: string | null;
   expectedSessionId?: string | null;
@@ -161,30 +168,58 @@ export class RealtimeClient {
     this.notifyStatus("connecting");
 
     const generation = ++this.connectionGeneration;
-    if (this.options.beforeConnect) {
+    if (this.options.beforeConnect || this.options.resolveAuthToken) {
       this.validatingConnection = true;
-      void Promise.resolve().then(this.options.beforeConnect).then((allowed) => {
-        if (generation !== this.connectionGeneration || this.closedByClient) return;
-        this.validatingConnection = false;
-        if (!allowed) {
-          this.close();
+      void Promise.resolve()
+        .then(async () => {
+          if (this.options.beforeConnect) {
+            const allowed = await this.options.beforeConnect();
+            if (generation !== this.connectionGeneration || this.closedByClient) {
+              return { status: "aborted" as const };
+            }
+            if (!allowed) {
+              return { status: "rejected" as const };
+            }
+          }
+          const resolvedToken = this.options.authToken?.trim()
+            ? this.options.authToken
+            : this.options.resolveAuthToken
+              ? await this.options.resolveAuthToken()
+              : null;
+          if (generation !== this.connectionGeneration || this.closedByClient) {
+            return { status: "aborted" as const };
+          }
+          return { status: "ready" as const, token: resolvedToken };
+        })
+        .then((outcome) => {
+          if (
+            outcome.status === "aborted" ||
+            generation !== this.connectionGeneration ||
+            this.closedByClient
+          ) {
+            return;
+          }
+          this.validatingConnection = false;
+          if (outcome.status === "rejected") {
+            this.close();
+            this.notifyStatus("disconnected");
+            this.options.onScopeMismatch?.();
+            return;
+          }
+          this.openSocket(outcome.token);
+        })
+        .catch(() => {
+          if (generation !== this.connectionGeneration || this.closedByClient) return;
+          this.validatingConnection = false;
           this.notifyStatus("disconnected");
-          this.options.onScopeMismatch?.();
-          return;
-        }
-        this.openSocket();
-      }).catch(() => {
-        if (generation !== this.connectionGeneration || this.closedByClient) return;
-        this.validatingConnection = false;
-        this.notifyStatus("disconnected");
-        this.scheduleReconnect();
-      });
+          this.scheduleReconnect();
+        });
       return;
     }
-    this.openSocket();
+    this.openSocket(this.options.authToken ?? null);
   }
 
-  private openSocket(): void {
+  private openSocket(resolvedAuthToken?: string | null): void {
     const url = this.connectionUrl();
     const pin = this.options.expectedApiInstance;
     if (pin && !isApiInstanceId(pin)) {
@@ -193,13 +228,23 @@ export class RealtimeClient {
       return;
     }
     const instanceProtocol = pin ? `fullmag.api-instance.${pin}` : undefined;
+    const authToken = (resolvedAuthToken ?? this.options.authToken)?.trim();
+    const authProtocol = authToken
+      ? `fullmag.auth.b64.${toBase64UrlNoPad(authToken)}`
+      : undefined;
+    const extraProtocols = [instanceProtocol, authProtocol].filter(
+      (protocol): protocol is string => Boolean(protocol),
+    );
     const socket = this.options.createSocket
-      ? instanceProtocol
-        ? this.options.createSocket(url, FULLMAG_LIVE_SUBPROTOCOL, instanceProtocol)
+      ? extraProtocols.length > 0
+        ? this.options.createSocket(url, FULLMAG_LIVE_SUBPROTOCOL, ...extraProtocols)
         : this.options.createSocket(url, FULLMAG_LIVE_SUBPROTOCOL)
-      : new WebSocket(url, instanceProtocol
-        ? [FULLMAG_LIVE_SUBPROTOCOL, instanceProtocol]
-        : FULLMAG_LIVE_SUBPROTOCOL);
+      : new WebSocket(
+          url,
+          extraProtocols.length > 0
+            ? [FULLMAG_LIVE_SUBPROTOCOL, ...extraProtocols]
+            : FULLMAG_LIVE_SUBPROTOCOL,
+        );
     this.options.diagnostics?.record({
       byteLength: byteLengthFromText(FULLMAG_LIVE_SUBPROTOCOL),
       channel: "websocket",
@@ -338,6 +383,15 @@ function realtimeDiagnosticDetail(event: Record<string, unknown>): string {
       ? ` seq=${event.seq}`
       : "";
   return `${coalesced}${windowMs}${seq} changes=${changeSummary}${truncated}`.trim();
+}
+
+export function toBase64UrlNoPad(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 1) {
+    binary += String.fromCharCode(bytes[index]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
 function byteLengthFromText(value: string): number {

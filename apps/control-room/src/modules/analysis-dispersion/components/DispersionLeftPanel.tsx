@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useState, type JSX } from "react";
+import { useCallback, useContext, useEffect, useState, useSyncExternalStore, type JSX } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalyzeModulePanelProps,
 } from "@/kernel/analysis";
 import { Badge } from "@/shared/ui/Badge";
@@ -22,12 +23,27 @@ import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore
 const REGIMES: readonly DispersionUiRegime[] = ["dipolar_de_bv", "exchange_wide", "oop_fvmsw"];
 
 export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const analysisContext = useAnalysisContextStore();
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
   const [, setRegistryRev] = useState(0);
 
-  useEffect(() => derivedDatasetRegistry.subscribe(() => setRegistryRev((n) => n + 1)), []);
+  useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
 
   const uiRegime = useDispersionSelector((s) => s.uiRegime);
   const material = useDispersionSelector((s) => s.material);
@@ -39,7 +55,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const bundle = resolveDispersionBundle({
     activeSource,
     activeDerivedDatasetId,
-    registry: derivedDatasetRegistry,
+    registry: derivedRegistry,
     material,
     uiRegime,
     analyticOverlayEnabled,
@@ -49,6 +65,8 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     angleDeg,
     surfaceGridSize: 20,
     ifcGridSize: 24,
+    api: kernelApi,
+    sessionScopeKey: activeSessionScopeKey,
   });
 
   return (
@@ -92,7 +110,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         </span>
         <Switch
           checked={analyticOverlayEnabled}
-          onCheckedChange={(checked) => analysisContextStore.setAnalyticOverlayEnabled(checked)}
+          onCheckedChange={(checked) => analysisContext.setAnalyticOverlayEnabled(checked)}
           aria-label="Toggle ANALYTIC MODEL dispersion layer"
         />
       </div>
@@ -123,7 +141,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
                 size="sm"
                 variant={selected ? "primary" : "secondary"}
                 aria-pressed={selected}
-                onClick={() => analysisContextStore.setActiveDerivedDatasetId(ds.id)}
+                onClick={() => analysisContext.setActiveDerivedDatasetId(ds.id)}
                 style={{ justifyContent: "space-between", width: "100%" }}
               >
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>

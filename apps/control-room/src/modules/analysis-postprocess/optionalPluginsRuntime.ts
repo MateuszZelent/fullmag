@@ -9,13 +9,15 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
-import { createElement, type ComponentType } from "react";
+import { createElement, useContext, type ComponentType } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
-  derivedDatasetRegistry,
   openAnalyzeForSource,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisDatasetKind,
   type AnalysisSource,
   type AnalyzeModuleId,
@@ -50,7 +52,8 @@ interface OptionalPreviewSpec {
 function buildOptionalPlugin(spec: OptionalPreviewSpec): AnalyzeModulePlugin {
   const LeftPanel: ComponentType<AnalyzeModulePanelProps> = () => {
     const activeSource = useAnalysisContextSelector((s) => s.activeSource);
-    const derived = derivedDatasetRegistry
+    const derivedRegistry = useDerivedDatasetRegistry();
+    const derived = derivedRegistry
       .listAll()
       .filter((d) => spec.acceptsDatasetKinds.includes(d.datasetKind));
 
@@ -127,17 +130,26 @@ function buildOptionalPlugin(spec: OptionalPreviewSpec): AnalyzeModulePlugin {
   };
 
   const CenterWorkspace: ComponentType<AnalyzeModuleWorkspaceProps> = () => {
+    const kernel = useContext(KernelContext);
+    const analysisContext = useAnalysisContextStore();
     const activeSource = useAnalysisContextSelector((s) => s.activeSource);
 
     const handleOpenUpstream = () => {
       const targetSource = activeSource;
       if (targetSource) {
-        void openAnalyzeForSource({
-          source: targetSource,
-          moduleId: spec.upstreamModuleId,
-        });
+        void openAnalyzeForSource(
+          {
+            source: targetSource,
+            moduleId: spec.upstreamModuleId,
+          },
+          {
+            analysisContext,
+            ...(kernel?.api ? { api: kernel.api } : {}),
+            ...(kernel?.layout ? { layout: kernel.layout } : {}),
+          },
+        );
       } else {
-        analysisContextStore.setActiveModuleId(spec.upstreamModuleId);
+        analysisContext.setActiveModuleId(spec.upstreamModuleId);
       }
     };
 
@@ -280,14 +292,19 @@ function buildOptionalPlugin(spec: OptionalPreviewSpec): AnalyzeModulePlugin {
       scope: "workspace",
       isEnabled: () => true,
       run: async (context) => {
-        const active = analysisContextStore.get().activeSource;
+        const analysisContext = context.analysisContext ?? analysisContextStore;
+        const active = analysisContext.get().activeSource;
         if (active) {
           await openAnalyzeForSource(
             { source: active, moduleId: spec.upstreamModuleId },
-            context.layout ? { layout: context.layout } : undefined,
+            {
+              analysisContext,
+              ...(context.api ? { api: context.api } : {}),
+              ...(context.layout ? { layout: context.layout } : {}),
+            },
           );
         } else {
-          analysisContextStore.setActiveModuleId(spec.upstreamModuleId);
+          analysisContext.setActiveModuleId(spec.upstreamModuleId);
         }
         return {
           status: "completed",

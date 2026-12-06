@@ -35,7 +35,7 @@ import {
   basenameOfPath,
   formatFrequencyGHz,
   formatScientificNumber,
-  postprocessWorkspaceController,
+  usePostprocessWorkspaceController,
   usePostprocessWorkspaceSelector,
   type PostprocessWorkspaceController,
 } from "../postprocessWorkspaceStore";
@@ -70,10 +70,11 @@ async function copyText(text: string): Promise<boolean> {
  *   and 1-click `"Open in FMR"` / `"Open in Dispersion"`.
  */
 export function FolderBatchRunnerPanel({
-  controller = postprocessWorkspaceController,
+  controller: explicitController,
   className,
 }: FolderBatchRunnerPanelProps): JSX.Element {
   const kernel = useContext(KernelContext);
+  const controller = usePostprocessWorkspaceController(explicitController);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const folderScanPathInput = usePostprocessWorkspaceSelector(
     (s) => s.folderScanPathInput,

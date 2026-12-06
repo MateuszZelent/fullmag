@@ -28,10 +28,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use utoipa::ToSchema;
+
+static NEXT_LIVE_SESSION_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type CurrentPreviewConfig = LivePreviewRequest;
 pub(crate) type CurrentDisplaySelection = DisplaySelectionState;
@@ -107,6 +109,228 @@ pub(crate) enum MeshCommandTarget {
     ObjectMesh { object_id: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyncedCanonicalScript {
+    pub path: PathBuf,
+    pub scene_revision: u64,
+    pub scene_sha256: String,
+    pub script_sha256: String,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct AfterCreateGpuHandoffHook {
+    pub entered: Arc<tokio::sync::Notify>,
+    pub resume: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingGpuReservationReconcile {
+    /// PUT committed new GPU lease `keep_reservation_id`; finish releasing `release_reservation_id`
+    /// (and exact `release_target` when superseding an adopted/legacy lease outside `own_scope`).
+    ReleaseSuperseded {
+        release_reservation_id: String,
+        release_target: Option<fullmag_runner::gpu_reservations::PendingReservationTarget>,
+        keep_reservation_id: String,
+    },
+    /// DELETE committed OnCompute scene; finish releasing all leases in `own_scope`
+    /// (plus exact `adopted_target` when an adopted/legacy lease was active).
+    ReleaseAllForSession {
+        adopted_target: Option<fullmag_runner::gpu_reservations::PendingReservationTarget>,
+    },
+}
+
+/// Per-session live state isolated from other concurrent live sessions in the
+/// same `fullmag-api` process.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveSessionContext {
+    /// Process-unique monotonic identifier distinguishing live session contexts
+    /// even if a `session_id` is reused or an allocation address is recycled.
+    pub context_id: u64,
+    /// Immediate close notification channel set to `true` when this context is
+    /// deleted or replaced, waking idle WebSocket subscribers immediately.
+    pub closed_tx: watch::Sender<bool>,
+    /// Monotonic revision of the durable current-workspace command journal.
+    pub current_command_journal_revision: Arc<AtomicU64>,
+    /// Live workspace snapshot for this session slot.
+    pub current_live_state: Arc<RwLock<Option<SessionStateResponse>>>,
+    /// Process-local proof installed only after explicit accepted-run
+    /// reattach validation. It authorizes the read-only projector to rebind
+    /// the durable run from an old API instance to this new process.
+    pub accepted_run_reattach_identity:
+        Arc<RwLock<Option<crate::development_accepted_restore::AcceptedRunReattachIdentity>>>,
+    /// Lock order: current_live_session_transition precedes current-session state,
+    /// resource, and realtime locks. It remains held through current-session publish.
+    pub current_live_session_transition: Arc<Mutex<()>>,
+    /// Changes whenever explicit authoring replaces this session slot.
+    pub current_live_session_epoch: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub current_live_realtime_before_send_hook:
+        Arc<Mutex<Option<CurrentLiveRealtimeBeforeSendHook>>>,
+    /// Backend-owned health of the runner-to-resource publication path.
+    pub current_live_connectivity: Arc<RwLock<crate::schemas::status::SessionConnectivity>>,
+    /// Last successfully accepted runner frame or idle liveness tick.
+    /// Status/admission use it for degraded/disconnected transitions.
+    pub current_live_last_seen_unix_ms: Arc<AtomicU64>,
+    /// Last durably published preparation receipt for the active run.
+    /// Kept outside the runner snapshot so the receipt cannot be replaced by
+    /// a stale progress frame and remains available to the resource handler.
+    pub current_live_preparation_receipt:
+        Arc<RwLock<Option<fullmag_session::FmsPreparationReceipt>>>,
+    /// Resource-first realtime events for `/v2/sessions/{session_id}/events/ws`.
+    pub current_live_realtime_events: broadcast::Sender<CurrentLiveRealtimeEvent>,
+    /// Bounded replay buffer for the resource-first realtime stream.
+    pub current_live_realtime_replay: Arc<Mutex<VecDeque<CurrentLiveRealtimeEvent>>>,
+    /// Monotonic sequence number for resource-first realtime events.
+    pub current_live_realtime_next_seq: Arc<AtomicU64>,
+    /// Pending backend-side coalesced realtime resource batches, before sequence assignment.
+    pub current_live_realtime_pending_batches:
+        Arc<Mutex<HashMap<String, CurrentLiveRealtimePendingBatch>>>,
+    /// Latest-only QoS owner for lightweight `scalar.sample` events.
+    pub current_live_realtime_scalar_sample_qos:
+        Arc<Mutex<crate::CurrentLiveRealtimeScalarSampleQosState>>,
+    /// Backend-owned effective realtime communication policy.
+    pub current_live_realtime_policy:
+        Arc<RwLock<crate::realtime_policy::CurrentLiveRealtimePolicyState>>,
+    /// Typed display selection for this session slot.
+    pub current_display_selection: Arc<RwLock<CurrentDisplaySelection>>,
+    /// Presentation-only display options that are not part of runner semantics.
+    pub current_display_presentation: Arc<RwLock<DisplayPresentationState>>,
+    /// Latest viewport client acknowledgements for visualization state revisions.
+    pub current_visualization_client_acks:
+        Arc<RwLock<BTreeMap<String, VisualizationClientAckEntry>>>,
+    /// Monotonic revision of the visualization client acknowledgement resource.
+    pub current_visualization_client_ack_revision: Arc<AtomicU64>,
+    /// External clients (Python live scripts) seen in this session (ADR 0068).
+    pub current_session_clients:
+        Arc<RwLock<BTreeMap<String, crate::schemas::session_clients::SessionClientEntry>>>,
+    /// Monotonic revision of the session clients resource.
+    pub current_session_clients_revision: Arc<AtomicU64>,
+    /// Workspace-only selection state for this session.
+    pub current_workspace_selection: Arc<RwLock<CurrentWorkspaceSelection>>,
+    /// Workspace-only ribbon state for this session.
+    pub current_workspace_ribbon: Arc<RwLock<CurrentWorkspaceRibbon>>,
+    /// Workspace-only layout state for this session.
+    pub current_workspace_layout: Arc<RwLock<CurrentWorkspaceLayout>>,
+    /// Session-owned hysteresis point bookmarks keyed by canonical stage id.
+    pub current_hysteresis_bookmarks: Arc<RwLock<BTreeMap<String, HysteresisBookmarkStageStore>>>,
+    /// In-memory sequenced control queue for this session.
+    pub current_control_queue: Arc<Mutex<VecDeque<SessionCommand>>>,
+    /// Recent idempotent command responses keyed by request identity.
+    pub current_command_responses: Arc<Mutex<VecDeque<(String, CommandResponse)>>>,
+    /// Idempotency receipts for accepted Compute requests currently preparing
+    /// outside the session transition fence. Entries are process-local and are
+    /// retired when preparation commits or fails; the command journal carries
+    /// the visible status and restart recovery terminalizes abandoned entries.
+    pub current_live_compute_preparations:
+        Arc<Mutex<HashMap<String, PendingLiveComputePreparation>>>,
+    /// Recovered projection of the durable command journal used by
+    /// resource-first command status endpoints.
+    pub current_command_ledger: Arc<Mutex<VecDeque<TrackedCommandRecord>>>,
+    /// Latest queued control sequence number.
+    pub current_control_events: watch::Sender<u64>,
+    /// Monotonic sequence generator for this session's control stream.
+    pub current_control_next_seq: Arc<Mutex<u64>>,
+    /// Session-bound authoritative frozen-spins preview metadata and dense mask backing.
+    /// The mask is never serialized into status or another JSON control-plane resource.
+    pub frozen_spins_previews: Arc<RwLock<crate::session::FrozenSpinsPreviewStore>>,
+    /// Recently read spatial fields for this session's live observation demand.
+    pub recent_field_requests: Arc<std::sync::Mutex<BTreeMap<String, std::time::Instant>>>,
+    /// Metadata pinning the last canonical script written by `sync_current_live_scene_to_script`
+    /// to the exact scene revision, scene digest, and rendered script bytes on disk.
+    pub last_synced_canonical_script: Arc<RwLock<Option<SyncedCanonicalScript>>>,
+    /// Pending post-commit GPU reservation release reconciliation intent when a
+    /// registry release failed after committing the scene document.
+    pub pending_gpu_reservation_reconcile: Arc<RwLock<Option<PendingGpuReservationReconcile>>>,
+    /// Exact identity of the GPU reservation currently owned (or explicitly adopted)
+    /// by this live session context, used to authorize explicit cross-generation
+    /// renewal without ever overwriting an unrelated newer generation's lease.
+    pub active_gpu_reservation_target:
+        Arc<RwLock<Option<fullmag_runner::gpu_reservations::PendingReservationTarget>>>,
+}
+
+impl LiveSessionContext {
+    pub(crate) fn new(realtime_capacity: usize, initial_last_seen_unix_ms: u64) -> Self {
+        #[cfg(test)]
+        let hook = Arc::new(Mutex::new(None));
+        Self::new_inner(
+            realtime_capacity,
+            initial_last_seen_unix_ms,
+            #[cfg(test)]
+            hook,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_shared_hook(
+        realtime_capacity: usize,
+        initial_last_seen_unix_ms: u64,
+        hook: Arc<Mutex<Option<CurrentLiveRealtimeBeforeSendHook>>>,
+    ) -> Self {
+        Self::new_inner(realtime_capacity, initial_last_seen_unix_ms, hook)
+    }
+
+    fn new_inner(
+        realtime_capacity: usize,
+        initial_last_seen_unix_ms: u64,
+        #[cfg(test)] current_live_realtime_before_send_hook: Arc<
+            Mutex<Option<CurrentLiveRealtimeBeforeSendHook>>,
+        >,
+    ) -> Self {
+        Self {
+            context_id: NEXT_LIVE_SESSION_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            closed_tx: watch::channel(false).0,
+            current_command_journal_revision: Arc::new(AtomicU64::new(0)),
+            current_live_state: Arc::new(RwLock::new(None)),
+            accepted_run_reattach_identity: Arc::new(RwLock::new(None)),
+            current_live_session_transition: Arc::new(Mutex::new(())),
+            current_live_session_epoch: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            current_live_realtime_before_send_hook,
+            current_live_connectivity: Arc::new(RwLock::new(
+                crate::schemas::status::SessionConnectivity::Connected,
+            )),
+            current_live_last_seen_unix_ms: Arc::new(AtomicU64::new(initial_last_seen_unix_ms)),
+            current_live_preparation_receipt: Arc::new(RwLock::new(None)),
+            current_live_realtime_events: broadcast::channel(realtime_capacity).0,
+            current_live_realtime_replay: Arc::new(Mutex::new(VecDeque::new())),
+            current_live_realtime_next_seq: Arc::new(AtomicU64::new(0)),
+            current_live_realtime_pending_batches: Arc::new(Mutex::new(HashMap::new())),
+            current_live_realtime_scalar_sample_qos: Arc::new(Mutex::new(
+                crate::CurrentLiveRealtimeScalarSampleQosState::default(),
+            )),
+            current_live_realtime_policy: Arc::new(RwLock::new(
+                crate::realtime_policy::CurrentLiveRealtimePolicyState::default(),
+            )),
+            current_display_selection: Arc::new(RwLock::new(CurrentDisplaySelection::default())),
+            current_display_presentation: Arc::new(RwLock::new(
+                DisplayPresentationState::default(),
+            )),
+            current_visualization_client_acks: Arc::new(RwLock::new(BTreeMap::new())),
+            current_visualization_client_ack_revision: Arc::new(AtomicU64::new(0)),
+            current_session_clients: Arc::new(RwLock::new(BTreeMap::new())),
+            current_session_clients_revision: Arc::new(AtomicU64::new(0)),
+            current_workspace_selection: Arc::new(RwLock::new(
+                CurrentWorkspaceSelection::default(),
+            )),
+            current_workspace_ribbon: Arc::new(RwLock::new(CurrentWorkspaceRibbon::default())),
+            current_workspace_layout: Arc::new(RwLock::new(CurrentWorkspaceLayout::default())),
+            current_hysteresis_bookmarks: Arc::new(RwLock::new(BTreeMap::new())),
+            current_control_queue: Arc::new(Mutex::new(VecDeque::new())),
+            current_command_responses: Arc::new(Mutex::new(VecDeque::new())),
+            current_live_compute_preparations: Arc::new(Mutex::new(HashMap::new())),
+            current_command_ledger: Arc::new(Mutex::new(VecDeque::new())),
+            current_control_events: watch::channel(0).0,
+            current_control_next_seq: Arc::new(Mutex::new(0)),
+            frozen_spins_previews: Arc::new(RwLock::new(Default::default())),
+            recent_field_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            last_synced_canonical_script: Arc::new(RwLock::new(None)),
+            pending_gpu_reservation_reconcile: Arc::new(RwLock::new(None)),
+            active_gpu_reservation_target: Arc::new(RwLock::new(None)),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AppState {
     /// Monotonic API bootstrap clock, independent of session lifecycle.
@@ -154,98 +378,444 @@ pub(crate) struct AppState {
     /// Durable bounded journal for current-workspace command status. Tests
     /// that do not exercise filesystem recovery may leave it disabled.
     pub current_command_journal_store_root: Option<PathBuf>,
-    /// Monotonic revision of the durable current-workspace command journal.
-    pub current_command_journal_revision: Arc<AtomicU64>,
-    /// Sessionless local-live workspace snapshot used by the root `/` GUI.
-    pub current_live_state: Arc<RwLock<Option<SessionStateResponse>>>,
     /// Independent, read-only authored scenes. They never own a run or lease.
     pub session_previews: Arc<crate::router_v2::handlers::sessions::preview::SessionPreviews>,
-    /// Process-local proof installed only after explicit accepted-run
-    /// reattach validation. It authorizes the read-only projector to rebind
-    /// the durable run from an old API instance to this new process.
-    pub accepted_run_reattach_identity:
-        Arc<RwLock<Option<crate::development_accepted_restore::AcceptedRunReattachIdentity>>>,
-    /// Lock order: current_live_session_transition precedes current-session state,
-    /// resource, and realtime locks. It remains held through current-session publish.
-    pub current_live_session_transition: Arc<Mutex<()>>,
     /// Unique to this API process; paired with the transition counter for browser request scope.
     pub request_scope_instance_id: String,
-    /// Changes whenever explicit authoring replaces the current session.
-    pub current_live_session_epoch: Arc<AtomicU64>,
-    #[cfg(test)]
-    pub current_live_realtime_before_send_hook:
-        Arc<Mutex<Option<CurrentLiveRealtimeBeforeSendHook>>>,
-    /// Backend-owned health of the runner-to-resource publication path.
-    pub current_live_connectivity: Arc<RwLock<crate::schemas::status::SessionConnectivity>>,
-    /// Last successfully accepted runner frame or idle liveness tick.
-    /// Status/admission use it for degraded/disconnected transitions.
-    pub current_live_last_seen_unix_ms: Arc<AtomicU64>,
-    /// Last durably published preparation receipt for the active run.
-    /// Kept outside the runner snapshot so the receipt cannot be replaced by
-    /// a stale progress frame and remains available to the resource handler.
-    pub current_live_preparation_receipt:
-        Arc<RwLock<Option<fullmag_session::FmsPreparationReceipt>>>,
-    /// Resource-first realtime events for `/v2/sessions/current/events/ws`.
-    pub current_live_realtime_events: broadcast::Sender<CurrentLiveRealtimeEvent>,
-    /// Bounded replay buffer for the resource-first realtime stream.
-    pub current_live_realtime_replay: Arc<Mutex<VecDeque<CurrentLiveRealtimeEvent>>>,
-    /// Monotonic sequence number for resource-first realtime events.
-    pub current_live_realtime_next_seq: Arc<AtomicU64>,
-    /// Pending backend-side coalesced realtime resource batches, before sequence assignment.
-    pub current_live_realtime_pending_batches:
-        Arc<Mutex<HashMap<String, CurrentLiveRealtimePendingBatch>>>,
-    /// Latest-only QoS owner for lightweight `scalar.sample` events.
-    pub current_live_realtime_scalar_sample_qos:
-        Arc<Mutex<crate::CurrentLiveRealtimeScalarSampleQosState>>,
-    /// Backend-owned effective realtime communication policy.
-    pub current_live_realtime_policy:
-        Arc<RwLock<crate::realtime_policy::CurrentLiveRealtimePolicyState>>,
-    /// Typed display selection for the sessionless root workspace.
-    pub current_display_selection: Arc<RwLock<CurrentDisplaySelection>>,
-    /// Presentation-only display options that are not part of runner semantics.
-    pub current_display_presentation: Arc<RwLock<DisplayPresentationState>>,
-    /// Latest viewport client acknowledgements for visualization state revisions.
-    pub current_visualization_client_acks:
-        Arc<RwLock<BTreeMap<String, VisualizationClientAckEntry>>>,
-    /// Monotonic revision of the visualization client acknowledgement resource.
-    pub current_visualization_client_ack_revision: Arc<AtomicU64>,
-    /// External clients (Python live scripts) seen in the current session (ADR 0068).
-    pub current_session_clients:
-        Arc<RwLock<BTreeMap<String, crate::schemas::session_clients::SessionClientEntry>>>,
-    /// Monotonic revision of the session clients resource.
-    pub current_session_clients_revision: Arc<AtomicU64>,
-    /// Workspace-only selection state for the local control room.
-    pub current_workspace_selection: Arc<RwLock<CurrentWorkspaceSelection>>,
-    /// Workspace-only ribbon state for the local control room.
-    pub current_workspace_ribbon: Arc<RwLock<CurrentWorkspaceRibbon>>,
-    /// Workspace-only layout state for the local control room.
-    pub current_workspace_layout: Arc<RwLock<CurrentWorkspaceLayout>>,
-    /// Session-owned hysteresis point bookmarks keyed by canonical stage id.
-    pub current_hysteresis_bookmarks: Arc<RwLock<BTreeMap<String, HysteresisBookmarkStageStore>>>,
-    /// In-memory sequenced control queue for the root local-live workspace.
-    pub current_control_queue: Arc<Mutex<VecDeque<SessionCommand>>>,
-    /// Recent idempotent command responses keyed by request identity.
-    pub current_command_responses: Arc<Mutex<VecDeque<(String, CommandResponse)>>>,
-    /// Idempotency receipts for accepted Compute requests currently preparing
-    /// outside the session transition fence. Entries are process-local and are
-    /// retired when preparation commits or fails; the command journal carries
-    /// the visible status and restart recovery terminalizes abandoned entries.
-    pub current_live_compute_preparations:
-        Arc<Mutex<HashMap<String, PendingLiveComputePreparation>>>,
-    /// Recovered projection of the durable command journal used by
-    /// resource-first command status endpoints.
-    pub current_command_ledger: Arc<Mutex<VecDeque<TrackedCommandRecord>>>,
-    /// Latest queued control sequence number.
-    pub current_control_events: watch::Sender<u64>,
-    /// Monotonic sequence generator for the current session control stream.
-    pub current_control_next_seq: Arc<Mutex<u64>>,
     /// Runtime feature flags for disabling heavy subsystems during diagnostics.
     pub feature_flags: crate::feature_flags::FeatureFlags,
     /// P4: binary projection/slice cache decoupled from the session snapshot lock.
     pub quantity_data_plane: Arc<crate::quantity_data_plane::QuantityDataPlaneStore>,
-    /// Session-bound authoritative frozen-spins preview metadata and dense mask backing.
-    /// The mask is never serialized into status or another JSON control-plane resource.
-    pub frozen_spins_previews: Arc<RwLock<crate::session::FrozenSpinsPreviewStore>>,
+    /// Concurrent live session registry keyed by `session_id`.
+    /// Only locked synchronously to clone an `Arc<LiveSessionContext>` or insert/remove; never held across `.await`.
+    pub live_sessions: Arc<std::sync::RwLock<HashMap<String, Arc<LiveSessionContext>>>>,
+    /// Set of `session_id`s that have been replaced, deleted, retired, or rekeyed
+    /// away in this API process. Prevents delayed unpinned v1 runner snapshots
+    /// from reinstalling an old session while still allowing a fresh runner
+    /// session ID to bootstrap after the last active session is deleted.
+    pub retired_session_ids: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    /// Process-level transition lock serializing session creation, replacement, rekeying, and deletion.
+    /// Lock order: `session_registry_transition` precedes per-session `current_live_session_transition`,
+    /// which precedes sync locks `live_sessions` -> `current_session_id` -> `retired_session_ids` -> `session_router_cache` -> `live_session_projectors`.
+    pub session_registry_transition: Arc<Mutex<()>>,
+    /// Process-monotonic live session epoch allocator shared across all
+    /// `AppState` clones and `LiveSessionContext`s in this server instance.
+    /// Starts at `1` so deleted and recreated/re-imported session IDs never
+    /// reuse an old epoch from a prior incarnation.
+    pub next_session_epoch: Arc<AtomicU64>,
+    /// Default/current `session_id` targeted by `/v2/sessions/current/...` aliases.
+    pub current_session_id: Arc<std::sync::RwLock<Option<String>>>,
+    /// Per-session accepted-run projector `(context_id, cancel_tx)` keyed by `session_id`.
+    pub live_session_projectors: Arc<std::sync::Mutex<HashMap<String, (u64, watch::Sender<bool>)>>>,
+    /// Per-session cached Axum routers keyed by `session_id` + `LiveSessionContext.context_id`.
+    pub session_router_cache: Arc<std::sync::RwLock<HashMap<String, (u64, axum::Router)>>>,
+    /// Shared test hook inherited by every `LiveSessionContext` created through `AppState`.
+    #[cfg(test)]
+    pub current_live_realtime_before_send_hook:
+        Arc<Mutex<Option<CurrentLiveRealtimeBeforeSendHook>>>,
+    /// Test-only opt-in to exercise per-session projector registration without
+    /// mutating the process-wide `FULLMAG_RUNTIME_SERVICE_CONFIG` environment variable.
+    #[cfg(test)]
+    pub force_session_projector_for_test: bool,
+    /// Test-only synthetic host GPU inventory override for deterministic multi-GPU tests.
+    #[cfg(test)]
+    pub test_gpu_inventory_override:
+        Arc<std::sync::Mutex<Option<Vec<fullmag_runner::gpu_inventory::GpuInventoryDevice>>>>,
+    /// Test-only hook invoked during scene document commit to deterministically
+    /// exercise concurrent reservation contention and commit failure rollback.
+    #[cfg(test)]
+    pub before_scene_commit_hook: Arc<Mutex<Option<BeforeSceneCommitHook>>>,
+    /// Test-only fault injector forcing a failure immediately after a GPU-to-GPU
+    /// session replacement handoff completes, verifying atomic `rollback_owner_handoff`.
+    #[cfg(test)]
+    pub fail_next_replace_after_handoff_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only fault injector forcing final validation inside managed live
+    /// retirement to fail with `409` after archive publication so tests can verify
+    /// that GPU leases remain intact and the session remains active and mutable.
+    #[cfg(test)]
+    pub fail_next_retirement_final_validation_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only fault injector forcing directory fsync failure inside
+    /// `write_pending_gpu_release` so tests verify retirement aborts before GPU release.
+    #[cfg(test)]
+    pub fail_next_retirement_sidecar_write_sync_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only fault injector forcing rollback remove/sync failure inside
+    /// `write_pending_gpu_release` after a directory fsync failure so tests verify
+    /// `pending_retirement_fence` stays armed whenever on-disk state is uncertain.
+    #[cfg(test)]
+    pub fail_next_retirement_sidecar_rollback_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only fault injector forcing remove/sync failure inside
+    /// `clear_pending_gpu_release` so tests verify the retirement fence stays armed
+    /// until retry on an empty workspace clears the sidecar.
+    #[cfg(test)]
+    pub fail_next_retirement_sidecar_clear_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only hook invoked inside `POST /v2/sessions` right after a GPU handoff
+    /// completes and before session publication/rollback, allowing tests to cancel
+    /// the Axum HTTP future mid-flight and verify detached completion/compensation.
+    #[cfg(test)]
+    pub after_create_gpu_handoff_hook: Arc<Mutex<Option<AfterCreateGpuHandoffHook>>>,
+    /// Test-only hook invoked inside `DELETE /v2/sessions/{id}` right after GPU
+    /// ledger release completes and before epoch bump / WS close / session removal,
+    /// allowing tests to cancel the Axum HTTP future mid-flight and verify detached teardown.
+    #[cfg(test)]
+    pub after_delete_gpu_release_hook: Arc<Mutex<Option<AfterCreateGpuHandoffHook>>>,
+    /// Test-only hook invoked inside `GET /model/script` right between rendering
+    /// a stale generated canonical script and acquiring the CAS commit write lock,
+    /// allowing deterministic interleaving with concurrent `POST /model/script/save`.
+    #[cfg(test)]
+    pub before_generated_script_refresh_commit_hook:
+        Arc<Mutex<Option<BeforeGeneratedScriptRefreshCommitHook>>>,
+    /// Active `LiveSessionContext` bound to this `AppState` handle (dereferenced by handlers).
+    pub bound_session: Arc<LiveSessionContext>,
+}
+
+impl std::ops::Deref for AppState {
+    type Target = LiveSessionContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bound_session
+    }
+}
+
+impl AppState {
+    /// Allocate the next strictly positive, strictly monotonic live session
+    /// epoch for this `AppState` / server process without wrapping `u64::MAX`.
+    pub(crate) fn allocate_live_session_epoch(&self) -> Result<u64, crate::error::ApiError> {
+        self.allocate_live_session_epoch_at_least(1)
+    }
+
+    /// Allocate a strictly fresh live session epoch that is strictly greater
+    /// than any previously allocated epoch and at least `min_epoch`.
+    pub(crate) fn allocate_live_session_epoch_at_least(
+        &self,
+        min_epoch: u64,
+    ) -> Result<u64, crate::error::ApiError> {
+        let mut current = self.next_session_epoch.load(Ordering::Acquire);
+        loop {
+            let candidate = current.max(min_epoch);
+            let next = candidate.checked_add(1).ok_or_else(|| {
+                crate::error::ApiError::conflict("current_live_session_epoch_exhausted")
+            })?;
+            match self.next_session_epoch.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(candidate),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Advance `next_session_epoch` past an externally restored epoch value so
+    /// subsequent session transitions allocate strictly higher epochs.
+    pub(crate) fn advance_next_session_epoch_past(&self, restored_epoch: u64) {
+        let floor = restored_epoch.saturating_add(1);
+        let _ = self.next_session_epoch.fetch_max(floor, Ordering::AcqRel);
+    }
+
+    /// Allocate a fresh `LiveSessionContext` inheriting any process-wide test hooks.
+    pub(crate) fn new_live_session_context(
+        &self,
+        realtime_capacity: usize,
+        initial_last_seen_unix_ms: u64,
+    ) -> Arc<LiveSessionContext> {
+        #[cfg(test)]
+        {
+            Arc::new(LiveSessionContext::new_with_shared_hook(
+                realtime_capacity,
+                initial_last_seen_unix_ms,
+                self.current_live_realtime_before_send_hook.clone(),
+            ))
+        }
+        #[cfg(not(test))]
+        {
+            Arc::new(LiveSessionContext::new(
+                realtime_capacity,
+                initial_last_seen_unix_ms,
+            ))
+        }
+    }
+
+    /// Return a cheap clone of `AppState` whose dereferenced session context is `session`.
+    pub(crate) fn with_live_session(&self, session: Arc<LiveSessionContext>) -> Arc<Self> {
+        let mut cloned = self.clone();
+        cloned.bound_session = session;
+        Arc::new(cloned)
+    }
+
+    /// Look up an explicit live session by ID without holding the map lock across `.await`.
+    pub(crate) fn get_live_session(&self, session_id: &str) -> Option<Arc<LiveSessionContext>> {
+        self.live_sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned()
+    }
+
+    /// Return the currently active default `session_id`, if any.
+    pub(crate) fn current_session_id(&self) -> Option<String> {
+        self.current_session_id
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Atomically snapshot the current default `(session_id, LiveSessionContext)` pair
+    /// by acquiring `live_sessions` and `current_session_id` coherently in canonical lock order.
+    pub(crate) fn current_live_session_entry(&self) -> Option<(String, Arc<LiveSessionContext>)> {
+        let map = self
+            .live_sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self
+            .current_session_id
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = current.as_ref()?;
+        let ctx = map.get(id)?.clone();
+        Some((id.clone(), ctx))
+    }
+
+    /// Resolve the `LiveSessionContext` for `/v2/sessions/current/...` requests.
+    pub(crate) fn current_live_session(&self) -> Arc<LiveSessionContext> {
+        if let Some((_, ctx)) = self.current_live_session_entry() {
+            return ctx;
+        }
+        self.bound_session.clone()
+    }
+
+    /// Evict a cached per-session Axum router entry.
+    pub(crate) fn evict_session_router(&self, session_id: &str) {
+        self.session_router_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
+    /// Returns `true` if `session_id` has previously been replaced, deleted,
+    /// retired, or rekeyed away in this API process.
+    pub(crate) fn is_session_id_retired(&self, session_id: &str) -> bool {
+        self.retired_session_ids
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(session_id)
+    }
+
+    /// Central helper to register a new live session or rekey an existing one,
+    /// keeping `live_sessions`, `current_session_id`, `retired_session_ids`,
+    /// router cache, and projectors in sync.
+    pub(crate) fn register_or_rekey_live_session(
+        &self,
+        old_id: Option<&str>,
+        new_id: String,
+        ctx: Arc<LiveSessionContext>,
+        make_current: bool,
+    ) {
+        let new_ctx_id = ctx.context_id;
+        let mut map = self
+            .live_sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut current = self
+            .current_session_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut retired = self
+            .retired_session_ids
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = self
+            .session_router_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut projectors = self
+            .live_session_projectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(old) = old_id {
+            if old != new_id {
+                map.remove(old);
+                retired.insert(old.to_string());
+                cache.remove(old);
+                if let Some((_, cancel_tx)) = projectors.remove(old) {
+                    let _ = cancel_tx.send(true);
+                }
+            }
+        }
+        cache.remove(&new_id);
+        if let Some(previous_ctx) = map.insert(new_id.clone(), ctx) {
+            if previous_ctx.context_id != new_ctx_id {
+                if let Some((_, cancel_tx)) = projectors.remove(&new_id) {
+                    let _ = cancel_tx.send(true);
+                }
+            }
+        }
+        let old_was_current = old_id.is_some() && current.as_deref() == old_id;
+        if make_current || old_was_current || current.is_none() {
+            *current = Some(new_id);
+        }
+    }
+
+    /// Atomically claim the empty-API bootstrap slot for a legacy v1 runner
+    /// publisher. Succeeds only when the registry is empty and `session_id` has
+    /// not been retired (replaced, deleted, retired, or rekeyed away).
+    pub(crate) fn try_claim_initial_bootstrap_session(
+        &self,
+        session_id: String,
+        ctx: Arc<LiveSessionContext>,
+    ) -> bool {
+        let mut map = self
+            .live_sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !map.is_empty() {
+            return false;
+        }
+        let mut current = self
+            .current_session_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let retired = self
+            .retired_session_ids
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if retired.contains(&session_id) {
+            return false;
+        }
+        drop(retired);
+        let mut cache = self
+            .session_router_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.remove(&session_id);
+        map.insert(session_id.clone(), ctx);
+        if current.is_none() {
+            *current = Some(session_id);
+        }
+        true
+    }
+
+    /// Insert or replace a live session context in the registry.
+    #[allow(dead_code)]
+    pub(crate) fn insert_live_session(
+        &self,
+        session_id: String,
+        ctx: Arc<LiveSessionContext>,
+        make_current: bool,
+    ) {
+        self.register_or_rekey_live_session(None, session_id, ctx, make_current);
+    }
+
+    /// Remove a live session from the registry, record its ID as retired, cancel
+    /// its projector, evict its cached router, and update `current_session_id`
+    /// if it pointed to the removed session.
+    pub(crate) fn remove_live_session(&self, session_id: &str) -> Option<Arc<LiveSessionContext>> {
+        let mut map = self
+            .live_sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut current = self
+            .current_session_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut retired = self
+            .retired_session_ids
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = self
+            .session_router_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut projectors = self
+            .live_session_projectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        retired.insert(session_id.to_string());
+        cache.remove(session_id);
+        if let Some((_, cancel_tx)) = projectors.remove(session_id) {
+            let _ = cancel_tx.send(true);
+        }
+        let removed = map.remove(session_id);
+        if removed.is_some() && current.as_deref() == Some(session_id) {
+            // Fall back to another remaining session or None.
+            *current = map.keys().next().cloned();
+        }
+        removed
+    }
+
+    /// Snapshot all registered `(session_id, LiveSessionContext)` pairs without holding locks across `.await`.
+    pub(crate) fn all_live_sessions(&self) -> Vec<(String, Arc<LiveSessionContext>)> {
+        self.live_sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(id, ctx)| (id.clone(), ctx.clone()))
+            .collect()
+    }
+
+    /// Ensure at most one background accepted-run projector is running for `session_id`
+    /// bound to `ctx.context_id`. If an existing projector is bound to a different
+    /// context, cancel it first before spawning a replacement bound to `ctx`.
+    pub(crate) fn ensure_session_projector(
+        &self,
+        session_id: String,
+        ctx: Arc<LiveSessionContext>,
+    ) {
+        let already_running = {
+            let mut projectors = self
+                .live_session_projectors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match projectors.get(&session_id) {
+                Some((existing_ctx_id, tx))
+                    if *existing_ctx_id == ctx.context_id && !*tx.borrow() =>
+                {
+                    true
+                }
+                Some(_) => {
+                    if let Some((_, previous)) = projectors.remove(&session_id) {
+                        let _ = previous.send(true);
+                    }
+                    false
+                }
+                None => false,
+            }
+        };
+        if !already_running {
+            let session_state = self.with_live_session(ctx);
+            crate::live_accepted_projection::spawn_for_session(session_state, session_id);
+        }
+    }
+
+    /// Register a cancellation sender for a per-session projector, cancelling any prior one for the same ID.
+    pub(crate) fn register_session_projector(
+        &self,
+        session_id: String,
+        context_id: u64,
+        cancel_tx: watch::Sender<bool>,
+    ) {
+        let mut projectors = self
+            .live_session_projectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, previous)) = projectors.insert(session_id, (context_id, cancel_tx)) {
+            let _ = previous.send(true);
+        }
+    }
+
+    /// Cancel and remove a per-session projector if one is running.
+    pub(crate) fn cancel_session_projector(&self, session_id: &str) {
+        let mut projectors = self
+            .live_session_projectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, cancel_tx)) = projectors.remove(session_id) {
+            let _ = cancel_tx.send(true);
+        }
+    }
 }
 
 /// Immutable identity captured before an async current-workspace operation.
@@ -278,6 +848,22 @@ pub(crate) struct CurrentLiveRealtimeEvent {
 #[derive(Debug, Clone)]
 pub(crate) struct CurrentLiveRealtimeBeforeSendHook {
     pub admitted: Arc<tokio::sync::Notify>,
+    pub resume: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct BeforeSceneCommitHook {
+    pub target_session_id: String,
+    pub entered: Arc<tokio::sync::Notify>,
+    pub resume: Arc<tokio::sync::Notify>,
+    pub fail_with_message: Option<String>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct BeforeGeneratedScriptRefreshCommitHook {
+    pub entered: Arc<tokio::sync::Notify>,
     pub resume: Arc<tokio::sync::Notify>,
 }
 
@@ -1084,6 +1670,12 @@ pub(crate) struct AppliedScriptSnapshot {
     /// canonical sync) rather than explicitly edited/applied by the user.
     #[serde(default)]
     pub generated_canonical: bool,
+    /// Canonical SHA-256 of the `SceneDocument` this `generated_canonical`
+    /// snapshot was synthesized or committed against, so `GET /model/script`
+    /// and `.fms` export can tell whether `S2_applied` already matches the live
+    /// scene without re-rendering or re-bumping `script_revision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_scene_sha256: Option<String>,
 }
 
 /// Complete server-owned historical snapshot for atomic non-executing
@@ -1629,13 +2221,13 @@ const fn default_preview_wait_timeout_ms() -> u64 {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ControlWaitQuery {
-    #[serde(rename = "afterSeq", default)]
+    #[serde(rename = "afterSeq", alias = "after_seq", default)]
     pub after_seq: u64,
-    #[serde(rename = "timeoutMs", default = "default_preview_wait_timeout_ms")]
+    #[serde(rename = "timeoutMs", alias = "timeout_ms", default = "default_preview_wait_timeout_ms")]
     pub timeout_ms: u64,
-    #[serde(rename = "sessionId")]
+    #[serde(rename = "sessionId", alias = "session_id")]
     pub session_id: Option<String>,
-    #[serde(rename = "gridRefreshCommandId", default)]
+    #[serde(rename = "gridRefreshCommandId", alias = "grid_refresh_command_id", default)]
     pub grid_refresh_command_id: Option<String>,
 }
 

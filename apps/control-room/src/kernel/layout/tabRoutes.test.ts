@@ -1,14 +1,28 @@
-import { describe, expect, it } from "vitest";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { DiscoveredInstance } from "../api/apiTypes";
+import type { DiscoveredInstance, SessionListResource } from "../api/apiTypes";
+import { SESSIONS_PATH } from "../api/apiPaths";
+import { KernelContext } from "../KernelContext";
+import { resourceRuntimeKeyForClientScope } from "../resources/resourceClientScope";
+import { sharedResourceRuntimeStore } from "../resources/ResourceRuntimeStore";
+import type { KernelApi } from "../types";
+import { installSimulationPreparationTestDom } from "./simulationPreparationTestDom.test-support";
+import { TabRouteSync } from "./TabRouteSync";
 import {
   activeTabRoute,
+  bindShownTabRouteSessionId,
+  clearPendingTabSessionReplacement,
+  consumePendingTabSessionReplacement,
   formatTabRoute,
+  markPendingTabSessionReplacement,
   parseTabRoute,
   resolveTabRoute,
   sessionSlug,
   tabRouteChangePushes,
   tabRouteHref,
+  tabRouteKey,
 } from "./tabRoutes";
 
 function instance(port: number, name: string | null, isSelf = false): DiscoveredInstance {
@@ -23,6 +37,10 @@ function instance(port: number, name: string | null, isSelf = false): Discovered
 }
 
 describe("tab addresses", () => {
+  afterEach(() => {
+    clearPendingTabSessionReplacement();
+  });
+
   it("slugs session names into readable, URL-safe segments", () => {
     expect(sessionSlug("Viewport R7 QA CPU 2026-10-24")).toBe("viewport-r7-qa-cpu-2026-10-24");
     expect(sessionSlug("permalloy_layer_relax_300nm_fdm")).toBe("permalloy_layer_relax_300nm_fdm");
@@ -140,14 +158,329 @@ describe("tab addresses", () => {
   });
 
   it("adds history entries only when the tab changes", () => {
-    const session = { kind: "session", slug: "rings", port: null } as const;
+    const session = { kind: "session", slug: "rings", port: null, sessionId: "session-a" } as const;
+    const sessionB = { kind: "session", slug: "session-b", port: null, sessionId: "session-b" } as const;
     const other = { kind: "session", slug: "viewport-qa", port: 3219 } as const;
     expect(tabRouteChangePushes({ kind: "home" }, session, [])).toBe(true);
     expect(tabRouteChangePushes(session, other, [3219])).toBe(true);
+    expect(tabRouteChangePushes(session, sessionB, [])).toBe(true);
     expect(tabRouteChangePushes(session, { ...session, slug: "renamed" }, [])).toBe(false);
     expect(tabRouteChangePushes({ kind: "default" }, session, [])).toBe(false);
     expect(tabRouteChangePushes({ kind: "instance", port: 3219 }, other, [3219])).toBe(false);
     // Closing the tab in front corrects the address instead of keeping it in history.
     expect(tabRouteChangePushes(other, session, [])).toBe(false);
+  });
+
+  it("preserves the same tabRouteKey and uses replaceState when renaming the sole local session", async () => {
+    // Pure contract check: parsed old URL bound to lastActiveSessionId keeps the
+    // exact same session:<id> key as the renamed active route and never pushes.
+    const oldShown = bindShownTabRouteSessionId(parseTabRoute("/session/old-name", ""), {
+      currentHref: "/session/old-name",
+      lastShownHref: "/session/old-name",
+      lastActiveSessionId: "sess-sole-1",
+      liveSessions: [{ session_id: "sess-sole-1", name: "New Name", current: true }],
+    });
+    const renamedRoute = activeTabRoute({
+      homeOpen: false,
+      activePort: null,
+      activeSessionId: "sess-sole-1",
+      localSessionCount: 1,
+      currentSessionName: "New Name",
+      instances: null,
+    });
+    expect(tabRouteKey(oldShown)).toBe("session:sess-sole-1");
+    expect(tabRouteKey(renamedRoute)).toBe("session:sess-sole-1");
+    expect(tabRouteChangePushes(oldShown, renamedRoute, [])).toBe(false);
+
+    // End-to-end TabRouteSync check: renaming the sole session calls replaceState, never pushState.
+    const dom = installSimulationPreparationTestDom();
+    const locationState = { pathname: "/session/old-name", search: "" };
+    const pushState = vi.fn((_state: unknown, _unused: string, url?: string | URL | null) => {
+      if (typeof url === "string") {
+        const [pathname, query = ""] = url.split("?");
+        locationState.pathname = pathname ?? "/";
+        locationState.search = query ? `?${query}` : "";
+      }
+    });
+    const replaceState = vi.fn((_state: unknown, _unused: string, url?: string | URL | null) => {
+      if (typeof url === "string") {
+        const [pathname, query = ""] = url.split("?");
+        locationState.pathname = pathname ?? "/";
+        locationState.search = query ? `?${query}` : "";
+      }
+    });
+    Object.defineProperty(globalThis.window, "location", {
+      configurable: true,
+      value: locationState,
+    });
+    Object.defineProperty(globalThis.window, "history", {
+      configurable: true,
+      value: { pushState, replaceState },
+    });
+
+    const clientScope = "tab-route-sync-rename-test";
+    const sessionsKey = resourceRuntimeKeyForClientScope(SESSIONS_PATH, clientScope);
+    let currentSessionName = "Old Name";
+    const listSessions = vi.fn(
+      async (): Promise<SessionListResource> => ({
+        schema_version: "2.0",
+        sessions: [
+          {
+            current: true,
+            name: currentSessionName,
+            session_id: "sess-sole-1",
+            status: "awaiting_command",
+          },
+        ],
+      } as SessionListResource),
+    );
+    const kernel = {
+      api: {
+        resourceCacheScope: clientScope,
+        getActiveSessionId: () => null,
+        setActiveSessionId: vi.fn(),
+        subscribeActiveSessionId: () => () => undefined,
+        sessions: { list: listSessions },
+        platform: {
+          instances: vi.fn(async () => ({ instances: [] })),
+        },
+      },
+      bus: {
+        emit: vi.fn(),
+        on: () => () => undefined,
+      },
+      diagnosticRecorder: {
+        mark: vi.fn(),
+        record: vi.fn(),
+      },
+      resources: {
+        getRevision: () => null,
+        invalidate: vi.fn(),
+        subscribe: () => () => undefined,
+      },
+    } as unknown as KernelApi;
+
+    sharedResourceRuntimeStore.updateData<SessionListResource>(
+      sessionsKey,
+      {
+        schema_version: "2.0",
+        sessions: [
+          {
+            current: true,
+            name: "Old Name",
+            session_id: "sess-sole-1",
+            status: "awaiting_command",
+          },
+        ],
+      } as SessionListResource,
+      "rename-initial",
+    );
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            KernelContext.Provider,
+            { value: kernel },
+            createElement(TabRouteSync),
+          ),
+        );
+      });
+      expect(locationState.pathname).toBe("/session/old-name");
+      expect(pushState).not.toHaveBeenCalled();
+
+      // Rename the sole session in place (same session_id, new slug).
+      currentSessionName = "New Name";
+      await act(async () => {
+        sharedResourceRuntimeStore.updateData<SessionListResource>(
+          sessionsKey,
+          {
+            schema_version: "2.0",
+            sessions: [
+              {
+                current: true,
+                name: "New Name",
+                session_id: "sess-sole-1",
+                status: "awaiting_command",
+              },
+            ],
+          } as SessionListResource,
+          "rename-updated",
+        );
+      });
+
+      expect(pushState).not.toHaveBeenCalled();
+      expect(replaceState).toHaveBeenCalledWith(null, "", "/session/new-name");
+      expect(locationState.pathname).toBe("/session/new-name");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("uses pushState when switching between live sessions A -> B and replaceState when replacing session A with new session C", async () => {
+    // Pure one-shot tracker contract checks.
+    markPendingTabSessionReplacement("sess-a", "sess-c");
+    expect(consumePendingTabSessionReplacement("sess-b", "sess-c")).toBe(false);
+    expect(consumePendingTabSessionReplacement("sess-a", "sess-b")).toBe(false);
+    expect(consumePendingTabSessionReplacement("sess-a", "sess-c")).toBe(true);
+    // Consumed one-shot marker does not fire twice.
+    expect(consumePendingTabSessionReplacement("sess-a", "sess-c")).toBe(false);
+
+    const sessionARoute = { kind: "session", slug: "alpha", port: null, sessionId: "sess-a" } as const;
+    const sessionBRoute = { kind: "session", slug: "sess-b", port: null, sessionId: "sess-b" } as const;
+    const sessionCRoute = { kind: "session", slug: "gamma", port: null, sessionId: "sess-c" } as const;
+    expect(tabRouteChangePushes(sessionARoute, sessionBRoute, [])).toBe(true);
+    expect(tabRouteChangePushes(sessionARoute, sessionCRoute, [], null, null, true)).toBe(false);
+
+    // End-to-end TabRouteSync check:
+    // 1. Switching live session A -> live session B calls pushState.
+    // 2. Replacing session A (sole session with new ID + new name) with C calls replaceState (0 pushState calls).
+    const dom = installSimulationPreparationTestDom();
+    const locationState = { pathname: "/session/sess-a", search: "" };
+    const pushState = vi.fn((_state: unknown, _unused: string, url?: string | URL | null) => {
+      if (typeof url === "string") {
+        const [pathname, query = ""] = url.split("?");
+        locationState.pathname = pathname ?? "/";
+        locationState.search = query ? `?${query}` : "";
+      }
+    });
+    const replaceState = vi.fn((_state: unknown, _unused: string, url?: string | URL | null) => {
+      if (typeof url === "string") {
+        const [pathname, query = ""] = url.split("?");
+        locationState.pathname = pathname ?? "/";
+        locationState.search = query ? `?${query}` : "";
+      }
+    });
+    Object.defineProperty(globalThis.window, "location", {
+      configurable: true,
+      value: locationState,
+    });
+    Object.defineProperty(globalThis.window, "history", {
+      configurable: true,
+      value: { pushState, replaceState },
+    });
+
+    const clientScope = "tab-route-sync-replace-and-switch-test";
+    const sessionsKey = resourceRuntimeKeyForClientScope(SESSIONS_PATH, clientScope);
+    let activeSessionId: string | null = "sess-a";
+    const activeListeners = new Set<(sessionId: string | null) => void>();
+    const setActiveSessionId = (nextId: string | null) => {
+      activeSessionId = nextId;
+      for (const listener of activeListeners) listener(nextId);
+    };
+    let currentSessions: SessionListResource["sessions"] = [
+      { current: true, name: "Alpha", session_id: "sess-a", status: "awaiting_command" },
+      { current: false, name: "Beta", session_id: "sess-b", status: "awaiting_command" },
+    ];
+    const kernel = {
+      api: {
+        resourceCacheScope: clientScope,
+        getActiveSessionId: () => activeSessionId,
+        setActiveSessionId,
+        subscribeActiveSessionId: (listener: (sessionId: string | null) => void) => {
+          activeListeners.add(listener);
+          return () => activeListeners.delete(listener);
+        },
+        sessions: {
+          list: vi.fn(async () => ({
+            schema_version: "2.0",
+            sessions: currentSessions,
+          }) as SessionListResource),
+        },
+        platform: {
+          instances: vi.fn(async () => ({ instances: [] })),
+        },
+      },
+      bus: {
+        emit: vi.fn(),
+        on: () => () => undefined,
+      },
+      diagnosticRecorder: {
+        mark: vi.fn(),
+        record: vi.fn(),
+      },
+      resources: {
+        getRevision: () => null,
+        invalidate: vi.fn(),
+        subscribe: () => () => undefined,
+      },
+    } as unknown as KernelApi;
+
+    sharedResourceRuntimeStore.updateData<SessionListResource>(
+      sessionsKey,
+      { schema_version: "2.0", sessions: currentSessions } as SessionListResource,
+      "switch-initial",
+    );
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            KernelContext.Provider,
+            { value: kernel },
+            createElement(TabRouteSync),
+          ),
+        );
+      });
+      expect(locationState.pathname).toBe("/session/sess-a");
+      expect(pushState).not.toHaveBeenCalled();
+
+      // Switch live session A -> live session B: MUST call pushState.
+      await act(async () => {
+        setActiveSessionId("sess-b");
+      });
+      expect(pushState).toHaveBeenCalledTimes(1);
+      expect(pushState).toHaveBeenLastCalledWith(null, "", "/session/sess-b");
+      expect(locationState.pathname).toBe("/session/sess-b");
+
+      // Switch back to sole session A (/session/alpha), reset spies, then replace A with C (new ID + new name).
+      currentSessions = [
+        { current: true, name: "Alpha", session_id: "sess-a", status: "awaiting_command" },
+      ];
+      await act(async () => {
+        setActiveSessionId("sess-a");
+        sharedResourceRuntimeStore.updateData<SessionListResource>(
+          sessionsKey,
+          { schema_version: "2.0", sessions: currentSessions } as SessionListResource,
+          "sole-a",
+        );
+      });
+      expect(locationState.pathname).toBe("/session/alpha");
+
+      pushState.mockClear();
+      replaceState.mockClear();
+
+      // Simulate NewProblemDialog replace_current replacing sess-a ("Alpha") -> sess-c ("Gamma"):
+      // First setActiveSessionId fires before the session list refetches, then collection updates.
+      markPendingTabSessionReplacement("sess-a", "sess-c");
+      await act(async () => {
+        setActiveSessionId("sess-c");
+      });
+      expect(pushState).not.toHaveBeenCalled();
+      expect(locationState.pathname).toBe("/session/alpha");
+
+      currentSessions = [
+        { current: true, name: "Gamma", session_id: "sess-c", status: "awaiting_command" },
+      ];
+      await act(async () => {
+        sharedResourceRuntimeStore.updateData<SessionListResource>(
+          sessionsKey,
+          { schema_version: "2.0", sessions: currentSessions } as SessionListResource,
+          "replaced-with-c",
+        );
+      });
+
+      expect(pushState).toHaveBeenCalledTimes(0);
+      expect(replaceState).toHaveBeenCalledWith(null, "", "/session/gamma");
+      expect(locationState.pathname).toBe("/session/gamma");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
   });
 });

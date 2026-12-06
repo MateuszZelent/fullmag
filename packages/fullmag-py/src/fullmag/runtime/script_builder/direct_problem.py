@@ -403,6 +403,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "initial_state": copy.deepcopy(outputs.get("initial_state")),
         "geometries": geometries,
         "hidden_scene_object_ids": copy.deepcopy(metadata.get("hidden_scene_object_ids") or []),
+        "scene_object_notes": copy.deepcopy(metadata.get("scene_object_notes") or {}),
         "material_assets": copy.deepcopy(metadata.get("material_assets")),
         "couplings": copy.deepcopy(list(doc.couplings or [])),
         "current_modules": current_modules,
@@ -4649,6 +4650,15 @@ def materialize_loaded_problem(
         hidden_ids = builder.get("hidden_scene_object_ids")
         if hidden_ids:
             world.runtime_metadata("hidden_scene_object_ids", list(hidden_ids))  # type: ignore[arg-type]
+        object_notes = builder.get("scene_object_notes")
+        if isinstance(object_notes, Mapping) and object_notes:
+            normalized_notes = {
+                str(obj_id): str(note)
+                for obj_id, note in sorted(object_notes.items())
+                if isinstance(note, str) and note != ""
+            }
+            if normalized_notes:
+                world.runtime_metadata("scene_object_notes", normalized_notes)  # type: ignore[arg-type]
 
         # 11. Materialize final LoadedProblem (exact mirror of loader.load_problem_from_script)
         workspace_problem = world.capture_workspace_problem()

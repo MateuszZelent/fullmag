@@ -46,6 +46,8 @@ export interface SavedRunAnalysisSource {
   readonly id: string;
   readonly runId: string;
   readonly projectId?: string;
+  /** Optional backend API base URL owning this saved project run. */
+  readonly apiBaseUrl?: string;
   /** Canonical absolute simulation folder path for sessionless loading. */
   readonly folderPath?: string;
   /** Workspace DB item ID for `workspace.open-results-folder`. */
@@ -298,6 +300,8 @@ export interface DerivedDatasetRecipeRef {
 export interface DerivedDataset {
   /** Deterministic identifier `"derived:<cacheKey>"`. */
   readonly id: string;
+  /** Optional workspace/backend owner key isolating derived datasets across workspaces. */
+  readonly ownerKey?: string;
   /** SHA-256 key from backend or deterministic batch recipe hash. */
   readonly cacheKey: string;
   readonly label: string;
@@ -488,10 +492,18 @@ export interface FolderBatchRunOptions {
   readonly label?: string;
   readonly sweepParamName?: string;
   readonly sweepParamUnit?: string;
+  /**
+   * Optional ownership guard evaluated directly before registering derived datasets
+   * or persisting batch recipes so superseded sessions/operations never pollute
+   * the registry or evict newer session payloads from the LRU cache.
+   */
+  readonly shouldCommitResult?: () => boolean;
 }
 
 export interface FolderBatchRunResult {
   readonly derivedDataset: DerivedDataset;
+  /** False when `shouldCommitResult` rejected registration to protect a newer owner. */
+  readonly committed?: boolean;
   readonly sweepMap?: FolderBatchSweepMapPayload;
   readonly overlayBundle?: FolderBatchOverlayBundlePayload;
   readonly completedRows: readonly FolderBatchCompletedMember[];

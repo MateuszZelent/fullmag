@@ -4,11 +4,13 @@ import { analysisContextStore } from "@/kernel/analysis";
 
 import {
   ANALYSIS_HYSTERESIS_BOOKMARKS_PATH,
+  API_CONTRACT_VERSION_HEADER,
   DATA_FIELDS_PATH,
   DATA_FIELD_VECTOR_PATH,
   DATA_SCALARS_PATH,
   DIAGNOSTICS_ENGINE_LOG_PATH,
   DIAGNOSTICS_SOLVER_PROFILE_PATH,
+  EXPECTED_API_CONTRACT_VERSION,
   MESHING_BUILDS_CURRENT_PATH,
   MESHING_SHARED_DOMAIN_MANIFEST_PATH,
   MODEL_GEOMETRY_VALIDATION_PATH,
@@ -22,6 +24,7 @@ import {
   PERSISTENCE_FIELD_STATE_IMPORT_INSPECTIONS_PATH,
   PERSISTENCE_FIELD_STATE_IMPORTS_PATH,
   PERSISTENCE_IMPORTS_PATH,
+  SESSIONS_PATH,
   SIMULATION_COMMANDS_PATH,
   SIMULATION_OBJECT_METRICS_PATH,
   SIMULATION_PREPARATION_PATH,
@@ -32,7 +35,7 @@ import {
   SIMULATION_STAGES_EXECUTION_PATH,
   VISUALIZATION_STATE_PATH,
 } from "../api/apiPaths";
-import { ControlRoomApiError, type ControlRoomApi } from "../api/ControlRoomApi";
+import { ControlRoomApi, ControlRoomApiError } from "../api/ControlRoomApi";
 import { PendingFormRegistry } from "../authoring/PendingFormRegistry";
 import { ObjectEditSessionController } from "../authoring/object-edit/ObjectEditSessionController";
 import type { GeometryObjectDraft } from "../authoring/object-edit/objectEditTypes";
@@ -40,7 +43,17 @@ import { CommandRegistry } from "../commands/CommandRegistry";
 import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 import { LayoutController } from "../layout/LayoutController";
+import { analyzeSessionTabs } from "../layout/analyzeSessionTabs";
+import { homeView } from "../layout/homeView";
+import { instanceTabs } from "../layout/instanceTabs";
+import { resetLocalViewStateForTests } from "../layout/localViewState";
+import { sessionPreviewSelection } from "../layout/sessionPreviewSelection";
+import {
+  clearPendingTabSessionReplacement,
+  consumePendingTabSessionReplacement,
+} from "../layout/tabRoutes";
 import { AuthoringHistoryController } from "../authoring/AuthoringHistoryController";
+import { remoteBackends } from "../remote/remoteBackends";
 import { ResourceInvalidationController } from "../resources/ResourceInvalidationController";
 import { SelectionController } from "../selection/SelectionController";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
@@ -3660,6 +3673,1288 @@ describe("study runtime command contributions", () => {
         right: true,
       },
     });
+  });
+
+  it("switches a real ControlRoomApi to the imported session before verifying status and applying UI state", async () => {
+    clearPendingTabSessionReplacement();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const resources = new ResourceInvalidationController(bus);
+    const requests: Array<{ method: string; url: string }> = [];
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        requests.push({ method, url });
+        const headers = {
+          "content-type": "application/json",
+          [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+        };
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Response(
+            JSON.stringify({
+              restore_class: "logical_resume",
+              session_id: "session-b",
+              ui_state: {
+                kernel_layout: {
+                  activeModuleTab: "study",
+                  activeViewportMainModuleId: "analysis-plots",
+                  focusedSlot: "panel-right",
+                  panelVisible: {
+                    bottom: false,
+                    left: false,
+                    right: true,
+                  },
+                },
+                version: 1,
+                workspace_layout: null,
+              },
+              warnings: [],
+            }),
+            { headers, status: 200 },
+          );
+        }
+        if (method === "GET" && url.endsWith("/v2/sessions/session-b/status")) {
+          return new Response(
+            JSON.stringify({
+              session: {
+                request_scope_epoch: "api:2",
+                session_epoch: "session-b@1",
+                session_id: "session-b",
+              },
+            }),
+            { headers, status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ code: "session_not_found", message: `Unexpected request: ${method} ${url}` }),
+          { headers, status: 404 },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    try {
+      const result = await registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        source: "test",
+      });
+
+      expect(result).toEqual({
+        message: "State imported from session-b.",
+        status: "completed",
+      });
+      expect(api.getActiveSessionId()).toBe("session-b");
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "http://127.0.0.1:8765/v2/sessions/session-a/persistence/imports",
+        },
+        {
+          method: "GET",
+          url: "http://127.0.0.1:8765/v2/sessions/session-b/status",
+        },
+      ]);
+      expect(
+        requests.some((req) => req.url.includes("/v2/sessions/session-a/status")),
+      ).toBe(false);
+      expect(consumePendingTabSessionReplacement("session-a", "session-b")).toBe(true);
+      expect(resources.getRevision(SESSIONS_PATH)).toBe("session-b");
+      expect(resources.getRevision(SESSION_STATUS_RESOURCE_KEY)).toBe("session-b");
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBe("session-b");
+      expect(layout.get()).toMatchObject({
+        activeModuleTab: "study",
+        activeViewportMainModuleId: "analysis-plots",
+        focusedSlot: "panel-right",
+        panelVisible: {
+          bottom: false,
+          left: false,
+          right: true,
+        },
+      });
+    } finally {
+      clearPendingTabSessionReplacement();
+    }
+  });
+
+  it("does not hijack another active session when the user switches tabs while study.import-state is in flight", async () => {
+    clearPendingTabSessionReplacement();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const initialLayout = layout.get();
+    const resources = new ResourceInvalidationController(bus);
+    const requests: Array<{ method: string; url: string }> = [];
+    let resolveImportResponse: ((response: Response) => void) | undefined;
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        requests.push({ method, url });
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Promise<Response>((resolve) => {
+            resolveImportResponse = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+          {
+            headers: {
+              "content-type": "application/json",
+              [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+            },
+            status: 500,
+          },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    try {
+      const pending = registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        source: "test",
+      });
+
+      await vi.waitFor(() => {
+        expect(resolveImportResponse).toBeDefined();
+      });
+
+      // User navigates to session-c while the import commit is still in flight.
+      api.setActiveSessionId("session-c");
+
+      resolveImportResponse?.(
+        new Response(
+          JSON.stringify({
+            restore_class: "logical_resume",
+            session_id: "session-b",
+            ui_state: {
+              kernel_layout: {
+                activeModuleTab: "study",
+                activeViewportMainModuleId: "analysis-plots",
+                focusedSlot: "panel-right",
+                panelVisible: { bottom: false, left: false, right: true },
+              },
+              version: 1,
+              workspace_layout: null,
+            },
+            warnings: [],
+          }),
+          {
+            headers: {
+              "content-type": "application/json",
+              [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+            },
+            status: 200,
+          },
+        ),
+      );
+
+      const result = await pending;
+
+      expect(result.status).toBe("cancelled");
+      expect(api.getActiveSessionId()).toBe("session-c");
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "http://127.0.0.1:8765/v2/sessions/session-a/persistence/imports",
+        },
+      ]);
+      expect(consumePendingTabSessionReplacement("session-a", "session-b")).toBe(false);
+      expect(layout.get()).toEqual(initialLayout);
+      expect(resources.getRevision(SESSIONS_PATH)).toBe("session-b");
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
+    } finally {
+      clearPendingTabSessionReplacement();
+    }
+  });
+
+  it("cancels study.import-state and does not apply ui_state when returning to lobby during GET B/status", async () => {
+    clearPendingTabSessionReplacement();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const initialLayout = layout.get();
+    const resources = new ResourceInvalidationController(bus);
+    let resolveStatusResponse: ((response: Response) => void) | undefined;
+    const responseHeaders = {
+      "content-type": "application/json",
+      [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+    };
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Response(
+            JSON.stringify({
+              restore_class: "logical_resume",
+              session_id: "session-b",
+              ui_state: {
+                kernel_layout: {
+                  activeModuleTab: "study",
+                  activeViewportMainModuleId: "analysis-plots",
+                  focusedSlot: "panel-right",
+                  panelVisible: { bottom: false, left: false, right: true },
+                },
+                version: 1,
+                workspace_layout: null,
+              },
+              warnings: [],
+            }),
+            { headers: responseHeaders, status: 200 },
+          );
+        }
+        if (method === "GET" && url.endsWith("/v2/sessions/session-b/status")) {
+          return new Promise<Response>((resolve) => {
+            resolveStatusResponse = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+          { headers: responseHeaders, status: 500 },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    try {
+      const pending = registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        source: "test",
+      });
+
+      await vi.waitFor(() => {
+        expect(resolveStatusResponse).toBeDefined();
+      });
+
+      // User returns to lobby (null active session) while GET /v2/sessions/session-b/status is in flight.
+      api.setActiveSessionId(null);
+
+      resolveStatusResponse?.(
+        new Response(
+          JSON.stringify({
+            session: {
+              request_scope_epoch: "api:2",
+              session_epoch: "session-b@1",
+              session_id: "session-b",
+            },
+          }),
+          { headers: responseHeaders, status: 200 },
+        ),
+      );
+
+      const result = await pending;
+
+      expect(result.status).toBe("cancelled");
+      expect(api.getActiveSessionId()).toBeNull();
+      expect(layout.get()).toEqual(initialLayout);
+      expect(resources.getRevision(SESSIONS_PATH)).toBe("session-b");
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
+    } finally {
+      clearPendingTabSessionReplacement();
+    }
+  });
+
+  it("cancels study.import-state and does not apply ui_state when navigating B -> lobby -> B during GET B/status", async () => {
+    clearPendingTabSessionReplacement();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const initialLayout = layout.get();
+    const resources = new ResourceInvalidationController(bus);
+    let resolveStatusResponse: ((response: Response) => void) | undefined;
+    const responseHeaders = {
+      "content-type": "application/json",
+      [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+    };
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Response(
+            JSON.stringify({
+              restore_class: "logical_resume",
+              session_id: "session-b",
+              ui_state: {
+                kernel_layout: {
+                  activeModuleTab: "study",
+                  activeViewportMainModuleId: "analysis-plots",
+                  focusedSlot: "panel-right",
+                  panelVisible: { bottom: false, left: false, right: true },
+                },
+                version: 1,
+                workspace_layout: null,
+              },
+              warnings: [],
+            }),
+            { headers: responseHeaders, status: 200 },
+          );
+        }
+        if (method === "GET" && url.endsWith("/v2/sessions/session-b/status")) {
+          return new Promise<Response>((resolve) => {
+            resolveStatusResponse = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+          { headers: responseHeaders, status: 500 },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    try {
+      const pending = registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        source: "test",
+      });
+
+      await vi.waitFor(() => {
+        expect(resolveStatusResponse).toBeDefined();
+      });
+
+      // User navigates B -> lobby (null) -> B while GET /v2/sessions/session-b/status is in flight.
+      api.setActiveSessionId(null);
+      api.setActiveSessionId("session-b");
+
+      resolveStatusResponse?.(
+        new Response(
+          JSON.stringify({
+            session: {
+              request_scope_epoch: "api:2",
+              session_epoch: "session-b@1",
+              session_id: "session-b",
+            },
+          }),
+          { headers: responseHeaders, status: 200 },
+        ),
+      );
+
+      const result = await pending;
+
+      expect(result.status).toBe("cancelled");
+      expect(api.getActiveSessionId()).toBe("session-b");
+      expect(layout.get()).toEqual(initialLayout);
+      expect(resources.getRevision(SESSIONS_PATH)).toBe("session-b");
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
+    } finally {
+      clearPendingTabSessionReplacement();
+    }
+  });
+
+  it("cancels study.import-state and does not apply ui_state when switching remote -> local -> same remote during GET B/status", async () => {
+    clearPendingTabSessionReplacement();
+    remoteBackends.resetForTests();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const initialLayout = layout.get();
+    const resources = new ResourceInvalidationController(bus);
+    let resolveStatusResponse: ((response: Response) => void) | undefined;
+    const responseHeaders = {
+      "content-type": "application/json",
+      [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+    };
+
+    const remoteConnection = remoteBackends.connect({
+      activeSessionId: "session-a",
+      baseUrl: "https://hpc.example.org/backend_1",
+      kind: "microlab",
+      useCredentials: true,
+    });
+
+    const api = new ControlRoomApi({
+      baseUrl: remoteConnection.baseUrl,
+      credentialsMode: "include",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Response(
+            JSON.stringify({
+              restore_class: "logical_resume",
+              session_id: "session-b",
+              ui_state: {
+                kernel_layout: {
+                  activeModuleTab: "study",
+                  activeViewportMainModuleId: "analysis-plots",
+                  focusedSlot: "panel-right",
+                  panelVisible: { bottom: false, left: false, right: true },
+                },
+                version: 1,
+                workspace_layout: null,
+              },
+              warnings: [],
+            }),
+            { headers: responseHeaders, status: 200 },
+          );
+        }
+        if (method === "GET" && url.endsWith("/v2/sessions/session-b/status")) {
+          return new Promise<Response>((resolve) => {
+            resolveStatusResponse = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+          { headers: responseHeaders, status: 500 },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    try {
+      const pending = registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        source: "test",
+      });
+
+      await vi.waitFor(() => {
+        expect(resolveStatusResponse).toBeDefined();
+      });
+
+      // User switches remote -> local tab -> back to the same remote tab while GET B/status is in flight.
+      remoteBackends.activate(null);
+      remoteBackends.activate(remoteConnection.id);
+
+      resolveStatusResponse?.(
+        new Response(
+          JSON.stringify({
+            session: {
+              request_scope_epoch: "api:2",
+              session_epoch: "session-b@1",
+              session_id: "session-b",
+            },
+          }),
+          { headers: responseHeaders, status: 200 },
+        ),
+      );
+
+      const result = await pending;
+
+      expect(result.status).toBe("cancelled");
+      expect(layout.get()).toEqual(initialLayout);
+      expect(resources.getRevision(SESSIONS_PATH)).toBe("session-b");
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
+    } finally {
+      remoteBackends.resetForTests();
+      clearPendingTabSessionReplacement();
+    }
+  });
+
+  it("cancels study.import-state and does not apply ui_state when switching local -> remote -> local during GET B/status", async () => {
+    clearPendingTabSessionReplacement();
+    remoteBackends.resetForTests();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const initialLayout = layout.get();
+    const resources = new ResourceInvalidationController(bus);
+    let resolveStatusResponse: ((response: Response) => void) | undefined;
+    const responseHeaders = {
+      "content-type": "application/json",
+      [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+    };
+
+    const remoteConnection = remoteBackends.connect({
+      activeSessionId: "remote-session-1",
+      baseUrl: "https://hpc.example.org/backend_2",
+      kind: "microlab",
+      useCredentials: true,
+    });
+    // Start on the local tab.
+    remoteBackends.activate(null);
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Response(
+            JSON.stringify({
+              restore_class: "logical_resume",
+              session_id: "session-b",
+              ui_state: {
+                kernel_layout: {
+                  activeModuleTab: "study",
+                  activeViewportMainModuleId: "analysis-plots",
+                  focusedSlot: "panel-right",
+                  panelVisible: { bottom: false, left: false, right: true },
+                },
+                version: 1,
+                workspace_layout: null,
+              },
+              warnings: [],
+            }),
+            { headers: responseHeaders, status: 200 },
+          );
+        }
+        if (method === "GET" && url.endsWith("/v2/sessions/session-b/status")) {
+          return new Promise<Response>((resolve) => {
+            resolveStatusResponse = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+          { headers: responseHeaders, status: 500 },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    try {
+      const pending = registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        source: "test",
+      });
+
+      await vi.waitFor(() => {
+        expect(resolveStatusResponse).toBeDefined();
+      });
+
+      // User switches local -> remote tab -> back to local tab while GET B/status is in flight.
+      remoteBackends.activate(remoteConnection.id);
+      remoteBackends.activate(null);
+
+      resolveStatusResponse?.(
+        new Response(
+          JSON.stringify({
+            session: {
+              request_scope_epoch: "api:2",
+              session_epoch: "session-b@1",
+              session_id: "session-b",
+            },
+          }),
+          { headers: responseHeaders, status: 200 },
+        ),
+      );
+
+      const result = await pending;
+
+      expect(result.status).toBe("cancelled");
+      expect(layout.get()).toEqual(initialLayout);
+      expect(resources.getRevision(SESSIONS_PATH)).toBe("session-b");
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
+    } finally {
+      remoteBackends.resetForTests();
+      clearPendingTabSessionReplacement();
+    }
+  });
+
+  it("cancels study.import-state and does not apply ui_state when the owning workspace unmounts during GET B/status", async () => {
+    clearPendingTabSessionReplacement();
+    remoteBackends.resetForTests();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const initialLayout = layout.get();
+    const resources = new ResourceInvalidationController(bus);
+    const workspaceAbort = new AbortController();
+    let statusStarted = false;
+    const responseHeaders = {
+      "content-type": "application/json",
+      [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+    };
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Response(
+            JSON.stringify({
+              restore_class: "logical_resume",
+              session_id: "session-b",
+              ui_state: {
+                kernel_layout: {
+                  activeModuleTab: "study",
+                  activeViewportMainModuleId: "analysis-plots",
+                  focusedSlot: "panel-right",
+                  panelVisible: { bottom: false, left: false, right: true },
+                },
+                version: 1,
+                workspace_layout: null,
+              },
+              warnings: [],
+            }),
+            { headers: responseHeaders, status: 200 },
+          );
+        }
+        if (method === "GET" && url.endsWith("/v2/sessions/session-b/status")) {
+          statusStarted = true;
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+          { headers: responseHeaders, status: 500 },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    try {
+      const pending = registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        signal: workspaceAbort.signal,
+        source: "test",
+      });
+
+      await vi.waitFor(() => {
+        expect(statusStarted).toBe(true);
+      });
+
+      workspaceAbort.abort();
+
+      const result = await pending;
+
+      expect(result.status).toBe("cancelled");
+      expect(layout.get()).toEqual(initialLayout);
+      expect(resources.getRevision(SESSIONS_PATH)).toBe("session-b");
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
+    } finally {
+      remoteBackends.resetForTests();
+      clearPendingTabSessionReplacement();
+    }
+  });
+
+  it("cancels study.import-state before switching active session when user opens Home while imports.commit is in flight", async () => {
+    clearPendingTabSessionReplacement();
+    remoteBackends.resetForTests();
+    resetLocalViewStateForTests();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const initialLayout = layout.get();
+    const resources = new ResourceInvalidationController(bus);
+    let resolveCommitResponse: ((response: Response) => void) | undefined;
+    let statusRequested = false;
+    const responseHeaders = {
+      "content-type": "application/json",
+      [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+    };
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Promise<Response>((resolve) => {
+            resolveCommitResponse = resolve;
+          });
+        }
+        if (method === "GET" && url.includes("/status")) {
+          statusRequested = true;
+        }
+        return new Response(
+          JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+          { headers: responseHeaders, status: 500 },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    try {
+      const pending = registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        source: "test",
+      });
+
+      await vi.waitFor(() => {
+        expect(resolveCommitResponse).toBeDefined();
+      });
+
+      // User opens Home while POST imports.commit is still in flight.
+      homeView.open();
+      expect(homeView.getSnapshot().open).toBe(true);
+
+      resolveCommitResponse?.(
+        new Response(
+          JSON.stringify({
+            restore_class: "logical_resume",
+            session_id: "session-b",
+            ui_state: {
+              kernel_layout: {
+                activeModuleTab: "study",
+                activeViewportMainModuleId: "analysis-plots",
+                focusedSlot: "panel-right",
+                panelVisible: { bottom: false, left: false, right: true },
+              },
+              version: 1,
+              workspace_layout: null,
+            },
+            warnings: [],
+          }),
+          { headers: responseHeaders, status: 200 },
+        ),
+      );
+
+      const result = await pending;
+
+      expect(result.status).toBe("cancelled");
+      expect(homeView.getSnapshot().open).toBe(true);
+      expect(api.getActiveSessionId()).toBe("session-a");
+      expect(statusRequested).toBe(false);
+      expect(layout.get()).toEqual(initialLayout);
+      expect(resources.getRevision(SESSIONS_PATH)).toBe("session-b");
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
+    } finally {
+      resetLocalViewStateForTests();
+      remoteBackends.resetForTests();
+      clearPendingTabSessionReplacement();
+    }
+  });
+
+  it("cancels study.import-state and does not apply ui_state when user switches to Home, Preview, Analyze, Instance tab, or cycles Home during GET B/status", async () => {
+    const scenarios: ReadonlyArray<{
+      readonly name: string;
+      readonly trigger: () => void;
+      readonly verifyAfter: () => void;
+    }> = [
+      {
+        name: "session -> Home",
+        trigger: () => {
+          homeView.open();
+        },
+        verifyAfter: () => {
+          expect(homeView.getSnapshot().open).toBe(true);
+        },
+      },
+      {
+        name: "session -> Preview",
+        trigger: () => {
+          sessionPreviewSelection.select("prev-1");
+        },
+        verifyAfter: () => {
+          expect(sessionPreviewSelection.getSnapshot()).toBe("prev-1");
+        },
+      },
+      {
+        name: "session -> Home -> session",
+        trigger: () => {
+          homeView.open();
+          homeView.close();
+        },
+        verifyAfter: () => {
+          expect(homeView.getSnapshot().open).toBe(false);
+        },
+      },
+      {
+        name: "session -> Analyze tab",
+        trigger: () => {
+          analyzeSessionTabs.openNew({ mode: "empty-session", title: "Analyze Check" });
+        },
+        verifyAfter: () => {
+          expect(analyzeSessionTabs.getSnapshot().activeTabId).not.toBeNull();
+        },
+      },
+      {
+        name: "session -> peer Instance tab",
+        trigger: () => {
+          instanceTabs.open(3105);
+        },
+        verifyAfter: () => {
+          expect(instanceTabs.getSnapshot().activePort).toBe(3105);
+        },
+      },
+    ];
+
+    const responseHeaders = {
+      "content-type": "application/json",
+      [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+    };
+
+    for (const scenario of scenarios) {
+      clearPendingTabSessionReplacement();
+      remoteBackends.resetForTests();
+      resetLocalViewStateForTests();
+      const registry = registryWithStudyRuntimeCommands();
+      const bus = new EventBus<KernelEventMap>();
+      const layout = new LayoutController(bus);
+      const initialLayout = layout.get();
+      const resources = new ResourceInvalidationController(bus);
+      let resolveStatusResponse: ((response: Response) => void) | undefined;
+
+      const api = new ControlRoomApi({
+        baseUrl: "http://127.0.0.1:8765",
+        expectedApiInstance: null,
+        fetchImpl: async (input, init) => {
+          const url = input instanceof Request ? input.url : String(input);
+          const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+          if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+            return new Response(
+              JSON.stringify({
+                restore_class: "logical_resume",
+                session_id: "session-b",
+                ui_state: {
+                  kernel_layout: {
+                    activeModuleTab: "study",
+                    activeViewportMainModuleId: "analysis-plots",
+                    focusedSlot: "panel-right",
+                    panelVisible: { bottom: false, left: false, right: true },
+                  },
+                  version: 1,
+                  workspace_layout: null,
+                },
+                warnings: [],
+              }),
+              { headers: responseHeaders, status: 200 },
+            );
+          }
+          if (method === "GET" && url.endsWith("/v2/sessions/session-b/status")) {
+            return new Promise<Response>((resolve) => {
+              resolveStatusResponse = resolve;
+            });
+          }
+          return new Response(
+            JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+            { headers: responseHeaders, status: 500 },
+          );
+        },
+        sessionId: "session-a",
+      });
+
+      try {
+        const pending = registry.execute("study.import-state", {
+          api,
+          input: {
+            fmsBase64: "Zm1z",
+            restoreMode: "resume",
+          },
+          layout,
+          resources,
+          sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+          source: "test",
+        });
+
+        await vi.waitFor(() => {
+          expect(resolveStatusResponse).toBeDefined();
+        });
+
+        scenario.trigger();
+
+        resolveStatusResponse?.(
+          new Response(
+            JSON.stringify({
+              session: {
+                request_scope_epoch: "api:2",
+                session_epoch: "session-b@1",
+                session_id: "session-b",
+              },
+            }),
+            { headers: responseHeaders, status: 200 },
+          ),
+        );
+
+        const result = await pending;
+
+        expect(result.status, scenario.name).toBe("cancelled");
+        scenario.verifyAfter();
+        expect(layout.get(), scenario.name).toEqual(initialLayout);
+        expect(resources.getRevision(SESSIONS_PATH), scenario.name).toBe("session-b");
+        expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH), scenario.name).toBeNull();
+      } finally {
+        resetLocalViewStateForTests();
+        remoteBackends.resetForTests();
+        clearPendingTabSessionReplacement();
+      }
+    }
+  });
+
+  it("completes study.import-state and applies ui_state when started from Home and shell auto-closes Home on session B activation", async () => {
+    clearPendingTabSessionReplacement();
+    remoteBackends.resetForTests();
+    resetLocalViewStateForTests();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const resources = new ResourceInvalidationController(bus);
+    let resolveStatusResponse: ((response: Response) => void) | undefined;
+    const responseHeaders = {
+      "content-type": "application/json",
+      [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+    };
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Response(
+            JSON.stringify({
+              restore_class: "logical_resume",
+              session_id: "session-b",
+              ui_state: {
+                kernel_layout: {
+                  activeModuleTab: "study",
+                  activeViewportMainModuleId: "analysis-plots",
+                  focusedSlot: "panel-right",
+                  panelVisible: { bottom: false, left: false, right: true },
+                },
+                version: 1,
+                workspace_layout: null,
+              },
+              warnings: [],
+            }),
+            { headers: responseHeaders, status: 200 },
+          );
+        }
+        if (method === "GET" && url.endsWith("/v2/sessions/session-b/status")) {
+          return new Promise<Response>((resolve) => {
+            resolveStatusResponse = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+          { headers: responseHeaders, status: 500 },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    // Mirror WorkspaceShellClient auto-closing Home when session B becomes active
+    // before study.import-state's own GET B/status request resolves.
+    const unsubscribeSession = api.subscribeActiveSessionId((nextSessionId) => {
+      if (nextSessionId === "session-b") {
+        homeView.closeForActiveSession();
+      }
+    });
+
+    try {
+      // User opens Home while session A is active, then runs Restore Runtime State.
+      homeView.open();
+      expect(homeView.getSnapshot().open).toBe(true);
+
+      const pending = registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        source: "test",
+      });
+
+      await vi.waitFor(() => {
+        expect(resolveStatusResponse).toBeDefined();
+      });
+
+      // Shell already auto-closed Home when session B activated.
+      expect(homeView.getSnapshot().open).toBe(false);
+      expect(api.getActiveSessionId()).toBe("session-b");
+
+      resolveStatusResponse?.(
+        new Response(
+          JSON.stringify({
+            session: {
+              request_scope_epoch: "api:2",
+              session_epoch: "session-b@1",
+              session_id: "session-b",
+            },
+          }),
+          { headers: responseHeaders, status: 200 },
+        ),
+      );
+
+      const result = await pending;
+
+      expect(result.status).toBe("completed");
+      expect(homeView.getSnapshot().open).toBe(false);
+      expect(layout.get().activeModuleTab).toBe("study");
+      expect(layout.get().activeViewportMainModuleId).toBe("analysis-plots");
+      expect(layout.get().focusedSlot).toBe("panel-right");
+      expect(layout.get().panelVisible).toEqual({ bottom: false, left: false, right: true });
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBe("session-b");
+    } finally {
+      unsubscribeSession();
+      resetLocalViewStateForTests();
+      remoteBackends.resetForTests();
+      clearPendingTabSessionReplacement();
+    }
+  });
+
+  it("cancels study.import-state started from Home when the user explicitly closes Home during GET B/status", async () => {
+    clearPendingTabSessionReplacement();
+    remoteBackends.resetForTests();
+    resetLocalViewStateForTests();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const initialLayout = layout.get();
+    const resources = new ResourceInvalidationController(bus);
+    let resolveStatusResponse: ((response: Response) => void) | undefined;
+    const responseHeaders = {
+      "content-type": "application/json",
+      [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+    };
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Response(
+            JSON.stringify({
+              restore_class: "logical_resume",
+              session_id: "session-b",
+              ui_state: {
+                kernel_layout: {
+                  activeModuleTab: "study",
+                  activeViewportMainModuleId: "analysis-plots",
+                  focusedSlot: "panel-right",
+                  panelVisible: { bottom: false, left: false, right: true },
+                },
+                version: 1,
+                workspace_layout: null,
+              },
+              warnings: [],
+            }),
+            { headers: responseHeaders, status: 200 },
+          );
+        }
+        if (method === "GET" && url.endsWith("/v2/sessions/session-b/status")) {
+          return new Promise<Response>((resolve) => {
+            resolveStatusResponse = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+          { headers: responseHeaders, status: 500 },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    try {
+      homeView.open();
+      const pending = registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        source: "test",
+      });
+
+      await vi.waitFor(() => {
+        expect(resolveStatusResponse).toBeDefined();
+      });
+
+      // Explicit user action closing Home must still cancel the in-flight import.
+      homeView.close();
+
+      resolveStatusResponse?.(
+        new Response(
+          JSON.stringify({
+            session: {
+              request_scope_epoch: "api:2",
+              session_epoch: "session-b@1",
+              session_id: "session-b",
+            },
+          }),
+          { headers: responseHeaders, status: 200 },
+        ),
+      );
+
+      const result = await pending;
+
+      expect(result.status).toBe("cancelled");
+      expect(layout.get()).toEqual(initialLayout);
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
+    } finally {
+      resetLocalViewStateForTests();
+      remoteBackends.resetForTests();
+      clearPendingTabSessionReplacement();
+    }
+  });
+
+  it("cancels study.import-state started from a live session when the user opens Home during GET B/status even if shell subsequently auto-closes Home", async () => {
+    clearPendingTabSessionReplacement();
+    remoteBackends.resetForTests();
+    resetLocalViewStateForTests();
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const initialLayout = layout.get();
+    const resources = new ResourceInvalidationController(bus);
+    let resolveStatusResponse: ((response: Response) => void) | undefined;
+    const responseHeaders = {
+      "content-type": "application/json",
+      [API_CONTRACT_VERSION_HEADER]: EXPECTED_API_CONTRACT_VERSION,
+    };
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        if (method === "POST" && url.endsWith("/v2/sessions/session-a/persistence/imports")) {
+          return new Response(
+            JSON.stringify({
+              restore_class: "logical_resume",
+              session_id: "session-b",
+              ui_state: {
+                kernel_layout: {
+                  activeModuleTab: "study",
+                  activeViewportMainModuleId: "analysis-plots",
+                  focusedSlot: "panel-right",
+                  panelVisible: { bottom: false, left: false, right: true },
+                },
+                version: 1,
+                workspace_layout: null,
+              },
+              warnings: [],
+            }),
+            { headers: responseHeaders, status: 200 },
+          );
+        }
+        if (method === "GET" && url.endsWith("/v2/sessions/session-b/status")) {
+          return new Promise<Response>((resolve) => {
+            resolveStatusResponse = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: "unexpected", message: `Unexpected request: ${method} ${url}` }),
+          { headers: responseHeaders, status: 500 },
+        );
+      },
+      sessionId: "session-a",
+    });
+
+    try {
+      const pending = registry.execute("study.import-state", {
+        api,
+        input: {
+          fmsBase64: "Zm1z",
+          restoreMode: "resume",
+        },
+        layout,
+        resources,
+        sessionScopeKey: "session=session-a&epoch=session-a%401&request_scope_epoch=api%3A1",
+        source: "test",
+      });
+
+      await vi.waitFor(() => {
+        expect(resolveStatusResponse).toBeDefined();
+      });
+
+      // User explicitly opens Home, then shell auto-closes it when B's scope arrives.
+      homeView.open();
+      homeView.closeForActiveSession();
+
+      resolveStatusResponse?.(
+        new Response(
+          JSON.stringify({
+            session: {
+              request_scope_epoch: "api:2",
+              session_epoch: "session-b@1",
+              session_id: "session-b",
+            },
+          }),
+          { headers: responseHeaders, status: 200 },
+        ),
+      );
+
+      const result = await pending;
+
+      expect(result.status).toBe("cancelled");
+      expect(layout.get()).toEqual(initialLayout);
+      expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
+    } finally {
+      resetLocalViewStateForTests();
+      remoteBackends.resetForTests();
+      clearPendingTabSessionReplacement();
+    }
   });
 
   it("gates runtime controls from resource-backed runtime state", () => {

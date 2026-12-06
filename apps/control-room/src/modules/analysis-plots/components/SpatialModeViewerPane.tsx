@@ -24,13 +24,13 @@ import {
 import { KernelContext } from "@/kernel/KernelContext";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import {
-  analysisContextStore,
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
-  derivedDatasetRegistry,
   hasStudyResultProjectsApi,
   loadSavedStudyStageResultIntoCache,
   savedStudyStageResultPayloadLeaseId,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type ActiveResultFieldPlane,
   type ActiveResultFieldRef,
   type AnalysisContextStore,
@@ -294,7 +294,7 @@ function useResolvedSpatialField(
             component: ref.component,
             decode: true,
           },
-          undefined,
+          api ? { api } : undefined,
           { signal: controller.signal },
         );
         let topology = null;
@@ -310,7 +310,7 @@ function useResolvedSpatialField(
                 snapshotId: ref.snapshotId,
                 decode: true,
               },
-              undefined,
+              api ? { api } : undefined,
               { signal: controller.signal },
             );
             topology = meshResp.decoded ?? null;
@@ -408,8 +408,8 @@ function useResolvedSpatialField(
  */
 export function SpatialModeViewerPane({
   mode,
-  store = analysisContextStore,
-  datasetRegistry = derivedDatasetRegistry,
+  store: explicitStore,
+  datasetRegistry: explicitDatasetRegistry,
   phaseClock = null,
   primaryFieldRef: primaryFieldRefProp,
   secondaryFieldRef: secondaryFieldRefProp,
@@ -417,6 +417,8 @@ export function SpatialModeViewerPane({
   secondaryData: secondaryDataProp,
   className,
 }: SpatialModeViewerPaneProps) {
+  const store = useAnalysisContextStore(explicitStore);
+  const datasetRegistry = useDerivedDatasetRegistry(explicitDatasetRegistry);
   const kernel = useContext(KernelContext);
   const storePrimaryRef = useAnalysisContextSelector((s) => s.activeResultFieldRef, { store });
   const storeSecondaryRef = useAnalysisContextSelector((s) => s.secondaryResultFieldRef, { store });

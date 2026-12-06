@@ -83,6 +83,7 @@ import {
   VISUALIZATION_STATE_PATH,
 } from "../api/apiPaths";
 import { resolveCanonicalQuantityId } from "../api/quantityIds";
+import { canonicalizeSessionResourcePath } from "../api/apiRuntimeTarget";
 import {
   type CanonicalFieldVectorQuery,
   canonicalFieldVectorQueriesEqual,
@@ -267,23 +268,23 @@ function realtimeBatchChange(change: unknown): RealtimeBatchChange | null {
     return null;
   }
 
-  const resourceKey = canonicalFrequencyDomainResourceKey(
+  const rawResourceKey =
     typeof record.resource_key === "string"
-      ? record.resource_key
+      ? canonicalizeSessionResourcePath(record.resource_key)
       : typeof record.artifact_path === "string"
-        ? record.artifact_path
-        : undefined,
-  );
-  const recommendedFetch = canonicalFrequencyDomainResourceKey(
+        ? canonicalizeSessionResourcePath(record.artifact_path)
+        : undefined;
+  const rawRecommendedFetch =
     typeof record.recommended_fetch === "string"
-      ? record.recommended_fetch
-      : undefined,
-  );
+      ? canonicalizeSessionResourcePath(record.recommended_fetch)
+      : undefined;
+  const resourceKey = canonicalFrequencyDomainResourceKey(rawResourceKey);
+  const recommendedFetch = canonicalFrequencyDomainResourceKey(rawRecommendedFetch);
 
   return {
     artifact_path:
       typeof record.artifact_path === "string"
-        ? record.artifact_path
+        ? canonicalizeSessionResourcePath(record.artifact_path)
         : undefined,
     broad: record.broad === true,
     content_digest: contentDigest ?? undefined,
@@ -294,16 +295,8 @@ function realtimeBatchChange(change: unknown): RealtimeBatchChange | null {
     resource: typeof record.resource === "string" ? record.resource : undefined,
     resource_id:
       typeof record.resource_id === "string" ? record.resource_id : undefined,
-    resource_key:
-      resourceKey ??
-      (typeof record.resource_key === "string"
-        ? record.resource_key
-        : undefined),
-    recommended_fetch:
-      recommendedFetch ??
-      (typeof record.recommended_fetch === "string"
-        ? record.recommended_fetch
-        : undefined),
+    resource_key: resourceKey ?? rawResourceKey,
+    recommended_fetch: recommendedFetch ?? rawRecommendedFetch,
     revision,
   };
 }
@@ -729,11 +722,14 @@ export class RealtimeInvalidationBridge {
       return sessionHandled;
     }
 
+    const rawResourceKey = event.resource_key ?? event.artifact_path;
+    const normalizedResourceKey =
+      typeof rawResourceKey === "string"
+        ? canonicalizeSessionResourcePath(rawResourceKey)
+        : undefined;
     const resourceKey =
-      canonicalFrequencyDomainResourceKey(
-        event.resource_key ?? event.artifact_path,
-      ) ??
-      event.resource_key;
+      canonicalFrequencyDomainResourceKey(normalizedResourceKey) ??
+      normalizedResourceKey;
     const revision = event.content_digest ?? event.revision;
     if (!resourceKey || revision === undefined) {
       return sessionHandled;

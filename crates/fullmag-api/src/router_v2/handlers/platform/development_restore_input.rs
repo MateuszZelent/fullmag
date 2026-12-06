@@ -105,6 +105,9 @@ pub(crate) async fn restore_before_listen(state: &AppState) -> Result<(), String
     if current_state.is_some() || state.current_live_session_epoch.load(Ordering::Acquire) != 0 {
         return Err("development restore requires a fresh API workspace".into());
     }
+    let epoch = state
+        .allocate_live_session_epoch()
+        .map_err(|error| error.message)?;
     let identity = RestoredAuthoringIdentity {
         api_instance_id: state.request_scope_instance_id.clone(),
         session_id: snapshot.session.session_id.clone(),
@@ -115,14 +118,16 @@ pub(crate) async fn restore_before_listen(state: &AppState) -> Result<(), String
             .scene
             .id
             .clone(),
-        session_epoch: 1,
+        session_epoch: epoch,
     };
     state
         .development_restored_authoring
         .set(identity)
         .map_err(|_| "development restore provenance was already installed".to_string())?;
     *current_state = Some(snapshot);
-    state.current_live_session_epoch.store(1, Ordering::Release);
+    state
+        .current_live_session_epoch
+        .store(epoch, Ordering::Release);
     Ok(())
 }
 

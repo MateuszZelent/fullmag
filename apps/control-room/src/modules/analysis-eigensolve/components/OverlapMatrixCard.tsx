@@ -1,11 +1,13 @@
 "use client";
 
-import { useRef, type JSX } from "react";
+import { useContext, useEffect, useRef, type JSX } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import { analysisContextStore } from "@/kernel/analysis";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import {
+  buildModeVectorCacheKey,
   eigensolveBulkModeLoader,
   type BoundedModeLruLoader,
 } from "../bulkModeLoader";
@@ -16,11 +18,16 @@ import {
   type EigenModeEntry,
   type ResolvedEigensolveBundle,
 } from "../eigensolveModel";
-import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore";
+import {
+  eigensolveModuleStore,
+  resolveBulkLoadProgressForOwner,
+  useEigensolveSelector,
+} from "../eigensolveStore";
 
 export interface OverlapMatrixCardProps {
   readonly bundle: ResolvedEigensolveBundle;
   readonly loader?: BoundedModeLruLoader;
+  readonly ownerScopeKey?: string | null;
 }
 
 /**
@@ -33,11 +40,50 @@ export interface OverlapMatrixCardProps {
 export function OverlapMatrixCard({
   bundle,
   loader = eigensolveBulkModeLoader,
+  ownerScopeKey = null,
 }: OverlapMatrixCardProps): JSX.Element {
-  const abortRef = useRef<AbortController | null>(null);
-  const progress = useEigensolveSelector((s) => s.bulkLoadProgress);
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const analysisContext = kernel?.analysisContext ?? analysisContextStore;
+  const effectiveOwnerScopeKey =
+    ownerScopeKey ??
+    (bundle.cacheScope.sourceId ||
+    bundle.cacheScope.apiBaseUrl ||
+    bundle.cacheScope.sessionId ||
+    bundle.cacheScope.sessionScopeKey ||
+    kernelApi
+      ? buildModeVectorCacheKey(bundle.cacheScope.sourceId ?? "__workspace__", {
+          apiBaseUrl: bundle.cacheScope.apiBaseUrl ?? kernelApi?.getBaseUrl() ?? null,
+          sessionId: bundle.cacheScope.sessionId ?? kernelApi?.getActiveSessionId() ?? null,
+          sessionScopeKey:
+            bundle.cacheScope.sessionScopeKey ?? kernelApi?.getSessionScopeKey() ?? null,
+          sourceId: bundle.cacheScope.sourceId ?? null,
+          runId: bundle.cacheScope.runId ?? null,
+          folderPath: bundle.cacheScope.folderPath ?? null,
+          projectId: bundle.cacheScope.projectId ?? null,
+        })
+      : null);
+  const activeTransferRef = useRef<{
+    readonly ownerScopeKey: string | null;
+    readonly transferId: number;
+  } | null>(null);
+  const rawProgress = useEigensolveSelector((s) => s.bulkLoadProgress);
+  const progress = resolveBulkLoadProgressForOwner(rawProgress, effectiveOwnerScopeKey);
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
   const maxBytesCap = useEigensolveSelector((s) => s.maxBytesCap);
+
+  useEffect(() => {
+    return () => {
+      const active = activeTransferRef.current;
+      if (active && active.ownerScopeKey === effectiveOwnerScopeKey) {
+        eigensolveModuleStore.cancelBulkLoadTransfer(
+          active.ownerScopeKey,
+          active.transferId,
+        );
+        activeTransferRef.current = null;
+      }
+    };
+  }, [effectiveOwnerScopeKey]);
 
   const lruStats = loader.stats();
   const modeById = new Map<string, EigenModeEntry>();
@@ -46,22 +92,52 @@ export function OverlapMatrixCard({
   }
 
   const handleLoadBulk = () => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+    const { transferId, controller } = eigensolveModuleStore.startBulkLoadTransfer(
+      effectiveOwnerScopeKey,
+    );
+    activeTransferRef.current = {
+      ownerScopeKey: effectiveOwnerScopeKey,
+      transferId,
+    };
     loader.configureCaps({ maxModes: maxModesCap, maxBytes: maxBytesCap });
 
-    const requests = buildBulkLoadRequestsFromModes(bundle.sortedModes);
-    void loader.loadModes(requests, {
-      signal: controller.signal,
-      onProgress: (p) => {
-        eigensolveModuleStore.patchState({ bulkLoadProgress: p });
-      },
-    });
+    const requests = buildBulkLoadRequestsFromModes(bundle.sortedModes, bundle.cacheScope);
+    void loader
+      .loadModes(requests, {
+        ...(kernelApi
+          ? {
+              clientOptions: {
+                api: kernelApi,
+                ...(bundle.cacheScope.sessionScopeKey
+                  ? { sessionScopeKey: bundle.cacheScope.sessionScopeKey }
+                  : {}),
+                sessionless: true,
+              },
+            }
+          : {}),
+        cacheScope: bundle.cacheScope,
+        signal: controller.signal,
+        onProgress: (p) => {
+          eigensolveModuleStore.reportBulkLoadProgress(
+            effectiveOwnerScopeKey,
+            transferId,
+            p,
+          );
+        },
+      })
+      .finally(() => {
+        eigensolveModuleStore.finishBulkLoadTransfer(transferId);
+        if (activeTransferRef.current?.transferId === transferId) {
+          activeTransferRef.current = null;
+        }
+      });
   };
 
   const handleCancel = () => {
-    abortRef.current?.abort();
+    eigensolveModuleStore.cancelBulkLoadTransfer(
+      effectiveOwnerScopeKey,
+      progress?.transferId ?? activeTransferRef.current?.transferId,
+    );
   };
 
   const selected = bundle.selectedMode;
@@ -264,8 +340,11 @@ export function OverlapMatrixCard({
                         }
                         onClick={() => {
                           if (!isFiniteVal || !modeA || !modeB) return;
-                          eigensolveModuleStore.patchState({ comparePairIds: [modeA.id, modeB.id] });
-                          openOverlapComparisonPair(modeA, modeB, analysisContextStore);
+                          eigensolveModuleStore.setComparePairForOwner(effectiveOwnerScopeKey, [
+                            modeA.id,
+                            modeB.id,
+                          ]);
+                          openOverlapComparisonPair(modeA, modeB, analysisContext);
                         }}
                         style={{
                           height: 30,

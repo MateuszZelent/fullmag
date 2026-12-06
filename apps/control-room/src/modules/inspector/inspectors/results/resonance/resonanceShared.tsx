@@ -4,6 +4,7 @@ import { Activity, ExternalLink, Waves } from "lucide-react";
 import { useCallback, useContext } from "react";
 
 import {
+  buildActiveStudySourceId,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   type AnalysisFocus,
   type AnalysisSource,
@@ -249,11 +250,18 @@ export function OpenInAnalyzeSummaryCard({
   const handleOpen = useCallback(() => {
     if (!kernel) return;
     const existingSource = kernel.analysisContext?.get().activeSource;
+    const sessionId = kernel.api?.getActiveSessionId?.() ?? "current";
+    const runId = ref?.analysisRunId ?? "current";
     const source: AnalysisSource = existingSource ?? {
       kind: "active-study",
-      id: `active-study:${ref?.analysisRunId ?? "current"}`,
-      sessionId: "current",
-      runId: ref?.analysisRunId ?? "current",
+      id: buildActiveStudySourceId({
+        apiBaseUrl: kernel.api?.getBaseUrl?.() ?? null,
+        sessionId,
+        sessionScopeKey: kernel.api?.getSessionScopeKey?.() ?? null,
+        runId,
+      }),
+      sessionId,
+      runId,
       stageId: ref?.analysisStageId,
       status: "completed",
       label: selection.label || moduleLabel,

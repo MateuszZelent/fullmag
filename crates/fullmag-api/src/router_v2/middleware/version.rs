@@ -9,10 +9,21 @@ use std::sync::OnceLock;
 const CONTRACT_VERSION: &str = "1.0.0";
 const HEADER_NAME: &str = "x-api-contract-version";
 const INSTANCE_HEADER: &str = "x-fullmag-api-instance";
+const INSTANCE_ENV: &str = "FULLMAG_API_INSTANCE_ID";
+
+fn resolve_instance_id_from_env(raw: Option<&str>) -> String {
+    raw.and_then(|value| uuid::Uuid::parse_str(value.trim()).ok())
+        .filter(|parsed| !parsed.is_nil())
+        .map(|parsed| parsed.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
 
 pub(crate) fn instance_id() -> &'static str {
     static INSTANCE: OnceLock<String> = OnceLock::new();
-    INSTANCE.get_or_init(|| uuid::Uuid::new_v4().to_string())
+    INSTANCE.get_or_init(|| {
+        let configured = std::env::var(INSTANCE_ENV).ok();
+        resolve_instance_id_from_env(configured.as_deref())
+    })
 }
 
 fn matches_instance(headers: &axum::http::HeaderMap) -> bool {
@@ -155,5 +166,19 @@ mod tests {
             assert_eq!(response.headers()[HEADER_NAME], CONTRACT_VERSION);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn resolve_instance_id_accepts_valid_uuid_and_rejects_invalid_or_nil() {
+        let valid = "123e4567-e89b-42d3-a456-426614174000";
+        assert_eq!(resolve_instance_id_from_env(Some(&format!("  {valid}  "))), valid);
+        let uppercase = "123E4567-E89B-42D3-A456-426614174000";
+        assert_eq!(resolve_instance_id_from_env(Some(uppercase)), valid);
+        for bad in [None, Some(""), Some("   "), Some("not-a-uuid"), Some("00000000-0000-0000-0000-000000000000")] {
+            let resolved = resolve_instance_id_from_env(bad);
+            let parsed = uuid::Uuid::parse_str(&resolved).expect("fallback must be a valid UUID");
+            assert!(!parsed.is_nil());
+            assert_ne!(resolved, "not-a-uuid");
+        }
     }
 }

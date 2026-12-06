@@ -1296,6 +1296,12 @@ def _canonical_scene_stage(raw_stage: object) -> object:
     stage.pop("relax_algorithm", None)
     if had_algorithm:
         stage["algorithm"] = algorithm
+    if isinstance(stage.get("adaptive_timestep"), dict):
+        stage["adaptive_timestep"] = {
+            key: value
+            for key, value in stage["adaptive_timestep"].items()
+            if value is not None
+        }
     return stage
 
 
@@ -1351,6 +1357,16 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
     object_ids = material_metadata["object_ids"] if material_metadata is not None else {}
     magnetization_assets: list[dict[str, Any]] = []
     hidden_object_ids = set(builder.get("hidden_scene_object_ids") or [])
+    raw_object_notes = builder.get("scene_object_notes")
+    object_notes: dict[str, str] = (
+        {
+            str(obj_id): str(note)
+            for obj_id, note in raw_object_notes.items()
+            if isinstance(note, str) and note != ""
+        }
+        if isinstance(raw_object_notes, Mapping)
+        else {}
+    )
 
     for geometry in geometries:
         name = str(geometry.get("name", "object"))
@@ -1414,6 +1430,7 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
                 "allocated_region_ids": allocated_region_ids,
                 "material_parameter_fields": geometry.get("material_parameter_fields") or [],
                 "visualization_hint": geometry.get("visualization_hint") or {},
+                **({"notes": object_notes[object_id]} if object_id in object_notes else {}),
                 "visible": object_id not in hidden_object_ids,
                 "locked": False,
                 "tags": [f"role:{role}"] if is_auxiliary else [],
@@ -2052,6 +2069,20 @@ def build_builder_from_scene_document(
         "hidden_scene_object_ids": sorted(
             obj["id"] for obj in scene.get("objects") or [] if obj.get("visible") is False
         ),
+        "scene_object_notes": {
+            str(obj["id"]): str(obj["notes"])
+            for obj in sorted(
+                (
+                    entry
+                    for entry in (scene.get("objects") or [])
+                    if isinstance(entry, Mapping)
+                    and entry.get("id")
+                    and isinstance(entry.get("notes"), str)
+                    and entry.get("notes") != ""
+                ),
+                key=lambda entry: str(entry["id"]),
+            )
+        },
         "material_assets": material_assets_from_scene(scene) if materials else None,
         "couplings": scene.get("couplings") or [],
         "current_modules": [*antenna_modules, *transports],
@@ -2571,6 +2602,7 @@ def builder_overrides_from_scene_document(
         "initial_state": builder.get("initial_state"),
         "geometries": builder.get("geometries") or [],
         "hidden_scene_object_ids": builder["hidden_scene_object_ids"],
+        "scene_object_notes": dict(builder.get("scene_object_notes") or {}),
         "material_assets": builder.get("material_assets"),
         "couplings": builder.get("couplings") or [],
         "field_drives": builder.get("field_drives") or [],

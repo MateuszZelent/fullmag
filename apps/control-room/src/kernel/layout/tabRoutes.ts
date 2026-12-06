@@ -19,7 +19,7 @@ export type TabRoute =
   | { readonly kind: "home" }
   | { readonly kind: "analyze"; readonly id: string }
   | { readonly kind: "preview"; readonly id: string }
-  | { readonly kind: "session"; readonly slug: string; readonly port: number | null }
+  | { readonly kind: "session"; readonly slug: string; readonly port: number | null; readonly sessionId?: string | null }
   | { readonly kind: "instance"; readonly port: number }
   | { readonly kind: "default" };
 
@@ -68,6 +68,13 @@ export function parseTabRoute(pathname: string, search: string): TabRoute {
     const port = parsePort(new URLSearchParams(search).get("port"));
     return { kind: "session", slug: sessionSlug(name), port };
   }
+  const sessionQuery = new URLSearchParams(search).get("session")?.trim();
+  if (
+    sessionQuery &&
+    (segments.length === 0 || (segments.length === 1 && segments[0] === "workspace"))
+  ) {
+    return { kind: "session", slug: sessionSlug(sessionQuery), port: null };
+  }
   return { kind: "default" };
 }
 
@@ -114,7 +121,9 @@ export function tabRouteKey(route: TabRoute): string | null {
     case "instance":
       return `instance:${route.port}`;
     case "session":
-      return route.port === null ? "session" : `instance:${route.port}`;
+      return route.port === null
+        ? `session:${route.sessionId ?? route.slug}`
+        : `instance:${route.port}`;
     case "default":
       return null;
   }
@@ -130,6 +139,10 @@ export interface ActiveTabState {
   readonly activePort: number | null;
   readonly activeAnalyzeTabId?: string | null;
   readonly previewId?: string | null;
+  /** Explicitly active local session ID when multiple local sessions exist. */
+  readonly activeSessionId?: string | null;
+  /** Number of live (non-preview) sessions on this backend. */
+  readonly localSessionCount?: number;
   /** This instance's current session, or null when it has none. */
   readonly currentSessionName: string | null;
   /** Discovered instances by port, or null before discovery answered. */
@@ -148,8 +161,23 @@ export function activeTabRoute(state: ActiveTabState): Exclude<TabRoute, { kind:
   if (!state.homeOpen && state.activeAnalyzeTabId) {
     return { kind: "analyze", id: state.activeAnalyzeTabId };
   }
-  if (state.currentSessionName !== null && !state.homeOpen) {
-    return { kind: "session", slug: sessionSlug(state.currentSessionName), port: null };
+  if (!state.homeOpen) {
+    if (state.activeSessionId && (state.localSessionCount ?? 0) > 1) {
+      return {
+        kind: "session",
+        slug: state.activeSessionId,
+        port: null,
+        sessionId: state.activeSessionId,
+      };
+    }
+    if (state.currentSessionName !== null) {
+      return {
+        kind: "session",
+        slug: sessionSlug(state.currentSessionName),
+        port: null,
+        ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
+      };
+    }
   }
   return { kind: "home" };
 }
@@ -159,13 +187,22 @@ export type TabRouteAction =
   | { readonly kind: "home" }
   | { readonly kind: "analyze"; readonly id: string }
   | { readonly kind: "preview"; readonly id: string }
-  | { readonly kind: "session" }
+  | { readonly kind: "session"; readonly sessionId?: string }
   | { readonly kind: "instance"; readonly port: number }
   | { readonly kind: "none" };
+
+export interface LocalSessionSummaryLike {
+  readonly session_id: string;
+  readonly name: string;
+  readonly current?: boolean;
+  readonly status?: string;
+}
 
 export interface TabRouteContext {
   readonly analyzeTabIds?: ReadonlySet<string>;
   readonly previewIds?: ReadonlySet<string>;
+  /** All live sessions on this backend (for multi-session `/session/<id>` routing). */
+  readonly localSessions?: readonly LocalSessionSummaryLike[];
   /** This instance's current session, or null when it has none. */
   readonly currentSessionName: string | null;
   /** Discovered instances, or null while discovery has not answered. */
@@ -191,6 +228,21 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
       return { kind: "instance", port: route.port };
     case "session": {
       if (route.port !== null) return { kind: "instance", port: route.port };
+      if (context.localSessions) {
+        const liveSessions = context.localSessions.filter((entry) => entry.status !== "preview");
+        const byId = liveSessions.find(
+          (entry) =>
+            entry.session_id === route.slug ||
+            sessionSlug(entry.session_id) === route.slug,
+        );
+        if (byId) {
+          return { kind: "session", sessionId: byId.session_id };
+        }
+        const byName = liveSessions.find((entry) => sessionSlug(entry.name) === route.slug);
+        if (byName) {
+          return { kind: "session", sessionId: byName.session_id };
+        }
+      }
       if (
         context.currentSessionName !== null &&
         sessionSlug(context.currentSessionName) === route.slug
@@ -208,9 +260,100 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
 }
 
 /**
+ * Attaches the stable local `sessionId` to a parsed URL route so that
+ * `tabRouteKey` stays keyed solely by `session:${sessionId}` when the active
+ * local session is renamed in place (its old slug no longer appears in
+ * `liveSessions`, so `lastActiveSessionId` identifies the shown URL).
+ */
+export function bindShownTabRouteSessionId(
+  shown: TabRoute,
+  options: {
+    readonly currentHref: string;
+    readonly lastShownHref: string | null;
+    readonly lastActiveSessionId: string | null;
+    readonly liveSessions?: readonly LocalSessionSummaryLike[];
+  },
+): TabRoute {
+  if (shown.kind !== "session" || shown.port !== null || shown.sessionId) {
+    return shown;
+  }
+  if (options.lastActiveSessionId && options.lastShownHref === options.currentHref) {
+    return { ...shown, sessionId: options.lastActiveSessionId };
+  }
+  if (options.liveSessions) {
+    const matched = options.liveSessions.find(
+      (entry) =>
+        entry.status !== "preview" &&
+        (entry.session_id === shown.slug ||
+          sessionSlug(entry.session_id) === shown.slug ||
+          sessionSlug(entry.name) === shown.slug),
+    );
+    if (matched) {
+      return { ...shown, sessionId: matched.session_id };
+    }
+  }
+  return shown;
+}
+
+interface PendingTabSessionReplacement {
+  readonly fromSessionId: string | null;
+  readonly toSessionId: string;
+}
+
+let pendingTabSessionReplacement: PendingTabSessionReplacement | null = null;
+
+/**
+ * Records a one-shot in-place session replacement (`replace_current: true`)
+ * so `TabRouteSync` updates the address bar with `replaceState` instead of
+ * pushing the retired session's URL onto browser history.
+ */
+export function markPendingTabSessionReplacement(
+  fromSessionId: string | null,
+  toSessionId: string,
+): void {
+  const normalizedTo = toSessionId.trim();
+  if (!normalizedTo) {
+    pendingTabSessionReplacement = null;
+    return;
+  }
+  pendingTabSessionReplacement = {
+    fromSessionId: fromSessionId?.trim() || null,
+    toSessionId: normalizedTo,
+  };
+}
+
+/**
+ * Consumes a pending in-place session replacement when the transition from
+ * `fromSessionId` to `toSessionId` matches the recorded replacement.
+ */
+export function consumePendingTabSessionReplacement(
+  fromSessionId: string | null,
+  toSessionId: string,
+): boolean {
+  const pending = pendingTabSessionReplacement;
+  if (!pending) return false;
+  const normalizedTo = toSessionId.trim();
+  if (!normalizedTo || pending.toSessionId !== normalizedTo) return false;
+  const normalizedFrom = fromSessionId?.trim() || null;
+  if (
+    pending.fromSessionId !== null &&
+    normalizedFrom !== null &&
+    pending.fromSessionId !== normalizedFrom
+  ) {
+    return false;
+  }
+  pendingTabSessionReplacement = null;
+  return true;
+}
+
+export function clearPendingTabSessionReplacement(): void {
+  pendingTabSessionReplacement = null;
+}
+
+/**
  * Whether moving from the address in the bar to `next` adds a history entry.
- * Switching tabs does; resolving an alias, a session renamed in place, or
- * leaving a tab that was closed only corrects the address.
+ * Switching tabs does; resolving an alias, a session renamed or replaced in
+ * place, or leaving a tab that was closed only corrects the address.
  */
 export function tabRouteChangePushes(
   current: TabRoute,
@@ -218,7 +361,9 @@ export function tabRouteChangePushes(
   openPorts: readonly number[],
   closedPreview: string | null = null,
   closedAnalyzeTab: string | null = null,
+  replacedSession = false,
 ): boolean {
+  if (replacedSession) return false;
   if (current.kind === "preview" && current.id === closedPreview) return false;
   if (current.kind === "analyze" && current.id === closedAnalyzeTab) return false;
   const currentKey = tabRouteKey(current);

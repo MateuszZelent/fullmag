@@ -15,8 +15,8 @@ import {
 } from "lucide-react";
 
 import {
-  analysisContextStore,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
   type ActiveResultFieldPlane,
   type ActiveResultFieldRef,
   type AnalyzeModulePanelProps,
@@ -216,6 +216,7 @@ function LoopAndBranchesToolPanel(_props: AnalyzeModulePanelProps) {
 }
 
 function FieldStateToolPanel(_props: AnalyzeModulePanelProps) {
+  const analysisContext = useAnalysisContextStore();
   const viewStore = useActiveHysteresisViewStore();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const splitMode = useAnalysisContextSelector((s) => s.splitMode);
@@ -227,7 +228,7 @@ function FieldStateToolPanel(_props: AnalyzeModulePanelProps) {
     (patch: Partial<typeof settings>) => {
       viewStore.patch(patch);
       const nextSettings = viewStore.get();
-      analysisContextStore.patchSpatialVisualization({
+      analysisContext.patchSpatialVisualization({
         ...(patch.fieldPlane !== undefined ? { plane: patch.fieldPlane } : {}),
         ...(patch.sliceFraction !== undefined ? { sliceFraction: patch.sliceFraction } : {}),
         ...(patch.showArrows !== undefined ? { showArrows: patch.showArrows } : {}),
@@ -250,10 +251,11 @@ function FieldStateToolPanel(_props: AnalyzeModulePanelProps) {
         stageId: stageData.stageId,
         settings: nextSettings,
         revision: stageData.revision,
+        store: analysisContext,
         viewStore,
       });
     },
-    [activeSource, stageData, viewStore],
+    [activeSource, analysisContext, stageData, viewStore],
   );
 
   return (
@@ -280,8 +282,8 @@ function FieldStateToolPanel(_props: AnalyzeModulePanelProps) {
           ]}
           value={splitMode === "compare-ab" ? "split-2d" : splitMode}
           onValueChange={(next) => {
-            analysisContextStore.setViewSurface("charts");
-            analysisContextStore.setSplitMode(next);
+            analysisContext.setViewSurface("charts");
+            analysisContext.setSplitMode(next);
           }}
         />
       </div>
@@ -386,6 +388,7 @@ function FieldStateToolPanel(_props: AnalyzeModulePanelProps) {
 }
 
 function CompareRunsToolPanel(_props: AnalyzeModulePanelProps) {
+  const analysisContext = useAnalysisContextStore();
   const viewStore = useActiveHysteresisViewStore();
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources);
   const settings = useHysteresisViewSettings(viewStore);
@@ -449,7 +452,7 @@ function CompareRunsToolPanel(_props: AnalyzeModulePanelProps) {
                     aria-label={`Unpin ${row.label}`}
                     size="sm"
                     variant="ghost"
-                    onClick={() => analysisContextStore.unpinCompareSource(row.sourceId)}
+                    onClick={() => analysisContext.unpinCompareSource(row.sourceId)}
                   >
                     <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
                   </Button>

@@ -34,10 +34,19 @@ export class CommandRegistry {
   private bus: EventBus<KernelEventMap> | null = null;
   private diagnostics: CommandDiagnosticsController | null = null;
   private sessionScopeSource: CommandSessionScopeSource | null = null;
+  private workspaceAbortSignal: AbortSignal | undefined;
   private invocationSequence = 0;
 
   attachSessionScopeSource(source: CommandSessionScopeSource): void {
     this.sessionScopeSource = source;
+  }
+
+  attachWorkspaceAbortSignal(signal: AbortSignal | undefined): void {
+    this.workspaceAbortSignal = signal;
+  }
+
+  getWorkspaceAbortSignal(): AbortSignal | undefined {
+    return this.workspaceAbortSignal;
   }
 
   getSessionScopeKey(): string | null | undefined {
@@ -175,12 +184,14 @@ export class CommandRegistry {
       emitOutcome("missing", "admission", { message });
       return { status: "failed", message };
     }
-    const commandContext =
-      input === undefined
+    const resolvedSignal = context.signal ?? this.workspaceAbortSignal;
+    const commandContext: CommandContext =
+      input === undefined && resolvedSignal === context.signal
         ? context
         : {
             ...context,
-            input,
+            ...(input === undefined ? {} : { input }),
+            ...(resolvedSignal !== undefined ? { signal: resolvedSignal } : {}),
           };
     if (cmd.isEnabled && !cmd.isEnabled(commandContext)) {
       const disabledReason =

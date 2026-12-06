@@ -1848,7 +1848,8 @@ async function qualifyVisualizationMutationStability(page, inspector, fixture) {
         const patchResponse = patchGate
           ? page.waitForResponse(
               (response) => response.request().method() === "PATCH" &&
-                new URL(response.url()).pathname === "/v2/sessions/current/visualization/state",
+                normalizeInspectorFixtureSessionPath(new URL(response.url()).pathname) ===
+                  "/v2/sessions/current/visualization/state",
               { timeout: 10_000 },
             ).catch(() => null)
           : null;
@@ -3310,7 +3311,7 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
         response.status() === 404 &&
         new URL(response.url()).pathname.startsWith("/v2/")
       ) {
-        const path = new URL(response.url()).pathname;
+        const path = normalizeInspectorFixtureSessionPath(new URL(response.url()).pathname);
         const request = `${response.request().method()} ${path}`;
         if (
           response.request().method() === "GET" &&
@@ -3645,7 +3646,9 @@ async function qualifyModalDispersionAndPostprocessing(page, inspector, screensh
   fixture.modalDispersionOwnershipRegression = true;
   fixture.modalBranchPlotRealtime = { connectionCount: 0, socket: null };
   await page.routeWebSocket(
-    (url) => new URL(url).pathname === "/v2/sessions/current/events/ws",
+    (url) =>
+      normalizeInspectorFixtureSessionPath(new URL(url).pathname) ===
+      "/v2/sessions/current/events/ws",
     (websocket) => {
       assert(
         websocket.protocols().includes("fullmag.live.v1"),
@@ -3676,7 +3679,7 @@ async function qualifyModalDispersionAndPostprocessing(page, inspector, screensh
   sendInspectorRealtimeHello(fixture, 1);
 
   const runADispersionRequest = page.waitForRequest((request) =>
-    new URL(request.url()).pathname ===
+    normalizeInspectorFixtureSessionPath(new URL(request.url()).pathname) ===
       "/v2/sessions/current/analysis/frequency-domain/eigen/dispersion",
     { timeout: 60_000 },
   );
@@ -3925,7 +3928,7 @@ async function qualifyModalArtifactOwnershipRace(
   assertBranchCsvHasNoK(pendingCsv, "A delayed run A CSV must not enrich run B branch rows while pending.");
 
   const runAResponse = page.waitForResponse((response) =>
-    new URL(response.url()).pathname ===
+    normalizeInspectorFixtureSessionPath(new URL(response.url()).pathname) ===
       "/v2/sessions/current/analysis/frequency-domain/eigen/dispersion" &&
     response.status() === 200,
     { timeout: 60_000 },
@@ -3977,7 +3980,7 @@ async function qualifyMatchedRunBModalArtifact(
   const realtimeConnectionsBeforeReload =
     fixture.modalBranchPlotRealtime.connectionCount;
   const runBResponse = page.waitForResponse((response) =>
-    new URL(response.url()).pathname ===
+    normalizeInspectorFixtureSessionPath(new URL(response.url()).pathname) ===
       "/v2/sessions/current/analysis/frequency-domain/eigen/dispersion" &&
     response.status() === 200,
     { timeout: 60_000 },
@@ -4057,7 +4060,7 @@ async function qualifyMatchedRunBModalArtifact(
     );
     const matchedModeFieldMetadataResponse = observeInspectorResponse(
       page.waitForResponse((response) =>
-        new URL(response.url()).pathname ===
+        normalizeInspectorFixtureSessionPath(new URL(response.url()).pathname) ===
           "/v2/sessions/current/analysis/frequency-domain/eigen/mode-field/1/2/meta" &&
         response.status() === 200,
         { timeout: 60_000 },
@@ -4065,7 +4068,7 @@ async function qualifyMatchedRunBModalArtifact(
     );
     const matchedModeFieldVectorResponse = observeInspectorResponse(
       page.waitForResponse((response) =>
-        new URL(response.url()).pathname ===
+        normalizeInspectorFixtureSessionPath(new URL(response.url()).pathname) ===
           `/v2/sessions/current/data/fields/${encodeURIComponent(INSPECTOR_MODAL_FIELD_ID)}/samples/vector` &&
         response.status() === 200,
         { timeout: 60_000 },
@@ -4279,9 +4282,18 @@ function inspectorModeFieldVectorRequestCount(fixture) {
   return fixture.requests.filter((request) => request.includes(path)).length;
 }
 
+function normalizeInspectorFixtureSessionPath(pathname) {
+  return pathname.replace(
+    /^\/v2\/sessions\/inspector-routing-smoke(?=\/|$)/,
+    "/v2/sessions/current",
+  );
+}
+
 function inspectorModalFieldPath(urlValue) {
   try {
-    const path = new URL(urlValue, "http://fullmag.invalid").pathname;
+    const path = normalizeInspectorFixtureSessionPath(
+      new URL(urlValue, "http://fullmag.invalid").pathname,
+    );
     const modeFieldMatch = path.match(
       /^\/v2\/sessions\/current\/analysis\/frequency-domain\/eigen\/mode-field\/([^/]+)\/([^/]+)\/meta$/,
     );
@@ -5105,7 +5117,7 @@ async function installInspectorFixtureApi(page, fixture) {
   await page.route("**/v2/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
-    const path = url.pathname;
+    const path = normalizeInspectorFixtureSessionPath(url.pathname);
     // The mounted 2D stage also reads the geometry realization for its object
     // section list; this fixture has none, so it is unavailable like the samples.
     if (

@@ -1367,6 +1367,8 @@ fn openapi_json_on_large_stack() -> Value {
     add_platform_document_paths(&mut doc);
     add_session_collection_paths(&mut doc);
     add_session_scope_header_parameter(&mut doc);
+    add_explicit_session_id_paths(&mut doc);
+    add_bearer_security_scheme(&mut doc);
     let build_identity = fullmag_build_info::identity();
     doc["x-fullmag-build-identity"] = json!({
         "built_at_utc": build_identity.built_at_utc,
@@ -1391,6 +1393,66 @@ fn openapi_json_on_large_stack() -> Value {
         });
     normalize_operation_ids(&mut doc);
     doc
+}
+
+fn add_bearer_security_scheme(doc: &mut Value) {
+    if let Some(components) = doc.get_mut("components").and_then(Value::as_object_mut) {
+        let schemes = components
+            .entry("securitySchemes")
+            .or_insert_with(|| json!({}));
+        if let Some(schemes_obj) = schemes.as_object_mut() {
+            schemes_obj.insert(
+                "bearerAuth".to_string(),
+                json!({
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "Optional Bearer token required when FULLMAG_API_AUTH_TOKEN is configured"
+                }),
+            );
+        }
+    }
+    doc["security"] = json!([{}, {"bearerAuth": []}]);
+    if let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) {
+        for (path, path_item) in paths.iter_mut() {
+            if path == "/healthz" {
+                continue;
+            }
+            let Some(item_obj) = path_item.as_object_mut() else {
+                continue;
+            };
+            for method in ["get", "post", "put", "patch", "delete", "head"] {
+                let Some(operation) = item_obj.get_mut(method).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                let responses = operation
+                    .entry("responses")
+                    .or_insert_with(|| json!({}));
+                if let Some(responses_obj) = responses.as_object_mut() {
+                    responses_obj.entry("401".to_string()).or_insert_with(|| {
+                        json!({
+                            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+                            "headers": {
+                                "WWW-Authenticate": {
+                                    "description": "Authentication challenge scheme",
+                                    "schema": {
+                                        "type": "string",
+                                        "example": "Bearer"
+                                    }
+                                }
+                            },
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "#/components/schemas/ApiErrorResponse"
+                                    }
+                                }
+                            }
+                        })
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn add_platform_document_paths(doc: &mut Value) {
@@ -1560,6 +1622,80 @@ fn session_scope_header_applies(path: &str, method: &str) -> bool {
     // The metadata PATCH is an explicitly unsupported no-op and has no
     // current-session handler contract to protect.
     !(path == "/v2/sessions/current" && method == "patch")
+}
+
+fn add_explicit_session_id_paths(doc: &mut Value) {
+    let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else {
+        return;
+    };
+
+    let session_id_param = json!({
+        "name": "session_id",
+        "in": "path",
+        "required": true,
+        "description": "Live session identifier",
+        "schema": { "type": "string" }
+    });
+
+    let mut cloned_entries: Vec<(String, Value)> = Vec::new();
+    for (path, path_item) in paths.iter() {
+        let Some(rest) = path.strip_prefix("/v2/sessions/current") else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.starts_with('/') {
+            continue;
+        }
+        let explicit_path = format!("/v2/sessions/{{session_id}}{rest}");
+        let mut cloned_item = path_item.clone();
+        if let Some(item_obj) = cloned_item.as_object_mut() {
+            for method in ["get", "post", "put", "patch", "delete"] {
+                let Some(operation) = item_obj.get_mut(method).and_then(Value::as_object_mut)
+                else {
+                    continue;
+                };
+                let params = operation
+                    .entry("parameters".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(array) = params.as_array_mut() {
+                    let already_present = array.iter().any(|param| {
+                        param.get("name").and_then(Value::as_str) == Some("session_id")
+                            && param.get("in").and_then(Value::as_str) == Some("path")
+                    });
+                    if !already_present {
+                        array.insert(0, session_id_param.clone());
+                    }
+                }
+            }
+        }
+        cloned_entries.push((explicit_path, cloned_item));
+    }
+
+    for (explicit_path, cloned_item) in cloned_entries {
+        paths.insert(explicit_path, cloned_item);
+    }
+
+    // Ensure `DELETE /v2/sessions/{session_id}` is documented on the explicit session root.
+    let session_root = paths
+        .entry("/v2/sessions/{session_id}".to_string())
+        .or_insert_with(|| json!({}));
+    if let Some(item_obj) = session_root.as_object_mut() {
+        item_obj.insert(
+            "delete".to_string(),
+            json!({
+                "tags": ["sessions"],
+                "operationId": "sessions_delete_sessions_session_id",
+                "parameters": [
+                    session_id_param,
+                    { "$ref": "#/components/parameters/FullmagSessionScope" }
+                ],
+                "responses": {
+                    "204": { "description": "Live session closed and removed" },
+                    "404": { "description": "Live session not found" },
+                    "409": { "description": "Stale session scope or session replaced" }
+                }
+            }),
+        );
+    }
 }
 
 fn normalize_operation_ids(doc: &mut Value) {
@@ -2012,5 +2148,98 @@ mod tests {
             resource["properties"]["schema_version"]["example"],
             serde_json::json!("topological_charge.v2")
         );
+    }
+
+    #[test]
+    fn openapi_401_responses_include_error_schema_and_www_authenticate_header() {
+        let document = openapi_json();
+        let paths = document["paths"]
+            .as_object()
+            .expect("OpenAPI paths must be an object");
+        let mut checked = 0usize;
+        for (path, path_item) in paths {
+            if path == "/healthz" {
+                continue;
+            }
+            let Some(item_obj) = path_item.as_object() else {
+                continue;
+            };
+            for method in ["get", "post", "put", "patch", "delete", "head"] {
+                let Some(operation) = item_obj.get(method) else {
+                    continue;
+                };
+                let resp_401 = &operation["responses"]["401"];
+                assert_eq!(
+                    resp_401["content"]["application/json"]["schema"]["$ref"],
+                    "#/components/schemas/ApiErrorResponse",
+                    "{method} {path} 401 response must reference ApiErrorResponse"
+                );
+                assert!(
+                    resp_401["headers"]["WWW-Authenticate"].is_object(),
+                    "{method} {path} 401 response must declare WWW-Authenticate header"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "expected to verify >100 OpenAPI operations, checked {checked}");
+    }
+
+    #[test]
+    fn openapi_exposes_script_authoring_explicit_session_paths_and_401_responses() {
+        let document = openapi_json();
+        let paths = document["paths"]
+            .as_object()
+            .expect("OpenAPI paths must be an object");
+
+        // Verify GET /v2/platform/dsl-schema exposes 401 ApiErrorResponse + WWW-Authenticate.
+        let dsl_get = paths
+            .get("/v2/platform/dsl-schema")
+            .and_then(|item| item.get("get"))
+            .expect("GET /v2/platform/dsl-schema must exist in OpenAPI");
+        assert_eq!(
+            dsl_get["responses"]["401"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ApiErrorResponse"
+        );
+        assert!(dsl_get["responses"]["401"]["headers"]["WWW-Authenticate"].is_object());
+
+        for action in ["analyze", "apply", "bind", "patch", "restore", "save"] {
+            let current_path = format!("/v2/sessions/current/model/script/{action}");
+            let explicit_path = format!("/v2/sessions/{{session_id}}/model/script/{action}");
+
+            for (path, expect_session_id_param) in
+                [(&current_path, false), (&explicit_path, true)]
+            {
+                let post_op = paths
+                    .get(path)
+                    .and_then(|item| item.get("post"))
+                    .unwrap_or_else(|| panic!("POST {path} must exist in OpenAPI"));
+                let resp_401 = &post_op["responses"]["401"];
+                assert_eq!(
+                    resp_401["content"]["application/json"]["schema"]["$ref"],
+                    "#/components/schemas/ApiErrorResponse",
+                    "POST {path} 401 response must reference ApiErrorResponse"
+                );
+                assert!(
+                    resp_401["headers"]["WWW-Authenticate"].is_object(),
+                    "POST {path} 401 response must declare WWW-Authenticate header"
+                );
+                let params = post_op["parameters"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("POST {path} must declare parameters"));
+                assert!(
+                    params
+                        .iter()
+                        .any(|p| p["$ref"] == "#/components/parameters/FullmagSessionScope"),
+                    "POST {path} must declare FullmagSessionScope header parameter"
+                );
+                let has_session_id_param = params
+                    .iter()
+                    .any(|p| p["name"] == "session_id" && p["in"] == "path" && p["required"] == true);
+                assert_eq!(
+                    has_session_id_param, expect_session_id_param,
+                    "POST {path} session_id path parameter mismatch"
+                );
+            }
+        }
     }
 }

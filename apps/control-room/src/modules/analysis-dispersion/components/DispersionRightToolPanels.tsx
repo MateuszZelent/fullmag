@@ -4,8 +4,8 @@ import { useState, type JSX } from "react";
 import { Box, Camera, Compass, Download, Layers, Sliders } from "lucide-react";
 
 import {
-  analysisContextStore,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
   type ActiveResultFieldPlane,
   type AnalyzeModulePanelProps,
   type AnalyzeRightToolPanelDescriptor,
@@ -38,6 +38,7 @@ import {
 import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore";
 
 function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const uiRegime = useDispersionSelector((s) => s.uiRegime);
   const material = useDispersionSelector((s) => s.material);
   const showPssw = useDispersionSelector((s) => s.showPssw);
@@ -163,7 +164,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         <span>Show ANALYTIC MODEL surface</span>
         <Switch
           checked={analyticOverlayEnabled}
-          onCheckedChange={(checked) => analysisContextStore.setAnalyticOverlayEnabled(checked)}
+          onCheckedChange={(checked) => analysisContext.setAnalyticOverlayEnabled(checked)}
           aria-label="Toggle ANALYTIC MODEL overlay"
         />
       </label>
@@ -688,6 +689,7 @@ function IfcCausticsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const activeField = useAnalysisContextSelector((s) => s.activeResultFieldRef);
   const spatialViz = useAnalysisContextSelector((s) => s.spatialVisualization);
   const splitMode = useAnalysisContextSelector((s) => s.splitMode);
@@ -707,7 +709,7 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           { label: "A vs B", value: "compare-ab" },
         ]}
         value={splitMode}
-        onValueChange={(next) => analysisContextStore.setSplitMode(next)}
+        onValueChange={(next) => analysisContext.setSplitMode(next)}
       />
 
       {analyticOnlyNotice && (
@@ -738,7 +740,7 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ]}
             value={activeField.representation}
             onValueChange={(representation) =>
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, representation })
+              analysisContext.setActiveResultFieldRef({ ...activeField, representation })
             }
           />
           <SegmentedControl<ActiveResultFieldPlane>
@@ -750,8 +752,8 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ]}
             value={spatialViz.plane}
             onValueChange={(plane) => {
-              analysisContextStore.patchSpatialVisualization({ plane });
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, plane });
+              analysisContext.patchSpatialVisualization({ plane });
+              analysisContext.setActiveResultFieldRef({ ...activeField, plane });
             }}
           />
         </div>

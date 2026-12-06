@@ -46,7 +46,7 @@ import {
   formatRoiBoxSummary,
   formatScientificNumber,
   formatTimeNs,
-  postprocessWorkspaceController,
+  usePostprocessWorkspaceController,
   usePostprocessWorkspaceSelector,
   type PostprocessWorkspaceController,
 } from "../postprocessWorkspaceStore";
@@ -141,10 +141,11 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
  *   1-click `"Open in Dispersion"` / `"Open in FMR"`, and `"Copy Python (zarr/h5py)"`.
  */
 export function PipelineBuilderCard({
-  controller = postprocessWorkspaceController,
+  controller: explicitController,
   className,
 }: PipelineBuilderCardProps): JSX.Element {
   const kernel = useContext(KernelContext);
+  const controller = usePostprocessWorkspaceController(explicitController);
   const contextRoiBox = useAnalysisContextSelector((s) => s.focus?.roiBox ?? null);
   const inspectMeta = usePostprocessWorkspaceSelector((s) => s.inspectMeta, controller);
   const spec = usePostprocessWorkspaceSelector((s) => s.spec, controller);

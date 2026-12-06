@@ -116,6 +116,8 @@ impl Preview {
             name: self.name.clone(),
             status: "preview".into(),
             current: false,
+            session_epoch: None,
+            session_scope: None,
         }
     }
 }

@@ -107,7 +107,7 @@ pub(crate) async fn session_scope_middleware(req: Request, next: Next) -> Respon
     EXPECTED_SESSION_SCOPE.scope(expected, next.run(req)).await
 }
 
-fn decode_canonical_component(value: &str) -> Option<String> {
+pub(crate) fn decode_canonical_component(value: &str) -> Option<String> {
     if value.is_empty() {
         return None;
     }

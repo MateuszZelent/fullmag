@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
 
+import type { AnalysisContextStore } from "../analysis/analysisContextStore";
+import type { DerivedDatasetRegistry } from "../analysis/derivedDatasetRegistry";
 import type { ControlRoomApi } from "../api/ControlRoomApi";
 import type { RuntimeCommandPrecondition } from "../api/apiTypes";
 import type { LayoutController } from "../layout/LayoutController";
@@ -38,6 +40,8 @@ export interface CommandContext {
     | "workspace"
     | "test";
   api?: ControlRoomApi;
+  analysisContext?: AnalysisContextStore;
+  derivedDatasets?: DerivedDatasetRegistry;
   analysisFieldOverlay?: AnalysisFieldOverlayController;
   authoringHistory?: AuthoringHistoryController;
   pendingForms?: PendingFormRegistry;
@@ -58,6 +62,8 @@ export interface CommandContext {
   sessionScopeKey?: string | null;
   /** Recheck after await before applying a session-owned UI effect. */
   isCurrentSessionScope?: () => boolean;
+  /** Optional abort signal cancelled when the owning workspace unmounts or suspends. */
+  signal?: AbortSignal;
   selection?: SelectionController;
   sourceDetail?: string;
   /**

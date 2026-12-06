@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useState, type JSX } from "react";
+import { useCallback, useContext, useEffect, useState, useSyncExternalStore, type JSX } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalyzeModulePanelProps,
 } from "@/kernel/analysis";
 import type { VirtualAntennaPreset } from "@/shared/domain/analysis/spectroscopyFitting";
@@ -26,12 +27,27 @@ const PRESETS: readonly { id: VirtualAntennaPreset; label: string }[] = [
 ];
 
 export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const analysisContext = useAnalysisContextStore();
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
   const [, setRegistryRev] = useState(0);
 
-  useEffect(() => derivedDatasetRegistry.subscribe(() => setRegistryRev((n) => n + 1)), []);
+  useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
 
   const material = useResonanceSelector((s) => s.material);
   const antennaPreset = useResonanceSelector((s) => s.antennaPreset);
@@ -44,7 +60,7 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
   const bundle = resolveResonanceBundle({
     activeSource,
     activeDerivedDatasetId,
-    registry: derivedDatasetRegistry,
+    registry: derivedRegistry,
     material,
     analyticOverlayEnabled,
     antennaPreset,
@@ -53,6 +69,8 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
     fitModel,
     fitChannel,
     cursorWindowGHz,
+    api: kernelApi,
+    sessionScopeKey: activeSessionScopeKey,
   });
 
   return (
@@ -89,7 +107,7 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
         <span>ANALYTIC MODEL Kittel / Gilbert</span>
         <Switch
           checked={analyticOverlayEnabled}
-          onCheckedChange={(v) => analysisContextStore.setAnalyticOverlayEnabled(v)}
+          onCheckedChange={(v) => analysisContext.setAnalyticOverlayEnabled(v)}
           aria-label="Toggle ANALYTIC MODEL Kittel and Gilbert overlays"
         />
       </div>
@@ -120,7 +138,7 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
                 size="sm"
                 variant={active ? "primary" : "secondary"}
                 aria-pressed={active}
-                onClick={() => analysisContextStore.setActiveDerivedDatasetId(ds.id)}
+                onClick={() => analysisContext.setActiveDerivedDatasetId(ds.id)}
                 style={{ justifyContent: "space-between", width: "100%" }}
               >
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -164,7 +182,7 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
               variant="ghost"
               title={`${w.label ?? `Mode ${w.id}`} — ${formatResonanceNumber(w.frequencyGHz, 2, "GHz")} (η = ${formatResonanceNumber(w.eta, 2)})`}
               onClick={() => {
-                analysisContextStore.patchFocus({ frequencyHz: w.frequencyGHz * 1e9 });
+                analysisContext.patchFocus({ frequencyHz: w.frequencyGHz * 1e9 });
                 resonanceModuleStore.patchState({
                   cursorWindowGHz: [
                     Math.max(0.1, w.frequencyGHz - 3 * w.fwhmGHz),

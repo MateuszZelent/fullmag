@@ -165,11 +165,18 @@ where
     F: std::future::Future<Output = Result<LoadedStartupScene, ApiError>>,
 {
     validate_request(&request)?;
+    let registry_transition = state.session_registry_transition.lock().await;
     let transition = state.current_live_session_transition.lock().await;
 
     if let Some(existing) = state.current_live_state.read().await.as_ref().cloned() {
         let source = capture_source(&request.source)?;
         return replay_or_reject(&request, &source, &existing);
+    }
+    if let Some((_, existing_ctx)) = state.current_live_session_entry() {
+        if let Some(existing) = existing_ctx.current_live_state.read().await.as_ref().cloned() {
+            let source = capture_source(&request.source)?;
+            return replay_or_reject(&request, &source, &existing);
+        }
     }
 
     let loaded = load(Arc::clone(&state), request.clone()).await?;
@@ -191,13 +198,21 @@ where
     }
     let session_epoch = {
         let mut current = state.current_live_state.write().await;
-        let epoch = state
+        let epoch = state.allocate_live_session_epoch()?;
+        state.bound_session.closed_tx.send_replace(false);
+        state
             .current_live_session_epoch
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
+            .store(epoch, Ordering::Release);
         *current = Some(snapshot);
         epoch
     };
+    state.register_or_rekey_live_session(
+        None,
+        session_id.clone(),
+        state.bound_session.clone(),
+        true,
+    );
+    state.ensure_session_projector(session_id.clone(), state.bound_session.clone());
     let context = CurrentLiveRequestContext {
         session_id: session_id.clone(),
         run_id: Some(initial_run_id),
@@ -210,10 +225,12 @@ where
     // while the transition fence is available to other requests.
     if let Err(error) = publish_startup_placeholder(&state, &context).await {
         drop(transition);
+        drop(registry_transition);
         mark_startup_placeholder_failure(&state, &context, &request, &loaded, &error).await;
         return Err(error);
     }
     drop(transition);
+    drop(registry_transition);
 
     // Preparation is side-effect free with respect to accepted durable state:
     // it does not publish RunIntent, CAS, or the run catalog. Python/Gmsh may
@@ -3880,6 +3897,10 @@ mod tests {
                     device: "cpu".to_string(),
                     precision: "double".to_string(),
                     replace_current: true,
+                    replace_session_id: None,
+                    replace_session_epoch: None,
+                    replace_session_scope: None,
+                    create_new_slot: false,
                     output_storage: None,
                     gpu_selection: None,
                 }),
@@ -3924,5 +3945,112 @@ mod tests {
             .expect("replacement task must complete")
             .expect("replacement must be admitted");
         assert_eq!(replacement.0, axum::http::StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn docker_startup_registers_live_session_and_projector_for_v2_routes() {
+        use axum::{body::Body, http::{Request, StatusCode}, routing::post, Router};
+        use tower::ServiceExt;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut state = crate::router_v2::tests::test_app_state();
+        {
+            let config = Arc::get_mut(&mut state).unwrap();
+            config.current_workspace_root = workspace.path().to_path_buf();
+            config.force_session_projector_for_test = true;
+        }
+        let startup_req = request();
+        let loaded_fixture = loaded_scene_for_test(SceneDocument::default());
+        let expected_session_id = startup_session_id(&startup_req, &loaded_fixture.source);
+
+        let router = Router::new()
+            .route(
+                STARTUP_ENDPOINT,
+                post(|State(state): State<Arc<AppState>>, Json(req): Json<DockerStartupRequest>| async move {
+                    activate_current_live_startup_with_loader(state, req, |_, _| async move {
+                        Ok(loaded_scene_for_test(SceneDocument::default()))
+                    })
+                    .await
+                }),
+            )
+            .merge(crate::router_v2::build_v2_router());
+        let app = crate::router_v2::middleware::session_target::wrap_with_session_target(
+            router,
+            Arc::clone(&state),
+        );
+
+        // Invoke `/v1/internal/live/current/startup`. Even if preparation stops
+        // because no external runtime store is configured in this unit test,
+        // startup snapshot publication must atomically register the session and
+        // spawn its projector under `session_registry_transition`.
+        let _startup_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(STARTUP_ENDPOINT)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&startup_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // 1. GET /v2/sessions lists the started session as current.
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list_json: Value = serde_json::from_slice(&list_bytes).unwrap();
+        let sessions = list_json["sessions"].as_array().unwrap();
+        assert!(
+            sessions.iter().any(|entry| {
+                entry["session_id"].as_str() == Some(expected_session_id.as_str())
+                    && entry["current"].as_bool() == Some(true)
+            }),
+            "GET /v2/sessions must list Docker startup session {expected_session_id}: {sessions:?}"
+        );
+
+        // 2. GET /v2/sessions/{id}/status returns 200 (not 404!).
+        let status_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/sessions/{expected_session_id}/status"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = axum::body::to_bytes(status_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(
+            status_json["session"]["session_id"].as_str(),
+            Some(expected_session_id.as_str())
+        );
+
+        // 3. Projector is registered for `(session_id, bound_session.context_id)`.
+        {
+            let projectors = state.live_session_projectors.lock().unwrap();
+            let (registered_ctx_id, cancel_tx) = projectors
+                .get(&expected_session_id)
+                .expect("docker startup must register per-session projector");
+            assert_eq!(*registered_ctx_id, state.bound_session.context_id);
+            assert!(!*cancel_tx.borrow());
+        }
+
+        state.cancel_session_projector(&expected_session_id);
     }
 }

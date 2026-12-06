@@ -5,8 +5,12 @@ import type {
 } from "@/kernel/commands/commandTypes";
 import type { LayoutController } from "@/kernel/layout/LayoutController";
 
+import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+
 import {
   analysisContextStore,
+  buildActiveStudySourceId,
+  extractActiveStudySourceIdentity,
   type AnalysisContextStore,
 } from "./analysisContextStore";
 import type {
@@ -18,9 +22,10 @@ import type {
   OpenAnalyzeForSourceInput,
 } from "./analysisContextTypes";
 import {
-  analysisSourceAdapterRegistry,
+  getAnalysisSourceAdapterRegistryForApi,
   type AnalysisSourceAdapterRegistry,
 } from "./analysisSourceAdapters";
+import type { DerivedDatasetRegistry } from "./derivedDatasetRegistry";
 
 export const OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID = "analyze.openForSource";
 export const ANALYZE_VIEWPORT_MODULE_ID = "analysis-plots";
@@ -203,9 +208,13 @@ export interface OpenAnalyzeForSourceLayoutLike {
 }
 
 export interface OpenAnalyzeForSourceDeps {
+  readonly api?: ControlRoomApiTargetLike;
   readonly analysisContext?: AnalysisContextStore;
+  readonly derivedRegistry?: DerivedDatasetRegistry;
   readonly adapterRegistry?: AnalysisSourceAdapterRegistry;
   readonly layout?: OpenAnalyzeForSourceLayoutLike;
+  /** Optional guard evaluated directly before applying the resolved open target. */
+  readonly shouldApply?: () => boolean;
   readonly onOpened?: (result: {
     readonly source: AnalysisSource;
     readonly moduleId: AnalyzeModuleId;
@@ -215,7 +224,11 @@ export interface OpenAnalyzeForSourceDeps {
 export interface OpenAnalyzeForSourceOutcome {
   readonly source: AnalysisSource;
   readonly moduleId: AnalyzeModuleId;
+  /** True when the open was cancelled because owner/session/context changed before commit. */
+  readonly cancelled?: boolean;
 }
+
+const openSequenceByStore = new WeakMap<AnalysisContextStore, number>();
 
 function isValidAnalysisSource(value: unknown): value is AnalysisSource {
   if (!value || typeof value !== "object") return false;
@@ -243,12 +256,77 @@ function parseOpenAnalyzeInput(input: unknown): OpenAnalyzeForSourceInput | null
  * 3. Switches `layout.activeViewportMainModuleId` to `"analysis-plots"` WITHOUT mutating
  *    `Model Builder` tree, `Selection` drafts, or Live `viewportCompanion` split state.
  */
+function normalizeActiveStudySourceForApi(
+  source: AnalysisSource,
+  api?: ControlRoomApiTargetLike,
+): AnalysisSource {
+  if (!api || source.kind !== "active-study") {
+    return source;
+  }
+  const rawSession = source.sessionId.trim();
+  const apiSession = api.getActiveSessionId?.()?.trim() ?? "";
+  const effectiveSessionId =
+    rawSession.length > 0 && rawSession !== "current"
+      ? rawSession
+      : apiSession.length > 0
+        ? apiSession
+        : rawSession || "current";
+  const scopedId = buildActiveStudySourceId({
+    apiBaseUrl: api.getBaseUrl?.(),
+    sessionId: effectiveSessionId,
+    sessionScopeKey: api.getSessionScopeKey?.() ?? null,
+    runId: source.runId,
+  });
+  if (source.id === scopedId && source.sessionId === effectiveSessionId) {
+    return source;
+  }
+  return {
+    ...source,
+    id: scopedId,
+    sessionId: effectiveSessionId,
+  };
+}
+
 export async function openAnalyzeForSource(
   input: OpenAnalyzeForSourceInput,
   deps: OpenAnalyzeForSourceDeps = {},
 ): Promise<OpenAnalyzeForSourceOutcome> {
   const store = deps.analysisContext ?? analysisContextStore;
-  const adapters = deps.adapterRegistry ?? analysisSourceAdapterRegistry;
+  const capturedResetGeneration = store.getResetGeneration();
+  const capturedOpenSequence = (openSequenceByStore.get(store) ?? 0) + 1;
+  openSequenceByStore.set(store, capturedOpenSequence);
+  const capturedBaseUrl = deps.api?.getBaseUrl?.() ?? null;
+  const capturedSessionId = deps.api?.getActiveSessionId?.() ?? null;
+  const capturedSessionScopeKey = deps.api?.getSessionScopeKey?.() ?? null;
+  const normalizedSource = normalizeActiveStudySourceForApi(input.source, deps.api);
+  const embeddedActiveStudyScope =
+    normalizedSource.kind === "active-study"
+      ? extractActiveStudySourceIdentity(normalizedSource).sessionScopeKey
+      : null;
+
+  const isTargetStillCurrent = (): boolean => {
+    if (store.getResetGeneration() !== capturedResetGeneration) return false;
+    if (openSequenceByStore.get(store) !== capturedOpenSequence) return false;
+    if (deps.api) {
+      if ((deps.api.getBaseUrl?.() ?? null) !== capturedBaseUrl) return false;
+      if ((deps.api.getActiveSessionId?.() ?? null) !== capturedSessionId) return false;
+      const liveScopeKey = deps.api.getSessionScopeKey?.() ?? null;
+      if (liveScopeKey !== capturedSessionScopeKey) return false;
+      if (
+        embeddedActiveStudyScope &&
+        liveScopeKey &&
+        embeddedActiveStudyScope !== liveScopeKey
+      ) {
+        return false;
+      }
+    }
+    if (deps.shouldApply && !deps.shouldApply()) return false;
+    return true;
+  };
+
+  const adapters =
+    deps.adapterRegistry ??
+    getAnalysisSourceAdapterRegistryForApi(deps.api, undefined, deps.derivedRegistry);
 
   let moduleId: AnalyzeModuleId;
   if (input.moduleId) {
@@ -256,15 +334,23 @@ export async function openAnalyzeForSource(
   } else {
     let capabilities: AnalysisSourceCapabilities | null = null;
     try {
-      capabilities = await adapters.inspectCapabilities(input.source);
+      capabilities = await adapters.inspectCapabilities(normalizedSource);
     } catch {
       capabilities = null;
     }
-    moduleId = resolveDefaultModuleForSource(input.source, capabilities);
+    moduleId = resolveDefaultModuleForSource(normalizedSource, capabilities);
+  }
+
+  if (!isTargetStillCurrent()) {
+    return {
+      source: normalizedSource,
+      moduleId,
+      cancelled: true,
+    };
   }
 
   store.applyOpenTarget({
-    source: input.source,
+    source: normalizedSource,
     moduleId,
     ...(input.derivedDatasetId !== undefined
       ? { derivedDatasetId: input.derivedDatasetId }
@@ -287,7 +373,7 @@ export async function openAnalyzeForSource(
   }
 
   const outcome: OpenAnalyzeForSourceOutcome = {
-    source: input.source,
+    source: normalizedSource,
     moduleId,
   };
   deps.onOpened?.(outcome);
@@ -319,10 +405,28 @@ export function createOpenAnalyzeForSourceCommand(
         };
       }
       const layout = deps.layout ?? context.layout;
+      const api = deps.api ?? context.api;
+      const analysisContext = deps.analysisContext ?? context.analysisContext;
+      const derivedRegistry = deps.derivedRegistry ?? context.derivedDatasets;
       const outcome = await openAnalyzeForSource(parsed, {
         ...deps,
+        ...(analysisContext ? { analysisContext } : {}),
+        ...(derivedRegistry ? { derivedRegistry } : {}),
+        ...(api ? { api } : {}),
         ...(layout ? { layout } : {}),
+        shouldApply: () => {
+          if (context.signal?.aborted) return false;
+          if (deps.shouldApply && !deps.shouldApply()) return false;
+          return true;
+        },
       });
+      if (outcome.cancelled) {
+        return {
+          status: "cancelled",
+          commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+          message: "Cancelled opening Analyze Studio because the active session changed.",
+        };
+      }
       return {
         status: "completed",
         commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,

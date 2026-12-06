@@ -37,8 +37,10 @@ export const timeTablesAnalysisPlugin: AnalyzeModulePlugin = {
       group: "analysis",
       category: "Analysis",
       scope: "global",
-      run: async () => {
-        const viewStore = getTimeTablesViewStore(analysisContextStore);
+      run: async (context) => {
+        const viewStore = getTimeTablesViewStore(
+          context.analysisContext ?? analysisContextStore,
+        );
         const table = viewStore.getSnapshot().activeTable;
         if (table) {
           const next = resolvePresetColumns(table, "m_t");
@@ -57,8 +59,10 @@ export const timeTablesAnalysisPlugin: AnalyzeModulePlugin = {
       group: "analysis",
       category: "Analysis",
       scope: "global",
-      run: async () => {
-        const viewStore = getTimeTablesViewStore(analysisContextStore);
+      run: async (context) => {
+        const viewStore = getTimeTablesViewStore(
+          context.analysisContext ?? analysisContextStore,
+        );
         const table = viewStore.getSnapshot().activeTable;
         if (table) {
           const next = resolvePresetColumns(table, "energies");

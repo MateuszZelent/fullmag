@@ -15,15 +15,17 @@ import {
   existsSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   unlinkSync,
   watch,
   writeFileSync,
 } from "node:fs";
-import { createServer, request } from "node:http";
+import http, { createServer } from "node:http";
+import https from "node:https";
 import { resolve, dirname, extname, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveDevServerPublicOrigin } from "./scripts/dev-server-public-origin.mjs";
 
 import {
@@ -33,7 +35,8 @@ import {
 import { bundleDocumentation, DEFAULT_ONLINE_DOCS_URL } from "./scripts/bundle-docs.mjs";
 import { createDevSourceMirror } from "./scripts/dev-source-mirror.mjs";
 
-const appDir = dirname(fileURLToPath(import.meta.url));
+const currentFilePath = fileURLToPath(import.meta.url);
+const appDir = dirname(currentFilePath);
 const repoRoot = resolve(appDir, "../..");
 const args = process.argv.slice(2);
 
@@ -58,10 +61,22 @@ const staticRoot =
     : process.env.FULLMAG_STATIC_WEB_ROOT;
 const devDistDir = `.next-control-room-${port}`;
 
-if (staticRoot) {
-  startStaticServer(staticRoot);
-} else {
-  void startDevServer();
+function isCliEntrypoint() {
+  const invoked = process.argv[1];
+  if (!invoked) return false;
+  try {
+    return realpathSync(resolve(invoked)) === realpathSync(currentFilePath);
+  } catch {
+    return pathToFileURL(resolve(invoked)).href === import.meta.url;
+  }
+}
+
+if (isCliEntrypoint()) {
+  if (staticRoot) {
+    startStaticServer(staticRoot);
+  } else {
+    void startDevServer();
+  }
 }
 
 async function startDevServer() {
@@ -386,11 +401,18 @@ function startStaticServer(root) {
     `[control-room static-server] serving ${resolvedRoot} on :${port}\n`,
   );
   const server = createServer((req, res) => {
-    const requestUrl = new URL(
-      req.url ?? "/",
-      `http://${req.headers.host ?? "localhost"}`,
-    );
-    if (requestUrl.pathname.startsWith("/v2/")) {
+    let requestUrl;
+    try {
+      requestUrl = new URL(
+        req.url ?? "/",
+        `http://${req.headers.host ?? "localhost"}`,
+      );
+    } catch {
+      res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Bad request");
+      return;
+    }
+    if ((req.url ?? "").startsWith("/v2/") || requestUrl.pathname.startsWith("/v2/")) {
       proxyApiRequest(req, res, requestUrl);
       return;
     }
@@ -400,20 +422,178 @@ function startStaticServer(root) {
     }
     serveStaticFile(resolvedRoot, requestUrl.pathname, res);
   });
-  server.on("upgrade", proxyWebSocketUpgrade);
+  server.on("upgrade", (req, clientSocket, head) => {
+    proxyWebSocketUpgrade(req, clientSocket, head);
+  });
   server.listen(Number(port), hostname);
   process.on("SIGINT", () => server.close(() => process.exit(130)));
   process.on("SIGTERM", () => server.close(() => process.exit(143)));
 }
 
-function proxyWebSocketUpgrade(req, clientSocket, head) {
-  const target = new URL(req.url ?? "/", apiTarget);
-  const proxyRequest = request(target, {
-    headers: { ...req.headers, host: target.host },
+function writeUpgradeErrorResponse(socket, statusCode, statusMessage, body) {
+  if (!socket || socket.destroyed || !socket.writable) {
+    socket?.destroy();
+    return;
+  }
+  const payload = Buffer.from(body, "utf8");
+  try {
+    socket.end(
+      `HTTP/1.1 ${statusCode} ${statusMessage}\r\n` +
+        "Content-Type: text/plain; charset=utf-8\r\n" +
+        `Content-Length: ${payload.length}\r\n` +
+        "Connection: close\r\n" +
+        "\r\n" +
+        body,
+    );
+  } catch {
+    socket.destroy();
+  }
+}
+
+function hasControlCharacters(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveProxyTargetUrl(rawPath, targetBase = apiTarget) {
+  const baseUrl = new URL(targetBase);
+  if (baseUrl.protocol !== "http:" && baseUrl.protocol !== "https:") {
+    throw new Error(`Unsupported proxy target protocol: ${baseUrl.protocol}`);
+  }
+  const requestTarget = rawPath ?? "/";
+  if (typeof requestTarget !== "string" || hasControlCharacters(requestTarget)) {
+    throw new Error("Proxy request target contains invalid control characters.");
+  }
+  if (!requestTarget.startsWith("/") || requestTarget.startsWith("//")) {
+    throw new Error("Proxy request target must be a relative path starting with '/'.");
+  }
+  const queryIndex = requestTarget.indexOf("?");
+  const rawPathname = queryIndex >= 0 ? requestTarget.slice(0, queryIndex) : requestTarget;
+  const rawSearch = queryIndex >= 0 ? requestTarget.slice(queryIndex) : "";
+  if (rawPathname.includes("\\") || rawPathname.includes("#") || rawSearch.includes("#")) {
+    throw new Error("Proxy request target contains disallowed characters.");
+  }
+
+  for (const segment of rawPathname.split("/")) {
+    if (segment === "..") {
+      throw new Error("Proxy request target must not contain path traversal segments.");
+    }
+    let decodedSegment;
+    try {
+      decodedSegment = decodeURIComponent(segment);
+    } catch {
+      throw new Error("Proxy request target contains malformed percent-encoding.");
+    }
+    if (
+      decodedSegment === ".." ||
+      decodedSegment.split("/").includes("..") ||
+      decodedSegment.includes("\\") ||
+      hasControlCharacters(decodedSegment)
+    ) {
+      throw new Error("Proxy request target must not contain encoded traversal segments.");
+    }
+  }
+
+  const parsedRequest = new URL(requestTarget, "http://proxy.invalid");
+  if (parsedRequest.origin !== "http://proxy.invalid") {
+    throw new Error("Proxy request target must remain relative to the configured API origin.");
+  }
+
+  const normalizedBasePath = baseUrl.pathname.replace(/\/+$/, "");
+  const targetUrl = new URL(baseUrl.origin);
+  targetUrl.pathname = `${normalizedBasePath}${parsedRequest.pathname}`;
+  targetUrl.search = parsedRequest.search;
+
+  if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+    throw new Error(`Unsupported proxy target protocol: ${targetUrl.protocol}`);
+  }
+  if (targetUrl.origin !== baseUrl.origin) {
+    throw new Error("Proxy request target must match configured API target origin.");
+  }
+  if (
+    normalizedBasePath &&
+    targetUrl.pathname !== normalizedBasePath &&
+    !targetUrl.pathname.startsWith(`${normalizedBasePath}/`)
+  ) {
+    throw new Error("Proxy request target escaped configured API path prefix.");
+  }
+  return targetUrl;
+}
+
+export function proxyWebSocketUpgrade(
+  req,
+  clientSocket,
+  head = Buffer.alloc(0),
+  options = {},
+) {
+  const targetBase = options?.targetBase ?? apiTarget;
+  let targetUrl;
+  try {
+    targetUrl = resolveProxyTargetUrl(req.url ?? "/", targetBase);
+  } catch (error) {
+    writeUpgradeErrorResponse(
+      clientSocket,
+      502,
+      "Bad Gateway",
+      `WebSocket proxy failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return;
+  }
+
+  const requestFn = targetUrl.protocol === "https:" ? https.request : http.request;
+  const requestOptions = {
+    headers: { ...req.headers, host: targetUrl.host },
     method: req.method ?? "GET",
+    // Preserve Node's default TLS verification (`rejectUnauthorized: true`).
+    // Callers (e.g. tests with ephemeral certs) may supply a trusted `ca`
+    // without ever disabling certificate verification.
+    ...(targetUrl.protocol === "https:" && options?.ca ? { ca: options.ca } : {}),
+  };
+
+  let headersSent = false;
+  let upstreamReq;
+  try {
+    upstreamReq = requestFn(targetUrl, requestOptions);
+  } catch (error) {
+    writeUpgradeErrorResponse(
+      clientSocket,
+      502,
+      "Bad Gateway",
+      `WebSocket proxy failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return;
+  }
+
+  upstreamReq.on("error", (error) => {
+    if (!headersSent) {
+      headersSent = true;
+      writeUpgradeErrorResponse(
+        clientSocket,
+        502,
+        "Bad Gateway",
+        `WebSocket proxy failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return;
+    }
+    clientSocket.destroy();
   });
 
-  proxyRequest.on("upgrade", (response, proxySocket, proxyHead) => {
+  clientSocket.on("error", () => {
+    upstreamReq.destroy();
+  });
+  clientSocket.on("close", () => {
+    if (!headersSent) {
+      upstreamReq.destroy();
+    }
+  });
+
+  upstreamReq.on("upgrade", (response, proxySocket, proxyHead) => {
+    headersSent = true;
     writeRawResponseHead(clientSocket, response);
     if (head.length > 0) proxySocket.write(head);
     if (proxyHead.length > 0) clientSocket.write(proxyHead);
@@ -422,12 +602,29 @@ function proxyWebSocketUpgrade(req, clientSocket, head) {
     proxySocket.pipe(clientSocket);
     clientSocket.pipe(proxySocket);
   });
-  proxyRequest.on("response", (response) => {
+  upstreamReq.on("response", (response) => {
+    headersSent = true;
     writeRawResponseHead(clientSocket, response);
+    response.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => response.destroy());
     response.pipe(clientSocket);
   });
-  proxyRequest.on("error", () => clientSocket.destroy());
-  proxyRequest.end();
+
+  try {
+    upstreamReq.end();
+  } catch (error) {
+    if (!headersSent) {
+      headersSent = true;
+      writeUpgradeErrorResponse(
+        clientSocket,
+        502,
+        "Bad Gateway",
+        `WebSocket proxy failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return;
+    }
+    clientSocket.destroy();
+  }
 }
 
 function writeRawResponseHead(socket, response) {
@@ -443,35 +640,112 @@ function writeRawResponseHead(socket, response) {
   socket.write("\r\n");
 }
 
-function proxyApiRequest(req, res, requestUrl) {
-  const target = new URL(requestUrl.pathname + requestUrl.search, apiTarget);
-  const init = {
-    headers: proxyHeaders(req.headers),
-    method: req.method,
-  };
-  if (req.method !== "GET" && req.method !== "HEAD") {
-    init.body = req;
-    init.duplex = "half";
+function filterProxyResponseHeaders(headers) {
+  const forwarded = {};
+  for (const [key, value] of Object.entries(headers)) {
+    const lowerKey = key.toLowerCase();
+    if (
+      value === undefined ||
+      lowerKey === "connection" ||
+      lowerKey === "keep-alive" ||
+      lowerKey === "transfer-encoding" ||
+      lowerKey === "upgrade"
+    ) {
+      continue;
+    }
+    forwarded[key] = value;
   }
-  const proxy = fetch(target, init);
-  proxy
-    .then(async (response) => {
-      res.writeHead(response.status, Object.fromEntries(response.headers));
-      if (!response.body) {
-        res.end();
-        return;
-      }
-      for await (const chunk of response.body) {
-        res.write(chunk);
-      }
-      res.end();
-    })
-    .catch((error) => {
+  return forwarded;
+}
+
+export function proxyApiRequest(req, res, requestUrl, options = {}) {
+  const targetBase = options?.targetBase ?? apiTarget;
+  const rawTarget =
+    typeof req.url === "string" && req.url.length > 0
+      ? req.url
+      : requestUrl
+        ? requestUrl.pathname + requestUrl.search
+        : "/";
+  let target;
+  try {
+    target = resolveProxyTargetUrl(rawTarget, targetBase);
+  } catch (error) {
+    res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
+    res.end(
+      `API proxy failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return;
+  }
+
+  const requestFn = target.protocol === "https:" ? https.request : http.request;
+  const method = (req.method ?? "GET").toUpperCase();
+  const requestOptions = {
+    headers: { ...proxyHeaders(req.headers), host: target.host },
+    method,
+    // Preserve Node's default TLS verification (`rejectUnauthorized: true`).
+    // Callers (e.g. tests with ephemeral certs) may supply a trusted `ca`
+    // without ever disabling certificate verification.
+    ...(target.protocol === "https:" && options?.ca ? { ca: options.ca } : {}),
+  };
+
+  let upstreamReq;
+  try {
+    upstreamReq = requestFn(target, requestOptions);
+  } catch (error) {
+    if (!res.headersSent) {
+      res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
+    }
+    res.end(
+      `API proxy failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return;
+  }
+
+  upstreamReq.on("error", (error) => {
+    if (!res.headersSent) {
       res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
       res.end(
         `API proxy failed: ${error instanceof Error ? error.message : String(error)}`,
       );
-    });
+      return;
+    }
+    res.destroy();
+  });
+
+  upstreamReq.on("response", (upstreamRes) => {
+    const statusCode = upstreamRes.statusCode ?? 502;
+    const responseHeaders = filterProxyResponseHeaders(upstreamRes.headers);
+    if (statusCode === 204 || statusCode === 304 || (statusCode >= 100 && statusCode < 200)) {
+      delete responseHeaders["content-length"];
+      res.writeHead(statusCode, upstreamRes.statusMessage, responseHeaders);
+      upstreamRes.resume();
+      res.end();
+      return;
+    }
+    res.writeHead(statusCode, upstreamRes.statusMessage, responseHeaders);
+    upstreamRes.on("error", () => res.destroy());
+    if (method === "HEAD") {
+      upstreamRes.resume();
+      res.end();
+      return;
+    }
+    upstreamRes.pipe(res);
+  });
+
+  req.on("error", () => {
+    upstreamReq.destroy();
+  });
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      upstreamReq.destroy();
+    }
+  });
+
+  if (method === "GET" || method === "HEAD") {
+    upstreamReq.end();
+  } else {
+    req.pipe(upstreamReq);
+  }
 }
 
 function serveStaticFile(root, pathname, res) {

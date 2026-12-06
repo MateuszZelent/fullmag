@@ -105,12 +105,13 @@ export function usePlatformCapabilitiesResource({
   enabled = true,
 }: RuntimeExplorerResourceOptions = {}) {
   const { api } = useKernel();
+  const hasEndpoint = typeof api?.platform?.capabilities === "function";
   const load = useCallback(
     ({ signal }: { signal: AbortSignal }) => api.platform.capabilities({ signal }),
     [api],
   );
   return useResource<PlatformCapabilitiesResource>({
-    enabled,
+    enabled: enabled && hasEndpoint,
     load,
     resolveRevision: () => null,
     resourceKey: PLATFORM_CAPABILITIES_PATH,

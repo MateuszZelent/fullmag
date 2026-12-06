@@ -1,13 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type JSX } from "react";
 import { Activity } from "lucide-react";
+
+import { KernelContext } from "@/kernel/KernelContext";
 
 import {
   analysisContextStore,
-  derivedDatasetRegistry,
   mapProductKindToDatasetKind,
   useAnalysisContextSelector,
+  useDerivedDatasetRegistry,
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
@@ -28,16 +30,30 @@ import {
 import { resonanceModuleStore, useResonanceSelector } from "./resonanceStore";
 
 function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
   const [registryRev, setRegistryRev] = useState(0);
   const [nativeEigenModes, setNativeEigenModes] = useState<{
     readonly sourceId: string | null;
     readonly modes: readonly AntennaCouplingModeInput[];
   }>({ sourceId: null, modes: [] });
 
-  useEffect(() => derivedDatasetRegistry.subscribe(() => setRegistryRev((n) => n + 1)), []);
+  useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
 
   const prevSourceIdRef = useRef<string | null>(activeSource?.id ?? null);
   useEffect(() => {
@@ -68,7 +84,8 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
     const controller = new AbortController();
     let alive = true;
 
-    void fetchRunScopedDatasets(runId, query, { sessionless: true }, { signal: controller.signal })
+    const clientTarget = { ...(kernelApi ? { api: kernelApi } : {}), sessionless: true };
+    void fetchRunScopedDatasets(runId, query, clientTarget, { signal: controller.signal })
       .then(async (catalog) => {
         if (!alive || controller.signal.aborted) return;
         const eigenDs = (catalog?.items ?? []).find(
@@ -84,7 +101,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
           runId,
           eigenDs.dataset_id,
           { ...query, limit: 200 },
-          { sessionless: true },
+          clientTarget,
           { signal: controller.signal },
         );
         if (!alive || controller.signal.aborted) return;
@@ -100,7 +117,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
       alive = false;
       controller.abort();
     };
-  }, [activeSource]);
+  }, [activeSource, kernelApi]);
 
   const material = useResonanceSelector((s) => s.material);
   const antennaPreset = useResonanceSelector((s) => s.antennaPreset);
@@ -121,7 +138,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
       return resolveResonanceBundle({
         activeSource,
         activeDerivedDatasetId,
-        registry: derivedDatasetRegistry,
+        registry: derivedRegistry,
         material,
         analyticOverlayEnabled,
         antennaPreset,
@@ -130,18 +147,23 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         fitModel,
         fitChannel,
         cursorWindowGHz,
+        api: kernelApi,
+        sessionScopeKey: activeSessionScopeKey,
         ...(scopedNativeModes ? { simulatedModes: scopedNativeModes } : {}),
       });
     },
     [
       activeDerivedDatasetId,
+      activeSessionScopeKey,
       activeSource,
       analyticOverlayEnabled,
       antennaConfig,
       antennaPreset,
       cursorWindowGHz,
+      derivedRegistry,
       fitChannel,
       fitModel,
+      kernelApi,
       material,
       registryRev,
       scopedNativeModes,
@@ -209,9 +231,10 @@ export const resonanceAnalysisPlugin: AnalyzeModulePlugin = {
       group: "analysis.resonance",
       category: "Analyze",
       scope: "workspace",
-      run: () => {
-        const next = !analysisContextStore.get().analyticOverlayEnabled;
-        analysisContextStore.setAnalyticOverlayEnabled(next);
+      run: (context) => {
+        const store = context.analysisContext ?? analysisContextStore;
+        const next = !store.get().analyticOverlayEnabled;
+        store.setAnalyticOverlayEnabled(next);
         return { status: "completed" };
       },
     },

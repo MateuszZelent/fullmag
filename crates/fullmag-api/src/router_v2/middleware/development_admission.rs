@@ -50,9 +50,16 @@ pub(crate) async fn bounded_storage_observation<T: Send + 'static>(
 }
 
 #[derive(Debug)]
+struct PendingRetirementFence {
+    operation_id: String,
+    in_flight: bool,
+}
+
+#[derive(Debug)]
 struct AdmissionState {
     closed: AtomicBool,
     mutations: Arc<RwLock<()>>,
+    pending_retirement_fence: std::sync::Mutex<Option<PendingRetirementFence>>,
     runtime_failure_fence_path: OnceLock<Result<Option<PathBuf>, ()>>,
     fence_observation: Arc<Semaphore>,
     runtime_failure_fenced: AtomicBool,
@@ -64,6 +71,7 @@ impl Default for AdmissionState {
         Self {
             closed: AtomicBool::new(false),
             mutations: Arc::new(RwLock::new(())),
+            pending_retirement_fence: std::sync::Mutex::new(None),
             runtime_failure_fence_path: OnceLock::new(),
             fence_observation: Arc::new(Semaphore::new(1)),
             runtime_failure_fenced: AtomicBool::new(false),
@@ -285,10 +293,92 @@ impl DevelopmentAdmission {
             admission: self.clone(),
             exclusive: None,
             keep_closed: false,
+            owns_pending_in_flight: false,
         };
         freeze.exclusive = Some(self.0.mutations.clone().write_owned().await);
         // The supervisor may publish the marker while this handoff is waiting
         // for existing permits to drain. Do not proceed with ownership work.
+        self.require_runtime_fence_observed().await?;
+        if self.0.runtime_failure_fenced.load(Ordering::Acquire) {
+            return Err(ApiError::with_status_and_code(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "runtime_unavailable",
+                "Development handoff is unavailable while runtime execution cannot be confirmed; API diagnostics remain available.",
+            ));
+        }
+        Ok(freeze)
+    }
+
+    /// Restore a durably committed pending-retirement fence during API startup
+    /// (BEFORE workspace restore or HTTP listener bind). Normal HTTP mutations
+    /// and retirement calls with any other `operation_id` remain rejected with
+    /// `409 development_restart_in_progress` until a retry carrying the exact
+    /// committed `operation_id` completes GPU release + workspace clear.
+    pub(crate) fn arm_pending_retirement_on_startup(&self, operation_id: &str) {
+        let mut guard = self
+            .0
+            .pending_retirement_fence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(PendingRetirementFence {
+            operation_id: operation_id.to_string(),
+            in_flight: false,
+        });
+        self.0.closed.store(true, Ordering::Release);
+    }
+
+    /// Close admission for a managed live retirement `operation_id`, or resume
+    /// exclusivity when admission is already fenced specifically for a committed
+    /// but not-yet-finished retirement carrying the EXACT same `operation_id`.
+    /// Normal HTTP mutations and any different `operation_id` remain rejected
+    /// with `409 development_restart_in_progress` until this operation completes.
+    pub(crate) async fn begin_freeze_for_retirement(
+        &self,
+        operation_id: &str,
+    ) -> Result<DevelopmentFreeze, ApiError> {
+        self.require_runtime_fence_observed().await?;
+        if self.0.runtime_failure_fenced.load(Ordering::Acquire) {
+            return Err(ApiError::with_status_and_code(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "runtime_unavailable",
+                "Development handoff is unavailable while runtime execution cannot be confirmed; API diagnostics remain available.",
+            ));
+        }
+        let (keep_closed, owns_pending_in_flight) = {
+            let mut fence_guard = self
+                .0
+                .pending_retirement_fence
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match self
+                .0
+                .closed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => (false, false),
+                Err(_) => match fence_guard.as_mut() {
+                    Some(pending)
+                        if pending.operation_id == operation_id && !pending.in_flight =>
+                    {
+                        pending.in_flight = true;
+                        (true, true)
+                    }
+                    _ => {
+                        return Err(ApiError::conflict_with_code(
+                            "development_restart_in_progress",
+                            "another development handoff already owns mutation admission",
+                        ));
+                    }
+                },
+            }
+        };
+        let mut freeze = DevelopmentFreeze {
+            admission: self.clone(),
+            exclusive: None,
+            keep_closed,
+            owns_pending_in_flight,
+        };
+        freeze.exclusive = Some(self.0.mutations.clone().write_owned().await);
         self.require_runtime_fence_observed().await?;
         if self.0.runtime_failure_fenced.load(Ordering::Acquire) {
             return Err(ApiError::with_status_and_code(
@@ -380,6 +470,7 @@ pub(crate) struct DevelopmentFreeze {
     admission: DevelopmentAdmission,
     exclusive: Option<OwnedRwLockWriteGuard<()>>,
     keep_closed: bool,
+    owns_pending_in_flight: bool,
 }
 
 impl DevelopmentFreeze {
@@ -389,10 +480,39 @@ impl DevelopmentFreeze {
         self.keep_closed = true;
     }
 
+    /// Record that a managed retirement for `operation_id` has durably committed
+    /// its decision: keep HTTP mutations fenced even across errors or dropped
+    /// requests while permitting retries of the EXACT SAME `operation_id` to
+    /// resume and finish GPU release + workspace clear.
+    pub(crate) fn arm_pending_retirement(&mut self, operation_id: &str) {
+        let mut guard = self
+            .admission
+            .0
+            .pending_retirement_fence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(PendingRetirementFence {
+            operation_id: operation_id.to_string(),
+            in_flight: true,
+        });
+        self.keep_closed = true;
+        self.owns_pending_in_flight = true;
+    }
+
     /// Permit the acquisition guard to reopen admission after durable
     /// completion has been confirmed. The guard's drop releases exclusivity
     /// before clearing the closed flag.
     pub(crate) fn reopen_on_confirmed_completion(&mut self) {
+        if self.owns_pending_in_flight {
+            let mut guard = self
+                .admission
+                .0
+                .pending_retirement_fence
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = None;
+            self.owns_pending_in_flight = false;
+        }
         self.keep_closed = false;
     }
 
@@ -405,8 +525,22 @@ impl DevelopmentFreeze {
 
 impl Drop for DevelopmentFreeze {
     fn drop(&mut self) {
-        // Release the exclusive lock before allowing a new owner to enter.
+        // Release the exclusive lock before allowing a new owner or same-op retry to enter.
         self.exclusive.take();
+        if self.owns_pending_in_flight {
+            let mut guard = self
+                .admission
+                .0
+                .pending_retirement_fence
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pending) = guard.as_mut() {
+                pending.in_flight = false;
+            }
+            if !self.keep_closed {
+                *guard = None;
+            }
+        }
         if !self.keep_closed {
             self.admission.0.closed.store(false, Ordering::Release);
         }

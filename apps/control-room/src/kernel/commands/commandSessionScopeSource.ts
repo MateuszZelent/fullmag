@@ -26,6 +26,8 @@ type CommandSessionScopeRuntimeStore = Pick<
 export function createCommandSessionScopeSource(
   runtimeStore: CommandSessionScopeRuntimeStore = sharedResourceRuntimeStore,
   resourceCacheScope?: string | null,
+  getActiveSessionId?: () => string | null,
+  subscribeActiveSessionId?: (listener: () => void) => () => void,
 ): CommandSessionScopeSource {
   const runtimeKey = (resourceKey: string) =>
     resourceRuntimeKeyForClientScope(resourceKey, resourceCacheScope);
@@ -38,7 +40,13 @@ export function createCommandSessionScopeSource(
       const status = runtimeStore.getSnapshot<LiveStatusResource>(
         runtimeKey(SESSION_STATUS_RESOURCE_KEY),
       ).data;
-      return sessionRequestScopeKey(confirmedSessionResourceIdentity(sessionResourceIdentityFromStatus(status), collection));
+      return sessionRequestScopeKey(
+        confirmedSessionResourceIdentity(
+          sessionResourceIdentityFromStatus(status),
+          collection,
+          getActiveSessionId?.(),
+        ),
+      );
     },
     subscribe: (listener) => {
       const unsubscribeStatus = runtimeStore.subscribe(
@@ -49,7 +57,12 @@ export function createCommandSessionScopeSource(
         runtimeKey(SESSIONS_PATH),
         listener,
       );
-      return () => { unsubscribeStatus(); unsubscribeCollection(); };
+      const unsubscribeActiveSession = subscribeActiveSessionId?.(listener);
+      return () => {
+        unsubscribeStatus();
+        unsubscribeCollection();
+        unsubscribeActiveSession?.();
+      };
     },
   };
 }

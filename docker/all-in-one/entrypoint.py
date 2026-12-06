@@ -486,6 +486,20 @@ def _startup_activation_failure(helper, error):
     return dict(diagnostic)
 
 
+def _resolve_api_instance_id(raw):
+    """Return a launcher-owned canonical nonzero UUID for the API child."""
+    if raw is None or not raw.strip():
+        return str(uuid.uuid4())
+    value = raw.strip()
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as error:
+        raise RuntimeError("FULLMAG_API_INSTANCE_ID must be a canonical nonzero UUID") from error
+    if parsed.int == 0 or str(parsed) != value:
+        raise RuntimeError("FULLMAG_API_INSTANCE_ID must be a canonical nonzero UUID")
+    return value
+
+
 def _retain_liveness_observation(receipt, error):
     observation = getattr(error, "liveness_observation", None)
     if isinstance(observation, dict):
@@ -697,17 +711,21 @@ def serve():
     failure_fence = service.process_receipt_path(paths).parent / (
         "api-failure-" + uuid.uuid4().hex + ".json"
     )
+    previous_api_instance_env = os.environ.get("FULLMAG_API_INSTANCE_ID")
+    expected_api_instance_id = _resolve_api_instance_id(previous_api_instance_env)
     with service.terminal_observation_api_input(
         paths, terminal_preflight=terminal_preflight, accepted_preflight=accepted_preflight
     ) as (api_environment, restore_input, terminal_launch):
         api_environment = _api_environment_with_operator_capability(api_environment)
         api_environment["FULLMAG_API_RUNTIME_FAILURE_FENCE"] = str(failure_fence)
+        api_environment["FULLMAG_API_INSTANCE_ID"] = expected_api_instance_id
         api = subprocess.Popen(["/opt/fullmag/package/bin/fullmag-api"],
                                env=api_environment, stdin=restore_input)
     handle = None
     maintenance = None
     receipt = {"schema": "fullmag.docker-process-tree.v1", "state": "starting",
-               "api_pid": api.pid, "accepted_store": str(paths.store),
+               "api_pid": api.pid, "api_instance_id": expected_api_instance_id,
+               "accepted_store": str(paths.store),
                "bootstrap": bootstrap, "qualification": "NOT VERIFIED"}
     if runtime_recovery is not None:
         receipt["runtime_recovery"] = runtime_recovery
@@ -721,6 +739,7 @@ def serve():
     last_full_api_probe = 0.0
     degraded_since = None
     accepted_runtime = None
+    os.environ["FULLMAG_API_INSTANCE_ID"] = expected_api_instance_id
     try:
         service._atomic_json(receipt_path, receipt, "process tree receipt")
         api_startup_timeout = (
@@ -871,6 +890,10 @@ def serve():
                 service.accepted_reattach_record_drain(
                     paths, runtime=accepted_runtime, receipt_path=receipt_path
                 )
+            if previous_api_instance_env is None:
+                os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
+            else:
+                os.environ["FULLMAG_API_INSTANCE_ID"] = previous_api_instance_env
     return result
 
 

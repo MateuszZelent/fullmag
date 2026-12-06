@@ -75,11 +75,15 @@ export function WorkspaceShellClient() {
         createCommandContext("workspace", kernel, { input }),
       ),
     );
+    const unbindAnalysisContext = kernel.analysisContext
+      ? analyzeSessionTabs.bindAnalysisContext(kernel.analysisContext)
+      : () => {};
     const unbindViewport = analyzeSessionTabs.bindViewportRestore(
       () => kernel.layout.get().activeViewportMainModuleId,
       (moduleId) => kernel.layout.setActiveViewportMainModule(moduleId),
     );
     return () => {
+      unbindAnalysisContext();
       unbindViewport();
       kernel.layout.setCommandExecutor(null);
     };
@@ -178,7 +182,7 @@ export function WorkspaceShellClient() {
     const previous = shownScopeKey.current;
     shownScopeKey.current = sessionScopeKey;
     if (previous === null && sessionScopeKey !== null) return;
-    homeView.close();
+    homeView.closeForActiveSession();
   }, [sessionScopeKey, startOwnsPage]);
 
   // If a live session connects while the user was in empty-session Analyze, clear the empty flag.
@@ -191,7 +195,11 @@ export function WorkspaceShellClient() {
   if (workspaceSessionMode !== null) {
     return (
       <UnifiedWorkspaceShell
-        key={activeAnalyzeTab ? `analyze-tab:${activeAnalyzeTab.id}` : "workspace-live"}
+        key={
+          activeAnalyzeTab
+            ? `analyze-tab:${activeAnalyzeTab.id}`
+            : `workspace-live:${identity?.sessionId ?? "current"}`
+        }
         mode={workspaceSessionMode}
       />
     );
@@ -463,6 +471,9 @@ function StartScreenLoadingFallback({
   );
 }
 
+export function ActiveWorkspaceShell() {
+  return <UnifiedWorkspaceShell mode="live-session" />;
+}
 function RuntimeDegradedBanner({
   hasWorkspaceDiagnostics = false,
 }: {

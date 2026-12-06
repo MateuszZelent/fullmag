@@ -24,6 +24,7 @@ import type { ObjectEditSessionController } from "./authoring/object-edit/Object
 import type { GeometryObjectDraft } from "./authoring/object-edit/objectEditTypes";
 import type { PendingFormRegistry } from "./authoring/PendingFormRegistry";
 import type { AnalysisContextStore } from "./analysis/analysisContextStore";
+import type { DerivedDatasetRegistry } from "./analysis/derivedDatasetRegistry";
 import type { AnalysisFieldOverlayController } from "./visualization/AnalysisFieldOverlayController";
 import type { ChartViewportHandoffController } from "./visualization/ChartViewportHandoffController";
 import type { CameraRegistryController } from "./visualization/CameraRegistryController";
@@ -79,6 +80,7 @@ export interface KernelApi {
   readonly savedResultsPlayback?: SavedResultsPlaybackController;
   readonly api: ControlRoomApi;
   readonly analysisContext?: AnalysisContextStore;
+  readonly derivedDatasets?: DerivedDatasetRegistry;
   readonly analysisFieldOverlay: AnalysisFieldOverlayController;
   readonly authoringHistory?: AuthoringHistoryController;
   readonly objectEditSession: ObjectEditSessionController<GeometryObjectDraft>;

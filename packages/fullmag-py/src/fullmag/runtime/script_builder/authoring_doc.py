@@ -1263,6 +1263,7 @@ def authoring_doc_from_builder_draft(
         "material_assets",
         "visualization_hint",
         "hidden_scene_object_ids",
+        "scene_object_notes",
     ):
         if key in merged and merged[key] is not None:
             metadata[key] = copy.deepcopy(merged[key])

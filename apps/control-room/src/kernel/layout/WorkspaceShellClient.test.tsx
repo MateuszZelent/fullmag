@@ -27,6 +27,13 @@ import type { KernelApi, ModuleManifest } from "../types";
 
 import { analyzeShellState } from "./analyzeShellState";
 import { LayoutController } from "./LayoutController";
+import { homeView } from "./homeView";
+import { workspaceViewGeneration } from "./localViewGeneration";
+import {
+  getLocalViewState,
+  hasLocalViewChanged,
+  resetLocalViewStateForTests,
+} from "./localViewState";
 import { SHELL_COMMANDS } from "./shellCommands";
 import {
   findElements,
@@ -87,6 +94,7 @@ vi.mock("@/shared/ui/Sortable", () => ({
 }));
 
 afterEach(() => {
+  resetLocalViewStateForTests();
   resetSharedResourceRuntimeStoreForTests();
   analyzeShellState.resetForTests();
   startScreenStore.resetForTests();
@@ -888,6 +896,82 @@ describe("WorkspaceShellClient Home entry surface", () => {
       dom.restore();
     }
   });
+
+  it("auto-closes Home when the active session scope transitions without bumping the explicit user-navigation generation", async () => {
+    let activeSession = {
+      session_id: "session-a",
+      session_epoch: "session-a@1",
+      request_scope_epoch: "api:1",
+    };
+    const list = vi.fn(async () => ({
+      schema_version: "2.0.0",
+      sessions: [
+        {
+          session_id: activeSession.session_id,
+          session_epoch: activeSession.session_epoch,
+          current: true,
+          name: activeSession.session_id,
+          status: "idle",
+        },
+      ],
+    }));
+    const currentStatus = vi.fn(async (): Promise<LiveStatusResource> => ({
+      api_contract_version: "1.0.0",
+      lifecycle: ACTIVE_IDLE_LIFECYCLE,
+      resources: { simulation_preparation_revision: 7 },
+      session: {
+        created_at: "2026-12-04T00:00:00Z",
+        name: activeSession.session_id,
+        request_scope_epoch: activeSession.request_scope_epoch,
+        session_epoch: activeSession.session_epoch,
+        session_id: activeSession.session_id,
+      },
+      solver: { state: "idle" },
+      domain: UNMATERIALIZED_DOMAIN,
+    } as unknown as LiveStatusResource));
+    const kernel = makeKernel(list, currentStatus, undefined, {
+      startScreenComponent: async () => ({
+        default: () => <div data-test-home-overlay="mounted" />,
+      }),
+    });
+    const { container, dispose } = await mountWorkspace(kernel);
+
+    try {
+      await settle();
+      expect(findByAttribute(container, "aria-label", "Workspace draft")).toBeTruthy();
+
+      // User explicitly opens Home over live session A.
+      await act(async () => {
+        homeView.open();
+      });
+      await settle();
+      expect(homeView.isOpen()).toBe(true);
+      expect(findByAttribute(container, "data-state", "home-overlay")).toBeTruthy();
+
+      const originLocalView = getLocalViewState();
+      const generationAtImportStart = workspaceViewGeneration.current();
+
+      // Simulate session B becoming active after study.import-state calls setActiveSessionId("session-b").
+      activeSession = {
+        session_id: "session-b",
+        session_epoch: "session-b@1",
+        request_scope_epoch: "api:2",
+      };
+      await act(async () => {
+        kernel.resources.invalidate(SESSIONS_PATH, "active-session:session-b");
+        kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, "active-session:session-b");
+      });
+      await settle();
+
+      // WorkspaceShellClient auto-closed Home, yet did NOT bump the user-navigation generation.
+      expect(homeView.isOpen()).toBe(false);
+      expect(findByAttribute(container, "data-state", "home-overlay")).toBeNull();
+      expect(workspaceViewGeneration.current()).toBe(generationAtImportStart);
+      expect(hasLocalViewChanged(originLocalView)).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
 });
 
 function makeKernel(
@@ -982,6 +1066,11 @@ function makeKernel(
         item: async () => { throw new Error("the workspace database is not served in this test"); },
         items: async () => { throw new Error("the workspace database is not served in this test"); },
         thumbnailUrl: (id: string) => `/thumbnail/${id}`,
+      },
+      persistence: {
+        checkpoints: {
+          list: async () => ({ checkpoints: [] }),
+        },
       },
       sessions: { list, current: { status: currentStatus } },
       simulation: { preparation },

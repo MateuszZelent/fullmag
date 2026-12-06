@@ -1327,6 +1327,86 @@ class DomainGroup2EmitterTests(unittest.TestCase):
                 surface="study",
             )
 
+    def test_scene_object_notes_roundtrip_scene_to_python_to_scene(self) -> None:
+        """P2 #2: SceneDocument object `notes` round-trip by stable object.id."""
+        import tempfile
+        from pathlib import Path
+        from fullmag.runtime.loader import load_problem_from_script
+        from fullmag.runtime.scene_document import build_scene_document_from_builder
+        from fullmag.runtime.script_builder.extractors import export_builder_draft
+
+        doc = self.authoring_doc.AuthoringDoc(
+            name="notes_meta_demo",
+            surface="study",
+            objects=[
+                {
+                    "id": "film_primary",
+                    "name": "film",
+                    "role": "magnet",
+                    "material_ref": "mat:py",
+                    "geometry": {"geometry_kind": "Box", "geometry_params": {"size": [80e-9, 60e-9, 20e-9]}},
+                }
+            ],
+            materials={
+                "mat:py": {
+                    "id": "mat:py",
+                    "name": "Permalloy",
+                    "properties": {"Ms": 800e3, "Aex": 13e-12, "alpha": 0.015},
+                }
+            },
+            runtime={"backend": "fdm"},
+            metadata={"scene_object_notes": {"film_primary": "calibrated permalloy film"}},
+        )
+        src_build_fn = self.render.render_script_plan(
+            self.render.build_script_plan(doc, surface="build_fn")
+        )
+        ast.parse(src_build_fn)
+        self.assertIn(
+            '    fm.runtime_metadata("scene_object_notes", {"film_primary": "calibrated permalloy film"})',
+            src_build_fn,
+        )
+
+        # Full SceneDocument -> Python -> LoadedProblem -> builder draft -> SceneDocument roundtrip.
+        with tempfile.TemporaryDirectory() as tmp:
+            seed_path = Path(tmp) / "seed.py"
+            seed_path.write_text(
+                "\n".join(
+                    [
+                        "import fullmag as fm",
+                        'study = fm.study("notes_roundtrip")',
+                        'study.engine("fdm")',
+                        'film = study.geometry(fm.Box(80e-9, 60e-9, 20e-9), name="film")',
+                        "film.Ms = 800e3",
+                        "film.Aex = 13e-12",
+                        "film.alpha = 0.015",
+                        "film.m = fm.texture.uniform(1, 0, 0)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            loaded = load_problem_from_script(seed_path, lightweight_assets=True)
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            obj_id = scene["objects"][0]["id"]
+            scene["objects"][0]["notes"] = "calibrated permalloy film"
+
+            rendered = self.render.render_scene_document_as_script(scene)
+            ast.parse(rendered)
+            self.assertIn("scene_object_notes", rendered)
+            self.assertIn("calibrated permalloy film", rendered)
+
+            rendered_path = Path(tmp) / "rendered.py"
+            rendered_path.write_text(rendered, encoding="utf-8")
+            reloaded = load_problem_from_script(rendered_path, lightweight_assets=True)
+            rebuilt_scene = build_scene_document_from_builder(export_builder_draft(reloaded))
+            self.assertEqual(rebuilt_scene["objects"][0]["id"], obj_id)
+            self.assertEqual(rebuilt_scene["objects"][0].get("notes"), "calibrated permalloy film")
+
+            # Clearing notes omits the trailer on subsequent render.
+            rebuilt_scene["objects"][0]["notes"] = None
+            cleared_src = self.render.render_scene_document_as_script(rebuilt_scene)
+            self.assertNotIn("scene_object_notes", cleared_src)
+
 
 if __name__ == "__main__":
     unittest.main()

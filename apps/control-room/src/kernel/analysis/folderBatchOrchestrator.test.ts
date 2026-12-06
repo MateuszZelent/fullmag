@@ -382,4 +382,44 @@ for p, axis in [(${JSON.stringify(m1)}, "x"), (${JSON.stringify(m2)}, "z")]:
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("skips registry.register and preserves existing cache budget payloads when shouldCommitResult returns false", async () => {
+    const registry = createDerivedDatasetRegistry({ maxPayloadBytes: 512 });
+    const existing = registry.register({
+      cacheKey: "existing-a2",
+      label: "A@2 Result",
+      parentSourceId: "folder-batch:/a2",
+      parentSourceKind: "folder-batch",
+      datasetKind: "folder_sweep_map",
+      recipe: {
+        kind: "folder-batch",
+        spec: { ...RECIPE, path: "/a2/m0.zarr" },
+        aggregationMode: "sweep-map",
+      },
+      payload: new Float64Array(48),
+    });
+    expect(registry.getPayload(existing.payloadLeaseId)).toBeDefined();
+
+    const transport: TrajectoryApiTransport = {
+      async requestJson<TResponse, TBody = unknown>(
+        _path: string,
+        opts: { body?: TBody },
+      ): Promise<TResponse> {
+        return makeFakeSpectrum(opts.body as TrajectoryPipelineSpec, false) as TResponse;
+      },
+    };
+    const client = createTrajectoryPostprocessingClient({ transport, sessionless: true });
+
+    const outcome = await runFolderBatchRecipe(SWEEP_SOURCE, RECIPE, {
+      aggregationMode: "sweep-map",
+      concurrency: 1,
+      client,
+      registry,
+      shouldCommitResult: () => false,
+    });
+
+    expect(outcome.committed).toBe(false);
+    expect(registry.listAll().map((d) => d.id)).toEqual([existing.id]);
+    expect(registry.getPayload(existing.payloadLeaseId)).toBeDefined();
+  });
 });

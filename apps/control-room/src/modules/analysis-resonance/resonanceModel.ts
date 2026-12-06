@@ -9,6 +9,7 @@
  */
 
 import {
+  buildDerivedDatasetOwnerKey,
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
   type AnalysisContextStore,
   type AnalysisSource,
@@ -18,6 +19,7 @@ import {
   type FolderBatchOverlaySeries,
   type FolderBatchSweepMapPayload,
 } from "@/kernel/analysis";
+import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { minMaxFinite } from "@/shared/charts/ScientificEChart";
 import {
   DEFAULT_GAMMA_GHZ_PER_T,
@@ -805,6 +807,9 @@ export interface ResolveResonanceBundleInput {
   readonly fitChannel: "chi_imag" | "power_abs";
   readonly cursorWindowGHz: readonly [number, number] | null;
   readonly simulatedModes?: readonly AntennaCouplingModeInput[];
+  readonly api?: ControlRoomApiTargetLike | null;
+  readonly sessionScopeKey?: string | null;
+  readonly ownerKey?: string | null;
 }
 
 function isSyntheticResonancePayload(payload: unknown): boolean {
@@ -915,11 +920,18 @@ export function resolveResonanceBundle(
   input: ResolveResonanceBundleInput,
 ): ResolvedResonanceBundle {
   const activeSourceId = input.activeSource?.id;
-  // Strictly enforce source ownership whenever activeSource is selected, and never admit synthetic fallback previews as SIMULATED.
+  const effectiveOwnerKey =
+    input.ownerKey?.trim() ||
+    buildDerivedDatasetOwnerKey({
+      api: input.api,
+      sessionScopeKey: input.sessionScopeKey,
+    });
+  // Strictly enforce source & session-scope ownership whenever activeSource or api/ownerKey is present,
+  // and never admit synthetic fallback previews as SIMULATED.
   const rawModuleDatasets =
     activeSourceId !== undefined
-      ? input.registry.listForModule("analysis.resonance", activeSourceId)
-      : input.registry.listForModule("analysis.resonance");
+      ? input.registry.listForModule("analysis.resonance", activeSourceId, effectiveOwnerKey)
+      : input.registry.listForModule("analysis.resonance", undefined, effectiveOwnerKey);
   const availableDerivedDatasets = rawModuleDatasets.filter((d) => {
     if (d.isSynthetic === true) return false;
     return !isSyntheticResonancePayload(input.registry.getPayload(d.payloadLeaseId));
@@ -927,7 +939,7 @@ export function resolveResonanceBundle(
 
   let activeDerivedDataset: DerivedDataset | null = null;
   if (input.activeDerivedDatasetId) {
-    const direct = input.registry.get(input.activeDerivedDatasetId);
+    const direct = input.registry.get(input.activeDerivedDatasetId, effectiveOwnerKey);
     const matchesSource =
       activeSourceId === undefined || direct?.parentSourceId === activeSourceId;
     if (

@@ -9,6 +9,7 @@ attested.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -797,33 +798,449 @@ def build_activation_request(authorization: Mapping[str, Any]) -> dict[str, Any]
     return request
 
 
+PINNED_CONTAINER_API_PORT = 8081
+BACKEND_RECEIPT_SCHEMA = "fullmag.docker-process-tree.v1"
+MAX_BACKEND_RECEIPT_BYTES = 512 * 1024
+DEFAULT_RUNTIME_CONTROL_ROOT = Path("/opt/fullmag/runtime-control")
+DEFAULT_BACKEND_RECEIPT_PATHS = (
+    DEFAULT_RUNTIME_CONTROL_ROOT / "runtime-service/process-tree.json",
+    Path("/state/.fullmag/runtime-service/process-tree.json"),
+)
+
+
+def _expected_local_api_port() -> int:
+    raw = os.environ.get("FULLMAG_API_PORT")
+    if raw is None or not raw.strip():
+        return PINNED_CONTAINER_API_PORT
+    text = raw.strip()
+    if not text.isascii() or not text.isdecimal():
+        raise StartupScriptError("FULLMAG_API_PORT must be a valid TCP port")
+    port = int(text, 10)
+    if not 1 <= port <= 65535:
+        raise StartupScriptError("FULLMAG_API_PORT must be a valid TCP port")
+    return port
+
+
+def _pinned_local_api_base(api_base: str, label: str) -> str:
+    """Validate that api_base targets the exact pinned container backend port."""
+
+    parsed = urllib.parse.urlsplit(api_base)
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise StartupScriptError(f"{label} API port is invalid") from error
+    expected_port = _expected_local_api_port()
+    if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}
+            or port != expected_port or parsed.username is not None or parsed.password is not None
+            or parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
+        raise StartupScriptError(
+            f"{label} API must be the pinned local backend on port {expected_port}"
+        )
+    return f"http://{parsed.hostname}:{expected_port}"
+
+
+def _api_auth_token() -> str | None:
+    token = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
+    if not token:
+        return None
+    if "\r" in token or "\n" in token:
+        raise StartupScriptError("FULLMAG_API_AUTH_TOKEN contains invalid header characters")
+    return token
+
+
+def _canonical_nonzero_uuid(raw: Any, label: str) -> str:
+    if not isinstance(raw, str):
+        raise StartupScriptError(f"{label} must be a canonical nonzero UUID")
+    value = raw.strip()
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as error:
+        raise StartupScriptError(f"{label} must be a canonical nonzero UUID") from error
+    if parsed.int == 0 or str(parsed) != value:
+        raise StartupScriptError(f"{label} must be a canonical nonzero UUID")
+    return value
+
+
+def _validated_absolute_env_path(name: str) -> Path | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    path = Path(raw.strip())
+    if not path.is_absolute() or any(part == ".." for part in path.parts):
+        raise StartupScriptError(f"{name} must be an absolute path without traversal")
+    return path
+
+
+def _backend_receipt_candidate_paths() -> list[Path]:
+    explicit_backend = _validated_absolute_env_path("FULLMAG_BACKEND_RECEIPT_PATH")
+    explicit_runtime = _validated_absolute_env_path("FULLMAG_RUNTIME_PROCESS_RECEIPT")
+    if (
+        explicit_backend is not None
+        and explicit_runtime is not None
+        and explicit_backend != explicit_runtime
+    ):
+        raise StartupScriptError(
+            "FULLMAG_BACKEND_RECEIPT_PATH differs from FULLMAG_RUNTIME_PROCESS_RECEIPT"
+        )
+    if explicit_backend is not None:
+        return [explicit_backend]
+    if explicit_runtime is not None:
+        return [explicit_runtime]
+
+    configured_roots: list[Path] = []
+    for env_name in ("FULLMAG_RUNTIME_CONTROL_ROOT", "FULLMAG_STATE_ROOT"):
+        root = _validated_absolute_env_path(env_name)
+        if root is not None and root not in configured_roots:
+            configured_roots.append(root)
+    if configured_roots:
+        return [root / "runtime-service/process-tree.json" for root in configured_roots]
+    return list(DEFAULT_BACKEND_RECEIPT_PATHS)
+
+
+def _read_backend_receipt_api_instance_id(path: Path) -> str | None:
+    """Read and validate api_instance_id from a private process-tree.json receipt."""
+
+    try:
+        link_meta = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise StartupScriptError(f"cannot inspect backend process-tree receipt: {error}") from error
+    if stat.S_ISLNK(link_meta.st_mode):
+        raise StartupScriptError("backend process-tree receipt must not be a symlink")
+
+    verified_path = _no_reparse_path(path, "backend process-tree receipt")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(verified_path, flags)
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_BACKEND_RECEIPT_BYTES:
+            raise StartupScriptError(
+                "backend process-tree receipt must be a bounded regular file"
+            )
+        if hasattr(os, "geteuid") and metadata.st_uid != os.geteuid():
+            raise StartupScriptError(
+                "backend process-tree receipt must be owned by the current UID"
+            )
+        data = bytearray()
+        while len(data) <= MAX_BACKEND_RECEIPT_BYTES:
+            chunk = os.read(
+                descriptor, min(64 * 1024, MAX_BACKEND_RECEIPT_BYTES + 1 - len(data))
+            )
+            if not chunk:
+                break
+            data.extend(chunk)
+        if len(data) > MAX_BACKEND_RECEIPT_BYTES:
+            raise StartupScriptError(
+                "backend process-tree receipt exceeds its size bound"
+            )
+    except StartupScriptError:
+        raise
+    except OSError as error:
+        raise StartupScriptError(
+            f"cannot read backend process-tree receipt: {error}"
+        ) from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+    try:
+        receipt = json.loads(
+            bytes(data).decode("utf-8"), object_pairs_hook=_reject_duplicate_keys
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise StartupScriptError(
+            f"backend process-tree receipt is not valid JSON: {error}"
+        ) from error
+    if not isinstance(receipt, dict):
+        raise StartupScriptError("backend process-tree receipt must contain a JSON object")
+    if receipt.get("schema") != BACKEND_RECEIPT_SCHEMA:
+        raise StartupScriptError("backend process-tree receipt has an unsupported schema")
+    raw_instance = receipt.get("api_instance_id")
+    if raw_instance is None:
+        return None
+    return _canonical_nonzero_uuid(
+        raw_instance, "backend process-tree receipt api_instance_id"
+    )
+
+
+def _expected_api_instance_id() -> str | None:
+    raw_env = os.environ.get("FULLMAG_API_INSTANCE_ID")
+    env_instance = (
+        _canonical_nonzero_uuid(raw_env, "FULLMAG_API_INSTANCE_ID")
+        if raw_env is not None and raw_env.strip()
+        else None
+    )
+    receipt_instance: str | None = None
+    for candidate in _backend_receipt_candidate_paths():
+        observed = _read_backend_receipt_api_instance_id(candidate)
+        if observed is None:
+            continue
+        if receipt_instance is not None and receipt_instance != observed:
+            raise StartupScriptError(
+                "backend process-tree receipts disagree on api_instance_id"
+            )
+        receipt_instance = observed
+    if (
+        env_instance is not None
+        and receipt_instance is not None
+        and env_instance != receipt_instance
+    ):
+        raise StartupScriptError(
+            "FULLMAG_API_INSTANCE_ID differs from backend process-tree receipt api_instance_id"
+        )
+    return env_instance or receipt_instance
+
+
+class _VerifiedFollowupReadError(Exception):
+    """Transport error while reading the body of a received HTTP status."""
+
+    def __init__(self, status: int, cause: BaseException):
+        self.status = status
+        self.cause = cause
+        super().__init__(str(cause))
+
+
+class _BytesResponse:
+    """Minimal read/status adapter over already-read bounded response bytes."""
+
+    def __init__(self, status: int, body: bytes):
+        self.status = status
+        self._body = body
+        self._offset = 0
+
+    def read(self, maximum: int = -1) -> bytes:
+        if maximum < 0:
+            chunk = self._body[self._offset:]
+            self._offset = len(self._body)
+            return chunk
+        chunk = self._body[self._offset:self._offset + maximum]
+        self._offset += len(chunk)
+        return chunk
+
+
+def _response_header_case_insensitive(response: Any, name: str) -> str | None:
+    headers = getattr(response, "headers", None)
+    if headers is None and hasattr(response, "getheaders"):
+        headers = dict(response.getheaders())
+    if headers is None:
+        return None
+    target = name.lower()
+    if hasattr(headers, "items"):
+        for key, value in headers.items():
+            if str(key).lower() == target and isinstance(value, str):
+                trimmed = value.strip()
+                if trimmed:
+                    return trimmed
+        return None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        value = getter(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _optional_single_response_header(
+    response: Any, name: str, label: str
+) -> str | None:
+    getter = getattr(response, "getheaders", None)
+    if callable(getter):
+        raw_headers = getter()
+    else:
+        headers = getattr(response, "headers", None)
+        raw_headers = headers.items() if hasattr(headers, "items") else []
+    target = name.lower()
+    values = [
+        str(value).strip()
+        for key, value in raw_headers
+        if str(key).lower() == target
+    ]
+    if not values:
+        return None
+    if len(values) != 1 or not values[0]:
+        raise StartupScriptError(f"{label} header {name} is ambiguous or empty")
+    return values[0]
+
+
+def _verified_local_api_request(
+    pinned_base: str,
+    method: str,
+    path: str,
+    label: str,
+    *,
+    timeout: float,
+    headers: Mapping[str, str] | None = None,
+    body: bytes | None = None,
+    api_auth_token: str | None = None,
+) -> tuple[int, dict[str, str], bytes, str]:
+    """Verify fullmag-api identity via unauthenticated GET /healthz and send
+    the follow-up request on THAT EXACT SAME live TCP socket without redirects."""
+
+    parsed = urllib.parse.urlsplit(pinned_base)
+    if parsed.scheme != "http" or not parsed.hostname or parsed.port is None:
+        raise StartupScriptError(f"{label} API base is invalid")
+    host, port = parsed.hostname, parsed.port
+    expected_instance = _expected_api_instance_id()
+    if api_auth_token is not None and expected_instance is None:
+        raise StartupScriptError(
+            f"{label} FULLMAG_API_AUTH_TOKEN requires a trusted api_instance_id "
+            "from backend process-tree receipt or FULLMAG_API_INSTANCE_ID"
+        )
+
+    conn = http.client.HTTPConnection(host, port, timeout=min(timeout, 5.0))
+    try:
+        try:
+            conn.request(
+                "GET",
+                "/healthz",
+                headers={
+                    "Host": f"{host}:{port}",
+                    "Accept": "application/json",
+                    "Connection": "keep-alive",
+                },
+            )
+            health_resp = conn.getresponse()
+            health_body = health_resp.read(MAX_RESPONSE_BYTES + 1)
+        except (OSError, http.client.HTTPException, TimeoutError) as error:
+            raise StartupScriptError(
+                f"{label} /healthz identity probe failed: {error}"
+            ) from error
+
+        if 300 <= health_resp.status < 400:
+            raise StartupScriptError(f"{label} /healthz redirect is not allowed")
+        if health_resp.status != 200:
+            raise StartupScriptError(
+                f"{label} /healthz identity probe returned HTTP {health_resp.status}"
+            )
+        if len(health_body) > MAX_RESPONSE_BYTES:
+            raise StartupScriptError(f"{label} /healthz response exceeds its size bound")
+        try:
+            health_doc = json.loads(
+                health_body.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise StartupScriptError(f"{label} /healthz response is not valid JSON") from error
+        if (
+            not isinstance(health_doc, dict)
+            or health_doc.get("status") != "ok"
+            or health_doc.get("service") != "fullmag-api"
+        ):
+            raise StartupScriptError(
+                f"{label} /healthz did not confirm fullmag-api identity"
+            )
+        contract_version = _optional_single_response_header(
+            health_resp, "x-api-contract-version", f"{label} /healthz"
+        )
+        if contract_version is not None and contract_version != "1.0.0":
+            raise StartupScriptError(
+                f"{label} /healthz returned unsupported API contract version"
+            )
+        instance_id = _optional_single_response_header(
+            health_resp, "x-fullmag-api-instance", f"{label} /healthz"
+        )
+        if not instance_id or "\r" in instance_id or "\n" in instance_id:
+            raise StartupScriptError(
+                f"{label} /healthz did not provide a valid x-fullmag-api-instance header"
+            )
+        if expected_instance is not None and instance_id != expected_instance:
+            raise StartupScriptError(
+                f"{label} /healthz x-fullmag-api-instance differs from expected API instance"
+            )
+        if health_resp.will_close or conn.sock is None:
+            raise StartupScriptError(
+                f"{label} /healthz closed keep-alive connection before follow-up request"
+            )
+        orig_sock = conn.sock
+
+        # Update timeout on the verified live socket without reconnecting.
+        orig_sock.settimeout(timeout)
+        req_headers: dict[str, str] = {
+            "Host": f"{host}:{port}",
+            "Accept": "application/json",
+            "Connection": "close",
+            "x-fullmag-api-instance": instance_id,
+        }
+        if headers:
+            req_headers.update(headers)
+        if api_auth_token:
+            req_headers["Authorization"] = f"Bearer {api_auth_token}"
+        if body is not None:
+            req_headers["Content-Length"] = str(len(body))
+
+        if conn.sock is not orig_sock:
+            raise StartupScriptError(
+                f"{label} persistent socket changed before sending follow-up request"
+            )
+        conn.request(method, path, body=body, headers=req_headers)
+        if conn.sock is not orig_sock:
+            raise StartupScriptError(
+                f"{label} persistent socket reconnected during follow-up request"
+            )
+        resp = conn.getresponse()
+        resp_headers = {str(k).lower(): str(v).strip() for k, v in resp.getheaders()}
+        if 300 <= resp.status < 400:
+            raise StartupScriptError(f"{label} API redirect is not allowed")
+        resp_instance = resp_headers.get("x-fullmag-api-instance")
+        if resp_instance and resp_instance != instance_id:
+            raise StartupScriptError(
+                f"{label} response x-fullmag-api-instance changed from verified /healthz identity"
+            )
+        try:
+            resp_body = resp.read(MAX_RESPONSE_BYTES + 1)
+        except (OSError, http.client.HTTPException, TimeoutError) as read_error:
+            raise _VerifiedFollowupReadError(resp.status, read_error) from read_error
+        return resp.status, resp_headers, resp_body, instance_id
+    finally:
+        conn.close()
+
+
 def _assert_no_active_session(
     api_base: str, *, timeout: float = 5.0
 ) -> dict[str, Any]:
     """Require a definitive empty workspace before creating a new marker."""
 
-    parsed = urllib.parse.urlparse(api_base)
-    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
-        raise StartupScriptError("startup health API must be the local backend")
-    request = urllib.request.Request(
-        api_base.rstrip("/") + "/v2/platform/health",
-        headers={"Accept": "application/json"},
-        method="GET",
-    )
-    try:
-        opener = urllib.request.build_opener(_NoRedirect())
-        with opener.open(request, timeout=timeout) as result:
-            if result.status != 200:
-                raise StartupScriptError(
-                    f"startup health returned HTTP {result.status}"
-                )
-            body = result.read(MAX_RESPONSE_BYTES + 1)
-    except StartupScriptError:
-        raise
-    except (OSError, urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as error:
-        raise StartupScriptError(
-            f"cannot confirm an empty workspace before startup activation: {error}"
-        ) from error
+    pinned_base = _pinned_local_api_base(api_base, "startup health")
+    api_auth_token = _api_auth_token()
+    if api_auth_token or _expected_api_instance_id() is not None:
+        try:
+            status, _, body, _ = _verified_local_api_request(
+                pinned_base,
+                "GET",
+                "/v2/platform/health",
+                "startup health",
+                timeout=timeout,
+                api_auth_token=api_auth_token,
+            )
+        except StartupScriptError:
+            raise
+        except (_VerifiedFollowupReadError, OSError, http.client.HTTPException, TimeoutError) as error:
+            raise StartupScriptError(
+                f"cannot confirm an empty workspace before startup activation: {error}"
+            ) from error
+        if status != 200:
+            raise StartupScriptError(f"startup health returned HTTP {status}")
+    else:
+        request = urllib.request.Request(
+            pinned_base + "/v2/platform/health",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+            with opener.open(request, timeout=timeout) as result:
+                if result.status != 200:
+                    raise StartupScriptError(
+                        f"startup health returned HTTP {result.status}"
+                    )
+                body = result.read(MAX_RESPONSE_BYTES + 1)
+        except StartupScriptError:
+            raise
+        except (OSError, urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as error:
+            raise StartupScriptError(
+                f"cannot confirm an empty workspace before startup activation: {error}"
+            ) from error
     if len(body) > MAX_RESPONSE_BYTES:
         raise StartupScriptError("startup health response exceeds its size bound")
     try:
@@ -894,21 +1311,51 @@ def _retirement_scope(value: Any) -> str:
 
 def _retirement_context(api_base: str, token: str, *, timeout: float) -> dict[str, Any]:
     """Observe the API-owned scope before any mutating request is sent."""
-    request = urllib.request.Request(
-        _retirement_api_base(api_base) + RETIREMENT_ENDPOINT,
-        headers={"Accept": "application/json", "Authorization": "Bearer " + token},
-        method="GET",
-    )
-    try:
-        opener = urllib.request.build_opener(_NoRedirect())
-        with opener.open(request, timeout=timeout) as response:
-            if response.status != 200:
-                raise StartupScriptError(f"workspace retirement context returned HTTP {response.status}")
-            value = _retirement_json_body(response, "workspace retirement context")
-    except urllib.error.HTTPError as error:
-        raise StartupScriptError(f"workspace retirement context returned HTTP {error.code}") from error
-    except (OSError, urllib.error.URLError, TimeoutError) as error:
-        raise StartupScriptError("workspace retirement context is unavailable; no retirement was sent") from error
+    pinned_base = _retirement_api_base(api_base)
+    api_auth_token = _api_auth_token()
+    if api_auth_token or _expected_api_instance_id() is not None:
+        req_headers = {"Accept": "application/json"}
+        if api_auth_token:
+            req_headers["x-fullmag-operator-token"] = token
+        else:
+            req_headers["Authorization"] = "Bearer " + token
+        try:
+            status, _, body, _ = _verified_local_api_request(
+                pinned_base,
+                "GET",
+                RETIREMENT_ENDPOINT,
+                "workspace retirement context",
+                timeout=timeout,
+                headers=req_headers,
+                api_auth_token=api_auth_token,
+            )
+        except StartupScriptError:
+            raise
+        except (_VerifiedFollowupReadError, OSError, http.client.HTTPException, TimeoutError) as error:
+            raise StartupScriptError(
+                "workspace retirement context is unavailable; no retirement was sent"
+            ) from error
+        if status != 200:
+            raise StartupScriptError(f"workspace retirement context returned HTTP {status}")
+        value = _retirement_json_body(
+            _BytesResponse(status, body), "workspace retirement context"
+        )
+    else:
+        request = urllib.request.Request(
+            pinned_base + RETIREMENT_ENDPOINT,
+            headers={"Accept": "application/json", "Authorization": "Bearer " + token},
+            method="GET",
+        )
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+            with opener.open(request, timeout=timeout) as response:
+                if response.status != 200:
+                    raise StartupScriptError(f"workspace retirement context returned HTTP {response.status}")
+                value = _retirement_json_body(response, "workspace retirement context")
+        except urllib.error.HTTPError as error:
+            raise StartupScriptError(f"workspace retirement context returned HTTP {error.code}") from error
+        except (OSError, urllib.error.URLError, TimeoutError) as error:
+            raise StartupScriptError("workspace retirement context is unavailable; no retirement was sent") from error
     if value.get("schema") != "fullmag.live-workspace-retirement-context.v1":
         raise StartupScriptError("workspace retirement context schema differs")
     scope = _retirement_scope(value.get("request_scope_epoch"))
@@ -1369,65 +1816,36 @@ def _retire_current_workspace_transport(
                 "proof_sha256": proof_sha256,
                 "request_scope_epoch": predecessor_scope,
             }
-    headers = {
-        "Content-Type": "application/json", "Accept": "application/json",
-        "Authorization": "Bearer " + token,
-    }
-    request = urllib.request.Request(
-        _retirement_api_base(api_base) + RETIREMENT_ENDPOINT,
-        data=json.dumps(body, separators=(",", ":")).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        opener = urllib.request.build_opener(_NoRedirect())
-        with opener.open(request, timeout=timeout) as response:
-            if response.status < 200 or response.status >= 300:
-                code, detail = _retirement_rejection(response)
-                if predecessor is None and code is not None:
-                    raise RetirementRefused(operation_id, code)
-                if response.status == 409 or response.status >= 500:
-                    raise RetirementOutcomeUnknown(
-                        operation_id,
-                        "retirement",
-                        f"workspace retirement returned HTTP {response.status}"
-                        + (f" ({detail})" if detail else ""),
-                        retirement=_retirement_archive_receipt_or_none(
-                            operation_id,
-                            session_id=session_id,
-                            run_id=run_id,
-                            api_request_scope_epoch=request_scope_epoch,
-                        ),
-                    )
-                raise StartupScriptError(
-                    f"workspace retirement returned HTTP {response.status}"
-                )
-            try:
-                document = _retirement_json_body(response, "workspace retirement")
-            except StartupScriptError as error:
-                raise RetirementOutcomeUnknown(
-                    operation_id,
-                    "retirement",
-                    str(error),
-                    retirement=_retirement_archive_receipt_or_none(
-                        operation_id,
-                        session_id=session_id,
-                        run_id=run_id,
-                        api_request_scope_epoch=request_scope_epoch,
-                    ),
-                ) from error
-    except RetirementOutcomeUnknown:
-        raise
-    except urllib.error.HTTPError as error:
-        code, detail = _retirement_rejection(error)
-        if predecessor is None and code is not None:
-            raise RetirementRefused(operation_id, code) from error
-        if error.code == 409 or error.code >= 500:
+    pinned_base = _retirement_api_base(api_base)
+    payload_bytes = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    api_auth_token = _api_auth_token()
+    if api_auth_token or _expected_api_instance_id() is not None:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_auth_token:
+            headers["x-fullmag-operator-token"] = token
+        else:
+            headers["Authorization"] = "Bearer " + token
+        try:
+            status, _, resp_body, _ = _verified_local_api_request(
+                pinned_base,
+                "POST",
+                RETIREMENT_ENDPOINT,
+                "workspace retirement",
+                timeout=timeout,
+                headers=headers,
+                body=payload_bytes,
+                api_auth_token=api_auth_token,
+            )
+        except StartupScriptError:
+            raise
+        except (_VerifiedFollowupReadError, OSError, http.client.HTTPException, TimeoutError) as error:
             raise RetirementOutcomeUnknown(
                 operation_id,
                 "retirement",
-                f"workspace retirement returned HTTP {error.code}"
-                + (f" ({detail})" if detail else ""),
+                f"workspace retirement outcome is unknown: {error}",
                 retirement=_retirement_archive_receipt_or_none(
                     operation_id,
                     session_id=session_id,
@@ -1435,21 +1853,121 @@ def _retire_current_workspace_transport(
                     api_request_scope_epoch=request_scope_epoch,
                 ),
             ) from error
-        raise StartupScriptError(
-            f"workspace retirement returned HTTP {error.code}"
-        ) from error
-    except (OSError, urllib.error.URLError, TimeoutError) as error:
-        raise RetirementOutcomeUnknown(
-            operation_id,
-            "retirement",
-            f"workspace retirement outcome is unknown: {error}",
-            retirement=_retirement_archive_receipt_or_none(
+        wrapped = _BytesResponse(status, resp_body)
+        if status < 200 or status >= 300:
+            code, detail = _retirement_rejection(wrapped)
+            if predecessor is None and code is not None:
+                raise RetirementRefused(operation_id, code)
+            if status == 409 or status >= 500:
+                raise RetirementOutcomeUnknown(
+                    operation_id,
+                    "retirement",
+                    f"workspace retirement returned HTTP {status}"
+                    + (f" ({detail})" if detail else ""),
+                    retirement=_retirement_archive_receipt_or_none(
+                        operation_id,
+                        session_id=session_id,
+                        run_id=run_id,
+                        api_request_scope_epoch=request_scope_epoch,
+                    ),
+                )
+            raise StartupScriptError(f"workspace retirement returned HTTP {status}")
+        try:
+            document = _retirement_json_body(wrapped, "workspace retirement")
+        except StartupScriptError as error:
+            raise RetirementOutcomeUnknown(
                 operation_id,
-                session_id=session_id,
-                run_id=run_id,
-                api_request_scope_epoch=request_scope_epoch,
-            ),
-        ) from error
+                "retirement",
+                str(error),
+                retirement=_retirement_archive_receipt_or_none(
+                    operation_id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    api_request_scope_epoch=request_scope_epoch,
+                ),
+            ) from error
+    else:
+        request = urllib.request.Request(
+            pinned_base + RETIREMENT_ENDPOINT,
+            data=payload_bytes,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": "Bearer " + token,
+            },
+            method="POST",
+        )
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+            with opener.open(request, timeout=timeout) as response:
+                if response.status < 200 or response.status >= 300:
+                    code, detail = _retirement_rejection(response)
+                    if predecessor is None and code is not None:
+                        raise RetirementRefused(operation_id, code)
+                    if response.status == 409 or response.status >= 500:
+                        raise RetirementOutcomeUnknown(
+                            operation_id,
+                            "retirement",
+                            f"workspace retirement returned HTTP {response.status}"
+                            + (f" ({detail})" if detail else ""),
+                            retirement=_retirement_archive_receipt_or_none(
+                                operation_id,
+                                session_id=session_id,
+                                run_id=run_id,
+                                api_request_scope_epoch=request_scope_epoch,
+                            ),
+                        )
+                    raise StartupScriptError(
+                        f"workspace retirement returned HTTP {response.status}"
+                    )
+                try:
+                    document = _retirement_json_body(response, "workspace retirement")
+                except StartupScriptError as error:
+                    raise RetirementOutcomeUnknown(
+                        operation_id,
+                        "retirement",
+                        str(error),
+                        retirement=_retirement_archive_receipt_or_none(
+                            operation_id,
+                            session_id=session_id,
+                            run_id=run_id,
+                            api_request_scope_epoch=request_scope_epoch,
+                        ),
+                    ) from error
+        except RetirementOutcomeUnknown:
+            raise
+        except urllib.error.HTTPError as error:
+            code, detail = _retirement_rejection(error)
+            if predecessor is None and code is not None:
+                raise RetirementRefused(operation_id, code) from error
+            if error.code == 409 or error.code >= 500:
+                raise RetirementOutcomeUnknown(
+                    operation_id,
+                    "retirement",
+                    f"workspace retirement returned HTTP {error.code}"
+                    + (f" ({detail})" if detail else ""),
+                    retirement=_retirement_archive_receipt_or_none(
+                        operation_id,
+                        session_id=session_id,
+                        run_id=run_id,
+                        api_request_scope_epoch=request_scope_epoch,
+                    ),
+                ) from error
+            raise StartupScriptError(
+                f"workspace retirement returned HTTP {error.code}"
+            ) from error
+        except (OSError, urllib.error.URLError, TimeoutError) as error:
+            raise RetirementOutcomeUnknown(
+                operation_id,
+                "retirement",
+                f"workspace retirement outcome is unknown: {error}",
+                retirement=_retirement_archive_receipt_or_none(
+                    operation_id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    api_request_scope_epoch=request_scope_epoch,
+                ),
+            ) from error
     try:
         result = _validate_retirement_response(
             document,
@@ -1543,6 +2061,36 @@ def validate_activation_response(
     return dict(response)
 
 
+def _raise_for_activation_http_error(status: int, body: bytes, cause: BaseException | None = None) -> None:
+    # Only a well-formed validation response is a known command rejection.
+    # Authentication and malformed/client responses remain fatal; 409 and
+    # server failures become outcome-unknown after the durable marker.
+    if status in {400, 422} and len(body) <= MAX_RESPONSE_BYTES:
+        try:
+            rejection = json.loads(body.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        except (UnicodeDecodeError, ValueError):
+            rejection = None
+        if (isinstance(rejection, dict)
+                and isinstance(rejection.get("code"), str)
+                and rejection.get("code") in SCRIPT_REJECTION_CODES
+                and isinstance(rejection.get("message"), str)
+                and rejection["message"].strip()):
+            err = StartupScriptRejected(status, rejection["code"], rejection["message"])
+            if cause is not None:
+                raise err from cause
+            raise err
+    detail = body[:4096].decode("utf-8", errors="replace")
+    error_type = (
+        _StartupActivationTransportUnknown
+        if status == 409 or status >= 500
+        else StartupScriptError
+    )
+    err = error_type(f"startup activation returned HTTP {status}: {detail}")
+    if cause is not None:
+        raise err from cause
+    raise err
+
+
 def activate(
     authorization: Mapping[str, Any],
     *,
@@ -1556,67 +2104,75 @@ def activate(
             "startup activation timeout must be between 0 and "
             f"{STARTUP_ACTIVATION_TIMEOUT_SECONDS:g} seconds"
         )
-    parsed = urllib.parse.urlparse(api_base)
-    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
-        raise StartupScriptError("startup activation API must be the local backend")
-    request = urllib.request.Request(
-        api_base.rstrip("/") + STARTUP_ENDPOINT,
-        data=json.dumps(build_activation_request(authorization), separators=(",", ":")).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-        method="POST",
-    )
-    try:
-        opener = urllib.request.build_opener(_NoRedirect())
-        with opener.open(request, timeout=timeout) as result:
-            if result.status < 200 or result.status >= 300:
-                error_type = (
-                    _StartupActivationTransportUnknown
-                    if result.status == 409 or result.status >= 500
-                    else StartupScriptError
-                )
-                raise error_type(f"startup activation returned HTTP {result.status}")
-            body = result.read(MAX_RESPONSE_BYTES + 1)
-    except urllib.error.HTTPError as error:
+    pinned_base = _pinned_local_api_base(api_base, "startup activation")
+    payload_bytes = json.dumps(
+        build_activation_request(authorization), separators=(",", ":")
+    ).encode("utf-8")
+    api_auth_token = _api_auth_token()
+    if api_auth_token or _expected_api_instance_id() is not None:
         try:
-            body = error.read(MAX_RESPONSE_BYTES + 1)
-        except (OSError, urllib.error.URLError, TimeoutError) as read_error:
+            status, _, body, _ = _verified_local_api_request(
+                pinned_base,
+                "POST",
+                STARTUP_ENDPOINT,
+                "startup activation",
+                timeout=timeout,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                body=payload_bytes,
+                api_auth_token=api_auth_token,
+            )
+        except StartupScriptError:
+            raise
+        except _VerifiedFollowupReadError as read_error:
             error_type = (
                 _StartupActivationTransportUnknown
-                if error.code == 409 or error.code >= 500
+                if read_error.status == 409 or read_error.status >= 500
                 else StartupScriptError
             )
             raise error_type(
-                f"startup activation HTTP {error.code} response read failed: {read_error}"
-            ) from read_error
-        # Only a well-formed validation response is a known command rejection.
-        # Authentication and malformed/client responses remain fatal; 409 and
-        # server failures become outcome-unknown after the durable marker.
-        if error.code in {400, 422} and len(body) <= MAX_RESPONSE_BYTES:
-            try:
-                rejection = json.loads(body.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-            except (UnicodeDecodeError, ValueError):
-                rejection = None
-            if (isinstance(rejection, dict)
-                    and isinstance(rejection.get("code"), str)
-                    and rejection.get("code") in SCRIPT_REJECTION_CODES
-                    and isinstance(rejection.get("message"), str)
-                    and rejection["message"].strip()):
-                raise StartupScriptRejected(
-                    error.code, rejection["code"], rejection["message"],
-                ) from error
-        detail = body[:4096].decode("utf-8", errors="replace")
-        error_type = (
-            _StartupActivationTransportUnknown
-            if error.code == 409 or error.code >= 500
-            else StartupScriptError
+                f"startup activation HTTP {read_error.status} response read failed: {read_error.cause}"
+            ) from read_error.cause
+        except (OSError, http.client.HTTPException, TimeoutError) as error:
+            raise _StartupActivationTransportUnknown(
+                f"startup activation outcome is unknown: {error}"
+            ) from error
+        if status < 200 or status >= 300:
+            _raise_for_activation_http_error(status, body)
+    else:
+        request = urllib.request.Request(
+            pinned_base + STARTUP_ENDPOINT,
+            data=payload_bytes,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
         )
-        raise error_type(
-            f"startup activation returned HTTP {error.code}: {detail}"
-        ) from error
-    except (OSError, urllib.error.URLError, TimeoutError) as error:
-        raise _StartupActivationTransportUnknown(
-            f"startup activation outcome is unknown: {error}"
-        ) from error
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+            with opener.open(request, timeout=timeout) as result:
+                if result.status < 200 or result.status >= 300:
+                    error_type = (
+                        _StartupActivationTransportUnknown
+                        if result.status == 409 or result.status >= 500
+                        else StartupScriptError
+                    )
+                    raise error_type(f"startup activation returned HTTP {result.status}")
+                body = result.read(MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as error:
+            try:
+                body = error.read(MAX_RESPONSE_BYTES + 1)
+            except (OSError, urllib.error.URLError, TimeoutError) as read_error:
+                error_type = (
+                    _StartupActivationTransportUnknown
+                    if error.code == 409 or error.code >= 500
+                    else StartupScriptError
+                )
+                raise error_type(
+                    f"startup activation HTTP {error.code} response read failed: {read_error}"
+                ) from read_error
+            _raise_for_activation_http_error(error.code, body, cause=error)
+        except (OSError, urllib.error.URLError, TimeoutError) as error:
+            raise _StartupActivationTransportUnknown(
+                f"startup activation outcome is unknown: {error}"
+            ) from error
     if len(body) > MAX_RESPONSE_BYTES:
         raise StartupScriptError("startup activation response exceeds its size bound")
     try:

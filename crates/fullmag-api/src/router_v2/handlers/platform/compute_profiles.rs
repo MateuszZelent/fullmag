@@ -67,7 +67,7 @@ pub async fn get_compute_profiles(
     post,
     path = "/v2/platform/compute/profiles",
     params(
-        ("Authorization" = String, Header, description = "Bearer capability issued by the local Fullmag desktop application")
+        ("x-fullmag-operator-token" = String, Header, description = "Local compute operator capability issued by the Fullmag desktop application (distinct from API Bearer auth)")
     ),
     request_body = PublishExecutionProfileRequest,
     responses(

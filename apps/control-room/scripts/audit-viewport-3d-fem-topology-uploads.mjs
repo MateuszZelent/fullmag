@@ -1003,11 +1003,18 @@ async function assertNoRecordedFixtureResourceFailures(page) {
   }
 }
 
+function normalizeFemFixtureSessionPath(pathname) {
+  return pathname.replace(
+    /^\/v2\/sessions\/fem-topology-upload-fixture(?=\/|$)/,
+    "/v2/sessions/current",
+  );
+}
+
 async function installFemFixtureApi(page, fixture) {
   await page.route("**/v2/**", async (route) => {
     const request = route.request();
     const requestUrl = new URL(request.url());
-    const requestPath = requestUrl.pathname;
+    const requestPath = normalizeFemFixtureSessionPath(requestUrl.pathname);
     fixture.requests.push(requestPath);
     if (request.method() === "OPTIONS") return fulfillEmpty(route, 204);
     if (requestPath === "/v2/sessions") {

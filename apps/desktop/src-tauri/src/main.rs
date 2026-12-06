@@ -13,8 +13,34 @@ mod workspace_commands;
 
 use api_sidecar::ApiSidecar;
 use commands::AppConfig;
+use fullmag_runtime_control::window_bridge::{
+    WindowBridgeSessionBootstrap, WINDOW_BRIDGE_BOOTSTRAP_STDIN_ENV,
+};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use workspace_commands::WorkspaceHost;
+
+fn read_external_window_bridge_bootstrap(
+    ui_url: &str,
+) -> Result<Option<WindowBridgeSessionBootstrap>, String> {
+    let Some(flag) = std::env::var(WINDOW_BRIDGE_BOOTSTRAP_STDIN_ENV).ok() else {
+        return Ok(None);
+    };
+    let trimmed = flag.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed != "1" {
+        return Err(format!(
+            "unsupported {WINDOW_BRIDGE_BOOTSTRAP_STDIN_ENV} value '{trimmed}'"
+        ));
+    }
+    let bootstrap = WindowBridgeSessionBootstrap::parse_from_reader(std::io::stdin().lock())
+        .map_err(|error| format!("window bridge stdin bootstrap failed: {error:#}"))?;
+    bootstrap
+        .validate_for_url(ui_url)
+        .map_err(|error| format!("window bridge stdin bootstrap mismatch: {error:#}"))?;
+    Ok(Some(bootstrap))
+}
 
 fn main() {
     let launch_intent =
@@ -36,29 +62,40 @@ fn main() {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || script_run::reconcile_at_startup(&handle, &workspace));
             }
-            let (url, sidecar, operator_capability) = if let Some(ref url) = external_url {
-                let api_base = std::env::var("FULLMAG_API_BASE")
-                    .unwrap_or_else(|_| "http://localhost:8083".into());
-                app.manage(AppConfig {
-                    api_base,
-                    ui_url: url.clone(),
-                    launch_intent: launch_intent.clone(),
-                });
-                (url.clone(), None, None)
-            } else {
-                let sidecar =
-                    ApiSidecar::start().map_err(|e| Box::<dyn std::error::Error>::from(e))?;
-                let base = sidecar.base_url();
-                let ui_url = sidecar.ui_url();
-                let operator_capability = sidecar.local_compute_operator_capability();
-                app.manage(AppConfig {
-                    api_base: base.clone(),
-                    ui_url: ui_url.clone(),
-                    launch_intent: launch_intent.clone(),
-                });
-                (ui_url, Some(sidecar), Some(operator_capability))
-            };
-            app.manage(commands::LocalComputeOperatorCapability(operator_capability));
+            let (url, sidecar, operator_capability, window_bridge_bootstrap) =
+                if let Some(ref url) = external_url {
+                    let bootstrap = read_external_window_bridge_bootstrap(url)
+                        .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
+                    let api_base = std::env::var("FULLMAG_API_BASE")
+                        .unwrap_or_else(|_| "http://localhost:8083".into());
+                    app.manage(AppConfig {
+                        api_base,
+                        ui_url: url.clone(),
+                        launch_intent: launch_intent.clone(),
+                    });
+                    (url.clone(), None, None, bootstrap)
+                } else {
+                    let sidecar =
+                        ApiSidecar::start().map_err(|e| Box::<dyn std::error::Error>::from(e))?;
+                    let base = sidecar.base_url();
+                    let ui_url = sidecar.ui_url();
+                    let operator_capability = sidecar.local_compute_operator_capability();
+                    let bootstrap = sidecar.window_bridge_bootstrap();
+                    app.manage(AppConfig {
+                        api_base: base.clone(),
+                        ui_url: ui_url.clone(),
+                        launch_intent: launch_intent.clone(),
+                    });
+                    (ui_url, Some(sidecar), Some(operator_capability), bootstrap)
+                };
+            app.manage(commands::LocalComputeOperatorCapability(
+                operator_capability,
+            ));
+            let bridge_registry = commands::LocalWindowBridgeRegistry::default();
+            if let Some(ref bootstrap) = window_bridge_bootstrap {
+                bridge_registry.register("main", bootstrap.clone());
+            }
+            app.manage(bridge_registry);
 
             let parsed_url: url::Url = url.parse().map_err(|error| {
                 Box::<dyn std::error::Error>::from(std::io::Error::new(
@@ -67,12 +104,38 @@ fn main() {
                 ))
             })?;
 
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url))
-                .title("Fullmag")
-                .inner_size(1400.0, 900.0)
-                .min_inner_size(800.0, 600.0)
-                .center()
-                .build()?;
+            if let Some(bootstrap) = window_bridge_bootstrap {
+                bootstrap
+                    .validate_for_url(parsed_url.as_str())
+                    .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
+                let blank_url: url::Url = "about:blank".parse().map_err(|error| {
+                    Box::<dyn std::error::Error>::from(format!("invalid about:blank URL: {error}"))
+                })?;
+                let window =
+                    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(blank_url))
+                        .title("Fullmag")
+                        .inner_size(1400.0, 900.0)
+                        .min_inner_size(800.0, 600.0)
+                        .center()
+                        .build()?;
+                let cookie_str = bootstrap
+                    .to_static_set_cookie_string()
+                    .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
+                let cookie = tauri::webview::Cookie::parse(cookie_str).map_err(|error| {
+                    Box::<dyn std::error::Error>::from(format!(
+                        "failed to parse window bridge static cookie: {error}"
+                    ))
+                })?;
+                window.set_cookie(cookie)?;
+                window.navigate(parsed_url)?;
+            } else {
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url))
+                    .title("Fullmag")
+                    .inner_size(1400.0, 900.0)
+                    .min_inner_size(800.0, 600.0)
+                    .center()
+                    .build()?;
+            }
 
             if let Some(mut sidecar) = sidecar {
                 sidecar.start_runtime_attach();
@@ -101,6 +164,7 @@ fn main() {
             commands::reveal_in_file_manager,
             commands::get_app_config,
             commands::local_compute_operator_capability,
+            commands::local_window_bridge_capability,
             workspace_commands::workspace_list,
             workspace_commands::workspace_pin,
             workspace_commands::workspace_forget,

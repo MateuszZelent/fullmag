@@ -201,6 +201,10 @@ mod tests {
             device: "cpu".to_string(),
             precision: "double".to_string(),
             replace_current: false,
+            replace_session_id: None,
+            replace_session_epoch: None,
+            replace_session_scope: None,
+            create_new_slot: false,
             output_storage: None,
             gpu_selection: None,
         })

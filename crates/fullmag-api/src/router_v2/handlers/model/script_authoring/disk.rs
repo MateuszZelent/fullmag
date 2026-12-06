@@ -769,15 +769,32 @@ async fn emit_disk_changed_invalidation(
     .is_ok()
 }
 
-/// Spawn the background 1.5s stat-poll watcher for the active session's bound script.
+/// Spawn the background 1.5s stat-poll watcher across active sessions' bound scripts.
 pub(crate) fn spawn_active_script_disk_watcher(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(ACTIVE_SCRIPT_STAT_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut tracker = ActiveScriptDiskTracker::default();
+        let mut trackers: HashMap<u64, ActiveScriptDiskTracker> = HashMap::new();
         loop {
             interval.tick().await;
-            let _ = poll_active_script_disk_change_once(state.as_ref(), &mut tracker).await;
+            let live_entries = state.all_live_sessions();
+            if live_entries.is_empty() {
+                let bound_ctx_id = state.bound_session.context_id;
+                trackers.retain(|ctx_id, _| *ctx_id == bound_ctx_id);
+                let tracker = trackers.entry(bound_ctx_id).or_default();
+                let _ = poll_active_script_disk_change_once(state.as_ref(), tracker).await;
+            } else {
+                let active_ctx_ids: std::collections::HashSet<u64> =
+                    live_entries.iter().map(|(_, ctx)| ctx.context_id).collect();
+                trackers.retain(|ctx_id, _| active_ctx_ids.contains(ctx_id));
+                for (_, ctx) in live_entries {
+                    let ctx_id = ctx.context_id;
+                    let session_state = state.with_live_session(ctx);
+                    let tracker = trackers.entry(ctx_id).or_default();
+                    let _ =
+                        poll_active_script_disk_change_once(session_state.as_ref(), tracker).await;
+                }
+            }
         }
     });
 }

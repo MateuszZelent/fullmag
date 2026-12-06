@@ -5,13 +5,13 @@ import { useState } from "react";
 import { useKernel } from "@/kernel/KernelContext";
 import {
   buildSavedStudyStageResultFieldRef,
-  derivedDatasetRegistry,
   hasStudyResultProjectsApi,
   loadSavedStudyStageResultIntoCache,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
   SAVED_STUDY_MAGNETIZATION_QUANTITY,
   savedStudyStageResultIdentityKey,
+  useDerivedDatasetRegistry,
   type ActiveResultFieldRef,
   type OpenAnalyzeForSourceInput,
 } from "@/kernel/analysis";
@@ -28,6 +28,7 @@ import { Button } from "@/shared/ui/Button";
 
 export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; onPreviewRun: (runId: string) => void }) {
   const kernel = useKernel();
+  const derivedRegistry = useDerivedDatasetRegistry(kernel.derivedDatasets);
   const selection = useSavedResultsPlaybackSelection();
   const selected = selection?.studyResult;
   const sceneRevision = useSessionStatusSelector(({ data }) => data?.resources.scene_revision ?? null);
@@ -49,7 +50,7 @@ export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; on
         const loaded = await loadSavedStudyStageResultIntoCache(
           kernel.api,
           result,
-          { datasetRegistry: derivedDatasetRegistry },
+          { datasetRegistry: derivedRegistry },
         );
         activeResultFieldRef = loaded.fieldRef;
       } catch {
@@ -81,6 +82,8 @@ export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; on
     } else {
       await openAnalyzeForSource(input, {
         analysisContext: kernel.analysisContext,
+        derivedRegistry,
+        api: kernel.api,
         layout: kernel.layout,
       });
     }

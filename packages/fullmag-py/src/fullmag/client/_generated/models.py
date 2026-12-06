@@ -821,12 +821,16 @@ CreateSessionRequest = TypedDict(
     'CreateSessionRequest',
     {
         'backend': 'ScratchSessionBackend',
+        'create_new_slot': 'bool',
         'device': 'ScratchSessionDevice',
         'gpu_selection': 'Optional[GpuSelectionRequestSchema]',
         'name': 'str',
         'output_storage': 'Optional[OutputStorageSettingsSchema]',
         'precision': 'ScratchSessionPrecision',
         'replace_current': 'bool',
+        'replace_session_epoch': 'Optional[int]',
+        'replace_session_id': 'Optional[str]',
+        'replace_session_scope': 'Optional[str]',
     },
     total=False,
 )
@@ -835,6 +839,7 @@ CreateSessionResponse = TypedDict(
     'CreateSessionResponse',
     {
         'gpu_reservation': 'Optional[GpuReservationResource]',
+        'replaced_session_scope': 'Optional[str]',
         'revisions': 'ScratchSessionRevisionsResource',
         'scene_document': 'ScratchSceneDocumentResource',
         'session_id': 'str',
@@ -2942,7 +2947,9 @@ SessionSummaryResource = TypedDict(
     {
         'current': 'bool',
         'name': 'str',
+        'session_epoch': 'Optional[int]',
         'session_id': 'str',
+        'session_scope': 'Optional[str]',
         'status': 'str',
     },
     total=False,

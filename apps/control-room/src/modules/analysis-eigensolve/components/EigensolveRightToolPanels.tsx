@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useState, type JSX } from "react";
+import { useContext, useEffect, useState, type JSX } from "react";
 import { Atom, Download, GitCompare, Layers } from "lucide-react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type ActiveResultFieldPlane,
   type AnalyzeModulePanelProps,
   type AnalyzeRightToolPanelDescriptor,
@@ -18,14 +19,19 @@ import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Switch } from "@/shared/ui/Switch";
-import { eigensolveBulkModeLoader } from "../bulkModeLoader";
+import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "../bulkModeLoader";
 import {
   formatEigenNumber,
   generateEigensolvePythonSnippet,
   resolveEigensolveBundle,
   type StiffnessDisplayUnit,
 } from "../eigensolveModel";
-import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore";
+import {
+  eigensolveModuleStore,
+  resolveEigensolveSelectionForOwner,
+  useEigensolveApiScope,
+  useEigensolveSelector,
+} from "../eigensolveStore";
 
 function ModeStiffnessToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const stiffnessUnit = useEigensolveSelector((s) => s.stiffnessUnit);
@@ -112,9 +118,30 @@ function ModeStiffnessToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
+  const scopedSourceKey = activeSource
+    ? buildModeVectorCacheKey(activeSource.id, {
+        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        sessionId: activeSessionId,
+        sessionScopeKey: activeSessionScopeKey,
+      })
+    : null;
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
   const maxBytesCap = useEigensolveSelector((s) => s.maxBytesCap);
-  const comparePairIds = useEigensolveSelector((s) => s.comparePairIds);
+  const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
+  const rawSelectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const rawComparePairIds = useEigensolveSelector((s) => s.comparePairIds);
+  const { comparePairIds } = resolveEigensolveSelectionForOwner(
+    {
+      selectionOwnerKey,
+      selectedModeId: rawSelectedModeId,
+      comparePairIds: rawComparePairIds,
+    },
+    scopedSourceKey,
+  );
   const [, setStatsRev] = useState(0);
   useEffect(() => eigensolveBulkModeLoader.subscribe(() => setStatsRev((n) => n + 1)), []);
   const stats = eigensolveBulkModeLoader.stats();
@@ -175,6 +202,7 @@ function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         variant="secondary"
         onClick={() => {
           eigensolveBulkModeLoader.clear();
+          eigensolveModuleStore.cancelBulkLoadTransfer(scopedSourceKey);
           eigensolveModuleStore.patchState({ bulkLoadProgress: null });
         }}
       >
@@ -185,6 +213,7 @@ function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const activeField = useAnalysisContextSelector((s) => s.activeResultFieldRef);
   const spatialViz = useAnalysisContextSelector((s) => s.spatialVisualization);
   const splitMode = useAnalysisContextSelector((s) => s.splitMode);
@@ -202,7 +231,7 @@ function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           { label: "A vs B", value: "compare-ab" },
         ]}
         value={splitMode}
-        onValueChange={(next) => analysisContextStore.setSplitMode(next)}
+        onValueChange={(next) => analysisContext.setSplitMode(next)}
       />
 
       {activeField ? (
@@ -218,7 +247,7 @@ function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ]}
             value={activeField.representation}
             onValueChange={(representation) =>
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, representation })
+              analysisContext.setActiveResultFieldRef({ ...activeField, representation })
             }
           />
           <SegmentedControl<ActiveResultFieldPlane>
@@ -230,8 +259,8 @@ function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ]}
             value={spatialViz.plane}
             onValueChange={(plane) => {
-              analysisContextStore.patchSpatialVisualization({ plane });
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, plane });
+              analysisContext.patchSpatialVisualization({ plane });
+              analysisContext.setActiveResultFieldRef({ ...activeField, plane });
             }}
           />
           <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -239,8 +268,8 @@ function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             <Switch
               checked={spatialViz.showContours}
               onCheckedChange={(showNodes) => {
-                analysisContextStore.patchSpatialVisualization({ showContours: showNodes });
-                analysisContextStore.setActiveResultFieldRef({ ...activeField, showNodes });
+                analysisContext.patchSpatialVisualization({ showContours: showNodes });
+                analysisContext.setActiveResultFieldRef({ ...activeField, showNodes });
               }}
             />
           </label>
@@ -249,8 +278,8 @@ function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             <Switch
               checked={spatialViz.showArrows}
               onCheckedChange={(showArrows) => {
-                analysisContextStore.patchSpatialVisualization({ showArrows });
-                analysisContextStore.setActiveResultFieldRef({ ...activeField, showArrows });
+                analysisContext.patchSpatialVisualization({ showArrows });
+                analysisContext.setActiveResultFieldRef({ ...activeField, showArrows });
               }}
             />
           </label>
@@ -265,10 +294,16 @@ function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const sortBy = useEigensolveSelector((s) => s.sortBy);
-  const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
+  const rawSelectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const rawComparePairIds = useEigensolveSelector((s) => s.comparePairIds);
   const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
   const material = useEigensolveSelector((s) => s.material);
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
@@ -276,18 +311,35 @@ function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
   const nativeModes = useEigensolveSelector((s) => s.nativeModes);
   const [copied, setCopied] = useState(false);
 
+  const scopedSourceKey = activeSource
+    ? buildModeVectorCacheKey(activeSource.id, {
+        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        sessionId: activeSessionId,
+        sessionScopeKey: activeSessionScopeKey,
+      })
+    : null;
+  const { selectedModeId } = resolveEigensolveSelectionForOwner(
+    {
+      selectionOwnerKey,
+      selectedModeId: rawSelectedModeId,
+      comparePairIds: rawComparePairIds,
+    },
+    scopedSourceKey,
+  );
   const scopedNativeModes =
-    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.modes : undefined;
+    scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.modes : undefined;
 
   const bundle = resolveEigensolveBundle({
     activeSource,
     activeDerivedDatasetId,
-    registry: derivedDatasetRegistry,
+    registry: derivedRegistry,
     loader: eigensolveBulkModeLoader,
     sortBy,
     selectedModeId,
     allowClientStiffnessEstimate,
     material,
+    api: kernelApi,
+    ...(activeSessionScopeKey ? { cacheScope: { sessionScopeKey: activeSessionScopeKey } } : {}),
     ...(scopedNativeModes && scopedNativeModes.length > 0
       ? { explicitModes: scopedNativeModes }
       : {}),

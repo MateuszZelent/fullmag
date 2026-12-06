@@ -14,8 +14,9 @@ import {
 } from "lucide-react";
 
 import {
-  analysisContextStore,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisContextStore,
   type AnalyzeModulePanelProps,
   type SavedRunAnalysisSource,
@@ -92,9 +93,11 @@ function basenameOfPath(path: string): string {
 }
 
 export function TimeTablesLeftPanel({
-  store = analysisContextStore,
+  store: explicitStore,
   viewStore: explicitViewStore,
 }: TimeTablesLeftPanelProps) {
+  const store = useAnalysisContextStore(explicitStore);
+  const derivedRegistry = useDerivedDatasetRegistry();
   const viewStore = explicitViewStore ?? getTimeTablesViewStore(store);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
   const availableSpatialQuantities = useAnalysisContextSelector(
@@ -207,8 +210,9 @@ export function TimeTablesLeftPanel({
       showArrows: settings.showSpatialArrows,
       quantity: demo.spatialQuantities[0] ?? null,
       store,
+      registry: derivedRegistry,
     });
-  }, [settings.showSpatialArrows, settings.spatialComponent, settings.spatialPlane, store, viewStore]);
+  }, [derivedRegistry, settings.showSpatialArrows, settings.spatialComponent, settings.spatialPlane, store, viewStore]);
 
   const handlePreset = useCallback(
     (preset: TimeTablesPresetId) => {

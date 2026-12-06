@@ -4,6 +4,7 @@ import type {
   CommandResult,
 } from "@/kernel/commands/commandTypes";
 import { homeView } from "@/kernel/layout/homeView";
+import { remoteBackends } from "@/kernel/remote/remoteBackends";
 
 import {
   startScreenStore,
@@ -215,6 +216,22 @@ export const START_COMMANDS: readonly CommandContribution[] = [
   actionCommand("start.new-fem", "New FEM simulation", "Ctrl+Shift+N"),
   actionCommand("start.browse", "Open project…", "Ctrl+O"),
   openScriptCommand("start.open-script", "Open script…"),
+  {
+    id: "start.connect-remote",
+    title: "Connect remote backend…",
+    group: "start-actions",
+    category: "Start",
+    scope: "workspace",
+    isEnabled: () => startScreenStore.getSnapshot().host !== null,
+    disabledReason: () => (startScreenStore.getSnapshot().host ? null : NOT_SHOWING),
+    run: () => {
+      if (!startScreenStore.getSnapshot().host) {
+        return { message: NOT_SHOWING, status: "failed" };
+      }
+      remoteBackends.openDialog();
+      return { status: "completed" };
+    },
+  },
   listCommand("start.search", "Search recent projects", () => startScreenStore.requestSearchFocus()),
   selectionCommand("start.open-selected", "Open selected project or script", "open"),
   selectionCommand("start.pin-selected", "Pin or unpin selected project or script", "pin"),

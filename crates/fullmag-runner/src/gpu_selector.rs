@@ -7,7 +7,10 @@
 //! Never silently falls back to CPU or to an incompatible/excluded GPU.
 
 use crate::gpu_inventory::{GpuEligibilityStatus, GpuInventoryDevice, GpuInventorySnapshot};
-use crate::gpu_reservations::{normalize_gpu_uuid, GpuReservationOwnerKind};
+use crate::gpu_reservations::{
+    normalize_gpu_uuid, record_matches_owner_scope, GpuReservationOwnerKind, OwnerReleaseScope,
+    PendingReservationTarget,
+};
 use fullmag_ir::{GpuAllocationModeIR, GpuSelectionPolicyIR, GpuSelectorIR};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -30,6 +33,28 @@ pub struct GpuSelectionRequest {
     pub min_vram_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_owner_id: Option<String>,
+    /// Optional `<api_instance_id>:<session_epoch>` generation token of the caller
+    /// so a reservation held by another live generation of the same `owner_id` is
+    /// NOT misclassified as `ReservedByCurrentOwner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_owner_generation: Option<String>,
+    /// Optional exact prior lease explicitly authorized for cross-generation renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_prior_reservation: Option<PendingReservationTarget>,
+    /// Optional session owner whose existing reservation is being atomically
+    /// handed off during targeted replacement and therefore should not block selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferable_owner_id: Option<String>,
+    /// Optional `<api_instance_id>:<session_epoch>` scope token of the replaced
+    /// session so a newer generation of `transferable_owner_id` is never treated
+    /// as transferable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferable_owner_generation: Option<String>,
+    /// Optional exact adopted legacy lease held by `transferable_owner_id` so
+    /// targeted replacement can also hand off an adopted legacy reservation on
+    /// the same GPU without widening scope to other generations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferable_owner_target: Option<PendingReservationTarget>,
     #[serde(default = "default_true")]
     pub require_process_cuda_visibility: bool,
 }
@@ -48,6 +73,11 @@ impl Default for GpuSelectionRequest {
             allocation_mode: GpuAllocationModeIR::OnCompute,
             min_vram_bytes: None,
             current_owner_id: None,
+            current_owner_generation: None,
+            expected_prior_reservation: None,
+            transferable_owner_id: None,
+            transferable_owner_generation: None,
+            transferable_owner_target: None,
             require_process_cuda_visibility: true,
         }
     }
@@ -390,12 +420,43 @@ fn evaluate_single_device(
     // 6. Active reservation / active compute ownership check
     let mut eligibility = GpuEligibilityStatus::Available;
     if let Some(res) = &device.reservation {
+        let caller_scope = request
+            .current_owner_generation
+            .as_deref()
+            .map(OwnerReleaseScope::from_scope_epoch)
+            .unwrap_or_default();
         let owned_by_caller = request
             .current_owner_id
             .as_deref()
-            .is_some_and(|owner| owner == res.owner_id);
+            .is_some_and(|owner| {
+                owner == res.owner_id
+                    && (record_matches_owner_scope(res, caller_scope)
+                        || request
+                            .expected_prior_reservation
+                            .as_ref()
+                            .is_some_and(|exp| exp.matches_record(res)))
+            });
+        let transferable_scope = request
+            .transferable_owner_generation
+            .as_deref()
+            .map(OwnerReleaseScope::from_scope_epoch)
+            .unwrap_or_default();
+        let owned_by_transferable = res.owner_kind == GpuReservationOwnerKind::Session
+            && request
+                .transferable_owner_id
+                .as_deref()
+                .is_some_and(|owner| {
+                    owner == res.owner_id
+                        && (record_matches_owner_scope(res, transferable_scope)
+                            || request
+                                .transferable_owner_target
+                                .as_ref()
+                                .is_some_and(|target| target.matches_record(res)))
+                });
         if owned_by_caller {
             eligibility = GpuEligibilityStatus::ReservedByCurrentOwner;
+        } else if owned_by_transferable {
+            eligibility = GpuEligibilityStatus::Available;
         } else {
             let status = match res.owner_kind {
                 GpuReservationOwnerKind::ComputeRun => GpuEligibilityStatus::BusyActiveCompute,
@@ -645,6 +706,7 @@ mod tests {
             owner_id: "session-A".into(),
             owner_label: "MTJ Study".into(),
             api_instance_id: None,
+            owner_generation: None,
             host_pid: None,
             boot_id: None,
             pid_namespace_id: None,

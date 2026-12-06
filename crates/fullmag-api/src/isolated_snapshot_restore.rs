@@ -477,6 +477,7 @@ pub(crate) async fn restore_before_listen(state: &Arc<AppState>) -> Result<()> {
         state
             .current_live_session_epoch
             .store(loaded.binding.session_epoch, Ordering::Release);
+        state.advance_next_session_epoch_past(loaded.binding.session_epoch);
         *state.current_live_state.write().await = Some(snapshot);
     }
     let context = CurrentLiveRequestContext {

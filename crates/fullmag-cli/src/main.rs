@@ -1121,11 +1121,12 @@ fn launch_ui(ui: UiCli) -> Result<()> {
     );
     let root = crate::control_room::repo_root();
     let state_root = crate::control_room::runtime_state_root(&root);
-    let mut runtime_binding = fullmag_runtime_control::application_attach::prepare_for_authoring(
-        &root,
-        &state_root,
-        crate::control_room::api_port(),
-    )?;
+    let mut runtime_binding =
+        fullmag_runtime_control::application_attach::prepare_for_authoring_with_target(
+            &root,
+            &state_root,
+            crate::control_room::api_connection_target_for_endpoint(&ready.api_endpoint),
+        )?;
     let development_owner = match ready.development_owner.take() {
         Some(owner) => Some(owner.confirm(
             owned_api_pid.context("development owner requires an owned API child")?,
@@ -1146,6 +1147,9 @@ fn launch_ui(ui: UiCli) -> Result<()> {
     let initial_api_instance = runtime_binding.api_instance_id().to_owned();
     let mut ui_child =
         crate::control_room::open_in_tauri(&ready, intent, runtime_binding.api_instance_id())?;
+    if let Some(window_bridge) = ready.window_bridge.take() {
+        control_room_guard.attach_window_bridge(window_bridge);
+    }
     // Native startup has an owned observer and cannot delay opening the window.
     let mut runtime_attach = match runtime_binding.start() {
         Ok(attach) => attach,
@@ -1156,8 +1160,8 @@ fn launch_ui(ui: UiCli) -> Result<()> {
     };
     let mut scratch_runtime = if live_workspace.is_none() {
         let executable = std::env::current_exe().context("failed to resolve fullmag executable")?;
-        Some(crate::scratch_runtime::spawn(
-            crate::control_room::api_port(),
+        Some(crate::scratch_runtime::spawn_for_endpoint(
+            ready.api_endpoint.clone(),
             executable,
             None,
             initial_api_instance,
