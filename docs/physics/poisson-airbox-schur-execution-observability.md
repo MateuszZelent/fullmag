@@ -416,7 +416,7 @@ check; żaden z nich nie zastępuje managed runtime ani dowodu fizycznego.
 | backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp | bool configure_production_cpu_operator_context | Stan wymiarów i exact cache. |
 | backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp | bool create_production_exact_shift_preconditioner | Materializacja kolumn i licznik Poissona. |
 | backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp | bool create_production_cached_window_preconditioner | Polityka cache okna i reuse. |
-| backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp | solve_poisson_airbox_modal_eigen_cpu_schur | Pomiar faz solvera. |
+| backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp | FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur | Pomiar faz solvera. |
 | backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp | PetscErrorCode production_split_schur_matmult | Produkcyjna akcja MatShell Schura. |
 | backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp | void write_production_schur_diagnostics | Serializacja metryk nullable. |
 | backends/fem/cpu/frequency_domain/production_cpu_modal_eigen.cpp | with_operator_diagnostics | Przeniesienie diagnostyki adaptera. |
