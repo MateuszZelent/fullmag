@@ -46,6 +46,8 @@ from fullmag.model.geometry import (
 )
 
 from ._gmsh_types import (
+    ALGO_3D_DELAUNAY,
+    ALGO_3D_HXT,
     AirboxOptions,
     FEM_EXACT_LAYER_PLANE_ABS_TOLERANCE_M,
     FEM_EXACT_LAYER_PLANE_REL_TOLERANCE,
@@ -287,9 +289,10 @@ THIN_FILM_SCOPED_LAYER_PARTITION_UNSUPPORTED = (
     "thin_film_scoped_fields_require_exact_cell_geometric_airbox"
 )
 THIN_FILM_SCOPED_LAYER_PARTITION_UNSUPPORTED_REASON = (
-    "scoped thin-film fields currently require the exact-cell GEO Box path and "
-    "a geometric bbox airbox so requested body layer planes can be built before "
-    "3D meshing"
+    "scoped thin-film fields require the layered GEO Box/ring path and a "
+    "geometric bbox airbox (exact-cell for rings, or exact-cell / strictly "
+    "containing lateral+vertical padding for Box) so requested body layer "
+    "planes can be built before 3D meshing"
 )
 
 
@@ -312,12 +315,11 @@ def _supports_scoped_layer_partitioned_box(
     if airbox is None or airbox.grading_mode != "geometric":
         return False
     if isinstance(geometry, Box):
-        base = geometry
-    else:
-        components = _box_cylinder_ring_components(geometry)
-        if components is None:
-            return False
-        base, _tool = components
+        return _layered_box_airbox_bounds(geometry, airbox) is not None
+    components = _box_cylinder_ring_components(geometry)
+    if components is None:
+        return False
+    base, _tool = components
     return _coincident_ring_airbox_bounds(base, airbox) is not None
 
 
@@ -3514,6 +3516,66 @@ def _coincident_ring_airbox_bounds(
     return bounds
 
 
+def _padded_layered_box_airbox_bounds(
+    base: Box,
+    airbox: AirboxOptions,
+) -> tuple[float, float, float, float, float, float] | None:
+    """Resolve strictly containing lateral + vertical bbox airbox bounds for a Box."""
+    sx, sy, sz = (float(value) for value in base.size)
+    if str(airbox.shape).strip().lower() != "bbox":
+        return None
+    if airbox.size is None:
+        ox = sx * float(airbox.padding_factor)
+        oy = sy * float(airbox.padding_factor)
+        oz = sz * float(airbox.padding_factor)
+    else:
+        ox, oy, oz = (float(value) for value in airbox.size)
+    cx, cy, cz = (
+        (0.0, 0.0, 0.0)
+        if airbox.center is None
+        else tuple(float(value) for value in airbox.center)
+    )
+    if not all(math.isfinite(value) and value > 0.0 for value in (ox, oy, oz)):
+        raise ValueError("airbox dimensions must be finite and positive")
+    if not all(math.isfinite(value) for value in (cx, cy, cz)):
+        raise ValueError("airbox center must be finite")
+    bounds = (
+        cx - ox / 2.0,
+        cy - oy / 2.0,
+        cz - oz / 2.0,
+        cx + ox / 2.0,
+        cy + oy / 2.0,
+        cz + oz / 2.0,
+    )
+    body_min = (-sx / 2.0, -sy / 2.0, -sz / 2.0)
+    body_max = (sx / 2.0, sy / 2.0, sz / 2.0)
+    tolerance = max(
+        max(abs(value) for value in bounds + body_min + body_max) * 1.0e-10,
+        1.0e-18,
+    )
+    if any(
+        bounds[axis] >= body_min[axis] - tolerance
+        or bounds[axis + 3] <= body_max[axis] + tolerance
+        for axis in range(3)
+    ):
+        return None
+    return bounds
+
+
+def _layered_box_airbox_bounds(
+    base: Box,
+    airbox: AirboxOptions,
+) -> tuple[tuple[float, float, float, float, float, float], bool] | None:
+    """Resolve layered Box airbox bounds as ``(bounds, has_lateral_padding)``."""
+    coincident = _coincident_ring_airbox_bounds(base, airbox)
+    if coincident is not None:
+        return coincident, False
+    padded = _padded_layered_box_airbox_bounds(base, airbox)
+    if padded is not None:
+        return padded, True
+    return None
+
+
 def _box_airbox_layer_levels(
     body_bottom: float, body_top: float, zmin: float, zmax: float,
     n_layers: int, *, h_inner: float, h_outer: float, growth: float,
@@ -3724,13 +3786,443 @@ def generate_swept_tetrahedral_box_airbox_mesh(
         raise ValueError("film layer count must be a positive integer")
     if not math.isfinite(float(hmax)) or hmax <= 0:
         raise ValueError("film lateral mesh size must be finite and positive")
-    bounds = _coincident_ring_airbox_bounds(geometry, airbox)
-    if bounds is None:
-        raise ValueError("layered tetrahedral Box requires coincident lateral bbox airbox bounds")
-    return _generate_coincident_ring_airbox_mesh(
-        geometry, base=geometry, tool=None, hmax=hmax, n_layers=n_layers,
+    bounds_info = _layered_box_airbox_bounds(geometry, airbox)
+    if bounds_info is None:
+        raise ValueError(
+            "layered tetrahedral Box requires either exact-cell coincident or "
+            "strictly containing lateral+vertical bbox airbox bounds"
+        )
+    bounds, has_lateral_padding = bounds_info
+    if not has_lateral_padding:
+        return _generate_coincident_ring_airbox_mesh(
+            geometry, base=geometry, tool=None, hmax=hmax, n_layers=n_layers,
+            order=order, airbox=airbox, options=options, bounds=bounds,
+        )
+    return _generate_padded_layered_box_airbox_mesh(
+        geometry, hmax=hmax, n_layers=n_layers,
         order=order, airbox=airbox, options=options, bounds=bounds,
     )
+
+
+def _generate_padded_layered_box_airbox_mesh(
+    geometry: Box,
+    *,
+    hmax: float,
+    n_layers: int,
+    order: int,
+    airbox: AirboxOptions,
+    options: MeshOptions,
+    bounds: tuple[float, float, float, float, float, float],
+) -> MeshData:
+    """Mesh an isolated finite Box with exact z-layers and graded lateral+vertical airbox."""
+    require_no_airbox_feature_refinement(airbox, route="padded layered tetrahedral Box")
+    SCALE = 1.0e6
+    body_hmax_scaled = float(hmax) * SCALE
+    if not math.isfinite(body_hmax_scaled) or body_hmax_scaled <= 0.0:
+        raise ValueError(
+            "scaled Box body maximum element size must be finite and positive"
+        )
+    sx, sy, sz = (float(value) for value in geometry.size)
+    sx_scaled, sy_scaled, sz_scaled = sx * SCALE, sy * SCALE, sz * SCALE
+    xmin, ymin, zmin, xmax, ymax, zmax = (float(value) * SCALE for value in bounds)
+    body_bottom = -0.5 * sz_scaled
+    body_top = 0.5 * sz_scaled
+    if airbox.grading_mode != "geometric":
+        raise ValueError(
+            "padded layered tetrahedral Box currently supports only geometric airbox grading"
+        )
+    h_inner, h_outer = _resolve_box_airbox_layer_sizes(hmax, airbox)
+    h_inner_scaled = h_inner * SCALE
+    h_outer_scaled = h_outer * SCALE
+    if not all(
+        math.isfinite(value) and value > 0.0
+        for value in (h_inner_scaled, h_outer_scaled)
+    ):
+        raise ValueError("scaled Box airbox element sizes must be finite and positive")
+
+    gmsh = _import_gmsh()
+    gmsh_version = str(getattr(gmsh, "__version__", "unknown"))
+    if gmsh_version != _MIXED_SHARED_GMSH_VERSION:
+        raise RuntimeError(
+            "shared-domain padded layered Box meshing is qualified only for Gmsh "
+            f"{_MIXED_SHARED_GMSH_VERSION}; detected {gmsh_version}"
+        )
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    try:
+        _configure_gmsh_threads(gmsh, requested_threads=1, honor_environment=False)
+        gmsh.model.add("fullmag_padded_layered_box_airbox")
+
+        z_planes_scaled = [
+            body_bottom + (body_top - body_bottom) * i / n_layers
+            for i in range(n_layers + 1)
+        ]
+        z_planes_scaled[0], z_planes_scaled[-1] = body_bottom, body_top
+
+        half_x = 0.5 * sx_scaled
+        half_y = 0.5 * sy_scaled
+        base_points = [
+            gmsh.model.geo.addPoint(x, y, body_bottom, body_hmax_scaled)
+            for x, y in (
+                (-half_x, -half_y),
+                (half_x, -half_y),
+                (half_x, half_y),
+                (-half_x, half_y),
+            )
+        ]
+        base_lines = [
+            gmsh.model.geo.addLine(base_points[i], base_points[(i + 1) % 4])
+            for i in range(4)
+        ]
+        base_surface = gmsh.model.geo.addPlaneSurface(
+            [gmsh.model.geo.addCurveLoop(base_lines)]
+        )
+
+        # Extrude each requested magnetic z-layer as an explicit structured
+        # tet4 partition (recombine=False) so every face of the magnetic stack
+        # is pure tri3 and conforms directly to the surrounding tetrahedral air.
+        body_volumes: list[int] = []
+        current_surface = int(base_surface)
+        for layer_index in range(n_layers):
+            dz = float(z_planes_scaled[layer_index + 1] - z_planes_scaled[layer_index])
+            extruded = gmsh.model.geo.extrude(
+                [(2, current_surface)],
+                0.0,
+                0.0,
+                dz,
+                numElements=[1],
+                heights=[1.0],
+                recombine=False,
+            )
+            step_volumes = [int(tag) for dim, tag in extruded if int(dim) == 3]
+            if len(step_volumes) != 1:
+                raise RuntimeError("padded layered Box extrusion must produce one volume per layer")
+            body_volumes.append(step_volumes[0])
+            top_surfaces = [int(tag) for dim, tag in extruded if int(dim) == 2]
+            if not top_surfaces:
+                raise RuntimeError("padded layered Box extrusion lost top surface")
+            current_surface = top_surfaces[0]
+        gmsh.model.geo.synchronize()
+
+        interface_surfaces = sorted(
+            {
+                abs(int(tag))
+                for dim, tag in gmsh.model.getBoundary(
+                    [(3, volume) for volume in body_volumes],
+                    combined=True,
+                    oriented=False,
+                )
+                if int(dim) == 2
+            }
+        )
+        if not interface_surfaces:
+            raise RuntimeError("padded layered Box has no magnetic-air interface surfaces")
+
+        outer_surfaces, outer_loop = _add_geo_box_surface_loop(
+            gmsh,
+            bounds_min=np.asarray([xmin, ymin, zmin], dtype=np.float64),
+            bounds_max=np.asarray([xmax, ymax, zmax], dtype=np.float64),
+            mesh_size=h_outer_scaled,
+        )
+        cavity_loop = gmsh.model.geo.addSurfaceLoop(interface_surfaces)
+        air_volume = int(gmsh.model.geo.addVolume([outer_loop, cavity_loop]))
+        air_volumes = [air_volume]
+        gmsh.model.geo.synchronize()
+
+        gmsh.model.addPhysicalGroup(3, body_volumes, tag=1)
+        gmsh.model.setPhysicalName(3, 1, "magnetic")
+        gmsh.model.addPhysicalGroup(3, air_volumes, tag=2)
+        gmsh.model.setPhysicalName(3, 2, "air")
+        gmsh.model.addPhysicalGroup(2, interface_surfaces, tag=10)
+        gmsh.model.setPhysicalName(2, 10, "mag_air_interface")
+
+        from ._gmsh_occ import (
+            _add_periodic_boundary_physical_groups,
+            _configure_axis_periodic_surfaces,
+            _scale_periodic_boundary_pairs,
+        )
+
+        def is_z_cap(surface: int) -> bool:
+            box = gmsh.model.getBoundingBox(2, surface)
+            return any(
+                abs(float(box[2]) - z) <= 1.0e-8
+                and abs(float(box[5]) - z) <= 1.0e-8
+                for z in (zmin, zmax)
+            )
+
+        periodic_candidates = [
+            surface for surface in outer_surfaces if not is_z_cap(surface)
+        ]
+        periodic_specs = _configure_axis_periodic_surfaces(
+            gmsh,
+            surface_tags=periodic_candidates,
+            pair_ids=list(options.periodic_pair_ids),
+        )
+        periodic_surfaces = _add_periodic_boundary_physical_groups(
+            gmsh,
+            periodic_specs,
+            reserved_markers={10, int(airbox.boundary_marker)},
+        )
+        gamma_surfaces = [
+            surface for surface in outer_surfaces if surface not in periodic_surfaces
+        ]
+        if gamma_surfaces:
+            gmsh.model.addPhysicalGroup(
+                2, gamma_surfaces, tag=int(airbox.boundary_marker)
+            )
+            gmsh.model.setPhysicalName(2, int(airbox.boundary_marker), "Gamma_out")
+
+        # Analytic geometric distance grading in the surrounding lateral +
+        # vertical air shell: for geometric ratio r > 1, layer k has size
+        # h_k = h_inner * r^k at distance d_k = h_inner * (r^k - 1)/(r - 1),
+        # so h(d) = min(h_outer, h_inner + (r - 1) * d). This resolves stray
+        # fields right at the film edges while coarsening smoothly without
+        # exploding DOF count.
+        grading_ratio = float(airbox.grading_ratio)
+        if grading_ratio > 1.0:
+            dx_expr = f"Max(Max(({-half_x:.17g}) - x, x - ({half_x:.17g})), 0)"
+            dy_expr = f"Max(Max(({-half_y:.17g}) - y, y - ({half_y:.17g})), 0)"
+            dz_expr = f"Max(Max(({body_bottom:.17g}) - z, z - ({body_top:.17g})), 0)"
+            dist_expr = (
+                f"Sqrt(({dx_expr})*({dx_expr}) + ({dy_expr})*({dy_expr}) "
+                f"+ ({dz_expr})*({dz_expr}))"
+            )
+            air_eval_field = gmsh.model.mesh.field.add("MathEval")
+            gmsh.model.mesh.field.setString(
+                air_eval_field,
+                "F",
+                f"Min({h_outer_scaled:.17g}, "
+                f"{h_inner_scaled:.17g} + ({grading_ratio - 1.0:.17g}) * ({dist_expr}))",
+            )
+        else:
+            air_eval_field = gmsh.model.mesh.field.add("Constant")
+            gmsh.model.mesh.field.setNumber(air_eval_field, "VIn", h_outer_scaled)
+            gmsh.model.mesh.field.setNumber(air_eval_field, "VOut", h_outer_scaled)
+        airbox_field = gmsh.model.mesh.field.add("Restrict")
+        gmsh.model.mesh.field.setNumber(airbox_field, "InField", air_eval_field)
+        gmsh.model.mesh.field.setNumbers(airbox_field, "VolumesList", air_volumes)
+        gmsh.model.mesh.field.setNumber(
+            airbox_field,
+            "IncludeBoundary",
+            1 if h_inner_scaled <= body_hmax_scaled else 0,
+        )
+
+        body_upper_field = gmsh.model.mesh.field.add("Constant")
+        gmsh.model.mesh.field.setNumbers(
+            body_upper_field, "VolumesList", body_volumes
+        )
+        gmsh.model.mesh.field.setNumber(
+            body_upper_field, "VIn", body_hmax_scaled
+        )
+        gmsh.model.mesh.field.setNumber(body_upper_field, "IncludeBoundary", 1)
+        gmsh.model.mesh.field.setNumber(
+            body_upper_field,
+            "VOut",
+            max(body_hmax_scaled, h_outer_scaled),
+        )
+        body_upper_restricted = gmsh.model.mesh.field.add("Restrict")
+        gmsh.model.mesh.field.setNumber(
+            body_upper_restricted, "InField", body_upper_field
+        )
+        gmsh.model.mesh.field.setNumbers(
+            body_upper_restricted, "VolumesList", body_volumes
+        )
+        gmsh.model.mesh.field.setNumber(
+            body_upper_restricted, "IncludeBoundary", 1
+        )
+
+        scoped_layer_partitioning = _has_component_scoped_size_fields(options)
+        # Use HXT when the caller kept default Delaunay: HXT avoids edge slivers
+        # adjacent to high-aspect-ratio thin-film edges while Mesh.Optimize=0.
+        effective_algo_3d = (
+            ALGO_3D_HXT
+            if int(options.algorithm_3d) == ALGO_3D_DELAUNAY
+            else int(options.algorithm_3d)
+        )
+        final_options = _dc_replace(
+            options,
+            algorithm_3d=effective_algo_3d,
+            size_fields=list(options.size_fields),
+        )
+
+        preexisting_fields = [int(body_upper_restricted), int(airbox_field)]
+        _apply_mesh_options(
+            gmsh,
+            body_hmax_scaled,
+            order,
+            final_options,
+            hscale=SCALE,
+            preexisting_field_ids=preexisting_fields,
+            airbox_maximum_element_size=h_outer_scaled,
+            component_volume_tags={geometry.geometry_name: body_volumes},
+            component_surface_tags={geometry.geometry_name: interface_surfaces},
+        )
+        with _GmshProgressLogger(gmsh):
+            gmsh.model.mesh.generate(3)
+        if final_options.optimize is None:
+            # One fast Gmsh topological optimization pass eliminates HXT air
+            # slivers adjacent to ultra-thin film sides without moving nodes off
+            # the extruded magnetic z-layer surfaces.
+            gmsh.model.mesh.optimize("", niter=1)
+        else:
+            _apply_post_mesh_options(gmsh, final_options)
+        _reapply_periodic_surface_mappings(gmsh, periodic_specs)
+
+        quality, _per_domain_quality = (
+            _extract_quality_metrics(gmsh, final_options)
+            if final_options.compute_quality
+            else (None, None)
+        )
+        raw_mesh = _extract_mesh_data(
+            gmsh,
+            quality=quality,
+            has_physical_groups=True,
+            periodic_pair_specs=periodic_specs,
+            boundary_role_markers=(10, int(airbox.boundary_marker)),
+        )
+        if any(kind != "tet4" for kind in raw_mesh.cell_types.tolist()):
+            raise RuntimeError(
+                "padded layered Box shared-domain realization requires tet4 volume cells; "
+                f"Gmsh produced {sorted(set(raw_mesh.cell_types.tolist()))}"
+            )
+        if any(kind != "tri3" for kind in raw_mesh.facet_types.tolist()):
+            raise RuntimeError(
+                "padded layered Box shared-domain realization requires tri3 boundary facets; "
+                f"Gmsh produced {sorted(set(raw_mesh.facet_types.tolist()))}"
+            )
+        nodes = np.asarray(raw_mesh.nodes, dtype=np.float64) / SCALE
+        elements = raw_mesh.elements
+        magnetic_mask = np.asarray(raw_mesh.element_markers, dtype=np.uint32) == 1
+        if not np.any(magnetic_mask):
+            raise RuntimeError("padded layered Box realization produced no magnetic cells")
+        magnetic_elements = elements[magnetic_mask]
+        magnetic_nodes = np.unique(magnetic_elements.reshape(-1))
+
+        layer_planes = np.linspace(
+            body_bottom / SCALE,
+            body_top / SCALE,
+            n_layers + 1,
+            dtype=np.float64,
+        )
+        body_node_z = nodes[magnetic_nodes, 2]
+        plane_tolerance = max(
+            FEM_EXACT_LAYER_PLANE_ABS_TOLERANCE_M,
+            FEM_EXACT_LAYER_PLANE_REL_TOLERANCE * (body_top - body_bottom) / SCALE,
+        )
+        exact_plane_count = _count_exact_layer_planes(nodes[magnetic_nodes], 2)
+        resolved_layers = exact_plane_count - 1
+        if resolved_layers != n_layers:
+            raise RuntimeError(
+                "padded layered Box realization requested "
+                f"{n_layers} layers but resolved {resolved_layers} exact z intervals"
+            )
+        node_plane_distance = np.min(
+            np.abs(body_node_z[:, None] - layer_planes[None, :]),
+            axis=1,
+        )
+        if np.any(node_plane_distance > plane_tolerance):
+            raise RuntimeError(
+                "padded layered Box realization has magnetic nodes outside "
+                "the requested through-thickness planes"
+            )
+        plane_incidence = [
+            int(np.count_nonzero(np.abs(body_node_z - plane) <= plane_tolerance))
+            for plane in layer_planes
+        ]
+        if any(count == 0 for count in plane_incidence):
+            raise RuntimeError(
+                "padded layered Box realization lost a requested body plane: "
+                f"incidence={plane_incidence}"
+            )
+        body_cell_z = nodes[magnetic_elements, 2]
+        for plane in layer_planes[1:-1]:
+            crosses_plane = (
+                np.min(body_cell_z, axis=1) < plane - plane_tolerance
+            ) & (
+                np.max(body_cell_z, axis=1) > plane + plane_tolerance
+            )
+            if np.any(crosses_plane):
+                raise RuntimeError(
+                    "padded layered Box realization has tetrahedra crossing "
+                    f"requested body plane z={plane:.17g} m"
+                )
+        body_centroid_z = np.mean(body_cell_z, axis=1)
+        for lower_plane, upper_plane in zip(
+            layer_planes[:-1], layer_planes[1:], strict=True
+        ):
+            in_partition = (
+                (body_centroid_z >= lower_plane - plane_tolerance)
+                & (body_centroid_z <= upper_plane + plane_tolerance)
+            )
+            if not np.any(in_partition):
+                raise RuntimeError(
+                    "padded layered Box realization has an empty body layer "
+                    f"[{lower_plane:.17g}, {upper_plane:.17g}] m"
+                )
+        layer_plane_proof: dict[str, object] = {
+            "_verification_token": _SCOPED_LAYER_PLANE_PROOF_TOKEN,
+            "geometry_name": geometry.geometry_name,
+            "requested_layer_partitions": int(n_layers),
+            "resolved_layer_partitions": int(resolved_layers),
+            "exact_plane_count": int(exact_plane_count),
+            "layer_planes_m": [float(value) for value in layer_planes],
+            "all_magnetic_nodes_on_requested_planes": True,
+            "no_magnetic_tetrahedra_cross_requested_planes": True,
+            "verification": "passed",
+        }
+
+        result = MeshData(
+            nodes=nodes,
+            cell_types=raw_mesh.cell_types,
+            cell_offsets=raw_mesh.cell_offsets,
+            cell_nodes=raw_mesh.cell_nodes,
+            element_markers=raw_mesh.element_markers,
+            facet_types=raw_mesh.facet_types,
+            facet_roles=raw_mesh.facet_roles,
+            facet_offsets=raw_mesh.facet_offsets,
+            facet_nodes=raw_mesh.facet_nodes,
+            boundary_markers=raw_mesh.boundary_markers,
+            cell_global_ordinals=raw_mesh.cell_global_ordinals,
+            facet_global_ordinals=raw_mesh.facet_global_ordinals,
+            cell_mesh_parts=raw_mesh.cell_mesh_parts,
+            periodic_boundary_pairs=_scale_periodic_boundary_pairs(
+                raw_mesh.periodic_boundary_pairs,
+                scale=SCALE,
+            ),
+            periodic_node_pairs=raw_mesh.periodic_node_pairs,
+            periodic_mesh_certificate=None,
+            quality=_quality_volumes_in_si(raw_mesh.quality, SCALE),
+            per_domain_quality=(
+                {
+                    marker: _quality_volumes_in_si(q, SCALE)
+                    for marker, q in raw_mesh.per_domain_quality.items()
+                }
+                if raw_mesh.per_domain_quality is not None
+                else None
+            ),
+        )
+        result = _recertify_scaled_periodic_mesh(result)
+        result.validate_strict(require_positive_orientation=True)
+        if scoped_layer_partitioning:
+            scoped_descriptors = [
+                config
+                for config in [*options.size_fields, *options.lower_bound_fields]
+                if isinstance(config, dict)
+                and isinstance(config.get("params"), dict)
+                and isinstance(config["params"].get("GeometryName"), str)
+            ]
+            if not scoped_descriptors or any(
+                config.get("_gmsh_status") != "applied"
+                for config in scoped_descriptors
+            ):
+                raise RuntimeError(
+                    "scoped layer-plane proof requires every component field to be applied"
+                )
+            for config in scoped_descriptors:
+                config[_SCOPED_LAYER_PLANE_PROOF_KEY] = layer_plane_proof
+        return result
+    finally:
+        gmsh.finalize()
 
 
 def _generate_coincident_ring_airbox_mesh(
