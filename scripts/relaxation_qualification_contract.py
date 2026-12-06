@@ -44,7 +44,7 @@ REALIZATION_IDS = {
     },
     "nonlinear_cg": {
         "fdm_cpu_reference": "cpu_soa_tangent_gradient",
-        "fdm_gpu_production": "native_cuda_nonlinear_cg",
+        "fdm_gpu_production": "cuda_fdm_host_tangent_gradient",
         "fem_cpu_public": "native_mfem_nonlinear_cg",
         "fem_gpu_public": "native_cuda_nonlinear_cg",
     },
@@ -62,6 +62,10 @@ DIRECTION_POLICIES = {
     "fdm_gpu_production": "device_tangent_gradient",
     "fem_cpu_public": "exchange_mass_preconditioned",
     "fem_gpu_public": "device_tangent_gradient",
+}
+
+ALGORITHM_DIRECTION_POLICIES = {
+    ("fem_gpu_public", "projected_gradient_bb"): "device_exchange_mass_preconditioned",
 }
 
 
@@ -120,6 +124,8 @@ def active_mask_hashes(workload_ids: Sequence[str], mesh_levels: Sequence[str]) 
 def direction_policy(lane: str, algorithm: str) -> str:
     if algorithm == "llg_overdamped":
         return DIRECTION_POLICIES[algorithm]
+    if (lane, algorithm) in ALGORITHM_DIRECTION_POLICIES:
+        return ALGORITHM_DIRECTION_POLICIES[(lane, algorithm)]
     try:
         return DIRECTION_POLICIES[lane]
     except KeyError as error:

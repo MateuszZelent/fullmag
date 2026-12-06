@@ -779,7 +779,16 @@ __global__ void evaluate_metrics_kernel(
                 const Vec3 old_g = read_vec<Scalar>(p.g_old, idx);
                 const Vec3 old_h = read_vec<Scalar>(p.h_eff_old, idx);
                 const Vec3 chord = sub3(m, old_m);
-                v[16] += -w * dot3(old_h, chord);
+                if constexpr (sizeof(Scalar) < sizeof(double)) {
+                    // In FP32, m_z = cos(theta) rounds to 1.0f for theta < ~3.45e-4 rad,
+                    // causing -dot3(old_h, chord) to cancel to 0.0 when retracting onto
+                    // the ground state. The Riemannian tangent slope +dot3(old_g, chord)
+                    // avoids 1 - cos(theta) cancellation while remaining strictly negative
+                    // for descent chords.
+                    v[16] += w * dot3(old_g, chord);
+                } else {
+                    v[16] += -w * dot3(old_h, chord);
+                }
                 const Vec3 s = tangent_proj(m, chord);
                 const Vec3 y = sub3(g, tangent_proj(m, old_g));
                 v[17] += w * dot3(s, s);

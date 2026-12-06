@@ -47,7 +47,7 @@ REPETITIONS = 5
 WARMUP_RUNS = 1
 MESH_LEVELS = ("coarse", "medium", "fine")
 WORKLOADS = ("macrospin", "exchange_demag")
-MAX_STEPS = 512
+MAX_STEPS = 4096
 BUNDLE_ROOT: Path | None = None
 
 LANE_ALGORITHMS: dict[str, tuple[str, ...]] = {

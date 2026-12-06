@@ -232,3 +232,15 @@ def test_aggregate_result_rejects_unrepeatable_energy() -> None:
     ]
     with pytest.raises(lane.QualificationError, match="energy spread"):
         lane.aggregate_result(records)
+
+
+def test_contract_matches_runtime_realizations_and_fem_gpu_direction_policies() -> None:
+    from scripts.relaxation_qualification_contract import direction_policy, realization_id
+
+    assert realization_id("fdm_gpu_production", "projected_gradient_bb") == "native_cuda_pgbb"
+    assert realization_id("fdm_gpu_production", "nonlinear_cg") == "cuda_fdm_host_tangent_gradient"
+    assert realization_id("fem_gpu_public", "projected_gradient_bb") == "native_cuda_pgbb"
+    assert realization_id("fem_gpu_public", "nonlinear_cg") == "native_cuda_nonlinear_cg"
+    assert direction_policy("fem_gpu_public", "projected_gradient_bb") == "device_exchange_mass_preconditioned"
+    assert direction_policy("fem_gpu_public", "nonlinear_cg") == "device_tangent_gradient"
+    assert direction_policy("fem_gpu_public", "llg_overdamped") == "not_applicable"
