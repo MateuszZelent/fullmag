@@ -920,6 +920,11 @@ def _render_stages(
                     base_map: dict[str, object],
                 ) -> dict[str, object]:
                     merged = dict(base_map)
+                    has_any_stage_timestep_policy = (
+                        has_stage_fixed_policy
+                        or has_stage_adaptive_policy
+                        or has_stage_convenience_policy
+                    )
                     # A stage policy replaces the inherited study policy as one
                     # choice. Keep conflicting stage-authored choices intact so
                     # _render_solver_call still rejects them as ambiguous.
@@ -941,20 +946,18 @@ def _render_stages(
                         for key in timestep_policy_keys:
                             if key not in {"dt_initial", "dt_min", "dt_max", "max_err"}:
                                 merged.pop(key, None)
-                    elif (
-                        "adaptive_timestep" in stage_override
-                        and stage_override["adaptive_timestep"] is None
-                    ):
-                        for key in timestep_policy_keys:
-                            merged.pop(key, None)
                     for key in stage_solver_keys:
                         if key not in stage_override:
                             continue
                         # Omit competing `None` keys when another timestep policy
                         # was selected on the stage (e.g. `SceneDocument` projects
-                        # both `fixed_timestep: null` and `adaptive_timestep: {...}`).
+                        # both `fixed_timestep: null` and `adaptive_timestep: {...}`),
+                        # and omit null timestep placeholders when no stage-local
+                        # timestep policy was authored so plain inheriting stages
+                        # (like `add_run`) retain the study's global timestep policy.
                         if stage_override[key] is None and (
-                            (has_stage_fixed_policy and key in timestep_policy_keys and key != "fixed_timestep")
+                            (not has_any_stage_timestep_policy and key in timestep_policy_keys)
+                            or (has_stage_fixed_policy and key in timestep_policy_keys and key != "fixed_timestep")
                             or (has_stage_adaptive_policy and key in timestep_policy_keys and key != "adaptive_timestep")
                             or (has_stage_convenience_policy and key in timestep_policy_keys and key not in {"dt_initial", "dt_min", "dt_max", "max_err"})
                         ):
@@ -2827,12 +2830,22 @@ def emit_stages(
         if is_physical:
             raw_stage_solver = stage.get("solver")
             if isinstance(raw_stage_solver, Mapping) and raw_stage_solver:
-                desired_solver = _normalize_solver_dict(raw_stage_solver)
+                stage_solver_part = _normalize_solver_dict(raw_stage_solver)
+                desired_solver = (
+                    stage_solver_part
+                    if any(k in stage_solver_part for k in _TIMESTEP_POLICY_SOLVER_KEYS)
+                    else {**base_solver, **stage_solver_part}
+                )
             elif kind != "relax" and any(
                 stage.get(k) is not None
                 for k in ("integrator", "fixed_timestep", "adaptive_timestep", "dt_initial", "dt_min", "dt_max", "max_err", "gamma", "g", "demag_interval_s")
             ):
-                desired_solver = _normalize_solver_dict(stage)
+                stage_solver_part = _normalize_solver_dict(stage)
+                desired_solver = (
+                    stage_solver_part
+                    if any(k in stage_solver_part for k in _TIMESTEP_POLICY_SOLVER_KEYS)
+                    else {**base_solver, **stage_solver_part}
+                )
             else:
                 desired_solver = base_solver
             transition_solver = _solver_transition_dict(active_solver, desired_solver)
