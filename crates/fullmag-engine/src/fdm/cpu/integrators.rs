@@ -1790,7 +1790,7 @@ impl ExchangeLlgProblem {
             #[cfg(feature = "parallel")]
             {
                 const AOS_PAR_CHUNK: usize = 4096;
-                if n > AOS_PAR_CHUNK {
+                if n > AOS_PAR_CHUNK && rayon::current_num_threads() > 1 {
                     stage
                         .par_chunks_mut(AOS_PAR_CHUNK)
                         .zip(m0.par_chunks(AOS_PAR_CHUNK))
@@ -1834,7 +1834,7 @@ impl ExchangeLlgProblem {
             #[cfg(feature = "parallel")]
             {
                 const AOS_PAR_CHUNK: usize = 4096;
-                if n > AOS_PAR_CHUNK {
+                if n > AOS_PAR_CHUNK && rayon::current_num_threads() > 1 {
                     mag.par_chunks_mut(AOS_PAR_CHUNK)
                         .zip(m0.par_chunks(AOS_PAR_CHUNK))
                         .zip(k0.par_chunks(AOS_PAR_CHUNK))
