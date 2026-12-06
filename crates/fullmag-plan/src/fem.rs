@@ -1176,12 +1176,6 @@ fn first_unsupported_elementwise_ms_owner(plan: &FemPlanIR, gpu: bool) -> Option
     if plan.bulk_dmi.is_some() || plan.dbulk_field.is_some() {
         return Some("bulk DMI");
     }
-    if plan
-        .temperature
-        .is_some_and(|temperature| temperature > 0.0)
-    {
-        return Some("thermal Brown interaction");
-    }
     if fem_plan_has_zhang_li_stt(plan) {
         return Some("Zhang-Li STT");
     }
@@ -5036,12 +5030,6 @@ pub(crate) fn plan_fem(
                     errors.push("ThermalNoise is declared more than once".to_string());
                 }
                 has_thermal_noise = true;
-                if runtime_requests_cuda(problem) {
-                    errors.push(
-                        "strict FEM GPU ThermalNoise remains unsupported pending CAP-THERM-GPU-001"
-                            .to_string(),
-                    );
-                }
                 if let Some(problem_temperature) = thermal_temperature {
                     if (problem_temperature - *temperature).abs() > 1.0e-6 {
                         errors.push(
@@ -5114,6 +5102,12 @@ pub(crate) fn plan_fem(
                 has_magnetoelastic = true;
             }
         }
+    }
+    if thermal_temperature.is_some_and(|t| t > 0.0) && thermal_seed_config.is_none() {
+        thermal_seed_config = Some(ThermalSeedConfig {
+            policy: SeedPolicy::SystemEntropy,
+            seed: None,
+        });
     }
     if interfacial_dmi.is_some() {
         match resolve_interfacial_dmi_normal(interfacial_dmi_normal) {
@@ -5258,6 +5252,22 @@ pub(crate) fn plan_fem(
     let relaxation = controls.relaxation;
     let adaptive_timestep = controls.adaptive_timestep;
     let field_refresh = controls.field_refresh;
+
+    if thermal_temperature.is_some_and(|t| t > 0.0)
+        && adaptive_timestep.is_some()
+        && runtime_requests_cuda(problem)
+    {
+        errors.push(
+            "FEM GPU thermal noise requires a fixed timestep (e.g., Heun with fixed dt); adaptive thermal SDE stepping is unsupported on strict GPU"
+                .to_string(),
+        );
+        if problem.tunnel_barriers.iter().any(|tb| tb.enabled) {
+            errors.push(format!(
+                "{}: forced GPU thermal FEM MTJ requires a fixed timestep",
+                crate::mtj::ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN
+            ));
+        }
+    }
 
     if fem_hints.gpu_bb_preconditioner.is_some()
         && (!runtime_requests_cuda(problem)

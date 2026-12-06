@@ -11,6 +11,7 @@ import {
   resolvePlotPngFilename,
   sanitizeExportFilenameStem,
   type Export3DFormat,
+  type Export3DPlotAnnotations,
   type Export3DResult,
   type Export3DSurfaceGeometryTargetInput,
   type Export3DTargetInput,
@@ -23,9 +24,11 @@ import {
   formatScientificNumber,
   projectNormalized3D,
   scientificSurfaceHsl,
+  type Dispersion1DSimulatedPoint,
   type Dispersion3DCamera,
   type DispersionMaterialConfig,
   type DispersionSelectedPoint,
+  type Projected2DPoint,
   type ProjectedDispersion3DScene,
   type ResolvedDispersionBundle,
 } from "./dispersionModel";
@@ -47,12 +50,17 @@ export interface Dispersion3DExportMeshOptions {
   readonly includeSecondaryBranch: boolean;
   readonly includeF0Plane: boolean;
   readonly includeWireframe: boolean;
+  readonly includeSimulatedPoints?: boolean;
   readonly f0GHz: number;
 }
 
 export interface Dispersion3DExportRequest extends Dispersion3DExportMeshOptions {
   readonly format: Export3DFormat;
   readonly filename: string;
+  /** Embed solid 3D axes, bounding cage, tick labels, colorbar & title banner (PPTX-ready GLB/glTF). */
+  readonly includeAxesAndHud?: boolean;
+  /** Label card styling for exported 3D plot annotations ("light" for white PPTX slides, "dark" for dark slides). */
+  readonly labelTheme?: "light" | "dark";
   readonly material?: DispersionMaterialConfig;
   readonly signal?: AbortSignal;
 }
@@ -66,6 +74,102 @@ export interface Dispersion3DMeshSummary {
 }
 
 const F0_PLANE_RGB: readonly [number, number, number] = [0.74, 0.56, 0.94];
+const SIM_POINT_RGB: readonly [number, number, number] = [0.96, 0.68, 0.42];
+
+function buildSimulatedPointOctahedraTarget(
+  points: readonly Dispersion1DSimulatedPoint[],
+  bundle: ResolvedDispersionBundle,
+  bounds: {
+    readonly kzMin: number;
+    readonly kzSpan: number;
+    readonly kyMin: number;
+    readonly kySpan: number;
+    readonly fMin: number;
+    readonly fSpan: number;
+  },
+  coordinateMode: Dispersion3DCoordinateMode,
+): Export3DSurfaceGeometryTargetInput | null {
+  const fPad = bounds.fSpan * 0.18;
+  const rx = coordinateMode === "physical" ? bounds.kzSpan * 0.014 : 0.028;
+  const ry = coordinateMode === "physical" ? bounds.kySpan * 0.014 : 0.028;
+  const rz = coordinateMode === "physical" ? bounds.fSpan * 0.018 : 0.026;
+
+  const positions: number[] = [];
+  const indices: number[] = [];
+  for (const pt of points) {
+    const kz =
+      bundle.isAnalyticModel &&
+      bundle.path1D.pathKind === "de" &&
+      Math.abs(pt.kyRadPerUm) < 1e-9 &&
+      Math.abs(pt.kCoordRadPerUm) > 1e-9
+        ? 0
+        : pt.kzRadPerUm;
+    const ky =
+      bundle.isAnalyticModel &&
+      bundle.path1D.pathKind === "de" &&
+      Math.abs(pt.kyRadPerUm) < 1e-9 &&
+      Math.abs(pt.kCoordRadPerUm) > 1e-9
+        ? pt.kCoordRadPerUm
+        : pt.kyRadPerUm;
+    if (
+      kz < bounds.kzMin - 1e-6 ||
+      kz > bounds.kzMin + bounds.kzSpan + 1e-6 ||
+      ky < bounds.kyMin - 1e-6 ||
+      ky > bounds.kyMin + bounds.kySpan + 1e-6 ||
+      pt.freqGHz < bounds.fMin - fPad ||
+      pt.freqGHz > bounds.fMin + bounds.fSpan + fPad
+    ) {
+      continue;
+    }
+    const cx =
+      coordinateMode === "physical"
+        ? kz
+        : ((kz - bounds.kzMin) / bounds.kzSpan) * 2 - 1;
+    const cy =
+      coordinateMode === "physical"
+        ? ky
+        : ((ky - bounds.kyMin) / bounds.kySpan) * 2 - 1;
+    const cz =
+      coordinateMode === "physical"
+        ? pt.freqGHz
+        : ((pt.freqGHz - bounds.fMin) / bounds.fSpan) * 1.45 - 0.55;
+
+    const base = positions.length / 3;
+    positions.push(
+      cx + rx, cy, cz,
+      cx - rx, cy, cz,
+      cx, cy + ry, cz,
+      cx, cy - ry, cz,
+      cx, cy, cz + rz,
+      cx, cy, cz - rz,
+    );
+    indices.push(
+      base + 4, base + 0, base + 2,
+      base + 4, base + 2, base + 1,
+      base + 4, base + 1, base + 3,
+      base + 4, base + 3, base + 0,
+      base + 5, base + 2, base + 0,
+      base + 5, base + 1, base + 2,
+      base + 5, base + 3, base + 1,
+      base + 5, base + 0, base + 3,
+    );
+  }
+  if (positions.length === 0) return null;
+  return {
+    kind: "surface_geometry",
+    id: "dispersion-1d-sim-points",
+    name: "simulated_1d_ridge_points",
+    positionsM: Float32Array.from(positions),
+    indices: Uint32Array.from(indices),
+    appearance: {
+      colorMode: "monochrome",
+      monochromeColor: SIM_POINT_RGB,
+      includeSurface: true,
+      includeWireframe: false,
+      opacity: 1,
+    },
+  };
+}
 
 export function defaultDispersionCoordinateMode(
   format: Export3DFormat,
@@ -322,7 +426,85 @@ export function buildDispersion3DExportTargets(
     });
   }
 
+  if (options.includeSimulatedPoints && bundle.simulated1DPoints.length > 0) {
+    const simTarget = buildSimulatedPointOctahedraTarget(
+      bundle.simulated1DPoints,
+      bundle,
+      bounds,
+      options.coordinateMode,
+    );
+    if (simTarget) {
+      targets.push(simTarget);
+    }
+  }
+
   return targets;
+}
+
+function buildDispersion3DPlotAnnotations(
+  bundle: ResolvedDispersionBundle,
+  request: Dispersion3DExportRequest,
+): Export3DPlotAnnotations {
+  const grid = bundle.surfaceGrid;
+  const mat = request.material ?? bundle.material;
+  const isOop = bundle.physicsRegime === "oop_fvmsw" || mat.theta_H_deg >= 89.5;
+  const xLabel = !bundle.isAnalyticModel
+    ? "k_x (rad/μm)"
+    : isOop
+      ? "k_z (OOP, rad/μm)"
+      : "k_z (BV, rad/μm)";
+  const yLabel = !bundle.isAnalyticModel
+    ? "k_y (rad/μm)"
+    : isOop
+      ? "k_y (OOP, rad/μm)"
+      : "k_y (DE, rad/μm)";
+
+  const boxMin: readonly [number, number, number] =
+    request.coordinateMode === "physical"
+      ? [grid.kzMinRadPerUm, grid.kyMinRadPerUm, grid.fMinGHz]
+      : [-1, -1, -0.55];
+  const boxMax: readonly [number, number, number] =
+    request.coordinateMode === "physical"
+      ? [grid.kzMaxRadPerUm, grid.kyMaxRadPerUm, grid.fMaxGHz]
+      : [1, 1, 0.9];
+
+  const subtitleParts = [
+    `M_s=${Math.round(mat.Ms / 1e3)} kA/m`,
+    `A_ex=${Number((mat.Aex * 1e12).toFixed(1))} pJ/m`,
+    `μ₀H₀=${Number(mat.H0_mT.toFixed(1))} mT`,
+    `d=${Number(mat.d_nm.toFixed(1))} nm`,
+  ];
+  if (mat.waveguideWidthNm != null && mat.waveguideWidthNm > 0) {
+    subtitleParts.push(`w=${Math.round(mat.waveguideWidthNm)} nm`);
+  }
+
+  return {
+    boxMin,
+    boxMax,
+    xAxis: {
+      label: xLabel,
+      domainRange: [grid.kzMinRadPerUm, grid.kzMaxRadPerUm],
+    },
+    yAxis: {
+      label: yLabel,
+      domainRange: [grid.kyMinRadPerUm, grid.kyMaxRadPerUm],
+    },
+    zAxis: {
+      label: "f (GHz)",
+      domainRange: [grid.fMinGHz, grid.fMaxGHz],
+    },
+    colorbar: {
+      title: "f (GHz)",
+      min: grid.fMinGHz,
+      max: grid.fMaxGHz,
+      unit: "GHz",
+      palette: "turbo",
+      highlightValue: request.f0GHz,
+    },
+    headerTitle: `${bundle.modelMeta.shortName} · f(${bundle.isAnalyticModel ? "k_z, k_y" : "k_x, k_y"})`,
+    headerSubtitle: subtitleParts.join(" · "),
+    labelTheme: request.labelTheme ?? "light",
+  };
 }
 
 export async function buildDispersion3DExportResult(
@@ -331,6 +513,9 @@ export async function buildDispersion3DExportResult(
 ): Promise<Export3DResult> {
   const targets = buildDispersion3DExportTargets(bundle, request);
   const grid = bundle.surfaceGrid;
+  const wantPlotAnnotations =
+    Boolean(request.includeAxesAndHud) &&
+    (request.format === "glb" || request.format === "gltf");
   return export3DModel({
     targets,
     options: {
@@ -343,6 +528,9 @@ export async function buildDispersion3DExportResult(
       colorRange: { min: grid.fMinGHz, max: grid.fMaxGHz },
       includeSurface: true,
       includeWireframe: request.includeWireframe,
+      plotAnnotations: wantPlotAnnotations
+        ? buildDispersion3DPlotAnnotations(bundle, request)
+        : null,
       provenance: {
         source: "fullmag-analyze-dispersion-3d",
         provenance_badge: bundle.provenanceBadge,
@@ -350,8 +538,16 @@ export async function buildDispersion3DExportResult(
         coordinate_mode: request.coordinateMode,
         axes:
           request.coordinateMode === "physical"
-            ? { x: "k_z [rad/um]", y: "k_y [rad/um]", z: "f [GHz]" }
-            : { x: "normalized k_z [-1,1]", y: "normalized k_y [-1,1]", z: "normalized f [-0.55,0.90]" },
+            ? {
+                x: bundle.isAnalyticModel ? "k_z [rad/um]" : "k_x [rad/um]",
+                y: "k_y [rad/um]",
+                z: "f [GHz]",
+              }
+            : {
+                x: bundle.isAnalyticModel ? "normalized k_z [-1,1]" : "normalized k_x [-1,1]",
+                y: "normalized k_y [-1,1]",
+                z: "normalized f [-0.55,0.90]",
+              },
         kz_range_rad_per_um: [grid.kzMinRadPerUm, grid.kzMaxRadPerUm],
         ky_range_rad_per_um: [grid.kyMinRadPerUm, grid.kyMaxRadPerUm],
         frequency_range_ghz: [grid.fMinGHz, grid.fMaxGHz],
@@ -380,6 +576,77 @@ export async function exportDispersion3DModelFile(
   return result;
 }
 
+function drawHudCard(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  fill: string,
+  stroke: string,
+  alpha = 0.88,
+  radius = 6,
+): void {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = fill;
+  if (typeof ctx.roundRect === "function") {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, radius);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  } else {
+    ctx.fillRect(x, y, w, h);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x, y, w, h);
+  }
+  ctx.restore();
+}
+
+function safeMeasureText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  fallbackPxPerChar = 6.0,
+): number {
+  if (typeof ctx.measureText === "function") {
+    const m = ctx.measureText(text);
+    if (m && Number.isFinite(m.width)) return m.width;
+  }
+  return text.length * fallbackPxPerChar;
+}
+
+function drawAxisArrowHead(
+  ctx: CanvasRenderingContext2D,
+  from: Projected2DPoint,
+  to: Projected2DPoint,
+  color: string,
+  headLen = 7,
+  headWidth = 3.5,
+): void {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-3) return;
+  const ux = dx / len;
+  const uy = dy / len;
+  const px = -uy;
+  const py = ux;
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(to.x, to.y);
+  ctx.lineTo(to.x - ux * headLen + px * headWidth, to.y - uy * headLen + py * headWidth);
+  ctx.lineTo(to.x - ux * headLen - px * headWidth, to.y - uy * headLen - py * headWidth);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
 /**
  * Shared Canvas2D painter for both live `Dispersion3DCanvas` and high-DPI (1×/2×/4×)
  * transparent or viewport-matched PNG export.
@@ -396,6 +663,9 @@ export function renderDispersion3DToContext(
   const accentMauve = palette.series[4] ?? palette.accent;
   const tealTone = palette.series[1] ?? palette.live;
   const peachTone = palette.series[3] ?? palette.warning;
+  const axisXColor = palette.danger;
+  const axisYColor = tealTone;
+  const axisZColor = palette.series[7] ?? palette.info;
 
   ctx.clearRect(0, 0, width, height);
   if (options.background === "view") {
@@ -417,18 +687,31 @@ export function renderDispersion3DToContext(
 
   ctx.save();
 
-  // 1. Base plane box & projected base IFCs
+  // 1. 3D Bounding Box Cage & Back-Wall Scientific Grid (behind surface)
   if (options.includeAnnotations) {
+    ctx.save();
     ctx.strokeStyle = palette.borderSubtle;
+    ctx.globalAlpha = 0.45;
+    ctx.lineWidth = 0.85;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    for (const seg of scene.cage.backGridSegments) {
+      ctx.moveTo(seg.a.x, seg.a.y);
+      ctx.lineTo(seg.b.x, seg.b.y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = palette.borderControl;
+    ctx.globalAlpha = 0.6;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(scene.axes.origin.x, scene.axes.origin.y);
-    ctx.lineTo(scene.axes.kzEnd.x, scene.axes.kzEnd.y);
-    ctx.moveTo(scene.axes.origin.x, scene.axes.origin.y);
-    ctx.lineTo(scene.axes.kyEnd.x, scene.axes.kyEnd.y);
-    ctx.moveTo(scene.axes.origin.x, scene.axes.origin.y);
-    ctx.lineTo(scene.axes.fEnd.x, scene.axes.fEnd.y);
+    for (const edge of scene.cage.backEdges) {
+      ctx.moveTo(edge.a.x, edge.a.y);
+      ctx.lineTo(edge.b.x, edge.b.y);
+    }
     ctx.stroke();
+    ctx.restore();
   }
 
   if (options.showBaseIfcs) {
@@ -512,7 +795,7 @@ export function renderDispersion3DToContext(
     }
   }
 
-  // 5. Projected 1D simulated dispersion points onto surface
+  // 5. Projected in-bounds 1D simulated dispersion points onto surface
   if (scene.overlaid1DPoints.length > 0) {
     ctx.fillStyle = peachTone;
     ctx.strokeStyle = palette.background;
@@ -536,14 +819,153 @@ export function renderDispersion3DToContext(
     ctx.stroke();
   }
 
-  // 7. Axis labels (STIX Two Text italic symbols)
+  // 7. Color-coded 3D Axes, Arrowheads, Numeric Tick Marks & Axis Titles (in front of surface)
   if (options.includeAnnotations) {
-    ctx.fillStyle = palette.textSecondary;
-    ctx.font = `italic 12px ${palette.symbolFontFamily}`;
+    const isOop = bundle.physicsRegime === "oop_fvmsw" || options.thetaHDeg >= 89.5;
+    const axis1Label = !bundle.isAnalyticModel
+      ? "k_x (rad/μm)"
+      : isOop
+        ? "k_z (OOP, rad/μm)"
+        : "k_z (BV, rad/μm)";
+    const axis2Label = !bundle.isAnalyticModel
+      ? "k_y (rad/μm)"
+      : isOop
+        ? "k_y (OOP, rad/μm)"
+        : "k_y (DE, rad/μm)";
+
+    const drawAxisWithTicks = (
+      axis: ProjectedDispersion3DScene["cage"]["kzAxis"],
+      color: string,
+      title: string,
+      isVertical = false,
+    ) => {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(axis.start.x, axis.start.y);
+      ctx.lineTo(axis.end.x, axis.end.y);
+      ctx.stroke();
+      drawAxisArrowHead(ctx, axis.start, axis.end, color);
+
+      // Tick notches & numeric values
+      ctx.font = `10px ${palette.monoFontFamily}`;
+      ctx.textBaseline = "middle";
+      for (const tick of axis.ticks) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(tick.anchor.x, tick.anchor.y);
+        ctx.lineTo(tick.tickEnd.x, tick.tickEnd.y);
+        ctx.stroke();
+
+        ctx.fillStyle = palette.textSecondary;
+        const align = isVertical
+          ? tick.labelPos.x <= tick.anchor.x
+            ? "right"
+            : "left"
+          : "center";
+        ctx.textAlign = align;
+        const lx =
+          align === "right"
+            ? Math.max(34, tick.labelPos.x)
+            : align === "left"
+              ? Math.min(width - 34, tick.labelPos.x)
+              : Math.max(18, Math.min(width - 18, tick.labelPos.x));
+        const ly = Math.max(12, Math.min(height - 12, tick.labelPos.y));
+        ctx.fillText(tick.label, lx, ly);
+      }
+
+      // Axis title with physical units
+      ctx.fillStyle = color;
+      ctx.font = `italic 600 11px ${palette.symbolFontFamily}`;
+      ctx.textAlign = isVertical ? "center" : "center";
+      ctx.textBaseline = "middle";
+      const tx = Math.max(42, Math.min(width - 42, axis.titlePos.x));
+      const ty = Math.max(14, Math.min(height - 14, axis.titlePos.y));
+      ctx.fillText(title, tx, ty);
+      ctx.restore();
+    };
+
+    drawAxisWithTicks(scene.cage.kzAxis, axisXColor, axis1Label, false);
+    drawAxisWithTicks(scene.cage.kyAxis, axisYColor, axis2Label, false);
+    drawAxisWithTicks(scene.cage.fAxis, axisZColor, "f (GHz)", true);
+
+    // 7b. Top-left Scientific Telemetry HUD Badge (model, material, camera, 1D sim range hint)
+    const mat = bundle.material;
+    const wgSuffix =
+      mat.waveguideWidthNm != null && mat.waveguideWidthNm > 0
+        ? ` · w=${Math.round(mat.waveguideWidthNm)} nm`
+        : "";
+    const line1 = `${bundle.modelMeta.shortName} · d=${formatScientificNumber(mat.d_nm, 1)} nm · μ₀H₀=${formatScientificNumber(mat.H0_mT, 0)} mT${wgSuffix}`;
+    const line2 =
+      scene.clipped1DPointCount > 0
+        ? `Az ${Math.round(options.camera.azimuthDeg)}° · El ${Math.round(options.camera.elevationDeg)}° · ${scene.clipped1DPointCount} sim pts outside k-box (use Exchange)`
+        : `Az ${Math.round(options.camera.azimuthDeg)}° · El ${Math.round(options.camera.elevationDeg)}° · k_z ∈ [${formatScientificNumber(bundle.surfaceGrid.kzMinRadPerUm, 0)}, ${formatScientificNumber(bundle.surfaceGrid.kzMaxRadPerUm, 0)}] rad/μm`;
+
+    ctx.save();
+    ctx.font = `600 10px ${palette.fontFamily}`;
+    const w1 = safeMeasureText(ctx, line1, 5.8);
+    ctx.font = `10px ${palette.monoFontFamily}`;
+    const w2 = safeMeasureText(ctx, line2, 5.8);
+    const hudW = Math.min(width - 96, Math.max(w1, w2) + 16);
+    const hudH = 34;
+    drawHudCard(ctx, 10, 10, hudW, hudH, palette.background, palette.borderControl, 0.84, 6);
     ctx.textAlign = "left";
-    ctx.fillText("k_z (BV)", scene.axes.kzEnd.x + 4, scene.axes.kzEnd.y + 4);
-    ctx.fillText("k_y (DE)", scene.axes.kyEnd.x + 4, scene.axes.kyEnd.y + 4);
-    ctx.fillText("f (GHz)", scene.axes.fEnd.x - 10, scene.axes.fEnd.y - 6);
+    ctx.textBaseline = "top";
+    ctx.fillStyle = palette.textPrimary;
+    ctx.font = `600 10px ${palette.fontFamily}`;
+    ctx.fillText(line1, 18, 15, hudW - 16);
+    ctx.fillStyle = scene.clipped1DPointCount > 0 ? palette.warning : palette.textMuted;
+    ctx.font = `10px ${palette.monoFontFamily}`;
+    ctx.fillText(line2, 18, 29, hudW - 16);
+    ctx.restore();
+
+    // 7c. Bottom-left Viewport-style 3D Orientation Axis Triad HUD (k_z, k_y, f)
+    const triadSize = 74;
+    const tx0 = 10;
+    const ty0 = height - triadSize - 10;
+    drawHudCard(ctx, tx0, ty0, triadSize, triadSize, palette.background, palette.borderControl, 0.84, 8);
+    const triadCam = {
+      azimuthDeg: options.camera.azimuthDeg,
+      elevationDeg: options.camera.elevationDeg,
+      zoom: 1.12,
+    };
+    const tp = (x: number, y: number, z: number) => {
+      const p = projectNormalized3D(x, y, z, triadSize, triadSize, triadCam);
+      return { x: tx0 + p.x, y: ty0 + p.y, depth: p.depth };
+    };
+    const tOrigin = tp(0, 0, 0);
+    const triadAxes = [
+      {
+        end: tp(0.96, 0, 0),
+        color: axisXColor,
+        tag: bundle.isAnalyticModel ? "k_z" : "k_x",
+      },
+      { end: tp(0, 0.96, 0), color: axisYColor, tag: "k_y" },
+      { end: tp(0, 0, 0.96), color: axisZColor, tag: "f" },
+    ].sort((a, b) => b.end.depth - a.end.depth);
+
+    ctx.save();
+    for (const ax of triadAxes) {
+      ctx.strokeStyle = ax.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(tOrigin.x, tOrigin.y);
+      ctx.lineTo(ax.end.x, ax.end.y);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(ax.end.x, ax.end.y, 7.5, 0, Math.PI * 2);
+      ctx.fillStyle = ax.color;
+      ctx.fill();
+      ctx.fillStyle = palette.background;
+      ctx.font = `700 8px ${palette.monoFontFamily}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(ax.tag, ax.end.x, ax.end.y + 0.5);
+    }
+    ctx.restore();
   }
 
   // 8. 3D Slab & H_0 Field Gizmo Inset (top-right corner)
@@ -551,13 +973,7 @@ export function renderDispersion3DToContext(
     const gizmoSize = 68;
     const gx = width - gizmoSize - 10;
     const gy = 10;
-    ctx.fillStyle = palette.background;
-    ctx.globalAlpha = 0.85;
-    ctx.fillRect(gx, gy, gizmoSize, gizmoSize);
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = palette.borderControl;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(gx, gy, gizmoSize, gizmoSize);
+    drawHudCard(ctx, gx, gy, gizmoSize, gizmoSize, palette.background, palette.borderControl, 0.85, 8);
 
     const gizmoCam = {
       azimuthDeg: options.camera.azimuthDeg,
@@ -598,44 +1014,65 @@ export function renderDispersion3DToContext(
     ctx.stroke();
     ctx.fillStyle = palette.danger;
     ctx.font = `italic 10px ${palette.symbolFontFamily}`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
     ctx.fillText("H₀", hEnd.x + 2, hEnd.y - 2);
   }
 
-  // 9. Frequency colorbar legend badge for exported PNG annotations
+  // 9. Frequency Colorbar Legend HUD (bottom-right, visible in both live 3D view & PNG export)
   if (options.includeColorbar && options.includeAnnotations) {
-    const barW = Math.min(180, Math.max(100, width * 0.28));
-    const barH = 10;
+    const barW = Math.min(164, Math.max(96, width * 0.26));
+    const barH = 9;
     const boxPad = 8;
     const boxW = barW + boxPad * 2;
-    const boxH = 38;
-    const bx = 10;
+    const boxH = 42;
+    const bx = width - boxW - 10;
     const by = height - boxH - 10;
 
-    ctx.fillStyle = palette.background;
-    ctx.globalAlpha = 0.88;
-    ctx.fillRect(bx, by, boxW, boxH);
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = palette.borderControl;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(bx, by, boxW, boxH);
+    drawHudCard(ctx, bx, by, boxW, boxH, palette.background, palette.borderControl, 0.86, 6);
 
+    ctx.fillStyle = palette.textMuted;
+    ctx.font = `600 9px ${palette.monoFontFamily}`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText("f (GHz)", bx + boxPad, by + 4);
+
+    const barTop = by + 16;
     const grad = ctx.createLinearGradient(bx + boxPad, 0, bx + boxPad + barW, 0);
     for (let s = 0; s <= 10; s += 1) {
       const t = s / 10;
       grad.addColorStop(t, scientificSurfaceHsl(t, 1, palette.theme));
     }
     ctx.fillStyle = grad;
-    ctx.fillRect(bx + boxPad, by + 6, barW, barH);
+    ctx.fillRect(bx + boxPad, barTop, barW, barH);
     ctx.strokeStyle = palette.borderSubtle;
-    ctx.strokeRect(bx + boxPad, by + 6, barW, barH);
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx + boxPad, barTop, barW, barH);
+
+    // Active f0 slice marker on colorbar
+    const fSpan = Math.max(1e-6, bundle.fMaxGHz - bundle.fMinGHz);
+    const f0Frac = Math.max(0, Math.min(1, (bundle.defaultF0GHz - bundle.fMinGHz) / fSpan));
+    const f0X = bx + boxPad + f0Frac * barW;
+    ctx.strokeStyle = accentMauve;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(f0X, barTop - 2);
+    ctx.lineTo(f0X, barTop + barH + 2);
+    ctx.stroke();
 
     ctx.fillStyle = palette.textSecondary;
-    ctx.font = `10px ${palette.fontFamily}`;
+    ctx.font = `9px ${palette.monoFontFamily}`;
     ctx.textBaseline = "top";
     ctx.textAlign = "left";
-    ctx.fillText(formatScientificNumber(bundle.fMinGHz, 1, "GHz"), bx + boxPad, by + 20);
+    ctx.fillText(formatScientificNumber(bundle.fMinGHz, 1), bx + boxPad, barTop + barH + 3);
+    ctx.textAlign = "center";
+    ctx.fillText(
+      formatScientificNumber(0.5 * (bundle.fMinGHz + bundle.fMaxGHz), 1),
+      bx + boxPad + barW * 0.5,
+      barTop + barH + 3,
+    );
     ctx.textAlign = "right";
-    ctx.fillText(formatScientificNumber(bundle.fMaxGHz, 1, "GHz"), bx + boxPad + barW, by + 20);
+    ctx.fillText(formatScientificNumber(bundle.fMaxGHz, 1), bx + boxPad + barW, barTop + barH + 3);
   }
 
   ctx.restore();
@@ -791,6 +1228,28 @@ export function renderIfc2DToContext(
   ctx.rect(pad.left, pad.top, plotW, plotH);
   ctx.clip();
 
+  if (
+    bundle.simulatedIfcSliceValues &&
+    bundle.simulatedIfcSliceValues.length === grid.nKz * grid.nKy &&
+    grid.nKz >= 2 &&
+    grid.nKy >= 2
+  ) {
+    const cellW = plotW / Math.max(1, grid.nKz - 1);
+    const cellH = plotH / Math.max(1, grid.nKy - 1);
+    for (let j = 0; j < grid.nKy; j++) {
+      const cy = toCanvasY(grid.kyAxisRadPerUm[j]!) - cellH * 0.5;
+      const row = j * grid.nKz;
+      for (let i = 0; i < grid.nKz; i++) {
+        const w = bundle.simulatedIfcSliceValues[row + i] ?? 0;
+        if (w <= 0.02) continue;
+        const logNorm = Math.max(0, Math.min(1, (Math.log10(Math.max(1e-4, w)) + 4) / 4));
+        const cx = toCanvasX(grid.kzAxisRadPerUm[i]!) - cellW * 0.5;
+        ctx.fillStyle = scientificSurfaceHsl(logNorm, 0.52, palette.theme);
+        ctx.fillRect(cx, cy, cellW + 0.75, cellH + 0.75);
+      }
+    }
+  }
+
   const zeroX = toCanvasX(0);
   const zeroY = toCanvasY(0);
   ctx.setLineDash([3, 3]);
@@ -939,7 +1398,11 @@ export function renderIfc2DToContext(
     ctx.fillText("0", zeroX, height - 14);
     ctx.fillText(formatScientificNumber(grid.kzMaxRadPerUm, 1), pad.left + plotW, height - 14);
     ctx.font = `italic 11px ${palette.symbolFontFamily}`;
-    ctx.fillText("k_z (rad/μm)", pad.left + plotW * 0.5, height - 3);
+    ctx.fillText(
+      bundle.isAnalyticModel ? "k_z (rad/μm)" : "k_x (rad/μm)",
+      pad.left + plotW * 0.5,
+      height - 3,
+    );
 
     ctx.save();
     ctx.translate(12, pad.top + plotH * 0.5);

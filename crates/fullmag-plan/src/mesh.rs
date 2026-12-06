@@ -2871,9 +2871,15 @@ fn mixed_p1_v3_scope_failed_predicates(
     let mut exchange_count = 0usize;
     let mut demag_count = 0usize;
     let mut unsupported_energy = false;
+    let mut has_thermal_noise = problem.temperature.is_some_and(|t| t > 0.0);
     for term in &problem.energy_terms {
         match term {
             fullmag_ir::EnergyTermIR::Exchange => exchange_count += 1,
+            fullmag_ir::EnergyTermIR::ThermalNoise { temperature, .. } => {
+                if *temperature > 0.0 {
+                    has_thermal_noise = true;
+                }
+            }
             fullmag_ir::EnergyTermIR::Demag { realization }
                 if matches!(
                     realization,
@@ -2918,6 +2924,13 @@ fn mixed_p1_v3_scope_failed_predicates(
         | fullmag_ir::StudyIR::RfFrequencySweep { .. } => true,
         _ => false,
     };
+    let supports_study = supports_study
+        && !(has_thermal_noise
+            && matches!(
+                &problem.study,
+                fullmag_ir::StudyIR::Relaxation { .. }
+                    | fullmag_ir::StudyIR::Eigenmodes { .. }
+            ));
 
     let mut failed = Vec::new();
     if !matches!(
@@ -3030,8 +3043,7 @@ fn mixed_p1_v3_scope_failed_predicates(
     }) {
         failed.push("v3_exchange_bias_af_model_unqualified");
     }
-    if problem.temperature.is_some_and(|t| t > 0.0)
-        || !problem.elastic_materials.is_empty()
+    if !problem.elastic_materials.is_empty()
         || !problem.elastic_bodies.is_empty()
         || !problem.magnetostriction_laws.is_empty()
         || !problem.mechanical_bcs.is_empty()

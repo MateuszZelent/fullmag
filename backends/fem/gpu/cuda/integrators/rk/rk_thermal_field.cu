@@ -61,6 +61,13 @@ bool gpu_rk_compute_thermal_field_contribution(
         return false;
     }
     const bool use_alpha_field = !ctx.material_fields.alpha_field.empty();
+    const bool use_ms_weighted_moment = ctx.material_fields.runtime.has_value();
+    if (use_ms_weighted_moment &&
+        (!gpu.mesh_metrics.ms_weighted_node_volumes_uploaded ||
+         gpu.mesh_metrics.ms_weighted_node_volumes == nullptr)) {
+        reason = "GPU RK thermal field requires uploaded variational Ms-weighted nodal moments";
+        return false;
+    }
     if (gpu.fields.h_therm_cache_valid &&
         gpu.fields.h_therm_cached_seed == ctx.thermal_brown.seed &&
         gpu.fields.h_therm_cached_step_count == ctx.state.step_count &&
@@ -69,6 +76,7 @@ bool gpu_rk_compute_thermal_field_contribution(
         gpu.fields.h_therm_cached_gamma == ctx.material_fields.material.gyromagnetic_ratio &&
         gpu.fields.h_therm_cached_damping == ctx.material_fields.material.damping &&
         gpu.fields.h_therm_cached_use_alpha_field == use_alpha_field &&
+        gpu.fields.h_therm_cached_use_ms_weighted_moment == use_ms_weighted_moment &&
         gpu.fields.h_therm_cached_node_count == n) {
         return true;
     }
@@ -89,7 +97,8 @@ bool gpu_rk_compute_thermal_field_contribution(
         ctx.state.step_count,
         use_alpha_field,
         n,
-        stream);
+        stream,
+        use_ms_weighted_moment ? gpu.mesh_metrics.ms_weighted_node_volumes : nullptr);
     if (!cuda_launch_ok("launch GPU RK deterministic thermal field", reason)) {
         gpu.fields.h_therm_cache_valid = false;
         return false;
@@ -102,6 +111,7 @@ bool gpu_rk_compute_thermal_field_contribution(
     gpu.fields.h_therm_cached_gamma = ctx.material_fields.material.gyromagnetic_ratio;
     gpu.fields.h_therm_cached_damping = ctx.material_fields.material.damping;
     gpu.fields.h_therm_cached_use_alpha_field = use_alpha_field;
+    gpu.fields.h_therm_cached_use_ms_weighted_moment = use_ms_weighted_moment;
     gpu.fields.h_therm_cached_node_count = n;
     gpu.fields.h_therm_kernel_launches += 1u;
 

@@ -1708,4 +1708,107 @@ describe("TrajectoryPostprocessPlugin (Task 6)", () => {
     expect(partialOutcome!.completedRows).toHaveLength(1);
     expect(cancelRegistry.get(partialOutcome!.derivedDataset.id)).not.toBeNull();
   });
+
+  it("supports quick speed presets (Full / Draft 50x50 / Stride ::2), device-info telemetry, and arbitrary frequency mode extraction", async () => {
+    const requestedSpecs: TrajectoryPipelineSpec[] = [];
+    const transport: TrajectoryApiTransport = {
+      async requestJson<TResponse, TBody = unknown>(
+        path: string,
+        opts: { body?: TBody },
+      ): Promise<TResponse> {
+        if (path.endsWith("/device-info")) {
+          return {
+            native_linked: true,
+            has_cuda: true,
+            has_cufft: true,
+            has_cublas: true,
+            has_cudss: false,
+            has_mkl_dfti: false,
+            has_openmp: true,
+            cpu_threads: 40,
+            cuda_device_count: 1,
+            total_vram_bytes: 16 * 1024 ** 3,
+            free_vram_bytes: 14 * 1024 ** 3,
+            device_name: "NVIDIA RTX 4080 SUPER",
+          } as TResponse;
+        }
+        if (path.endsWith("/inspect")) {
+          const req = opts.body as TrajectoryInspectRequest;
+          return {
+            ...buildFakeInspectResponse(req.path),
+            grid_shape: [200, 200, 1],
+            total_frames: 512,
+            axis_order: "soa_t_c_cell",
+          } as TResponse;
+        }
+        if (path.endsWith("/run")) {
+          const spec = opts.body as TrajectoryPipelineSpec;
+          requestedSpecs.push(spec);
+          const f0 = spec.focus_frequency_hz ?? 10.5e9;
+          return {
+            ...runLocalTrajectoryTransform(spec),
+            synthetic_fallback: false,
+            effective_grid_shape: spec.downsample_shape
+              ? [spec.downsample_shape[2], spec.downsample_shape[1], spec.downsample_shape[0]]
+              : [200, 200, 1],
+            effective_nt: 512,
+            compute_telemetry: {
+              requested_device: "auto",
+              executed_mode: "gpu_full",
+              backend_label: "cuda_cufft_full",
+              estimated_vram_bytes: 32 * 1024 * 1024,
+              free_vram_bytes: 14 * 1024 ** 3,
+              usable_vram_bytes: 10 * 1024 ** 3,
+              tile_count: 1,
+              elapsed_ms: 4.2,
+            },
+            mode_slice_2d: {
+              nx: 4,
+              ny: 4,
+              focus_frequency_hz: f0,
+              amplitude: Array(16).fill(1),
+              phase: Array(16).fill(0),
+              cell_size_m: [20e-9, 20e-9, 5e-9],
+              component: "mx",
+            },
+          } as TResponse;
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      },
+    };
+
+    const context = createAnalysisContextStore();
+    const registry = createDerivedDatasetRegistry();
+    const controller = createPostprocessWorkspaceController({
+      analysisContext: context,
+      derivedRegistry: registry,
+      clientOptions: { transport, sessionless: true },
+    });
+
+    const dev = await controller.refreshDeviceInfo();
+    expect(dev?.has_cuda).toBe(true);
+    expect(controller.get().deviceInfo?.device_name).toBe("NVIDIA RTX 4080 SUPER");
+
+    await controller.inspectTrajectoryPath("/data/sinc_10ghz/fields/m.zarr");
+
+    // Draft 50x50 preset uses canonical [tz, ty, tx] = [1, 50, 50]
+    controller.applyQuickSpeedPreset("draft_50");
+    expect(controller.get().spec.downsample_shape).toEqual([1, 50, 50]);
+    expect(controller.get().spec.strides).toBeNull();
+
+    controller.applyQuickSpeedPreset("stride_2");
+    expect(controller.get().spec.downsample_shape).toBeNull();
+    expect(controller.get().spec.strides).toEqual([1, 1, 2, 2]);
+
+    controller.applyQuickSpeedPreset("full");
+    expect(controller.get().spec.downsample_shape).toBeNull();
+    expect(controller.get().spec.strides).toBeNull();
+
+    // Arbitrary f0 mode extraction opens 2D mode pane and updates focus frequency
+    const extractedRef = await controller.extractModeAtFrequency(11.25e9);
+    expect(extractedRef).not.toBeNull();
+    expect(requestedSpecs.at(-1)?.focus_frequency_hz).toBe(11.25e9);
+    expect(context.get().focus?.frequencyHz).toBe(11.25e9);
+    expect(context.get().splitMode).toBe("split-2d");
+  });
 });

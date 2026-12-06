@@ -127,8 +127,13 @@ function versionEditorDirty(editor: VersionEditor): boolean {
   }
   return editor.displayName !== editor.entry.name || editor.family !== editor.initialFamily || Boolean(editor.version);
 }
+function safeUuid(): string {
+  return typeof globalThis.crypto?.randomUUID === "function"
+    ? globalThis.crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
 function referenceDraft(reference: MaterialReferenceResource = {}): ReferenceDraft {
-  return { key: globalThis.crypto.randomUUID(), label: reference.label ?? "", url: reference.url ?? "", citation: reference.citation ?? "" };
+  return { key: safeUuid(), label: reference.label ?? "", url: reference.url ?? "", citation: reference.citation ?? "" };
 }
 function signature(draft: Omit<EditorDraft, "baseline"> | EditorDraft): string {
   return JSON.stringify({
@@ -146,7 +151,7 @@ function makeDraft(input: {
 }): EditorDraft {
   const materialClass = input.materialClass ?? resolveMaterialClass(input.entry ?? input.source);
   const draft: EditorDraft = {
-    key: globalThis.crypto.randomUUID(), version: 0, mode: input.entry ? "edit" : "create",
+    key: safeUuid(), version: 0, mode: input.entry ? "edit" : "create",
     id: input.entry?.id ?? null, baseRevision: input.entry?.revision ?? null,
     materialClass,
     name: input.name, summary: input.summary ?? "",
@@ -662,7 +667,7 @@ function MaterialLibraryContent({
       }
       else {
         if (!sessionScopeKey) throw new Error("Open a model before using a database material.");
-        const materialId = `mat:${globalThis.crypto.randomUUID()}`;
+        const materialId = `mat:${safeUuid()}`;
         const historyGeneration = authoringHistory?.getGeneration?.();
         const isCurrentSessionScope = () => kernel.commands.getSessionScopeKey() === sessionScopeKey &&
           (historyGeneration === undefined || authoringHistory?.getGeneration?.() === historyGeneration);

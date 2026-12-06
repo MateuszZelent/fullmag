@@ -5616,6 +5616,8 @@ mod tests {
             },
             elastodynamics: None,
             voronoi_realizations: Vec::new(),
+            temperature: None,
+            thermal_seed_config: None,
         };
         let mut model = prepared_fem_read_model(true);
         model.requested_execution.backend = "fdm".into();

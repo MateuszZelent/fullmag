@@ -12,6 +12,7 @@ import type {
 import { convertLength } from "@/kernel/workspace/crossSectionWorkspace";
 import { resolvePlanarMonitorPreviewSupport } from "@/kernel/workspace/planarMonitorFramePreview";
 import { Input } from "@/shared/ui/Input";
+import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import {
   Select,
@@ -99,6 +100,52 @@ function PlanarTextField({
   );
 }
 
+function PlanarNumberField({
+  labelText,
+  min,
+  onCommit,
+  readOnly = false,
+  unit,
+  value,
+}: {
+  labelText: string;
+  min?: number;
+  onCommit: (value: number) => void;
+  readOnly?: boolean;
+  unit?: string;
+  value: number;
+}) {
+  const id = useId();
+  return (
+    <InspectorPropertyRow
+      className="fm-inspector-form-field"
+      label={
+        <label className="fm-inspector-form-field__label" htmlFor={id}>
+          {labelText}
+        </label>
+      }
+      layout="stacked"
+    >
+      <div className="fm-inspector-form-field__control">
+        <NumericDraftInput
+          aria-label={labelText}
+          commitOnChange
+          id={id}
+          min={min}
+          readOnly={readOnly}
+          value={Number.isFinite(value) ? value : null}
+          onCommit={(next) => {
+            if (next !== null && Number.isFinite(next)) {
+              onCommit(next);
+            }
+          }}
+        />
+        {unit ? <span className="fm-inspector-form-field__unit">{unit}</span> : null}
+      </div>
+    </InspectorPropertyRow>
+  );
+}
+
 function PlanarSelectField<T extends string>({
   labelText,
   onValueChange,
@@ -159,8 +206,11 @@ export function PlanarMonitorDefinitionEditor({
     value: string,
     length = false,
   ) => {
+    const trimmed = value.trim();
+    if (trimmed === "") return;
+    const numeric = Number(trimmed);
+    if (!Number.isFinite(numeric)) return;
     const vector = [...monitor.frame[key]] as [number, number, number];
-    const numeric = Number(value);
     vector[index] = length ? convertLength(numeric, unit, "m") : numeric;
     updateFrame({ ...monitor.frame, [key]: vector, preset: null });
   };
@@ -357,28 +407,27 @@ function ExtentFields({ draft, onChange }: Pick<Props, "draft" | "onChange">) {
       monitor: { ...monitor, frame: { ...monitor.frame, extent: next } },
     });
   const length = (value: number) => convertLength(value, "m", unit);
-  const si = (value: string) => convertLength(Number(value), unit, "m");
+  const si = (value: number) => convertLength(value, unit, "m");
   if (extent.kind !== "explicit") {
     return (
-      <PlanarTextField
+      <PlanarNumberField
         labelText="Padding"
-        type="number"
+        min={0}
         unit={unit}
         value={length(extent.padding_m)}
-        onValueChange={(next) => update({ ...extent, padding_m: si(next) })}
+        onCommit={(next) => update({ ...extent, padding_m: si(next) })}
       />
     );
   }
   return (
     <>
       {(["u_min_m", "u_max_m", "v_min_m", "v_max_m"] as const).map((key) => (
-        <PlanarTextField
+        <PlanarNumberField
           key={key}
           labelText={label(key)}
-          type="number"
           unit={unit}
           value={length(extent[key])}
-          onValueChange={(next) => update({ ...extent, [key]: si(next) })}
+          onCommit={(next) => update({ ...extent, [key]: si(next) })}
         />
       ))}
     </>
@@ -396,15 +445,15 @@ function OperatorFields({
     onChange({ ...draft, monitor: { ...monitor, operator: next } });
   if (operator.kind === "slab_average") {
     return (
-      <PlanarTextField
+      <PlanarNumberField
         labelText="Slab thickness"
-        type="number"
+        min={0}
         unit={ui.displayLengthUnit}
         value={convertLength(operator.thickness_m, "m", ui.displayLengthUnit)}
-        onValueChange={(next) =>
+        onCommit={(next) =>
           update({
             kind: "slab_average",
-            thickness_m: convertLength(Number(next), ui.displayLengthUnit, "m"),
+            thickness_m: convertLength(next, ui.displayLengthUnit, "m"),
           })
         }
       />

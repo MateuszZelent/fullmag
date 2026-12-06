@@ -9,6 +9,7 @@ pub mod results;
 pub mod sessionless_data;
 pub mod spin_wave_response;
 pub mod trajectory_postprocessing;
+pub mod trajectory_postprocessing_native;
 
 pub use analytic_references::*;
 pub use eigen::*;

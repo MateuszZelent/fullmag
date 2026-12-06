@@ -980,6 +980,17 @@ impl ExchangeLlgProblem {
         self.thermal_step_counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Select the Brown thermal timestep used for subsequent RHS evaluations
+    /// while preserving `thermal_dt == 0.0` outside active time steps.
+    pub fn set_thermal_dt(&self, dt: f64) {
+        self.set_thermal_dt_for_attempt(dt);
+    }
+
+    /// Clear any temporary Brown thermal timestep override after a step.
+    pub fn clear_thermal_dt(&self) {
+        self.clear_thermal_dt_for_attempt();
+    }
+
     /// Select the timestep used by Brown thermal-field evaluations for the
     /// current integrator attempt. Adaptive retries replace this value before
     /// evaluating their stages, while the counter/seed remain unchanged.

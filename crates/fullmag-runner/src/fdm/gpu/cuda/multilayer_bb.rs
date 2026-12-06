@@ -45,6 +45,11 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
     mut live: Option<LiveStepCallback<'_, '_, '_>>,
     artifact_writer: Option<ArtifactPipelineSender>,
 ) -> Result<ExecutedRun, RunError> {
+    if plan.temperature.is_some_and(|t| t > 0.0) {
+        return Err(RunError {
+            message: "fdm_cuda_multilayer_thermal_bb_unqualified: ProjectedGradientBb relaxation does not support thermal noise".to_string(),
+        });
+    }
     if let Some(message) = fullmag_plan::fdm_multilayer_cuda_projected_bb_error(plan) {
         return Err(RunError { message });
     }

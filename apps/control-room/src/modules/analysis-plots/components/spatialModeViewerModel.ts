@@ -39,7 +39,10 @@ import {
   type ModeScalarRepresentation,
 } from "@/shared/domain/analysis/modeDiagnostics";
 import type { PhasorConvention } from "@/shared/domain/analysis/phasorConventionAdapter";
-import type { TrajectoryModeSlice2D } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import type {
+  TrajectoryModeSlice2D,
+  TrajectoryModeVolume3D,
+} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { directionHslSrgb, isDirectionColormap } from "@/shared/visualization/directionColor";
 import { scalarColorSrgb } from "@/shared/visualization/scalarColorPalette";
 
@@ -340,7 +343,8 @@ export function formatPhaseDegrees(phaseRad: number): string {
 
 /**
  * Converts a backend `TrajectoryModeSlice2D` (`amplitude`, `phase`, `nx`, `ny`)
- * into a 2D regular FDM grid (`nz = 1`) preserving exact amplitude, phase, and phasor rotation.
+ * into a 2D regular FDM grid (`nz = 1`) preserving exact amplitude, phase,
+ * physical cell bounds (when `cell_size_m` is present), and active component channel.
  */
 export function spatialRegularGridFromModeSlice2D(
   slice: TrajectoryModeSlice2D,
@@ -356,25 +360,156 @@ export function spatialRegularGridFromModeSlice2D(
   const reZ = new Float64Array(total);
   const imZ = new Float64Array(total);
 
+  const comp = slice.component?.toLowerCase();
+  const dstRe = comp === "my" ? reY : comp === "mz" ? reZ : reX;
+  const dstIm = comp === "my" ? imY : comp === "mz" ? imZ : imX;
+
   for (let i = 0; i < total; i++) {
     const amp = slice.amplitude[i] ?? 0;
     const phi = slice.phase[i] ?? 0;
-    reX[i] = amp * Math.cos(phi);
-    imX[i] = amp * Math.sin(phi);
+    dstRe[i] = amp * Math.cos(phi);
+    dstIm[i] = amp * Math.sin(phi);
   }
+
+  const cs = slice.cell_size_m;
+  const hasPhysicalScale =
+    cs != null &&
+    cs.length >= 3 &&
+    Number.isFinite(cs[0]) &&
+    Number.isFinite(cs[1]) &&
+    Number.isFinite(cs[2]) &&
+    cs[0] > 0 &&
+    cs[1] > 0 &&
+    cs[2] > 0;
+  const bounds: readonly [number, number, number, number, number, number] = hasPhysicalScale
+    ? [0, nx * cs[0], 0, ny * cs[1], 0, cs[2]]
+    : [0, nx, 0, ny, 0, 1];
+
+  const rawM0 = slice.m0_dir;
+  const resolvedM0: readonly [number, number, number] =
+    rawM0 &&
+    rawM0.length >= 3 &&
+    Number.isFinite(rawM0[0]) &&
+    Number.isFinite(rawM0[1]) &&
+    Number.isFinite(rawM0[2]) &&
+    Math.hypot(rawM0[0], rawM0[1], rawM0[2]) > 1e-9
+      ? [rawM0[0], rawM0[1], rawM0[2]]
+      : [0, 0, 1];
 
   return {
     kind: "fdm-grid",
     nx,
     ny,
     nz: 1,
-    bounds: [0, nx, 0, ny, 0, 1],
+    bounds,
     vector: { reX, imX, reY, imY, reZ, imZ },
-    m0Dir: [0, 0, 1],
+    m0Dir: resolvedM0,
     circularDisk: options.circularDisk,
     label: options.label,
     frequencyHz: slice.focus_frequency_hz,
   };
+}
+
+/**
+ * Converts a backend `TrajectoryModeVolume3D` (full 3D complex vector mode volume)
+ * into a 3D regular FDM grid (`nx × ny × nz`) with physical bounds and full
+ * `(reX, imX, reY, imY, reZ, imZ)` components for live 3D vector & chirality views.
+ */
+export function spatialRegularGridFromModeVolume3D(
+  vol: TrajectoryModeVolume3D,
+  options: { readonly label?: string; readonly circularDisk?: boolean } = {},
+): SpatialRegularGridFieldData {
+  const nx = Math.max(1, Math.floor(vol.nx));
+  const ny = Math.max(1, Math.floor(vol.ny));
+  const nz = Math.max(1, Math.floor(vol.nz));
+  const total = nx * ny * nz;
+  const reX = new Float64Array(total);
+  const imX = new Float64Array(total);
+  const reY = new Float64Array(total);
+  const imY = new Float64Array(total);
+  const reZ = new Float64Array(total);
+  const imZ = new Float64Array(total);
+
+  const nComp = Math.max(1, vol.components.length);
+  for (let cell = 0; cell < total; cell++) {
+    const base = cell * nComp;
+    for (let ch = 0; ch < nComp; ch++) {
+      const name = (vol.components[ch] ?? "").toLowerCase();
+      const rv = vol.re[base + ch] ?? 0;
+      const iv = vol.im[base + ch] ?? 0;
+      if (name === "mx" || name === "e1" || name === "x") {
+        reX[cell] = rv;
+        imX[cell] = iv;
+      } else if (name === "my" || name === "e2" || name === "y") {
+        reY[cell] = rv;
+        imY[cell] = iv;
+      } else {
+        reZ[cell] = rv;
+        imZ[cell] = iv;
+      }
+    }
+  }
+
+  const [dx, dy, dz] = vol.cell_size_m;
+  const hasPhysicalScale =
+    Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(dz) && dx > 0 && dy > 0 && dz > 0;
+  const bounds: readonly [number, number, number, number, number, number] = hasPhysicalScale
+    ? [0, nx * dx, 0, ny * dy, 0, nz * dz]
+    : [0, nx, 0, ny, 0, nz];
+
+  const rawM0 = vol.m0_dir;
+  const resolvedM0: readonly [number, number, number] =
+    rawM0 &&
+    rawM0.length >= 3 &&
+    Number.isFinite(rawM0[0]) &&
+    Number.isFinite(rawM0[1]) &&
+    Number.isFinite(rawM0[2]) &&
+    Math.hypot(rawM0[0], rawM0[1], rawM0[2]) > 1e-9
+      ? [rawM0[0], rawM0[1], rawM0[2]]
+      : [0, 0, 1];
+
+  return {
+    kind: "fdm-grid",
+    nx,
+    ny,
+    nz,
+    bounds,
+    vector: { reX, imX, reY, imY, reZ, imZ },
+    m0Dir: resolvedM0,
+    circularDisk: options.circularDisk,
+    label: options.label,
+    frequencyHz: vol.focus_frequency_hz,
+  };
+}
+
+/**
+ * Resolves the vector component (`"x" | "y" | "z"`) with the largest complex L2 energy,
+ * preventing single-component trajectory slices from rendering all-zero phasors.
+ */
+export function resolveDominantVectorComponent(
+  field: SpatialModeFieldData | null | undefined,
+): "x" | "y" | "z" {
+  if (!field) return "z";
+  const vec = field.vector;
+  let ex = 0;
+  let ey = 0;
+  let ez = 0;
+  const len = vec.reX.length;
+  for (let i = 0; i < len; i++) {
+    const rx = vec.reX[i] ?? 0;
+    const ix = vec.imX[i] ?? 0;
+    const ry = vec.reY[i] ?? 0;
+    const iy = vec.imY[i] ?? 0;
+    const rz = vec.reZ[i] ?? 0;
+    const iz = vec.imZ[i] ?? 0;
+    ex += rx * rx + ix * ix;
+    ey += ry * ry + iy * iy;
+    ez += rz * rz + iz * iz;
+  }
+  if (ez >= ex && ez >= ey && ez > 0) return "z";
+  if (ey >= ex && ey > 0) return "y";
+  if (ex > 0) return "x";
+  return "z";
 }
 
 /**
@@ -907,6 +1042,19 @@ function isDecodedComplexFieldVector(value: unknown): value is DecodedComplexFie
  * Resolves heterogeneous cached payloads (from `DerivedPayloadCache`, plugin props,
  * or inline `ActiveResultFieldRef.modeSlice2D`) into `SpatialModeFieldData`.
  */
+function isTrajectoryModeVolume3D(value: unknown): value is TrajectoryModeVolume3D {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.nx === "number" &&
+    typeof v.ny === "number" &&
+    typeof v.nz === "number" &&
+    Array.isArray(v.components) &&
+    Array.isArray(v.re) &&
+    Array.isArray(v.im)
+  );
+}
+
 export function resolveSpatialFieldDataFromPayload(
   payload: unknown,
   ref?: ActiveResultFieldRef | null,
@@ -944,6 +1092,15 @@ export function resolveSpatialFieldDataFromPayload(
         frequencyHz: ref?.frequencyHz,
       };
     }
+    if (isTrajectoryModeVolume3D(obj)) {
+      return spatialRegularGridFromModeVolume3D(obj, { label: ref?.label });
+    }
+    if (Array.isArray(obj.mode_volumes_3d) && obj.mode_volumes_3d.length > 0) {
+      const candidate = obj.mode_volumes_3d[0];
+      if (isTrajectoryModeVolume3D(candidate)) {
+        return spatialRegularGridFromModeVolume3D(candidate, { label: ref?.label });
+      }
+    }
     if (isTrajectoryModeSlice2D(obj)) {
       return spatialRegularGridFromModeSlice2D(obj, { label: ref?.label });
     }
@@ -969,6 +1126,9 @@ export function resolveSpatialFieldDataFromPayload(
     }
   }
 
+  if (ref?.modeVolume3D) {
+    return spatialRegularGridFromModeVolume3D(ref.modeVolume3D, { label: ref.label });
+  }
   if (ref?.modeSlice2D) {
     return spatialRegularGridFromModeSlice2D(ref.modeSlice2D, { label: ref.label });
   }
@@ -1311,7 +1471,10 @@ export function renderSpatialMode2DToCanvas(
 
   let nodalSegmentCount = 0;
   if (options.showNodes) {
-    const segments = extractModeNodalLines(slice, options.phaseRad, m0Dir);
+    const segments = extractModeNodalLines(slice, options.phaseRad, m0Dir, {
+      component: options.component,
+      phasorConvention: options.phasorConvention,
+    });
     nodalSegmentCount = segments.length;
     if (segments.length > 0) {
       ctx.strokeStyle = theme.nodalStrokeCss;
@@ -1371,12 +1534,15 @@ export function renderSpatialMode2DToCanvas(
         const rx = (slice.vector.reX[idx] ?? 0) * cosP - (slice.vector.imX[idx] ?? 0) * sinP;
         const ry = (slice.vector.reY[idx] ?? 0) * cosP - (slice.vector.imY[idx] ?? 0) * sinP;
         const rz = (slice.vector.reZ[idx] ?? 0) * cosP - (slice.vector.imZ[idx] ?? 0) * sinP;
-        const mag = Math.hypot(rx, ry);
+        // Project instantaneous vector onto the active slice plane's (u, v) axes
+        const compU = slice.plane === "yz" ? ry : rx;
+        const compV = slice.plane === "xy" ? ry : rz;
+        const mag = Math.hypot(compU, compV);
         if (mag * invMax < 0.05) continue;
 
         const normLen = lengthMode === "uniform" ? 1 : Math.min(1, mag * invMax);
-        const ux = rx / mag;
-        const uy = -ry / mag;
+        const ux = compU / mag;
+        const uy = -compV / mag;
         const dx = ux * arrowBaseLen * normLen;
         const dy = uy * arrowBaseLen * normLen;
         const cx = viewport.x + (iu + 0.5) * cellW;
@@ -2143,6 +2309,10 @@ export function buildSpatialSliceAndChord(
   chordFraction: number,
   phaseRad: number,
   resolution = 48,
+  options: {
+    readonly component?: ModeComponentSelector;
+    readonly phasorConvention?: PhasorConvention;
+  } = {},
 ): { readonly slice: ComplexModeSlice2D; readonly chord: ModeChordCutResult } {
   const slice = sliceComplexMode2D(
     toComplexMode3DSource(field),
@@ -2156,6 +2326,7 @@ export function buildSpatialSliceAndChord(
     chordFraction,
     phaseRad,
     field.m0Dir ?? [0, 0, 1],
+    options,
   );
   return { slice, chord };
 }

@@ -463,6 +463,17 @@ void elementwise_material_runtime_support_distinguishes_a_from_ms() {
         "CPU DMI rejection must identify the first unsupported owner");
 
     ctx.dmi.interfacial_enabled = false;
+    ctx.thermal_brown.temperature = 300.0;
+    check(
+        fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
+        "CPU thermal Brown must support elementwise Ms via variational Ms-weighted moments");
+    ctx.mfem_device.device_string_override = "cuda";
+    ctx.exchange.mfem.use_consistent_mass = false;
+    check(
+        fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
+        "GPU lumped-mass thermal Brown must support elementwise Ms");
+    ctx.mfem_device.device_string_override = "cpu";
+    ctx.thermal_brown.temperature = 0.0;
     ctx.sot.enabled = true;
     check(
         !fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
@@ -614,10 +625,18 @@ void elementwise_material_context_builder_fails_closed_before_backend_initializa
              plan.has_bulk_dmi = 1;
              plan.bulk_dmi_constant = 1.0e-3;
          }},
-        {"CPU Ms thermal", true, false, false, "Ms_element_field", "thermal Brown", "cpu", [](fullmag_fem_plan_desc &plan) {
+        {"CPU Ms thermal", true, false, true, "", "", "cpu", [](fullmag_fem_plan_desc &plan) {
              plan.temperature = 300.0;
              plan.thermal_seed = 1;
          }},
+#if FULLMAG_HAS_CUDA_RUNTIME
+        {"GPU Ms thermal", true, false, true, "", "", "gpu", [](fullmag_fem_plan_desc &plan) {
+             plan.mfem_device_string = "cuda";
+             plan.use_consistent_mass = 0;
+             plan.temperature = 300.0;
+             plan.thermal_seed = 1;
+         }},
+#endif
         {"CPU Ms Zhang-Li STT", true, false, false, "Ms_element_field", "Zhang-Li STT", "cpu", [](fullmag_fem_plan_desc &plan) {
              plan.has_zhang_li_stt = 1;
              plan.stt_current_density_am2[0] = 1.0e11;

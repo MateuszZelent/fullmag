@@ -8,25 +8,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "implemented_partial",
-      "reason": "Milestone 1/3.1/3.2 reference FP64 variable-dz multilayer B1-B4, B6, Tier-2 Valet-Fert, Voronoi granular disorder, Sampled spatial fields, and T=0 moving-aperture E_core (B5 T=0) verified against FDM GPU in development tests; thermal sLLG (T > 0, P_rf^t thermal sweeps) and Control Room API v2 wiring await Milestone 3.3 / release qualification."
+      "reason": "Milestone 1/3.1/3.2/3.3 reference FP64 variable-dz multilayer B1-B4, B6, Tier-2 Valet-Fert, Voronoi granular disorder, Sampled spatial fields, moving-aperture E_core (T=0 and T=300 K), and Boltzmann equipartition FDT fixed-step Heun thermal sLLG verified in development tests; Control Room API v2 wiring (M3.4) and formal managed release qualification receipts await release qualification."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "implemented_partial",
-      "reason": "Milestone 1/3.1/3.2 CUDA FP64 B1-B4, B6, Tier-2 cuDSS, Voronoi/Sampled spatial fields, and T=0 moving-aperture E_core (B5 T=0) parity contracts verified on RTX 3080 with zero warm-step full-vector H2D/D2H transfers and zero CPU fallback; thermal sLLG (CAP-THERM-GPU-001 at T>0), Control Room wiring, and formal managed release qualification receipts await Milestone 3.3 / release qualification."
+      "reason": "Milestone 1/3.1/3.2/3.3 CUDA FP64 B1-B4, B6, Tier-2 cuDSS, Voronoi/Sampled spatial fields, variable-dz multilayer Philox fixed-step Heun thermal sLLG (Boltzmann FDT and B5 300 K Voronoi vortex), and moving-aperture E_core parity contracts verified on RTX 3080 with zero warm-step full-vector H2D/D2H transfers and zero CPU fallback; FP32/adaptive thermal fail closed and Control Room wiring / formal managed release qualification receipts await M3.4 / release qualification."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "implemented_partial",
-      "reason": "Milestone 2/3.1/3.2 swept-prism (mixed_certificate_v3, frustum Cone), broken-H1 Robin (Formulation 2A) + VolumetricEffectiveSigma (Formulation 2B), Tier-2 Valet-Fert, SolvedAntennaDrive (0950), Voronoi/Sampled spatial fields, moving-aperture E_core, and B1-B4, B5 (T=0), B6 contracts verified in development tests; thermal sLLG (T>0) and formal managed release qualification receipts await Milestone 3.3 / release qualification."
+      "reason": "Milestone 2/3.1/3.2/3.3 swept-prism (mixed_certificate_v3, frustum Cone), broken-H1 Robin (Formulation 2A) + VolumetricEffectiveSigma (Formulation 2B), Tier-2 Valet-Fert, SolvedAntennaDrive (0950), Voronoi/Sampled spatial fields, moving-aperture E_core, B1-B4, B5 (T=0 and T=300 K), B6, Boltzmann FDT, and 2-layer Prism6 thermal MTJ contracts verified in development tests; formal managed release qualification receipts remain pending."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "implemented_partial",
-      "reason": "Milestone 2.2e/3.1/3.2 native CUDA FP64 (backends/fem/gpu/cuda/transport/, cuDSS Hermitian/general eigenmodes, Formulation 2B, SolvedAntennaDrive, Voronoi/Sampled spatial fields, and moving-aperture E_core) verified against FEM CPU and FDM CUDA on RTX 3080 with zero silent CPU fallback across B1-B4, B5 (T=0), and B6; thermal sLLG (CAP-THERM-GPU-001 at T>0), FP32, and formal managed release qualification receipts await Milestone 3.3 / release qualification."
+      "reason": "Milestone 2.2e/3.1/3.2/3.3 native CUDA FP64 (backends/fem/gpu/cuda/transport/, cuDSS Hermitian/general eigenmodes, Formulation 2B, SolvedAntennaDrive, Voronoi/Sampled spatial fields, dynamic fixed-step Heun CAP-THERM-GPU-001 thermal sLLG on Tet4 and mixed_certificate_v3 Prism6 MTJ stacks with variational DG0 W_i, and moving-aperture E_core) verified against FEM CPU and FDM CUDA on RTX 3080 with zero silent CPU fallback across B1-B6; GPU adaptive/FP32 thermal fail closed and Control Room wiring / formal managed release qualification receipts remain pending."
     }
   ],
   "equations": [
@@ -53,7 +53,7 @@
     {
       "id": "eq-1050-core-local-pinning",
       "symbols": ["E_core", "X_c", "r_perp", "r_ap", "e_total", "r_vec", "dV", "f_pm", "f_gm", "kappa_ms", "kappa_pin", "G"],
-      "sources": ["src-b5-contract", "src-vortex-subpixel", "src-orbit-metrics", "src-quantity-id", "test-b5-m32a-fem-voronoi", "test-b5-m32b-fdm-voronoi", "test-b5-m32c-vortex-energy"]
+      "sources": ["src-b5-contract", "src-vortex-subpixel", "src-orbit-metrics", "src-quantity-id", "test-b5-m32a-fem-voronoi", "test-b5-m32b-fdm-voronoi", "test-b5-m32c-vortex-energy", "test-b5-m33b-fdm-thermal", "test-b5-m33c-4lane-fdt", "test-b5-m33c-b5-300k"]
     },
     {
       "id": "eq-1050-bias-rectenna-sensitivity",
@@ -369,6 +369,27 @@
       "path": "crates/fullmag-runner/tests/mtj_m3_2c_b5_voronoi_vortex_energy.rs",
       "symbol": "b5_t0_standalone_voronoi_vortex_4lane_core_energy_parity",
       "responsibility": "M3.2c B5 (T=0) 4-lane Voronoi moving-aperture E_core parity gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-b5-m33b-fdm-thermal",
+      "path": "crates/fullmag-runner/tests/mtj_m3_3b_multilayer_fdm_thermal.rs",
+      "symbol": "m3_3b_multilayer_fdt_variance_scaling_across_dz_and_heterogeneity_cpu_and_gpu",
+      "responsibility": "M3.3b variable-dz and heterogeneous (Ms, alpha) multilayer FDM FDT variance gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-b5-m33c-4lane-fdt",
+      "path": "crates/fullmag-runner/tests/mtj_m3_3c_four_lane_thermal_fdt_b5.rs",
+      "symbol": "four_lane_boltzmann_equipartition_fdt_replay_and_system_entropy",
+      "responsibility": "M3.3c 4-lane Boltzmann equipartition FDT, fixed-seed replay, and SystemEntropy provenance gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-b5-m33c-b5-300k",
+      "path": "crates/fullmag-runner/tests/mtj_m3_3c_four_lane_thermal_fdt_b5.rs",
+      "symbol": "four_lane_b5_voronoi_vortex_thermal_300k_and_prism6_mtj_parity",
+      "responsibility": "M3.3c B5 (300 K) 4-lane Voronoi vortex and Prism6 MTJ thermal parity gate.",
       "evidence_status": "contract_test"
     }
   ],

@@ -979,7 +979,57 @@ void native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain() {
         check(fullmag::fem::validate_supported_physics_topology(
                   split_ctx, split_plan, error),
               error.c_str());
+
+        auto split_thermal = split_plan;
+        split_thermal.temperature = 300.0;
+        split_thermal.thermal_seed = 42u;
+        split_thermal.has_precession_enabled = 1;
+        split_thermal.precession_enabled = 1;
+        split_thermal.adaptive_config = nullptr;
+        error.clear();
+        check(fullmag::fem::validate_supported_physics_topology(
+                  split_ctx, split_thermal, error),
+              error.c_str());
+
+        auto split_thermal_zero_seed = split_thermal;
+        split_thermal_zero_seed.thermal_seed = 0u;
+        error.clear();
+        check(!fullmag::fem::validate_supported_physics_topology(
+                  split_ctx, split_thermal_zero_seed, error),
+              "pure prism split thermal with thermal_seed = 0 must fail closed");
+        check(error.find("fallback=none") != std::string::npos, error.c_str());
+
+        auto split_thermal_relax = split_thermal;
+        split_thermal_relax.precession_enabled = 0;
+        error.clear();
+        check(!fullmag::fem::validate_supported_physics_topology(
+                  split_ctx, split_thermal_relax, error),
+              "pure prism split thermal with precession_enabled = 0 must fail closed");
+        check(error.find("fallback=none") != std::string::npos, error.c_str());
     }
+
+    auto split_thermal_gpu_adaptive = split_plan;
+    split_thermal_gpu_adaptive.mfem_device_string = "cuda";
+    split_thermal_gpu_adaptive.temperature = 300.0;
+    split_thermal_gpu_adaptive.thermal_seed = 42u;
+    split_thermal_gpu_adaptive.has_precession_enabled = 1;
+    split_thermal_gpu_adaptive.precession_enabled = 1;
+    fullmag_fem_adaptive_config adaptive_cfg{};
+    adaptive_cfg.atol = 1.0e-6;
+    adaptive_cfg.rtol = 1.0e-4;
+    adaptive_cfg.dt_initial = 1.0e-15;
+    adaptive_cfg.dt_min = 1.0e-16;
+    adaptive_cfg.dt_max = 1.0e-14;
+    adaptive_cfg.safety = 0.9;
+    adaptive_cfg.growth_limit = 2.0;
+    adaptive_cfg.shrink_limit = 0.2;
+    adaptive_cfg.max_reject = 16u;
+    split_thermal_gpu_adaptive.adaptive_config = &adaptive_cfg;
+    error.clear();
+    check(!fullmag::fem::validate_supported_physics_topology(
+              split_ctx, split_thermal_gpu_adaptive, error),
+          "pure prism split thermal on cuda with adaptive_config must fail closed");
+    check(error.find("fallback=none") != std::string::npos, error.c_str());
 
     auto split_with_demag = split_plan;
     split_with_demag.enable_demag = 1;

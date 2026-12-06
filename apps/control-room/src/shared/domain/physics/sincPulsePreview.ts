@@ -52,18 +52,34 @@ export function buildSincPulsePreview(input: SincPulsePreviewInput): SincPulsePr
   if (!validPositive(input.cutoffHz) || !validPositive(durationS) || !validPositive(samplePeriodS)) {
     return emptyModel(input, "unavailable", "Sinc preview requires finite positive cutoff and time window.");
   }
-  if (sampleCount < 4 || sampleCount > MAX_FFT_SAMPLES) {
+  if (sampleCount < 4) {
     return emptyModel(
       input,
       "unavailable",
-      `FFT preview requires 4–${MAX_FFT_SAMPLES} samples; current settings imply ${sampleCount}.`,
+      `FFT preview requires at least 4 samples; current settings imply ${sampleCount}.`,
       samplePeriodS,
       durationS,
       sampleCount,
     );
   }
-  const waveform = Array.from({ length: sampleCount }, (_, index) => {
-    const timeS = index * samplePeriodS;
+  const isWindowedPreview = sampleCount > MAX_FFT_SAMPLES;
+  const previewSampleCount = isWindowedPreview ? 4_096 : sampleCount;
+  const previewSpanS = previewSampleCount * samplePeriodS;
+  const previewStartS = isWindowedPreview
+    ? Math.max(
+        0,
+        Math.min(input.t0S - previewSpanS * 0.25, durationS - previewSpanS),
+      )
+    : 0;
+  const previewStartIndex = Math.max(
+    0,
+    Math.min(
+      sampleCount - previewSampleCount,
+      Math.round(previewStartS / samplePeriodS),
+    ),
+  );
+  const waveform = Array.from({ length: previewSampleCount }, (_, index) => {
+    const timeS = (previewStartIndex + index) * samplePeriodS;
     const x = 2 * input.cutoffHz * (timeS - input.t0S);
     return {
       timeS,
@@ -71,16 +87,17 @@ export function buildSincPulsePreview(input: SincPulsePreviewInput): SincPulsePr
     };
   });
   const frequencyResolutionHz = 1 / (sampleCount * samplePeriodS);
+  const previewFrequencyResolutionHz = 1 / (previewSampleCount * samplePeriodS);
   const nyquistHz = 1 / (2 * samplePeriodS);
   const maximumSamplePeriodForCutoffS = 1 / (2 * input.cutoffHz);
-  const maximumPositiveBin = Math.floor(sampleCount / 2);
+  const maximumPositiveBin = Math.floor(previewSampleCount / 2);
   const relevantMaximumHz = Math.min(
     nyquistHz,
-    Math.max(2 * input.cutoffHz, MAX_SPECTRUM_BINS * frequencyResolutionHz),
+    Math.max(2 * input.cutoffHz, MAX_SPECTRUM_BINS * previewFrequencyResolutionHz),
   );
   const relevantMaximumBin = Math.min(
     maximumPositiveBin,
-    Math.ceil(relevantMaximumHz / frequencyResolutionHz),
+    Math.ceil(relevantMaximumHz / previewFrequencyResolutionHz),
   );
   const spectrumPointCount = Math.min(
     relevantMaximumBin + 1,
@@ -94,15 +111,15 @@ export function buildSincPulsePreview(input: SincPulsePreviewInput): SincPulsePr
   const spectrum = spectrumBins.map((frequencyIndex) => {
     let real = 0;
     let imaginary = 0;
-    for (let sampleIndex = 0; sampleIndex < sampleCount; sampleIndex += 1) {
-      const phase = -2 * Math.PI * frequencyIndex * sampleIndex / sampleCount;
+    for (let sampleIndex = 0; sampleIndex < previewSampleCount; sampleIndex += 1) {
+      const phase = -2 * Math.PI * frequencyIndex * sampleIndex / previewSampleCount;
       const value = waveform[sampleIndex].value;
       real += value * Math.cos(phase);
       imaginary += value * Math.sin(phase);
     }
     return {
-      frequencyHz: frequencyIndex * frequencyResolutionHz,
-      magnitude: Math.hypot(real, imaginary) / sampleCount,
+      frequencyHz: frequencyIndex * previewFrequencyResolutionHz,
+      magnitude: Math.hypot(real, imaginary) / previewSampleCount,
     };
   });
   const leftOfCenterS = Math.max(input.t0S, 0);
@@ -112,11 +129,17 @@ export function buildSincPulsePreview(input: SincPulsePreviewInput): SincPulsePr
     input.t0S >= 0 &&
     input.t0S <= durationS &&
     Math.abs(leftOfCenterS - rightOfCenterS) <= symmetryToleranceS;
+  const minTailS = 6 / input.cutoffHz;
+  const hasTruncatedTail =
+    leftOfCenterS < minTailS || rightOfCenterS < minTailS;
+  const previewNotice = !hasDeclaredSampling
+    ? "FFT uses preview sampling. Configure table autosave t_sampling for response-grade dt/df/Nyquist."
+    : isWindowedPreview
+      ? `Preview waveform/FFT uses a ${previewSampleCount.toLocaleString("en-US")}-sample window around t0 (full run has ${sampleCount.toLocaleString("en-US")} samples).`
+      : null;
   return {
     status: hasDeclaredSampling ? "ready" : "preview_only",
-    message: hasDeclaredSampling
-      ? null
-      : "FFT uses preview sampling. Configure table autosave t_sampling for response-grade dt/df/Nyquist.",
+    message: previewNotice,
     waveform,
     spectrum,
     samplePeriodS,
@@ -142,7 +165,9 @@ export function buildSincPulsePreview(input: SincPulsePreviewInput): SincPulsePr
     isSymmetricWindow,
     symmetryMessage: isSymmetricWindow
       ? "The sampled time window is symmetric around t0."
-      : "The sampled time window is asymmetric around t0; the sinc tail is truncated unequally.",
+      : hasTruncatedTail
+        ? "The sampled time window is asymmetric around t0; the sinc tail is truncated unequally (< 6 / fc)."
+        : "Ring-down window (leading and trailing sinc tails >= 6 / fc); pulse spectrum is well captured.",
   };
 }
 

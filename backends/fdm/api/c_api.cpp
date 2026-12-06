@@ -3485,6 +3485,63 @@ int fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
 #endif
 }
 
+int fullmag_fdm_backend_set_multilayer_thermal_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_multilayer_thermal_desc_v1 *descriptor)
+{
+    if (!handle || !descriptor) return FULLMAG_FDM_ERR_INVALID;
+    if (descriptor->abi_version != FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1 ||
+        descriptor->struct_size != sizeof(*descriptor) ||
+        descriptor->flags != 0 ||
+        descriptor->reserved0 != 0) {
+#if FULLMAG_HAS_CUDA
+        reinterpret_cast<Context *>(handle)->last_error =
+            "multilayer_thermal_v1_abi_mismatch";
+#endif
+        return FULLMAG_FDM_ERR_ABI;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+        ctx->last_error =
+            "multilayer_thermal_v1_requires_prepared_multilayer_v2_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending || ctx->gpu_workspace_step_active ||
+        ctx->step_count != 0 || ctx->current_time != 0.0 ||
+        ctx->gpu_workspace_observed_step_count != 0) {
+        ctx->last_error =
+            "multilayer_thermal_v1_must_be_set_before_first_step";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx->last_error =
+            "multilayer_thermal_v1_requires_fp64_double_precision";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (!std::isfinite(descriptor->temperature) || descriptor->temperature < 0.0) {
+        ctx->last_error = "multilayer_thermal_v1_invalid_temperature";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+
+    uint64_t resolved_seed = descriptor->thermal_seed;
+    if (descriptor->temperature > 0.0 && resolved_seed == 0) {
+        std::random_device entropy;
+        resolved_seed =
+            (static_cast<uint64_t>(entropy()) << 32) ^ static_cast<uint64_t>(entropy());
+        if (resolved_seed == 0) resolved_seed = 1;
+    }
+    if (!context_configure_multilayer_thermal(*ctx, descriptor->temperature, resolved_seed)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    fullmag_fdm_commit_operator_residency(*ctx);
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
 /* ── Step ── */
 
 int fullmag_fdm_backend_set_stats_policy_v1(

@@ -1,0 +1,330 @@
+{
+  "document": {
+    "reviewed_at": "2026-12-06",
+    "path": "docs/physics/0406-thermal-noise.md",
+    "title": "Thermal Brown noise",
+    "interaction": "thermal noise"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "partial",
+      "reason": "FP64 counter-based splitmix64 + Box-Muller executes on single-grid and variable-dz multilayer stacks with fixed-step Heun and per-cell ms_field/alpha_field; validation_state remains unvalidated pending managed release receipts."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "partial",
+      "reason": "CUDA FP64 multilayer Philox with SplitMix64 layer/step key isolation executes fixed-step Heun with zero warm-step H2D/D2H transfers alongside single-grid FP64/FP32; multilayer FP32, RK4/ABM3/adaptive, and Relaxation fail closed; validation_state remains unvalidated."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "partial",
+      "reason": "Native MFEM CPU nodal Brown sampler consumes lumped/variational DG0 W_i across Tet4, Prism6 (mixed_certificate_v3), and mixed P1 topologies in FP64 dynamics; Relaxation/Eigenmodes fail closed; validation_state remains unvalidated."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "partial",
+      "reason": "CAP-THERM-GPU-001 lifted for dynamic FP64 fixed-step Heun on Tet4 and mixed_certificate_v3 Prism6 MTJ stacks via deterministic splitmix64 Box-Muller kernel with uploaded ms_weighted_node_volumes and zero CPU fallback; FP32, GPU adaptive, and Relaxation/Eigenmodes fail closed; validation_state remains unvalidated."
+    }
+  ],
+  "sources": [
+    {
+      "id": "py-thermal-noise",
+      "path": "packages/fullmag-py/src/fullmag/model/energy.py",
+      "symbol": "class ThermalNoise",
+      "responsibility": "Public temperature and seed contract with canonical IR lowering.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "py-problem",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "class Problem",
+      "responsibility": "Validates top-level temperature, duplicate ThermalNoise terms, and conflicts.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "ir-energy-term",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "EnergyTermIR",
+      "responsibility": "Canonical ProblemIR energy term serializing temperature and optional seed.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "ir-seed-config",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "ThermalSeedConfig",
+      "responsibility": "Canonical IR record storing fixed vs system_entropy seed policy.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "plan-fdm-single",
+      "path": "crates/fullmag-plan/src/fdm.rs",
+      "symbol": "plan_fdm",
+      "responsibility": "Single-grid FDM planner resolving thermal temperature/seed and fail-closed guards.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "plan-fdm-multilayer",
+      "path": "crates/fullmag-plan/src/fdm.rs",
+      "symbol": "plan_fdm_multilayer",
+      "responsibility": "Multilayer FDM planner admitting fixed-step FP64 Heun thermal sLLG and rejecting FP32/RK4/ABM3/adaptive.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "plan-fem-single",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "plan_fem",
+      "responsibility": "FEM planner admitting FP64 dynamic Tet4 thermal sLLG on CPU/GPU and rejecting FP32/GPU-adaptive/Relaxation.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "plan-mixed-v3",
+      "path": "crates/fullmag-plan/src/mesh.rs",
+      "symbol": "mixed_p1_v3_scope_failed_predicates",
+      "responsibility": "Planner admission guard for mixed_certificate_v3 dynamic fixed-step thermal MTJ stacks.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fem-cpp-topology-gate",
+      "path": "backends/fem/core/fem_mesh.cpp",
+      "symbol": "validate_supported_physics_topology",
+      "responsibility": "Native C++ mixed_certificate_v3 dynamic thermal topology guard with fail-closed fallback=none.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "runner-thermal-provenance",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "thermal_execution_provenance",
+      "responsibility": "Emits requested_seed_policy, resolved_seed_policy, resolved_seed, and accepted_interval_index into metadata.json.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fdm-cpu-thermal-soa",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields.rs",
+      "symbol": "thermal_field_add_into_soa",
+      "responsibility": "FDM CPU SoA counter-based splitmix64 Box-Muller thermal field.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fdm-cpu-thermal-step",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields.rs",
+      "symbol": "thermal_field_add_into_step",
+      "responsibility": "FDM CPU AoS step-indexed splitmix64 Box-Muller thermal field.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fdm-gpu-single-fp64",
+      "path": "backends/fdm/gpu/cuda/interactions/demag_fp64.cu",
+      "symbol": "combine_effective_field_fp64_kernel",
+      "responsibility": "Single-grid FDM GPU FP64 cuRAND Philox thermal field composition.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fdm-gpu-single-fp32",
+      "path": "backends/fdm/gpu/cuda/interactions/demag_fp32.cu",
+      "symbol": "combine_effective_field_fp32_kernel",
+      "responsibility": "Single-grid FDM GPU FP32 cuRAND Philox thermal field composition.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fdm-gpu-multilayer-fp64",
+      "path": "backends/fdm/gpu/cuda/integrators/multilayer_heun.cu",
+      "symbol": "generate_multilayer_thermal_noise_fp64_kernel",
+      "responsibility": "Variable-dz multilayer CUDA FP64 Philox thermal kernel with SplitMix64 layer/step key isolation.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-dg0-nodal-mass",
+      "path": "backends/fem/core/fem_element_quadrature_material.cpp",
+      "symbol": "ms_weighted_nodal_mass",
+      "responsibility": "Assembles variational DG0 Ms-weighted nodal magnetic moment W_i across active elements.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fem-cpu-thermal-sigma",
+      "path": "backends/fem/cpu/mfem/interactions/thermal_brown_sigma.cpp",
+      "symbol": "thermal_brown_sigma",
+      "responsibility": "Fluctuation-dissipation standard deviation using bare gamma_mu0.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fem-cpu-thermal-sampler",
+      "path": "backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp",
+      "symbol": "refresh_thermal_brown_field",
+      "responsibility": "FEM CPU mt19937_64 nodal/DG0 sampler with accepted-interval raw-draw reuse.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fem-cpu-thermal-field",
+      "path": "backends/fem/cpu/mfem/interactions/thermal_brown_field.cpp",
+      "symbol": "add_thermal_brown_field",
+      "responsibility": "Additive FEM CPU H_eff thermal composition.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fem-gpu-thermal-kernel",
+      "path": "backends/fem/gpu/cuda/interactions/thermal/thermal_kernels.cu",
+      "symbol": "fullmag_cuda_thermal_field_blocks",
+      "responsibility": "FEM GPU splitmix64 Box-Muller kernel consuming node_volumes or ms_weighted_node_volumes.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-gpu-rk-thermal",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_thermal_field.cu",
+      "symbol": "gpu_rk_compute_thermal_field_contribution",
+      "responsibility": "FEM GPU RK device-resident thermal cache, validation, and kernel dispatch.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-m33b-multilayer-fdt",
+      "path": "crates/fullmag-runner/tests/mtj_m3_3b_multilayer_fdm_thermal.rs",
+      "symbol": "m3_3b_multilayer_fdt_variance_scaling_across_dz_and_heterogeneity_cpu_and_gpu",
+      "responsibility": "M3.3b variable-dz and heterogeneous (Ms, alpha) single-step FDT variance test.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-m33c-boltzmann-fdt",
+      "path": "crates/fullmag-runner/tests/mtj_m3_3c_four_lane_thermal_fdt_b5.rs",
+      "symbol": "four_lane_boltzmann_equipartition_fdt_replay_and_system_entropy",
+      "responsibility": "M3.3c 4-lane Boltzmann equipartition FDT, replay, and SystemEntropy provenance gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-m33c-b5-prism6",
+      "path": "crates/fullmag-runner/tests/mtj_m3_3c_four_lane_thermal_fdt_b5.rs",
+      "symbol": "four_lane_b5_voronoi_vortex_thermal_300k_and_prism6_mtj_parity",
+      "responsibility": "M3.3c 4-lane B5 300 K Voronoi vortex and Prism6 split-interface MTJ parity gate.",
+      "evidence_status": "contract_test"
+    }
+  ],
+  "symbols": [
+    {"id": "H_therm", "latex": "$\\mathbf H_{\\mathrm{therm},i}^{\\,n}$", "meaning": "sampled thermal effective field at degree of freedom $i$ and accepted interval $n$", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "sigma", "latex": "$\\sigma_i^{\\,n}$", "meaning": "standard deviation of one Cartesian thermal-field component", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "xi", "latex": "$\\boldsymbol\\xi_i^{\\,n}$", "meaning": "three-component standard-normal draw", "si_unit": "$1$"},
+    {"id": "H_eff", "latex": "$\\mathbf H_{\\mathrm{eff},i}^{\\,n}$", "meaning": "total effective field passed to the LLG RHS", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "H_det", "latex": "$\\mathbf H_{\\mathrm{det},i}^{\\,n}$", "meaning": "deterministic effective-field sum before Brown noise", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "alpha", "latex": "$\\alpha_i$", "meaning": "Gilbert damping parameter, scalar or resolved field", "si_unit": "$1$"},
+    {"id": "kB", "latex": "$k_{\\mathrm B}$", "meaning": "Boltzmann constant, $1.380649\\times10^{-23}$", "si_unit": "$\\mathrm{J\\,K^{-1}}$"},
+    {"id": "T", "latex": "$T$", "meaning": "absolute temperature", "si_unit": "$\\mathrm{K}$"},
+    {"id": "gamma_mu0", "latex": "$\\gamma_{\\mu0}$", "meaning": "bare gyromagnetic input used in the Brown denominator", "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"},
+    {"id": "gamma_bar", "latex": "$\\bar\\gamma$", "meaning": "Gilbert-reduced gyromagnetic ratio used only where the LLG RHS requires it", "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"},
+    {"id": "mu0", "latex": "$\\mu_0$", "meaning": "vacuum permeability", "si_unit": "$\\mathrm{N\\,A^{-2}}$"},
+    {"id": "Ms", "latex": "$M_{s,i}$", "meaning": "saturation magnetization at degree of freedom $i$", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "Vi", "latex": "$V_i$", "meaning": "cell volume or FEM nodal volume", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "Vil", "latex": "$V_{i,l}$", "meaning": "variable-$\\Delta z_l$ multilayer FDM cell volume", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "Wi", "latex": "$W_i$", "meaning": "variational DG0 $M_s$-weighted nodal magnetic moment integral", "si_unit": "$\\mathrm{A\\,m^2}$"},
+    {"id": "dt_n", "latex": "$\\Delta t_n$", "meaning": "timestep used for the sampled accepted interval", "si_unit": "$\\mathrm{s}$"},
+    {"id": "E_therm", "latex": "$E_{\\mathrm{therm}}$", "meaning": "deliberately absent standalone deterministic thermal energy", "si_unit": "$\\mathrm{J}$"}
+  ],
+  "equations": [
+    {
+      "id": "eq-thermal-field",
+      "symbols": ["H_therm", "sigma", "xi"],
+      "sources": ["fdm-cpu-thermal-soa", "fdm-cpu-thermal-step", "fdm-gpu-single-fp64", "fdm-gpu-multilayer-fp64", "fem-cpu-thermal-sampler", "fem-gpu-thermal-kernel"]
+    },
+    {
+      "id": "eq-thermal-sigma",
+      "symbols": ["sigma", "alpha", "kB", "T", "gamma_mu0", "mu0", "Ms", "Vi", "dt_n"],
+      "sources": ["fem-cpu-thermal-sigma", "fdm-cpu-thermal-step", "fdm-gpu-single-fp64", "fdm-gpu-multilayer-fp64", "fem-gpu-thermal-kernel", "test-m33b-multilayer-fdt"]
+    },
+    {
+      "id": "eq-thermal-effective-field",
+      "symbols": ["H_eff", "H_det", "H_therm"],
+      "sources": ["fem-cpu-thermal-field", "fdm-cpu-thermal-soa", "fdm-gpu-single-fp64", "fem-gpu-rk-thermal"]
+    },
+    {
+      "id": "eq-thermal-gamma-bar",
+      "symbols": ["gamma_bar", "gamma_mu0", "alpha"],
+      "sources": ["fem-cpu-thermal-sigma", "fdm-gpu-multilayer-fp64", "fem-gpu-thermal-kernel"]
+    },
+    {
+      "id": "eq-thermal-fdm-volume",
+      "symbols": ["Vil"],
+      "sources": ["plan-fdm-multilayer", "fdm-gpu-multilayer-fp64", "test-m33b-multilayer-fdt"]
+    },
+    {
+      "id": "eq-thermal-fem-dg0-moment",
+      "symbols": ["Wi", "sigma", "alpha", "kB", "T", "gamma_mu0", "mu0", "dt_n"],
+      "sources": ["fem-dg0-nodal-mass", "fem-cpu-thermal-sampler", "fem-gpu-thermal-kernel", "plan-mixed-v3", "fem-cpp-topology-gate", "test-m33c-b5-prism6"]
+    },
+    {
+      "id": "eq-thermal-variance",
+      "symbols": ["H_therm", "sigma", "alpha", "kB", "T", "gamma_mu0", "mu0", "Ms", "Vi", "dt_n"],
+      "sources": ["test-m33b-multilayer-fdt", "test-m33c-boltzmann-fdt", "fdm-gpu-multilayer-fp64", "fem-gpu-thermal-kernel"]
+    },
+    {
+      "id": "eq-thermal-no-energy",
+      "symbols": ["E_therm", "H_therm"],
+      "sources": ["py-thermal-noise", "ir-energy-term", "runner-thermal-provenance"]
+    }
+  ],
+  "public_api": {
+    "constructors": ["fullmag.ThermalNoise"],
+    "parameters": [
+      {
+        "python": "ThermalNoise.temperature",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{K}$",
+        "validation": "strictly $T>0$; non-positive values raise `ValueError`",
+        "meaning": "temperature used by the Brown law",
+        "backend_support": "FDM CPU/GPU (FP64 multilayer/single-grid) & FEM CPU/GPU (FP64 dynamic Heun)",
+        "problem_ir": "energy_terms[].temperature"
+      },
+      {
+        "python": "ThermalNoise.seed",
+        "type": "int | None",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "`None` requests `system_entropy` resolved nonzero `resolved_seed`; supplied value must be $>0$ (`seed <= 0` raises `ValueError`)",
+        "meaning": "requested stochastic replay policy",
+        "backend_support": "FDM CPU/GPU & FEM CPU/GPU (per-lane deterministic replay when fixed)",
+        "problem_ir": "energy_terms[].seed"
+      },
+      {
+        "python": "Problem.temperature",
+        "type": "float | None",
+        "default": "`None`",
+        "si_unit": "$\\mathrm{K}$",
+        "validation": "`None` disables; zero is allowed; negative or conflicting values raise `ValueError`",
+        "meaning": "top-level Brown temperature compatibility field",
+        "backend_support": "planner-dependent across FDM/FEM lanes",
+        "problem_ir": "temperature"
+      },
+      {
+        "python": "fullmag.thermal_noise",
+        "type": "function `(temperature, seed=None)`",
+        "default": "—",
+        "si_unit": "$\\mathrm{K}$",
+        "validation": "delegates to `ThermalNoise`; rejects conflicting duplicates",
+        "meaning": "flat API authoring convenience",
+        "backend_support": "same as `ThermalNoise`",
+        "problem_ir": "energy_terms[]"
+      },
+      {
+        "python": "StudyBuilder.thermal_noise",
+        "type": "method `(temperature, seed=None)`",
+        "default": "—",
+        "si_unit": "$\\mathrm{K}$",
+        "validation": "delegates to `ThermalNoise` and returns the builder",
+        "meaning": "fluent authoring convenience",
+        "backend_support": "same as `ThermalNoise`",
+        "problem_ir": "energy_terms[]"
+      },
+      {
+        "python": "SaveField(\"H_therm\")",
+        "type": "str",
+        "default": "not requested",
+        "si_unit": "$\\mathrm{A\\,m^{-1}}$",
+        "validation": "FDM planners reject direct `H_therm` materialization (observe via `H_eff`); FEM CPU materializes nodal `H_therm`",
+        "meaning": "requested sampled thermal field output",
+        "backend_support": "lane-specific (`FEM CPU` only for direct field; `H_eff` across all 4 lanes)",
+        "problem_ir": "study.sampling.outputs[]"
+      }
+    ]
+  }
+}

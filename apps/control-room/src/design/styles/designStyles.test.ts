@@ -693,6 +693,19 @@ describe("control-room design styles", () => {
 
     expect(missing).toEqual([]);
   });
+
+  it("keeps the wrapped left panel slot transparent over the glass panel frame", () => {
+    const layoutCss = readAppFile("src/design/styles/layout.css");
+    const resultsCss = readAppFile("src/design/styles/results-dataset-browser.css");
+
+    expect(layoutCss).toContain(
+      ".fm-workspace-body .fm-panel-frame > .fm-workspace-left-slot-layer > .fm-slot",
+    );
+    expect(layoutCss).toContain(
+      ".fm-panel-frame > .fm-workspace-left-slot-layer > .fm-slot",
+    );
+    expect(resultsCss).toContain(".fm-panel-frame .fm-results-dataset-browser");
+  });
 });
 
 function listCssFiles(directory: string): string[] {
