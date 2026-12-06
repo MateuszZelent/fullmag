@@ -871,6 +871,38 @@ impl NativeFdmBackend {
         Ok(())
     }
 
+    /// Configure online GPU-resident vortex-core and moving-aperture local energy observables
+    /// on a single-grid FP32/FP64 CUDA FDM handle (`docs/physics/1040 §2.3`).
+    pub(crate) fn configure_single_grid_vortex_observables_v1(
+        &mut self,
+        plan: &fullmag_ir::FdmPlanIR,
+        vortex_config: &fullmag_engine::mtj_observables::VortexTrackerConfig,
+    ) -> Result<(), RunError> {
+        let cfg = ffi::fullmag_mtj_vortex_tracker_config_v1 {
+            prefix: prefix_v1(
+                std::mem::size_of::<ffi::fullmag_mtj_vortex_tracker_config_v1>(),
+                ffi::FULLMAG_MTJ_FEAT_STRICT_RESIDENCY,
+            ),
+            target_layer_index: 0,
+            enabled: 1,
+            min_abs_mz: vortex_config.min_abs_mz,
+            weight_power: vortex_config.weight_power,
+            chirality_r_in_m: vortex_config.chirality_r_in_m,
+            local_energy_aperture_m: vortex_config.local_energy_aperture_m,
+            origin_x_m: plan.origin_m[0],
+            origin_y_m: plan.origin_m[1],
+        };
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_configure_mtj_observables_v1(self.handle_ptr(), &cfg)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(
+                self.last_error_message("configure_single_grid_vortex_observables_v1 failed")
+            );
+        }
+        Ok(())
+    }
+
     /// Snapshot device-resident MTJ electrical and/or vortex-core scalar observables (208 B max,
     /// zero full-field D2H transfers).
     pub(crate) fn snapshot_mtj_observables_v1(

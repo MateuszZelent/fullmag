@@ -5158,6 +5158,7 @@ fn execution_plan_ir_serializes() {
                 cubic_anisotropy_kc3: None,
                 cubic_anisotropy_axis1: None,
                 cubic_anisotropy_axis2: None,
+                ..Default::default()
             },
             enable_exchange: true,
             enable_demag: false,

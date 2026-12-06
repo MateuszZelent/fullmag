@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+import math
 from typing import TYPE_CHECKING, Any, Literal
 import warnings
 
@@ -217,6 +218,7 @@ class MaterialParameterField:
     """Authored spatial material parameter field for object-owned regions."""
 
     payload: dict[str, object]
+    values: tuple[float, ...] | None = field(default=None, repr=False)
 
     @staticmethod
     def constant(value: float | tuple[float, float, float], unit: str | None = None) -> "MaterialParameterField":
@@ -278,17 +280,30 @@ class MaterialParameterField:
         component_count: int,
         location: str,
         unit: str,
+        values: Sequence[float] | None = None,
     ) -> "MaterialParameterField":
-        if component_count < 1:
+        if isinstance(component_count, bool) or int(component_count) < 1:
             raise ValueError("component_count must be >= 1")
+        comp_count = int(component_count)
+        normalized_values: tuple[float, ...] | None = None
+        if values is not None:
+            parsed = tuple(require_finite(float(v), "sampled.values") for v in values)
+            if len(parsed) == 0:
+                raise ValueError("sampled.values must not be empty when provided")
+            if len(parsed) % comp_count != 0:
+                raise ValueError(
+                    f"sampled.values length {len(parsed)} must be a multiple of component_count {comp_count}"
+                )
+            normalized_values = parsed
         return MaterialParameterField(
             {
                 "kind": "sampled",
                 "asset_id": require_non_empty(asset_id, "asset_id"),
-                "component_count": int(component_count),
+                "component_count": comp_count,
                 "location": _normalize_choice(location, _MATERIAL_FIELD_LOCATIONS, "location"),
                 "unit": require_non_empty(unit, "unit"),
-            }
+            },
+            values=normalized_values,
         )
 
     def to_ir(self) -> dict[str, object]:
@@ -698,6 +713,86 @@ class MaterialParameterAssignment:
         return payload
 
 
+_VORONOI_AXIS_DISTRIBUTIONS = {"uniform_3d", "uniform_in_plane", "cone_around_axis"}
+
+
+@dataclass(frozen=True, slots=True)
+class VoronoiParameterField:
+    """Deterministic 2D columnar Voronoi granular parameter generator for polycrystalline stacks."""
+
+    grain_size: float
+    seed: int
+    ms_std: float = 0.0
+    ku1_mean: float = 0.0
+    ku1_std: float = 0.0
+    axis_distribution: str = "uniform_3d"
+    gb_exchange_scale: float = 1.0
+    cone_angle_rad: float | None = None
+    cone_axis: tuple[float, float, float] | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.grain_size, bool):
+            raise ValueError("grain_size must be a finite positive float")
+        object.__setattr__(self, "grain_size", require_positive(float(self.grain_size), "grain_size"))
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise ValueError("seed must be a non-negative 64-bit integer")
+        if self.seed < 0 or self.seed >= (1 << 64):
+            raise ValueError("seed must satisfy 0 <= seed < 2**64")
+        ms_std = require_finite(float(self.ms_std), "ms_std")
+        if ms_std < 0.0 or ms_std > 0.5:
+            raise ValueError(f"ms_std must be in [0.0, 0.5], got {ms_std!r}")
+        object.__setattr__(self, "ms_std", ms_std)
+        object.__setattr__(self, "ku1_mean", require_finite(float(self.ku1_mean), "ku1_mean"))
+        ku1_std = require_finite(float(self.ku1_std), "ku1_std")
+        if ku1_std < 0.0:
+            raise ValueError(f"ku1_std must be >= 0.0, got {ku1_std!r}")
+        object.__setattr__(self, "ku1_std", ku1_std)
+        axis_dist = _normalize_choice(
+            self.axis_distribution, _VORONOI_AXIS_DISTRIBUTIONS, "axis_distribution"
+        )
+        object.__setattr__(self, "axis_distribution", axis_dist)
+        gb_scale = require_finite(float(self.gb_exchange_scale), "gb_exchange_scale")
+        if gb_scale < 0.0 or gb_scale > 1.0:
+            raise ValueError(f"gb_exchange_scale must be in [0.0, 1.0], got {gb_scale!r}")
+        object.__setattr__(self, "gb_exchange_scale", gb_scale)
+        if self.cone_angle_rad is not None:
+            cone_angle = require_finite(float(self.cone_angle_rad), "cone_angle_rad")
+            if cone_angle <= 0.0 or cone_angle > math.pi:
+                raise ValueError(
+                    f"cone_angle_rad must be in (0, pi], got {cone_angle!r}"
+                )
+            object.__setattr__(self, "cone_angle_rad", cone_angle)
+        if self.cone_axis is not None:
+            vec = as_vector3(self.cone_axis, "cone_axis")
+            norm = math.sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2])
+            if not math.isfinite(norm) or norm <= 1e-12:
+                raise ValueError("cone_axis must have norm > 1e-12")
+            object.__setattr__(
+                self,
+                "cone_axis",
+                (vec[0] / norm, vec[1] / norm, vec[2] / norm),
+            )
+
+    def to_ir(self, object_id: str) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "kind": "voronoi_granular",
+            "schema_version": "voronoi_granular_field.v1",
+            "object_id": require_non_empty(object_id, "object_id"),
+            "grain_size": float(self.grain_size),
+            "seed": int(self.seed),
+            "ms_std": float(self.ms_std),
+            "ku1_mean": float(self.ku1_mean),
+            "ku1_std": float(self.ku1_std),
+            "axis_distribution": self.axis_distribution,
+            "gb_exchange_scale": float(self.gb_exchange_scale),
+        }
+        if self.cone_angle_rad is not None:
+            payload["cone_angle_rad"] = float(self.cone_angle_rad)
+        if self.cone_axis is not None:
+            payload["cone_axis"] = list(self.cone_axis)
+        return payload
+
+
 def _normalize_choice(value: str, allowed: set[str], name: str) -> str:
     normalized = require_non_empty(str(value), name).strip().lower()
     if normalized not in allowed:
@@ -757,8 +852,15 @@ def _validate_material_parameter_field(parameter: str, field_value: MaterialPara
     expected_unit = _MATERIAL_PARAMETER_UNITS[parameter]
     field_kind = payload.get("kind")
     unit = payload.get("unit")
-    if field_kind == "sampled" and not isinstance(unit, str):
-        raise ValueError(f"{parameter} sampled field unit must be {expected_unit!r}")
+    if field_kind == "sampled":
+        if not isinstance(unit, str):
+            raise ValueError(f"{parameter} sampled field unit must be {expected_unit!r}")
+        comp_count = payload.get("component_count")
+        expected_components = 3 if parameter == "AnisotropyAxis" else 1
+        if comp_count != expected_components:
+            raise ValueError(
+                f"{parameter} sampled field requires component_count={expected_components}, got {comp_count!r}"
+            )
     if field_kind == "function" and parameter == "AnisotropyAxis":
         raise ValueError(
             "AnisotropyAxis is a vector parameter; fm.fields.function gives a scalar field"
@@ -773,9 +875,27 @@ def _validate_material_parameter_field(parameter: str, field_value: MaterialPara
         raise ValueError(
             f"{parameter} unit must be one of {sorted(allowed_units)!r}, got {unit!r}"
         )
+    if field_kind == "sampled" and field_value.values is not None:
+        if parameter == "Ms" and any(v <= 0.0 for v in field_value.values):
+            raise ValueError("Ms sampled values must be > 0")
+        if parameter in {"Aex", "Alpha"} and any(v < 0.0 for v in field_value.values):
+            raise ValueError(f"{parameter} sampled values must be >= 0")
+        if parameter == "AnisotropyAxis":
+            vals = field_value.values
+            for i in range(0, len(vals), 3):
+                n = math.sqrt(vals[i] ** 2 + vals[i + 1] ** 2 + vals[i + 2] ** 2)
+                if not math.isfinite(n) or n <= 1e-12:
+                    raise ValueError("AnisotropyAxis sampled vectors must have norm > 1e-12")
     if field_kind != "constant":
         return
     value = payload.get("value")
+    if parameter == "AnisotropyAxis":
+        if not isinstance(value, (list, tuple)) or len(value) != 3:
+            raise ValueError("AnisotropyAxis constant value must be a 3-vector")
+        n = math.sqrt(sum(float(c) ** 2 for c in value))
+        if not math.isfinite(n) or n <= 1e-12:
+            raise ValueError("AnisotropyAxis constant vector must have norm > 1e-12")
+        return
     if not isinstance(value, (int, float)):
         return
     scalar = float(value)
@@ -850,6 +970,7 @@ class Ferromagnet:
     object_regions: tuple[ObjectRegion, ...] = ()
     allocated_region_ids: tuple[str, ...] = ()
     material_parameter_fields: tuple[MaterialParameterAssignment, ...] = ()
+    voronoi_fields: tuple[VoronoiParameterField, ...] = ()
     absorbing_boundary: AbsorbingBoundaryLayer | AbsorbingBoundaryLayers | None = None
     _magnetoelastic_material: MagnetoelasticMaterial | None = field(
         default=None, init=False, repr=False, compare=False
@@ -877,6 +998,12 @@ class Ferromagnet:
             )
         if self.object_id is not None:
             object.__setattr__(self, "object_id", require_non_empty(self.object_id, "object_id"))
+        if any(not isinstance(vf, VoronoiParameterField) for vf in self.voronoi_fields):
+            raise TypeError("Ferromagnet.voronoi_fields must contain VoronoiParameterField instances")
+        if len(self.voronoi_fields) > 1:
+            raise ValueError(
+                f"Ferromagnet '{self.name}' allows at most one VoronoiParameterField"
+            )
         if isinstance(self.absorbing_boundary, AbsorbingBoundaryLayers):
             self.absorbing_boundary.validate_regions({region.region_id for region in self.object_regions})
         if self.region is not None and self.region.geometry.geometry_name != self.geometry.geometry_name:

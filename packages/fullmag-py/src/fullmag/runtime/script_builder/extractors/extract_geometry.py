@@ -769,6 +769,9 @@ def _export_geometry_entry(
         "material_parameter_fields": [
             assignment.to_ir() for assignment in magnet.material_parameter_fields
         ],
+        "voronoi_fields": [
+            vf.to_ir(magnet.object_id or magnet.name) for vf in magnet.voronoi_fields
+        ],
         "absorbing_boundary": magnet.absorbing_boundary.to_ir()
         if magnet.absorbing_boundary is not None
         else None,

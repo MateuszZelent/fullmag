@@ -1030,6 +1030,8 @@ fn build_bilayer_column_problem(
         interfacial_anisotropies: Vec::new(),
         tunnel_barriers: Vec::new(),
         external_circuits: Vec::new(),
+        voronoi_fields: Vec::new(),
+        material_field_assets: Vec::new(),
     }
 }
 
@@ -1943,6 +1945,8 @@ fn build_d40nm_pmtj_cylinder_problem(
             enabled: true,
         }],
         external_circuits: Vec::new(),
+        voronoi_fields: Vec::new(),
+        material_field_assets: Vec::new(),
     }
 }
 

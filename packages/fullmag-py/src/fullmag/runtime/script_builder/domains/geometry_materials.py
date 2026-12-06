@@ -819,7 +819,13 @@ def _render_region_owned_authoring(
     for magnet in problem.magnets:
         magnet_var = magnet_vars[magnet.name]
         for assignment in magnet.material_parameter_fields:
-            field_expr = _render_material_parameter_field_expr(assignment.value, functions)
+            payload_or_field = assignment.value
+            if getattr(assignment.value, "values", None) is not None:
+                payload_or_field = {
+                    **assignment.value.to_ir(),
+                    "values": list(assignment.value.values or ()),
+                }
+            field_expr = _render_material_parameter_field_expr(payload_or_field, functions)
             if _is_object_alpha_function(
                 assignment.to_ir(), magnet_name=magnet.name
             ):
@@ -841,6 +847,8 @@ def _render_region_owned_authoring(
             if assignment.conflict_policy != "error":
                 kwargs.append(f"conflict_policy={_py_repr(assignment.conflict_policy)}")
             lines.append(f"{magnet_var}.set_material_field({', '.join(kwargs)})")
+        for vf in magnet.voronoi_fields:
+            lines.append(f"{magnet_var}.material_fields.add({_render_voronoi_field_expr(vf)})")
     return _region_owned_section(lines, functions, function_names), region_vars
 
 
@@ -997,7 +1005,40 @@ def _render_region_owned_authoring_from_override(
             if isinstance(conflict_policy, str) and conflict_policy != "error":
                 kwargs.append(f"conflict_policy={_py_repr(conflict_policy)}")
             lines.append(f"{magnet_var}.set_material_field({', '.join(kwargs)})")
+        raw_voronoi = g.get("voronoi_fields")
+        if isinstance(raw_voronoi, list):
+            for raw_vf in raw_voronoi:
+                vf = _normalize_mapping(raw_vf)
+                if vf:
+                    lines.append(f"{magnet_var}.material_fields.add({_render_voronoi_field_expr(vf)})")
     return _region_owned_section(lines, functions, function_names), region_vars
+
+
+def _render_voronoi_field_expr(field_or_payload: object) -> str:
+    payload = (
+        field_or_payload.to_ir("body")
+        if hasattr(field_or_payload, "to_ir")
+        else _normalize_mapping(field_or_payload)
+    )
+    args = [
+        f"grain_size={_py_float_roundtrip(float(payload['grain_size']))}",
+        f"seed={int(payload['seed'])}",
+        f"ms_std={_py_float_roundtrip(float(payload.get('ms_std', 0.0)))}",
+        f"ku1_mean={_py_float_roundtrip(float(payload.get('ku1_mean', 0.0)))}",
+        f"ku1_std={_py_float_roundtrip(float(payload.get('ku1_std', 0.0)))}",
+        f"axis_distribution={_py_repr(str(payload.get('axis_distribution', 'uniform_3d')))}",
+        f"gb_exchange_scale={_py_float_roundtrip(float(payload.get('gb_exchange_scale', 1.0)))}",
+    ]
+    if payload.get("cone_angle_rad") is not None:
+        args.append(f"cone_angle_rad={_py_float_roundtrip(float(payload['cone_angle_rad']))}")
+    if payload.get("cone_axis") is not None:
+        axis = tuple(float(c) for c in payload["cone_axis"])
+        args.append(
+            "cone_axis=("
+            + ", ".join(_py_float_roundtrip(c) for c in axis)
+            + ")"
+        )
+    return f"fm.fields.voronoi({', '.join(args)})"
 
 
 def _render_region_shape_expr_from_payload(
@@ -1146,14 +1187,16 @@ def _render_material_parameter_field_expr(
             kwargs.append(f"unit={_py_repr(str(unit))}")
         return f"fm.fields.radial({', '.join(kwargs)})"
     if kind == "sampled":
-        return (
-            "fm.fields.sampled("
-            f"asset_id={_py_repr(str(payload.get('asset_id')))}, "
-            f"component_count={int(payload.get('component_count', 1))}, "
-            f"location={_py_repr(str(payload.get('location')))}, "
-            f"unit={_py_repr(str(payload.get('unit')))}"
-            ")"
-        )
+        raw_values = payload.get("values")
+        kwargs = [
+            f"asset_id={_py_repr(str(payload.get('asset_id')))}",
+            f"component_count={int(payload.get('component_count', 1))}",
+            f"location={_py_repr(str(payload.get('location')))}",
+            f"unit={_py_repr(str(payload.get('unit')))}",
+        ]
+        if isinstance(raw_values, (list, tuple)):
+            kwargs.append(f"values=[{', '.join(_py_float_roundtrip(float(v)) for v in raw_values)}]")
+        return f"fm.fields.sampled({', '.join(kwargs)})"
     raise ValueError(f"unsupported material parameter field kind {kind!r}")
 
 

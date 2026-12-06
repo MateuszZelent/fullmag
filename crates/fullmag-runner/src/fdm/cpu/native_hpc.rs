@@ -4036,7 +4036,9 @@ mod native_impl {
                     per_node_field: None,
                     magnetoelastic: None,
                     uniaxial_anisotropy: (layer.material.uniaxial_anisotropy_ku1.is_some()
-                        || layer.material.uniaxial_anisotropy_ku2.is_some())
+                        || layer.material.uniaxial_anisotropy_ku2.is_some()
+                        || layer.material.ku1_field.is_some()
+                        || layer.material.ku2_field.is_some())
                     .then(|| UniaxialAnisotropyConfig {
                         ku1: layer.material.uniaxial_anisotropy_ku1.unwrap_or(0.0),
                         ku2: layer.material.uniaxial_anisotropy_ku2.unwrap_or(0.0),
@@ -4075,12 +4077,26 @@ mod native_impl {
             .map_err(|e| RunError {
                 message: format!("layer '{}' problem: {e}", layer.magnet_name),
             })?;
+            let exchange_operator = crate::fdm::exchange_operator::build_layer_exchange_operator(
+                layer,
+                plan.common_cells,
+                plan.periodicity.as_ref(),
+                plan.enable_exchange,
+            )?;
             prob = prob
                 .with_spatial_fields(
                     layer.material.ms_field.clone(),
                     layer.material.a_field.clone(),
                     layer.material.alpha_field.clone(),
                 )
+                .and_then(|prob| {
+                    prob.with_anisotropy_fields(
+                        layer.material.ku1_field.clone(),
+                        layer.material.ku2_field.clone(),
+                        layer.material.anisotropy_axis_field.clone(),
+                    )
+                })
+                .and_then(|prob| prob.with_exchange_operator(exchange_operator))
                 .map_err(|e| RunError {
                     message: format!(
                         "spatial material fields for layer '{}' magnet '{}': {e}",

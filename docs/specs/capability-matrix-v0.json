@@ -1211,6 +1211,29 @@
       "validation_state": "unvalidated",
       "validated_workloads": [],
       "notes": "Milestone 3.1 solved-antenna FEM ExternalCircuit DAE coupling contracts pass in development builds with explicit antenna-stage provenance. No source-bound managed release qualification receipt exists yet, so validation_state remains unvalidated and validated_workloads=[]."
+    },
+    {
+      "id": "mtj.voronoi_granular_and_vortex_energy.m3_2.v1",
+      "capability_id": "mtj.voronoi_granular_and_vortex_energy.m3_2",
+      "formula_version": "voronoi_granular_and_vortex_energy.fullmag.v1",
+      "operator_versions": [
+        "voronoi_granular_field.v1",
+        "mtj_vortex_core_local_energy.v1"
+      ],
+      "label": "Voronoi granular fields, Sampled Ku1/AnisotropyAxis materials, and 4-lane moving-aperture VortexCoreLocalEnergy (T=0)",
+      "lanes": {
+        "fdm_cpu_reference": "reference_executable",
+        "fdm_gpu_production": "implemented",
+        "fem_cpu_public": "implemented",
+        "fem_gpu_public": "implemented"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Voronoi granular fields (Ms, Ku1, axis_distribution, gb_exchange_scale) and inline Sampled Ku1/AnisotropyAxis materials with online polarity-agnostic VortexCoreState and moving-aperture VortexCoreLocalEnergy (r_ap = 16 nm, superseding M2 FEM 0.0 placeholder at T=0) across standalone, multilayer, TimeEvolution, Relaxation, Hysteresis, and FEM sweeps on FP64 FDM/FEM CPU/GPU; FP32 spatial fields and forced GPU without GPU fail closed, and thermal sLLG (T > 0) awaits Milestone 3.3.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Milestone 3.2 development suites (mtj_m3_2a_voronoi_fem_smoke, mtj_m3_2b_fdm_voronoi_parity, mtj_m3_2c_b5_voronoi_vortex_energy) pass across all four lanes on CPU and CUDA RTX 3080 with requested intent preserved separately from resolved execution and zero silent CPU fallback. Thermal sLLG (T = 300 K) remains pending Milestone 3.3 and no source-bound managed release qualification receipt exists yet, so validation_state remains unvalidated and validated_workloads=[]."
     }
   ]
 }

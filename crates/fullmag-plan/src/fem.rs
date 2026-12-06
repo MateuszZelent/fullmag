@@ -3865,7 +3865,7 @@ pub fn damping_on_geometry_mesh(
         return Err(invalid("FEM magnet has no mesh segment"));
     }
     let base = base.ok_or_else(|| invalid("missing FEM base material"))?;
-    let (resolved, _) = build_region_material_fields(problem, base, mesh, &segments, &materials)?;
+    let resolved = build_region_material_fields(problem, base, mesh, &segments, &materials)?.material;
     Ok(resolved.alpha_field.unwrap_or_else(|| vec![resolved.damping; mesh.nodes.len()]))
 }
 
@@ -4001,16 +4001,30 @@ pub(super) fn pack_fem_nodal_anisotropy(
     Ok(())
 }
 
+struct RegionMaterialBuildOutput {
+    material: fullmag_ir::MaterialIR,
+    anisotropy_axis_field: Option<Vec<[f64; 3]>>,
+    voronoi_realizations: Vec<fullmag_ir::VoronoiRealizationProvenanceIR>,
+    voronoi_grain_ids_by_object: BTreeMap<String, Vec<Option<u32>>>,
+    a_values: Vec<f64>,
+}
+
 fn build_region_material_fields(
     problem: &ProblemIR,
     base_material: &fullmag_ir::MaterialIR,
     mesh: &fullmag_ir::MeshIR,
     object_segments: &[fullmag_ir::FemObjectSegmentIR],
     magnet_materials: &BTreeMap<String, fullmag_ir::MaterialIR>,
-) -> Result<(fullmag_ir::MaterialIR, Option<Vec<[f64; 3]>>), PlanError> {
+) -> Result<RegionMaterialBuildOutput, PlanError> {
     let node_count = mesh.nodes.len();
     if node_count == 0 {
-        return Ok((base_material.clone(), None));
+        return Ok(RegionMaterialBuildOutput {
+            material: base_material.clone(),
+            anisotropy_axis_field: None,
+            voronoi_realizations: Vec::new(),
+            voronoi_grain_ids_by_object: BTreeMap::new(),
+            a_values: Vec::new(),
+        });
     }
 
     let mut material = base_material.clone();
@@ -4053,6 +4067,31 @@ fn build_region_material_fields(
             .extend(node_indices);
     }
 
+    if node_indices_by_object.is_empty() && problem.magnets.len() == 1 {
+        let single_magnet = &problem.magnets[0];
+        let key = if magnet_materials.contains_key(&single_magnet.name) {
+            Some(single_magnet.name.clone())
+        } else {
+            single_magnet
+                .object_id
+                .as_ref()
+                .filter(|id| magnet_materials.contains_key(id.as_str()))
+                .cloned()
+        };
+        if let Some(key) = key {
+            node_indices_by_object.insert(key, (0..node_count).collect());
+        }
+    }
+
+    let mut ku1_override_values = vec![base_material.uniaxial_anisotropy.unwrap_or(0.0); node_count];
+    let mut ku2_override_values = vec![base_material.uniaxial_anisotropy_k2.unwrap_or(0.0); node_count];
+    let mut ku1_override_mask = vec![false; node_count];
+    let mut ku2_override_mask = vec![false; node_count];
+    let mut ku1_touched = false;
+    let mut ku2_touched = false;
+    let mut voronoi_realizations = Vec::<fullmag_ir::VoronoiRealizationProvenanceIR>::new();
+    let mut voronoi_grain_ids_by_object = BTreeMap::<String, Vec<Option<u32>>>::new();
+
     for (object_id, node_index_set) in node_indices_by_object {
         let Some(region_material) = magnet_materials.get(&object_id) else {
             continue;
@@ -4073,7 +4112,7 @@ fn build_region_material_fields(
             .collect::<Vec<_>>();
         let object_translation = crate::material::object_translation(problem, &object_id);
 
-        let ms_resolved = crate::material::resolve_spatial_parameter_excluding_regions(
+        let mut ms_resolved = crate::material::resolve_spatial_parameter_excluding_regions(
             problem,
             &object_id,
             fullmag_ir::MaterialParameterNameIR::Ms,
@@ -4108,30 +4147,183 @@ fn build_region_material_fields(
         )
         .map_err(|e| PlanError { reasons: vec![e] })?;
 
+        let mut owner_names: Vec<&str> = vec![object_id.as_str()];
+        let magnet_entry = problem.magnets.iter().find(|m| {
+            m.name == object_id || m.object_id.as_deref() == Some(object_id.as_str())
+        });
+        if let Some(m) = magnet_entry {
+            if !owner_names.contains(&m.name.as_str()) {
+                owner_names.push(m.name.as_str());
+            }
+            if let Some(oid) = m.object_id.as_deref() {
+                if !owner_names.contains(&oid) {
+                    owner_names.push(oid);
+                }
+            }
+        }
+        let has_param_override = |param: fullmag_ir::MaterialParameterNameIR| {
+            problem.object_regions.iter().any(|r| {
+                r.enabled
+                    && owner_names.contains(&r.owner_object.as_str())
+                    && r.material_overrides.iter().any(|o| o.parameter == param)
+            }) || problem.material_parameter_fields.iter().any(|f| {
+                owner_names.contains(&f.owner_object.as_str())
+                    && f.parameter == param
+                    && f.region_id.as_deref().is_none_or(|rid| {
+                        problem.object_regions.iter().any(|r| r.enabled && r.region_id == rid)
+                    })
+            })
+        };
+        let ku1_has_override = has_param_override(fullmag_ir::MaterialParameterNameIR::Ku1);
+        let ku2_has_override = has_param_override(fullmag_ir::MaterialParameterNameIR::Ku2);
+        let mut ku1_resolved = if ku1_has_override {
+            crate::material::resolve_spatial_parameter_for_owners(
+                problem,
+                magnet_entry.map(|m| m.name.as_str()).unwrap_or(&object_id),
+                &owner_names,
+                fullmag_ir::MaterialParameterNameIR::Ku1,
+                region_material.uniaxial_anisotropy.unwrap_or(0.0),
+                &points,
+                crate::material::MaterialSampling::Nodes { spacings: &point_spacings },
+                object_translation,
+            )
+            .map_err(|e| PlanError { reasons: vec![e] })?
+        } else {
+            vec![region_material.uniaxial_anisotropy.unwrap_or(0.0); node_indices.len()]
+        };
+        let ku2_resolved = if ku2_has_override {
+            crate::material::resolve_spatial_parameter_for_owners(
+                problem,
+                magnet_entry.map(|m| m.name.as_str()).unwrap_or(&object_id),
+                &owner_names,
+                fullmag_ir::MaterialParameterNameIR::Ku2,
+                region_material.uniaxial_anisotropy_k2.unwrap_or(0.0),
+                &points,
+                crate::material::MaterialSampling::Nodes { spacings: &point_spacings },
+                object_translation,
+            )
+            .map_err(|e| PlanError { reasons: vec![e] })?
+        } else {
+            vec![region_material.uniaxial_anisotropy_k2.unwrap_or(0.0); node_indices.len()]
+        };
+        let mut axis_resolved = crate::material::resolve_spatial_vector_parameter_for_owners(
+            problem,
+            &owner_names,
+            region_axis,
+            &points,
+            crate::material::MaterialSampling::Nodes { spacings: &point_spacings },
+            object_translation,
+            &std::collections::BTreeSet::new(),
+        )
+        .map_err(|e| PlanError { reasons: vec![e] })?;
+
+        let mut voronoi_applied = false;
+        if let Some(spec) = problem
+            .voronoi_fields
+            .iter()
+            .find(|v| owner_names.contains(&v.object_id.as_str()))
+        {
+            let syn = crate::voronoi::synthesize_voronoi_points(
+                spec,
+                &points,
+                None,
+                &ms_resolved,
+                &axis_resolved,
+            )
+            .map_err(|e| PlanError { reasons: vec![e] })?;
+            ms_resolved = syn.ms_values;
+            ku1_resolved = syn.ku1_values;
+            axis_resolved = syn.axis_values;
+            voronoi_realizations.push(syn.provenance);
+            let mut global_gids = vec![None; node_count];
+            for (local_i, &global_idx) in node_indices.iter().enumerate() {
+                global_gids[global_idx] = syn.grain_ids[local_i];
+            }
+            voronoi_grain_ids_by_object.insert(spec.object_id.clone(), global_gids);
+            voronoi_applied = true;
+        }
+
         for (i, &index) in node_indices.iter().enumerate() {
             ms_values[index] = ms_resolved[i];
             a_values[index] = aex_resolved[i];
             alpha_values[index] = alpha_resolved[i];
-            anisotropy_axis_values[index] = region_axis;
+            anisotropy_axis_values[index] = axis_resolved[i];
             dind_values[index] = region_material.interfacial_dmi.unwrap_or(0.0);
             dbulk_values[index] = region_material.bulk_dmi.unwrap_or(0.0);
+            if ku1_has_override || voronoi_applied {
+                ku1_override_values[index] = ku1_resolved[i];
+                ku1_override_mask[index] = true;
+                ku1_touched = true;
+            }
+            if ku2_has_override {
+                ku2_override_values[index] = ku2_resolved[i];
+                ku2_override_mask[index] = true;
+                ku2_touched = true;
+            }
         }
     }
 
     material.ms_field =
         values_differ(&ms_values, base_material.saturation_magnetisation).then_some(ms_values);
+    let a_values_snapshot = a_values.clone();
     material.a_field =
         values_differ(&a_values, base_material.exchange_stiffness).then_some(a_values);
     material.alpha_field =
         values_differ(&alpha_values, base_material.damping).then_some(alpha_values);
     pack_fem_nodal_anisotropy(problem, mesh, object_segments, &mut material, None)?;
+    if ku1_touched {
+        let mut merged = material
+            .ku_field
+            .take()
+            .unwrap_or_else(|| vec![base_material.uniaxial_anisotropy.unwrap_or(0.0); node_count]);
+        for idx in 0..node_count {
+            if ku1_override_mask[idx] {
+                merged[idx] = ku1_override_values[idx];
+            }
+        }
+        let uniform_ref = base_material.uniaxial_anisotropy.unwrap_or(0.0);
+        if values_differ(&merged, uniform_ref) {
+            material.ku_field = Some(merged);
+        } else if merged[0] != 0.0 {
+            material.uniaxial_anisotropy = Some(merged[0]);
+        }
+    }
+    if ku2_touched {
+        let mut merged = material
+            .ku2_field
+            .take()
+            .unwrap_or_else(|| vec![base_material.uniaxial_anisotropy_k2.unwrap_or(0.0); node_count]);
+        for idx in 0..node_count {
+            if ku2_override_mask[idx] {
+                merged[idx] = ku2_override_values[idx];
+            }
+        }
+        let uniform_ref = base_material.uniaxial_anisotropy_k2.unwrap_or(0.0);
+        if values_differ(&merged, uniform_ref) {
+            material.ku2_field = Some(merged);
+        } else if merged[0] != 0.0 {
+            material.uniaxial_anisotropy_k2 = Some(merged[0]);
+        }
+    }
     material.dind_field = values_differ(&dind_values, base_material.interfacial_dmi.unwrap_or(0.0))
         .then_some(dind_values);
     material.dbulk_field =
         values_differ(&dbulk_values, base_material.bulk_dmi.unwrap_or(0.0)).then_some(dbulk_values);
     let anisotropy_axis_field =
         axes_differ(&anisotropy_axis_values, base_axis).then_some(anisotropy_axis_values);
-    Ok((material, anisotropy_axis_field))
+    if material.ku_field.is_some()
+        || material.ku2_field.is_some()
+        || anisotropy_axis_field.is_some()
+    {
+        material.anisotropy_axis.get_or_insert(base_axis);
+    }
+    Ok(RegionMaterialBuildOutput {
+        material,
+        anisotropy_axis_field,
+        voronoi_realizations,
+        voronoi_grain_ids_by_object,
+        a_values: a_values_snapshot,
+    })
 }
 
 fn sharp_conformal_parameter_regions(
@@ -4470,6 +4662,16 @@ fn gather_fem_material_field_plans(
                 fullmag_ir::MaterialParameterNameIR::Alpha => {
                     (material.alpha_field.as_deref(), None, material.damping)
                 }
+                fullmag_ir::MaterialParameterNameIR::Ku1 => (
+                    material.ku_field.as_deref(),
+                    None,
+                    material.uniaxial_anisotropy.unwrap_or(0.0),
+                ),
+                fullmag_ir::MaterialParameterNameIR::Ku2 => (
+                    material.ku2_field.as_deref(),
+                    None,
+                    material.uniaxial_anisotropy_k2.unwrap_or(0.0),
+                ),
                 _ => (None, None, 0.0),
             };
             let values = element_values.or(nodal_values);
@@ -5038,7 +5240,7 @@ pub(crate) fn plan_fem(
         !problem.spin_transport_modules.is_empty(),
         has_fem_mtj_tunnel_transport,
         has_fem_mtj_circuit_rf,
-        has_fem_mtj_tunnel_transport,
+        !problem.magnets.is_empty(),
         &mut errors,
     );
     if problem.backend_policy.execution_precision != ExecutionPrecision::Double {
@@ -5370,20 +5572,129 @@ pub(crate) fn plan_fem(
         Vec::new()
     };
 
-    let (mut material, anisotropy_axis_field) = build_region_material_fields(
+    let region_build = build_region_material_fields(
         problem,
         &base_material,
         &mesh,
         &object_segments,
         &magnet_materials,
     )?;
-    let (ms_element_field, a_element_field) = build_conformal_region_element_fields(
+    let mut material = region_build.material;
+    let anisotropy_axis_field = region_build.anisotropy_axis_field;
+    let voronoi_realizations = region_build.voronoi_realizations;
+    let voronoi_grain_ids_by_object = region_build.voronoi_grain_ids_by_object;
+    let region_a_values = region_build.a_values;
+    let (ms_element_field, mut a_element_field) = build_conformal_region_element_fields(
         problem,
         &base_material,
         &mesh,
         &object_segments,
         &magnet_materials,
     )?;
+    if !voronoi_grain_ids_by_object.is_empty() {
+        let has_gb_scaling = problem.voronoi_fields.iter().any(|spec| {
+            voronoi_grain_ids_by_object.contains_key(&spec.object_id)
+                && (spec.gb_exchange_scale - 1.0).abs() > 1e-12
+        });
+        if has_gb_scaling {
+            let mut elem_a = a_element_field.unwrap_or_else(|| {
+                (0..mesh.cell_count())
+                    .map(|elem_idx| {
+                        let Some(nodes) = mesh.cells.item_nodes(elem_idx) else {
+                            return base_material.exchange_stiffness;
+                        };
+                        if nodes.is_empty() {
+                            return base_material.exchange_stiffness;
+                        }
+                        let sum: f64 = nodes
+                            .iter()
+                            .map(|&nid| region_a_values[nid as usize])
+                            .sum();
+                        sum / nodes.len() as f64
+                    })
+                    .collect()
+            });
+            for spec in &problem.voronoi_fields {
+                if (spec.gb_exchange_scale - 1.0).abs() <= 1e-12 {
+                    continue;
+                }
+                let Some(node_gids) = voronoi_grain_ids_by_object.get(&spec.object_id) else {
+                    continue;
+                };
+                let mut owner_names: Vec<&str> = vec![spec.object_id.as_str()];
+                if let Some(m) = problem.magnets.iter().find(|m| {
+                    m.name == spec.object_id || m.object_id.as_deref() == Some(spec.object_id.as_str())
+                }) {
+                    if !owner_names.contains(&m.name.as_str()) {
+                        owner_names.push(m.name.as_str());
+                    }
+                    if let Some(oid) = m.object_id.as_deref() {
+                        if !owner_names.contains(&oid) {
+                            owner_names.push(oid);
+                        }
+                    }
+                }
+                let matching_segments: Vec<&fullmag_ir::FemObjectSegmentIR> = object_segments
+                    .iter()
+                    .filter(|seg| {
+                        seg.object_id != AIR_OBJECT_SEGMENT_ID
+                            && owner_names.contains(&seg.object_id.as_str())
+                    })
+                    .collect();
+                let owned_elements: Vec<usize> = if !matching_segments.is_empty() {
+                    matching_segments
+                        .into_iter()
+                        .flat_map(|seg| {
+                            let start = (seg.element_start as usize).min(mesh.cell_count());
+                            let end = start
+                                .saturating_add(seg.element_count as usize)
+                                .min(mesh.cell_count());
+                            start..end
+                        })
+                        .filter(|&elem_idx| {
+                            mesh.element_markers.get(elem_idx).copied().unwrap_or(1) != 0
+                        })
+                        .collect()
+                } else if object_segments
+                    .iter()
+                    .all(|seg| seg.object_id == AIR_OBJECT_SEGMENT_ID)
+                    && problem.magnets.len() == 1
+                {
+                    (0..mesh.cell_count())
+                        .filter(|&elem_idx| {
+                            mesh.element_markers.get(elem_idx).copied().unwrap_or(1) != 0
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                for elem_idx in owned_elements {
+                    let Some(nodes) = mesh.cells.item_nodes(elem_idx) else {
+                        continue;
+                    };
+                    let mut first_gid: Option<u32> = None;
+                    let mut spans_grains = false;
+                    for &nid in nodes {
+                        if let Some(gid) = node_gids.get(nid as usize).copied().flatten() {
+                            match first_gid {
+                                None => first_gid = Some(gid),
+                                Some(prev) if prev != gid => {
+                                    spans_grains = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if spans_grains {
+                        elem_a[elem_idx] *= spec.gb_exchange_scale;
+                    }
+                }
+            }
+            material.a_field = None;
+            a_element_field = Some(elem_a);
+        }
+    }
     let (shared_ms_jump, shared_a_jump) =
         detect_conformal_shared_node_jumps(&mesh, &object_segments, &magnet_materials)?;
     let has_explicit_nodal_override = |parameter: fullmag_ir::MaterialParameterNameIR| {
@@ -5875,6 +6186,7 @@ pub(crate) fn plan_fem(
             None
         },
         mtj_interfaces,
+        voronoi_realizations,
     };
 
     // Hand-written mask terms at the mesh nodes (physics note 0922, section 8.3).
@@ -7531,13 +7843,14 @@ fn plan_fem_eigen_with_mechanics_proxy(
         &mut equilibrium_magnetization,
     )?;
     let base_material_nodal = material.clone();
-    let (mut material, _anisotropy_axis_field) = build_region_material_fields(
+    let mut material = build_region_material_fields(
         problem,
         &material,
         &mesh,
         &object_segments,
         &magnet_materials,
-    )?;
+    )?
+    .material;
     // Preserve non-uniform nodal fields explicitly pre-attached on MaterialIR
     // when neither spatial material_parameter_fields nor heterogeneous magnets
     // materialized a replacement field (anisotropy fields are already resolved

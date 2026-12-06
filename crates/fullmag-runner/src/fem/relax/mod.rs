@@ -143,6 +143,35 @@ pub(crate) fn execute_fem_relax_with_context_in_mode<'a>(
     >,
     execution_mode: ExecutionMode,
 ) -> Result<ExecutedRun, RunError> {
+    execute_fem_relax_with_context_in_mode_and_vortex(
+        engine,
+        plan,
+        stage_context,
+        until_seconds,
+        outputs,
+        live,
+        artifact_writer,
+        physics_execution_context,
+        execution_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_fem_relax_with_context_in_mode_and_vortex<'a>(
+    engine: FemEngineKind,
+    plan: &FemPlanIR,
+    stage_context: &FemStageExecutionContext,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    live: Option<LiveStepConsumer<'a>>,
+    artifact_writer: Option<ArtifactPipelineSender>,
+    physics_execution_context: Option<
+        &crate::physics_graph_execution::PhysicsGraphExecutionContext,
+    >,
+    execution_mode: ExecutionMode,
+    vortex_terminal_override: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+) -> Result<ExecutedRun, RunError> {
     if !matches!(engine, FemEngineKind::CpuNative | FemEngineKind::NativeGpu)
         || plan.precision != fullmag_ir::ExecutionPrecision::Double
         || live.is_some()
@@ -154,7 +183,7 @@ pub(crate) fn execute_fem_relax_with_context_in_mode<'a>(
         FemEngineKind::CpuNative => FemEngine::CpuNative,
         FemEngineKind::NativeGpu => FemEngine::NativeGpu,
     };
-    crate::dispatch::execute_fem_with_context_in_mode(
+    crate::dispatch::execute_fem_with_context_in_mode_and_vortex(
         dispatch_engine,
         plan,
         stage_context,
@@ -164,5 +193,6 @@ pub(crate) fn execute_fem_relax_with_context_in_mode<'a>(
         artifact_writer,
         physics_execution_context,
         execution_mode,
+        vortex_terminal_override,
     )
 }

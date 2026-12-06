@@ -725,6 +725,7 @@ fn build_fem_plan_from_frequency_response(
         mfem_device_string: Some(if use_gpu { "cuda" } else { "cpu" }.to_string()),
         use_consistent_mass: None,
         mtj_interfaces: None,
+        voronoi_realizations: Vec::new(),
     }
 }
 
@@ -812,6 +813,7 @@ fn build_fem_plan_from_eigen(
         mfem_device_string: Some(if use_gpu { "cuda" } else { "cpu" }.to_string()),
         use_consistent_mass: None,
         mtj_interfaces: None,
+        voronoi_realizations: Vec::new(),
     }
 }
 

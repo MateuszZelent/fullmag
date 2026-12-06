@@ -127,6 +127,38 @@ fn record_accepted_step_autosave_fields(
     Ok(())
 }
 
+fn layer_moment_weighted_m_and_weight(
+    problem: &ExchangeLlgProblem,
+    magnetization: &[[f64; 3]],
+    active_mask: Option<&[bool]>,
+    cell_volume: f64,
+) -> ([f64; 3], f64) {
+    let m_avg = crate::scalar_metrics::moment_weighted_average_magnetization(
+        magnetization,
+        active_mask,
+        problem.ms_field.as_deref(),
+    );
+    let m_weight = if let Some(ms_field) = problem.ms_field.as_deref() {
+        let mut moment = 0.0;
+        for (idx, _) in magnetization.iter().enumerate() {
+            if active_mask.map(|mask| mask[idx]).unwrap_or(true) {
+                let ms = ms_field.get(idx).copied().unwrap_or(0.0);
+                if ms.is_finite() && ms > 0.0 {
+                    moment += ms * cell_volume;
+                }
+            }
+        }
+        moment
+    } else {
+        active_mask
+            .map(|mask| mask.iter().filter(|active| **active).count())
+            .unwrap_or_else(|| magnetization.len()) as f64
+            * cell_volume
+            * problem.material.saturation_magnetisation
+    };
+    (m_avg, m_weight)
+}
+
 struct LayerGpuContext {
     backend: NativeFdmBackend,
     cell_count: usize,
@@ -444,6 +476,16 @@ fn plan_has_mtj_interfaces(plan: &FdmMultilayerPlanIR) -> bool {
         || plan.tier2_spin_transport.is_some()
 }
 
+fn plan_has_spatial_material_fields(plan: &FdmMultilayerPlanIR) -> bool {
+    plan.layers
+        .iter()
+        .any(fullmag_plan::fdm_layer_has_spatial_material_fields)
+}
+
+fn plan_requires_v2_device_resident_multilayer(plan: &FdmMultilayerPlanIR) -> bool {
+    plan_has_mtj_interfaces(plan) || plan_has_spatial_material_fields(plan)
+}
+
 fn cuda_multilayer_kernel_admission_model(
     plan: &FdmMultilayerPlanIR,
 ) -> fullmag_fdm_demag::KernelAdmissionModel {
@@ -452,7 +494,7 @@ fn cuda_multilayer_kernel_admission_model(
         .as_ref()
         .is_some_and(|control| control.algorithm == RelaxationAlgorithmIR::ProjectedGradientBb);
     if !projected_gradient_bb
-        && !plan_has_mtj_interfaces(plan)
+        && !plan_requires_v2_device_resident_multilayer(plan)
         && plan.planner_summary.requested_strategy == "auto"
         && plan.integrator != IntegratorChoice::Heun
         && fullmag_plan::fdm_multilayer_cuda_native_single_grid_eligible_with_body_local_dmi(
@@ -539,7 +581,7 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
             artifact_writer,
         );
     }
-    if plan_has_mtj_interfaces(plan) {
+    if plan_requires_v2_device_resident_multilayer(plan) {
         return Err(RunError {
             message: format!(
                 "mtj_strict_gpu_residency_violation: MTJ multilayer plan is ineligible for device-resident CUDA execution ({})",
@@ -668,19 +710,20 @@ fn validate_device_resident_cuda_multilayer_lane(
     }
     // The local CUDA field operator needs no demag embedding. Both native floating
     // types support fixed Heun/RK4/RK23; preserve the other device admission gates.
-    if prescribed_mode(plan) && !plan.enable_demag && !plan_has_mtj_interfaces(plan)
+    if prescribed_mode(plan) && !plan.enable_demag && !plan_requires_v2_device_resident_multilayer(plan)
         && !plan.layers.is_empty() && plan.fixed_timestep.is_some_and(|dt| dt.is_finite() && dt > 0.0)
         && matches!(plan.integrator, IntegratorChoice::Heun | IntegratorChoice::Rk4 | IntegratorChoice::Rk23) {
         return Ok(());
     }
-    if plan_has_mtj_interfaces(plan) {
+    if plan_requires_v2_device_resident_multilayer(plan) {
         if (plan.mtj_transport.is_some()
             || plan.mtj_circuit.is_some()
-            || plan.tier2_spin_transport.is_some())
+            || plan.tier2_spin_transport.is_some()
+            || plan_has_spatial_material_fields(plan))
             && plan.precision != ExecutionPrecision::Double
         {
             return Err(RunError {
-                message: "fdm_cuda_device_resident_multilayer_fp32_not_qualified: MTJ coupled transport/circuit device-resident lane requires precision='double'".to_string(),
+                message: "fdm_cuda_device_resident_multilayer_fp32_not_qualified: MTJ coupled transport/circuit and spatial-material device-resident lane requires precision='double'".to_string(),
             });
         }
         if !matches!(
@@ -809,7 +852,7 @@ pub(crate) fn validate_accepted_fdm_multilayer_cuda_lane(
     if validate_device_resident_cuda_multilayer_lane(plan).is_ok() {
         return Ok(());
     }
-    if plan_has_mtj_interfaces(plan) {
+    if plan_requires_v2_device_resident_multilayer(plan) {
         return Err(RunError {
             message: format!(
                 "mtj_strict_gpu_residency_violation: MTJ multilayer plan is ineligible for device-resident CUDA execution ({})",
@@ -866,9 +909,10 @@ fn validate_cuda_multilayer_execution_contract(plan: &FdmMultilayerPlanIR) -> Re
     if let Some(message) = contract_error {
         return Err(RunError { message });
     }
-    if let Some(message) = fullmag_plan::fdm_multilayer_cuda_material_field_errors(&plan.layers)
-        .into_iter()
-        .next()
+    if let Some(message) =
+        fullmag_plan::fdm_multilayer_cuda_material_field_errors(plan.precision, &plan.layers)
+            .into_iter()
+            .next()
     {
         return Err(RunError { message });
     }
@@ -1001,7 +1045,9 @@ fn build_contexts_and_states(
                         strain: fullmag_engine::magnetoelastic::PrescribedStrainField::Quadratic(forms),
                     }),
                 uniaxial_anisotropy: (layer.material.uniaxial_anisotropy_ku1.is_some()
-                    || layer.material.uniaxial_anisotropy_ku2.is_some())
+                    || layer.material.uniaxial_anisotropy_ku2.is_some()
+                    || layer.material.ku1_field.is_some()
+                    || layer.material.ku2_field.is_some())
                 .then(|| {
                     UniaxialAnisotropyConfig {
                         ku1: layer.material.uniaxial_anisotropy_ku1.unwrap_or(0.0),
@@ -1045,6 +1091,33 @@ fn build_contexts_and_states(
                 layer.magnet_name, error
             ),
         })?;
+        let exchange_operator = crate::fdm::exchange_operator::build_layer_exchange_operator(
+            layer,
+            plan.common_cells,
+            plan.periodicity.as_ref(),
+            plan.enable_exchange,
+        )?;
+        let problem = problem
+            .with_spatial_fields(
+                layer.material.ms_field.clone(),
+                layer.material.a_field.clone(),
+                layer.material.alpha_field.clone(),
+            )
+            .and_then(|problem| {
+                problem.with_anisotropy_fields(
+                    layer.material.ku1_field.clone(),
+                    layer.material.ku2_field.clone(),
+                    layer.material.anisotropy_axis_field.clone(),
+                )
+            })
+            .and_then(|problem| problem.with_exchange_operator(exchange_operator))
+            .map_err(|error| RunError {
+                message: format!(
+                    "spatial material fields for layer '{}' magnet '{}': {}",
+                    layer.layer_id, layer.magnet_name, error
+                ),
+            })?;
+        let mut problem = problem;
         if let Some(periodicity) = plan.periodicity.as_ref() {
             // The native grid wraps only when it spans the whole lattice
             // period. Match the device stencil for host-side DMI energies.
@@ -2869,15 +2942,12 @@ fn snapshot_native_multilayer_observables(
             context.problem.material.damping,
             context.problem.dynamics.precession_enabled,
         );
-        let [mx, my, mz] = crate::scalar_metrics::average_magnetization_components_with_active_mask(
+        let ([mx, my, mz], m_weight) = layer_moment_weighted_m_and_weight(
+            &context.problem,
             &m,
             active_mask,
+            cell_volume,
         );
-        let m_weight = active_mask
-            .map(|mask| mask.iter().filter(|active| **active).count())
-            .unwrap_or(cell_count) as f64
-            * cell_volume
-            * ms;
         let local_mel = context.problem.magnetoelastic_energy(&m);
         if context.problem.terms.magnetoelastic.is_some() {
             fixed_field.extend(context.problem.magnetoelastic_field(&m));
@@ -3294,7 +3364,7 @@ fn validate_accepted_multilayer_observation_cuda_lane(
             validate_device_resident_cuda_multilayer_lane(plan)?;
         }
         "cuda_native_multilayer_single_grid" => {
-            if plan_has_mtj_interfaces(plan) {
+            if plan_requires_v2_device_resident_multilayer(plan) {
                 return Err(RunError {
                     message: "mtj_strict_gpu_residency_violation: MTJ multilayer execution requires cuda_native_multilayer_convolution".into(),
                 });
@@ -3308,7 +3378,7 @@ fn validate_accepted_multilayer_observation_cuda_lane(
             }
         }
         "cuda_assisted_multilayer" => {
-            if plan_has_mtj_interfaces(plan) {
+            if plan_requires_v2_device_resident_multilayer(plan) {
                 return Err(RunError {
                     message: "mtj_strict_gpu_residency_violation: MTJ multilayer execution requires cuda_native_multilayer_convolution".into(),
                 });
@@ -4744,6 +4814,7 @@ fn build_native_stacked_cuda_plan(
             oersted_time_dep_t_off: 0.0,
             oersted_realization: None,
             elastodynamics: None,
+            voronoi_realizations: Vec::new(),
         },
         layers,
         global_grid,
@@ -5414,6 +5485,7 @@ fn single_layer_cuda_plan(plan: &FdmMultilayerPlanIR, layer: &FdmLayerPlanIR) ->
         oersted_time_dep_t_off: 0.0,
         oersted_realization: None,
         elastodynamics: None,
+        voronoi_realizations: Vec::new(),
     }
 }
 
@@ -5631,15 +5703,12 @@ fn observe_multilayer_cuda(
         ));
 
         let active_mask = context.problem.active_mask.as_deref();
-        let [mx, my, mz] = crate::scalar_metrics::average_magnetization_components_with_active_mask(
+        let ([mx, my, mz], m_weight) = layer_moment_weighted_m_and_weight(
+            &context.problem,
             state.magnetization(),
             active_mask,
+            context.problem.cell_size.volume(),
         );
-        let m_weight = active_mask
-            .map(|mask| mask.iter().filter(|active| **active).count())
-            .unwrap_or_else(|| state.magnetization().len()) as f64
-            * context.problem.cell_size.volume()
-            * context.problem.material.saturation_magnetisation;
         per_object_scalars.insert(
             context.magnet_name.clone(),
             std::collections::HashMap::from([
@@ -6007,15 +6076,12 @@ fn observe_multilayer_cuda_single(
         ));
 
         let active_mask = context.problem.active_mask.as_deref();
-        let [mx, my, mz] = crate::scalar_metrics::average_magnetization_components_with_active_mask(
+        let ([mx, my, mz], m_weight) = layer_moment_weighted_m_and_weight(
+            &context.problem,
             &local_magnetization,
             active_mask,
+            context.problem.cell_size.volume(),
         );
-        let m_weight = active_mask
-            .map(|mask| mask.iter().filter(|active| **active).count())
-            .unwrap_or_else(|| local_magnetization.len()) as f64
-            * context.problem.cell_size.volume()
-            * context.problem.material.saturation_magnetisation;
         per_object_scalars.insert(
             context.magnet_name.clone(),
             std::collections::HashMap::from([
@@ -7492,6 +7558,7 @@ mod tests {
                 estimated_kernel_bytes: 0,
                 warnings: Vec::new(),
             },
+            voronoi_realizations: Vec::new(),
         };
         let admission_model = cuda_multilayer_kernel_admission_model(&plan);
         populate_kernel_summary(&mut plan, admission_model);
@@ -7614,6 +7681,30 @@ mod tests {
             .unwrap_err()
             .message
             .contains("mode_not_qualified"));
+    }
+
+    #[test]
+    fn device_resident_cuda_multilayer_lane_routes_spatial_material_fields_to_v2_fp64() {
+        let mut plan = make_bounded_device_resident_plan();
+        plan.planner_summary.requested_strategy = "auto".to_string();
+        plan.integrator = IntegratorChoice::Rk4;
+        plan.layers[0].material.ms_field = Some(vec![800e3; 16]);
+        let admission_model = cuda_multilayer_kernel_admission_model(&plan);
+        assert_eq!(
+            admission_model,
+            fullmag_fdm_demag::KernelAdmissionModel::CudaAbiV2PairPayload
+        );
+        populate_kernel_summary(&mut plan, admission_model);
+        validate_device_resident_cuda_multilayer_lane(&plan)
+            .expect("FP64 Rk4 spatial-material multilayer plan must use v2 device-resident lane");
+
+        let mut fp32 = plan.clone();
+        fp32.precision = ExecutionPrecision::Single;
+        fp32.precision_policy = fullmag_ir::FdmPrecisionPolicyIR::resolve(ExecutionPrecision::Single);
+        assert!(validate_device_resident_cuda_multilayer_lane(&fp32)
+            .unwrap_err()
+            .message
+            .contains("fdm_cuda_device_resident_multilayer_fp32_not_qualified"));
     }
 
     #[test]
@@ -7904,9 +7995,17 @@ mod tests {
     }
 
     #[test]
-    fn forced_cuda_multilayer_entry_rejects_cellwise_material_fields_before_cuda_probe() {
-        for field_name in ["ms_field", "a_field", "alpha_field"] {
-            let mut plan = make_plan(false, ExecutionPrecision::Double);
+    fn forced_cuda_multilayer_entry_rejects_cellwise_material_fields_in_fp32_before_cuda_probe() {
+        for field_name in [
+            "ms_field",
+            "a_field",
+            "alpha_field",
+            "ku1_field",
+            "ku2_field",
+            "anisotropy_axis_field",
+            "exchange_face_x_plus",
+        ] {
+            let mut plan = make_plan(false, ExecutionPrecision::Single);
             let cell_count = plan.layers[0].initial_magnetization.len();
             let values = vec![1.0, 2.0]
                 .into_iter()
@@ -7918,12 +8017,18 @@ mod tests {
                 "ms_field" => material.ms_field = Some(values),
                 "a_field" => material.a_field = Some(values),
                 "alpha_field" => material.alpha_field = Some(values),
+                "ku1_field" => material.ku1_field = Some(values),
+                "ku2_field" => material.ku2_field = Some(values),
+                "anisotropy_axis_field" => {
+                    material.anisotropy_axis_field = Some(vec![[0.0, 0.0, 1.0]; cell_count])
+                }
+                "exchange_face_x_plus" => material.exchange_face_x_plus = Some(values),
                 _ => unreachable!(),
             }
             certify_plan(&mut plan);
 
             let error = execute_cuda_fdm_multilayer(&plan, 1e-13, &[])
-                .expect_err("forced CUDA must reject cellwise material fields before probing CUDA");
+                .expect_err("forced CUDA FP32 must reject cellwise material fields before probing CUDA");
             assert!(
                 error
                     .message
@@ -7941,6 +8046,19 @@ mod tests {
             assert!(
                 !error.message.contains("CUDA backend is not available"),
                 "material-field containment must run before CUDA probing"
+            );
+
+            // FP64 is admitted past the static material-field containment gate.
+            let mut fp64_plan = plan.clone();
+            fp64_plan.precision = ExecutionPrecision::Double;
+            if fp64_plan.layers[0].material.exchange_face_x_plus.is_some() {
+                fp64_plan.layers[0].material.exchange_face_y_plus = Some(vec![1.0; cell_count]);
+                fp64_plan.layers[0].material.exchange_face_z_plus = Some(vec![1.0; cell_count]);
+            }
+            certify_plan(&mut fp64_plan);
+            assert!(
+                validate_cuda_multilayer_execution_contract(&fp64_plan).is_ok(),
+                "FP64 multilayer spatial material fields must pass containment gate for {field_name}"
             );
         }
     }
@@ -8170,6 +8288,7 @@ mod tests {
                 estimated_kernel_bytes: 0,
                 warnings: Vec::new(),
             },
+            voronoi_realizations: Vec::new(),
         };
         let admission_model = cuda_multilayer_kernel_admission_model(&plan);
         populate_kernel_summary(&mut plan, admission_model);

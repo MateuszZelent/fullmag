@@ -479,7 +479,7 @@ Normative physics: `docs/physics/1010`–`1050`. Governing ADRs: `docs/adr/0088`
 | `mtj.tunnel_barrier.charge_stt` | `tunnel_barrier_bdr_torkance.fullmag.v1` + `fem_charge_tunnel_broken_h1_robin.v1` | FEM / CPU/GPU / double / strict | Broken-$H^1$ subdomain-$P_1$ Robin jump (`Formulation 2A`) + `mixed_certificate_v3` | `semantic_only` | Milestone 2 (includes new `backends/fem/gpu/cuda/transport/`); SPD PCG+BoomerAMG/cuDSS + FDM↔FEM parity |
 | `mtj.tunnel_barrier.volumetric_ref` | `fem_charge_tunnel_volumetric_sigma.v1` | FEM / CPU/GPU / double / strict | Optional Tier-2 Fiorentini comparative reference (`Formulation 2B`) | `unsupported` | Milestone 3 explicit opt-in only; never selected by `auto` |
 | `mtj.external_circuit` | `mtj_circuit_lumped_dae.fullmag.v1` (`4T`, `2T+FL`, `series_rectenna`) | FDM/FEM / CPU/GPU / double / strict | Native per-RK-stage circuit DAE + multi-source pillar/field-line Oersted superposition | `semantic_only` | Milestone 1 (FDM) / Milestone 2 (FEM); RC/RLC phase oracle, atomic rollback, `1050` B4/B6 |
-| `mtj.voronoi_granular` | `voronoi_granular_field.v1` + `Sampled` `Ku1`/`AnisotropyAxis` | FDM/FEM / CPU/GPU / double / strict | Polycrystalline pinning grains, inter-grain $A_{\mathrm{ex}}$, core-local $E_{\mathrm{core}}$ | `unsupported` | Milestone 3; `1050` B5 pinning staircases & $P_{\mathrm{rf}}^t$ scaling (`NiFe` vs `CoFeSiB`) |
+| `mtj.voronoi_granular` | `voronoi_granular_field.v1` + `Sampled` `Ku1`/`AnisotropyAxis` | FDM/FEM / CPU/GPU / double / strict | Polycrystalline pinning grains, inter-grain $A_{\mathrm{ex}}$, core-local $E_{\mathrm{core}}$ | `implemented` (`T=0`) | Milestone 3.2 (4-lane `Voronoi`/`Sampled` + moving-aperture $E_{\mathrm{core}}$ at $T=0$); `1050` B5 thermal $T=300\;\mathrm{K}$ $P_{\mathrm{rf}}^t$ sweeps await M3.3 |
 | `mtj.sweeps_and_observables` | `mtj_iv_sweep_stage.v1`, `mtj_rf_frequency_sweep_stage.v1`, `mtj_bias_current_sweep_stage.v1`, `QuantityId` electrical/vortex additions | FDM/FEM / CPU/GPU / double / strict | Electrical $R(H)$, $I(V)$ breakdown watch, lock-in $V_{\mathrm{rec}}$, online $(x_c, y_c, P, C)$, 2D spatial FFT | `semantic_only` | Milestone 1–3 stage, Zarr/FMVP, and Control Room API v2 contract gates |
 
 ### FDM periodic demagnetization boundary semantics
@@ -1046,3 +1046,20 @@ Development-build Milestone 3.1 CPU and CUDA suites (swept-prism FEM Tier-2
 with zero warm-step H2D/D2H transfers, and FDM↔FEM cross-backend parity `< 1%`)
 pass, while no source-bound managed release qualification receipt exists yet;
 accordingly `validation_state = "unvalidated"` and `validated_workloads = []`.
+
+### Granular Voronoi fields, Sampled materials, and moving-aperture vortex core energy (Milestone 3.2)
+
+Milestone 3.2 appends one FP64 capability row in
+`docs/specs/capability-matrix-v0.json` without modifying Milestone 1,
+Milestone 2, or Milestone 3.1 rows:
+
+| Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
+|---|---|---|---|---|---|---|
+| `mtj.voronoi_granular_and_vortex_energy.m3_2.v1` | `reference_executable` | `implemented` | `implemented` | `implemented` | `unvalidated` | `voronoi_granular_field.v1` (`Ms`, `Ku1`, `axis_distribution`, `gb_exchange_scale`) and inline `Sampled` `Ku1`/`AnisotropyAxis` material fields plus online polarity-agnostic `VortexCoreState` and moving-aperture `VortexCoreLocalEnergy` ($r_{\mathrm{ap}} = 16\;\mathrm{nm}$, superseding M2 FEM `0.0` placeholder at $T=0$) across standalone, multilayer, `TimeEvolution`, `Relaxation`, `Hysteresis`, and FEM sweeps on FP64 FDM/FEM CPU/GPU; FP32 spatial fields fail closed, forced GPU fails closed without CPU fallback, and B5 thermal sLLG ($T > 0$) awaits M3.3. |
+
+Development-build Milestone 3.2 CPU and CUDA RTX 3080 contract suites
+(`mtj_m3_2a_voronoi_fem_smoke`, `mtj_m3_2b_fdm_voronoi_parity`, and
+`mtj_m3_2c_b5_voronoi_vortex_energy` at $T=0$) pass across all four lanes, while
+thermal sLLG ($T = 300\;\mathrm{K}$, B5 $P_{\mathrm{rf}}^t$ sweeps) awaits M3.3 and
+no source-bound managed release qualification receipt exists yet; accordingly
+`validation_state = "unvalidated"` and `validated_workloads = []`.

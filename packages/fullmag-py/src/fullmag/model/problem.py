@@ -102,9 +102,11 @@ from fullmag.model.structure import (
     Ferromagnet,
     Material,
     MaterialParameterAssignment,
+    MaterialParameterField,
     NonMagneticSolid,
     ObjectRegion,
     Region,
+    _parameter_name_to_ir,
 )
 from fullmag.model.study import (
     AntennaFieldSolve,
@@ -4287,11 +4289,14 @@ class Problem:
         default_mtj_barrier_id = (
             self.tunnel_barriers[0].id if len(self.tunnel_barriers) == 1 else None
         )
+        voronoi_fields_ir = self._collect_voronoi_fields()
+        material_field_assets_ir = self._collect_material_field_assets()
         has_mtj_fields = bool(
             self.exchange_bias_interfaces
             or self.interfacial_anisotropies
             or self.tunnel_barriers
             or self.external_circuits
+            or voronoi_fields_ir
             or isinstance(self.study, (IvSweep, BiasCurrentSweep, RfFrequencySweep))
             or (
                 isinstance(self.study, Hysteresis)
@@ -4335,6 +4340,16 @@ class Problem:
                 assignment.to_ir()
                 for assignment in self._collect_material_parameter_fields()
             ],
+            **(
+                {"voronoi_fields": voronoi_fields_ir}
+                if voronoi_fields_ir
+                else {}
+            ),
+            **(
+                {"material_field_assets": material_field_assets_ir}
+                if material_field_assets_ir
+                else {}
+            ),
             "couplings": [coupling.to_ir() for coupling in self.couplings],
             **(
                 {"exchange_bias_interfaces": [item.to_ir() for item in self.exchange_bias_interfaces]}
@@ -4705,6 +4720,70 @@ class Problem:
                 assignments.append(assignment)
                 seen.add(assignment.assignment_id)
         return assignments
+
+    def _collect_voronoi_fields(self) -> list[dict[str, object]]:
+        fields_ir: list[dict[str, object]] = []
+        seen_owners: set[str] = set()
+        for magnet in self.magnets:
+            owner_id = magnet.object_id or magnet.name
+            for vf in magnet.voronoi_fields:
+                if owner_id in seen_owners:
+                    raise ValueError(
+                        f"voronoi_fields object_id '{owner_id}' is defined multiple times"
+                    )
+                seen_owners.add(owner_id)
+                fields_ir.append(vf.to_ir(owner_id))
+        return fields_ir
+
+    def _collect_material_field_assets(self) -> list[dict[str, object]]:
+        assets: list[dict[str, object]] = []
+        seen: dict[str, dict[str, object]] = {}
+        for magnet in self.magnets:
+            owner_object_id = magnet.object_id or magnet.name
+            entries: list[tuple[str, str | None, MaterialParameterField]] = [
+                (assignment.parameter, assignment.region_id, assignment.value)
+                for assignment in magnet.material_parameter_fields
+            ]
+            for region in magnet.object_regions:
+                for override in region.material_overrides or ():
+                    entries.append((override.parameter, region.region_id, override.value))
+            for parameter, source_region_id, field_value in entries:
+                if field_value.values is None:
+                    continue
+                payload = field_value.to_ir()
+                if payload.get("kind") != "sampled":
+                    continue
+                asset_id = str(payload["asset_id"])
+                vals = [float(v) for v in field_value.values]
+                asset: dict[str, object] = {
+                    "asset_id": asset_id,
+                    "parameter": _parameter_name_to_ir(parameter),
+                    "owner_object_id": owner_object_id,
+                    **({"source_region_id": source_region_id} if source_region_id is not None else {}),
+                    "mesh_id": "inline",
+                    "mesh_generation_id": "inline",
+                    "location": str(payload["location"]),
+                    "component_count": int(payload["component_count"]),
+                    "unit": str(payload["unit"]),
+                    "values": vals,
+                    "min": min(vals),
+                    "max": max(vals),
+                    "mean": sum(vals) / len(vals),
+                    "provenance": {
+                        "source_kind": "override",
+                        "algorithm": "authored_sampled_inline",
+                        "timing_ms": 0.0,
+                    },
+                }
+                if asset_id in seen:
+                    if seen[asset_id] != asset:
+                        raise ValueError(
+                            f"material field asset_id {asset_id!r} has conflicting inline definitions"
+                        )
+                    continue
+                seen[asset_id] = asset
+                assets.append(asset)
+        return assets
 
     def _validate_region_consistency(self) -> None:
         seen: dict[str, str] = {}

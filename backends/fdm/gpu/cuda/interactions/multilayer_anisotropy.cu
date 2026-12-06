@@ -32,16 +32,28 @@ __global__ void multilayer_anisotropy_field_kernel(
     Scalar *__restrict__ hz,
     uint64_t n,
     int has_valid_ms,
+    double ms_scalar,
+    const double *__restrict__ ms_field,
     int has_uniaxial_anisotropy,
     Scalar uni_pf1,
     Scalar uni_pf2,
+    double Ku1,
+    double Ku2,
     Scalar anis_u_x,
     Scalar anis_u_y,
     Scalar anis_u_z,
+    const double *__restrict__ ku1_field,
+    const double *__restrict__ ku2_field,
+    const double *__restrict__ anis_ux,
+    const double *__restrict__ anis_uy,
+    const double *__restrict__ anis_uz,
     int has_cubic_anisotropy,
     Scalar cub_pf1,
     Scalar cub_pf2,
     Scalar cub_pf3,
+    double Kc1,
+    double Kc2,
+    double Kc3,
     Scalar cubic_axis1_x,
     Scalar cubic_axis1_y,
     Scalar cubic_axis1_z,
@@ -55,8 +67,16 @@ __global__ void multilayer_anisotropy_field_kernel(
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
 
+    const double ms_i =
+        (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+            ? ms_field[idx]
+            : ms_scalar;
+    const bool ms_ok = (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+        ? (ms_i > 0.0)
+        : (has_valid_ms != 0);
+
     if ((active_mask && active_mask[idx] == 0) ||
-        !has_valid_ms ||
+        !ms_ok ||
         (!has_uniaxial_anisotropy && !has_cubic_anisotropy))
     {
         hx[idx] = static_cast<Scalar>(0);
@@ -71,17 +91,57 @@ __global__ void multilayer_anisotropy_field_kernel(
     Scalar h0 = static_cast<Scalar>(0);
     Scalar h1 = static_cast<Scalar>(0);
     Scalar h2 = static_cast<Scalar>(0);
+    const double inv_mu0_ms_i =
+        (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+            ? (2.0 / (MU0 * ms_i))
+            : 0.0;
 
     if (has_uniaxial_anisotropy) {
-        const Scalar m_dot_u = m0 * anis_u_x + m1 * anis_u_y + m2 * anis_u_z;
+        const Scalar u_x =
+            (sizeof(Scalar) == sizeof(double) && anis_ux != nullptr)
+                ? static_cast<Scalar>(anis_ux[idx])
+                : anis_u_x;
+        const Scalar u_y =
+            (sizeof(Scalar) == sizeof(double) && anis_uy != nullptr)
+                ? static_cast<Scalar>(anis_uy[idx])
+                : anis_u_y;
+        const Scalar u_z =
+            (sizeof(Scalar) == sizeof(double) && anis_uz != nullptr)
+                ? static_cast<Scalar>(anis_uz[idx])
+                : anis_u_z;
+        const Scalar eff_pf1 =
+            (sizeof(Scalar) == sizeof(double) && (ms_field != nullptr || ku1_field != nullptr))
+                ? static_cast<Scalar>(
+                      (ms_field != nullptr ? inv_mu0_ms_i : (2.0 / (MU0 * ms_scalar))) *
+                      (ku1_field != nullptr ? ku1_field[idx] : Ku1))
+                : uni_pf1;
+        const Scalar eff_pf2 =
+            (sizeof(Scalar) == sizeof(double) && (ms_field != nullptr || ku2_field != nullptr))
+                ? static_cast<Scalar>(
+                      2.0 * (ms_field != nullptr ? inv_mu0_ms_i : (2.0 / (MU0 * ms_scalar))) *
+                      (ku2_field != nullptr ? ku2_field[idx] : Ku2))
+                : uni_pf2;
+        const Scalar m_dot_u = m0 * u_x + m1 * u_y + m2 * u_z;
         const Scalar m_dot_u_sq = m_dot_u * m_dot_u;
-        const Scalar term = m_dot_u * (uni_pf1 + uni_pf2 * m_dot_u_sq);
-        h0 += term * anis_u_x;
-        h1 += term * anis_u_y;
-        h2 += term * anis_u_z;
+        const Scalar term = m_dot_u * (eff_pf1 + eff_pf2 * m_dot_u_sq);
+        h0 += term * u_x;
+        h1 += term * u_y;
+        h2 += term * u_z;
     }
 
     if (has_cubic_anisotropy) {
+        const Scalar c_pf1 =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                ? static_cast<Scalar>(-inv_mu0_ms_i * Kc1)
+                : cub_pf1;
+        const Scalar c_pf2 =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                ? static_cast<Scalar>(-inv_mu0_ms_i * Kc2)
+                : cub_pf2;
+        const Scalar c_pf3 =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                ? static_cast<Scalar>(-2.0 * inv_mu0_ms_i * Kc3)
+                : cub_pf3;
         const Scalar mc1 = m0 * cubic_axis1_x + m1 * cubic_axis1_y + m2 * cubic_axis1_z;
         const Scalar mc2 = m0 * cubic_axis2_x + m1 * cubic_axis2_y + m2 * cubic_axis2_z;
         const Scalar mc3 = m0 * cubic_axis3_x + m1 * cubic_axis3_y + m2 * cubic_axis3_z;
@@ -91,11 +151,11 @@ __global__ void multilayer_anisotropy_field_kernel(
         const Scalar sigma = m1sq * m2sq + m2sq * m3sq + m1sq * m3sq;
 
         const Scalar g1 =
-            mc1 * ((cub_pf1 + cub_pf3 * sigma) * (m2sq + m3sq) + cub_pf2 * m2sq * m3sq);
+            mc1 * ((c_pf1 + c_pf3 * sigma) * (m2sq + m3sq) + c_pf2 * m2sq * m3sq);
         const Scalar g2 =
-            mc2 * ((cub_pf1 + cub_pf3 * sigma) * (m1sq + m3sq) + cub_pf2 * m1sq * m3sq);
+            mc2 * ((c_pf1 + c_pf3 * sigma) * (m1sq + m3sq) + c_pf2 * m1sq * m3sq);
         const Scalar g3 =
-            mc3 * ((cub_pf1 + cub_pf3 * sigma) * (m1sq + m2sq) + cub_pf2 * m1sq * m2sq);
+            mc3 * ((c_pf1 + c_pf3 * sigma) * (m1sq + m2sq) + c_pf2 * m1sq * m2sq);
 
         h0 += g1 * cubic_axis1_x + g2 * cubic_axis2_x + g3 * cubic_axis3_x;
         h1 += g1 * cubic_axis1_y + g2 * cubic_axis2_y + g3 * cubic_axis3_y;
@@ -157,16 +217,28 @@ bool launch_multilayer_anisotropy_field_impl(Context &ctx, const char *operation
             static_cast<Scalar *>(layer.h_ani.z),
             layer.cell_count,
             has_valid_ms,
+            ms,
+            sizeof(Scalar) == sizeof(double) ? layer.ms_field : nullptr,
             layer.has_uniaxial_anisotropy ? 1 : 0,
             static_cast<Scalar>(inv_mu0_ms * layer.Ku1),
             static_cast<Scalar>(2.0 * inv_mu0_ms * layer.Ku2),
+            layer.Ku1,
+            layer.Ku2,
             static_cast<Scalar>(layer.anisU[0]),
             static_cast<Scalar>(layer.anisU[1]),
             static_cast<Scalar>(layer.anisU[2]),
+            sizeof(Scalar) == sizeof(double) ? layer.ku1_field : nullptr,
+            sizeof(Scalar) == sizeof(double) ? layer.ku2_field : nullptr,
+            sizeof(Scalar) == sizeof(double) ? layer.anisotropy_axis_x : nullptr,
+            sizeof(Scalar) == sizeof(double) ? layer.anisotropy_axis_y : nullptr,
+            sizeof(Scalar) == sizeof(double) ? layer.anisotropy_axis_z : nullptr,
             layer.has_cubic_anisotropy ? 1 : 0,
             static_cast<Scalar>(-inv_mu0_ms * layer.Kc1),
             static_cast<Scalar>(-inv_mu0_ms * layer.Kc2),
             static_cast<Scalar>(-2.0 * inv_mu0_ms * layer.Kc3),
+            layer.Kc1,
+            layer.Kc2,
+            layer.Kc3,
             static_cast<Scalar>(layer.cubic_axis1[0]),
             static_cast<Scalar>(layer.cubic_axis1[1]),
             static_cast<Scalar>(layer.cubic_axis1[2]),

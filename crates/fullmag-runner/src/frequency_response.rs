@@ -3118,6 +3118,7 @@ fn frequency_response_demag_backend_plan(
         mfem_device_string: Some(mfem_device_string),
         use_consistent_mass: None,
         mtj_interfaces: None,
+        voronoi_realizations: Vec::new(),
     }
 }
 

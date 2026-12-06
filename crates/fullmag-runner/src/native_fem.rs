@@ -3378,6 +3378,7 @@ fn make_test_plan() -> fullmag_ir::FemPlanIR {
         mfem_device_string: None,
         use_consistent_mass: None,
         mtj_interfaces: None,
+        voronoi_realizations: Vec::new(),
     }
 }
 
@@ -3771,6 +3772,20 @@ fn native_fem_plan_has_uniaxial_anisotropy(plan: &fullmag_ir::FemPlanIR) -> bool
             .ku2_field
             .as_ref()
             .is_some_and(|values| !values.is_empty())
+        || plan.region_materials.iter().any(|rm| {
+            rm.material.uniaxial_anisotropy.is_some()
+                || rm.material.uniaxial_anisotropy_k2.is_some()
+                || rm
+                    .material
+                    .ku_field
+                    .as_ref()
+                    .is_some_and(|values| !values.is_empty())
+                || rm
+                    .material
+                    .ku2_field
+                    .as_ref()
+                    .is_some_and(|values| !values.is_empty())
+        })
 }
 
 fn native_fem_plan_has_cubic_anisotropy(plan: &fullmag_ir::FemPlanIR) -> bool {
@@ -9315,6 +9330,220 @@ impl NativeFemBackend {
         mtj_transport::query_electrical_summary_detail(self.handle)
     }
 
+    pub(crate) fn compute_total_energy_density_for_vortex(
+        &self,
+        plan: &fullmag_ir::FemPlanIR,
+        magnetization: &[[f64; 3]],
+    ) -> Result<Vec<f64>, RunError> {
+        let node_count = plan.mesh.nodes.len();
+        if magnetization.len() != node_count
+            || self.saturation_magnetisation_by_node.len() != node_count
+            || self.magnetic_node_mask.len() != node_count
+        {
+            return Err(RunError {
+                message: "native FEM vortex energy-density snapshot node count mismatch"
+                    .to_string(),
+            });
+        }
+        let mut values = vec![0.0_f64; node_count];
+        for (name, prefactor) in self
+            .energy_density_terms
+            .observables_for("eden_total")
+            .unwrap_or_default()
+        {
+            let obs = match name {
+                "H_ex" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EX,
+                "H_demag" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DEMAG,
+                "H_ext" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EXT,
+                "H_ani" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_ANI,
+                "H_dmi" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DMI,
+                "H_dmi_bulk" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DMI_BULK,
+                other => {
+                    return Err(RunError {
+                        message: format!(
+                            "native FEM vortex energy density encountered unsupported field '{other}'"
+                        ),
+                    });
+                }
+            };
+            let field = self.copy_field(obs, node_count)?;
+            if let Some(projection) = self.dg0_energy_projection.as_deref() {
+                accumulate_dg0_field_dot_energy_density(
+                    &mut values,
+                    magnetization,
+                    &field,
+                    projection,
+                    prefactor,
+                )?;
+            } else {
+                accumulate_energy_density_term(
+                    &mut values,
+                    magnetization,
+                    &field,
+                    &self.saturation_magnetisation_by_node,
+                    &self.magnetic_node_mask,
+                    prefactor,
+                )?;
+            }
+        }
+        if let Some(cubic) = self.cubic_energy_density.as_deref() {
+            accumulate_cubic_energy_density(
+                &mut values,
+                magnetization,
+                cubic,
+                &self.magnetic_node_mask,
+            )?;
+        }
+
+        // Uniaxial -0.5 * mu0 * Ms * (m . H_ani) evaluates to -Ku1 * a^2 - 2 * Ku2 * a^4;
+        // add +Ku2 * a^4 on active magnetic nodes to match exact -Ku1 * a^2 - Ku2 * a^4.
+        let has_global_ku2 = plan
+            .material
+            .uniaxial_anisotropy_k2
+            .is_some_and(|v| v != 0.0)
+            || plan
+                .material
+                .ku2_field
+                .as_ref()
+                .is_some_and(|vals| vals.iter().any(|&v| v != 0.0));
+        let has_region_ku2 = plan.region_materials.iter().any(|rm| {
+            rm.material.uniaxial_anisotropy_k2.is_some_and(|v| v != 0.0)
+                || rm
+                    .material
+                    .ku2_field
+                    .as_ref()
+                    .is_some_and(|vals| vals.iter().any(|&v| v != 0.0))
+        });
+        if has_global_ku2 || has_region_ku2 {
+            let normalize_or_default = |v: [f64; 3], fallback: [f64; 3]| -> [f64; 3] {
+                let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if n.is_finite() && n > 1.0e-18 {
+                    [v[0] / n, v[1] / n, v[2] / n]
+                } else {
+                    fallback
+                }
+            };
+            let default_axis = normalize_or_default(
+                plan.material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]),
+                [0.0, 0.0, 1.0],
+            );
+            let mut ku2_by_node = plan
+                .material
+                .ku2_field
+                .as_ref()
+                .filter(|vals| vals.len() == node_count)
+                .cloned()
+                .unwrap_or_else(|| {
+                    vec![
+                        plan.material.uniaxial_anisotropy_k2.unwrap_or(0.0);
+                        node_count
+                    ]
+                });
+            let mut axis_by_node: Vec<[f64; 3]> = plan
+                .anisotropy_axis_field
+                .as_ref()
+                .filter(|vals| vals.len() == node_count)
+                .map(|vals| {
+                    vals.iter()
+                        .map(|&v| normalize_or_default(v, default_axis))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![default_axis; node_count]);
+
+            if !plan.region_materials.is_empty()
+                && (plan.material.ku2_field.is_none() || plan.anisotropy_axis_field.is_none())
+            {
+                let mut marker_map = std::collections::BTreeMap::new();
+                for rm in &plan.region_materials {
+                    marker_map.insert(rm.element_marker, &rm.material);
+                }
+                let mut ku2_w_sum = vec![0.0_f64; node_count];
+                let mut vol_sum = vec![0.0_f64; node_count];
+                let mut axis_w_sum = vec![[0.0_f64; 3]; node_count];
+                for elem_idx in 0..plan.mesh.cells.types.len() {
+                    let marker = plan.mesh.element_markers.get(elem_idx).copied().unwrap_or(0);
+                    let Some(mat) = marker_map.get(&marker).copied() else {
+                        continue;
+                    };
+                    let Some(nodes) = plan.mesh.cells.item_nodes(elem_idx) else {
+                        continue;
+                    };
+                    if nodes.is_empty() {
+                        continue;
+                    }
+                    let elem_ku2 = mat.uniaxial_anisotropy_k2.unwrap_or(0.0);
+                    let elem_ax = normalize_or_default(
+                        mat.anisotropy_axis.unwrap_or(default_axis),
+                        default_axis,
+                    );
+                    let pts: Vec<[f64; 3]> = nodes
+                        .iter()
+                        .filter_map(|&nid| plan.mesh.nodes.get(nid as usize).copied())
+                        .collect();
+                    let vol = if pts.len() == nodes.len() {
+                        fullmag_ir::cell_volume(plan.mesh.cells.types[elem_idx], &pts)
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(1.0)
+                    } else {
+                        1.0
+                    };
+                    let w = vol / (nodes.len() as f64);
+                    for &nid in nodes {
+                        let idx = nid as usize;
+                        if idx < node_count {
+                            ku2_w_sum[idx] += w * elem_ku2;
+                            vol_sum[idx] += w;
+                            axis_w_sum[idx][0] += w * elem_ax[0];
+                            axis_w_sum[idx][1] += w * elem_ax[1];
+                            axis_w_sum[idx][2] += w * elem_ax[2];
+                        }
+                    }
+                }
+                for idx in 0..node_count {
+                    if vol_sum[idx] > 0.0 {
+                        if plan.material.ku2_field.is_none() {
+                            ku2_by_node[idx] = ku2_w_sum[idx] / vol_sum[idx];
+                        }
+                        if plan.anisotropy_axis_field.is_none() {
+                            axis_by_node[idx] = normalize_or_default(axis_w_sum[idx], default_axis);
+                        }
+                    }
+                }
+            }
+
+            for idx in 0..node_count {
+                if !self.magnetic_node_mask[idx] {
+                    continue;
+                }
+                let ku2_i = ku2_by_node[idx];
+                if ku2_i.is_finite() && ku2_i != 0.0 {
+                    let a = dot(magnetization[idx], axis_by_node[idx]);
+                    let a2 = a * a;
+                    values[idx] += ku2_i * a2 * a2;
+                }
+            }
+        }
+        Ok(values)
+    }
+
+    pub(crate) fn evaluate_vortex_core(
+        &self,
+        plan: &fullmag_ir::FemPlanIR,
+        tracker: &mtj_transport::NativeFemVortexTrackerContext,
+    ) -> Result<Option<fullmag_quantities::step_data::VortexCoreObservablesRow>, RunError> {
+        let m = self.copy_m(plan.mesh.nodes.len())?;
+        let e_total = self.compute_total_energy_density_for_vortex(plan, &m)?;
+        Ok(mtj_transport::compute_fem_vortex_core(
+            &plan.mesh,
+            &tracker.fl_nodes,
+            &tracker.fl_weights,
+            &m,
+            Some(&e_total),
+            &tracker.config,
+        ))
+    }
+
     #[allow(dead_code)]
     pub(crate) fn mtj_tunnel_transport_resolved_solver(&self) -> Result<Option<String>, RunError> {
         if self.mtj_transport_info.is_none() {
@@ -10795,8 +11024,30 @@ impl PersistentNativeFemSession {
         plan: &fullmag_ir::FemPlanIR,
         stage_context: &crate::types::FemStageExecutionContext,
         until_seconds: f64,
+        live: Option<crate::types::LiveStepConsumer<'a>>,
+        execution_mode: fullmag_ir::ExecutionMode,
+    ) -> Result<crate::types::ExecutedRun, RunError> {
+        self.execute_relax_with_context_and_vortex(
+            engine_kind,
+            plan,
+            stage_context,
+            until_seconds,
+            live,
+            execution_mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_relax_with_context_and_vortex<'a>(
+        &mut self,
+        engine_kind: crate::fem::engine::FemEngineKind,
+        plan: &fullmag_ir::FemPlanIR,
+        stage_context: &crate::types::FemStageExecutionContext,
+        until_seconds: f64,
         mut live: Option<crate::types::LiveStepConsumer<'a>>,
         execution_mode: fullmag_ir::ExecutionMode,
+        vortex_terminal: Option<&mtj_transport::NativeFemVortexTrackerContext>,
     ) -> Result<crate::types::ExecutedRun, RunError> {
         crate::fem::relax::algorithm::check_algorithm_support(plan.relaxation.as_ref(), engine_kind)?;
         let engine = match engine_kind {
@@ -11243,7 +11494,7 @@ impl PersistentNativeFemSession {
             preview_handoff = outcome.preview_handoff;
         }
 
-        let executed = crate::fem::relax::finalize::finalize_native_fem_relaxation(
+        let executed = crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
             &mut backend,
             engine,
             &runtime_plan,
@@ -11271,6 +11522,8 @@ impl PersistentNativeFemSession {
                     }
                 }),
             },
+            vortex_terminal,
+            false,
         )?;
         self.resident_magnetization = Some(executed.result.final_magnetization.clone());
         self.key = Some(key);
@@ -13308,6 +13561,7 @@ mod tests {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 

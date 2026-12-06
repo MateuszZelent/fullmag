@@ -59,7 +59,14 @@ __global__ void multilayer_exchange_field_kernel(
     Scalar prefactor,
     Scalar coeff_x,
     Scalar coeff_y,
-    Scalar coeff_z)
+    Scalar coeff_z,
+    double ms_scalar,
+    double exchange_a,
+    const double * __restrict__ ms_field,
+    int has_exchange_faces,
+    const double * __restrict__ face_xp,
+    const double * __restrict__ face_yp,
+    const double * __restrict__ face_zp)
 {
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -114,19 +121,53 @@ __global__ void multilayer_exchange_field_kernel(
         hy[idx] = fmaf(dz_y, coeff_z, fmaf(dy_y, coeff_y, dx_y * coeff_x));
         hz[idx] = fmaf(dz_z, coeff_z, fmaf(dy_z, coeff_y, dx_z * coeff_x));
     } else {
-        const double lap_x = (mx[xp] - 2.0 * cx + mx[xm]) * inv_dx2
-            + (mx[yp] - 2.0 * cx + mx[ym]) * inv_dy2
-            + (mx[zp] - 2.0 * cx + mx[zm]) * inv_dz2;
-        const double lap_y = (my[xp] - 2.0 * cy + my[xm]) * inv_dx2
-            + (my[yp] - 2.0 * cy + my[ym]) * inv_dy2
-            + (my[zp] - 2.0 * cy + my[zm]) * inv_dz2;
-        const double lap_z = (mz[xp] - 2.0 * cz + mz[xm]) * inv_dx2
-            + (mz[yp] - 2.0 * cz + mz[ym]) * inv_dy2
-            + (mz[zp] - 2.0 * cz + mz[zm]) * inv_dz2;
+        const double ms_i = ms_field ? ms_field[idx] : ms_scalar;
+        if (!(ms_i > 0.0)) {
+            hx[idx] = 0.0;
+            hy[idx] = 0.0;
+            hz[idx] = 0.0;
+            return;
+        }
+        if (has_exchange_faces && face_xp != nullptr && face_yp != nullptr && face_zp != nullptr) {
+            const double A_xm = face_xp[xm];
+            const double A_xp = face_xp[idx];
+            const double A_ym = face_yp[ym];
+            const double A_yp = face_yp[idx];
+            const double A_zm = face_zp[zm];
+            const double A_zp = face_zp[idx];
 
-        hx[idx] = prefactor * lap_x;
-        hy[idx] = prefactor * lap_y;
-        hz[idx] = prefactor * lap_z;
+            const double ex = A_xp * (mx[xp] - cx) * inv_dx2 + A_xm * (mx[xm] - cx) * inv_dx2
+                            + A_yp * (mx[yp] - cx) * inv_dy2 + A_ym * (mx[ym] - cx) * inv_dy2
+                            + A_zp * (mx[zp] - cx) * inv_dz2 + A_zm * (mx[zm] - cx) * inv_dz2;
+            const double ey = A_xp * (my[xp] - cy) * inv_dx2 + A_xm * (my[xm] - cy) * inv_dx2
+                            + A_yp * (my[yp] - cy) * inv_dy2 + A_ym * (my[ym] - cy) * inv_dy2
+                            + A_zp * (my[zp] - cy) * inv_dz2 + A_zm * (my[zm] - cy) * inv_dz2;
+            const double ez = A_xp * (mz[xp] - cz) * inv_dx2 + A_xm * (mz[xm] - cz) * inv_dx2
+                            + A_yp * (mz[yp] - cz) * inv_dy2 + A_ym * (mz[ym] - cz) * inv_dy2
+                            + A_zp * (mz[zp] - cz) * inv_dz2 + A_zm * (mz[zm] - cz) * inv_dz2;
+
+            const double scale = (2.0 / MU0) / ms_i;
+            hx[idx] = scale * ex;
+            hy[idx] = scale * ey;
+            hz[idx] = scale * ez;
+        } else {
+            const double lap_x = (mx[xp] - 2.0 * cx + mx[xm]) * inv_dx2
+                + (mx[yp] - 2.0 * cx + mx[ym]) * inv_dy2
+                + (mx[zp] - 2.0 * cx + mx[zm]) * inv_dz2;
+            const double lap_y = (my[xp] - 2.0 * cy + my[xm]) * inv_dx2
+                + (my[yp] - 2.0 * cy + my[ym]) * inv_dy2
+                + (my[zp] - 2.0 * cy + my[zm]) * inv_dz2;
+            const double lap_z = (mz[xp] - 2.0 * cz + mz[xm]) * inv_dx2
+                + (mz[yp] - 2.0 * cz + mz[ym]) * inv_dy2
+                + (mz[zp] - 2.0 * cz + mz[zm]) * inv_dz2;
+
+            const double scale = ms_field
+                ? ((2.0 * exchange_a / MU0) / ms_i)
+                : static_cast<double>(prefactor);
+            hx[idx] = scale * lap_x;
+            hy[idx] = scale * lap_y;
+            hz[idx] = scale * lap_z;
+        }
     }
 }
 
@@ -163,9 +204,10 @@ void launch_multilayer_exchange_field_impl(Context &ctx, const char *operation) 
         const double inv_dx2 = 1.0 / (layer.native_grid.dx * layer.native_grid.dx);
         const double inv_dy2 = 1.0 / (layer.native_grid.dy * layer.native_grid.dy);
         const double inv_dz2 = 1.0 / (layer.native_grid.dz * layer.native_grid.dz);
-        const double prefactor =
-            2.0 * layer.material.exchange_stiffness /
-            (MU0 * layer.material.saturation_magnetisation);
+        const double prefactor = layer.material.saturation_magnetisation > 0.0
+            ? (2.0 * layer.material.exchange_stiffness /
+               (MU0 * layer.material.saturation_magnetisation))
+            : 0.0;
 
         multilayer_exchange_field_kernel<Scalar><<<grid, BLOCK_SIZE, 0, stream>>>(
             static_cast<const Scalar *>(layer.m.x),
@@ -187,7 +229,14 @@ void launch_multilayer_exchange_field_impl(Context &ctx, const char *operation) 
             static_cast<Scalar>(prefactor),
             static_cast<Scalar>(prefactor * inv_dx2),
             static_cast<Scalar>(prefactor * inv_dy2),
-            static_cast<Scalar>(prefactor * inv_dz2));
+            static_cast<Scalar>(prefactor * inv_dz2),
+            layer.material.saturation_magnetisation,
+            layer.material.exchange_stiffness,
+            sizeof(Scalar) == sizeof(double) ? layer.ms_field : nullptr,
+            (sizeof(Scalar) == sizeof(double) && layer.has_exchange_faces) ? 1 : 0,
+            sizeof(Scalar) == sizeof(double) ? layer.exchange_face_xp : nullptr,
+            sizeof(Scalar) == sizeof(double) ? layer.exchange_face_yp : nullptr,
+            sizeof(Scalar) == sizeof(double) ? layer.exchange_face_zp : nullptr);
     }
 
     cudaError_t err = cudaGetLastError();

@@ -19751,6 +19751,7 @@ mod tests {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         })
     }
 
@@ -19898,6 +19899,7 @@ mod tests {
             mfem_device_string: None,
             use_consistent_mass: None,
             mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         })
     }
 
@@ -20022,6 +20024,8 @@ mod tests {
             interfacial_anisotropies: Vec::new(),
             tunnel_barriers: Vec::new(),
             external_circuits: Vec::new(),
+            voronoi_fields: Vec::new(),
+            material_field_assets: Vec::new(),
             material_parameter_fields: Vec::new(),
             object_regions: Vec::new(),
             elasticity_modules: Vec::new(),

@@ -186,6 +186,7 @@ pub(crate) struct PersistentFemMtjSession {
     fl_nodes: Vec<usize>,
     fl_node_weights: Vec<f64>,
     fl_node_positions: Vec<[f64; 3]>,
+    vortex_tracker: Option<crate::native_fem::mtj_transport::NativeFemVortexTrackerContext>,
     body_node_weights: BTreeMap<String, Vec<(usize, f64)>>,
     node_count: usize,
     device_info: crate::native_fem::DeviceInfo,
@@ -362,7 +363,10 @@ impl PersistentFemMtjSession {
             .map(|b| b.plus_object_id.clone());
 
         let (body_node_weights, default_top_body) =
-            compute_fem_body_node_weights(&session_plan, barrier_plus_object.as_deref());
+            crate::native_fem::mtj_transport::compute_fem_body_node_weights(
+                &session_plan,
+                barrier_plus_object.as_deref(),
+            );
         let tracker_target = problem
             .problem_meta
             .runtime_metadata
@@ -391,6 +395,21 @@ impl PersistentFemMtjSession {
             .filter_map(|&nid| session_plan.mesh.nodes.get(nid).copied())
             .collect();
 
+        let (vortex_target_object_id, vortex_config) =
+            crate::fdm::multilayer::resolve_vortex_tracker_config(Some(
+                &problem.problem_meta.runtime_metadata,
+            ));
+        let vortex_params = crate::fdm::multilayer::ResolvedVortexTrackerParams {
+            target_layer_index: 0,
+            target_object_id: vortex_target_object_id.or_else(|| Some(fl_object_id.clone())),
+            config: vortex_config,
+        };
+        let vortex_tracker =
+            crate::native_fem::mtj_transport::NativeFemVortexTrackerContext::from_plan(
+                &session_plan,
+                Some(&vortex_params),
+            );
+
         let device_info = backend.device_info()?;
         let node_count = session_plan.mesh.nodes.len();
         let current_time_s = session_plan.time_stage.start_time_s;
@@ -409,6 +428,7 @@ impl PersistentFemMtjSession {
             fl_nodes,
             fl_node_weights,
             fl_node_positions,
+            vortex_tracker,
             body_node_weights,
             node_count,
             device_info,
@@ -462,13 +482,9 @@ impl PersistentFemMtjSession {
         self.current_time_s = stats.time;
         stats.step = self.step_count;
         if include_vortex {
-            let m = self.backend.copy_m(self.node_count)?;
-            stats.vortex_core = crate::native_fem::mtj_transport::compute_fem_vortex_core(
-                &self.plan.mesh,
-                &self.fl_nodes,
-                &self.fl_node_weights,
-                &m,
-            );
+            if let Some(tracker) = self.vortex_tracker.as_ref() {
+                stats.vortex_core = self.backend.evaluate_vortex_core(&self.plan, tracker)?;
+            }
         }
         Ok(stats)
     }
@@ -478,13 +494,9 @@ impl PersistentFemMtjSession {
         stats.step = self.step_count;
         stats.time = self.current_time_s;
         if include_vortex {
-            let m = self.backend.copy_m(self.node_count)?;
-            stats.vortex_core = crate::native_fem::mtj_transport::compute_fem_vortex_core(
-                &self.plan.mesh,
-                &self.fl_nodes,
-                &self.fl_node_weights,
-                &m,
-            );
+            if let Some(tracker) = self.vortex_tracker.as_ref() {
+                stats.vortex_core = self.backend.evaluate_vortex_core(&self.plan, tracker)?;
+            }
         }
         Ok(stats)
     }
@@ -624,99 +636,6 @@ impl PersistentFemMtjSession {
     }
 }
 
-#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn compute_fem_body_node_weights(
-    plan: &FemPlanIR,
-    preferred_top_object_id: Option<&str>,
-) -> (BTreeMap<String, Vec<(usize, f64)>>, String) {
-    let mut marker_to_object: BTreeMap<u32, String> = BTreeMap::new();
-    if let Some(cert) = plan
-        .mesh_build_report
-        .as_ref()
-        .and_then(|r| r.mixed_layer_topology_certificate_v3.as_ref())
-    {
-        for reg in &cert.magnetic_regions {
-            marker_to_object.insert(reg.body_marker, reg.object_id.clone());
-        }
-    }
-    if marker_to_object.is_empty() {
-        for seg in &plan.object_segments {
-            if seg.object_id != "__air__" {
-                if let Some(&m) = plan.mesh.element_markers.get(seg.element_start as usize) {
-                    if m != 0 {
-                        marker_to_object
-                            .entry(m)
-                            .or_insert_with(|| seg.object_id.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut per_body: BTreeMap<String, BTreeMap<usize, f64>> = BTreeMap::new();
-    for (elem_idx, cell_type) in plan.mesh.cells.types.iter().copied().enumerate() {
-        let marker = plan.mesh.element_markers.get(elem_idx).copied().unwrap_or(0);
-        if marker == 0 {
-            continue;
-        }
-        let Some(obj_id) = marker_to_object.get(&marker) else {
-            continue;
-        };
-        let Some(nodes) = plan.mesh.cells.item_nodes(elem_idx) else {
-            continue;
-        };
-        if nodes.is_empty() {
-            continue;
-        }
-        let pts: Vec<[f64; 3]> = nodes
-            .iter()
-            .filter_map(|&nid| plan.mesh.nodes.get(nid as usize).copied())
-            .collect();
-        let vol = if pts.len() == nodes.len() {
-            fullmag_ir::cell_volume(cell_type, &pts)
-                .ok()
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(1.0)
-        } else {
-            1.0
-        };
-        let w_node = vol / (nodes.len() as f64);
-        let entry = per_body.entry(obj_id.clone()).or_default();
-        for &nid in nodes {
-            *entry.entry(nid as usize).or_insert(0.0) += w_node;
-        }
-    }
-
-    let mut body_node_weights = BTreeMap::new();
-    let mut best_z_id = String::new();
-    let mut best_z = f64::NEG_INFINITY;
-    for (obj_id, w_map) in per_body {
-        let mut z_sum = 0.0_f64;
-        let mut w_sum = 0.0_f64;
-        let mut vec_pairs = Vec::with_capacity(w_map.len());
-        for (nid, w) in w_map {
-            let wt = if w > 0.0 { w } else { 1.0 };
-            if let Some(p) = plan.mesh.nodes.get(nid) {
-                z_sum += wt * p[2];
-                w_sum += wt;
-            }
-            vec_pairs.push((nid, wt));
-        }
-        let mean_z = if w_sum > 0.0 { z_sum / w_sum } else { 0.0 };
-        if mean_z > best_z {
-            best_z = mean_z;
-            best_z_id = obj_id.clone();
-        }
-        body_node_weights.insert(obj_id, vec_pairs);
-    }
-
-    let default_id = preferred_top_object_id
-        .filter(|id| body_node_weights.contains_key(*id))
-        .map(str::to_string)
-        .unwrap_or(best_z_id);
-    (body_node_weights, default_id)
-}
-
 pub(crate) enum MtjPersistentBackend {
     Cpu(PersistentCpuMultilayerMtjSession),
     #[cfg(feature = "cuda")]
@@ -838,9 +757,13 @@ impl MtjSweepSession {
         )?;
         let integrator = fem.plan.integrator.unwrap_or(IntegratorChoice::Rk4);
         let fallback = fem.resolution_fallback.clone();
+        let (target_object_id, vortex_cfg) = crate::fdm::multilayer::resolve_vortex_tracker_config(
+            Some(&problem.problem_meta.runtime_metadata),
+        );
         let tracker = ResolvedVortexTrackerParams {
             target_layer_index: 0,
-            config: Default::default(),
+            target_object_id,
+            config: vortex_cfg,
         };
         let backend = match fem.engine {
             dispatch::FemEngine::CpuNative => MtjPersistentBackend::FemCpu(Box::new(fem)),

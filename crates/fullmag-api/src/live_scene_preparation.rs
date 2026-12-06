@@ -5615,6 +5615,7 @@ mod tests {
                 warnings: Vec::new(),
             },
             elastodynamics: None,
+            voronoi_realizations: Vec::new(),
         };
         let mut model = prepared_fem_read_model(true);
         model.requested_execution.backend = "fdm".into();
