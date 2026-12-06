@@ -690,12 +690,16 @@ pub(crate) fn validate_supported_relax_source(plan: &FemPlanIR) -> Result<(), Ru
             "dmi_interface_normal",
         )?;
     }
+    if plan.rotated_interfacial_dmi.is_some_and(|v| v != 0.0) {
+        return Err(unsupported_source_identity(
+            "source relaxation plan contains rotated DMI physics outside the certified conservative micromagnetic scope",
+        ));
+    }
     if plan.anisotropy_axis_field.is_some()
         || ((plan.ms_element_field.is_some() || plan.a_element_field.is_some())
             && plan.mtj_interfaces.is_none()
             && plan.use_consistent_mass == Some(true))
         || (!plan.region_materials.is_empty() && !has_mtj_or_v3)
-        || plan.rotated_interfacial_dmi.is_some_and(|v| v != 0.0)
         || !plan.antenna_zeeman_masks.is_empty()
         || !plan.field_drives.is_empty()
         || !plan.mask_field_term_bases.is_empty()

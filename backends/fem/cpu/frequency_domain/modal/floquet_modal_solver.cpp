@@ -619,6 +619,7 @@ const char *floquet_shared_operator_invalid_reason(
     if (!complex_sparse_view_is_hermitian(operator_view->positive_tangent_mass)) {
         return "floquet_shared_domain_positive_tangent_mass_not_hermitian";
     }
+#if FULLMAG_HAS_MFEM_STACK
     // R-7: Guard against pure-Neumann P(k) singularity when k.T == 0 (mod 2*pi)
     // on every periodic translation pair (e.g., k perpendicular to 2D slab or
     // reciprocal lattice vector).
@@ -646,6 +647,7 @@ const char *floquet_shared_operator_invalid_reason(
             return "floquet_pure_neumann_trivial_bloch_phase_singular";
         }
     }
+#endif
     return nullptr;
 }
 
