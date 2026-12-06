@@ -281,6 +281,14 @@
   white-space: nowrap;
 }
 
+.fm-instance-tabs__dirty {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--fm-accent);
+}
+
 .fm-instance-tabs__port {
   color: var(--fm-text-muted);
   font-size: var(--fm-font-size-2xs);

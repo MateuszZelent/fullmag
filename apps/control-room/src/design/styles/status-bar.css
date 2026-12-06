@@ -1,9 +1,8 @@
-/* Status bar — one 26 px row that never overlaps or scrolls.
-   Left: lifecycle state, session, runtime, mesh (text fields that ellipsize).
-   Right: compact chips (realtime, status data, engine, method) and the
-   details trigger, whose popover lists every field in full.
-   Container tiers drop the least important fields first; nothing becomes
-   unreachable because the popover always carries the complete set.
+/* Status bar — one 26 px row that stays quiet, legible, and never truncates.
+   Left: lifecycle state, concise mesh state, and conditional preparation entry.
+   Right: one compact execution chip, a discreet unified connection indicator
+   (dot when healthy, pill with short label only when degraded/offline), and the
+   details trigger whose popover lists every session/API/realtime/mesh field.
    Lives in fm-modules: in fm-base, Tailwind's preflight (layer `base`)
    zeroed margins, padding and borders and the fields ran into each other. */
 .fm-status-bar {
@@ -69,66 +68,87 @@
   min-width: var(--fm-space-3);
 }
 
-/* Shared chip shape for the right-hand cluster. */
-.fm-status-bar__axis,
+/* Right-hand execution chip and discreet connection indicator. */
 .fm-status-bar__engine {
   display: inline-flex;
   flex-shrink: 0;
   height: var(--fm-chip-height);
   min-width: 0;
+  max-width: min(44vw, 40ch);
   align-items: center;
   gap: var(--fm-space-1);
   border: 1px solid var(--fm-border-default);
   border-radius: var(--fm-radius-pill);
   background: transparent;
   color: var(--fm-text-secondary);
+  font-family: var(--fm-font-ui);
   padding-inline: var(--fm-space-1-5);
   white-space: nowrap;
 }
 
-.fm-status-bar__axis + .fm-status-bar__axis,
-.fm-status-bar__axis + .fm-status-bar__engine,
-.fm-status-bar__engine + .fm-status-bar__engine,
-.fm-status-bar__compute-cta + .fm-status-bar__engine,
-.fm-status-bar__engine + .fm-status-bar__compute-cta,
-.fm-status-bar__engine + [data-state] + .fm-status-bar__details-trigger,
+.fm-status-bar__engine + .fm-status-bar__connection,
+.fm-status-bar__connection + .fm-status-bar__details-trigger,
 .fm-status-bar__details-trigger {
   margin-inline-start: var(--fm-space-1);
 }
 
-.fm-status-bar__axis-icon {
+.fm-status-bar__connection {
+  display: inline-flex;
   flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: var(--fm-space-1);
+  height: var(--fm-status-control-height);
+  min-width: var(--fm-status-control-height);
+  border: 1px solid transparent;
+  border-radius: var(--fm-radius-pill);
+  background: transparent;
   color: var(--fm-text-muted);
+  cursor: pointer;
+  padding: 0;
+  white-space: nowrap;
+  transition:
+    background-color var(--fm-transition-fast),
+    border-color var(--fm-transition-fast),
+    color var(--fm-transition-fast);
 }
 
-.fm-status-bar__axis[data-state="connected"] .fm-status-bar__axis-icon,
-.fm-status-bar__axis[data-state="ready"] .fm-status-bar__axis-icon { color: var(--fm-success-text); }
-.fm-status-bar__axis[data-state="connecting"] .fm-status-bar__axis-icon,
-.fm-status-bar__axis[data-state="loading"] .fm-status-bar__axis-icon,
-.fm-status-bar__axis[data-state="stale"] .fm-status-bar__axis-icon { color: var(--fm-warning-text); }
-.fm-status-bar__axis[data-state="disconnected"] .fm-status-bar__axis-icon,
-.fm-status-bar__axis[data-state="error"] .fm-status-bar__axis-icon { color: var(--fm-danger-text); }
-
-.fm-status-bar__axis[data-state="connected"],
-.fm-status-bar__axis[data-state="ready"] {
-  border-color: color-mix(in srgb, var(--fm-success) 34%, var(--fm-border-default));
+.fm-status-bar__connection[data-has-label="true"] {
+  height: var(--fm-chip-height);
+  padding-inline: var(--fm-space-1-5);
 }
 
-.fm-status-bar__axis[data-state="connecting"],
-.fm-status-bar__axis[data-state="loading"],
-.fm-status-bar__axis[data-state="stale"] {
+.fm-status-bar__connection[data-state="degraded"] {
   border-color: color-mix(in srgb, var(--fm-warning) 54%, var(--fm-border-default));
+  background: color-mix(in srgb, var(--fm-warning) 10%, transparent);
+  color: var(--fm-warning-text);
 }
 
-.fm-status-bar__axis[data-state="disconnected"],
-.fm-status-bar__axis[data-state="error"] {
+.fm-status-bar__connection[data-state="error"] {
   border-color: color-mix(in srgb, var(--fm-danger) 54%, var(--fm-border-default));
+  background: color-mix(in srgb, var(--fm-danger) 10%, transparent);
+  color: var(--fm-danger-text);
 }
 
-.fm-status-bar__engine {
-  max-width: min(44vw, 40ch);
-  font-family: var(--fm-font-ui);
+.fm-status-bar__connection-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-text-muted);
+  flex-shrink: 0;
+  transition: background-color var(--fm-transition-normal);
 }
+
+.fm-status-bar__connection-dot[data-state="connected"] { background: var(--fm-success); }
+.fm-status-bar__connection-dot[data-state="degraded"] { background: var(--fm-warning); }
+.fm-status-bar__connection-dot[data-state="error"] { background: var(--fm-danger); }
+
+.fm-status-bar__connection-label {
+  font-weight: 550;
+}
+
+.fm-status-bar__mesh[data-state="stale"] { color: var(--fm-warning-text); }
+.fm-status-bar__mesh[data-state="building"] { color: var(--fm-accent-text); }
 
 .fm-status-bar__engine[data-state="resolved"] {
   border-color: color-mix(in srgb, var(--fm-success) 34%, var(--fm-border-default));
@@ -168,19 +188,6 @@
 .fm-status-bar__engine-label + .fm-status-bar__engine-detail {
   border-inline-start: 1px solid var(--fm-border-default);
   padding-inline-start: var(--fm-space-1);
-}
-
-.fm-status-bar__compute-cta {
-  flex-shrink: 0;
-  height: var(--fm-status-control-height);
-}
-
-.fm-status-bar__compute-cta[aria-disabled="true"] {
-  cursor: not-allowed;
-  border-color: var(--fm-border-disabled);
-  background: var(--fm-bg-disabled);
-  color: var(--fm-text-disabled);
-  box-shadow: none;
 }
 
 .fm-status-bar__button {
@@ -225,9 +232,16 @@
     background: color-mix(in srgb, var(--fm-text-muted) 8%, var(--fm-bg-panel-raised));
     border-color: var(--fm-border-strong);
   }
+  .fm-status-bar__connection:not([data-has-label="true"]):hover,
   .fm-status-bar__details-trigger:hover {
     background: color-mix(in srgb, var(--fm-text-primary) 7%, transparent);
     color: var(--fm-text-primary);
+  }
+  .fm-status-bar__connection[data-state="degraded"]:hover {
+    background: color-mix(in srgb, var(--fm-warning) 18%, transparent);
+  }
+  .fm-status-bar__connection[data-state="error"]:hover {
+    background: color-mix(in srgb, var(--fm-danger) 18%, transparent);
   }
 }
 
@@ -258,17 +272,11 @@
 }
 
 /* Tiers, by the bar's own width. */
-@container fm-status-bar (max-width: 78rem) {
-  [data-priority="lowest"] { display: none; }
-}
-
-@container fm-status-bar (max-width: 64rem) {
-  .fm-status-bar__axis-text,
+@container fm-status-bar (max-width: 52rem) {
   .fm-status-bar__engine-detail { display: none; }
-  .fm-status-bar__axis { padding-inline: var(--fm-space-1); }
 }
 
-@container fm-status-bar (max-width: 46rem) {
+@container fm-status-bar (max-width: 38rem) {
   [data-priority="low"] { display: none; }
 }
 

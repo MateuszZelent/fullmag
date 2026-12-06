@@ -19,12 +19,10 @@
 
 .fm-header__brand {
   display: flex;
-  flex: 0 1 auto;
-  min-width: min(128px, 25vw);
+  flex: none;
   align-items: center;
   gap: var(--fm-space-2);
-  margin-right: var(--fm-space-2);
-  max-width: min(240px, 25vw);
+  margin-right: var(--fm-space-1);
   -webkit-app-region: no-drag;
 }
 
@@ -42,23 +40,6 @@
   font-size: var(--fm-font-size-md);
   font-weight: 600;
   letter-spacing: 0.02em;
-  white-space: nowrap;
-}
-
-.fm-header__brand-copy {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1px;
-  line-height: 1;
-}
-
-.fm-header__subtitle {
-  color: var(--fm-text-muted);
-  font-size: var(--fm-font-size-2xs);
-  letter-spacing: 0.02em;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -221,6 +202,10 @@
   -webkit-app-region: no-drag;
 }
 
+.fm-header__actions:empty {
+  display: none;
+}
+
 .fm-header__action-btn {
   display: inline-flex;
   width: var(--fm-control-height-regular);
@@ -256,59 +241,6 @@
   height: var(--fm-space-5);
   margin-inline: var(--fm-space-2);
   background: var(--fm-border-subtle);
-}
-
-.fm-header__session-indicator {
-  min-height: var(--fm-control-height-compact);
-  border: 0;
-  padding: 0;
-  background: transparent;
-  cursor: default;
-  display: flex;
-  align-items: center;
-  gap: var(--fm-space-1);
-  color: var(--fm-text-muted);
-  font: inherit;
-  font-size: var(--fm-font-size-sm);
-  white-space: nowrap;
-  -webkit-app-region: no-drag;
-}
-
-.fm-header__session-indicator[data-clickable="true"] {
-  cursor: pointer;
-}
-
-.fm-header__session-indicator[data-clickable="true"]:hover {
-  color: var(--fm-text-primary);
-}
-
-.fm-header__session-indicator:focus-visible {
-  outline: none;
-  box-shadow: var(--fm-focus-ring);
-}
-
-.fm-header__session-dot {
-  width: var(--fm-space-1);
-  height: var(--fm-space-1);
-  border-radius: 50%;
-  background: var(--fm-text-muted);
-  flex-shrink: 0;
-  transition: background-color var(--fm-transition-normal);
-}
-
-.fm-header__session-dot[data-status="connected"] {
-  background: var(--fm-success);
-}
-
-.fm-header__session-dot[data-status="error"] {
-  background: var(--fm-danger);
-}
-
-/* Connection and session state read as one status pill. */
-.fm-header__session-badge {
-  color: var(--fm-text-muted);
-  font-size: var(--fm-font-size-xs);
-  font-weight: var(--fm-font-weight-medium);
 }
 
 .fm-header__project-status {
@@ -376,6 +308,10 @@
   padding-inline: var(--fm-space-3) var(--fm-space-3);
 }
 
+.fm-header__run-btn[data-run-control="run"]:only-child {
+  border-radius: var(--fm-radius-pill);
+}
+
 .fm-header__run-label {
   font-weight: var(--fm-font-weight-semibold);
 }
@@ -401,7 +337,6 @@
 }
 
 @media (width < 1600px) {
-  .fm-header__session-badge,
   .fm-header__helper-badge {
     display: none;
   }
@@ -416,18 +351,7 @@
   .fm-header__quick-actions {
     display: none;
   }
-}
 
-/* Below this the search collapses to its icon; it stays reachable. */
-@media (width < 1180px) {
-  .fm-header__search {
-    width: var(--fm-control-height-regular);
-    justify-content: center;
-    padding-inline: 0;
-  }
-
-  .fm-header__search-label,
-  .fm-header__kbd,
   .fm-header__helper-label {
     display: none;
   }
@@ -465,7 +389,7 @@
     min-width: 0;
   }
 
-  .fm-header__brand-copy,
+  .fm-header__title,
   .fm-header__separator {
     display: none;
   }
@@ -752,9 +676,9 @@
   }
 }
 
-/* ── Header zones (redesign 2026-11) ──
+/* ── Header zones (streamlined) ──
    Left: brand and menu. Centre: command search, centred in the free space.
-   Right: one status pill, the helper, the run group and the project. */
+   Right: conditional readiness helper, compute target + run control, project & focus toggle. */
 .fm-header {
   gap: var(--fm-space-2);
   padding-inline: var(--fm-space-3) var(--fm-space-2);
@@ -762,37 +686,25 @@
 
 .fm-header__search {
   margin-inline: auto;
-  width: min(360px, 26vw);
+  width: min(340px, 26vw);
+  height: calc(var(--fm-control-height-compact) + 2px);
+  font-size: var(--fm-font-size-sm);
+}
+
+/* Collapse search pill cleanly to an icon button only on very narrow screens;
+   mid-width labels are already managed by @container fm-command-search. */
+@media (width < 760px) {
+  .fm-header__search {
+    width: var(--fm-control-height-regular);
+    justify-content: center;
+    padding-inline: 0;
+  }
 }
 
 /* Home lives in the instance bar; the menu keeps it only as "Back to
    simulation" while Home is open. */
 .fm-header__nav-item[data-start-nav="true"]:not([data-active="true"]) {
   display: none;
-}
-
-.fm-header__session-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--fm-space-2);
-  height: var(--fm-control-height-compact);
-  border: 1px solid var(--fm-border-subtle);
-  border-radius: var(--fm-radius-pill);
-  background: var(--fm-field-bg);
-  padding-inline: var(--fm-space-3);
-  color: var(--fm-text-primary);
-  font-size: var(--fm-font-size-xs);
-  font-weight: var(--fm-font-weight-medium);
-}
-
-.fm-header__session-indicator .fm-header__session-dot {
-  margin: 0;
-}
-
-.fm-header__session-divider {
-  width: 1px;
-  height: 12px;
-  background: var(--fm-border-default);
 }
 
 .fm-header__helper-trigger {
@@ -828,36 +740,6 @@
 
 .fm-header__quick-action:hover:not(:disabled) {
   background: color-mix(in srgb, var(--fm-text-primary) 6%, transparent);
-}
-
-.fm-header__search {
-  width: min(440px, 30vw);
-  height: calc(var(--fm-control-height-compact) + 2px);
-  font-size: var(--fm-font-size-sm);
-}
-
-/* The status pill takes the tone of the connection. */
-.fm-header__session-indicator:has(.fm-header__session-dot[data-status="connected"]) {
-  border-color: color-mix(in srgb, var(--fm-success) 34%, transparent);
-  background: color-mix(in srgb, var(--fm-success) 12%, transparent);
-}
-
-.fm-header__session-indicator:has(.fm-header__session-dot[data-status="connected"]) .fm-header__session-label {
-  color: var(--fm-success-text);
-}
-
-.fm-header__session-indicator:has(.fm-header__session-dot[data-status="error"]) {
-  border-color: color-mix(in srgb, var(--fm-danger) 40%, transparent);
-  background: color-mix(in srgb, var(--fm-danger) 10%, transparent);
-}
-
-.fm-header__session-indicator:has(.fm-header__session-dot[data-status="error"]) .fm-header__session-label {
-  color: var(--fm-danger-text);
-}
-
-.fm-header__session-dot {
-  width: 7px;
-  height: 7px;
 }
 
 

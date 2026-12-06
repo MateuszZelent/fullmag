@@ -624,15 +624,15 @@ describe("control-room design styles", () => {
     );
   });
 
-  it("spaces status bar dot and adjacent engine/method pills", () => {
+  it("spaces status bar dot, execution chip, discreet connection control, and details trigger", () => {
     const slotsCss = readAppFile("src/design/styles/status-bar.css");
 
     expect(slotsCss).toMatch(
       /\.fm-status-bar__dot\s*\{[^}]*margin-inline-end:\s*var\(--fm-space-1\);/,
     );
-    expect(slotsCss).toContain(".fm-status-bar__engine + .fm-status-bar__engine");
+    expect(slotsCss).toContain(".fm-status-bar__engine + .fm-status-bar__connection");
     expect(slotsCss).toContain(
-      ".fm-status-bar__compute-cta + .fm-status-bar__engine",
+      ".fm-status-bar__connection + .fm-status-bar__details-trigger",
     );
   });
 

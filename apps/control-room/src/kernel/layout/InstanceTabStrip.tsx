@@ -6,6 +6,7 @@ import { Button } from "@/shared/ui/Button";
 import { Tabs, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 
 import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
+import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
 import { useSessionCollection } from "../resources/useSessionCollection";
 import {
   analyzeSessionTabs,
@@ -81,6 +82,8 @@ function closeAnalyzeTab(tabId: string, element: HTMLElement): void {
  */
 export function InstanceTabStrip() {
   const sessions = useSessionCollection();
+  const project = useProjectDocumentSnapshot();
+  const projectDirty = project.state === "ready" && project.resource.dirty;
   const tabs = useInstanceTabs();
   const analyzeTabs = useAnalyzeSessionTabs();
   const homeOpen = useHomeViewOpen();
@@ -145,7 +148,7 @@ export function InstanceTabStrip() {
             <TabsTrigger
               className="fm-instance-tabs__tab"
               data-tab-kind="session"
-              title={`${current.name} — ${current.status}`}
+              title={`${current.name} — ${current.status}${projectDirty ? " · unsaved project changes" : ""}`}
               value={SESSION_TAB}
             >
               <span
@@ -156,6 +159,13 @@ export function InstanceTabStrip() {
               <span className="fm-instance-tabs__name">
                 {current.name || "Untitled simulation"}
               </span>
+              {projectDirty ? (
+                <span
+                  aria-label="Unsaved changes"
+                  className="fm-instance-tabs__dirty"
+                  title="Unsaved project changes"
+                />
+              ) : null}
             </TabsTrigger>
           ) : null}
           {analyzeTabs.tabs.map((tab) => (

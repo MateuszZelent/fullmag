@@ -11,6 +11,10 @@ const PROJECT_WORKSPACE_COMMAND_IDS = new Set([
   "workspace.return-to-workspace",
   "workspace.new-problem",
   "workspace.theme-toggle",
+  "view.theme", // Menu container for Color Theme options.
+  "theme.light",
+  "theme.system",
+  "theme.dark",
   "workspace.fullscreen-toggle",
   "workspace.command-palette",
   "panels:explorer:toggle",
