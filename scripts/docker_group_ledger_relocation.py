@@ -345,15 +345,22 @@ def admit_migrated_ledger(control, operation, daemon_id_sha256, *, fresh_generat
             "Previous group development attempt is not pinned")
     predecessor = control.read("development/attempts/" + attempt + "/group-ledger.json", optional=True)
     if predecessor is None:
-        if (getattr(control, "namespace", "") != ""
-                and control.read("development/verified.json", optional=True) is None
-                and previous.get("state") == "failed-confirmed"
-                and previous.get("private_group_storage") == "group-volume-v1"
-                and previous.get("group_ledger_relocation") is None
-                and previous.get("backend_container") is None
-                and previous.get("frontend_container") is None
-                and control.read("group-ledger-relocation/current.json", optional=True) is None):
-            return
+        pre_ledger_failed = (
+            fresh_generation is None
+            and control.read("development/verified.json", optional=True) is None
+            and previous.get("state") == "failed-confirmed"
+            and previous.get("private_group_storage") == "group-volume-v1"
+            and previous.get("group_ledger_relocation") is None
+            and previous.get("backend_container") is None
+            and previous.get("frontend_container") is None
+            and control.read("group-ledger-relocation/current.json", optional=True) is None
+            and control.read("group-ledger-generation.json", optional=True) is None
+        )
+        if pre_ledger_failed:
+            if getattr(control, "namespace", "") != "":
+                return
+            if _verify_uninitialized_root_private_history(control, operation, previous):
+                return
         require(previous.get("ledger_profile") != "group-ledger-v1", "Previous group ledger record is missing")
         return
     require(isinstance(predecessor, dict) and predecessor.get("schema") == "fullmag.docker-group-ledger.v1"
@@ -499,6 +506,94 @@ else:
    finally:os.close(fd)
  print('{"state":"'+('claimed' if mode=='commit' else 'empty')+'"}')
 """
+
+
+_UNINITIALIZED_ROOT_RETRY_SCRIPT = r"""
+import json,os,re,stat,sys
+from pathlib import Path
+p=json.loads(sys.stdin.buffer.read(16385));assert len(json.dumps(p))<16384
+root=Path('/control')
+assert not root.is_symlink() and stat.S_ISDIR(root.lstat().st_mode),'Control root invalid'
+for rel in ('development/verified.json','group-ledger-relocation','group-ledger-generation.json','group-ledger-first-admission'):
+ assert not os.path.lexists(root/rel),f'Initialized artifact present: {rel}'
+priv=root/'private'
+if os.path.lexists(priv):
+ assert not priv.is_symlink() and stat.S_ISDIR(priv.lstat().st_mode),'Private dir invalid'
+ role=priv/'ledger'
+ if os.path.lexists(role):
+  assert not role.is_symlink() and stat.S_ISDIR(role.lstat().st_mode),'Private ledger role invalid'
+  children=list(os.scandir(role))
+  if children:
+   assert len(children)==1 and children[0].name=='ledger','Unexpected private ledger entry'
+   c=children[0]
+   assert not c.is_symlink() and c.is_dir(follow_symlinks=False),'Private ledger leaf invalid'
+   with os.scandir(c.path) as it:assert next(it,None) is None,'Private ledger leaf not empty'
+dev=root/'development'
+attempts=dev/'attempts'
+assert not dev.is_symlink() and stat.S_ISDIR(dev.lstat().st_mode),'Development dir invalid'
+assert not attempts.is_symlink() and stat.S_ISDIR(attempts.lstat().st_mode),'Attempts dir invalid'
+pat=re.compile(r'^[0-9a-f]{32}$')
+seen_prior=0;seen_previous=False
+with os.scandir(attempts) as it:
+ for entry in it:
+  assert pat.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir(follow_symlinks=False),f'Invalid attempt dir: {entry.name}'
+  ep=Path(entry.path)
+  for forbidden in ('group-ledger.json','host-ledger.json','compose.json'):
+   assert not os.path.lexists(ep/forbidden),f'Prior ledger/compose marker present in {entry.name}: {forbidden}'
+  if entry.name==p['current_attempt']:continue
+  term=ep/'terminal.json'
+  assert not term.is_symlink(),'Terminal symlink refused'
+  st=term.lstat()
+  assert stat.S_ISREG(st.st_mode) and 0<st.st_size<=262144,f'Invalid terminal in {entry.name}'
+  with open(term,'rb') as fh:doc=json.loads(fh.read(262145))
+  assert isinstance(doc,dict)
+  assert doc.get('schema')=='fullmag.docker-build-operation.v1'
+  assert doc.get('phase')=='development'
+  assert doc.get('state')=='failed-confirmed'
+  assert doc.get('attempt')==entry.name
+  assert doc.get('compose_project')==p['compose_project']
+  assert doc.get('control_volume')==p['control_volume']
+  assert isinstance(doc.get('inputs'),dict) and doc['inputs'].get('source_root')==p['source_root']
+  assert doc.get('private_group_storage')=='group-volume-v1'
+  assert doc.get('group_ledger_relocation') is None
+  assert doc.get('backend_container') is None
+  assert doc.get('frontend_container') is None
+  seen_prior+=1
+  if entry.name==p['previous_attempt']:seen_previous=True
+assert seen_prior>=1 and seen_previous,'Missing matching prior attempt'
+print(json.dumps({'state':'uninitialized-root-retry','prior_attempts':seen_prior},separators=(',',':')))
+"""
+
+
+def _verify_uninitialized_root_private_history(control, operation, previous):
+    from docker_dev_host import docker_argv
+    helper = _fresh_operation(control, operation)
+    payload = canonical({
+        "current_attempt": operation["receipt"]["attempt"],
+        "previous_attempt": previous["attempt"],
+        "compose_project": control.project,
+        "control_volume": control.volume,
+        "source_root": control.identity["source_root"],
+    })
+    result = bounded_capture(
+        docker_argv("exec", "--user", "65532:65532", "-i", helper,
+                    "python3", "-B", "-c", _UNINITIALIZED_ROOT_RETRY_SCRIPT),
+        data=payload, timeout=90, maximum=16384)
+    if result.returncode != 0 or result.stderr.strip():
+        detail = (result.stderr if result.stderr.strip() else result.stdout).decode("utf-8", "replace")[-2048:].strip()
+        raise BuildControlError(
+            "Previous group ledger record is missing" + (f" ({detail})" if detail else ""))
+    try:
+        value = json.loads(result.stdout)
+    except Exception as error:
+        raise BuildControlError("Previous group ledger record is missing (invalid retry probe output)") from error
+    require(
+        isinstance(value, dict) and value.get("state") == "uninitialized-root-retry"
+        and type(value.get("prior_attempts")) is int and value["prior_attempts"] >= 1,
+        "Previous group ledger record is missing (unexpected retry probe output)")
+    require(_fresh_operation(control, operation) == helper,
+            "Previous group ledger record is missing (operation lease or consumers changed)")
+    return True
 
 
 def _fresh_operation(control, operation):

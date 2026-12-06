@@ -837,5 +837,161 @@ class InitializedLedgerReadmissionTests(unittest.TestCase):
                     with self.assertRaises(BuildControlError):
                         relocation.revalidate_initialized_ledger_readmission(self.control, self.operation)
 
+
+class UninitializedRootPrivateRetryTests(unittest.TestCase):
+    """Run the pre-ledger retry probe on real files; fake only Docker transport."""
+
+    def setUp(self):
+        self.fixture()
+
+    def fixture(self):
+        import tempfile
+        from bootstrap_docker_toolchain import control_volume_name
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "control"
+        self.role = self.root / "private/ledger"
+        self.role.mkdir(parents=True)
+        self.attempts = self.root / "development/attempts"
+        self.attempts.mkdir(parents=True)
+        self.project = "fullmag-master"
+        self.volume = control_volume_name(self.project)
+        self.source = str(Path(__file__).resolve().parents[1])
+        self.daemon = "d" * 64
+        self.prev_1 = "1" * 32
+        self.prev_2 = "2" * 32
+        self.curr = "3" * 32
+        for attempt in (self.prev_1, self.prev_2, self.curr):
+            (self.attempts / attempt).mkdir()
+        self.prev_terminal_1 = self._terminal(self.prev_1)
+        self.prev_terminal_2 = self._terminal(self.prev_2)
+        (self.attempts / self.prev_1 / "terminal.json").write_bytes(
+            relocation.canonical(self.prev_terminal_1))
+        (self.attempts / self.prev_2 / "terminal.json").write_bytes(
+            relocation.canonical(self.prev_terminal_2))
+        self.operation = {
+            "root": "development/attempts/" + self.curr,
+            "receipt": {
+                "phase": "development",
+                "attempt": self.curr,
+                "compose_project": self.project,
+                "control_volume": self.volume,
+                "private_group_storage": "group-volume-v1",
+                "inputs": {"source_root": self.source},
+            },
+        }
+        self.records = {
+            "development/current.json": copy.deepcopy(self.prev_terminal_2),
+            "development/verified.json": None,
+            "group-ledger-relocation/current.json": None,
+            "group-ledger-generation.json": None,
+        }
+        self.control = SimpleNamespace(
+            project=self.project,
+            volume=self.volume,
+            namespace="",
+            identity={"source_root": self.source},
+            subpath=lambda p: p,
+            _active_operation=self.operation,
+            _assert_live_operation_helper=lambda operation: "helper",
+            _inspect_operation_helper=lambda operation, expected_id: expected_id,
+            read=lambda name, optional=False: copy.deepcopy(self.records.get(name)),
+        )
+
+    def _terminal(self, attempt):
+        return {
+            "schema": "fullmag.docker-build-operation.v1",
+            "phase": "development",
+            "state": "failed-confirmed",
+            "attempt": attempt,
+            "compose_project": self.project,
+            "control_volume": self.volume,
+            "private_group_storage": "group-volume-v1",
+            "ledger_profile": "group-ledger-v1",
+            "group_ledger_relocation": None,
+            "backend_container": None,
+            "frontend_container": None,
+            "inputs": {"source_root": self.source},
+        }
+
+    def transport(self, argv, *, data, **kwargs):
+        import io
+        import traceback
+        from subprocess import CompletedProcess
+        self.assertIn("exec", argv)
+        self.assertIn("helper", argv)
+        code = argv[-1].replace("Path('/control')", "Path(" + repr(str(self.root)) + ")")
+        output = io.StringIO()
+        try:
+            with patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(data))), patch("sys.stdout", output):
+                exec(compile(code, "<uninitialized-root-retry>", "exec"), {})
+        except Exception:
+            return CompletedProcess(argv, 1, output.getvalue().encode(), traceback.format_exc().encode())
+        return CompletedProcess(argv, 0, output.getvalue().encode(), b"")
+
+    def admit(self):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            stack.enter_context(patch("docker_volume_unclaimed_cancellation._project_container_ids", return_value={"helper"}))
+            stack.enter_context(patch("docker_volume_unclaimed_cancellation._volume_consumer_ids", return_value={"helper"}))
+            stack.enter_context(patch.object(relocation, "bounded_capture", side_effect=self.transport))
+            return relocation.admit_migrated_ledger(self.control, self.operation, self.daemon)
+
+    def test_allows_single_and_multiple_prior_pre_ledger_failures(self):
+        self.admit()
+        (self.role / "ledger").mkdir()
+        self.admit()
+        for child in (self.attempts / self.prev_1).iterdir():
+            child.unlink()
+        (self.attempts / self.prev_1).rmdir()
+        self.admit()
+
+    def test_refuses_hidden_prior_ledger_or_container_artifacts(self):
+        for artifact in ("group-ledger.json", "host-ledger.json", "compose.json"):
+            self.fixture()
+            (self.attempts / self.prev_1 / artifact).write_text("{}")
+            with self.subTest(artifact=artifact), self.assertRaisesRegex(
+                BuildControlError, "Previous group ledger record is missing"
+            ):
+                self.admit()
+        self.fixture()
+        hidden_container = self._terminal(self.prev_1)
+        hidden_container["backend_container"] = "b" * 64
+        (self.attempts / self.prev_1 / "terminal.json").write_bytes(
+            relocation.canonical(hidden_container))
+        with self.assertRaisesRegex(BuildControlError, "Previous group ledger record is missing"):
+            self.admit()
+        self.fixture()
+        non_private = self._terminal(self.prev_1)
+        non_private.pop("private_group_storage")
+        (self.attempts / self.prev_1 / "terminal.json").write_bytes(
+            relocation.canonical(non_private))
+        with self.assertRaisesRegex(BuildControlError, "Previous group ledger record is missing"):
+            self.admit()
+
+    def test_refuses_non_empty_or_unexpected_private_ledger_leaf(self):
+        (self.role / "ledger").mkdir()
+        (self.role / "ledger/HOST_RESOURCE_LEDGER.json").write_text("{}")
+        with self.assertRaisesRegex(BuildControlError, "Previous group ledger record is missing"):
+            self.admit()
+        self.fixture()
+        (self.role / "unexpected").mkdir()
+        with self.assertRaisesRegex(BuildControlError, "Previous group ledger record is missing"):
+            self.admit()
+        self.fixture()
+        (self.role / "alias").symlink_to(self.attempts)
+        with self.assertRaisesRegex(BuildControlError, "Previous group ledger record is missing"):
+            self.admit()
+
+    def test_refuses_on_disk_verified_or_relocation_artifacts(self):
+        (self.root / "development/verified.json").write_text("{}")
+        with self.assertRaisesRegex(BuildControlError, "Previous group ledger record is missing"):
+            self.admit()
+        self.fixture()
+        (self.root / "group-ledger-relocation").mkdir()
+        with self.assertRaisesRegex(BuildControlError, "Previous group ledger record is missing"):
+            self.admit()
+
+
 if __name__ == "__main__":
     unittest.main()
