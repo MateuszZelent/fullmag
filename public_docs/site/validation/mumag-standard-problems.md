@@ -245,7 +245,7 @@ antidot lattice:
     with external comparison target $\varepsilon_{\max} = 0.005$).
 - **Gate status (`proposed_not_executed` / `NOT VERIFIED`):** Authoring, `ProblemIR` lowering,
   Bloch phase convention ($\exp(-i\mathbf{k}\cdot\Delta\mathbf{r})$), mesh-contract, and parameter
-  consistency tests pass in
+  consistency tests pass (**14/14 PASS**, updated 2026-12-06 for `runtime_selection.parallel_execution`) in
   [`test_contract.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/tests/standard_problems/mumag/comsol_nonzero_k_dispersion/test_contract.py),
   while full managed runtime execution and external COMSOL 8-band frequency validation remain open.
 
