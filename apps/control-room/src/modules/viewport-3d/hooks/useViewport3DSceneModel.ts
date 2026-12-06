@@ -290,6 +290,7 @@ import {
   type Viewport3DResourceCounts,
   type Viewport3DResourceTracker,
 } from "../viewport3dDiagnostics";
+import { isTargetAffectedByViewport3DTrim } from "../viewport3dTrimModel";
 import {
   getViewport3DBuildDiagnosticsSnapshotVersion,
   getViewport3DBuildFallbackDiagnosticsSnapshot,
@@ -4910,6 +4911,27 @@ export function useViewport3DSceneModel({
     : [], [fdmDomain, fdmLaneActive, scene.data?.objects]);
   const fdmTargetSettingsById = useMemo(() => {
     const settingsById = new Map<string, VisualizationTargetSettings>();
+    const fdmSampled = Boolean(
+      fdmDomain && fdmDomain.displayCellCount < fdmDomain.totalCells,
+    );
+    const promoteInteriorFdmScope = (
+      objectId: string | null,
+      settings: VisualizationTargetSettings,
+    ): VisualizationTargetSettings => {
+      if (settings.geometryScope !== "surface") return settings;
+      const target = isTargetAffectedByViewport3DTrim({
+        objectId,
+        peel: commandState.widgets.dynamicCameraPeel,
+        selectedObjectId,
+        trim: commandState.widgets.trim,
+      });
+      const needsInteriorVoxels =
+        target.peelActive ||
+        (target.trimActive && (!commandState.widgets.trim.showCap || fdmSampled));
+      return needsInteriorVoxels
+        ? { ...settings, geometryScope: "full" as const }
+        : settings;
+    };
     for (const { objectId, target } of fdmConductorTargets) {
       const resolved = resolveViewport3DFdmTargetVisualization({
         objectContext: getObjectContext(objectId),
@@ -4918,28 +4940,24 @@ export function useViewport3DSceneModel({
         target,
         visualizationState: renderingState,
       }).effectiveSettings;
-      settingsById.set(target.id, resolveFdmViewportVisualizationSettings(resolved, true));
+      const settings = resolveFdmViewportVisualizationSettings(resolved, true);
+      settingsById.set(target.id, promoteInteriorFdmScope(objectId, settings));
     }
     if (!fdmMembershipCurrent || fdmTargetDefinitionsResult.status !== "ready") {
       return settingsById;
     }
     for (const definition of fdmTargetDefinitionsResult.definitions) {
       if (definition.target.kind !== "object") continue;
+      const ownerObjectId = definition.ownerTarget.id.slice("object:".length);
       const resolved = resolveViewport3DFdmTargetVisualization({
-        objectContext: getObjectContext(definition.ownerTarget.id.slice("object:".length)),
+        objectContext: getObjectContext(ownerObjectId),
         inheritedSettings: globalObjectBaseSettings,
         snapshot: objectVisualizationSnapshot,
         target: definition.target,
         visualizationState: renderingState,
       }).effectiveSettings;
       const settings = resolveFdmViewportVisualizationSettings(resolved, true);
-      const trimActiveForFdm =
-        commandState.widgets.trim.mode !== "off" ||
-        commandState.widgets.dynamicCameraPeel.enabled;
-      const effectiveSettings =
-        trimActiveForFdm && settings.geometryScope === "surface"
-          ? { ...settings, geometryScope: "full" as const }
-          : settings;
+      const effectiveSettings = promoteInteriorFdmScope(ownerObjectId, settings);
       const objectMatches = preparedObjectId &&
         definition.target.id === visualizationTargetIdForSceneObject(preparedObjectId);
       settingsById.set(definition.target.id,
@@ -4949,21 +4967,16 @@ export function useViewport3DSceneModel({
       if (definition.target.kind !== "region") continue;
       const inheritedSettings = settingsById.get(definition.ownerTarget.id);
       if (!inheritedSettings) continue;
+      const ownerObjectId = definition.ownerTarget.id.slice("object:".length);
       const resolved = resolveViewport3DFdmTargetVisualization({
-        objectContext: getObjectContext(definition.ownerTarget.id.slice("object:".length)),
+        objectContext: getObjectContext(ownerObjectId),
         inheritedSettings,
         snapshot: objectVisualizationSnapshot,
         target: definition.target,
         visualizationState: renderingState,
       }).effectiveSettings;
       const settings = resolveFdmViewportVisualizationSettings(resolved, true);
-      const trimActiveForFdm =
-        commandState.widgets.trim.mode !== "off" ||
-        commandState.widgets.dynamicCameraPeel.enabled;
-      const effectiveSettings =
-        trimActiveForFdm && settings.geometryScope === "surface"
-          ? { ...settings, geometryScope: "full" as const }
-          : settings;
+      const effectiveSettings = promoteInteriorFdmScope(ownerObjectId, settings);
       const regionMatches = preparedObjectId && preparedRegionId &&
         definition.target.id === visualizationTargetIdForSceneObject(preparedObjectId, preparedRegionId);
       settingsById.set(definition.target.id,
@@ -4971,8 +4984,9 @@ export function useViewport3DSceneModel({
     }
     return settingsById;
   }, [
-    commandState.widgets.dynamicCameraPeel.enabled,
-    commandState.widgets.trim.mode,
+    commandState.widgets.dynamicCameraPeel,
+    commandState.widgets.trim,
+    fdmDomain,
     preparedObjectId,
     preparedRegionId,
     fdmConductorTargets,
@@ -4982,6 +4996,7 @@ export function useViewport3DSceneModel({
     getObjectContext,
     objectVisualizationSnapshot,
     renderingState,
+    selectedObjectId,
   ]);
   const fdmTargetSettings = useMemo(
     () => [...fdmTargetSettingsById.values()],
