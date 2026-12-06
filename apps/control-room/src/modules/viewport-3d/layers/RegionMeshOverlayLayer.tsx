@@ -8,7 +8,7 @@ import {
   useRef,
   useSyncExternalStore,
 } from "react";
-import { BufferAttribute, BufferGeometry } from "three";
+import { BufferAttribute, BufferGeometry, type Material } from "three";
 
 import { createViewport3DGpuUploadManager } from "../build-engine/gpu/viewport3dGpuUploadManager";
 import type {
@@ -18,6 +18,9 @@ import type {
 import type { Viewport3DResourceTracker } from "../viewport3dDiagnostics";
 import type { Viewport3DDirtyReason } from "../viewport3dTypes";
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
+import { useViewport3DTrimAndPeelState } from "../viewport3dStore";
+import { isTargetAffectedByViewport3DTrim } from "../viewport3dTrimModel";
+import { applyViewport3DTrimShaderPatch } from "../viewport3dTrimShader";
 import { type RegionMeshOverlayModel } from "./regionOverlayModel";
 import { materialPolicyProps, RENDER_POLICIES } from "./viewport3DRenderPolicy";
 import type { RegionOverlaySelection } from "./RegionOverlayLayer";
@@ -25,6 +28,7 @@ import type { RegionOverlaySelection } from "./RegionOverlayLayer";
 export interface RegionMeshOverlayLayerProps {
   models: readonly RegionMeshOverlayModel[];
   onSelectRegion?: (selection: RegionOverlaySelection) => void;
+  selectedObjectId?: string | null;
   targetVisualizationRevision?: string | number | null;
   topologyRevision?: string | number | null;
   tracker: Viewport3DResourceTracker;
@@ -68,6 +72,7 @@ function resolveCssColorToken(color: string): string {
 export function RegionMeshOverlayLayer({
   models,
   onSelectRegion,
+  selectedObjectId = null,
   targetVisualizationRevision = null,
   topologyRevision = null,
   tracker,
@@ -93,6 +98,7 @@ export function RegionMeshOverlayLayer({
           key={regionMeshOverlayIdentity(model)}
           model={model}
           onSelectRegion={onSelectRegion}
+          selectedObjectId={selectedObjectId}
           targetVisualizationRevision={targetVisualizationRevision}
           topologyRevision={topologyRevision}
           tracker={tracker}
@@ -106,6 +112,7 @@ export function RegionMeshOverlayLayer({
 function RegionMeshOverlayShape({
   model,
   onSelectRegion,
+  selectedObjectId = null,
   targetVisualizationRevision,
   topologyRevision,
   tracker,
@@ -113,12 +120,34 @@ function RegionMeshOverlayShape({
 }: {
   model: RegionMeshOverlayModel;
   onSelectRegion?: (selection: RegionOverlaySelection) => void;
+  selectedObjectId?: string | null;
   targetVisualizationRevision?: string | number | null;
   topologyRevision?: string | number | null;
   tracker: Viewport3DResourceTracker;
   uploadManager: Viewport3DGpuUploadManager;
 }) {
   const invalidate = useBatchedInvalidate();
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
+  const targetTrim = useMemo(
+    () =>
+      isTargetAffectedByViewport3DTrim({
+        objectId: model.objectId,
+        peel,
+        selectedObjectId,
+        trim,
+      }),
+    [model.objectId, peel, selectedObjectId, trim],
+  );
+  const attachLineMaterial = useCallback(
+    (material: Material | null) => {
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
+    },
+    [targetTrim.peelActive, targetTrim.trimActive],
+  );
   const edgeGeometry = useRegionMeshOverlayGeometryUpload({
     dirtyReason: "region-mesh-overlay",
     enabled: Boolean(
@@ -163,6 +192,7 @@ function RegionMeshOverlayShape({
           <lineBasicMaterial
             color={wireframeColor}
             opacity={model.style.wireframeOpacity}
+            ref={attachLineMaterial}
             {...materialPolicyProps("featureEdges")}
           />
         </lineSegments>

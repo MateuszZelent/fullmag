@@ -76,6 +76,7 @@ export function syncViewport3DSharedTrimUniforms({
   bounds,
   cameraForward,
   cameraPosition,
+  orthographicViewSpan = null,
   peel,
   peelBounds,
   rimColor,
@@ -85,6 +86,7 @@ export function syncViewport3DSharedTrimUniforms({
   readonly bounds: Viewport3DBounds | null;
   readonly cameraForward: readonly [number, number, number];
   readonly cameraPosition: readonly [number, number, number];
+  readonly orthographicViewSpan?: number | null;
   readonly peel: Viewport3DDynamicCameraPeelState;
   readonly peelBounds?: Viewport3DBounds | null;
   readonly rimColor?: ColorRepresentation;
@@ -167,6 +169,7 @@ export function syncViewport3DSharedTrimUniforms({
     bounds: effectivePeelBounds,
     cameraForward,
     cameraPosition,
+    orthographicViewSpan,
     peel,
   });
   const peelEnabledNum = peel.enabled && effectivePeelBounds ? 1 : 0;

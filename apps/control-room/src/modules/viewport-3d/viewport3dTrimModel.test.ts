@@ -8,6 +8,7 @@ import {
   normalizeViewport3DDynamicCameraPeelState,
   normalizeViewport3DTrimState,
   resolveViewport3DDynamicPeelRange,
+  resolveViewport3DTrimAxisAlignedPlanarSlice,
   resolveViewport3DTrimBounds,
   resolveViewport3DTrimPlane,
 } from "./viewport3dTrimModel";
@@ -188,5 +189,139 @@ describe("viewport3dTrimModel", () => {
     expect(untitled.point[1]).toBeCloseTo(-50e-9, 12);
     expect(Math.abs(slightlyTilted.point[1] - untitled.point[1])).toBeLessThan(2e-9);
     expect(slightlyTilted.sweepAxis[1]).toBeGreaterThan(0.99);
+  });
+
+  it("preserves exact nanometer thickness on ultra-thin 1000x1000x4nm bilayers without Z-extent inflation", () => {
+    const thinBilayerBounds = {
+      center: [0, 0, 2e-9] as [number, number, number],
+      radius: Math.hypot(500e-9, 500e-9, 2e-9),
+      size: [1000e-9, 1000e-9, 4e-9] as [number, number, number],
+    };
+    const bottomPlane = resolveViewport3DTrimPlane(
+      normalizeViewport3DTrimState({ mode: "plane", axis: "z", position: 0 }),
+      thinBilayerBounds,
+    );
+    const midPlane = resolveViewport3DTrimPlane(
+      normalizeViewport3DTrimState({ mode: "plane", axis: "z", position: 0.5 }),
+      thinBilayerBounds,
+    );
+    const topPlane = resolveViewport3DTrimPlane(
+      normalizeViewport3DTrimState({ mode: "plane", axis: "z", position: 1 }),
+      thinBilayerBounds,
+    );
+    expect(bottomPlane.point[2]).toBeCloseTo(0, 15);
+    expect(midPlane.point[2]).toBeCloseTo(2e-9, 15);
+    expect(topPlane.point[2]).toBeCloseTo(4e-9, 15);
+  });
+
+  it("drives Dynamic Camera Peel via orthographicViewSpan in orthographic/2D projection and stays scale-invariant", () => {
+    const peel = normalizeViewport3DDynamicCameraPeelState({
+      enabled: true,
+      mode: "depth-plane",
+      depthFraction: 0.6,
+      softnessFraction: 0.3,
+    });
+    // Wide orthographic view -> no peel yet
+    const zoomedOut = resolveViewport3DDynamicPeelRange({
+      bounds: sphereBounds,
+      cameraForward: [0, 0, -1],
+      cameraPosition: [0, 0, 500e-9],
+      orthographicViewSpan: 600e-9,
+      peel,
+    });
+    expect(zoomedOut.active).toBe(false);
+
+    // Zoomed-in orthographic view (same fixed camera position, smaller view span) -> active peel
+    const zoomedIn = resolveViewport3DDynamicPeelRange({
+      bounds: sphereBounds,
+      cameraForward: [0, 0, -1],
+      cameraPosition: [0, 0, 500e-9],
+      orthographicViewSpan: 120e-9,
+      peel,
+    });
+    expect(zoomedIn.active).toBe(true);
+    expect(zoomedIn.far).toBeGreaterThan(zoomedIn.near);
+
+    // Zooming even closer peels deeper along view direction
+    const zoomedCloser = resolveViewport3DDynamicPeelRange({
+      bounds: sphereBounds,
+      cameraForward: [0, 0, -1],
+      cameraPosition: [0, 0, 500e-9],
+      orthographicViewSpan: 60e-9,
+      peel,
+    });
+    expect(zoomedCloser.active).toBe(true);
+    expect(zoomedCloser.near).toBeGreaterThan(zoomedIn.near);
+
+    // Scale invariance in orthographic mode (1e6 scale factor)
+    const scaled = resolveViewport3DDynamicPeelRange({
+      bounds: {
+        center: [0, 0, 0],
+        radius: sphereBounds.radius * 1e6,
+        size: [200e-3, 200e-3, 200e-3],
+      },
+      cameraForward: [0, 0, -1],
+      cameraPosition: [0, 0, 500e-3],
+      orthographicViewSpan: 120e-3,
+      peel,
+    });
+    expect(scaled.active).toBe(true);
+    expect(scaled.near / zoomedIn.near).toBeCloseTo(1e6, 2);
+    expect(scaled.far / zoomedIn.far).toBeCloseTo(1e6, 2);
+  });
+
+  it("normalizes _geom suffix aliases for selected-object trim scope and maps axis-aligned planes to 2D View slices", () => {
+    const selectedTrim = normalizeViewport3DTrimState({
+      mode: "plane",
+      scope: "selected",
+    });
+    const peelOff = normalizeViewport3DDynamicCameraPeelState({ enabled: false });
+    expect(
+      isTargetAffectedByViewport3DTrim({
+        objectId: "sphere_geom",
+        peel: peelOff,
+        selectedObjectId: "sphere",
+        trim: selectedTrim,
+      }).trimActive,
+    ).toBe(true);
+    expect(
+      isTargetAffectedByViewport3DTrim({
+        objectId: "sphere",
+        peel: peelOff,
+        selectedObjectId: "sphere_geom",
+        trim: selectedTrim,
+      }).trimActive,
+    ).toBe(true);
+
+    expect(
+      resolveViewport3DTrimAxisAlignedPlanarSlice(
+        normalizeViewport3DTrimState({ mode: "plane", axis: "x", position: 0.3 }),
+      ),
+    ).toEqual({ plane: "yz", positionFraction: 0.3 });
+    expect(
+      resolveViewport3DTrimAxisAlignedPlanarSlice(
+        normalizeViewport3DTrimState({ mode: "plane", axis: "y", position: 0.6 }),
+      ),
+    ).toEqual({ plane: "xz", positionFraction: 0.6 });
+    expect(
+      resolveViewport3DTrimAxisAlignedPlanarSlice(
+        normalizeViewport3DTrimState({ mode: "plane", axis: "z", position: 0.75 }),
+      ),
+    ).toEqual({ plane: "xy", positionFraction: 0.75 });
+    // Tilted plane or octant/box mode returns null
+    expect(
+      resolveViewport3DTrimAxisAlignedPlanarSlice(
+        normalizeViewport3DTrimState({
+          mode: "plane",
+          axis: "x",
+          azimuthDeg: 25,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      resolveViewport3DTrimAxisAlignedPlanarSlice(
+        applyViewport3DTrimPreset(DEFAULT_VIEWPORT_3D_TRIM_STATE, "octant"),
+      ),
+    ).toBeNull();
   });
 });

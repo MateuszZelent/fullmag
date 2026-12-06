@@ -357,9 +357,13 @@ function boundsExtents(bounds: Viewport3DBounds): {
   max: [number, number, number];
   size: [number, number, number];
 } {
-  const sx = Math.max(bounds.size[0], bounds.radius * 0.02, 1e-12);
-  const sy = Math.max(bounds.size[1], bounds.radius * 0.02, 1e-12);
-  const sz = Math.max(bounds.size[2], bounds.radius * 0.02, 1e-12);
+  // Preserve real physical thickness on high-aspect-ratio thin films / 2D sheets
+  // (e.g. 1000 x 1000 x 4 nm bilayers) instead of inflating Z to 2% of radius.
+  // Only degenerate zero-thickness 2D sheets fall back to a tiny epsilon.
+  const minAxisSpan = Math.max(bounds.radius * 1e-4, 1e-12);
+  const sx = bounds.size[0] > 1e-15 ? bounds.size[0] : minAxisSpan;
+  const sy = bounds.size[1] > 1e-15 ? bounds.size[1] : minAxisSpan;
+  const sz = bounds.size[2] > 1e-15 ? bounds.size[2] : minAxisSpan;
   const [cx, cy, cz] = bounds.center;
   return {
     min: [cx - sx / 2, cy - sy / 2, cz - sz / 2],
@@ -542,23 +546,29 @@ export function resolveViewport3DTrimCornerWorld(
 
 /**
  * Resolves the world-space near/far distance band for Dynamic Camera Proximity Peel.
- * Scale-invariant across nanometres and metres.
+ * Scale-invariant across nanometres and metres, supporting both Perspective
+ * approach distance and Orthographic zoom-span approach, as well as thin-film
+ * depth adaptation along the camera viewing axis.
  */
 export function resolveViewport3DDynamicPeelRange({
   bounds,
   cameraForward,
   cameraPosition,
+  orthographicViewSpan = null,
   peel,
 }: {
   readonly bounds: Viewport3DBounds | null;
   readonly cameraForward: readonly [number, number, number];
   readonly cameraPosition: readonly [number, number, number];
+  /** World-space visible vertical span `(top - bottom) / zoom` when camera is orthographic. */
+  readonly orthographicViewSpan?: number | null;
   readonly peel: Viewport3DDynamicCameraPeelState;
 }): ResolvedViewport3DDynamicPeelRange {
   if (!peel.enabled || !bounds) {
     return { active: false, near: 0, far: 1 };
   }
   const radius = Math.max(bounds.radius, 1e-12);
+  const { size } = boundsExtents(bounds);
   const fwdLen = Math.hypot(cameraForward[0], cameraForward[1], cameraForward[2]);
   const fx = fwdLen > 1e-24 ? cameraForward[0] / fwdLen : 0;
   const fy = fwdLen > 1e-24 ? cameraForward[1] / fwdLen : 0;
@@ -572,18 +582,69 @@ export function resolveViewport3DDynamicPeelRange({
       ? dx * fx + dy * fy + dz * fz
       : Math.hypot(dx, dy, dz);
 
-  // Reach sits in front of the camera proportional to target radius:
+  // Projected half-extent along camera forward lets thin-film bilayers peel
+  // layer-by-layer from top to bottom instead of fading uniformly in one huge band.
+  const rawProjectedHalfDepth =
+    0.5 * (Math.abs(fx) * size[0] + Math.abs(fy) * size[1] + Math.abs(fz) * size[2]);
+  const projectedHalfDepth =
+    peel.mode === "depth-plane"
+      ? Math.max(Math.min(rawProjectedHalfDepth, radius), Math.max(radius * 1e-4, 1e-12))
+      : radius;
+  const effectiveFadeScale = Math.min(
+    radius,
+    Math.max(projectedHalfDepth * 2, radius * 0.002),
+  );
+  const fadeWidth = Math.max(
+    effectiveFadeScale * 0.04,
+    effectiveFadeScale * peel.softnessFraction * 0.9,
+  );
+  const frontDist = centerDist - projectedHalfDepth;
+
+  // Orthographic cameras zoom by changing `camera.zoom` (shrinking visible world
+  // span) rather than moving `camera.position`. Map visible span ratio smoothly
+  // into a front-to-back peel progression through the object.
+  if (
+    typeof orthographicViewSpan === "number" &&
+    Number.isFinite(orthographicViewSpan) &&
+    orthographicViewSpan > 0
+  ) {
+    const zoomRatio = orthographicViewSpan / (radius * 2);
+    const triggerRatio = 0.65 + peel.depthFraction * 1.05;
+    if (zoomRatio >= triggerRatio) {
+      const near = Math.max(radius * 1e-6, frontDist - fadeWidth - radius * 0.05);
+      return { active: false, near, far: near + fadeWidth };
+    }
+    const progress = clamp(
+      (triggerRatio - zoomRatio) / Math.max(triggerRatio * 0.75, 0.25),
+      0,
+      1.15,
+    );
+    const sweepSpan = 2 * projectedHalfDepth + fadeWidth;
+    const near = Math.max(
+      radius * 1e-6,
+      frontDist - fadeWidth + progress * sweepSpan,
+    );
+    const far = near + fadeWidth;
+    return { active: far > frontDist, near, far };
+  }
+
+  // Perspective camera:
   // - far camera: reach + fadeWidth < front of object -> object untouched
   // - approaching camera: peel shell enters front surface smoothly
   // - high depthFraction: lets user sweep right through at default camera fit
   const reach = radius * (0.4 + peel.depthFraction * 1.8);
-  const fadeWidth = Math.max(radius * 0.04, radius * peel.softnessFraction * 0.9);
   const near = Math.max(radius * 1e-6, reach);
   const far = near + fadeWidth;
-  const frontDist = centerDist - radius;
   const active = far > frontDist;
 
   return { active, near, far };
+}
+
+function canonicalTrimObjectId(id: string | null | undefined): string | null {
+  if (!id) return null;
+  const trimmed = id.trim();
+  if (!trimmed) return null;
+  return trimmed.endsWith("_geom") ? trimmed.slice(0, -5) : trimmed;
 }
 
 export function isTargetAffectedByViewport3DTrim({
@@ -598,20 +659,42 @@ export function isTargetAffectedByViewport3DTrim({
   readonly trim: Viewport3DTrimState;
 }): { trimActive: boolean; peelActive: boolean; cutOpen: boolean } {
   const trimEnabled = trim.mode !== "off";
+  const canonicalSelected = canonicalTrimObjectId(selectedObjectId);
+  const canonicalTarget = canonicalTrimObjectId(objectId);
+  const matchesSelected =
+    !canonicalSelected ||
+    (canonicalTarget !== null && canonicalTarget === canonicalSelected);
   const trimActive =
-    trimEnabled &&
-    (trim.scope === "scene" ||
-      !selectedObjectId ||
-      objectId === selectedObjectId);
+    trimEnabled && (trim.scope === "scene" || matchesSelected);
   const peelActive =
-    peel.enabled &&
-    (peel.scope === "scene" ||
-      !selectedObjectId ||
-      objectId === selectedObjectId);
+    peel.enabled && (peel.scope === "scene" || matchesSelected);
   return {
     trimActive,
     peelActive,
     cutOpen: trimActive || peelActive,
+  };
+}
+
+/**
+ * Maps an axis-aligned 3D trim cut plane to the corresponding 2D Field Map
+ * section plane (`x -> yz`, `y -> xz`, `z -> xy`) and slice fraction.
+ * Returns `null` when trim is not an untitled/axis-aligned plane cut.
+ */
+export function resolveViewport3DTrimAxisAlignedPlanarSlice(
+  trim: Viewport3DTrimState,
+): {
+  readonly plane: "xy" | "xz" | "yz";
+  readonly positionFraction: number;
+} | null {
+  if (trim.mode !== "plane") return null;
+  if (Math.abs(trim.azimuthDeg) > 0.5 || Math.abs(trim.elevationDeg) > 0.5) {
+    return null;
+  }
+  const plane: "xy" | "xz" | "yz" =
+    trim.axis === "x" ? "yz" : trim.axis === "y" ? "xz" : "xy";
+  return {
+    plane,
+    positionFraction: clamp(trim.position, 0, 1),
   };
 }
 
