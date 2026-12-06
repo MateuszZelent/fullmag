@@ -150,13 +150,28 @@ __global__ void multilayer_dmi_field_kernel(
     int has_bulk_dmi,
     Scalar qx_b,
     Scalar qy_b,
-    Scalar qz_b)
+    Scalar qz_b,
+    double ms_scalar,
+    const double *__restrict__ ms_field,
+    double d_interfacial,
+    double d_rotated_interfacial,
+    double d_bulk,
+    double inv_2dx_d,
+    double inv_2dy_d,
+    double inv_2dz_d)
 {
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
 
+    const double ms_i =
+        (sizeof(Scalar) == sizeof(double) && ms_field != nullptr) ? ms_field[idx] : ms_scalar;
+    const bool ms_ok =
+        (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+            ? (ms_i > 0.0)
+            : (has_valid_ms != 0);
+
     if ((active_mask && active_mask[idx] == 0) ||
-        !has_valid_ms ||
+        !ms_ok ||
         (!has_interfacial_dmi && !has_rotated_interfacial_dmi && !has_bulk_dmi))
     {
         hx[idx] = static_cast<Scalar>(0);
@@ -216,29 +231,57 @@ __global__ void multilayer_dmi_field_kernel(
         missing_xp, missing_xm, missing_yp, missing_ym, missing_zp, missing_zm};
 
     if (has_interfacial_dmi) {
-        h0 += qx_i * (mz[xp] - mz[xm]);
-        h1 += qy_i * (mz[yp] - mz[ym]);
-        h2 -= qx_i * (mx[xp] - mx[xm]) + qy_i * (my[yp] - my[ym]);
+        const Scalar eff_qx_i =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_interfacial * inv_2dx_d)
+                : qx_i;
+        const Scalar eff_qy_i =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_interfacial * inv_2dy_d)
+                : qy_i;
+        h0 += eff_qx_i * (mz[xp] - mz[xm]);
+        h1 += eff_qy_i * (mz[yp] - mz[ym]);
+        h2 -= eff_qx_i * (mx[xp] - mx[xm]) + eff_qy_i * (my[yp] - my[ym]);
         add_interfacial_dmi_boundary_correction_scalar(
-            m0, m1, m2, qx_i, qy_i, missing, h0, h1, h2);
+            m0, m1, m2, eff_qx_i, eff_qy_i, missing, h0, h1, h2);
     }
 
     if (has_rotated_interfacial_dmi) {
-        rotated_h0 += qx_r * (mz[xp] - mz[xm]) - qy_r * (my[yp] - my[ym]);
-        rotated_h1 += qy_r * (mx[yp] - mx[ym]);
-        rotated_h2 -= qx_r * (mx[xp] - mx[xm]);
+        const Scalar eff_qx_r =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_rotated_interfacial * inv_2dx_d)
+                : qx_r;
+        const Scalar eff_qy_r =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_rotated_interfacial * inv_2dy_d)
+                : qy_r;
+        rotated_h0 += eff_qx_r * (mz[xp] - mz[xm]) - eff_qy_r * (my[yp] - my[ym]);
+        rotated_h1 += eff_qy_r * (mx[yp] - mx[ym]);
+        rotated_h2 -= eff_qx_r * (mx[xp] - mx[xm]);
         add_rotated_interfacial_dmi_boundary_correction_scalar(
-            m0, m1, m2, qx_r, qy_r,
+            m0, m1, m2, eff_qx_r, eff_qy_r,
             missing,
             rotated_h0, rotated_h1, rotated_h2);
     }
 
     if (has_bulk_dmi) {
-        h0 -= qy_b * (mz[yp] - mz[ym]) - qz_b * (my[zp] - my[zm]);
-        h1 -= qz_b * (mx[zp] - mx[zm]) - qx_b * (mz[xp] - mz[xm]);
-        h2 -= qx_b * (my[xp] - my[xm]) - qy_b * (mx[yp] - mx[ym]);
+        const Scalar eff_qx_b =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_bulk * inv_2dx_d)
+                : qx_b;
+        const Scalar eff_qy_b =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_bulk * inv_2dy_d)
+                : qy_b;
+        const Scalar eff_qz_b =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_bulk * inv_2dz_d)
+                : qz_b;
+        h0 -= eff_qy_b * (mz[yp] - mz[ym]) - eff_qz_b * (my[zp] - my[zm]);
+        h1 -= eff_qz_b * (mx[zp] - mx[zm]) - eff_qx_b * (mz[xp] - mz[xm]);
+        h2 -= eff_qx_b * (my[xp] - my[xm]) - eff_qy_b * (mx[yp] - mx[ym]);
         add_bulk_dmi_boundary_correction_scalar(
-            m0, m1, m2, qx_b, qy_b, qz_b, missing, h0, h1, h2);
+            m0, m1, m2, eff_qx_b, eff_qy_b, eff_qz_b, missing, h0, h1, h2);
     }
 
     hx[idx] = h0;
@@ -434,7 +477,15 @@ bool launch_multilayer_dmi_field_impl(Context &ctx, const char *operation)
             ctx.has_bulk_dmi ? 1 : 0,
             static_cast<Scalar>(dmi_pf * ctx.D_bulk * inv_2dx),
             static_cast<Scalar>(dmi_pf * ctx.D_bulk * inv_2dy),
-            static_cast<Scalar>(dmi_pf * ctx.D_bulk * inv_2dz));
+            static_cast<Scalar>(dmi_pf * ctx.D_bulk * inv_2dz),
+            ms,
+            sizeof(Scalar) == sizeof(double) ? layer.ms_field : nullptr,
+            ctx.D_interfacial,
+            layer.D_rotated_interfacial,
+            ctx.D_bulk,
+            inv_2dx,
+            inv_2dy,
+            inv_2dz);
     }
 
     cudaError_t err = cudaGetLastError();

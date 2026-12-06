@@ -4861,41 +4861,58 @@ pub const FDM_CUDA_MULTILAYER_XY_OFFSET_UNQUALIFIED: &str =
 pub const FDM_CUDA_MULTILAYER_MATERIAL_FIELD_UNQUALIFIED: &str =
     "fdm_cuda_multilayer_material_field_unqualified";
 
-/// Return fail-closed diagnostics for cellwise material payloads that the
-/// current CUDA multilayer realizations would otherwise reduce to scalars.
-pub fn fdm_multilayer_cuda_material_field_errors(layers: &[FdmLayerPlanIR]) -> Vec<String> {
+/// Present cellwise material field names on one multilayer layer plan.
+pub fn fdm_layer_spatial_material_field_names(layer: &FdmLayerPlanIR) -> Vec<&'static str> {
+    [
+        ("ms_field", layer.material.ms_field.is_some()),
+        ("a_field", layer.material.a_field.is_some()),
+        ("alpha_field", layer.material.alpha_field.is_some()),
+        ("ku1_field", layer.material.ku1_field.is_some()),
+        ("ku2_field", layer.material.ku2_field.is_some()),
+        (
+            "anisotropy_axis_field",
+            layer.material.anisotropy_axis_field.is_some(),
+        ),
+        (
+            "exchange_face_x_plus",
+            layer.material.exchange_face_x_plus.is_some(),
+        ),
+        (
+            "exchange_face_y_plus",
+            layer.material.exchange_face_y_plus.is_some(),
+        ),
+        (
+            "exchange_face_z_plus",
+            layer.material.exchange_face_z_plus.is_some(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(field, present)| present.then_some(field))
+    .collect()
+}
+
+/// Whether a multilayer layer plan carries any cellwise material field.
+pub fn fdm_layer_has_spatial_material_fields(layer: &FdmLayerPlanIR) -> bool {
+    !fdm_layer_spatial_material_field_names(layer).is_empty()
+}
+
+/// Return fail-closed diagnostics for cellwise material payloads on FP32
+/// multilayer CUDA runs. FP64 (`ExecutionPrecision::Double`) realizes these
+/// spatial fields natively in M3.2b and returns no error.
+pub fn fdm_multilayer_cuda_material_field_errors(
+    precision: ExecutionPrecision,
+    layers: &[FdmLayerPlanIR],
+) -> Vec<String> {
+    if precision == ExecutionPrecision::Double {
+        return Vec::new();
+    }
     layers
         .iter()
         .filter_map(|layer| {
-            let fields = [
-                ("ms_field", layer.material.ms_field.is_some()),
-                ("a_field", layer.material.a_field.is_some()),
-                ("alpha_field", layer.material.alpha_field.is_some()),
-                ("ku1_field", layer.material.ku1_field.is_some()),
-                ("ku2_field", layer.material.ku2_field.is_some()),
-                (
-                    "anisotropy_axis_field",
-                    layer.material.anisotropy_axis_field.is_some(),
-                ),
-                (
-                    "exchange_face_x_plus",
-                    layer.material.exchange_face_x_plus.is_some(),
-                ),
-                (
-                    "exchange_face_y_plus",
-                    layer.material.exchange_face_y_plus.is_some(),
-                ),
-                (
-                    "exchange_face_z_plus",
-                    layer.material.exchange_face_z_plus.is_some(),
-                ),
-            ]
-            .into_iter()
-            .filter_map(|(field, present)| present.then_some(field))
-            .collect::<Vec<_>>();
+            let fields = fdm_layer_spatial_material_field_names(layer);
             (!fields.is_empty()).then(|| {
                 format!(
-                    "{FDM_CUDA_MULTILAYER_MATERIAL_FIELD_UNQUALIFIED}: forced CUDA multilayer execution cannot consume cellwise material field(s) [{}] for layer '{}' object '{}'; use device='cpu'",
+                    "{FDM_CUDA_MULTILAYER_MATERIAL_FIELD_UNQUALIFIED}: forced CUDA multilayer execution cannot consume cellwise material field(s) [{}] in single precision for layer '{}' object '{}'; use double precision or device='cpu'",
                     fields.join(", "),
                     layer.layer_id,
                     layer.object_id
@@ -5131,8 +5148,10 @@ pub fn fdm_multilayer_cuda_native_single_grid_eligible_with_body_local_dmi(
     let reference_material = &first_layer.material;
     let reference_cell_size = first_layer.native_cell_size;
     if layers.iter().any(|layer| {
-        layer.material != *reference_material || layer.native_cell_size != reference_cell_size
+        layer.material != *reference_material
+            || layer.native_cell_size != reference_cell_size
             || layer.rotated_interfacial_dmi != first_layer.rotated_interfacial_dmi
+            || fdm_layer_has_spatial_material_fields(layer)
     }) {
         return false;
     }
@@ -6529,7 +6548,10 @@ pub(crate) fn plan_fdm_multilayer(
     let multilayer_topology_tokens =
         fullmag_ir::fdm_multilayer_topology_tokens(&selected_mode, &layers);
     if runtime_requests_cuda(problem) {
-        errors.extend(fdm_multilayer_cuda_material_field_errors(&layers));
+        errors.extend(fdm_multilayer_cuda_material_field_errors(
+            problem.backend_policy.execution_precision,
+            &layers,
+        ));
         errors.extend(
             fdm_multilayer_cuda_containment_reason_codes(enable_demag, &selected_mode, &layers)
                 .into_iter()

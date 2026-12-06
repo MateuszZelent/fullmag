@@ -177,7 +177,10 @@ pub(crate) fn validate_region_owned_planning(
                 })
         });
         if has_cuda_region_fields {
-            if crate::routes_to_fdm_multilayer(problem) {
+            if crate::routes_to_fdm_multilayer(problem)
+                && problem.backend_policy.execution_precision
+                    == fullmag_ir::ExecutionPrecision::Single
+            {
                 for assignment in problem
                     .material_parameter_fields
                     .iter()

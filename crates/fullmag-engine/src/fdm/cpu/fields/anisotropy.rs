@@ -8,7 +8,56 @@ use super::{
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+pub(super) struct PreparedUniaxialAnisotropy<'a> {
+    pub(super) default_axis: Vector3,
+    pub(super) default_ku1: f64,
+    pub(super) default_ku2: f64,
+    pub(super) ku1_field: Option<&'a [f64]>,
+    pub(super) ku2_field: Option<&'a [f64]>,
+    pub(super) axis_field: Option<&'a [Vector3]>,
+}
+
+impl<'a> PreparedUniaxialAnisotropy<'a> {
+    #[inline]
+    pub(super) fn params_at(&self, i: usize) -> (Vector3, f64, f64) {
+        let axis = self.axis_field.map_or(self.default_axis, |f| f[i]);
+        let ku1 = self.ku1_field.map_or(self.default_ku1, |f| f[i]);
+        let ku2 = self.ku2_field.map_or(self.default_ku2, |f| f[i]);
+        (axis, ku1, ku2)
+    }
+
+    #[inline]
+    pub(super) fn field_at(&self, i: usize, m: Vector3, ms_safe: f64) -> Vector3 {
+        let (u, ku1, ku2) = self.params_at(i);
+        let m_dot_u = dot(m, u);
+        let coeff = 2.0 * ku1 / (MU0 * ms_safe) * m_dot_u
+            + 4.0 * ku2 / (MU0 * ms_safe) * m_dot_u * m_dot_u * m_dot_u;
+        scale(u, coeff)
+    }
+}
+
 impl ExchangeLlgProblem {
+    pub(super) fn prepare_uniaxial_anisotropy(&self) -> Option<PreparedUniaxialAnisotropy<'_>> {
+        if !self.has_uniaxial_anisotropy() {
+            return None;
+        }
+        let (default_axis, default_ku1, default_ku2) =
+            if let Some(ref uni) = self.terms.uniaxial_anisotropy {
+                let n = norm(uni.axis).max(1e-30);
+                (scale(uni.axis, 1.0 / n), uni.ku1, uni.ku2)
+            } else {
+                ([0.0, 0.0, 1.0], 0.0, 0.0)
+            };
+        Some(PreparedUniaxialAnisotropy {
+            default_axis,
+            default_ku1,
+            default_ku2,
+            ku1_field: self.ku1_field.as_deref(),
+            ku2_field: self.ku2_field.as_deref(),
+            axis_field: self.anisotropy_axis_field.as_deref(),
+        })
+    }
+
     /// Return the uniaxial and cubic contributions separately.  The solver
     /// uses their sum, while field materialization needs the canonical
     /// quantity split (`H_ani` versus `H_ani_cubic`).
@@ -18,7 +67,8 @@ impl ExchangeLlgProblem {
     ) -> (Vec<Vector3>, Vec<Vector3>) {
         let mut uniaxial = zero_vectors(self.grid.cell_count());
         let mut cubic = zero_vectors(self.grid.cell_count());
-        if self.terms.uniaxial_anisotropy.is_none() && self.terms.cubic_anisotropy.is_none() {
+        let uni_prepared = self.prepare_uniaxial_anisotropy();
+        if uni_prepared.is_none() && self.terms.cubic_anisotropy.is_none() {
             return (uniaxial, cubic);
         }
         for (i, m) in magnetization.iter().enumerate() {
@@ -26,13 +76,8 @@ impl ExchangeLlgProblem {
                 continue;
             }
             let ms_safe = self.ms_at(i).max(1e-30);
-            if let Some(ref uni) = self.terms.uniaxial_anisotropy {
-                let n = norm(uni.axis).max(1e-30);
-                let u = scale(uni.axis, 1.0 / n);
-                let m_dot_u = dot(*m, u);
-                let coeff = 2.0 * uni.ku1 / (MU0 * ms_safe) * m_dot_u
-                    + 4.0 * uni.ku2 / (MU0 * ms_safe) * m_dot_u * m_dot_u * m_dot_u;
-                uniaxial[i] = scale(u, coeff);
+            if let Some(ref uni) = uni_prepared {
+                uniaxial[i] = uni.field_at(i, *m, ms_safe);
             }
             if let Some(ref cub) = self.terms.cubic_anisotropy {
                 let n1 = norm(cub.axis1).max(1e-30);
@@ -81,10 +126,7 @@ impl ExchangeLlgProblem {
     }
 
     pub(crate) fn anisotropy_energy_from_soa(&self, magnetization: &VectorFieldSoA) -> f64 {
-        let uni_data = self.terms.uniaxial_anisotropy.as_ref().map(|uni| {
-            let n = norm(uni.axis).max(1e-30);
-            (scale(uni.axis, 1.0 / n), uni.ku1, uni.ku2)
-        });
+        let uni_prepared = self.prepare_uniaxial_anisotropy();
         let cub_data = self.terms.cubic_anisotropy.as_ref().map(|cub| {
             let n1 = norm(cub.axis1).max(1e-30);
             let n2 = norm(cub.axis2).max(1e-30);
@@ -98,6 +140,7 @@ impl ExchangeLlgProblem {
             .filter(|&i| self.is_active(i))
             .map(|i| {
                 let m = [magnetization.x[i], magnetization.y[i], magnetization.z[i]];
+                let uni_data = uni_prepared.as_ref().map(|uni| uni.params_at(i));
                 anisotropy_energy_density_for_magnetization(m, uni_data, cub_data) * cell_volume
             })
             .sum()
@@ -108,17 +151,12 @@ impl ExchangeLlgProblem {
         magnetization: &VectorFieldSoA,
         h_eff: &mut VectorFieldSoA,
     ) {
-        let has_uni = self.terms.uniaxial_anisotropy.is_some();
+        let uni_prepared = self.prepare_uniaxial_anisotropy();
         let has_cub = self.terms.cubic_anisotropy.is_some();
-        if !has_uni && !has_cub {
+        if uni_prepared.is_none() && !has_cub {
             return;
         }
 
-        let uni_data = self.terms.uniaxial_anisotropy.as_ref().map(|uni| {
-            let n = norm(uni.axis).max(1e-30);
-            let u = scale(uni.axis, 1.0 / n);
-            (u, uni.ku1, uni.ku2)
-        });
         let cub_data = self.terms.cubic_anisotropy.as_ref().map(|cub| {
             let n1 = norm(cub.axis1).max(1e-30);
             let n2 = norm(cub.axis2).max(1e-30);
@@ -137,13 +175,11 @@ impl ExchangeLlgProblem {
             let my = magnetization.y[i];
             let mz = magnetization.z[i];
 
-            if let Some((u, ku1, ku2)) = &uni_data {
-                let m_dot_u = mx * u[0] + my * u[1] + mz * u[2];
-                let coeff = 2.0 * ku1 / (MU0 * ms_safe) * m_dot_u
-                    + 4.0 * ku2 / (MU0 * ms_safe) * m_dot_u * m_dot_u * m_dot_u;
-                h_eff.x[i] += u[0] * coeff;
-                h_eff.y[i] += u[1] * coeff;
-                h_eff.z[i] += u[2] * coeff;
+            if let Some(ref uni) = uni_prepared {
+                let f = uni.field_at(i, [mx, my, mz], ms_safe);
+                h_eff.x[i] += f[0];
+                h_eff.y[i] += f[1];
+                h_eff.z[i] += f[2];
             }
             if let Some((c1, c2, c3, kc1, kc2, kc3)) = &cub_data {
                 let m1 = mx * c1[0] + my * c1[1] + mz * c1[2];
@@ -175,17 +211,12 @@ impl ExchangeLlgProblem {
         magnetization: &[Vector3],
         h_eff: &mut [Vector3],
     ) {
-        let has_uni = self.terms.uniaxial_anisotropy.is_some();
+        let uni_prepared = self.prepare_uniaxial_anisotropy();
         let has_cub = self.terms.cubic_anisotropy.is_some();
-        if !has_uni && !has_cub {
+        if uni_prepared.is_none() && !has_cub {
             return;
         }
 
-        let uni_data = self.terms.uniaxial_anisotropy.as_ref().map(|uni| {
-            let n = norm(uni.axis).max(1e-30);
-            let u = scale(uni.axis, 1.0 / n);
-            (u, uni.ku1, uni.ku2)
-        });
         let cub_data = self.terms.cubic_anisotropy.as_ref().map(|cub| {
             let n1 = norm(cub.axis1).max(1e-30);
             let n2 = norm(cub.axis2).max(1e-30);
@@ -200,11 +231,8 @@ impl ExchangeLlgProblem {
                 return;
             }
             let ms_safe = self.ms_at(i).max(1e-30);
-            if let Some((u, ku1, ku2)) = &uni_data {
-                let m_dot_u = dot(*m, *u);
-                let coeff = 2.0 * ku1 / (MU0 * ms_safe) * m_dot_u
-                    + 4.0 * ku2 / (MU0 * ms_safe) * m_dot_u * m_dot_u * m_dot_u;
-                *h = add(*h, scale(*u, coeff));
+            if let Some(ref uni) = uni_prepared {
+                *h = add(*h, uni.field_at(i, *m, ms_safe));
             }
             if let Some((c1, c2, c3, kc1, kc2, kc3)) = &cub_data {
                 let m1 = dot(*m, *c1);

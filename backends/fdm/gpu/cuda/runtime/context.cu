@@ -2504,6 +2504,26 @@ static bool free_multilayer_mtj(Context &ctx) {
     return released;
 }
 
+static void free_layer_spatial_material_fields(Context &ctx, DeviceMultilayerLayer &layer) {
+    auto free_f64 = [&ctx](double *&ptr) {
+        if (ptr) {
+            cudaFree(ptr);
+            ptr = nullptr;
+        }
+    };
+    free_f64(layer.ms_field);
+    free_f64(layer.alpha_field);
+    free_f64(layer.ku1_field);
+    free_f64(layer.ku2_field);
+    free_f64(layer.anisotropy_axis_x);
+    free_f64(layer.anisotropy_axis_y);
+    free_f64(layer.anisotropy_axis_z);
+    free_f64(layer.exchange_face_xp);
+    free_f64(layer.exchange_face_yp);
+    free_f64(layer.exchange_face_zp);
+    layer.has_exchange_faces = false;
+}
+
 static bool free_multilayer_plan_v2(Context &ctx) {
     context_destroy_multilayer_mtj_observables(ctx);
     context_destroy_multilayer_tier2_transport(ctx);
@@ -2553,6 +2573,8 @@ static bool free_multilayer_plan_v2(Context &ctx) {
             cudaFree(layer.active_mask);
             layer.active_mask = nullptr;
         }
+        free_layer_spatial_material_fields(ctx, layer);
+        layer.active_mask_host.clear();
     }
     for (DeviceMultilayerTensorKernel &kernel : ctx.multilayer_kernels) {
         free_device_demag_kernel(ctx, kernel.tensor);
@@ -4521,6 +4543,7 @@ bool context_upload_multilayer_plan_v2(
             return fail();
         }
         if (dst.has_active_mask) {
+            dst.active_mask_host.assign(src.active_mask, src.active_mask + dst.cell_count);
             cudaError_t err = cudaMalloc(
                 reinterpret_cast<void **>(&dst.active_mask),
                 dst.cell_count * sizeof(uint8_t));
@@ -4537,6 +4560,8 @@ bool context_upload_multilayer_plan_v2(
                 set_cuda_error(ctx, "cudaMemcpy(multilayer_active_mask)", err);
                 return fail();
             }
+        } else {
+            dst.active_mask_host.clear();
         }
     }
 
@@ -5580,6 +5605,10 @@ static void free_anisotropy_fields(Context &ctx) {
     };
     free_f64(ctx.ku1_field);
     free_f64(ctx.ku2_field);
+    free_f64(ctx.anisotropy_axis_x);
+    free_f64(ctx.anisotropy_axis_y);
+    free_f64(ctx.anisotropy_axis_z);
+    ctx.anisotropy_axis_host.clear();
 }
 
 bool context_upload_anisotropy_fields(Context &ctx, const double *ku1, const double *ku2, uint64_t len) {
@@ -5591,6 +5620,377 @@ bool context_upload_anisotropy_fields(Context &ctx, const double *ku1, const dou
     }
     if (ku2) {
         if (!upload_f64_array(ctx, ctx.ku2_field, ku2, len, "cudaMalloc(ku2_field)")) return false;
+    }
+    return true;
+}
+
+static bool normalize_anisotropy_axis_soa(
+    Context &ctx,
+    const double *axis_xyz,
+    uint64_t cell_count,
+    const double scalar_fallback[3],
+    bool has_active_mask,
+    const std::vector<uint8_t> &active_mask_host,
+    const char *label_prefix,
+    std::vector<double> &ax,
+    std::vector<double> &ay,
+    std::vector<double> &az,
+    std::vector<double> *host_xyz_out)
+{
+    double fallback[3] = {scalar_fallback[0], scalar_fallback[1], scalar_fallback[2]};
+    const double fb_norm = std::sqrt(
+        fallback[0] * fallback[0] +
+        fallback[1] * fallback[1] +
+        fallback[2] * fallback[2]);
+    if (std::isfinite(fb_norm) && fb_norm > 1.0e-12) {
+        fallback[0] /= fb_norm;
+        fallback[1] /= fb_norm;
+        fallback[2] /= fb_norm;
+    } else {
+        fallback[0] = 0.0;
+        fallback[1] = 0.0;
+        fallback[2] = 1.0;
+    }
+
+    ax.resize(cell_count);
+    ay.resize(cell_count);
+    az.resize(cell_count);
+    if (host_xyz_out != nullptr) {
+        host_xyz_out->resize(cell_count * 3u);
+    }
+    for (uint64_t i = 0; i < cell_count; ++i) {
+        const double ux = axis_xyz[3u * i + 0u];
+        const double uy = axis_xyz[3u * i + 1u];
+        const double uz = axis_xyz[3u * i + 2u];
+        if (!std::isfinite(ux) || !std::isfinite(uy) || !std::isfinite(uz)) {
+            ctx.last_error = std::string(label_prefix) + "_non_finite";
+            return false;
+        }
+        const double norm = std::sqrt(ux * ux + uy * uy + uz * uz);
+        if (!std::isfinite(norm)) {
+            ctx.last_error = std::string(label_prefix) + "_norm_overflow";
+            return false;
+        }
+        const bool is_active =
+            !has_active_mask ||
+            i >= active_mask_host.size() ||
+            active_mask_host[i] != 0;
+        if (norm <= 1.0e-12) {
+            if (is_active) {
+                ctx.last_error = std::string(label_prefix) + "_zero_on_active_cell";
+                return false;
+            }
+            ax[i] = fallback[0];
+            ay[i] = fallback[1];
+            az[i] = fallback[2];
+        } else {
+            ax[i] = ux / norm;
+            ay[i] = uy / norm;
+            az[i] = uz / norm;
+        }
+        if (host_xyz_out != nullptr) {
+            (*host_xyz_out)[3u * i + 0u] = ax[i];
+            (*host_xyz_out)[3u * i + 1u] = ay[i];
+            (*host_xyz_out)[3u * i + 2u] = az[i];
+        }
+    }
+    return true;
+}
+
+bool context_upload_single_grid_anisotropy_axis_field(
+    Context &ctx,
+    const double *axis_xyz,
+    uint64_t cell_count)
+{
+    if (!axis_xyz || cell_count == 0 || cell_count != ctx.cell_count) {
+        ctx.last_error =
+            "single_grid_anisotropy_axis_field requires non-null 3*cell_count array matching grid";
+        return false;
+    }
+    std::vector<double> ax, ay, az, host_xyz;
+    if (!normalize_anisotropy_axis_soa(
+            ctx,
+            axis_xyz,
+            cell_count,
+            ctx.anisU,
+            ctx.has_active_mask,
+            ctx.active_mask_host,
+            "single_grid_anisotropy_axis_field",
+            ax,
+            ay,
+            az,
+            &host_xyz)) {
+        return false;
+    }
+
+    const bool setup_extension =
+        ctx.gpu_workspace_setup_complete &&
+        !ctx.gpu_workspace_step_active &&
+        ctx.gpu_workspace_observed_step_count == 0;
+    double *next_x = nullptr;
+    double *next_y = nullptr;
+    double *next_z = nullptr;
+    auto cleanup_next = [&]() {
+        if (next_x) { cudaFree(next_x); next_x = nullptr; }
+        if (next_y) { cudaFree(next_y); next_y = nullptr; }
+        if (next_z) { cudaFree(next_z); next_z = nullptr; }
+        if (setup_extension) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+    };
+    if (!upload_f64_array(ctx, next_x, ax.data(), cell_count, "cudaMalloc(anisotropy_axis_x)") ||
+        !upload_f64_array(ctx, next_y, ay.data(), cell_count, "cudaMalloc(anisotropy_axis_y)") ||
+        !upload_f64_array(ctx, next_z, az.data(), cell_count, "cudaMalloc(anisotropy_axis_z)")) {
+        cleanup_next();
+        return false;
+    }
+
+    if (ctx.anisotropy_axis_x) cudaFree(ctx.anisotropy_axis_x);
+    if (ctx.anisotropy_axis_y) cudaFree(ctx.anisotropy_axis_y);
+    if (ctx.anisotropy_axis_z) cudaFree(ctx.anisotropy_axis_z);
+    ctx.anisotropy_axis_x = next_x;
+    ctx.anisotropy_axis_y = next_y;
+    ctx.anisotropy_axis_z = next_z;
+    ctx.anisotropy_axis_host = std::move(host_xyz);
+    ctx.has_uniaxial_anisotropy = true;
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
+    }
+    return true;
+}
+
+bool context_upload_layer_spatial_material_fields(
+    Context &ctx,
+    DeviceMultilayerLayer &layer,
+    const fullmag_fdm_layer_spatial_material_v1 &spec)
+{
+    const uint64_t n = layer.cell_count;
+    if (n == 0 || spec.cell_count != n) {
+        ctx.last_error = "multilayer_spatial_material_cell_count_mismatch";
+        return false;
+    }
+    const bool has_xp = spec.exchange_face_x_plus != nullptr;
+    const bool has_yp = spec.exchange_face_y_plus != nullptr;
+    const bool has_zp = spec.exchange_face_z_plus != nullptr;
+    if ((has_xp || has_yp || has_zp) && !(has_xp && has_yp && has_zp)) {
+        ctx.last_error =
+            "multilayer_spatial_material_partial_exchange_face_pointers";
+        return false;
+    }
+    const auto is_active_cell = [&](uint64_t i) -> bool {
+        return !layer.has_active_mask ||
+            i >= layer.active_mask_host.size() ||
+            layer.active_mask_host[i] != 0;
+    };
+
+    if (spec.ms_field != nullptr) {
+        for (uint64_t i = 0; i < n; ++i) {
+            const double v = spec.ms_field[i];
+            if (!std::isfinite(v) || v < 0.0 || (is_active_cell(i) && !(v > 0.0))) {
+                ctx.last_error =
+                    "multilayer_spatial_material_ms_field_must_be_finite_and_positive_on_active_cells";
+                return false;
+            }
+        }
+    }
+    if (spec.alpha_field != nullptr) {
+        for (uint64_t i = 0; i < n; ++i) {
+            const double v = spec.alpha_field[i];
+            if (!std::isfinite(v) || v < 0.0) {
+                ctx.last_error =
+                    "multilayer_spatial_material_alpha_field_must_be_finite_and_non_negative";
+                return false;
+            }
+        }
+    }
+    if (spec.ku1_field != nullptr) {
+        for (uint64_t i = 0; i < n; ++i) {
+            if (!std::isfinite(spec.ku1_field[i])) {
+                ctx.last_error = "multilayer_spatial_material_ku1_field_non_finite";
+                return false;
+            }
+        }
+    }
+    if (spec.ku2_field != nullptr) {
+        for (uint64_t i = 0; i < n; ++i) {
+            if (!std::isfinite(spec.ku2_field[i])) {
+                ctx.last_error = "multilayer_spatial_material_ku2_field_non_finite";
+                return false;
+            }
+        }
+    }
+
+    std::vector<double> ax, ay, az;
+    if (spec.anisotropy_axis_xyz != nullptr) {
+        if (!normalize_anisotropy_axis_soa(
+                ctx,
+                spec.anisotropy_axis_xyz,
+                n,
+                layer.anisU,
+                layer.has_active_mask,
+                layer.active_mask_host,
+                "multilayer_spatial_material_anisotropy_axis",
+                ax,
+                ay,
+                az,
+                nullptr)) {
+            return false;
+        }
+    }
+
+    if (spec.a_field != nullptr) {
+        for (uint64_t i = 0; i < n; ++i) {
+            const double v = spec.a_field[i];
+            if (!std::isfinite(v) || v < 0.0) {
+                ctx.last_error =
+                    "multilayer_spatial_material_a_field_must_be_finite_and_non_negative";
+                return false;
+            }
+        }
+    }
+
+    const double *src_fx = nullptr;
+    const double *src_fy = nullptr;
+    const double *src_fz = nullptr;
+    std::vector<double> derived_fx, derived_fy, derived_fz;
+    if (has_xp) {
+        for (uint64_t i = 0; i < n; ++i) {
+            if (!std::isfinite(spec.exchange_face_x_plus[i]) || spec.exchange_face_x_plus[i] < 0.0 ||
+                !std::isfinite(spec.exchange_face_y_plus[i]) || spec.exchange_face_y_plus[i] < 0.0 ||
+                !std::isfinite(spec.exchange_face_z_plus[i]) || spec.exchange_face_z_plus[i] < 0.0) {
+                ctx.last_error =
+                    "multilayer_spatial_material_exchange_faces_must_be_finite_and_non_negative";
+                return false;
+            }
+        }
+        src_fx = spec.exchange_face_x_plus;
+        src_fy = spec.exchange_face_y_plus;
+        src_fz = spec.exchange_face_z_plus;
+    } else if (spec.a_field != nullptr) {
+        derived_fx.assign(n, 0.0);
+        derived_fy.assign(n, 0.0);
+        derived_fz.assign(n, 0.0);
+        const uint64_t nx = layer.native_grid.nx;
+        const uint64_t ny = layer.native_grid.ny;
+        const uint64_t nz = layer.native_grid.nz;
+        const uint64_t plane = nx * ny;
+        auto harmonic = [](double a, double b) -> double {
+            return (a > 0.0 && b > 0.0) ? (2.0 * a * b / (a + b)) : 0.0;
+        };
+        for (uint64_t z = 0; z < nz; ++z) {
+            for (uint64_t y = 0; y < ny; ++y) {
+                for (uint64_t x = 0; x < nx; ++x) {
+                    const uint64_t idx = z * plane + y * nx + x;
+                    if (!is_active_cell(idx)) continue;
+                    const double ai = spec.a_field[idx];
+                    if (ai <= 0.0) continue;
+                    if (x + 1u < nx) {
+                        const uint64_t nb = idx + 1u;
+                        if (is_active_cell(nb)) derived_fx[idx] = harmonic(ai, spec.a_field[nb]);
+                    } else if (layer.periodic_x && nx > 1u) {
+                        const uint64_t nb = idx + 1u - nx;
+                        if (is_active_cell(nb)) derived_fx[idx] = harmonic(ai, spec.a_field[nb]);
+                    }
+                    if (y + 1u < ny) {
+                        const uint64_t nb = idx + nx;
+                        if (is_active_cell(nb)) derived_fy[idx] = harmonic(ai, spec.a_field[nb]);
+                    } else if (layer.periodic_y && ny > 1u) {
+                        const uint64_t nb = idx + nx - plane;
+                        if (is_active_cell(nb)) derived_fy[idx] = harmonic(ai, spec.a_field[nb]);
+                    }
+                    if (z + 1u < nz) {
+                        const uint64_t nb = idx + plane;
+                        if (is_active_cell(nb)) derived_fz[idx] = harmonic(ai, spec.a_field[nb]);
+                    }
+                }
+            }
+        }
+        src_fx = derived_fx.data();
+        src_fy = derived_fy.data();
+        src_fz = derived_fz.data();
+    }
+
+    const bool setup_extension =
+        ctx.gpu_workspace_setup_complete &&
+        !ctx.gpu_workspace_step_active &&
+        ctx.gpu_workspace_observed_step_count == 0;
+
+    double *next_ms = nullptr;
+    double *next_alpha = nullptr;
+    double *next_ku1 = nullptr;
+    double *next_ku2 = nullptr;
+    double *next_ax = nullptr;
+    double *next_ay = nullptr;
+    double *next_az = nullptr;
+    double *next_fx = nullptr;
+    double *next_fy = nullptr;
+    double *next_fz = nullptr;
+    auto cleanup_next = [&]() {
+        for (double **ptr : {&next_ms, &next_alpha, &next_ku1, &next_ku2,
+                             &next_ax, &next_ay, &next_az,
+                             &next_fx, &next_fy, &next_fz}) {
+            if (*ptr) {
+                cudaFree(*ptr);
+                *ptr = nullptr;
+            }
+        }
+        if (setup_extension) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+    };
+
+    if (spec.ms_field != nullptr &&
+        !upload_f64_array(ctx, next_ms, spec.ms_field, n, "cudaMalloc(layer_ms_field)")) {
+        cleanup_next();
+        return false;
+    }
+    if (spec.alpha_field != nullptr &&
+        !upload_f64_array(ctx, next_alpha, spec.alpha_field, n, "cudaMalloc(layer_alpha_field)")) {
+        cleanup_next();
+        return false;
+    }
+    if (spec.ku1_field != nullptr &&
+        !upload_f64_array(ctx, next_ku1, spec.ku1_field, n, "cudaMalloc(layer_ku1_field)")) {
+        cleanup_next();
+        return false;
+    }
+    if (spec.ku2_field != nullptr &&
+        !upload_f64_array(ctx, next_ku2, spec.ku2_field, n, "cudaMalloc(layer_ku2_field)")) {
+        cleanup_next();
+        return false;
+    }
+    if (spec.anisotropy_axis_xyz != nullptr &&
+        (!upload_f64_array(ctx, next_ax, ax.data(), n, "cudaMalloc(layer_anisotropy_axis_x)") ||
+         !upload_f64_array(ctx, next_ay, ay.data(), n, "cudaMalloc(layer_anisotropy_axis_y)") ||
+         !upload_f64_array(ctx, next_az, az.data(), n, "cudaMalloc(layer_anisotropy_axis_z)"))) {
+        cleanup_next();
+        return false;
+    }
+    if (src_fx != nullptr &&
+        (!upload_f64_array(ctx, next_fx, src_fx, n, "cudaMalloc(layer_exchange_face_xp)") ||
+         !upload_f64_array(ctx, next_fy, src_fy, n, "cudaMalloc(layer_exchange_face_yp)") ||
+         !upload_f64_array(ctx, next_fz, src_fz, n, "cudaMalloc(layer_exchange_face_zp)"))) {
+        cleanup_next();
+        return false;
+    }
+
+    free_layer_spatial_material_fields(ctx, layer);
+    layer.ms_field = next_ms;
+    layer.alpha_field = next_alpha;
+    layer.ku1_field = next_ku1;
+    layer.ku2_field = next_ku2;
+    layer.anisotropy_axis_x = next_ax;
+    layer.anisotropy_axis_y = next_ay;
+    layer.anisotropy_axis_z = next_az;
+    layer.exchange_face_xp = next_fx;
+    layer.exchange_face_yp = next_fy;
+    layer.exchange_face_zp = next_fz;
+    layer.has_exchange_faces = (next_fx != nullptr);
+    if (next_ku1 != nullptr || next_ku2 != nullptr || next_ax != nullptr) {
+        layer.has_uniaxial_anisotropy = true;
+    }
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
     }
     return true;
 }
@@ -5640,6 +6040,13 @@ static void free_boundary_correction(Context &ctx) {
 
 static bool upload_f64_array(Context &ctx, double *&dst, const double *src,
                               uint64_t count, const char *label) {
+    if (dst) {
+        cudaFree(dst);
+        dst = nullptr;
+    }
+    if (count == 0) {
+        return true;
+    }
     size_t bytes = count * sizeof(double);
     cudaError_t err = cudaMalloc(reinterpret_cast<void **>(&dst), bytes);
     if (err != cudaSuccess) { set_cuda_error(ctx, label, err); return false; }

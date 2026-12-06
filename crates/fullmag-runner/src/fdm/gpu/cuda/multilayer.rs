@@ -127,6 +127,38 @@ fn record_accepted_step_autosave_fields(
     Ok(())
 }
 
+fn layer_moment_weighted_m_and_weight(
+    problem: &ExchangeLlgProblem,
+    magnetization: &[[f64; 3]],
+    active_mask: Option<&[bool]>,
+    cell_volume: f64,
+) -> ([f64; 3], f64) {
+    let m_avg = crate::scalar_metrics::moment_weighted_average_magnetization(
+        magnetization,
+        active_mask,
+        problem.ms_field.as_deref(),
+    );
+    let m_weight = if let Some(ms_field) = problem.ms_field.as_deref() {
+        let mut moment = 0.0;
+        for (idx, _) in magnetization.iter().enumerate() {
+            if active_mask.map(|mask| mask[idx]).unwrap_or(true) {
+                let ms = ms_field.get(idx).copied().unwrap_or(0.0);
+                if ms.is_finite() && ms > 0.0 {
+                    moment += ms * cell_volume;
+                }
+            }
+        }
+        moment
+    } else {
+        active_mask
+            .map(|mask| mask.iter().filter(|active| **active).count())
+            .unwrap_or_else(|| magnetization.len()) as f64
+            * cell_volume
+            * problem.material.saturation_magnetisation
+    };
+    (m_avg, m_weight)
+}
+
 struct LayerGpuContext {
     backend: NativeFdmBackend,
     cell_count: usize,
@@ -866,9 +898,10 @@ fn validate_cuda_multilayer_execution_contract(plan: &FdmMultilayerPlanIR) -> Re
     if let Some(message) = contract_error {
         return Err(RunError { message });
     }
-    if let Some(message) = fullmag_plan::fdm_multilayer_cuda_material_field_errors(&plan.layers)
-        .into_iter()
-        .next()
+    if let Some(message) =
+        fullmag_plan::fdm_multilayer_cuda_material_field_errors(plan.precision, &plan.layers)
+            .into_iter()
+            .next()
     {
         return Err(RunError { message });
     }
@@ -1001,7 +1034,9 @@ fn build_contexts_and_states(
                         strain: fullmag_engine::magnetoelastic::PrescribedStrainField::Quadratic(forms),
                     }),
                 uniaxial_anisotropy: (layer.material.uniaxial_anisotropy_ku1.is_some()
-                    || layer.material.uniaxial_anisotropy_ku2.is_some())
+                    || layer.material.uniaxial_anisotropy_ku2.is_some()
+                    || layer.material.ku1_field.is_some()
+                    || layer.material.ku2_field.is_some())
                 .then(|| {
                     UniaxialAnisotropyConfig {
                         ku1: layer.material.uniaxial_anisotropy_ku1.unwrap_or(0.0),
@@ -1045,6 +1080,33 @@ fn build_contexts_and_states(
                 layer.magnet_name, error
             ),
         })?;
+        let exchange_operator = crate::fdm::exchange_operator::build_layer_exchange_operator(
+            layer,
+            plan.common_cells,
+            plan.periodicity.as_ref(),
+            plan.enable_exchange,
+        )?;
+        let problem = problem
+            .with_spatial_fields(
+                layer.material.ms_field.clone(),
+                layer.material.a_field.clone(),
+                layer.material.alpha_field.clone(),
+            )
+            .and_then(|problem| {
+                problem.with_anisotropy_fields(
+                    layer.material.ku1_field.clone(),
+                    layer.material.ku2_field.clone(),
+                    layer.material.anisotropy_axis_field.clone(),
+                )
+            })
+            .and_then(|problem| problem.with_exchange_operator(exchange_operator))
+            .map_err(|error| RunError {
+                message: format!(
+                    "spatial material fields for layer '{}' magnet '{}': {}",
+                    layer.layer_id, layer.magnet_name, error
+                ),
+            })?;
+        let mut problem = problem;
         if let Some(periodicity) = plan.periodicity.as_ref() {
             // The native grid wraps only when it spans the whole lattice
             // period. Match the device stencil for host-side DMI energies.
@@ -2869,15 +2931,12 @@ fn snapshot_native_multilayer_observables(
             context.problem.material.damping,
             context.problem.dynamics.precession_enabled,
         );
-        let [mx, my, mz] = crate::scalar_metrics::average_magnetization_components_with_active_mask(
+        let ([mx, my, mz], m_weight) = layer_moment_weighted_m_and_weight(
+            &context.problem,
             &m,
             active_mask,
+            cell_volume,
         );
-        let m_weight = active_mask
-            .map(|mask| mask.iter().filter(|active| **active).count())
-            .unwrap_or(cell_count) as f64
-            * cell_volume
-            * ms;
         let local_mel = context.problem.magnetoelastic_energy(&m);
         if context.problem.terms.magnetoelastic.is_some() {
             fixed_field.extend(context.problem.magnetoelastic_field(&m));
@@ -5633,15 +5692,12 @@ fn observe_multilayer_cuda(
         ));
 
         let active_mask = context.problem.active_mask.as_deref();
-        let [mx, my, mz] = crate::scalar_metrics::average_magnetization_components_with_active_mask(
+        let ([mx, my, mz], m_weight) = layer_moment_weighted_m_and_weight(
+            &context.problem,
             state.magnetization(),
             active_mask,
+            context.problem.cell_size.volume(),
         );
-        let m_weight = active_mask
-            .map(|mask| mask.iter().filter(|active| **active).count())
-            .unwrap_or_else(|| state.magnetization().len()) as f64
-            * context.problem.cell_size.volume()
-            * context.problem.material.saturation_magnetisation;
         per_object_scalars.insert(
             context.magnet_name.clone(),
             std::collections::HashMap::from([
@@ -6009,15 +6065,12 @@ fn observe_multilayer_cuda_single(
         ));
 
         let active_mask = context.problem.active_mask.as_deref();
-        let [mx, my, mz] = crate::scalar_metrics::average_magnetization_components_with_active_mask(
+        let ([mx, my, mz], m_weight) = layer_moment_weighted_m_and_weight(
+            &context.problem,
             &local_magnetization,
             active_mask,
+            context.problem.cell_size.volume(),
         );
-        let m_weight = active_mask
-            .map(|mask| mask.iter().filter(|active| **active).count())
-            .unwrap_or_else(|| local_magnetization.len()) as f64
-            * context.problem.cell_size.volume()
-            * context.problem.material.saturation_magnetisation;
         per_object_scalars.insert(
             context.magnet_name.clone(),
             std::collections::HashMap::from([
@@ -7907,9 +7960,17 @@ mod tests {
     }
 
     #[test]
-    fn forced_cuda_multilayer_entry_rejects_cellwise_material_fields_before_cuda_probe() {
-        for field_name in ["ms_field", "a_field", "alpha_field"] {
-            let mut plan = make_plan(false, ExecutionPrecision::Double);
+    fn forced_cuda_multilayer_entry_rejects_cellwise_material_fields_in_fp32_before_cuda_probe() {
+        for field_name in [
+            "ms_field",
+            "a_field",
+            "alpha_field",
+            "ku1_field",
+            "ku2_field",
+            "anisotropy_axis_field",
+            "exchange_face_x_plus",
+        ] {
+            let mut plan = make_plan(false, ExecutionPrecision::Single);
             let cell_count = plan.layers[0].initial_magnetization.len();
             let values = vec![1.0, 2.0]
                 .into_iter()
@@ -7921,12 +7982,18 @@ mod tests {
                 "ms_field" => material.ms_field = Some(values),
                 "a_field" => material.a_field = Some(values),
                 "alpha_field" => material.alpha_field = Some(values),
+                "ku1_field" => material.ku1_field = Some(values),
+                "ku2_field" => material.ku2_field = Some(values),
+                "anisotropy_axis_field" => {
+                    material.anisotropy_axis_field = Some(vec![[0.0, 0.0, 1.0]; cell_count])
+                }
+                "exchange_face_x_plus" => material.exchange_face_x_plus = Some(values),
                 _ => unreachable!(),
             }
             certify_plan(&mut plan);
 
             let error = execute_cuda_fdm_multilayer(&plan, 1e-13, &[])
-                .expect_err("forced CUDA must reject cellwise material fields before probing CUDA");
+                .expect_err("forced CUDA FP32 must reject cellwise material fields before probing CUDA");
             assert!(
                 error
                     .message
@@ -7944,6 +8011,19 @@ mod tests {
             assert!(
                 !error.message.contains("CUDA backend is not available"),
                 "material-field containment must run before CUDA probing"
+            );
+
+            // FP64 is admitted past the static material-field containment gate.
+            let mut fp64_plan = plan.clone();
+            fp64_plan.precision = ExecutionPrecision::Double;
+            if fp64_plan.layers[0].material.exchange_face_x_plus.is_some() {
+                fp64_plan.layers[0].material.exchange_face_y_plus = Some(vec![1.0; cell_count]);
+                fp64_plan.layers[0].material.exchange_face_z_plus = Some(vec![1.0; cell_count]);
+            }
+            certify_plan(&mut fp64_plan);
+            assert!(
+                validate_cuda_multilayer_execution_contract(&fp64_plan).is_ok(),
+                "FP64 multilayer spatial material fields must pass containment gate for {field_name}"
             );
         }
     }

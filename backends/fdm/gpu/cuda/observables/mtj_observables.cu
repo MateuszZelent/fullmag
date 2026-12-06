@@ -84,6 +84,12 @@ struct VortexLayerDeviceParams {
     double Kc2;
     double Kc3;
     int has_rotated_interfacial_dmi;
+    const double *ms_field;
+    const double *ku1_field;
+    const double *ku2_field;
+    const double *anis_ux;
+    const double *anis_uy;
+    const double *anis_uz;
 };
 
 static_assert(
@@ -453,7 +459,6 @@ __global__ void vortex_pass2_reduce_kernel(
     const double dy = l.dy;
     const double dz = l.dz;
     const double vol = dx * dy * dz;
-    const double w_mag = kMu0 * l.ms * vol;
     const double r_in_sq = chirality_r_in_m * chirality_r_in_m;
     const double r_ap_sq = local_energy_aperture_m * local_energy_aperture_m;
     const double pol_f = static_cast<double>(summary.polarity);
@@ -489,6 +494,11 @@ __global__ void vortex_pass2_reduce_kernel(
         }
 
         if (r_sq <= r_ap_sq) {
+            const double ms_i =
+                (sizeof(Scalar) == sizeof(double) && l.ms_field != nullptr)
+                    ? l.ms_field[i]
+                    : l.ms;
+            const double w_mag = kMu0 * ms_i * vol;
             double cell_e = 0.0;
             if (enable_exchange != 0 && l.h_ex.x != nullptr) {
                 cell_e += -0.5 * w_mag * dot_v3(m, read_vec_f64<Scalar>(l.h_ex, i));
@@ -500,9 +510,21 @@ __global__ void vortex_pass2_reduce_kernel(
                 cell_e += -w_mag * dot_v3(m, hext);
             }
             if (l.has_uniaxial_anisotropy != 0) {
-                const double a = dot_v3(m, u_unit);
+                const double ku1_i =
+                    (sizeof(Scalar) == sizeof(double) && l.ku1_field != nullptr)
+                        ? l.ku1_field[i]
+                        : l.Ku1;
+                const double ku2_i =
+                    (sizeof(Scalar) == sizeof(double) && l.ku2_field != nullptr)
+                        ? l.ku2_field[i]
+                        : l.Ku2;
+                const Vec3d u_i =
+                    (sizeof(Scalar) == sizeof(double) && l.anis_ux != nullptr)
+                        ? Vec3d{l.anis_ux[i], l.anis_uy[i], l.anis_uz[i]}
+                        : u_unit;
+                const double a = dot_v3(m, u_i);
                 const double a2 = a * a;
-                cell_e += -vol * (l.Ku1 * a2 + l.Ku2 * a2 * a2);
+                cell_e += -vol * (ku1_i * a2 + ku2_i * a2 * a2);
             }
             if (l.has_cubic_anisotropy != 0) {
                 double p = dot_v3(m, c1_unit);
@@ -1043,6 +1065,13 @@ bool context_snapshot_multilayer_mtj_observables_v1(
         layer_params.Kc2 = layer.Kc2;
         layer_params.Kc3 = layer.Kc3;
         layer_params.has_rotated_interfacial_dmi = layer.has_rotated_interfacial_dmi ? 1 : 0;
+        const bool is_fp64 = (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE);
+        layer_params.ms_field = is_fp64 ? layer.ms_field : nullptr;
+        layer_params.ku1_field = is_fp64 ? layer.ku1_field : nullptr;
+        layer_params.ku2_field = is_fp64 ? layer.ku2_field : nullptr;
+        layer_params.anis_ux = is_fp64 ? layer.anisotropy_axis_x : nullptr;
+        layer_params.anis_uy = is_fp64 ? layer.anisotropy_axis_y : nullptr;
+        layer_params.anis_uz = is_fp64 ? layer.anisotropy_axis_z : nullptr;
 
         if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
             vortex_pass2_reduce_kernel<double><<<blocks, kObsBlockSize, 0, stream>>>(

@@ -889,7 +889,10 @@ __global__ void uniaxial_anisotropy_energy_blocks_kernel(
     double uy,
     double uz,
     const double *ku1_field,
-    const double *ku2_field)
+    const double *ku2_field,
+    const double *anis_ux,
+    const double *anis_uy,
+    const double *anis_uz)
 {
     __shared__ double shared[REDUCTION_BLOCK_SIZE];
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -900,7 +903,10 @@ __global__ void uniaxial_anisotropy_energy_blocks_kernel(
         const double phi_i = has_volume_fraction ? volume_fraction[idx] : 1.0;
         double ku1_val = ku1_field ? ku1_field[idx] : Ku1;
         double ku2_val = ku2_field ? ku2_field[idx] : Ku2;
-        double m_dot_u = to_f64(mx[idx]) * ux + to_f64(my[idx]) * uy + to_f64(mz[idx]) * uz;
+        const double u_x = anis_ux ? anis_ux[idx] : ux;
+        const double u_y = anis_uy ? anis_uy[idx] : uy;
+        const double u_z = anis_uz ? anis_uz[idx] : uz;
+        double m_dot_u = to_f64(mx[idx]) * u_x + to_f64(my[idx]) * u_y + to_f64(mz[idx]) * u_z;
         double m_dot_u_sq = m_dot_u * m_dot_u;
         energy += coeff * phi_i * (ku1_val * m_dot_u_sq + ku2_val * m_dot_u_sq * m_dot_u_sq);
     }
@@ -1654,7 +1660,10 @@ double reduce_uniaxial_anisotropy_energy_fp64(Context &ctx) {
         ctx.anisU[1],
         ctx.anisU[2],
         ctx.ku1_field,
-        ctx.ku2_field);
+        ctx.ku2_field,
+        ctx.anisotropy_axis_x,
+        ctx.anisotropy_axis_y,
+        ctx.anisotropy_axis_z);
     return finalize_sum_reduction(ctx, ctx.reduction_scratch, blocks);
 }
 
@@ -1681,7 +1690,10 @@ double reduce_uniaxial_anisotropy_energy_fp32(Context &ctx) {
         ctx.anisU[1],
         ctx.anisU[2],
         ctx.ku1_field,
-        ctx.ku2_field);
+        ctx.ku2_field,
+        nullptr,
+        nullptr,
+        nullptr);
     return finalize_sum_reduction(ctx, ctx.reduction_scratch, blocks);
 }
 
@@ -1861,7 +1873,8 @@ bool context_prescribed_mel_observables(Context &ctx, unsigned field_id, double 
         for (const auto &layer:ctx.multilayer_layers) {
             auto &g=layer.native_grid;
             ok=read_layer(ctx,stream,layer.prescribed_mel,layer.m,layer.cell_count,
-                layer.has_active_mask ? layer.active_mask : nullptr,nullptr,nullptr,
+                layer.has_active_mask ? layer.active_mask : nullptr,nullptr,
+                ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE ? layer.ms_field : nullptr,
                 layer.material.saturation_magnetisation,g.dx*g.dy*g.dz,field_id,
                 out ? out+offset : nullptr,energy);
             if (!ok) break;
@@ -2623,7 +2636,10 @@ static void reduce_step_stats_impl(
             ctx.anisU[1],
             ctx.anisU[2],
             ctx.ku1_field,
-            ctx.ku2_field);
+            ctx.ku2_field,
+            sizeof(Scalar) == sizeof(double) ? ctx.anisotropy_axis_x : nullptr,
+            sizeof(Scalar) == sizeof(double) ? ctx.anisotropy_axis_y : nullptr,
+            sizeof(Scalar) == sizeof(double) ? ctx.anisotropy_axis_z : nullptr);
         finalize_sum_into_slot(scratch, slots, 3, blocks, stream);
     }
 

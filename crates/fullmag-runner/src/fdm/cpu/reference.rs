@@ -1248,6 +1248,13 @@ fn materialize_reference_problem(
             plan.material.a_field.clone(),
             plan.material.alpha_field.clone(),
         )
+        .and_then(|problem| {
+            problem.with_anisotropy_fields(
+                plan.material.ku1_field.clone(),
+                plan.material.ku2_field.clone(),
+                plan.material.anisotropy_axis_field.clone(),
+            )
+        })
         .and_then(|problem| problem.with_exchange_operator(exchange_operator))
         .map_err(|e| RunError {
             message: format!("Spatial fields: {}", e),
@@ -1335,7 +1342,9 @@ fn build_reference_problem(plan: &FdmPlanIR) -> Result<ExchangeLlgProblem, RunEr
             per_node_field: resolved_per_node_external_field(plan, 0.0),
             magnetoelastic: build_mel(plan)?,
             uniaxial_anisotropy: (plan.material.uniaxial_anisotropy_ku1.is_some()
-                || plan.material.uniaxial_anisotropy_ku2.is_some())
+                || plan.material.uniaxial_anisotropy_ku2.is_some()
+                || plan.material.ku1_field.is_some()
+                || plan.material.ku2_field.is_some())
             .then(|| {
                 UniaxialAnisotropyConfig {
                     ku1: plan.material.uniaxial_anisotropy_ku1.unwrap_or(0.0),

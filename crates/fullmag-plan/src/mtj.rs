@@ -1181,25 +1181,14 @@ pub fn validate_mtj_problem_legality(
             }
         }
     }
-    if !problem.voronoi_fields.is_empty() {
-        if problem.backend_policy.execution_precision == ExecutionPrecision::Single
-            && resolved_backend == BackendTarget::Fdm
-            && crate::routes_to_fdm_multilayer(problem)
-        {
-            errors.push(format!(
-                "{ERR_MTJ_VORONOI_SAMPLED_FIELD_UNSUPPORTED}: multilayer FDM Voronoi granular fields require Double precision (FP64)",
-            ));
-        }
-        if resolved_backend == BackendTarget::Fdm
-            && crate::routes_to_fdm_multilayer(problem)
-            && problem.backend_policy.execution_precision == ExecutionPrecision::Double
-            && forced_gpu
-        {
-            // Lifted in M3.2b once multilayer CUDA spatial fields are implemented.
-            errors.push(format!(
-                "fdm_cuda_multilayer_material_field_unqualified: forced CUDA multilayer execution cannot consume Voronoi fields until M3.2b GPU support is enabled"
-            ));
-        }
+    if !problem.voronoi_fields.is_empty()
+        && problem.backend_policy.execution_precision == ExecutionPrecision::Single
+        && resolved_backend == BackendTarget::Fdm
+        && crate::routes_to_fdm_multilayer(problem)
+    {
+        errors.push(format!(
+            "{ERR_MTJ_VORONOI_SAMPLED_FIELD_UNSUPPORTED}: multilayer FDM Voronoi granular fields require Double precision (FP64)",
+        ));
     }
 
     match &problem.study {

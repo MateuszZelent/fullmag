@@ -242,6 +242,9 @@ struct SingleLayerBbMetricsParams {
     const double *face_link_zp;
     const double *ku1_field;
     const double *ku2_field;
+    const double *anis_ux;
+    const double *anis_uy;
+    const double *anis_uz;
     const double *kc1_field;
     const double *kc2_field;
     const double *kc3_field;
@@ -654,7 +657,10 @@ __global__ void evaluate_metrics_kernel(
         if (p.has_uniaxial_anisotropy) {
             const double ku1 = p.ku1_field ? p.ku1_field[idx] : p.Ku1;
             const double ku2 = p.ku2_field ? p.ku2_field[idx] : p.Ku2;
-            const double mu = dot3(m, p.anisU);
+            const Vec3 u = p.anis_ux
+                ? Vec3{p.anis_ux[idx], p.anis_uy[idx], p.anis_uz[idx]}
+                : p.anisU;
+            const double mu = dot3(m, u);
             const double mu2 = mu * mu;
             v[3] += -vol_i * (ku1 * mu2 + ku2 * mu2 * mu2);
         }
@@ -926,6 +932,9 @@ SingleLayerBbMetricsParams make_metrics_params(Context &ctx) {
     p.face_link_zp = ctx.face_link_zp;
     p.ku1_field = ctx.ku1_field;
     p.ku2_field = ctx.ku2_field;
+    p.anis_ux = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE ? ctx.anisotropy_axis_x : nullptr;
+    p.anis_uy = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE ? ctx.anisotropy_axis_y : nullptr;
+    p.anis_uz = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE ? ctx.anisotropy_axis_z : nullptr;
     p.kc1_field = ctx.kc1_field;
     p.kc2_field = ctx.kc2_field;
     p.kc3_field = ctx.kc3_field;

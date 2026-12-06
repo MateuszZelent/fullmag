@@ -1501,7 +1501,15 @@ impl FdmPlanIR {
         let has_dmi = self.interfacial_dmi.is_some()
             || self.bulk_dmi.is_some()
             || self.rotated_interfacial_dmi.is_some();
-        let owner = if !cellwise_ms_or_alpha {
+        let spatial_anisotropy_or_faces = self.material.ku1_field.is_some()
+            || self.material.ku2_field.is_some()
+            || self.material.anisotropy_axis_field.is_some()
+            || self.material.exchange_face_x_plus.is_some()
+            || self.material.exchange_face_y_plus.is_some()
+            || self.material.exchange_face_z_plus.is_some();
+        let owner = if spatial_anisotropy_or_faces && self.precision != ExecutionPrecision::Double {
+            Some("spatial_material_requires_fp64")
+        } else if !cellwise_ms_or_alpha {
             (has_dmi && variable_exchange).then_some("dmi_variable_exchange")
         } else if self
             .boundary_correction
@@ -3523,6 +3531,20 @@ mod tests {
         assert_eq!(plan.cuda_heterogeneous_material_error(), None);
         plan.precision = ExecutionPrecision::Single;
         assert!(owner(&plan).starts_with("fdm_cuda_heterogeneous_material_unsupported:rotated_dmi_variable_ms"));
+
+        let mut plan = FdmPlanIR::default();
+        plan.material.ku1_field = Some(vec![1e4; 4]);
+        plan.precision = ExecutionPrecision::Double;
+        assert_eq!(plan.cuda_heterogeneous_material_error(), None);
+        plan.precision = ExecutionPrecision::Single;
+        assert!(owner(&plan).starts_with("fdm_cuda_heterogeneous_material_unsupported:spatial_material_requires_fp64"));
+
+        let mut plan = FdmPlanIR::default();
+        plan.material.anisotropy_axis_field = Some(vec![[0.0, 0.0, 1.0]; 4]);
+        plan.precision = ExecutionPrecision::Double;
+        assert_eq!(plan.cuda_heterogeneous_material_error(), None);
+        plan.precision = ExecutionPrecision::Single;
+        assert!(owner(&plan).starts_with("fdm_cuda_heterogeneous_material_unsupported:spatial_material_requires_fp64"));
 
         let mut plan = FdmPlanIR::default();
         plan.material.a_field = Some(vec![13e-12; 4]);

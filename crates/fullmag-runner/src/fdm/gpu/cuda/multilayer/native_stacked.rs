@@ -25,7 +25,9 @@ pub(super) fn build_native_stacked_cuda_plan(
     let reference_material = &first_layer.material;
     let reference_cell_size = first_layer.native_cell_size;
     if plan.layers.iter().any(|layer| {
-        layer.material != *reference_material || layer.native_cell_size != reference_cell_size
+        layer.material != *reference_material
+            || layer.native_cell_size != reference_cell_size
+            || fullmag_plan::fdm_layer_has_spatial_material_fields(layer)
     }) {
         return Ok(None);
     }

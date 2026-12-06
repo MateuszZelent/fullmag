@@ -10783,7 +10783,7 @@ fn multilayer_planner_materializes_region_membership_and_linear_ms_per_layer() {
 }
 
 #[test]
-fn forced_cuda_multilayer_rejects_cellwise_material_fields_with_layer_identity() {
+fn forced_cuda_multilayer_admits_fp64_and_rejects_fp32_cellwise_material_fields_with_layer_identity() {
     for (parameter, field_name, base, gradient, unit) in [
         (
             fullmag_ir::MaterialParameterNameIR::Ms,
@@ -10808,6 +10808,13 @@ fn forced_cuda_multilayer_rejects_cellwise_material_fields_with_layer_identity()
         ),
     ] {
         let mut ir = stacked_two_body_multilayer_problem();
+        ir.backend_policy
+            .discretization_hints
+            .as_mut()
+            .and_then(|hints| hints.fdm.as_mut())
+            .and_then(|fdm| fdm.demag.as_mut())
+            .expect("multilayer fixture must provide FDM demag hints")
+            .mode = "three_d".to_string();
         ir.problem_meta.runtime_metadata.insert(
             "runtime_selection".to_string(),
             serde_json::json!({"device": "cuda"}),
@@ -10828,7 +10835,14 @@ fn forced_cuda_multilayer_rejects_cellwise_material_fields_with_layer_identity()
                 conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
             });
 
-        let error = plan(&ir).expect_err("forced CUDA must reject cellwise material fields");
+        assert!(
+            plan(&ir).is_ok(),
+            "forced CUDA FP64 multilayer must admit cellwise {field_name}"
+        );
+
+        let mut fp32_ir = ir;
+        fp32_ir.backend_policy.execution_precision = ExecutionPrecision::Single;
+        let error = plan(&fp32_ir).expect_err("forced CUDA FP32 must reject cellwise material fields");
         let diagnostic = error.reasons.join("\n");
         for expected in [
             "fdm_cuda_multilayer_material_field_unqualified",
@@ -10845,7 +10859,7 @@ fn forced_cuda_multilayer_rejects_cellwise_material_fields_with_layer_identity()
 }
 
 #[test]
-fn forced_cuda_explicit_single_magnet_multilayer_uses_multilayer_material_field_reason() {
+fn forced_cuda_explicit_single_magnet_multilayer_uses_multilayer_material_field_reason_in_fp32() {
     let mut ir = ProblemIR::bootstrap_example();
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
@@ -10880,7 +10894,13 @@ fn forced_cuda_explicit_single_magnet_multilayer_uses_multilayer_material_field_
             conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
         });
 
-    let error = plan(&ir).expect_err("explicit multilayer CUDA must reject cellwise Ms");
+    assert!(
+        plan(&ir).is_ok(),
+        "explicit multilayer CUDA FP64 must admit cellwise Ms"
+    );
+
+    ir.backend_policy.execution_precision = ExecutionPrecision::Single;
+    let error = plan(&ir).expect_err("explicit multilayer CUDA FP32 must reject cellwise Ms");
     let diagnostic = error.reasons.join("\n");
     for expected in [
         "fdm_cuda_multilayer_material_field_unqualified",
@@ -22902,7 +22922,13 @@ mod mtj_m21_audit_plan_tests {
 
         let mut ml_cuda = cuda_three_d_identity_multilayer_problem();
         ml_cuda.voronoi_fields.push(ml_vf.clone());
-        assert_cuda_multilayer_rejects_reason(&ml_cuda, "fdm_cuda_multilayer_material_field_unqualified");
+        let ml_cuda_plan = plan(&ml_cuda).expect("FP64 multilayer CUDA Voronoi plan must succeed in M3.2b");
+        let BackendPlanIR::FdmMultilayer(ml_cuda_ir) = ml_cuda_plan.backend_plan else {
+            panic!("expected multilayer plan for FP64 CUDA");
+        };
+        assert_eq!(ml_cuda_ir.voronoi_realizations.len(), 1);
+        assert!(ml_cuda_ir.layers[0].material.ku1_field.is_some());
+        assert!(ml_cuda_ir.layers[0].material.exchange_face_x_plus.is_some());
 
         let mut ml_fp32 = ml_cuda.clone();
         ml_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
