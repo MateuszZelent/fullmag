@@ -19,6 +19,7 @@ jobs:
     outputs:
       gates: ${{ steps.plan.outputs.gates }}
       bootstrap: ${{ steps.plan.outputs.bootstrap }}
+      bootstrap_qualification: ${{ steps.plan.outputs.bootstrap_qualification }}
       contract_guard: ${{ steps.plan.outputs.contract_guard }}
       abl_live_browser: ${{ steps.plan.outputs.abl_live_browser }}
       dispersion_artifact_consumers: ${{ steps.plan.outputs.dispersion_artifact_consumers }}
@@ -53,6 +54,8 @@ jobs:
     needs: gate_plan
     if: ${{ needs.gate_plan.result == 'success' && needs.gate_plan.outputs.bootstrap == 'true' }}
     uses: ./.github/workflows/bootstrap.yml
+    with:
+      qualification: ${{ needs.gate_plan.outputs.bootstrap_qualification == 'true' }}
 
   contract_guard:
     needs: gate_plan
