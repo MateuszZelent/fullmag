@@ -548,15 +548,18 @@ export function ScriptAuthoringSessionBridge() {
       (!snap.unpatchedSceneDrift ||
         snap.origin === "generated" ||
         snap.origin === "none");
-    if (!cleanInSync && !approvedRebase) {
+    // Only commit surgical patches when the server owns an active S2_applied
+    // snapshot (`scriptRevision > 0`). Read-only disk scripts (`scriptRevision === 0`)
+    // have no server-owned S2_applied yet, so `commit: true` always returns 409.
+    const shouldCommit = cleanInSync && snap.scriptRevision > 0;
+    if (!shouldCommit && !approvedRebase) {
       return;
     }
 
     lastSyncedSceneRevRef.current = liveSceneRevision;
     pendingRebaseAfterSceneRevRef.current = null;
     const expectedBufferRevision = snap.bufferRevision;
-    const sourceToPatch = cleanInSync ? snap.appliedSource : snap.bufferSource;
-    const shouldCommit = cleanInSync;
+    const sourceToPatch = shouldCommit ? snap.appliedSource : snap.bufferSource;
     const controller = new AbortController();
 
     void kernel.api.model

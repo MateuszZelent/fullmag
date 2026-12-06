@@ -239,6 +239,35 @@ fn load_observation_frames(
     Ok(frames)
 }
 
+fn load_observation_frames_for_list(
+    store_root: PathBuf,
+    run_id: String,
+) -> Result<Vec<LoadedObservationFrame>, ApiError> {
+    if !store_root.exists() {
+        return Ok(Vec::new());
+    }
+    let store = match fullmag_session::SessionStore::open_existing(&store_root) {
+        Ok(store) => store,
+        Err(error) if error.to_string().to_ascii_lowercase().contains("not found") => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(ApiError::internal(error.to_string())),
+    };
+    let Some(_) = store
+        .read_run_catalog(&run_id)
+        .map_err(|error| ApiError::internal(error.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(_) = store
+        .read_artifact_catalog(&run_id)
+        .map_err(|error| ApiError::internal(error.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    load_observation_frames(store_root, run_id)
+}
+
 #[utoipa::path(
     get,
     path = "/v2/sessions/current/data/observation-frames",
@@ -257,10 +286,16 @@ pub async fn list_observation_frames(
 ) -> Result<Json<ObservationFrameListResource>, ApiError> {
     let context = crate::capture_current_live_request_context(&state).await?;
     let run_id = active_run_id(&context, query.run_id.as_deref())?;
-    let store_root = managed_store_root(&state)?;
+    let Some(store_root) = state.submit_store_root.clone() else {
+        return Ok(Json(ObservationFrameListResource {
+            run_id,
+            frames: Vec::new(),
+            next_cursor: None,
+        }));
+    };
     let mut frames = tokio::task::spawn_blocking({
         let run_id = run_id.clone();
-        move || load_observation_frames(store_root, run_id)
+        move || load_observation_frames_for_list(store_root, run_id)
     })
     .await
     .map_err(|error| ApiError::internal(format!("observation frame reader failed: {error}")))??;

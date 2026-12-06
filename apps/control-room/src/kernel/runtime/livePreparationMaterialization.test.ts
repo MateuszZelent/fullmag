@@ -156,6 +156,48 @@ describe("Live preparation materialization", () => {
     expect(fixture.materializePreparation).not.toHaveBeenCalled();
   });
 
+  it("proceeds directly when a local interactive FEM runtime already completed solver initialization", async () => {
+    const fixture = materializationApi();
+    fixture.preparation.mockResolvedValueOnce({
+      preparation_id: "prep-local-fem",
+      stages: [
+        { id: "meshing", status: "completed" },
+        { id: "solver_initialization", status: "completed" },
+        { id: "ready", status: "completed" },
+      ],
+      status: "ready",
+    } as never);
+
+    const outcome = await materializeCurrentLivePreparation(fixture.context, {
+      expectedSceneRevision: 17,
+      requireCurrentSharedDomainMesh: true,
+    });
+
+    expect(outcome).toEqual({
+      kind: "runtime-initialized",
+      preparationId: "prep-local-fem",
+    });
+    expect(fixture.sharedDomainManifest).toHaveBeenCalled();
+    expect(fixture.materializePreparation).not.toHaveBeenCalled();
+  });
+
+  it("still fails closed on a stale FEM mesh even when solver initialization completed", async () => {
+    const fixture = materializationApi({ sourceSceneRevision: 16 });
+    fixture.preparation.mockResolvedValueOnce({
+      preparation_id: "prep-local-fem",
+      stages: [{ id: "solver_initialization", status: "completed" }],
+      status: "ready",
+    } as never);
+
+    const outcome = await materializeCurrentLivePreparation(fixture.context, {
+      expectedSceneRevision: 17,
+      requireCurrentSharedDomainMesh: true,
+    });
+
+    expect(outcome).toMatchObject({ kind: "rejected" });
+    expect(fixture.materializePreparation).not.toHaveBeenCalled();
+  });
+
   it("does not materialize while the Live preparation is still running", async () => {
     const fixture = materializationApi({ status: "running" });
 
