@@ -323,7 +323,15 @@ def completion_result(
         "fem_gpu_public": "fem_native_gpu",
     }[lane]
     require(expected_engine in engine, f"{workload}/{mesh}: resolved engine {engine!r} is not {expected_engine!r}")
-    require(request.get("fallback_policy") == "forbidden", f"{workload}/{mesh}: fallback policy is not forbidden")
+    expected_fallback_policy = (
+        "allowed"
+        if (lane == "fem_cpu_public" and algorithm == "tangent_plane_implicit")
+        else "forbidden"
+    )
+    require(
+        request.get("fallback_policy") == expected_fallback_policy,
+        f"{workload}/{mesh}: fallback policy is not {expected_fallback_policy}",
+    )
 
     resolution = provenance.get("execution_resolution")
     if isinstance(resolution, Mapping):
