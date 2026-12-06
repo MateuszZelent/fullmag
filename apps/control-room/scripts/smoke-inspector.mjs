@@ -493,13 +493,7 @@ try {
   if (fixture.materialBoundaryAuditEnabled) {
     const requestStart = fixture.requests.length;
     try {
-      const simulationMethod = page.getByLabel("Simulation method", { exact: true });
-      await simulationMethod.waitFor({ state: "visible", timeout: 30_000 });
-      await page.waitForFunction(() =>
-        document.querySelector('[aria-label="Simulation method"]')?.getAttribute("data-method") === "fem",
-      );
-      assert((await simulationMethod.innerText()).trim() === "FEM",
-        "The focused Inspector fixture must identify the FEM session before visualization qualification.");
+      await requireFemStatusBar(page);
 
       // Qualify Object/Airbox against the fresh visualization topology before
       // the region metadata PATCH advances the fixture scene revision.
@@ -575,19 +569,13 @@ try {
     process.exit(0);
   }
   const screenshotFiles = [];
-  const simulationMethod = page.getByLabel("Simulation method", { exact: true });
-  await simulationMethod.waitFor({ state: "visible", timeout: 30_000 });
-  await page.waitForFunction(() =>
-    document.querySelector('[aria-label="Simulation method"]')?.getAttribute("data-method") === "fem",
-  );
-  assert((await simulationMethod.innerText()).trim() === "FEM", "The bottom-right method indicator must identify the FEM session.");
+  const simulationMethod = await requireFemStatusBar(page);
   const methodScreenshot = "simulation-method-status-bar.png";
   await page.locator(".fm-status-bar").screenshot({ path: resolve(outputDir, methodScreenshot) });
   screenshotFiles.push(methodScreenshot);
   await writeFile(resolve(outputDir, "simulation-method-status-bar-proof.json"), JSON.stringify({
     schema: "fullmag_simulation_method_browser_proof_v1",
-    method: await simulationMethod.getAttribute("data-method"),
-    visibleLabel: await simulationMethod.innerText(),
+    ...simulationMethod,
     qualification: "production_status_bar_with_mock_api_legacy_fem_status",
     real_backend_verified: false,
   }, null, 2));
@@ -2143,6 +2131,32 @@ async function qualifyPlanarLayerListStability(page, inspector, fixture) {
       }
     }
   }
+}
+
+async function requireFemStatusBar(page) {
+  // The compact button can show engine metadata in place of the method text.
+  // Read the resolved method in its accessible details as well as on the
+  // compact control, not the label of the retired standalone badge.
+  const method = page.locator('.fm-status-bar .fm-status-bar__engine[data-method="fem"]');
+  await method.waitFor({ state: "visible", timeout: 30_000 });
+  const trigger = page.getByRole("button", { name: "Session status details", exact: true });
+  await trigger.click();
+  const details = page.locator('.fm-status-bar__details[aria-label="Session status details"]');
+  await details.waitFor({ state: "visible", timeout: 10_000 });
+  const methodValue = details.getByText("Method", { exact: true })
+    .locator("..").locator("dd");
+  await methodValue.waitFor({ state: "visible", timeout: 10_000 });
+  const visibleLabel = await methodValue.evaluate((element) =>
+    [...element.childNodes]
+      .filter((node) => node.nodeType === Node.TEXT_NODE)
+      .map((node) => node.textContent)
+      .join("").trim(),
+  );
+  assert(visibleLabel === "FEM", `Status details must identify the FEM method, found: ${visibleLabel}`);
+  const result = { method: await method.getAttribute("data-method"), visibleLabel };
+  await page.keyboard.press("Escape");
+  await details.waitFor({ state: "hidden", timeout: 10_000 });
+  return result;
 }
 
 async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, screenshotFiles) {
