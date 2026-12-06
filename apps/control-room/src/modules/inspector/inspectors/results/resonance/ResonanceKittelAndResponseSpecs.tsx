@@ -34,7 +34,8 @@ import {
 } from "../frequency-domain";
 import { ConnectedInspectorSpec } from "../../../panels/study/ConnectedInspectorSpec";
 import {
-  copyCsvText,
+  downloadTextFile,
+  hasOverlayDisplayOverrides,
   makeSimplePhysicsResultSpec,
   DEFAULT_SPECTRAL_RESULT_DRAFT,
   OpenInAnalyzeSummaryCard,
@@ -123,7 +124,11 @@ function ResonanceKittelFitView({
 
   const exportKittelCsv = useCallback(() => {
     if (!payload) return;
-    copyCsvText(JSON.stringify(payload, null, 2));
+    downloadTextFile(
+      "kittel_fit.json",
+      JSON.stringify(payload, null, 2),
+      "application/json;charset=utf-8",
+    );
   }, [payload]);
 
   const spec = useMemo(
@@ -259,6 +264,7 @@ export function ResonanceResponseFieldsResultInspector({ selection }: InspectorP
         title: selection.label || "Driven Spatial Response Fields",
         kindLabel: "Saved harmonic magnetization fields delta_m(r, f)",
         commitMode: "liveViewport",
+        hasOverrides: () => hasOverlayDisplayOverrides(kernel),
         onResetDisplay: () => {
           if (!kernel) return;
           void kernel.commands.execute(
@@ -621,7 +627,7 @@ function DrivenResponseFieldInspectorView({
         ? { mode: "readOnly" }
         : {
             mode: "liveViewport",
-            hasOverrides: () => false,
+            hasOverrides: () => hasOverlayDisplayOverrides(kernel),
             onResetDisplay: () => {
               if (!kernel) return;
               void kernel.commands.execute(

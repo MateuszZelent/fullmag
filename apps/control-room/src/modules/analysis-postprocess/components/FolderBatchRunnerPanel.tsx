@@ -353,6 +353,11 @@ export function FolderBatchRunnerPanel({
           placeholder="/path/to/sweep-folder"
           value={folderScanPathInput}
           onChange={(e) => controller.setFolderScanPathInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !folderScanning && folderScanPathInput.trim().length > 0) {
+              void controller.scanFolder();
+            }
+          }}
         />
         <label className="flex items-center gap-fm-1 text-fm-2xs text-fm-muted">
           <Switch

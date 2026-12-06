@@ -49,6 +49,7 @@ export class RealtimeClient {
   private closedByClient = false;
   private hasConnected = false;
   private lastSeenSeq: number | null = null;
+  private reconnectAttempts = 0;
   private reconnectCancel: (() => void) | null = null;
   private scopeAccepted = false;
   private socket: RealtimeWebSocketLike | null = null;
@@ -68,6 +69,7 @@ export class RealtimeClient {
   private readonly handleOpen = () => {
     const reconnected = this.hasConnected;
     this.hasConnected = true;
+    this.reconnectAttempts = 0;
     this.notifyStatus("connected");
     if (reconnected) {
       this.options.onReconnected?.();
@@ -224,6 +226,7 @@ export class RealtimeClient {
     this.validatingConnection = false;
     this.closedByClient = true;
     this.hasConnected = false;
+    this.reconnectAttempts = 0;
     this.reconnectCancel?.();
     this.reconnectCancel = null;
     this.scopeAccepted = false;
@@ -246,6 +249,16 @@ export class RealtimeClient {
 
   private scheduleReconnect(): void {
     if (this.reconnectCancel) return;
+    const baseDelay = realtimeReconnectDelayMs();
+    const attempt = this.reconnectAttempts;
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 6);
+    const delayMs =
+      attempt === 0
+        ? baseDelay
+        : Math.round(
+            Math.min(baseDelay * Math.pow(2, attempt), 30_000) *
+              (0.85 + 0.3 * Math.random()),
+          );
     const schedule =
       this.options.scheduleReconnect ??
       ((callback: () => void, delayMs: number) => {
@@ -257,7 +270,7 @@ export class RealtimeClient {
       if (!this.closedByClient) {
         this.connect();
       }
-    }, realtimeReconnectDelayMs());
+    }, delayMs);
   }
 
   private connectionUrl(): string {

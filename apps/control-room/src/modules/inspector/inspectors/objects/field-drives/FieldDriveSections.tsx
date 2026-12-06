@@ -31,7 +31,7 @@ import {
 export interface BuildFieldDriveSectionsParams {
   existingIdsExcludingCurrent: ReadonlySet<string>;
   objectSelectOptions: readonly { value: string; label: string }[];
-  regionSelectOptions: readonly { value: string; label: string }[];
+  regionsByObject: Readonly<Record<string, readonly { id: string; label: string }[]>>;
   scene: SceneResource | null;
   setWaypointParseError: (error: string | null) => void;
   stageOptions: readonly { value: string; label: string }[];
@@ -40,7 +40,7 @@ export interface BuildFieldDriveSectionsParams {
 export function buildFieldDriveSections({
   existingIdsExcludingCurrent,
   objectSelectOptions,
-  regionSelectOptions,
+  regionsByObject,
   scene,
   setWaypointParseError,
   stageOptions,
@@ -109,15 +109,53 @@ export function buildFieldDriveSections({
               : null,
         },
         {
-          key: "targetRegionId",
-          type: "select",
+          type: "custom",
           label: "Stable region",
           showWhen: (d) => d.targetKind === "region",
-          options: regionSelectOptions,
-          validate: (v, d) =>
-            d.targetKind === "region" && (v === UNSELECTED_REGION || v.trim().length === 0)
-              ? "Select a region."
-              : null,
+          render: (ctx) => {
+            const objId = ctx.draft.targetObjectId;
+            const objectRegions =
+              objId && objId !== UNSELECTED_OBJECT
+                ? (regionsByObject[objId] ?? [])
+                : [];
+            const hasCurrent =
+              ctx.draft.targetRegionId !== UNSELECTED_REGION &&
+              objectRegions.some((r) => r.id === ctx.draft.targetRegionId);
+            const selectedVal = hasCurrent
+              ? ctx.draft.targetRegionId
+              : UNSELECTED_REGION;
+            return (
+              <div className="grid gap-1">
+                <select
+                  aria-label="Stable region"
+                  className="fm-inspector-input text-xs"
+                  disabled={!objId || objId === UNSELECTED_OBJECT}
+                  value={selectedVal}
+                  onChange={(event) =>
+                    ctx.setField("targetRegionId", event.target.value)
+                  }
+                >
+                  <option value={UNSELECTED_REGION}>
+                    {!objId || objId === UNSELECTED_OBJECT
+                      ? "Select a target object first"
+                      : objectRegions.length === 0
+                        ? "No regions on selected object"
+                        : "Select a region"}
+                  </option>
+                  {objectRegions.map((reg) => (
+                    <option key={reg.id} value={reg.id}>
+                      {reg.label}
+                    </option>
+                  ))}
+                </select>
+                {ctx.draft.targetRegionId === UNSELECTED_REGION || !hasCurrent ? (
+                  <span className="text-[11px] text-fm-muted">
+                    Select a region belonging to the chosen object.
+                  </span>
+                ) : null}
+              </div>
+            );
+          },
         },
         {
           key: "stageScopeKind",
@@ -271,6 +309,8 @@ export function buildFieldDriveSections({
           options: [
             { value: "none", label: "None" },
             { value: "hann", label: "Hann" },
+            { value: "hamming", label: "Hamming" },
+            { value: "blackman", label: "Blackman" },
           ],
         },
         /* Gaussian plane wave spatial parameters */

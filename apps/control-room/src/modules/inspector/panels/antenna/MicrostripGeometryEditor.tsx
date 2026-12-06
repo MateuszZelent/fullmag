@@ -8,6 +8,7 @@ import { MODEL_SCENE_PATH } from "@/kernel/api/apiPaths";
 import { runAuthoringMutationWithHistory } from "@/kernel/authoring/authoringHistoryMutation";
 import { patchObjectGeometryTransaction } from "@/kernel/authoring/geometryLifecycleCommands";
 import { useKernel } from "@/kernel/KernelContext";
+import { safeRandomUuid } from "@/shared/utils/safeRandomUuid";
 import { publishCommittedSceneResource } from "@/kernel/resources/geometryLifecycleResources";
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
@@ -259,7 +260,7 @@ export function MicrostripGeometryEditor({ objectId, scene, sceneScopeKey, statu
     {dirty && validationError ? <FeedbackBanner kind="error" message={validationError} /> : null}
     {feedback ? <FeedbackBanner kind={feedback.kind} message={feedback.message} /> : null}
     <div className="fm-microstrip-station-actions">
-      <Button type="button" onClick={() => update(insertWidthStation(stations, `draft:${crypto.randomUUID()}`))}>Add station</Button>
+      <Button type="button" onClick={() => update(insertWidthStation(stations, `draft:${safeRandomUuid()}`))}>Add station</Button>
       {dirty ? <Button type="button" disabled={pending} onClick={revert}>Revert draft</Button> : null}
       {conflict ? <Button type="button" disabled={pending} onClick={() => setLocalState({ key: draftKey, sourceGeometry, baselineDimensions: serverDimensions, dimensions, baselineStations: serverStations, stations, baselineCircuit: serverCircuit, circuit })}>Rebase draft</Button> : null}
       {conflict || feedback?.message.includes("revision") ? <Button type="button" onClick={refetch}>Refetch Scene</Button> : null}

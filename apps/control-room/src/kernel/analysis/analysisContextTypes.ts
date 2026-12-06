@@ -8,6 +8,7 @@ import type { PhasorConvention } from "@/shared/domain/analysis/phasorConvention
 import type {
   TrajectoryFormat,
   TrajectoryModeSlice2D,
+  TrajectoryModeVolume3D,
   TrajectoryPipelineSpec,
   TrajectoryPostprocessResult,
   TrajectoryPostprocessingClient,
@@ -181,6 +182,8 @@ export interface ActiveResultFieldRef {
   readonly studyStageResult?: StudyStageResult;
   /** Optional inline lightweight 2D trajectory mode slice metadata/preview. */
   readonly modeSlice2D?: TrajectoryModeSlice2D;
+  /** Optional inline full 3D complex vector mode volume from time-domain FFT extraction. */
+  readonly modeVolume3D?: TrajectoryModeVolume3D;
   readonly representation: ModeScalarRepresentation;
   readonly component?: "transverse_1" | "transverse_2" | "x" | "y" | "z" | "dominant";
   readonly showNodes: boolean;

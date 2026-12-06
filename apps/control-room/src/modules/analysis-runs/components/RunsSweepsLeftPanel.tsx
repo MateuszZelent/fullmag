@@ -329,7 +329,7 @@ export function RunsSweepsLeftPanel({
         </div>
 
         {scrubbedEntry ? (
-          <div className="grid min-w-0 gap-1.5 rounded border border-[var(--fm-border-subtle)] bg-[var(--fm-bg-panel)] p-2">
+          <div className="grid min-w-0 gap-1.5 rounded border border-[var(--fm-border-subtle)] bg-[var(--fm-section-bg)] p-2">
             <div className="flex min-w-0 items-center justify-between gap-2 text-[11px] tabular-nums">
               <span className="min-w-0 truncate font-medium text-[var(--fm-text-primary)]">
                 {formatParamReadout(
@@ -374,7 +374,7 @@ export function RunsSweepsLeftPanel({
   return (
     <aside
       aria-label="Runs and Sweeps"
-      className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--fm-bg-panel)] text-[var(--fm-text-primary)]"
+      className="flex h-full min-h-0 min-w-0 flex-col bg-transparent text-[var(--fm-text-primary)]"
     >
       <div className="grid min-w-0 gap-2 border-b border-[var(--fm-border-subtle)] p-2.5">
         <div className="grid grid-cols-1 gap-1.5">

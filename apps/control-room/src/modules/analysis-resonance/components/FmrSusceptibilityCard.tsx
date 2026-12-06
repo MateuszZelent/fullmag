@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, type JSX } from "react";
+import { useCallback, useContext, type JSX } from "react";
 import type { EChartsOption } from "echarts";
 
-import { analysisContextStore } from "@/kernel/analysis";
+import { analysisContextStore, openAnalyzeForSource } from "@/kernel/analysis";
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   minMaxFinite,
   ScientificEChart,
@@ -15,6 +16,7 @@ import type {
   VirtualAntennaPreset,
 } from "@/shared/domain/analysis/spectroscopyFitting";
 import { Badge } from "@/shared/ui/Badge";
+import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Slider } from "@/shared/ui/Slider";
 import { Switch } from "@/shared/ui/Switch";
@@ -46,6 +48,7 @@ const FIT_MODEL_OPTIONS: readonly { label: string; value: ResonanceFitModel }[] 
  * - Interactive A/B cursor fit window + inline non-modal Lorentzian/Dyson fit (f_r, Delta f, Q, phi + residuals)
  */
 export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): JSX.Element {
+  const kernel = useContext(KernelContext);
   const antennaPreset = useResonanceSelector((s) => s.antennaPreset);
   const fitModel = useResonanceSelector((s) => s.fitModel);
   const showChiImag = useResonanceSelector((s) => s.showChiImag);
@@ -252,6 +255,36 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
     [spec.freqsGHz],
   );
 
+  const handleFocusModeAtPeak = useCallback(() => {
+    if (!Number.isFinite(fit.fResHz) || fit.fResHz <= 0) return;
+    analysisContextStore.patchFocus({ frequencyHz: fit.fResHz });
+    resonanceModuleStore.patchState({ selectedFreqGHz: fit.fResHz * 1e-9 });
+    if (analysisContextStore.get().splitMode === "solo") {
+      analysisContextStore.setSplitMode("split-2d");
+    }
+  }, [fit.fResHz]);
+
+  const handleOpenPostprocessAtPeak = useCallback(() => {
+    if (!Number.isFinite(fit.fResHz) || fit.fResHz <= 0) return;
+    analysisContextStore.patchFocus({ frequencyHz: fit.fResHz });
+    const activeSource = analysisContextStore.get().activeSource;
+    if (activeSource) {
+      void openAnalyzeForSource(
+        {
+          source: activeSource,
+          moduleId: "analysis.postprocess",
+          focus: { frequencyHz: fit.fResHz },
+        },
+        kernel?.layout ? { layout: kernel.layout } : undefined,
+      );
+    }
+  }, [fit.fResHz, kernel]);
+
+  const fResGHz = fit.fResHz * 1e-9;
+  const fwhmGHz = Math.max(0.05, fit.fwhmHz * 1e-9);
+  const refineLowGHz = Math.max(0, fResGHz - 2 * fwhmGHz);
+  const refineHighGHz = fResGHz + 2 * fwhmGHz;
+
   return (
     <section
       className="fm-analysis-plots__panel"
@@ -360,6 +393,34 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
           <span>
             R² = {formatResonanceNumber(fit.rSquared, 4)}
           </span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "var(--fm-space-2)", marginLeft: "auto", flexWrap: "wrap" }}>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={!Number.isFinite(fit.fResHz) || fit.fResHz <= 0}
+              onClick={handleFocusModeAtPeak}
+            >
+              Focus Mode @ f_r
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={
+                !Number.isFinite(fit.fResHz) ||
+                fit.fResHz <= 0 ||
+                analysisContextStore.get().activeSource == null
+              }
+              disabledReason="Load a trajectory or saved run source before extracting a mode in Postprocess."
+              onClick={handleOpenPostprocessAtPeak}
+            >
+              Extract Mode in Postprocess
+            </Button>
+            {Number.isFinite(fit.fResHz) && fit.fResHz > 0 ? (
+              <Badge variant="secondary" data-slot="resonance-cudss-refine-band">
+                cuDSS Band: [{formatResonanceNumber(refineLowGHz, 2)}, {formatResonanceNumber(refineHighGHz, 2)}] GHz
+              </Badge>
+            ) : null}
+          </div>
         </div>
       </footer>
     </section>

@@ -40,6 +40,11 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
   const fitModel = useResonanceSelector((s) => s.fitModel);
   const fitChannel = useResonanceSelector((s) => s.fitChannel);
   const cursorWindowGHz = useResonanceSelector((s) => s.cursorWindowGHz);
+  const nativeEigenModes = useResonanceSelector((s) => s.nativeEigenModes);
+  const scopedNativeModes =
+    activeSource && nativeEigenModes.sourceId === activeSource.id && nativeEigenModes.modes.length > 0
+      ? nativeEigenModes.modes
+      : undefined;
 
   const bundle = resolveResonanceBundle({
     activeSource,
@@ -53,6 +58,7 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
     fitModel,
     fitChannel,
     cursorWindowGHz,
+    ...(scopedNativeModes ? { simulatedModes: scopedNativeModes } : {}),
   });
 
   return (

@@ -87,7 +87,7 @@ function buildOptionalPlugin(spec: OptionalPreviewSpec): AnalyzeModulePlugin {
         "div",
         {
           className:
-            "rounded-fm-field border border-fm-subtle bg-fm-app p-fm-2 text-fm-xs text-fm-secondary",
+            "rounded-fm-field border border-fm-subtle bg-[var(--fm-section-bg)] p-fm-2 text-fm-xs text-fm-secondary",
         },
         activeSource
           ? `Active source: ${activeSource.label}`

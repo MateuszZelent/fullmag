@@ -7493,3 +7493,77 @@ describe("imported STL source-surface facade", () => {
     })).rejects.toMatchObject({ status: 409 });
   });
 });
+
+describe("ControlRoomApi production resilience", () => {
+  it("retries idempotent commands.submit on 503 accepted_held_supersession_pending", async () => {
+    const seenKeys: Array<string | null> = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      retryDelayMs: 0,
+      fetchImpl: async (_url, init) => {
+        seenKeys.push(new Headers(init?.headers).get("idempotency-key"));
+        if (seenKeys.length <= 2) {
+          return jsonResponse(
+            { code: "accepted_held_supersession_pending", error: "retiring held Study" },
+            { status: 503 },
+          );
+        }
+        return jsonResponse({ accepted: true, command_id: "cmd-solve-ok" });
+      },
+    });
+
+    await expect(
+      api.commands.submit({
+        kind: "solve",
+        client_intent_id: "intent-resilient-1",
+      }),
+    ).resolves.toMatchObject({ accepted: true, command_id: "cmd-solve-ok" });
+    expect(seenKeys).toEqual([
+      "intent-resilient-1",
+      "intent-resilient-1",
+      "intent-resilient-1",
+    ]);
+  });
+
+  it("forwards priority hint without leaking internal transport headers to fetch", async () => {
+    let observedPriority: string | undefined;
+    let observedHeaders = new Headers();
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (_url, init) => {
+        observedPriority = (init as RequestInit & { priority?: string } | undefined)?.priority;
+        observedHeaders = new Headers(init?.headers);
+        return jsonResponse({ status: "ok" });
+      },
+    });
+
+    await api.platform.health({ priority: "low", timeoutMs: 2500 });
+    expect(observedPriority).toBe("low");
+    expect(observedHeaders.has("x-fullmag-client-priority")).toBe(false);
+    expect(observedHeaders.has("x-fullmag-client-timeout-ms")).toBe(false);
+  });
+
+  it("classifies per-request client timeout as REQUEST_TIMEOUT (408) instead of caller abort", async () => {
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      maxGetRetries: 0,
+      requestIdFactory: () => "req-timeout-1",
+      fetchImpl: async (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(init.signal?.reason ?? new DOMException("Timed out", "TimeoutError")),
+            { once: true },
+          );
+        }),
+    });
+
+    await expect(
+      api.platform.health({ timeoutMs: 25 }),
+    ).rejects.toMatchObject({
+      code: "REQUEST_TIMEOUT",
+      status: 408,
+      requestId: "req-timeout-1",
+    });
+  });
+});

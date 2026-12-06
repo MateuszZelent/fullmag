@@ -10,6 +10,7 @@ import type {
   ProjectRunTaskRetryRequest,
 } from "../api/apiTypes";
 import { assertSolutionSetRunId, ControlRoomApiError } from "../api/ControlRoomApi";
+import { safeRandomUuid } from "../../shared/utils/safeRandomUuid";
 import { useKernel } from "../KernelContext";
 import { useResource } from "./useResource";
 
@@ -143,7 +144,7 @@ export function useCancelProjectRunTask(
           throw new Error("Retry the original cancellation request before changing its reason.");
         }
         const intent = previous ?? {
-          cancellation_id: crypto.randomUUID(),
+          cancellation_id: safeRandomUuid(),
           expected_catalog_revision: expectedCatalogRevision,
           reason,
         };
@@ -218,7 +219,7 @@ export function useRetryProjectRunTask(projectId: string) {
       const key = `${projectId}:${runId}:${taskId}`;
       const previous = requests.current.get(key);
       const request = previous ?? {
-        retry_id: crypto.randomUUID(),
+        retry_id: safeRandomUuid(),
         expected_catalog_revision: expectedCatalogRevision,
       };
       requests.current.set(key, request);

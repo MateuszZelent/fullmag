@@ -58,6 +58,7 @@ export function resolveStudyWorkflowStateBefore(
 
   for (let index = 0; index < limit; index += 1) {
     const draft = drafts[index];
+    if (!draft || draft.stageEnabled === false) continue;
     if (draft.kind === "table_autosave") {
       const tableDraft = draft.tableAutosave;
       const usesAutomaticSampling = tableDraft.samplingMode === "auto_sinc_cutoff";
@@ -139,8 +140,9 @@ export function validateStudyWorkflow(
   const issues: StudyWorkflowValidationIssue[] = [];
   for (let index = 0; index < drafts.length; index += 1) {
     const draft = drafts[index]!;
-    if (draft.kind !== "run") continue;
+    if (draft.kind !== "run" || draft.stageEnabled === false) continue;
     const state = resolveStudyWorkflowStateBefore(drafts, index);
+    const activeSincDrives = activeSincDrivesBefore(drafts, index, draft.stageId);
     const responseAnalysis = state.fftResponse?.analysis;
     if (responseAnalysis === "unsupported") {
       issues.push({ index, message: "The imported response analysis is unrecognized; its raw request is preserved and no Gamma sampling contract is inferred.", severity: "error" });
@@ -152,6 +154,28 @@ export function validateStudyWorkflow(
         issues.push({ index, message: "Finite-k response requires active field autosave for both m and H_drive.", severity: "error" });
       } else if (!Number.isFinite(m.everySeconds) || !Number.isFinite(h.everySeconds) || !(m.everySeconds! > 0) || !(h.everySeconds! > 0) || m.everySeconds !== h.everySeconds) {
         issues.push({ index, message: "Finite-k m and H_drive field clocks must resolve to the same positive sampling period.", severity: "error" });
+      } else {
+        const fieldNyquistHz = 1 / (2 * m.everySeconds!);
+        for (const drive of activeSincDrives) {
+          const cutoffHz = drive.fieldDrive.waveform.kind === "sinc_pulse"
+            ? drive.fieldDrive.waveform.cutoff_hz
+            : 0;
+          if (Number.isFinite(fieldNyquistHz) && cutoffHz > 0) {
+            if (fieldNyquistHz < cutoffHz) {
+              issues.push({
+                index,
+                message: `Finite-k field sampling violates Nyquist for antenna ${drive.fieldDrive.id}: ${cutoffHz} Hz cutoff exceeds ${fieldNyquistHz} Hz Nyquist.`,
+                severity: "error",
+              });
+            } else if (fieldNyquistHz < 1.3 * cutoffHz) {
+              issues.push({
+                index,
+                message: `Finite-k field sampling has minimal Nyquist guard band for antenna ${drive.fieldDrive.id} (f_Nyq = ${fieldNyquistHz} Hz < 1.3 × ${cutoffHz} Hz); sinc sidelobes may alias near cutoff.`,
+                severity: "warning",
+              });
+            }
+          }
+        }
       }
     }
     if (responseAnalysis === "gamma" && !state.tableAutosave) {
@@ -185,6 +209,17 @@ export function validateStudyWorkflow(
           message: `Automatic sampling for output ${output.quantity} is unresolved: no active sinc drive with a finite positive cutoff applies to this Run.`,
           severity: "error",
         });
+      } else if (
+        output.samplingMode === "explicit" &&
+        (output.everySeconds === null ||
+          !Number.isFinite(output.everySeconds) ||
+          output.everySeconds <= 0)
+      ) {
+        issues.push({
+          index,
+          message: `Autosave output ${output.quantity} explicit period must be a finite positive duration.`,
+          severity: "error",
+        });
       }
     }
     if (!state.tableAutosave) continue;
@@ -200,18 +235,46 @@ export function validateStudyWorkflow(
       });
       continue;
     }
-    if (state.tableAutosave.samplePeriodS === null) continue;
+    if (
+      state.tableAutosave.samplingMode === "explicit" &&
+      (state.tableAutosave.samplePeriodS === null ||
+        !Number.isFinite(state.tableAutosave.samplePeriodS) ||
+        state.tableAutosave.samplePeriodS <= 0)
+    ) {
+      issues.push({
+        index,
+        message:
+          "Active table autosave explicit t_sampling must be a finite positive duration.",
+        severity: "error",
+      });
+      continue;
+    }
+    if (
+      state.tableAutosave.samplePeriodS === null ||
+      !Number.isFinite(state.tableAutosave.samplePeriodS) ||
+      state.tableAutosave.samplePeriodS <= 0
+    ) {
+      continue;
+    }
     const nyquistHz = 1 / (2 * state.tableAutosave.samplePeriodS);
-    for (const drive of activeSincDrivesBefore(drafts, index, draft.stageId)) {
+    for (const drive of activeSincDrives) {
       const cutoffHz = drive.fieldDrive.waveform.kind === "sinc_pulse"
         ? drive.fieldDrive.waveform.cutoff_hz
         : 0;
-      if (Number.isFinite(nyquistHz) && nyquistHz < cutoffHz) {
-        issues.push({
-          index,
-          message: `Active t_sampling violates Nyquist for antenna ${drive.fieldDrive.id}: ${cutoffHz} Hz cutoff exceeds ${nyquistHz} Hz Nyquist.`,
-          severity: "error",
-        });
+      if (Number.isFinite(nyquistHz) && cutoffHz > 0) {
+        if (nyquistHz < cutoffHz) {
+          issues.push({
+            index,
+            message: `Active t_sampling violates Nyquist for antenna ${drive.fieldDrive.id}: ${cutoffHz} Hz cutoff exceeds ${nyquistHz} Hz Nyquist.`,
+            severity: "error",
+          });
+        } else if (nyquistHz < 1.3 * cutoffHz) {
+          issues.push({
+            index,
+            message: `Active t_sampling has minimal Nyquist guard band for antenna ${drive.fieldDrive.id} (f_Nyq = ${nyquistHz} Hz < 1.3 × ${cutoffHz} Hz); sinc sidelobes may alias near cutoff.`,
+            severity: "warning",
+          });
+        }
       }
     }
   }
@@ -225,6 +288,7 @@ function activeSincDrivesBefore(
 ): StudyStageDraft[] {
   return drafts.slice(0, runIndex).filter((candidate) => {
     if (
+      candidate.stageEnabled === false ||
       candidate.kind !== "add_field_drive" ||
       !candidate.fieldDrive.enabled ||
       candidate.fieldDrive.waveform.kind !== "sinc_pulse"

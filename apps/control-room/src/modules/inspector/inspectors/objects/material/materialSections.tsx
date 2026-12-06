@@ -582,7 +582,8 @@ export function buildMaterialSpecSections({
             definition:
               "Fourth-order cos\u2074\u03b8 uniaxial term in E_u = -Ku1 (m\u00b7u)\u00b2 - Ku2 (m\u00b7u)\u2074; easy-cone equilibrium requires Ku2 < 0 and 0 < -Ku1/(2\u00b7Ku2) < 1.",
             siUnit: "J/m\u00b3",
-            typicalRange: "hcp Co \u2248 150 kJ/m\u00b3",
+            typicalRange:
+              "hcp Co \u2248 -150 kJ/m\u00b3 (cos\u2074\u03b8 convention; +150 kJ/m\u00b3 in sin\u2074\u03b8)",
           },
           units: ANISOTROPY_UNITS,
           defaultDisplayUnit: "kJ/m\u00b3",
@@ -601,7 +602,7 @@ export function buildMaterialSpecSections({
         },
         {
           type: "readonly",
-          label: "Anisotropy field (Bk = 2\u00b7Ku1/Ms)",
+          label: "Anisotropy field (Bk = 2\u00b7(Ku1 + 2\u00b7Ku2)/Ms)",
           symbol: (
             <>
               B<sub>k</sub>
@@ -729,6 +730,7 @@ export function buildMaterialSpecSections({
           ),
           units: DMI_UNITS,
           defaultDisplayUnit: "mJ/m\u00b2",
+          showWhen: (d) => d.dindSet,
         },
         {
           key: "dbulkSet",
@@ -747,6 +749,7 @@ export function buildMaterialSpecSections({
           ),
           units: DMI_UNITS,
           defaultDisplayUnit: "mJ/m\u00b2",
+          showWhen: (d) => d.dbulkSet,
         },
         {
           type: "readonly",
@@ -757,9 +760,13 @@ export function buildMaterialSpecSections({
             </>
           ),
           mono: true,
-          showWhen: (d) => Math.abs(d.dind) > 1e-9 || Math.abs(d.dbulk) > 1e-9,
+          showWhen: (d) =>
+            (d.dindSet && Math.abs(d.dind) > 1e-9) ||
+            (d.dbulkSet && Math.abs(d.dbulk) > 1e-9),
           format: (d) => {
-            const dEff = Math.max(Math.abs(d.dind), Math.abs(d.dbulk));
+            const dIndEff = d.dindSet ? Math.abs(d.dind) : 0;
+            const dBulkEff = d.dbulkSet ? Math.abs(d.dbulk) : 0;
+            const dEff = Math.max(dIndEff, dBulkEff);
             if (dEff <= 0 || !d.aexSet || d.aex <= 0) return "\u2014";
             const pitchNm = ((4 * Math.PI * d.aex) / dEff) * 1e9;
             return `${pitchNm.toFixed(1)} nm`;

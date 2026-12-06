@@ -148,7 +148,7 @@ export function HysteresisLeftPanel({
   return (
     <aside
       aria-label="Hysteresis navigation"
-      className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--fm-bg-panel)] text-[var(--fm-text-primary)]"
+      className="flex h-full min-h-0 min-w-0 flex-col bg-transparent text-[var(--fm-text-primary)]"
     >
       <div className="grid min-w-0 gap-2 border-b border-[var(--fm-border-subtle)] p-2.5">
         <div className="flex min-w-0 items-center justify-between gap-2">

@@ -375,4 +375,43 @@ describe("RealtimeClient", () => {
       `${eventsUrl}?after_seq=14`,
     ]);
   });
+
+  it("applies exponential backoff across consecutive disconnects and resets after open", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const sockets: FakeWebSocket[] = [];
+    const delays: number[] = [];
+    const reconnectCallbacks: Array<() => void> = [];
+    const client = new RealtimeClient({
+      bridge: new RealtimeInvalidationBridge(resources),
+      createSocket: () => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      scheduleReconnect: (callback, delayMs) => {
+        delays.push(delayMs);
+        reconnectCallbacks.push(callback);
+        return () => {};
+      },
+      url: `ws://127.0.0.1:8765${SESSION_EVENTS_WS_PATH}`,
+    });
+
+    client.connect();
+    sockets[0].emit("close", "");
+    reconnectCallbacks[0]();
+    sockets[1].emit("close", "");
+    reconnectCallbacks[1]();
+    sockets[2].emit("close", "");
+    reconnectCallbacks[2]();
+    sockets[3].emit("open", "");
+    sockets[3].emit("close", "");
+
+    expect(delays[0]).toBe(5_000);
+    expect(delays[1]).toBeGreaterThan(delays[0]);
+    expect(delays[2]).toBeGreaterThan(delays[1]);
+    expect(delays[2]).toBeLessThanOrEqual(34_500);
+    expect(delays[3]).toBe(5_000);
+    client.close();
+  });
 });

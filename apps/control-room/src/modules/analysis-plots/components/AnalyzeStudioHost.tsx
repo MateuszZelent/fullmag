@@ -293,12 +293,20 @@ export function AnalyzeStudioHost({
     );
   };
 
+  const handleRoiBoxSelect = useCallback(
+    (roiBox: [number, number, number, number] | null) => {
+      activeStore.patchFocus({ roiBox: roiBox ?? undefined });
+      onRoiBoxSelect?.(roiBox);
+    },
+    [activeStore, onRoiBoxSelect],
+  );
+
   const renderSpatialDetail = (spatialMode: "2d" | "3d" | "compare-ab") => (
     <div className="fm-analyze-studio__detail" data-analyze-spatial-detail={spatialMode}>
       <SpatialModeViewerPane
         datasetRegistry={datasetRegistry}
         mode={spatialMode}
-        onRoiBoxSelect={onRoiBoxSelect}
+        onRoiBoxSelect={handleRoiBoxSelect}
         phaseClock={resolvedPhaseClock}
         roiBrushingEnabled={spatialCapabilities?.supportsRoiBrushing !== false}
         store={activeStore}

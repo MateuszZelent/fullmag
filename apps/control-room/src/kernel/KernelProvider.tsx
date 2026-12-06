@@ -481,7 +481,10 @@ function RealtimeConnector({ kernel, sessionIdentity }: { kernel: KernelApi; ses
     const client = new RealtimeClient({
       beforeConnect: kernel.api.getExpectedApiInstance() ? async () => {
         try {
-          await kernel.api.platform.health({ signal: AbortSignal.timeout(3000) });
+          await kernel.api.platform.health({
+            priority: "low",
+            signal: AbortSignal.timeout(3000),
+          });
           return true;
         } catch (error) {
           if (error instanceof ControlRoomApiError && error.code === "API_INSTANCE_MISMATCH") return false;
@@ -980,12 +983,20 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
     const sessionId = sessionIdentity?.sessionId;
     if (!sessionId || !sessionScopeKey) return;
     const abortController = new AbortController();
-    const requestOptions = { sessionScopeKey, signal: abortController.signal };
+    const requestOptions = {
+      priority: "low" as const,
+      sessionScopeKey,
+      signal: abortController.signal,
+    };
     let active = true;
     let running = false;
     let rerun = false;
     let refreshRequested = true;
     let appendTimer: number | null = null;
+    let consecutiveFailures = 0;
+    let nextAllowedSyncAt = 0;
+    const BASE_SYNC_BACKOFF_MS = 2_000;
+    const MAX_SYNC_BACKOFF_MS = 30_000;
 
     const synchronize = async (): Promise<void> => {
       if (!active) return;
@@ -1057,19 +1068,35 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
             throw error;
           }
         }
+        consecutiveFailures = 0;
+        nextAllowedSyncAt = 0;
         if (active) sessionErrorStore.markSyncReady(sessionScopeKey);
       } catch {
+        consecutiveFailures += 1;
+        const backoffMs = Math.min(
+          BASE_SYNC_BACKOFF_MS * Math.pow(2, consecutiveFailures - 1),
+          MAX_SYNC_BACKOFF_MS,
+        );
+        nextAllowedSyncAt = Date.now() + backoffMs;
         if (active) sessionErrorStore.markSyncFailed(sessionScopeKey);
       } finally {
         running = false;
         if (active && rerun) {
           rerun = false;
-          void synchronize();
+          if (Date.now() >= nextAllowedSyncAt) {
+            void synchronize();
+          } else {
+            scheduleAppend();
+          }
         }
       }
     };
 
-    const schedule = (refresh: boolean) => {
+    const schedule = (refresh: boolean, resetBackoff = false) => {
+      if (resetBackoff) {
+        consecutiveFailures = 0;
+        nextAllowedSyncAt = 0;
+      }
       if (refresh && appendTimer !== null) {
         window.clearTimeout(appendTimer);
         appendTimer = null;
@@ -1079,21 +1106,26 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
     };
     const scheduleAppend = () => {
       if (appendTimer !== null) return;
+      const delayMs = Math.max(200, nextAllowedSyncAt - Date.now());
       appendTimer = window.setTimeout(() => {
         appendTimer = null;
         schedule(false);
-      }, 200);
+      }, delayMs);
     };
-    const onOnline = () => schedule(true);
+    const onOnline = () => schedule(true, true);
     const onFocus = () => {
-      if (document.visibilityState !== "hidden") schedule(true);
+      if (document.visibilityState !== "hidden" && Date.now() >= nextAllowedSyncAt) {
+        schedule(true);
+      }
     };
     const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") schedule(true);
+      if (document.visibilityState === "visible" && Date.now() >= nextAllowedSyncAt) {
+        schedule(true);
+      }
     };
     const unsubscribeOutbox = sessionErrorStore.subscribeOutbox(scheduleAppend);
     const unsubscribeConnection = kernel.bus.on("session:status-changed", ({ status }) => {
-      if (status === "connected") schedule(true);
+      if (status === "connected") schedule(true, true);
     });
     window.addEventListener("online", onOnline);
     window.addEventListener("focus", onFocus);

@@ -217,6 +217,11 @@ export interface MagnonicsMaterialParams {
   alpha: number;
   /** Optional explicit internal field for OOP FVMSW in mT. */
   Hint_oop_mT?: number;
+  /**
+   * Optional FDM finite-difference lattice spacing Delta_x in nm for discrete 6-point exchange
+   * dispersion k_ex^2 = (2/dx)^2 [sin^2(k_z dx/2) + sin^2(k_y dx/2)]. Omit or <= 0 for continuum k^2.
+   */
+  fdmCellSizeNm?: number;
   /** Optional default dispersion regime when caller omits explicit regime argument. */
   regime?: DispersionRegime;
   /** Coupled bilayer / Synthetic Antiferromagnet parameters (used when model === "saf_bilayer"). */
@@ -1893,6 +1898,21 @@ function evalDamonEshbachGHz(
   return branches.volumeGHz ?? branches.surfaceGHz ?? branches.fKittelGHz;
 }
 
+/**
+ * Evaluates exchange squared wavevector k_ex^2 (m^-2).
+ * When `fdmCellSizeNm > 0`, applies the exact 6-point FDM discrete Laplacian dispersion
+ * `(2/dx)^2 [sin^2(k_z dx/2) + sin^2(k_y dx/2)]`; otherwise returns continuum `k_z^2 + k_y^2`.
+ */
+function evalEffectiveExchangeK2(kz_m: number, ky_m: number, fdmCellSizeNm?: number): number {
+  if (fdmCellSizeNm == null || !Number.isFinite(fdmCellSizeNm) || fdmCellSizeNm <= 0) {
+    return kz_m * kz_m + ky_m * ky_m;
+  }
+  const dx = fdmCellSizeNm * 1e-9;
+  const sz = (2 / dx) * Math.sin(0.5 * kz_m * dx);
+  const sy = (2 / dx) * Math.sin(0.5 * ky_m * dx);
+  return sz * sz + sy * sy;
+}
+
 /** Herring–Kittel (1951) bulk 3D dipole–exchange dispersion (with consistent Smit–Beljers equilibrium). */
 function evalHerringKittelWithEllipticity(
   kzRadPerUm: number,
@@ -1911,7 +1931,8 @@ function evalHerringKittelWithEllipticity(
   const kz = kzRadPerUm * 1e6;
   const ky = kyRadPerUm * 1e6;
   const k2 = kz * kz + ky * ky;
-  const Om = gamma * Math.max(0, hPhi_T) + wM * alphaEx * k2;
+  const k2Ex = evalEffectiveExchangeK2(kz, ky, params.fdmCellSizeNm);
+  const Om = gamma * Math.max(0, hPhi_T) + wM * alphaEx * k2Ex;
   // Angle theta_k between k (in-plane) and M_0 = (cos thetaM z_hat + sin thetaM x_hat):
   // cos^2(theta_k) = (k_z * cos(thetaM))^2 / k^2
   const cos2ThetaK = k2 > 1e-18 ? (kz * kz * cosM * cosM) / k2 : 0;
@@ -1952,6 +1973,7 @@ function evalExchangeOnlyGHz(
   const kz = kzRadPerUm * 1e6;
   const ky = kyRadPerUm * 1e6;
   const k2 = kz * kz + ky * ky;
+  const k2Ex = evalEffectiveExchangeK2(kz, ky, params.fdmCellSizeNm);
   const { kappaSq_m2 } = evalRadoWeertmanModeAndPnn(
     Math.sqrt(k2),
     d_m,
@@ -1961,7 +1983,7 @@ function evalExchangeOnlyGHz(
     Aex,
   );
   const Dex_GHz_m2 = gamma * ((2 * Aex) / Ms);
-  const f = f0 + Dex_GHz_m2 * (k2 + kappaSq_m2);
+  const f = f0 + Dex_GHz_m2 * (k2Ex + kappaSq_m2);
   return Math.max(0, f + evalDmiShiftGHz(kz, ky, Ms, gamma, cosM, params));
 }
 
@@ -2009,6 +2031,7 @@ function evalKalinikosSlavinDiagonalWithEllipticity(
   const ky = kyRadPerUm * 1e6;
   const k2 = kz * kz + ky * ky;
   const k = Math.sqrt(k2);
+  const k2Ex = evalEffectiveExchangeK2(kz, ky, params.fdmCellSizeNm);
 
   const { kappaSq_m2, Pnn } = evalRadoWeertmanModeAndPnn(
     k,
@@ -2018,7 +2041,7 @@ function evalKalinikosSlavinDiagonalWithEllipticity(
     params.Ks_surf_mJpm2 ?? 0,
     Aex,
   );
-  const kTot2 = k2 + kappaSq_m2;
+  const kTot2 = k2Ex + kappaSq_m2;
   const wM = gammaGHzPerT * mu0Ms;
   const exTerm = wM * alphaEx * kTot2;
 

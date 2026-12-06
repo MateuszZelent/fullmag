@@ -11,11 +11,12 @@ import {
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
-import type { AntennaCouplingModeInput } from "@/shared/domain/analysis/spectroscopyFitting";
 import {
   fetchRunScopedDatasetItems,
   fetchRunScopedDatasets,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import { Badge } from "@/shared/ui/Badge";
+import { Button } from "@/shared/ui/Button";
 import { FieldFrequencyMapCard } from "./components/FieldFrequencyMapCard";
 import { FmrSusceptibilityCard } from "./components/FmrSusceptibilityCard";
 import { GilbertLinewidthCard } from "./components/GilbertLinewidthCard";
@@ -31,11 +32,12 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice);
+  const analyticOnlyNoticeMessage = useAnalysisContextSelector(
+    (s) => s.analyticOnlyNoticeMessage,
+  );
+  const nativeEigenModes = useResonanceSelector((s) => s.nativeEigenModes);
   const [registryRev, setRegistryRev] = useState(0);
-  const [nativeEigenModes, setNativeEigenModes] = useState<{
-    readonly sourceId: string | null;
-    readonly modes: readonly AntennaCouplingModeInput[];
-  }>({ sourceId: null, modes: [] });
 
   useEffect(() => derivedDatasetRegistry.subscribe(() => setRegistryRev((n) => n + 1)), []);
 
@@ -77,7 +79,9 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
             ds.product_kind === "modal_eigen",
         );
         if (!eigenDs) {
-          setNativeEigenModes({ sourceId: pinnedSourceId, modes: [] });
+          resonanceModuleStore.patchState({
+            nativeEigenModes: { sourceId: pinnedSourceId, modes: [] },
+          });
           return;
         }
         const page = await fetchRunScopedDatasetItems(
@@ -89,11 +93,15 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         );
         if (!alive || controller.signal.aborted) return;
         const parsed = extractAntennaModesFromEigenPayload({ modes: page?.items ?? [] });
-        setNativeEigenModes({ sourceId: pinnedSourceId, modes: parsed });
+        resonanceModuleStore.patchState({
+          nativeEigenModes: { sourceId: pinnedSourceId, modes: parsed },
+        });
       })
       .catch(() => {
         if (!alive || controller.signal.aborted) return;
-        setNativeEigenModes({ sourceId: pinnedSourceId, modes: [] });
+        resonanceModuleStore.patchState({
+          nativeEigenModes: { sourceId: pinnedSourceId, modes: [] },
+        });
       });
 
     return () => {
@@ -161,11 +169,40 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         overscrollBehavior: "contain",
       }}
     >
+      {analyticOnlyNotice && analyticOnlyNoticeMessage && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "var(--fm-space-2)",
+            padding: "var(--fm-space-2) var(--fm-space-3)",
+            border: "1px solid var(--fm-warning)",
+            borderRadius: "var(--fm-radius-md)",
+            background: "var(--fm-bg-surface)",
+            fontSize: "var(--fm-font-size-xs)",
+            color: "var(--fm-warning-text)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)" }}>
+            <Badge variant="warning">ANALYTIC MODEL</Badge>
+            <span>{analyticOnlyNoticeMessage}</span>
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => analysisContextStore.setAnalyticOnlyNotice(false)}
+          >
+            Dismiss
+          </Button>
+        </div>
+      )}
       <FmrSusceptibilityCard bundle={bundle} />
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
           gap: "var(--fm-space-3)",
           minInlineSize: 0,
         }}

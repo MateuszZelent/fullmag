@@ -6,6 +6,7 @@ import { Activity, ShieldAlert, ShieldCheck } from "lucide-react";
 import { computeEffectiveVoigtPoissonRatio } from "@/shared/domain/material/elasticMath";
 import { Badge } from "@/shared/ui/Badge";
 import { Input } from "@/shared/ui/Input";
+import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { IncompressibleMechanicsStatusBadge } from "@/shared/ui/material";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 import { Switch } from "@/shared/ui/Switch";
@@ -416,11 +417,6 @@ export function ElasticityModuleCard({
   const stabilityError =
     activeStiffnessCsvError ?? activeViscosityCsvError ?? densityError ?? bornError ?? dampingError;
 
-  const parseFinite = (raw: string, fallback: number): number => {
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) ? parsed : fallback;
-  };
-
   const renderModulusGpa = (
     label: string,
     ariaLabel: string,
@@ -441,14 +437,15 @@ export function ElasticityModuleCard({
   ) => (
     <label key={key} className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
       <span>{label}</span>
-      <Input
+      <NumericDraftInput
         aria-label={ariaLabel}
+        commitOnChange
         disabled={readOnly || !onChange}
-        type="number"
-        value={String(Number(valuePa / 1e9))}
-        onChange={(e) => {
-          const nextPa = parseFinite(e.target.value, valuePa / 1e9) * 1e9;
-          onChange?.({ [key]: nextPa });
+        value={Number.isFinite(valuePa) ? valuePa / 1e9 : null}
+        onCommit={(nextGpa) => {
+          if (nextGpa !== null && Number.isFinite(nextGpa)) {
+            onChange?.({ [key]: nextGpa * 1e9 });
+          }
         }}
       />
     </label>
@@ -459,7 +456,7 @@ export function ElasticityModuleCard({
       className="flex flex-col gap-3 rounded-[var(--fm-radius-md)] border border-[var(--fm-border)] bg-[var(--fm-surface-2)] p-3"
       data-testid="elasticity-module-card"
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fm-text)]">
           <Activity aria-hidden="true" className="h-3.5 w-3.5 text-[var(--fm-accent)]" />
           <span>Continuum Elasticity Tensor</span>
@@ -504,14 +501,16 @@ export function ElasticityModuleCard({
 
         <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
           <span>Density ρ [kg/m³]</span>
-          <Input
+          <NumericDraftInput
             aria-label="Mass density kg/m^3"
+            commitOnChange
             disabled={readOnly || !onChange}
-            type="number"
-            value={String(value.densityKgM3)}
-            onChange={(e) =>
-              onChange?.({ densityKgM3: parseFinite(e.target.value, value.densityKgM3) })
-            }
+            value={Number.isFinite(value.densityKgM3) ? value.densityKgM3 : null}
+            onCommit={(next) => {
+              if (next !== null && Number.isFinite(next)) {
+                onChange?.({ densityKgM3: next });
+              }
+            }}
           />
         </label>
 
@@ -616,30 +615,30 @@ export function ElasticityModuleCard({
         <div className="grid grid-cols-2 gap-2 text-xs">
           <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
             <span>Rayleigh α_R [1/s]</span>
-            <Input
+            <NumericDraftInput
               aria-label="Rayleigh alpha"
+              commitOnChange
               disabled={readOnly || !onChange}
-              type="number"
-              value={String(value.rayleighAlphaPerS)}
-              onChange={(e) =>
-                onChange?.({
-                  rayleighAlphaPerS: parseFinite(e.target.value, value.rayleighAlphaPerS),
-                })
-              }
+              value={Number.isFinite(value.rayleighAlphaPerS) ? value.rayleighAlphaPerS : null}
+              onCommit={(next) => {
+                if (next !== null && Number.isFinite(next)) {
+                  onChange?.({ rayleighAlphaPerS: next });
+                }
+              }}
             />
           </label>
           <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
             <span>Rayleigh β_R [s]</span>
-            <Input
+            <NumericDraftInput
               aria-label="Rayleigh beta"
+              commitOnChange
               disabled={readOnly || !onChange}
-              type="number"
-              value={String(value.rayleighBetaS)}
-              onChange={(e) =>
-                onChange?.({
-                  rayleighBetaS: parseFinite(e.target.value, value.rayleighBetaS),
-                })
-              }
+              value={Number.isFinite(value.rayleighBetaS) ? value.rayleighBetaS : null}
+              onCommit={(next) => {
+                if (next !== null && Number.isFinite(next)) {
+                  onChange?.({ rayleighBetaS: next });
+                }
+              }}
             />
           </label>
         </div>
@@ -648,19 +647,20 @@ export function ElasticityModuleCard({
       {value.dampingKind === "mass_proportional" || value.dampingKind === "combined" ? (
         <label className="flex flex-col gap-1 text-xs text-[var(--fm-text-muted)]">
           <span>Mass-proportional η_m [1/s]</span>
-          <Input
+          <NumericDraftInput
             aria-label="Mass proportional damping eta_m"
+            commitOnChange
             disabled={readOnly || !onChange}
-            type="number"
-            value={String(value.massProportionalEtaPerS)}
-            onChange={(e) =>
-              onChange?.({
-                massProportionalEtaPerS: parseFinite(
-                  e.target.value,
-                  value.massProportionalEtaPerS,
-                ),
-              })
+            value={
+              Number.isFinite(value.massProportionalEtaPerS)
+                ? value.massProportionalEtaPerS
+                : null
             }
+            onCommit={(next) => {
+              if (next !== null && Number.isFinite(next)) {
+                onChange?.({ massProportionalEtaPerS: next });
+              }
+            }}
           />
         </label>
       ) : null}

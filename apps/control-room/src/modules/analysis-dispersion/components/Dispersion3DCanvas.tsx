@@ -13,6 +13,7 @@ import { Box, Camera, Download, RotateCcw } from "lucide-react";
 
 import { analysisContextStore } from "@/kernel/analysis";
 import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
+import { useThemeRevision } from "@/shared/charts/useThemeRevision";
 import {
   Plot3DExportDialog,
   type Plot3DExportDialogModel3DConfig,
@@ -79,7 +80,9 @@ const DISPERSION_3D_COORD_OPTIONS: readonly { readonly value: Dispersion3DCoordi
 export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const themeRevision = useThemeRevision();
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 520, h: 320 });
+  const [showHud, setShowHud] = useState(true);
   const dragRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -125,6 +128,20 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const curZoom = dispersionModuleStore.get().zoom;
+      const factor = event.deltaY > 0 ? 0.9 : 1 / 0.9;
+      const nextZoom = Math.max(0.55, Math.min(2.6, Number((curZoom * factor).toFixed(3))));
+      dispersionModuleStore.patchState({ zoom: nextZoom });
+    };
+    canvas.addEventListener("wheel", handleWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", handleWheel);
+  }, []);
+
   const camera = useMemo(
     () => ({ azimuthDeg, elevationDeg, zoom }),
     [azimuthDeg, elevationDeg, zoom],
@@ -157,12 +174,13 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
     renderDispersion3DToContext(ctx, bundle, scene, size.w, size.h, palette, {
       background: "view",
       showBaseIfcs,
-      includeAnnotations: true,
-      includeGizmo: true,
+      includeAnnotations: showHud,
+      includeGizmo: showHud,
+      includeColorbar: showHud,
       camera,
       thetaHDeg,
     });
-  }, [bundle, camera, scene, showBaseIfcs, size.h, size.w, thetaHDeg]);
+  }, [bundle, camera, scene, showBaseIfcs, showHud, size.h, size.w, themeRevision, thetaHDeg]);
 
   const meshSummary = useMemo(
     () =>
@@ -209,6 +227,22 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
       defaultCoordinateMode: defaultDispersionCoordinateMode,
       toggles: [
         {
+          id: "axesAndHud",
+          label: "Include 3D axes, ticks, grid & colorbar (PPTX)",
+          defaultChecked: true,
+          hideForFormats: ["vtu", "vtu_zip"],
+          description:
+            "Embed solid 3D k_z / k_y / f axes, numeric tick labels, frequency colorbar, and figure header directly into GLB/glTF for PowerPoint & Blender.",
+        },
+        {
+          id: "darkLabels",
+          label: "Dark-slide label cards (for dark PPTX backgrounds)",
+          defaultChecked: false,
+          hideForFormats: ["vtu", "vtu_zip"],
+          description:
+            "Use light ink on dark cards instead of publication dark-on-white cards.",
+        },
+        {
           id: "secondaryBranch",
           label: `Include ${bundle.secondaryBranchLabel} surface`,
           defaultChecked: showPssw && meshSummary.hasSecondaryBranch,
@@ -223,6 +257,17 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
           defaultChecked: true,
           description: "Add a translucent horizontal reference plane at the active iso-frequency f₀.",
         },
+        ...(bundle.simulated1DPoints.length > 0
+          ? [
+              {
+                id: "simulatedPoints",
+                label: "Include simulated 1D ridge markers",
+                defaultChecked: true,
+                description:
+                  "Embed in-bounds simulated 1D dispersion peak markers directly on the 3D surface.",
+              },
+            ]
+          : []),
         {
           id: "wireframe",
           label: "Include surface mesh wireframe",
@@ -239,6 +284,9 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
           includeSecondaryBranch: Boolean(req.toggles.secondaryBranch),
           includeF0Plane: Boolean(req.toggles.f0Plane),
           includeWireframe: Boolean(req.toggles.wireframe),
+          includeSimulatedPoints: Boolean(req.toggles.simulatedPoints),
+          includeAxesAndHud: req.toggles.axesAndHud !== false,
+          labelTheme: req.toggles.darkLabels ? "dark" : "light",
           f0GHz,
           material,
           signal: req.signal,
@@ -294,8 +342,8 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
     if (wasMoved) return;
 
     const rect = event.currentTarget.getBoundingClientRect();
-    const px = event.clientX - rect.left;
-    const py = event.clientY - rect.top;
+    const px = rect.width > 0 ? ((event.clientX - rect.left) / rect.width) * size.w : 0;
+    const py = rect.height > 0 ? ((event.clientY - rect.top) / rect.height) * size.h : 0;
 
     let bestDistSq = Number.POSITIVE_INFINITY;
     let bestKz = 0;
@@ -320,11 +368,12 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
 
   const fRangeMin = bundle.fMinGHz;
   const fRangeMax = Math.max(bundle.fMinGHz + 0.1, bundle.fMaxGHz);
+  const kAxisLabelPair = bundle.isAnalyticModel ? "k_z, k_y" : "k_x, k_y";
 
   return (
     <section
       className="fm-analysis-plots__panel"
-      aria-label="3D Dispersion Surface f(k_z, k_y)"
+      aria-label={`3D Dispersion Surface f(${kAxisLabelPair})`}
       style={{ display: "flex", flexDirection: "column", minInlineSize: 0 }}
     >
       <header className="fm-analysis-plots__header">
@@ -332,7 +381,7 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
           <h3>
             3D Dispersion{" "}
             <span style={{ fontFamily: "var(--fm-font-symbol)", fontStyle: "italic" }}>
-              f(k_z, k_y)
+              f({kAxisLabelPair})
             </span>
           </h3>
           <Badge variant={bundle.isAnalyticModel ? "warning" : "accent"}>
@@ -354,6 +403,18 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
             />
             <span style={{ whiteSpace: "nowrap" }}>{bundle.secondaryBranchLabel}</span>
           </label>
+          <Button
+            type="button"
+            size="sm"
+            variant={showHud ? "secondary" : "ghost"}
+            aria-pressed={showHud}
+            aria-label="Toggle 3D axes, ticks, triad and colorbar HUD"
+            title="Toggle 3D axes, grid cage, orientation triad & frequency colorbar"
+            onClick={() => setShowHud((prev) => !prev)}
+            style={{ minBlockSize: 26 }}
+          >
+            Axes HUD
+          </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
@@ -531,7 +592,7 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
 
       {exportDialogOpen ? (
         <Plot3DExportDialog
-          description={`3D Dispersion f(k_z, k_y) · ${bundle.provenanceBadge}`}
+          description={`3D Dispersion f(${kAxisLabelPair}) · ${bundle.provenanceBadge}`}
           initialMode={exportDialogMode}
           model3DConfig={model3DExportConfig}
           onOpenChange={(open) => {

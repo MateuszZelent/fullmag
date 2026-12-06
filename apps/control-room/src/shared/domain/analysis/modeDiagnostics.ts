@@ -384,7 +384,7 @@ export function computeModeScalarField(
 
   const [e1, e2] = buildTransverseBasis(m0Dir);
   const component = options.component ?? "transverse_1";
-  const { cosP, sinP } = resolvePhasorTrig(
+  const { phaseSign, cosP, sinP } = resolvePhasorTrig(
     phaseRad,
     options.phasorConvention ?? "exp_minus_i_omega_t",
   );
@@ -429,10 +429,11 @@ export function computeModeScalarField(
     const m2Im = e2[0] * ix + e2[1] * iy + e2[2] * iz;
 
     const pTrans = m1Re * m1Re + m1Im * m1Im + m2Re * m2Re + m2Im * m2Im;
-    // Stokes s_3 = 2 * Im(m1^* m2) / (|m1|^2 + |m2|^2)
+    // Physical Stokes s_3 = (-phaseSign) * 2 * Im(m1^* m2) / (|m1|^2 + |m2|^2),
+    // ensuring s_3 = +1 always represents right-handed precession (e1 -> e2) in both phasor conventions.
     const s3 =
       pTrans > 1e-30
-        ? Math.max(-1, Math.min(1, (2 * (m1Re * m2Im - m1Im * m2Re)) / pTrans))
+        ? Math.max(-1, Math.min(1, (-phaseSign * 2 * (m1Re * m2Im - m1Im * m2Re)) / pTrans))
         : 0;
     stokesS3[i] = s3;
     const absS3 = Math.abs(s3);
@@ -1426,8 +1427,9 @@ export function extractModeNodalLines(
   slice: ComplexModeSlice2D,
   phaseRad = 0,
   m0Dir: readonly [number, number, number] = [0, 0, 1],
+  options: ModeScalarFieldOptions = {},
 ): IsoContourSegment[] {
-  const phasor = computeModeScalarField(slice.vector, "phasor", phaseRad, m0Dir);
+  const phasor = computeModeScalarField(slice.vector, "phasor", phaseRad, m0Dir, options);
   // Mask out unoccupied pixels with NaN so Marching Squares never draws bogus edges on background
   const masked = new Float64Array(phasor.values.length);
   for (let i = 0; i < masked.length; i++) {

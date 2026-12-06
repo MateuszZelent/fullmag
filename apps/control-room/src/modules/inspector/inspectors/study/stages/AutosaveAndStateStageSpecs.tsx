@@ -27,6 +27,10 @@ import {
   StageSpecHost,
 } from "../../../panels/stages/StageSharedControls";
 import {
+  createDefaultStudyStageDraft,
+  type StudyStageDraft,
+} from "../../../panels/StudyStageAuthoringModel";
+import {
   resolveStudyWorkflowStateBefore,
   type EffectiveStudyTableAutosave,
 } from "../../../panels/stages/studyWorkflowState";
@@ -138,7 +142,9 @@ function ConnectedTableAutosaveStagePanel({ selection }: InspectorPanelProps) {
       lastAuthoringError={lastAuthoringError}
       pipelineNodeId={selectedStageDraft?.pipelineNodeId}
       pipelineStripSteps={pipelineStripSteps}
+      selectedStageIndex={selectedStageIndex}
       selection={selection}
+      stageDrafts={stageDrafts}
       onCommitStage={(draft) =>
         commitSelectedStageDraft(
           (base) => ({
@@ -170,7 +176,9 @@ function TableAutosaveStageInspectorPanelView({
   onCommitStage,
   pipelineNodeId,
   pipelineStripSteps,
+  selectedStageIndex,
   selection,
+  stageDrafts,
 }: InspectorPanelProps & {
   clockContext?: {
     durationS: number | null;
@@ -183,6 +191,8 @@ function TableAutosaveStageInspectorPanelView({
   onCommitStage?: (draft: TableAutosaveDraft) => Promise<boolean>;
   pipelineNodeId?: string;
   pipelineStripSteps?: readonly PipelineStripStep[];
+  selectedStageIndex?: number;
+  stageDrafts?: readonly StudyStageDraft[];
 }) {
   const { index, stageId: fallbackId } = resolveStageMeta(selection, "table_autosave");
   const stageId = hydratedBaseline?.stageId ?? fallbackId;
@@ -421,21 +431,58 @@ function TableAutosaveStageInspectorPanelView({
               type: "custom",
               wide: true,
               render: (ctx) => {
-                const previewSampling: EffectiveStudyTableAutosave | null =
-                  clockContext?.effectiveSampling ??
-                  (ctx.draft.enabled
-                    ? {
-                        autoSampling: null,
-                        quantities: splitCsvTokens(ctx.draft.tableQuantities),
-                        samplePeriodS:
-                          ctx.draft.samplingMode === "explicit"
-                            ? ctx.draft.samplePeriodS
-                            : null,
-                        samplingMode: ctx.draft.samplingMode,
-                        sourceDriveIds: [],
-                        sourceStageId: ctx.draft.stageId,
-                      }
-                    : null);
+                let previewSampling: EffectiveStudyTableAutosave | null = null;
+                if (
+                  stageDrafts &&
+                  typeof selectedStageIndex === "number" &&
+                  selectedStageIndex >= 0 &&
+                  selectedStageIndex < stageDrafts.length
+                ) {
+                  const base =
+                    stageDrafts[selectedStageIndex] ??
+                    createDefaultStudyStageDraft("table_autosave", selectedStageIndex);
+                  const liveStage: StudyStageDraft = {
+                    ...base,
+                    kind: "table_autosave",
+                    stageId: ctx.draft.stageId,
+                    stageEnabled: serializeStageEnabled(ctx.draft.stageEnabled, base),
+                    tableAutosave: ctx.draft.readOnly
+                      ? base.tableAutosave
+                      : {
+                          ...base.tableAutosave,
+                          enabled: ctx.draft.enabled,
+                          samplingMode: ctx.draft.samplingMode,
+                          samplePeriodS: String(ctx.draft.samplePeriodS),
+                          tableQuantities: ctx.draft.tableQuantities,
+                        },
+                  };
+                  const liveDrafts = stageDrafts.map((s, idx) =>
+                    idx === selectedStageIndex ? liveStage : s,
+                  );
+                  const nextRunIndex = liveDrafts.findIndex(
+                    (s, i) => i > selectedStageIndex && s.kind === "run",
+                  );
+                  previewSampling =
+                    nextRunIndex >= 0
+                      ? resolveStudyWorkflowStateBefore(liveDrafts, nextRunIndex)
+                          .tableAutosave
+                      : resolveStudyWorkflowStateBefore(
+                          liveDrafts,
+                          selectedStageIndex + 1,
+                        ).tableAutosave;
+                } else if (ctx.draft.enabled) {
+                  previewSampling = {
+                    autoSampling: null,
+                    quantities: splitCsvTokens(ctx.draft.tableQuantities),
+                    samplePeriodS:
+                      ctx.draft.samplingMode === "explicit"
+                        ? ctx.draft.samplePeriodS
+                        : null,
+                    samplingMode: ctx.draft.samplingMode,
+                    sourceDriveIds: [],
+                    sourceStageId: ctx.draft.stageId,
+                  };
+                }
                 return (
                   <SamplingDiagnostics
                     durationS={clockContext?.durationS ?? null}
@@ -465,6 +512,8 @@ function TableAutosaveStageInspectorPanelView({
       onCommitStage,
       pipelineNodeId,
       resolvedSteps,
+      selectedStageIndex,
+      stageDrafts,
       stageId,
       titleLabel,
     ],

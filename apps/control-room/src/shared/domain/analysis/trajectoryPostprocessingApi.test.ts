@@ -276,8 +276,18 @@ describe("trajectoryPostprocessingApi", () => {
     });
     expect(zarrPy).toContain("import zarr");
     expect(zarrPy).toContain("windows.blackmanharris(nt)");
-    expect(zarrPy).toContain("np.fft.rfft");
+    expect(zarrPy).toContain("np.fft.fft(profile_txc");
+    expect(zarrPy).toContain("np.fft.ifft(k_t");
     expect(zarrPy).toContain("run_014.zarr");
+
+    const fftPy = generateTrajectoryPythonScript({
+      ...BASE_SPEC,
+      path: "runs/run_014.zarr",
+      window: "blackman_harris",
+      zero_pad_factor: 4,
+      operation: "temporal_fft",
+    });
+    expect(fftPy).toContain("np.fft.rfft");
 
     const h5Py = generateTrajectoryPythonScript({
       ...BASE_SPEC,
@@ -507,14 +517,15 @@ describe("trajectoryPostprocessingApi", () => {
     // Must NOT have a fake 2*f0 rectification peak
     expect(transRes.peaks.some((p) => Math.abs(p.frequency_hz - 2 * f0) < 0.5e9)).toBe(false);
 
-    // Python export for complex transverse must use np.fft.fft (not rfft) and valid ("kaiser", 6.0)
+    // Python export for transverse uses the 2-real-channel orthonormal tangent basis (e1, e2)
+    // matching C++/CUDA/Rust backend parity, and valid ("kaiser", 6.0) for scipy STFT.
     const transPy = generateTrajectoryPythonScript({
       ...BASE_SPEC,
       component: "transverse",
       operation: "temporal_fft",
     });
-    expect(transPy).toContain("np.fft.fft(");
-    expect(transPy).not.toContain("np.fft.rfft(");
+    expect(transPy).toContain("np.cross(m0, e1)");
+    expect(transPy).toContain("np.fft.rfft(");
 
     const kaiserStftPy = generateTrajectoryPythonScript({
       ...BASE_SPEC,
