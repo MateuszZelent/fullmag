@@ -1460,6 +1460,8 @@ pub(super) fn execute_native_modal_window(
         });
         if execution_target == native_fem::NativeModalExecutionTarget::ProductionCpu
             || native_gpu_modal_window_has_floquet_dynamic_demag_path(plan)
+            || (execution_target == native_fem::NativeModalExecutionTarget::ProductionGpu
+                && shared_domain_k0_modal_requested(plan))
         {
             native_modal_modes_from_typed_result(
                 plan,

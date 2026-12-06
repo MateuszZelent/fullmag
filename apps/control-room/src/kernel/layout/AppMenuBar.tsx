@@ -9,7 +9,6 @@ import { ArrowLeft, House, Menu, Search } from "lucide-react";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   useEffect,
-  useMemo,
   useReducer,
   useRef,
   useState,
@@ -17,18 +16,11 @@ import {
 } from "react";
 
 import { useTheme } from "@/design/theme/ThemeProvider";
-import {
-  SIMULATION_SOLVER_STATUS_PATH,
-  SESSION_STATUS_PATH,
-} from "@/kernel/api/apiPaths";
+import type { ThemePreference } from "@/design/theme/themePreference";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import { useRuntimeCommandControlResourceData } from "@/kernel/resources/studyRuntimeResources";
-import { readDetailedRuntimeState } from "@/kernel/runtime/runtimeStateDisplay";
-import {
-  useSessionResourceIdentity,
-  useSessionStatusSelector,
-} from "@/kernel/resources/useSessionStatus";
+import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
 import {
@@ -39,16 +31,6 @@ import { useVisualizationStateResource } from "@/kernel/visualization/useVisuali
 import { FullmagMark } from "@/shared/brand/FullmagLogo";
 import { Button } from "@/shared/ui/Button";
 import { ComputeGpuPopover } from "@/shared/compute/ComputeGpuPopover";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui/Dialog";
-import { ThemeSwitcher } from "@/shared/ui/ThemeSwitcher";
 import {
   ProjectDocumentStatus,
   useProjectDocumentSnapshot,
@@ -73,16 +55,6 @@ import {
   type AppMenuNode,
   type HeaderQuickAction,
 } from "./appMenuModel";
-import {
-  type ApiConnectionErrorDetails,
-  headerSessionSourceEquals,
-  latestRequestForPath,
-  resolveApiConnectionErrorDetails,
-  resolveHeaderSessionDisplay,
-  resolveHydrationSafeHeaderSessionSource,
-  resolveNoSessionSubtitle,
-  selectHeaderSessionSource,
-} from "./AppMenuBarHeaderModel";
 import { CommunicationPolicyDialog } from "./CommunicationPolicyDialog";
 import { DataPreviewDialog } from "./DataPreviewDialog";
 import { MaterialLibraryDialog } from "./MaterialLibraryDialog";
@@ -92,6 +64,16 @@ import { useHomeViewOpen } from "./homeView";
 import { NewProblemDialog, useNewProblemRequest } from "./NewProblemDialog";
 import { ReadinessHelperHeaderControl } from "./ReadinessHelperDialog";
 import { WorkspaceFullscreenButton } from "./WorkspaceFullscreenButton";
+
+const THEME_COMMAND_PREFERENCE: Record<string, ThemePreference> = {
+  "theme.dark": "dark",
+  "theme.light": "light",
+  "theme.system": "system",
+};
+
+function isThemeMenuCommand(commandId: string): boolean {
+  return commandId === "view.theme" || commandId in THEME_COMMAND_PREFERENCE;
+}
 
 function subscribeToHydration(): () => void {
   return () => {};
@@ -104,8 +86,6 @@ function clientHydratedSnapshot(): boolean {
 function serverHydratedSnapshot(): boolean {
   return false;
 }
-
-function noopRefetch(): void {}
 
 type CommandDisabledReasonResolver = (commandId: string) => string | null;
 
@@ -388,11 +368,21 @@ function HeaderRunControls({
   isCommandDisabled,
   onCommand,
 }: Pick<HeaderNavigationProps, "commandDisabledReason" | "isCommandDisabled" | "onCommand">) {
+  // Show pause/stop/skip transport segments only while a run can actually use them
+  // (avoid three permanently disabled icon buttons beside Compute when idle).
+  const hasActiveTransport = RUN_CONTROLS.some(
+    (action) =>
+      action.id !== "study.run" &&
+      !action.disabled &&
+      !isCommandDisabled(action.id),
+  );
+  const visibleControls = hasActiveTransport
+    ? RUN_CONTROLS
+    : RUN_CONTROLS.filter((action) => action.id === "study.run");
+
   return (
     <div role="group" className="fm-header__run-controls" aria-label="Runtime controls">
-      {RUN_CONTROLS.map((action) => {
-        // Compute is the primary pill with its label, as in the mockup header;
-        // pause, stop and skip stay icon segments joined to it.
+      {visibleControls.map((action) => {
         const primary = action.id === "study.run";
         return (
           <Button
@@ -418,14 +408,11 @@ function HeaderRunControls({
   );
 }
 
-function HeaderBrand({ subtitle }: { readonly subtitle: string }) {
+function HeaderBrand() {
   return (
     <div className="fm-header__brand">
       <FullmagMark size={20} className="fm-header__logo" />
-      <span className="fm-header__brand-copy">
-        <span className="fm-header__title">Fullmag</span>
-        <span className="fm-header__subtitle" title={subtitle}>{subtitle}</span>
-      </span>
+      <span className="fm-header__title">Fullmag</span>
     </div>
   );
 }
@@ -490,114 +477,28 @@ function QuickActionButton({
   );
 }
 
-function ApiConnectionErrorDialog({
-  details,
-  onOpenChange,
-  onRetry,
-  open,
-}: {
-  details: ApiConnectionErrorDetails | null;
-  onOpenChange: (open: boolean) => void;
-  onRetry: () => void;
-  open: boolean;
-}) {
-  if (!details) return null;
-
-  const request = details.lastRequest;
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        aria-describedby="fm-api-connection-error-description"
-        aria-label="API connection error details"
-      >
-        <DialogHeader>
-          <DialogTitle>API connection error</DialogTitle>
-          <DialogDescription id="fm-api-connection-error-description">
-            The session status resource failed. The exact frontend error and
-            request target are shown below.
-          </DialogDescription>
-        </DialogHeader>
-        <div className="fm-dialog__body">
-          <dl className="fm-dialog__details">
-            <div className="fm-dialog__details-row">
-              <dt className="fm-dialog__details-label">Resource</dt>
-              <dd className="fm-dialog__details-value">
-                {details.resourceKey}
-              </dd>
-            </div>
-            <div className="fm-dialog__details-row">
-              <dt className="fm-dialog__details-label">Request</dt>
-              <dd className="fm-dialog__details-value">
-                GET {details.requestUrl}
-              </dd>
-            </div>
-            <div className="fm-dialog__details-row">
-              <dt className="fm-dialog__details-label">API base</dt>
-              <dd className="fm-dialog__details-value">{details.apiBase}</dd>
-            </div>
-            <div className="fm-dialog__details-row">
-              <dt className="fm-dialog__details-label">Contract</dt>
-              <dd className="fm-dialog__details-value">
-                expected {details.expectedContractVersion}
-              </dd>
-            </div>
-            <div className="fm-dialog__details-row">
-              <dt className="fm-dialog__details-label">HTTP status</dt>
-              <dd className="fm-dialog__details-value">
-                {details.httpStatus ?? request?.status ?? "not available"}
-              </dd>
-            </div>
-            {request ? (
-              <div className="fm-dialog__details-row">
-                <dt className="fm-dialog__details-label">Request id</dt>
-                <dd className="fm-dialog__details-value">
-                  {request.requestId}
-                </dd>
-              </div>
-            ) : null}
-          </dl>
-          <pre className="fm-dialog__error">
-            {details.errorStack ?? `${details.errorName}: ${details.errorMessage}`}
-          </pre>
-        </div>
-        <DialogFooter>
-          <DialogClose asChild>
-            <Button size="sm" type="button" variant="ghost">
-              Close
-            </Button>
-          </DialogClose>
-          <Button size="sm" type="button" onClick={onRetry}>
-            Retry
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 interface AppMenuDialogState {
-  apiDialogError: Error | null;
   communicationOpen: boolean;
   dataPreviewOpen: boolean;
   materialLibraryOpen: boolean;
+  readinessHelperOpen: boolean;
   registryOpen: boolean;
   threadManagerOpen: boolean;
 }
 
 type AppMenuDialogAction =
-  | { error: Error | null; type: "api-error" }
   | { open: boolean; type: "communication" }
   | { open: boolean; type: "data-preview" }
   | { open: boolean; type: "material-library" }
+  | { open: boolean; type: "readiness-helper" }
   | { open: boolean; type: "registry" }
   | { open: boolean; type: "thread-manager" };
 
 const APP_MENU_DIALOG_INITIAL_STATE: AppMenuDialogState = {
-  apiDialogError: null,
   communicationOpen: false,
   dataPreviewOpen: false,
   materialLibraryOpen: false,
+  readinessHelperOpen: false,
   registryOpen: false,
   threadManagerOpen: false,
 };
@@ -607,10 +508,6 @@ function appMenuDialogReducer(
   action: AppMenuDialogAction,
 ): AppMenuDialogState {
   switch (action.type) {
-    case "api-error":
-      return state.apiDialogError === action.error
-        ? state
-        : { ...state, apiDialogError: action.error };
     case "communication":
       return state.communicationOpen === action.open
         ? state
@@ -623,6 +520,10 @@ function appMenuDialogReducer(
       return state.materialLibraryOpen === action.open
         ? state
         : { ...state, materialLibraryOpen: action.open };
+    case "readiness-helper":
+      return state.readinessHelperOpen === action.open
+        ? state
+        : { ...state, readinessHelperOpen: action.open };
     case "registry":
       return state.registryOpen === action.open
         ? state
@@ -669,7 +570,7 @@ function NoSessionAppMenuBar({
   readonly state: "error" | "loading" | "no-session";
 }) {
   const kernel = useKernel();
-  const { theme, setTheme } = useTheme();
+  const { preference, setTheme } = useTheme();
   const homeOpen = useHomeViewOpen();
   const activeAnalyzeTab = useActiveAnalyzeSessionTab();
   const project = useProjectDocumentSnapshot();
@@ -681,12 +582,18 @@ function NoSessionAppMenuBar({
     sessionScopeKey: null,
   });
   const runCommand = (commandId: string, input?: unknown) => {
+    const nextTheme = THEME_COMMAND_PREFERENCE[commandId];
+    if (nextTheme) {
+      setTheme(nextTheme);
+      return;
+    }
     if (!isProjectWorkspaceCommand(commandId)) return;
     if (kernel.commands.get(commandId)) {
       void kernel.commands.execute(commandId, commandContext, input);
     }
   };
   const commandDisabledReason = (commandId: string): string | null => {
+    if (isThemeMenuCommand(commandId)) return null;
     if (!isProjectWorkspaceCommand(commandId)) {
       return "Open or create a simulation to use this action.";
     }
@@ -698,6 +605,7 @@ function NoSessionAppMenuBar({
     return command.disabledReason?.(commandContext) ?? null;
   };
   const isCommandDisabled = (commandId: string) => {
+    if (isThemeMenuCommand(commandId)) return false;
     if (!isProjectWorkspaceCommand(commandId)) return true;
     if (commandId === "workspace.new-problem" && state !== "no-session") {
       return true;
@@ -705,16 +613,15 @@ function NoSessionAppMenuBar({
     const command = kernel.commands.get(commandId);
     return command ? !kernel.commands.isEnabled(commandId, commandContext) : false;
   };
+  const isCommandActive = (commandId: string) => {
+    const themeTarget = THEME_COMMAND_PREFERENCE[commandId];
+    if (themeTarget) return preference === themeTarget;
+    return kernel.commands.isActive(commandId, commandContext);
+  };
 
   return (
     <header className="fm-header">
-      <HeaderBrand
-        subtitle={
-          activeAnalyzeTab && !homeVisible
-            ? `${activeAnalyzeTab.title} · Analyze`
-            : resolveNoSessionSubtitle(state)
-        }
-      />
+      <HeaderBrand />
       <HeaderNavigation
         homeActive={homeVisible}
         returnLabel={
@@ -734,7 +641,7 @@ function NoSessionAppMenuBar({
           )
         }
         commandDisabledReason={commandDisabledReason}
-        isCommandActive={(commandId) => kernel.commands.isActive(commandId, commandContext)}
+        isCommandActive={isCommandActive}
         isCommandDisabled={isCommandDisabled}
         onCommand={runCommand}
       />
@@ -762,7 +669,6 @@ function NoSessionAppMenuBar({
       )}
       <div className="fm-header__actions">
         <ProjectDocumentStatus />
-        <ThemeSwitcher theme={theme} onThemeChange={setTheme} />
         {homeVisible ? null : <WorkspaceFullscreenButton />}
       </div>
     </header>
@@ -771,22 +677,9 @@ function NoSessionAppMenuBar({
 
 function SessionAppMenuBar() {
   const kernel = useKernel();
-  const { theme, setTheme } = useTheme();
+  const { preference, setTheme } = useTheme();
   const sessionIdentity = useSessionResourceIdentity();
   const sessionScopeKey = sessionRequestScopeKey(sessionIdentity);
-  const hydrated = useSyncExternalStore(
-    subscribeToHydration,
-    clientHydratedSnapshot,
-    serverHydratedSnapshot,
-  );
-  const sessionStatus = useSessionStatusSelector(selectHeaderSessionSource, {
-    enabled: sessionIdentity !== null,
-    isEqual: headerSessionSourceEquals,
-  });
-  const visibleSessionStatus = resolveHydrationSafeHeaderSessionSource(
-    sessionStatus,
-    hydrated,
-  );
   const [dialogState, dispatchDialogState] = useReducer(
     appMenuDialogReducer,
     APP_MENU_DIALOG_INITIAL_STATE,
@@ -802,6 +695,8 @@ function SessionAppMenuBar() {
     dispatchDialogState({ open, type: "thread-manager" });
   const setMaterialLibraryOpen = (open: boolean) =>
     dispatchDialogState({ open, type: "material-library" });
+  const setReadinessHelperOpen = (open: boolean) =>
+    dispatchDialogState({ open, type: "readiness-helper" });
   useEffect(() => {
     return kernel.bus.on("diagnostics:recorder-open-requested", () => {
       dispatchDialogState({ open: true, type: "thread-manager" });
@@ -813,46 +708,27 @@ function SessionAppMenuBar() {
   const runtimeResourceData = useRuntimeCommandControlResourceData({
     enabled: sessionIdentity !== null,
   });
-  const sessionDisplay = resolveHeaderSessionDisplay(
-    visibleSessionStatus,
-    readDetailedRuntimeState(runtimeResourceData[SIMULATION_SOLVER_STATUS_PATH]),
-  );
   const visualizationState = useVisualizationStateResource({ enabled: true });
   const visualizationSyncSnapshot = useSyncExternalStore(
     (onStoreChange) => kernel.visualizationSync.subscribe(onStoreChange),
     () => kernel.visualizationSync.getSnapshot(),
     () => kernel.visualizationSync.getSnapshot(),
   );
-  const apiErrorDetails = useMemo(() => {
-    if (!hydrated || !sessionStatus.error) return null;
-
-    return resolveApiConnectionErrorDetails({
-      apiBase: kernel.api.getBaseUrl(),
-      error: sessionStatus.error,
-      latestRequest: latestRequestForPath(
-        kernel.diagnostics.list(),
-        SESSION_STATUS_PATH,
-      ),
-    });
-  }, [hydrated, kernel, sessionStatus.error]);
-  const apiDialogOpen = Boolean(
-    apiErrorDetails && dialogState.apiDialogError === sessionStatus.error,
-  );
-  const openApiDialog = () => {
-    if (hydrated && sessionStatus.error) {
-      dispatchDialogState({ error: sessionStatus.error, type: "api-error" });
-    }
-  };
-  const onApiDialogOpenChange = (open: boolean) => {
-    if (open) openApiDialog();
-    else dispatchDialogState({ error: null, type: "api-error" });
-  };
   const commandContext = createCommandContext("menu", kernel, {
     resourceData: runtimeResourceData,
     sessionScopeKey,
     sourceDetail: "app-menu",
   });
   const runCommand = (commandId: string, input?: unknown) => {
+    const nextTheme = THEME_COMMAND_PREFERENCE[commandId];
+    if (nextTheme) {
+      setTheme(nextTheme);
+      return;
+    }
+    if (commandId === "tools.readiness-helper") {
+      setReadinessHelperOpen(true);
+      return;
+    }
     if (commandId === "tools.registry-inspector") {
       setRegistryOpen(true);
       return;
@@ -878,20 +754,25 @@ function SessionAppMenuBar() {
     }
   };
   const isCommandDisabled = (commandId: string): boolean => {
+    if (isThemeMenuCommand(commandId)) return false;
     const command = kernel.commands.get(commandId);
     return command ? !kernel.commands.isEnabled(commandId, commandContext) : false;
   };
   const commandDisabledReason = (commandId: string): string | null => {
+    if (isThemeMenuCommand(commandId)) return null;
     const command = kernel.commands.get(commandId);
     if (!command || kernel.commands.isEnabled(commandId, commandContext)) return null;
     return command.disabledReason?.(commandContext) ?? null;
   };
-  const isCommandActive = (commandId: string): boolean =>
-    kernel.commands.isActive(commandId, commandContext);
+  const isCommandActive = (commandId: string): boolean => {
+    const themeTarget = THEME_COMMAND_PREFERENCE[commandId];
+    if (themeTarget) return preference === themeTarget;
+    return kernel.commands.isActive(commandId, commandContext);
+  };
 
   return (
     <header className="fm-header">
-      <HeaderBrand subtitle={sessionDisplay.subtitle} />
+      <HeaderBrand />
 
       <HeaderNavigation
         homeActive={homeOpen}
@@ -929,41 +810,11 @@ function SessionAppMenuBar() {
         <kbd className="fm-header__kbd">Ctrl ⇧ P</kbd>
       </button>
 
-      <button
-        className="fm-header__session-indicator"
-        data-clickable={visibleSessionStatus.error ? "true" : undefined}
-        type="button"
-        onClick={openApiDialog}
-        aria-expanded={apiDialogOpen ? true : undefined}
-        aria-haspopup={visibleSessionStatus.error ? "dialog" : undefined}
-        title={
-          visibleSessionStatus.error
-            ? "Open API error details"
-            : sessionDisplay.indicatorLabel
-        }
-      >
-        <span role="img"
-          className="fm-header__session-dot"
-          data-status={sessionDisplay.indicatorStatus}
-          aria-label={sessionDisplay.indicatorLabel}
-        />
-        <span className="fm-header__session-label">{sessionDisplay.connectionLabel}</span>
-        <span aria-hidden="true" className="fm-header__session-divider" />
-        <span className="fm-header__session-badge">
-          {sessionDisplay.sessionBadge}
-        </span>
-      </button>
-
       <ReadinessHelperHeaderControl
         commandContext={commandContext}
         kernel={kernel}
-      />
-
-      <ApiConnectionErrorDialog
-        details={apiErrorDetails}
-        onOpenChange={onApiDialogOpenChange}
-        onRetry={sessionStatus.refetch ?? noopRefetch}
-        open={apiDialogOpen}
+        open={dialogState.readinessHelperOpen}
+        onOpenChange={setReadinessHelperOpen}
       />
 
       <RegistryInspectorDialog
@@ -1010,11 +861,8 @@ function SessionAppMenuBar() {
         </>
       )}
 
-      <div className="fm-header__separator" />
-
       <div className="fm-header__actions">
         <ProjectDocumentStatus />
-        <ThemeSwitcher theme={theme} onThemeChange={setTheme} />
         {homeOpen ? null : <WorkspaceFullscreenButton />}
       </div>
     </header>

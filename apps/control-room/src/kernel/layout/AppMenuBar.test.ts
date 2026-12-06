@@ -26,11 +26,11 @@ describe("AppMenuBar CSS contract", () => {
     expect(headerCss).toContain(".fm-header__search");
     expect(headerCss).toContain(".fm-header__run-controls");
     expect(headerCss).toContain(".fm-header__action-btn");
-    expect(headerCss).toContain(".fm-header__session-indicator");
-    expect(headerCss).toContain(".fm-header__session-dot");
     expect(headerCss).toContain(".fm-header__project-status");
     expect(headerCss).toContain(".fm-header__fullscreen-toggle");
     expect(headerCss).toContain("-webkit-app-region: drag");
+    // Local API indicator moved to the discreet bottom status bar.
+    expect(headerCss).not.toContain(".fm-header__session-indicator");
   });
 
   it("uses only fm-prefixed classes and token variables, no hardcoded colors", () => {
@@ -179,5 +179,33 @@ describe("app menu command model", () => {
       label: "Full Screen Mode",
       shortcut: "Alt+Shift+F",
     });
+  });
+
+  it("exposes Light, System, and Dark options under View -> Color Theme", () => {
+    const viewMenu = MAIN_MENUS.find((menu) => menu.id === "view");
+    const themeSubmenu = viewMenu?.children?.find(
+      (item) => item.id === "view.theme",
+    );
+
+    expect(themeSubmenu).toMatchObject({
+      id: "view.theme",
+      label: "Color Theme",
+    });
+    expect(themeSubmenu?.children?.map((item) => item.id)).toEqual([
+      "theme.light",
+      "theme.system",
+      "theme.dark",
+    ]);
+    expect(themeSubmenu?.children?.every((item) => item.checkable)).toBe(true);
+  });
+
+  it("exposes Readiness & Mesh Helper from the Simulation menu", () => {
+    const simulationMenu = MAIN_MENUS.find((menu) => menu.id === "simulation");
+    expect(simulationMenu?.children).toContainEqual(
+      expect.objectContaining({
+        id: "tools.readiness-helper",
+        label: "Readiness & Mesh Helper",
+      }),
+    );
   });
 });

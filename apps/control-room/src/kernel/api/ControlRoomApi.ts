@@ -34,6 +34,7 @@ import {
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_MODE_FIELD_META_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V2_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V3_PATH,
+  ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FOURIER_SPECTRUM_V1_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_FMR_KITTEL_FIT_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_FMR_PEAKS_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_FMR_RESONANCE_FITS_PATH,
@@ -2290,6 +2291,11 @@ export class ControlRoomApi {
           ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V3_PATH,
           options,
         ),
+      eigenFourierSpectrumV1: (options?: RequestOptions) =>
+        this.requestJson<FrequencyDomainJsonArtifactResource>(
+          ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FOURIER_SPECTRUM_V1_PATH,
+          options,
+        ),
     },
     frequencyDomain: {
       eigenBranchesV2: (options?: RequestOptions) =>
@@ -2322,6 +2328,8 @@ export class ControlRoomApi {
         this.analysis.eigen.eigenSpectrumV2(options),
       eigenSpectrumV3: (options?: RequestOptions) =>
         this.analysis.eigen.eigenSpectrumV3(options),
+      eigenFourierSpectrumV1: (options?: RequestOptions) =>
+        this.analysis.eigen.eigenFourierSpectrumV1(options),
       eigenFieldSweep: (options?: RequestOptions) =>
         this.requestJson<FrequencyDomainJsonArtifactResource>(
           ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FIELD_SWEEP_PATH,

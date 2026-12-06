@@ -1,0 +1,551 @@
+.fm-workspace-frame {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--fm-page-bg, var(--fm-bg-app));
+  color: var(--fm-text-primary);
+}
+
+.fm-workspace-shell {
+  display: grid;
+  position: relative;
+  grid-template-rows:
+    minmax(calc(var(--fm-menu-height) + var(--fm-space-1)), auto)
+    minmax(var(--fm-ribbon-height), max-content)
+    minmax(0, 1fr)
+    var(--fm-status-height);
+  width: 100%;
+  height: auto;
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow: hidden;
+  background: transparent;
+  color: var(--fm-text-primary);
+  isolation: isolate;
+}
+
+.fm-workspace-shell:has(> .fm-runtime-degraded-banner) {
+  grid-template-rows:
+    minmax(calc(var(--fm-menu-height) + var(--fm-space-1)), auto)
+    minmax(var(--fm-ribbon-height), max-content)
+    auto
+    minmax(0, 1fr)
+    var(--fm-status-height);
+}
+
+/* When a visible ribbon sits directly under the header, merge both into one
+   continuous rounded glass card matching the workspace dock and footer. */
+.fm-workspace-shell:not(:has(> .fm-home-overlay)):has(> .fm-slot[data-slot-id="ribbon"])
+  > .fm-slot[data-slot-id="app-menu"] {
+  border-bottom-color: var(--fm-border-muted);
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+}
+
+/* Embedded workspaces without the host tab strip keep a top gutter above the
+   rounded header card. */
+.fm-workspace-frame:not(:has(> .fm-instance-tabs)) .fm-slot[data-slot-id="app-menu"] {
+  margin-top: var(--fm-space-1);
+}
+
+.fm-runtime-degraded-banner {
+  position: relative;
+  z-index: var(--fm-z-panel);
+  display: flex;
+  grid-column: 1;
+  grid-row: 3;
+  min-width: 0;
+  margin: var(--fm-space-2) var(--fm-space-1) 0;
+  border: 1px solid color-mix(in srgb, var(--fm-danger) 42%, var(--fm-border-subtle));
+  border-radius: var(--fm-radius-section);
+  background: color-mix(in srgb, var(--fm-danger) 12%, var(--fm-bg-surface));
+  padding: var(--fm-space-2) var(--fm-space-3);
+  font-size: var(--fm-font-size-2xs);
+  line-height: 1.45;
+}
+
+.fm-runtime-degraded-banner__copy {
+  display: grid;
+  min-width: 0;
+  gap: var(--fm-space-1);
+  color: var(--fm-text-secondary);
+}
+
+.fm-runtime-degraded-banner__copy strong {
+  color: var(--fm-text-primary);
+  font-weight: var(--fm-font-weight-semibold);
+}
+
+.fm-runtime-degraded-banner__reason {
+  color: var(--fm-start-meta);
+  font-family: var(--fm-font-mono);
+}
+
+.fm-workspace-overlay-host {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.fm-workspace-overlay-host > .fm-slot {
+  width: 100%;
+  height: 100%;
+}
+
+/* No ribbon and no status bar exist without a session, so Home owns every row
+   below the menu. Session reconnect information stays in a compact, stable
+   row and never replaces or remounts the Home module. */
+.fm-start-host {
+  display: grid;
+  grid-row: 2 / -1;
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+  padding-top: var(--fm-space-2);
+}
+
+.fm-start-host[data-state="home-session-reconnecting"] {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.fm-start-host:has(> .fm-runtime-degraded-banner) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.fm-start-host[data-state="home-session-reconnecting"]:has(> .fm-runtime-degraded-banner) {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+.fm-start-host > .fm-runtime-degraded-banner {
+  grid-column: 1;
+  grid-row: auto;
+}
+
+.fm-start-session-status {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--fm-space-2);
+  min-height: var(--fm-control-height-compact);
+  margin: 0 var(--fm-space-1) var(--fm-space-2);
+  border: 1px solid var(--fm-glass-line);
+  border-radius: var(--fm-radius-field);
+  background: var(--fm-glass-strong);
+  box-shadow: inset 0 1px 0 var(--fm-glass-highlight);
+  -webkit-backdrop-filter: var(--fm-glass-backdrop);
+  backdrop-filter: var(--fm-glass-backdrop);
+  color: var(--fm-start-meta);
+  font-size: var(--fm-font-size-xs);
+  padding: var(--fm-space-1) var(--fm-space-3);
+}
+
+.fm-start-session-status::before {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-warning);
+  content: "";
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .fm-start-session-status {
+    background: var(--fm-bg-panel);
+  }
+}
+
+.fm-start-session-status .fm-button {
+  min-height: var(--fm-control-height-compact);
+  padding-inline: var(--fm-space-2);
+}
+
+/* Home over an open workspace: it takes the rows below the menu while the
+   workspace stays laid out (so canvases keep their size) but unreachable. */
+.fm-home-overlay {
+  position: relative;
+  z-index: var(--fm-z-base);
+  display: grid;
+  grid-column: 1;
+  grid-row: 2 / -1;
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+  padding-top: var(--fm-space-2);
+  background: transparent;
+}
+
+/* Keep the mounted workspace children on their original tracks while the overlay spans them. */
+.fm-workspace-shell:has(> .fm-home-overlay)
+  > .fm-slot[data-slot-id="app-menu"] {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.fm-workspace-shell:has(> .fm-home-overlay)
+  > .fm-slot[data-slot-id="ribbon"],
+.fm-workspace-shell:has(> .fm-home-overlay)
+  > [data-project-workspace-session-state] {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.fm-workspace-shell:has(> .fm-home-overlay)
+  > .fm-workspace-body {
+  grid-column: 1;
+  grid-row: 3;
+}
+
+.fm-workspace-shell:has(> .fm-home-overlay)
+  > .fm-slot[data-slot-id="status-bar"] {
+  grid-column: 1;
+  grid-row: 4;
+}
+
+.fm-workspace-shell:has(> .fm-home-overlay):has(> .fm-runtime-degraded-banner) {
+  grid-template-rows:
+    minmax(calc(var(--fm-menu-height) + var(--fm-space-1)), auto)
+    minmax(var(--fm-ribbon-height), max-content)
+    auto
+    minmax(0, 1fr)
+    var(--fm-status-height);
+}
+
+.fm-workspace-shell:has(> .fm-home-overlay):has(> .fm-runtime-degraded-banner)
+  > .fm-workspace-body {
+  grid-row: 4;
+}
+
+.fm-workspace-shell:has(> .fm-home-overlay):has(> .fm-runtime-degraded-banner)
+  > .fm-slot[data-slot-id="status-bar"] {
+  grid-row: 5;
+}
+
+.fm-workspace-shell:has(> .fm-home-overlay) >
+  :not(.fm-slot[data-slot-id="app-menu"]):not(.fm-home-overlay):not(.fm-workspace-overlay-host):not(.fm-runtime-degraded-banner) {
+  visibility: hidden;
+}
+
+.fm-workspace-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  /* Docked panels float over the page backdrop with breathing room below the ribbon (specs/frontend-v2/10 §1a). */
+  padding: var(--fm-space-2) var(--fm-space-1) var(--fm-space-1);
+}
+
+.fm-workspace-body > [data-panel-group],
+.fm-resizable-group {
+  height: 100%;
+  min-height: 0;
+}
+
+.fm-resizable-panel {
+  min-height: 0;
+  min-width: 0;
+}
+
+/* Bottom panel: slot is a direct block child of the flex item; must propagate height explicitly */
+.fm-resizable-panel > .fm-slot {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.fm-dock-column {
+  display: block;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: transparent;
+}
+
+/* Every docked window: one rounded panel with a hairline edge and soft lift. */
+.fm-workspace-body .fm-panel-frame:not([data-panel-mode="floating"]):not([data-panel-mode="maximized"]),
+.fm-workspace-body .fm-dock-column > .fm-slot {
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-section);
+  overflow: hidden;
+}
+
+.fm-workspace-body .fm-panel-frame > .fm-slot {
+  border: 0;
+  background: transparent;
+}
+
+/* Docked side panels are glass: the page glow reads through a frosted fill
+   (specs/frontend-v2/09 §1a). The viewport keeps its own opaque scene. */
+/* Every docked window, the viewport frame included, uses the same strong
+   glass so neighbouring panels do not pick up different glow tints. */
+.fm-workspace-body .fm-panel-frame:not([data-panel-mode="floating"]):not([data-panel-mode="maximized"]) {
+  border-color: var(--fm-glass-line);
+  background: var(--fm-glass-strong);
+  /* No outer shadow: attached panels and rails would darken their shared corners. */
+  box-shadow: inset 0 1px 0 var(--fm-glass-highlight);
+  -webkit-backdrop-filter: var(--fm-glass-backdrop);
+  backdrop-filter: var(--fm-glass-backdrop);
+}
+
+/* Side rails flank the dock (specs/frontend-v2/10 §1a). */
+/* Rails flank the upper dock row; the bottom dock spans beneath them. */
+.fm-workspace-main-row {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+}
+
+.fm-workspace-main-row > :not(.fm-side-rail) {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.fm-side-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--fm-space-1);
+  width: 48px;
+  min-height: 0;
+  padding: var(--fm-space-2) 0;
+  /* Allow vertical scrolling on compact viewports so lower rail items remain reachable. */
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+  border: 1px solid var(--fm-glass-line);
+  border-radius: 20px;
+  background: var(--fm-glass-strong);
+  box-shadow: inset 0 1px 0 var(--fm-glass-highlight);
+  -webkit-backdrop-filter: var(--fm-glass-backdrop);
+  backdrop-filter: var(--fm-glass-backdrop);
+}
+
+.fm-side-rail__item {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: var(--fm-radius-field);
+  background: transparent;
+  color: var(--fm-text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--fm-duration-micro) var(--fm-ease-out-soft),
+    box-shadow var(--fm-duration-micro) var(--fm-ease-out-soft),
+    color var(--fm-duration-micro) var(--fm-ease-out-soft);
+}
+
+.fm-side-rail__item:hover {
+  background: color-mix(in srgb, var(--fm-text-primary) 7%, transparent);
+  color: var(--fm-text-primary);
+}
+
+.fm-side-rail__item:focus-visible {
+  outline: none;
+  box-shadow: var(--fm-focus-ring);
+}
+
+.fm-side-rail__item[aria-pressed="true"] {
+  background: var(--fm-raised-bg);
+  box-shadow: var(--fm-elevation-sm);
+  color: var(--fm-accent);
+}
+
+/* Indicator bar on the panel side of the active item. */
+.fm-side-rail__item::before {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-accent);
+  content: "";
+  scale: 1 0;
+  transition: scale var(--fm-duration-micro) var(--fm-ease-out-soft);
+}
+
+.fm-side-rail[data-side="left"] .fm-side-rail__item::before { right: -6px; }
+.fm-side-rail[data-side="right"] .fm-side-rail__item::before { left: -6px; }
+.fm-side-rail__item[aria-pressed="true"]::before { scale: 1 1; }
+
+.fm-side-rail__dirty-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-accent);
+  box-shadow: 0 0 0 2px var(--fm-bg-panel);
+}
+
+.fm-side-rail__error-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-danger);
+  color: var(--fm-text-inverse);
+  font-family: var(--fm-font-mono);
+  font-size: 9px;
+  font-weight: var(--fm-font-weight-extrabold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  box-shadow: 0 0 0 2px var(--fm-bg-panel);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fm-side-rail__item,
+  .fm-side-rail__item::before { transition: none; }
+}
+
+.fm-dock-column[data-dragging="true"] {
+  opacity: 0.76;
+  z-index: 3;
+}
+
+/* Handles are the gutters between floating panels; they light up on use. */
+.fm-resize-handle {
+  border-radius: var(--fm-radius-pill);
+  background: transparent;
+  transition:
+    background-color var(--fm-transition-fast),
+    box-shadow var(--fm-transition-fast);
+}
+
+.fm-resize-handle:hover,
+.fm-resize-handle[data-resize-handle-active] {
+  background: color-mix(in srgb, var(--fm-accent) 55%, transparent);
+}
+
+.fm-resize-handle--vertical {
+  width: var(--fm-space-2);
+  cursor: col-resize;
+}
+
+.fm-resize-handle--horizontal {
+  height: var(--fm-space-2);
+  cursor: row-resize;
+}
+
+/* Stable panel frames retain drafts when hidden; central surfaces stay active-only. */
+.fm-panel-frame { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; background: var(--fm-bg-panel); }
+.fm-panel-frame[hidden] { display: none; }
+.fm-panel-frame > .fm-slot { flex: 1; min-height: 0; }
+.fm-panel-frame[data-panel-mode="floating"], .fm-panel-frame[data-panel-mode="maximized"] { position: fixed; z-index: 60; border: 1px solid var(--fm-border-default); border-radius: var(--fm-radius-md); box-shadow: var(--fm-shadow-elevated); overflow: hidden; }
+.fm-panel-frame__resize { position: absolute; bottom: 0; right: 0; z-index: 2; cursor: nwse-resize; touch-action: none; }
+.fm-panel-chrome { display: flex; align-items: center; flex: none; min-width: 0; min-height: calc(var(--fm-control-height-regular) + var(--fm-space-2)); gap: var(--fm-space-1); border-bottom: 1px solid var(--fm-border-muted); background: transparent; padding-inline: var(--fm-space-2); }
+.fm-panel-chrome > .fm-tabs-list { flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: thin; border-bottom: 0; }
+.fm-panel-chrome__title { flex: 1; color: var(--fm-text-primary); font-size: var(--fm-font-size-control); font-weight: 600; padding-inline: var(--fm-space-1); }
+.fm-panel-chrome > button { flex: none; }
+.fm-panel-restore-bar { display: flex; gap: var(--fm-space-1); position: absolute; left: var(--fm-space-2); bottom: var(--fm-space-2); z-index: 61; }
+.fm-panel-move { cursor: grab; touch-action: none; }
+
+.fm-workspace-body { position: relative; }
+
+/* Explorer and Inspector are attached to their rails: one glass unit whose
+   outer corners stay rounded and whose shared edge is a hairline. */
+.fm-side-rail[data-side="left"][data-open="true"] {
+  border-right-color: var(--fm-border-muted);
+  border-radius: 20px 0 0 20px;
+}
+
+.fm-side-rail[data-side="right"][data-open="true"] {
+  border-left-color: var(--fm-border-muted);
+  border-radius: 0 20px 20px 0;
+}
+
+.fm-workspace-main-row:has(> .fm-side-rail[data-side="left"][data-open="true"]) .fm-panel-frame[data-panel-frame="panel-left"]:not([data-panel-mode="floating"]):not([data-panel-mode="maximized"]) {
+  border-left: 0;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.fm-workspace-main-row:has(> .fm-side-rail[data-side="right"][data-open="true"]) .fm-panel-frame[data-panel-frame="panel-right"]:not([data-panel-mode="floating"]):not([data-panel-mode="maximized"]) {
+  border-right: 0;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+/* A rail whose panel is collapsed keeps a gutter to the viewport. */
+.fm-side-rail[data-side="left"][data-open="false"] { margin-right: var(--fm-space-1); }
+.fm-side-rail[data-side="right"][data-open="false"] { margin-left: var(--fm-space-1); }
+
+/* Panel tab strips scroll sideways only, without a visible scrollbar. */
+.fm-panel-chrome > .fm-tabs-list {
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+/* A collapsed ribbon is only its tab strip: the shell row shrinks to it. */
+.fm-workspace-shell:has(.fm-ribbon[data-expanded="false"]) {
+  --fm-ribbon-height: 40px;
+}
+
+/* Workspace full-screen mode: hide top header + ribbon chrome so the left
+   (Model), center (Viewport) and right (Inspector) panels expand to full
+   height while the bottom dock folds down to its compact tab strip. */
+.fm-workspace-frame[data-workspace-fullscreen="true"]
+  .fm-workspace-shell:has(> .fm-workspace-body):not(:has(> .fm-home-overlay))
+  > .fm-slot[data-slot-id="app-menu"],
+.fm-workspace-frame[data-workspace-fullscreen="true"]
+  .fm-workspace-shell:has(> .fm-workspace-body):not(:has(> .fm-home-overlay))
+  > .fm-slot[data-slot-id="ribbon"] {
+  display: none;
+}
+
+.fm-workspace-frame[data-workspace-fullscreen="true"]
+  .fm-workspace-shell:has(> .fm-workspace-body):has(> .fm-slot[data-slot-id="status-bar"]):not(:has(> .fm-home-overlay)) {
+  grid-template-rows: minmax(0, 1fr) var(--fm-status-height);
+}
+
+.fm-workspace-frame[data-workspace-fullscreen="true"]
+  .fm-workspace-shell:has(> .fm-workspace-body):has(> .fm-slot[data-slot-id="status-bar"]):has(> .fm-runtime-degraded-banner):not(:has(> .fm-home-overlay)) {
+  grid-template-rows: auto minmax(0, 1fr) var(--fm-status-height);
+}
+
+.fm-workspace-frame[data-workspace-fullscreen="true"]
+  .fm-workspace-shell:has(> .fm-workspace-body):not(:has(> .fm-slot[data-slot-id="status-bar"])):not(:has(> .fm-home-overlay)) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.fm-workspace-frame[data-workspace-fullscreen="true"]
+  .fm-workspace-shell:has(> .fm-workspace-body):not(:has(> .fm-slot[data-slot-id="status-bar"])):has(> .fm-runtime-degraded-banner):not(:has(> .fm-home-overlay)) {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+.fm-workspace-frame[data-workspace-fullscreen="true"]
+  .fm-workspace-shell:has(> .fm-workspace-body):not(:has(> .fm-home-overlay))
+  > .fm-runtime-degraded-banner {
+  grid-row: auto;
+  margin-top: var(--fm-space-1);
+}
+
+.fm-workspace-frame[data-workspace-fullscreen="true"]
+  .fm-workspace-shell:has(> .fm-workspace-body):not(:has(> .fm-home-overlay))
+  > .fm-workspace-body {
+  padding-top: var(--fm-space-1);
+}
+
+.fm-workspace-fullscreen-exit {
+  position: absolute;
+  top: var(--fm-space-2);
+  right: var(--fm-space-2);
+  z-index: var(--fm-z-overlay);
+}
+
+.fm-workspace-frame:not(:has(.fm-workspace-shell > .fm-workspace-body)) .fm-workspace-fullscreen-exit {
+  display: none;
+}

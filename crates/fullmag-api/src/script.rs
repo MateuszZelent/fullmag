@@ -4292,24 +4292,16 @@ pub(crate) fn scene_document_to_study_execution_inputs_with_asset_root_and_progr
 /// without regenerating from `SceneDocument` or touching the user's file on disk (ADR 0091 Option 1A).
 /// Preserves `asset_root` for relative imports and STL assets with `fullmag-py/src` ordered
 /// before `asset_root` on `PYTHONPATH`, and verifies exact SHA-256 identity before and after execution.
-pub(crate) fn applied_script_source_to_study_execution_inputs(
+pub(crate) fn applied_script_source_to_run_config(
     repo_root: &Path,
     workspace_root: &Path,
     logical_script_path: &Path,
     asset_root: Option<&Path>,
     source_bytes: &[u8],
     expected_source_sha256: &str,
-    scene_document: &SceneDocument,
     requested_execution: &fullmag_application::RequestedExecution,
-    study: &StudyPlan,
     progress_sender: Option<&tokio::sync::mpsc::Sender<PythonHelperProgress>>,
-) -> Result<
-    (
-        Vec<fullmag_application::StudyStepExecutionInput>,
-        fullmag_application::script_stage_contract::ScriptExecutionConfig,
-    ),
-    ApiError,
-> {
+) -> Result<fullmag_application::script_stage_contract::ScriptExecutionConfig, ApiError> {
     requested_execution
         .validate()
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -4431,6 +4423,37 @@ pub(crate) fn applied_script_source_to_study_execution_inputs(
     for stage in &mut config.stages {
         stage.ir.problem_meta.source_hash = Some(expected_source_sha256.to_string());
     }
+    Ok(config)
+}
+
+pub(crate) fn applied_script_source_to_study_execution_inputs(
+    repo_root: &Path,
+    workspace_root: &Path,
+    logical_script_path: &Path,
+    asset_root: Option<&Path>,
+    source_bytes: &[u8],
+    expected_source_sha256: &str,
+    scene_document: &SceneDocument,
+    requested_execution: &fullmag_application::RequestedExecution,
+    study: &StudyPlan,
+    progress_sender: Option<&tokio::sync::mpsc::Sender<PythonHelperProgress>>,
+) -> Result<
+    (
+        Vec<fullmag_application::StudyStepExecutionInput>,
+        fullmag_application::script_stage_contract::ScriptExecutionConfig,
+    ),
+    ApiError,
+> {
+    let config = applied_script_source_to_run_config(
+        repo_root,
+        workspace_root,
+        logical_script_path,
+        asset_root,
+        source_bytes,
+        expected_source_sha256,
+        requested_execution,
+        progress_sender,
+    )?;
     let stages = materialize_scene_document_stages(config.clone())?;
     let mut inputs = study_execution_inputs_from_direct_script_stages(&stages, scene_document, study)?;
     for input in &mut inputs {

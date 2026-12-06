@@ -647,11 +647,11 @@ fn validate_native_fem_preflight(
         bail!("accepted FEM preflight requires a time-domain FEM plan");
     };
     if produces_relax_handoff {
-        if accepted_runtime.resolved_device != "cpu"
+        if !matches!(accepted_runtime.resolved_device.as_str(), "cpu" | "gpu")
             || !matches!(&problem.study, StudyIR::Relaxation { .. })
             || fem_plan.relaxation.is_none()
         {
-            bail!("accepted equilibrium handoff requires a native FEM CPU Relax stage");
+            bail!("accepted equilibrium handoff requires a native FEM CPU/GPU Relax stage");
         }
         fullmag_runner::validate_fem_relaxation_producer_source_scope(fem_plan)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;

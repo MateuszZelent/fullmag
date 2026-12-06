@@ -189,6 +189,7 @@ pub enum FrequencyDomainJsonArtifactPayload {
     Manifest(FrequencyDomainManifestArtifactPayload),
     SpectrumV3(FrequencyDomainSpectrumV3ArtifactPayload),
     Spectrum(FrequencyDomainSpectrumArtifactPayload),
+    FourierSpectrum(FrequencyDomainFourierSpectrumArtifactPayload),
     Branches(FrequencyDomainBranchesArtifactPayload),
     FieldSweep(FrequencyDomainFieldSweepArtifactPayload),
     Diagnostics(FrequencyDomainDiagnosticsArtifactPayload),
@@ -257,6 +258,30 @@ pub struct FrequencyDomainSpectrumArtifactPayload {
     pub window_complete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_identity: Option<FrequencyDomainCandidateIdentityPayload>,
+    #[serde(flatten)]
+    pub extra: FrequencyDomainArtifactExtras,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct FrequencyDomainFourierSpectrumModePayload {
+    pub mode_index: u64,
+    pub frequency_hz: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_imag_hz: Option<f64>,
+    pub intensity_total: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intensity_by_component: Option<BTreeMap<String, Vec<f64>>>,
+    #[serde(flatten)]
+    pub extra: FrequencyDomainArtifactExtras,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct FrequencyDomainFourierSpectrumArtifactPayload {
+    pub schema_version: String,
+    pub weighting: String,
+    pub components: Vec<String>,
+    pub k_vectors_rad_per_m: Vec<[f64; 3]>,
+    pub modes: Vec<FrequencyDomainFourierSpectrumModePayload>,
     #[serde(flatten)]
     pub extra: FrequencyDomainArtifactExtras,
 }
@@ -1224,6 +1249,24 @@ pub async fn get_frequency_domain_eigen_spectrum_v3(
         "frequency_domain_eigen_spectrum.v3",
         "eigen/spectrum.v3.json",
         "/v2/sessions/current/analysis/frequency-domain/eigen/spectrum.v3",
+    )
+    .await
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
+    responses((status = 200, description = "Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f)", body = FrequencyDomainJsonArtifactResource)),
+    tag = "analysis"
+)]
+pub async fn get_frequency_domain_eigen_fourier_spectrum_v1(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    json_artifact_resource(
+        &state,
+        "frequency_domain_eigen_fourier_spectrum.v1",
+        "eigen/fourier_spectrum.v1.json",
+        "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
     )
     .await
 }
@@ -2521,6 +2564,12 @@ pub(crate) fn decode_frequency_domain_artifact_payload(
             &["eigen_spectrum.v3" as &str][..],
             serde_json::from_value::<FrequencyDomainSpectrumV3ArtifactPayload>(value)
                 .map(FrequencyDomainJsonArtifactPayload::SpectrumV3),
+        )
+    } else if artifact_path == "eigen/fourier_spectrum.v1.json" {
+        (
+            &["eigen_fourier_spectrum.v1" as &str][..],
+            serde_json::from_value::<FrequencyDomainFourierSpectrumArtifactPayload>(value)
+                .map(FrequencyDomainJsonArtifactPayload::FourierSpectrum),
         )
     } else if artifact_path == "eigen/branches.v2.json" {
         (

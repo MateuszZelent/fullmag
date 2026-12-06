@@ -198,8 +198,8 @@ export function buildModeFieldRef(
     ...(mode.runId ? { runId: mode.runId } : {}),
     ...(mode.folderPath ? { folderPath: mode.folderPath } : {}),
     ...(mode.stageId ? { stageId: mode.stageId } : {}),
-    ...(mode.quantityId ? { quantityId: mode.quantityId } : {}),
-    ...(mode.snapshotId ? { snapshotId: mode.snapshotId } : {}),
+    ...(mode.hasSpatialVector && mode.quantityId ? { quantityId: mode.quantityId } : {}),
+    ...(mode.hasSpatialVector && mode.snapshotId ? { snapshotId: mode.snapshotId } : {}),
     modeIndex: mode.modeIndex,
     modeId: mode.id,
     frequencyHz: mode.frequencyGHz * 1e9,
@@ -500,21 +500,45 @@ function parseSingleNativeModeRecord(
         ? `Mode ${modeIndex} (${raw.dominant_polarization})`
         : `Mode ${modeIndex + 1}`;
 
+  const rawModeFieldId =
+    typeof raw.mode_field_id === "string" && raw.mode_field_id.length > 0
+      ? raw.mode_field_id
+      : null;
+  const fieldRefFieldId =
+    typeof fieldRef?.field_id === "string" && fieldRef.field_id.length > 0
+      ? fieldRef.field_id
+      : null;
+  const isAnalysisModeFieldId = (value: string | null): value is string =>
+    Boolean(
+      value &&
+        (value.startsWith("analysis:eigen:") || value.startsWith("analysis:frequency-response:")),
+    );
+  const directAnalysisFieldId = isAnalysisModeFieldId(rawModeFieldId)
+    ? rawModeFieldId
+    : isAnalysisModeFieldId(fieldRefFieldId)
+      ? fieldRefFieldId
+      : null;
+
+  // For analysis eigenmode/frequency-response fields (`analysis:eigen:...`), the
+  // run-scoped field endpoint routes directly on `:quantity_id = field_id` (NOT
+  // `quantity_id=m&snapshot_id=analysis:eigen:...`, which is reserved for hysteresis snapshots).
   const quantityId =
-    typeof raw.quantityId === "string"
+    typeof raw.quantityId === "string" && raw.quantityId.length > 0
       ? raw.quantityId
-      : typeof raw.mode_field_id === "string" && raw.mode_field_id.length > 0
-        ? raw.mode_field_id
-        : typeof fieldRef?.quantity_id === "string"
-          ? fieldRef.quantity_id
-          : undefined;
+      : directAnalysisFieldId
+        ? directAnalysisFieldId
+        : rawModeFieldId
+          ? rawModeFieldId
+          : typeof fieldRef?.quantity_id === "string" && fieldRef.quantity_id.length > 0
+            ? fieldRef.quantity_id
+            : undefined;
 
   const snapshotId =
-    typeof raw.snapshotId === "string"
+    typeof raw.snapshotId === "string" && raw.snapshotId.length > 0
       ? raw.snapshotId
-      : typeof fieldRef?.field_id === "string" && fieldRef.field_id.length > 0
-        ? fieldRef.field_id
-        : undefined;
+      : directAnalysisFieldId
+        ? undefined
+        : fieldRefFieldId ?? undefined;
 
   const meshRef =
     fieldRef?.mesh_ref && typeof fieldRef.mesh_ref === "object"
@@ -536,7 +560,7 @@ function parseSingleNativeModeRecord(
       ? raw.hasSpatialVector
       : typeof raw.mode_field_available === "boolean"
         ? raw.mode_field_available
-        : Boolean(raw.inlineVector || quantityId || fieldRef);
+        : Boolean(raw.inlineVector || directAnalysisFieldId || fieldRef || rawModeFieldId || raw.quantityId);
 
   const serverStiffness =
     raw.serverStiffness && typeof raw.serverStiffness === "object"

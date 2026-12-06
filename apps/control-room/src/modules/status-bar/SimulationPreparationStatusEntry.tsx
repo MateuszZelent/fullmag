@@ -6,12 +6,13 @@ import {
 } from "@/kernel/layout/simulationPreparationWindow";
 
 /**
- * Status bar entry of the latest simulation preparation. It stays available
- * after the window is closed or the preparation finished, and reopens it.
+ * Status bar entry of the latest simulation preparation. Only stays visible
+ * inline while preparation is actively running or failed; once ready, the
+ * preparation log remains accessible from the status details popover.
  */
 export function SimulationPreparationStatusEntry() {
   const preparation = useSimulationPreparationWindow().summary;
-  if (!preparation) return null;
+  if (!preparation || preparation.tone === "ready") return null;
 
   return (
     <>

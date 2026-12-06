@@ -12,34 +12,36 @@ owner: fullmag-public-docs
 Compute, stream, postprocess, and quantitatively validate the full dipole–exchange
 Damon–Eshbach spin-wave dispersion $S(k_x, f)$ of a nanoscale Permalloy
 ($\mathrm{Ni}_{80}\mathrm{Fe}_{20}$) strip waveguide from start to finish in the FullMag
-Control Room. Starting from an empty workspace, this tutorial walks through every choice—from
-selecting the **FDM · GPU CUDA · Double (f64)** solver engine and authoring absorbing boundary
-layers and a broadband space–time $\operatorname{sinc}$ microwave antenna, to streaming
-continuous HDF5 magnetization trajectories, computing the 2D space–time Fourier transform on
-GPU (`cuFFT`), fitting the finite-width Kalinikos–Slavin waveguide theory, and exporting
-presentation-ready 3D dispersion surfaces with embedded scientific axes.
+Control Room. Starting from the Control Room **Home** screen, this step-by-step visual guide
+walks through every click—from selecting the **FDM · GPU (CUDA) · Double (`f64`)** engine,
+building the $2000 \times 200 \times 5\ \mathrm{nm}^3$ strip, assigning Permalloy parameters,
+enabling exchange, demagnetization, Zeeman bias, quadratic absorbing boundary layers (ABL), and
+a broadband space–time $\operatorname{sinc}$ microwave antenna, to materializing the structured
+grid, authoring the two-stage `Relax` → `Run` pipeline with continuous HDF5 streaming
+(`py_sw_de.h5`), running GPU `cuFFT` postprocessing, fitting finite-width Kalinikos–Slavin
+waveguide theory, and exporting presentation-ready 3D dispersion surfaces.
 
-All three interactive figures embedded on this page are driven directly by real simulation
-output from the `py_sw_de.h5` run documented below. You need a running Control Room with CUDA
-GPU support (or CPU fallback for shorter runs); see {doc}`/getting-started/installation` to launch
+All three interactive 2D/3D figures embedded below are powered directly by real GPU simulation
+data from the `py_sw_de.h5` run documented here. You need a running Control Room with CUDA GPU
+support (or CPU fallback for shorter runs); see {doc}`/getting-started/installation` to launch
 it and {doc}`/getting-started/choosing-a-solver` for solver selection guidance.
 
 | Study parameter | Value | Physical / numerical role |
 | --- | --- | --- |
 | Solver & precision | **FDM · GPU (CUDA) · Double (`f64`)** | FFT-accelerated demag + low-noise spectral floor |
 | Waveguide geometry | $L_x \times w \times d = 2000 \times 200 \times 5\ \mathrm{nm}^3$ | Thin-film Permalloy magnonic strip |
-| Structured grid | $400 \times 40 \times 1$ cells ($\Delta x = \Delta y = \Delta z = 5\ \mathrm{nm}$) | Cell size $< l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$ |
+| Structured grid | $400 \times 40 \times 1$ cells ($\Delta x = \Delta y = \Delta z = 5\ \mathrm{nm}$) | Cell size $< l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$ ($\Delta / l_{\mathrm{ex}} = 0.88$) |
 | Material (Permalloy) | $M_s = 800\ \mathrm{kA/m}$, $A_{\mathrm{ex}} = 13\ \mathrm{pJ/m}$, $\alpha = 0.008$ | Standard low-damping metallic ferromagnet |
-| External bias field | $\mathbf{B}_0 = (0,\, 0.100,\, 0)\ \mathrm{T}$ along $+\hat{\mathbf{y}}$ | Transverse magnetization ($\mathbf{k} \parallel \hat{\mathbf{x}} \perp \mathbf{B}_0$, DE) |
-| Absorbing boundaries | $X\pm$ ends, width $W = 200\ \mathrm{nm}$, quadratic $\Delta\alpha_{\max} = 0.5$ | Suppresses Fabry–Pérot end reflections |
-| Broadband antenna | Space–time $\operatorname{sinc}$: $\Lambda_x = 25\ \mathrm{nm}$, $f_c = 30\ \mathrm{GHz}$, $t_0 = 300\ \mathrm{ps}$, $B_0^{\mathrm{rf}} = 2\ \mathrm{mT}\,\hat{\mathbf{z}}$ | Uniform excitation up to $k_{\max} = 251\ \mathrm{rad/\mu m}$, $30\ \mathrm{GHz}$ |
-| Dynamics & streaming | $T = 10\ \mathrm{ns}$, $\Delta t_{\mathrm{RK4}} = 0.1\ \mathrm{ps}$, continuous HDF5 every $\Delta t_s = 12.5\ \mathrm{ps}$ | $801$ frames, $f_{\mathrm{Nyq}} = 40\ \mathrm{GHz}$, $\Delta f = 0.1\ \mathrm{GHz}$ |
+| External bias field | $\mathbf{B}_{\mathrm{ext}} = (0,\, 100,\, 0)\ \mathrm{mT}$ along $+\hat{\mathbf{y}}$ | Transverse magnetization ($\mathbf{k} \parallel \hat{\mathbf{x}} \perp \mathbf{B}_{\mathrm{ext}}$, DE) |
+| Absorbing boundaries | $X\pm$ faces, $w_{\mathrm{tot}} = w_{\mathrm{ramp}} = 200\ \mathrm{nm}$, quadratic $\Delta\alpha_{\max} = 0.5$ | Suppresses Fabry–Pérot end reflections |
+| Broadband antenna | Spatial $\operatorname{sinc}$ ($\lambda = 25\ \mathrm{nm}$, $\hat{\mathbf{e}}_k = \hat{\mathbf{x}}$), $\operatorname{sinc}$ pulse ($f_c = 30\ \mathrm{GHz}$, $t_0 = 0.3\ \mathrm{ns}$, $B_0 = 2\ \mathrm{mT}\,\hat{\mathbf{z}}$) | Uniform excitation up to $k_{\max} = 251\ \mathrm{rad/\mu m}$, $30\ \mathrm{GHz}$ |
+| Dynamics & streaming | $T = 10\ \mathrm{ns}$, $\Delta t_{\mathrm{fix}} = 0.1\ \mathrm{ps}$, continuous HDF5 every $\Delta t_s = 12.5\ \mathrm{ps}$ | $801$ frames, $f_{\mathrm{Nyq}} = 40\ \mathrm{GHz}$, $\Delta f = 0.1\ \mathrm{GHz}$ |
 
 ---
 
 ## 1. Physical Model and Spectral Experiment Design
 
-Before opening the Control Room, it is helpful to establish the governing micromagnetic
+Before clicking through the Control Room, it is helpful to establish the governing micromagnetic
 equations and the analytical reference models that will later validate every feature of the
 simulated dispersion map.
 
@@ -62,10 +64,10 @@ The magnetostatic exchange length of Permalloy sets the upper limit on spatial d
 $$l_{\mathrm{ex}} = \sqrt{\frac{2 A_{\mathrm{ex}}}{\mu_0 M_s^2}} = \sqrt{\frac{2 \times 13\ \mathrm{pJ/m}}{4\pi \times 10^{-7} \times (800\ \mathrm{kA/m})^2}} \approx 5.69\ \mathrm{nm}.$$
 
 Choosing an isotropic cell size $\Delta x = \Delta y = \Delta z = 5\ \mathrm{nm} < l_{\mathrm{ex}}$
-resolves both short-wavelength exchange spin waves and the transverse demagnetizing edge wells
-while keeping the $5\ \mathrm{nm}$ film thickness to a single vertical layer ($N_z = 1$), since the
-first perpendicular standing spin-wave (PSSW, $p = 1$) mode lies above $100\ \mathrm{GHz}$ for
-$d = 5\ \mathrm{nm}$.
+($\Delta / l_{\mathrm{ex}} = 0.88$) resolves both short-wavelength exchange spin waves and the
+transverse demagnetizing edge wells while keeping the $5\ \mathrm{nm}$ film thickness to a single
+vertical layer ($N_z = 1$), since the first perpendicular standing spin-wave (PSSW, $p = 1$)
+mode lies above $100\ \mathrm{GHz}$ for $d = 5\ \mathrm{nm}$.
 
 ### 1.2 Infinite-film Kalinikos–Slavin vs. finite-width waveguide theory
 
@@ -129,7 +131,7 @@ Its 2D Fourier transform is a clean rectangular box in $(k_x, f)$ space with uni
 weight across $|k_x| \le k_{\max} = 2\pi / \Lambda_x$ and $0 \le f \le f_c$:
 
 - Setting $\Lambda_x = 25\ \mathrm{nm}$ gives $k_{\max} = 251.3\ \mathrm{rad/\mu m}$ (well below the grid Nyquist limit $\pi / \Delta x = 628.3\ \mathrm{rad/\mu m}$).
-- Setting $f_c = 30\ \mathrm{GHz}$ and pulse center $t_0 = 300\ \mathrm{ps}$ (nine full oscillation cycles before the peak) preserves causal pulse symmetry.
+- Setting $f_c = 30\ \mathrm{GHz}$ and pulse center $t_0 = 0.3\ \mathrm{ns}$ ($300\ \mathrm{ps}$, nine full oscillation cycles before the peak) preserves causal pulse symmetry.
 - Choosing a small linear-regime amplitude $B_0^{\mathrm{rf}} = 2\ \mathrm{mT}$ prevents nonlinear four-magnon scattering and harmonic generation.
 - Sampling the magnetization every $\Delta t_s = 12.5\ \mathrm{ps}$ gives a temporal Nyquist frequency $f_{\mathrm{Nyq}} = \frac{1}{2\Delta t_s} = 40\ \mathrm{GHz} > f_c$, leaving a $10\ \mathrm{GHz}$ anti-aliasing guard band.
 - Integrating for $T = 10\ \mathrm{ns}$ produces $N_t = 801$ frames with raw frequency resolution $\Delta f = 1 / T = 0.10\ \mathrm{GHz}$ ($0.05\ \mathrm{GHz}$ after $2\times$ zero-padding).
@@ -139,183 +141,322 @@ weight across $|k_x| \le k_{\max} = 2\pi / \Lambda_x$ and $0 \le f \le f_c$:
 
 ## 2. Choose the Solver Engine, GPU Device, and Precision
 
-1. Open the Control Room **Start Screen** and click **New FDM Simulation** (or choose
-   **File → New Simulation** from the top bar).
-2. Enter the study name `py_sw_de`.
-3. Configure the execution lane:
-   - **Solver engine:** **FDM** (Structured finite-difference grid—ideal for planar waveguides because the demagnetizing convolution runs in $O(N \log N)$ via FFT).
-   - **Compute device:** **GPU (CUDA)**. A $100{,}000$-step dynamic trajectory with full 3D dipole–dipole demagnetization runs orders of magnitude faster on GPU via device-resident RK4 integration and `cuFFT`.
-   - **Floating-point precision:** **Double (`f64`)**. Double precision keeps numerical round-off well below the $-40\ \mathrm{dB}$ spectral floor needed to resolve weak higher-order transverse waveguide modes ($n_y = 2, 4, 6$).
-4. Click **Create Simulation**. The Control Room opens with an empty **Model** tree and an
-   interactive 3D WebGL viewport.
+1. Launch Control Room and open the **Home** Start Screen. Click **FDM simulation** to open the
+   **New simulation** dialog.
+2. Fill in the simulation configuration:
+   - **Simulation name:** `Py Spin-Wave Dispersion`
+   - **Discretization:** **FDM** (structured finite-difference grid with $O(N \log N)$ FFT demag).
+   - **Floating-point precision:** **Double (`f64`)** (keeps numerical round-off well below the $-40\ \mathrm{dB}$ spectral floor needed to resolve weak higher-order transverse waveguide modes).
+   - **Execution device:** **GPU (CUDA)** (device-resident RK4 integration and `cuFFT` demagnetization; FullMag never silently falls back to CPU when GPU is explicitly requested).
+   - **CUDA GPU selection:** **Auto (Smart)** (automatically picks the available CUDA GPU, e.g., `NVIDIA GeForce RTX 4080 SUPER`).
+3. Confirm the summary card on the right reads **FDM · GPU · Double precision**, then click
+   **Create simulation**. The workspace opens with the **Model** tree, **3D Viewport**, and
+   **Inspector**.
+
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/01-new-simulation.png
+:alt: Control Room New simulation dialog with Py Spin-Wave Dispersion, FDM discretization, Double (f64) precision, and GPU (CUDA) device selected
+:class: fm-ui-figure
+:width: 100%
+
+Step 2: **New simulation** dialog configured for **FDM**, **Double (`f64`)**, and **GPU (CUDA)**
+before clicking **Create simulation**.
+```
 
 ---
 
-## 3. Create the Waveguide Geometry
+## 3. Create the Waveguide Geometry (`Box`)
 
-1. Press **Ctrl+Shift+P** to open **Command Search** (or use the **Geometry** ribbon tab) and
-   select **Add Box**.
-2. In the **Geometry Inspector**, enter the strip waveguide dimensions:
+1. Open the **Geometry** ribbon tab and click **Box** (or press **Ctrl+Shift+P** for **Command
+   search** and choose **Add Box**).
+2. In the right-hand **Box Geometry** inspector, enter the strip dimensions and click **Apply**:
 
    | Inspector field | Value |
    | --- | ---: |
    | New object name | `Py_Waveguide` |
    | Region | `Waveguide` |
-   | Center $(x, y, z)$ | `(0, 0, 0) nm` |
-   | Size $L_x$ (propagation axis) | `2000 nm` |
-   | Size $L_y$ (strip width $w$) | `200 nm` |
-   | Size $L_z$ (thickness $d$) | `5 nm` |
+   | Extent X ($L_x$, propagation axis) | `2000 nm` |
+   | Extent Y ($L_y$, strip width $w$) | `200 nm` |
+   | Thickness Z ($L_z$, film thickness $d$) | `5 nm` |
 
-3. Click **Apply**. The $2\ \mathrm{\mu m}$ Permalloy strip appears centered at the origin in the
-   3D viewport, spanning $x \in [-1000, +1000]\ \mathrm{nm}$ and $y \in [-100, +100]\ \mathrm{nm}$.
+3. Click **Fit view** in the 3D viewport toolbar to frame the $2 \times 0.2 \times 0.005\ \mathrm{\mu m}^3$
+   Permalloy strip centered at the origin ($x \in [-1, +1]\ \mathrm{\mu m}$).
+
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/02-geometry-box.png
+:alt: Control Room Geometry ribbon and Box Geometry inspector showing Py_Waveguide with 2000 x 200 x 5 nm dimensions in the 3D viewport
+:class: fm-ui-figure
+:width: 100%
+
+Step 3: `Py_Waveguide` created from **Geometry → Box** with dimensions
+`2 × 0.2 × 0.005 µm` (`2000 × 200 × 5 nm`, volume `2000000 nm³`).
+```
 
 ---
 
 ## 4. Assign Permalloy Material Parameters and Initial Texture
 
-1. In the **Model** tree, expand `Py_Waveguide` and select its **Material** node.
-2. Set **Material ID** to `material:permalloy` and **Display name** to `Permalloy`.
-3. Enable saturation magnetization, exchange stiffness, and Gilbert damping, enter the values
-   below, and click **Apply**:
+### 4.1 Assign Permalloy (`Ni80Fe20`) from the Material Library
 
-   | Material parameter | Value |
+1. In the **Model** tree on the left, expand **Objects → Py_Waveguide** and select **Material**.
+2. Click **Assign from Library**, choose **`Permalloy Ni80Fe20`**, and click **Use in model**.
+3. Under **Intrinsic magnetization, exchange & damping**, verify the saturation magnetization
+   and exchange stiffness, and override the library default Gilbert damping from `0.01` to
+   `0.008`, then click **Apply**:
+
+   | Material inspector field | Value |
    | --- | ---: |
-   | Saturation magnetization, $M_s$ | `800 kA/m` (`800e3 A/m`) |
-   | Exchange stiffness, $A_{\mathrm{ex}}$ | `13 pJ/m` (`13e-12 J/m`) |
-   | Gilbert damping, $\alpha$ | `0.008` |
+   | Saturation magnetization, $M_s$ | `800 kA/m` (`1.0053 T`) |
+   | Exchange stiffness, $A_{\mathrm{ex}}$ | `13 pJ/m` ($l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$) |
+   | Gilbert damping, $\alpha$ | `0.008` *(edited from library preset `0.01`)* |
 
-4. Select `Py_Waveguide → Magnetic Texture`. Choose **Uniform**, set **Direction** to
-   **(0, 1, 0)** ($+\hat{\mathbf{y}}$, transverse to the long waveguide axis), and click
-   **Apply Texture**.
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/03-material-permalloy.png
+:alt: Material inspector with Permalloy Ni80Fe20 assigned to Py_Waveguide, showing alpha changed from 0.01 to 0.008 and Ms = 800 kA/m
+:class: fm-ui-figure
+:width: 100%
+
+Step 4.1: `Permalloy Ni80Fe20` assigned to `Py_Waveguide` with $M_s = 800\ \mathrm{kA/m}$,
+$A_{\mathrm{ex}} = 13\ \mathrm{pJ/m}$, and Gilbert damping overridden to $\alpha = 0.008$.
+```
+
+### 4.2 Set Uniform Transverse Initial Magnetization (`+Y`)
+
+1. Select **Py_Waveguide → Magnetic Texture** (**Initial magnetization ($m_0$)**).
+2. Keep **Analytical preset** active and select **Uniform**.
+3. Under **Preset parameters → Direction $\hat{\mathbf{m}}$**, set `y = 1`, `x = 0`, `z = 0`
+   (set `y = 1` before zeroing `x` to avoid an intermediate zero vector) and click **Apply Texture**.
+   The strip turns bright lime-green in the 3D viewport, matching $+\hat{\mathbf{y}}$ on the
+   orientation color sphere.
+
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/04-initial-texture.png
+:alt: Magnetic Texture inspector showing Uniform initial magnetization with Direction (0, 1, 0) applied to Py_Waveguide
+:class: fm-ui-figure
+:width: 100%
+
+Step 4.2: Uniform initial magnetization along $+\hat{\mathbf{y}}$ (`Direction m̂ = (0, 1, 0)`),
+perpendicular to the waveguide propagation axis $\hat{\mathbf{x}}$ for Damon–Eshbach spin waves.
+```
 
 ---
 
 ## 5. Enable Physics, Absorbing Boundaries, and the Broadband `sinc` Antenna
 
-Each physical term is authored explicitly in the **Model** tree or **Physics** ribbon so the
-Hamiltonian stays transparent and reproducible (see
+Each physical interaction is enabled explicitly in the **Model** tree and **Physics** ribbon so
+the Hamiltonian remains transparent and reproducible (see
 {doc}`/frontend/inspectors/physics-antennas-and-transport` and
 {doc}`/frontend/inspectors/absorbing-boundaries`).
 
-### 5.1 Exchange, demagnetization, and static Zeeman bias
+### 5.1 Exchange, demagnetization, and static Zeeman bias (`100 mT`)
 
-1. Under `Py_Waveguide → Physics`, open **Exchange**, toggle **Enable Hamiltonian term**, and
-   click **Apply**.
-2. Open **Demagnetization** (stray field), verify it is **Enabled** (using GPU FFT demag), and
-   click **Apply**.
-3. Open **Global Physics → Zeeman** (or **Physics → External Field**), set a uniform static bias
-   field **$\mathbf{B}_{\mathrm{ext}} = (0,\, 0.1,\, 0)\ \mathrm{T}$** (`100 mT` along $+\hat{\mathbf{y}}$),
+1. In the **Model** tree, select **Py_Waveguide → Physics**, turn on **Symmetric exchange**,
    and click **Apply**.
+2. Click **Open Global Physics** (or select **Global Physics** in the Model tree), turn on both
+   **Demagnetization (stray field)** and **External magnetic field (Zeeman)**, and click
+   **Configure External magnetic field (Zeeman)**.
+3. In the **External Zeeman Field** inspector, verify **Enable Hamiltonian term** is **ON**,
+   choose **Cartesian** with unit **`mT`**, enter **`x = 0`**, **`y = 100`**, **`z = 0`**, and
+   click **Apply**.
 
-### 5.2 Absorbing boundary layers (ABL) on $x\pm$ ends
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/05-physics-zeeman.png
+:alt: External Zeeman Field inspector showing active global Zeeman term set to Cartesian (0, 100, 0) mT with Exchange and Demagnetization enabled in the Model tree
+:class: fm-ui-figure
+:width: 100%
 
-1. Select `Py_Waveguide` in the **Model** tree, open the **Physics** ribbon, and click **Add ABL**.
-2. In the **Absorbing Boundary** inspector, configure a symmetric end-absorber layer and click
-   **Apply**:
+Step 5.1: **External Zeeman Field** configured to $\mathbf{B}_{\mathrm{ext}} = (0,\, 100,\, 0)\ \mathrm{mT}$
+along $+\hat{\mathbf{y}}$ alongside **Exchange** and **Demagnetization** in the Model tree.
+```
 
-   | ABL inspector field | Value |
+### 5.2 Quadratic absorbing boundary layers (ABL) on $X\pm$ ends
+
+1. Select `Py_Waveguide` in the **Model** tree, open the **Physics** ribbon tab, and click
+   **Add ABL**. This opens the **Absorbing Boundary (SAL)** inspector.
+2. Configure the symmetric end-absorber layer and click **Apply**:
+
+   | Absorbing Boundary (SAL) field | Value |
    | --- | ---: |
    | Layer name | `X-End Absorbers` |
-   | Geometry | **Object faces** → select both **`x-`** and **`x+`** |
-   | Frame | **Object coordinates** |
-   | Total width $W$ | `200 nm` (`2e-7 m`) |
-   | Ramp width $L$ | `200 nm` (`2e-7 m`, pure ramp from interior edge) |
-   | Maximum added damping $\Delta\alpha_{\max}$ | `0.5` ($\alpha_{\mathrm{eff}}$ rises from `0.008` to `0.508`) |
-   | Profile | **`quadratic`** ($p(u) = u^2$) |
+   | Geometry | **Bounding-box faces** |
+   | Frame | **Object local** |
+   | Absorbing boundary faces | Toggle **both `X+` and `X-`** active |
+   | Total absorbing width ($w_{\mathrm{tot}}$) | `200 nm` |
+   | Ramp rise width ($w_{\mathrm{ramp}}$) | `200 nm` |
+   | Maximum damping increment ($\Delta\alpha_{\max}$) | `0.5` ($\alpha_{\mathrm{eff}}: 0.0080 \to 0.508$) |
+   | Ramp profile shape | **`Quadratic`** ($p(u) = u^2$) |
+
+3. Inspect the live **Effective damping profile $\alpha_{\mathrm{eff}}(d)$** plot at the bottom of
+   the inspector to verify the smooth quadratic rise from `0.0080` to `0.508` over `200 nm`.
+
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/06-absorbing-boundary.png
+:alt: Absorbing Boundary (SAL) inspector showing Quadratic ramp profile with 200 nm width, 0.5 maximum damping increment, and live Effective damping profile chart from 0.0080 to 0.508
+:class: fm-ui-figure
+:width: 100%
+
+Step 5.2: **Absorbing Boundary (SAL)** inspector showing the symmetric `X+`/`X-` quadratic
+damping ramp ($w_{\mathrm{tot}} = w_{\mathrm{ramp}} = 200\ \mathrm{nm}$, $\Delta\alpha_{\max} = 0.5$)
+and the live $\alpha_{\mathrm{eff}}(d)$ preview curve (`0.0080 → 0.508`).
+```
 
 ### 5.3 Broadband space–time `sinc` microwave antenna
 
-1. Open **Physics → Add Field Drive** (or **Command Search → Add Regional Field Drive**).
-2. Configure the localized excitation so it activates **only** during the dynamic stage (never
-   during relaxation) and click **Apply**:
+1. Press **Ctrl+Shift+P** (**Command search**) and choose **Create Global Field Drive** (this
+   adds a **Regional external field drive** under **Global Physics**).
+2. Configure the broadband Damon–Eshbach `sinc` excitation and click **Apply**:
 
-   | Field-drive inspector field | Value |
+   | Regional external field drive field | Value |
    | --- | ---: |
-   | Drive ID / Name | `sinc_de_antenna` / `Broadband DE sinc Antenna` |
-   | Target | Object `Py_Waveguide` |
-   | Spatial profile | **Sinc** along axis `(1, 0, 0)`, **Period** `25 nm`, **Center** `0 nm`, **Window** `None` |
-   | Temporal waveform | **Sinc pulse**, **Cutoff frequency $f_c$** `30 GHz`, **Delay $t_0$** `300 ps` |
-   | Amplitude $B_0^{\mathrm{rf}}$ | `2 mT` (`0.002 T`) |
-   | Polarization direction | `(0, 0, 1)` ($+\hat{\mathbf{z}}$, perpendicular to $\mathbf{M}_0 \parallel +\hat{\mathbf{y}}$) |
-   | Time origin & Activation | `stage_local` · **Dynamics stage only** (`run_de_dynamics`) |
+   | Name | `Broadband DE sinc Antenna` |
+   | Target | **Global** *(applies cleanly across the single waveguide domain)* |
+   | Spatial profile | **Spatial sinc** |
+   | Wavevector axis ($\hat{\mathbf{e}}_k$) | `(1, 0, 0)` |
+   | Spatial period ($\lambda$) / Center ($x_0$) | `25 nm` / `0 nm` |
+   | Amplitude ($B_0$) | `2 mT` |
+   | Direction ($\hat{\mathbf{e}}_B$) | `(0, 0, 1)` ($+\hat{\mathbf{z}}$, perpendicular to $\mathbf{M}_0 \parallel +\hat{\mathbf{y}}$) |
+   | Time origin | **Stage local** |
+   | Waveform | **Sinc pulse** |
+   | Cutoff frequency ($f_c$) | `30 GHz` |
+   | Center time ($t_0$) | `0.3 ns` (`300 ps`) |
 
-```{tip}
-Use the live **Sinc Pulse Preview** inside the Field Drive inspector to confirm that the temporal
-envelope starts near zero at $t = 0$, peaks cleanly at $t_0 = 300\ \mathrm{ps}$, and delivers flat
-spectral excitation up to $f_c = 30\ \mathrm{GHz}$.
+3. Verify the **Interactive excitation preview** chart inside the inspector: the blue
+   $\operatorname{sinc}(t)$ pulse starts near zero at $t = 0$, peaks cleanly at $t_0 = 0.3\ \mathrm{ns}$
+   at `2 mT`, and delivers uniform excitation bandwidth up to `30 GHz`.
+
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/07-sinc-antenna.png
+:alt: Regional external field drive inspector for Broadband DE sinc Antenna showing the interactive sinc(t) pulse preview peaking at 0.3 ns, Amplitude 2 mT, Direction (0, 0, 1), Sinc pulse waveform, and 30 GHz cutoff
+:class: fm-ui-figure
+:width: 100%
+
+Step 5.3: **Broadband DE sinc Antenna** configured under **Global Physics → Regional field drive**
+with the live temporal $\operatorname{sinc}$ waveform preview peaking at $t_0 = 0.3\ \mathrm{ns}$
+($f_c = 30\ \mathrm{GHz}$, $B_0 = 2\ \mathrm{mT}\,\hat{\mathbf{z}}$).
 ```
 
 ---
 
-## 6. Build the Structured FDM Grid and Inspect $\alpha(x)$
+## 6. Build the Structured FDM Grid and Visually Verify $\alpha(x)$
 
-1. Select **Mesh** in the **Model** tree (see {doc}`/frontend/meshing/fdm-grid-view`).
-2. Choose **Cell size** mode and enter **`5 nm`** for **X**, **Y**, and **Z**.
-3. Click **Save & Build Grid**, review the summary confirming **$400 \times 40 \times 1 = 16{,}000$**
-   active magnetic cells, and click **Build Grid & Materialize Masks**.
-4. Wait for **FDM Grid Build Complete**.
-5. *Optional pre-flight verification:* Open `Py_Waveguide → Visualization`, switch to **Shaded**,
-   and set **Quantity source** to **Material $\alpha$**. Confirm that the central $1600\ \mathrm{nm}$
-   shows uniform $\alpha = 0.008$ while both $200\ \mathrm{nm}$ ends smoothly ramp to
-   $\alpha = 0.508$.
+### 6.1 Voxelize the $400 \times 40 \times 1$ grid (`5 nm` cells)
+
+1. In the **Model** tree, select **Mesh** (**Discretization & Mesh**; see
+   {doc}`/frontend/meshing/fdm-grid-view`).
+2. Under **Global FDM grid sizing**, set **Cell size $\Delta$** to **`5 nm`** on **X**, **Y**,
+   and **Z**, and click **Apply Grid Sizing**.
+3. Follow the **FDM grid workflow** checklist in the inspector:
+   - Step 3 prompts for at least one Study stage before building—click **Add Relax Stage** (which
+     creates `Relax 1` under **Study → Stages**, configured in Section 7.1 below).
+   - Step 4: click **Build Structured Grid** and confirm **Build Grid & Materialize Masks**.
+4. Wait for **4/4 complete** (`Ready`). Confirm the header cards show **Grid `400 × 40 × 1`**,
+   **Cell `5 × 5 × 5 nm`**, **`16,000 voxels`**, and **`Max Δ / l_ex = 0.88 (l_ex = 5.69 nm)`**.
+
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/08-fdm-grid.png
+:alt: Discretization & Mesh inspector showing FDM grid workflow 4/4 complete with 400 x 40 x 1 grid, 5 x 5 x 5 nm cells, 16,000 materialized voxels, and Max Delta / l_ex = 0.88
+:class: fm-ui-figure
+:width: 100%
+
+Step 6.1: **Discretization & Mesh** after building the structured grid—`400 × 40 × 1`
+(`16,000` materialized magnetic voxels) with $\Delta / l_{\mathrm{ex}} = 0.88 < 1$.
+```
+
+### 6.2 Pre-flight visual check of the ABL damping ramps (`Material alpha`)
+
+1. Expand **Py_Waveguide → Visualization** in the **Model** tree.
+2. Select **Render Mode → Shaded** and switch **Quantity source** to **`Material alpha`**.
+3. Confirm directly in the 3D viewport—before pressing **Compute**—that the central
+   $1600\ \mathrm{nm}$ strip has uniform low damping ($\alpha = 0.008$, deep violet) while both
+   $200\ \mathrm{nm}$ ends ($x = -1\ \mathrm{\mu m}$ and $x = +1\ \mathrm{\mu m}$) show symmetric
+   quadratic ramps rising to $\alpha = 0.508$ (cyan → green → yellow).
+
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/09-abl-alpha-preview.png
+:alt: Py_Waveguide Visualization inspector with Render Mode Shaded and Quantity source Material alpha showing symmetric quadratic damping ramps at both ends of the 3D strip
+:class: fm-ui-figure
+:width: 100%
+
+Step 6.2: Live pre-flight verification of **Material alpha** on the materialized `16,000`-cell
+FDM grid, confirming symmetric `200 nm` quadratic ABL ramps at $x = \pm 1\ \mathrm{\mu m}$.
+```
 
 ---
 
 ## 7. Author the Two-Stage Study and Continuous HDF5 Streaming
 
-A clean spin-wave dispersion measurement requires two strictly separated stages (see
-{doc}`/frontend/inspectors/studies-and-stages` and {doc}`/python-api/outputs/autosave`):
+A clean spin-wave dispersion measurement separates static equilibrium relaxation from broadband
+time-domain excitation (see {doc}`/frontend/inspectors/studies-and-stages` and
+{doc}`/python-api/outputs/autosave`).
 
-1. **Stage 1 — Equilibrium Relaxation (`Relax`):**
-   - Select **Study → Stages** and run **Add Relax Stage** (`stage_id = relax_eq`).
-   - Choose the **Projected Gradient (Barzilai–Borwein)** minimizer (or damped LLG relaxation)
-     with torque tolerance `tolT = 1e-8 T` and `max_steps = 2000`.
-   - Confirm that the `sinc` antenna is **inactive** in this stage and click **Apply**.
-   - This relaxes the strip from uniform $(0, 1, 0)$ into the exact finite-width ground state,
-     establishing the static demagnetizing field $B_{\mathrm{demag},y}(y)$ before excitation begins.
-2. **Stage 2 — Broadband Spin-Wave Dynamics (`Run`) with Continuous HDF5 Streaming:**
-   - Choose **Add Run Stage** (`stage_id = run_de_dynamics`).
-   - Set **Duration (`until`)** to **`10 ns`** (`1e-8 s`), integrator **RK4** with fixed time step
-     **`fix_dt = 0.1 ps`** (`1e-13 s`, $100{,}000$ total integration steps), and bind the
-     `sinc_de_antenna` field drive to this stage.
-   - Under **Stage Autosave / Continuous Output**, configure the time-series archive:
+### 7.1 Stage 1 — Equilibrium relaxation (`Relax 1`)
 
-     | Autosave setting | Value | Why it matters |
-     | --- | --- | --- |
-     | Format | **HDF5 (`py_sw_de.h5`)** | Single self-describing archive readable by GPU postprocessing and Python `h5py` |
-     | Layout | **`continuous`** | Streams frames sequentially into extensible chunked HDF5 datasets as time advances |
-     | Field quantity | **`m`** (3-component unit magnetization) | Stores full 3D $(m_x, m_y, m_z)$ grid per frame |
-     | Sampling period $\Delta t_s$ | **`12.5 ps`** (`1.25e-11 s`) | $f_{\mathrm{Nyq}} = 40\ \mathrm{GHz} > f_c = 30\ \mathrm{GHz}$, yielding $801$ frames ($t = 0\dots 10\ \mathrm{ns}$) |
-     | Scalar table | `t, step, mx, my, mz, E_total` every `12.5 ps` | Drives live Control Room telemetry charts during the run |
+1. Expand **Study → Stages** in the **Model** tree and select **`Relax 1`**.
+2. Under **Method & Stop Criteria**, configure the minimizer and click **Apply**:
+   - **Method:** **`LLG Projected Gradient (BB)`**
+   - **Max torque $|\mathbf{m} \times \mathbf{B}|$ ($\tau_{\mathrm{tol}}$):** **`1e-5 mT`** ($= 10^{-8}\ \mathrm{T}$)
+   - **Step limit ($N_{\max}$):** **`2000`**
+3. Confirm that the state handoff reads **In-place equilibrium state passed to next stage** and
+   that no RF field drive is active during relaxation.
 
-   - Click **Apply**.
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/10-stage-relax.png
+:alt: Relax 1 stage inspector configured with LLG Projected Gradient (BB), Max torque 1e-5 mT, and Step limit 2000
+:class: fm-ui-figure
+:width: 100%
+
+Step 7.1: **Relax 1** stage configured with **LLG Projected Gradient (BB)**,
+$\tau_{\mathrm{tol}} = 10^{-5}\ \mathrm{mT}$ ($10^{-8}\ \mathrm{T}$), and $N_{\max} = 2000$
+to establish the finite-width demagnetized equilibrium state before excitation.
+```
+
+### 7.2 Stage 2 — Broadband dynamics (`Run`) with continuous HDF5 streaming
+
+1. Press **Ctrl+Shift+P** (**Command search**) and choose **Add Run Stage** (or use the
+   **Study** ribbon).
+2. In **Study → Execution → Default Time & Relax Solver**, verify **Fixed dt** is set to
+   **`0.1 ps`** (`1e-13 s`).
+3. Select the new **Run** stage under **Study → Stages**, set **Duration** to **`10 ns`**
+   ($100{,}000$ fixed integration steps), and expand **Stage Autosave** to configure continuous
+   HDF5 streaming:
+
+   | Stage Autosave field | Value | Why it matters |
+   | --- | --- | --- |
+   | Enable stage autosave | **ON** | Streams trajectories directly to disk during GPU time-stepping |
+   | Autosave target | **`py_sw_de`** | Writes `py_sw_de.h5` into the stage output folder |
+   | Series layout | **`Continuous`** | Appends frames into extensible chunked HDF5 datasets as time advances |
+   | Storage format | **`HDF5`** | Single self-describing archive readable by GPU postprocessing and Python `h5py` |
+   | Scalar table | **ON** (`step, mx, my, mz, e_ex, e_total`) | Drives live Control Room telemetry charts |
+   | Field snapshots (`+ Add field`) | **`m`** every **`1.25e-11 s`** (`12.5 ps`) | $f_{\mathrm{Nyq}} = 40\ \mathrm{GHz} > f_c = 30\ \mathrm{GHz}$, yielding $801$ frames ($t = 0\dots 10\ \mathrm{ns}$) |
+
+4. Under **Active Drives, FFT & Initial State**, make sure `Broadband DE sinc Antenna` is enabled
+   for the **Run** stage, then click **Apply**.
+
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/11-stage-run-hdf5.png
+:alt: Run stage inspector showing Stage Autosave configured with Autosave target py_sw_de, Continuous layout, HDF5 storage format, Scalar table ON, and Field snapshots m every 1.25e-11 s
+:class: fm-ui-figure
+:width: 100%
+
+Step 7.2: **Run** stage (`Duration = 10 ns`, `Fixed dt = 0.1 ps`) with **Stage Autosave**
+streaming the full 3D magnetization `m` continuously into `py_sw_de.h5` every `12.5 ps`
+(`1.25e-11 s`, `801` total frames).
+```
 
 ```{note}
 **How continuous HDF5 streaming works under the hood:** Instead of accumulating all $801$
 three-component magnetization snapshots in GPU VRAM or writing $801$ separate files, the runtime
 creates an extensible chunked HDF5 dataset once at stage start and streams each sampled GPU
 frame to disk asynchronously on the $12.5\ \mathrm{ps}$ cadence. Memory usage remains constant
-regardless of trajectory length, and if a long run is monitored live, completed frames are
-immediately inspectable.
+regardless of trajectory length, and completed frames are immediately inspectable while long runs
+progress.
 ```
 
 ---
 
 ## 8. Run on GPU and Explore Real-Time Waveguide Dynamics
 
-1. Click **Compute** in the top bar (or press **F5**).
-2. Open the **Operations** and **Telemetry** footer panels to monitor execution:
-   - **Stage 1 (`relax_eq`)** converges within seconds to the finite-width equilibrium state.
-   - **Stage 2 (`run_de_dynamics`)** integrates $100{,}000$ RK4 steps on CUDA GPU while
-     continuously streaming `801` magnetization frames into `py_sw_de.h5`.
-3. When the run status reaches **Completed**, switch the 3D viewport or playback scrubber to
-   inspect $\Delta m_z(x, y, t)$ propagating outward from $x = 0$ and vanishing smoothly inside the
-   left and right $200\ \mathrm{nm}$ ABL regions.
-
-Use **Interactive Figure 1** below to explore the actual `py_sw_de.h5` simulation output directly
-in your browser: scrub or play the real 2D spin-wave snapshots $\Delta m_z(x, y, t)$, switch to
-**Internal Field $B_{\mathrm{int}}(y)$** to examine the static transverse demagnetization profile
-and negative-field edge wells, or inspect the **$\operatorname{sinc}$ Antenna & $30\ \mathrm{GHz}$ Band**.
+1. Verify the bottom status bar displays **`FDM GPU double`** and **`Model ready`**, then click
+   **Compute** in the top bar (or press **F5**).
+2. Open the **Operations** and **Telemetry** footer panels to follow execution:
+   - **Stage 1 (`Relax 1`)** converges within seconds to the finite-width equilibrium state
+     ($B_{\mathrm{demag},y}(0) = -15.92\ \mathrm{mT}$, $B_{\mathrm{int},y}(0) = 84.08\ \mathrm{mT}$).
+   - **Stage 2 (`Run`)** integrates $100{,}000$ fixed steps on the CUDA GPU while continuously
+     streaming `801` magnetization frames (`294.2 MiB`) into `py_sw_de.h5`.
+3. When the run reaches **Completed**, explore the real `py_sw_de.h5` dynamics directly in
+   **Interactive Figure 1** below: press **Play** or drag the time scrubber to watch $\Delta m_z(x, y, t)$
+   launch outward from $x = 0$ and decay smoothly inside the $200\ \mathrm{nm}$ ABL zones, switch to
+   **Internal Field $B_{\mathrm{int}}(y)$** to inspect the static transverse demagnetization profile
+   and negative-field edge wells, or view the **$\operatorname{sinc}$ Antenna & $30\ \mathrm{GHz}$ Band**.
 
 <div
   class="fm-doc-fig"
@@ -327,84 +468,104 @@ and negative-field edge wells, or inspect the **$\operatorname{sinc}$ Antenna & 
 
 ## 9. Compute 2D Space–Time Dispersion $S(k_x, f)$ on GPU (`cuFFT`)
 
-With `py_sw_de.h5` stored in the session results, transform the real-space time series
-$\mathbf{m}(x, y, t)$ into reciprocal space without leaving Control Room:
+With `py_sw_de.h5` completed, transform the real-space time series $\mathbf{m}(x, y, t)$ into
+reciprocal space directly inside Control Room:
 
-1. Switch to the **Analyze** workspace (or open **Results → Postprocessing** from the ribbon)
-   and select the completed `py_sw_de.h5` trajectory.
-2. Create a **2D Space–Time Dispersion $S(k, f)$** postprocessing job with the following settings:
+1. Open the **Results** ribbon tab and click **Postprocess `.zarr` / `.h5`** (this switches to
+   **Analyze → Postprocess** with the **Trajectories** browser on the left and **Pipeline &
+   Window** on the right).
+2. Select **`py_sw_de.h5`** (`HDF5 (.h5) · 294.2 MiB`, `801` frames, `dt = 12.50 ps`,
+   `f_Nyq = 40.00 GHz`, `400 × 40 × 1`) from the session trajectory list—or paste its path into
+   **Open trajectory file path** and click **Open**.
+3. Configure the dispersion pipeline in the center card and right-hand **Pipeline & Window** panel:
 
-   | Postprocessing parameter | Value | Physical effect |
+   | Postprocessing control | Value | Physical effect |
    | --- | --- | --- |
-   | Component | **`m_z`** | Captures dynamic out-of-plane spin-wave precession cleanly without DC bias |
-   | Equilibrium subtraction | **`Initial`** ($\Delta m_z = m_z(t) - m_z(0)$) | Removes static ground-state magnetization before FFT |
-   | Propagation axis | **`X`** ($k_x$, Damon–Eshbach $\mathbf{k} \perp \mathbf{B}_0$) | Resolves bidirectional $+k_x$ and $-k_x$ propagation |
-   | Spatial ROI crop | **Exclude ABL** ($x \in [-800, +800]\ \mathrm{nm}$, $320$ cells) | Eliminates heavily damped end zones from the spatial FFT |
-   | Windowing (space & time) | **`Hann`** | Suppresses spectral leakage sidelobes across $40\ \mathrm{dB}$ dynamic range |
-   | Zero-padding | **`2×`** in $x$ and $t$ | Smooths discrete bin interpolation ($\Delta k_x \approx 1.96\ \mathrm{rad/\mu m}$, $\Delta f = 0.05\ \mathrm{GHz}$) |
-   | Transverse $y$-reduction | **Incoherent power average** $\frac{1}{N_y}\sum_y \|\tilde{m}_z(k_x, y, f)\|^2$ | Preserves both $n_y = 0$ fundamental and higher transverse subbands ($n_y = 2, 4, \dots$) |
+   | Component | **`m_z`** | Captures dynamic out-of-plane spin-wave precession without DC bias |
+   | Baseline | **`Initial (m − m₀)`** | Subtracts static equilibrium magnetization before FFT |
+   | Taper Window | **`Hann`** | Suppresses spectral leakage sidelobes across $40\ \mathrm{dB}$ dynamic range |
+   | Zero-Pad | **`2×`** | Smooths discrete bin interpolation ($\Delta k_x \approx 1.96\ \mathrm{rad/\mu m}$, $\Delta f = 0.05\ \mathrm{GHz}$) |
+   | Absorber ROI Crop | **ON** (`x: [40, 360]`, `y: [0, 40]`) | Excludes both `200 nm` ($40$-cell) ABL ends, leaving the `1600 nm` interior (`320` cells) |
+   | Transform Operation | **`S(k, f)`** (`dispersion_1d`) | Computes 2D space–time power spectral density along $x$ and $t$ |
+   | Compute Device | **`GPU (CUDA)`** | Executes batched 2D FFT directly via `cuFFT` on the NVIDIA GPU |
 
-3. Click **Run Postprocessing**. The GPU `cuFFT` pipeline computes the full $640 \times 795$
-   spectral density matrix $S(k_x, f)$ in a fraction of a second and opens it directly in
-   **Analyze → Dispersion** (see {doc}`/frontend/inspectors/analysis-and-frequency-domain`).
+4. Click **Run Pipeline → Add to Results**. In a fraction of a second, the derived dataset
+   **`py_sw_de.h5 · S(k, f) · dsf_1d`** appears under **Derived Results** on the left (and its
+   recipe is saved under **Saved Recipes**). Click **Open in Dispersion** to launch the Dispersion
+   analyzer (see {doc}`/frontend/inspectors/analysis-and-frequency-domain`).
+
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/12-postprocess-cufft.png
+:alt: Analyze Postprocess workspace showing py_sw_de.h5 loaded with m_z, Initial baseline, Hann taper window, 2x zero-pad, Absorber ROI Crop x=[40, 360], S(k, f) transform selected, and derived dataset py_sw_de.h5 S(k, f) dsf_1d created
+:class: fm-ui-figure
+:width: 100%
+
+Step 9: **Analyze → Postprocess** with `py_sw_de.h5` (`294.2 MiB`), `m_z`, `Initial (m − m₀)`,
+`Hann`, `2×` zero-pad, `Absorber ROI Crop` (`x: [40, 360]`), and **`S(k, f)`** computed on GPU
+via **Run Pipeline → Add to Results**.
+```
 
 ---
 
 ## 10. Analyze Dispersion, Fit Waveguide Theory, and Export 3D Figures
 
-### 10.1 Interactive 2D $S(k_x, f)$ map and finite-width waveguide overlays
+### 10.1 Interactive 2D $S(k_x, f)$ map, waveguide confinement, and 1D Cut ridge
 
-When you first open **Analyze → Dispersion**, the default analytical reference is the 1D
-infinite-film Kalinikos–Slavin curve evaluated at the full applied field $\mu_0 H_0 = 100\ \mathrm{mT}$
-(Figure 1 below). Immediately, you will observe that the simulated Permalloy waveguide branch sits
-slightly below the infinite-film curve (by $-0.3$ to $-0.9\ \mathrm{GHz}$) and displays faint
-parallel branches above the main parabolic valley.
+Clicking **Open in Dispersion** loads `py_sw_de.h5 · S(k, f) · dsf_1d` into **Analyze →
+Dispersion** alongside the right-hand **Spin-Wave Model** inspector:
 
-```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/01-dispersion-skf-infinite-vs-sim.png
-:alt: Control Room Analyze Dispersion view showing the zoomed GPU S(k, f) heatmap and analytical comparison
+1. **Match the analytical material parameters** in the right-hand **Spin-Wave Model** panel (or
+   click **Sync from Study** to populate them automatically from the active scene):
+   - `M_s = 800 kA/m`, `A_ex = 13 pJ/m`, `μ₀H₀ = 100 mT`, `Thickness d = 5 nm`, `Gilbert α = 0.008`, `D_int = 0`, `D_bulk = 0`.
+   - Toggle **Show ANALYTIC MODEL overlay** and **Show Kittel FMR ($f_0$) line** ON.
+2. **Zoom onto the active dispersion branch** in **`Simulated S(k, f) Map (320×802)`**:
+   - Click **Fit Signal** (or use the mouse wheel / **Box** zoom tool in **Log dB** mode) to zoom
+     into the bright V-shaped Damon–Eshbach branch inside $k_x \in [-180, +180]\ \mathrm{rad/\mu m}$,
+     $f \in [0, 35]\ \mathrm{GHz}$.
+   - Enable the quick overlay chips above the heatmap: **`Kalinikos–Slavin f(k)`**,
+     **`Kittel FMR (9.32 GHz)`**, and **`+ n_y=2,4`**.
+
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/13-dispersion-skf-2d.png
+:alt: Analyze Dispersion workspace showing zoomed Simulated S(k, f) Map in Log dB scale with Kalinikos-Slavin waveguide overlay, n_y=2 and 4 subbands, Kittel FMR 9.32 GHz line, and Spin-Wave Model material inputs on the right
 :class: fm-ui-figure
 :width: 100%
 
-Control Room **Analyze → Dispersion** tab showing the real GPU-computed $S(k_x, f)$ map of
-`py_sw_de.h5` zoomed onto the active wavevector band alongside the live analytical inspector.
+Step 10.1a: **Analyze → Dispersion** showing `Simulated S(k, f) Map (320×802)` zoomed via
+**Fit Signal** with **Spin-Wave Model** parameters (`Ms = 800 kA/m`, `Aex = 13 pJ/m`,
+`μ₀H₀ = 100 mT`, `d = 5 nm`, `α = 0.008`) on the right.
 ```
 
-To interpret both features quantitatively in Control Room:
+3. **Enable Finite-Width Waveguide Confinement** by scrolling down in the right-hand
+   **Spin-Wave Model** panel to the **Waveguide 2D Strip** card:
+   - Enter **`Width w (nm) = 200`** and **`FDM Δx (nm) = 5`**.
+   - Keep **Internal Field $\mu_0 H_{\mathrm{int}}$** on **`Auto Demag`**, which immediately
+     computes and displays `B_demag = −16.0 mT · μ₀H_int = 84.0 mT`, `w_eff = 213.3 nm`, and
+     `k_⊥0 = 14.7 rad/µm`.
+   - Switch **Transverse modes $n_y = 2, 4$** ON.
+4. **Inspect the 1D Cut & SNR-Filtered Ridge** directly beneath the heatmap:
+   - Set **Sim Ridge SNR** to **`−30 dB`**. The ridge extractor rejects the noise floor below
+     $-30\ \mathrm{dB}$ and automatically masks the horizontal `30.0 GHz` $\operatorname{sinc}$-cutoff
+     sidelobe (`65 / 320 ridge pts · masked 30.0 GHz cutoff`).
+   - The orange **`S(k, f) Sim Ridge`** markers lock directly onto the purple
+     **`Kalinikos–Slavin (DE ⊥ H, w=200 nm)`** analytical waveguide branch across the full
+     $0\text{–}30\ \mathrm{GHz}$ band, alongside the dashed teal group velocity $v_g(k)$ curve
+     (in $\mathrm{km/s}$) and the quantized $n_y = 2, 4$ subbands.
 
-1. **Zoom & inspect the $S(k_x, f)$ heatmap:** Scroll with the mouse wheel (or click **`+` / `−` / Reset**)
-   and drag to pan into $k_x \in [-160, +160]\ \mathrm{rad/\mu m}$, $f \in [0, 34]\ \mathrm{GHz}$
-   in **Log dB** scale.
-2. **Enable Finite-Width Waveguide Confinement** in the right-hand **Spin-Wave Model** panel:
-   - Set **Waveguide Width $w$** to **`200 nm`**.
-   - Keep **Internal Field** on **Auto Demag** (which automatically computes
-     $B_{\mathrm{demag},y}(0) = -16.0\ \mathrm{mT} \Rightarrow B_{\mathrm{int}} = 84.0\ \mathrm{mT}$
-     and Guslienko effective width $w_{\mathrm{eff}} = 213.3\ \mathrm{nm}$).
-   - Enable **Transverse Subbands ($n_y = 2, 4$)**, **Kittel $f_0$**, and **FDM Lattice Exchange
-     ($\Delta x = 5\ \mathrm{nm}$)**.
-3. **Inspect the 1D Cut chart:** The lower 1D dispersion cut overlays the analytical waveguide
-   curve $f(k_x)$, the group velocity $v_g(k_x)$ (in $\mathrm{km/s}$), and the **SNR-filtered
-   `S(k, f) Sim Ridge`** markers. The ridge extractor automatically rejects bins below the
-   $-30\ \mathrm{dB}$ noise floor and masks broadband horizontal sidelobe artifacts right at the
-   $f_c = 30\ \mathrm{GHz}$ $\operatorname{sinc}$ cutoff, leaving a clean experimental dispersion
-   trace ready for quantitative comparison (Figure 2 below).
-
-```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/02-dispersion-waveguide-1d-cut.png
-:alt: Control Room 1D Dispersion Cut with 200 nm waveguide confinement, subbands, Kittel FMR, group velocity, and clean SNR-filtered Sim Ridge
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/14-dispersion-1d-cut-ridge.png
+:alt: Analyze Dispersion showing Waveguide 2D Strip panel (w = 200 nm, FDM dx = 5 nm, Auto Demag B_demag = -16.0 mT, mu0 H_int = 84.0 mT) alongside the zoomed S(k, f) heatmap and full 1D Cut chart with SNR-filtered Sim Ridge and group velocity v_g(k)
 :class: fm-ui-figure
 :width: 100%
 
-Control Room **1D Cut** view after enabling **200 nm Waveguide Confinement** and **Auto Demag**:
-the analytical Kalinikos–Slavin waveguide curve (purple) locks cleanly onto the SNR-filtered
-`py_sw_de.h5` ridge markers (orange) across the entire $0\text{–}30\ \mathrm{GHz}$ excitation band,
-while the secondary curves track the quantized $n_y = 2, 4$ waveguide subbands and group velocity
-$v_g(k_x)$.
+Step 10.1b: **Waveguide 2D Strip** (`w = 200 nm`, `FDM Δx = 5 nm`, `Auto Demag` giving
+$\mu_0 H_{\mathrm{int}} = 84.0\ \mathrm{mT}$ and $w_{\mathrm{eff}} = 213.3\ \mathrm{nm}$) aligned
+with the zoomed $S(k, f)$ map and the full **1D Cut** chart (`Kalinikos–Slavin`, `v_g(k)`,
+`Waveguide n_y = 2, 4`, and clean `-30 dB` SNR-filtered `S(k, f) Sim Ridge`).
 ```
 
-Explore this exact comparison live in **Interactive Figure 2** below. Scroll to zoom, drag to pan,
-hover any $(k_x, f)$ point for exact dB intensity and group velocity $v_g$, and slide the
-**Waveguide width $w$** (`80–500 nm`) or **Bias field $\mu_0 H_0$** (`50–200 mT`) to see why
+Explore this exact comparison interactively in **Interactive Figure 2** below. Scroll to zoom,
+drag to pan, hover any $(k_x, f)$ point for exact dB intensity and group velocity $v_g$, and slide
+**Waveguide width $w$** (`80–500 nm`) or **Bias field $\mu_0 H_0$** (`50–200 mT`) to see how
 narrowing the strip shifts the entire branch downward via transverse shape demagnetization while
-pushing the quantized $n_y = 2, 4$ subbands further apart.
+separating the quantized $n_y = 2, 4$ subbands.
 
 <div
   class="fm-doc-fig"
@@ -448,44 +609,40 @@ are therefore cleanly absent from the spectrum.
 
 ### 10.3 Interactive 3D dispersion surface $f(k_z, k_y)$, scientific HUD, and PPTX export
 
-To inspect full in-plane anisotropy—comparing Damon–Eshbach propagation ($\mathbf{k} \perp \mathbf{H}_0$)
-against Backward Volume propagation ($\mathbf{k} \parallel \mathbf{H}_0$) and iso-frequency
-contours (IFCs) that govern spin-wave caustics and beam steering—switch the Analyze Dispersion
-viewport to **3D Dispersion $f(k_z, k_y)$** (Figure 3 below):
+Scroll to the top of **Analyze → Dispersion** to inspect full in-plane 2D/3D anisotropy—comparing
+Damon–Eshbach ($\mathbf{k} \perp \mathbf{H}_0$) and Backward Volume ($\mathbf{k} \parallel \mathbf{H}_0$)
+propagation together with the **2D IFC & Caustics** map:
 
-1. **Choose the wavevector regime:**
-   - **Exchange** (`Wide`, $k \in [-240, +240]\ \mathrm{rad/\mu m}$): shows the full paraboloid
-     together with the overlaid 1D Damon–Eshbach ridge from `py_sw_de.h5`.
-   - **Dipolar DE/BV** ($k_z \in [-30, +30]$, $k_y \in [-4.5, +4.5]\ \mathrm{rad/\mu m}$): zooms
+1. **Choose the wavevector regime** in the **`3D Dispersion f(k_z, k_y)`** card (or via **Regime
+   Quick Switch** in the left panel):
+   - **`Exchange`** ($k \in [-240, +240]\ \mathrm{rad/\mu m}$): shows the full paraboloid together
+     with the overlaid orange 1D Damon–Eshbach ridge from `py_sw_de.h5`.
+   - **`Dipolar DE/BV`** ($k_z \in [-30, +30]$, $k_y \in [-4.5, +4.5]\ \mathrm{rad/\mu m}$): zooms
      into the strongly anisotropic dipolar saddle where Backward Volume modes dip below the Kittel
      frequency and hyperbolic IFC caustics form.
-   - **OOP FVMSW** ($\mu_0 H_0 = 1200\ \mathrm{mT} > \mu_0 M_s$): visualizes isotropic forward
+   - **`OOP FVMSW`** ($\mu_0 H_0 = 1200\ \mathrm{mT} > \mu_0 M_s$): visualizes isotropic forward
      volume magnetostatic spin waves in a perpendicularly magnetized film.
-2. **Slice iso-frequency contours ($f_0$):** Drag the **$f_0$** slider to sweep the translucent
-   horizontal cutting plane vertically through $f(k_z, k_y)$ and project the resulting IFC curve
-   both onto the 3D surface and onto the base $(k_z, k_y)$ plane.
-3. **Verify the scientific 3D HUD:** Like the main 3D micromagnetic viewport, the 3D Dispersion
-   canvas renders front-bottom color-coded coordinate axes (**$k_z$ (BV)** in red, **$k_y$ (DE)**
-   in teal, and **$f$ (GHz)** in blue) with automatic numeric ticks, a back-wall dashed grid, a
-   telemetry header card, an $H_0$ slab orientation gizmo, an orientation triad, and a calibrated
-   frequency colorbar with live $f_0$ marker.
-4. **Export for publications and slides (`Export` menu):**
-   - **High-Resolution PNG:** captures the exact camera viewpoint, scientific axes, HUD cards,
-     and colorbar in either dark or light theme.
+2. **Slice iso-frequency contours ($f_0$):** Drag the **$f_0$** slider below the 3D surface to
+   sweep the translucent horizontal slicing plane vertically and inspect the coupled **2D IFC &
+   Caustics** arrows ($\mathbf{v}_g = \nabla_{\mathbf{k}}\omega$) on the right.
+3. **Keep `Axes HUD` active and click `Export`:**
+   - **High-Resolution PNG:** captures the exact camera viewpoint, front-bottom color-coded
+     **$k_z$ (BV)** / **$k_y$ (DE)** / **$f$ (GHz)** axes, ticks, back-wall dashed grid,
+     orientation triad, $H_0$ slab gizmo, and frequency colorbar in either Light or Dark theme.
    - **3D Scene (`.glb` / `.gltf`):** exports a self-contained 3D mesh containing the colored
      dispersion surface, IFC curves, simulated 1D ridge spheres, **and** solid triangulated 3D
-     axes, forward-reading double-sided numeric tick/title plaques, frequency colorbar plaque,
+     axes, double-sided forward-reading numeric tick/title plaques, frequency colorbar plaque,
      and title header—ready to drag directly into **Microsoft PowerPoint** (`Insert → 3D Models`),
-     Keynote, or Blender for live interactive rotation during scientific talks.
+     Keynote, or Blender for interactive rotation during scientific talks.
 
-```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/03-dispersion-3d-hud-exchange.png
-:alt: Control Room 3D Dispersion surface f(k_z, k_y) with scientific HUD, front-bottom color-coded axes, orientation triad, colorbar, and overlaid py_sw_de.h5 1D ridge
+```{figure} /_static/images/tutorials/control-room-spin-wave-dispersion/15-dispersion-3d-hud-export.png
+:alt: Analyze Dispersion top workspace showing 3D Dispersion f(k_z, k_y) in Exchange regime with Axes HUD, color-coded axes, triad, H_0 gizmo, colorbar, Export button, overlaid py_sw_de.h5 ridge, and 2D IFC & Caustics card side-by-side
 :class: fm-ui-figure
 :width: 100%
 
-Control Room **3D Dispersion $f(k_z, k_y)$** view in the **Exchange** regime displaying the
-scientific 3D axes HUD, back-wall grid, $H_0$ orientation gizmo, triad, frequency colorbar,
-$f_0$ iso-frequency slicing plane, and the overlaid `py_sw_de.h5` 1D simulation ridge.
+Step 10.3: **3D Dispersion $f(k_z, k_y)$** (**Exchange** regime, **`Axes HUD`** active,
+**`Export`** button for PNG/`.glb` slides) alongside the coupled **2D IFC & Caustics** group-velocity
+diagram and the overlaid `py_sw_de.h5` 1D Damon–Eshbach ridge.
 ```
 
 Rotate, zoom, and slice the live 3D dispersion surface yourself in **Interactive Figure 3** below
@@ -553,7 +710,7 @@ study.b_ext(0.0, 100.0 * mT, 0.0)
 antenna = fm.RegionalFieldDrive(
     id="sinc_de_antenna",
     name="Broadband DE sinc Antenna",
-    target=fm.FieldTarget.object("Py_Waveguide"),
+    target=fm.FieldTarget.global_domain(),
     amplitude_B_T=2.0 * mT,
     direction=(0.0, 0.0, 1.0),
     spatial_profile=fm.SincFieldProfile(

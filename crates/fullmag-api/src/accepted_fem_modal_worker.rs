@@ -67,14 +67,17 @@ pub(crate) fn prepare(
         bail!("accepted modal execution requires an eigenmodes stage without a time horizon");
     }
     let request = &step.resolved_input.requested_execution;
+    let valid_device_lease = matches!(request.device.as_str(), "cpu" | "gpu" | "auto")
+        && matches!(runtime.resolved_device.as_str(), "cpu" | "gpu")
+        && (request.device == "auto" || request.device == runtime.resolved_device)
+        && ((runtime.resolved_device == "cpu" && runtime.gpu_uuid.is_none())
+            || (runtime.resolved_device == "gpu" && runtime.gpu_uuid.is_some()));
     if request.backend != "fem"
-        || request.device != "cpu"
+        || !valid_device_lease
         || request.precision != "double"
         || request.mode != "strict"
-        || runtime.resolved_device != "cpu"
-        || runtime.gpu_uuid.is_some()
     {
-        bail!("accepted FEM modal execution requires strict FP64 FEM and an explicit CPU lease");
+        bail!("accepted FEM modal execution requires strict FP64 FEM and a matching CPU or GPU lease");
     }
     identity.validate()?;
     let preparation = accepted.read_task_preparation_receipt(store, step.claim.task_id.as_str())?;
@@ -101,7 +104,7 @@ pub(crate) fn prepare(
     let sample_count = eigen
         .k_sampling
         .as_ref()
-        .map_or(0, KSamplingIR::sample_count_hint);
+        .map_or(1, KSamplingIR::sample_count_hint);
     let sample_bytes = sample_count
         .checked_mul(
             std::mem::size_of::<fullmag_runner::eigen::KSampleDescriptor>()
@@ -145,8 +148,8 @@ pub(crate) fn prepare(
     }
     let resolved = fullmag_runner::resolve_planned_runtime_engine(&problem, &plan)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    if resolved.backend_family != "fem_eigen" || resolved.accelerator != "cpu" {
-        bail!("accepted modal runtime no longer matches the planned CPU backend");
+    if resolved.backend_family != "fem_eigen" || resolved.accelerator != runtime.resolved_device {
+        bail!("accepted modal runtime no longer matches the planned FEM modal backend");
     }
     let mesh = StageFemMeshAsset::build_from_backend_plan(&plan.backend_plan)
         .context("accepted modal plan is missing the exact stage mesh identity")?;
@@ -274,43 +277,60 @@ fn validate_output(
     {
         bail!("modal result belongs to another session or worker attempt");
     }
-    let path: Value = serde_json::from_slice(
-        bundle
-            .payloads
-            .get("eigen/path.json")
-            .context("missing modal k path")?,
-    )?;
-    let published = path["samples"]
-        .as_array()
-        .context("missing modal samples")?;
-    if published.len() != prepared.samples.len()
-        || !published
-            .iter()
-            .zip(&prepared.samples)
-            .enumerate()
-            .all(|(index, (sample, k))| {
-                sample["sample_index"].as_u64() == u64::try_from(index).ok()
-                    && sample["k_vector"].as_array().is_some_and(|vector| {
-                        vector.len() == 3
-                            && vector
-                                .iter()
-                                .zip(k)
-                                .all(|(actual, expected)| actual.as_f64() == Some(*expected))
-                    })
-                    && sample["modes"].as_array().is_some_and(|modes| {
-                        modes.iter().all(|mode| {
-                            mode["residual_relative_l2"]
-                                .as_f64()
-                                .is_some_and(|residual| residual.is_finite() && residual >= 0.0)
+    let samples_valid = if let Some(path_bytes) = bundle.payloads.get("eigen/path.json") {
+        let path: Value = serde_json::from_slice(path_bytes)?;
+        let published = path["samples"]
+            .as_array()
+            .context("missing modal samples")?;
+        published.len() == prepared.samples.len()
+            && published
+                .iter()
+                .zip(&prepared.samples)
+                .enumerate()
+                .all(|(index, (sample, k))| {
+                    sample["sample_index"].as_u64() == u64::try_from(index).ok()
+                        && sample["k_vector"].as_array().is_some_and(|vector| {
+                            vector.len() == 3
+                                && vector
+                                    .iter()
+                                    .zip(k)
+                                    .all(|(actual, expected)| actual.as_f64() == Some(*expected))
                         })
-                    })
+                        && sample["modes"].as_array().is_some_and(|modes| {
+                            modes.iter().all(|mode| {
+                                mode["residual_relative_l2"]
+                                    .as_f64()
+                                    .is_some_and(|residual| residual.is_finite() && residual >= 0.0)
+                            })
+                        })
+                })
+    } else if let Some(spectrum_bytes) = bundle.payloads.get("eigen/spectrum.v2.json") {
+        let spectrum: Value = serde_json::from_slice(spectrum_bytes)?;
+        let published = spectrum["samples"]
+            .as_array()
+            .context("missing modal spectrum samples")?;
+        prepared.samples.len() == 1
+            && published.len() == 1
+            && published[0]["modes"].as_array().is_some_and(|modes| {
+                modes.iter().all(|mode| {
+                    mode["residual_relative_l2"]
+                        .as_f64()
+                        .is_none_or(|residual| residual.is_finite() && residual >= 0.0)
+                })
             })
-        || !bundle.payloads.contains_key("eigen/dispersion.csv")
+    } else {
+        false
+    };
+    let has_path_dispersion = bundle.payloads.contains_key("eigen/path.json")
+        && bundle.payloads.contains_key("eigen/dispersion.csv");
+    let has_single_k_spectrum = bundle.payloads.contains_key("eigen/spectrum.v2.json");
+    if !samples_valid
+        || (!has_path_dispersion && !has_single_k_spectrum)
         || !bundle
             .payloads
             .contains_key("eigen/diagnostics/solver.v1.json")
     {
-        bail!("modal result does not contain the accepted signed k path, modal residuals, and dispersion");
+        bail!("modal result does not contain the accepted modal spectrum/k-path, residuals, and dispersion");
     }
     Ok(bundle)
 }

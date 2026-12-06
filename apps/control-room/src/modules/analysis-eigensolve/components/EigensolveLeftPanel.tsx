@@ -25,6 +25,7 @@ import {
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "../eigensolveStore";
+import { useEigensolveSessionSync } from "../useEigensolveSessionSync";
 
 const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: EigenModeSortKey }[] = [
   { label: "f", accessibleLabel: "Sort by frequency f", value: "frequency" },
@@ -34,6 +35,7 @@ const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: Ei
 ];
 
 export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  useEigensolveSessionSync();
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
   const analysisContext = useAnalysisContextStore();
@@ -152,8 +154,21 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
                 }}
                 style={{ justifyContent: "space-between", width: "100%", fontSize: "var(--fm-font-size-xs)" }}
               >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {mode.label}
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    minWidth: 0,
+                    overflow: "hidden",
+                  }}
+                >
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {mode.label}
+                  </span>
+                  {mode.hasSpatialVector ? (
+                    <Badge variant="accent">3D</Badge>
+                  ) : null}
                 </span>
                 <span>{formatEigenNumber(mode.frequencyGHz, 2, "GHz")}</span>
               </Button>

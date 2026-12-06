@@ -340,12 +340,18 @@ def exported_config(script: Path, options: dict, pins: dict, captured_code: dict
         from fullmag.runtime.scene_document import build_scene_document_from_builder
         authoring["scene"] = build_scene_document_from_builder(export_builder_draft(loaded))
     if not scene_only or include_run_config:
+        # Read-only source capture runs inside a strict audit hook that forbids
+        # filesystem mutations, cache mkdirs, and native Gmsh meshing. For FEM
+        # studies, omit geometry-asset realization here; native FEM meshing is
+        # performed outside the read-only capture sandbox after profile binding.
+        effective_backend = backend or loaded.problem.runtime.backend_target
+        include_geometry = effective_backend != BackendTarget.FEM
         ir = loaded.to_ir(requested_backend=backend, execution_mode=mode, execution_precision=precision,
-                          asset_cache=loaded.problem.geometry_asset_cache, include_geometry_assets=True,
+                          asset_cache=loaded.problem.geometry_asset_cache, include_geometry_assets=include_geometry,
                           _copy_cached_geometry_assets=False)
         config = export_run_config(loaded, ir, options=RunConfigExportOptions(
             requested_backend=backend, execution_mode=mode, execution_precision=precision,
-            include_geometry_assets=True, source_root=loaded.source_path.parent, source_stem=loaded.source_path.stem))
+            include_geometry_assets=include_geometry, source_root=loaded.source_path.parent, source_stem=loaded.source_path.stem))
         authoring["config"] = config
     # A known refusal never needs further work to decide acceptance. Successful
     # exports still undergo both complete independent post-export checks below.
