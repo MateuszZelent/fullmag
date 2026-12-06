@@ -4956,19 +4956,21 @@ void modal_shared_domain_floquet_mixed_dense_real_split_contract(
     check_mixed_dense_lane_provenance(
         "mixed shared-domain Floquet result",
         mixed_result);
-    const char *partial_window = mixed_result.diagnostics_json != nullptr
-        ? std::strstr(mixed_result.diagnostics_json, "\"status\":\"partial\"")
-        : nullptr;
-    const double partial_candidate_count = partial_window != nullptr
-        ? extract_json_number(
-              partial_window,
-              "\"certified_partial_candidate_count\":",
-              "modal_shared_domain_floquet_mixed_dense_real_split_contract_partial")
-        : 0.0;
-    check(partial_window != nullptr &&
-              std::isfinite(partial_candidate_count) &&
-              partial_candidate_count > 0.0,
-          "mixed shared-domain Floquet regression transports a nonempty partial candidate");
+    // This physical fixture must return a certified mode, whether the dense
+    // refill finishes or returns a valid best-effort partial. The explicitly
+    // dimension-limited generic fixture below checks partial-pool transport.
+    const double mixed_mode_count = extract_json_number(
+        mixed_result.result_json,
+        "\"accepted_mode_count\":",
+        "modal_shared_domain_floquet_mixed_dense_real_split_contract");
+    const double mixed_reported_count = extract_json_number(
+        mixed_result.diagnostics_json,
+        "\"returned_modes\":",
+        "modal_shared_domain_floquet_mixed_dense_real_split_contract");
+    check(std::isfinite(mixed_mode_count) && mixed_mode_count > 0.0 &&
+              mixed_mode_count == mixed_reported_count &&
+              mixed_mode_count <= static_cast<double>(mixed_request.requested_mode_count),
+          "mixed shared-domain Floquet result transports its nonempty certified mode pool");
     check(contains(
               mixed_result.diagnostics_json,
               "\"deduplication_inner_product\":\"mfem_tangent_mass\"") &&
@@ -6997,6 +6999,16 @@ void generic_dense_window_refills_after_search_filtering()
               contains(result.diagnostics_json,
                        "\"window_completeness\":{\"policy\":\"best_effort\",\"status\":\"partial_convergence\""),
           "best-effort dimension-limited window reports partial, incomplete coverage");
+    const char *partial_subwindow =
+        std::strstr(result.diagnostics_json, "\"status\":\"partial\"");
+    const double partial_candidate_count = partial_subwindow != nullptr
+        ? extract_json_number(
+              partial_subwindow,
+              "\"certified_partial_candidate_count\":",
+              "generic_dense_window_refills_after_search_filtering")
+        : 0.0;
+    check(std::isfinite(partial_candidate_count) && partial_candidate_count > 0.0,
+          "dimension-limited dense window transports a nonempty certified partial pool");
     const int refill_attempts = static_cast<int>(extract_json_number(
         result.diagnostics_json,
         "\"attempt_count\":",
