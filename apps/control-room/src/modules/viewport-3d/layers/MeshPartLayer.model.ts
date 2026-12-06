@@ -693,11 +693,89 @@ function canonicalTriangleKey(a: number, b: number, c: number): string {
   return `${lo}:${mid}:${hi}`;
 }
 
+function resolveFemInterfaceSpatialInvQuantStep(
+  positions: Float32Array | Float64Array | null | undefined,
+): number | null {
+  if (!positions || positions.length < 3) return null;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i + 2 < positions.length; i += 3) {
+    const x = positions[i]!;
+    const y = positions[i + 1]!;
+    const z = positions[i + 2]!;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  if (!Number.isFinite(minX)) return null;
+  const span = Math.max(maxX - minX, maxY - minY, maxZ - minZ);
+  const quantStep = Math.max(span * 1e-5, 1e-14);
+  return 1 / quantStep;
+}
+
+function canonicalSpatialTriangleKey(
+  a: number,
+  b: number,
+  c: number,
+  positions: Float32Array | Float64Array,
+  invQuantStep: number,
+): string | null {
+  const ia = a * 3;
+  const ib = b * 3;
+  const ic = c * 3;
+  if (
+    ia + 2 >= positions.length ||
+    ib + 2 >= positions.length ||
+    ic + 2 >= positions.length
+  ) {
+    return null;
+  }
+  const va = `${Math.round(positions[ia]! * invQuantStep)},${Math.round(positions[ia + 1]! * invQuantStep)},${Math.round(positions[ia + 2]! * invQuantStep)}`;
+  const vb = `${Math.round(positions[ib]! * invQuantStep)},${Math.round(positions[ib + 1]! * invQuantStep)},${Math.round(positions[ib + 2]! * invQuantStep)}`;
+  const vc = `${Math.round(positions[ic]! * invQuantStep)},${Math.round(positions[ic + 1]! * invQuantStep)},${Math.round(positions[ic + 2]! * invQuantStep)}`;
+  if (va === vb || vb === vc || vc === va) return null;
+  let lo = va;
+  let mid = vb;
+  let hi = vc;
+  if (lo > mid) {
+    const tmp = lo;
+    lo = mid;
+    mid = tmp;
+  }
+  if (mid > hi) {
+    const tmp = mid;
+    mid = hi;
+    hi = tmp;
+  }
+  if (lo > mid) {
+    const tmp = lo;
+    lo = mid;
+    mid = tmp;
+  }
+  return `p:${lo}|${mid}|${hi}`;
+}
+
 export interface SharedFemInterfaceFaceKeys {
-  /** Coplanar interface triangles shared by 2+ visible opaque magnetic parts (strictly internal when uncut). */
+  /** Coplanar interface triangles shared by 2+ visible opaque magnetic parts (strictly internal when uncut/scene-capped). */
   readonly opaqueToOpaque: ReadonlySet<string>;
   /** All triangles rendered by at least one visible opaque magnetic part (for suppressing transparent coplanar overlaps). */
   readonly opaqueSurfaceFaces: ReadonlySet<string>;
+  /**
+   * Per-part subset of `opaqueToOpaque` that excludes the primary owner of each
+   * shared face, so exposed/peeled bilayers render each interface triangle once
+   * without Z-fighting.
+   */
+  readonly secondaryOpaqueByPart: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Scale-adaptive inverse quantization step used for spatial triangle keys (broken-H1 / non-conformal interfaces). */
+  readonly spatialInvQuantStep: number | null;
 }
 
 export function buildSharedFemInterfaceFaceKeys(
@@ -706,14 +784,38 @@ export function buildSharedFemInterfaceFaceKeys(
     readonly partId: string;
     readonly surfaceIndices: Uint32Array | null;
   }[],
+  positions?: Float32Array | Float64Array | null,
 ): SharedFemInterfaceFaceKeys {
   const opaqueToOpaque = new Set<string>();
   const opaqueSurfaceFaces = new Set<string>();
+  const secondaryOpaqueByPart = new Map<string, Set<string>>();
+  const spatialInvQuantStep = resolveFemInterfaceSpatialInvQuantStep(positions);
   if (parts.length < 2) {
-    return { opaqueSurfaceFaces, opaqueToOpaque };
+    return {
+      opaqueSurfaceFaces,
+      opaqueToOpaque,
+      secondaryOpaqueByPart,
+      spatialInvQuantStep,
+    };
   }
 
   const firstOpaqueOwner = new Map<string, string>();
+  const recordOpaqueKey = (key: string, partId: string) => {
+    opaqueSurfaceFaces.add(key);
+    const owner = firstOpaqueOwner.get(key);
+    if (owner === undefined) {
+      firstOpaqueOwner.set(key, partId);
+    } else if (owner !== partId) {
+      opaqueToOpaque.add(key);
+      let partSuppressed = secondaryOpaqueByPart.get(partId);
+      if (!partSuppressed) {
+        partSuppressed = new Set<string>();
+        secondaryOpaqueByPart.set(partId, partSuppressed);
+      }
+      partSuppressed.add(key);
+    }
+  };
+
   for (const part of parts) {
     if (!part.opaque || !part.surfaceIndices?.length) continue;
     const indices = part.surfaceIndices;
@@ -722,40 +824,63 @@ export function buildSharedFemInterfaceFaceKeys(
       const b = indices[i + 1] ?? 0;
       const c = indices[i + 2] ?? 0;
       if (a === b || b === c || c === a) continue;
-      const key = canonicalTriangleKey(a, b, c);
-      opaqueSurfaceFaces.add(key);
-      const owner = firstOpaqueOwner.get(key);
-      if (owner === undefined) {
-        firstOpaqueOwner.set(key, part.partId);
-      } else if (owner !== part.partId) {
-        opaqueToOpaque.add(key);
+      recordOpaqueKey(canonicalTriangleKey(a, b, c), part.partId);
+      if (positions && spatialInvQuantStep !== null) {
+        const spatialKey = canonicalSpatialTriangleKey(
+          a,
+          b,
+          c,
+          positions,
+          spatialInvQuantStep,
+        );
+        if (spatialKey) {
+          recordOpaqueKey(spatialKey, part.partId);
+        }
       }
     }
   }
 
-  return { opaqueSurfaceFaces, opaqueToOpaque };
+  return {
+    opaqueSurfaceFaces,
+    opaqueToOpaque,
+    secondaryOpaqueByPart,
+    spatialInvQuantStep,
+  };
 }
 
 /**
  * Replaces triangles matching `suppressedFaceKeys` with degenerate `(a, a, a)`
  * triangles so GPU rasterization discards coplanar bilayer interface overlaps
- * while preserving exact triangle count, `faceIndex` picking alignment, and
- * expanded vertex buffer sizes.
+ * (both conformal shared-node and non-conformal / broken-H1 duplicated-node
+ * interfaces) while preserving exact triangle count, `faceIndex` picking
+ * alignment, and expanded vertex buffer sizes.
  */
 export function suppressSharedFemInterfaceTriangles(
   surfaceIndices: Uint32Array,
   suppressedFaceKeys: ReadonlySet<string> | null | undefined,
+  positions?: Float32Array | Float64Array | null,
+  spatialInvQuantStep?: number | null,
 ): Uint32Array {
   if (!suppressedFaceKeys?.size || surfaceIndices.length < 3) {
     return surfaceIndices;
   }
+  const invQuant =
+    spatialInvQuantStep ??
+    (positions ? resolveFemInterfaceSpatialInvQuantStep(positions) : null);
   let copy: Uint32Array | null = null;
   for (let i = 0; i + 2 < surfaceIndices.length; i += 3) {
     const a = surfaceIndices[i] ?? 0;
     const b = surfaceIndices[i + 1] ?? 0;
     const c = surfaceIndices[i + 2] ?? 0;
     if (a === b || b === c || c === a) continue;
-    if (!suppressedFaceKeys.has(canonicalTriangleKey(a, b, c))) continue;
+    let matched = suppressedFaceKeys.has(canonicalTriangleKey(a, b, c));
+    if (!matched && positions && invQuant !== null) {
+      const spatialKey = canonicalSpatialTriangleKey(a, b, c, positions, invQuant);
+      if (spatialKey) {
+        matched = suppressedFaceKeys.has(spatialKey);
+      }
+    }
+    if (!matched) continue;
     if (!copy) {
       copy = Uint32Array.from(surfaceIndices);
     }

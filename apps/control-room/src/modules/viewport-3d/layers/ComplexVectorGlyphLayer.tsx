@@ -38,12 +38,15 @@ export function ComplexVectorGlyphLayer({
   glyphs,
   opacity = 1,
   palette,
+  peelAlphaActive = false,
+  peelApply = true,
   phase,
   phasorConvention,
   renderOnTop = false,
   sessionIdentity,
   style,
   tracker,
+  trimApply = true,
   wavevectorKf,
 }: {
   adoptionRegistry?: Viewport3DRenderAdoptionRegistry;
@@ -58,12 +61,15 @@ export function ComplexVectorGlyphLayer({
   glyphs: Viewport3DComplexVectorGlyphs;
   opacity?: number;
   palette?: string | null;
+  peelAlphaActive?: boolean;
+  peelApply?: boolean;
   phase: LivePhaseUniform | number;
   phasorConvention?: string | null;
   renderOnTop?: boolean;
   sessionIdentity?: SessionResourceIdentity | null;
   style?: VectorFieldLayerVectorStyle;
   tracker: Viewport3DResourceTracker;
+  trimApply?: boolean;
   wavevectorKf?: readonly [number, number, number] | null;
 }) {
   const invalidate = useBatchedInvalidate();
@@ -123,9 +129,12 @@ export function ComplexVectorGlyphLayer({
       monoColor,
       opacity: materialOpacity,
       palette,
+      peelAlphaActive,
+      peelApply,
       phase,
       phasorConvention,
       shaftRadiusRatio,
+      trimApply,
       wavevectorKf,
     });
     invalidate("vector-glyphs");
@@ -142,9 +151,12 @@ export function ComplexVectorGlyphLayer({
     materialOpacity,
     monoColor,
     palette,
+    peelAlphaActive,
+    peelApply,
     phase,
     phasorConvention,
     shaftRadiusRatio,
+    trimApply,
     wavevectorKf,
   ]);
 
@@ -202,10 +214,13 @@ export function ComplexGlyphPassLayer({
   fieldBufferId?: string | null;
   opacity?: number;
   pass: Viewport3DComplexGlyphPass;
+  peelAlphaActive?: boolean;
+  peelApply?: boolean;
   renderOnTop?: boolean;
   sessionIdentity?: SessionResourceIdentity | null;
   style?: VectorFieldLayerVectorStyle;
   tracker: Viewport3DResourceTracker;
+  trimApply?: boolean;
 }) {
   return (
     <ComplexVectorGlyphLayer
