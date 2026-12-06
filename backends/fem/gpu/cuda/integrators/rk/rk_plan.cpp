@@ -268,6 +268,13 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
         reason = "GPU RK device-resident path requires deterministic thermal seed for device thermal field";
         return plan;
     }
+    if (ctx.thermal_brown.temperature > 0.0 &&
+        ctx.material_fields.runtime.has_value() &&
+        (!ctx.gpu_state.device.mesh_metrics.ms_weighted_node_volumes_uploaded ||
+         ctx.gpu_state.device.mesh_metrics.ms_weighted_node_volumes == nullptr)) {
+        reason = "GPU RK device-resident path requires uploaded variational Ms-weighted nodal moments";
+        return plan;
+    }
     if (ctx.stt.zhang_li_enabled &&
         (!ctx.gpu_state.device.mesh_geometry.uploaded ||
             ctx.gpu_state.device.mesh_geometry.element_count != ctx.mesh.n_elements)) {

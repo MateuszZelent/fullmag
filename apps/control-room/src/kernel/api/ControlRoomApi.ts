@@ -14,6 +14,7 @@ import { WORKSPACE_ITEM_PLAYBACK_PATH, WORKSPACE_ITEM_PLAYBACK_FRAME_PATH, WORKS
 import type { SavedPlaybackResource } from "./savedResultsPlayback";
 import { artifactFieldResponseIdentityError } from "./artifactFieldResponseIdentity";
 import { objectMeshPolicyWireRequest } from "./objectMeshPolicyWire";
+import { safeRandomUuid } from "../../shared/utils/safeRandomUuid";
 import { API_INSTANCE_HEADER, isApiInstanceId, resolveApiInstancePin } from "./apiInstancePin";
 import {
   canonicalizeApiDiagnosticPath,
@@ -1202,11 +1203,25 @@ function workspaceQueryParams(query: WorkspaceItemsQuery): Record<string, unknow
 }
 
 const FULLMAG_SESSION_SCOPE_HEADER = "x-fullmag-session-scope";
+const INTERNAL_TIMEOUT_HEADER = "x-fullmag-client-timeout-ms";
+const INTERNAL_PRIORITY_HEADER = "x-fullmag-client-priority";
 
 function sessionScopeHeaders(options: RequestOptions): Record<string, string> {
-  return options.sessionScopeKey
-    ? { [FULLMAG_SESSION_SCOPE_HEADER]: options.sessionScopeKey }
-    : {};
+  const headers: Record<string, string> = {};
+  if (options.sessionScopeKey) {
+    headers[FULLMAG_SESSION_SCOPE_HEADER] = options.sessionScopeKey;
+  }
+  if (
+    typeof options.timeoutMs === "number" &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs >= 0
+  ) {
+    headers[INTERNAL_TIMEOUT_HEADER] = String(Math.trunc(options.timeoutMs));
+  }
+  if (options.priority) {
+    headers[INTERNAL_PRIORITY_HEADER] = options.priority;
+  }
+  return headers;
 }
 
 interface ComputeNodePolicyWriteOptions extends RequestOptions {
@@ -1276,6 +1291,7 @@ export interface ControlRoomApiOptions {
   expectedApiInstance?: string | null;
   baseUrl?: string;
   binaryDecodeScheduler?: BinaryDecodeScheduler;
+  defaultTimeoutMs?: number;
   diagnostics?: RequestDiagnosticsController;
   fetchImpl?: FetchLike;
   getDiagnosticSessionScope?: () => string | null;
@@ -1594,6 +1610,7 @@ export class ControlRoomApi {
   private apiInstanceMismatch = false;
   private readonly baseUrl: string;
   private readonly binaryDecodeScheduler: BinaryDecodeScheduler;
+  private readonly defaultTimeoutMs: number | undefined;
   private readonly requestDiagnostics: RequestDiagnosticsController | null;
   private readonly fetchImpl: FetchLike;
   private readonly hasCustomFetchImpl: boolean;
@@ -1992,13 +2009,16 @@ export class ControlRoomApi {
     submit: (command: StructuredCommandRequest, options?: RequestOptions) => {
       const compute = command.kind === "solve" || command.kind === "run" || command.kind === "relax";
       const key = compute ? command.client_intent_id : undefined;
-      return this.postJson<CommandResponse, StructuredCommandRequest>(
-        SIMULATION_COMMANDS_PATH,
-        command,
-        options,
-        undefined,
-        key ? { "Idempotency-Key": key } : undefined,
-      );
+      const submit = () =>
+        this.postJson<CommandResponse, StructuredCommandRequest>(
+          SIMULATION_COMMANDS_PATH,
+          command,
+          options,
+          undefined,
+          key ? { "Idempotency-Key": key } : undefined,
+        );
+      if (!key) return submit();
+      return this.retryHeldStudyRetirement(submit, options);
     },
   };
 
@@ -3443,16 +3463,10 @@ export class ControlRoomApi {
       const submit = () => this.postJson<AuthoringTransactionResponse, AuthoringTransactionRequest>(
         MODEL_TRANSACTIONS_PATH, request, options,
       );
-      try {
-        return await submit();
-      } catch (error) {
-        // This specific response is returned before scene publication. Keep the
-        // same request scope and scene CAS while the durable retirement settles.
-        if (!pinned || !isHeldStudyRetirementPending(error)) throw error;
-        options?.signal?.throwIfAborted();
-        await delayRetry(this.retryDelayMs, options?.signal);
-        return submit();
-      }
+      if (!pinned) return submit();
+      // This specific response is returned before scene publication. Keep the
+      // same request scope and scene CAS while the durable retirement settles.
+      return this.retryHeldStudyRetirement(submit, options);
     },
     applyMagnetization: async (
       target: MagnetizationApplyTarget,
@@ -3472,21 +3486,17 @@ export class ControlRoomApi {
       const submit = () => this.postJson<AuthoringTransactionResponse, AuthoringTransactionRequest>(
         MODEL_TRANSACTIONS_PATH, transaction, options, undefined, { "Idempotency-Key": operationId },
       );
-      let response: AuthoringTransactionResponse;
-      try {
-        response = await submit();
-      } catch (error) {
-        if (!(error instanceof ControlRoomApiError) ||
-          (error.code !== API_UNAVAILABLE_CODE &&
-            !isHeldStudyRetirementPending(error))) {
-          throw error;
-        }
-        // The scheduler may still be recording retirement of the held run.
-        // Replay the pinned transaction so the same cancellation and Apply are observed.
-        options.signal?.throwIfAborted();
-        await delayRetry(this.retryDelayMs, options.signal);
-        response = await submit();
-      }
+      let unavailableRetries = 0;
+      const response = await this.retryHeldStudyRetirement(submit, options, {
+        shouldRetry: (error) => {
+          if (isHeldStudyRetirementPending(error)) return true;
+          if (error instanceof ControlRoomApiError && error.code === API_UNAVAILABLE_CODE && unavailableRetries < 1) {
+            unavailableRetries += 1;
+            return true;
+          }
+          return false;
+        },
+      });
       const receipt = response.magnetization_apply;
       const regionId = pinnedTarget.kind === "region" ? pinnedTarget.region_id : null;
       if (!receipt || receipt.operation_id !== operationId ||
@@ -4857,6 +4867,7 @@ export class ControlRoomApi {
     baseUrl,
     expectedApiInstance = resolveApiInstancePin(),
     binaryDecodeScheduler = createBinaryDecodeScheduler(),
+    defaultTimeoutMs,
     diagnostics,
     fetchImpl,
     getDiagnosticSessionScope = () => null,
@@ -4886,6 +4897,7 @@ export class ControlRoomApi {
     }
     this.expectedApiInstance = expectedApiInstance;
     this.binaryDecodeScheduler = binaryDecodeScheduler;
+    this.defaultTimeoutMs = defaultTimeoutMs;
     this.requestDiagnostics = diagnostics ?? null;
     this.hasCustomFetchImpl = fetchImpl !== undefined;
     this.fetchImpl = fetchImpl ?? resolveDefaultFetch();
@@ -6125,6 +6137,32 @@ export class ControlRoomApi {
     );
   }
 
+  private async retryHeldStudyRetirement<T>(
+    submit: () => Promise<T>,
+    options?: RequestOptions,
+    config?: {
+      readonly maxRetries?: number;
+      readonly shouldRetry?: (error: unknown) => boolean;
+    },
+  ): Promise<T> {
+    const maxRetries = config?.maxRetries ?? HELD_STUDY_RETIREMENT_MAX_RETRIES;
+    const shouldRetry = config?.shouldRetry ?? isHeldStudyRetirementPending;
+    let attempt = 0;
+    while (true) {
+      try {
+        return await submit();
+      } catch (error) {
+        if (attempt >= maxRetries || !shouldRetry(error)) {
+          throw error;
+        }
+        attempt += 1;
+        options?.signal?.throwIfAborted();
+        const baseDelay = this.retryDelayMs > 0 ? Math.max(this.retryDelayMs, 200) : 0;
+        await delayRetry(computeRetryDelayMs(baseDelay, attempt, null), options?.signal);
+      }
+    }
+  }
+
   private async executeFetchRequest(
     url: string,
     method: string,
@@ -6140,6 +6178,10 @@ export class ControlRoomApi {
       headers.delete(SCRIPT_AUTHORING_PIN_HEADER);
       headers.delete(OPERATOR_TOKEN_HEADER);
     }
+    const rawTimeoutHeader = headers.get(INTERNAL_TIMEOUT_HEADER);
+    headers.delete(INTERNAL_TIMEOUT_HEADER);
+    const rawPriorityHeader = headers.get(INTERNAL_PRIORITY_HEADER);
+    headers.delete(INTERNAL_PRIORITY_HEADER);
     if (this.expectedApiInstance) {
       headers.set(API_INSTANCE_HEADER, this.expectedApiInstance);
     }
@@ -6163,11 +6205,20 @@ export class ControlRoomApi {
 
     const started = Date.now();
     const path = pathFromUrl(url);
+    const explicitTimeoutMs = parseInternalTimeoutHeader(rawTimeoutHeader);
+    const timeoutMs = resolveRequestTimeoutMs(
+      method,
+      path,
+      explicitTimeoutMs ?? this.defaultTimeoutMs,
+    );
+    const fetchPriority = parseInternalPriorityHeader(rawPriorityHeader);
     const maxAttempts = method === "GET" ? this.maxGetRetries + 1 : 1;
     let lastError: unknown = null;
     let localAbortDetail: string | null = null;
+    let lastAttemptTimedOut = false;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const attemptSignal = composeAttemptSignal(init.signal, timeoutMs);
       try {
         const requestedSessionScopeKey = headers.get(FULLMAG_SESSION_SCOPE_HEADER);
         if (
@@ -6199,13 +6250,17 @@ export class ControlRoomApi {
 
         const fetchImpl = this.fetchImpl;
         const credentials = init.credentials ?? this.credentialsMode;
-        const response = await fetchImpl(url, {
+        const fetchInit: RequestInit & { priority?: "high" | "low" | "auto" } = {
           ...init,
           ...(credentials ? { credentials } : {}),
           cache: init.cache ?? "no-store",
           headers,
           method,
-        });
+          signal: attemptSignal.signal,
+          ...(fetchPriority ? { priority: fetchPriority } : {}),
+        };
+        const response = await fetchImpl(url, fetchInit);
+        attemptSignal.cleanup();
 
         const transportUnavailable = isTransportUnavailableResponse(
           response,
@@ -6259,7 +6314,12 @@ export class ControlRoomApi {
         });
 
         if (attempt < maxAttempts && retryableGetStatus(method, response.status)) {
-          await delayRetry(this.retryDelayMs, init.signal);
+          const delay = computeRetryDelayMs(
+            this.retryDelayMs,
+            attempt,
+            response.headers.get("retry-after"),
+          );
+          await delayRetry(delay, init.signal);
           continue;
         }
 
@@ -6278,13 +6338,19 @@ export class ControlRoomApi {
 
         return response;
       } catch (error) {
+        attemptSignal.cleanup();
         if (error instanceof ControlRoomApiError) {
           throw error;
         }
 
+        const timedOut =
+          !init.signal?.aborted &&
+          (attemptSignal.didTimeout() || isTimeoutError(error));
         lastError = error;
-        if (attempt < maxAttempts && !isAbortError(error)) {
-          await delayRetry(this.retryDelayMs, init.signal);
+        lastAttemptTimedOut = timedOut;
+        if (attempt < maxAttempts && (timedOut || !isAbortError(error))) {
+          const delay = computeRetryDelayMs(this.retryDelayMs, attempt, null);
+          await delayRetry(delay, init.signal);
           continue;
         }
         break;
@@ -6295,12 +6361,14 @@ export class ControlRoomApi {
       byteLength: null,
       channel: "http",
       contentType: null,
-      detail: localAbortDetail,
+      detail:
+        localAbortDetail ??
+        (lastAttemptTimedOut && timeoutMs !== null ? `timed out after ${timeoutMs} ms` : null),
       direction: "rx",
       durationMs: Date.now() - started,
       etag: null,
       method,
-      outcome: isAbortError(lastError) ? "aborted" : "network-error",
+      outcome: !lastAttemptTimedOut && isAbortError(lastError) ? "aborted" : "network-error",
       path,
       requestId,
       resourceKey: path,
@@ -6308,8 +6376,16 @@ export class ControlRoomApi {
       status: null,
     });
 
-    if (isAbortError(lastError)) {
+    if (!lastAttemptTimedOut && isAbortError(lastError)) {
       throw lastError;
+    }
+    if (lastAttemptTimedOut) {
+      throw new ControlRoomApiError(
+        API_TIMEOUT_MESSAGE,
+        408,
+        requestId,
+        REQUEST_TIMEOUT_CODE,
+      );
     }
     throw new ControlRoomApiError(
       API_UNAVAILABLE_MESSAGE,
@@ -6321,8 +6397,16 @@ export class ControlRoomApi {
 }
 
 const API_UNAVAILABLE_CODE = "API_UNAVAILABLE";
+const REQUEST_TIMEOUT_CODE = "REQUEST_TIMEOUT";
 export const PERFORMANCE_OBSERVATION_BUSY_CODE = "performance_observation_busy";
 const API_UNAVAILABLE_MESSAGE = "Fullmag API unavailable";
+const API_TIMEOUT_MESSAGE = "Fullmag API request timed out";
+const HELD_STUDY_RETIREMENT_MAX_RETRIES = 3;
+const FAST_POLL_TIMEOUT_MS = 15_000;
+const STANDARD_REQUEST_TIMEOUT_MS = 30_000;
+const LONG_OPERATION_TIMEOUT_MS = 180_000;
+const MAX_RETRY_BACKOFF_MS = 5_000;
+const MAX_RETRY_AFTER_MS = 15_000;
 
 function isTransportUnavailableResponse(
   response: Response,
@@ -6343,6 +6427,158 @@ function isAbortError(error: unknown): boolean {
     (error instanceof DOMException && error.name === "AbortError") ||
     (error instanceof Error && error.name === "AbortError")
   );
+}
+
+function isTimeoutError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "TimeoutError") ||
+    (error instanceof Error && error.name === "TimeoutError")
+  );
+}
+
+function parseInternalTimeoutHeader(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function parseInternalPriorityHeader(
+  raw: string | null,
+): "high" | "low" | "auto" | undefined {
+  if (raw === "high" || raw === "low" || raw === "auto") return raw;
+  return undefined;
+}
+
+function resolveRequestTimeoutMs(
+  method: string,
+  path: string,
+  overrideMs: number | undefined,
+): number | null {
+  if (overrideMs === 0) return null;
+  if (typeof overrideMs === "number" && overrideMs > 0) return overrideMs;
+  const pathname = path.split("?", 1)[0];
+  if (
+    pathname === PLATFORM_HEALTH_PATH ||
+    pathname === PLATFORM_RUNTIME_SERVICE_PATH ||
+    pathname === PLATFORM_GPUS_PATH ||
+    pathname === PLATFORM_COMPUTE_NODES_PATH ||
+    pathname === SESSION_STATUS_PATH ||
+    pathname === DIAGNOSTICS_SESSION_ERRORS_PATH
+  ) {
+    return FAST_POLL_TIMEOUT_MS;
+  }
+  if (
+    pathname.includes("/analysis/") ||
+    pathname.includes("/meshing/") ||
+    pathname.includes("/simulation/commands") ||
+    pathname.includes("/simulation/preparation") ||
+    pathname.includes("/data/fields") ||
+    pathname.includes("/playback") ||
+    pathname.includes("/export") ||
+    method === "PUT"
+  ) {
+    return LONG_OPERATION_TIMEOUT_MS;
+  }
+  return STANDARD_REQUEST_TIMEOUT_MS;
+}
+
+function composeAttemptSignal(
+  userSignal: AbortSignal | null | undefined,
+  timeoutMs: number | null,
+): {
+  readonly signal: AbortSignal | undefined;
+  readonly didTimeout: () => boolean;
+  readonly cleanup: () => void;
+} {
+  if (timeoutMs === null || timeoutMs <= 0) {
+    return {
+      signal: userSignal ?? undefined,
+      didTimeout: () => false,
+      cleanup: () => {},
+    };
+  }
+
+  const abortSignalCtor = globalThis.AbortSignal as
+    | (typeof AbortSignal & {
+        timeout?: (ms: number) => AbortSignal;
+        any?: (signals: AbortSignal[]) => AbortSignal;
+      })
+    | undefined;
+
+  if (typeof abortSignalCtor?.timeout === "function") {
+    const timeoutSignal = abortSignalCtor.timeout(timeoutMs);
+    if (!userSignal) {
+      return {
+        signal: timeoutSignal,
+        didTimeout: () => timeoutSignal.aborted,
+        cleanup: () => {},
+      };
+    }
+    if (typeof abortSignalCtor.any === "function") {
+      return {
+        signal: abortSignalCtor.any([userSignal, timeoutSignal]),
+        didTimeout: () => !userSignal.aborted && timeoutSignal.aborted,
+        cleanup: () => {},
+      };
+    }
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+  }, timeoutMs);
+  const onUserAbort = () => {
+    globalThis.clearTimeout(timer);
+    controller.abort(userSignal?.reason);
+  };
+  if (userSignal) {
+    if (userSignal.aborted) {
+      onUserAbort();
+    } else {
+      userSignal.addEventListener("abort", onUserAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      globalThis.clearTimeout(timer);
+      userSignal?.removeEventListener("abort", onUserAbort);
+    },
+  };
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isNaN(timestamp)) return null;
+  return Math.max(0, timestamp - Date.now());
+}
+
+function computeRetryDelayMs(
+  baseDelayMs: number,
+  attempt: number,
+  retryAfterHeader: string | null,
+): number {
+  if (baseDelayMs <= 0) return 0;
+  const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
+  if (retryAfterMs !== null) {
+    return Math.min(Math.max(retryAfterMs, baseDelayMs), MAX_RETRY_AFTER_MS);
+  }
+  const exponential = Math.min(
+    baseDelayMs * Math.pow(2, Math.max(0, attempt - 1)),
+    MAX_RETRY_BACKOFF_MS,
+  );
+  const jitterFactor = 0.75 + 0.5 * Math.random();
+  return Math.round(exponential * jitterFactor);
 }
 
 function retryableGetStatus(method: string, status: number): boolean {
@@ -6408,32 +6644,7 @@ function resolveDefaultFetch(): FetchLike {
 }
 
 function createRequestId(): string {
-  const cryptoApi = globalThis.crypto;
-  if (typeof cryptoApi?.randomUUID === "function") {
-    return cryptoApi.randomUUID();
-  }
-
-  const bytes = new Uint8Array(16);
-  if (typeof cryptoApi?.getRandomValues === "function") {
-    try {
-      cryptoApi.getRandomValues(bytes);
-    } catch {
-      fillRequestIdBytesWithMathRandom(bytes);
-    }
-  } else {
-    fillRequestIdBytesWithMathRandom(bytes);
-  }
-
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
-function fillRequestIdBytesWithMathRandom(bytes: Uint8Array): void {
-  for (let index = 0; index < bytes.length; index += 1) {
-    bytes[index] = Math.floor(Math.random() * 256);
-  }
+  return safeRandomUuid();
 }
 
 async function normalizeFetchInput(

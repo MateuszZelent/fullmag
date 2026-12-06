@@ -580,6 +580,7 @@ impl PersistentFemMtjSession {
             resolved_fallback: self.resolution_fallback.clone(),
             fem_crossover_decision: self.fem_crossover_decision.clone(),
             gpu_selection: self.bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            random_seed: self.backend.resolved_thermal_seed(),
             ..Default::default()
         };
         let gpu_state_info = self.backend.gpu_state_info()?;

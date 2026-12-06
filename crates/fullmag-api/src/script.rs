@@ -4580,7 +4580,12 @@ pub(crate) fn select_scene_pipeline_tasks(study: &mut StudyPlan) -> Result<(), A
             StudyStepKind::Primitive { stage_kind }
                 if stage_kind.is_pipeline_input_configuration()
         );
-        if has_pipeline && (is_group || is_input_config) {
+        // Input-configuration stages (e.g. `add_field_drive`, `set_field`,
+        // `table_autosave`, `autosave`) configure subsequent physical solver
+        // stages during sequential materialization and never require an
+        // independent worker task — regardless of whether the study came from
+        // `study_pipeline` or UI-authored `scene.study.stages`.
+        if (has_pipeline && is_group) || is_input_config {
             study.steps[idx].enabled = false;
             continue;
         }
@@ -6304,6 +6309,79 @@ study.stages.add_run(stage_id="after", until=1e-12)
         assert!(study_execution_inputs_from_stages(
             std::slice::from_ref(only_before), &scene, &study,
         ).is_err());
+    }
+
+    #[test]
+    fn ui_authored_flat_study_disables_input_configuration_stages() {
+        use fullmag_authoring::{
+            SceneStudyStageState, StudyDiscretizationReference, StudyExecutionProfileReference,
+            StudyModelReference, StudyPlanMigrationDefaults, StudyPrimitiveStageKind,
+            StudySolverConfigReference,
+        };
+
+        let mut scene = SceneDocument::default();
+        scene.study.study_pipeline = None;
+        scene.study.stages = vec![
+            serde_json::from_value::<SceneStudyStageState>(serde_json::json!({
+                "kind": "relax",
+                "entrypoint_kind": "relax",
+                "stage_id": "relax-1",
+                "label": "Relax 1",
+            }))
+            .unwrap(),
+            serde_json::from_value::<SceneStudyStageState>(serde_json::json!({
+                "kind": "add_field_drive",
+                "entrypoint_kind": "add_field_drive",
+                "stage_id": "add-field-drive-2",
+                "label": "Add Field Drive 2",
+            }))
+            .unwrap(),
+            serde_json::from_value::<SceneStudyStageState>(serde_json::json!({
+                "kind": "run",
+                "entrypoint_kind": "run",
+                "stage_id": "run-3",
+                "label": "Run 3",
+                "duration_s": 1e-9,
+            }))
+            .unwrap(),
+        ];
+
+        let defaults = StudyPlanMigrationDefaults {
+            model: StudyModelReference { model_id: "model:flat".into(), version: "1".into() },
+            solver_config: StudySolverConfigReference { preset_id: "solver:flat".into(), version: "1".into() },
+            discretization: StudyDiscretizationReference { recipe_id: "mesh:flat".into(), version: "1".into() },
+            execution_profile: StudyExecutionProfileReference { profile_id: "exec:flat".into(), version: "1".into() },
+        };
+
+        let mut study = fullmag_authoring::scene_document_to_study_plan(
+            &scene,
+            "study:ui-flat-input-config",
+            scene.revision,
+            &defaults,
+        )
+        .unwrap();
+        assert_eq!(study.source_pipeline_version, None);
+        select_scene_pipeline_tasks(&mut study).unwrap();
+
+        let enabled_ids: Vec<&str> = study
+            .steps
+            .iter()
+            .filter(|step| step.enabled)
+            .map(|step| step.step_id.as_str())
+            .collect();
+        assert_eq!(enabled_ids, vec!["relax-1", "run-3"]);
+        let drive_step = study
+            .steps
+            .iter()
+            .find(|step| step.step_id == "add-field-drive-2")
+            .unwrap();
+        assert!(!drive_step.enabled);
+        assert!(matches!(
+            drive_step.kind,
+            fullmag_authoring::StudyStepKind::Primitive {
+                stage_kind: StudyPrimitiveStageKind::AddFieldDrive
+            }
+        ));
     }
 
     #[test]

@@ -1077,17 +1077,19 @@ export function generateEigensolvePythonSnippet(
   maxBytes: number,
 ): string {
   const maxMb = Math.round(maxBytes / (1024 * 1024));
+  const pyFloat = (v: number | undefined, decimals: number, fallback: string): string =>
+    v !== undefined && Number.isFinite(v) ? v.toFixed(decimals) : fallback;
   return [
     "# Fullmag Analyze Studio — Eigenmode Diagnostics & Hermitian Overlap",
     "import numpy as np",
     "",
-    `selected_mode = "${selectedMode?.label ?? "None"}"`,
-    `frequency_GHz = ${selectedMode ? selectedMode.frequencyGHz.toFixed(4) : "0.0"}`,
-    `ellipticity_E = ${selectedMode ? selectedMode.ellipticityFactor.toFixed(4) : "1.0"}`,
-    `veff_ratio = ${selectedMode ? selectedMode.veffRatio.toFixed(4) : "1.0"}`,
-    `alpha_eff = ${selectedMode ? selectedMode.alphaEff.toFixed(6) : String(DEFAULT_PERMALLOY_PARAMS.alpha)}`,
+    `selected_mode = ${JSON.stringify(selectedMode?.label ?? "None")}`,
+    `frequency_GHz = ${pyFloat(selectedMode?.frequencyGHz, 4, "0.0")}`,
+    `ellipticity_E = ${pyFloat(selectedMode?.ellipticityFactor, 4, "1.0")}`,
+    `veff_ratio = ${pyFloat(selectedMode?.veffRatio, 4, "1.0")}`,
+    `alpha_eff = ${pyFloat(selectedMode?.alphaEff, 6, String(DEFAULT_PERMALLOY_PARAMS.alpha))}`,
     `lru_cap_modes = ${maxModes}`,
-    `lru_cap_mb = ${maxMb}`,
+    `lru_cap_mib = ${maxMb}`,
     "",
     "def hermitian_overlap(m_i, m_j, weights=None):",
     "    w = 1.0 if weights is None else weights[:, None]",

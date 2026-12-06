@@ -162,19 +162,21 @@ export function PipelineStrip({
       {steps.map((step) => {
         const active = currentIndex === step.index;
         return (
-          <Button
-            key={step.id}
-            className="fm-pipeline-step"
-            data-active={active ? "true" : "false"}
-            data-status={step.status ?? "ready"}
-            size="sm"
-            type="button"
-            variant="ghost"
-            onClick={() => onSelectStep?.(step)}
-          >
-            <span aria-hidden="true" className="fm-pipeline-step__dot" />
-            <span>{`${step.index + 1}. ${step.label}`}</span>
-          </Button>
+          <div key={step.id} className="inline-flex shrink-0" role="listitem">
+            <Button
+              aria-current={active ? "step" : undefined}
+              className="fm-pipeline-step"
+              data-active={active ? "true" : "false"}
+              data-status={step.status ?? "ready"}
+              size="sm"
+              type="button"
+              variant="ghost"
+              onClick={() => onSelectStep?.(step)}
+            >
+              <span aria-hidden="true" className="fm-pipeline-step__dot" />
+              <span>{`${step.index + 1}. ${step.label}`}</span>
+            </Button>
+          </div>
         );
       })}
     </div>
@@ -188,6 +190,8 @@ export interface SamplingPlanCardProps {
   tableColumnCount?: number;
   fieldSnapshotFrames?: number;
   fieldEveryS?: number | null;
+  nyquistPeriodS?: number | null;
+  nyquistClockLabel?: string | null;
   activeNodeCount?: number;
   sincCutoffHz?: number | null;
   onEditTableClock?: () => void;
@@ -200,6 +204,7 @@ export function computeSamplingPlanMetrics({
   tableColumnCount = 6,
   fieldSnapshotFrames,
   fieldEveryS,
+  nyquistPeriodS,
   activeNodeCount = 65536,
 }: {
   durationS: number;
@@ -207,21 +212,36 @@ export function computeSamplingPlanMetrics({
   tableColumnCount?: number;
   fieldSnapshotFrames?: number;
   fieldEveryS?: number | null;
+  nyquistPeriodS?: number | null;
   activeNodeCount?: number;
 }) {
   const validDuration = Number.isFinite(durationS) && durationS > 0 ? durationS : 0;
-  const validPeriod =
+  const validTablePeriod =
     tablePeriodS !== null && Number.isFinite(tablePeriodS) && tablePeriodS > 0
       ? tablePeriodS
       : null;
-  const nyquistHz = validPeriod ? 1 / (2 * validPeriod) : null;
+  const validFieldPeriod =
+    fieldEveryS !== undefined &&
+    fieldEveryS !== null &&
+    Number.isFinite(fieldEveryS) &&
+    fieldEveryS > 0
+      ? fieldEveryS
+      : null;
+  const effectiveNyquistPeriod =
+    nyquistPeriodS !== undefined &&
+    nyquistPeriodS !== null &&
+    Number.isFinite(nyquistPeriodS) &&
+    nyquistPeriodS > 0
+      ? nyquistPeriodS
+      : (validTablePeriod ?? validFieldPeriod);
+  const nyquistHz = effectiveNyquistPeriod ? 1 / (2 * effectiveNyquistPeriod) : null;
   const deltaFHz = validDuration > 0 ? 1 / validDuration : null;
   const tableSamples =
-    validDuration > 0 && validPeriod ? Math.floor(validDuration / validPeriod) : 0;
+    validDuration > 0 && validTablePeriod ? Math.floor(validDuration / validTablePeriod) : 0;
   const computedFieldFrames =
     fieldSnapshotFrames ??
-    (validDuration > 0 && fieldEveryS && fieldEveryS > 0
-      ? Math.floor(validDuration / fieldEveryS) + 1
+    (validDuration > 0 && validFieldPeriod
+      ? Math.floor(validDuration / validFieldPeriod) + 1
       : 0);
   const tableBytes = tableSamples * tableColumnCount * 8;
   const fieldBytes = computedFieldFrames * activeNodeCount * 3 * 4;
@@ -242,6 +262,8 @@ export function SamplingPlanCard({
   tableColumnCount = 6,
   fieldSnapshotFrames,
   fieldEveryS,
+  nyquistPeriodS,
+  nyquistClockLabel,
   activeNodeCount = 65536,
   sincCutoffHz,
   onEditTableClock,
@@ -253,6 +275,7 @@ export function SamplingPlanCard({
     tableColumnCount,
     fieldSnapshotFrames,
     fieldEveryS,
+    nyquistPeriodS,
     activeNodeCount,
   });
 
@@ -278,6 +301,7 @@ export function SamplingPlanCard({
             <dt>f_Nyq</dt>
             <dd>
               {formatFrequencyCompact(metrics.nyquistHz)}
+              {nyquistClockLabel ? ` [${nyquistClockLabel}]` : ""}
               {metrics.deltaFHz !== null
                 ? ` · Δf = ${formatFrequencyCompact(metrics.deltaFHz)}`
                 : ""}

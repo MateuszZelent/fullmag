@@ -75,6 +75,7 @@ extern "C" {
 #define FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1 (UINT64_C(1) << 6)
 #define FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1 UINT32_C(1)
+#define FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_PLAN_DESC_ABI_V2 UINT32_C(2)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_LAYERS_ABI_V1 UINT32_C(1)
@@ -588,6 +589,15 @@ typedef struct {
     uint32_t                                     reserved0;   /* must be 0 */
 } fullmag_fdm_multilayer_spatial_material_fields_desc_v1;
 
+typedef struct {
+    uint32_t abi_version;  /* FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1 */
+    uint32_t struct_size;  /* sizeof(fullmag_fdm_multilayer_thermal_desc_v1) */
+    double   temperature;  /* Temperature in K (0 = disabled) */
+    uint64_t thermal_seed; /* Resolved non-zero base seed (0 -> backend derives entropy) */
+    uint32_t flags;        /* Reserved; must be 0 */
+    uint32_t reserved0;    /* Reserved; must be 0 */
+} fullmag_fdm_multilayer_thermal_desc_v1;
+
 #if defined(__cplusplus)
 static_assert(sizeof(fullmag_fdm_spatial_material_fields_desc_v1) == 32,
               "spatial material fields v1 ABI size changed");
@@ -595,6 +605,8 @@ static_assert(sizeof(fullmag_fdm_layer_spatial_material_v1) == 88,
               "layer spatial material v1 ABI size changed");
 static_assert(sizeof(fullmag_fdm_multilayer_spatial_material_fields_desc_v1) == 24,
               "multilayer spatial material fields v1 ABI size changed");
+static_assert(sizeof(fullmag_fdm_multilayer_thermal_desc_v1) == 32,
+              "multilayer thermal v1 ABI size changed");
 #endif
 
 typedef struct {
@@ -1592,6 +1604,14 @@ int fullmag_fdm_backend_set_spatial_material_fields_v1(
 int fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_multilayer_spatial_material_fields_desc_v1 *descriptor);
+
+/**
+ * Configure Brown stochastic thermal sLLG (temperature and resolved seed) on a
+ * staged FP64 v2 multilayer handle before step 0.
+ */
+int fullmag_fdm_backend_set_multilayer_thermal_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_multilayer_thermal_desc_v1 *descriptor);
 
 /**
  * Configure MTJ multilayer interfaces (interlayer exchange, exchange bias,

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { safeRandomUuid } from "@/shared/utils/safeRandomUuid";
 
 import type {
   SceneResource,
@@ -735,7 +736,7 @@ function StructuredCurrentClosureFields({
     updateClosure({
       ...closure,
       sourceCuts: [...closure.sourceCuts, {
-        rowId: `draft:${crypto.randomUUID()}`,
+        rowId: `draft:${safeRandomUuid()}`,
         axis: "x",
         circuitId: `circuit-${ordinal}`,
         driveId: `drive-${ordinal}`,

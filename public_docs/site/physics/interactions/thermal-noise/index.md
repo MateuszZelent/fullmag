@@ -9,9 +9,9 @@ owner: fullmag-public-docs
 (public-docs-physics-interactions-thermal-noise-root)=
 # Thermal Brown noise
 
-Thermal Brown noise is a stochastic effective-field source used during LLG dynamics. It is not a
-deterministic energy term and must be qualified statistically rather than by trajectory equality
-alone.
+Thermal Brown noise is a stochastic effective-field source used during fixed-step FP64 LLG
+dynamics (`heun`). It is not a deterministic energy term and must be qualified statistically
+rather than by trajectory equality alone.
 
 (physics-thermal-noise-problem-statement)=
 ## Physical problem
@@ -30,12 +30,11 @@ Discrete Brown stochastic field contract and Boltzmann equilibrium validation. P
 fluctuation-dissipation standard deviation $\sigma_i^n$ using Fullmag's bare gyromagnetic ratio
 $\gamma_{\mu 0}$ (so $1/(1+\alpha^2)$ is applied once by LLG), the accepted-interval raw Gaussian
 draw reuse and $\Delta t^{-1/2}$ rescaling contract across rejected steps (Leliaert *et al.* 2017;
-implemented in FEM CPU), FSAL invalidation, and recommended fixed-step Heun versus rejected `ABM3`
-and adaptive stepping on FDM. Panel (b) plots the
-analytical single-spin Boltzmann density $P_{\mathrm{eq}}(\theta)\propto\sin\theta\exp(\xi\cos\theta)$
-for $\xi=2.0$ alongside ensemble 95% confidence intervals (Brown 1963; Leliaert *et al.* 2017),
-highlighting why cross-device qualification requires statistical moments rather than bitwise sample
-identity.
+implemented in FEM CPU), FSAL invalidation, and recommended fixed-step Heun across all four lanes.
+Panel (b) plots the analytical single-spin Boltzmann density
+$P_{\mathrm{eq}}(\theta)\propto\sin\theta\exp(\xi\cos\theta)$ for $\xi=2.0$ alongside ensemble
+95% confidence intervals (Brown 1963; Leliaert *et al.* 2017), highlighting why cross-device
+qualification requires statistical moments rather than bitwise sample identity.
 ```
 
 (physics-thermal-noise-governing-equations)=
@@ -77,8 +76,11 @@ H_{\mathrm{th},i,a}^{\,n}H_{\mathrm{th},j,b}^{\,m}
 (\sigma_i^n)^2\delta_{ij}\delta_{ab}\delta_{nm}.
 ```
 
-For FDM, $V_i=\Delta x\Delta y\Delta z$. FEM uses the nodal lumped-mass volume $V_i$ (with
-nonmagnetic nodes zeroed). There is no standalone $E_{\mathrm{th}}$.
+For single-grid FDM and variable-$\Delta z_l$ multilayer FDM stacks,
+$V_i=\Delta x\Delta y\Delta z_l$ with per-cell $M_{s,i}$ and $\alpha_i$. For FEM P1, $V_i$ is the
+nodal lumped-mass volume (and for sharp element-DG0 MTJ stacks, $M_{s,i}V_i$ is replaced by the
+variational DG0 nodal magnetic moment $W_i = \sum_e M_{s,e}\int_e N_i\,\mathrm dV$), with
+nonmagnetic nodes zeroed. There is no standalone $E_{\mathrm{th}}$.
 
 (physics-thermal-noise-symbols-and-si-units)=
 ## Symbols and SI units
@@ -97,26 +99,27 @@ nonmagnetic nodes zeroed). There is no standalone $E_{\mathrm{th}}$.
 ## Stochastic integration contract
 
 A fixed seed defines requested replay policy within a single lane, not universal cross-device
-bitwise identity:
+bitwise identity, while omitted seeds (`seed=None`) request `system_entropy` and resolve a nonzero
+64-bit runtime seed recorded in provenance:
 
 - **FDM CPU** uses a counter-based `splitmix64` + Box–Muller stream keyed by
   `(seed, step, cell, stream)` (`thermal_field_add_into_step`, `thermal_field_add_into_soa`),
-  making replay independent of thread count.
-- **FDM GPU** uses cuRAND `Philox4x32-10` (`curandStatePhilox4_32_10_t`, keyed by
-  `(thermal_seed, idx, thermal_step)`) inside `combine_effective_field_fp64_kernel` and
-  `combine_effective_field_fp32_kernel`, recorded as
-  `FULLMAG_FDM_CHECKPOINT_RNG_CURAND_PHILOX4X32_10` in LLG checkpoint v3.
+  supporting single-grid and variable-$\Delta z_l$ multilayer FP64 fixed-step Heun regardless of
+  thread count.
+- **FDM GPU** uses cuRAND `Philox4x32-10` in both single-grid (`combine_effective_field_fp64_kernel`
+  / `fp32`) and variable-$\Delta z_l$ multilayer FP64 Stratonovich Heun
+  (`generate_multilayer_thermal_noise_fp64_kernel`) with SplitMix64 per-layer/step seed keys,
+  per-cell `ms_field`/`alpha_field`, and zero warm-step H2D/D2H transfers.
 - **FEM CPU** uses `std::mt19937_64` seeded per accepted interval via
   `splitmix64(seed) ^ splitmix64(step_count)` (`refresh_thermal_brown_field`,
-  `thermal_brown_sigma`), reusing the interval's raw Gaussian draw $\boldsymbol\xi_i^n$ and
-  rescaling only $\sigma_i^n(\Delta t_{\mathrm{retry}})$ across rejected adaptive attempts, with
-  FSAL reuse disabled across accepted-step boundaries.
-- **FEM GPU** implements a deterministic `splitmix64` + Box–Muller CUDA kernel
-  (`fullmag_cuda_thermal_field_blocks`) with `ComputeMaxSigma` reduction gating when
-  `block_max_sigma == nullptr` and fused `H_eff` combination via
-  `fullmag_cuda_accumulate_heff_fused_xyz` (see
-  {ref}`numerical-methods-performance-fem-gpu-kernels`), **but strict public FEM GPU planning still
-  rejects `ThermalNoise` fail-closed pending `CAP-THERM-GPU-001`**.
+  `thermal_brown_sigma`), consuming lumped nodal volumes and variational DG0
+  `ms_weighted_nodal_mass` across Tet4 and `mixed_certificate_v3` Prism6 MTJ meshes.
+- **FEM GPU** executes a deterministic `splitmix64` + Box–Muller CUDA kernel
+  (`fullmag_cuda_thermal_field_blocks`) via `gpu_rk_compute_thermal_field_contribution` and fused
+  `H_eff` combination (`fullmag_cuda_accumulate_heff_fused_xyz`) for **dynamic FP64 fixed-step
+  Heun** on Tet4 and `mixed_certificate_v3` Prism6 MTJ meshes (resolving `CAP-THERM-GPU-001` for
+  fixed-step FP64 dynamics with zero CPU fallback), while `FP32`, GPU adaptive stepping, and
+  `Relaxation`/`Eigenmodes` reject fail-closed.
 
 A deterministic ODE convergence test does not qualify an SDE implementation.
 
@@ -125,10 +128,10 @@ A deterministic ODE convergence test does not qualify an SDE implementation.
 
 | Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Exact boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | `ThermalNoise(T, seed)` | partial/reference executable (`splitmix64` Box–Muller) | sampling law and thread-invariant replay tests; full equilibrium suite ongoing | fixed-step Heun recommended (`ABM3`, `adaptive_timestep`, multilayer FDM, and `H_therm` output rejected); observe via `H_eff` |
-| FDM | GPU | same canonical IR | partial (`cuRAND Philox4x32-10` in `combine_effective_field_fp{64,32}_kernel`) | executed-device variance, checkpoint v3 RNG provenance, and replay tests | fixed-step Heun recommended (`ABM3`, `adaptive_timestep`, multilayer FDM, and `H_therm` output rejected) |
-| FEM | CPU | same canonical IR | partial/reference executable (`mt19937_64` per accepted interval) | nodal-volume scaling and accepted-step retry statistics | raw-draw reuse across retries; FSAL disabled; materializes canonical `H_therm` |
-| FEM | GPU | authoring accepted | unsupported in strict public planning | kernel contract tests only | rejected fail-closed pending `CAP-THERM-GPU-001`; `fullmag_cuda_thermal_field_blocks` source is not a public executable lane |
+| FDM | CPU | `ThermalNoise(T, seed)` | partial (`splitmix64` Box–Muller) | 4-lane Boltzmann equipartition FDT and B5 300 K Voronoi development tests | fixed-step FP64 Heun on single-grid & multilayer stacks (`ABM3`, `adaptive_timestep`, multilayer `RK4`/`Relaxation`, and `H_therm` rejected); observe via `H_eff` |
+| FDM | GPU | same canonical IR | partial (`cuRAND Philox4x32-10` FP64 multilayer & single-grid) | executed-device FDT variance, checkpoint RNG provenance, zero warm-step H2D/D2H, and B5 300 K tests | fixed-step FP64 Heun on multilayer/MTJ stacks (`FP32`, `RK4`, `ABM3`, adaptive, `Relaxation`, and `H_therm` rejected without CPU fallback) |
+| FEM | CPU | same canonical IR | partial (`mt19937_64` nodal + variational DG0 $W_i$) | 4-lane Boltzmann FDT and B5 300 K Voronoi + Prism6 MTJ development tests | dynamic FP64 Tet4 & `mixed_certificate_v3` Prism6 admitted; `Relaxation`/`Eigenmodes` rejected; materializes canonical `H_therm` |
+| FEM | GPU | same canonical IR | partial (`splitmix64` Box–Muller CUDA + DG0 `ms_weighted_node_volumes`) | 4-lane Boltzmann FDT and B5 300 K Voronoi + Prism6 MTJ development tests (`CAP-THERM-GPU-001` closed for dynamic FP64 Heun) | fixed-step FP64 dynamic Tet4 & `mixed_certificate_v3` Prism6 only; `FP32`, GPU adaptive stepping, and `Relaxation`/`Eigenmodes` fail closed without CPU fallback |
 
 (physics-thermal-noise-python-api)=
 ## Python API and stage-first example
@@ -137,9 +140,9 @@ A deterministic ODE convergence test does not qualify an SDE implementation.
 
 | Python API | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR field |
 |---|---|---|---|---|---|---|---|
-| `fm.ThermalNoise.temperature` | `float` | required | $\mathrm{K}$ | finite strictly positive float ($T > 0$) | thermal bath temperature $T$ | FDM CPU/GPU, FEM CPU; FEM GPU rejected (`CAP-THERM-GPU-001`) | `energy_terms[].temperature` |
-| `fm.ThermalNoise.seed` | `int \| None` | `None` | $1$ | `None` (system entropy) or positive integer (`seed <= 0` rejected) | replay seed for per-lane RNG stream | FDM CPU/GPU, FEM CPU; FEM GPU rejected (`CAP-THERM-GPU-001`) | `energy_terms[].seed` |
-| `study.thermal_noise` | `(float, *, seed)` | required `temperature`, `seed=None` | $\mathrm{K}$ | delegates to `fm.ThermalNoise(temperature, seed=seed)` | stage-first thermal-noise authoring helper | FDM CPU/GPU, FEM CPU; FEM GPU rejected (`CAP-THERM-GPU-001`) | `energy_terms[]` |
+| `fm.ThermalNoise.temperature` | `float` | required | $\mathrm{K}$ | finite strictly positive float ($T > 0$) | thermal bath temperature $T$ | FDM CPU/GPU (FP64) & FEM CPU/GPU (FP64 dynamic Heun) | `energy_terms[].temperature` |
+| `fm.ThermalNoise.seed` | `int \| None` | `None` | $1$ | `None` (`system_entropy`, resolved to nonzero `resolved_seed`) or positive integer (`seed <= 0` rejected) | replay seed for per-lane RNG stream | FDM CPU/GPU & FEM CPU/GPU | `energy_terms[].seed` |
+| `study.thermal_noise` | `(float, *, seed)` | required `temperature`, `seed=None` | $\mathrm{K}$ | delegates to `fm.ThermalNoise(temperature, seed=seed)` | stage-first thermal-noise authoring helper | FDM CPU/GPU & FEM CPU/GPU (FP64 dynamic Heun) | `energy_terms[]` |
 
 ### Stage-first example
 
@@ -166,10 +169,11 @@ study.solver(integrator="heun", fix_dt=1.0e-15)
 study.stages.add_run(stage_id="thermalize", until=1.0e-12)
 ```
 
-Use a physical-time stage, not deterministic energy minimization. A direct `H_therm` field output
-is materialized on FEM CPU and explicitly rejected on FDM CPU/GPU (`crates/fullmag-plan/src/fdm.rs`);
-`H_eff` is the portable field observable across lanes. For exact constructor arguments on
-`fm.ThermalNoise`, see {doc}`/python-api/interactions/thermal-noise`.
+Use a physical-time stage (`study.stages.add_run`), not deterministic energy minimization
+(`add_relax`). A direct `H_therm` field output is materialized on FEM CPU and explicitly rejected
+on FDM CPU/GPU (`crates/fullmag-plan/src/fdm.rs`); `H_eff` is the portable field observable across
+lanes. For exact constructor arguments on `fm.ThermalNoise`, see
+{doc}`/python-api/interactions/thermal-noise`.
 
 (physics-thermal-noise-problem-ir)=
 ## ProblemIR
@@ -178,25 +182,29 @@ is materialized on FEM CPU and explicitly rejected on FDM CPU/GPU (`crates/fullm
 {"kind": "thermal_noise", "temperature": 300.0, "seed": 123}
 ```
 
-Omitting `seed` requests system entropy. `seed=0` is not the same state and is rejected.
+Omitting `seed` requests system entropy (`requested_seed_policy = "system_entropy"`), and the
+runtime resolves a nonzero 64-bit `resolved_seed` recorded in execution provenance. `seed=0` is not
+the same state and is rejected.
 
 (physics-thermal-noise-validation)=
 ## Validation boundary
 
 `ThermalNoise.temperature` must be finite and strictly positive. `ThermalNoise.seed` accepts
-`None` or a positive integer (`seed <= 0` is rejected, while runtime integer type checking is not
-enforced by the constructor). Planner checks additionally validate lane support, active
-cell/nodal volumes, timestep compatibility, observable legality (`H_therm` on FEM CPU only), and
-random-state availability.
+`None` or a positive integer (`seed <= 0` is rejected). Planner, runner, and native C++/CUDA checks
+additionally validate lane support, cell/nodal volumes (and variational DG0 moments), fixed
+timestep compatibility, observable legality (`H_therm` on FEM CPU only), and nonzero seed
+availability. Development-build tests pass Boltzmann equipartition FDT across all four lanes and
+B5 300 K Voronoi + Prism6 MTJ checks, while formal managed release qualification receipts remain
+pending (`unvalidated`).
 
 ## Required numerical validation
 
 - component mean compatible with zero;
-- variance proportional to $T$, $\alpha$, $1/V$, and $1/\Delta t$;
+- variance proportional to $T$, $\alpha$, $1/V$ (or $1/W_i$), and $1/\Delta t$;
 - vanishing cross-component and cross-cell covariance;
 - fixed-seed replay within one explicitly defined lane;
 - rejected-step raw-draw reuse tests;
-- macrospin equilibrium distribution and detailed-balance checks;
+- macrospin equilibrium distribution and Boltzmann equipartition checks across all four lanes;
 - timestep refinement under the selected stochastic interpretation;
 - CPU/GPU statistical equivalence using confidence intervals, not sample equality.
 
@@ -204,13 +212,13 @@ random-state availability.
 ## Round-trip and failure semantics
 
 Requested intent preserves the authored `temperature` in kelvin, optional positive `seed` (or
-explicit entropy policy when omitted), and execution request. Resolved execution records the
-selected solver, device, precision, integrator, RNG policy, and capability decision. Validation errors
-reject non-positive or non-finite temperatures, `seed=0`, conflicting temperature declarations, and
-duplicate `ThermalNoise` terms before runtime. Unsupported combinations (such as strict FEM GPU
-pending `CAP-THERM-GPU-001`, `ABM3` or `adaptive_timestep` with thermal noise on FDM, `H_therm`
-field exports on FDM, or multilayer FDM thermal execution) fail closed and are never silently
-omitted or replaced by deterministic evolution.
+`system_entropy` policy when omitted), and execution request. Resolved execution records the
+selected solver, device, precision, integrator, resolved nonzero RNG seed, and capability decision.
+Validation errors reject non-positive or non-finite temperatures, `seed=0`, conflicting temperature
+declarations, and duplicate `ThermalNoise` terms before runtime. Unsupported combinations (such as
+multilayer FDM or FEM GPU with `FP32`, GPU adaptive stepping with thermal noise, multilayer `RK4`
+or `ABM3`, `H_therm` field exports on FDM, or thermal `Relaxation`/`Eigenmodes`) fail closed and are
+never silently omitted or downgraded to CPU.
 
 (physics-thermal-noise-implementation-mapping)=
 ## Implementation mapping
@@ -218,18 +226,21 @@ omitted or replaced by deterministic evolution.
 Python owns authoring and serialization (`packages/fullmag-py/src/fullmag/model/energy.py`,
 `packages/fullmag-py/src/fullmag/world.py`), `ProblemIR` owns canonical intent, planners
 (`crates/fullmag-plan/src/fdm.rs`, `crates/fullmag-plan/src/fem.rs`,
-`crates/fullmag-plan/src/validate.rs`) enforce temperature/seed consistency, integrator legality,
-observable legality, and lane gates (`CAP-THERM-GPU-001`), and backend solvers own stochastic field
-sampling, raw-draw caching, and FSAL invalidation. Control Room parameter exposure is tracked in
-{doc}`/frontend/capability-register`; parameters without a matching UI control are configured in
-Python.
+`crates/fullmag-plan/src/mesh.rs`, `crates/fullmag-plan/src/validate.rs`), runner checks
+(`crates/fullmag-runner/src/lib.rs`, `crates/fullmag-runner/src/artifacts.rs`), and native topology
+gates (`backends/fem/core/fem_mesh.cpp`) enforce temperature/seed consistency, `system_entropy`
+provenance, integrator legality, and fail-closed lane boundaries, while backend solvers own
+stochastic field sampling and variational DG0 moment scaling. Control Room parameter exposure is
+tracked in {doc}`/frontend/capability-register`; parameters without a matching UI control are
+configured in Python.
 
 (physics-thermal-noise-limitations)=
 ## Limitations
 
-Strict public FEM GPU execution remains gated on `CAP-THERM-GPU-001`. The model does not provide
-longitudinal thermal fluctuations, temperature-dependent material laws, heat transport, or LLB
-dynamics near $T_C$. These require separate coupled physics contracts.
+Formal managed release qualification receipts remain pending (`validation_state = "unvalidated"`),
+and FEM GPU thermal support excludes `FP32`, adaptive stepping, and `Relaxation`/`Eigenmodes`. The
+model does not provide longitudinal thermal fluctuations, temperature-dependent material laws, heat
+transport, or LLB dynamics near $T_C$. These require separate coupled physics contracts.
 
 (physics-thermal-noise-scientific-bibliography)=
 ## Scientific bibliography
@@ -259,9 +270,11 @@ dynamics near $T_C$. These require separate coupled physics contracts.
 | [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/energy.py#L611) | `class ThermalNoise` | public temperature and seed contract with canonical IR lowering |
 | [`crates/fullmag-engine/src/fdm/cpu/fields.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/fields.rs#L390) | `thermal_field_add_into_soa` | FDM CPU SoA counter-based `splitmix64` Box–Muller thermal field |
 | [`crates/fullmag-engine/src/fdm/cpu/fields.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/fields.rs#L709) | `thermal_field_add_into_step` | FDM CPU AoS step-indexed `splitmix64` Box–Muller thermal field |
-| [`backends/fdm/gpu/cuda/interactions/demag_fp64.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fdm/gpu/cuda/interactions/demag_fp64.cu#L246) | `combine_effective_field_fp64_kernel` | FDM GPU FP64 `cuRAND Philox4x32-10` thermal field combination |
-| [`backends/fdm/gpu/cuda/interactions/demag_fp32.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fdm/gpu/cuda/interactions/demag_fp32.cu#L231) | `combine_effective_field_fp32_kernel` | FDM GPU FP32 `cuRAND Philox4x32-10` thermal field combination |
+| [`backends/fdm/gpu/cuda/interactions/demag_fp64.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fdm/gpu/cuda/interactions/demag_fp64.cu#L246) | `combine_effective_field_fp64_kernel` | FDM GPU single-grid FP64 `cuRAND Philox4x32-10` thermal field combination |
+| [`backends/fdm/gpu/cuda/interactions/demag_fp32.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fdm/gpu/cuda/interactions/demag_fp32.cu#L231) | `combine_effective_field_fp32_kernel` | FDM GPU single-grid FP32 `cuRAND Philox4x32-10` thermal field combination |
+| `backends/fdm/gpu/cuda/integrators/multilayer_heun.cu` | `generate_multilayer_thermal_noise_fp64_kernel` | variable-$\Delta z_l$ multilayer CUDA FP64 Philox thermal kernel with SplitMix64 layer/step keys |
 | [`backends/fem/cpu/mfem/interactions/thermal_brown_sigma.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/thermal_brown_sigma.cpp#L21) | `thermal_brown_sigma` | fluctuation–dissipation standard deviation using bare $\gamma_{\mu0}$ |
-| [`backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp#L107) | `refresh_thermal_brown_field` | FEM CPU `mt19937_64` nodal sampler with retry raw-draw reuse and `H_therm` output |
-| [`backends/fem/gpu/cuda/interactions/thermal/thermal_kernels.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/interactions/thermal/thermal_kernels.cu#L104) | `fullmag_cuda_thermal_field_blocks` | FEM GPU `splitmix64` kernel with `ComputeMaxSigma` gating (non-promoting pending `CAP-THERM-GPU-001`) |
+| [`backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp#L107) | `refresh_thermal_brown_field` | FEM CPU `mt19937_64` nodal sampler with retry raw-draw reuse, variational DG0 weights, and `H_therm` output |
+| [`backends/fem/gpu/cuda/interactions/thermal/thermal_kernels.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/interactions/thermal/thermal_kernels.cu#L104) | `fullmag_cuda_thermal_field_blocks` | FEM GPU `splitmix64` kernel with `ms_weighted_node_volumes` for dynamic FP64 Heun |
 | [`backends/fem/gpu/cuda/fields/vector_field_kernels.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/fields/vector_field_kernels.cu#L248) | `fullmag_cuda_accumulate_heff_fused_xyz` | FEM GPU single-launch fused `H_eff` combiner |
+| `backends/fem/gpu/cuda/integrators/rk/rk_thermal_field.cu` | `gpu_rk_compute_thermal_field_contribution` | FEM GPU RK device-resident thermal cache, validation, and kernel dispatch |

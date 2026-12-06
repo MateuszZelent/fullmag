@@ -5,6 +5,10 @@
   color: var(--fm-text-primary);
 }
 
+.fm-panel-frame .fm-results-dataset-browser {
+  background: transparent;
+}
+
 /* ── Results navigator tree (APG tree; depth via --fm-results-navigator-depth) ── */
 .fm-results-navigator__tree,
 .fm-results-navigator__children {

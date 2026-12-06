@@ -7,8 +7,12 @@ import type {
 import type {
   TrajectoryBaseline,
   TrajectoryComponent,
+  TrajectoryComputeDevice,
+  TrajectoryDetrend,
+  TrajectoryFftMethod,
   TrajectoryFormat,
   TrajectoryOperation,
+  TrajectoryOrthAvgMode,
   TrajectoryWindow,
 } from "./trajectoryPostprocessingApi";
 
@@ -83,9 +87,9 @@ export const POSTPROCESS_OPERATIONS: readonly PostprocessOperationDescriptor[] =
   },
   {
     id: "dispersion_3d",
-    label: "3D Space-Time S(k_z, k_y, f)",
+    label: "3D Space-Time S(k_x, k_y, f)",
     shortLabel: "3D S(k, f)",
-    symbol: "S(k_z, k_y, f)",
+    symbol: "S(k_x, k_y, f)",
     description: "Full 2D k-space + temporal FFT yielding 3D dispersion ridge and iso-frequency contours.",
     outputDatasetKind: "dsf_3d",
     primaryTargetModule: "analysis.dispersion",
@@ -113,10 +117,22 @@ export const POSTPROCESS_OPERATIONS: readonly PostprocessOperationDescriptor[] =
 export const POSTPROCESS_BASELINES: readonly {
   readonly value: TrajectoryBaseline;
   readonly label: string;
+  readonly shortLabel: string;
 }[] = [
-  { value: "initial", label: "Initial" },
+  { value: "initial", label: "Initial (m − m₀)", shortLabel: "Initial" },
+  { value: "mean", label: "Mean (m − ⟨m⟩)", shortLabel: "Mean" },
+  { value: "initial_and_mean", label: "Initial + Mean", shortLabel: "Init+Mean" },
+  { value: "reference_m0", label: "Relaxed m₀ File", shortLabel: "Ref m₀" },
+  { value: "raw", label: "Raw (none)", shortLabel: "Raw" },
+];
+
+export const POSTPROCESS_DETRENDS: readonly {
+  readonly value: TrajectoryDetrend;
+  readonly label: string;
+}[] = [
+  { value: "none", label: "None" },
   { value: "mean", label: "Mean" },
-  { value: "raw", label: "Raw" },
+  { value: "linear", label: "Linear" },
 ];
 
 export const POSTPROCESS_WINDOWS: readonly {
@@ -125,18 +141,22 @@ export const POSTPROCESS_WINDOWS: readonly {
   readonly shortLabel: string;
 }[] = [
   { value: "hann", label: "Hann", shortLabel: "Hann" },
+  { value: "hamming", label: "Hamming", shortLabel: "Hamming" },
   { value: "blackman_harris", label: "Blackman-Harris", shortLabel: "B-Harris" },
-  { value: "kaiser", label: "Kaiser (β=6)", shortLabel: "Kaiser" },
+  { value: "kaiser", label: "Kaiser (β)", shortLabel: "Kaiser" },
+  { value: "tukey", label: "Tukey (α)", shortLabel: "Tukey" },
+  { value: "flattop", label: "Flat-top", shortLabel: "Flat-top" },
   { value: "rect", label: "Rectangular", shortLabel: "Rect" },
 ];
 
 export const POSTPROCESS_ZERO_PADS: readonly {
-  readonly value: 1 | 2 | 4;
+  readonly value: 1 | 2 | 4 | 8;
   readonly label: string;
 }[] = [
   { value: 1, label: "1×" },
   { value: 2, label: "2×" },
   { value: 4, label: "4×" },
+  { value: 8, label: "8×" },
 ];
 
 export const POSTPROCESS_COMPONENTS: readonly {
@@ -147,6 +167,44 @@ export const POSTPROCESS_COMPONENTS: readonly {
   { value: "my", label: "m_y" },
   { value: "mz", label: "m_z" },
   { value: "transverse", label: "m_⊥" },
+  { value: "mx_my", label: "m_x+m_y" },
+  { value: "mx_mz", label: "m_x+m_z" },
+  { value: "my_mz", label: "m_y+m_z" },
+  { value: "all", label: "All" },
+];
+
+export const POSTPROCESS_FFT_METHODS: readonly {
+  readonly value: TrajectoryFftMethod;
+  readonly label: string;
+  readonly description: string;
+}[] = [
+  {
+    value: "coherent_mean",
+    label: "Coherent ⟨m⟩",
+    description: "Method 1: |FFT(⟨m(r, t)⟩)|² (fast, uniform FMR)",
+  },
+  {
+    value: "incoherent_power",
+    label: "Incoherent ⟨|FFT|²⟩",
+    description: "Method 2: ⟨|FFT(m(r, t))|²⟩ (preserves antisymmetric / higher-order modes)",
+  },
+];
+
+export const POSTPROCESS_COMPUTE_DEVICES: readonly {
+  readonly value: TrajectoryComputeDevice;
+  readonly label: string;
+}[] = [
+  { value: "auto", label: "Auto (GPU→CPU)" },
+  { value: "gpu", label: "GPU (CUDA)" },
+  { value: "cpu", label: "CPU" },
+];
+
+export const POSTPROCESS_ORTH_AVG_MODES: readonly {
+  readonly value: TrajectoryOrthAvgMode;
+  readonly label: string;
+}[] = [
+  { value: "coherent_magnetization", label: "Coherent ⟨m⟩" },
+  { value: "incoherent_power", label: "Incoherent ⟨|FFT|²⟩" },
 ];
 
 export const POSTPROCESS_MODULE_METADATA = {

@@ -237,6 +237,8 @@ export interface RunWorkflowDisplayInfo {
   activeDriveSummary: string;
   activeFftSummary: string;
   activeOutputsSummary: string;
+  coupledClockLabel: string | null;
+  coupledPeriodS: number | null;
   effectiveSampling: EffectiveStudyAutosaveOutput | EffectiveStudyTableAutosave | null;
   fieldEveryS: number | null;
   sincCutoffHz: number | null;
@@ -245,7 +247,7 @@ export interface RunWorkflowDisplayInfo {
   tablePeriodS: number | null;
   tableQuantitiesSummary: string;
   tableSourceStageId: string | null;
-  workflowWarnings: readonly string[];
+  workflowIssues: readonly { message: string; severity: "error" | "warning" }[];
 }
 
 export {

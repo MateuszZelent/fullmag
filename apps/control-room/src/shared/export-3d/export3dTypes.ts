@@ -221,8 +221,47 @@ export interface Export3DModelOptions {
   vtkIncludeVectorData?: boolean;
   vtkFdmGeometryMode?: Export3DVtkFdmGeometryMode;
   frameIndex?: number;
+  /** Optional 3D plot bounding cage, axis ticks, labels, and colorbar for PPTX/presentation exports. */
+  plotAnnotations?: Export3DPlotAnnotations | null;
   provenance?: Record<string, unknown>;
   signal?: AbortSignal;
+}
+
+export interface Export3DAxisSpec {
+  /** Axis title with units (e.g. "k_z (BV, rad/μm)", "f (GHz)", "x (μm)"). */
+  readonly label: string;
+  /** Physical domain range [min, max] mapped across the box edge. */
+  readonly domainRange: readonly [number, number];
+  /** Optional explicit tick values in physical units (auto-computed when omitted). */
+  readonly ticks?: readonly number[];
+  /** Optional tick label decimal places. */
+  readonly decimals?: number;
+  /** Optional sRGB color [r, g, b] in [0, 1] for the principal axis rod & arrow. */
+  readonly color?: Export3DRgbTuple;
+}
+
+export interface Export3DPlotAnnotations {
+  /** Plot bounding box in raw target coordinates (prior to coordinateTransform). */
+  readonly boxMin: readonly [number, number, number];
+  readonly boxMax: readonly [number, number, number];
+  readonly xAxis: Export3DAxisSpec;
+  readonly yAxis: Export3DAxisSpec;
+  readonly zAxis: Export3DAxisSpec;
+  /** Optional 3D colorbar legend plate beside the plot box. */
+  readonly colorbar?: {
+    readonly title: string;
+    readonly min: number;
+    readonly max: number;
+    readonly unit: string;
+    readonly palette: Export3DScalarPalette;
+    readonly decimals?: number;
+    readonly highlightValue?: number;
+  };
+  /** Optional scientific title & parameter subtitle plaque above the plot. */
+  readonly headerTitle?: string;
+  readonly headerSubtitle?: string;
+  /** Visual styling for label plaques ("light" = crisp dark ink on white slide card, "dark" = light ink on slate). */
+  readonly labelTheme?: "light" | "dark";
 }
 
 export interface Export3DModelRequest {

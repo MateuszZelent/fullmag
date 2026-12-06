@@ -105,6 +105,19 @@ function ConnectedFftResponseStagePanel({ selection }: InspectorPanelProps) {
         : f?.responseComponent === "mz"
           ? "mz"
           : "my";
+    const rawFloor =
+      f?.susceptibilityFloorFraction !== undefined &&
+      f.susceptibilityFloorFraction.trim() !== ""
+        ? Number(f.susceptibilityFloorFraction)
+        : Number.NaN;
+    const floorFraction =
+      Number.isFinite(rawFloor) && rawFloor >= 0 ? rawFloor : 1e-6;
+    const rawProbeCount =
+      f?.probeCount !== undefined && f.probeCount.trim() !== ""
+        ? Number(f.probeCount)
+        : Number.NaN;
+    const probeCount =
+      Number.isFinite(rawProbeCount) && rawProbeCount > 0 ? rawProbeCount : 128;
     return {
       stageId,
       stageEnabled: d?.stageEnabled ?? true,
@@ -113,8 +126,8 @@ function ConnectedFftResponseStagePanel({ selection }: InspectorPanelProps) {
       responseComponent,
       detrend:
         f?.detrend === "none" || f?.detrend === "mean" ? f.detrend : "linear",
-      floorFraction: Number(f?.susceptibilityFloorFraction) || 1e-6,
-      probeCount: Number(f?.probeCount) || 128,
+      floorFraction,
+      probeCount,
       analysisXMinM: f?.analysisXMinM ?? "",
       analysisXMaxM: f?.analysisXMaxM ?? "",
       readOnly: f?.readOnly ?? analysis === "unsupported",

@@ -11,7 +11,7 @@ import {
   Waves,
   X,
 } from "lucide-react";
-import { useContext, useMemo, type JSX } from "react";
+import { useContext, useMemo, useState, type JSX } from "react";
 
 import { useAnalysisContextSelector } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
@@ -19,16 +19,18 @@ import {
   minMaxFinite,
   ScientificEChart,
   type ResolvedChartThemePalette,
+  type ScientificEChartPointSelectParams,
 } from "@/shared/charts/ScientificEChart";
 import type {
   TrajectoryBaseline,
   TrajectoryComponent,
+  TrajectoryFftMethod,
   TrajectoryOperation,
   TrajectoryWindow,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
-import { Input } from "@/shared/ui/Input";
+import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Slider } from "@/shared/ui/Slider";
 import { Switch } from "@/shared/ui/Switch";
@@ -37,6 +39,7 @@ import { cn } from "@/shared/utils/className";
 import {
   POSTPROCESS_BASELINES,
   POSTPROCESS_COMPONENTS,
+  POSTPROCESS_FFT_METHODS,
   POSTPROCESS_OPERATIONS,
   POSTPROCESS_WINDOWS,
   POSTPROCESS_ZERO_PADS,
@@ -173,7 +176,12 @@ export function PipelineBuilderCard({
     (s) => s.copyStatusMessage,
     controller,
   );
+  const recipeStatusMessage = usePostprocessWorkspaceSelector(
+    (s) => s.recipeStatusMessage,
+    controller,
+  );
   const savingRecipe = usePostprocessWorkspaceSelector((s) => s.savingRecipe, controller);
+  const [bzViewMode, setBzViewMode] = useState<"full" | "folded">("full");
 
   const effectiveRoiBox = spec.roi_box ?? contextRoiBox ?? null;
 
@@ -296,7 +304,7 @@ export function PipelineBuilderCard({
 
           return {
             animation: false,
-            grid: { left: 54, right: 20, top: 44, bottom: 32 },
+            grid: { left: 56, right: 56, top: 44, bottom: 32 },
             legend: {
               top: 4,
               right: 12,
@@ -320,19 +328,28 @@ export function PipelineBuilderCard({
               splitLine: { show: false },
               axisLabel: { color: palette.textMuted, fontSize: 10 },
             },
-            yAxis: {
-              type: "value",
-              name: lastResult.psd_unit ? `PSD (${lastResult.psd_unit})` : "PSD (1/Hz)",
-              splitLine: {
-                show: true,
-                lineStyle: { type: "dashed", color: palette.borderSubtle },
+            yAxis: [
+              {
+                type: "value",
+                name: lastResult.psd_unit ? `PSD (${lastResult.psd_unit})` : "PSD (1/Hz)",
+                splitLine: {
+                  show: true,
+                  lineStyle: { type: "dashed", color: palette.borderSubtle },
+                },
+                axisLabel: { color: palette.textMuted, fontSize: 10 },
               },
-              axisLabel: { color: palette.textMuted, fontSize: 10 },
-            },
+              {
+                type: "value",
+                name: "|Im m̃(f)|",
+                splitLine: { show: false },
+                axisLabel: { color: teal, fontSize: 10 },
+              },
+            ],
             series: [
               {
                 name: "PSD (1/Hz)",
                 type: "line",
+                yAxisIndex: 0,
                 showSymbol: false,
                 data: psdPts,
                 lineStyle: { width: 1.75, color: mauve },
@@ -351,6 +368,7 @@ export function PipelineBuilderCard({
               {
                 name: "|Im m̃(f)| (uncalibrated)",
                 type: "line",
+                yAxisIndex: 1,
                 showSymbol: false,
                 data: chiImPts,
                 lineStyle: { width: 1.25, color: teal, type: "dashed" },
@@ -404,27 +422,47 @@ export function PipelineBuilderCard({
           };
         }
 
-        if (lastResult.heatmap_2d) {
-          const [rows, cols] = lastResult.heatmap_2d.shape;
-          const ds = buildDownsampledHeatmapData(lastResult.heatmap_2d.values, rows, cols);
+        const useFolded =
+          lastResult.operation === "dispersion_1d" &&
+          bzViewMode === "folded" &&
+          Boolean(lastResult.folded_heatmap_2d && lastResult.folded_k_axis_rad_per_m?.length);
+        const activeHeatmap = useFolded ? lastResult.folded_heatmap_2d : lastResult.heatmap_2d;
+        const activeKAxis = useFolded
+          ? (lastResult.folded_k_axis_rad_per_m ?? lastResult.k_axis_rad_per_m)
+          : lastResult.k_axis_rad_per_m;
+
+        if (activeHeatmap) {
+          const [rows, cols] = activeHeatmap.shape;
+          const ds = buildDownsampledHeatmapData(activeHeatmap.values, rows, cols);
           const xLabels: string[] = [];
           const yLabels: string[] = [];
-          for (let c = 0; c < ds.outCols; c++) {
-            const srcC = Math.min(cols - 1, c * ds.colStep);
-            if (lastResult.operation === "stft") {
-              const tNs = (lastResult.stft_times_s[srcC] ?? srcC) * 1e9;
-              xLabels.push(formatScientificNumber(tNs, 2));
-            } else {
-              const kRadUm = (lastResult.k_axis_rad_per_m[srcC] ?? srcC) * 1e-6;
-              xLabels.push(formatScientificNumber(kRadUm, 1));
+          let plotData = ds.data;
+
+          if (lastResult.operation === "dispersion_3d") {
+            for (let r = 0; r < ds.outRows; r++) {
+              const srcR = Math.min(rows - 1, r * ds.rowStep);
+              const kxRadUm = (lastResult.k_axis_rad_per_m[srcR] ?? srcR) * 1e-6;
+              xLabels.push(formatScientificNumber(kxRadUm, 1));
             }
-          }
-          for (let r = 0; r < ds.outRows; r++) {
-            const srcR = Math.min(rows - 1, r * ds.rowStep);
-            if (lastResult.operation === "dispersion_3d") {
-              const kyRadUm = (lastResult.k2_axis_rad_per_m[srcR] ?? srcR) * 1e-6;
+            for (let c = 0; c < ds.outCols; c++) {
+              const srcC = Math.min(cols - 1, c * ds.colStep);
+              const kyRadUm = (lastResult.k2_axis_rad_per_m[srcC] ?? srcC) * 1e-6;
               yLabels.push(formatScientificNumber(kyRadUm, 1));
-            } else {
+            }
+            plotData = ds.data.map(([c, r, v]) => [r, c, v]);
+          } else {
+            for (let c = 0; c < ds.outCols; c++) {
+              const srcC = Math.min(cols - 1, c * ds.colStep);
+              if (lastResult.operation === "stft") {
+                const tNs = (lastResult.stft_times_s[srcC] ?? srcC) * 1e9;
+                xLabels.push(formatScientificNumber(tNs, 2));
+              } else {
+                const kRadUm = (activeKAxis[srcC] ?? srcC) * 1e-6;
+                xLabels.push(formatScientificNumber(kRadUm, 1));
+              }
+            }
+            for (let r = 0; r < ds.outRows; r++) {
+              const srcR = Math.min(rows - 1, r * ds.rowStep);
               const fGHz = (lastResult.frequencies_hz[srcR] ?? srcR) * 1e-9;
               yLabels.push(formatScientificNumber(fGHz, 1));
             }
@@ -433,8 +471,10 @@ export function PipelineBuilderCard({
             lastResult.operation === "stft"
               ? "t (ns)"
               : lastResult.operation === "dispersion_3d"
-                ? "k_z (rad/µm)"
-                : "k (rad/µm)";
+                ? "k_x (rad/µm)"
+                : useFolded
+                  ? "k (1st BZ, rad/µm)"
+                  : "k (rad/µm)";
           const yName =
             lastResult.operation === "dispersion_3d" ? "k_y (rad/µm)" : "f (GHz)";
 
@@ -475,7 +515,7 @@ export function PipelineBuilderCard({
               {
                 name: lastResult.operation,
                 type: "heatmap",
-                data: ds.data,
+                data: plotData,
               },
             ],
           };
@@ -483,7 +523,7 @@ export function PipelineBuilderCard({
 
         return { animation: false };
       },
-    [lastResult, selectedPeakIndex],
+    [bzViewMode, lastResult, selectedPeakIndex],
   );
 
   const handleCopyPython = async () => {
@@ -502,6 +542,22 @@ export function PipelineBuilderCard({
       openAnalyzeDeps: kernel?.layout ? { layout: kernel.layout } : undefined,
     });
   };
+
+  const handleSpectrumPointSelect = (params: ScientificEChartPointSelectParams) => {
+    if (!lastResult || lastResult.operation !== "temporal_fft") return;
+    const freqFromValue =
+      Array.isArray(params.value) && typeof params.value[0] === "number"
+        ? params.value[0] * 1e9
+        : lastResult.frequencies_hz[params.dataIndex];
+    if (typeof freqFromValue === "number" && Number.isFinite(freqFromValue) && freqFromValue > 0) {
+      void controller.extractModeAtFrequency(freqFromValue);
+    }
+  };
+
+  const telemetry = lastResult?.compute_telemetry ?? null;
+  const effectiveGridLabel = lastResult?.effective_grid_shape
+    ? `${lastResult.effective_grid_shape[0]}×${lastResult.effective_grid_shape[1]}×${lastResult.effective_grid_shape[2]}`
+    : null;
 
   const canOpenDispersion =
     lastResult != null &&
@@ -527,6 +583,22 @@ export function PipelineBuilderCard({
           {lastResult?.cached ? (
             <Badge variant="success" data-slot="pipeline-cache-badge">
               SHA-256 Cache Hit
+            </Badge>
+          ) : null}
+          {telemetry ? (
+            <Badge
+              variant={telemetry.backend_label.startsWith("cuda") ? "accent" : "secondary"}
+              data-slot="pipeline-compute-badge"
+            >
+              {telemetry.backend_label}
+              {telemetry.elapsed_ms != null ? ` · ${telemetry.elapsed_ms.toFixed(1)} ms` : ""}
+              {telemetry.tile_count > 1 ? ` · ${telemetry.tile_count} tiles` : ""}
+            </Badge>
+          ) : null}
+          {effectiveGridLabel ? (
+            <Badge variant="secondary" data-slot="pipeline-effective-grid-badge">
+              Grid {effectiveGridLabel}
+              {lastResult?.effective_nt != null ? ` · N=${lastResult.effective_nt}` : ""}
             </Badge>
           ) : null}
           {lastResult?.synthetic_fallback ? (
@@ -601,15 +673,13 @@ export function PipelineBuilderCard({
             <span className="font-fm-symbol italic">
               t<sub>0</sub>
             </span>
-            <Input
+            <NumericDraftInput
               aria-label="Start time t0 in nanoseconds"
               className="w-24 font-fm-mono text-fm-xs tabular-nums"
-              step="0.01"
-              type="number"
-              value={Number.isFinite(activeTStart) ? Number((activeTStart * 1e9).toFixed(4)) : 0}
-              onChange={(e) => {
-                const ns = Number(e.target.value);
-                if (Number.isFinite(ns)) {
+              formatValue={(v) => String(Number(v.toFixed(4)))}
+              value={Number.isFinite(activeTStart) ? activeTStart * 1e9 : 0}
+              onCommit={(ns) => {
+                if (ns !== null) {
                   controller.updateSpec({ t_start_s: ns * 1e-9 });
                 }
               }}
@@ -621,15 +691,13 @@ export function PipelineBuilderCard({
             <span className="font-fm-symbol italic">
               t<sub>1</sub>
             </span>
-            <Input
+            <NumericDraftInput
               aria-label="End time t1 in nanoseconds"
               className="w-24 font-fm-mono text-fm-xs tabular-nums"
-              step="0.01"
-              type="number"
-              value={Number.isFinite(activeTEnd) ? Number((activeTEnd * 1e9).toFixed(4)) : 0}
-              onChange={(e) => {
-                const ns = Number(e.target.value);
-                if (Number.isFinite(ns)) {
+              formatValue={(v) => String(Number(v.toFixed(4)))}
+              value={Number.isFinite(activeTEnd) ? activeTEnd * 1e9 : 0}
+              onCommit={(ns) => {
+                if (ns !== null) {
                   controller.updateSpec({ t_end_s: ns * 1e-9 });
                 }
               }}
@@ -639,58 +707,145 @@ export function PipelineBuilderCard({
         </div>
       </div>
 
+      {/* Quick Speed Presets, FFT Method & DC Removal Strip */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-fm-2 rounded-fm-field border border-fm-subtle bg-fm-app px-fm-3 py-fm-2"
+        data-slot="quick-speed-strip"
+      >
+        <div className="flex flex-wrap items-center gap-fm-1.5">
+          <span className="text-fm-2xs font-medium text-fm-muted">Draft / Stride:</span>
+          <Button
+            size="sm"
+            variant={!spec.downsample_shape && !spec.strides ? "primary" : "secondary"}
+            onClick={() => controller.applyQuickSpeedPreset("full")}
+          >
+            Full Res
+          </Button>
+          <Button
+            size="sm"
+            variant={spec.downsample_shape ? "primary" : "secondary"}
+            onClick={() => controller.applyQuickSpeedPreset("draft_50")}
+          >
+            Draft 50×50
+          </Button>
+          <Button
+            size="sm"
+            variant={
+              spec.strides && !spec.downsample_shape
+                ? "primary"
+                : "secondary"
+            }
+            onClick={() => controller.applyQuickSpeedPreset("stride_2")}
+          >
+            Stride ::2
+          </Button>
+        </div>
+
+        <div className="flex min-w-0 flex-wrap items-center gap-fm-3">
+          <div className="min-w-0 flex-1 sm:flex-none sm:w-52">
+            <SegmentedControl<TrajectoryFftMethod>
+              aria-label="FFT aggregation method"
+              columns={2}
+              options={POSTPROCESS_FFT_METHODS.map((m) => ({
+                value: m.value,
+                label: m.label,
+                accessibleLabel: m.description,
+              }))}
+              value={spec.fft_method ?? "coherent_mean"}
+              onValueChange={(fft_method) => controller.updateSpec({ fft_method })}
+            />
+          </div>
+
+          <label className="flex items-center gap-fm-1.5 text-fm-xs text-fm-secondary">
+            <Switch
+              aria-label="Remove 0 Hz DC bin"
+              checked={spec.remove_dc_bin ?? false}
+              onCheckedChange={(checked) =>
+                controller.updateSpec({ remove_dc_bin: checked })
+              }
+            />
+            <span>Remove 0 Hz</span>
+          </label>
+        </div>
+      </div>
+
       {/* Signal Conditioning Controls */}
       <div className="grid grid-cols-1 gap-fm-3 sm:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-fm-1">
           <span className="text-fm-2xs font-medium text-fm-muted">Component</span>
-          <SegmentedControl<TrajectoryComponent>
+          <select
             aria-label="Magnetization component"
-            columns={4}
-            options={POSTPROCESS_COMPONENTS}
+            className="h-fm-control-sm w-full rounded-fm-control border border-fm-control-border bg-fm-field px-fm-2 text-fm-xs text-fm-primary outline-none focus-visible:ring-2 focus-visible:ring-fm-accent"
             value={spec.component}
-            onValueChange={(component) => controller.updateSpec({ component })}
-          />
+            onChange={(e) =>
+              controller.updateSpec({ component: e.target.value as TrajectoryComponent })
+            }
+          >
+            {POSTPROCESS_COMPONENTS.map((c) => (
+              <option key={c.value} value={c.value}>
+                {c.label}
+              </option>
+            ))}
+          </select>
         </div>
 
         <div className="flex min-w-0 flex-col gap-fm-1">
           <span className="text-fm-2xs font-medium text-fm-muted">Baseline</span>
-          <SegmentedControl<TrajectoryBaseline>
+          <select
             aria-label="Baseline subtraction"
-            columns={3}
-            options={POSTPROCESS_BASELINES}
+            className="h-fm-control-sm w-full rounded-fm-control border border-fm-control-border bg-fm-field px-fm-2 text-fm-xs text-fm-primary outline-none focus-visible:ring-2 focus-visible:ring-fm-accent"
             value={spec.baseline}
-            onValueChange={(baseline) => controller.updateSpec({ baseline })}
-          />
+            onChange={(e) =>
+              controller.updateSpec({ baseline: e.target.value as TrajectoryBaseline })
+            }
+          >
+            {POSTPROCESS_BASELINES.map((b) => (
+              <option key={b.value} value={b.value}>
+                {b.label}
+              </option>
+            ))}
+          </select>
         </div>
 
         <div className="flex min-w-0 flex-col gap-fm-1">
           <span className="text-fm-2xs font-medium text-fm-muted">Taper Window</span>
-          <SegmentedControl<TrajectoryWindow>
+          <select
             aria-label="Spectral taper window"
-            columns={4}
-            options={POSTPROCESS_WINDOWS.map((w) => ({
-              value: w.value,
-              label: w.shortLabel,
-              accessibleLabel: w.label,
-            }))}
+            className="h-fm-control-sm w-full rounded-fm-control border border-fm-control-border bg-fm-field px-fm-2 text-fm-xs text-fm-primary outline-none focus-visible:ring-2 focus-visible:ring-fm-accent"
             value={spec.window}
-            onValueChange={(window) => controller.updateSpec({ window })}
-          />
+            onChange={(e) =>
+              controller.updateSpec({
+                window: e.target.value as TrajectoryWindow,
+                window_param: null,
+              })
+            }
+          >
+            {POSTPROCESS_WINDOWS.map((w) => (
+              <option key={w.value} value={w.value}>
+                {w.label}
+              </option>
+            ))}
+          </select>
         </div>
 
         <div className="flex min-w-0 flex-col gap-fm-1">
-          <span className="text-fm-2xs font-medium text-fm-muted">Zero-Pad</span>
-          <SegmentedControl<`${1 | 2 | 4}`>
+          <span
+            className="text-fm-2xs font-medium text-fm-muted"
+            title="Zero-padding interpolates frequency bins smoothly without improving Rayleigh resolution Δf = 1/T."
+          >
+            Zero-Pad
+          </span>
+          <SegmentedControl<`${1 | 2 | 4 | 8}`>
             aria-label="FFT zero-pad factor"
-            columns={3}
+            columns={4}
             options={POSTPROCESS_ZERO_PADS.map((p) => ({
-              value: `${p.value}` as `${1 | 2 | 4}`,
+              value: `${p.value}` as `${1 | 2 | 4 | 8}`,
               label: p.label,
             }))}
-            value={`${spec.zero_pad_factor}` as `${1 | 2 | 4}`}
+            value={`${spec.zero_pad_factor}` as `${1 | 2 | 4 | 8}`}
             onValueChange={(val) =>
               controller.updateSpec({
-                zero_pad_factor: Number(val) as 1 | 2 | 4,
+                zero_pad_factor: Number(val) as 1 | 2 | 4 | 8,
               })
             }
           />
@@ -717,15 +872,14 @@ export function PipelineBuilderCard({
           {spec.roi_crop_absorber ? (
             <label className="flex items-center gap-fm-1 text-fm-2xs text-fm-muted">
               <span>Margin</span>
-              <Input
+              <NumericDraftInput
                 aria-label="Absorber margin cells"
                 className="w-16 font-fm-mono text-fm-xs tabular-nums"
+                integer
                 min={0}
-                type="number"
                 value={spec.absorber_margin_cells ?? 6}
-                onChange={(e) => {
-                  const cells = Math.max(0, Math.floor(Number(e.target.value)));
-                  if (Number.isFinite(cells)) {
+                onCommit={(cells) => {
+                  if (cells !== null) {
                     controller.updateSpec({ absorber_margin_cells: cells });
                   }
                 }}
@@ -810,7 +964,7 @@ export function PipelineBuilderCard({
             size="sm"
             variant="secondary"
             disabled={!canOpenDispersion}
-            disabledReason="Run 2D S(k, f) or 3D S(k_z, k_y, f) to open in Dispersion."
+            disabledReason="Run 2D S(k, f) or 3D S(k_x, k_y, f) to open in Dispersion."
             onClick={() => handleOpenInModule("analysis.dispersion")}
           >
             <Waves size={13} aria-hidden="true" />
@@ -841,12 +995,13 @@ export function PipelineBuilderCard({
         </label>
       </div>
 
-      {copyStatusMessage ? (
+      {copyStatusMessage || recipeStatusMessage ? (
         <div
           role="status"
+          aria-live="polite"
           className="rounded-fm-sm border border-fm-subtle bg-fm-field px-fm-2 py-fm-1 text-fm-2xs text-fm-secondary"
         >
-          {copyStatusMessage}
+          {copyStatusMessage ?? recipeStatusMessage}
         </div>
       ) : null}
 
@@ -869,10 +1024,28 @@ export function PipelineBuilderCard({
             <span className="text-fm-xs font-semibold text-fm-primary">
               Result · {lastResult.operation}
             </span>
-            <span className="font-fm-mono text-fm-2xs tabular-nums text-fm-muted">
-              key: {lastResult.cache_key.slice(0, 12)}
-              {lastDerivedId ? ` · registered` : ""}
-            </span>
+            <div className="flex flex-wrap items-center gap-fm-2">
+              {lastResult.operation === "dispersion_1d" &&
+              lastResult.folded_heatmap_2d &&
+              lastResult.folded_k_axis_rad_per_m?.length ? (
+                <div className="w-36">
+                  <SegmentedControl<"full" | "folded">
+                    aria-label="Brillouin zone display"
+                    columns={2}
+                    options={[
+                      { value: "full", label: "Full BZ" },
+                      { value: "folded", label: "1st BZ" },
+                    ]}
+                    value={bzViewMode}
+                    onValueChange={setBzViewMode}
+                  />
+                </div>
+              ) : null}
+              <span className="font-fm-mono text-fm-2xs tabular-nums text-fm-muted">
+                key: {lastResult.cache_key.slice(0, 12)}
+                {lastDerivedId ? ` · registered` : ""}
+              </span>
+            </div>
           </div>
 
           {lastResult.synthetic_fallback ? (
@@ -888,6 +1061,9 @@ export function PipelineBuilderCard({
             ariaLabel={`Postprocess result chart for ${lastResult.operation}`}
             height={240}
             optionBuilder={resultOptionBuilder}
+            onPointSelect={
+              lastResult.operation === "temporal_fft" ? handleSpectrumPointSelect : undefined
+            }
           />
 
           {lastResult.operation === "temporal_fft" && lastResult.peaks.length > 0 ? (

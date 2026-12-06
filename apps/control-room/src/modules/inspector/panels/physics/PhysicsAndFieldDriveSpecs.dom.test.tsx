@@ -841,8 +841,8 @@ describe("Physics, Transport, Spin & FieldDrive Specs (Wave 4 Parity)", () => {
         }}
       />,
     );
-    // Bk = 2 * 4.5e5 / 8e5 = 1.125 T
-    expect(mounted.host.textContent).toContain("1.125 T");
+    // Bk = 2 * (4.5e5 + 2 * 1.0e4) / 8e5 = 1.175 T
+    expect(mounted.host.textContent).toContain("1.175 T");
     expect(mounted.host.textContent).toContain("objects[0].physics_stack[0]");
     expect(mounted.host.textContent).toContain("material:py");
 

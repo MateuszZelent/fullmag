@@ -19,7 +19,10 @@ import { Dispersion3DCanvas } from "./components/Dispersion3DCanvas";
 import { DispersionLeftPanel } from "./components/DispersionLeftPanel";
 import { DISPERSION_RIGHT_TOOL_PANELS } from "./components/DispersionRightToolPanels";
 import { Ifc2DCanvas } from "./components/Ifc2DCanvas";
-import { resolveDispersionBundle } from "./dispersionModel";
+import {
+  extractDispersionMaterialFromScene,
+  resolveDispersionBundle,
+} from "./dispersionModel";
 import { dispersionModuleStore, useDispersionSelector } from "./dispersionStore";
 
 function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
@@ -53,12 +56,35 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     dispersionModuleStore.clearTransientSelection();
   }, [activeSourceId]);
 
+  // Auto-sync analytical material/field/thickness parameters from the active study scene
+  // when the user has not manually customized the Spin-Wave Model inputs yet.
+  useEffect(() => {
+    if (!kernel || typeof kernel.api?.model?.scene !== "function") return;
+    if (dispersionModuleStore.get().userEditedMaterial) return;
+    const controller = new AbortController();
+    void kernel.api.model
+      .scene({ signal: controller.signal })
+      .then((scene) => {
+        if (controller.signal.aborted) return;
+        const extracted = extractDispersionMaterialFromScene(scene);
+        if (extracted) {
+          dispersionModuleStore.syncMaterialFromStudy(extracted.patch, extracted.summary, false);
+        }
+      })
+      .catch(() => {
+        // Standalone / offline mode: keep default analytical preset cleanly
+      });
+    return () => controller.abort();
+  }, [activeSourceId, kernel]);
+
   const uiRegime = useDispersionSelector((s) => s.uiRegime);
   const material = useDispersionSelector((s) => s.material);
   const showPssw = useDispersionSelector((s) => s.showPssw);
   const f0GHz = useDispersionSelector((s) => s.f0GHz);
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
+  const ridgeSnrThresholdDb = useDispersionSelector((s) => s.ridgeSnrThresholdDb);
+  const suppressRidgeCutoffArtifacts = useDispersionSelector((s) => s.suppressRidgeCutoffArtifacts);
 
   const bundle = useMemo(
     () => {
@@ -76,6 +102,8 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         angleDeg,
         api: kernelApi,
         sessionScopeKey: activeSessionScopeKey,
+        ridgeSnrThresholdDb,
+        suppressRidgeCutoffArtifacts,
       });
     },
     [
@@ -90,7 +118,9 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       material,
       pathKind,
       registryRev,
+      ridgeSnrThresholdDb,
       showPssw,
+      suppressRidgeCutoffArtifacts,
       uiRegime,
     ],
   );
@@ -140,7 +170,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
           gap: "var(--fm-space-3)",
           minInlineSize: 0,
         }}

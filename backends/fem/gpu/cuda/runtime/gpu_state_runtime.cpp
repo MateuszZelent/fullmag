@@ -173,6 +173,19 @@ bool initialize_context_gpu_state(Context &ctx, std::string &error) {
             error)) {
         return gpu_bootstrap_failed(ctx, error);
     }
+    if (ctx.gpu_state.device.lifecycle.allocated &&
+        ctx.material_fields.runtime.has_value()) {
+        const auto ms_weighted_mass =
+            ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        if (!gpu_state_upload_ms_weighted_node_volumes(
+                ctx.gpu_state.device,
+                ms_weighted_mass.empty() ? nullptr : ms_weighted_mass.data(),
+                static_cast<uint64_t>(ms_weighted_mass.size()),
+                ctx.transfer_audit.audit,
+                error)) {
+            return gpu_bootstrap_failed(ctx, error);
+        }
+    }
     // Keep Slonczewski STT and prescribed SOT target-node masks in independent
     // device slots so enabling both modules never aliases one mask onto the
     // other.

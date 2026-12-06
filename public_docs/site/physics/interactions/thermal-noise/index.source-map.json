@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
-    "reviewed_at": "2026-11-26",
+    "reviewed_revision": "f9d24b2367e7d2d0c6c22a410634755ceaaa0eac",
+    "reviewed_at": "2026-12-06",
     "path": "public_docs/site/physics/interactions/thermal-noise/index.md",
     "title": "Thermal Brown noise",
     "interaction": "thermal noise"
@@ -11,25 +11,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "partial",
-      "reason": "Counter-based splitmix64 Box-Muller sampling executes with fixed-step Heun recommended; ABM3, adaptive_timestep, multilayer FDM, and H_therm output fail closed."
+      "reason": "Counter-based splitmix64 Box-Muller sampling executes on single-grid and variable-dz multilayer stacks with fixed-step FP64 Heun; ABM3, adaptive_timestep, multilayer RK4/Relaxation, and H_therm output fail closed."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "partial",
-      "reason": "cuRAND Philox4x32-10 sampling executes in FP64/FP32 with checkpoint v3 RNG provenance; ABM3, adaptive_timestep, multilayer FDM, and H_therm output fail closed."
+      "reason": "cuRAND Philox4x32-10 sampling executes on single-grid (FP64/FP32) and variable-dz multilayer FP64 Heun with SplitMix64 layer/step keys and zero warm-step H2D/D2H transfers; multilayer FP32, RK4/ABM3/adaptive, Relaxation, and H_therm fail closed."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "partial",
-      "reason": "mt19937_64 per-interval sampler executes with raw-draw reuse across rejected retries, FSAL invalidation, and canonical H_therm output."
+      "reason": "mt19937_64 per-interval sampler executes across Tet4 and mixed_certificate_v3 Prism6 MTJ meshes using lumped/variational DG0 W_i and canonical H_therm output; Relaxation and Eigenmodes fail closed."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "Strict public FEM GPU planning fails closed pending CAP-THERM-GPU-001 even though fullmag_cuda_thermal_field_blocks exists and is contract-tested."
+      "status": "partial",
+      "reason": "CAP-THERM-GPU-001 closed for dynamic FP64 fixed-step Heun on Tet4 and mixed_certificate_v3 Prism6 MTJ meshes using fullmag_cuda_thermal_field_blocks and uploaded ms_weighted_node_volumes with zero CPU fallback; FP32, adaptive stepping, and Relaxation/Eigenmodes fail closed pending formal managed release receipts."
     }
   ],
   "sources": [
@@ -55,13 +55,19 @@
       "id": "fdm-gpu-thermal-fp64",
       "path": "backends/fdm/gpu/cuda/interactions/demag_fp64.cu",
       "symbol": "combine_effective_field_fp64_kernel",
-      "responsibility": "FDM GPU FP64 cuRAND Philox4x32-10 thermal field combination."
+      "responsibility": "FDM GPU single-grid FP64 cuRAND Philox4x32-10 thermal field combination."
     },
     {
       "id": "fdm-gpu-thermal-fp32",
       "path": "backends/fdm/gpu/cuda/interactions/demag_fp32.cu",
       "symbol": "combine_effective_field_fp32_kernel",
-      "responsibility": "FDM GPU FP32 cuRAND Philox4x32-10 thermal field combination."
+      "responsibility": "FDM GPU single-grid FP32 cuRAND Philox4x32-10 thermal field combination."
+    },
+    {
+      "id": "fdm-gpu-multilayer-fp64",
+      "path": "backends/fdm/gpu/cuda/integrators/multilayer_heun.cu",
+      "symbol": "generate_multilayer_thermal_noise_fp64_kernel",
+      "responsibility": "Variable-dz multilayer CUDA FP64 Philox thermal generator with SplitMix64 layer/step keys."
     },
     {
       "id": "fem-cpu-thermal-sigma",
@@ -73,19 +79,25 @@
       "id": "fem-cpu-thermal-sampler",
       "path": "backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp",
       "symbol": "refresh_thermal_brown_field",
-      "responsibility": "FEM CPU mt19937_64 nodal sampler with retry raw-draw reuse and H_therm output."
+      "responsibility": "FEM CPU mt19937_64 nodal sampler with retry raw-draw reuse, variational DG0 weights, and H_therm output."
     },
     {
       "id": "fem-gpu-thermal-kernel",
       "path": "backends/fem/gpu/cuda/interactions/thermal/thermal_kernels.cu",
       "symbol": "fullmag_cuda_thermal_field_blocks",
-      "responsibility": "FEM GPU splitmix64 kernel with ComputeMaxSigma gating (non-promoting pending CAP-THERM-GPU-001)."
+      "responsibility": "FEM GPU splitmix64 kernel consuming node_volumes or ms_weighted_node_volumes for dynamic FP64 Heun."
     },
     {
       "id": "fem-gpu-fused-heff",
       "path": "backends/fem/gpu/cuda/fields/vector_field_kernels.cu",
       "symbol": "fullmag_cuda_accumulate_heff_fused_xyz",
       "responsibility": "FEM GPU single-launch fused H_eff combiner."
+    },
+    {
+      "id": "fem-gpu-rk-thermal",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_thermal_field.cu",
+      "symbol": "gpu_rk_compute_thermal_field_contribution",
+      "responsibility": "FEM GPU RK device-resident thermal cache, validation, and kernel dispatch."
     }
   ],
   "symbols": [
@@ -101,17 +113,17 @@
     {
       "id": "eq-public-thermal-noise-thermal-field",
       "symbols": ["H_th"],
-      "sources": ["fdm-cpu-thermal-soa", "fdm-cpu-thermal-step", "fdm-gpu-thermal-fp64", "fdm-gpu-thermal-fp32", "fem-cpu-thermal-sampler", "fem-gpu-thermal-kernel"]
+      "sources": ["fdm-cpu-thermal-soa", "fdm-cpu-thermal-step", "fdm-gpu-thermal-fp64", "fdm-gpu-thermal-fp32", "fdm-gpu-multilayer-fp64", "fem-cpu-thermal-sampler", "fem-gpu-thermal-kernel"]
     },
     {
       "id": "eq-public-thermal-noise-thermal-amplitude",
       "symbols": ["alpha", "kB", "T", "gamma_mu0", "Vi", "dt_n"],
-      "sources": ["fem-cpu-thermal-sigma", "fdm-cpu-thermal-soa", "fdm-gpu-thermal-fp64", "fem-gpu-thermal-kernel"]
+      "sources": ["fem-cpu-thermal-sigma", "fdm-cpu-thermal-soa", "fdm-gpu-thermal-fp64", "fdm-gpu-multilayer-fp64", "fem-gpu-thermal-kernel", "fem-gpu-rk-thermal"]
     },
     {
       "id": "eq-public-thermal-noise-thermal-covariance",
       "symbols": ["H_th", "dt_n"],
-      "sources": ["fdm-cpu-thermal-step", "fem-cpu-thermal-sampler", "fem-gpu-thermal-kernel"]
+      "sources": ["fdm-cpu-thermal-step", "fdm-gpu-multilayer-fp64", "fem-cpu-thermal-sampler", "fem-gpu-thermal-kernel"]
     }
   ],
   "public_api": {
@@ -124,7 +136,7 @@
         "si_unit": "$\\mathrm{K}$",
         "validation": "finite strictly positive float ($T > 0$)",
         "meaning": "thermal bath temperature $T$",
-        "backend_support": "FDM CPU/GPU, FEM CPU; FEM GPU rejected (`CAP-THERM-GPU-001`)",
+        "backend_support": "FDM CPU/GPU (FP64) & FEM CPU/GPU (FP64 dynamic Heun)",
         "problem_ir": "energy_terms[].temperature"
       },
       {
@@ -132,9 +144,9 @@
         "type": "int | None",
         "default": "None",
         "si_unit": "$1$",
-        "validation": "`None` (system entropy) or positive integer (`seed <= 0` rejected)",
+        "validation": "`None` (`system_entropy`, resolved to nonzero `resolved_seed`) or positive integer (`seed <= 0` rejected)",
         "meaning": "replay seed for per-lane RNG stream",
-        "backend_support": "FDM CPU/GPU, FEM CPU; FEM GPU rejected (`CAP-THERM-GPU-001`)",
+        "backend_support": "FDM CPU/GPU & FEM CPU/GPU",
         "problem_ir": "energy_terms[].seed"
       },
       {
@@ -144,7 +156,7 @@
         "si_unit": "$\\mathrm{K}$",
         "validation": "delegates to `fm.ThermalNoise(temperature, seed=seed)`",
         "meaning": "stage-first thermal-noise authoring helper",
-        "backend_support": "FDM CPU/GPU, FEM CPU; FEM GPU rejected (`CAP-THERM-GPU-001`)",
+        "backend_support": "FDM CPU/GPU & FEM CPU/GPU (FP64 dynamic Heun)",
         "problem_ir": "energy_terms[]"
       }
     ]

@@ -17,6 +17,7 @@ export * from "./export3dColorEvaluator";
 export * from "./export3dVoxelShell";
 export * from "./export3dArrowGeometry";
 export * from "./export3dGltfBuilder";
+export * from "./export3dPlotAnnotations";
 export * from "./export3dZipArchive";
 export * from "./export3dVtkSerializer";
 export * from "./plot3dExportHelpers";

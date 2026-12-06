@@ -22,10 +22,12 @@ import {
   renderModeDifferenceToCanvas,
   renderSpatialMode2DToCanvas,
   renderSpatialMode3DToCanvas,
+  resolveDominantVectorComponent,
   resolveSpatialFieldDataFromPayload,
   sampleModeColorRgb,
   spatialFieldFromDecodedComplex,
   spatialRegularGridFromModeSlice2D,
+  spatialRegularGridFromModeVolume3D,
   toComplexMode3DSource,
   type Canvas2DRenderSurfaceLike,
   type SpatialFemSurfaceFieldData,
@@ -537,6 +539,67 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
     if (multiField?.kind === "fem-surface") {
       expect(multiField.triangles.length).toBe(192);
       expect(multiField.positions.length).toBe(32 * 4 * 3);
+    }
+  });
+
+  it("maps TrajectoryModeSlice2D physical cell sizes + component channel and builds 3D vector SpatialRegularGrid from TrajectoryModeVolume3D", () => {
+    // mx-only 2D slice preserves exact cell_size_m and routes amplitude to reX/imX (not hardcoded reZ)
+    const sliceMx = spatialRegularGridFromModeSlice2D({
+      nx: 4,
+      ny: 2,
+      focus_frequency_hz: 8.5e9,
+      amplitude: [1, 2, 3, 4, 2, 1, 2, 3],
+      phase: [0, 0, 0, 0, 0, 0, 0, 0],
+      cell_size_m: [20e-9, 10e-9, 5e-9],
+      component: "mx",
+    });
+    expect(sliceMx.bounds?.[1]).toBeCloseTo(80e-9, 12);
+    expect(sliceMx.bounds?.[3]).toBeCloseTo(20e-9, 12);
+    expect(resolveDominantVectorComponent(sliceMx)).toBe("x");
+
+    // 3D multi-component mode volume maps directly into SpatialRegularGridFieldData with nz > 1
+    const volField = spatialRegularGridFromModeVolume3D({
+      focus_frequency_hz: 12.4e9,
+      nx: 2,
+      ny: 2,
+      nz: 2,
+      cell_size_m: [5e-9, 5e-9, 5e-9],
+      components: ["mx", "my", "mz"],
+      re: Array.from({ length: 8 * 3 }, (_, idx) => (idx % 3 === 1 ? 2.5 : 0.1)),
+      im: Array(8 * 3).fill(0),
+    });
+    expect(volField.nz).toBe(2);
+    expect(volField.vector.reY.length).toBe(8);
+    expect(resolveDominantVectorComponent(volField)).toBe("y");
+
+    // Payload resolver prefers mode_volumes_3d over mode_slice_2d when both exist
+    const resolved = resolveSpatialFieldDataFromPayload(
+      {
+        mode_slice_2d: {
+          nx: 2,
+          ny: 2,
+          focus_frequency_hz: 12.4e9,
+          amplitude: [1, 1, 1, 1],
+          phase: [0, 0, 0, 0],
+        },
+        mode_volumes_3d: [
+          {
+            focus_frequency_hz: 12.4e9,
+            nx: 2,
+            ny: 2,
+            nz: 2,
+            cell_size_m: [5e-9, 5e-9, 5e-9],
+            components: ["mx", "my", "mz"],
+            re: Array(8 * 3).fill(0.5),
+            im: Array(8 * 3).fill(0),
+          },
+        ],
+      },
+      null,
+    );
+    expect(resolved?.kind).toBe("fdm-grid");
+    if (resolved?.kind === "fdm-grid") {
+      expect(resolved.nz).toBe(2);
     }
   });
 });
