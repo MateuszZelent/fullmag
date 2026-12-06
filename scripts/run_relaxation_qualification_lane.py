@@ -126,8 +126,11 @@ def sha256_state_artifact(path: Path) -> str:
 
 def write_json(path: Path, value: Any) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(canonical_bytes(value) + b"\n")
-    return sha256_file(path)
+    payload = canonical_bytes(value) + b"\n"
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp_path.write_bytes(payload)
+    os.replace(tmp_path, path)
+    return sha256_bytes(payload)
 
 
 def finite(value: object) -> bool:
@@ -609,8 +612,8 @@ def parity_artifact(
                 "baseline_input_contract_sha256": baseline_item["input_contract_sha256"],
                 "target_final_state_sha256": target["final_state_sha256"][0],
                 "baseline_final_state_sha256": baseline_item["final_state_sha256"][0],
-                "target_metrics": dict(target_metrics),
-                "baseline_metrics": dict(baseline_metrics),
+                "target_metrics": {name: float(target_metrics[name]) for name in tolerances},
+                "baseline_metrics": {name: float(baseline_metrics[name]) for name in tolerances},
                 "absolute_error": absolute_error,
                 "tolerance": tolerance_values,
                 "status": "passed",

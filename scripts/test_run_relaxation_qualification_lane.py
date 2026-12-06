@@ -155,6 +155,8 @@ def _refinement(lane_name: str, precision: str) -> dict[str, object]:
                             "mx": 0.0,
                             "my": 0.0,
                             "mz": 1.0,
+                            "repeatability_energy_relative_spread": 0.0,
+                            "repeatability_max_torque_apm": 1.0,
                         }
                     },
                 }
@@ -216,6 +218,12 @@ def test_gpu_parity_matches_workloads_by_case_not_full_lane_id(tmp_path: Path) -
     assert len(parity["artifact_path"]) > 0
     document = json.loads((tmp_path / path).read_text(encoding="utf-8"))
     assert len(document["comparisons"]) == 6
+    expected_metric_keys = set(document["tolerances"])
+    for comparison in document["comparisons"]:
+        assert set(comparison["target_metrics"]) == expected_metric_keys
+        assert set(comparison["baseline_metrics"]) == expected_metric_keys
+        assert set(comparison["absolute_error"]) == expected_metric_keys
+        assert set(comparison["tolerance"]) == expected_metric_keys
     assert {
         comparison["baseline_workload_id"]
         for comparison in document["comparisons"]
