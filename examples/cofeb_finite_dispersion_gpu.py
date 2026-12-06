@@ -74,7 +74,7 @@ study.save(
         "include_complex_amplitudes": False,
     },
 )
-study.save("mode", indices=(0, 1, 2, 3))
+study.save("mode", indices=(0, 1))
 
 study.stages.add_relax(
     stage_id="relax",
@@ -84,10 +84,10 @@ study.stages.add_relax(
 )
 study.stages.add_eigenmodes(
     stage_id="eigenmodes",
-    count=32,
+    count=64,
     target="frequency_window",
-    frequency_min=0.5e9,
-    frequency_max=3.5e9,
+    frequency_min=0.95e9,
+    frequency_max=3.2e9,
     operator="full_2x2",
     include_demag=True,
     equilibrium_source="relax",

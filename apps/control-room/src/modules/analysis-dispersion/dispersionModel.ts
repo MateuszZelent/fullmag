@@ -1673,7 +1673,7 @@ export function buildFourierDispersionHeatmap(
 
   const linearValues = new Float64Array(nK * nF);
   const logValues = new Float64Array(nK * nF);
-  const invMax = maxRawIntensity > 1e-30 ? 1 / maxRawIntensity : 0;
+  const invMax = maxRawIntensity > 0 ? 1 / maxRawIntensity : 0;
   const floorLin = Math.pow(10, -dynamicRangeDb / 10);
 
   for (let i = 0; i < rawGrid.length; i++) {

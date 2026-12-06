@@ -68,7 +68,7 @@ export function FourierDispersionSpectrumCard({
 }: FourierDispersionSpectrumCardProps): JSX.Element {
   const [scale, setScale] = useState<"log" | "linear">("log");
   const [component, setComponent] = useState<string>("total");
-  const [broadeningGHz, setBroadeningGHz] = useState<number>(0.12);
+  const [broadeningGHz, setBroadeningGHz] = useState<number>(0.04);
   const [showOverlay, setShowOverlay] = useState<boolean>(true);
   const [showPeaks, setShowPeaks] = useState<boolean>(true);
   const [hoverInfo, setHoverInfo] = useState<{

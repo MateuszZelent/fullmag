@@ -2902,7 +2902,20 @@ fn completed_modal_eigen_root(
             .task
             .ownership_epoch
             .context("modal output epoch missing")?;
-        let maximum = memory_reserve
+        let leased_memory = candidate
+            .task
+            .coordinator_genesis
+            .as_ref()
+            .and_then(|genesis| {
+                genesis.checkpoint["claim"]["lease"]["budget"]["memory_bytes"].as_u64()
+            });
+        let effective_memory_reserve = match (leased_memory, memory_reserve) {
+            (Some(leased), Some(requested)) => Some(leased.max(requested)),
+            (Some(leased), None) => Some(leased),
+            (None, Some(requested)) => Some(requested),
+            (None, None) => None,
+        };
+        let maximum = effective_memory_reserve
             .map(|bytes| bytes / 8)
             .unwrap_or(fullmag_application::MODAL_EIGEN_BUNDLE_MAX_BYTES as u64)
             .min(fullmag_application::MODAL_EIGEN_BUNDLE_MAX_BYTES as u64);
@@ -3036,8 +3049,25 @@ fn completed_frequency_response_root(
                 if let Some(capture) = fullmag_runner::artifact_generation::capture(&path)? {
                     if capture.commit != expected { bail!("published response generation differs from CAS"); }
                 } else {
-                    restore_completed_frequency_response_root(store, task, catalog, &bundle, &expected,
-                        &path, memory_reserve.context("response restoration has no admitted RAM reserve")?)?;
+                    let leased_memory = task.coordinator_genesis.as_ref().and_then(|genesis| {
+                        genesis.checkpoint["claim"]["lease"]["budget"]["memory_bytes"].as_u64()
+                    });
+                    let effective_memory_reserve = match (leased_memory, memory_reserve) {
+                        (Some(leased), Some(requested)) => Some(leased.max(requested)),
+                        (Some(leased), None) => Some(leased),
+                        (None, Some(requested)) => Some(requested),
+                        (None, None) => None,
+                    };
+                    restore_completed_frequency_response_root(
+                        store,
+                        task,
+                        catalog,
+                        &bundle,
+                        &expected,
+                        &path,
+                        effective_memory_reserve
+                            .context("response restoration has no admitted RAM reserve")?,
+                    )?;
                 }
                 root = Some(path);
             }
@@ -6647,6 +6677,45 @@ mod tests {
         .unwrap()
         .expect("succeeded accepted modal output should expose its attempt generation");
         assert_eq!(projected.analysis_root, analysis_root);
+
+        // Live runs record `minimum_resources.memory_bytes = 1` as a scheduler
+        // floor while the worker lease carries the actual admitted RAM budget.
+        {
+            let task = run
+                .tasks
+                .iter_mut()
+                .find(|task| task.task_id == task_id)
+                .unwrap();
+            task.coordinator_genesis = Some(fullmag_session::FmsCoordinatorGenesis {
+                run_id: context.run_id.clone(),
+                task_id: task_id.clone(),
+                attempt_id: task.attempt_id.clone().unwrap(),
+                ownership_epoch: epoch,
+                lease_token: "lease-test-token".into(),
+                lease_heartbeat_sequence: 0,
+                checkpoint_sha256: "0".repeat(64),
+                checkpoint: json!({
+                    "claim": {
+                        "lease": {
+                            "budget": {
+                                "memory_bytes": (fullmag_application::MODAL_EIGEN_BUNDLE_MAX_BYTES as u64) * 8
+                            }
+                        }
+                    }
+                }),
+            });
+        }
+        let projected_with_sentinel_floor = completed_modal_eigen_root(
+            &store,
+            &accepted,
+            &context,
+            &run,
+            &artifacts,
+            Some(1),
+        )
+        .unwrap()
+        .expect("leased worker memory budget should satisfy projection reserve when minimum_resources is 1 byte");
+        assert_eq!(projected_with_sentinel_floor.analysis_root, analysis_root);
 
         let mut stage_execution = build_stage_execution(
             &accepted,
