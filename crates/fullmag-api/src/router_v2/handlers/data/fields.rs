@@ -7367,6 +7367,28 @@ pub(crate) struct RunScopedFemMesh {
     pub topology_fingerprint: String,
 }
 
+fn try_parse_fem_mesh_bytes(bytes: &[u8]) -> Option<FemMeshPayload> {
+    if let Ok(mesh) = serde_json::from_slice::<FemMeshPayload>(bytes) {
+        return Some(mesh);
+    }
+    if let Ok(mesh_ir) = serde_json::from_slice::<fullmag_ir::MeshIR>(bytes) {
+        return Some(FemMeshPayload::from_geometry_only_domain_mesh(
+            &mesh_ir,
+            &[],
+            &[],
+            None,
+        ));
+    }
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        if let Some(mesh) = crate::quantities::extract_fem_mesh_from_metadata(
+            &crate::shared_json::SharedJson::from(value),
+        ) {
+            return Some(mesh);
+        }
+    }
+    None
+}
+
 fn try_parse_fem_mesh_json(path: &std::path::Path) -> Result<Option<FemMeshPayload>, ApiError> {
     if !path.is_file() {
         return Ok(None);
@@ -7374,21 +7396,7 @@ fn try_parse_fem_mesh_json(path: &std::path::Path) -> Result<Option<FemMeshPaylo
     let bytes = std::fs::read(path).map_err(|error| {
         ApiError::internal(format!("failed to read run mesh '{}': {error}", path.display()))
     })?;
-    if let Ok(mesh) = serde_json::from_slice::<FemMeshPayload>(&bytes) {
-        return Ok(Some(mesh));
-    }
-    if let Ok(mesh_ir) = serde_json::from_slice::<fullmag_ir::MeshIR>(&bytes) {
-        let payload = FemMeshPayload::from_geometry_only_domain_mesh(&mesh_ir, &[], &[], None);
-        return Ok(Some(payload));
-    }
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        if let Some(mesh) = crate::quantities::extract_fem_mesh_from_metadata(
-            &crate::shared_json::SharedJson::from(value),
-        ) {
-            return Ok(Some(mesh));
-        }
-    }
-    Ok(None)
+    Ok(try_parse_fem_mesh_bytes(&bytes))
 }
 
 /// Load a FEM mesh directly from a run/folder directory without touching any active live session.
@@ -7427,6 +7435,20 @@ pub(crate) fn load_run_scoped_fem_mesh(
                     mesh_revision: 1,
                     topology_fingerprint,
                 }));
+            }
+        }
+        // Fallback to active frequency-domain generation metadata (e.g. live accepted modal worker output).
+        if let Ok(Some(generation)) = fullmag_runner::artifact_generation::capture(dir) {
+            if let Ok(bytes) = generation.read_member(dir, "metadata.json") {
+                if let Some(payload) = try_parse_fem_mesh_bytes(&bytes) {
+                    let topology_fingerprint =
+                        fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+                    return Ok(Some(RunScopedFemMesh {
+                        payload,
+                        mesh_revision: 1,
+                        topology_fingerprint,
+                    }));
+                }
             }
         }
         // Fallback to saved playback sidecar geometry (playback.json + geometry artifact).
@@ -7686,7 +7708,8 @@ fn load_run_scoped_plain_field_values(
 }
 
 /// Sessionless run/folder-scoped FMVP v5 binary vector encoder.
-/// Validates mesh identity strictly against the *run's* FEM mesh (never the active live session).
+/// Validates mesh identity strictly against the *run's* FEM mesh (never an unrelated live session).
+#[allow(dead_code)]
 pub(crate) fn build_run_scoped_field_vector_response(
     artifact_dir: &std::path::Path,
     run_id: &str,
@@ -7694,7 +7717,28 @@ pub(crate) fn build_run_scoped_field_vector_response(
     query: &crate::schemas::analysis_sessionless::RunScopedFieldQuery,
     headers: &HeaderMap,
 ) -> Result<axum::response::Response, ApiError> {
-    let run_mesh = load_run_scoped_fem_mesh(artifact_dir)?;
+    build_run_scoped_field_vector_response_with_fallback_mesh(
+        artifact_dir,
+        run_id,
+        field_id,
+        query,
+        headers,
+        None,
+    )
+}
+
+pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh(
+    artifact_dir: &std::path::Path,
+    run_id: &str,
+    field_id: &str,
+    query: &crate::schemas::analysis_sessionless::RunScopedFieldQuery,
+    headers: &HeaderMap,
+    active_session_mesh_fallback: Option<RunScopedFemMesh>,
+) -> Result<axum::response::Response, ApiError> {
+    let run_mesh = match active_session_mesh_fallback {
+        Some(mesh) => Some(mesh),
+        None => load_run_scoped_fem_mesh(artifact_dir)?,
+    };
     let generation = fullmag_runner::artifact_generation::capture(artifact_dir).map_err(|error| {
         ApiError::internal(format!("invalid frequency-domain artifact generation: {error}"))
     })?;
@@ -7991,13 +8035,34 @@ pub(crate) fn build_run_scoped_field_vector_response(
 
 /// Sessionless run/folder-scoped FMMT v2 binary mesh encoder.
 /// Validates mesh identity against the *run's* field metadata when applicable.
+#[allow(dead_code)]
 pub(crate) fn build_run_scoped_field_mesh_response(
     artifact_dir: &std::path::Path,
     run_id: &str,
     field_id: &str,
     headers: &HeaderMap,
 ) -> Result<axum::response::Response, ApiError> {
-    let Some(run_mesh) = load_run_scoped_fem_mesh(artifact_dir)? else {
+    build_run_scoped_field_mesh_response_with_fallback_mesh(
+        artifact_dir,
+        run_id,
+        field_id,
+        headers,
+        None,
+    )
+}
+
+pub(crate) fn build_run_scoped_field_mesh_response_with_fallback_mesh(
+    artifact_dir: &std::path::Path,
+    run_id: &str,
+    field_id: &str,
+    headers: &HeaderMap,
+    active_session_mesh_fallback: Option<RunScopedFemMesh>,
+) -> Result<axum::response::Response, ApiError> {
+    let run_mesh = match active_session_mesh_fallback {
+        Some(mesh) => Some(mesh),
+        None => load_run_scoped_fem_mesh(artifact_dir)?,
+    };
+    let Some(run_mesh) = run_mesh else {
         return Err(ApiError::not_found(format!(
             "run_fem_mesh_not_found: no FEM mesh artifact found for run '{run_id}'"
         )));

@@ -1289,7 +1289,14 @@ fn active_lane_operations(
         ),
         (
             "study.eigenmodes".into(),
-            if eigen_engine || planner.supports_coupled_eigenmodes {
+            if eigen_engine
+                || planner.supports_coupled_eigenmodes
+                || matches!(
+                    planner.engine_id,
+                    fullmag_runner::RuntimeEngineId::FemCpuNative
+                        | fullmag_runner::RuntimeEngineId::FemNativeGpu
+                )
+            {
                 supported(
                     "The resolved planner lane advertises eigenmode execution.",
                     &["planner:eigenmodes"],

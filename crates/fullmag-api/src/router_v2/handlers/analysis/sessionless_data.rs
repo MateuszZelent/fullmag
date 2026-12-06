@@ -29,7 +29,9 @@ use crate::router_v2::handlers::analysis::results::{
     AnalysisResultDatasetCatalogResource, AnalysisResultDatasetManifestResource,
 };
 use crate::router_v2::handlers::data::fields::{
-    build_run_scoped_field_mesh_response, build_run_scoped_field_vector_response,
+    build_run_scoped_field_mesh_response_with_fallback_mesh,
+    build_run_scoped_field_vector_response_with_fallback_mesh,
+    RunScopedFemMesh,
 };
 use crate::router_v2::handlers::data::tables::table_column_meta;
 use crate::schemas::analysis_sessionless::{
@@ -341,6 +343,38 @@ pub async fn get_sessionless_run_dataset_manifest(
     ),
     tag = "analysis"
 )]
+async fn active_session_mesh_for_live_run_scope(
+    state: &Arc<AppState>,
+    run_id: &str,
+    folder_path: Option<&str>,
+    project_id: Option<&str>,
+) -> Option<RunScopedFemMesh> {
+    // Strictly isolate saved-run / host-folder reads from any active live session's mesh.
+    if folder_path.map(str::trim).is_some_and(|p| !p.is_empty())
+        || project_id.map(str::trim).is_some_and(|p| !p.is_empty())
+    {
+        return None;
+    }
+    let guard = state.current_live_state.read().await;
+    let snapshot = guard.as_ref()?;
+    let active_id = snapshot
+        .run
+        .as_ref()
+        .map(|r| r.run_id.as_str())
+        .unwrap_or(snapshot.session.run_id.as_str());
+    if run_id != "current" && run_id != "run:current" && run_id != active_id {
+        return None;
+    }
+    let mesh = snapshot.fem_mesh.as_ref()?;
+    let payload: fullmag_runner::FemMeshPayload = (**mesh).clone();
+    let topology_fingerprint = fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+    Some(RunScopedFemMesh {
+        payload,
+        mesh_revision: snapshot.mesh_revision.max(1),
+        topology_fingerprint,
+    })
+}
+
 pub async fn get_sessionless_run_field_vector(
     State(state): State<Arc<AppState>>,
     AxumPath((run_id, quantity_id)): AxumPath<(String, String)>,
@@ -354,8 +388,22 @@ pub async fn get_sessionless_run_field_vector(
         query.project_id.as_deref(),
     )
     .await?;
+    let active_mesh = active_session_mesh_for_live_run_scope(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await;
     tokio::task::spawn_blocking(move || {
-        build_run_scoped_field_vector_response(&artifact_dir, &run_id, &quantity_id, &query, &headers)
+        build_run_scoped_field_vector_response_with_fallback_mesh(
+            &artifact_dir,
+            &run_id,
+            &quantity_id,
+            &query,
+            &headers,
+            active_mesh,
+        )
     })
     .await
     .map_err(|error| ApiError::internal(format!("run-scoped vector field task failed: {error}")))?
@@ -386,8 +434,21 @@ pub async fn get_sessionless_run_field_mesh(
         query.project_id.as_deref(),
     )
     .await?;
+    let active_mesh = active_session_mesh_for_live_run_scope(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await;
     tokio::task::spawn_blocking(move || {
-        build_run_scoped_field_mesh_response(&artifact_dir, &run_id, &quantity_id, &headers)
+        build_run_scoped_field_mesh_response_with_fallback_mesh(
+            &artifact_dir,
+            &run_id,
+            &quantity_id,
+            &headers,
+            active_mesh,
+        )
     })
     .await
     .map_err(|error| ApiError::internal(format!("run-scoped mesh task failed: {error}")))?

@@ -501,15 +501,21 @@ fn validate_fem_cpu_strict_passive(
 ) -> Result<()> {
     execution.validate_shape().map_err(anyhow::Error::msg)?;
     if execution.requested.backend != fullmag_ir::BackendTarget::Fem
-        || execution.requested.device != fullmag_ir::ExecutionDevice::Cpu
+        || !matches!(
+            execution.requested.device,
+            fullmag_ir::ExecutionDevice::Cpu
+                | fullmag_ir::ExecutionDevice::Gpu
+                | fullmag_ir::ExecutionDevice::Auto
+        )
         || execution.requested.precision != fullmag_ir::ExecutionPrecision::Double
         || execution.requested.mode != fullmag_ir::ExecutionMode::Strict
-        || execution.requested.resources.gpu.is_some()
+        || (execution.requested.device == fullmag_ir::ExecutionDevice::Cpu
+            && execution.requested.resources.gpu.is_some())
         || problem.backend_policy.requested_backend != fullmag_ir::BackendTarget::Fem
         || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
         || problem.validation_profile.execution_mode != fullmag_ir::ExecutionMode::Strict
     {
-        bail!("accepted Relax→FemEigen handoff requires requested FEM CPU double strict execution");
+        bail!("accepted Relax→FemEigen handoff requires requested FEM CPU/GPU double strict execution");
     }
     if !problem_has_no_current(problem) {
         bail!("accepted Relax→FemEigen handoff is limited to passive zero-current stages");
@@ -540,14 +546,23 @@ fn floquet_eigen_step_contract(
     } = &problem.study else {
         bail!("accepted eigenmodes node differs from captured Eigenmodes IR");
     };
+    let is_floquet_lane =
+        matches!(k_sampling, Some(fullmag_ir::KSamplingIR::Path { points, .. }) if points.len() >= 2)
+            && spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Floquet
+            && *magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox;
+    let is_open_airbox_k0_lane =
+        matches!(
+            k_sampling,
+            None | Some(fullmag_ir::KSamplingIR::Single { k_vector: [0.0, 0.0, 0.0] })
+        )
+            && spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Free
+            && *magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0;
     if *equilibrium != fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-        || !matches!(k_sampling, Some(fullmag_ir::KSamplingIR::Path { points, .. }) if points.len() >= 2)
-        || spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Floquet
-        || *magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+        || (!is_floquet_lane && !is_open_airbox_k0_lane)
         || *include_mechanics
         || !problem_has_no_current(problem)
     {
-        bail!("accepted first-slice FemEigen requires passive RelaxedInitialState with a Floquet KPath and Floquet airbox");
+        bail!("accepted FemEigen requires passive RelaxedInitialState with either Floquet KPath + Floquet airbox or free k=0 + open_airbox_k0");
     }
     let input = StudyInputPort {
         port_id: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),

@@ -3444,7 +3444,7 @@ fn read_hdf5_json_dataset(file: &hdf5::File, path: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-#[cfg(any(test, feature = "stage-autosave-hdf5"))]
+#[cfg(any(feature = "stage-autosave-hdf5", test))]
 fn extract_grid_and_cell_from_json(doc: &Value) -> (Option<[usize; 3]>, Option<[f64; 3]>) {
     let parse_u3 = |val: Option<&Value>| -> Option<[usize; 3]> {
         let arr = val?.as_array()?;

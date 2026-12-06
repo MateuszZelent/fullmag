@@ -1,0 +1,20 @@
+{
+  "name": "@testlab/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "testlab": "./dist/cli.js"
+  },
+  "dependencies": {
+    "@testlab/contracts": "0.1.0",
+    "yaml": "^2.7.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.ts"
+  }
+}

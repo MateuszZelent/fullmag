@@ -1,0 +1,94 @@
+name: testlab
+
+services:
+  portal:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.portal
+    ports:
+      - "127.0.0.1:${TESTLAB_PORT:-4180}:8080"
+    environment:
+      TESTLAB_HOST: 0.0.0.0
+      TESTLAB_PORT: 8080
+      TESTLAB_DB_PATH: /var/lib/testlab/db/testlab.sqlite
+      TESTLAB_ARTIFACTS_DIR: /var/lib/testlab/artifacts
+      TESTLAB_WEB_DIST_DIR: /app/portal/web/dist
+      TESTLAB_SOLVER_WORKER_TOKEN: ${TESTLAB_SOLVER_WORKER_TOKEN:-testlab-local-solver-token-v1}
+      TESTLAB_SOLVER_WORKER_ID: runner-solver-1
+      TESTLAB_SOLVER_WORKER_ENVS: env-solver-cpu,env-solver-gpu,env-fullmag-solver
+      TESTLAB_UI_WORKER_TOKEN: ${TESTLAB_UI_WORKER_TOKEN:-testlab-local-ui-token-v1}
+      TESTLAB_UI_WORKER_ID: runner-ui-1
+      TESTLAB_UI_WORKER_ENVS: env-app-ui,env-fullmag-ui
+      TESTLAB_PROVISIONER_URL: ${TESTLAB_PROVISIONER_URL:-http://host.docker.internal:4189}
+      TESTLAB_PROVISIONER_TOKEN: ${TESTLAB_PROVISIONER_TOKEN:-testlab-local-provisioner-token-v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - testlab_sqlite_data:/var/lib/testlab/db
+      - testlab_artifacts_data:/var/lib/testlab/artifacts
+    restart: unless-stopped
+    networks:
+      - testlab-internal
+
+  runner-solver:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.solver
+    depends_on:
+      portal:
+        condition: service_healthy
+    environment:
+      TESTLAB_PORTAL_URL: http://portal:8080
+      TESTLAB_WORKER_ID: runner-solver-1
+      TESTLAB_WORKER_TOKEN: ${TESTLAB_SOLVER_WORKER_TOKEN:-testlab-local-solver-token-v1}
+      TESTLAB_ENVIRONMENT_IDS: env-solver-cpu,env-solver-gpu,env-fullmag-solver
+      TESTLAB_POLL_INTERVAL_MS: ${TESTLAB_POLL_INTERVAL_MS:-1000}
+      TESTLAB_DISABLE_GPU_PROBE: ${TESTLAB_DISABLE_GPU_PROBE:-0}
+      TESTLAB_PROVISIONER_URL: ${TESTLAB_PROVISIONER_URL:-http://host.docker.internal:4189}
+      TESTLAB_PROVISIONER_TOKEN: ${TESTLAB_PROVISIONER_TOKEN:-testlab-local-provisioner-token-v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    networks:
+      - testlab-internal
+
+  runner-ui:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.runner-ui
+    ipc: host
+    depends_on:
+      portal:
+        condition: service_healthy
+    environment:
+      TESTLAB_PORTAL_URL: http://portal:8080
+      TESTLAB_WORKER_ID: runner-ui-1
+      TESTLAB_WORKER_TOKEN: ${TESTLAB_UI_WORKER_TOKEN:-testlab-local-ui-token-v1}
+      TESTLAB_ENVIRONMENT_IDS: env-app-ui,env-fullmag-ui
+      TESTLAB_POLL_INTERVAL_MS: ${TESTLAB_POLL_INTERVAL_MS:-1000}
+      TESTLAB_PROVISIONER_URL: ${TESTLAB_PROVISIONER_URL:-http://host.docker.internal:4189}
+      TESTLAB_PROVISIONER_TOKEN: ${TESTLAB_PROVISIONER_TOKEN:-testlab-local-provisioner-token-v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    networks:
+      - testlab-internal
+
+  target-app:
+    profiles: ["demo-target"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.target-app
+    restart: unless-stopped
+    networks:
+      testlab-internal:
+        aliases:
+          - target-app.internal
+
+volumes:
+  testlab_sqlite_data:
+  testlab_artifacts_data:
+
+networks:
+  testlab-internal:
+    driver: bridge

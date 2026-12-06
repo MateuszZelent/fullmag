@@ -97,6 +97,7 @@ export function buildFooterTelemetryModel(
       responseSweep,
       solverStageKind: solverStatus?.stage_kind ?? eigensolveStage.kind,
       stageExecution,
+      stageRecord: eigensolveStage.record,
     });
     return buildEigensolveTelemetry(
       eigensolveStage,
@@ -704,21 +705,31 @@ function buildEigensolveTelemetry(
     ? "Eigenmodes"
     : "Frequency response";
   const progressValue =
-    frequencyDomainProgress?.percentLabel ??
-    (typeof record.progress_percent === "number" &&
-    Number.isFinite(record.progress_percent)
-      ? `${Math.round(record.progress_percent)}%`
-      : label);
+    state === "completed"
+      ? (record.progress_label ??
+        (frequencyDomainProgress && frequencyDomainProgress.percentLabel !== "running"
+          ? frequencyDomainProgress.percentLabel
+          : "100%"))
+      : (frequencyDomainProgress?.percentLabel ??
+        (typeof record.progress_percent === "number" &&
+        Number.isFinite(record.progress_percent)
+          ? `${Math.round(record.progress_percent)}%`
+          : label));
   const solverValue =
     frequencyDomainProgress?.solverLabel ??
     frequencyDomainProgress?.solveLabel ??
-    record.progress_label ??
+    (state !== "completed" ? record.progress_label : null) ??
     "Modal eigensolver";
+  const stageMetricResidual =
+    typeof record.metric_value === "number" && Number.isFinite(record.metric_value)
+      ? record.metric_value.toExponential(2)
+      : null;
   const residualValue =
     frequencyDomainProgress?.residualLabel ??
+    stageMetricResidual ??
     frequencyDomainProgress?.pointLabel ??
     frequencyDomainProgress?.frequencyLabel ??
-    "Not reported";
+    (state === "completed" && record.converged ? "Certified" : "Not reported");
   const publication =
     state === "failed"
       ? "Not completed"
@@ -820,13 +831,15 @@ function buildFrequencyDomainProgress({
   responseSweep,
   solverStageKind,
   stageExecution,
+  stageRecord,
 }: {
   responseProgress?: FrequencyDomainSweepProgressResource | null;
   responseSweep?: unknown;
   solverStageKind?: string | null;
   stageExecution?: StageExecutionResource | null;
+  stageRecord?: StageExecutionResource["stages"][number] | null;
 }): FooterFrequencyDomainProgress | null {
-  const activeStage = activeStageRecord(stageExecution);
+  const activeStage = stageRecord ?? activeStageRecord(stageExecution);
   const stageKind =
     solverStageKind ??
     stageExecution?.active_stage_kind ??
@@ -897,9 +910,16 @@ function buildFrequencyDomainProgress({
   const solveLabel =
     parsedStageProgress.solveLabel ??
     frequencyProgressJsonSolveLabel(activeResponseProgress?.progress_json);
+  const stageMetricResidual =
+    stageIsEigenmodes &&
+    typeof activeStage?.metric_value === "number" &&
+    Number.isFinite(activeStage.metric_value)
+      ? activeStage.metric_value.toExponential(2)
+      : null;
   const residualLabel =
     parsedStageProgress.residualLabel ??
-    frequencyProgressJsonResidualLabel(activeResponseProgress?.progress_json);
+    frequencyProgressJsonResidualLabel(activeResponseProgress?.progress_json) ??
+    stageMetricResidual;
   const modeLabel =
     parsedStageProgress.modeLabel ??
     frequencyProgressDemagModeLabel(activeResponseProgress) ??
@@ -926,20 +946,41 @@ function buildFrequencyDomainProgress({
     rangeLabel ? `range ${rangeLabel}` : null,
   ].filter((part): part is string => Boolean(part));
 
+  const resolvedState =
+    activeResponseProgress?.state ?? activeStage?.status ?? "running";
+  const effectivePercent =
+    percent !== null
+      ? Math.round(percent)
+      : resolvedState === "completed" || resolvedState === "skipped"
+        ? 100
+        : null;
+  const fallbackStateLabel =
+    resolvedState === "completed" || resolvedState === "skipped"
+      ? "100%"
+      : resolvedState === "failed"
+        ? "Failed"
+        : resolvedState === "cancelled"
+          ? "Cancelled"
+          : resolvedState === "pending"
+            ? "Pending"
+            : "running";
+
   return {
-    detail: detailParts.join(" · ") || "stage progress pending",
+    detail: detailParts.join(" · ") || (resolvedState === "completed" ? "Completed" : "stage progress pending"),
     frequencyLabel,
     modeLabel,
-    percent: percent === null ? null : Math.round(percent),
+    percent: effectivePercent,
     percentLabel:
-      percent === null ? "running" : `${Math.round(percent).toString()}%`,
+      effectivePercent === null
+        ? fallbackStateLabel
+        : `${effectivePercent.toString()}%`,
     pointLabel,
     rangeLabel,
     residualLabel,
     solutionLabel,
     solveLabel,
     solverLabel,
-    state: activeResponseProgress?.state ?? activeStage?.status ?? "running",
+    state: resolvedState,
     title: stageIsEigenmodes
       ? "Eigenmodes"
       : modeLabel

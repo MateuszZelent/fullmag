@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
+  buildStatusBarCompactExecutionModel,
+  buildStatusBarConnectionModel,
   buildStatusBarEngineModel,
   buildStatusBarMethodModel,
   buildStatusBarMeshModel,
@@ -283,4 +285,155 @@ it("surfaces reserved and resolved GPU identity on the engine status model", () 
   });
   expect(resolvedRun.detail).toContain("RTX 3080 (#0)");
   expect(resolvedRun.title).toContain("resolved_gpu=NVIDIA GeForce RTX 3080");
+});
+
+describe("streamlined status bar presentation models", () => {
+  it("provides concise mesh short labels while keeping full revisions in label and title", () => {
+    expect(
+      buildStatusBarMeshModel({
+        manifestSourceSceneRevision: 44,
+        meshBuildRevision: 57,
+        meshRevision: 42,
+        sceneRevision: 44,
+      }),
+    ).toMatchObject({
+      label: "Mesh rev 42 | build rev 57 | current",
+      shortLabel: "Mesh ready",
+      state: "current",
+    });
+
+    expect(
+      buildStatusBarMeshModel({
+        manifestSourceSceneRevision: 40,
+        meshBuildRevision: 57,
+        meshRevision: 42,
+        sceneRevision: 44,
+      }),
+    ).toMatchObject({
+      shortLabel: "Mesh stale",
+      state: "stale",
+    });
+
+    expect(
+      buildStatusBarMeshModel({
+        activeBuildStatus: "running",
+        meshBuildRevision: 58,
+        meshRevision: 42,
+        sceneRevision: 44,
+      }),
+    ).toMatchObject({
+      shortLabel: "Building mesh…",
+      state: "building",
+    });
+  });
+
+  it("keeps the unified connection indicator quiet when healthy and surfaces errors prominently", () => {
+    expect(
+      buildStatusBarConnectionModel({
+        apiStatus: "ready",
+        realtimeDisrupted: false,
+        realtimeStatus: "connected",
+      }),
+    ).toMatchObject({
+      showLabel: false,
+      state: "connected",
+    });
+
+    // Background polling refresh while realtime is connected should not flicker text.
+    expect(
+      buildStatusBarConnectionModel({
+        apiStatus: "stale",
+        realtimeDisrupted: false,
+        realtimeStatus: "connected",
+      }),
+    ).toMatchObject({
+      showLabel: false,
+      state: "connected",
+    });
+
+    expect(
+      buildStatusBarConnectionModel({
+        apiStatus: "ready",
+        realtimeDisrupted: true,
+        realtimeStatus: "connecting",
+      }),
+    ).toMatchObject({
+      shortLabel: "Reconnecting…",
+      showLabel: true,
+      state: "degraded",
+    });
+
+    expect(
+      buildStatusBarConnectionModel({
+        apiErrorMessage: "Fullmag API unavailable (502)",
+        apiStatus: "error",
+        realtimeDisrupted: true,
+        realtimeStatus: "disconnected",
+      }),
+    ).toMatchObject({
+      shortLabel: "API offline",
+      showLabel: true,
+      state: "error",
+    });
+  });
+
+  it("merges engine and method into one compact chip while preserving fallback warnings", () => {
+    const femMethod = buildStatusBarMethodModel({
+      capabilities: {
+        active_lane: {
+          requested: { discretization: "fem" },
+          resolved: { discretization: "fem" },
+        },
+      },
+    });
+
+    // Before first run: show just the discretization method without "Engine not started".
+    expect(
+      buildStatusBarCompactExecutionModel(buildStatusBarEngineModel(null), femMethod),
+    ).toMatchObject({
+      detail: null,
+      label: "FEM",
+      state: "pending",
+      tone: "neutral",
+    });
+
+    // Resolved FP64 GPU run: concise f64 chip, full engine details stay in title & popover.
+    const gpuRun = buildStatusBarEngineModel({
+      requested_backend: "fem",
+      requested_device: "gpu",
+      requested_precision: "double",
+      resolved_backend: "fem",
+      resolved_device: "gpu",
+      resolved_precision: "double",
+      resolved_engine_id: "fem_native_gpu",
+      resolved_runtime_family: "fem-native-gpu",
+    });
+    expect(buildStatusBarCompactExecutionModel(gpuRun, femMethod)).toMatchObject({
+      detail: null,
+      label: "FEM GPU f64",
+      state: "resolved",
+      tone: "neutral",
+    });
+
+    // Fallback warning stays explicit inline.
+    const fallbackRun = buildStatusBarEngineModel({
+      requested_backend: "fem",
+      requested_device: "gpu",
+      resolved_backend: "fem",
+      resolved_device: "cpu",
+      resolved_engine_id: "fem_cpu_native",
+      resolved_runtime_family: "fem-cpu-native",
+      resolved_fallback: {
+        occurred: true,
+        original_engine: "fem_native_gpu",
+        fallback_engine: "fem_cpu_native",
+        reason: "native_fem_gpu_unavailable",
+      },
+    });
+    expect(buildStatusBarCompactExecutionModel(fallbackRun, femMethod)).toMatchObject({
+      detail: "fallback to native MFEM/hypre",
+      label: "FEM GPU → FEM CPU",
+      tone: "warning",
+    });
+  });
 });

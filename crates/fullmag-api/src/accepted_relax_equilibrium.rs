@@ -97,7 +97,10 @@ fn source_fem_plan<'a>(plan: &'a ExecutionPlanIR) -> Result<&'a fullmag_ir::FemP
 fn validate_cpu_relax_source(step: &AcceptedWorkerStep, plan: &ExecutionPlanIR) -> Result<()> {
     let fem = source_fem_plan(plan)?;
     if step.resolved_input.requested_execution.backend != "fem"
-        || !matches!(step.resolved_input.requested_execution.device.as_str(), "cpu" | "auto")
+        || !matches!(
+            step.resolved_input.requested_execution.device.as_str(),
+            "cpu" | "gpu" | "auto"
+        )
         || step.resolved_input.requested_execution.precision != "double"
         || step.resolved_input.requested_execution.mode != "strict"
         || step.problem.backend_policy.requested_backend != BackendTarget::Fem
@@ -107,7 +110,7 @@ fn validate_cpu_relax_source(step: &AcceptedWorkerStep, plan: &ExecutionPlanIR) 
         || plan.common.execution_mode != ExecutionMode::Strict
         || fem.fe_order != 1
     {
-        bail!("accepted FEM Relax handoff requires the strict CPU FP64 H1/P1 lane");
+        bail!("accepted FEM Relax handoff requires the strict CPU/GPU FP64 H1/P1 lane");
     }
     fullmag_runner::validate_fem_relaxation_producer_source_scope(fem)
         .map_err(|error| anyhow::anyhow!(error.to_string()))
@@ -126,7 +129,7 @@ pub(crate) fn collect_handoff(
     remaining_output_bytes: u64,
 ) -> Result<StudyOutputPayload> {
     if prepared.case_id != DEFAULT_CASE_ID
-        || prepared.resolved_device != "cpu"
+        || !matches!(prepared.resolved_device.as_str(), "cpu" | "gpu")
         || result.status != RunStatus::Completed
     {
         bail!("FEM Relax handoff requires one completed default-case producer");
