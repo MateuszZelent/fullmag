@@ -5,6 +5,27 @@ description: Use when implementation is complete, all tests pass, and you need t
 
 # Finishing a Development Branch
 
+## Fullmag Repository Contract (Overrides Generic Defaults Below)
+
+Disk space on WSL2 and Docker Desktop is tightly constrained. Leaving merged or abandoned worktrees, exited containers, private Docker volumes, or ephemeral builds/runs on disk quickly fills the filesystem. Follow [`AGENTS.md`](../../../AGENTS.md) as the authoritative workflow:
+
+- **Default authorized closeout for implementation tasks is the FULL cycle** (do NOT stop at "code ready" or "Keep the worktree" after PR merge unless the user explicitly requested keeping it):
+  1. Run required checks/tests (frontend: `typecheck`, `eslint`, Vitest, browser WebGL QA when viewport changed; backend/scripts: contract tests & managed Docker gates).
+  2. Commit cleanly on the task branch, push, open PR targeting `master`, and wait for all required CI checks to pass.
+  3. Merge the PR on GitHub and delete the remote branch.
+  4. Sync `master`: if the main checkout is clean on `master`, fast-forward it; if another session has uncommitted work there, leave its working tree untouched and run `git fetch origin master` only.
+  5. **Run one-command group closeout** (stops & removes ALL `fullmag-worktree-<worktree_id>` containers including `Exited`, retires private Docker volumes or takes `no-docker-state` fast-path without creating a control volume, removes unused `fullmag/fullmag-worktree-<worktree_id>-*` image tags, and removes `storage/builds|runtimes|runs|tmp/<id>` + `apps/control-room/.next*` — while preserving `storage/user-data`, `storage/results`, `fullmag-shared-*`, and all foreign host containers):
+     ```bash
+     just worktree-close "<task-id>" "<owner>" "<merge SHA and summary>"
+     ```
+  6. **Remove the worktree cleanly (NO `--force`) and delete the merged local branch** (or pass `remove_worktree=true` when executing from a surviving checkout outside the worktree):
+     ```bash
+     git -C "<main-checkout>" worktree remove "<project-root>/worktrees/<task-id>"
+     git -C "<main-checkout>" branch -d "<task-branch>"
+     ```
+  7. **Verify cleanliness & disk headroom**: confirm zero remaining containers/volumes for `fullmag-worktree-<worktree_id>`, worktree removed, and report free disk space (warn if `< 20 GiB` free or `>= 90%` used; suggest `just worktree-gc` / `just docker-cache-trim` dry-run when low).
+- **Cancelled / abandoned tasks MUST also clean up**: run `just worktree-close` (or `worktree_lifecycle.py close --remove-worktree --allow-unmerged` from a surviving checkout) so dead `Exited` containers, private volumes, and ephemeral builds/runs never accumulate.
+
 ## Overview
 
 **Core principle:** Verify tests → Detect environment → Present options → Execute choice → Clean up.

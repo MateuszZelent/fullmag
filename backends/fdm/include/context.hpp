@@ -1113,12 +1113,13 @@ struct Context {
     double *multilayer_scalar_host_pinned = nullptr;
     uint64_t multilayer_scalar_partial_capacity = 0;
     uint32_t multilayer_scalar_layer_capacity = 0;
-    // Lazily allocated once for single-layer PG-BB scalar reductions.
+    // Lazily allocated once for single-layer PG-BB / NCG scalar reductions.
     bool single_layer_bb_history_valid = false;
     bool single_layer_bb_evaluation_valid = false;
     double *single_layer_bb_partials = nullptr;
     double *single_layer_bb_scalars = nullptr;
     uint64_t single_layer_bb_partial_capacity = 0;
+    DeviceVectorField single_layer_ncg_dir{};
     std::vector<DeviceMultilayerLayer> multilayer_layers;
     std::vector<DeviceMultilayerTensorKernel> multilayer_kernels;
     bool has_multilayer_mtj = false;
