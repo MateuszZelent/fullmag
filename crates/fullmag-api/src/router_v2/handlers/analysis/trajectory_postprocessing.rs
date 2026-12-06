@@ -9219,6 +9219,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&op_3d).unwrap(), "\"dispersion_3d\"");
     }
 
+    #[cfg(feature = "stage-autosave-hdf5")]
     #[test]
     fn extract_grid_and_cell_reads_fdm_grid_certificate() {
         let cert = json!({

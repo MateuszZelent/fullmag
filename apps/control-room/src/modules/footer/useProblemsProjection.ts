@@ -7,7 +7,11 @@ import {
   useMeshBuildCurrent,
   useMeshBuildLatestSuccessful,
 } from "@/kernel/resources/geometryLifecycleResources";
-import { useCommandQueueResource } from "@/kernel/resources/studyRuntimeResources";
+import {
+  shouldLoadRuntimeCommandQueue,
+  useCommandQueueResource,
+} from "@/kernel/resources/studyRuntimeResources";
+import { useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
 import { useSimulationPreparation } from "@/kernel/resources/useSimulationPreparation";
 
 import {
@@ -33,7 +37,17 @@ export function useProblemsProjection(
   const enabled = options.enabled ?? true;
   const includeResourceGaps = options.includeResourceGaps ?? true;
 
-  const commandQueue = useCommandQueueResource({ enabled });
+  const commandsRevision = useSessionStatusSelector(
+    (resource) => resource.data?.resources?.commands_revision ?? null,
+  );
+  const commandQueue = useCommandQueueResource({
+    enabled: shouldLoadRuntimeCommandQueue(
+      enabled,
+      commandsRevision === null
+        ? null
+        : { resources: { commands_revision: commandsRevision } },
+    ),
+  });
   const geometryDiagnostics = useGeometryDiagnosticsResource({ enabled });
   const latestSuccessfulMesh = useMeshBuildLatestSuccessful({ enabled });
   const meshBuild = useMeshBuildCurrent({ enabled });
