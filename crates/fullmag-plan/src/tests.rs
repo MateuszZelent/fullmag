@@ -4464,37 +4464,25 @@ fn interlayer_exchange_unsupported_blocks_runtime_plan_with_public_kind() {
 }
 
 #[test]
-fn fdm_magnetoelastic_term_is_rejected_until_fdm_lane_exists() {
-    let mut ir = ProblemIR::bootstrap_example();
-    ir.energy_terms = vec![fullmag_ir::EnergyTermIR::Magnetoelastic {
-        magnet: "strip".to_string(),
-        body: "solid".to_string(),
-        law: "cubic".to_string(),
-    }];
-    ir.elastic_materials = vec![fullmag_ir::ElasticMaterialIR {
-        name: "elastic".to_string(),
-        c11: 2.0e11,
-        c12: 1.2e11,
-        c44: 8.0e10,
-        density: 8700.0,
-        mechanical_damping: None,
-    }];
-    ir.elastic_bodies = vec![fullmag_ir::ElasticBodyIR {
-        name: "solid".to_string(),
-        geometry: "strip".to_string(),
-        elastic_material: "elastic".to_string(),
-    }];
-    ir.magnetostriction_laws = vec![fullmag_ir::MagnetostrictionLawIR::Cubic {
-        name: "cubic".to_string(),
-        b1: 1.0e6,
-        b2: -2.0e6,
-    }];
-    ir.mechanical_loads = vec![fullmag_ir::MechanicalLoadIR::PrescribedStrain {
-        strain: [1.0e-4, 0.0, 0.0, 0.0, 0.0, 0.0],
-    }];
+fn fdm_legacy_magnetoelastic_lowers_prescribed_strain_and_cubic_coupling() {
+    let mut problem = fem_shared_domain_ir_for_magnetoelastic();
+    problem.backend_policy.requested_backend = BackendTarget::Fdm;
+    // The common strip is 6 nm thick; use a commensurate FDM grid.
+    let hints = problem.backend_policy.discretization_hints.as_mut().unwrap();
+    hints.fdm.as_mut().unwrap().cell[2] = 2e-9;
 
-    let err = plan(&ir).expect_err("FDM Magnetoelastic should be rejected");
-    assert!(err.reasons.iter().any(|r| r.contains("semantic-only")));
+    problem.study.sampling_mut().outputs.clear();
+    let plan = plan(&problem).expect("FDM supports legacy prescribed strain");
+    let BackendPlanIR::Fdm(fdm) = plan.backend_plan else {
+        panic!("expected a single-domain FDM plan");
+    };
+    assert_eq!(fdm.mel_b1, Some(1.1e6));
+    assert_eq!(fdm.mel_b2, Some(-2.2e6));
+    assert_eq!(
+        fdm.mel_uniform_strain,
+        Some([1.0e-4, 2.0e-4, 0.0, 3.0e-5, 0.0, 0.0])
+    );
+    assert!(fdm.elastodynamics.is_none());
 }
 
 #[test]

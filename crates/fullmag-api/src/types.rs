@@ -2013,6 +2013,16 @@ impl CachedPreviewFields {
         self.fields.clear();
     }
 
+    pub(crate) fn retire_domain_payloads(&mut self) {
+        self.fields.clear();
+        self.accepted_latest_source_frames.clear();
+        // Keep only the bounded provenance fingerprints for m. If an old
+        // preview is replayed with matching sample metadata after remesh, its
+        // identity must not be reconstructed from the new live frame.
+        self.accepted_preview_source_frames
+            .retain(|(quantity, _, _, _, _), _| quantity == "m");
+    }
+
     pub(crate) fn remember_accepted_source(
         &mut self,
         field: &LivePreviewField,
