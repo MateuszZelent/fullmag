@@ -179,6 +179,7 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
             object_regions: Vec::new(),
             allocated_region_ids: Vec::new(),
             material_parameter_fields: Vec::new(),
+            voronoi_fields: Vec::new(),
             absorbing_boundary: None,
             visualization_hint: Default::default(),
         }],
@@ -200,6 +201,10 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
         magnetoelastic_modules: Vec::new(),
         piezoelectric_modules: Vec::new(),
         electric_bcs: Vec::new(),
+        tunnel_barriers: Vec::new(),
+        exchange_bias_interfaces: Vec::new(),
+        interfacial_anisotropies: Vec::new(),
+        external_circuits: Vec::new(),
         excitation_analysis: None,
     };
     fullmag_authoring::scene_document_from_script_builder(&builder)
@@ -71926,3 +71931,6 @@ async fn delete_session_survives_http_future_cancellation_after_gpu_release_clos
 
 #[path = "tests_multi_gpu.rs"]
 mod multi_gpu_tests;
+
+#[path = "tests/mtj_authoring.rs"]
+mod mtj_authoring_tests;

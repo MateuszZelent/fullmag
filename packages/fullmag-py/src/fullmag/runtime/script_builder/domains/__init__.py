@@ -8,6 +8,7 @@ from fullmag.runtime.script_builder.domains import (
     geometry_materials,
     mechanics,
     mesh_workflow,
+    mtj,
     outputs_monitors,
     runtime_solver,
     stages,
@@ -306,6 +307,16 @@ from fullmag.runtime.script_builder.domains.stages import (
     _without_default_hysteresis_sampling,
     emit_stages,
 )
+from fullmag.runtime.script_builder.domains.mtj import (
+    _render_exchange_bias_expr,
+    _render_external_circuit_expr,
+    _render_interfacial_anisotropy_expr,
+    _render_mtj_interfaces_and_circuits,
+    _render_mtj_payload_lines,
+    _render_surface_selector_expr,
+    _render_tunnel_barrier_expr,
+    emit_mtj,
+)
 from fullmag.runtime.script_builder.domains.transport_spin import (
     _reject_unexpected_fields,
     _render_charge_boundary_payload,
@@ -355,6 +366,7 @@ __all__ = [
     "emit_geometry_materials",
     "emit_mechanics",
     "emit_mesh_workflow",
+    "emit_mtj",
     "emit_outputs_monitors",
     "emit_runtime_solver",
     "emit_stages",
@@ -362,6 +374,7 @@ __all__ = [
     "geometry_materials",
     "mechanics",
     "mesh_workflow",
+    "mtj",
     "outputs_monitors",
     "parenthesize_if_binary_csg",
     "render_geometry_spec",

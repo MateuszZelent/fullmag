@@ -1629,6 +1629,10 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
         "acoustic_drives",
         "mechanical_bcs",
         "mechanical_interfaces",
+        "tunnel_barriers",
+        "exchange_bias_interfaces",
+        "interfacial_anisotropies",
+        "external_circuits",
     ):
         if collection in builder:
             value = builder[collection]
@@ -2232,6 +2236,10 @@ def build_builder_from_scene_document(
         "acoustic_drives",
         "mechanical_bcs",
         "mechanical_interfaces",
+        "tunnel_barriers",
+        "exchange_bias_interfaces",
+        "interfacial_anisotropies",
+        "external_circuits",
     ):
         if collection in scene:
             value = scene[collection]
@@ -2674,6 +2682,10 @@ def builder_overrides_from_scene_document(
     _copy_present_collection(builder, overrides, "acoustic_drives")
     _copy_present_collection(builder, overrides, "mechanical_bcs")
     _copy_present_collection(builder, overrides, "mechanical_interfaces")
+    _copy_present_collection(builder, overrides, "tunnel_barriers")
+    _copy_present_collection(builder, overrides, "exchange_bias_interfaces")
+    _copy_present_collection(builder, overrides, "interfacial_anisotropies")
+    _copy_present_collection(builder, overrides, "external_circuits")
     if "fdm" in builder:
         fdm = copy.deepcopy(builder.get("fdm"))
         if isinstance(fdm, dict):

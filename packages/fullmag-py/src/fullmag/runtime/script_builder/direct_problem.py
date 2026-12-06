@@ -167,6 +167,10 @@ def _text(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _normalize_mapping(value: object) -> dict[str, Any]:
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
 def _vec3(value: object) -> tuple[float, float, float] | None:
     if not isinstance(value, (list, tuple)) or len(value) != 3:
         return None
@@ -348,6 +352,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
     antennas = dict(doc.antennas or {})
     transports = dict(doc.transports or {})
     mechanics = dict(doc.mechanics or {})
+    mtj = dict(doc.mtj or {})
     metadata = dict(doc.metadata or {})
 
     current_modules = [
@@ -428,6 +433,10 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "mechanical_interfaces": copy.deepcopy(
             list(mechanics.get("mechanical_interfaces") or [])
         ),
+        "tunnel_barriers": copy.deepcopy(list(mtj.get("tunnel_barriers") or [])),
+        "exchange_bias_interfaces": copy.deepcopy(list(mtj.get("exchange_bias_interfaces") or [])),
+        "interfacial_anisotropies": copy.deepcopy(list(mtj.get("interfacial_anisotropies") or [])),
+        "external_circuits": copy.deepcopy(list(mtj.get("external_circuits") or [])),
     }
     for key in ("execution_profile", "execution_layers", "compute_resources"):
         if key in intent and intent[key] is not None:
@@ -2774,6 +2783,16 @@ def _build_hysteresis_kwargs(stage: Mapping[str, object]) -> dict[str, object]:
                 _build_step(s) for s in (sp.get("steps") or []) if isinstance(s, Mapping)  # type: ignore[union-attr]
             )
             kwargs["settle_pipeline"] = st.SettlePipeline(steps=steps)
+    if stage.get("record_electrical") is True:
+        kwargs["record_electrical"] = True
+    if stage.get("per_layer_magnetization") is True:
+        kwargs["per_layer_magnetization"] = True
+    if stage.get("dc_bias_current") is not None:
+        dc_bias = _finite_number(stage.get("dc_bias_current"))
+        if dc_bias is not None and dc_bias != 0.0:
+            kwargs["dc_bias_current"] = dc_bias
+    if stage.get("circuit_id") not in (None, ""):
+        kwargs["circuit_id"] = str(stage["circuit_id"])
     return kwargs
 
 
@@ -2868,6 +2887,169 @@ def _build_stage_frozen_spins(
         payload.pop("stage_ids", None)
         payload["activation"] = {"kind": "all_stages"}
     return FrozenSpins.from_ir(payload)
+
+
+def _build_mtj_surface_selector(raw: Mapping[str, object]) -> Any:
+    from fullmag.model.mtj import SurfaceSelector
+
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind == "box_face":
+        return SurfaceSelector(kind="box_face", object_id=str(raw["object_id"]), face=str(raw["face"]))
+    if kind == "axial_cap":
+        return SurfaceSelector(kind="axial_cap", object_id=str(raw["object_id"]), cap=str(raw["cap"]))
+    if kind == "interface_marker":
+        normal = tuple(float(c) for c in (raw.get("normal") or (0.0, 0.0, 1.0)))  # type: ignore[union-attr]
+        return SurfaceSelector(
+            kind="interface_marker",
+            marker_name=str(raw["marker_name"]),
+            minus_object_id=str(raw["minus_object_id"]),
+            plus_object_id=str(raw["plus_object_id"]),
+            normal=(normal[0], normal[1], normal[2]),
+        )
+    if kind == "multilayer_face_pair":
+        return SurfaceSelector(
+            kind="multilayer_face_pair",
+            lower_object_id=str(raw["lower_object_id"]),
+            upper_object_id=str(raw["upper_object_id"]),
+            axis=str(raw["axis"]),
+        )
+    raise ValueError(f"unsupported MTJ surface_selector kind {kind!r}")
+
+
+def _apply_mtj_builder_collections(study: Any, builder: Mapping[str, object]) -> None:
+    from fullmag.model.circuit import ExternalCircuit
+    from fullmag.model.mtj import (
+        ExchangeBiasInterface,
+        InterfacialAnisotropy,
+        TunnelBarrierInterface,
+    )
+
+    for raw in builder.get("tunnel_barriers") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        sel = _build_mtj_surface_selector(_normalize_mapping(raw.get("surface_selector")))
+        if sel.kind == "interface_marker":
+            ref_side, free_side = str(sel.minus_object_id), str(sel.plus_object_id)
+        elif sel.kind == "multilayer_face_pair":
+            ref_side, free_side = str(sel.lower_object_id), str(sel.upper_object_id)
+        else:
+            ref_side = free_side = str(sel.object_id)
+        tb_kw: dict[str, object] = {
+            "reference_side": ref_side,
+            "free_side": free_side,
+            "surface_selector": sel,
+            "bdr_c1_p": float(raw.get("bdr_c1_p", 0.0)),
+            "bdr_c2_p": float(raw.get("bdr_c2_p", 0.0)),
+            "bdr_c1_ap": float(raw.get("bdr_c1_ap", 0.0)),
+            "bdr_c2_ap": float(raw.get("bdr_c2_ap", 0.0)),
+            "torkance_dl_a1": float(raw.get("torkance_dl_a1", 0.0)),
+            "torkance_dl_a2": float(raw.get("torkance_dl_a2", 0.0)),
+            "torkance_fl_b0": float(raw.get("torkance_fl_b0", 0.0)),
+            "torkance_fl_b1": float(raw.get("torkance_fl_b1", 0.0)),
+            "torkance_fl_b2": float(raw.get("torkance_fl_b2", 0.0)),
+            "v_breakdown": float(raw.get("v_breakdown", 1.5)),
+            "breakdown_policy": str(raw.get("breakdown_policy") or "abort_stage"),
+            "refresh_mode": str(raw.get("refresh_mode") or "per_rk_stage"),
+            "barrier_formulation": str(raw.get("barrier_formulation") or "broken_h1_robin"),
+            "reaction_on_reference": bool(raw.get("reaction_on_reference", True)),
+            "enabled": bool(raw.get("enabled", True)),
+        }
+        if raw.get("ra_p") is not None:
+            tb_kw["ra_p"] = float(raw["ra_p"])
+            tb_kw["tmr_0"] = float(raw.get("tmr_0", 0.0))
+        else:
+            tb_kw["g_p"] = float(raw["g_p"])
+            tb_kw["g_ap"] = float(raw["g_ap"])
+        for opt_float in ("v_half", "refresh_epsilon_m", "barrier_thickness_m"):
+            if raw.get(opt_float) is not None:
+                tb_kw[opt_float] = float(raw[opt_float])
+        if raw.get("id") is not None:
+            tb_kw["id"] = str(raw["id"])
+        study.add(TunnelBarrierInterface(**tb_kw))  # type: ignore[arg-type]
+
+    for raw in builder.get("exchange_bias_interfaces") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        sel = _build_mtj_surface_selector(_normalize_mapping(raw.get("surface_selector")))
+        target_id = (
+            str(sel.object_id)
+            if sel.kind in {"box_face", "axial_cap"}
+            else str(sel.minus_object_id if sel.kind == "interface_marker" else sel.lower_object_id)
+        )
+        eb_kw: dict[str, object] = {
+            "target": target_id,
+            "J_eb": float(raw["J_eb"]),
+            "direction": tuple(float(c) for c in (raw.get("direction") or (0.0, 1.0, 0.0))),  # type: ignore[union-attr]
+            "K_rot": float(raw.get("K_rot", 0.0)),
+            "surface_selector": sel,
+            "af_model": str(raw.get("af_model") or "static_unidirectional"),
+            "enabled": bool(raw.get("enabled", True)),
+        }
+        for opt_float in ("af_thickness_m", "af_anisotropy_Jpm3", "af_grain_size_m"):
+            if raw.get(opt_float) is not None:
+                eb_kw[opt_float] = float(raw[opt_float])
+        if raw.get("af_seed") is not None:
+            eb_kw["af_seed"] = int(raw["af_seed"])
+        if raw.get("id") is not None:
+            eb_kw["id"] = str(raw["id"])
+        study.add(ExchangeBiasInterface(**eb_kw))  # type: ignore[arg-type]
+
+    for raw in builder.get("interfacial_anisotropies") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        sel = _build_mtj_surface_selector(_normalize_mapping(raw.get("surface_selector")))
+        target_id = (
+            str(sel.object_id)
+            if sel.kind in {"box_face", "axial_cap"}
+            else str(sel.minus_object_id if sel.kind == "interface_marker" else sel.lower_object_id)
+        )
+        ipma_kw: dict[str, object] = {
+            "target": target_id,
+            "K_s": float(raw["K_s"]),
+            "normal": tuple(float(c) for c in (raw.get("normal") or (0.0, 0.0, 1.0))),  # type: ignore[union-attr]
+            "surface_selector": sel,
+            "vcma_xi": float(raw.get("vcma_xi", 0.0)),
+            "enabled": bool(raw.get("enabled", True)),
+        }
+        if raw.get("barrier_thickness") is not None:
+            ipma_kw["barrier_thickness"] = float(raw["barrier_thickness"])
+        if raw.get("tunnel_barrier_id") is not None:
+            ipma_kw["tunnel_barrier_id"] = str(raw["tunnel_barrier_id"])
+        if raw.get("id") is not None:
+            ipma_kw["id"] = str(raw["id"])
+        study.add(InterfacialAnisotropy(**ipma_kw))  # type: ignore[arg-type]
+
+    for raw in builder.get("external_circuits") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        bid = raw.get("tunnel_barrier_id")
+        circ_kw: dict[str, object] = {
+            "topology": str(raw["topology"]),
+            "tunnel_barrier_id": str(bid) if isinstance(bid, str) and bid.strip() else None,
+            "top_terminal_id": str(raw.get("top_terminal_id") or "top"),
+            "bottom_terminal_id": str(raw.get("bottom_terminal_id") or "bottom"),
+            "z0": float(raw.get("z0", 50.0)),
+            "r_series": float(raw.get("r_series", 0.0)),
+            "c_pad": float(raw.get("c_pad", 0.0)),
+            "l_field_line": float(raw.get("l_field_line", 0.0)),
+            "rf_phase_rad": float(raw.get("rf_phase_rad", 0.0)),
+            "enabled": bool(raw.get("enabled", True)),
+        }
+        for opt_float in ("r_shunt", "bias_tee_c", "bias_tee_l", "r_load", "rf_power_dbm", "rf_frequency_hz"):
+            if raw.get(opt_float) is not None:
+                circ_kw[opt_float] = float(raw[opt_float])
+        if raw.get("dc_bias_voltage") is not None:
+            circ_kw["dc_bias_voltage"] = float(raw["dc_bias_voltage"])
+            circ_kw["dc_bias_current"] = 0.0
+        else:
+            circ_kw["dc_bias_current"] = float(raw.get("dc_bias_current", 0.0))
+        if raw.get("dc_envelope") is not None:
+            circ_kw["dc_envelope"] = copy.deepcopy(raw["dc_envelope"])
+        if raw.get("field_line_drive") is not None:
+            circ_kw["field_line_drive"] = copy.deepcopy(raw["field_line_drive"])
+        if raw.get("id") is not None:
+            circ_kw["id"] = str(raw["id"])
+        study.add(ExternalCircuit(**circ_kw))  # type: ignore[arg-type]
 
 
 def _apply_stage(
@@ -3399,7 +3581,8 @@ def _apply_stage(
                 "initial_protocol", "initial_state_ref", "branch_mode", "orientation",
                 "angular_family", "saturation", "settle_pipeline", "storage",
                 "field_schedule", "schedule_refinements", "adaptive_refinement",
-                "minor_loops",
+                "minor_loops", "record_electrical", "per_layer_magnetization",
+                "dc_bias_current", "circuit_id",
             },
         )
         if stage_id is not None and not stage_id.startswith("hysteresis-"):
@@ -3408,6 +3591,59 @@ def _apply_stage(
             )
         _apply_solver(study, stage)
         study.stages.add_hysteresis_sweep(**_build_hysteresis_kwargs(stage))
+        return
+
+    if kind == "iv_sweep":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "schema_version", "mode", "schedule", "circuit_id",
+                "settle_policy", "stop_on_breakdown_ratio",
+                "record_per_layer_magnetization", "sampling",
+            },
+        )
+        from .domains.stages import _iv_sweep_kwargs_items
+
+        _apply_solver(study, stage)
+        study.stages.add_iv_sweep(**dict(_iv_sweep_kwargs_items(stage, stage_id=stage_id)))
+        return
+
+    if kind == "bias_current_sweep":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "schema_version", "currents_a", "transient_discard_s",
+                "window_duration_s", "circuit_id", "record_psd",
+                "record_vortex_core", "sampling",
+            },
+        )
+        from .domains.stages import _bias_current_sweep_kwargs_items
+
+        _apply_solver(study, stage)
+        study.stages.add_bias_current_sweep(
+            **dict(_bias_current_sweep_kwargs_items(stage, stage_id=stage_id))
+        )
+        return
+
+    if kind == "rf_frequency_sweep":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "schema_version", "frequencies_hz", "rf_power_dbm",
+                "circuit_id", "field_vector_T", "field_schedule_t",
+                "dc_bias_current", "transient_cycles", "average_cycles",
+                "lockin_demodulation", "record_spatial_fft_snapshots", "sampling",
+            },
+        )
+        from .domains.stages import _rf_frequency_sweep_kwargs_items
+
+        _apply_solver(study, stage)
+        study.stages.add_rf_frequency_sweep(
+            **dict(_rf_frequency_sweep_kwargs_items(stage, stage_id=stage_id))
+        )
         return
 
     if kind == "save_state":
@@ -4315,6 +4551,7 @@ def materialize_loaded_problem(
         for iface in builder.get("mechanical_interfaces") or []:
             if isinstance(iface, Mapping):
                 study.add_mechanical_interface(SchoenbergInterface.from_ir(iface))
+        _apply_mtj_builder_collections(study, builder)
 
         # 7. Current modules, antenna port modes, spin transports, field drives, Oersted, spin torques, couplings, monitors
         for mod in builder.get("current_modules") or []:
@@ -4454,7 +4691,8 @@ def materialize_loaded_problem(
                 if "external_field" in payload and kind not in {"relax", "run"}:
                     raise ValueError("stage external_field requires Run or Relax")
                 if kind in {
-                    "relax", "run", "minimize", "eigenmodes", "frequency_response", "hysteresis",
+                    "relax", "run", "minimize", "eigenmodes", "frequency_response",
+                    "hysteresis", "iv_sweep", "bias_current_sweep", "rf_frequency_sweep",
                 }:
                     desired_field = _parse_stage_external_field(
                         payload.pop("external_field", base_field)

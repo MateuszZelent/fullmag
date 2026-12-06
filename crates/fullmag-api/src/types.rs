@@ -3224,6 +3224,7 @@ mod tests {
                 object_regions: Vec::new(),
                 allocated_region_ids: Vec::new(),
                 material_parameter_fields: Vec::new(),
+                voronoi_fields: Vec::new(),
                 absorbing_boundary: None,
                 visualization_hint: Default::default(),
             }],
@@ -3245,6 +3246,10 @@ mod tests {
             magnetoelastic_modules: Vec::new(),
             piezoelectric_modules: Vec::new(),
             electric_bcs: Vec::new(),
+            tunnel_barriers: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            external_circuits: Vec::new(),
             excitation_analysis: None,
         }
     }
