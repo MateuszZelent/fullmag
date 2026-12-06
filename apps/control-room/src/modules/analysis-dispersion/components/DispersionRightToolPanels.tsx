@@ -1,11 +1,11 @@
 "use client";
 
 import { useState, type JSX } from "react";
-import { Compass, Download, Layers, Sliders } from "lucide-react";
+import { Box, Camera, Compass, Download, Layers, Sliders } from "lucide-react";
 
 import {
-  analysisContextStore,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
   type ActiveResultFieldPlane,
   type AnalyzeModulePanelProps,
   type AnalyzeRightToolPanelDescriptor,
@@ -38,6 +38,7 @@ import {
 import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore";
 
 function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const uiRegime = useDispersionSelector((s) => s.uiRegime);
   const material = useDispersionSelector((s) => s.material);
   const showPssw = useDispersionSelector((s) => s.showPssw);
@@ -163,7 +164,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         <span>Show ANALYTIC MODEL surface</span>
         <Switch
           checked={analyticOverlayEnabled}
-          onCheckedChange={(checked) => analysisContextStore.setAnalyticOverlayEnabled(checked)}
+          onCheckedChange={(checked) => analysisContext.setAnalyticOverlayEnabled(checked)}
           aria-label="Toggle ANALYTIC MODEL overlay"
         />
       </label>
@@ -688,6 +689,7 @@ function IfcCausticsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const activeField = useAnalysisContextSelector((s) => s.activeResultFieldRef);
   const spatialViz = useAnalysisContextSelector((s) => s.spatialVisualization);
   const splitMode = useAnalysisContextSelector((s) => s.splitMode);
@@ -707,7 +709,7 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           { label: "A vs B", value: "compare-ab" },
         ]}
         value={splitMode}
-        onValueChange={(next) => analysisContextStore.setSplitMode(next)}
+        onValueChange={(next) => analysisContext.setSplitMode(next)}
       />
 
       {analyticOnlyNotice && (
@@ -738,7 +740,7 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ]}
             value={activeField.representation}
             onValueChange={(representation) =>
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, representation })
+              analysisContext.setActiveResultFieldRef({ ...activeField, representation })
             }
           />
           <SegmentedControl<ActiveResultFieldPlane>
@@ -750,8 +752,8 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ]}
             value={spatialViz.plane}
             onValueChange={(plane) => {
-              analysisContextStore.patchSpatialVisualization({ plane });
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, plane });
+              analysisContext.patchSpatialVisualization({ plane });
+              analysisContext.setActiveResultFieldRef({ ...activeField, plane });
             }}
           />
         </div>
@@ -783,6 +785,48 @@ function DispersionExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
 
   return (
     <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
+      <div
+        style={{
+          display: "grid",
+          gap: "var(--fm-space-2)",
+          padding: "var(--fm-space-2)",
+          border: "1px solid var(--fm-border-default)",
+          borderRadius: "var(--fm-radius-md)",
+          background: "var(--fm-bg-surface)",
+        }}
+      >
+        <strong style={{ fontSize: "var(--fm-font-size-xs)" }}>3D &amp; 2D Plot Export</strong>
+        <p style={{ margin: 0, fontSize: "var(--fm-font-size-2xs)", color: "var(--fm-text-muted)" }}>
+          Export the 3D dispersion surface as a 2D PNG (1×/2×/4×, optional transparent background) or a 3D mesh (GLB, glTF, VTK / ParaView).
+        </p>
+        <div style={{ display: "grid", gap: "var(--fm-space-1)" }}>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => dispersionModuleStore.openExportDialog("3d", "3d")}
+          >
+            <Box aria-hidden="true" size={13} />
+            Export 3D Model (GLB, glTF, VTK)…
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => dispersionModuleStore.openExportDialog("3d", "png")}
+          >
+            <Camera aria-hidden="true" size={13} />
+            Export 3D Plot as PNG…
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => dispersionModuleStore.openExportDialog("ifc-2d", "png")}
+          >
+            <Camera aria-hidden="true" size={13} />
+            Export 2D IFC as PNG…
+          </Button>
+        </div>
+      </div>
+
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Export &amp; Python</strong>
         <Button size="sm" variant="secondary" onClick={handleCopy}>

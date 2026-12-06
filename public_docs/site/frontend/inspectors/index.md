@@ -11,9 +11,10 @@ owner: fullmag-public-docs
 
 Every selection in the Explorer, 3D Viewport, 2D Field Map, or Results Navigator routes through
 `resolveInspectorPanel` (`inspectorRegistry.tsx`) and `inspectorRouteCatalog.tsx`
-(`apps/control-room/src/modules/inspector/`) to one of **162 canonical routes** composed across
-four domain registries (`MAGNETIC_TEXTURE_ROUTES`, `MODEL_PHYSICS_ROUTES`, `MESH_ANTENNA_ROUTES`,
-and `STUDY_RESULTS_START_ROUTES`, plus `FALLBACK_INSPECTOR_ROUTE`). Rather than building one
+(`apps/control-room/src/modules/inspector/`) to one of **175 canonical routes** composed across
+four domain registries (`MAGNETIC_TEXTURE_ROUTES`, `MODEL_PHYSICS_ROUTES` — 36 physics routes,
+`MESH_ANTENNA_ROUTES`, and `STUDY_RESULTS_START_ROUTES`, plus `FALLBACK_INSPECTOR_ROUTE`). Rather
+than building one
 generic key-value property grid, each declarative spec (`inspectors/*Spec.tsx` rendered via
 `InspectorTemplate` and `PropertyRow`) exposes typed controls, unit-aware SI inputs, lane-filtered
 validation, and explicit save transactions.

@@ -18,6 +18,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import shutil
 import socket
 import stat
 import subprocess
@@ -42,6 +43,12 @@ WINDOWS_WORKSPACE_STORAGE_PROFILES = {
 HOST_LEDGER_PROFILE = "host-ledger-v1"
 HOST_LEDGER_IMAGE_NAME = "fullmag-host-ledger-v1.ext4"
 HOST_LEDGER_SIZE_BYTES = 128 * 1024 * 1024
+LOW_DISK_FREE_BYTES = 20 * 1024 * 1024 * 1024
+LOW_DISK_USED_PERCENT = 90.0
+FULLMAG_CLEANUP_HELPER_REPOS = (
+    "fullmag/development-backend",
+    "fullmag/development-dev",
+)
 PATH_OVERRIDES = {
     "FULLMAG_WINDOWS_BUILD_ROOT": "build_root",
     "FULLMAG_WINDOWS_CACHE_ROOT": "cache_root",
@@ -1307,8 +1314,310 @@ def run_windows_workspace_build(
     )
 
 
+def disk_headroom(path):
+    """Report filesystem capacity and low-disk warning for the given path."""
+    target = Path(path)
+    while not target.exists() and target.parent != target:
+        target = target.parent
+    usage = shutil.disk_usage(target)
+    used_percent = round((usage.used / usage.total) * 100.0, 2) if usage.total else 0.0
+    free_gib = round(usage.free / (1024 ** 3), 2)
+    return {
+        "path": str(target),
+        "total_bytes": usage.total,
+        "used_bytes": usage.used,
+        "free_bytes": usage.free,
+        "free_gib": free_gib,
+        "used_percent": used_percent,
+        "low_disk_warning": usage.free < LOW_DISK_FREE_BYTES or used_percent >= LOW_DISK_USED_PERCENT,
+    }
+
+
+def _tree_bytes(path):
+    """Sum regular file bytes under path without following symlinks."""
+    if path.is_symlink():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat(follow_symlinks=False).st_size
+        except OSError:
+            return 0
+    total = 0
+    for root, dirs, files in os.walk(path, followlinks=False):
+        dirs[:] = [d for d in dirs if not Path(root, d).is_symlink()]
+        for name in files:
+            candidate = Path(root, name)
+            try:
+                if not candidate.is_symlink():
+                    total += candidate.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+    return total
+
+
+def _is_main_checkout(layout):
+    repo = Path(layout["repo_root"]).resolve()
+    registrations = worktree_records(layout["repo_root"])
+    if not registrations:
+        return True
+    main_repo = Path(registrations[0]["worktree"]).resolve()
+    return repo == main_repo
+
+
+def _default_docker_runner(args, timeout=120):
+    try:
+        return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(["docker", *args], 127, "", str(exc))
+
+
+def _select_local_fullmag_cleanup_image(*, docker_runner=None):
+    """Return an already-installed local Fullmag dev image without pulling or touching foreign images."""
+    runner = docker_runner or _default_docker_runner
+    for repo in FULLMAG_CLEANUP_HELPER_REPOS:
+        res = runner(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}", repo], timeout=30)
+        if res.returncode != 0:
+            continue
+        for raw in res.stdout.splitlines():
+            ref = raw.strip()
+            if ref.startswith(f"{repo}:") and not ref.endswith(":<none>"):
+                return ref
+    return None
+
+
+def _make_host_tree_writable(target):
+    """Best-effort chmod u+rwx on host-owned entries inside target without following symlinks."""
+    try:
+        if not target.is_symlink():
+            os.chmod(target, stat.S_IRWXU)
+    except OSError:
+        pass
+    for root, dirs, files in os.walk(target, topdown=True, followlinks=False):
+        keep_dirs = []
+        for name in dirs:
+            entry = Path(root, name)
+            if entry.is_symlink():
+                continue
+            try:
+                os.chmod(entry, stat.S_IRWXU)
+            except OSError:
+                pass
+            keep_dirs.append(name)
+        dirs[:] = keep_dirs
+        for name in files:
+            entry = Path(root, name)
+            if entry.is_symlink():
+                continue
+            try:
+                os.chmod(entry, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+
+
+def _is_posix_host():
+    return os.name == "posix"
+
+
+def purge_container_owned_dirs(targets, *, docker_runner=None, batch_size=24):
+    """Empty validated container-UID-owned directories via a read-only, networkless local Fullmag helper."""
+    validated = []
+    errors = []
+    for target, allowed_root in targets:
+        target = Path(target)
+        allowed_root = Path(allowed_root)
+        if not target.exists():
+            continue
+        if target.is_symlink():
+            raise StorageError(f"Refusing container cleanup of symlinked path: {target}")
+        if not target.is_dir():
+            errors.append(f"remove {target}: permission denied")
+            continue
+        validate_path(target, allowed_root, "container-owned ephemeral cleanup")
+        resolved = target.resolve()
+        if resolved == allowed_root.resolve():
+            raise StorageError(f"Refusing container cleanup of root directory: {target}")
+        validated.append(resolved)
+
+    if not validated:
+        return [], errors
+
+    if not _is_posix_host():
+        for target in validated:
+            errors.append(f"remove {target}: permission denied")
+        return [], errors
+
+    for target in validated:
+        if any(ch in str(target) for ch in (":", "\n", "\r", "\x00")):
+            raise StorageError(f"Refusing container cleanup of unsafe path: {target}")
+
+    runner = docker_runner or _default_docker_runner
+    helper = _select_local_fullmag_cleanup_image(docker_runner=runner)
+    if not helper:
+        for target in validated:
+            errors.append(
+                f"remove {target}: permission denied (container-owned) and no local Fullmag helper image installed"
+            )
+        return [], errors
+
+    removed = []
+    for offset in range(0, len(validated), batch_size):
+        batch = validated[offset:offset + batch_size]
+        mount_args = []
+        mount_points = []
+        for idx, target in enumerate(batch):
+            mp = f"/cleanup/d{idx}"
+            mount_args.extend(["-v", f"{target}:{mp}:rw"])
+            mount_points.append(mp)
+        cmd = "find " + " ".join(mount_points) + " -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +"
+        res = runner(
+            [
+                "run", "--rm", "--pull=never", "--network", "none", "--read-only",
+                "--user", "0:0", "--entrypoint", "/bin/sh",
+                *mount_args, helper, "-c", cmd,
+            ],
+            timeout=300,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+            errors.append(f"docker container-uid purge ({len(batch)} dirs): {detail}")
+            continue
+        for target in batch:
+            try:
+                if target.is_symlink():
+                    raise StorageError(f"Refusing to remove symlinked path after purge: {target}")
+                if target.exists():
+                    shutil.rmtree(target) if target.is_dir() else target.unlink()
+                removed.append(target)
+            except OSError as exc:
+                errors.append(f"remove {target}: {exc}")
+    return removed, errors
+
+
+def remove_ephemeral_paths(targets, *, docker_runner=None):
+    """Remove validated ephemeral paths, falling back to a scoped local Fullmag helper on container UID PermissionError."""
+    removed = []
+    errors = []
+    pending_docker = []
+    for target, allowed_root in targets:
+        target = Path(target)
+        allowed_root = Path(allowed_root)
+        if not target.exists():
+            continue
+        if target.is_symlink():
+            raise StorageError(f"Refusing to delete symlinked ephemeral path: {target}")
+        validate_path(target, allowed_root, "ephemeral cleanup")
+        if target.resolve() == allowed_root.resolve():
+            raise StorageError(f"Refusing to delete allowed root directly: {target}")
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+            removed.append(target)
+            continue
+        except PermissionError:
+            if target.is_dir() and not target.is_symlink():
+                _make_host_tree_writable(target)
+                try:
+                    shutil.rmtree(target)
+                    removed.append(target)
+                    continue
+                except PermissionError:
+                    pending_docker.append((target, allowed_root))
+                    continue
+                except OSError as exc:
+                    errors.append(f"remove {target}: {exc}")
+                    continue
+            errors.append(f"remove {target}: permission denied")
+        except OSError as exc:
+            errors.append(f"remove {target}: {exc}")
+
+    if pending_docker:
+        docker_removed, docker_errors = purge_container_owned_dirs(
+            pending_docker, docker_runner=docker_runner
+        )
+        removed.extend(docker_removed)
+        errors.extend(docker_errors)
+
+    return removed, errors
+
+
+def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True):
+    """Remove only ephemeral builds, runtimes, runs, tmp, and .next* outputs owned by one non-main worktree.
+
+    Never touches user-data, results, settings, shared cache, index, or any sibling worktree.
+    """
+    if _is_main_checkout(layout):
+        raise StorageError("Ephemeral cleanup cannot target the main checkout")
+    wt = layout.get("worktree_id")
+    if not isinstance(wt, str) or not wt or "/" in wt or "\\" in wt or wt in (".", ".."):
+        raise StorageError(f"Invalid worktree_id for ephemeral cleanup: {wt!r}")
+    storage_root = Path(layout["storage_root"])
+    build_storage_root = Path(layout["build_storage_root"])
+    repo_root = Path(layout["repo_root"])
+    disk_before = disk_headroom(storage_root)
+
+    candidates = []
+    seen = set()
+
+    def _add_storage_candidate(base, category):
+        parent = base / category
+        target = parent / wt
+        key = os.path.normcase(str(target))
+        if key in seen or not target.exists():
+            return
+        if target.is_symlink():
+            raise StorageError(f"Refusing to delete symlinked worktree ephemeral path: {target}")
+        validate_path(target, base, f"worktree ephemeral {category}")
+        if target.parent.resolve() != parent.resolve() or target.name != wt:
+            raise StorageError(f"Worktree ephemeral path escaped expected parent: {target}")
+        seen.add(key)
+        candidates.append((category, target, base))
+
+    for base in (storage_root, build_storage_root):
+        for category in ("builds", "runtimes", "runs", "tmp"):
+            _add_storage_candidate(base, category)
+
+    if include_next:
+        control_room = repo_root / "apps" / "control-room"
+        if control_room.is_dir() and not control_room.is_symlink():
+            for entry in sorted(control_room.iterdir()):
+                if entry.name == ".next" or entry.name.startswith(".next-"):
+                    if entry.is_symlink():
+                        raise StorageError(f"Refusing to delete symlinked Next.js output: {entry}")
+                    if entry.parent.resolve() != control_room.resolve():
+                        raise StorageError(f"Next.js cleanup path escaped control-room: {entry}")
+                    key = os.path.normcase(str(entry))
+                    if key not in seen:
+                        seen.add(key)
+                        candidates.append(("control-room-next", entry, control_room))
+
+    removed = []
+    reclaimed_bytes = 0
+    with build_lock(layout):
+        sized = [(category, target, allowed_root, _tree_bytes(target)) for category, target, allowed_root in candidates]
+        if not dry_run and sized:
+            _, errors = remove_ephemeral_paths([(target, allowed_root) for _, target, allowed_root, _ in sized])
+            if errors:
+                raise StorageError("Failed to clean worktree ephemera: " + "; ".join(errors))
+        for category, target, _, size_bytes in sized:
+            reclaimed_bytes += size_bytes
+            removed.append({"category": category, "path": str(target), "bytes": size_bytes})
+
+    disk_after = disk_headroom(storage_root)
+    return {
+        "schema": "fullmag.worktree-ephemera-cleanup.v1",
+        "worktree_id": wt,
+        "dry_run": dry_run,
+        "removed": removed,
+        "reclaimed_bytes": reclaimed_bytes,
+        "disk_before": disk_before,
+        "disk_after": disk_after,
+    }
+
+
 def register(layout, task_id, owner, purpose, state="active", *, retirement_resume=None,
-             retirement_helper_image=None):
+             retirement_helper_image=None, cleanup_ephemera=False):
     if not task_id.strip() or not owner.strip() or not purpose.strip():
         raise StorageError("Task id, owner and purpose must be nonempty")
     if retirement_resume is not None and (state != "completed"
@@ -1316,8 +1625,11 @@ def register(layout, task_id, owner, purpose, state="active", *, retirement_resu
         raise StorageError("Retirement resume requires completed state and an exact attempt@receipt_sha256")
     if retirement_helper_image is not None and state != "completed":
         raise StorageError("A retirement helper image is only valid for completed state")
+    if cleanup_ephemera and state != "completed":
+        raise StorageError("--cleanup-ephemera is only valid for completed state")
     initialize(layout)
     path = validate_path(Path(layout["storage_root"]) / "index" / f"{layout['worktree_id']}.json", layout["storage_root"], "worktree registry")
+    ephemera = None
     with build_lock(layout):
         previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         if previous and previous.get("task_id") != task_id and (previous.get("state") == "active" or state != "active"):
@@ -1343,6 +1655,11 @@ def register(layout, task_id, owner, purpose, state="active", *, retirement_resu
         if cleanup is not None:
             record["docker_cache_retirement"] = cleanup
         atomic_json(path, record)
+    if cleanup_ephemera and state == "completed":
+        ephemera = cleanup_worktree_ephemera(layout)
+        with build_lock(layout):
+            record["ephemera_cleanup"] = ephemera
+            atomic_json(path, record)
     return record
 
 
@@ -1373,6 +1690,7 @@ def inventory(layout):
         if path.exists():
             legacy.append({"path": str(path), "state": "legacy-unclassified", "deletion_approved": False})
     return {"storage_root": str(root), "build_storage_root": layout["build_storage_root"],
+            "disk": disk_headroom(root),
             "worktree_count": len(checkouts), "unregistered_count": sum(item["state"] == "unregistered" for item in checkouts),
             "worktrees": checkouts, "records": records, "legacy": legacy,
             "note": "Inventory is not a deletion plan. Dirty files, unique commits, processes and mounts require a separate check."}
@@ -1380,12 +1698,15 @@ def inventory(layout):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("resolve", "validate", "run", "run-windows-workspace", "run-windows-workspace-build", "register", "finish", "inventory", "prepare-links", "assert-lock"))
+    parser.add_argument("action", choices=("resolve", "validate", "run", "run-windows-workspace", "run-windows-workspace-build", "register", "finish", "cleanup-ephemera", "inventory", "prepare-links", "assert-lock"))
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--profile")
     parser.add_argument("--host-ledger-profile", choices=(HOST_LEDGER_PROFILE,))
     parser.add_argument("--format", choices=("json", "sh"), default="json")
     parser.add_argument("--create", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--cleanup-ephemera", action="store_true",
+                        help="after finish --state completed succeeds, also remove this worktree's ephemeral builds/runtimes/runs/tmp and .next* outputs")
     parser.add_argument("--path")
     parser.add_argument("--frontend", action="store_true")
     parser.add_argument("--workspace-frontend", choices=("static", "dev"))
@@ -1414,6 +1735,10 @@ def main(argv=None):
             raise StorageError("--retirement-resume is only valid for finish")
         if args.retirement_helper_image is not None and (args.action != "finish" or args.state != "completed"):
             raise StorageError("--retirement-helper-image is only valid for finish --state completed")
+        if args.cleanup_ephemera and (args.action != "finish" or args.state != "completed"):
+            raise StorageError("--cleanup-ephemera is only valid for finish --state completed")
+        if args.dry_run and args.action != "cleanup-ephemera":
+            raise StorageError("--dry-run is only valid for cleanup-ephemera")
         if args.workspace_request_id is not None:
             validate_workspace_request_id(args.workspace_request_id)
             if args.action != "run-windows-workspace-build":
@@ -1486,7 +1811,10 @@ def main(argv=None):
             layout = register(layout, args.task_id, args.owner, args.purpose,
                               "active" if args.action == "register" else args.state,
                               retirement_resume=args.retirement_resume,
-                              retirement_helper_image=args.retirement_helper_image)
+                              retirement_helper_image=args.retirement_helper_image,
+                              cleanup_ephemera=args.cleanup_ephemera)
+        elif args.action == "cleanup-ephemera":
+            layout = cleanup_worktree_ephemera(layout, dry_run=args.dry_run)
         elif args.action == "inventory":
             layout = inventory(layout)
         elif args.create:

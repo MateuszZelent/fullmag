@@ -173,6 +173,41 @@ describe("runProgressModel", () => {
     expect(model.focus).toBe("Meshing");
   });
 
+  it("uses the completed execution projection while the same current run is being refreshed", () => {
+    const currentRun = {
+      artifact_dir: "",
+      requested_backend: "fdm",
+      requested_device: "gpu",
+      requested_mode: "live",
+      requested_precision: "single",
+      revision: 8,
+      run_id: execution.run_id,
+      session_id: execution.session_id,
+      started_at: "2026-12-04T00:00:00Z",
+      status: "running",
+      total_steps: 99,
+    };
+    const input = {
+      commandQueue: null,
+      currentRun,
+      meshBuild: null,
+      preparation: null,
+      sessionSolverState: "running",
+      stageExecution: {
+        ...execution,
+        runtime_state: "completed",
+        completed_stage_indexes: [0, 1, 2],
+        stage_statuses: ["completed", "completed", "completed"],
+        stages: [],
+      },
+    };
+    expect(buildRunProgressModel(input).phase).toBe("completed");
+    expect(buildRunProgressModel({
+      ...input,
+      currentRun: { ...currentRun, run_id: "next-run" },
+    }).phase).toBe("running");
+  });
+
   it("keeps an idle session empty instead of inventing steps", () => {
     const model = buildRunProgressModel({
       commandQueue: null,

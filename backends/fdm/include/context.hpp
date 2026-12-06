@@ -13,6 +13,7 @@
 #include "execution_receipt.hpp"
 #include "multilayer_batch_contract.hpp"
 #include "spin_torque.hpp"
+#include "mtj_tier2_abi_v1.h"
 
 #include <cstdint>
 #include <cstddef>
@@ -246,6 +247,18 @@ struct DeviceMultilayerLayer {
     uint32_t *mtj_ipma_vcma_barrier_face = nullptr;
     std::vector<uint32_t> mtj_ipma_csr_src_ipma_index;
     std::vector<uint32_t> mtj_ipma_csr_src_face_index;
+    double *ms_field = nullptr;
+    double *alpha_field = nullptr;
+    double *ku1_field = nullptr;
+    double *ku2_field = nullptr;
+    double *anisotropy_axis_x = nullptr;
+    double *anisotropy_axis_y = nullptr;
+    double *anisotropy_axis_z = nullptr;
+    double *exchange_face_xp = nullptr;
+    double *exchange_face_yp = nullptr;
+    double *exchange_face_zp = nullptr;
+    bool has_exchange_faces = false;
+    std::vector<uint8_t> active_mask_host;
 };
 
 struct DeviceMultilayerMtjIecInterface {
@@ -550,6 +563,10 @@ struct Context {
     double anisU[3] = {0.0, 0.0, 1.0};
     double *ku1_field = nullptr;
     double *ku2_field = nullptr;
+    double *anisotropy_axis_x = nullptr;
+    double *anisotropy_axis_y = nullptr;
+    double *anisotropy_axis_z = nullptr;
+    std::vector<double> anisotropy_axis_host;
 
     // Cubic Anisotropy
     bool has_cubic_anisotropy = false;
@@ -1112,12 +1129,13 @@ struct Context {
     double *multilayer_scalar_host_pinned = nullptr;
     uint64_t multilayer_scalar_partial_capacity = 0;
     uint32_t multilayer_scalar_layer_capacity = 0;
-    // Lazily allocated once for single-layer PG-BB scalar reductions.
+    // Lazily allocated once for single-layer PG-BB / NCG scalar reductions.
     bool single_layer_bb_history_valid = false;
     bool single_layer_bb_evaluation_valid = false;
     double *single_layer_bb_partials = nullptr;
     double *single_layer_bb_scalars = nullptr;
     uint64_t single_layer_bb_partial_capacity = 0;
+    DeviceVectorField single_layer_ncg_dir{};
     std::vector<DeviceMultilayerLayer> multilayer_layers;
     std::vector<DeviceMultilayerTensorKernel> multilayer_kernels;
     bool has_multilayer_mtj = false;
@@ -1136,6 +1154,7 @@ struct Context {
     MultilayerMtjCircuitState *mtj_circuit = nullptr;
     MultilayerMtjOerstedState *mtj_oersted = nullptr;
     MultilayerMtjObservablesState *mtj_observables = nullptr;
+    struct Tier2MultilayerTransportState *tier2_transport = nullptr;
 
     // Cooperative interrupt hook for interactive control-plane.
     fullmag_fdm_interrupt_poll_fn interrupt_poll = nullptr;
@@ -1145,6 +1164,7 @@ struct Context {
     // Native CUDA elastodynamics workspace (Task 8: fdm_gpu_cuda).
     elastodynamics::ElastodynamicsDeviceWorkspace *elasto_ws = nullptr;
     bool has_elastodynamics_v1 = false;
+    bool has_piezoelectricity_v1 = false;
     uint32_t elasto_mode = 0;
     uint32_t elasto_scheme = 0;
     uint32_t elasto_solver_resolved = 0;
@@ -2565,8 +2585,10 @@ inline bool fullmag_fdm_multilayer_has_active_mask(const Context &ctx) {
 
 #if FULLMAG_HAS_CUDA
 bool context_mtj_has_interface_stt(const Context &ctx);
+bool context_tier2_has_torque(const Context &ctx);
 #else
 inline bool context_mtj_has_interface_stt(const Context &) { return false; }
+inline bool context_tier2_has_torque(const Context &) { return false; }
 #endif
 
 inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
@@ -2618,7 +2640,8 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
                                       FULLMAG_FDM_OPERATOR_MULTILAYER_DEMAG;
         }
     }
-    if (ctx.gpu_transport_rhs.active || ctx.mtj_transport != nullptr) {
+    if (ctx.gpu_transport_rhs.active || ctx.mtj_transport != nullptr ||
+        ctx.tier2_transport != nullptr) {
         required_operator_mask |= FULLMAG_FDM_OPERATOR_GPU_TRANSPORT;
     }
     if (ctx.has_elastodynamics_v1) {
@@ -2637,6 +2660,9 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
             } else {
                 required_operator_mask |= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE;
             }
+        }
+        if (ctx.has_piezoelectricity_v1) {
+            required_operator_mask |= FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE;
         }
     }
     return required_operator_mask;
@@ -2986,7 +3012,7 @@ inline void fullmag_fdm_commit_operator_residency(Context &ctx) {
     std::lock_guard<std::mutex> lock(state.accounting_mutex);
     const uint64_t required = fullmag_fdm_required_operator_mask(ctx);
     state.required_operator_mask |= required;
-    for (uint64_t bit = 1; bit <= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE; bit <<= 1) {
+    for (uint64_t bit = 1; bit <= FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE; bit <<= 1) {
         if ((required & bit) != 0) {
             state.device_operator_mask |= bit;
             state.host_operator_mask &= ~bit;
@@ -3024,6 +3050,13 @@ inline void fullmag_fdm_note_multilayer_rhs_device_execution(Context &ctx) {
     if (ctx.mtj_transport != nullptr) {
         fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_GPU_TRANSPORT);
         if (context_mtj_has_interface_stt(ctx)) {
+            fullmag_fdm_note_operator_device_execution(
+                ctx, FULLMAG_FDM_OPERATOR_SLONCZEWSKI_STT);
+        }
+    }
+    if (ctx.tier2_transport != nullptr) {
+        fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_GPU_TRANSPORT);
+        if (context_tier2_has_torque(ctx)) {
             fullmag_fdm_note_operator_device_execution(
                 ctx, FULLMAG_FDM_OPERATOR_SLONCZEWSKI_STT);
         }
@@ -3432,6 +3465,18 @@ bool context_upload_anisotropy_fields(
     const double *ku2,
     uint64_t len);
 
+/// Upload spatially varying single-grid uniaxial anisotropy axis (host interleaved AoS f64 -> device SoA unit f64).
+bool context_upload_single_grid_anisotropy_axis_field(
+    Context &ctx,
+    const double *axis_xyz,
+    uint64_t cell_count);
+
+/// Validate and upload per-layer spatial material fields and exchange face coefficients (host f64 -> device f64).
+bool context_upload_layer_spatial_material_fields(
+    Context &ctx,
+    DeviceMultilayerLayer &layer,
+    const fullmag_fdm_layer_spatial_material_v1 &spec);
+
 /// Upload spatially varying cubic anisotropy constants (host f64 -> device f64).
 bool context_upload_cubic_anisotropy_fields(
     Context &ctx,
@@ -3648,6 +3693,38 @@ bool context_snapshot_multilayer_mtj_observables_v1(
     Context &ctx,
     fullmag_mtj_electrical_observables_v1 *out_electrical,
     fullmag_vortex_core_state_v1 *out_vortex);
+
+#if FULLMAG_HAS_CUDA
+void context_destroy_multilayer_tier2_transport(Context &ctx);
+bool context_configure_multilayer_tier2_transport_v1(
+    Context &ctx,
+    const fullmag_fdm_tier2_transport_desc_v1 *desc,
+    bool &out_abi_error);
+bool launch_multilayer_tier2_stage_eval_fp64(
+    Context &ctx,
+    double t_stage,
+    double dt_stage,
+    unsigned int stage_idx);
+bool context_evaluate_multilayer_tier2_transport_v1(
+    Context &ctx,
+    double evaluation_time_s,
+    double *out_potential_v,
+    uint64_t potential_len,
+    double *out_mu_s_xyz,
+    uint64_t mu_s_len,
+    double *out_torque_g_xyz,
+    uint64_t torque_len,
+    fullmag_fdm_tier2_interface_obs_v1 *out_iface_obs,
+    uint64_t iface_obs_len,
+    fullmag_fdm_tier2_telemetry_v1 *out_telemetry,
+    bool &out_abi_error);
+bool context_get_multilayer_tier2_telemetry_v1(
+    Context &ctx,
+    fullmag_fdm_tier2_interface_obs_v1 *out_iface_obs,
+    uint64_t iface_obs_len,
+    fullmag_fdm_tier2_telemetry_v1 *out_telemetry,
+    bool &out_abi_error);
+#endif
 void context_destroy_multilayer_mtj_observables(Context &ctx);
 
 /// Populate only H_demag for the current state without advancing time.

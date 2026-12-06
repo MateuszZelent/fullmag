@@ -403,6 +403,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "initial_state": copy.deepcopy(outputs.get("initial_state")),
         "geometries": geometries,
         "hidden_scene_object_ids": copy.deepcopy(metadata.get("hidden_scene_object_ids") or []),
+        "scene_object_notes": copy.deepcopy(metadata.get("scene_object_notes") or {}),
         "material_assets": copy.deepcopy(metadata.get("material_assets")),
         "couplings": copy.deepcopy(list(doc.couplings or [])),
         "current_modules": current_modules,
@@ -424,6 +425,9 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         ),
         "acoustic_drives": copy.deepcopy(list(mechanics.get("acoustic_drives") or [])),
         "mechanical_bcs": copy.deepcopy(list(mechanics.get("mechanical_bcs") or [])),
+        "mechanical_interfaces": copy.deepcopy(
+            list(mechanics.get("mechanical_interfaces") or [])
+        ),
     }
     for key in ("execution_profile", "execution_layers", "compute_resources"):
         if key in intent and intent[key] is not None:
@@ -1069,11 +1073,18 @@ def _build_material_parameter_field(raw: Mapping[str, object]) -> object:
             unit=str(raw["unit"]) if isinstance(raw.get("unit"), str) else None,
         )
     if kind == "sampled":
+        raw_values = raw.get("values")
+        values = (
+            [float(v) for v in raw_values]
+            if isinstance(raw_values, (list, tuple))
+            else None
+        )
         return MaterialParameterField.sampled(
             asset_id=str(raw["asset_id"]),
             component_count=int(raw["component_count"]),  # type: ignore[arg-type]
             location=str(raw["location"]),
             unit=str(raw["unit"]),
+            values=values,
         )
     if kind == "function":
         fn_ir = raw.get("function")
@@ -1090,6 +1101,32 @@ def _build_material_parameter_field(raw: Mapping[str, object]) -> object:
             payload["unit"] = str(raw["unit"])
         return MaterialParameterField(payload)
     raise ValueError(f"Unsupported MaterialParameterField kind {kind!r}")
+
+
+def _build_voronoi_parameter_field(raw: Mapping[str, object]) -> object:
+    from fullmag.model.structure import VoronoiParameterField
+
+    cone_axis_raw = raw.get("cone_axis")
+    cone_axis: tuple[float, float, float] | None = None
+    if isinstance(cone_axis_raw, (list, tuple)) and len(cone_axis_raw) == 3:
+        cone_axis = (
+            float(cone_axis_raw[0]),
+            float(cone_axis_raw[1]),
+            float(cone_axis_raw[2]),
+        )
+    cone_angle_raw = raw.get("cone_angle_rad")
+    cone_angle = float(cone_angle_raw) if cone_angle_raw is not None else None
+    return VoronoiParameterField(
+        grain_size=float(raw["grain_size"]),  # type: ignore[arg-type]
+        seed=int(raw["seed"]),  # type: ignore[arg-type]
+        ms_std=float(raw.get("ms_std", 0.0)),  # type: ignore[arg-type]
+        ku1_mean=float(raw.get("ku1_mean", 0.0)),  # type: ignore[arg-type]
+        ku1_std=float(raw.get("ku1_std", 0.0)),  # type: ignore[arg-type]
+        axis_distribution=str(raw.get("axis_distribution") or "uniform_3d"),
+        gb_exchange_scale=float(raw.get("gb_exchange_scale", 1.0)),  # type: ignore[arg-type]
+        cone_angle_rad=cone_angle,
+        cone_axis=cone_axis,
+    )
 
 
 def _apply_absorbing_boundary(handle: Any, raw: object) -> None:
@@ -2511,6 +2548,21 @@ def _relax_stage_kwargs_direct(
     relax_mech_solver = _text(stage.get("mechanical_solver"))
     if relax_mech_solver and relax_mech_solver != "auto":
         kwargs["mechanical_solver"] = relax_mech_solver
+    relax_kin = _text(stage.get("kinematics"))
+    if relax_kin:
+        kwargs["kinematics"] = relax_kin
+    relax_nmax = _positive_int(stage.get("newton_max_iterations"))
+    if relax_nmax is not None:
+        kwargs["newton_max_iterations"] = relax_nmax
+    relax_nrtol = _finite_number(stage.get("newton_rtol"))
+    if relax_nrtol is not None:
+        kwargs["newton_rtol"] = relax_nrtol
+    relax_natol = _finite_number(stage.get("newton_atol"))
+    if relax_natol is not None:
+        kwargs["newton_atol"] = relax_natol
+    relax_lsteps = _positive_int(stage.get("load_steps"))
+    if relax_lsteps is not None:
+        kwargs["load_steps"] = relax_lsteps
     return kwargs
 
 
@@ -2891,7 +2943,9 @@ def _apply_stage(
                 "fixed_timestep", "dt", "adaptive_timestep", "dt_initial", "dt_min",
                 "dt_max", "max_err", "max_error", "demag_interval_s", "field_refresh",
                 "gamma", "g", "autosave", "table_autosave", "mechanics",
-                "elastic_rtol", "mechanical_solver", "constraints",
+                "elastic_rtol", "mechanical_solver", "kinematics",
+                "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
+                "constraints",
             },
         )
         kwargs = _relax_stage_kwargs_direct(stage, solver=solver)
@@ -2937,6 +2991,7 @@ def _apply_stage(
                 "dt_initial", "dt_min", "dt_max", "max_err", "demag_interval_s",
                 "gamma", "g", "autosave", "sampling", "mechanics",
                 "mechanical_scheme", "mechanical_solver", "elastic_rtol", "mechanical_dt",
+                "kinematics", "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
                 "constraints",
             },
         )
@@ -3072,6 +3127,21 @@ def _apply_stage(
         run_mech_dt = _finite_number(stage.get("mechanical_dt"))
         if run_mech_dt is not None:
             run_kwargs["mechanical_dt"] = run_mech_dt
+        run_kin = _text(stage.get("kinematics"))
+        if run_kin:
+            run_kwargs["kinematics"] = run_kin
+        run_nmax = _positive_int(stage.get("newton_max_iterations"))
+        if run_nmax is not None:
+            run_kwargs["newton_max_iterations"] = run_nmax
+        run_nrtol = _finite_number(stage.get("newton_rtol"))
+        if run_nrtol is not None:
+            run_kwargs["newton_rtol"] = run_nrtol
+        run_natol = _finite_number(stage.get("newton_atol"))
+        if run_natol is not None:
+            run_kwargs["newton_atol"] = run_natol
+        run_lsteps = _positive_int(stage.get("load_steps"))
+        if run_lsteps is not None:
+            run_kwargs["load_steps"] = run_lsteps
         if stage_constraints:
             run_kwargs["constraints"] = list(stage_constraints)
         run_handle = study.stages.add_run(**run_kwargs)
@@ -3089,7 +3159,9 @@ def _apply_stage(
                 "max_steps", "max_relaxation_time_s", "integrator", "fixed_timestep",
                 "adaptive_timestep", "dt_initial", "dt_min", "dt_max", "max_err",
                 "demag_interval_s", "gamma", "g", "autosave", "table_autosave",
-                "mechanics", "elastic_rtol", "mechanical_solver", "constraints",
+                "mechanics", "elastic_rtol", "mechanical_solver", "kinematics",
+                "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
+                "constraints",
             },
         )
         kwargs = _relax_stage_kwargs_direct(stage, solver=solver)
@@ -3130,6 +3202,7 @@ def _apply_stage(
                 "eigen_normalization", "eigen_damping_policy", "eigen_k_vector",
                 "eigen_k_path", "eigen_spin_wave_bc", "eigen_spin_wave_bc_config",
                 "eigen_magnetostatic_bc", "eigen_bias_field_sweep",
+                "eigen_calculation_mode",
                 "eigen_include_mechanics", "eigen_equilibrium_mechanics",
                 "eigen_mechanical_damping_policy",
             },
@@ -3213,9 +3286,25 @@ def _apply_stage(
             bc["kind"] = stage["eigen_spin_wave_bc"]
         if isinstance(bc, (str, Mapping)) and bc:
             e_kw["bc"] = _build_spin_wave_bc(bc)
-        _apply_solver(study, stage)
-        spec = world.eigenmodes_stage(**e_kw)  # type: ignore[arg-type]
-        study.stages.add_stage(spec, **stage_id_kw)
+        capture_dispersion = stage.get("eigen_calculation_mode") == "dispersion_modal"
+        state = world._state.current() if capture_dispersion else None
+        previous_outputs = list(state._outputs) if state is not None else None
+        previous_outputs_explicit = state._outputs_explicit if state is not None else None
+        try:
+            if state is not None:
+                from fullmag.model.outputs import SaveDispersion, SaveSpectrum
+
+                if not any(isinstance(output, SaveSpectrum) for output in state._outputs):
+                    study.save("spectrum")
+                if not any(isinstance(output, SaveDispersion) for output in state._outputs):
+                    study.save("dispersion")
+            _apply_solver(study, stage)
+            spec = world.eigenmodes_stage(**e_kw)  # type: ignore[arg-type]
+            study.stages.add_stage(spec, **stage_id_kw)
+        finally:
+            if state is not None:
+                state._outputs = previous_outputs
+                state._outputs_explicit = previous_outputs_explicit
         return
 
     if kind == "frequency_response":
@@ -3600,6 +3689,7 @@ def materialize_loaded_problem(
         Elasticity,
         MagnetoelasticCoupling,
         MechanicalBoundaryCondition,
+        SchoenbergInterface,
         acoustic_drive_from_ir,
     )
     from fullmag.model.output_storage import OutputStorage
@@ -3658,7 +3748,7 @@ def materialize_loaded_problem(
                 pipeline = _flat_pipeline_for_stage_magnetization(study_map)
                 if pipeline is not None:
                     scene["study"] = {**study_map, "study_pipeline": pipeline}
-        builder = build_builder_from_scene_document(scene)
+        builder = build_builder_from_scene_document(scene, source_root=source_root)
         if include_authored_stages and _scene_pipeline_contains_macro(
             builder.get("study_pipeline")
         ):
@@ -4138,6 +4228,10 @@ def materialize_loaded_problem(
                     priority=int(field_entry.get("priority", 0)),
                     conflict_policy=str(field_entry.get("conflict_policy") or "error"),
                 )
+            for raw_vf in raw_object.get("voronoi_fields") or []:
+                if not isinstance(raw_vf, Mapping):
+                    continue
+                handle.material_fields.add(_build_voronoi_parameter_field(raw_vf))
 
         # 4. Global energy terms (exchange, demag, thermal noise, rotated DMI)
         if builder.get("exchange_enabled") is False:
@@ -4218,6 +4312,9 @@ def materialize_loaded_problem(
         for bc in builder.get("mechanical_bcs") or []:
             if isinstance(bc, Mapping):
                 study.add_mechanical_bc(MechanicalBoundaryCondition.from_ir(bc))
+        for iface in builder.get("mechanical_interfaces") or []:
+            if isinstance(iface, Mapping):
+                study.add_mechanical_interface(SchoenbergInterface.from_ir(iface))
 
         # 7. Current modules, antenna port modes, spin transports, field drives, Oersted, spin torques, couplings, monitors
         for mod in builder.get("current_modules") or []:
@@ -4590,6 +4687,15 @@ def materialize_loaded_problem(
         hidden_ids = builder.get("hidden_scene_object_ids")
         if hidden_ids:
             world.runtime_metadata("hidden_scene_object_ids", list(hidden_ids))  # type: ignore[arg-type]
+        object_notes = builder.get("scene_object_notes")
+        if isinstance(object_notes, Mapping) and object_notes:
+            normalized_notes = {
+                str(obj_id): str(note)
+                for obj_id, note in sorted(object_notes.items())
+                if isinstance(note, str) and note != ""
+            }
+            if normalized_notes:
+                world.runtime_metadata("scene_object_notes", normalized_notes)  # type: ignore[arg-type]
 
         # 11. Materialize final LoadedProblem (exact mirror of loader.load_problem_from_script)
         workspace_problem = world.capture_workspace_problem()

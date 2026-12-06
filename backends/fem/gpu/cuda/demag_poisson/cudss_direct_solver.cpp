@@ -18,8 +18,15 @@
 #include <cuda_runtime.h>
 #include <cudss.h>
 #include <mfem.hpp>
+#if defined(CUDSS_VERSION_MAJOR) && defined(CUDSS_VERSION_MINOR) && \
+    ((CUDSS_VERSION_MAJOR > 0) || (CUDSS_VERSION_MINOR >= 7))
+#define FULLMAG_CUDSS_HAS_DETERMINISTIC_MODE 1
+#else
+#define FULLMAG_CUDSS_HAS_DETERMINISTIC_MODE 0
+#endif
 #else
 #define FULLMAG_DEMAG_CUDSS_ACTIVE 0
+#define FULLMAG_CUDSS_HAS_DETERMINISTIC_MODE 0
 #endif
 
 namespace fullmag::fem {
@@ -119,6 +126,31 @@ bool demag_gpu_direct_solver_requested()
 {
     const std::string value = to_lower_ascii(trim_ascii(std::getenv(kDemagGpuDirectSolverEnv)));
     return value == "cudss";
+}
+
+bool resolve_demag_cudss_deterministic_mode(
+    const char *env_value,
+    bool &deterministic_mode,
+    std::string &error)
+{
+    const std::string value = to_lower_ascii(trim_ascii(env_value));
+    if (value.empty() || value == "0" || value == "false" || value == "off" || value == "no") {
+        deterministic_mode = false;
+        return true;
+    }
+    if (value == "1" || value == "true" || value == "on" || value == "yes") {
+        deterministic_mode = true;
+        return true;
+    }
+    error = std::string(kDemagCudssDeterministicEnv) +
+            " must be one of '1', '0', 'true', 'false', 'on', 'off', 'yes', or 'no', got '" +
+            env_value + "'";
+    return false;
+}
+
+bool demag_cudss_deterministic_mode_supported() noexcept
+{
+    return FULLMAG_CUDSS_HAS_DETERMINISTIC_MODE != 0;
 }
 
 bool resolve_demag_gpu_solver_strategy(
@@ -406,10 +438,12 @@ struct AnalyzedCudssSystem {
 
 AnalyzeStatus analyze_demag_cudss_system(
     const mfem::SparseMatrix &matrix,
+    bool deterministic_mode,
     AnalyzedCudssSystem &out,
     std::string &error)
 {
     out = AnalyzedCudssSystem{};
+    out.stats.deterministic_mode = deterministic_mode;
     LowerCsr csr;
     if (!lower_triangle_csr(matrix, csr, error)) {
         return AnalyzeStatus::HardError;
@@ -466,6 +500,21 @@ AnalyzeStatus analyze_demag_cudss_system(
                                         CUDSS_R_64F, CUDSS_LAYOUT_COL_MAJOR),
                     "solution descriptor", error)) {
         return AnalyzeStatus::HardError;
+    }
+
+    if (deterministic_mode) {
+#if FULLMAG_CUDSS_HAS_DETERMINISTIC_MODE
+        int det_mode = 1;
+        if (!cudss_step(cudssConfigSet(owned->config, CUDSS_CONFIG_DETERMINISTIC_MODE,
+                                       &det_mode, sizeof(det_mode)),
+                        "deterministic mode configuration", error)) {
+            return AnalyzeStatus::HardError;
+        }
+#else
+        error = std::string(kDemagCudssDeterministicEnv) +
+                "=1 requires cuDSS >= 0.7.0 (CUDSS_CONFIG_DETERMINISTIC_MODE)";
+        return AnalyzeStatus::HardError;
+#endif
     }
 
     auto phase_start = std::chrono::steady_clock::now();
@@ -618,6 +667,11 @@ bool create_demag_cudss_direct_solver(
     solver.reset();
     stats = GpuDemagCudssDirectStats{};
 #if FULLMAG_DEMAG_CUDSS_ACTIVE
+    bool deterministic_mode = false;
+    if (!resolve_demag_cudss_deterministic_mode(
+            std::getenv(kDemagCudssDeterministicEnv), deterministic_mode, error)) {
+        return false;
+    }
     const char *bytes_cap = std::getenv(kDemagCudssDeviceBudgetCapEnv);
     const char *mib_cap = std::getenv(kDemagCudssMaxVramMibEnv);
     GpuDemagCudssDeviceBudget syntax_budget{};
@@ -626,7 +680,8 @@ bool create_demag_cudss_direct_solver(
     }
 
     AnalyzedCudssSystem analyzed;
-    const AnalyzeStatus status = analyze_demag_cudss_system(matrix, analyzed, error);
+    const AnalyzeStatus status =
+        analyze_demag_cudss_system(matrix, deterministic_mode, analyzed, error);
     if (status != AnalyzeStatus::Ok) {
         stats = analyzed.stats;
         if (status == AnalyzeStatus::MemoryEstimateUnavailable) {
@@ -678,7 +733,12 @@ bool try_initialize_demag_cudss_direct(
     }
     resolution.effective_strategy = effective;
 
-    // Malformed VRAM caps always fail closed, regardless of strategy or build.
+    // Malformed VRAM caps and deterministic flags always fail closed, regardless of strategy or build.
+    bool deterministic_mode = false;
+    if (!resolve_demag_cudss_deterministic_mode(
+            std::getenv(kDemagCudssDeterministicEnv), deterministic_mode, error)) {
+        return false;
+    }
     const char *bytes_cap = std::getenv(kDemagCudssDeviceBudgetCapEnv);
     const char *mib_cap = std::getenv(kDemagCudssMaxVramMibEnv);
     GpuDemagCudssDeviceBudget syntax_budget{};
@@ -693,7 +753,8 @@ bool try_initialize_demag_cudss_direct(
 #if FULLMAG_DEMAG_CUDSS_ACTIVE
     AnalyzedCudssSystem analyzed;
     std::string analyze_error;
-    const AnalyzeStatus status = analyze_demag_cudss_system(matrix, analyzed, analyze_error);
+    const AnalyzeStatus status =
+        analyze_demag_cudss_system(matrix, deterministic_mode, analyzed, analyze_error);
     if (status == AnalyzeStatus::HardError) {
         stats = analyzed.stats;
         error = std::move(analyze_error);
@@ -750,6 +811,7 @@ bool try_initialize_demag_cudss_direct(
     }
 
     resolution.resolved_direct = true;
+    resolution.deterministic_mode = stats.deterministic_mode;
     resolution.fallback_reason = GpuDemagFallbackReason::None;
     resolution.factor_nnz = stats.factor_nnz;
     resolution.factor_device_bytes = stats.device_bytes;
@@ -791,7 +853,12 @@ bool try_initialize_fem_bem_cudss_pair(
     }
     resolution.effective_strategy = effective;
 
-    // Malformed VRAM caps always fail closed, regardless of strategy or build.
+    // Malformed VRAM caps and deterministic flags always fail closed, regardless of strategy or build.
+    bool deterministic_mode = false;
+    if (!resolve_demag_cudss_deterministic_mode(
+            std::getenv(kDemagCudssDeterministicEnv), deterministic_mode, error)) {
+        return false;
+    }
     const char *bytes_cap = std::getenv(kDemagCudssDeviceBudgetCapEnv);
     const char *mib_cap = std::getenv(kDemagCudssMaxVramMibEnv);
     GpuDemagCudssDeviceBudget syntax_budget{};
@@ -806,7 +873,8 @@ bool try_initialize_fem_bem_cudss_pair(
 #if FULLMAG_DEMAG_CUDSS_ACTIVE
     AnalyzedCudssSystem u1_analyzed;
     std::string analyze_error;
-    const AnalyzeStatus u1_status = analyze_demag_cudss_system(u1_matrix, u1_analyzed, analyze_error);
+    const AnalyzeStatus u1_status =
+        analyze_demag_cudss_system(u1_matrix, deterministic_mode, u1_analyzed, analyze_error);
     if (u1_status == AnalyzeStatus::HardError) {
         u1_stats = u1_analyzed.stats;
         error = std::move(analyze_error);
@@ -827,7 +895,8 @@ bool try_initialize_fem_bem_cudss_pair(
     }
 
     AnalyzedCudssSystem u2_analyzed;
-    const AnalyzeStatus u2_status = analyze_demag_cudss_system(u2_matrix, u2_analyzed, analyze_error);
+    const AnalyzeStatus u2_status =
+        analyze_demag_cudss_system(u2_matrix, deterministic_mode, u2_analyzed, analyze_error);
     if (u2_status == AnalyzeStatus::HardError) {
         u1_analyzed.solver.reset();
         u2_analyzed.solver.reset();
@@ -924,6 +993,7 @@ bool try_initialize_fem_bem_cudss_pair(
     }
 
     resolution.resolved_direct = true;
+    resolution.deterministic_mode = u1_stats.deterministic_mode && u2_stats.deterministic_mode;
     resolution.fallback_reason = GpuDemagFallbackReason::None;
     resolution.factor_nnz =
         (u1_stats.factor_nnz >= 0 && u2_stats.factor_nnz >= 0)

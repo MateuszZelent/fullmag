@@ -19,9 +19,55 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+from ._transport import validate_transport_security
 
 __all__ = ["EventStream", "LiveEvent", "Subscription", "WebSocketConnection", "WebSocketError"]
+
+_AUTH_HEADER_NAMES = frozenset({"authorization", "x-fullmag-operator-token"})
+_AUTH_SUBPROTOCOL_PREFIX = "fullmag.auth."
+
+
+def _has_auth_header(headers: Optional[Mapping[str, str]]) -> bool:
+    if not headers:
+        return False
+    return any(
+        name.lower() in _AUTH_HEADER_NAMES and str(value).strip()
+        for name, value in headers.items()
+    )
+
+
+def _split_subprotocols(
+    subprotocol: Optional[str] = None,
+    subprotocols: Optional[Sequence[str]] = None,
+) -> list[str]:
+    items: list[str] = []
+    if subprotocol is not None:
+        items.extend(part.strip() for part in subprotocol.split(",") if part.strip())
+    if subprotocols is not None:
+        for entry in subprotocols:
+            items.extend(part.strip() for part in str(entry).split(",") if part.strip())
+    return items
+
+
+def _has_auth_subprotocol(
+    *,
+    subprotocol: Optional[str] = None,
+    subprotocols: Optional[Sequence[str]] = None,
+    headers: Optional[Mapping[str, str]] = None,
+) -> bool:
+    candidates = _split_subprotocols(subprotocol=subprotocol, subprotocols=subprotocols)
+    if headers:
+        for name, value in headers.items():
+            if name.lower() == "sec-websocket-protocol":
+                candidates.extend(
+                    part.strip() for part in str(value).split(",") if part.strip()
+                )
+    return any(
+        entry.lower().startswith(_AUTH_SUBPROTOCOL_PREFIX)
+        for entry in candidates
+    )
 
 SUBPROTOCOL = "fullmag.live.v1"
 EVENTS_PATH = "/v2/sessions/current/events/ws"
@@ -69,15 +115,42 @@ class WebSocketConnection:
         self._send_lock = threading.Lock()
 
     @classmethod
-    def connect(cls, base_url: str, path: str, *, subprotocol: str, timeout: float, headers: Optional[Mapping[str, str]] = None) -> "WebSocketConnection":
-        parsed = urllib.parse.urlsplit(base_url)
-        secure = parsed.scheme == "https"
+    def connect(
+        cls,
+        base_url: str,
+        path: str = "",
+        *,
+        subprotocol: Optional[str] = None,
+        subprotocols: Optional[Sequence[str]] = None,
+        timeout: float = 10.0,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> "WebSocketConnection":
+        parsed = urllib.parse.urlsplit(base_url.strip())
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https", "ws", "wss"} or not parsed.hostname:
+            raise ValueError(f"Fullmag WebSocket URL must be http(s):// or ws(s)://host[:port], got {base_url!r}")
+        protocols = _split_subprotocols(subprotocol=subprotocol, subprotocols=subprotocols)
+        if not protocols:
+            protocols = [SUBPROTOCOL]
+        has_auth = _has_auth_header(headers) or _has_auth_subprotocol(
+            subprotocol=subprotocol,
+            subprotocols=subprotocols,
+            headers=headers,
+        )
+        validate_transport_security(base_url, has_auth=has_auth)
+        secure = scheme in {"https", "wss"}
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if secure else 80)
         raw = socket.create_connection((host, port), timeout=timeout)
         sock: socket.socket = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if secure else raw
         key = base64.b64encode(os.urandom(16)).decode("ascii")
-        target = parsed.path.rstrip("/") + path
+        if path:
+            target = parsed.path.rstrip("/") + path
+        else:
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+        protocol_header = ", ".join(protocols)
         lines = [
             f"GET {target} HTTP/1.1",
             f"Host: {parsed.netloc}",
@@ -85,7 +158,7 @@ class WebSocketConnection:
             "Connection: Upgrade",
             f"Sec-WebSocket-Key: {key}",
             "Sec-WebSocket-Version: 13",
-            f"Sec-WebSocket-Protocol: {subprotocol}",
+            f"Sec-WebSocket-Protocol: {protocol_header}",
             "User-Agent: fullmag-python-live-client/1",
         ]
         for name, value in (headers or {}).items():
@@ -107,9 +180,9 @@ class WebSocketConnection:
         if response_headers.get("sec-websocket-accept") != expected:
             sock.close()
             raise WebSocketError("WebSocket upgrade returned a wrong Sec-WebSocket-Accept")
-        if response_headers.get("sec-websocket-protocol") != subprotocol:
+        if response_headers.get("sec-websocket-protocol") not in protocols:
             sock.close()
-            raise WebSocketError(f"server did not select subprotocol {subprotocol}")
+            raise WebSocketError(f"server did not select subprotocol {protocol_header}")
         return connection
 
     def settimeout(self, timeout: Optional[float]) -> None:
@@ -224,10 +297,30 @@ class Subscription:
 class EventStream:
     """Background reader of the session's realtime events."""
 
-    def __init__(self, base_url: str, *, connect_timeout: float = 10.0, reconnect_max_s: float = 5.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        connect_timeout: float = 10.0,
+        reconnect_max_s: float = 5.0,
+        headers: Optional[Mapping[str, str]] = None,
+        token: Optional[str] = None,
+        subprotocols: Optional[Sequence[str]] = None,
+    ) -> None:
         self.base_url = base_url
         self.connect_timeout = connect_timeout
         self.reconnect_max_s = reconnect_max_s
+        self.headers: dict[str, str] = dict(headers) if headers else {}
+        self.subprotocols: Optional[tuple[str, ...]] = (
+            tuple(subprotocols) if subprotocols is not None else None
+        )
+        if token is not None and token.strip() and not _has_auth_header(self.headers):
+            self.headers["Authorization"] = f"Bearer {token.strip()}"
+        has_auth = _has_auth_header(self.headers) or _has_auth_subprotocol(
+            subprotocols=self.subprotocols,
+            headers=self.headers,
+        )
+        validate_transport_security(self.base_url, has_auth=has_auth)
         self.last_seq: Optional[int] = None
         self.hello: Optional[LiveEvent] = None
         self._subscriptions: list[Subscription] = []
@@ -284,7 +377,12 @@ class EventStream:
             query = "" if self.last_seq is None else "?" + urllib.parse.urlencode({"after_seq": self.last_seq})
             try:
                 self._connection = WebSocketConnection.connect(
-                    self.base_url, EVENTS_PATH + query, subprotocol=SUBPROTOCOL, timeout=self.connect_timeout
+                    self.base_url,
+                    EVENTS_PATH + query,
+                    subprotocol=None if self.subprotocols is not None else SUBPROTOCOL,
+                    subprotocols=self.subprotocols,
+                    timeout=self.connect_timeout,
+                    headers=self.headers or None,
                 )
                 self._connection.settimeout(None)
                 self.connected.set()

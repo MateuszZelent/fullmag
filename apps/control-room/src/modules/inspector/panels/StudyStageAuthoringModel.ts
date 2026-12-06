@@ -297,6 +297,7 @@ export interface StudyStageDraft {
   // Hysteresis expansion fields
   protocolKind: string;
   rawStage?: JsonObject;
+  preservedMechanics?: JsonObject;
   stageMagnetizationAssignments?: JsonValue;
   scriptMagnetizationAssignments?: JsonValue;
   stageEnabled?: boolean;
@@ -816,7 +817,9 @@ export function createStudyStageDraft(
   const kind = stageKind(record);
   const action = asRecord(record?.action);
   const payload = asRecord(record?.payload);
+  const preservedMechanics = preservedStageMechanicsMetadata(record ?? undefined);
   const physicalMetadata = {
+    ...(Object.keys(preservedMechanics).length > 0 ? { preservedMechanics } : {}),
     stageMagnetizationAssignments: record?.stage_magnetization_assignments as JsonValue | undefined,
     scriptMagnetizationAssignments: record?.magnetization_assignments as JsonValue | undefined,
     stageEnabled: typeof record?.enabled === "boolean" ? record.enabled : undefined,
@@ -1418,8 +1421,32 @@ export function stageTextureAssignmentsValue(assignments: StageTextureAssignment
   } : undefined;
 }
 
-function physicalStageMetadata(draft: StudyStageDraft): JsonObject {
+const PRESERVED_STAGE_MECHANICS_KEYS = [
+  "mechanics",
+  "displacement_order",
+  "use_taylor_hood_p2_p1",
+  "use_mixed_up_incompressible",
+  "mechanical_solver",
+] as const;
+
+function preservedStageMechanicsMetadata(
+  rawStage: JsonRecord | undefined,
+): JsonObject {
+  if (!rawStage) return {};
   const result: JsonObject = {};
+  for (const key of PRESERVED_STAGE_MECHANICS_KEYS) {
+    if (key in rawStage && rawStage[key] !== undefined) {
+      result[key] = structuredClone(rawStage[key]) as JsonValue;
+    }
+  }
+  return result;
+}
+
+function physicalStageMetadata(draft: StudyStageDraft): JsonObject {
+  const result: JsonObject = {
+    ...preservedStageMechanicsMetadata(draft.rawStage),
+    ...(draft.preservedMechanics ? structuredClone(draft.preservedMechanics) : {}),
+  };
   if (draft.stageMagnetizationAssignments !== undefined) {
     result.stage_magnetization_assignments = structuredClone(draft.stageMagnetizationAssignments);
   }
@@ -3914,6 +3941,9 @@ function cloneStudyStageDraft(draft: StudyStageDraft): StudyStageDraft {
     ...(draft.rawStage
       ? { rawStage: structuredClone(draft.rawStage) }
       : {}),
+    ...(draft.preservedMechanics
+      ? { preservedMechanics: structuredClone(draft.preservedMechanics) }
+      : {}),
     autosave: {
       ...draft.autosave,
       ...(draft.autosave.rawOutput
@@ -3978,13 +4008,35 @@ function spectralDraft(
   index: number,
   kind: "eigenmodes" | "frequency_response",
 ): StudyStageDraft {
+  const calculationMode = spectralRecordValue(record, kind, "calculation_mode");
+  const kPath =
+    kind === "eigenmodes"
+      ? spectralRecordValue(record, kind, "k_path")
+      : undefined;
+  const inferredCalculationMode =
+    kind === "eigenmodes" &&
+    calculationMode === undefined &&
+    typeof kPath === "string" &&
+    kPath.trim().length > 0
+      ? "dispersion_modal"
+      : base.calculationMode;
+  const spinWaveBc =
+    kind === "eigenmodes"
+      ? spectralRecordValue(record, kind, "spin_wave_bc_config") ??
+        spectralRecordValue(record, kind, "spin_wave_bc") ??
+        record?.bc
+      : spectralRecordValue(record, kind, "spin_wave_bc") ?? record?.bc;
   const biasFieldSweep = asRecord(
     kind === "eigenmodes"
       ? spectralRecordValue(record, kind, "bias_field_sweep")
       : undefined,
   );
+  const spectralMechanics = preservedStageMechanicsMetadata(record ?? undefined);
   return {
     ...base,
+    ...(Object.keys(spectralMechanics).length > 0
+      ? { preservedMechanics: spectralMechanics }
+      : {}),
     biasFieldContinuationSeed: scalarText(
       biasFieldSweep?.continuation_seed,
       base.biasFieldContinuationSeed,
@@ -3997,12 +4049,12 @@ function spectralDraft(
       biasFieldSweep?.samples_a_per_m,
     ),
     bc: scalarOrObjectText(
-      spectralRecordValue(record, kind, "spin_wave_bc") ?? record?.bc,
+      spinWaveBc,
       base.bc,
     ),
     calculationMode: scalarText(
-      spectralRecordValue(record, kind, "calculation_mode"),
-      base.calculationMode,
+      calculationMode,
+      inferredCalculationMode,
     ),
     count: scalarText(spectralRecordValue(record, kind, "count"), base.count),
     dampingPolicy: canonicalSpectralOption(
@@ -4032,15 +4084,13 @@ function spectralDraft(
       base.includeDemag,
     ),
     kPath: scalarText(
-      kind === "eigenmodes" ? spectralRecordValue(record, kind, "k_path") : undefined,
+      kPath,
       base.kPath,
     ),
     kSampling: objectText(spectralRecordValue(record, kind, "k_sampling")),
     kVector: vectorText(spectralRecordValue(record, kind, "k_vector"), ""),
     magnetostaticBc: scalarText(
-      kind === "frequency_response"
-        ? spectralRecordValue(record, kind, "magnetostatic_bc")
-        : record?.magnetostatic_bc,
+      spectralRecordValue(record, kind, "magnetostatic_bc"),
       base.magnetostaticBc,
     ),
     normalization: canonicalSpectralOption(
@@ -4084,6 +4134,8 @@ function spectralSceneStage(
   kind: "eigenmodes" | "frequency_response",
 ): JsonObject {
   const stage: JsonObject = {
+    ...preservedStageMechanicsMetadata(draft.rawStage),
+    ...(draft.preservedMechanics ? structuredClone(draft.preservedMechanics) : {}),
     bc: parseJsonOrString(draft.bc, "free"),
     calculation_mode: requiredText(
       draft.calculationMode,

@@ -36,6 +36,8 @@ __global__ void multilayer_mtj_eb_field_kernel(
     const double * __restrict__ dir_z,
     uint64_t row_count,
     double inv_mu0_ms_vol,
+    const double * __restrict__ ms_field,
+    double inv_mu0_vol,
     Scalar * __restrict__ h_mtj_x,
     Scalar * __restrict__ h_mtj_y,
     Scalar * __restrict__ h_mtj_z)
@@ -44,6 +46,13 @@ __global__ void multilayer_mtj_eb_field_kernel(
     if (r >= row_count) return;
     const uint32_t ci = target_cells[r];
     if (active_mask && active_mask[ci] == 0) return;
+
+    double cell_inv_mu0_ms_vol = inv_mu0_ms_vol;
+    if (sizeof(Scalar) == sizeof(double) && ms_field != nullptr) {
+        const double ms_i = ms_field[ci];
+        if (!(ms_i > 0.0)) return;
+        cell_inv_mu0_ms_vol = inv_mu0_vol / ms_i;
+    }
 
     const double m0 = static_cast<double>(mx[ci]);
     const double m1 = static_cast<double>(my[ci]);
@@ -59,7 +68,7 @@ __global__ void multilayer_mtj_eb_field_kernel(
         const double py = dir_y[e];
         const double pz = dir_z[e];
         const double mp = m0 * px + m1 * py + m2 * pz;
-        const double scale = areas[e] * (jebs[e] + 2.0 * krots[e] * mp) * inv_mu0_ms_vol;
+        const double scale = areas[e] * (jebs[e] + 2.0 * krots[e] * mp) * cell_inv_mu0_ms_vol;
         acc_x += scale * px;
         acc_y += scale * py;
         acc_z += scale * pz;
@@ -153,8 +162,11 @@ bool launch_multilayer_mtj_eb_field_on_stream(Context &ctx, cudaStream_t stream)
             return false;
         }
         const double vol = layer.native_grid.dx * layer.native_grid.dy * layer.native_grid.dz;
+        const double inv_mu0_vol = 1.0 / (MTJ_MU0 * vol);
         const double inv_mu0_ms_vol =
-            1.0 / (MTJ_MU0 * layer.material.saturation_magnetisation * vol);
+            layer.material.saturation_magnetisation > 0.0
+                ? (inv_mu0_vol / layer.material.saturation_magnetisation)
+                : 0.0;
         multilayer_mtj_eb_field_kernel<Scalar>
             <<<static_cast<int>(blocks), MTJ_BLOCK_SIZE, 0, stream>>>(
                 static_cast<const Scalar *>(layer.m.x),
@@ -171,6 +183,8 @@ bool launch_multilayer_mtj_eb_field_on_stream(Context &ctx, cudaStream_t stream)
                 layer.mtj_eb_dir_z,
                 layer.mtj_eb_row_count,
                 inv_mu0_ms_vol,
+                sizeof(Scalar) == sizeof(double) ? layer.ms_field : nullptr,
+                inv_mu0_vol,
                 static_cast<Scalar *>(layer.h_mtj.x),
                 static_cast<Scalar *>(layer.h_mtj.y),
                 static_cast<Scalar *>(layer.h_mtj.z));

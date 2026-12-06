@@ -286,6 +286,49 @@ pub(crate) struct NativeModalEigenRequest<'a> {
     pub shared_domain_floquet_periodic_pairs: &'a [NativeModalEigenFloquetPeriodicPair<'a>],
 }
 
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub(crate) struct NativeModalIecPair {
+    pub node_a: u32,
+    pub node_b: u32,
+    pub area_m2: f64,
+    pub j1_j_per_m2: f64,
+    pub j2_j_per_m2: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub(crate) struct NativeModalInteractionsExtension {
+    pub flags: u32,
+    pub exchange_stiffness_per_node_j_per_m: Vec<f64>,
+    pub uniform_ku1_j_per_m3: f64,
+    pub uniform_ku2_j_per_m3: f64,
+    pub ku1_per_node_j_per_m3: Vec<f64>,
+    pub ku2_per_node_j_per_m3: Vec<f64>,
+    pub uniform_uniaxial_axis_xyz: [f64; 3],
+    pub uniaxial_axis_per_node_xyz: Vec<f64>,
+    pub uniform_kc1_j_per_m3: f64,
+    pub uniform_kc2_j_per_m3: f64,
+    pub uniform_kc3_j_per_m3: f64,
+    pub kc1_per_node_j_per_m3: Vec<f64>,
+    pub kc2_per_node_j_per_m3: Vec<f64>,
+    pub kc3_per_node_j_per_m3: Vec<f64>,
+    pub cubic_axis1_xyz: [f64; 3],
+    pub cubic_axis2_xyz: [f64; 3],
+    pub uniform_interfacial_dmi_j_per_m2: f64,
+    pub uniform_bulk_dmi_j_per_m2: f64,
+    pub uniform_rotated_interfacial_dmi_j_per_m2: f64,
+    pub dmi_interface_normal_xyz: [f64; 3],
+    pub interfacial_dmi_per_node_j_per_m2: Vec<f64>,
+    pub bulk_dmi_per_node_j_per_m2: Vec<f64>,
+    pub surface_anisotropy_ks_j_per_m2: f64,
+    pub surface_anisotropy_axis_xyz: [f64; 3],
+    pub surface_anisotropy_boundary_marker: u32,
+    pub iec_pairs: Vec<NativeModalIecPair>,
+    pub robin_origin_xyz: [f64; 3],
+    pub static_demag_p1_transverse_torque_tolerance_a_per_m: f64,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub(crate) struct NativeModalEigenSharedDomainProblem<'a> {
@@ -320,9 +363,11 @@ pub(crate) struct NativeModalEigenSharedDomainProblem<'a> {
     pub exchange_term_digest: Option<String>,
     pub field_term_digest: Option<String>,
     pub anisotropy_term_digest: Option<String>,
+    pub dmi_term_digest: Option<String>,
     pub uniaxial_axis_xyz: Vec<f64>,
     pub uniaxial_anisotropy_field_a_per_m: Vec<f64>,
     pub demag_term_digest: Option<String>,
+    pub interactions_extension: Option<NativeModalInteractionsExtension>,
     pub operator_input_digest: String,
     pub demag_provider_signature: Option<String>,
     pub exchange_stiffness_j_per_m: Option<f64>,
@@ -521,7 +566,25 @@ impl<'a> NativeModalEigenSharedDomainProblem<'a> {
         const TERM_EXCHANGE: u32 = 1 << 0;
         const TERM_FIELD: u32 = 1 << 1;
         const TERM_ANISOTROPY: u32 = 1 << 2;
+        const TERM_DMI: u32 = 1 << 3;
         const TERM_DEMAG: u32 = 1 << 4;
+        const TERM_SURFACE_ANISOTROPY: u32 = 1 << 5;
+        const TERM_IEC: u32 = 1 << 6;
+        const TERM_DAMPING: u32 = 1 << 7;
+        const ALLOWED_TERM_MASK: u32 = TERM_EXCHANGE
+            | TERM_FIELD
+            | TERM_ANISOTROPY
+            | TERM_DMI
+            | TERM_DEMAG
+            | TERM_SURFACE_ANISOTROPY
+            | TERM_IEC
+            | TERM_DAMPING;
+        if self.term_presence_mask & !ALLOWED_TERM_MASK != 0 {
+            return Err(format!(
+                "native FEM modal_eigen descriptor carries unknown term_presence_mask bits: 0x{:x}",
+                self.term_presence_mask
+            ));
+        }
         let node_count = self.mesh.nodes.len();
         let digest_valid = |value: &str| {
             value.len() == 71
@@ -660,28 +723,82 @@ impl<'a> NativeModalEigenSharedDomainProblem<'a> {
         if !term_digest_matches(TERM_EXCHANGE, self.exchange_term_digest.as_ref())
             || !term_digest_matches(TERM_FIELD, self.field_term_digest.as_ref())
             || !term_digest_matches(TERM_ANISOTROPY, self.anisotropy_term_digest.as_ref())
+            || !term_digest_matches(TERM_DMI, self.dmi_term_digest.as_ref())
             || !term_digest_matches(TERM_DEMAG, self.demag_term_digest.as_ref())
         {
             return Err(
                 "native FEM modal_eigen descriptor term mask and digests disagree".to_string(),
             );
         }
+        let has_legacy_uniaxial =
+            !self.uniaxial_axis_xyz.is_empty() || !self.uniaxial_anisotropy_field_a_per_m.is_empty();
         if self.term_presence_mask & TERM_ANISOTROPY != 0 {
-            if self.uniaxial_axis_xyz.len() != 3 * node_count
-                || self.uniaxial_anisotropy_field_a_per_m.len() != 1
-                || !finite(&self.uniaxial_axis_xyz)
-                || !finite(&self.uniaxial_anisotropy_field_a_per_m)
-                || self.uniaxial_axis_xyz.chunks_exact(3).any(|axis| {
-                    let norm = axis[0].hypot(axis[1]).hypot(axis[2]);
-                    !norm.is_finite() || norm <= 0.0
-                })
-            {
-                return Err("native FEM modal_eigen uniaxial descriptor views are invalid".to_string());
+            if has_legacy_uniaxial {
+                if self.uniaxial_axis_xyz.len() != 3 * node_count
+                    || self.uniaxial_anisotropy_field_a_per_m.len() != 1
+                    || !finite(&self.uniaxial_axis_xyz)
+                    || !finite(&self.uniaxial_anisotropy_field_a_per_m)
+                    || self.uniaxial_axis_xyz.chunks_exact(3).any(|axis| {
+                        let norm = axis[0].hypot(axis[1]).hypot(axis[2]);
+                        !norm.is_finite() || norm <= 0.0
+                    })
+                {
+                    return Err(
+                        "native FEM modal_eigen uniaxial descriptor views are invalid".to_string(),
+                    );
+                }
+            } else if self.interactions_extension.is_none() {
+                return Err(
+                    "native FEM modal_eigen uniaxial descriptor views are invalid".to_string(),
+                );
             }
-        } else if !self.uniaxial_axis_xyz.is_empty()
-            || !self.uniaxial_anisotropy_field_a_per_m.is_empty()
+        } else if has_legacy_uniaxial {
+            return Err(
+                "native FEM modal_eigen descriptor carries unadvertised anisotropy views"
+                    .to_string(),
+            );
+        }
+        if (self.term_presence_mask & (TERM_DMI | TERM_SURFACE_ANISOTROPY | TERM_IEC) != 0)
+            && self.interactions_extension.is_none()
         {
-            return Err("native FEM modal_eigen descriptor carries unadvertised anisotropy views".to_string());
+            return Err(
+                "native FEM modal_eigen DMI/surface-anisotropy/IEC requires interactions_extension"
+                    .to_string(),
+            );
+        }
+        if let Some(ext) = self.interactions_extension.as_ref() {
+            let check_opt_scalar_field = |name: &str, values: &[f64]| -> Result<(), String> {
+                if !values.is_empty() && (values.len() != node_count || !finite(values)) {
+                    return Err(format!(
+                        "native FEM modal_eigen interactions_extension {name} count {} does not match {node_count} or contains non-finite values",
+                        values.len()
+                    ));
+                }
+                Ok(())
+            };
+            check_opt_scalar_field(
+                "exchange_stiffness_per_node_j_per_m",
+                &ext.exchange_stiffness_per_node_j_per_m,
+            )?;
+            check_opt_scalar_field("ku1_per_node_j_per_m3", &ext.ku1_per_node_j_per_m3)?;
+            check_opt_scalar_field("ku2_per_node_j_per_m3", &ext.ku2_per_node_j_per_m3)?;
+            check_opt_scalar_field("kc1_per_node_j_per_m3", &ext.kc1_per_node_j_per_m3)?;
+            check_opt_scalar_field("kc2_per_node_j_per_m3", &ext.kc2_per_node_j_per_m3)?;
+            check_opt_scalar_field("kc3_per_node_j_per_m3", &ext.kc3_per_node_j_per_m3)?;
+            check_opt_scalar_field(
+                "interfacial_dmi_per_node_j_per_m2",
+                &ext.interfacial_dmi_per_node_j_per_m2,
+            )?;
+            check_opt_scalar_field("bulk_dmi_per_node_j_per_m2", &ext.bulk_dmi_per_node_j_per_m2)?;
+            if !ext.uniaxial_axis_per_node_xyz.is_empty()
+                && (ext.uniaxial_axis_per_node_xyz.len() != 3 * node_count
+                    || !finite(&ext.uniaxial_axis_per_node_xyz))
+            {
+                return Err(
+                    "native FEM modal_eigen interactions_extension uniaxial_axis_per_node_xyz is invalid"
+                        .to_string(),
+                );
+            }
         }
         if self.term_presence_mask & TERM_EXCHANGE != 0
             && !self
@@ -770,6 +887,7 @@ impl<'a> NativeModalEigenSharedDomainProblem<'a> {
         acceptance_certificate_sha256: &'b CString,
         linearization_descriptor: &'b ffi::FullmagFemModalLinearizationDescriptor,
         exchange_material_view: Option<&'b ffi::FullmagFemModalExchangeMaterialView>,
+        interactions_extension: Option<&'b ffi::FullmagFemModalInteractionsExtensionV1>,
         envelope: &'b NativeModalSharedDomainFfiEnvelopeContract,
     ) -> ffi::FullmagFemModalSharedDomainPayload {
         debug_assert!(envelope.descriptor_required);
@@ -861,6 +979,8 @@ impl<'a> NativeModalEigenSharedDomainProblem<'a> {
             acceptance_metric_value: self.acceptance_metric_value,
             acceptance_threshold: self.acceptance_threshold,
             acceptance_certificate_sha256: acceptance_certificate_sha256.as_ptr(),
+            interactions_extension: interactions_extension
+                .map_or(std::ptr::null(), |value| value as *const _),
         }
     }
 }
@@ -1034,6 +1154,22 @@ const GAMMA_POINT_K_COMPONENT_ABS_TOLERANCE_RAD_PER_M: f64 = 1.0e-12;
 pub(crate) fn solve_native_modal_eigen(
     request: NativeModalEigenRequest<'_>,
 ) -> Result<NativeFrequencyDomainContractResult, String> {
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    {
+        return solve_native_modal_eigen_with_mtj_extension(request, None);
+    }
+    #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+    {
+        solve_native_modal_eigen_impl(request)
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+#[allow(dead_code)]
+pub(crate) fn solve_native_modal_eigen_with_mtj_extension(
+    request: NativeModalEigenRequest<'_>,
+    mtj_extension: Option<(&ffi::mtj_eigen::FullmagFemModalMtjExtensionV1, &str)>,
+) -> Result<NativeFrequencyDomainContractResult, String> {
     let nonzero_k_floquet_shared_domain_provider = matches!(
         request.execution_target,
         NativeModalExecutionTarget::ProductionCpu
@@ -1077,7 +1213,6 @@ pub(crate) fn solve_native_modal_eigen(
         request.tiny_validation_problem.is_some(),
         nonzero_k_floquet_shared_domain_provider,
     )?;
-    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     super::configure_managed_openmpi_environment();
     // The native GPU adapter owns a process-local PETSc/SLEPc context and
     // registers an atexit cleanup handler.  Do not finalize it after every
@@ -1085,7 +1220,7 @@ pub(crate) fn solve_native_modal_eigen(
     // a second request indistinguishable from a cold start.  The explicit FFI
     // finalizer remains available to controlled shutdowns and native contract
     // tests; normal runner requests must preserve context reuse/invalidation.
-    solve_native_modal_eigen_impl(request)
+    solve_native_modal_eigen_impl(request, mtj_extension)
 }
 
 #[cfg(test)]
@@ -1866,6 +2001,7 @@ fn scoped_modal_gpu_stage_sha256(
     manifest: &[u8; 32],
     request: &NativeModalEigenRequest<'_>,
     shared_domain: &NativeModalEigenSharedDomainProblem<'_>,
+    mtj_extension_digest: Option<&str>,
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
@@ -1882,12 +2018,17 @@ fn scoped_modal_gpu_stage_sha256(
         digest.update((item.len() as u64).to_le_bytes());
         digest.update(item);
     }
+    if let Some(mtj_digest) = mtj_extension_digest {
+        digest.update((mtj_digest.as_bytes().len() as u64).to_le_bytes());
+        digest.update(mtj_digest.as_bytes());
+    }
     digest.finalize().into()
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn solve_native_modal_eigen_impl(
     request: NativeModalEigenRequest<'_>,
+    mtj_extension: Option<(&ffi::mtj_eigen::FullmagFemModalMtjExtensionV1, &str)>,
 ) -> Result<NativeFrequencyDomainContractResult, String> {
     let mesh_asset_id = CString::new(request.mesh_asset_id.as_bytes())
         .map_err(|_| "native FEM modal_eigen mesh_asset_id contains NUL".to_string())?;
@@ -2177,6 +2318,11 @@ fn solve_native_modal_eigen_impl(
         .map(CString::new)
         .transpose()
         .map_err(|_| "native FEM modal_eigen anisotropy term digest contains NUL".to_string())?;
+    let shared_dmi_term_digest = shared_domain
+        .and_then(|problem| problem.dmi_term_digest.as_deref())
+        .map(CString::new)
+        .transpose()
+        .map_err(|_| "native FEM modal_eigen DMI term digest contains NUL".to_string())?;
     let shared_demag_term_digest = shared_domain
         .and_then(|problem| problem.demag_term_digest.as_deref())
         .map(CString::new)
@@ -2222,7 +2368,7 @@ fn solve_native_modal_eigen_impl(
                     exchange_term_digest: optional_str_ptr(shared_exchange_term_digest.as_ref()),
                     field_term_digest: optional_str_ptr(shared_field_term_digest.as_ref()),
                     anisotropy_term_digest: optional_str_ptr(shared_anisotropy_term_digest.as_ref()),
-                    dmi_term_digest: std::ptr::null(),
+                    dmi_term_digest: optional_str_ptr(shared_dmi_term_digest.as_ref()),
                     demag_term_digest: optional_str_ptr(shared_demag_term_digest.as_ref()),
                     operator_input_digest: shared_operator_input_digest
                         .as_ref()
@@ -2298,6 +2444,99 @@ fn solve_native_modal_eigen_impl(
             }
         })
             });
+    let shared_interactions_iec_pairs: Vec<ffi::FullmagFemModalIecPair> = shared_domain
+        .and_then(|problem| problem.interactions_extension.as_ref())
+        .map(|ext| {
+            ext.iec_pairs
+                .iter()
+                .map(|pair| ffi::FullmagFemModalIecPair {
+                    node_a: pair.node_a,
+                    node_b: pair.node_b,
+                    area_m2: pair.area_m2,
+                    j1_j_per_m2: pair.j1_j_per_m2,
+                    j2_j_per_m2: pair.j2_j_per_m2,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let shared_interactions_extension = shared_domain
+        .and_then(|problem| {
+            let gpu_perturbative_damping = request.execution_target
+                == NativeModalExecutionTarget::ProductionGpu
+                && (problem.term_presence_mask & ffi::FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DAMPING)
+                    != 0;
+            problem.interactions_extension.as_ref().map(|ext| {
+                let mut flags = ext.flags;
+                if gpu_perturbative_damping {
+                    flags |=
+                        ffi::FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DAMPING_PERTURBATIVE_FIRST_ORDER;
+                }
+                (ext, flags)
+            })
+        })
+        .map(|(ext, flags)| {
+            let opt_ptr = |values: &[f64]| {
+                if values.is_empty() {
+                    std::ptr::null()
+                } else {
+                    values.as_ptr()
+                }
+            };
+            ffi::FullmagFemModalInteractionsExtensionV1 {
+                abi_version: ffi::FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION,
+                flags,
+                struct_size: std::mem::size_of::<ffi::FullmagFemModalInteractionsExtensionV1>()
+                    as u64,
+                schema_version: c"modal_interactions_extension.v1".as_ptr(),
+                exchange_stiffness_per_node_j_per_m: opt_ptr(
+                    &ext.exchange_stiffness_per_node_j_per_m,
+                ),
+                exchange_stiffness_per_node_count: ext.exchange_stiffness_per_node_j_per_m.len()
+                    as u64,
+                uniform_ku1_j_per_m3: ext.uniform_ku1_j_per_m3,
+                uniform_ku2_j_per_m3: ext.uniform_ku2_j_per_m3,
+                ku1_per_node_j_per_m3: opt_ptr(&ext.ku1_per_node_j_per_m3),
+                ku1_per_node_count: ext.ku1_per_node_j_per_m3.len() as u64,
+                ku2_per_node_j_per_m3: opt_ptr(&ext.ku2_per_node_j_per_m3),
+                ku2_per_node_count: ext.ku2_per_node_j_per_m3.len() as u64,
+                uniform_uniaxial_axis_xyz: ext.uniform_uniaxial_axis_xyz,
+                uniaxial_axis_per_node_xyz: opt_ptr(&ext.uniaxial_axis_per_node_xyz),
+                uniaxial_axis_per_node_xyz_count: ext.uniaxial_axis_per_node_xyz.len() as u64,
+                uniform_kc1_j_per_m3: ext.uniform_kc1_j_per_m3,
+                uniform_kc2_j_per_m3: ext.uniform_kc2_j_per_m3,
+                uniform_kc3_j_per_m3: ext.uniform_kc3_j_per_m3,
+                kc1_per_node_j_per_m3: opt_ptr(&ext.kc1_per_node_j_per_m3),
+                kc1_per_node_count: ext.kc1_per_node_j_per_m3.len() as u64,
+                kc2_per_node_j_per_m3: opt_ptr(&ext.kc2_per_node_j_per_m3),
+                kc2_per_node_count: ext.kc2_per_node_j_per_m3.len() as u64,
+                kc3_per_node_j_per_m3: opt_ptr(&ext.kc3_per_node_j_per_m3),
+                kc3_per_node_count: ext.kc3_per_node_j_per_m3.len() as u64,
+                cubic_axis1_xyz: ext.cubic_axis1_xyz,
+                cubic_axis2_xyz: ext.cubic_axis2_xyz,
+                uniform_interfacial_dmi_j_per_m2: ext.uniform_interfacial_dmi_j_per_m2,
+                uniform_bulk_dmi_j_per_m2: ext.uniform_bulk_dmi_j_per_m2,
+                uniform_rotated_interfacial_dmi_j_per_m2: ext
+                    .uniform_rotated_interfacial_dmi_j_per_m2,
+                dmi_interface_normal_xyz: ext.dmi_interface_normal_xyz,
+                interfacial_dmi_per_node_j_per_m2: opt_ptr(&ext.interfacial_dmi_per_node_j_per_m2),
+                interfacial_dmi_per_node_count: ext.interfacial_dmi_per_node_j_per_m2.len() as u64,
+                bulk_dmi_per_node_j_per_m2: opt_ptr(&ext.bulk_dmi_per_node_j_per_m2),
+                bulk_dmi_per_node_count: ext.bulk_dmi_per_node_j_per_m2.len() as u64,
+                surface_anisotropy_ks_j_per_m2: ext.surface_anisotropy_ks_j_per_m2,
+                surface_anisotropy_axis_xyz: ext.surface_anisotropy_axis_xyz,
+                surface_anisotropy_boundary_marker: ext.surface_anisotropy_boundary_marker,
+                reserved0: 0,
+                iec_pairs: if shared_interactions_iec_pairs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    shared_interactions_iec_pairs.as_ptr()
+                },
+                iec_pair_count: shared_interactions_iec_pairs.len() as u64,
+                robin_origin_xyz: ext.robin_origin_xyz,
+                static_demag_p1_transverse_torque_tolerance_a_per_m: ext
+                    .static_demag_p1_transverse_torque_tolerance_a_per_m,
+            }
+        });
     let shared_payload = match (
         shared_domain,
         shared_mesh_descriptor.as_ref(),
@@ -2402,6 +2641,7 @@ fn solve_native_modal_eigen_impl(
                     .as_ref()
                     .expect("shared-domain descriptor must exist"),
                 shared_exchange_material_view.as_ref(),
+                shared_interactions_extension.as_ref(),
                 shared_ffi_envelope
                     .as_ref()
                     .expect("shared-domain envelope must exist"),
@@ -2709,13 +2949,43 @@ fn solve_native_modal_eigen_impl(
                 manifest,
                 &request,
                 shared_domain,
+                mtj_extension.map(|(_, digest)| digest),
             ))
         });
         #[cfg(not(target_os = "linux"))]
         let session_identity: Option<[u8; 32]> = None;
-        let status = match (runtime_identity.as_ref(), session_identity.as_ref()) {
+        let status = match (mtj_extension, runtime_identity.as_ref(), session_identity.as_ref()) {
             #[cfg(target_os = "linux")]
-            (Ok(digest), Some(scope)) => unsafe {
+            (Some((ext_ptr, _)), Ok(digest), Some(scope)) => unsafe {
+                ffi::fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+                    &ffi_request,
+                    ext_ptr,
+                    &mut result_v20,
+                    digest.as_ptr(),
+                    scope.as_ptr(),
+                )
+            },
+            #[cfg(target_os = "linux")]
+            (Some((ext_ptr, _)), Ok(digest), None) => unsafe {
+                ffi::fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+                    &ffi_request,
+                    ext_ptr,
+                    &mut result_v20,
+                    digest.as_ptr(),
+                    std::ptr::null(),
+                )
+            },
+            (Some((ext_ptr, _)), _, _) => unsafe {
+                ffi::fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+                    &ffi_request,
+                    ext_ptr,
+                    &mut result_v20,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            #[cfg(target_os = "linux")]
+            (None, Ok(digest), Some(scope)) => unsafe {
                 ffi::fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
                     &ffi_request,
                     &mut result_v20,
@@ -2724,14 +2994,16 @@ fn solve_native_modal_eigen_impl(
                 )
             },
             #[cfg(target_os = "linux")]
-            (Ok(digest), None) => unsafe {
+            (None, Ok(digest), None) => unsafe {
                 ffi::fullmag_fem_modal_eigen_solve_v20_with_runtime_identity(
                     &ffi_request,
                     &mut result_v20,
                     digest.as_ptr(),
                 )
             },
-            _ => unsafe { ffi::fullmag_fem_modal_eigen_solve_v20(&ffi_request, &mut result_v20) },
+            (None, _, _) => unsafe {
+                ffi::fullmag_fem_modal_eigen_solve_v20(&ffi_request, &mut result_v20)
+            },
         };
         if status != 0 {
             unsafe { ffi::fullmag_fem_frequency_domain_result_v20_destroy(&mut result_v20) };
@@ -2794,7 +3066,12 @@ fn solve_native_modal_eigen_impl(
     } else {
         (
             NativeFrequencyDomainContractFfiResult {
-                inner: unsafe { ffi::fullmag_fem_modal_eigen_solve(&ffi_request) },
+                inner: match mtj_extension {
+                    Some((ext_ptr, _)) => unsafe {
+                        ffi::fullmag_fem_modal_eigen_solve_with_mtj_extension(&ffi_request, ext_ptr)
+                    },
+                    None => unsafe { ffi::fullmag_fem_modal_eigen_solve(&ffi_request) },
+                },
             },
             None,
         )
@@ -4899,9 +5176,11 @@ mod tests {
             exchange_term_digest: Some(digest.to_string()),
             field_term_digest: Some(digest.to_string()),
             anisotropy_term_digest: None,
+            dmi_term_digest: None,
             uniaxial_axis_xyz: Vec::new(),
             uniaxial_anisotropy_field_a_per_m: Vec::new(),
             demag_term_digest: Some(digest.to_string()),
+            interactions_extension: None,
             operator_input_digest: digest.to_string(),
             demag_provider_signature: Some(digest.to_string()),
             exchange_stiffness_j_per_m: Some(1.3e-11),
@@ -5261,6 +5540,7 @@ mod tests {
             &acceptance_digest,
             &descriptor,
             Some(&material),
+            None,
             &envelope,
         );
 
@@ -5450,6 +5730,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shared_domain_interactions_extension_contract_validates_all_terms() {
+        let mesh = shared_domain_mesh_with_air_only_node();
+        let node_count = mesh.nodes.len();
+        let mut problem = shared_domain_ffi_problem(&mesh);
+        let digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        problem.term_presence_mask |= (1 << 2) | (1 << 3) | (1 << 5) | (1 << 7);
+        problem.anisotropy_term_digest = Some(digest.clone());
+        problem.dmi_term_digest = Some(digest);
+        problem.uniaxial_axis_xyz.clear();
+        problem.uniaxial_anisotropy_field_a_per_m.clear();
+        problem.boundary_kind = "robin_local".to_string();
+        problem.interactions_extension = Some(NativeModalInteractionsExtension {
+            flags: (1 << 0) | (1 << 1),
+            exchange_stiffness_per_node_j_per_m: vec![1.5e-11; node_count],
+            uniform_ku1_j_per_m3: 161_950.0,
+            uniform_ku2_j_per_m3: 5_000.0,
+            uniform_uniaxial_axis_xyz: [0.0, 0.0, 1.0],
+            uniform_kc1_j_per_m3: 1.0e4,
+            uniform_kc2_j_per_m3: 2.0e3,
+            uniform_kc3_j_per_m3: 5.0e2,
+            cubic_axis1_xyz: [1.0, 0.0, 0.0],
+            cubic_axis2_xyz: [0.0, 1.0, 0.0],
+            uniform_interfacial_dmi_j_per_m2: 1.2e-3,
+            uniform_bulk_dmi_j_per_m2: -0.4e-3,
+            dmi_interface_normal_xyz: [0.0, 0.0, 1.0],
+            surface_anisotropy_ks_j_per_m2: 3.0e-4,
+            surface_anisotropy_axis_xyz: [0.0, 0.0, 1.0],
+            robin_origin_xyz: [0.0, 0.0, 0.0],
+            ..Default::default()
+        });
+        let envelope = problem
+            .ffi_envelope_contract()
+            .expect("full interactions extension v1 must pass envelope validation");
+        assert!(envelope.descriptor_required);
+        assert_eq!(envelope.node_count, node_count as u64);
+
+        let mut bad_ext = problem.clone();
+        bad_ext
+            .interactions_extension
+            .as_mut()
+            .unwrap()
+            .ku1_per_node_j_per_m3 = vec![1.0; node_count + 1];
+        assert!(
+            bad_ext.ffi_envelope_contract().is_err(),
+            "mismatched nodal Ku1 length in interactions_extension must be rejected"
+        );
     }
 
     #[test]

@@ -13,7 +13,11 @@
 #include "cpu/mfem/interactions/stt.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
 #include "cpu/mfem/interactions/transport_stage.hpp"
+#include "cpu/mfem/interactions/interface_stt.hpp"
+#include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
+#include "cpu/mfem/transport/tier2_spin_transport.hpp"
 #include "cpu/mfem/integrators/llg_rhs.hpp"
+#include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/runtime/phase_timings.hpp"
 #include "cpu/mfem/runtime/step_metrics.hpp"
 #include "fem_common.hpp"
@@ -34,6 +38,22 @@ bool evaluate_rk_stage_rhs(
     PhaseTimings *timings,
     std::string &error)
 {
+    if (!evaluate_tunnel_transport_stage(
+            ctx,
+            m_state,
+            evaluation_time_s,
+            stage_identity,
+            error)) {
+        return false;
+    }
+    if (!evaluate_tier2_spin_transport_stage(
+            ctx,
+            m_state,
+            evaluation_time_s,
+            stage_identity,
+            error)) {
+        return false;
+    }
     if (!compute_effective_fields_for_magnetization(
             ctx,
             m_state,
@@ -69,6 +89,9 @@ bool evaluate_rk_stage_rhs(
         add_sot_rhs_aos(
             ctx, m_state, out_k, max_rhs, evaluation_time_s, ctx.zeeman.stage_start_time_s);
         add_transport_stage_rhs(ctx, m_state, out_k, max_rhs);
+        add_cpu_barnett_direct_torque_aos(ctx, m_state, out_k, max_rhs);
+        add_interface_stt_rhs_aos(ctx, ctx.tunnel_transport.stt, m_state, out_k, max_rhs);
+        add_tier2_spin_transport_rhs_aos(ctx, m_state, out_k, max_rhs);
         zero_non_magnetic_nodes_aos(out_k, ctx.mesh.magnetic_node_mask);
         if (ctx.frozen_spins.enabled()) {
             ctx.frozen_spins.zero_frozen_rhs(out_k);

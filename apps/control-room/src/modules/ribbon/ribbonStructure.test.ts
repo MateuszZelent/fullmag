@@ -6320,4 +6320,37 @@ describe("Ribbon explicit Target Context & routing", () => {
       ]?.vectorSurfaceOffsetEnabled,
     ).toBeUndefined();
   });
+
+  it("wires the Ribbon 3D trim submenu live without preview stubs", () => {
+    const { context } = createVisualizationRibbonContext({});
+    const content = buildRibbonTabContent("view", context);
+    const meshAction = content?.groups
+      .find((group) => group.id === "view-global-display")
+      ?.actions.find((action) => action.id === "view-render-layers");
+    const trimSubmenu = meshAction?.menu?.find(
+      (node) => node.type === "submenu" && node.id === "layers:trim",
+    );
+    expect(trimSubmenu).toBeDefined();
+    if (trimSubmenu?.type !== "submenu") {
+      throw new Error("Expected layers:trim submenu");
+    }
+    expect(trimSubmenu.preview).toBeUndefined();
+    const enabledNode = trimSubmenu.nodes.find((n) => n.id === "trim:enabled");
+    const peelNode = trimSubmenu.nodes.find((n) => n.id === "trim:camera-peel");
+    const open2dNode = trimSubmenu.nodes.find((n) => n.id === "trim:open-in-2d");
+    const xMinNode = trimSubmenu.nodes.find((n) => n.id === "trim:x:min");
+    const resetAllNode = trimSubmenu.nodes.find((n) => n.id === "trim:reset-all");
+
+    expect(enabledNode).toMatchObject({ commandId: "viewport-3d.trim-toggle" });
+    expect(peelNode).toMatchObject({
+      commandId: "viewport-3d.dynamic-camera-peel-toggle",
+    });
+    expect(open2dNode).toMatchObject({
+      commandId: "viewport-3d.trim-open-in-2d",
+    });
+    expect(xMinNode).toMatchObject({
+      commandId: "viewport-3d.trim-set-box-bound",
+    });
+    expect(resetAllNode).toMatchObject({ commandId: "viewport-3d.trim-reset" });
+  });
 });

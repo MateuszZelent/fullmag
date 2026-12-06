@@ -108,6 +108,12 @@ fn make_material_plan(
         anisotropy_reference: AnisotropyReferenceIR::Clamped,
         delta_kc1_ms_j_m3: 0.0,
         thermal_bath_enabled: thermal_bath,
+        include_shape_rotation: false,
+        shape_normal: [0.0, 0.0, 1.0],
+        include_barnett_gyromagnetic: false,
+        kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+        constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+        piezoelectric: None,
     }
 }
 
@@ -151,6 +157,14 @@ fn make_base_plan(
         picard_tolerance: Some(1.0e-13),
         mechanical_dt: None,
         absorbing_layers: Vec::new(),
+        use_mixed_up_incompressible: false,
+        mechanical_interfaces: Vec::new(),
+        kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+        nonlinear_solver: None,
+        has_piezoelectricity: false,
+        electric_bcs: Vec::new(),
+        floating_electrode_count: 0,
+        unpinned_piezo_component_count: 0,
     }
 }
 
@@ -241,6 +255,8 @@ pub fn run_probe(case: &str) -> Result<String, EngineError> {
         "lebedev4_triclinic_interface" => probe_lebedev4_triclinic_interface(),
         "multilayer_partial_fill_adjoint" => probe_multilayer_partial_fill_adjoint(),
         "lysmer_kuhlemeyer_and_tabulated_envelope" => probe_lysmer_kuhlemeyer_and_tabulated_envelope(),
+        "v22_so3_rotation" => probe_v22_so3_rotation(),
+        "v22_uniaxial_telemetry" => probe_v22_uniaxial_telemetry(),
         _ => Err(EngineError::new(format!(
             "unknown fdm-cpu-mechanics-probe case '{case}'"
         ))),
@@ -3066,6 +3082,364 @@ fn probe_lysmer_kuhlemeyer_and_tabulated_envelope() -> Result<String, EngineErro
         tabulated_interp_err,
         missing_artifact_failed_closed,
         extrapolation_error_failed_closed
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Track B2 (v2.2) Probe A: SO(3) Rigid-Rotation Frame Indifference
+// ---------------------------------------------------------------------------
+fn rodrigues_rotation(axis: [f64; 3], theta_rad: f64) -> [[f64; 3]; 3] {
+    let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    let [kx, ky, kz] = [axis[0] / n, axis[1] / n, axis[2] / n];
+    let c = theta_rad.cos();
+    let s = theta_rad.sin();
+    let omc = 1.0 - c;
+    [
+        [c + kx * kx * omc, kx * ky * omc - kz * s, kx * kz * omc + ky * s],
+        [ky * kx * omc + kz * s, c + ky * ky * omc, ky * kz * omc - kx * s],
+        [kz * kx * omc - ky * s, kz * ky * omc + kx * s, c + kz * kz * omc],
+    ]
+}
+
+fn eval_rotation_probe_config(
+    axis: [f64; 3],
+    theta_deg: f64,
+    kinematics: fullmag_ir::ElasticKinematicsIR,
+    constitutive: fullmag_ir::FiniteStrainConstitutiveModelIR,
+    c_mat: &[[f64; 6]; 6],
+) -> Result<(f64, f64, f64, f64), EngineError> {
+    let mut mat = make_material_plan(1, "block", false, 5170.0, c_mat, MechanicalDampingIR::None, None, false, false);
+    mat.kinematics = kinematics;
+    mat.constitutive_model = constitutive;
+    let mut plan = make_base_plan(
+        [4, 4, 4],
+        [1.0e-8; 3],
+        FdmMechanicalLayoutIR::VirieuxSplitAnis,
+        FdmMechanicalModeIR::Quasistatic,
+        vec![mat],
+        vec![1; 64],
+    );
+    plan.kinematics = kinematics;
+    let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [false; 3])?;
+    let mut state = engine.initial_state();
+    let q = rodrigues_rotation(axis, theta_deg.to_radians());
+    let apply_rot = |p: [f64; 3]| -> [f64; 3] {
+        [
+            (q[0][0] - 1.0) * p[0] + q[0][1] * p[1] + q[0][2] * p[2],
+            q[1][0] * p[0] + (q[1][1] - 1.0) * p[1] + q[1][2] * p[2],
+            q[2][0] * p[0] + q[2][1] * p[1] + (q[2][2] - 1.0) * p[2],
+        ]
+    };
+    for i in 0..engine.grid.n_fx {
+        state.ux[i] = apply_rot(engine.grid.face_position(0, i))[0];
+    }
+    for i in 0..engine.grid.n_fy {
+        state.uy[i] = apply_rot(engine.grid.face_position(1, i))[1];
+    }
+    for i in 0..engine.grid.n_fz {
+        state.uz[i] = apply_rot(engine.grid.face_position(2, i))[2];
+    }
+    let rec = engine.reconstruct_cell_observables(&mut state, None, None, 0.0)?;
+    let max_strain = rec
+        .eps_tensor
+        .iter()
+        .flat_map(|e| e.iter().copied())
+        .map(f64::abs)
+        .fold(0.0_f64, f64::max);
+    let max_stress = rec
+        .sigma_tensor
+        .iter()
+        .flat_map(|s| s.iter().copied())
+        .map(f64::abs)
+        .fold(0.0_f64, f64::max);
+    let min_j = if kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange {
+        engine.v22_telemetry(&state).min_deformation_jacobian
+    } else {
+        1.0
+    };
+    Ok((max_strain, max_stress, rec.energies.e_el, min_j))
+}
+
+fn probe_v22_so3_rotation() -> Result<String, EngineError> {
+    let c_cubic = cubic_mat6(269.0e9, 107.7e9, 76.4e9);
+    let c_iso = isotropic_mat6(200.0e9, 0.3);
+    let angles = [30.0_f64, 60.0_f64, 90.0_f64];
+    let mut max_gl_e = 0.0_f64;
+    let mut max_pk2_s = 0.0_f64;
+    let mut max_psi = 0.0_f64;
+    let mut min_j_all = f64::INFINITY;
+    let mut max_ss_s = 0.0_f64;
+    let mut max_ss_e = 0.0_f64;
+    let mut entries = Vec::new();
+    for &ang in &angles {
+        let (ge, gs, gpsi, gj) = eval_rotation_probe_config(
+            [0.0, 0.0, 1.0],
+            ang,
+            fullmag_ir::ElasticKinematicsIR::GreenLagrange,
+            fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+            &c_cubic,
+        )?;
+        let (_se, ss, spsi, _) = eval_rotation_probe_config(
+            [0.0, 0.0, 1.0],
+            ang,
+            fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+            &c_cubic,
+        )?;
+        max_gl_e = max_gl_e.max(ge);
+        max_pk2_s = max_pk2_s.max(gs);
+        max_psi = max_psi.max(gpsi);
+        min_j_all = min_j_all.min(gj);
+        max_ss_s = max_ss_s.max(ss);
+        max_ss_e = max_ss_e.max(spsi);
+        entries.push(format!(
+            "{{\"theta_deg\":{ang:.1},\"max_abs_gl_strain\":{ge:.16e},\"max_abs_pk2_stress_pa\":{gs:.16e},\"strain_energy_j\":{gpsi:.16e},\"min_jacobian\":{gj:.16e},\"small_strain_max_stress_pa\":{ss:.16e},\"small_strain_energy_j\":{spsi:.16e}}}"
+        ));
+    }
+    let (ob_e, _ob_s, ob_psi, ob_j) = eval_rotation_probe_config(
+        [1.0, 2.0, 3.0],
+        60.0,
+        fullmag_ir::ElasticKinematicsIR::GreenLagrange,
+        fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+        &c_cubic,
+    )?;
+    let (nh_e, _nh_s, nh_psi, nh_j) = eval_rotation_probe_config(
+        [1.0, 2.0, 3.0],
+        90.0,
+        fullmag_ir::ElasticKinematicsIR::GreenLagrange,
+        fullmag_ir::FiniteStrainConstitutiveModelIR::NeoHookean,
+        &c_iso,
+    )?;
+    min_j_all = min_j_all.min(ob_j).min(nh_j);
+    let ok = max_gl_e < 1.0e-12
+        && max_psi < 1.0e-22
+        && ob_e < 1.0e-12
+        && nh_e < 1.0e-12
+        && max_ss_s > 1.0e9
+        && (min_j_all - 1.0).abs() < 1.0e-12;
+    Ok(format!(
+        "{{\"max_abs_gl_strain\":{max_gl_e:.16e},\"max_abs_pk2_stress_pa\":{max_pk2_s:.16e},\
+          \"strain_energy_j\":{max_psi:.16e},\"small_strain_max_stress_pa\":{max_ss_s:.16e},\
+          \"small_strain_energy_j\":{max_ss_e:.16e},\"min_jacobian\":{min_j_all:.16e},\
+          \"oblique_max_abs_gl_strain\":{ob_e:.16e},\"oblique_strain_energy_j\":{ob_psi:.16e},\
+          \"neohookean_max_abs_gl_strain\":{nh_e:.16e},\"neohookean_strain_energy_j\":{nh_psi:.16e},\
+          \"angles_deg\":[30.0,60.0,90.0],\"per_angle\":[{}],\"ok\":{ok}}}",
+        entries.join(",")
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Track B2 (v2.2) Probe B: Uniaxial SVK/Neo-Hookean + Schoenberg + J<=0 Guard
+// ---------------------------------------------------------------------------
+fn probe_v22_uniaxial_telemetry() -> Result<String, EngineError> {
+    let e_young = 200.0e9_f64;
+    let nu = 0.3_f64;
+    let c_iso = isotropic_mat6(e_young, nu);
+    let lam_stretch = 1.2_f64;
+    let h = 1.0e-8_f64;
+    let nz = 4usize;
+    let lz = (nz as f64) * h;
+
+    let run_uniaxial_traction = |constitutive: fullmag_ir::FiniteStrainConstitutiveModelIR,
+                                 p_zz_target: f64|
+     -> Result<(f64, f64, f64, u32, f64, f64, f64), EngineError> {
+        let mut mat = make_material_plan(1, "bar", false, 7800.0, &c_iso, MechanicalDampingIR::None, None, false, false);
+        mat.kinematics = fullmag_ir::ElasticKinematicsIR::GreenLagrange;
+        mat.constitutive_model = constitutive;
+        let mut plan = make_base_plan(
+            [2, 2, nz as u32],
+            [h; 3],
+            FdmMechanicalLayoutIR::VirieuxSplitAnis,
+            FdmMechanicalModeIR::Quasistatic,
+            vec![mat],
+            vec![1; 4 * nz],
+        );
+        plan.kinematics = fullmag_ir::ElasticKinematicsIR::GreenLagrange;
+        plan.nonlinear_solver = Some(fullmag_ir::NonlinearMechanicsSolverConfigIR {
+            newton_max_iterations: 25,
+            newton_rtol: 1.0e-11,
+            newton_atol: 1.0e-14,
+            load_steps: 2,
+        });
+        plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+            surface: "z-".into(),
+            object_id: None,
+            bc: MechanicalBoundaryConditionIR::RollerSymmetry { surface: "z-".into() },
+        });
+        plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+            surface: "z+".into(),
+            object_id: None,
+            bc: MechanicalBoundaryConditionIR::PrescribedTraction {
+                surface: "z+".into(),
+                t: [0.0, 0.0, p_zz_target],
+            },
+        });
+        let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [false; 3])?;
+        let mut state = engine.initial_state();
+        engine.solve_quasistatic(&mut state, None, None, 0.0)?;
+        let rec = engine.reconstruct_cell_observables(&mut state, None, None, 0.0)?;
+        let tel = engine.v22_telemetry(&state);
+        let s_zz = rec.sigma_tensor[0][2];
+        let e_zz = rec.eps_tensor[0][2];
+        let e_xx = rec.eps_tensor[0][0];
+        Ok((
+            s_zz,
+            e_zz,
+            e_xx,
+            tel.last_newton_iterations,
+            tel.last_newton_rel_residual,
+            tel.min_deformation_jacobian,
+            tel.max_green_lagrange_strain,
+        ))
+    };
+
+    let e_zz_ref = 0.5 * (lam_stretch * lam_stretch - 1.0);
+    let svk_szz_ref = e_young * e_zz_ref;
+    let svk_pzz_ref = lam_stretch * svk_szz_ref;
+    let svk_exx_ref = -nu * e_zz_ref;
+    let (svk_szz, svk_ezz, svk_exx, svk_nit, svk_rres, svk_min_j, svk_max_e) =
+        run_uniaxial_traction(fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff, svk_pzz_ref)?;
+    let svk_rel_err = ((svk_szz - svk_szz_ref) / svk_szz_ref).abs()
+        .max(((svk_ezz - e_zz_ref) / e_zz_ref).abs())
+        .max(((svk_exx - svk_exx_ref) / svk_exx_ref.abs()).abs());
+
+    let mu = c_iso[3][3];
+    let lam_l = c_iso[0][1];
+    // Analytical Neo-Hookean uniaxial lateral stretch: mu*(lt^2 - 1) + lam_l * ln(lam * lt^2) = 0
+    let mut lt2 = 1.0_f64;
+    for _ in 0..40 {
+        let j = lam_stretch * lt2;
+        let f = mu * (lt2 - 1.0) + lam_l * j.ln();
+        let df = mu + lam_l / lt2;
+        lt2 -= f / df;
+    }
+    let j_nh_ref = lam_stretch * lt2;
+    let nh_szz_ref = mu * (1.0 - 1.0 / (lam_stretch * lam_stretch))
+        + lam_l * j_nh_ref.ln() / (lam_stretch * lam_stretch);
+    let nh_pzz_ref = lam_stretch * nh_szz_ref;
+    let nh_exx_ref = 0.5 * (lt2 - 1.0);
+    let (nh_szz, nh_ezz, nh_exx, nh_nit, nh_rres, nh_min_j, _nh_max_e) =
+        run_uniaxial_traction(fullmag_ir::FiniteStrainConstitutiveModelIR::NeoHookean, nh_pzz_ref)?;
+    let nh_rel_err = ((nh_szz - nh_szz_ref) / nh_szz_ref).abs()
+        .max(((nh_ezz - e_zz_ref) / e_zz_ref).abs())
+        .max(((nh_exx - nh_exx_ref) / nh_exx_ref.abs()).abs());
+
+    // Fail-closed J <= 0 inversion test (prescribed displacement compressing lambda = -0.1)
+    let inverted_rejected = {
+        let mut mat = make_material_plan(1, "inv", false, 7800.0, &c_iso, MechanicalDampingIR::None, None, false, false);
+        mat.kinematics = fullmag_ir::ElasticKinematicsIR::GreenLagrange;
+        mat.constitutive_model = fullmag_ir::FiniteStrainConstitutiveModelIR::NeoHookean;
+        let mut plan = make_base_plan(
+            [2, 2, nz as u32],
+            [h; 3],
+            FdmMechanicalLayoutIR::VirieuxSplitAnis,
+            FdmMechanicalModeIR::Quasistatic,
+            vec![mat],
+            vec![1; 4 * nz],
+        );
+        plan.kinematics = fullmag_ir::ElasticKinematicsIR::GreenLagrange;
+        plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+            surface: "z-".into(),
+            object_id: None,
+            bc: MechanicalBoundaryConditionIR::Clamped { surface: "z-".into() },
+        });
+        plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+            surface: "z+".into(),
+            object_id: None,
+            bc: MechanicalBoundaryConditionIR::PrescribedDisplacement {
+                surface: "z+".into(),
+                u: [0.0, 0.0, -1.1 * lz],
+            },
+        });
+        match FdmCpuElastodynamicsEngine::new(&plan, [false; 3]) {
+            Ok(mut eng) => {
+                let mut st = eng.initial_state();
+                eng.solve_quasistatic(&mut st, None, None, 0.0).is_err()
+            }
+            Err(_) => true,
+        }
+    };
+
+    // Schoenberg axial interface test
+    let k_n = 1.0e16_f64;
+    let k_t = 5.0e15_f64;
+    let sigma0 = 1.0e8_f64;
+    let m1 = make_material_plan(1, "bot", false, 7800.0, &c_iso, MechanicalDampingIR::None, None, false, false);
+    let m2 = make_material_plan(2, "top", false, 7800.0, &c_iso, MechanicalDampingIR::None, None, false, false);
+    let mut mask = vec![1u16; 16];
+    for i in 8..16 {
+        mask[i] = 2;
+    }
+    let mut sp_plan = make_base_plan(
+        [2, 2, 4],
+        [h; 3],
+        FdmMechanicalLayoutIR::VirieuxSplitAnis,
+        FdmMechanicalModeIR::Quasistatic,
+        vec![m1, m2],
+        mask,
+    );
+    sp_plan.mechanical_interfaces.push(fullmag_ir::ResolvedMechanicalInterfacePlanIR {
+        id: "if0".into(),
+        object_a: "bot".into(),
+        object_b: "top".into(),
+        material_id_a: 1,
+        material_id_b: 2,
+        normal_lab: [0.0, 0.0, 1.0],
+        tangent1_lab: [1.0, 0.0, 0.0],
+        tangent2_lab: [0.0, 1.0, 0.0],
+        k_principal_pa_per_m: [k_n, k_t, k_t],
+        d_principal_pa_s_per_m: [0.0; 3],
+        k_lab_upper6_pa_per_m: [k_t, 0.0, 0.0, k_t, 0.0, k_n],
+        d_lab_upper6_pa_s_per_m: [0.0; 6],
+        fdm_axis: Some(2),
+        contact_face_count: 4,
+    });
+    sp_plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+        surface: "z-".into(),
+        object_id: None,
+        bc: MechanicalBoundaryConditionIR::Clamped { surface: "z-".into() },
+    });
+    sp_plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+        surface: "z+".into(),
+        object_id: None,
+        bc: MechanicalBoundaryConditionIR::PrescribedTraction {
+            surface: "z+".into(),
+            t: [0.0, 0.0, sigma0],
+        },
+    });
+    let mut sp_eng = FdmCpuElastodynamicsEngine::new(&sp_plan, [true, true, false])?;
+    let mut sp_st = sp_eng.initial_state();
+    sp_eng.solve_quasistatic(&mut sp_st, None, None, 0.0)?;
+    let sp_tel = sp_eng.v22_telemetry(&sp_st);
+    let area = 4.0 * h * h;
+    let e_if_ref = 0.5 * area * sigma0 * sigma0 / k_n;
+    let jump_ref = sigma0 / k_n;
+    let jump_num = sp_st.v22.u_split_plus[0] - sp_st.uz[sp_eng.grid.v22.split_faces[0].face_idx];
+    let schoenberg_jump_rel_err = ((jump_num - jump_ref) / jump_ref).abs();
+    let schoenberg_e_if_rel_err = ((sp_tel.interface_energy_j - e_if_ref) / e_if_ref).abs();
+
+    let last_newton_iterations = svk_nit.max(nh_nit);
+    let last_newton_rel_residual = svk_rres.max(nh_rres);
+    let ok = svk_rel_err < 1.0e-10
+        && nh_rel_err < 1.0e-10
+        && svk_nit <= 6
+        && nh_nit <= 6
+        && inverted_rejected
+        && schoenberg_jump_rel_err < 1.0e-10
+        && schoenberg_e_if_rel_err < 1.0e-10;
+    Ok(format!(
+        "{{\"last_newton_iterations\":{last_newton_iterations},\
+          \"last_newton_rel_residual\":{last_newton_rel_residual:.16e},\
+          \"svk_szz_pa\":{svk_szz:.16e},\"svk_ezz\":{svk_ezz:.16e},\"svk_rel_err\":{svk_rel_err:.16e},\
+          \"svk_newton_iterations\":{svk_nit},\"svk_rel_residual\":{svk_rres:.16e},\
+          \"svk_min_jacobian\":{svk_min_j:.16e},\"svk_max_gl_strain\":{svk_max_e:.16e},\
+          \"neohookean_szz_pa\":{nh_szz:.16e},\"neohookean_rel_err\":{nh_rel_err:.16e},\
+          \"neohookean_newton_iterations\":{nh_nit},\"neohookean_rel_residual\":{nh_rres:.16e},\
+          \"neohookean_min_jacobian\":{nh_min_j:.16e},\"inverted_rejected\":{inverted_rejected},\
+          \"schoenberg_interface_count\":{},\"schoenberg_interface_energy_j\":{:.16e},\
+          \"schoenberg_jump_rel_err\":{schoenberg_jump_rel_err:.16e},\
+          \"schoenberg_e_if_rel_err\":{schoenberg_e_if_rel_err:.16e},\"ok\":{ok}}}",
+        sp_tel.schoenberg_interface_count, sp_tel.interface_energy_j
     ))
 }
 

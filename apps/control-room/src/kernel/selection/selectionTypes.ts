@@ -292,6 +292,10 @@ export type ModelScopeSelectionKind =
   | "visualizations-2d.root"
   | "physics.couplings"
   | "physics.field-drives"
+  | "physics.mechanical-bcs"
+  | "physics.acoustic-drives"
+  | "physics.electric-bcs"
+  | "physics.mechanical-interfaces"
   | "physics.scope.global"
   | "physics.scope.cross-object"
   | "physics.scope.unresolved"
@@ -644,6 +648,38 @@ export type SelectionRef =
       kind: "physics.field-drives" | "physics.field-drive";
       nodeId: string;
       type: "physics-field-drive";
+    }
+  | {
+      defaultKind?: string;
+      draft?: boolean;
+      kind: "physics.mechanical-bcs" | "physics.mechanical-bc";
+      mechanicalBcIndex?: number;
+      nodeId: string;
+      type: "mechanical-bc";
+    }
+  | {
+      acousticDriveId?: string;
+      defaultKind?: string;
+      draft?: boolean;
+      kind: "physics.acoustic-drives" | "physics.acoustic-drive";
+      nodeId: string;
+      type: "acoustic-drive";
+    }
+  | {
+      defaultKind?: string;
+      draft?: boolean;
+      electricBcIndex?: number;
+      kind: "physics.electric-bcs" | "physics.electric-bc";
+      nodeId: string;
+      type: "electric-bc";
+    }
+  | {
+      defaultKind?: string;
+      draft?: boolean;
+      kind: "physics.mechanical-interfaces" | "physics.mechanical-interface";
+      mechanicalInterfaceId?: string;
+      nodeId: string;
+      type: "mechanical-interface";
     }
   | {
       chartId: string;
@@ -1406,6 +1442,42 @@ export function selectionRefEquals(
         left.fieldDriveKind === right.fieldDriveKind &&
         left.draft === right.draft &&
         left.sourceObjectId === right.sourceObjectId
+      );
+    case "mechanical-bc":
+      return (
+        right.type === "mechanical-bc" &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.mechanicalBcIndex === right.mechanicalBcIndex &&
+        left.draft === right.draft &&
+        left.defaultKind === right.defaultKind
+      );
+    case "acoustic-drive":
+      return (
+        right.type === "acoustic-drive" &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.acousticDriveId === right.acousticDriveId &&
+        left.draft === right.draft &&
+        left.defaultKind === right.defaultKind
+      );
+    case "electric-bc":
+      return (
+        right.type === "electric-bc" &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.electricBcIndex === right.electricBcIndex &&
+        left.draft === right.draft &&
+        left.defaultKind === right.defaultKind
+      );
+    case "mechanical-interface":
+      return (
+        right.type === "mechanical-interface" &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.mechanicalInterfaceId === right.mechanicalInterfaceId &&
+        left.draft === right.draft &&
+        left.defaultKind === right.defaultKind
       );
     case "analysis-chart":
       return (

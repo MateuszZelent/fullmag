@@ -11,7 +11,10 @@ export {
   syncMaterialPhysicsAutoActivation,
 } from "./materialPhysicsAutoActivation";
 export {
+  buildBaselineMaterialDraft,
   buildCanonicalElasticityModuleIR,
+  buildCanonicalMagnetoelasticModuleIR,
+  buildCanonicalPiezoelectricModuleIR,
   buildConstitutiveMergePatch,
   buildUniaxialInteractionPayload,
   type BuiltInReferenceMaterial,
@@ -24,8 +27,11 @@ export {
   resolveMaterialPropertiesFromDraft,
   type UnifiedObjectMaterialDraft,
   validateBornCubicStability,
+  validateDraftFiniteStrainCompatibility,
+  validateDraftPiezoelectricModule,
 } from "./materialShared";
 export {
+  buildMaterialHeaderFacts,
   buildSessionMaterialOptions,
   isMaterialClassCompatibleWithObjectRole,
 } from "./ObjectMaterialHeaderFacts";

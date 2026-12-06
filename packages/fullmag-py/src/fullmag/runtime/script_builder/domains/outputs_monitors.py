@@ -510,6 +510,27 @@ def _render_output_statements(
                 kwargs.append(f"spectrum_quantity={_py_repr(output.quantity)}")
             if output.scope != "per_sample":
                 kwargs.append(f"spectrum_scope={_py_repr(output.scope)}")
+            if output.fourier_projection is not None:
+                fp = output.fourier_projection
+                fp_kwargs: list[str] = []
+                if fp.k_grid_kind == "line":
+                    fp_kwargs.append(f"direction={_py_literal(fp.direction)}")
+                    fp_kwargs.append(f"k_min={_py_number(fp.k_min_rad_per_m)}")
+                    fp_kwargs.append(f"k_max={_py_number(fp.k_max_rad_per_m)}")
+                    fp_kwargs.append(f"count={fp.count}")
+                    ctor = "fm.FourierProjection.line"
+                else:
+                    fp_kwargs.append(
+                        f"k_vectors={_py_literal(list(fp.k_vectors_rad_per_m))}"
+                    )
+                    ctor = "fm.FourierProjection.explicit"
+                if fp.components != ("x", "y", "z"):
+                    fp_kwargs.append(f"components={_py_literal(fp.components)}")
+                if fp.weighting != "fem_volume":
+                    fp_kwargs.append(f"weighting={_py_repr(fp.weighting)}")
+                if fp.include_complex_amplitudes:
+                    fp_kwargs.append("include_complex_amplitudes=True")
+                kwargs.append(f"fourier_projection={ctor}({', '.join(fp_kwargs)})")
             suffix = f", {', '.join(kwargs)}" if kwargs else ""
             lines.append(f"{_surface_call(surface, 'save')}(\"spectrum\"{suffix})")
             continue

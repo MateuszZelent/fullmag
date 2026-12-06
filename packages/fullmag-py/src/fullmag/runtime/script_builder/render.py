@@ -807,6 +807,21 @@ def build_script_plan(
                 meta=StatementMeta(domain="metadata", field_path="hidden_scene_object_ids", surface=resolved_surface),
             )
         )
+    object_notes = meta_map.get("scene_object_notes")
+    if isinstance(object_notes, Mapping) and object_notes:
+        normalized_notes = {
+            str(obj_id): str(note)
+            for obj_id, note in sorted(object_notes.items())
+            if isinstance(note, str) and note != ""
+        }
+        if normalized_notes:
+            trailers.append(
+                MetadataTrailer(
+                    key="scene_object_notes",
+                    value=normalized_notes,
+                    meta=StatementMeta(domain="metadata", field_path="scene_object_notes", surface=resolved_surface),
+                )
+            )
 
     if resolved_surface == "build_fn":
         trailer_calls = [
@@ -1164,7 +1179,20 @@ def render_loaded_problem_as_script(
         lines.extend(mesh_lines)
 
     lines.append("")
-    lines.extend(runtime_solver._render_solver(base_problem, overrides=overrides, surface=surface))
+    solver_lines = runtime_solver._render_solver(
+        base_problem, overrides=overrides, surface=surface
+    )
+    lines.extend(solver_lines)
+    base_global_solver_call = (
+        solver_lines[1]
+        if len(solver_lines) >= 2 and solver_lines[0] == "# Solver"
+        else None
+    )
+    base_dynamics = (
+        getattr(base_problem.study, "dynamics", None)
+        if base_problem.study is not None
+        else None
+    )
 
     output_lines = outputs_monitors._render_outputs(base_problem, magnet_vars, surface=surface)
     if output_lines:
@@ -1294,6 +1322,8 @@ def render_loaded_problem_as_script(
         source_preparation_assets=source_preparation_assets,
         stage_level_constraints=stage_level_constraints,
         selections_by_id=selections_by_id,
+        base_dynamics=base_dynamics,
+        base_global_solver_call=base_global_solver_call,
     )
     if stage_lines:
         lines.append("")
@@ -1335,9 +1365,14 @@ def render_loaded_problem_as_script(
     if material_metadata is not None:
         from fullmag.runtime.material_assets import canonical_material_assets
 
-        lines.append(
-            f"fm.runtime_metadata('material_assets', {_py_literal(canonical_material_assets(material_metadata))})"
+        material_assets_literal = format_literal(
+            canonical_material_assets(material_metadata),
+            style=DEFAULT_STYLE,
+            float_mode="roundtrip",
+            allow_none=True,
+            context="canonical rewrite",
         )
+        lines.append(f"fm.runtime_metadata('material_assets', {material_assets_literal})")
 
     base_runtime_meta = _normalize_mapping(base_problem.runtime_metadata)
     base_viz_hint = _normalize_mapping(base_runtime_meta.get("visualization_hint"))
@@ -1369,6 +1404,21 @@ def render_loaded_problem_as_script(
         lines.append(
             f"fm.runtime_metadata('hidden_scene_object_ids', {_py_literal(hidden_object_ids)})"
         )
+
+    object_notes = overrides.get(
+        "scene_object_notes",
+        authored_problem.runtime_metadata.get("scene_object_notes"),
+    )
+    if isinstance(object_notes, Mapping) and object_notes:
+        normalized_notes = {
+            str(obj_id): str(note)
+            for obj_id, note in sorted(object_notes.items())
+            if isinstance(note, str) and note != ""
+        }
+        if normalized_notes:
+            lines.append(
+                f"fm.runtime_metadata('scene_object_notes', {_py_literal(normalized_notes)})"
+            )
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -1405,7 +1455,7 @@ def render_scene_document_as_script(
             pipeline = _flat_pipeline_for_stage_magnetization(study)
             if pipeline is not None:
                 scene["study"] = {**study, "study_pipeline": pipeline}
-    builder = build_builder_from_scene_document(scene)
+    builder = build_builder_from_scene_document(scene, source_root=_source_root)
     if include_authored_stages and _scene_pipeline_contains_macro(
         builder.get("study_pipeline")
     ):
@@ -1432,7 +1482,9 @@ def render_scene_document_as_script(
                 _scene_antenna_stage_sequence(builder)
             )
     _inherit_scene_stage_timestep(scene_for_render, builder)
-    overrides = builder_overrides_from_scene_document(scene_for_render)
+    overrides = builder_overrides_from_scene_document(
+        scene_for_render, source_root=_source_root
+    )
     persisted_mesh = overrides.get("fem_domain_mesh")
     if _source_root is not None and isinstance(persisted_mesh, Mapping):
         resolved_mesh = resolve_pinned_fem_mesh_source(

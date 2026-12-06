@@ -17,7 +17,14 @@ import {
   ANALYSIS_SIDECAR_PERSISTENCE_PATH,
   WORKSPACE_BROWSE_PATH,
 } from "@/kernel/api/apiPaths";
-import { resolveControlRoomApiBase } from "@/kernel/api/apiRuntimeTarget";
+import {
+  createAuthenticatedApiFetch,
+  normalizeControlRoomApiBase,
+  resolveControlRoomApiBase,
+  resolveLocalWindowBridgeCapability,
+  rewriteSessionScopedApiPath,
+  sameControlRoomApiBaseUrl,
+} from "@/kernel/api/apiRuntimeTarget";
 import type {
   AnalysisResultDatasetCatalogResource,
   AnalysisResultDatasetManifestResource,
@@ -411,6 +418,7 @@ export interface TrajectoryApiTransport {
       method: "GET" | "POST" | "PUT" | "DELETE";
       body?: TBody;
       query?: TrajectoryQueryParams;
+      sessionScopeKey?: string | null;
       signal?: AbortSignal;
     },
   ): Promise<TResponse>;
@@ -419,6 +427,7 @@ export interface TrajectoryApiTransport {
     options: {
       method: "GET";
       query?: TrajectoryQueryParams;
+      sessionScopeKey?: string | null;
       signal?: AbortSignal;
     },
   ): Promise<{ buffer: ArrayBuffer; headers: Record<string, string> }>;
@@ -427,15 +436,30 @@ export interface TrajectoryApiTransport {
 export interface ControlRoomApiTargetLike {
   getBaseUrl(): string;
   getExpectedApiInstance(): string | null;
+  getActiveSessionId?(): string | null;
+  subscribeActiveSessionId?(listener: (sessionId: string | null) => void): () => void;
+  getSessionScopeKey?(): string | null;
+  subscribeSessionScope?(listener: (scopeKey: string | null) => void): () => void;
+  getAuthToken?(): string | null;
+  getCredentialsMode?(): RequestCredentials | undefined;
+  getFetchImpl?(): ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | undefined;
+  isLocalBridgeCapabilityAllowed?(): boolean;
+  resolveAuthToken?(): Promise<string | null>;
 }
 
 export interface TrajectoryPostprocessingClientOptions {
   /** Optional explicit transport override (e.g. for unit tests or custom middleware). */
   transport?: TrajectoryApiTransport;
-  /** Optional ControlRoomApi instance to inherit baseUrl and API instance pin header. */
+  /** Optional ControlRoomApi instance to inherit baseUrl, active session, auth, and API instance pin header. */
   api?: ControlRoomApiTargetLike;
   /** Explicit API base URL (defaults to `api.getBaseUrl()` or `resolveControlRoomApiBase()`). */
   baseUrl?: string;
+  /** Optional explicit session ID overriding `api.getActiveSessionId()` for session-scoped `/v2/sessions/...` routes. */
+  sessionId?: string | null;
+  /** Optional `x-fullmag-session-scope` header forwarded on requests when bound to the same API base. */
+  sessionScopeKey?: string | null;
+  /** Optional explicit credentials mode for this target (defaults to `"omit"` when overriding `baseUrl` to a different deployment). */
+  credentialsMode?: RequestCredentials;
   /** Optional custom fetch implementation passed into `createOpenApiV2Transport`. */
   fetchImpl?: NonNullable<OpenApiV2TransportOptions>["fetch"];
   /** When true, routes trajectory list/inspect/run directly to sessionless `/v2/analysis/...` paths. */
@@ -446,6 +470,8 @@ export interface TrajectoryPostprocessingClientOptions {
 
 export interface TrajectoryRequestOptions {
   signal?: AbortSignal;
+  /** Optional `x-fullmag-session-scope` precondition header for this request. */
+  sessionScopeKey?: string | null;
   /** Optional local signal input used when `fallbackToLocal` triggers. */
   localInput?: LocalTrajectorySignalInput;
 }
@@ -564,23 +590,125 @@ function parseTransportError(error: unknown, status: number, requestId: string |
   );
 }
 
+const SESSION_SCOPE_HEADER = "x-fullmag-session-scope";
+
+function hasExplicitRemoteBaseOverride(
+  options: TrajectoryPostprocessingClientOptions,
+): boolean {
+  const normalizedExplicitBaseUrl = options.baseUrl
+    ? (normalizeControlRoomApiBase(options.baseUrl) ?? options.baseUrl.replace(/\/+$/, ""))
+    : null;
+  if (normalizedExplicitBaseUrl === null) {
+    return false;
+  }
+  const referenceBase = options.api
+    ? (normalizeControlRoomApiBase(options.api.getBaseUrl()) ??
+      options.api.getBaseUrl().replace(/\/+$/, ""))
+    : resolveControlRoomApiBase();
+  return !sameControlRoomApiBaseUrl(normalizedExplicitBaseUrl, referenceBase);
+}
+
+function resolveExplicitSessionTarget(
+  options: TrajectoryPostprocessingClientOptions,
+): string | null {
+  const trimmedOption = options.sessionId?.trim() ?? "";
+  if (trimmedOption.length > 0 && trimmedOption !== "current") {
+    return trimmedOption;
+  }
+  if (options.api && !hasExplicitRemoteBaseOverride(options)) {
+    const active = options.api.getActiveSessionId?.()?.trim() ?? "";
+    if (active.length > 0 && active !== "current") {
+      return active;
+    }
+  }
+  return null;
+}
+
 function createOpenApiTrajectoryTransport(
   options: TrajectoryPostprocessingClientOptions,
 ): TrajectoryApiTransport {
+  const normalizedExplicitBaseUrl = options.baseUrl
+    ? (normalizeControlRoomApiBase(options.baseUrl) ?? options.baseUrl.replace(/\/+$/, ""))
+    : null;
+  const normalizedApiBaseUrl = options.api
+    ? (normalizeControlRoomApiBase(options.api.getBaseUrl()) ??
+      options.api.getBaseUrl().replace(/\/+$/, ""))
+    : null;
   const baseUrl = (
-    options.baseUrl ??
-    options.api?.getBaseUrl() ??
+    normalizedExplicitBaseUrl ??
+    normalizedApiBaseUrl ??
     resolveControlRoomApiBase()
   ).replace(/\/+$/, "");
-  const expectedApiInstance = options.api?.getExpectedApiInstance() ?? null;
+
+  const hasExplicitRemoteOverride = hasExplicitRemoteBaseOverride(options);
+  const expectedApiInstance = hasExplicitRemoteOverride
+    ? null
+    : (options.api?.getExpectedApiInstance() ?? null);
   const headers: Record<string, string> = {};
   if (expectedApiInstance) {
     headers[API_INSTANCE_HEADER] = expectedApiInstance;
   }
 
+  // Explicitly force `credentials: "omit"` when targeting a different normalized
+  // deployment base URL (even on the same origin, e.g. `/team-b` vs `/team-a`)
+  // so Fetch's default `"same-origin"` mode never leaks cookies across prefixes.
+  const credentialsMode: RequestCredentials | undefined =
+    options.credentialsMode ??
+    (hasExplicitRemoteOverride ? "omit" : options.api?.getCredentialsMode?.());
+  const explicitApiAuthToken =
+    !hasExplicitRemoteOverride ? (options.api?.getAuthToken?.() ?? null) : null;
+  const resolveDefaultSessionScopeKey = (): string | null =>
+    options.sessionScopeKey?.trim() ||
+    (!hasExplicitRemoteOverride ? (options.api?.getSessionScopeKey?.()?.trim() || null) : null);
+
+  const resolveRequestPath = (path: string): string => {
+    return rewriteSessionScopedApiPath(path, resolveExplicitSessionTarget(options));
+  };
+
+  const resolveAuthToken = async (): Promise<string | null> => {
+    if (options.api && !hasExplicitRemoteOverride) {
+      if (typeof options.api.resolveAuthToken === "function") {
+        return options.api.resolveAuthToken();
+      }
+      if (explicitApiAuthToken) {
+        return explicitApiAuthToken;
+      }
+      if (
+        typeof options.api.isLocalBridgeCapabilityAllowed === "function" &&
+        !options.api.isLocalBridgeCapabilityAllowed()
+      ) {
+        return null;
+      }
+      return sameControlRoomApiBaseUrl(baseUrl, resolveControlRoomApiBase())
+        ? resolveLocalWindowBridgeCapability(baseUrl)
+        : null;
+    }
+    if (
+      !options.baseUrl ||
+      sameControlRoomApiBaseUrl(baseUrl, resolveControlRoomApiBase())
+    ) {
+      return resolveLocalWindowBridgeCapability(baseUrl);
+    }
+    return null;
+  };
+
+  const effectiveFetchImpl =
+    (options.fetchImpl as typeof globalThis.fetch | undefined) ??
+    (!hasExplicitRemoteOverride
+      ? (options.api?.getFetchImpl?.() as typeof globalThis.fetch | undefined)
+      : undefined);
+
+  const authenticatedFetch = createAuthenticatedApiFetch({
+    baseUrl,
+    credentialsMode,
+    fetchImpl: effectiveFetchImpl,
+    resolveAuthToken,
+    requireExactOriginForResolvedToken: true,
+  });
+
   const transport: OpenApiV2Transport = createOpenApiV2Transport({
     baseUrl,
-    ...(options.fetchImpl ? { fetch: options.fetchImpl } : {}),
+    fetch: authenticatedFetch as NonNullable<OpenApiV2TransportOptions>["fetch"],
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
   });
 
@@ -591,28 +719,35 @@ function createOpenApiTrajectoryTransport(
         method: "GET" | "POST" | "PUT" | "DELETE";
         body?: TBody;
         query?: TrajectoryQueryParams;
+        sessionScopeKey?: string | null;
         signal?: AbortSignal;
       },
     ): Promise<TResponse> {
+      const resolvedPath = resolveRequestPath(path);
       const query = cleanQuery(reqOptions.query);
+      const sessionScopeKey = reqOptions.sessionScopeKey?.trim() || resolveDefaultSessionScopeKey();
+      const requestHeaders = sessionScopeKey
+        ? { [SESSION_SCOPE_HEADER]: sessionScopeKey }
+        : undefined;
       const commonInit = {
         ...(query ? { params: { query } } : {}),
+        ...(requestHeaders ? { headers: requestHeaders } : {}),
         ...(reqOptions.signal ? { signal: reqOptions.signal } : {}),
       };
       const result =
         reqOptions.method === "GET"
-          ? await transport.GET(path as never, commonInit as never)
+          ? await transport.GET(resolvedPath as never, commonInit as never)
           : reqOptions.method === "POST"
-            ? await transport.POST(path as never, {
+            ? await transport.POST(resolvedPath as never, {
                 body: reqOptions.body as never,
                 ...commonInit,
               } as never)
             : reqOptions.method === "PUT"
-              ? await transport.PUT(path as never, {
+              ? await transport.PUT(resolvedPath as never, {
                   body: reqOptions.body as never,
                   ...commonInit,
                 } as never)
-              : await transport.DELETE(path as never, {
+              : await transport.DELETE(resolvedPath as never, {
                   ...(reqOptions.body !== undefined ? { body: reqOptions.body as never } : {}),
                   ...commonInit,
                 } as never);
@@ -636,13 +771,20 @@ function createOpenApiTrajectoryTransport(
       reqOptions: {
         method: "GET";
         query?: TrajectoryQueryParams;
+        sessionScopeKey?: string | null;
         signal?: AbortSignal;
       },
     ): Promise<{ buffer: ArrayBuffer; headers: Record<string, string> }> {
+      const resolvedPath = resolveRequestPath(path);
       const query = cleanQuery(reqOptions.query);
-      const result = await transport.GET(path as never, {
+      const sessionScopeKey = reqOptions.sessionScopeKey?.trim() || resolveDefaultSessionScopeKey();
+      const requestHeaders = sessionScopeKey
+        ? { [SESSION_SCOPE_HEADER]: sessionScopeKey }
+        : undefined;
+      const result = await transport.GET(resolvedPath as never, {
         parseAs: "arrayBuffer",
         ...(query ? { params: { query } } : {}),
+        ...(requestHeaders ? { headers: requestHeaders } : {}),
         ...(reqOptions.signal ? { signal: reqOptions.signal } : {}),
       } as never);
 
@@ -726,15 +868,31 @@ export function createTrajectoryPostprocessingClient(
   async function requestWithSessionlessFallback<TResponse, TBody = unknown>(
     sessionPath: string,
     sessionlessPath: string,
-    reqOptions: { method: "GET" | "POST"; body?: TBody; signal?: AbortSignal },
+    reqOptions: {
+      method: "GET" | "POST";
+      body?: TBody;
+      sessionScopeKey?: string | null;
+      signal?: AbortSignal;
+    },
   ): Promise<TResponse> {
     if (preferSessionless) {
       return transport.requestJson<TResponse, TBody>(sessionlessPath, reqOptions);
     }
+    const effectiveSessionScopeKey =
+      reqOptions.sessionScopeKey?.trim() ||
+      options.sessionScopeKey?.trim() ||
+      (!hasExplicitRemoteBaseOverride(options)
+        ? (options.api?.getSessionScopeKey?.()?.trim() || null)
+        : null);
+    const pinnedExplicitSession =
+      resolveExplicitSessionTarget(options) !== null || effectiveSessionScopeKey !== null;
     try {
       return await transport.requestJson<TResponse, TBody>(sessionPath, reqOptions);
     } catch (error) {
-      if (isSessionlessRetryEligibleError(error)) {
+      // Never silently redirect a pinned session (explicit session ID OR confirmed
+      // sessionScopeKey, even under the `current` alias) onto the sessionless
+      // endpoint, which can surface a different session's outputs.
+      if (!pinnedExplicitSession && isSessionlessRetryEligibleError(error)) {
         return transport.requestJson<TResponse, TBody>(sessionlessPath, reqOptions);
       }
       throw error;
@@ -747,7 +905,13 @@ export function createTrajectoryPostprocessingClient(
         return await requestWithSessionlessFallback<TrajectoryListResponse>(
           TRAJECTORY_POSTPROCESSING_PATHS.list,
           ANALYSIS_SESSIONLESS_PATHS.trajectoriesList,
-          { method: "GET", signal: reqOptions?.signal },
+          {
+            method: "GET",
+            ...(reqOptions?.sessionScopeKey !== undefined
+              ? { sessionScopeKey: reqOptions.sessionScopeKey }
+              : {}),
+            signal: reqOptions?.signal,
+          },
         );
       } catch (error) {
         if (allowFallback && isFallbackEligibleError(error)) {
@@ -765,7 +929,14 @@ export function createTrajectoryPostprocessingClient(
         return await requestWithSessionlessFallback<TrajectoryInspectResponse, TrajectoryInspectRequest>(
           TRAJECTORY_POSTPROCESSING_PATHS.inspect,
           ANALYSIS_SESSIONLESS_PATHS.trajectoriesInspect,
-          { method: "POST", body: request, signal: reqOptions?.signal },
+          {
+            method: "POST",
+            body: request,
+            ...(reqOptions?.sessionScopeKey !== undefined
+              ? { sessionScopeKey: reqOptions.sessionScopeKey }
+              : {}),
+            signal: reqOptions?.signal,
+          },
         );
       } catch (error) {
         if (allowFallback && isFallbackEligibleError(error)) {
@@ -786,7 +957,14 @@ export function createTrajectoryPostprocessingClient(
         return await requestWithSessionlessFallback<TrajectoryPostprocessResult, TrajectoryPipelineSpec>(
           TRAJECTORY_POSTPROCESSING_PATHS.run,
           ANALYSIS_SESSIONLESS_PATHS.trajectoriesRun,
-          { method: "POST", body: spec, signal: reqOptions?.signal },
+          {
+            method: "POST",
+            body: spec,
+            ...(reqOptions?.sessionScopeKey !== undefined
+              ? { sessionScopeKey: reqOptions.sessionScopeKey }
+              : {}),
+            signal: reqOptions?.signal,
+          },
         );
       } catch (error) {
         if (allowFallback && isFallbackEligibleError(error)) {
@@ -1014,7 +1192,14 @@ export function createTrajectoryPostprocessingClient(
       return requestWithSessionlessFallback<TrajectoryFrameResponse, TrajectoryFrameRequest>(
         TRAJECTORY_POSTPROCESSING_PATHS.frame,
         ANALYSIS_SESSIONLESS_PATHS.trajectoriesFrame,
-        { method: "POST", body: request, signal: reqOptions?.signal },
+        {
+          method: "POST",
+          body: request,
+          ...(reqOptions?.sessionScopeKey !== undefined
+            ? { sessionScopeKey: reqOptions.sessionScopeKey }
+            : {}),
+          signal: reqOptions?.signal,
+        },
       );
     },
 

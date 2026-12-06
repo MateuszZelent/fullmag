@@ -289,9 +289,17 @@ async function openStudyInspector(browser, { id, stage, realtime = false }) {
     },
   );
 
+  const normalizeAdaptivePath = (pathname) => {
+    const prefix = `/v2/sessions/${encodeURIComponent(SESSION_ID)}`;
+    if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
+      return `/v2/sessions/current${pathname.slice(prefix.length)}`;
+    }
+    return pathname;
+  };
+
   if (realtime) {
     await page.routeWebSocket(
-      (url) => new URL(url).pathname === EVENTS_PATH,
+      (url) => normalizeAdaptivePath(new URL(url).pathname) === EVENTS_PATH,
       (websocket) => {
         assert(
           websocket.protocols().includes("fullmag.live.v1"),
@@ -306,7 +314,7 @@ async function openStudyInspector(browser, { id, stage, realtime = false }) {
     const request = route.request();
     const url = new URL(request.url());
     const method = request.method();
-    const path = url.pathname;
+    const path = normalizeAdaptivePath(url.pathname);
     let body = null;
     if (method === "POST" || method === "PATCH" || method === "PUT") {
       try {

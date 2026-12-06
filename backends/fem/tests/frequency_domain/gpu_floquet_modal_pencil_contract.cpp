@@ -502,6 +502,34 @@ void verify_gpu_floquet_modal_pencil()
                 "public GPU Floquet frequency_window adapter missing certified window diagnostics");
         require(std::abs(published->frequency_hz - exact_hz) / exact_hz < 1.0e-10,
                 "public GPU Floquet frequency_window adapter lost < 1e-10 parity");
+
+        // C-1 (poisson_dtn_robin), R-9 (null C-string safety + top-level residuals),
+        // and O-3 (cross-KPath cuDSS symbolic analysis reuse on matching sparsity pattern).
+        auto dtn_problem = window_problem;
+        dtn_problem.outer_boundary_kind = "poisson_dtn_robin";
+        dtn_problem.robin_beta = 0.25;
+        dtn_problem.gauge_policy = "none";
+        dtn_problem.gauge_reason = "coercive_outer_boundary";
+        dtn_problem.mesh_generation_identity = nullptr;
+        dtn_problem.equilibrium_digest = nullptr;
+        dtn_problem.bias_field_sample_signature = nullptr;
+        dtn_problem.boundary_gauge_digest = nullptr;
+        dtn_problem.operator_input_digest = nullptr;
+
+        auto kpt2 = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        const std::array<double, 3> k_vec_2{0.5, 0.0, 0.0};
+        require(fd::solve_floquet_airbox_modal_eigen_gpu_augmented(
+                    dtn_problem, view, k_vec_2, mu0, kpt2.get()) == fd::FrequencyDomainStatus::ok,
+                kpt2->error_message);
+        require(kpt2->full_residual_certified &&
+                    kpt2->eigen_residual_relative <= dtn_problem.residual_tolerance &&
+                    kpt2->reconstructed_full_descriptor_backward_error == kpt2->eigen_residual_relative &&
+                    std::strstr(kpt2->diagnostics_json, "\"outer_boundary_kind\":\"poisson_dtn_robin\"") != nullptr,
+                "C-1/R-9: Floquet GPU DtN Robin / top-level residuals check failed");
+        require(std::strstr(kpt2->diagnostics_json, "\"cudss_symbolic_analysis_count\":0") != nullptr &&
+                    std::strstr(kpt2->diagnostics_json, "\"cudss_symbolic_analysis_reused\":true") != nullptr,
+                "O-3: second KPath point with same sparsity pattern must reuse cuDSS symbolic analysis");
+        std::fprintf(stderr, "C-1/R-9/O-3 GPU Floquet DtN Robin, null safety, and KPath symbolic reuse passed!\n");
     }
 #endif
     std::fprintf(stderr, "GPU Floquet modal pencil passed the complex dense-oracle contract\n");

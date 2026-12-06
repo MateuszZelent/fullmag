@@ -606,6 +606,7 @@ body.alpha = 0.01
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -1239,6 +1240,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                     unpatched_scene_drift: false,
                     dependency_fingerprints: historical_deps.clone(),
                     generated_canonical: false,
+                    generated_scene_sha256: None,
                 },
                 script_binding_id: binding_id,
                 binding_revision: binding_rev,
@@ -1255,6 +1257,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: current_deps,
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
             snapshot.mesh_revision
         };
@@ -1641,6 +1644,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
         let managed_resp = app
@@ -1807,6 +1811,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -1869,6 +1874,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -2111,6 +2117,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
         let empty_id_scene_map: BTreeMap<String, Value> = serde_json::to_value(&empty_id_scene)
@@ -2212,6 +2219,7 @@ body.alpha = 0.01
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -2632,6 +2640,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
             snapshot.ensure_script_binding_identity(&ws_dir);
         }
@@ -3125,6 +3134,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
             snapshot.ensure_script_binding_identity(&ws_dir);
         }
@@ -3192,8 +3202,8 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         let path_b = dir_b.join("model.py");
         fs::write(&path_a, "import fullmag as fm\n# script A\n").unwrap();
         fs::write(&path_b, "import fullmag as fm\n# script B\n").unwrap();
-        let copy_a = crate::script::managed_export_copy_path(&ws_dir, &path_a);
-        let copy_b = crate::script::managed_export_copy_path(&ws_dir, &path_b);
+        let copy_a = crate::script::managed_export_copy_path(&ws_dir, "test-session", &path_a);
+        let copy_b = crate::script::managed_export_copy_path(&ws_dir, "test-session", &path_b);
         assert_ne!(
             copy_a, copy_b,
             "managed export copies for A/model.py and B/model.py must be keyed by binding identity"
@@ -3268,6 +3278,91 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
     }
 
     #[tokio::test]
+    async fn patch_object_insert_emits_custom_region_name() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let base_scene = crate::router_v2::tests::sample_scene_document();
+        let mut target_scene = base_scene.clone();
+        target_scene.revision = base_scene.revision + 1;
+
+        let mut added = base_scene.objects[0].clone();
+        added.id = "region_named_added".to_string();
+        added.name = "added_layer".to_string();
+        added.region_name = Some("custom_core".to_string());
+        added.transform = Default::default();
+        added.magnetization_ref = None;
+        added.region_overrides.clear();
+        added.physics_stack.clear();
+        added.object_mesh = None;
+        added.mesh_override = None;
+        added.regions.clear();
+        added.allocated_region_ids.clear();
+        added.material_parameter_fields.clear();
+        added.absorbing_boundary = None;
+        target_scene.objects.push(added);
+
+        let source = "import fullmag as fm\nstudy = fm.study('insert_region_name')\nfilm = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name='film')\nfilm.Ms = 800e3\n";
+        let source_sha = crate::script::sha256_hex(source.as_bytes());
+        let base_rev = base_scene.revision;
+        let target_rev = target_scene.revision;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.record_scene_history(base_scene.clone());
+            snapshot.record_scene_history(target_scene.clone());
+            snapshot.scene_document = Some(target_scene);
+            snapshot.script_revision = 1;
+            snapshot.applied_script = Some(AppliedScriptSnapshot {
+                source: source.to_string(),
+                source_sha256: source_sha.clone(),
+                disk_sha256_at_apply: None,
+                scene_revision: base_rev,
+                bindings: Vec::new(),
+                runtime_trace: Vec::new(),
+                unpatched_scene_drift: false,
+                dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
+                generated_scene_sha256: None,
+            });
+        }
+
+        let app = build_v2_router().with_state(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "base_scene_revision": base_rev,
+                            "target_scene_revision": target_rev,
+                            "source": source,
+                            "source_sha256": source_sha,
+                            "mode": "preview",
+                            "ops": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let result: fullmag_script_cst::SurgicalPatchResult =
+            serde_json::from_value(body["result"].clone()).expect("typed surgical patch result");
+        assert!(result.unpatchable.is_empty(), "{:?}", result.unpatchable);
+        let patched = result.patched_source
+            .expect("custom region name should produce a surgical script patch");
+        assert!(
+            patched
+                .lines()
+                .any(|line| line.trim() == "added_layer.region_name = 'custom_core'"),
+            "custom region name was lost from the inserted object: {patched}"
+        );
+    }
+
+    #[tokio::test]
     async fn patch_object_insert_fails_closed_on_unemitted_non_default_fields() {
         let state = crate::router_v2::tests::test_app_state_with_live_session().await;
         let base_scene = crate::router_v2::tests::sample_scene_document();
@@ -3308,6 +3403,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -3728,6 +3824,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
             snapshot.ensure_script_binding_identity(&ws_dir);
         }
@@ -4102,6 +4199,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
             scene.magnetoelastic_modules.clear();
             scene.acoustic_drives.clear();
             scene.mechanical_bcs.clear();
+            scene.mechanical_interfaces.clear();
             scene.field_drives.drives.clear();
             scene.field_drives.mask_drives.clear();
             scene.monitors.planar.clear();
@@ -4365,6 +4463,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         scene.magnetoelastic_modules.clear();
         scene.acoustic_drives.clear();
         scene.mechanical_bcs.clear();
+        scene.mechanical_interfaces.clear();
         scene.field_drives.drives.clear();
         scene.field_drives.mask_drives.clear();
         scene.monitors.planar.clear();
@@ -4675,5 +4774,89 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
             err.message
         );
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn diff_scenes_matches_study_backend_device_and_canonical_anisotropy_attrs() {
+        let base = crate::router_v2::tests::sample_scene_document();
+        let mut target = base.clone();
+        target.study.requested_backend = if base.study.requested_backend == "fem" {
+            "fdm".to_string()
+        } else {
+            "fem".to_string()
+        };
+        target.study.requested_device = if base.study.requested_device == "gpu" {
+            "cpu".to_string()
+        } else {
+            "gpu".to_string()
+        };
+        let target_obj_id = target.objects[0].id.clone();
+        let target_mat_id = target.objects[0].material_ref.clone();
+        if let Some(mat) = target.materials.iter_mut().find(|m| m.id == target_mat_id) {
+            mat.properties.ku1 = Some(5e5);
+        }
+
+        let bindings = vec![
+            fullmag_script_cst::ScriptEntityBinding {
+                scope: "base".into(),
+                entity_id: None,
+                field_path: "study.backend".into(),
+                span: fullmag_script_cst::ByteRange::new(0, 10),
+                value_span: fullmag_script_cst::ByteRange::new(5, 9),
+                editability: fullmag_script_cst::EditabilityClass::Literal,
+                evaluated_value: Some(json!(base.study.requested_backend)),
+                runtime_trace_index: None,
+            },
+            fullmag_script_cst::ScriptEntityBinding {
+                scope: "base".into(),
+                entity_id: None,
+                field_path: "study.device".into(),
+                span: fullmag_script_cst::ByteRange::new(11, 21),
+                value_span: fullmag_script_cst::ByteRange::new(16, 20),
+                editability: fullmag_script_cst::EditabilityClass::Literal,
+                evaluated_value: Some(json!(base.study.requested_device)),
+                runtime_trace_index: None,
+            },
+            fullmag_script_cst::ScriptEntityBinding {
+                scope: "base".into(),
+                entity_id: Some(target_obj_id.clone()),
+                field_path: "material.Ku1".into(),
+                span: fullmag_script_cst::ByteRange::new(22, 35),
+                value_span: fullmag_script_cst::ByteRange::new(30, 35),
+                editability: fullmag_script_cst::EditabilityClass::Literal,
+                evaluated_value: Some(json!(0.0)),
+                runtime_trace_index: None,
+            },
+        ];
+
+        let plan = crate::router_v2::handlers::model::diff::diff_scenes_to_patch_ops(
+            &base,
+            &target,
+            &bindings,
+            fullmag_script_cst::ConstEditStrategy::Protect,
+            false,
+        );
+        let field_paths: Vec<String> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                fullmag_script_cst::ScenePatchOp::UpdateValue { field_path, .. } => {
+                    Some(field_path.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            field_paths.contains(&"study.backend".to_string()),
+            "expected study.backend in {field_paths:?}"
+        );
+        assert!(
+            field_paths.contains(&"study.device".to_string()),
+            "expected study.device in {field_paths:?}"
+        );
+        assert!(
+            field_paths.contains(&"material.Ku1".to_string()),
+            "expected material.Ku1 in {field_paths:?}"
+        );
     }
 }

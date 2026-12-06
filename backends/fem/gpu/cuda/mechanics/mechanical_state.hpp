@@ -22,6 +22,7 @@
 #include "core/fem_mechanical_solver_policy.hpp"
 #include "cpu/mfem/mechanics/absorbers_drives_fdt.hpp"
 #include "cpu/mfem/mechanics/elastic_operators.hpp"
+#include "cpu/mfem/mechanics/piezo_operators.hpp"
 #include "fullmag_fem.h"
 #if FULLMAG_HAS_CUDA_RUNTIME
 #include "gpu/cuda/mechanics/ceed_elastic_operator.hpp"
@@ -80,6 +81,20 @@ struct DeviceMelMaterial {
     double eta21[21]{}; // lab Kelvin-Voigt + stiffness-proportional Rayleigh viscosity, Pa s
     bool viscous_stress = false;
     double rho = 0.0;
+    // v2.1 magnetoelastic pillars:
+    uint32_t include_barnett = 0u;
+    uint32_t include_shape_rotation = 0u;
+    uint32_t use_taylor_hood = 0u;
+    double gamma0 = 0.0;
+    double alpha = 0.0;
+    double shape_normal[3]{0.0, 0.0, 1.0};
+    double lambda_split = 0.0;
+    double C_red21[21]{}; // reduced lab stiffness C_red = C - lambda_split * m_tr m_tr^T for Taylor-Hood
+    // v2.2 finite-strain kinematics & constitutive model:
+    uint32_t kinematics = FULLMAG_FEM_KINEMATICS_SMALL_STRAIN;
+    uint32_t constitutive_model = FULLMAG_FEM_CONSTITUTIVE_SVK;
+    double lambda_eff = 0.0;
+    double mu_eff = 0.0;
 };
 
 /// Compact POD temporal waveform descriptor on GPU for pre-assembled spatial drive basis vectors.
@@ -134,6 +149,9 @@ struct MelQuadratureView {
     double *d_parent_inv_mu0_ms_w = nullptr;
     DeviceMelMaterial *d_materials = nullptr;
     DeviceMelAnisotropy *d_q_anisotropy = nullptr;
+    // Optional non-owning per-parent-node spatial magnetic fields (nullptr => uniform material value)
+    const double *d_alpha_node = nullptr;
+    const double *d_ms_node = nullptr;
 };
 
 struct MechDeviceCsrTriple : MelQuadratureView {
@@ -232,7 +250,141 @@ struct MechanicalProjectionView {
     double *d_out_eden_kin = nullptr;
     double *d_out_omega3 = nullptr;
     double *d_out_sigma_rot3 = nullptr;
+    // v2.1 snapshot fields (field_kind 9/10/11):
+    double *d_out_pressure = nullptr;
+    double *d_out_omega_lat_dot3 = nullptr;
+    double *d_out_sigma_edh3 = nullptr;
+    // v2.2 finite-strain snapshot fields (field_kind 12/13/14):
+    double *d_out_gl_strain6 = nullptr;
+    double *d_out_pk2_stress6 = nullptr;
+    double *d_out_pk1_stress9 = nullptr;
+    // Track B1 piezoelectric snapshot fields (field_kind 15/16/17):
+    double *d_out_phi_e = nullptr;
+    double *d_out_e_field3 = nullptr;
+    double *d_out_d_field3 = nullptr;
 
+};
+
+/// Compact POD electric boundary condition temporal spec on GPU (zero H2D hot loop!).
+struct DevicePiezoElectricBcSpec {
+    uint32_t kind = 0u;
+    uint32_t env_kind = 0u;
+    uint32_t interp_mode = 0u;
+    uint32_t extrap_mode = 0u;
+    double voltage_v = 0.0;
+    double freq_hz = 0.0;
+    double phase_rad = 0.0;
+    double env_params[4]{0.0, 0.0, 0.0, 0.0};
+    int tab_offset = 0;
+    int tab_count = 0;
+};
+
+/// Compact POD lab-frame piezoelectric material constants for GPU field reconstruction.
+struct DevicePiezoMaterial {
+    double e_voigt[18]{};   // row-major 3x6 lab-frame e_{kM} [C/m^2]
+    double eps_s[9]{};      // row-major 3x3 lab-frame epsilon^S_{ij} [F/m]
+};
+
+/// GPU-resident piezoelectric quadrature reconstruction tables (for phi_e, E, D, and +e^T grad(phi_e) in sigma).
+struct DevicePiezoReconTable {
+    int n_mech_vertices = 0;
+    int n_piezo_rows = 0;
+    int *d_vertex_to_cond = nullptr;       // [n_mech_vertices], -1 if non-piezo
+    double *d_vertex_inv_piezo_vol = nullptr; // [n_mech_vertices]
+    double *d_vertex_inv_mech_vol = nullptr;  // [n_mech_vertices]
+    DevicePiezoMaterial *d_materials = nullptr;
+    int *d_q_elem = nullptr;
+    int *d_elem_mat = nullptr;
+    int *d_elem_vert_offsets = nullptr;
+    int *d_elem_verts = nullptr;
+    int *d_elem_u_dof_offsets = nullptr;
+    int *d_elem_u_sdofs = nullptr;
+    int *d_elem_phi_dof_offsets = nullptr;
+    int *d_elem_phi_cond_dofs = nullptr;
+    int *d_q_shape_offsets = nullptr;
+    int *d_q_u_grad_offsets = nullptr;
+    int *d_q_phi_grad_offsets = nullptr;
+    double *d_q_vert_shape = nullptr;
+    double *d_q_u_grad = nullptr;
+    double *d_q_phi_grad = nullptr;
+    double *d_q_weight = nullptr;
+
+    void release() noexcept;
+    ~DevicePiezoReconTable() { release(); }
+    DevicePiezoReconTable() = default;
+    DevicePiezoReconTable(const DevicePiezoReconTable &) = delete;
+    DevicePiezoReconTable &operator=(const DevicePiezoReconTable &) = delete;
+};
+
+/// GPU-resident Track B1 piezoelectric state, operators, and pre-factored SPD Gauss solver.
+struct DevicePiezoData {
+    bool active = false;
+    uint32_t potential_order = 1u;
+    int n_phi_raw = 0;
+    int n_phi_cond = 0;
+    int n_floating_dofs = 0;
+    double s_phi_scale = 1.0;
+    bool has_time_varying_dirichlet = false;
+    double elec_time_min = -std::numeric_limits<double>::infinity();
+    double elec_time_max = std::numeric_limits<double>::infinity();
+
+#if FULLMAG_HAS_MFEM_STACK
+    std::unique_ptr<FemPiezoOperators> cpu_piezo_ops;
+#endif
+
+    // Pre-allocated state, work, snapshot & primal-dual buffers on GPU (length n_phi_cond)
+    double *d_phi = nullptr;
+    double *d_phi_prev = nullptr;
+    double *d_phi_snap = nullptr;
+    double *d_phi_prev_snap = nullptr;
+    double *d_phi_trial = nullptr;
+    double *d_phi_dir = nullptr;
+    double *d_q_phi_static = nullptr;   // -(q_free + q_elec)
+    double *d_q_gauss_rhs = nullptr;    // +(q_free + q_elec)
+    double *d_phi_tmp1 = nullptr;
+    double *d_phi_tmp2 = nullptr;
+    double *d_phi_tmp3 = nullptr;
+    double *d_pd_phi0 = nullptr;
+    double *d_pd_phi_trial = nullptr;
+    double *d_pd_rphi0 = nullptr;
+
+    // Electric BC metadata on GPU (zero H2D during time-stepping!)
+    uint8_t *d_phi_ess_mask = nullptr;
+    int *d_phi_ess_bc_owner = nullptr;
+    double *d_phi_ess_weight = nullptr;
+    int n_elec_bcs = 0;
+    DevicePiezoElectricBcSpec *d_elec_bc_specs = nullptr;
+    double *d_elec_tab_times = nullptr;
+    double *d_elec_tab_values = nullptr;
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+    // GPU CSR & cuSPARSE operators for K_phi_u (N_phi x N_u) and K_phi_phi (N_phi x N_phi)
+    int kpu_nnz = 0;
+    int *d_Kpu_offsets = nullptr;
+    int *d_Kpu_columns = nullptr;
+    double *d_Kpu_val = nullptr;
+    int kpp_nnz = 0;
+    int *d_Kpp_offsets = nullptr;
+    int *d_Kpp_columns = nullptr;
+    double *d_Kpp_val = nullptr;
+    cusparseSpMatDescr_t spmv_Kpu = nullptr;
+    cusparseSpMatDescr_t spmv_Kpp = nullptr;
+    cusparseDnVecDescr_t spmv_vec_phi_in = nullptr;
+    cusparseDnVecDescr_t spmv_vec_phi_out = nullptr;
+    void *d_piezo_spmv_buf = nullptr;
+    size_t piezo_spmv_buf_bytes = 0;
+
+    // Dedicated pre-factored SPD cuDSS solver on K_phi_phi_elim (Central Difference / t=0 / Gauss solve)
+    std::unique_ptr<GpuElasticCudssSolver> gauss_solver;
+#endif
+
+    DevicePiezoReconTable recon_table{};
+
+    void release() noexcept;
+    ~DevicePiezoData() { release(); }
+    DevicePiezoData() = default;
+    DevicePiezoData(const DevicePiezoData &) = delete;
+    DevicePiezoData &operator=(const DevicePiezoData &) = delete;
 };
 
 struct DeviceFieldReconData : MechanicalProjectionView {
@@ -282,6 +434,45 @@ struct DeviceKrotTable {
     DeviceKrotTable &operator=(const DeviceKrotTable &) = delete;
 };
 
+/// v2.2 Total-Lagrangian Green-Lagrange residual & consistent tangent GPU table + workspace.
+struct DeviceNonlinearTable {
+    bool enabled = false;
+    int n_elems = 0;
+    KrotScatterOffset *d_scatter_offsets = nullptr;
+    int *d_elem_lab_full_csr_idx = nullptr;
+    int *d_elem_solver_lower_csr_idx = nullptr;
+    int *d_distinct_solver_full_csr_idx = nullptr;
+    const int *solver_full_indices() const {
+        return d_distinct_solver_full_csr_idx ? d_distinct_solver_full_csr_idx : d_elem_lab_full_csr_idx;
+    }
+    int lab_full_nnz = 0;
+    int solver_lower_nnz = 0;
+    int solver_full_nnz = 0;
+
+    // Optional Schoenberg cohesive CSR values aligned to solver lower & full patterns
+    double *d_Kif_solver_lower_val = nullptr;
+    double *d_Kif_solver_full_val = nullptr;
+
+    // Pre-allocated Newton & dynamic nonlinear work buffers (length n_vdofs; ZERO hot-loop malloc!)
+    double *d_r_int = nullptr;
+    double *d_u_trial = nullptr;
+    double *d_du_lab = nullptr;
+    double *d_du_ess = nullptr;
+    double *d_f_step = nullptr;
+    double *d_u_alpha = nullptr;
+    double *d_v_alpha = nullptr;
+    double *d_a_alpha = nullptr;
+    double *d_a_next = nullptr;
+    double *d_diag = nullptr;      // [4]: [0]=strain_energy_j, [1]=min_J, [2]=max_abs_e, [3]=inverted_flag
+    double *d_diag_init = nullptr; // [4]: constant {0.0, 1e300, 0.0, 0.0} for zero-H2D D2D reset
+
+    void release() noexcept;
+    ~DeviceNonlinearTable() { release(); }
+    DeviceNonlinearTable() = default;
+    DeviceNonlinearTable(const DeviceNonlinearTable &) = delete;
+    DeviceNonlinearTable &operator=(const DeviceNonlinearTable &) = delete;
+};
+
 /// Full FEM GPU bidirectional mechanics runtime embedded via opaque pointer in Context.
 struct FemGpuMechanicsRuntime {
     bool active = false;
@@ -303,6 +494,32 @@ struct FemGpuMechanicsRuntime {
     int n_mech_vertices = 0;
     int n_mech_scalar_dofs = 0;
     int n_vdofs = 0;
+    int n_p_dofs = 0;
+
+    // v2.1 physics flags, scaling, and state metadata
+    bool has_barnett = false;
+    bool has_shape_rotation = false;
+    bool use_taylor_hood = false;
+    double alpha_p_scale = 1.0;
+    double rho_ref_kg_m3 = 0.0;
+    double max_pressure_residual_rel = 0.0;
+    bool barnett_t0_initialized = false;
+    bool snap_barnett_t0_initialized = false;
+
+    // v2.2 finite-strain & Schoenberg linear-slip configuration and telemetry
+    bool green_lagrange_active = false;
+    uint32_t schoenberg_interface_count = 0u;
+    uint64_t split_interface_dof_count = 0ull;
+    uint32_t nl_max_iterations = 25u;
+    uint32_t nl_load_steps = 1u;
+    double nl_rtol = 1.0e-10;
+    double nl_atol = 1.0e-12;
+    uint32_t last_newton_iterations = 0u;
+    uint32_t total_newton_iterations = 0u;
+    double last_newton_rel_residual = 0.0;
+    double last_interface_energy_j = 0.0;
+    double min_deformation_jacobian = 1.0;
+    double max_green_lagrange_strain = 0.0;
 
     // Host-side bijections & metadata (for airbox export & setup)
     std::vector<uint32_t> mech_vertex_to_parent;
@@ -355,6 +572,28 @@ struct FemGpuMechanicsRuntime {
     double *d_ga_v_trial = nullptr;
     double *d_ga_f_tot = nullptr;
 
+    // v2.1 pre-allocated Barnett / EdH GPU buffers (ZERO hot-loop malloc!)
+    double *d_parent_omega_lat = nullptr;    // [3 * n_parent_nodes] SoA [ox.., oy.., oz..]
+    double *d_parent_omega_weight = nullptr; // [n_parent_nodes]
+    double *d_dm_dt_parent = nullptr;        // [3 * n_parent_nodes] SoA [dmx.., dmy.., dmz..]
+    double *d_v_stage_override = nullptr;    // [n_vdofs]
+    int *d_barnett_pcg_status = nullptr;     // [2] device status for step-0 consistent-mass PCG
+
+    // v2.1 pre-allocated Taylor-Hood [H1(P2)]^3 x H1(P1^cont) GPU buffers (ZERO hot-loop malloc!)
+    double *d_p = nullptr;                   // [n_p_dofs]
+    double *d_p_prev = nullptr;              // [n_p_dofs]
+    double *d_p_snap = nullptr;              // [n_p_dofs]
+    double *d_p_prev_snap = nullptr;         // [n_p_dofs]
+    double *d_p_trial = nullptr;             // [n_p_dofs]
+    double *d_pd_p0 = nullptr;               // [n_p_dofs]
+    double *d_pd_p_trial = nullptr;          // [n_p_dofs]
+    double *d_pd_rp0 = nullptr;              // [n_p_dofs] reference pressure residual B*u0 - C_pp*p0
+    double *d_p_tmp1 = nullptr;              // [n_p_dofs]
+    double *d_p_tmp2 = nullptr;              // [n_p_dofs]
+    double *d_mixed_rhs = nullptr;           // [n_vdofs + n_p_dofs]
+    double *d_mixed_sol = nullptr;           // [n_vdofs + n_p_dofs]
+    double *d_max_pressure_res_rel = nullptr;// [1] device scalar max relative pressure residual
+
     // Transactional pre-step snapshot buffers on GPU (D2D copy ONLY!)
     double *d_snap_u = nullptr;
     double *d_snap_v = nullptr;
@@ -406,6 +645,8 @@ struct FemGpuMechanicsRuntime {
     cusparseSpMatDescr_t spmv_K = nullptr;
     cusparseSpMatDescr_t spmv_Krot = nullptr;
     cusparseSpMatDescr_t spmv_Krot_trial = nullptr;
+    double *d_Kif_lab_val = nullptr;
+    cusparseSpMatDescr_t spmv_Kif = nullptr;
     cusparseDnVecDescr_t spmv_vec_x = nullptr;
     cusparseDnVecDescr_t spmv_vec_y = nullptr;
     void *d_spmv_buf = nullptr;
@@ -415,6 +656,22 @@ struct FemGpuMechanicsRuntime {
     double *d_zero = nullptr;
     double *d_scalar_tmp = nullptr; // 8 doubles on device
     double *h_scalar_pinned = nullptr; // 8 pinned host doubles for control-scalar readbacks
+
+    // v2.1 Taylor-Hood GPU CSR & cuSPARSE operators for B (N_p x N_u) and C_pp (N_p x N_p)
+    int b_pu_nnz = 0;
+    int *d_B_offsets = nullptr;
+    int *d_B_columns = nullptr;
+    double *d_B_val = nullptr;
+    int c_pp_nnz = 0;
+    int *d_Cpp_offsets = nullptr;
+    int *d_Cpp_columns = nullptr;
+    double *d_Cpp_val = nullptr;
+    cusparseSpMatDescr_t spmv_B = nullptr;
+    cusparseSpMatDescr_t spmv_Cpp = nullptr;
+    cusparseDnVecDescr_t spmv_vec_p_in = nullptr;
+    cusparseDnVecDescr_t spmv_vec_p_out = nullptr;
+    void *d_th_spmv_buf = nullptr;
+    size_t th_spmv_buf_bytes = 0;
 #endif
 
     // Core GPU subsystems
@@ -423,6 +680,8 @@ struct FemGpuMechanicsRuntime {
     DevicePhiloxFdtData fdt{};
     DeviceFieldReconData recon{};
     DeviceKrotTable krot_table{};
+    DeviceNonlinearTable nl_table{};
+    DevicePiezoData piezo{};
 #if FULLMAG_HAS_CUDA_RUNTIME
     std::unique_ptr<GpuElasticCudssSolver> cudss_solver;
     std::unique_ptr<CeedElasticOperator> ceed_operator;
@@ -443,6 +702,10 @@ struct FemGpuMechanicsRuntime {
     double last_e_kin_el_j = 0.0;
     double last_e_mel_j = 0.0;
     double last_elastic_residual_norm = 0.0;
+    double last_e_elec_j = 0.0;
+    double last_h_piezo_j = 0.0;
+    double last_gauss_residual_norm = 0.0;
+    double last_max_abs_phi_e_v = 0.0;
     uint32_t max_pcg_iters = 0u;
     uint32_t dt_refactor_count = 0u;
     int observed_amg_coarse_relax_type = 0;
@@ -459,6 +722,7 @@ struct FemGpuMechanicsRuntime {
 
 #if FULLMAG_HAS_CUDA_RUNTIME
 bool gpu_mechanics_is_active(const Context &ctx) noexcept;
+bool gpu_mechanics_has_barnett_direct_torque(const Context &ctx) noexcept;
 uint64_t gpu_mechanics_required_operator_mask(const Context &ctx) noexcept;
 uint64_t gpu_mechanics_config_signature(const Context &ctx) noexcept;
 
@@ -468,6 +732,35 @@ bool configure_gpu_mechanics_from_abi(
     Context &ctx,
     const fullmag_fem_mechanics_desc_v1 &desc,
     const fullmag_fem_mechanics_ext_v1 *ext,
+    std::string &error,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21 = nullptr,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22 = nullptr,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo = nullptr);
+
+bool query_gpu_mechanics_v21_telemetry(
+    const Context &ctx,
+    fullmag_fem_mechanics_v21_telemetry_v1 &out,
+    std::string &error);
+
+bool query_gpu_mechanics_v22_telemetry(
+    const Context &ctx,
+    fullmag_fem_mechanics_v22_telemetry_v1 &out,
+    std::string &error);
+
+bool query_gpu_mechanics_piezo_telemetry(
+    Context &ctx,
+    fullmag_fem_mechanics_piezo_telemetry_v1 &out,
+    std::string &error);
+
+/// Evaluate inertial lab-frame direct Barnett LLG torque (v2.1 Pillar 1) on GPU:
+///   tau_Barnett = (1/(1+alpha^2)) * [alpha * m x (m x Omega) - alpha^2 * (m x Omega)]
+/// where Omega = 0.5 * curl(v_stage). No-op when Barnett is disabled or in quasistatics.
+bool evaluate_gpu_mechanics_barnett_direct_torque(
+    Context &ctx,
+    const FemGpuComponentField &m_field,
+    FemGpuComponentField &rhs_io,
+    double evaluation_time_s,
+    cudaStream_t stream,
     std::string &error);
 
 /// Evaluate GPU magnetoelastic field H_mel(m, u(evaluation_time_s)) and energy E_mel directly on GPU!
@@ -491,7 +784,10 @@ bool advance_gpu_mechanics_elastodynamics(
     double t_n_s,
     double dt_s,
     bool &out_used_frozen_pcg,
-    std::string &error);
+    std::string &error,
+    const FemGpuComponentField *dm_dt_next_opt = nullptr,
+    const FemGpuComponentField *m_prev_opt = nullptr,
+    const FemGpuComponentField *dm_dt_prev_opt = nullptr);
 
 /// Smooth cubic-Hermite stiffness filter phi_stiff(dt / dt_CFL) from spec 04 line 549.
 double gpu_mechanics_stiffness_filter(double dt_s, double dt_cfl_s) noexcept;
@@ -578,13 +874,39 @@ bool run_fem_gpu_mechanics_probe_json(
     std::string &error);
 #else
 inline bool gpu_mechanics_is_active(const Context &) noexcept { return false; }
+inline bool gpu_mechanics_has_barnett_direct_torque(const Context &) noexcept { return false; }
 inline uint64_t gpu_mechanics_required_operator_mask(const Context &) noexcept { return 0ull; }
 inline uint64_t gpu_mechanics_config_signature(const Context &) noexcept { return 0ull; }
 inline void destroy_gpu_mechanics_runtime(Context &) noexcept {}
 inline bool configure_gpu_mechanics_from_abi(
-    Context &, const fullmag_fem_mechanics_desc_v1 &, const fullmag_fem_mechanics_ext_v1 *, std::string &error) {
+    Context &, const fullmag_fem_mechanics_desc_v1 &, const fullmag_fem_mechanics_ext_v1 *,
+    std::string &error, const fullmag_fem_mechanics_v21_ext_v1 * = nullptr,
+    const fullmag_fem_mechanics_v22_ext_v1 * = nullptr,
+    const fullmag_fem_mechanics_piezo_ext_v1 * = nullptr) {
     error = "FEM GPU mechanics requires CUDA runtime build";
     return false;
+}
+inline bool query_gpu_mechanics_v21_telemetry(
+    const Context &, fullmag_fem_mechanics_v21_telemetry_v1 &out, std::string &) {
+    out = {};
+    out.abi_version = FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION;
+    out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_v21_telemetry_v1));
+    return true;
+}
+inline bool query_gpu_mechanics_v22_telemetry(
+    const Context &, fullmag_fem_mechanics_v22_telemetry_v1 &out, std::string &) {
+    out = {};
+    out.abi_version = FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION;
+    out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_v22_telemetry_v1));
+    out.min_deformation_jacobian = 1.0;
+    return true;
+}
+inline bool query_gpu_mechanics_piezo_telemetry(
+    Context &, fullmag_fem_mechanics_piezo_telemetry_v1 &out, std::string &) {
+    out = {};
+    out.abi_version = FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION;
+    out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_piezo_telemetry_v1));
+    return true;
 }
 inline bool restore_gpu_mechanics_snapshot(Context &, std::string &) { return true; }
 inline bool query_gpu_mechanics_energies(Context &, fullmag_fem_mechanics_energies_v1 &out, std::string &) {
@@ -816,6 +1138,17 @@ void launch_hermite_interpolate_u_kernel(
     double *d_u_out,
     cudaStream_t stream);
 
+void launch_hermite_interpolate_v_kernel(
+    int n_vdofs,
+    double s, // normalized [0, 1]
+    double dt_s,
+    const double *d_u0,
+    const double *d_v0,
+    const double *d_u1,
+    const double *d_v1,
+    double *d_v_out,
+    cudaStream_t stream);
+
 void launch_axpy_combine3_kernel(
     int n,
     double a,
@@ -827,6 +1160,60 @@ void launch_axpy_combine3_kernel(
     double *d_out,
     cudaStream_t stream);
 
+void launch_eval_barnett_omega_lat_kernel(
+    const MelQuadratureView &quadrature,
+    const double *d_v_mech,
+    double *d_parent_omega_soa,
+    double *d_parent_weight,
+    cudaStream_t stream);
+
+void launch_add_barnett_direct_torque_kernel(
+    int n_nodes,
+    const double *d_mx,
+    const double *d_my,
+    const double *d_mz,
+    const double *d_parent_omega_soa,
+    const double *d_alpha_node,
+    double uniform_alpha,
+    const uint8_t *d_active_mask,
+    const uint8_t *d_frozen_mask,
+    double *d_rhs_x,
+    double *d_rhs_y,
+    double *d_rhs_z,
+    cudaStream_t stream);
+
+void launch_accumulate_barnett_edh_rhs_kernel(
+    const MelQuadratureView &quadrature,
+    const double *d_mx,
+    const double *d_my,
+    const double *d_mz,
+    const double *d_dm_dt_x,
+    const double *d_dm_dt_y,
+    const double *d_dm_dt_z,
+    const double *d_v_opt,
+    bool full_drag_in_lhs_damping,
+    double *d_force_io,
+    cudaStream_t stream);
+
+void launch_compute_dm_dt_fd_perp_kernel(
+    int n_nodes,
+    double inv_dt_s,
+    const double *d_m_prev_x,
+    const double *d_m_prev_y,
+    const double *d_m_prev_z,
+    const double *d_m_next_x,
+    const double *d_m_next_y,
+    const double *d_m_next_z,
+    double *d_dm_dt_soa,
+    cudaStream_t stream);
+
+void launch_update_max_pressure_residual_kernel(
+    const double *d_num_norm,
+    const double *d_bu_norm,
+    const double *d_cp_norm,
+    double *d_max_rel_io,
+    cudaStream_t stream);
+
 void launch_reconstruct_mechanical_fields_kernel(
     const DeviceFieldReconData &recon,
     const MelQuadratureView &quadrature,
@@ -835,6 +1222,67 @@ void launch_reconstruct_mechanical_fields_kernel(
     const double *d_mz,
     const double *d_u,
     const double *d_v,
+    cudaStream_t stream,
+    const double *d_p_opt = nullptr,
+    const double *d_dm_dt_x_opt = nullptr,
+    const double *d_dm_dt_y_opt = nullptr,
+    const double *d_dm_dt_z_opt = nullptr,
+    bool allow_barnett_edh = false);
+
+void launch_eval_green_lagrange_residual_and_tangent_kernel(
+    const DeviceNonlinearTable &table,
+    const MelQuadratureView &quadrature,
+    const double *d_u,
+    const double *d_roller_Q9_opt,
+    bool assemble_tangent,
+    double *d_r_int_io,
+    double *d_diag_out4,
+    const int *d_elem_lower_idx,
+    double *d_lower_K_io,
+    const int *d_elem_full_idx,
+    double *d_full_K_io,
+    cudaStream_t stream);
+
+void launch_compute_dirichlet_increment_kernel(
+    int n_vdofs,
+    const uint8_t *d_dir_mask,
+    const double *d_u_dir,
+    double alpha,
+    const double *d_u_curr,
+    double *d_du_ess_out,
+    double *d_bc_err_max_out,
+    cudaStream_t stream);
+
+void launch_evaluate_piezo_dirichlet_kernel(
+    int n_phi_cond,
+    const uint8_t *d_phi_ess_mask,
+    const int *d_phi_ess_bc_owner,
+    const double *d_phi_ess_weight,
+    int n_elec_bcs,
+    const DevicePiezoElectricBcSpec *d_specs,
+    const double *d_tab_times,
+    const double *d_tab_values,
+    double t_s,
+    double *d_phi_dir_out,
+    cudaStream_t stream);
+
+void launch_combine_piezo_potential_kernel(
+    int n_phi_cond,
+    const uint8_t *d_phi_ess_mask,
+    double s_phi_scale,
+    const double *d_phi_tilde_free,
+    const double *d_phi_dir,
+    double *d_phi_out,
+    cudaStream_t stream);
+
+void launch_reconstruct_piezo_fields_kernel(
+    const DevicePiezoReconTable &table,
+    const double *d_u,
+    const double *d_phi_cond,
+    double *d_out_phi_e,
+    double *d_out_e_field3,
+    double *d_out_d_field3,
+    double *d_out_sigma6_accum,
     cudaStream_t stream);
 
 #endif // FULLMAG_HAS_CUDA_RUNTIME

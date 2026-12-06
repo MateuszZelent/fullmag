@@ -6,6 +6,8 @@
  */
 
 #include "cpu/mfem/mechanics/elastic_operators.hpp"
+#include "core/fem_finite_strain.hpp"
+#include "cpu/mfem/mechanics/piezo_operators.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -73,6 +75,78 @@ void build_rotation_b_theta(
         b_theta(1, c0 + 2) = -0.5 * gx;
         b_theta(2, c0 + 0) = -0.5 * gy;
         b_theta(2, c0 + 1) = +0.5 * gx;
+    }
+}
+
+// Build 3 x (3*nd) Nanson surface-tilt matrix B_s such that s = -P_perp(G^T n0) = B_s * u_e:
+//   (B_s)_{k, 3*a + c} = -(P_perp * grad(N_a))_k * n0_c.
+void build_shape_tilt_b_s(
+    const mfem::DenseMatrix &dshape_phys,
+    const Vec3 &n0,
+    mfem::DenseMatrix &b_s)
+{
+    const int nd = dshape_phys.Height();
+    b_s.SetSize(3, 3 * nd);
+    b_s = 0.0;
+    for (int a = 0; a < nd; ++a) {
+        const double gx = dshape_phys(a, 0);
+        const double gy = dshape_phys(a, 1);
+        const double gz = dshape_phys(a, 2);
+        const double g_dot_n0 = gx * n0[0] + gy * n0[1] + gz * n0[2];
+        const double px = -(gx - g_dot_n0 * n0[0]);
+        const double py = -(gy - g_dot_n0 * n0[1]);
+        const double pz = -(gz - g_dot_n0 * n0[2]);
+        const int c0 = 3 * a;
+        for (int c = 0; c < 3; ++c) {
+            const double nc = n0[static_cast<size_t>(c)];
+            b_s(0, c0 + c) = px * nc;
+            b_s(1, c0 + c) = py * nc;
+            b_s(2, c0 + c) = pz * nc;
+        }
+    }
+}
+
+// Compute 3x3 displacement gradient G[i][j] = du_i / dx_j at a quadrature point.
+Mat3 compute_disp_gradient_3x3(
+    const mfem::DenseMatrix &dshape_phys,
+    const std::vector<double> &u_loc)
+{
+    Mat3 g{};
+    const int nd = dshape_phys.Height();
+    for (int a = 0; a < nd; ++a) {
+        const double ux = u_loc[static_cast<size_t>(3 * a + 0)];
+        const double uy = u_loc[static_cast<size_t>(3 * a + 1)];
+        const double uz = u_loc[static_cast<size_t>(3 * a + 2)];
+        const double gx = dshape_phys(a, 0);
+        const double gy = dshape_phys(a, 1);
+        const double gz = dshape_phys(a, 2);
+        g[0][0] += ux * gx; g[0][1] += ux * gy; g[0][2] += ux * gz;
+        g[1][0] += uy * gx; g[1][1] += uy * gy; g[1][2] += uy * gz;
+        g[2][0] += uz * gx; g[2][1] += uz * gy; g[2][2] += uz * gz;
+    }
+    return g;
+}
+
+void scatter_rectangular_matrix(
+    const mfem::Array<int> &row_dofs,
+    const mfem::Array<int> &col_dofs,
+    const mfem::DenseMatrix &mat_loc,
+    mfem::SparseMatrix &target)
+{
+    const int nr = row_dofs.Size();
+    const int nc = col_dofs.Size();
+    for (int i = 0; i < nr; ++i) {
+        const int gi = (row_dofs[i] >= 0) ? row_dofs[i] : (-1 - row_dofs[i]);
+        const double si = (row_dofs[i] >= 0) ? 1.0 : -1.0;
+        for (int j = 0; j < nc; ++j) {
+            const double val = mat_loc(i, j);
+            if (val == 0.0) {
+                continue;
+            }
+            const int gj = (col_dofs[j] >= 0) ? col_dofs[j] : (-1 - col_dofs[j]);
+            const double sj = (col_dofs[j] >= 0) ? 1.0 : -1.0;
+            target.Add(gi, gj, si * sj * val);
+        }
     }
 }
 
@@ -464,6 +538,9 @@ bool FemElasticOperators::compute_prism6_mitc6_eas1_element_stiffness(
 }
 
 bool FemElasticOperators::element_uses_mitc6_eas1(mfem::Geometry::Type geom) const noexcept {
+    if (use_taylor_hood_p2_p1_ || has_any_green_lagrange_) {
+        return false;
+    }
     return use_mitc6_ans_eas_ && mesh_space_ != nullptr && mesh_space_->fe_order == 1 &&
            geom == mfem::Geometry::PRISM;
 }
@@ -472,6 +549,9 @@ bool FemElasticOperators::element_uses_b_bar(
     mfem::Geometry::Type geom,
     const ElasticRegionMaterial &mat) const noexcept
 {
+    if (use_taylor_hood_p2_p1_ || mat.is_green_lagrange()) {
+        return false;
+    }
     if (mat.nu_eff > 0.45 && mat.nu_eff < 0.499) {
         if (geom == mfem::Geometry::TETRAHEDRON && mesh_space_ != nullptr && mesh_space_->fe_order == 2) {
             return true;
@@ -577,25 +657,57 @@ bool FemElasticOperators::rotation_active(const ElasticRegionMaterial &mat) cons
         mat.has_cubic_anisotropy() || has_spatial_anisotropy_fields());
 }
 
+bool FemElasticOperators::shape_rotation_active(const ElasticRegionMaterial &mat) const noexcept {
+    return mat.is_ferromagnet && mat.include_shape_rotation &&
+           (mat.ms_a_m > 0.0 ||
+            (spatial_mag_.ms_node != nullptr && spatial_mag_.ms_node_len > 0u) ||
+            (spatial_mag_.ms_elem != nullptr && spatial_mag_.ms_elem_len > 0u));
+}
+
+bool FemElasticOperators::barnett_active(const ElasticRegionMaterial &mat) const noexcept {
+    return mat.is_ferromagnet && mat.include_barnett_gyromagnetic &&
+           mat.gamma0_m_a_s > 0.0 &&
+           (mat.ms_a_m > 0.0 ||
+            (spatial_mag_.ms_node != nullptr && spatial_mag_.ms_node_len > 0u) ||
+            (spatial_mag_.ms_elem != nullptr && spatial_mag_.ms_elem_len > 0u)) &&
+           (mat.alpha_llg > 0.0 ||
+            (spatial_mag_.alpha_node != nullptr && spatial_mag_.alpha_node_len > 0u));
+}
+
 int FemElasticOperators::coupling_quadrature_order(const mfem::FiniteElement &fe,
     const ElasticRegionMaterial &mat) const {
+    if (mat.is_green_lagrange() && !mat.is_ferromagnet) {
+        return (fe.GetGeomType() == mfem::Geometry::TETRAHEDRON && fe.GetOrder() == 1)
+            ? 1
+            : (2 * fe.GetOrder() + 2);
+    }
+    const int gl_min_order = mat.is_green_lagrange()
+        ? ((fe.GetGeomType() == mfem::Geometry::TETRAHEDRON && fe.GetOrder() == 1)
+               ? 1
+               : (2 * fe.GetOrder() + 2))
+        : 0;
     if (mat.include_lattice_rotation) {
         const bool eighth_order = mat.kc3_j_m3 != 0.0 || spatial_mag_.kc3_node_len > 0;
         const bool sixth_order = mat.kc2_j_m3 != 0.0 || spatial_mag_.kc2_node_len > 0;
         if (eighth_order || sixth_order) {
-            return (eighth_order ? 8 : 6) + 2 * fe.GetOrder() + int(has_spatial_anisotropy_fields());
+            return std::max(gl_min_order, (eighth_order ? 8 : 6) + 2 * fe.GetOrder() + int(has_spatial_anisotropy_fields()));
         }
     }
     const bool fourth_order = mat.include_lattice_rotation && (mat.ku2_j_m3 != 0.0 ||
         mat.kc1_j_m3 != 0.0 || (spatial_mag_.ku2_node && spatial_mag_.ku2_node_len > 0) ||
         (spatial_mag_.kc1_node && spatial_mag_.kc1_node_len > 0));
     const int form_order = magnetoelastic_quadrature_order(fe.GetGeomType(), 1, fe.GetOrder(), fourth_order);
-    if (fe.GetGeomType() != mfem::Geometry::TETRAHEDRON) return form_order;
+    const bool has_ms_node = (spatial_mag_.ms_node != nullptr && spatial_mag_.ms_node_len > 0u);
+    const int shape_ms_extra = (shape_rotation_active(mat) && has_ms_node) ? 2 : 0;
+    if (fe.GetGeomType() != mfem::Geometry::TETRAHEDRON) {
+        return std::max(gl_min_order, form_order + ((rotation_active(mat) || shape_rotation_active(mat)) ? fe.GetOrder() : 0) +
+               shape_ms_extra);
+    }
     // The affine tetrahedral weak form uses one displacement gradient. Nodal
     // density and stress carry an additional linear vertex test function.
-    // The quadratic rotation energy also contains a second displacement gradient.
-    return form_order + 1 + (rotation_active(mat)
-        ? fe.GetOrder() - 1 + static_cast<int>(has_spatial_anisotropy_fields()) : 0);
+    // Quadratic Melcher and Nanson shape-rotation energies also contain a second displacement gradient.
+    return std::max(gl_min_order, form_order + 1 + ((rotation_active(mat) || shape_rotation_active(mat))
+        ? fe.GetOrder() - 1 + static_cast<int>(has_spatial_anisotropy_fields()) : 0) + shape_ms_extra);
 }
 
 void FemElasticOperators::rebuild_lumped_magnetic_weights() {
@@ -645,14 +757,21 @@ double FemElasticOperators::inverse_magnetic_weight(uint32_t v, const std::vecto
 void FemElasticOperators::set_spatial_magnetic_fields(const SpatialMagneticFieldViews &views) {
     spatial_mag_ = views;
     rebuild_lumped_magnetic_weights();
-    if (!has_any_rotation_ && has_spatial_anisotropy_fields()) {
-        for (const auto &kv : materials_by_marker_) {
-            if (kv.second.is_ferromagnet && kv.second.include_lattice_rotation) {
-                has_any_rotation_ = true;
-                break;
-            }
+    has_any_melcher_rotation_ = false;
+    has_any_shape_rotation_ = false;
+    has_any_barnett_ = false;
+    for (const auto &kv : materials_by_marker_) {
+        if (kv.second.is_ferromagnet && rotation_active(kv.second)) {
+            has_any_melcher_rotation_ = true;
+        }
+        if (shape_rotation_active(kv.second)) {
+            has_any_shape_rotation_ = true;
+        }
+        if (barnett_active(kv.second)) {
+            has_any_barnett_ = true;
         }
     }
+    has_any_rotation_ = has_any_melcher_rotation_ || has_any_shape_rotation_;
 }
 
 ElasticRegionMaterial FemElasticOperators::resolve_local_material_at_qp(
@@ -695,6 +814,7 @@ ElasticRegionMaterial FemElasticOperators::resolve_local_material_at_qp(
     local.kc1_j_m3 = interpolate(spatial_mag_.kc1_node, spatial_mag_.kc1_node_len, local.kc1_j_m3);
     local.kc2_j_m3 = interpolate(spatial_mag_.kc2_node, spatial_mag_.kc2_node_len, local.kc2_j_m3);
     local.kc3_j_m3 = interpolate(spatial_mag_.kc3_node, spatial_mag_.kc3_node_len, local.kc3_j_m3);
+    local.alpha_llg = interpolate(spatial_mag_.alpha_node, spatial_mag_.alpha_node_len, local.alpha_llg);
     if (spatial_mag_.ea_x_node != nullptr && spatial_mag_.ea_y_node != nullptr &&
         spatial_mag_.ea_z_node != nullptr && spatial_mag_.ea_node_len == n_parent) {
         Vec3 ea{0.0, 0.0, 0.0};
@@ -881,27 +1001,73 @@ bool FemElasticOperators::initialize(
     const MechanicalConstraintSet &constraints,
     bool use_mitc6_ans_eas,
     bool use_b_bar_sri,
-    std::string &error)
+    std::string &error,
+    bool use_taylor_hood_p2_p1)
 {
     error.clear();
     if (!mesh_space.submesh) {
         error = "FemElasticOperators::initialize requires a built MechanicalSubMeshSpace";
         return false;
     }
+    if (use_taylor_hood_p2_p1 && mesh_space.fe_order != 2) {
+        error =
+            "taylor_hood_requires_quadratic_displacement_order_2: mixed Taylor-Hood [H1(P2)]^3 x "
+            "H1(P1^cont) requires displacement fe_order == 2";
+        return false;
+    }
     mesh_space_ = &mesh_space;
     constraints_ = constraints;
-    use_mitc6_ans_eas_ = use_mitc6_ans_eas;
-    use_b_bar_sri_ = use_b_bar_sri;
+    use_taylor_hood_p2_p1_ = use_taylor_hood_p2_p1;
+    use_mitc6_ans_eas_ = use_taylor_hood_p2_p1 ? false : use_mitc6_ans_eas;
+    use_b_bar_sri_ = use_taylor_hood_p2_p1 ? false : use_b_bar_sri;
     materials_by_marker_.clear();
     has_any_rotation_ = false;
+    has_any_melcher_rotation_ = false;
+    has_any_shape_rotation_ = false;
+    has_any_barnett_ = false;
+    has_any_green_lagrange_ = false;
 
     for (const auto &mat : materials) {
-        materials_by_marker_[mat.element_marker] = mat;
-        if (mat.is_ferromagnet && mat.include_lattice_rotation &&
-            (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 || mat.has_cubic_anisotropy())) {
-            has_any_rotation_ = true;
+        ElasticRegionMaterial copy = mat;
+        if (copy.is_green_lagrange()) {
+            has_any_green_lagrange_ = true;
+            if (copy.constitutive_model == FULLMAG_FEM_CONSTITUTIVE_NEO_HOOKEAN) {
+                double lam_iso = 0.0, mu_iso = 0.0;
+                if (!check_isotropic_voigt_stiffness(copy.c_lab, lam_iso, mu_iso)) {
+                    error = "neo_hookean_requires_isotropic_stiffness: compressible Neo-Hookean "
+                            "constitutive model requires isotropic stiffness matrix";
+                    return false;
+                }
+                copy.lambda_eff_pa = lam_iso;
+                copy.mu_eff_pa = mu_iso;
+            }
+        }
+        if (!copy.has_volumetric_split) {
+            copy.has_volumetric_split = compute_volumetric_deviatoric_split(
+                copy.c_lab, copy.mu_eff_pa, copy.lambda_split_pa, copy.c_red_lab);
+        }
+        materials_by_marker_[copy.element_marker] = copy;
+        if (copy.is_ferromagnet && copy.include_lattice_rotation &&
+            (copy.ku1_j_m3 != 0.0 || copy.ku2_j_m3 != 0.0 || copy.has_cubic_anisotropy())) {
+            has_any_melcher_rotation_ = true;
+        }
+        if (shape_rotation_active(copy)) {
+            has_any_shape_rotation_ = true;
+        }
+        if (barnett_active(copy)) {
+            has_any_barnett_ = true;
         }
     }
+    if (has_any_green_lagrange_ && use_taylor_hood_p2_p1_) {
+        error = "green_lagrange_incompressible_mixed_up_unsupported: Green-Lagrange finite-strain "
+                "kinematics cannot be combined with mixed u-p Taylor-Hood";
+        return false;
+    }
+    if (has_any_green_lagrange_) {
+        use_mitc6_ans_eas_ = false;
+        use_b_bar_sri_ = false;
+    }
+    has_any_rotation_ = has_any_melcher_rotation_ || has_any_shape_rotation_;
 
     // Validate Poisson ratio locking guards for every mechanical element BEFORE assembly.
     for (int e = 0; e < mesh_space_->submesh->GetNE(); ++e) {
@@ -910,18 +1076,23 @@ bool FemElasticOperators::initialize(
             error = "FemElasticOperators: submesh element has no matching ElasticRegionMaterial";
             return false;
         }
+        if (use_taylor_hood_p2_p1_ &&
+            (!mat->has_volumetric_split || !(mat->lambda_split_pa > 0.0) || !std::isfinite(mat->lambda_split_pa))) {
+            error = "FemElasticOperators: Taylor-Hood requires valid positive volumetric-deviatoric split";
+            return false;
+        }
         const mfem::Geometry::Type geom = mesh_space_->submesh->GetElementGeometry(e);
         if (geom == mfem::Geometry::TETRAHEDRON) {
-            if (mat->nu_eff >= 0.499 - 1e-12) {
+            if (!use_taylor_hood_p2_p1_ && mat->nu_eff >= 0.499 - 1e-12) {
                 error =
                     "incompressible_taylor_hood_deferred_to_v2_1: tetrahedral element with nu_eff >= 0.499 "
-                    "is rejected (mixed u-p Taylor-Hood deferred to v2.1)";
+                    "requires mixed u-p Taylor-Hood (use_taylor_hood_p2_p1=true)";
                 return false;
             }
             if (mesh_space_->fe_order == 1 && mat->nu_eff >= 0.48 - 1e-12) {
                 error =
                     "tet4_volumetric_locking_blocked_for_nu_ge_0_48: linear Tet4 with nu_eff >= 0.48 "
-                    "is blocked due to volumetric locking; use Tet10 (order=2) with B-bar or Prism6/Hex8";
+                    "is blocked due to volumetric locking; use Tet10 (order=2) with B-bar or Taylor-Hood";
                 return false;
             }
         }
@@ -932,6 +1103,16 @@ bool FemElasticOperators::initialize(
     u_fespace_ = std::make_unique<mfem::FiniteElementSpace>(
         mesh_space_->submesh.get(), fec_.get(), 3, mfem::Ordering::byVDIM);
     m_linear_fec_ = std::make_unique<mfem::H1_FECollection>(1, 3);
+    if (use_taylor_hood_p2_p1_) {
+        p_fespace_ = std::make_unique<mfem::FiniteElementSpace>(
+            mesh_space_->submesh.get(), m_linear_fec_.get(), 1);
+    } else {
+        p_fespace_.reset();
+    }
+    b_pu_mat_.reset();
+    c_pp_mat_.reset();
+    k_if_mat_.reset();
+    split_interface_dof_count_ = mesh_space_->count_split_interface_vdofs(*u_fespace_);
     rebuild_lumped_magnetic_weights();
     return true;
 }
@@ -952,14 +1133,39 @@ bool FemElasticOperators::assemble_base_matrices(std::string &error) {
     lumped_damping_.SetSize(n_vdofs);
     lumped_damping_ = 0.0;
 
+    if (use_taylor_hood_p2_p1_) {
+        if (!p_fespace_) {
+            error = "FemElasticOperators: Taylor-Hood p_fespace_ not initialized";
+            return false;
+        }
+        const int n_p = p_fespace_->GetNDofs();
+        b_pu_mat_ = std::make_unique<mfem::SparseMatrix>(n_p, n_vdofs);
+        c_pp_mat_ = std::make_unique<mfem::SparseMatrix>(n_p, n_p);
+    } else {
+        b_pu_mat_.reset();
+        c_pp_mat_.reset();
+    }
+
     mfem::Mesh &sub = *mesh_space_->submesh;
     mfem::Array<int> vdofs;
+    mfem::Array<int> p_dofs;
+    mfem::Array<int> elem_verts;
     mfem::Vector shape;
+    mfem::Vector p_shape;
+    mfem::Vector m_shape_b;
+    mfem::DenseMatrix dshape_ref;
+    mfem::DenseMatrix dshape_phys;
+    mfem::DenseMatrix b_theta;
     mfem::DenseMatrix ke;
     mfem::DenseMatrix de_kv;
     mfem::DenseMatrix me;
     mfem::DenseMatrix de_mass;
+    mfem::DenseMatrix be_pu;
+    mfem::DenseMatrix ce_pp;
+    mfem::DenseMatrix de_barnett;
     mfem::Vector x_phys(3);
+    double total_mech_vol = 0.0;
+    double weighted_mu_sum = 0.0;
 
     for (int e = 0; e < sub.GetNE(); ++e) {
         const ElasticRegionMaterial *mat = material_for_element(e);
@@ -1057,18 +1263,61 @@ bool FemElasticOperators::assemble_base_matrices(std::string &error) {
             }
         }
 
-        // 2. Stiffness K_e (MITC6/ANS + EAS-1 on Prism6, B-bar on Tet10/Hex8, or standard).
+        // 2. Stiffness K_e (Taylor-Hood C_red, MITC6/ANS + EAS-1 on Prism6, B-bar on Tet10/Hex8, or standard).
         const bool do_mitc6 = element_uses_mitc6_eas1(geom);
         const bool do_bbar = !do_mitc6 && element_uses_b_bar(geom, *mat);
+        const Mat6 &c_for_stiff = use_taylor_hood_p2_p1_ ? mat->c_red_lab : mat->c_lab;
         if (do_mitc6) {
-            if (!compute_prism6_mitc6_eas1_element_stiffness(tr, fe, mat->c_lab, ke)) {
+            if (!compute_prism6_mitc6_eas1_element_stiffness(tr, fe, c_for_stiff, ke)) {
                 error = "FemElasticOperators: Prism6 MITC6/ANS + EAS-1 stiffness assembly failed";
                 return false;
             }
         } else {
-            assemble_element_stiffness_standard_or_bbar(tr, fe, mat->c_lab, do_bbar, ke);
+            assemble_element_stiffness_standard_or_bbar(tr, fe, c_for_stiff, do_bbar, ke);
         }
         scatter_element_matrix(vdofs, ke, *stiff_mat_);
+
+        // 2b. Taylor-Hood mixed blocks B (N_p x N_u) and C_pp (N_p x N_p).
+        if (use_taylor_hood_p2_p1_) {
+            const mfem::FiniteElement &fe_p = *p_fespace_->GetFE(e);
+            p_fespace_->GetElementDofs(e, p_dofs);
+            const int np = fe_p.GetDof();
+            p_shape.SetSize(np);
+            dshape_ref.SetSize(nd, 3);
+            dshape_phys.SetSize(nd, 3);
+            be_pu.SetSize(np, n_el_dofs);
+            be_pu = 0.0;
+            ce_pp.SetSize(np, np);
+            ce_pp = 0.0;
+            const double inv_lambda_split = 1.0 / mat->lambda_split_pa;
+            const mfem::IntegrationRule &ir_th = mfem::IntRules.Get(geom, 2 * fe.GetOrder());
+            double elem_vol = 0.0;
+            for (int q = 0; q < ir_th.GetNPoints(); ++q) {
+                const mfem::IntegrationPoint &ip = ir_th.IntPoint(q);
+                tr.SetIntPoint(&ip);
+                fe_p.CalcShape(ip, p_shape);
+                fe.CalcDShape(ip, dshape_ref);
+                mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
+                const double w_vol = ip.weight * tr.Weight();
+                elem_vol += w_vol;
+                for (int a = 0; a < np; ++a) {
+                    const double w_qa = w_vol * p_shape(a);
+                    for (int b = 0; b < nd; ++b) {
+                        be_pu(a, 3 * b + 0) -= w_qa * dshape_phys(b, 0);
+                        be_pu(a, 3 * b + 1) -= w_qa * dshape_phys(b, 1);
+                        be_pu(a, 3 * b + 2) -= w_qa * dshape_phys(b, 2);
+                    }
+                    const double w_c_qa = w_qa * inv_lambda_split;
+                    for (int b = 0; b < np; ++b) {
+                        ce_pp(a, b) += w_c_qa * p_shape(b);
+                    }
+                }
+            }
+            total_mech_vol += elem_vol;
+            weighted_mu_sum += elem_vol * mat->mu_eff_pa;
+            scatter_rectangular_matrix(p_dofs, vdofs, be_pu, *b_pu_mat_);
+            scatter_rectangular_matrix(p_dofs, p_dofs, ce_pp, *c_pp_mat_);
+        }
 
         // 3. Rayleigh stiffness damping beta_R * K_e.
         if (mat->rayleigh_beta_s > 0.0) {
@@ -1088,6 +1337,57 @@ bool FemElasticOperators::assemble_base_matrices(std::string &error) {
                 assemble_element_stiffness_standard_or_bbar(tr, fe, mat->eta_lab, do_bbar, de_kv);
             }
             scatter_element_matrix(vdofs, de_kv, *damp_mat_);
+        }
+
+        // 4b. v2.1 Barnett / Einstein-de Haas time-independent SPD/PSD rotational damping upper bound:
+        //   D_barnett_full = int (alpha * mu0 * Ms / gamma0) * B_theta^T * B_theta dV.
+        // Putting D_barnett_full on LHS ensures unconditional stability and exact Central Difference CFL,
+        // while the rank-1 parallel correction +(Omega . m) m . theta(w) enters the mechanical RHS.
+        if (barnett_active(*mat)) {
+            const mfem::FiniteElement *fe_m = m_linear_fec_->FiniteElementForGeometry(geom);
+            sub.GetElementVertices(e, elem_verts);
+            const int nv = elem_verts.Size();
+            m_shape_b.SetSize(nv);
+            dshape_ref.SetSize(nd, 3);
+            dshape_phys.SetSize(nd, 3);
+            de_barnett.SetSize(n_el_dofs, n_el_dofs);
+            de_barnett = 0.0;
+            const int q_order = coupling_quadrature_order(fe, *mat);
+            const mfem::IntegrationRule &ir_b = mfem::IntRules.Get(geom, q_order);
+            bool any_barnett_qp = false;
+            for (int q = 0; q < ir_b.GetNPoints(); ++q) {
+                const mfem::IntegrationPoint &ip = ir_b.IntPoint(q);
+                tr.SetIntPoint(&ip);
+                fe_m->CalcShape(ip, m_shape_b);
+                const ElasticRegionMaterial local_mat =
+                    resolve_local_material_at_qp(e, elem_verts, m_shape_b, *mat);
+                if (!(local_mat.alpha_llg > 0.0) || !(local_mat.ms_a_m > 0.0) ||
+                    !(local_mat.gamma0_m_a_s > 0.0)) {
+                    continue;
+                }
+                const double coeff =
+                    (local_mat.alpha_llg * kMu0 * local_mat.ms_a_m) / local_mat.gamma0_m_a_s;
+                fe.CalcDShape(ip, dshape_ref);
+                mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
+                build_rotation_b_theta(dshape_phys, b_theta);
+                const double w_c = ip.weight * tr.Weight() * coeff;
+                for (int j = 0; j < n_el_dofs; ++j) {
+                    const double b0j = w_c * b_theta(0, j);
+                    const double b1j = w_c * b_theta(1, j);
+                    const double b2j = w_c * b_theta(2, j);
+                    for (int i = 0; i <= j; ++i) {
+                        const double val = b_theta(0, i) * b0j + b_theta(1, i) * b1j + b_theta(2, i) * b2j;
+                        de_barnett(i, j) += val;
+                        if (i != j) {
+                            de_barnett(j, i) += val;
+                        }
+                    }
+                }
+                any_barnett_qp = true;
+            }
+            if (any_barnett_qp) {
+                scatter_element_matrix(vdofs, de_barnett, *damp_mat_);
+            }
         }
     }
 
@@ -1153,9 +1453,139 @@ bool FemElasticOperators::assemble_base_matrices(std::string &error) {
         }
     }
 
+    // 6. Schoenberg linear-slip cohesive interface bilinear forms on split interior facets Gamma_if:
+    //    int_{Gamma_if} [[v]] . K_if [[u]] dS  -> stiff_mat_ and dedicated k_if_mat_
+    //    int_{Gamma_if} [[v]] . D_if [[u_dot]] dS -> damp_mat_
+    //    with jump [[u]] = u_B - u_A evaluated at exact coincident physical quadrature points (P1 & P2!).
+    k_if_mat_.reset();
+    if (!mesh_space_->schoenberg_split_facets.empty()) {
+        k_if_mat_ = std::make_unique<mfem::SparseMatrix>(n_vdofs, n_vdofs);
+        mfem::Array<int> bvdofs_a, bvdofs_b, bvdofs_ab;
+        mfem::Vector shape_a, shape_b, xa(3), xb(3);
+        mfem::DenseMatrix ke_if, de_if;
+
+        for (const auto &sf : mesh_space_->schoenberg_split_facets) {
+            if (sf.interface_index >= mesh_space_->schoenberg_interfaces.size()) {
+                error = "FemElasticOperators: Schoenberg split facet references invalid interface_index";
+                return false;
+            }
+            const auto &spec = mesh_space_->schoenberg_interfaces[sf.interface_index];
+            const mfem::FiniteElement &bfe_a = *u_fespace_->GetBE(sf.bdr_elem_a);
+            const mfem::FiniteElement &bfe_b = *u_fespace_->GetBE(sf.bdr_elem_b);
+            get_bdr_element_interleaved_vdofs(*u_fespace_, sf.bdr_elem_a, bvdofs_a);
+            get_bdr_element_interleaved_vdofs(*u_fespace_, sf.bdr_elem_b, bvdofs_b);
+
+            const int nda = bfe_a.GetDof();
+            const int ndb = bfe_b.GetDof();
+            const int na3 = 3 * nda;
+            const int nb3 = 3 * ndb;
+            bvdofs_ab.SetSize(na3 + nb3);
+            for (int i = 0; i < na3; ++i) bvdofs_ab[i] = bvdofs_a[i];
+            for (int i = 0; i < nb3; ++i) bvdofs_ab[na3 + i] = bvdofs_b[i];
+
+            shape_a.SetSize(nda);
+            shape_b.SetSize(ndb);
+            ke_if.SetSize(na3 + nb3, na3 + nb3);
+            ke_if = 0.0;
+            if (spec.has_damping) {
+                de_if.SetSize(na3 + nb3, na3 + nb3);
+                de_if = 0.0;
+            }
+
+            const int q_ord = 2 * std::max(bfe_a.GetOrder(), bfe_b.GetOrder());
+            const mfem::IntegrationRule &bir = mfem::IntRules.Get(bfe_a.GetGeomType(), q_ord);
+            const double geom_tol = std::max(1e-9 * std::sqrt(std::max(sf.area_m2, 1e-30)), 1e-15);
+
+            for (int q = 0; q < bir.GetNPoints(); ++q) {
+                const mfem::IntegrationPoint &ip_a = bir.IntPoint(q);
+                mfem::IntegrationPoint ip_b;
+                if (!MechanicalSubMeshSpace::map_schoenberg_facet_ip(sf, ip_a, ip_b)) {
+                    error = "FemElasticOperators: failed mapping Schoenberg interface quadrature point";
+                    return false;
+                }
+                // Fetch bdr transforms sequentially: MFEM reuses a single internal BdrTransformation buffer!
+                mfem::ElementTransformation &btr_a = *sub.GetBdrElementTransformation(sf.bdr_elem_a);
+                btr_a.SetIntPoint(&ip_a);
+                btr_a.Transform(ip_a, xa);
+                const double ws = ip_a.weight * btr_a.Weight();
+                mfem::ElementTransformation &btr_b = *sub.GetBdrElementTransformation(sf.bdr_elem_b);
+                btr_b.SetIntPoint(&ip_b);
+                btr_b.Transform(ip_b, xb);
+                const double dx = xa(0) - xb(0);
+                const double dy = xa(1) - xb(1);
+                const double dz = xa(2) - xb(2);
+                if (std::sqrt(dx * dx + dy * dy + dz * dz) > geom_tol) {
+                    error = "FemElasticOperators: Schoenberg split facet quadrature point physical mismatch";
+                    return false;
+                }
+                bfe_a.CalcShape(ip_a, shape_a);
+                bfe_b.CalcShape(ip_b, shape_b);
+
+                auto add_bilinear = [&](const Mat3 &M3, mfem::DenseMatrix &out_mat) {
+                    // Jump [[u]] = u_B - u_A => [ -N_A, +N_B ]^T M3 [ -N_A, +N_B ]
+                    for (int i = 0; i < nda; ++i) {
+                        const double si = shape_a(i);
+                        for (int j = 0; j < nda; ++j) {
+                            const double wij = ws * si * shape_a(j);
+                            for (int ci = 0; ci < 3; ++ci) {
+                                for (int cj = 0; cj < 3; ++cj) {
+                                    out_mat(3 * i + ci, 3 * j + cj) += wij * M3[ci][cj];
+                                }
+                            }
+                        }
+                        for (int j = 0; j < ndb; ++j) {
+                            const double wij = -ws * si * shape_b(j);
+                            for (int ci = 0; ci < 3; ++ci) {
+                                for (int cj = 0; cj < 3; ++cj) {
+                                    const double v = wij * M3[ci][cj];
+                                    out_mat(3 * i + ci, na3 + 3 * j + cj) += v;
+                                    out_mat(na3 + 3 * j + cj, 3 * i + ci) += v;
+                                }
+                            }
+                        }
+                    }
+                    for (int i = 0; i < ndb; ++i) {
+                        const double si = shape_b(i);
+                        for (int j = 0; j < ndb; ++j) {
+                            const double wij = ws * si * shape_b(j);
+                            for (int ci = 0; ci < 3; ++ci) {
+                                for (int cj = 0; cj < 3; ++cj) {
+                                    out_mat(na3 + 3 * i + ci, na3 + 3 * j + cj) += wij * M3[ci][cj];
+                                }
+                            }
+                        }
+                    }
+                };
+
+                add_bilinear(spec.k_lab_pa_per_m, ke_if);
+                if (spec.has_damping) {
+                    add_bilinear(spec.d_lab_pa_s_per_m, de_if);
+                }
+            }
+
+            scatter_element_matrix(bvdofs_ab, ke_if, *stiff_mat_);
+            scatter_element_matrix(bvdofs_ab, ke_if, *k_if_mat_);
+            if (spec.has_damping) {
+                scatter_element_matrix(bvdofs_ab, de_if, *damp_mat_);
+            }
+        }
+        k_if_mat_->Finalize();
+    }
+
     mass_mat_->Finalize();
     stiff_mat_->Finalize();
     damp_mat_->Finalize();
+    if (use_taylor_hood_p2_p1_) {
+        b_pu_mat_->Finalize();
+        c_pp_mat_->Finalize();
+        const int ne = std::max(1, sub.GetNE());
+        mu_ref_pa_ = (total_mech_vol > 0.0) ? (weighted_mu_sum / total_mech_vol) : 1.0;
+        h_ref_m_ = (total_mech_vol > 0.0) ? std::cbrt(total_mech_vol / static_cast<double>(ne)) : 1.0;
+        alpha_p_static_ = (h_ref_m_ > 0.0) ? (mu_ref_pa_ / h_ref_m_) : 1.0;
+        if (!std::isfinite(alpha_p_static_) || !(alpha_p_static_ > 0.0)) {
+            alpha_p_static_ = 1.0;
+        }
+    }
 
     // Verify lumped mass positivity on every mechanical DOF.
     for (int i = 0; i < n_vdofs; ++i) {
@@ -1176,10 +1606,13 @@ bool FemElasticOperators::central_difference_limit(
         mfem::Mesh &sub = *mesh_space_->submesh;
         mfem::Array<int> vdofs, vertices;
         mfem::Vector shape;
-        mfem::DenseMatrix dref, dphys, rotation;
+        mfem::DenseMatrix dref, dphys, rotation, shape_b;
         for (int e = 0; e < sub.GetNE(); ++e) {
             const auto *mat = material_for_element(e);
-            if (!mat || !mat->is_ferromagnet || !mat->include_lattice_rotation) continue;
+            if (!mat || !mat->is_ferromagnet) continue;
+            const bool has_melcher = rotation_active(*mat);
+            const bool has_shape = shape_rotation_active(*mat);
+            if (!has_melcher && !has_shape) continue;
             const auto &fe = *u_fespace_->GetFE(e);
             const auto geom = fe.GetGeomType();
             const auto *mag_fe = m_linear_fec_->FiniteElementForGeometry(geom);
@@ -1201,24 +1634,42 @@ bool FemElasticOperators::central_difference_limit(
                 for (int i = 0; i < shape.Size(); ++i) norm_bound += std::abs(shape(i));
                 const double r2 = norm_bound * norm_bound;
                 const double r4 = r2 * r2;
-                // On an axial rotation, a degree-p monomial contributes at most p² |a| r^p.
-                // The cubic K3 basis sigma² contains nine monomials before grouping.
-                const double curvature = 4.0 * std::abs(local.ku1_j_m3) * r2 +
-                    (16.0 * std::abs(local.ku2_j_m3) + 12.0 * std::abs(local.kc1_j_m3)) * r4 +
-                    36.0 * std::abs(local.kc2_j_m3) * r4 * r2 + 576.0 * std::abs(local.kc3_j_m3) * r4 * r4;
-                if (curvature == 0.0) continue;
                 fe.CalcDShape(ip, dref);
                 mfem::Mult(dref, tr.InverseJacobian(), dphys);
-                build_rotation_b_theta(dphys, rotation);
-                double norm_sum = 0.0;
-                for (int i = 0; i < vdofs.Size(); ++i) {
-                    column_norms[i] = std::hypot(rotation(0, i), rotation(1, i), rotation(2, i));
-                    norm_sum += column_norms[i];
+                const double w_abs = std::abs(ip.weight * tr.Weight());
+                if (has_melcher) {
+                    // On an axial rotation, a degree-p monomial contributes at most p² |a| r^p.
+                    // The cubic K3 basis sigma² contains nine monomials before grouping.
+                    const double curvature = 4.0 * std::abs(local.ku1_j_m3) * r2 +
+                        (16.0 * std::abs(local.ku2_j_m3) + 12.0 * std::abs(local.kc1_j_m3)) * r4 +
+                        36.0 * std::abs(local.kc2_j_m3) * r4 * r2 + 576.0 * std::abs(local.kc3_j_m3) * r4 * r4;
+                    if (curvature > 0.0) {
+                        build_rotation_b_theta(dphys, rotation);
+                        double norm_sum = 0.0;
+                        for (int i = 0; i < vdofs.Size(); ++i) {
+                            column_norms[i] = std::hypot(rotation(0, i), rotation(1, i), rotation(2, i));
+                            norm_sum += column_norms[i];
+                        }
+                        const double scale = w_abs * curvature * norm_sum;
+                        for (int i = 0; i < vdofs.Size(); ++i) {
+                            const int global = vdofs[i] >= 0 ? vdofs[i] : -1 - vdofs[i];
+                            rotation_rows[global] += scale * column_norms[i];
+                        }
+                    }
                 }
-                const double scale = std::abs(ip.weight * tr.Weight()) * curvature * norm_sum;
-                for (int i = 0; i < vdofs.Size(); ++i) {
-                    const int global = vdofs[i] >= 0 ? vdofs[i] : -1 - vdofs[i];
-                    rotation_rows[global] += scale * column_norms[i];
+                if (has_shape && local.ms_a_m > 0.0) {
+                    const double shape_curv = 2.0 * kMu0 * local.ms_a_m * local.ms_a_m * r2;
+                    build_shape_tilt_b_s(dphys, local.shape_normal_lab, shape_b);
+                    double norm_sum = 0.0;
+                    for (int i = 0; i < vdofs.Size(); ++i) {
+                        column_norms[i] = std::hypot(shape_b(0, i), shape_b(1, i), shape_b(2, i));
+                        norm_sum += column_norms[i];
+                    }
+                    const double scale = w_abs * shape_curv * norm_sum;
+                    for (int i = 0; i < vdofs.Size(); ++i) {
+                        const int global = vdofs[i] >= 0 ? vdofs[i] : -1 - vdofs[i];
+                        rotation_rows[global] += scale * column_norms[i];
+                    }
                 }
             }
         }
@@ -1281,15 +1732,20 @@ bool FemElasticOperators::assemble_rotational_stiffness(
     mfem::DenseMatrix dshape_ref;
     mfem::DenseMatrix dshape_phys;
     mfem::DenseMatrix b_theta;
+    mfem::DenseMatrix b_s;
     mfem::DenseMatrix k_rot_e;
 
     const bool spatial_ani = has_spatial_anisotropy_fields();
+    const bool spatial_ms = (spatial_mag_.ms_node != nullptr && spatial_mag_.ms_node_len > 0u) ||
+                            (spatial_mag_.ms_elem != nullptr && spatial_mag_.ms_elem_len > 0u);
     for (int e = 0; e < sub.GetNE(); ++e) {
         const ElasticRegionMaterial *mat = material_for_element(e);
-        if (mat == nullptr || !mat->is_ferromagnet || !mat->include_lattice_rotation) {
+        if (mat == nullptr || !mat->is_ferromagnet) {
             continue;
         }
-        if (!spatial_ani && mat->ku1_j_m3 == 0.0 && mat->ku2_j_m3 == 0.0 && !mat->has_cubic_anisotropy()) {
+        const bool has_melcher = rotation_active(*mat);
+        const bool has_shape = shape_rotation_active(*mat);
+        if (!has_melcher && !has_shape) {
             continue;
         }
         const mfem::FiniteElement &fe = *u_fespace_->GetFE(e);
@@ -1323,31 +1779,56 @@ bool FemElasticOperators::assemble_rotational_stiffness(
                 m_q[1] += wa * m_parent_soa[1u * n_parent_nodes + pv];
                 m_q[2] += wa * m_parent_soa[2u * n_parent_nodes + pv];
             }
-            const ElasticRegionMaterial local_mat = spatial_ani
+            const ElasticRegionMaterial local_mat = (spatial_ani || spatial_ms)
                 ? resolve_local_material_at_qp(e, elem_verts, m_shape, *mat)
                 : *mat;
-            const MelcherRotationalPointEval rot =
-                evaluate_melcher_rotational_coupling(local_mat, m_q, {0.0, 0.0, 0.0});
 
             fe.CalcDShape(ip, dshape_ref);
             mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
-            build_rotation_b_theta(dshape_phys, b_theta);
-
             const double w = ip.weight * tr.Weight();
-            for (int j = 0; j < n_el_dofs; ++j) {
-                double kbj[3] = {0.0, 0.0, 0.0};
-                for (int r = 0; r < 3; ++r) {
-                    for (int s = 0; s < 3; ++s) {
-                        kbj[r] += rot.k_rot_theta[r][s] * b_theta(s, j);
+
+            if (has_melcher) {
+                const MelcherRotationalPointEval rot =
+                    evaluate_melcher_rotational_coupling(local_mat, m_q, {0.0, 0.0, 0.0});
+                build_rotation_b_theta(dshape_phys, b_theta);
+                for (int j = 0; j < n_el_dofs; ++j) {
+                    double kbj[3] = {0.0, 0.0, 0.0};
+                    for (int r = 0; r < 3; ++r) {
+                        for (int s = 0; s < 3; ++s) {
+                            kbj[r] += rot.k_rot_theta[r][s] * b_theta(s, j);
+                        }
+                        kbj[r] *= w;
                     }
-                    kbj[r] *= w;
+                    for (int i = 0; i <= j; ++i) {
+                        const double val =
+                            b_theta(0, i) * kbj[0] + b_theta(1, i) * kbj[1] + b_theta(2, i) * kbj[2];
+                        k_rot_e(i, j) += val;
+                        if (i != j) {
+                            k_rot_e(j, i) += val;
+                        }
+                    }
                 }
-                for (int i = 0; i <= j; ++i) {
-                    const double val =
-                        b_theta(0, i) * kbj[0] + b_theta(1, i) * kbj[1] + b_theta(2, i) * kbj[2];
-                    k_rot_e(i, j) += val;
-                    if (i != j) {
-                        k_rot_e(j, i) += val;
+            }
+
+            if (has_shape) {
+                const ShapeRotationPointEval shp =
+                    evaluate_shape_rotation_coupling(local_mat, m_q, Mat3{});
+                build_shape_tilt_b_s(dshape_phys, local_mat.shape_normal_lab, b_s);
+                for (int j = 0; j < n_el_dofs; ++j) {
+                    double kbj[3] = {0.0, 0.0, 0.0};
+                    for (int r = 0; r < 3; ++r) {
+                        for (int s = 0; s < 3; ++s) {
+                            kbj[r] += shp.k_ss_shape[r][s] * b_s(s, j);
+                        }
+                        kbj[r] *= w;
+                    }
+                    for (int i = 0; i <= j; ++i) {
+                        const double val =
+                            b_s(0, i) * kbj[0] + b_s(1, i) * kbj[1] + b_s(2, i) * kbj[2];
+                        k_rot_e(i, j) += val;
+                        if (i != j) {
+                            k_rot_e(j, i) += val;
+                        }
                     }
                 }
             }
@@ -1387,8 +1868,11 @@ bool FemElasticOperators::assemble_magnetoelastic_rhs(
     mfem::DenseMatrix dshape_phys;
     mfem::DenseMatrix b_mat;
     mfem::DenseMatrix b_theta;
+    mfem::DenseMatrix b_s;
 
     const bool spatial_ani = has_spatial_anisotropy_fields();
+    const bool spatial_ms = (spatial_mag_.ms_node != nullptr && spatial_mag_.ms_node_len > 0u) ||
+                            (spatial_mag_.ms_elem != nullptr && spatial_mag_.ms_elem_len > 0u);
     for (int e = 0; e < sub.GetNE(); ++e) {
         const ElasticRegionMaterial *mat = material_for_element(e);
         if (mat == nullptr || !mat->is_ferromagnet) {
@@ -1396,7 +1880,8 @@ bool FemElasticOperators::assemble_magnetoelastic_rhs(
         }
         const bool has_sym = (mat->mel_kind != MagnetostrictionKind::None);
         const bool has_rot = rotation_active(*mat);
-        if (!has_sym && !has_rot) {
+        const bool has_shape = shape_rotation_active(*mat);
+        if (!has_sym && !has_rot && !has_shape) {
             continue;
         }
 
@@ -1469,6 +1954,28 @@ bool FemElasticOperators::assemble_magnetoelastic_rhs(
                     fe_loc[static_cast<size_t>(i)] -= w * dot;
                 }
             }
+
+            if (has_shape) {
+                const ElasticRegionMaterial local_mat = spatial_ms
+                    ? resolve_local_material_at_qp(e, elem_verts, m_shape, *mat)
+                    : *mat;
+                if (local_mat.ms_a_m > 0.0) {
+                    const Vec3 &n0 = local_mat.shape_normal_lab;
+                    const double e_d = kMu0 * local_mat.ms_a_m * local_mat.ms_a_m;
+                    const double m_n = m_q[0] * n0[0] + m_q[1] * n0[1] + m_q[2] * n0[2];
+                    const Vec3 p1{
+                        e_d * m_n * (m_q[0] - m_n * n0[0]),
+                        e_d * m_n * (m_q[1] - m_n * n0[1]),
+                        e_d * m_n * (m_q[2] - m_n * n0[2]),
+                    };
+                    build_shape_tilt_b_s(dshape_phys, n0, b_s);
+                    for (int i = 0; i < n_el_dofs; ++i) {
+                        const double dot =
+                            b_s(0, i) * p1[0] + b_s(1, i) * p1[1] + b_s(2, i) * p1[2];
+                        fe_loc[static_cast<size_t>(i)] -= w * dot;
+                    }
+                }
+            }
         }
 
         for (int i = 0; i < n_el_dofs; ++i) {
@@ -1514,6 +2021,8 @@ bool FemElasticOperators::project_adjoint_h_mel(
     mfem::DenseMatrix b_theta;
 
     const bool spatial_ani = has_spatial_anisotropy_fields();
+    const bool spatial_ms = (spatial_mag_.ms_node != nullptr && spatial_mag_.ms_node_len > 0u) ||
+                            (spatial_mag_.ms_elem != nullptr && spatial_mag_.ms_elem_len > 0u);
     double total_e_mel = 0.0;
     for (int e = 0; e < sub.GetNE(); ++e) {
         const ElasticRegionMaterial *mat = material_for_element(e);
@@ -1522,7 +2031,8 @@ bool FemElasticOperators::project_adjoint_h_mel(
         }
         const bool has_sym = (mat->mel_kind != MagnetostrictionKind::None);
         const bool has_rot = rotation_active(*mat);
-        if (!has_sym && !has_rot) {
+        const bool has_shape = shape_rotation_active(*mat);
+        if (!has_sym && !has_rot && !has_shape) {
             continue;
         }
 
@@ -1611,6 +2121,19 @@ bool FemElasticOperators::project_adjoint_h_mel(
                 }
             }
 
+            if (has_shape) {
+                const Mat3 g_q = compute_disp_gradient_3x3(dshape_phys, u_loc);
+                const ElasticRegionMaterial local_mat = spatial_ms
+                    ? resolve_local_material_at_qp(e, elem_verts, m_shape, *mat)
+                    : *mat;
+                const ShapeRotationPointEval shp =
+                    evaluate_shape_rotation_coupling(local_mat, m_q, g_q);
+                e_q += shp.energy_density_j_m3;
+                for (int c = 0; c < 3; ++c) {
+                    neg_de_dm_q[static_cast<size_t>(c)] += shp.neg_de_shape_dm[static_cast<size_t>(c)];
+                }
+            }
+
             total_e_mel += w * e_q;
 
             // Exact discrete adjoint scatter: -dE_mel_h/dm_{pv} += w * N_a(ip) * (-de_q/dm).
@@ -1634,12 +2157,505 @@ bool FemElasticOperators::project_adjoint_h_mel(
     return true;
 }
 
-double FemElasticOperators::compute_elastic_energy(const mfem::Vector &u_mech) const {
+bool FemElasticOperators::project_barnett_omega_lat(
+    const mfem::Vector &v_mech,
+    uint32_t n_parent_nodes,
+    double *out_omega_parent_soa,
+    std::string &error) const
+{
+    error.clear();
+    if (!u_fespace_ || !mesh_space_ || !mesh_space_->submesh) {
+        error = "FemElasticOperators::project_barnett_omega_lat called before initialize()";
+        return false;
+    }
+    if (out_omega_parent_soa == nullptr ||
+        n_parent_nodes != mesh_space_->n_parent_vertices ||
+        v_mech.Size() != u_fespace_->GetVSize()) {
+        error = "FemElasticOperators::project_barnett_omega_lat buffer size mismatch";
+        return false;
+    }
+    std::fill(out_omega_parent_soa, out_omega_parent_soa + 3u * static_cast<size_t>(n_parent_nodes), 0.0);
+    if (!has_any_barnett_) {
+        return true;
+    }
+
+    std::vector<double> node_weights(static_cast<size_t>(n_parent_nodes), 0.0);
+    mfem::Mesh &sub = *mesh_space_->submesh;
+    mfem::Array<int> vdofs;
+    mfem::Array<int> elem_verts;
+    mfem::Vector m_shape;
+    mfem::DenseMatrix dshape_ref;
+    mfem::DenseMatrix dshape_phys;
+    mfem::DenseMatrix b_theta;
+
+    for (int e = 0; e < sub.GetNE(); ++e) {
+        const ElasticRegionMaterial *mat = material_for_element(e);
+        if (mat == nullptr || !mat->is_ferromagnet || !mat->include_barnett_gyromagnetic) {
+            continue;
+        }
+        const mfem::FiniteElement &fe = *u_fespace_->GetFE(e);
+        const mfem::Geometry::Type geom = fe.GetGeomType();
+        const mfem::FiniteElement *fe_m = m_linear_fec_->FiniteElementForGeometry(geom);
+        mfem::ElementTransformation &tr = *sub.GetElementTransformation(e);
+        get_element_interleaved_vdofs(*u_fespace_, e, vdofs);
+        sub.GetElementVertices(e, elem_verts);
+
+        const int nd = fe.GetDof();
+        const int n_el_dofs = 3 * nd;
+        const int nv = elem_verts.Size();
+        m_shape.SetSize(nv);
+        dshape_ref.SetSize(nd, 3);
+        dshape_phys.SetSize(nd, 3);
+
+        std::vector<double> v_loc(static_cast<size_t>(n_el_dofs), 0.0);
+        for (int i = 0; i < n_el_dofs; ++i) {
+            const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
+            const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
+            v_loc[static_cast<size_t>(i)] = si * v_mech(gi);
+        }
+
+        const int q_order = coupling_quadrature_order(fe, *mat);
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(geom, q_order);
+        for (int q = 0; q < ir.GetNPoints(); ++q) {
+            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+            tr.SetIntPoint(&ip);
+            fe_m->CalcShape(ip, m_shape);
+            fe.CalcDShape(ip, dshape_ref);
+            mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
+            build_rotation_b_theta(dshape_phys, b_theta);
+            const double w = ip.weight * tr.Weight();
+
+            Vec3 omega_q{0.0, 0.0, 0.0};
+            for (int r = 0; r < 3; ++r) {
+                double s = 0.0;
+                for (int i = 0; i < n_el_dofs; ++i) {
+                    s += b_theta(r, i) * v_loc[static_cast<size_t>(i)];
+                }
+                omega_q[static_cast<size_t>(r)] = s;
+            }
+            for (int a = 0; a < nv; ++a) {
+                const uint32_t pv = mesh_space_->mech_vertex_to_parent[static_cast<size_t>(elem_verts[a])];
+                const double wa = w * m_shape(a);
+                node_weights[pv] += wa;
+                out_omega_parent_soa[0u * n_parent_nodes + pv] += wa * omega_q[0];
+                out_omega_parent_soa[1u * n_parent_nodes + pv] += wa * omega_q[1];
+                out_omega_parent_soa[2u * n_parent_nodes + pv] += wa * omega_q[2];
+            }
+        }
+    }
+
+    for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
+        if (node_weights[pv] > 0.0) {
+            const double inv = 1.0 / node_weights[pv];
+            out_omega_parent_soa[0u * n_parent_nodes + pv] *= inv;
+            out_omega_parent_soa[1u * n_parent_nodes + pv] *= inv;
+            out_omega_parent_soa[2u * n_parent_nodes + pv] *= inv;
+        }
+    }
+    return true;
+}
+
+bool FemElasticOperators::assemble_barnett_edh_rhs(
+    const double *m_parent_soa,
+    const double *dm_dt_parent_soa,
+    uint32_t n_parent_nodes,
+    const mfem::Vector *v_mech_opt,
+    mfem::Vector &out_f_edh,
+    bool full_drag_in_lhs_damping,
+    std::string &error) const
+{
+    error.clear();
+    if (!u_fespace_ || !mesh_space_ || !mesh_space_->submesh) {
+        error = "FemElasticOperators::assemble_barnett_edh_rhs called before initialize()";
+        return false;
+    }
+    const int n_vdofs = u_fespace_->GetVSize();
+    out_f_edh.SetSize(n_vdofs);
+    out_f_edh = 0.0;
+    if (!has_any_barnett_ || m_parent_soa == nullptr) {
+        return true;
+    }
+    if (n_parent_nodes != mesh_space_->n_parent_vertices) {
+        error = "FemElasticOperators::assemble_barnett_edh_rhs parent node count mismatch";
+        return false;
+    }
+    if (v_mech_opt != nullptr && v_mech_opt->Size() != n_vdofs) {
+        error = "FemElasticOperators::assemble_barnett_edh_rhs velocity vector size mismatch";
+        return false;
+    }
+
+    mfem::Mesh &sub = *mesh_space_->submesh;
+    mfem::Array<int> vdofs;
+    mfem::Array<int> elem_verts;
+    mfem::Vector m_shape;
+    mfem::DenseMatrix dshape_ref;
+    mfem::DenseMatrix dshape_phys;
+    mfem::DenseMatrix b_theta;
+
+    for (int e = 0; e < sub.GetNE(); ++e) {
+        const ElasticRegionMaterial *mat = material_for_element(e);
+        if (mat == nullptr || !barnett_active(*mat)) {
+            continue;
+        }
+        const mfem::FiniteElement &fe = *u_fespace_->GetFE(e);
+        const mfem::Geometry::Type geom = fe.GetGeomType();
+        const mfem::FiniteElement *fe_m = m_linear_fec_->FiniteElementForGeometry(geom);
+        mfem::ElementTransformation &tr = *sub.GetElementTransformation(e);
+        get_element_interleaved_vdofs(*u_fespace_, e, vdofs);
+        sub.GetElementVertices(e, elem_verts);
+
+        const int nd = fe.GetDof();
+        const int n_el_dofs = 3 * nd;
+        const int nv = elem_verts.Size();
+        m_shape.SetSize(nv);
+        dshape_ref.SetSize(nd, 3);
+        dshape_phys.SetSize(nd, 3);
+
+        std::vector<double> v_loc(static_cast<size_t>(n_el_dofs), 0.0);
+        if (v_mech_opt != nullptr) {
+            for (int i = 0; i < n_el_dofs; ++i) {
+                const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
+                const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
+                v_loc[static_cast<size_t>(i)] = si * (*v_mech_opt)(gi);
+            }
+        }
+
+        const int q_order = coupling_quadrature_order(fe, *mat);
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(geom, q_order);
+        std::vector<double> fe_loc(static_cast<size_t>(n_el_dofs), 0.0);
+
+        for (int q = 0; q < ir.GetNPoints(); ++q) {
+            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+            tr.SetIntPoint(&ip);
+            fe_m->CalcShape(ip, m_shape);
+            const ElasticRegionMaterial local_mat =
+                resolve_local_material_at_qp(e, elem_verts, m_shape, *mat);
+            if (!(local_mat.alpha_llg > 0.0) || !(local_mat.ms_a_m > 0.0) ||
+                !(local_mat.gamma0_m_a_s > 0.0)) {
+                continue;
+            }
+
+            Vec3 m_q{0.0, 0.0, 0.0};
+            Vec3 dm_dt_q{0.0, 0.0, 0.0};
+            for (int a = 0; a < nv; ++a) {
+                const uint32_t pv = mesh_space_->mech_vertex_to_parent[static_cast<size_t>(elem_verts[a])];
+                const double wa = m_shape(a);
+                m_q[0] += wa * m_parent_soa[0u * n_parent_nodes + pv];
+                m_q[1] += wa * m_parent_soa[1u * n_parent_nodes + pv];
+                m_q[2] += wa * m_parent_soa[2u * n_parent_nodes + pv];
+                if (dm_dt_parent_soa != nullptr) {
+                    dm_dt_q[0] += wa * dm_dt_parent_soa[0u * n_parent_nodes + pv];
+                    dm_dt_q[1] += wa * dm_dt_parent_soa[1u * n_parent_nodes + pv];
+                    dm_dt_q[2] += wa * dm_dt_parent_soa[2u * n_parent_nodes + pv];
+                }
+            }
+
+            fe.CalcDShape(ip, dshape_ref);
+            mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
+            build_rotation_b_theta(dshape_phys, b_theta);
+
+            Vec3 omega_q{0.0, 0.0, 0.0};
+            if (v_mech_opt != nullptr) {
+                for (int r = 0; r < 3; ++r) {
+                    double s = 0.0;
+                    for (int i = 0; i < n_el_dofs; ++i) {
+                        s += b_theta(r, i) * v_loc[static_cast<size_t>(i)];
+                    }
+                    omega_q[static_cast<size_t>(r)] = s;
+                }
+            }
+
+            const BarnettEdhPointEval edh =
+                evaluate_barnett_edh_stress(local_mat, m_q, dm_dt_q, omega_q);
+            Vec3 tau_rhs = edh.tau_edh_total;
+            if (full_drag_in_lhs_damping && v_mech_opt != nullptr) {
+                // D_barnett_full * v already subtracted coeff * Omega from RHS; add it back so net is
+                // coeff * [m x dm/dt - m x (Omega x m)] = tau_edh_total.
+                const double coeff =
+                    (local_mat.alpha_llg * kMu0 * local_mat.ms_a_m) / local_mat.gamma0_m_a_s;
+                tau_rhs[0] += coeff * omega_q[0];
+                tau_rhs[1] += coeff * omega_q[1];
+                tau_rhs[2] += coeff * omega_q[2];
+            }
+
+            const double w = ip.weight * tr.Weight();
+            for (int i = 0; i < n_el_dofs; ++i) {
+                const double dot =
+                    b_theta(0, i) * tau_rhs[0] + b_theta(1, i) * tau_rhs[1] + b_theta(2, i) * tau_rhs[2];
+                fe_loc[static_cast<size_t>(i)] += w * dot;
+            }
+        }
+
+        for (int i = 0; i < n_el_dofs; ++i) {
+            const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
+            const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
+            out_f_edh(gi) += si * fe_loc[static_cast<size_t>(i)];
+        }
+    }
+    return true;
+}
+
+double FemElasticOperators::compute_elastic_energy(
+    const mfem::Vector &u_mech,
+    const mfem::Vector *p_mech) const
+{
     if (!stiff_mat_ || u_mech.Size() != stiff_mat_->Height()) {
         return 0.0;
     }
+    if (has_any_green_lagrange_) {
+        mfem::Vector unused_r;
+        double e_el = 0.0;
+        double min_j = 1.0;
+        double max_e = 0.0;
+        std::string ignored_err;
+        if (assemble_green_lagrange_internal_force_and_tangent(
+                u_mech, unused_r, nullptr, e_el, min_j, max_e, ignored_err)) {
+            return e_el;
+        }
+        return std::numeric_limits<double>::quiet_NaN();
+    }
     mfem::Vector ku(u_mech.Size());
     stiff_mat_->Mult(u_mech, ku);
+    double e_el = 0.5 * (u_mech * ku);
+    if (use_taylor_hood_p2_p1_ && c_pp_mat_ && p_mech != nullptr &&
+        p_mech->Size() == c_pp_mat_->Height()) {
+        mfem::Vector cp(p_mech->Size());
+        c_pp_mat_->Mult(*p_mech, cp);
+        e_el += 0.5 * ((*p_mech) * cp);
+    }
+    return e_el;
+}
+
+bool FemElasticOperators::assemble_green_lagrange_internal_force_and_tangent(
+    const mfem::Vector &u_mech,
+    mfem::Vector &out_r_int,
+    std::unique_ptr<mfem::SparseMatrix> *out_k_tangent,
+    double &out_strain_energy_j,
+    double &out_min_jacobian,
+    double &out_max_gl_strain,
+    std::string &error) const
+{
+    error.clear();
+    if (!u_fespace_ || !mesh_space_ || !mesh_space_->submesh) {
+        error = "FemElasticOperators::assemble_green_lagrange_internal_force_and_tangent called before initialize()";
+        return false;
+    }
+    const int n_vdofs = u_fespace_->GetVSize();
+    if (u_mech.Size() != n_vdofs) {
+        error = "FemElasticOperators::assemble_green_lagrange_internal_force_and_tangent u_mech size mismatch";
+        return false;
+    }
+
+    out_r_int.SetSize(n_vdofs);
+    out_r_int = 0.0;
+    std::unique_ptr<mfem::SparseMatrix> k_tan;
+    if (out_k_tangent != nullptr) {
+        k_tan = std::make_unique<mfem::SparseMatrix>(n_vdofs, n_vdofs);
+    }
+    out_strain_energy_j = 0.0;
+    out_min_jacobian = std::numeric_limits<double>::infinity();
+    out_max_gl_strain = 0.0;
+
+    mfem::Mesh &sub = *mesh_space_->submesh;
+    mfem::Array<int> vdofs;
+    mfem::DenseMatrix dshape_ref;
+    mfem::DenseMatrix dshape_phys;
+    mfem::DenseMatrix b_mat;
+    mfem::DenseMatrix ke_loc;
+
+    for (int e = 0; e < sub.GetNE(); ++e) {
+        const ElasticRegionMaterial *mat = material_for_element(e);
+        if (mat == nullptr) {
+            continue;
+        }
+        const mfem::FiniteElement &fe = *u_fespace_->GetFE(e);
+        const mfem::Geometry::Type geom = fe.GetGeomType();
+        mfem::ElementTransformation &tr = *sub.GetElementTransformation(e);
+        get_element_interleaved_vdofs(*u_fespace_, e, vdofs);
+
+        const int nd = fe.GetDof();
+        const int n_el_dofs = 3 * nd;
+        dshape_ref.SetSize(nd, 3);
+        dshape_phys.SetSize(nd, 3);
+
+        std::vector<double> u_loc(static_cast<size_t>(n_el_dofs), 0.0);
+        for (int i = 0; i < n_el_dofs; ++i) {
+            const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
+            const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
+            u_loc[static_cast<size_t>(i)] = si * u_mech(gi);
+        }
+
+        std::vector<double> re_loc(static_cast<size_t>(n_el_dofs), 0.0);
+        if (k_tan) {
+            ke_loc.SetSize(n_el_dofs, n_el_dofs);
+            ke_loc = 0.0;
+            b_mat.SetSize(6, n_el_dofs);
+        }
+
+        const int q_order = (geom == mfem::Geometry::TETRAHEDRON && fe.GetOrder() == 1)
+            ? 1
+            : (2 * fe.GetOrder() + 2);
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(geom, q_order);
+
+        if (mat->is_green_lagrange()) {
+            for (int q = 0; q < ir.GetNPoints(); ++q) {
+                const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+                tr.SetIntPoint(&ip);
+                fe.CalcDShape(ip, dshape_ref);
+                mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
+                const double w = ip.weight * tr.Weight();
+
+                const Mat3 grad_u = compute_disp_gradient_3x3(dshape_phys, u_loc);
+                GreenLagrangePointEval gl{};
+                if (!evaluate_green_lagrange_point(grad_u, *mat, static_cast<bool>(k_tan), gl)) {
+                    out_min_jacobian = std::min(out_min_jacobian, gl.J);
+                    error = "element_inversion_negative_jacobian: non-positive deformation gradient "
+                            "determinant det(F) = " + std::to_string(gl.J) +
+                            " <= 0 at element " + std::to_string(e);
+                    return false;
+                }
+                out_min_jacobian = std::min(out_min_jacobian, gl.J);
+                out_max_gl_strain = std::max(out_max_gl_strain, gl.max_abs_e);
+                out_strain_energy_j += w * gl.psi_j_m3;
+
+                // R_int[3a+i] += w * sum_J P_{iJ} * dN_a/dX_J
+                for (int a = 0; a < nd; ++a) {
+                    const double gx = dshape_phys(a, 0);
+                    const double gy = dshape_phys(a, 1);
+                    const double gz = dshape_phys(a, 2);
+                    for (int i = 0; i < 3; ++i) {
+                        const double f_i =
+                            gl.P_row9[static_cast<size_t>(3 * i + 0)] * gx +
+                            gl.P_row9[static_cast<size_t>(3 * i + 1)] * gy +
+                            gl.P_row9[static_cast<size_t>(3 * i + 2)] * gz;
+                        re_loc[static_cast<size_t>(3 * a + i)] += w * f_i;
+                    }
+                }
+
+                if (k_tan) {
+                    // Material tangent K_M = int B_L^T D_V B_L dV0
+                    for (int a = 0; a < nd; ++a) {
+                        const double gx = dshape_phys(a, 0);
+                        const double gy = dshape_phys(a, 1);
+                        const double gz = dshape_phys(a, 2);
+                        for (int i = 0; i < 3; ++i) {
+                            const int col = 3 * a + i;
+                            b_mat(0, col) = gl.F[i][0] * gx;
+                            b_mat(1, col) = gl.F[i][1] * gy;
+                            b_mat(2, col) = gl.F[i][2] * gz;
+                            b_mat(3, col) = gl.F[i][1] * gz + gl.F[i][2] * gy;
+                            b_mat(4, col) = gl.F[i][0] * gz + gl.F[i][2] * gx;
+                            b_mat(5, col) = gl.F[i][0] * gy + gl.F[i][1] * gx;
+                        }
+                    }
+                    accumulate_bt_c_b(b_mat, gl.D_voigt, w, ke_loc);
+
+                    // Geometric tangent K_G[3a+i, 3b+i] = int (grad N_a)^T S (grad N_b) dV0
+                    for (int a = 0; a < nd; ++a) {
+                        const double gax = dshape_phys(a, 0);
+                        const double gay = dshape_phys(a, 1);
+                        const double gaz = dshape_phys(a, 2);
+                        const double sga0 = gl.S_mat[0][0] * gax + gl.S_mat[0][1] * gay + gl.S_mat[0][2] * gaz;
+                        const double sga1 = gl.S_mat[1][0] * gax + gl.S_mat[1][1] * gay + gl.S_mat[1][2] * gaz;
+                        const double sga2 = gl.S_mat[2][0] * gax + gl.S_mat[2][1] * gay + gl.S_mat[2][2] * gaz;
+                        for (int b = a; b < nd; ++b) {
+                            const double sab = w * (
+                                sga0 * dshape_phys(b, 0) +
+                                sga1 * dshape_phys(b, 1) +
+                                sga2 * dshape_phys(b, 2));
+                            for (int i = 0; i < 3; ++i) {
+                                ke_loc(3 * a + i, 3 * b + i) += sab;
+                                if (b != a) {
+                                    ke_loc(3 * b + i, 3 * a + i) += sab;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Hybrid mesh support: linear small-strain region
+            for (int q = 0; q < ir.GetNPoints(); ++q) {
+                const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+                tr.SetIntPoint(&ip);
+                fe.CalcDShape(ip, dshape_ref);
+                mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
+                build_standard_b_matrix(dshape_phys, b_mat);
+                const double w = ip.weight * tr.Weight();
+                Vec6 eps_v{};
+                for (int r = 0; r < 6; ++r) {
+                    for (int i = 0; i < n_el_dofs; ++i) {
+                        eps_v[static_cast<size_t>(r)] += b_mat(r, i) * u_loc[static_cast<size_t>(i)];
+                    }
+                }
+                Vec6 sig_v{};
+                double psi2 = 0.0;
+                for (int r = 0; r < 6; ++r) {
+                    double s = 0.0;
+                    for (int k = 0; k < 6; ++k) {
+                        s += mat->c_lab[r][k] * eps_v[static_cast<size_t>(k)];
+                    }
+                    sig_v[static_cast<size_t>(r)] = s;
+                    psi2 += eps_v[static_cast<size_t>(r)] * s;
+                }
+                out_strain_energy_j += 0.5 * w * psi2;
+                for (int i = 0; i < n_el_dofs; ++i) {
+                    double dot = 0.0;
+                    for (int r = 0; r < 6; ++r) {
+                        dot += b_mat(r, i) * sig_v[static_cast<size_t>(r)];
+                    }
+                    re_loc[static_cast<size_t>(i)] += w * dot;
+                }
+                if (k_tan) {
+                    accumulate_bt_c_b(b_mat, mat->c_lab, w, ke_loc);
+                }
+            }
+        }
+
+        for (int i = 0; i < n_el_dofs; ++i) {
+            const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
+            const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
+            out_r_int(gi) += si * re_loc[static_cast<size_t>(i)];
+        }
+        if (k_tan) {
+            k_tan->AddSubMatrix(vdofs, vdofs, ke_loc, 0);
+        }
+    }
+
+    // Add Schoenberg cohesive interface force & stiffness if present.
+    if (k_if_mat_ && k_if_mat_->Height() == n_vdofs) {
+        mfem::Vector r_if(n_vdofs);
+        k_if_mat_->Mult(u_mech, r_if);
+        out_r_int += r_if;
+        out_strain_energy_j += 0.5 * (u_mech * r_if);
+        if (k_tan) {
+            const int *I = k_if_mat_->GetI();
+            const int *J = k_if_mat_->GetJ();
+            const double *A = k_if_mat_->GetData();
+            for (int r = 0; r < n_vdofs; ++r) {
+                for (int p = I[r]; p < I[r + 1]; ++p) {
+                    k_tan->Add(r, J[p], A[p]);
+                }
+            }
+        }
+    }
+
+    if (k_tan) {
+        k_tan->Finalize();
+        *out_k_tangent = std::move(k_tan);
+    }
+    if (!std::isfinite(out_min_jacobian)) {
+        out_min_jacobian = 1.0;
+    }
+    return true;
+}
+
+double FemElasticOperators::compute_interface_energy(const mfem::Vector &u_mech) const {
+    if (!k_if_mat_ || u_mech.Size() != k_if_mat_->Height()) {
+        return 0.0;
+    }
+    mfem::Vector ku(u_mech.Size());
+    k_if_mat_->Mult(u_mech, ku);
     return 0.5 * (u_mech * ku);
 }
 
@@ -1669,7 +2685,11 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
     const mfem::Vector &v_mech,
     bool use_lumped_mass,
     MechanicalFieldSnapshotBuffers &out_fields,
-    std::string &error) const
+    std::string &error,
+    const mfem::Vector *p_mech,
+    const double *dm_dt_parent_soa,
+    const FemPiezoOperators *piezo_ops,
+    const mfem::Vector *phi_cond) const
 {
     error.clear();
     if (!u_fespace_ || !mesh_space_ || !mesh_space_->submesh) {
@@ -1694,6 +2714,39 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
     out_fields.eden_kin_el.assign(static_cast<size_t>(n_mech), 0.0);
     out_fields.omega_rot_3.assign(3u * static_cast<size_t>(n_mech), 0.0);
     out_fields.sigma_rot_3.assign(3u * static_cast<size_t>(n_mech), 0.0);
+    out_fields.pressure.assign(static_cast<size_t>(n_mech), 0.0);
+    out_fields.omega_lat_dot_3.assign(3u * static_cast<size_t>(n_mech), 0.0);
+    out_fields.sigma_edh_3.assign(3u * static_cast<size_t>(n_mech), 0.0);
+    out_fields.gl_strain_6.assign(6u * static_cast<size_t>(n_mech), 0.0);
+    out_fields.pk2_stress_6.assign(6u * static_cast<size_t>(n_mech), 0.0);
+    out_fields.pk1_stress_9.assign(9u * static_cast<size_t>(n_mech), 0.0);
+    out_fields.interface_energy_j = compute_interface_energy(u_mech);
+    out_fields.min_deformation_jacobian = 1.0;
+    out_fields.max_green_lagrange_strain = 0.0;
+    double min_j_accum = std::numeric_limits<double>::infinity();
+    double max_gl_e_accum = 0.0;
+
+    out_fields.phi_e.assign(static_cast<size_t>(n_mech), 0.0);
+    out_fields.e_field_3.assign(3u * static_cast<size_t>(n_mech), 0.0);
+    out_fields.d_field_3.assign(3u * static_cast<size_t>(n_mech), 0.0);
+
+    const bool have_piezo =
+        (piezo_ops != nullptr && piezo_ops->active() &&
+         phi_cond != nullptr && phi_cond->Size() == piezo_ops->num_condensed_dofs());
+    std::vector<double> phi_raw_piezo;
+    if (have_piezo) {
+        piezo_ops->expand_condensed_to_raw(*phi_cond, phi_raw_piezo);
+    }
+
+    const bool have_th_pressure =
+        use_taylor_hood_p2_p1_ && p_fespace_ && p_mech != nullptr &&
+        p_mech->Size() == p_fespace_->GetNDofs();
+    if (have_th_pressure) {
+        const int n_copy = std::min<int>(static_cast<int>(n_mech), p_mech->Size());
+        for (int mv = 0; mv < n_copy; ++mv) {
+            out_fields.pressure[static_cast<size_t>(mv)] = (*p_mech)(mv);
+        }
+    }
 
     // Pack u and u_dot directly in mechanical submesh vertex ordering (matching mech_vertex_to_parent!).
     for (uint32_t mv = 0; mv < n_mech; ++mv) {
@@ -1709,7 +2762,9 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
     mfem::Mesh &sub = *mesh_space_->submesh;
     mfem::Array<int> vdofs;
     mfem::Array<int> elem_verts;
+    mfem::Array<int> p_dofs;
     mfem::Vector m_shape;
+    mfem::Vector p_shape;
     mfem::Vector u_shape;
     mfem::DenseMatrix dshape_ref;
     mfem::DenseMatrix dshape_phys;
@@ -1717,6 +2772,9 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
     mfem::DenseMatrix b_theta;
 
     const bool spatial_ani = has_spatial_anisotropy_fields();
+    const bool spatial_ms = (spatial_mag_.ms_node != nullptr && spatial_mag_.ms_node_len > 0u) ||
+                            (spatial_mag_.ms_elem != nullptr && spatial_mag_.ms_elem_len > 0u);
+    const bool spatial_alpha = (spatial_mag_.alpha_node != nullptr && spatial_mag_.alpha_node_len > 0u);
     double total_e_mel = 0.0;
     for (int e = 0; e < sub.GetNE(); ++e) {
         const ElasticRegionMaterial *mat = material_for_element(e);
@@ -1745,6 +2803,20 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
             const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
             u_loc[static_cast<size_t>(i)] = si * u_mech(gi);
             v_loc[static_cast<size_t>(i)] = si * v_mech(gi);
+        }
+
+        const mfem::FiniteElement *fe_p = nullptr;
+        std::vector<double> p_loc;
+        if (have_th_pressure) {
+            fe_p = p_fespace_->GetFE(e);
+            p_fespace_->GetElementDofs(e, p_dofs);
+            p_shape.SetSize(fe_p->GetDof());
+            p_loc.resize(static_cast<size_t>(fe_p->GetDof()), 0.0);
+            for (int a = 0; a < fe_p->GetDof(); ++a) {
+                const int gp = (p_dofs[a] >= 0) ? p_dofs[a] : (-1 - p_dofs[a]);
+                const double sp = (p_dofs[a] >= 0) ? 1.0 : -1.0;
+                p_loc[static_cast<size_t>(a)] = sp * (*p_mech)(gp);
+            }
         }
 
         const int q_order = coupling_quadrature_order(fe, *mat);
@@ -1777,20 +2849,83 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                 }
             }
             Vec6 sig_tot{};
+            Vec6 gl_e_ten_q{};
+            Vec6 pk2_s_q{};
+            std::array<double, 9> pk1_p_q{};
             double eden_el_q = 0.0;
             if (!stiffness_rule || stiffness_row) {
-                for (int r = 0; r < 6; ++r) {
-                    double sig_el = 0.0, sig_vis = 0.0;
-                    for (int k = 0; k < 6; ++k) {
-                        sig_el += mat->c_lab[r][k] * eps_v[k];
-                        if (viscous) {
-                            const double eta = (mat->has_kelvin_voigt ? mat->eta_lab[r][k] : 0.0) +
-                                               mat->rayleigh_beta_s * mat->c_lab[r][k];
-                            sig_vis += eta * eps_rate[k];
-                        }
+                if (mat->is_green_lagrange()) {
+                    const Mat3 grad_u = compute_disp_gradient_3x3(dshape_phys, u_loc);
+                    GreenLagrangePointEval gl{};
+                    if (!evaluate_green_lagrange_point(grad_u, *mat, false, gl)) {
+                        error = "element_inversion_negative_jacobian: det(F) = " +
+                                std::to_string(gl.J) + " <= 0 during field reconstruction at element " +
+                                std::to_string(e);
+                        return false;
                     }
-                    eden_el_q += 0.5 * eps_v[r] * sig_el;
-                    sig_tot[r] = sig_el + sig_vis;
+                    min_j_accum = std::min(min_j_accum, gl.J);
+                    max_gl_e_accum = std::max(max_gl_e_accum, gl.max_abs_e);
+                    eps_v = gl.E_voigt;
+                    gl_e_ten_q = gl.E_ten;
+                    pk2_s_q = gl.S_voigt;
+                    pk1_p_q = gl.P_row9;
+                    eden_el_q = gl.psi_j_m3;
+                    for (int r = 0; r < 6; ++r) {
+                        double sig_vis = 0.0;
+                        if (viscous) {
+                            for (int k = 0; k < 6; ++k) {
+                                const double eta = (mat->has_kelvin_voigt ? mat->eta_lab[r][k] : 0.0) +
+                                                   mat->rayleigh_beta_s * mat->c_lab[r][k];
+                                sig_vis += eta * eps_rate[k];
+                            }
+                        }
+                        sig_tot[r] = gl.S_voigt[r] + sig_vis;
+                    }
+                } else if (have_th_pressure) {
+                    fe_p->CalcShape(ip, p_shape);
+                    double p_q = 0.0;
+                    for (int a = 0; a < fe_p->GetDof(); ++a) {
+                        p_q += p_shape(a) * p_loc[static_cast<size_t>(a)];
+                    }
+                    for (int r = 0; r < 6; ++r) {
+                        double sig_red = 0.0, sig_vis = 0.0;
+                        for (int k = 0; k < 6; ++k) {
+                            sig_red += mat->c_red_lab[r][k] * eps_v[k];
+                            if (viscous) {
+                                const double eta = (mat->has_kelvin_voigt ? mat->eta_lab[r][k] : 0.0) +
+                                                   mat->rayleigh_beta_s * mat->c_red_lab[r][k];
+                                sig_vis += eta * eps_rate[k];
+                            }
+                        }
+                        eden_el_q += 0.5 * eps_v[r] * sig_red;
+                        const double p_term = (r < 3) ? (-p_q) : 0.0;
+                        sig_tot[r] = sig_red + p_term + sig_vis;
+                    }
+                    eden_el_q += 0.5 * (p_q * p_q) / mat->lambda_split_pa;
+                    gl_e_ten_q = {eps_v[0], eps_v[1], eps_v[2], 0.5 * eps_v[3], 0.5 * eps_v[4], 0.5 * eps_v[5]};
+                    pk2_s_q = sig_tot;
+                    pk1_p_q = {sig_tot[0], sig_tot[5], sig_tot[4],
+                               sig_tot[5], sig_tot[1], sig_tot[3],
+                               sig_tot[4], sig_tot[3], sig_tot[2]};
+                } else {
+                    for (int r = 0; r < 6; ++r) {
+                        double sig_el = 0.0, sig_vis = 0.0;
+                        for (int k = 0; k < 6; ++k) {
+                            sig_el += mat->c_lab[r][k] * eps_v[k];
+                            if (viscous) {
+                                const double eta = (mat->has_kelvin_voigt ? mat->eta_lab[r][k] : 0.0) +
+                                                   mat->rayleigh_beta_s * mat->c_lab[r][k];
+                                sig_vis += eta * eps_rate[k];
+                            }
+                        }
+                        eden_el_q += 0.5 * eps_v[r] * sig_el;
+                        sig_tot[r] = sig_el + sig_vis;
+                    }
+                    gl_e_ten_q = {eps_v[0], eps_v[1], eps_v[2], 0.5 * eps_v[3], 0.5 * eps_v[4], 0.5 * eps_v[5]};
+                    pk2_s_q = sig_tot;
+                    pk1_p_q = {sig_tot[0], sig_tot[5], sig_tot[4],
+                               sig_tot[5], sig_tot[1], sig_tot[3],
+                               sig_tot[4], sig_tot[3], sig_tot[2]};
                 }
             }
             if (stiffness_row) {
@@ -1804,12 +2939,16 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
             }
             build_rotation_b_theta(dshape_phys, b_theta);
             Vec3 theta_q{0.0, 0.0, 0.0};
+            Vec3 omega_lat_q{0.0, 0.0, 0.0};
             for (int r = 0; r < 3; ++r) {
-                double s = 0.0;
+                double su = 0.0, sv = 0.0;
                 for (int i = 0; i < n_el_dofs; ++i) {
-                    s += b_theta(r, i) * u_loc[static_cast<size_t>(i)];
+                    const double br = b_theta(r, i);
+                    su += br * u_loc[static_cast<size_t>(i)];
+                    sv += br * v_loc[static_cast<size_t>(i)];
                 }
-                theta_q[static_cast<size_t>(r)] = s;
+                theta_q[static_cast<size_t>(r)] = su;
+                omega_lat_q[static_cast<size_t>(r)] = sv;
             }
             Vec3 v_q{0.0, 0.0, 0.0};
             for (int a = 0; a < nd; ++a) {
@@ -1819,6 +2958,7 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                 v_q[2] += sa * v_loc[static_cast<size_t>(3 * a + 2)];
             }
             Vec3 m_q{0.0, 0.0, 0.0};
+            Vec3 dm_dt_q{0.0, 0.0, 0.0};
             if (m_parent_soa != nullptr && mat->is_ferromagnet) {
                 for (int a = 0; a < nv; ++a) {
                     const uint32_t pv = mesh_space_->mech_vertex_to_parent[static_cast<size_t>(elem_verts[a])];
@@ -1826,6 +2966,11 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                     m_q[0] += sa * m_parent_soa[0u * n_parent_nodes + pv];
                     m_q[1] += sa * m_parent_soa[1u * n_parent_nodes + pv];
                     m_q[2] += sa * m_parent_soa[2u * n_parent_nodes + pv];
+                    if (dm_dt_parent_soa != nullptr) {
+                        dm_dt_q[0] += sa * dm_dt_parent_soa[0u * n_parent_nodes + pv];
+                        dm_dt_q[1] += sa * dm_dt_parent_soa[1u * n_parent_nodes + pv];
+                        dm_dt_q[2] += sa * dm_dt_parent_soa[2u * n_parent_nodes + pv];
+                    }
                 }
             }
 
@@ -1836,13 +2981,29 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                 sig_mel = evaluate_symmetric_mel_stress_lab(*mat, m_q);
                 evaluate_symmetric_mel_energy_and_neg_dm(*mat, m_q, eps_v, eden_mel_q, unused_neg);
             }
+            const bool need_local_mat =
+                mat->is_ferromagnet &&
+                ((mat->include_lattice_rotation && spatial_ani) ||
+                 (mat->include_shape_rotation && spatial_ms) ||
+                 (mat->include_barnett_gyromagnetic && (spatial_ms || spatial_alpha)));
+            const ElasticRegionMaterial local_mat = need_local_mat
+                ? resolve_local_material_at_qp(e, elem_verts, m_shape, *mat)
+                : *mat;
+
             MelcherRotationalPointEval rot{};
             if (mat->is_ferromagnet && mat->include_lattice_rotation) {
-                const ElasticRegionMaterial local_mat = spatial_ani
-                    ? resolve_local_material_at_qp(e, elem_verts, m_shape, *mat)
-                    : *mat;
                 rot = evaluate_melcher_rotational_coupling(local_mat, m_q, theta_q);
                 eden_mel_q += rot.energy_density_j_m3;
+            }
+            ShapeRotationPointEval shp{};
+            if (mat->is_ferromagnet && mat->include_shape_rotation) {
+                const Mat3 g_q = compute_disp_gradient_3x3(dshape_phys, u_loc);
+                shp = evaluate_shape_rotation_coupling(local_mat, m_q, g_q);
+                eden_mel_q += shp.energy_density_j_m3;
+            }
+            BarnettEdhPointEval edh{};
+            if (mat->is_ferromagnet && mat->include_barnett_gyromagnetic) {
+                edh = evaluate_barnett_edh_stress(local_mat, m_q, dm_dt_q, omega_lat_q);
             }
             total_e_mel += w * eden_mel_q;
 
@@ -1854,10 +3015,20 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                 eps_v[0], eps_v[1], eps_v[2],
                 0.5 * eps_v[3], 0.5 * eps_v[4], 0.5 * eps_v[5],
             };
-            for (int r = 0; r < 6; ++r) sig_tot[r] += sig_mel[r];
+            Vec6 sig_piezo{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            if (have_piezo) {
+                piezo_ops->evaluate_element_piezo_stress_at_ip(e, ip, tr, phi_raw_piezo, sig_piezo);
+            }
+            for (int r = 0; r < 6; ++r) {
+                sig_tot[r] += sig_mel[r] + shp.sigma_shape_sym_voigt[static_cast<size_t>(r)] + sig_piezo[r];
+            }
             const Mat3 omega = axial_theta_to_omega_tensor(theta_q);
             const Vec3 omega_3{omega[1][2], omega[0][2], omega[0][1]};
-            const Vec3 sig_rot_3{rot.sigma_rot[1][2], rot.sigma_rot[0][2], rot.sigma_rot[0][1]};
+            const Vec3 sig_rot_3{
+                rot.sigma_rot[1][2] + shp.sigma_shape_rot[1][2],
+                rot.sigma_rot[0][2] + shp.sigma_shape_rot[0][2],
+                rot.sigma_rot[0][1] + shp.sigma_shape_rot[0][1],
+            };
 
             for (int a = 0; a < nv; ++a) {
                 const uint32_t mv = static_cast<uint32_t>(elem_verts[a]);
@@ -1866,6 +3037,11 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                 for (int r = 0; r < 6; ++r) {
                     out_fields.eps_ten_6[6u * mv + static_cast<size_t>(r)] += wa * eps_ten[static_cast<size_t>(r)];
                     out_fields.sigma_6[6u * mv + static_cast<size_t>(r)] += wa * sig_tot[static_cast<size_t>(r)];
+                    out_fields.gl_strain_6[6u * mv + static_cast<size_t>(r)] += wa * gl_e_ten_q[static_cast<size_t>(r)];
+                    out_fields.pk2_stress_6[6u * mv + static_cast<size_t>(r)] += wa * pk2_s_q[static_cast<size_t>(r)];
+                }
+                for (int r = 0; r < 9; ++r) {
+                    out_fields.pk1_stress_9[9u * mv + static_cast<size_t>(r)] += wa * pk1_p_q[static_cast<size_t>(r)];
                 }
                 out_fields.eden_el[mv] += wa * eden_el_q;
                 out_fields.eden_mel[mv] += wa * eden_mel_q;
@@ -1873,6 +3049,8 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                 for (int c = 0; c < 3; ++c) {
                     out_fields.omega_rot_3[3u * mv + static_cast<size_t>(c)] += wa * omega_3[static_cast<size_t>(c)];
                     out_fields.sigma_rot_3[3u * mv + static_cast<size_t>(c)] += wa * sig_rot_3[static_cast<size_t>(c)];
+                    out_fields.omega_lat_dot_3[3u * mv + static_cast<size_t>(c)] += wa * omega_lat_q[static_cast<size_t>(c)];
+                    out_fields.sigma_edh_3[3u * mv + static_cast<size_t>(c)] += wa * edh.sigma_edh_3[static_cast<size_t>(c)];
                 }
             }
         }
@@ -1884,6 +3062,11 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
             for (int r = 0; r < 6; ++r) {
                 out_fields.eps_ten_6[6u * mv + static_cast<size_t>(r)] *= inv;
                 out_fields.sigma_6[6u * mv + static_cast<size_t>(r)] *= inv;
+                out_fields.gl_strain_6[6u * mv + static_cast<size_t>(r)] *= inv;
+                out_fields.pk2_stress_6[6u * mv + static_cast<size_t>(r)] *= inv;
+            }
+            for (int r = 0; r < 9; ++r) {
+                out_fields.pk1_stress_9[9u * mv + static_cast<size_t>(r)] *= inv;
             }
             out_fields.eden_el[mv] *= inv;
             out_fields.eden_mel[mv] *= inv;
@@ -1891,13 +3074,24 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
             for (int c = 0; c < 3; ++c) {
                 out_fields.omega_rot_3[3u * mv + static_cast<size_t>(c)] *= inv;
                 out_fields.sigma_rot_3[3u * mv + static_cast<size_t>(c)] *= inv;
+                out_fields.omega_lat_dot_3[3u * mv + static_cast<size_t>(c)] *= inv;
+                out_fields.sigma_edh_3[3u * mv + static_cast<size_t>(c)] *= inv;
             }
         }
     }
 
-    out_fields.e_el_j = compute_elastic_energy(u_mech);
+    out_fields.e_el_j = compute_elastic_energy(u_mech, have_th_pressure ? p_mech : nullptr);
     out_fields.e_kin_el_j = compute_kinetic_energy(v_mech, use_lumped_mass);
     out_fields.e_mel_j = total_e_mel;
+    out_fields.interface_energy_j = compute_interface_energy(u_mech);
+    out_fields.min_deformation_jacobian = std::isfinite(min_j_accum) ? min_j_accum : 1.0;
+    out_fields.max_green_lagrange_strain = max_gl_e_accum;
+    if (have_piezo) {
+        if (!piezo_ops->reconstruct_piezo_fields(
+                u_mech, *phi_cond, out_fields.phi_e, out_fields.e_field_3, out_fields.d_field_3, error)) {
+            return false;
+        }
+    }
     return true;
 }
 

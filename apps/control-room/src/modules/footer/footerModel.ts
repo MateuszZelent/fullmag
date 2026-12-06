@@ -56,11 +56,8 @@ export interface FooterLogSort {
 }
 
 export function isTransportErrorEntry(entry: RequestDiagnosticEntry): boolean {
-  if (
-    entry.outcome === "error" ||
-    entry.outcome === "network-error" ||
-    entry.outcome === "aborted"
-  ) {
+  if (entry.outcome === "aborted") return false;
+  if (entry.outcome === "error" || entry.outcome === "network-error") {
     return true;
   }
   return entry.status !== null && (entry.status >= 400 || entry.status === 0);

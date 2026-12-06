@@ -98,7 +98,9 @@ def _parse_timestamp(value: str) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.astimezone()
 
 
-def _parse_git_log(output: str, limit: int) -> tuple[DocumentationCommit, ...]:
+def _parse_git_log(
+    output: str, limit: int, *, require_changed_paths: bool
+) -> tuple[DocumentationCommit, ...]:
     commits: list[DocumentationCommit] = []
     for raw_record in output.split(_COMMIT_SEPARATOR):
         record = raw_record.strip("\n")
@@ -132,7 +134,7 @@ def _parse_git_log(output: str, limit: int) -> tuple[DocumentationCommit, ...]:
             else:
                 changed_paths_list.append(line.strip())
         changed_paths = tuple(dict.fromkeys(changed_paths_list))
-        if not changed_paths:
+        if require_changed_paths and not changed_paths:
             continue
         commits.append(
             DocumentationCommit(
@@ -156,7 +158,10 @@ def _documentation_commits(
 ) -> tuple[DocumentationCommit, ...]:
     repository_root = Path(repository_root_text)
     requested = max(1, min(int(limit), 250))
-    scan_limit = min(max(requested * 4, requested), 1000)
+    scan_limit = min(requested * 4, 1000) if pathspecs else requested
+    # The unfiltered GitHub panel needs subjects and SHAs, not private-to-the-site
+    # file listings. It must also include commits without a file diff.
+    diff_args = ("--name-status", "-M", "--", *pathspecs) if pathspecs else ()
     output = _run_git(
         repository_root,
         "log",
@@ -164,14 +169,11 @@ def _documentation_commits(
         f"--max-count={scan_limit}",
         "--date=iso-strict",
         f"--pretty=format:{_COMMIT_SEPARATOR}%H{_FIELD_SEPARATOR}%cI{_FIELD_SEPARATOR}%s",
-        "--name-status",
-        "-M",
-        "--",
-        *pathspecs,
+        *diff_args,
     )
     if output is None:
         return ()
-    return _parse_git_log(output, requested)
+    return _parse_git_log(output, requested, require_changed_paths=bool(pathspecs))
 
 
 @lru_cache(maxsize=None)
@@ -415,7 +417,7 @@ class DocumentationChangelogDirective(SphinxDirective):
 
 
 class DocumentationChangelogTabsDirective(SphinxDirective):
-    """Render separate documentation and GitHub/code change histories."""
+    """Render a focused documentation history and the full repository timeline."""
 
     has_content = False
     option_spec = {
@@ -434,13 +436,13 @@ class DocumentationChangelogTabsDirective(SphinxDirective):
             "",
             (
                 '<input class="fm-changelog-tab-input" type="radio" '
-                'name="fm-changelog-tab" id="fm-changelog-tab-documentation" checked="checked">'
+                'name="fm-changelog-tab" id="fm-changelog-tab-documentation">'
                 '<label class="fm-changelog-tab-label fm-changelog-tab-label--documentation" '
                 'for="fm-changelog-tab-documentation">Documentation</label>'
                 '<input class="fm-changelog-tab-input" type="radio" '
-                'name="fm-changelog-tab" id="fm-changelog-tab-code">'
+                'name="fm-changelog-tab" id="fm-changelog-tab-code" checked="checked">'
                 '<label class="fm-changelog-tab-label fm-changelog-tab-label--code" '
-                'for="fm-changelog-tab-code">GitHub / code</label>'
+                'for="fm-changelog-tab-code">GitHub / all changes</label>'
             ),
             format="html",
         )
@@ -474,15 +476,15 @@ class DocumentationChangelogTabsDirective(SphinxDirective):
         )
         code_panel += _history_container(
             app,
-            pathspecs=tuple(app.config.documentation_code_changelog_pathspecs),
+            pathspecs=(),
             limit=int(
                 self.options.get("code-limit", app.config.documentation_code_changelog_limit)
             ),
             root_class="fm-code-changelog",
-            summary_label="Latest code change",
+            summary_label="Latest repository change",
             history_url=f"{repository_url}/commits/{branch}/",
-            empty_text="No code commits were found for the configured paths.",
-            show_paths=show_paths,
+            empty_text="No repository commits were found.",
+            show_paths=False,
         )
         root += code_panel
         return [root]
@@ -548,31 +550,6 @@ def setup(app: Sphinx) -> dict[str, object]:
             "packages/fullmag-py/tests/test_public_python_api_documentation.py",
             "packages/fullmag-py/tests/test_public_exchange_documentation.py",
             "packages/fullmag-py/tests/test_material_dmi_units.py",
-        ),
-        "html",
-    )
-    app.add_config_value(
-        "documentation_code_changelog_pathspecs",
-        (
-            ".",
-            ":(exclude)public_docs/site",
-            ":(exclude)docs",
-            ":(exclude)**/*.md",
-            ":(exclude)**/*.rst",
-            ":(exclude).github/workflows/documentation.yml",
-            ":(exclude).github/workflows/documentation-build.yml",
-            ":(exclude).agents/skills/scientific-documentation-contract",
-            ":(exclude)packages/fullmag-py/tests/test_public_python_api_documentation.py",
-            ":(exclude)packages/fullmag-py/tests/test_public_exchange_documentation.py",
-            ":(exclude)packages/fullmag-py/tests/test_material_dmi_units.py",
-            ":(exclude)scripts/public_docs_information_architecture.py",
-            ":(exclude)scripts/check_public_docs_information_architecture.py",
-            ":(exclude)scripts/test_public_docs_information_architecture.py",
-            ":(exclude)scripts/check_public_doc_examples.py",
-            ":(exclude)scripts/test_documentation_changelog_tabs.py",
-            ":(exclude)scripts/physics_diagrams",
-            ":(exclude)scripts/generate_physics_diagrams.py",
-            ":(exclude)scripts/test_public_docs_physics_diagrams.py",
         ),
         "html",
     )

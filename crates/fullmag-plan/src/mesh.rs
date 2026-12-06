@@ -85,8 +85,29 @@ pub(crate) fn mesh_has_air_elements(mesh: &MeshIR) -> bool {
         .any(|&marker| marker == AIR_REGION_MARKER)
 }
 
+pub(crate) fn mesh_has_air_elements_for_report(
+    mesh: &MeshIR,
+    report: Option<&fullmag_ir::FemSharedDomainBuildReportIR>,
+) -> bool {
+    if let Some(cert_v3) = report.and_then(|r| r.mixed_layer_topology_certificate_v3.as_ref()) {
+        return cert_v3.has_airbox();
+    }
+    mesh_has_air_elements(mesh)
+}
+
 pub(crate) fn resolved_domain_mesh_mode(mesh: &MeshIR) -> FemDomainMeshModeIR {
     if mesh_has_air_elements(mesh) {
+        FemDomainMeshModeIR::SharedDomainMeshWithAir
+    } else {
+        FemDomainMeshModeIR::MergedMagneticMesh
+    }
+}
+
+pub(crate) fn resolved_domain_mesh_mode_for_report(
+    mesh: &MeshIR,
+    report: Option<&fullmag_ir::FemSharedDomainBuildReportIR>,
+) -> FemDomainMeshModeIR {
+    if mesh_has_air_elements_for_report(mesh, report) {
         FemDomainMeshModeIR::SharedDomainMeshWithAir
     } else {
         FemDomainMeshModeIR::MergedMagneticMesh
@@ -810,14 +831,24 @@ pub(crate) fn pack_mesh_by_analysis(
     mesh: &MeshIR,
     analysis: &SharedDomainAnalysis,
 ) -> Result<(MeshIR, Vec<FemObjectSegmentIR>, Vec<FemMeshPartIR>), String> {
-    pack_mesh_by_analysis_with_options(mesh, analysis, false)
+    pack_mesh_by_analysis_with_options(mesh, analysis, false, false)
+        .map(|(reordered_mesh, segments, parts, _)| (reordered_mesh, segments, parts))
 }
 
 pub(crate) fn pack_mesh_by_analysis_with_options(
     mesh: &MeshIR,
     analysis: &SharedDomainAnalysis,
+    preserve_shared_nodes: bool,
     keep_bonded_interfaces: bool,
-) -> Result<(MeshIR, Vec<FemObjectSegmentIR>, Vec<FemMeshPartIR>), String> {
+) -> Result<
+    (
+        MeshIR,
+        Vec<FemObjectSegmentIR>,
+        Vec<FemMeshPartIR>,
+        BTreeMap<u32, BTreeMap<usize, u32>>,
+    ),
+    String,
+> {
     let ordered_regions = &analysis.ordered_regions;
     let shared_markers_by_node = analysis
         .shared_interface_nodes
@@ -830,6 +861,7 @@ pub(crate) fn pack_mesh_by_analysis_with_options(
     let mut node_count_by_marker = BTreeMap::new();
     let mut node_map_by_object = BTreeMap::<String, BTreeMap<usize, u32>>::new();
     let mut coordinate_map_by_object = BTreeMap::<String, BTreeMap<[u64; 3], u32>>::new();
+    let mut global_shared_node_map = BTreeMap::<usize, u32>::new();
     let mut global_node_map = BTreeMap::<usize, u32>::new();
     let mut global_coordinate_map = BTreeMap::<[u64; 3], u32>::new();
     for entry in ordered_regions {
@@ -849,6 +881,14 @@ pub(crate) fn pack_mesh_by_analysis_with_options(
             if (*owner == marker || shared_with_marker)
                 && !object_node_map.contains_key(&node_index)
             {
+                if preserve_shared_nodes && shared_markers_by_node.contains_key(&node_index) {
+                    if let Some(&existing_shared) = global_shared_node_map.get(&node_index) {
+                        object_node_map.insert(node_index, existing_shared);
+                        let key = coordinate_key(mesh.nodes[node_index]);
+                        object_coordinate_map.entry(key).or_insert(existing_shared);
+                        continue;
+                    }
+                }
                 let key = coordinate_key(mesh.nodes[node_index]);
                 if keep_bonded_interfaces {
                     if let Some(&existing_index) = global_node_map
@@ -862,10 +902,18 @@ pub(crate) fn pack_mesh_by_analysis_with_options(
                 }
                 if let Some(existing_index) = object_coordinate_map.get(&key) {
                     object_node_map.insert(node_index, *existing_index);
+                    if preserve_shared_nodes && shared_markers_by_node.contains_key(&node_index) {
+                        global_shared_node_map
+                            .entry(node_index)
+                            .or_insert(*existing_index);
+                    }
                 } else {
                     let new_index = reordered_nodes.len() as u32;
                     object_node_map.insert(node_index, new_index);
                     object_coordinate_map.insert(key, new_index);
+                    if preserve_shared_nodes && shared_markers_by_node.contains_key(&node_index) {
+                        global_shared_node_map.insert(node_index, new_index);
+                    }
                     if keep_bonded_interfaces {
                         global_node_map.insert(node_index, new_index);
                         global_coordinate_map.insert(key, new_index);
@@ -1320,7 +1368,7 @@ pub(crate) fn pack_mesh_by_analysis_with_options(
         });
     }
 
-    Ok((reordered_mesh, object_segments, mesh_parts))
+    Ok((reordered_mesh, object_segments, mesh_parts, node_map_by_marker))
 }
 
 fn rebind_mixed_v2_certificate_after_packing(
@@ -1428,6 +1476,282 @@ fn rebind_mixed_v2_certificate_after_packing(
     }
 
     certificate.topology_fingerprint = fingerprint.clone();
+    Ok(fingerprint)
+}
+
+fn rebind_mixed_v3_certificate_after_packing(
+    mesh: &MeshIR,
+    node_map_by_marker: &BTreeMap<u32, BTreeMap<usize, u32>>,
+    certificate: &mut fullmag_ir::MixedLayerTopologyCertificateV3IR,
+) -> Result<String, String> {
+    let fingerprint_version = certificate.topology_fingerprint_version.clone();
+    let fingerprint = mesh
+        .mixed_topology_fingerprint_for_version(&fingerprint_version)
+        .map_err(|error| format!("mixed v3 packed topology fingerprint failed: {error}"))?;
+
+    let mut body_marker_by_object = BTreeMap::<String, u32>::new();
+    let mut nodes_by_object = BTreeMap::<String, BTreeSet<u32>>::new();
+    let mut elements_by_object = BTreeMap::<String, Vec<u64>>::new();
+    for region in &certificate.magnetic_regions {
+        body_marker_by_object.insert(region.object_id.clone(), region.body_marker);
+        let mut nodes = BTreeSet::new();
+        let mut elements = Vec::new();
+        for (ordinal, marker) in mesh.element_markers.iter().enumerate() {
+            if *marker != region.body_marker {
+                continue;
+            }
+            let cell_nodes = mesh.cells.item_nodes(ordinal).ok_or_else(|| {
+                format!(
+                    "mixed v3 packed body '{}' has invalid cell CSR",
+                    region.object_id
+                )
+            })?;
+            nodes.extend(cell_nodes.iter().copied());
+            let global_ordinal = mesh
+                .cells
+                .global_ordinals
+                .get(ordinal)
+                .copied()
+                .unwrap_or(ordinal as u64);
+            elements.push(global_ordinal);
+        }
+        if nodes.is_empty() || elements.is_empty() {
+            return Err(format!(
+                "mixed v3 packed body '{}' has no remapped cells",
+                region.object_id
+            ));
+        }
+        nodes_by_object.insert(region.object_id.clone(), nodes);
+        elements_by_object.insert(region.object_id.clone(), elements);
+    }
+
+    let remap_body_node = |body_marker: u32, old_node: u32, context: &str| -> Result<u32, String> {
+        node_map_by_marker
+            .get(&body_marker)
+            .and_then(|mapping| mapping.get(&(old_node as usize)))
+            .copied()
+            .ok_or_else(|| {
+                format!(
+                    "mixed v3 packing remap missing node {old_node} for body_marker {body_marker} ({context})"
+                )
+            })
+    };
+
+    // Capture old->new remap for split-interface tie pairs before mutating interface_markers.
+    let mut split_node_remap = BTreeMap::<u32, u32>::new();
+    for marker in &certificate.interface_markers {
+        if marker.pairing_kind != "split_coincident_pair" {
+            continue;
+        }
+        let minus_marker = *body_marker_by_object
+            .get(&marker.minus_object_id)
+            .ok_or_else(|| {
+                format!(
+                    "mixed v3 split interface '{}' references unknown minus_object_id '{}'",
+                    marker.marker_name, marker.minus_object_id
+                )
+            })?;
+        let plus_object_id = marker.plus_object_id.as_deref().ok_or_else(|| {
+            format!(
+                "mixed v3 split interface '{}' is missing plus_object_id",
+                marker.marker_name
+            )
+        })?;
+        let plus_marker = *body_marker_by_object.get(plus_object_id).ok_or_else(|| {
+            format!(
+                "mixed v3 split interface '{}' references unknown plus_object_id '{plus_object_id}'",
+                marker.marker_name
+            )
+        })?;
+        for pair in &marker.facet_pairs {
+            for &node in &pair.minus_nodes {
+                let mapped = remap_body_node(minus_marker, node, &marker.marker_name)?;
+                split_node_remap.insert(node, mapped);
+            }
+            for &node in &pair.plus_nodes {
+                let mapped = remap_body_node(plus_marker, node, &marker.marker_name)?;
+                split_node_remap.insert(node, mapped);
+            }
+        }
+    }
+
+    // Remap interface_markers facets and recompute interface_topology_digest.
+    for marker in &mut certificate.interface_markers {
+        let minus_marker = *body_marker_by_object
+            .get(&marker.minus_object_id)
+            .ok_or_else(|| {
+                format!(
+                    "mixed v3 interface '{}' references unknown minus_object_id '{}'",
+                    marker.marker_name, marker.minus_object_id
+                )
+            })?;
+        let plus_marker = match marker.plus_object_id.as_deref() {
+            Some(plus_id) => Some(*body_marker_by_object.get(plus_id).ok_or_else(|| {
+                format!(
+                    "mixed v3 interface '{}' references unknown plus_object_id '{plus_id}'",
+                    marker.marker_name
+                )
+            })?),
+            None => None,
+        };
+        for pair in &mut marker.facet_pairs {
+            let plus_m = plus_marker.ok_or_else(|| {
+                format!(
+                    "mixed v3 interface '{}' carries facet_pairs without plus_object_id",
+                    marker.marker_name
+                )
+            })?;
+            for node in &mut pair.minus_nodes {
+                *node = remap_body_node(minus_marker, *node, &marker.marker_name)?;
+            }
+            for node in &mut pair.plus_nodes {
+                *node = remap_body_node(plus_m, *node, &marker.marker_name)?;
+            }
+        }
+        for facet in &mut marker.single_sided_facets {
+            for node in &mut facet.nodes {
+                *node = remap_body_node(minus_marker, *node, &marker.marker_name)?;
+            }
+        }
+        marker.interface_topology_digest = fullmag_ir::mixed_v3_interface_marker_digest(marker)?;
+    }
+
+    // Remap scalar_potential_tie_pairs and recompute digest if present.
+    if !certificate.scalar_potential_tie_pairs.is_empty() {
+        let fallback_remap_any = |old_node: u32| -> Option<u32> {
+            let mut found = None;
+            for mapping in node_map_by_marker.values() {
+                if let Some(&mapped) = mapping.get(&(old_node as usize)) {
+                    if let Some(prev) = found {
+                        if prev != mapped {
+                            return None;
+                        }
+                    } else {
+                        found = Some(mapped);
+                    }
+                }
+            }
+            found
+        };
+        for pair in &mut certificate.scalar_potential_tie_pairs {
+            let old_a = pair[0];
+            let old_b = pair[1];
+            let new_a = split_node_remap
+                .get(&old_a)
+                .copied()
+                .or_else(|| fallback_remap_any(old_a))
+                .ok_or_else(|| {
+                    format!("mixed v3 packing remap missing scalar tie node {old_a}")
+                })?;
+            let new_b = split_node_remap
+                .get(&old_b)
+                .copied()
+                .or_else(|| fallback_remap_any(old_b))
+                .ok_or_else(|| {
+                    format!("mixed v3 packing remap missing scalar tie node {old_b}")
+                })?;
+            *pair = [new_a, new_b];
+        }
+        certificate.scalar_potential_tie_pairs_digest = Some(
+            fullmag_ir::mixed_v3_scalar_tie_pairs_digest(&certificate.scalar_potential_tie_pairs),
+        );
+    }
+
+    // Update region digests and exact_sweep evidence.
+    let region_metadata = certificate
+        .magnetic_regions
+        .iter()
+        .map(|region| {
+            (
+                region.object_id.clone(),
+                region.body_marker,
+                region.material_marker,
+            )
+        })
+        .collect::<Vec<_>>();
+    for region in &mut certificate.magnetic_regions {
+        let nodes = nodes_by_object
+            .get(&region.object_id)
+            .ok_or_else(|| format!("mixed v3 packed body '{}' has no node map", region.object_id))?;
+        let elements = elements_by_object
+            .get(&region.object_id)
+            .ok_or_else(|| {
+                format!(
+                    "mixed v3 packed body '{}' has no element map",
+                    region.object_id
+                )
+            })?;
+        let node_digest = fullmag_ir::mixed_v3_node_order_digest(nodes);
+        let element_digest = fullmag_ir::mixed_v3_element_order_digest(elements);
+        region.node_count = nodes.len() as u64;
+        region.element_count = elements.len() as u64;
+        region.node_order_digest = node_digest.clone();
+        region.element_order_digest = element_digest;
+        if let Some(sweep) = region.exact_sweep.as_mut() {
+            sweep.topology_fingerprint_version = fingerprint_version.clone();
+            sweep.topology_fingerprint = fingerprint.clone();
+            sweep.node_order_digest = node_digest;
+        }
+    }
+
+    // Update body_separation_pairs gaps and shared_node_counts.
+    let mut bounds_by_object = BTreeMap::<String, ([f64; 3], [f64; 3])>::new();
+    for (object_id, nodes) in &nodes_by_object {
+        let node_indices = nodes.iter().copied().collect::<Vec<_>>();
+        let bounds = mesh_bounds_from_node_indices(mesh, &node_indices).ok_or_else(|| {
+            format!("mixed v3 packed body '{object_id}' has no finite node bounds")
+        })?;
+        bounds_by_object.insert(object_id.clone(), bounds);
+    }
+    for pair in &mut certificate.body_separation_pairs {
+        let left = bounds_by_object.get(&pair.body_a).ok_or_else(|| {
+            format!("mixed v3 packed separation body '{}' is missing", pair.body_a)
+        })?;
+        let right = bounds_by_object.get(&pair.body_b).ok_or_else(|| {
+            format!("mixed v3 packed separation body '{}' is missing", pair.body_b)
+        })?;
+        let mut squared_gap = 0.0;
+        for axis in 0..3 {
+            let separation = (left.0[axis] - right.1[axis])
+                .max(right.0[axis] - left.1[axis])
+                .max(0.0);
+            squared_gap += separation * separation;
+        }
+        pair.min_gap_m = squared_gap.sqrt();
+        if let (Some(nodes_a), Some(nodes_b)) = (
+            nodes_by_object.get(&pair.body_a),
+            nodes_by_object.get(&pair.body_b),
+        ) {
+            pair.shared_node_count = nodes_a.intersection(nodes_b).count() as u64;
+        }
+    }
+
+    // Update body_material_fields digests.
+    for (object_id, body_marker, material_marker) in &region_metadata {
+        let nodes = nodes_by_object
+            .get(object_id)
+            .ok_or_else(|| format!("mixed v3 packed body '{object_id}' has no node map"))?;
+        let elements = elements_by_object
+            .get(object_id)
+            .ok_or_else(|| format!("mixed v3 packed body '{object_id}' has no element map"))?;
+        let field = certificate
+            .body_material_fields
+            .iter_mut()
+            .find(|field| field.object_id.as_str() == object_id.as_str())
+            .ok_or_else(|| format!("mixed v3 packed body '{object_id}' has no material field"))?;
+        field.node_order_digest = fullmag_ir::mixed_v3_node_order_digest(nodes);
+        field.element_order_digest = fullmag_ir::mixed_v3_element_order_digest(elements);
+        field.field_digest = fullmag_ir::mixed_v3_body_material_field_digest(
+            field,
+            &fingerprint_version,
+            &fingerprint,
+            *body_marker,
+            *material_marker,
+        )?;
+    }
+
+    certificate.topology_fingerprint = fingerprint.clone();
+    certificate.certificate_digest = fullmag_ir::mixed_v3_certificate_digest(certificate)?;
     Ok(fingerprint)
 }
 
@@ -1622,6 +1946,7 @@ fn reject_distinct_magnetic_object_face_contacts(
     mesh: &MeshIR,
     problem: &ProblemIR,
     analysis: &SharedDomainAnalysis,
+    certified_conformal_pairs: &BTreeSet<(u32, u32)>,
 ) -> Result<(), String> {
     let mut magnetic_ids = BTreeSet::<&str>::new();
     for magnet in &problem.magnets {
@@ -1689,11 +2014,19 @@ fn reject_distinct_magnetic_object_face_contacts(
             .filter_map(|marker| object_by_marker.get(marker).copied())
             .collect::<BTreeSet<_>>();
         if object_ids.len() > 1 {
-            return Err(format!(
-                "fem_shared_domain_object_contact_unsupported: face {:?} joins distinct magnetic objects {:?}; node splitting has no accepted native typed-facet/space contract",
-                face,
-                object_ids
-            ));
+            let marker_vec: Vec<u32> = markers.iter().copied().collect();
+            let all_pairs_certified = marker_vec.len() == 2
+                && certified_conformal_pairs.contains(&(
+                    marker_vec[0].min(marker_vec[1]),
+                    marker_vec[0].max(marker_vec[1]),
+                ));
+            if !all_pairs_certified {
+                return Err(format!(
+                    "fem_shared_domain_object_contact_unsupported: face {:?} joins distinct magnetic objects {:?}; node splitting has no accepted native typed-facet/space contract",
+                    face,
+                    object_ids
+                ));
+            }
         }
     }
     Ok(())
@@ -1888,6 +2221,7 @@ fn mixed_p1_scope_failed_predicates(
         || !problem.elastic_bodies.is_empty()
         || !problem.magnetostriction_laws.is_empty()
         || !problem.mechanical_bcs.is_empty()
+        || !problem.mechanical_interfaces.is_empty()
         || !problem.mechanical_loads.is_empty()
         || problem.pbc.is_some()
     {
@@ -2067,6 +2401,7 @@ fn pure_prism_p2_scope_failed_predicates(
         || !problem.elastic_bodies.is_empty()
         || !problem.magnetostriction_laws.is_empty()
         || !problem.mechanical_bcs.is_empty()
+        || !problem.mechanical_interfaces.is_empty()
         || !problem.mechanical_loads.is_empty()
         || problem.pbc.is_some()
     {
@@ -2326,6 +2661,7 @@ fn mixed_p1_v2_scope_failed_predicates(
         || !problem.elastic_bodies.is_empty()
         || !problem.magnetostriction_laws.is_empty()
         || !problem.mechanical_bcs.is_empty()
+        || !problem.mechanical_interfaces.is_empty()
         || !problem.mechanical_loads.is_empty()
         || problem.pbc.is_some()
     {
@@ -2402,6 +2738,340 @@ fn validate_mixed_p1_v2_execution_scope(
     ))
 }
 
+fn mixed_v3_scalar_field_value(
+    field: &fullmag_ir::BodyMaterialFieldV3IR,
+    name: &str,
+) -> Option<f64> {
+    field.values.get(name).and_then(Value::as_f64)
+}
+
+fn problem_has_tier2_spin_transport(problem: &ProblemIR) -> bool {
+    problem.spin_transport_modules.iter().any(|module| {
+        module.solver.operator_version
+            == crate::spin_transport::FEM_TIER2_BROKEN_H1_OPERATOR_VERSION
+    })
+}
+
+fn is_tier2_nonmagnetic_v3_region(
+    problem: &ProblemIR,
+    certificate: &fullmag_ir::MixedLayerTopologyCertificateV3IR,
+    object_id: &str,
+) -> bool {
+    if !problem_has_tier2_spin_transport(problem) {
+        return false;
+    }
+    let has_zero_ms = certificate
+        .body_material_fields
+        .iter()
+        .find(|field| field.object_id == object_id)
+        .and_then(|field| mixed_v3_scalar_field_value(field, "Ms"))
+        == Some(0.0);
+    if !has_zero_ms {
+        return false;
+    }
+    let in_spin_domain = problem.spin_transport_modules.iter().any(|module| {
+        module
+            .domain
+            .iter()
+            .any(|region| region.object_id == object_id)
+    });
+    let in_charge_domain = problem.current_modules.iter().any(|module| {
+        matches!(
+            module,
+            fullmag_ir::CurrentModuleIR::CurrentTransport {
+                definition: Some(def),
+                ..
+            } if def.domain.iter().any(|region| region.object_id == object_id)
+        )
+    });
+    in_spin_domain || in_charge_domain
+}
+
+fn mixed_v3_tier2_nonmagnetic_field_is_valid(field: &fullmag_ir::BodyMaterialFieldV3IR) -> bool {
+    mixed_v3_scalar_field_value(field, "Ms") == Some(0.0)
+        && mixed_v3_scalar_field_value(field, "Aex") == Some(0.0)
+        && mixed_v3_scalar_field_value(field, "alpha") == Some(0.0)
+        && mixed_v3_scalar_field_value(field, "Ku1") == Some(0.0)
+}
+
+fn mixed_v3_body_material_matches_problem(
+    problem: &ProblemIR,
+    region: &fullmag_ir::MagneticRegionV3IR,
+    field: &fullmag_ir::BodyMaterialFieldV3IR,
+) -> bool {
+    let Some(magnet) = problem.magnets.iter().find(|magnet| {
+        magnet.name == region.object_id
+            || magnet.object_id.as_deref() == Some(region.object_id.as_str())
+    }) else {
+        return false;
+    };
+    let Some(material) = problem
+        .materials
+        .iter()
+        .find(|material| material.name == magnet.material)
+    else {
+        return false;
+    };
+    let close_scalar = |actual: Option<f64>, expected: f64| {
+        actual.is_some_and(|actual| {
+            actual.is_finite()
+                && expected.is_finite()
+                && (actual - expected).abs()
+                    <= 1.0e-12 * actual.abs().max(expected.abs()).max(1.0e-300)
+        })
+    };
+    let close_axis = |actual: Option<f64>, expected: f64| {
+        actual.is_some_and(|actual| {
+            actual.is_finite()
+                && expected.is_finite()
+                && (actual - expected).abs() <= 1.0e-12
+        })
+    };
+    let expected_axis = material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]);
+    let axis_matches = field
+        .values
+        .get("anisotropy_axis")
+        .and_then(Value::as_array)
+        .is_some_and(|axis| {
+            axis.len() == 3
+                && axis
+                    .iter()
+                    .enumerate()
+                    .all(|(index, value)| close_axis(value.as_f64(), expected_axis[index]))
+        });
+    close_scalar(
+        mixed_v3_scalar_field_value(field, "Ms"),
+        material.saturation_magnetisation,
+    ) && close_scalar(
+        mixed_v3_scalar_field_value(field, "Aex"),
+        material.exchange_stiffness,
+    ) && close_scalar(
+        mixed_v3_scalar_field_value(field, "alpha"),
+        material.damping,
+    ) && close_scalar(
+        mixed_v3_scalar_field_value(field, "Ku1"),
+        material.uniaxial_anisotropy.unwrap_or(0.0),
+    ) && axis_matches
+}
+
+fn mixed_p1_v3_scope_failed_predicates(
+    problem: &ProblemIR,
+    certificate: &fullmag_ir::MixedLayerTopologyCertificateV3IR,
+) -> Vec<&'static str> {
+    let fem_order = problem
+        .backend_policy
+        .discretization_hints
+        .as_ref()
+        .and_then(|hints| hints.fem.as_ref())
+        .map(|hints| hints.order);
+    let device = match effective_runtime_device(problem) {
+        "cuda" => "gpu",
+        device => device,
+    };
+    let mut exchange_count = 0usize;
+    let mut demag_count = 0usize;
+    let mut unsupported_energy = false;
+    for term in &problem.energy_terms {
+        match term {
+            fullmag_ir::EnergyTermIR::Exchange => exchange_count += 1,
+            fullmag_ir::EnergyTermIR::Demag { realization }
+                if matches!(
+                    realization,
+                    fullmag_ir::RequestedFemDemagIR::Auto
+                        | fullmag_ir::RequestedFemDemagIR::PoissonRobin
+                        | fullmag_ir::RequestedFemDemagIR::PoissonDirichlet
+                ) =>
+            {
+                demag_count += 1;
+            }
+            fullmag_ir::EnergyTermIR::InterfacialDmi { .. }
+            | fullmag_ir::EnergyTermIR::BulkDmi { .. }
+            | fullmag_ir::EnergyTermIR::RotatedInterfacialDmi { .. }
+            | fullmag_ir::EnergyTermIR::Zeeman { .. }
+            | fullmag_ir::EnergyTermIR::OerstedCylinder { .. }
+            | fullmag_ir::EnergyTermIR::OerstedField { .. } => {}
+            _ => unsupported_energy = true,
+        }
+    }
+
+    let supports_study = match &problem.study {
+        fullmag_ir::StudyIR::Relaxation {
+            algorithm:
+                fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+                | fullmag_ir::RelaxationAlgorithmIR::NonlinearCg
+                | fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped,
+            ..
+        } => true,
+        fullmag_ir::StudyIR::TimeEvolution {
+            dynamics: fullmag_ir::DynamicsIR::Llg { integrator, .. },
+            ..
+        } => matches!(
+            integrator.as_str(),
+            "auto" | "heun" | "rk4" | "rk23" | "rk45" | "bdf2" | "implicit_midpoint" | "esdirk"
+        ),
+        fullmag_ir::StudyIR::Eigenmodes { operator, .. } => {
+            matches!(operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+        }
+        fullmag_ir::StudyIR::Hysteresis { .. }
+        | fullmag_ir::StudyIR::IvSweep { .. }
+        | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+        | fullmag_ir::StudyIR::RfFrequencySweep { .. } => true,
+        _ => false,
+    };
+
+    let mut failed = Vec::new();
+    if !matches!(
+        problem.backend_policy.requested_backend,
+        fullmag_ir::BackendTarget::Fem | fullmag_ir::BackendTarget::Auto
+    ) {
+        failed.push("backend_not_fem_or_auto");
+    }
+    if problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double {
+        failed.push("precision_not_double");
+    }
+    if !matches!(device, "cpu" | "gpu" | "auto") {
+        failed.push("device_not_cpu_gpu_or_auto");
+    }
+    if fem_order != Some(1) {
+        failed.push("fem_order_not_p1");
+    }
+    let body_count = certificate.magnetic_regions.len();
+    let nm_tier2_count = certificate
+        .magnetic_regions
+        .iter()
+        .filter(|region| is_tier2_nonmagnetic_v3_region(problem, certificate, &region.object_id))
+        .count();
+    let magnetic_body_count = body_count.saturating_sub(nm_tier2_count);
+    if magnetic_body_count == 0 {
+        failed.push("v3_requires_at_least_one_magnetic_region");
+    }
+    if problem.magnets.len() != magnetic_body_count {
+        failed.push("magnet_count_differs_from_v3_certificate");
+    }
+    let mag_region_count = problem
+        .regions
+        .iter()
+        .filter(|r| problem.magnets.iter().any(|m| m.region == r.name))
+        .count();
+    let nonmag_regions_match = problem
+        .regions
+        .iter()
+        .filter(|r| !problem.magnets.iter().any(|m| m.region == r.name))
+        .all(|r| {
+            let is_spacer = certificate.spacer_regions.iter().any(|s| {
+                s.spacer_id == r.name
+                    || s.spacer_id == r.geometry
+                    || problem
+                        .physics_graph
+                        .as_ref()
+                        .and_then(|g| g.get("objects"))
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|objs| {
+                            objs.iter().any(|obj| {
+                                obj.get("geometry_id").and_then(|v| v.as_str())
+                                    == Some(r.geometry.as_str())
+                                    && obj.get("object_id").and_then(|v| v.as_str())
+                                        == Some(s.spacer_id.as_str())
+                            })
+                        })
+            });
+            let is_tier2_nm = is_tier2_nonmagnetic_v3_region(problem, certificate, &r.geometry)
+                || is_tier2_nonmagnetic_v3_region(problem, certificate, &r.name)
+                || problem.physics_objects.iter().any(|obj| {
+                    obj.geometry_id == r.geometry
+                        && is_tier2_nonmagnetic_v3_region(problem, certificate, &obj.object_id)
+                });
+            is_spacer || is_tier2_nm
+        });
+    if mag_region_count != magnetic_body_count || !nonmag_regions_match {
+        failed.push("region_count_differs_from_v3_certificate");
+    }
+    for region in &certificate.magnetic_regions {
+        let field = certificate
+            .body_material_fields
+            .iter()
+            .find(|field| field.object_id == region.object_id);
+        let matches = if is_tier2_nonmagnetic_v3_region(problem, certificate, &region.object_id) {
+            field.is_some_and(mixed_v3_tier2_nonmagnetic_field_is_valid)
+        } else {
+            field.is_some_and(|field| {
+                mixed_v3_body_material_matches_problem(problem, region, field)
+            })
+        };
+        if !matches {
+            failed.push("v3_body_material_field_differs_from_problem");
+            break;
+        }
+    }
+    for coupling in &problem.couplings {
+        if !coupling.enabled {
+            continue;
+        }
+        if coupling.kind != fullmag_ir::CouplingKindIR::InterlayerExchange {
+            failed.push("v3_unsupported_coupling_kind");
+            break;
+        }
+        if let (
+            fullmag_ir::CouplingEndpointIR::Surface { object: src, .. },
+            fullmag_ir::CouplingEndpointIR::Surface { object: dst, .. },
+        ) = (&coupling.source, &coupling.target)
+        {
+            if certificate
+                .body_pair_contact(src, dst)
+                .is_some_and(|pair| pair.contact_state == "touching_conformal")
+            {
+                failed.push("v3_interlayer_exchange_forbids_touching_conformal");
+                break;
+            }
+        }
+    }
+    if problem.exchange_bias_interfaces.iter().any(|eb| {
+        eb.enabled && eb.af_model != fullmag_ir::ExchangeBiasAfModelIR::StaticUnidirectional
+    }) {
+        failed.push("v3_exchange_bias_af_model_unqualified");
+    }
+    if problem.temperature.is_some_and(|t| t > 0.0)
+        || !problem.elastic_materials.is_empty()
+        || !problem.elastic_bodies.is_empty()
+        || !problem.magnetostriction_laws.is_empty()
+        || !problem.mechanical_bcs.is_empty()
+        || !problem.mechanical_loads.is_empty()
+        || problem.pbc.is_some()
+    {
+        failed.push("unsupported_extended_module");
+    }
+    if !supports_study {
+        failed.push("v3_unsupported_study");
+    }
+    if exchange_count > 1 {
+        failed.push("exchange_term_count_gt_one");
+    }
+    if demag_count > 1 {
+        failed.push("demag_term_count_gt_one");
+    }
+    if unsupported_energy {
+        failed.push("unsupported_energy_term");
+    }
+    if !certificate.fallbacks_triggered.is_empty() {
+        failed.push("mesh_fallback_triggered");
+    }
+    failed
+}
+
+fn validate_mixed_p1_v3_execution_scope(
+    problem: &ProblemIR,
+    certificate: &fullmag_ir::MixedLayerTopologyCertificateV3IR,
+) -> Result<(), String> {
+    let failed = mixed_p1_v3_scope_failed_predicates(problem, certificate);
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "fem_mixed_p1_v3_scope_rejected: failed_predicates=[{}]; required=fem_or_auto+cpu_gpu_or_auto+double+P1+matching_v3_regions_and_materials+m2_1_interfaces_and_studies+no_fallback; fallback=none",
+        failed.join(",")
+    ))
+}
+
 pub(crate) fn reject_unsupported_mixed_topology(
     problem: &ProblemIR,
     mesh: &MeshIR,
@@ -2448,15 +3118,34 @@ pub(crate) fn reject_unsupported_mixed_topology(
                  mesh.transition.pure_prism,mesh.exact_layer_count]; fallback=none"
             ));
         };
-        if report.mixed_layer_topology_certificate.is_some()
-            || report.mixed_layer_topology_certificate_v2.is_some()
-        {
+        let cert_count = usize::from(report.mixed_layer_topology_certificate.is_some())
+            + usize::from(report.mixed_layer_topology_certificate_v2.is_some())
+            + usize::from(report.mixed_layer_topology_certificate_v3.is_some())
+            + usize::from(report.pure_prism_topology_certificate.is_some());
+        if cert_count > 1 {
             return Err(
-                "fem_pure_prism_p2_certificate_rejected: pure_prism certificate cannot be combined with v1 or v2 mixed certificates; fallback=none"
+                "fem_pure_prism_p2_certificate_rejected: pure_prism certificate cannot be combined with v1, v2, or v3 mixed certificates; fallback=none"
                     .to_string(),
             );
         }
         validate_mixed_p1_build_report(report, "source")?;
+        if let Some(certificate) = report.mixed_layer_topology_certificate_v3.as_ref() {
+            if certificate.strategy != fullmag_ir::MIXED_V3_STRATEGY_BODY_ONLY {
+                return Err(format!(
+                    "fem_mixed_p1_v3_certificate_rejected: pure prism6 mesh requires strategy='{}', got '{}'; fallback=none",
+                    fullmag_ir::MIXED_V3_STRATEGY_BODY_ONLY,
+                    certificate.strategy
+                ));
+            }
+            fullmag_ir::validate_mixed_layer_topology_certificate_v3_against_mesh(mesh, certificate)
+                .map_err(|reasons| {
+                    format!(
+                        "fem_mixed_p1_v3_certificate_rejected: {}; fallback=none",
+                        reasons.join("; ")
+                    )
+                })?;
+            return validate_mixed_p1_v3_execution_scope(problem, certificate);
+        }
         let Some(certificate) = report.pure_prism_topology_certificate.as_ref() else {
             return Err(format!(
                 "fem_pure_prism_p2_certificate_required: actual_topology={topology}; \
@@ -2486,15 +3175,31 @@ pub(crate) fn reject_unsupported_mixed_topology(
                 .to_string(),
         );
     }
-    if report.mixed_layer_topology_certificate.is_some()
-        && report.mixed_layer_topology_certificate_v2.is_some()
-    {
-        return Err(
+    let mixed_cert_count = usize::from(report.mixed_layer_topology_certificate.is_some())
+        + usize::from(report.mixed_layer_topology_certificate_v2.is_some())
+        + usize::from(report.mixed_layer_topology_certificate_v3.is_some());
+    if mixed_cert_count > 1 {
+        let message = if report.mixed_layer_topology_certificate.is_some()
+            && report.mixed_layer_topology_certificate_v2.is_some()
+            && report.mixed_layer_topology_certificate_v3.is_none()
+        {
             "fem_mixed_p1_certificate_rejected: v1 and v2 certificates cannot be present together; fallback=none"
-                .to_string(),
-        );
+        } else {
+            "fem_mixed_p1_certificate_rejected: v1, v2, and v3 certificates cannot be present together; fallback=none"
+        };
+        return Err(message.to_string());
     }
     validate_mixed_p1_build_report(report, "source")?;
+    if let Some(certificate) = report.mixed_layer_topology_certificate_v3.as_ref() {
+        fullmag_ir::validate_mixed_layer_topology_certificate_v3_against_mesh(mesh, certificate)
+            .map_err(|reasons| {
+                format!(
+                    "fem_mixed_p1_v3_certificate_rejected: {}; fallback=none",
+                    reasons.join("; ")
+                )
+            })?;
+        return validate_mixed_p1_v3_execution_scope(problem, certificate);
+    }
     if let Some(certificate) = report.mixed_layer_topology_certificate_v2.as_ref() {
         fullmag_ir::validate_mixed_layer_topology_certificate_v2_against_mesh(mesh, certificate)
             .map_err(|reasons| {
@@ -2558,10 +3263,6 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
     let mesh = load_fem_domain_mesh_asset(asset)?;
     validate_domain_object_region_identity(&mesh, problem, asset)?;
     reject_unsupported_mixed_topology(problem, &mesh, asset.build_report.as_ref())?;
-    let region_entries = shared_domain_region_entries_for_problem(&mesh, problem, asset)?;
-    let analysis = analyze_shared_domain_mesh_with_entries(&mesh, region_entries)?;
-    reject_distinct_magnetic_object_face_contacts(&mesh, problem, &analysis)?;
-    validate_packing_constraints(&analysis, &mesh.mesh_name, solver_supports_conformal)?;
     let source_certificate = asset
         .build_report
         .as_ref()
@@ -2570,27 +3271,64 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
         .build_report
         .as_ref()
         .and_then(|report| report.mixed_layer_topology_certificate_v2.as_ref());
+    let source_certificate_v3 = asset
+        .build_report
+        .as_ref()
+        .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref());
     let source_pure_prism_certificate = asset
         .build_report
         .as_ref()
         .and_then(|report| report.pure_prism_topology_certificate.as_ref());
     let certificate_count = usize::from(source_certificate.is_some())
         + usize::from(source_certificate_v2.is_some())
+        + usize::from(source_certificate_v3.is_some())
         + usize::from(source_pure_prism_certificate.is_some());
     if certificate_count > 1 {
         let message = if source_certificate.is_some()
             && source_certificate_v2.is_some()
+            && source_certificate_v3.is_none()
             && source_pure_prism_certificate.is_none()
         {
             "fem_mixed_p1_certificate_rejected: v1 and v2 certificates cannot be present together; fallback=none"
         } else {
-            "fem_mixed_p1_certificate_rejected: v1, v2, and pure_prism certificates cannot be present together; fallback=none"
+            "fem_mixed_p1_certificate_rejected: v1, v2, v3, and pure_prism certificates cannot be present together; fallback=none"
         };
         return Err(message.to_string());
     }
+    let certified_conformal_pairs = source_certificate_v3
+        .map(|cert| {
+            let marker_by_object: BTreeMap<&str, u32> = cert
+                .magnetic_regions
+                .iter()
+                .map(|region| (region.object_id.as_str(), region.body_marker))
+                .collect();
+            cert.body_separation_pairs
+                .iter()
+                .filter(|pair| pair.contact_state == "touching_conformal")
+                .filter_map(|pair| {
+                    let a = *marker_by_object.get(pair.body_a.as_str())?;
+                    let b = *marker_by_object.get(pair.body_b.as_str())?;
+                    Some((a.min(b), a.max(b)))
+                })
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    let region_entries = shared_domain_region_entries_for_problem(&mesh, problem, asset)?;
+    let analysis = analyze_shared_domain_mesh_with_entries(&mesh, region_entries)?;
+    reject_distinct_magnetic_object_face_contacts(&mesh, problem, &analysis, &certified_conformal_pairs)?;
+    validate_packing_constraints(
+        &analysis,
+        &mesh.mesh_name,
+        solver_supports_conformal || !certified_conformal_pairs.is_empty(),
+    )?;
     let keep_bonded_interfaces = crate::mechanics::problem_has_v2_mechanics(problem);
-    let (mesh, object_segments, mesh_parts) =
-        pack_mesh_by_analysis_with_options(&mesh, &analysis, keep_bonded_interfaces)?;
+    let (mesh, object_segments, mesh_parts, node_map_by_marker) =
+        pack_mesh_by_analysis_with_options(
+            &mesh,
+            &analysis,
+            !certified_conformal_pairs.is_empty(),
+            keep_bonded_interfaces,
+        )?;
     let mut build_report = asset.build_report.clone();
     if source_certificate.is_some() {
         let report = build_report.as_mut().ok_or_else(|| {
@@ -2620,7 +3358,7 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
         validate_mixed_p1_build_report(report, "packed")?;
         let requested_device = match effective_runtime_device(problem) {
             "cpu" => fullmag_ir::ExecutionDevice::Cpu,
-            "gpu" => fullmag_ir::ExecutionDevice::Gpu,
+            "gpu" | "cuda" => fullmag_ir::ExecutionDevice::Gpu,
             _ => fullmag_ir::ExecutionDevice::Auto,
         };
         report.mixed_topology_provenance = Some(fullmag_ir::FemMixedTopologyProvenanceIR {
@@ -2660,7 +3398,48 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
         validate_mixed_p1_build_report(report, "packed")?;
         let requested_device = match effective_runtime_device(problem) {
             "cpu" => fullmag_ir::ExecutionDevice::Cpu,
-            "gpu" => fullmag_ir::ExecutionDevice::Gpu,
+            "gpu" | "cuda" => fullmag_ir::ExecutionDevice::Gpu,
+            _ => fullmag_ir::ExecutionDevice::Auto,
+        };
+        report.mixed_topology_provenance = Some(fullmag_ir::FemMixedTopologyProvenanceIR {
+            requested_topology: fullmag_ir::FemMeshTopologyFamilyIR::MixedP1,
+            resolved_topology: fullmag_ir::FemMeshTopologyFamilyIR::MixedP1,
+            accepted_certificate_fingerprint: fingerprint,
+            requested_device,
+            precision: fullmag_ir::ExecutionPrecision::Double,
+            capability_status: fullmag_ir::FemMixedTopologyCapabilityStatusIR::Implemented,
+        });
+    }
+    if source_certificate_v3.is_some() {
+        let report = build_report.as_mut().ok_or_else(|| {
+            "fem_mixed_p1_v3_certificate_required: shared-domain build report is missing; fallback=none"
+                .to_string()
+        })?;
+        let certificate = report
+            .mixed_layer_topology_certificate_v3
+            .as_mut()
+            .ok_or_else(|| {
+                "fem_mixed_p1_v3_certificate_required: accepted topology certificate is missing; fallback=none"
+                    .to_string()
+            })?;
+        let fingerprint =
+            rebind_mixed_v3_certificate_after_packing(&mesh, &node_map_by_marker, certificate)
+                .map_err(|error| {
+                    format!(
+                        "fem_mixed_p1_v3_packed_certificate_rejected: {error}; fallback=none"
+                    )
+                })?;
+        fullmag_ir::validate_mixed_layer_topology_certificate_v3_against_mesh(&mesh, certificate)
+            .map_err(|reasons| {
+                format!(
+                    "fem_mixed_p1_v3_packed_certificate_rejected: {}; fallback=none",
+                    reasons.join("; ")
+                )
+            })?;
+        validate_mixed_p1_build_report(report, "packed")?;
+        let requested_device = match effective_runtime_device(problem) {
+            "cpu" => fullmag_ir::ExecutionDevice::Cpu,
+            "gpu" | "cuda" => fullmag_ir::ExecutionDevice::Gpu,
             _ => fullmag_ir::ExecutionDevice::Auto,
         };
         report.mixed_topology_provenance = Some(fullmag_ir::FemMixedTopologyProvenanceIR {
@@ -2701,7 +3480,7 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
         validate_mixed_p1_build_report(report, "packed")?;
         let requested_device = match effective_runtime_device(problem) {
             "cpu" => fullmag_ir::ExecutionDevice::Cpu,
-            "gpu" => fullmag_ir::ExecutionDevice::Gpu,
+            "gpu" | "cuda" => fullmag_ir::ExecutionDevice::Gpu,
             _ => fullmag_ir::ExecutionDevice::Auto,
         };
         report.mixed_topology_provenance = Some(fullmag_ir::FemMixedTopologyProvenanceIR {
@@ -2811,26 +3590,39 @@ fn certified_airbox_boundary_marker(
         let (outer_boundary_marker, source) = match (
             report.mixed_layer_topology_certificate.as_ref(),
             report.mixed_layer_topology_certificate_v2.as_ref(),
+            report.mixed_layer_topology_certificate_v3.as_ref(),
             report.pure_prism_topology_certificate.as_ref(),
         ) {
-            (Some(_), Some(_), None) => {
+            (Some(_), Some(_), None, None) => {
                 return Err(
                     "fem_mixed_p1_certificate_required: V1 and V2 certificates cannot be carried together; fallback=none"
                         .to_string(),
                 )
             }
-            (Some(certificate), None, None) => {
+            (Some(certificate), None, None, None) => {
                 (certificate.outer_boundary_marker, "mixed_topology_certificate")
             }
-            (None, Some(certificate), None) => (
+            (None, Some(certificate), None, None) => (
                 certificate.outer_boundary_marker,
                 "mixed_topology_certificate_v2",
             ),
-            (None, None, Some(certificate)) => (
+            (None, None, Some(certificate), None) => {
+                if !certificate.has_airbox() {
+                    return Err(
+                        "fem_mixed_p1_certificate_required: body-only v3 mesh has no airbox outer boundary; fallback=none"
+                            .to_string(),
+                    );
+                }
+                (
+                    certificate.outer_boundary_marker,
+                    "mixed_topology_certificate_v3",
+                )
+            }
+            (None, None, None, Some(certificate)) => (
                 certificate.outer_boundary_marker,
                 "pure_prism_topology_certificate",
             ),
-            (None, None, None) => {
+            (None, None, None, None) => {
                 return Err(
                     "fem_mixed_p1_certificate_required: outer airbox marker is not certified; fallback=none"
                         .to_string(),
@@ -2838,7 +3630,7 @@ fn certified_airbox_boundary_marker(
             }
             _ => {
                 return Err(
-                    "fem_mixed_p1_certificate_required: V1, V2, and pure_prism certificates cannot be carried together; fallback=none"
+                    "fem_mixed_p1_certificate_required: V1, V2, V3, and pure_prism certificates cannot be carried together; fallback=none"
                         .to_string(),
                 )
             }
@@ -2960,11 +3752,18 @@ pub(crate) fn build_air_box_config(
         .unwrap_or_else(|| AIRBOX_DEFAULT_SHAPE.to_string());
 
     let robin_beta_mode = if bc_kind == "robin" {
-        Some(
-            policy
-                .and_then(|p| p.robin_beta_mode.clone())
-                .unwrap_or_else(|| AIRBOX_DEFAULT_ROBIN_BETA_MODE.to_string()),
-        )
+        let mode = policy
+            .and_then(|p| p.robin_beta_mode.clone())
+            .unwrap_or_else(|| AIRBOX_DEFAULT_ROBIN_BETA_MODE.to_string());
+        if !matches!(
+            mode.as_str(),
+            "legacy" | "dipole" | "user" | "local_dipole"
+        ) {
+            return Err(format!(
+                "air_box_policy.robin_beta_mode='{mode}' is unsupported; expected 'legacy', 'dipole', 'local_dipole', or 'user'"
+            ));
+        }
+        Some(mode)
     } else {
         None
     };

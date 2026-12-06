@@ -1303,7 +1303,8 @@ static void erase_barrier_ptr_tables(Context &ctx, const MultilayerMtjTransportS
 // ── Public Context-Level Functions Declared in context.hpp ──
 
 bool context_mtj_has_interface_stt(const Context &ctx) {
-    return ctx.mtj_transport != nullptr && ctx.mtj_transport->any_stt;
+    return (ctx.mtj_transport != nullptr && ctx.mtj_transport->any_stt) ||
+           context_tier2_has_torque(ctx);
 }
 
 const double *context_mtj_barrier_delta_phi_ptr(const Context &ctx, uint32_t barrier_index) {
@@ -1479,6 +1480,10 @@ bool context_configure_multilayer_mtj_transport_v1(
     }
     if (ctx.step_count != 0) {
         ctx.last_error = "set_multilayer_mtj_transport_v1 must be called before the first step";
+        return false;
+    }
+    if (ctx.tier2_transport != nullptr) {
+        ctx.last_error = "cannot combine M1.2 mtj_transport with Tier-2 spin transport";
         return false;
     }
     if (desc == nullptr) {

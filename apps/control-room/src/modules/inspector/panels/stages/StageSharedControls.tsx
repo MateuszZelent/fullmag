@@ -315,6 +315,54 @@ export function StageSpecHost<TDraft extends object>({
   );
 }
 
+const CANONICAL_TABLE_AUTOSAVE_QUANTITIES: readonly string[] = [
+  "step",
+  "t",
+  "time",
+  "dt",
+  "solver_dt",
+  "mx",
+  "my",
+  "mz",
+  "e_ex",
+  "e_demag",
+  "e_ext",
+  "e_drive",
+  "e_ani",
+  "e_dmi",
+  "e_rotated_dmi",
+  "e_el",
+  "e_mel",
+  "e_kin_el",
+  "e_total",
+  "max_dm_dt",
+  "max_h_eff",
+  "max_h_demag",
+  "max_torque",
+  "max_torque_Apm",
+  "max_torque_T",
+  "mtj_resistance",
+  "mtj_conductance",
+  "mtj_voltage",
+  "mtj_current",
+  "mtj_tmr",
+  "mtj_joule_power",
+  "mtj_breakdown_ratio",
+  "spin_diode_rectified_voltage",
+  "spin_diode_in_phase",
+  "spin_diode_quadrature",
+  "spin_diode_sensitivity",
+  "vortex_core_state",
+  "vortex_core_local_energy",
+];
+
+function parseTableQuantityList(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
 export function StageAutosaveRadixEditor({
   draft,
   onChange,
@@ -326,6 +374,19 @@ export function StageAutosaveRadixEditor({
 }) {
   const rowKeys = useEditableRowKeys(draft.fields.map((field) => field.quantity));
   const cadenceUnit = owner === "relax" ? "accepted steps" : "s";
+  const selectedTableQuantities = new Set(
+    parseTableQuantityList(draft.tableQuantities),
+  );
+  const toggleTableQuantity = (quantity: string) => {
+    const current = parseTableQuantityList(draft.tableQuantities);
+    const next = current.includes(quantity)
+      ? current.filter((item) => item !== quantity)
+      : [...current, quantity];
+    onChange({
+      ...draft,
+      tableQuantities: next.join(", "),
+    });
+  };
 
   return (
     <div className="grid gap-2.5 text-xs" aria-label="Stage autosave">
@@ -422,9 +483,9 @@ export function StageAutosaveRadixEditor({
 
           {draft.tableEnabled ? (
             <>
-              <div className="fm-inspector-row" data-layout="inline">
+              <div className="fm-inspector-row" data-layout="stacked">
                 <span className="fm-inspector-row__label">Table quantities</span>
-                <div className="fm-inspector-row__control">
+                <div className="fm-inspector-row__control grid gap-1.5">
                   <Input
                     aria-label="Stage table quantities"
                     className="h-fm-control-sm font-mono"
@@ -436,6 +497,26 @@ export function StageAutosaveRadixEditor({
                       })
                     }
                   />
+                  <div
+                    className="flex max-h-28 flex-wrap gap-1 overflow-y-auto rounded border border-fm-border-subtle p-1.5"
+                    data-testid="stage-table-quantity-chips"
+                  >
+                    {CANONICAL_TABLE_AUTOSAVE_QUANTITIES.map((qty) => {
+                      const active = selectedTableQuantities.has(qty);
+                      return (
+                        <Button
+                          key={qty}
+                          aria-pressed={active}
+                          size="sm"
+                          type="button"
+                          variant={active ? "primary" : "ghost"}
+                          onClick={() => toggleTableQuantity(qty)}
+                        >
+                          <span className="font-mono text-[11px]">{qty}</span>
+                        </Button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
               <div className="fm-inspector-row" data-layout="inline">
@@ -1005,7 +1086,9 @@ export function StageLiveTelemetryPanel({
   const parallel = stageModel.parallelExecution;
   const analyzeAction = buildStageLiveTelemetryAnalyzeAction(stageModel, {
     runId,
-    sessionId,
+    sessionId: sessionId ?? kernel?.api?.getActiveSessionId?.() ?? null,
+    sessionScopeKey: kernel?.api?.getSessionScopeKey?.() ?? null,
+    apiBaseUrl: kernel?.api?.getBaseUrl?.() ?? null,
     stageConfig,
   });
 
@@ -1023,6 +1106,7 @@ export function StageLiveTelemetryPanel({
     }
     void openAnalyzeForSource(analyzeAction.input, {
       analysisContext: kernel?.analysisContext,
+      api: kernel?.api,
       layout: kernel?.layout,
     });
   };

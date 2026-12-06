@@ -1,6 +1,9 @@
 "use client";
 
 import {
+  Box,
+  Camera,
+  Download,
   Pause,
   Play,
   RotateCcw,
@@ -12,18 +15,22 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentPropsWithRef,
+  type MouseEventHandler,
+  type PointerEventHandler,
+  type ReactNode,
 } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import {
-  analysisContextStore,
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
-  derivedDatasetRegistry,
   hasStudyResultProjectsApi,
   loadSavedStudyStageResultIntoCache,
   savedStudyStageResultPayloadLeaseId,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type ActiveResultFieldPlane,
   type ActiveResultFieldRef,
   type AnalysisContextStore,
@@ -32,9 +39,34 @@ import {
 import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
 import { StandalonePlanarFieldViewer } from "@/modules/field-map/public";
 import {
+  captureStandaloneViewport3DPng,
   StandaloneFieldViewport3D,
   type StandaloneField3DGeometry,
 } from "@/modules/viewport-3d/public";
+import {
+  captureElementCanvasesPng,
+  downloadBlob,
+  resolvePlotPngFilename,
+  type PlotExportMode,
+} from "@/shared/export-3d";
+import {
+  Plot3DExportDialog,
+  type Plot3DExportDialogModel3DConfig,
+  type Plot3DExportDialogPngConfig,
+} from "@/shared/export-3d/Plot3DExportDialog";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/shared/ui/ContextMenu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/shared/ui/DropdownMenu";
 import {
   computeModeScalarField,
   extractModeChordCut,
@@ -51,6 +83,12 @@ import { cn } from "@/shared/utils/className";
 import { DIRECTION_COLORMAP } from "@/shared/visualization/directionColor";
 
 import { AnalyzeStateNotice } from "./AnalyzeStateNotice";
+import {
+  exportSpatialMode3DModelFile,
+  suggestedSpatialModeFilenameStem,
+  summarizeSpatialMode3DExport,
+  type SpatialMode3DExportInput,
+} from "./spatialModeExport";
 import {
   computeModeSliceDifference,
   formatFrequencyGHz,
@@ -138,6 +176,50 @@ const REPRESENTATIONS: readonly {
 const PLANES: readonly ActiveResultFieldPlane[] = ["xy", "xz", "yz"];
 const CLIP_AXES: readonly SpatialClipAxis[] = ["z", "y", "x"];
 
+function Spatial3DContextStage({
+  children,
+  onContextMenu,
+  ...props
+}: ComponentPropsWithRef<"div"> & { readonly children: ReactNode }) {
+  const rightButton = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+
+  const onPointerDownCapture = useCallback<PointerEventHandler<HTMLDivElement>>((event) => {
+    rightButton.current =
+      event.button === 2 ? { x: event.clientX, y: event.clientY, moved: false } : null;
+  }, []);
+  const onPointerMoveCapture = useCallback<PointerEventHandler<HTMLDivElement>>((event) => {
+    const start = rightButton.current;
+    if (
+      start &&
+      (event.buttons & 2) !== 0 &&
+      Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4
+    ) {
+      start.moved = true;
+    }
+  }, []);
+  // OrbitControls suppresses the native menu on the canvas in the target/bubble phase.
+  const onContextMenuCapture = useCallback<MouseEventHandler<HTMLDivElement>>(
+    (event) => {
+      const wasDrag = event.button === 2 && rightButton.current?.moved;
+      rightButton.current = null;
+      if (wasDrag) event.preventDefault();
+      else onContextMenu?.(event);
+    },
+    [onContextMenu],
+  );
+
+  return (
+    <div
+      {...props}
+      onContextMenuCapture={onContextMenuCapture}
+      onPointerDownCapture={onPointerDownCapture}
+      onPointerMoveCapture={onPointerMoveCapture}
+    >
+      {children}
+    </div>
+  );
+}
+
 function useResolvedSpatialField(
   ref: ActiveResultFieldRef | null,
   explicitData: SpatialModeFieldData | null | undefined,
@@ -212,7 +294,7 @@ function useResolvedSpatialField(
             component: ref.component,
             decode: true,
           },
-          undefined,
+          api ? { api } : undefined,
           { signal: controller.signal },
         );
         let topology = null;
@@ -228,7 +310,7 @@ function useResolvedSpatialField(
                 snapshotId: ref.snapshotId,
                 decode: true,
               },
-              undefined,
+              api ? { api } : undefined,
               { signal: controller.signal },
             );
             topology = meshResp.decoded ?? null;
@@ -326,8 +408,8 @@ function useResolvedSpatialField(
  */
 export function SpatialModeViewerPane({
   mode,
-  store = analysisContextStore,
-  datasetRegistry = derivedDatasetRegistry,
+  store: explicitStore,
+  datasetRegistry: explicitDatasetRegistry,
   phaseClock = null,
   primaryFieldRef: primaryFieldRefProp,
   secondaryFieldRef: secondaryFieldRefProp,
@@ -335,6 +417,8 @@ export function SpatialModeViewerPane({
   secondaryData: secondaryDataProp,
   className,
 }: SpatialModeViewerPaneProps) {
+  const store = useAnalysisContextStore(explicitStore);
+  const datasetRegistry = useDerivedDatasetRegistry(explicitDatasetRegistry);
   const kernel = useContext(KernelContext);
   const storePrimaryRef = useAnalysisContextSelector((s) => s.activeResultFieldRef, { store });
   const storeSecondaryRef = useAnalysisContextSelector((s) => s.secondaryResultFieldRef, { store });
@@ -812,6 +896,159 @@ export function SpatialModeViewerPane({
     [drawAuxiliaryCanvases, phaseClock],
   );
 
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const [exportDialogMode, setExportDialogMode] = useState<PlotExportMode | null>(null);
+
+  const exportQuantityId = activeQuantity?.id ?? primaryRef?.quantityId ?? "m";
+  const exportCanonicalUnit = activeQuantity?.unit ?? "1";
+  const exportIsSavedRealField = primaryRef?.sourceKind === "saved-field";
+
+  const spatial3DExportInput = useMemo<SpatialMode3DExportInput | null>(() => {
+    if (mode !== "3d" || !primaryResolved.data || !geometry3D) return null;
+    return {
+      data: primaryResolved.data,
+      geometry: geometry3D,
+      fieldRef: primaryRef,
+      quantityId: exportQuantityId,
+      canonicalUnit: exportCanonicalUnit,
+      component: isScalarQuantity ? "magnitude" : spatialViz.component,
+      colormap: effectiveColormap,
+      isScalarQuantity,
+      isSavedRealField: exportIsSavedRealField,
+      representation: effectiveRepresentation,
+      phaseRad: phaseSliderRad,
+      explicitRange,
+      showArrows,
+      showWireframe,
+    };
+  }, [
+    effectiveColormap,
+    effectiveRepresentation,
+    explicitRange,
+    exportCanonicalUnit,
+    exportIsSavedRealField,
+    exportQuantityId,
+    geometry3D,
+    isScalarQuantity,
+    mode,
+    phaseSliderRad,
+    primaryRef,
+    primaryResolved.data,
+    showArrows,
+    showWireframe,
+    spatialViz.component,
+  ]);
+
+  const spatial3DExportSummary = useMemo(
+    () => (spatial3DExportInput ? summarizeSpatialMode3DExport(spatial3DExportInput) : null),
+    [spatial3DExportInput],
+  );
+
+  const suggestedExportStem = useMemo(() => {
+    if (!primaryResolved.data) return `fullmag-analyze-${mode}`;
+    return suggestedSpatialModeFilenameStem(
+      {
+        data: primaryResolved.data,
+        fieldRef: primaryRef,
+        quantityId: exportQuantityId,
+      },
+      mode,
+    );
+  }, [exportQuantityId, mode, primaryRef, primaryResolved.data]);
+
+  const spatialPngExportConfig = useMemo<Plot3DExportDialogPngConfig>(
+    () => ({
+      annotationsLabel:
+        mode === "3d"
+          ? "Include HUD & color scale legend"
+          : mode === "compare-ab"
+            ? "Include Mode A / B / Diff labels"
+            : "Include axes & color scale legend",
+      showAlignToAxis: mode === "3d",
+      disabledReason: !primaryResolved.data ? "Wait for the spatial field to finish loading." : null,
+      onExportPng: async (pngOptions) => {
+        const container = stageContainerRef.current;
+        if (!container) {
+          throw new Error("PNG export failed: spatial viewer surface is unavailable.");
+        }
+        const blob =
+          mode === "3d"
+            ? await captureStandaloneViewport3DPng(container, {
+                background: pngOptions.background,
+                scale: pngOptions.scale,
+                annotations: pngOptions.annotations,
+                alignToAxis: pngOptions.alignToAxis,
+              })
+            : await captureElementCanvasesPng(container, {
+                background: pngOptions.background,
+                scale: pngOptions.scale,
+                annotations: pngOptions.annotations,
+              });
+        downloadBlob(blob, resolvePlotPngFilename(pngOptions.filename, suggestedExportStem));
+      },
+    }),
+    [mode, primaryResolved.data, suggestedExportStem],
+  );
+
+  const spatialModel3DExportConfig = useMemo<Plot3DExportDialogModel3DConfig | null>(() => {
+    if (mode !== "3d") return null;
+    if (!spatial3DExportInput || !spatial3DExportSummary) {
+      return {
+        disabledReason: "Wait for the 3D spatial field to finish loading.",
+        onExport3D: async () => {
+          throw new Error("3D spatial field is not ready.");
+        },
+      };
+    }
+    return {
+      summaryBadges: [
+        { label: spatial3DExportSummary.discretizationLabel, accent: true },
+        { label: exportQuantityId },
+        ...(spatial3DExportSummary.canAnimate ? [{ label: "Complex phasor" }] : []),
+      ],
+      summaryMeta: spatial3DExportSummary.summaryMeta,
+      warnings: spatial3DExportSummary.warnings,
+      toggles: [
+        {
+          id: "includeVectors",
+          label: "Include vector arrows",
+          labelForVtk: "Include vector field data",
+          description: "Embed 3D arrow glyphs for the active vector field.",
+          descriptionForVtk: "Write 3-component vector arrays to the VTK dataset.",
+          defaultChecked: spatial3DExportSummary.hasVectors && showArrows,
+          disabled: !spatial3DExportSummary.hasVectors,
+        },
+        {
+          id: "includeWireframe",
+          label: "Include mesh edges",
+          description: "Overlay mesh edges on the exported 3D surface.",
+          defaultChecked: showWireframe,
+        },
+        ...(spatial3DExportSummary.canAnimate
+          ? [
+              {
+                id: "animate",
+                label: "Animate mode phase",
+                description: "Export a full harmonic phase cycle animation.",
+                defaultChecked: false,
+                hideForFormats: ["vtu" as const],
+              },
+            ]
+          : []),
+      ],
+      onExport3D: async (req) => {
+        await exportSpatialMode3DModelFile(spatial3DExportInput, {
+          format: req.format,
+          filename: req.filename,
+          includeVectors: Boolean(req.toggles.includeVectors),
+          includeWireframe: Boolean(req.toggles.includeWireframe),
+          animate: Boolean(req.toggles.animate),
+          signal: req.signal,
+        });
+      },
+    };
+  }, [exportQuantityId, mode, showArrows, showWireframe, spatial3DExportInput, spatial3DExportSummary]);
+
   // Review Focus #4: Analytic-only click notice when no simulated spatial eigenmode exists
   if (primaryRef === null && !primaryResolved.data) {
     if (analyticOnlyNotice) {
@@ -997,20 +1234,59 @@ export function SpatialModeViewerPane({
           ) : null}
 
           {mode === "3d" ? (
+            <>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    aria-label="Export 3D spatial view"
+                    className="fm-spatial-viewer__seg-btn"
+                    disabled={!geometry3D}
+                    title="Export PNG or 3D model (GLB, glTF, VTK)"
+                    type="button"
+                  >
+                    <Download aria-hidden="true" size={11} />
+                    <span>Export</span>
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuLabel>Export 3D view</DropdownMenuLabel>
+                  <DropdownMenuItem onSelect={() => setExportDialogMode("png")}>
+                    <Camera aria-hidden="true" size={13} />
+                    Export PNG (2D)…
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setExportDialogMode("3d")}>
+                    <Box aria-hidden="true" size={13} />
+                    Export 3D model (GLB, glTF, VTK)…
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+              <button
+                aria-label="Reset 3D camera"
+                className="fm-spatial-viewer__seg-btn"
+                onClick={() => setCameraResetNonce((n) => n + 1)}
+                title="Reset camera"
+                type="button"
+              >
+                <RotateCcw aria-hidden="true" size={11} />
+              </button>
+            </>
+          ) : (
             <button
-              aria-label="Reset 3D camera"
+              aria-label="Export 2D spatial view as PNG"
               className="fm-spatial-viewer__seg-btn"
-              onClick={() => setCameraResetNonce((n) => n + 1)}
-              title="Reset camera"
+              disabled={!primaryResolved.data}
+              onClick={() => setExportDialogMode("png")}
+              title="Export 2D view as PNG"
               type="button"
             >
-              <RotateCcw aria-hidden="true" size={11} />
+              <Camera aria-hidden="true" size={11} />
+              <span>PNG</span>
             </button>
-          ) : null}
+          )}
         </div>
       </header>
 
-      <div className="fm-spatial-viewer__body">
+      <div className="fm-spatial-viewer__body" ref={stageContainerRef}>
         {primaryResolved.loading ? (
           <AnalyzeStateNotice
             compact
@@ -1209,36 +1485,50 @@ export function SpatialModeViewerPane({
             ) : null}
           </>
         ) : mode === "3d" && geometry3D ? (
-          <div className="fm-spatial-viewer__stage">
-            <StandaloneFieldViewport3D
-              cameraResetNonce={cameraResetNonce}
-              canonicalUnit={canonicalUnit}
-              clipAxis={clipAxis}
-              clipEnabled={clipEnabled}
-              clipFlipped={spatialViz.clipFlipped}
-              clipPositionPercent={spatialViz.clipPositionPercent}
-              colormap={effectiveColormap}
-              component={isScalarQuantity ? "magnitude" : spatialViz.component}
-              geometry={geometry3D}
-              qualityProfile={spatialViz.qualityProfile3D}
-              quantityId={quantityId}
-              rangeMax={spatialViz.rangeMax}
-              rangeMin={spatialViz.rangeMin}
-              rangeMode={spatialViz.rangeMode}
-              rasterOpacity={spatialViz.rasterOpacity}
-              renderMode={spatialViz.renderMode3D}
-              showArrows={showArrows}
-              showColor={spatialViz.showColor}
-              surfaceRenderStyle={spatialViz.surfaceRenderStyle3D}
-              vectorBudget={spatialViz.vectorBudget}
-              vectorColorMode={spatialViz.vectorColorMode}
-              vectorLengthMode={spatialViz.vectorLengthMode}
-              vectorMonochromeColor={spatialViz.vectorMonochromeColor}
-              vectorOpacity={spatialViz.vectorOpacity}
-              vectorScale={spatialViz.vectorScale}
-              vectorThickness={spatialViz.vectorThickness}
-            />
-          </div>
+          <ContextMenu modal={false}>
+            <ContextMenuTrigger asChild>
+              <Spatial3DContextStage className="fm-spatial-viewer__stage">
+                <StandaloneFieldViewport3D
+                  cameraResetNonce={cameraResetNonce}
+                  canonicalUnit={canonicalUnit}
+                  clipAxis={clipAxis}
+                  clipEnabled={clipEnabled}
+                  clipFlipped={spatialViz.clipFlipped}
+                  clipPositionPercent={spatialViz.clipPositionPercent}
+                  colormap={effectiveColormap}
+                  component={isScalarQuantity ? "magnitude" : spatialViz.component}
+                  geometry={geometry3D}
+                  qualityProfile={spatialViz.qualityProfile3D}
+                  quantityId={quantityId}
+                  rangeMax={spatialViz.rangeMax}
+                  rangeMin={spatialViz.rangeMin}
+                  rangeMode={spatialViz.rangeMode}
+                  rasterOpacity={spatialViz.rasterOpacity}
+                  renderMode={spatialViz.renderMode3D}
+                  showArrows={showArrows}
+                  showColor={spatialViz.showColor}
+                  surfaceRenderStyle={spatialViz.surfaceRenderStyle3D}
+                  vectorBudget={spatialViz.vectorBudget}
+                  vectorColorMode={spatialViz.vectorColorMode}
+                  vectorLengthMode={spatialViz.vectorLengthMode}
+                  vectorMonochromeColor={spatialViz.vectorMonochromeColor}
+                  vectorOpacity={spatialViz.vectorOpacity}
+                  vectorScale={spatialViz.vectorScale}
+                  vectorThickness={spatialViz.vectorThickness}
+                />
+              </Spatial3DContextStage>
+            </ContextMenuTrigger>
+            <ContextMenuContent>
+              <ContextMenuItem onSelect={() => setExportDialogMode("png")}>
+                <Camera aria-hidden="true" size={14} />
+                Export PNG (2D)…
+              </ContextMenuItem>
+              <ContextMenuItem onSelect={() => setExportDialogMode("3d")}>
+                <Box aria-hidden="true" size={14} />
+                Export 3D model…
+              </ContextMenuItem>
+            </ContextMenuContent>
+          </ContextMenu>
         ) : null}
       </div>
 
@@ -1309,6 +1599,21 @@ export function SpatialModeViewerPane({
           </div>
         )}
       </footer>
+
+      {exportDialogMode !== null ? (
+        <Plot3DExportDialog
+          description={`${titleLabel}${freqBadge ? ` · ${freqBadge}` : ""} · ${discretizationTag}`}
+          initialMode={exportDialogMode}
+          model3DConfig={spatialModel3DExportConfig}
+          onOpenChange={(open) => {
+            if (!open) setExportDialogMode(null);
+          }}
+          open
+          pngConfig={spatialPngExportConfig}
+          suggestedFilenameStem={suggestedExportStem}
+          title={mode === "3d" ? "Export 3D Spatial View" : "Export 2D Spatial PNG"}
+        />
+      ) : null}
     </section>
   );
 }

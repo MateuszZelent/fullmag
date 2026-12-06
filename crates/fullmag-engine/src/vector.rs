@@ -44,10 +44,18 @@ pub fn normalized(vector: Vector3) -> crate::Result<Vector3> {
 pub fn max_norm(vectors: &[Vector3]) -> f64 {
     #[cfg(feature = "parallel")]
     {
-        vectors
-            .par_iter()
-            .map(|vector| norm(*vector))
-            .reduce(|| 0.0, f64::max)
+        const AOS_PAR_CHUNK: usize = 4096;
+        if vectors.len() > AOS_PAR_CHUNK {
+            vectors
+                .par_chunks(AOS_PAR_CHUNK)
+                .map(|chunk| chunk.iter().map(|vector| norm(*vector)).fold(0.0, f64::max))
+                .reduce(|| 0.0, f64::max)
+        } else {
+            vectors
+                .iter()
+                .map(|vector| norm(*vector))
+                .fold(0.0, f64::max)
+        }
     }
     #[cfg(not(feature = "parallel"))]
     {
@@ -63,10 +71,23 @@ pub fn max_cross_norm(a: &[Vector3], b: &[Vector3]) -> f64 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(feature = "parallel")]
     {
-        a.par_iter()
-            .zip(b.par_iter())
-            .map(|(ai, bi)| norm(cross(*ai, *bi)))
-            .reduce(|| 0.0, f64::max)
+        const AOS_PAR_CHUNK: usize = 4096;
+        if a.len() > AOS_PAR_CHUNK {
+            a.par_chunks(AOS_PAR_CHUNK)
+                .zip(b.par_chunks(AOS_PAR_CHUNK))
+                .map(|(ac, bc)| {
+                    ac.iter()
+                        .zip(bc.iter())
+                        .map(|(ai, bi)| norm(cross(*ai, *bi)))
+                        .fold(0.0, f64::max)
+                })
+                .reduce(|| 0.0, f64::max)
+        } else {
+            a.iter()
+                .zip(b.iter())
+                .map(|(ai, bi)| norm(cross(*ai, *bi)))
+                .fold(0.0, f64::max)
+        }
     }
     #[cfg(not(feature = "parallel"))]
     {

@@ -96,30 +96,48 @@ pub(crate) fn diff_scenes_to_patch_ops(
 
     // 1. Study-level execution/field settings.
     if base.study.requested_backend != target.study.requested_backend {
+        let field_path = resolve_bound_field_path_candidates(
+            known_bindings,
+            "base",
+            None,
+            &["study.backend", "runtime_solver.backend", "engine"],
+        );
         ops.push(ScenePatchOp::UpdateValue {
             scope: "base".to_string(),
             entity_id: None,
-            field_path: "study.backend".to_string(),
+            field_path,
             value: Value::String(target.study.requested_backend.clone()),
             const_strategy,
             force_override,
         });
     }
     if base.study.requested_device != target.study.requested_device {
+        let field_path = resolve_bound_field_path_candidates(
+            known_bindings,
+            "base",
+            None,
+            &["study.device", "runtime_solver.spec", "runtime_solver.device", "device"],
+        );
         ops.push(ScenePatchOp::UpdateValue {
             scope: "base".to_string(),
             entity_id: None,
-            field_path: "study.device".to_string(),
+            field_path,
             value: Value::String(target.study.requested_device.clone()),
             const_strategy,
             force_override,
         });
     }
     if base.study.requested_precision != target.study.requested_precision {
+        let field_path = resolve_bound_field_path_candidates(
+            known_bindings,
+            "base",
+            None,
+            &["study.device", "runtime_solver.precision", "runtime_solver.spec", "device"],
+        );
         ops.push(ScenePatchOp::SetKwarg {
             scope: "base".to_string(),
             entity_id: None,
-            field_path: "study.device".to_string(),
+            field_path,
             param_name: "precision".to_string(),
             value: Value::String(target.study.requested_precision.clone()),
             switch_alias: false,
@@ -224,6 +242,7 @@ pub(crate) fn diff_scenes_to_patch_ops(
                     "id": target_obj.id,
                     "name": target_obj.name,
                     "role": target_obj.role,
+                    "region_name": target_obj.region_name,
                     "geometry": {
                         "geometry_kind": target_obj.geometry.geometry_kind,
                         "geometry_params": target_obj.geometry.geometry_params,
@@ -323,10 +342,18 @@ pub(crate) fn diff_scenes_to_patch_ops(
                         continue;
                     }
                     if let Some(next_val) = t_val {
+                        let geom_dot = format!("geometry.{key}");
+                        let gm_dot = format!("geometry_materials.{key}");
+                        let field_path = resolve_bound_field_path_candidates(
+                            known_bindings,
+                            "base",
+                            Some(bound_entity_id.as_str()),
+                            &[geom_dot.as_str(), gm_dot.as_str(), "geometry"],
+                        );
                         ops.push(ScenePatchOp::UpdateValue {
                             scope: "base".to_string(),
                             entity_id: Some(bound_entity_id.clone()),
-                            field_path: format!("geometry.{key}"),
+                            field_path,
                             value: next_val.clone(),
                             const_strategy,
                             force_override,
@@ -606,6 +633,24 @@ fn resolve_bound_entity_id(
     obj.id.clone()
 }
 
+pub(crate) fn resolve_bound_field_path_candidates(
+    known_bindings: &[ScriptEntityBinding],
+    scope: &str,
+    entity_id: Option<&str>,
+    candidates: &[&str],
+) -> String {
+    for &candidate in candidates {
+        if known_bindings.iter().any(|b| {
+            b.scope == scope
+                && b.entity_id.as_deref() == entity_id
+                && b.field_path == candidate
+        }) {
+            return candidate.to_string();
+        }
+    }
+    candidates.first().copied().unwrap_or_default().to_string()
+}
+
 /// Resolve a caller/diff field path against the active `ScriptEntityBinding` table so both
 /// `dsl_schema.v1` qualified paths (`material.Ms`) and bare runtime provenance attributes (`Ms`)
 /// match cleanly regardless of whether bindings originated from static CST or runtime execution.
@@ -673,12 +718,12 @@ fn collect_unemitted_added_object_fields(
             ),
         ));
     }
-    if obj.region_name.is_some() {
+    if obj.region_name.as_deref().is_some_and(str::is_empty) {
         out.push(unmapped_scene_diff(
             Some(obj.id.clone()),
             "region_name",
             format!(
-                "Added object `{}` carries `region_name` not emitted by surgical object insert",
+                "Added object `{}` carries an empty `region_name` that cannot be emitted",
                 obj.id
             ),
         ));
@@ -785,12 +830,19 @@ fn canonical_dsl_material_attr(scene_key: &str) -> &str {
         "ms" | "Ms" => "Ms",
         "aex" | "Aex" => "Aex",
         "alpha" => "alpha",
-        "ku" | "Ku" | "ku1" => "Ku",
-        "ku_axis" | "Ku_axis" => "Ku_axis",
+        "ku1" | "Ku1" => "Ku1",
+        "ku" | "Ku" => "Ku1",
+        "ku2" | "Ku2" => "Ku2",
+        "kc1" | "Kc1" => "Kc1",
+        "kc2" | "Kc2" => "Kc2",
+        "kc3" | "Kc3" => "Kc3",
+        "anis_u" | "anisU" | "ku_axis" | "Ku_axis" => "anisU",
+        "anis_c1" | "anisC1" => "anisC1",
+        "anis_c2" | "anisC2" => "anisC2",
         "dind" | "Dind" => "Dind",
         "dbulk" | "Dbulk" => "Dbulk",
         "gamma" => "gamma",
-        "temp" | "temperature" => "Temp",
+        "temp" | "temperature" => "temperature",
         other => other,
     }
 }

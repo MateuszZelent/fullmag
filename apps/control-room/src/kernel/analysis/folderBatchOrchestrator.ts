@@ -17,6 +17,7 @@ import type {
   FolderBatchSweepMapPayload,
 } from "./analysisContextTypes";
 import {
+  compatibleModulesForDatasetKind,
   derivedDatasetRegistry,
   type DerivedDatasetRegistry,
 } from "./derivedDatasetRegistry";
@@ -26,6 +27,8 @@ export const DEFAULT_FOLDER_BATCH_CONCURRENCY = 3;
 export interface RunFolderBatchRecipeOptions extends FolderBatchRunOptions {
   /** Target DerivedDatasetRegistry (defaults to singleton `derivedDatasetRegistry`). */
   readonly registry?: DerivedDatasetRegistry;
+  /** Optional workspace/backend owner key isolating derived datasets across workspaces. */
+  readonly ownerKey?: string;
 }
 
 export type FolderBatchRecipeSpec = Omit<TrajectoryPipelineSpec, "path"> & {
@@ -613,11 +616,68 @@ export async function runFolderBatchRecipe(
   };
 
   const isSyntheticBatch = Boolean(primaryPayload.isSynthetic);
+  const ownerKey = options.ownerKey;
+  const hasExplicitOwner = Boolean(ownerKey && ownerKey !== "default");
+  const scopedDerivedId = hasExplicitOwner ? `derived:${ownerKey}:${cacheKey}` : undefined;
+  const scopedLeaseId = hasExplicitOwner ? `lease:${ownerKey}:${cacheKey}` : undefined;
+  const derivedLabel =
+    options.label ??
+    `${source.label} · ${options.aggregationMode === "sweep-map" ? `P(${sweepParamName}, f)` : "Overlay"} (${completedRows.length}/${total})`;
+  const derivedRecipe = {
+    kind: "folder-batch" as const,
+    spec: canonicalSpec,
+    aggregationMode: options.aggregationMode,
+    sweepParamName,
+    sweepParamUnit,
+    memberCount: completedRows.length,
+  };
+  const hasSpatialModeSlice = completedRows.some((r) => Boolean(r.result.mode_slice_2d));
+  const compatibleModules =
+    completedRows.length === 0 || isSyntheticBatch
+      ? (["analysis.postprocess"] as const)
+      : compatibleModulesForDatasetKind(datasetKind);
+
+  const canCommitResult = options.shouldCommitResult ? options.shouldCommitResult() : true;
+  if (!canCommitResult) {
+    const uncommittedDataset: DerivedDataset = {
+      id: scopedDerivedId ?? `derived:${cacheKey}`,
+      ...(ownerKey ? { ownerKey } : {}),
+      cacheKey,
+      label: derivedLabel,
+      parentSourceId: source.id,
+      parentSourceKind: source.kind,
+      datasetKind,
+      compatibleModules: [...compatibleModules],
+      recipe: derivedRecipe,
+      hasSpatialModeSlice,
+      ...(isSyntheticBatch ? { isSynthetic: true } : {}),
+      createdAtIso: new Date().toISOString(),
+      payloadLeaseId: scopedLeaseId ?? `lease:${cacheKey}`,
+    };
+    return {
+      derivedDataset: uncommittedDataset,
+      committed: false,
+      sweepMap,
+      overlayBundle,
+      completedRows,
+      failures,
+      cachedHits,
+      total,
+      cancelled,
+      batchPythonScript: generateFolderBatchPythonScript(
+        source,
+        canonicalSpec,
+        options.aggregationMode,
+      ),
+    };
+  }
+
   const derivedDataset: DerivedDataset = registry.register({
+    ...(scopedDerivedId ? { id: scopedDerivedId } : {}),
+    ...(scopedLeaseId ? { payloadLeaseId: scopedLeaseId } : {}),
+    ...(ownerKey ? { ownerKey } : {}),
     cacheKey,
-    label:
-      options.label ??
-      `${source.label} · ${options.aggregationMode === "sweep-map" ? `P(${sweepParamName}, f)` : "Overlay"} (${completedRows.length}/${total})`,
+    label: derivedLabel,
     parentSourceId: source.id,
     parentSourceKind: source.kind,
     datasetKind,
@@ -625,19 +685,18 @@ export async function runFolderBatchRecipe(
       ? { compatibleModules: ["analysis.postprocess"] as const }
       : {}),
     ...(isSyntheticBatch ? { isSynthetic: true } : {}),
-    recipe: {
-      kind: "folder-batch",
-      spec: canonicalSpec,
-      aggregationMode: options.aggregationMode,
-      sweepParamName,
-      sweepParamUnit,
-      memberCount: completedRows.length,
-    },
-    hasSpatialModeSlice: completedRows.some((r) => Boolean(r.result.mode_slice_2d)),
+    recipe: derivedRecipe,
+    hasSpatialModeSlice,
     payload: primaryPayload,
   });
 
-  if (spec.persist_to_results && options.persistence) {
+  if (
+    !cancelled &&
+    !controller.signal.aborted &&
+    spec.persist_to_results &&
+    options.persistence &&
+    (options.shouldCommitResult ? options.shouldCommitResult() : true)
+  ) {
     await options.persistence.saveRecord(source, {
       recordId: `recipe:${cacheKey}`,
       kind: "postprocess-recipe",
@@ -660,6 +719,7 @@ export async function runFolderBatchRecipe(
 
   return {
     derivedDataset,
+    committed: true,
     sweepMap,
     overlayBundle,
     completedRows,

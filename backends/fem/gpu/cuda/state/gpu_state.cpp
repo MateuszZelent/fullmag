@@ -1114,7 +1114,7 @@ bool gpu_state_initialize(
         !gpu_rk_workspace_allocate(
             state.rk,
             node_count,
-            state.lifecycle.stage_count,
+            std::max<uint32_t>(state.lifecycle.stage_count, 3u),
             device_bytes,
             error) ||
         !gpu_relaxation_state_allocate(state.relaxation, node_count, device_bytes, error) ||

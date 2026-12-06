@@ -32,6 +32,7 @@ pub mod mesh_hints;
 pub mod mesh_policy;
 pub mod mixed_certificate;
 pub mod mixed_certificate_v2;
+pub mod mixed_certificate_v3;
 pub mod native_indexed_geometry;
 pub mod model;
 pub mod mtj;
@@ -39,9 +40,13 @@ pub use mtj::{
     AxialCapSelectorIR, BoxFaceSelectorIR, ExchangeBiasAfModelIR, ExchangeBiasInterfaceIR,
     ExternalCircuitIR, ExternalCircuitTopologyIR, InterfacialAnisotropyIR,
     InterlayerExchangeCouplingIR, MultilayerAxisIR, ResolvedFdmExchangeBiasIR,
-    ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR, SurfaceSelectorIR,
-    TunnelBarrierFormulationIR, TunnelBarrierInterfaceIR, TunnelBreakdownPolicyIR,
-    TunnelRefreshModeIR, VoronoiAxisDistributionIR, VoronoiParameterFieldIR, MTJ_SCHEMA_VERSION,
+    ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR,
+    ResolvedFemExchangeBiasIR, ResolvedFemInterfacialAnisotropyIR, ResolvedFemInterlayerCouplingIR,
+    ResolvedFemMtjInterfacesIR, ResolvedFemMtjTransportIR, ResolvedFemTunnelBarrierIR,
+    SurfaceSelectorIR, TunnelBarrierFormulationIR,
+    TunnelBarrierInterfaceIR, TunnelBreakdownPolicyIR, TunnelRefreshModeIR,
+    VoronoiAxisDistributionIR, VoronoiParameterFieldIR, VoronoiRealizationProvenanceIR,
+    MTJ_SCHEMA_VERSION,
 };
 pub mod output_storage;
 pub mod object_binding;
@@ -99,6 +104,17 @@ pub use mixed_certificate::*;
 pub use mixed_certificate_v2::{
     mixed_v2_body_material_field_digest, mixed_v2_node_order_digest,
 };
+pub use mixed_certificate_v3::{
+    cell_volume, mixed_v3_body_material_field_digest, mixed_v3_body_material_values_are_valid,
+    mixed_v3_certificate_digest, mixed_v3_deterministic_inputs, mixed_v3_element_order_digest,
+    mixed_v3_interface_marker_digest, mixed_v3_node_order_digest,
+    mixed_v3_scalar_tie_pairs_digest, validate_mixed_layer_topology_certificate_v3_against_mesh,
+    BodyMaterialFieldV3IR, BodyPairContactV3IR, ExactSweepEvidenceV3IR, InterfaceFacetPairV3IR,
+    InterfaceMarkerV3IR, InterfaceSingleFacetV3IR, MagneticRegionV3IR,
+    MixedLayerTopologyCertificateV3IR, SpacerRegionV3IR, MIXED_CERTIFICATE_V3_SCHEMA_VERSION,
+    MIXED_V3_GMSH_VERSION, MIXED_V3_QUALITY_METRIC, MIXED_V3_SCALED_JACOBIAN_P05_MIN,
+    MIXED_V3_STRATEGY_BODY_ONLY, MIXED_V3_STRATEGY_SHARED_AIRBOX,
+};
 pub use model::*;
 pub use output_storage::*;
 pub use object_binding::*;
@@ -121,7 +137,10 @@ pub use waveguide_frame::{
     WAVEGUIDE_GEOMETRY_TOLERANCE,
 };
 use validation::*;
-pub use validation::validate_v2_mechanics_components;
+pub use validation::{
+    validate_v22_mechanics_extensions, validate_v2_mechanics_components,
+    validate_v2_piezoelectric_components,
+};
 
 pub const IR_VERSION: &str = "0.3.0";
 pub const CURRENT_IR_VERSION: &str = IR_VERSION;
@@ -150,7 +169,7 @@ pub const ELEMENTARY_CHARGE_C: f64 = 1.602_176_634e-19;
 pub fn spin_capacitance_from_density_of_states(density_of_states_per_spin_j_inv_m3: f64) -> f64 {
     ELEMENTARY_CHARGE_C * ELEMENTARY_CHARGE_C * density_of_states_per_spin_j_inv_m3
 }
-const MU0_H_PER_M: f64 = 1.256_637_061_435_917_2e-6;
+const MU0_H_PER_M: f64 = 4.0 * std::f64::consts::PI * 1.0e-7;
 
 fn validate_sampling_period_policy(
     path: &str,
@@ -535,6 +554,9 @@ pub struct ProblemIR {
     /// Mechanical boundary conditions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
+    /// Compliant internal mechanical interfaces (e.g. Schoenberg linear-slip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_interfaces: Vec<MechanicalInterfaceIR>,
     /// External mechanical loads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_loads: Vec<MechanicalLoadIR>,
@@ -544,6 +566,12 @@ pub struct ProblemIR {
     /// Ferromagnet magnetoelastic coupling modules (Ω_FM).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+    /// Coupled piezoelectric modules (Ω_NM substrates or Ω_FM heterostructures).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piezoelectric_modules: Vec<ObjectPiezoelectricModuleIR>,
+    /// Electrostatic / piezoelectric boundary conditions and IDT voltage drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electric_bcs: Vec<ElectricBoundaryConditionIR>,
     /// Acoustic / optoacoustic surface and harmonic drives.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acoustic_drives: Vec<AcousticDriveIR>,
@@ -590,6 +618,12 @@ pub struct ProblemIR {
     /// Authored MTJ external electrical circuits (§3.4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_circuits: Vec<ExternalCircuitIR>,
+    /// Deterministic 2D columnar Voronoi granular parameter generators per object.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voronoi_fields: Vec<VoronoiParameterFieldIR>,
+    /// Authored inline sampled material field assets referenced by `MaterialParameterFieldIR::Sampled`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub material_field_assets: Vec<crate::plan::MaterialFieldAssetIR>,
 }
 
 impl<'de> Deserialize<'de> for ProblemIR {
@@ -677,11 +711,17 @@ impl<'de> Deserialize<'de> for ProblemIR {
             #[serde(default)]
             mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
             #[serde(default)]
+            mechanical_interfaces: Vec<MechanicalInterfaceIR>,
+            #[serde(default)]
             mechanical_loads: Vec<MechanicalLoadIR>,
             #[serde(default)]
             elasticity_modules: Vec<ObjectElasticityModuleIR>,
             #[serde(default)]
             magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+            #[serde(default)]
+            piezoelectric_modules: Vec<ObjectPiezoelectricModuleIR>,
+            #[serde(default)]
+            electric_bcs: Vec<ElectricBoundaryConditionIR>,
             #[serde(default)]
             acoustic_drives: Vec<AcousticDriveIR>,
             #[serde(default)]
@@ -706,6 +746,10 @@ impl<'de> Deserialize<'de> for ProblemIR {
             tunnel_barriers: Vec<TunnelBarrierInterfaceIR>,
             #[serde(default)]
             external_circuits: Vec<ExternalCircuitIR>,
+            #[serde(default)]
+            voronoi_fields: Vec<VoronoiParameterFieldIR>,
+            #[serde(default)]
+            material_field_assets: Vec<crate::plan::MaterialFieldAssetIR>,
         }
 
         let wire = ProblemIRWire::deserialize(value).map_err(D::Error::custom)?;
@@ -751,9 +795,12 @@ impl<'de> Deserialize<'de> for ProblemIR {
             elastic_bodies: wire.elastic_bodies,
             magnetostriction_laws: wire.magnetostriction_laws,
             mechanical_bcs: wire.mechanical_bcs,
+            mechanical_interfaces: wire.mechanical_interfaces,
             mechanical_loads: wire.mechanical_loads,
             elasticity_modules: wire.elasticity_modules,
             magnetoelastic_modules: wire.magnetoelastic_modules,
+            piezoelectric_modules: wire.piezoelectric_modules,
+            electric_bcs: wire.electric_bcs,
             acoustic_drives: wire.acoustic_drives,
             equilibrium_mechanical_state: wire.equilibrium_mechanical_state,
             air_box_policy: wire.air_box_policy,
@@ -766,6 +813,8 @@ impl<'de> Deserialize<'de> for ProblemIR {
             interfacial_anisotropies: wire.interfacial_anisotropies,
             tunnel_barriers: wire.tunnel_barriers,
             external_circuits: wire.external_circuits,
+            voronoi_fields: wire.voronoi_fields,
+            material_field_assets: wire.material_field_assets,
         })
     }
 }
@@ -921,9 +970,12 @@ impl ProblemIR {
             elastic_bodies: vec![],
             magnetostriction_laws: vec![],
             mechanical_bcs: vec![],
+            mechanical_interfaces: vec![],
             mechanical_loads: vec![],
             elasticity_modules: vec![],
             magnetoelastic_modules: vec![],
+            piezoelectric_modules: vec![],
+            electric_bcs: vec![],
             acoustic_drives: vec![],
             equilibrium_mechanical_state: None,
             air_box_policy: None,
@@ -936,6 +988,8 @@ impl ProblemIR {
             interfacial_anisotropies: vec![],
             tunnel_barriers: vec![],
             external_circuits: vec![],
+            voronoi_fields: vec![],
+            material_field_assets: vec![],
         }
     }
 
@@ -1104,6 +1158,8 @@ impl ProblemIR {
                 || !self.interfacial_anisotropies.is_empty()
                 || !self.tunnel_barriers.is_empty()
                 || !self.external_circuits.is_empty()
+                || !self.piezoelectric_modules.is_empty()
+                || !self.electric_bcs.is_empty()
             {
                 errors.push("field_only cannot contain magnetic state, interactions, dynamics or torque".into());
             }
@@ -1112,7 +1168,17 @@ impl ProblemIR {
             fn is_elastic_only_field_name(name: &str) -> bool {
                 matches!(
                     name,
-                    "u" | "u_dot" | "eps" | "sigma" | "eden_el" | "eden_kin_el" | "omega_rot"
+                    "u" | "u_dot"
+                        | "eps"
+                        | "sigma"
+                        | "eden_el"
+                        | "eden_kin_el"
+                        | "omega_rot"
+                        | "pressure"
+                        | "omega_lat_dot"
+                        | "phi_e"
+                        | "e_field"
+                        | "d_field"
                 )
             }
             fn is_elastic_only_scalar_name(name: &str) -> bool {
@@ -1120,11 +1186,16 @@ impl ProblemIR {
                     name,
                     "E_el"
                         | "E_kin_el"
+                        | "E_elec"
+                        | "H_piezo"
                         | "E_total"
                         | "e_el"
                         | "e_kin_el"
+                        | "e_elec"
+                        | "h_piezo"
                         | "e_total"
                         | "elastic_residual_norm"
+                        | "gauss_residual_norm"
                         | "time"
                         | "t"
                         | "step"
@@ -1387,6 +1458,11 @@ impl ProblemIR {
                 backend_policy: &self.backend_policy,
                 validation_profile: &self.validation_profile,
                 pbc: self.pbc.as_ref(),
+                current_modules: &self.current_modules,
+                spin_torque_modules: &self.spin_torque_modules,
+                spin_transport_modules: &self.spin_transport_modules,
+                legacy_current_density: self.current_density,
+                physics_graph: self.physics_graph.as_ref(),
             }),
         ));
         if let Err(error) = self.study.validate_antenna_selection(&self.antenna_field_solve_stages) {
@@ -1609,6 +1685,11 @@ impl ProblemIR {
                         .iter()
                         .map(|magnet| magnet.name.as_str())
                         .collect();
+                    let transport_object_names: BTreeSet<&str> = self
+                        .spin_transport_modules
+                        .iter()
+                        .flat_map(|m| m.domain.iter().map(|r| r.object_id.as_str()))
+                        .collect();
                     for magnet in &self.magnets {
                         if default_cell.is_none() && !per_magnet.contains_key(&magnet.name) {
                             errors.push(format!(
@@ -1618,7 +1699,9 @@ impl ProblemIR {
                         }
                     }
                     for override_name in per_magnet.keys() {
-                        if !magnet_names.contains(override_name.as_str()) {
+                        if !magnet_names.contains(override_name.as_str())
+                            && !transport_object_names.contains(override_name.as_str())
+                        {
                             errors.push(format!(
                                 "fdm.per_magnet contains override for unknown magnet '{}'",
                                 override_name
@@ -3975,6 +4058,11 @@ pub(crate) struct StudyRootValidationContext<'a> {
     pub backend_policy: &'a BackendPolicyIR,
     pub validation_profile: &'a ValidationProfileIR,
     pub pbc: Option<&'a FdmPeriodicityIR>,
+    pub current_modules: &'a [CurrentModuleIR],
+    pub spin_torque_modules: &'a [SpinTorqueModuleIR],
+    pub spin_transport_modules: &'a [SpinTransportModuleIR],
+    pub legacy_current_density: Option<[f64; 3]>,
+    pub physics_graph: Option<&'a serde_json::Value>,
 }
 
 pub(crate) fn validate_study_contracts(
@@ -4095,13 +4183,20 @@ for output in &study.sampling().outputs {
                 ));
             }
         }
-        OutputIR::EigenSpectrum { quantity, .. } => {
+        OutputIR::EigenSpectrum {
+            quantity,
+            fourier_projection,
+            ..
+        } => {
             if quantity.trim().is_empty() {
                 errors.push("eigen_spectrum quantity must not be empty".to_string());
             } else if !is_supported_eigen_spectrum_quantity(quantity) {
                 errors.push(format!(
                     "eigen_spectrum quantity '{quantity}' is unsupported; supported quantity is '{CANONICAL_EIGEN_SPECTRUM_QUANTITY}'"
                 ));
+            }
+            if let Some(projection) = fourier_projection {
+                errors.extend(projection.validation_errors("eigen_spectrum.fourier_projection"));
             }
         }
         OutputIR::EigenMode {
@@ -4406,19 +4501,21 @@ match &study {
                 frequency_min_hz,
                 frequency_max_hz,
             } => {
-                if *frequency_min_hz <= 0.0 {
+                if !frequency_min_hz.is_finite() || *frequency_min_hz < 0.0 {
                     errors.push(
-                        "eigenmodes.target.frequency_min_hz must be positive".to_string(),
+                        "eigenmodes.target.frequency_min_hz must be finite and non-negative"
+                            .to_string(),
                     );
                 }
-                if *frequency_max_hz <= 0.0 {
+                if !frequency_max_hz.is_finite() || *frequency_max_hz <= 0.0 {
                     errors.push(
                         "eigenmodes.target.frequency_max_hz must be positive".to_string(),
                     );
                 }
                 if frequency_min_hz >= frequency_max_hz {
                     errors.push(
-                        "eigenmodes.target.frequency_min_hz must be less than frequency_max_hz".to_string(),
+                        "eigenmodes.target.frequency_min_hz must be less than frequency_max_hz"
+                            .to_string(),
                     );
                 }
             }
@@ -4478,6 +4575,48 @@ match &study {
                 errors.extend(validate_eigenmodes_bias_sweep_root_context(root_context));
             }
         }
+        if let Some(root_context) = root_context {
+            errors.extend(validate_eigenmodes_spin_torque_root_context(root_context));
+        }
+        if matches!(
+            spin_wave_bc.kind(),
+            SpinWaveBoundaryKindIR::Free
+                | SpinWaveBoundaryKindIR::Pinned
+                | SpinWaveBoundaryKindIR::SurfaceAnisotropy
+        ) {
+            match k_sampling {
+                Some(KSamplingIR::Path { .. }) => {
+                    errors.push(format!(
+                        "eigenmodes.nonperiodic_spin_wave_bc_rejects_k_path: spin_wave_bc={:?} represents a finite non-periodic sample and cannot use k_sampling=Path",
+                        spin_wave_bc.kind()
+                    ));
+                }
+                Some(KSamplingIR::Single { k_vector })
+                    if k_vector
+                        .iter()
+                        .any(|component| !component.is_finite() || component.abs() > 1.0e-12) =>
+                {
+                    errors.push(format!(
+                        "eigenmodes.nonperiodic_spin_wave_bc_rejects_nonzero_k: spin_wave_bc={:?} represents a finite non-periodic sample and requires k=[0,0,0]",
+                        spin_wave_bc.kind()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if *magnetostatic_bc == MagnetostaticBoundaryConditionIR::FloquetAirbox {
+            if !operator.include_demag {
+                errors.push("eigenmodes.floquet_airbox_requires_demag".to_string());
+            }
+            if spin_wave_bc.kind() != SpinWaveBoundaryKindIR::Floquet {
+                errors.push(
+                    "eigenmodes.floquet_airbox_requires_floquet_spin_wave_bc".to_string(),
+                );
+            }
+            if let Some(root_context) = root_context {
+                errors.extend(validate_eigenmodes_floquet_airbox_root_context(root_context));
+            }
+        }
         if *magnetostatic_bc == MagnetostaticBoundaryConditionIR::PeriodicAirboxK0 {
             if !operator.include_demag {
                 errors.push("eigenmodes.k0_periodic_airbox_requires_demag".to_string());
@@ -4498,10 +4637,6 @@ match &study {
                     "eigenmodes.k0_periodic_airbox_requires_exact_zero_k".to_string(),
                 );
             }
-            if *damping_policy != EigenDampingPolicyIR::Ignore {
-                errors
-                    .push("eigenmodes.k0_periodic_airbox_requires_alpha_zero".to_string());
-            }
             if let Some(root_context) = root_context {
                 errors.extend(validate_eigenmodes_k0_root_context(root_context));
             }
@@ -4510,7 +4645,10 @@ match &study {
             if !operator.include_demag {
                 errors.push("eigenmodes.open_airbox_k0_requires_demag".to_string());
             }
-            if spin_wave_bc.kind() != SpinWaveBoundaryKindIR::Free {
+            if !matches!(
+                spin_wave_bc.kind(),
+                SpinWaveBoundaryKindIR::Free | SpinWaveBoundaryKindIR::SurfaceAnisotropy
+            ) {
                 errors.push(
                     "eigenmodes.open_airbox_k0_requires_free_spin_wave_bc".to_string(),
                 );
@@ -4522,9 +4660,6 @@ match &study {
                 })
             ) {
                 errors.push("eigenmodes.open_airbox_k0_requires_exact_zero_k".to_string());
-            }
-            if *damping_policy != EigenDampingPolicyIR::Ignore {
-                errors.push("eigenmodes.open_airbox_k0_requires_alpha_zero".to_string());
             }
             if let Some(root_context) = root_context {
                 errors.extend(validate_eigenmodes_open_airbox_k0_root_context(root_context));
@@ -5037,11 +5172,15 @@ pub(crate) fn validate_study_root_context_contracts(
         ..
     } = study
     {
+        errors.extend(validate_eigenmodes_spin_torque_root_context(root_context));
         if bias_field_sweep.is_some() {
             if operator.include_demag {
                 errors.extend(validate_eigenmodes_bias_sweep_demag_energy(root_context));
             }
             errors.extend(validate_eigenmodes_bias_sweep_root_context(root_context));
+        }
+        if *magnetostatic_bc == MagnetostaticBoundaryConditionIR::FloquetAirbox {
+            errors.extend(validate_eigenmodes_floquet_airbox_root_context(root_context));
         }
         if *magnetostatic_bc == MagnetostaticBoundaryConditionIR::PeriodicAirboxK0 {
             errors.extend(validate_eigenmodes_k0_root_context(root_context));
@@ -5050,6 +5189,291 @@ pub(crate) fn validate_study_root_context_contracts(
             errors.extend(validate_eigenmodes_open_airbox_k0_root_context(root_context));
         }
     }
+    errors
+}
+
+fn validate_eigenmodes_floquet_airbox_root_context(
+    root_context: &StudyRootValidationContext<'_>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    if !root_context
+        .energy_terms
+        .iter()
+        .any(|term| matches!(term, EnergyTermIR::Demag { .. }))
+    {
+        errors.push("eigenmodes.floquet_airbox_requires_demag_energy".to_string());
+    }
+    errors
+}
+
+fn physics_graph_module_explicitly_disabled(
+    physics_graph: Option<&serde_json::Value>,
+    kind: &str,
+    module_id: Option<&str>,
+) -> bool {
+    let (Some(graph), Some(id)) = (physics_graph, module_id) else {
+        return false;
+    };
+    let Some(modules) = graph.get("modules").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    modules.iter().any(|module| {
+        module.get("kind").and_then(serde_json::Value::as_str) == Some(kind)
+            && module.get("id").and_then(serde_json::Value::as_str) == Some(id)
+            && !matches!(
+                module.get("activation").and_then(serde_json::Value::as_str),
+                Some("active" | "configured") | None
+            )
+    })
+}
+
+fn vector3_is_nonzero(vector: [f64; 3]) -> bool {
+    vector.iter().any(|value| !value.is_finite() || *value != 0.0)
+}
+
+fn current_transport_source_is_active_nonzero(
+    current_modules: &[CurrentModuleIR],
+    physics_graph: Option<&serde_json::Value>,
+    source_name: &str,
+) -> bool {
+    if physics_graph_module_explicitly_disabled(physics_graph, "current_transport", Some(source_name))
+    {
+        return false;
+    }
+    let Some(module) = current_modules.iter().find(|candidate| {
+        matches!(
+            candidate,
+            CurrentModuleIR::CurrentTransport { name, .. } if name == source_name
+        )
+    }) else {
+        // Missing/unresolved transport references fail closed.
+        return true;
+    };
+    match module {
+        CurrentModuleIR::CurrentTransport {
+            model: CurrentTransportModelIR::PrescribedDensity,
+            current_density: Some(density),
+            ..
+        } => vector3_is_nonzero(*density),
+        CurrentModuleIR::CurrentTransport { .. } => true,
+        CurrentModuleIR::AntennaFieldSource { .. } => false,
+    }
+}
+
+/// Canonical fail-closed C-7 check for active non-zero STT, SOT, and spin/current
+/// transport drives on `StudyIR::Eigenmodes`.
+pub fn eigenmodes_spin_torque_errors(problem: &ProblemIR) -> Vec<String> {
+    if !matches!(problem.study, StudyIR::Eigenmodes { .. }) {
+        return Vec::new();
+    }
+    validate_eigenmodes_spin_torque_root_context(&StudyRootValidationContext {
+        energy_terms: &problem.energy_terms,
+        materials: &problem.materials,
+        backend_policy: &problem.backend_policy,
+        validation_profile: &problem.validation_profile,
+        pbc: problem.pbc.as_ref(),
+        current_modules: &problem.current_modules,
+        spin_torque_modules: &problem.spin_torque_modules,
+        spin_transport_modules: &problem.spin_transport_modules,
+        legacy_current_density: problem.current_density,
+        physics_graph: problem.physics_graph.as_ref(),
+    })
+}
+
+fn validate_eigenmodes_spin_torque_root_context(
+    root_context: &StudyRootValidationContext<'_>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let check_vector_drive = |current_density: Option<[f64; 3]>, current_source: Option<&str>| {
+        match (current_density, current_source) {
+            (Some(density), None) => vector3_is_nonzero(density),
+            (None, Some(source)) => current_transport_source_is_active_nonzero(
+                root_context.current_modules,
+                root_context.physics_graph,
+                source,
+            ),
+            (Some(density), Some(source)) => {
+                vector3_is_nonzero(density)
+                    || current_transport_source_is_active_nonzero(
+                        root_context.current_modules,
+                        root_context.physics_graph,
+                        source,
+                    )
+            }
+            (None, None) => true,
+        }
+    };
+
+    for (index, module) in root_context.spin_torque_modules.iter().enumerate() {
+        let module_id = match module {
+            SpinTorqueModuleIR::Slonczewski { id, .. } | SpinTorqueModuleIR::ZhangLi { id, .. } => {
+                id.as_deref()
+            }
+            SpinTorqueModuleIR::DriftDiffusionSpinTorque { id, .. }
+            | SpinTorqueModuleIR::PrescribedSot { id, .. } => Some(id.as_str()),
+            SpinTorqueModuleIR::InterfaceCpp { .. }
+            | SpinTorqueModuleIR::DriftDiffusion { .. }
+            | SpinTorqueModuleIR::SpinOrbitTorque { .. } => None,
+        };
+        if physics_graph_module_explicitly_disabled(
+            root_context.physics_graph,
+            "spin_torque",
+            module_id,
+        ) {
+            continue;
+        }
+        let (family, active) = match module {
+            SpinTorqueModuleIR::ZhangLi {
+                current_density,
+                current_source,
+                ..
+            } => (
+                "zhang_li",
+                check_vector_drive(*current_density, current_source.as_deref()),
+            ),
+            SpinTorqueModuleIR::Slonczewski {
+                current_density,
+                current_source,
+                ..
+            } => (
+                "slonczewski",
+                check_vector_drive(*current_density, current_source.as_deref()),
+            ),
+            SpinTorqueModuleIR::InterfaceCpp {
+                current_density,
+                current_source,
+                ..
+            } => (
+                "interface_cpp",
+                check_vector_drive(*current_density, current_source.as_deref()),
+            ),
+            SpinTorqueModuleIR::DriftDiffusion {
+                current_density,
+                current_source,
+                ..
+            } => (
+                "drift_diffusion",
+                check_vector_drive(*current_density, current_source.as_deref()),
+            ),
+            SpinTorqueModuleIR::DriftDiffusionSpinTorque { solve_id, .. } => {
+                let transport_active = root_context
+                    .spin_transport_modules
+                    .iter()
+                    .find(|transport| transport.id == *solve_id)
+                    .map_or(true, |transport| {
+                        !physics_graph_module_explicitly_disabled(
+                            root_context.physics_graph,
+                            "spin_transport",
+                            Some(transport.id.as_str()),
+                        ) && current_transport_source_is_active_nonzero(
+                            root_context.current_modules,
+                            root_context.physics_graph,
+                            &transport.current_source_id,
+                        )
+                    });
+                ("drift_diffusion_spin_torque", transport_active)
+            }
+            SpinTorqueModuleIR::SpinOrbitTorque {
+                charge_current_density_a_per_m2,
+                current_source,
+                ..
+            } => {
+                let active = match (charge_current_density_a_per_m2, current_source.as_deref()) {
+                    (Some(j), None) => !j.is_finite() || *j != 0.0,
+                    (None, Some(source)) => current_transport_source_is_active_nonzero(
+                        root_context.current_modules,
+                        root_context.physics_graph,
+                        source,
+                    ),
+                    _ => true,
+                };
+                ("spin_orbit_torque", active)
+            }
+            SpinTorqueModuleIR::PrescribedSot { formula, .. } => {
+                let active = match formula {
+                    PrescribedSotFormulaIR::FullmagV1 { drive, .. } => match drive {
+                        PrescribedSotV1DriveIR::SignedScalar {
+                            current_density_apm2,
+                            ..
+                        } => !current_density_apm2.is_finite() || *current_density_apm2 != 0.0,
+                        PrescribedSotV1DriveIR::VectorCurrentSource {
+                            current_source_id, ..
+                        } => current_transport_source_is_active_nonzero(
+                            root_context.current_modules,
+                            root_context.physics_graph,
+                            current_source_id,
+                        ),
+                    },
+                    PrescribedSotFormulaIR::LegacyFullmagV0 { drive, .. } => match drive {
+                        PrescribedSotLegacyDriveIR::LegacyScalarMagnitude {
+                            raw_charge_current_density_apm2,
+                        } => {
+                            !raw_charge_current_density_apm2.is_finite()
+                                || *raw_charge_current_density_apm2 != 0.0
+                        }
+                        PrescribedSotLegacyDriveIR::LegacyCurrentSourceNorm {
+                            current_source_id,
+                        } => current_transport_source_is_active_nonzero(
+                            root_context.current_modules,
+                            root_context.physics_graph,
+                            current_source_id,
+                        ),
+                    },
+                };
+                ("prescribed_sot", active)
+            }
+        };
+        if active {
+            errors.push(format!(
+                "eigenmodes.spin_torque_unsupported: spin_torque_modules[{index}] ({family}) has non-zero current drive; non-Hermitian current-driven STT/SOT eigenmode linearization is not yet implemented (set current density to 0 or disable the torque module)"
+            ));
+        }
+    }
+
+    if let Some(density) = root_context.legacy_current_density {
+        if vector3_is_nonzero(density) {
+            errors.push(
+                "eigenmodes.legacy_stt_unsupported: non-zero legacy current_density / STT is not supported on StudyIR::Eigenmodes; non-Hermitian STT linearization is not yet implemented"
+                    .to_string(),
+            );
+        }
+    }
+
+    for (index, module) in root_context.spin_transport_modules.iter().enumerate() {
+        if physics_graph_module_explicitly_disabled(
+            root_context.physics_graph,
+            "spin_transport",
+            Some(module.id.as_str()),
+        ) {
+            continue;
+        }
+        if current_transport_source_is_active_nonzero(
+            root_context.current_modules,
+            root_context.physics_graph,
+            &module.current_source_id,
+        ) {
+            errors.push(format!(
+                "eigenmodes.spin_transport_unsupported: spin_transport_modules[{index}] ('{}') has an active current drive and is not supported on StudyIR::Eigenmodes",
+                module.id
+            ));
+        }
+    }
+
+    for (index, module) in root_context.current_modules.iter().enumerate() {
+        let CurrentModuleIR::CurrentTransport { name, .. } = module else {
+            continue;
+        };
+        if current_transport_source_is_active_nonzero(
+            root_context.current_modules,
+            root_context.physics_graph,
+            name,
+        ) {
+            errors.push(format!(
+                "eigenmodes.current_transport_unsupported: current_modules[{index}] ('{name}') has an active current drive and is not supported on StudyIR::Eigenmodes"
+            ));
+        }
+    }
+
     errors
 }
 
@@ -5183,9 +5607,24 @@ fn validate_mtj_problem_extensions(problem: &ProblemIR, errors: &mut Vec<String>
             ));
         }
     }
+    let allow_fem_prescribed_vcma = problem.backend_policy.requested_backend == BackendTarget::Fem
+        && problem
+            .problem_meta
+            .runtime_metadata
+            .get("mtj_prescribed_barrier_voltage_v")
+            .is_some_and(|raw| {
+                raw.as_f64().is_some_and(f64::is_finite)
+                    || raw.as_object().is_some_and(|map| {
+                        map.values().any(|v| v.as_f64().is_some_and(f64::is_finite))
+                    })
+            });
     let mut ipma_ids = std::collections::HashSet::new();
     for (idx, ipma) in problem.interfacial_anisotropies.iter().enumerate() {
-        ipma.validate(&format!("interfacial_anisotropies[{idx}]"), errors);
+        ipma.validate_with_context(
+            &format!("interfacial_anisotropies[{idx}]"),
+            allow_fem_prescribed_vcma,
+            errors,
+        );
         if !ipma_ids.insert(ipma.id.as_str()) {
             errors.push(format!(
                 "duplicate interfacial_anisotropies id '{}'",
@@ -5211,6 +5650,103 @@ fn validate_mtj_problem_extensions(problem: &ProblemIR, errors: &mut Vec<String>
                 "external_circuits[{idx}] references unknown tunnel_barrier_id '{}'",
                 circ.tunnel_barrier_id
             ));
+        }
+    }
+
+    let mut magnet_owner_index: BTreeMap<&str, usize> = BTreeMap::new();
+    for (mag_idx, magnet) in problem.magnets.iter().enumerate() {
+        magnet_owner_index.insert(magnet.name.as_str(), mag_idx);
+        if let Some(oid) = magnet.object_id.as_deref() {
+            magnet_owner_index.insert(oid, mag_idx);
+        }
+    }
+    let mut voronoi_seen_magnets = std::collections::HashSet::new();
+    for (idx, vf) in problem.voronoi_fields.iter().enumerate() {
+        vf.validate(&format!("voronoi_fields[{idx}]"), errors);
+        match magnet_owner_index.get(vf.object_id.as_str()).copied() {
+            Some(mag_idx) => {
+                if !voronoi_seen_magnets.insert(mag_idx) {
+                    errors.push(format!(
+                        "voronoi_fields[{idx}] duplicate voronoi_granular field for magnet '{}'",
+                        vf.object_id
+                    ));
+                }
+            }
+            None => {
+                errors.push(format!(
+                    "voronoi_fields[{idx}].object_id '{}' does not reference a known magnet",
+                    vf.object_id
+                ));
+            }
+        }
+    }
+
+    let mut seen_asset_ids = std::collections::HashSet::new();
+    for (idx, asset) in problem.material_field_assets.iter().enumerate() {
+        if asset.asset_id.trim().is_empty() {
+            errors.push(format!("material_field_assets[{idx}].asset_id must not be empty"));
+        } else if !seen_asset_ids.insert(asset.asset_id.as_str()) {
+            errors.push(format!(
+                "duplicate material_field_assets asset_id '{}'",
+                asset.asset_id
+            ));
+        }
+        if asset.owner_object_id.trim().is_empty() {
+            errors.push(format!(
+                "material_field_assets[{idx}].owner_object_id must not be empty"
+            ));
+        }
+        let expected_components = if asset.parameter == MaterialParameterNameIR::AnisotropyAxis {
+            3
+        } else {
+            1
+        };
+        if asset.component_count != expected_components {
+            errors.push(format!(
+                "material_field_assets[{idx}].component_count must be {expected_components} for {:?}, got {}",
+                asset.parameter, asset.component_count
+            ));
+        }
+        if asset.values.is_empty() {
+            errors.push(format!("material_field_assets[{idx}].values must not be empty"));
+        } else if asset.values.len() % expected_components as usize != 0 {
+            errors.push(format!(
+                "material_field_assets[{idx}].values length {} must be a multiple of {}",
+                asset.values.len(),
+                expected_components
+            ));
+        } else if asset.values.iter().any(|v| !v.is_finite()) {
+            errors.push(format!(
+                "material_field_assets[{idx}].values must all be finite"
+            ));
+        } else {
+            match asset.parameter {
+                MaterialParameterNameIR::Ms if asset.values.iter().any(|v| *v <= 0.0) => {
+                    errors.push(format!(
+                        "material_field_assets[{idx}].values for Ms must all be > 0"
+                    ));
+                }
+                MaterialParameterNameIR::Aex | MaterialParameterNameIR::Alpha
+                    if asset.values.iter().any(|v| *v < 0.0) =>
+                {
+                    errors.push(format!(
+                        "material_field_assets[{idx}].values for {:?} must all be >= 0",
+                        asset.parameter
+                    ));
+                }
+                MaterialParameterNameIR::AnisotropyAxis => {
+                    for (vi, chunk) in asset.values.chunks_exact(3).enumerate() {
+                        let norm_sq = chunk[0] * chunk[0] + chunk[1] * chunk[1] + chunk[2] * chunk[2];
+                        if !norm_sq.is_finite() || norm_sq <= 1e-24 {
+                            errors.push(format!(
+                                "material_field_assets[{idx}].values[{vi}] vector must have norm > 1e-12"
+                            ));
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }

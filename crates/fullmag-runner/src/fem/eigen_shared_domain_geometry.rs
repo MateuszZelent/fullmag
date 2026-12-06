@@ -27,6 +27,14 @@ fn tetra_volume_abs(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
 pub(super) fn periodic_domain_pair_stats(
     mesh: &fullmag_ir::MeshIR,
 ) -> Result<PeriodicDomainPairStats, RunError> {
+    if mesh.periodic_node_pairs.is_empty() {
+        return Ok(PeriodicDomainPairStats {
+            magnetic_pair_count: 0,
+            airbox_pair_count: 0,
+            magnetic_pair_masses: Vec::new(),
+            airbox_pair_lengths_m: Vec::new(),
+        });
+    }
     let elements = mesh.require_tet4_elements().map_err(|error| RunError {
         message: format!("periodic eigen domain statistics are tet4-only: {error}"),
     })?;
@@ -209,55 +217,119 @@ fn robin_reference_extent_m(
 fn periodic_translation_axes(mesh: &fullmag_ir::MeshIR) -> [bool; 3] {
     let mut periodic_axis = [false; 3];
     for pair in &mesh.periodic_boundary_pairs {
-        if let Some(translation) = pair.translation {
+        let translation = pair.translation.or_else(|| {
+            let np = mesh
+                .periodic_node_pairs
+                .iter()
+                .find(|np| np.pair_id == pair.pair_id)?;
+            let a = *mesh.nodes.get(np.node_a as usize)?;
+            let b = *mesh.nodes.get(np.node_b as usize)?;
+            Some([b[0] - a[0], b[1] - a[1], b[2] - a[2]])
+        });
+        if let Some(translation) = translation {
             for axis in 0..3 {
-                periodic_axis[axis] |= translation[axis].abs() > 1.0e-15;
+                periodic_axis[axis] |=
+                    translation[axis].is_finite() && translation[axis].abs() > 1.0e-15;
             }
         }
     }
     periodic_axis
 }
 
-/// Outer boundary realized by the shared-domain K0 modal operator.
+pub(super) fn shared_domain_outer_boundary_kind_label(boundary_kind: &str) -> &'static str {
+    match boundary_kind {
+        "robin" => "poisson_robin",
+        "robin_local" => "poisson_robin_local",
+        "dtn_robin" => "poisson_dtn_robin",
+        "dirichlet" => "poisson_dirichlet",
+        "pure_neumann" => "pure_neumann",
+        _ => "unknown",
+    }
+}
+
+/// Outer boundary realized by the shared-domain modal operator at wavevector `k_vector`.
 ///
-/// A film periodic along two axes has an exact k=0 outer condition: the
-/// in-plane-averaged (G=0) potential has zero normal derivative outside the
-/// film, so the open faces carry pure Neumann with the mean-zero gauge. A
-/// dipolar Robin coefficient there imposes a spurious return flux
-/// (N_zz = 13/15 instead of 1 for a 10 nm film between 20 nm air layers).
-/// Isolated bodies and one-axis periodic structures keep the planned
-/// airbox condition.
-pub(super) fn shared_domain_modal_outer_boundary(
+/// - For a 2-axis periodic film with planned Robin outer faces:
+///   * At `|k_parallel| > 1e-12`, the exterior harmonic field decays as
+///     `exp(-|k_parallel| |z|)`, yielding the exact Dirichlet-to-Neumann Robin
+///     condition `dn(delta_phi) + |k_parallel| delta_phi = 0` (`"dtn_robin"`).
+///   * At `|k_parallel| == 0` (Gamma / k = 0), the in-plane-averaged potential has
+///     zero normal derivative outside the film, yielding `"pure_neumann"` with
+///     the mean-zero gauge.
+/// - For 0-axis (finite isolated body) or 1-axis periodic (waveguide) structures:
+///   * Explicit `"dirichlet"` / `"pure_neumann"` / `ResolvedFemDemagIR::PoissonDirichlet`
+///     are honored directly.
+///   * `robin_beta_mode == "local_dipole"` (or `bc_kind == "robin_local"`) selects
+///     spatially varying local dipole Robin `beta(r) = factor * (r.n) / |r|^2`.
+///   * Otherwise the constant dipole Robin coefficient `beta = factor / (L_open / 2)` is used.
+pub(super) fn shared_domain_modal_outer_boundary_for_k(
     plan: &FemEigenPlanIR,
+    k_vector: Option<[f64; 3]>,
 ) -> Result<(&'static str, f64), RunError> {
     let config = plan.air_box_config.as_ref().ok_or_else(|| RunError {
         message: "shared-domain modal production scope requires air_box_config".to_string(),
     })?;
-    let planned = match config.bc_kind.as_deref() {
-        Some("dirichlet") => "dirichlet",
-        Some("pure_neumann") => "pure_neumann",
-        Some("robin") | None => "robin",
-        Some(other) => {
-            return Err(RunError {
-                message: format!("unsupported shared-domain modal airbox boundary kind '{other}'"),
-            });
+    let planned = if matches!(
+        plan.demag_realization,
+        Some(fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet)
+    ) && config.bc_kind.as_deref() != Some("pure_neumann")
+    {
+        "dirichlet"
+    } else {
+        match config.bc_kind.as_deref() {
+            Some("dirichlet") => "dirichlet",
+            Some("pure_neumann") => "pure_neumann",
+            Some("robin_local") => "robin_local",
+            Some("robin") | None => "robin",
+            Some(other) => {
+                return Err(RunError {
+                    message: format!(
+                        "unsupported shared-domain modal airbox boundary kind '{other}'"
+                    ),
+                });
+            }
         }
     };
-    if planned != "robin" {
+    if matches!(planned, "dirichlet" | "pure_neumann") {
         return Ok((planned, 0.0));
     }
-    let film_periodic = periodic_translation_axes(&plan.mesh)
-        .iter()
-        .filter(|periodic| **periodic)
-        .count()
-        == 2;
-    if film_periodic {
+    let periodic_axis = periodic_translation_axes(&plan.mesh);
+    let periodic_axis_count = periodic_axis.iter().filter(|periodic| **periodic).count();
+    if periodic_axis_count == 2 && planned == "robin" {
+        let active_k = k_vector.unwrap_or_else(|| match plan.k_sampling.as_ref() {
+            Some(fullmag_ir::KSamplingIR::Single { k_vector }) => *k_vector,
+            _ => [0.0, 0.0, 0.0],
+        });
+        let k_parallel_sq = (0..3)
+            .filter(|axis| periodic_axis[*axis])
+            .map(|axis| active_k[axis] * active_k[axis])
+            .sum::<f64>();
+        let k_parallel = k_parallel_sq.sqrt();
+        if k_parallel.is_finite() && k_parallel > 1.0e-12 {
+            return Ok(("dtn_robin", k_parallel));
+        }
         return Ok(("pure_neumann", 0.0));
+    }
+    if planned == "robin_local" || config.robin_beta_mode.as_deref() == Some("local_dipole") {
+        let factor = config.robin_beta_factor.unwrap_or(2.0);
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(RunError {
+                message: "shared-domain local dipole Robin beta factor must be positive"
+                    .to_string(),
+            });
+        }
+        return Ok(("robin_local", factor));
     }
     let beta = shared_domain_robin_beta_m(plan)?.ok_or_else(|| RunError {
         message: "shared-domain modal Robin beta is unavailable".to_string(),
     })?;
     Ok(("robin", beta))
+}
+
+pub(super) fn shared_domain_modal_outer_boundary(
+    plan: &FemEigenPlanIR,
+) -> Result<(&'static str, f64), RunError> {
+    shared_domain_modal_outer_boundary_for_k(plan, None)
 }
 
 pub(super) fn shared_domain_robin_beta_m(plan: &FemEigenPlanIR) -> Result<Option<f64>, RunError> {
@@ -296,7 +368,245 @@ pub(super) fn shared_domain_robin_beta_m(plan: &FemEigenPlanIR) -> Result<Option
 
 #[cfg(test)]
 mod tests {
-    use super::robin_reference_extent_m;
+    use super::{
+        robin_reference_extent_m, shared_domain_modal_outer_boundary,
+        shared_domain_modal_outer_boundary_for_k,
+    };
+
+    fn make_plan_with_periodic_axes(
+        periodic_axes: usize,
+        bc_kind: Option<&str>,
+        robin_beta_mode: Option<&str>,
+        demag_realization: fullmag_ir::ResolvedFemDemagIR,
+        k_vector: [f64; 3],
+    ) -> fullmag_ir::FemEigenPlanIR {
+        let mut pairs = Vec::new();
+        if periodic_axes >= 1 {
+            pairs.push(fullmag_ir::MeshPeriodicBoundaryPairIR {
+                pair_id: "x_faces".to_string(),
+                source_marker: None,
+                destination_marker: None,
+                marker_a: 10,
+                marker_b: 11,
+                translation: Some([100.0e-9, 0.0, 0.0]),
+                tolerance: None,
+                axis_hint: None,
+                orientation: None,
+                pairing_policy: None,
+            });
+        }
+        if periodic_axes >= 2 {
+            pairs.push(fullmag_ir::MeshPeriodicBoundaryPairIR {
+                pair_id: "y_faces".to_string(),
+                source_marker: None,
+                destination_marker: None,
+                marker_a: 12,
+                marker_b: 13,
+                translation: Some([0.0, 100.0e-9, 0.0]),
+                tolerance: None,
+                axis_hint: None,
+                orientation: None,
+                pairing_policy: None,
+            });
+        }
+        let mesh = fullmag_ir::MeshIR {
+            mesh_name: "boundary_routing_test".to_string(),
+            nodes: vec![
+                [-50.0e-9, -50.0e-9, -25.0e-9],
+                [50.0e-9, 50.0e-9, 25.0e-9],
+            ],
+            cells: fullmag_ir::FemConnectivityIR::empty(),
+            element_markers: Vec::new(),
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: pairs,
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        fullmag_ir::FemEigenPlanIR {
+            mesh_name: mesh.mesh_name.clone(),
+            mesh_source: None,
+            mesh,
+            object_segments: Vec::new(),
+            mesh_parts: Vec::new(),
+            mesh_build_report: None,
+            domain_mesh_mode: fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir,
+            domain_frame: None,
+            fe_order: 1,
+            hmax: 10.0e-9,
+            equilibrium_magnetization: Vec::new(),
+            material: fullmag_ir::MaterialIR {
+                name: "Py".to_string(),
+                saturation_magnetisation: 8.0e5,
+                exchange_stiffness: 1.3e-11,
+                damping: 0.01,
+                uniaxial_anisotropy: None,
+                uniaxial_anisotropy_k2: None,
+                anisotropy_axis: None,
+                cubic_anisotropy_kc1: None,
+                cubic_anisotropy_kc2: None,
+                cubic_anisotropy_kc3: None,
+                cubic_anisotropy_axis1: None,
+                cubic_anisotropy_axis2: None,
+                ms_field: None,
+                a_field: None,
+                alpha_field: None,
+                ku_field: None,
+                ku2_field: None,
+                kc1_field: None,
+                kc2_field: None,
+                kc3_field: None,
+                interfacial_dmi: None,
+                bulk_dmi: None,
+                dind_field: None,
+                dbulk_field: None,
+            },
+            operator: fullmag_ir::EigenOperatorConfigIR {
+                kind: fullmag_ir::EigenOperatorIR::Full2x2,
+                include_demag: true,
+            },
+            count: 4,
+            target: fullmag_ir::EigenTargetIR::FrequencyWindow {
+                frequency_min_hz: 0.0,
+                frequency_max_hz: 20.0e9,
+            },
+            equilibrium: fullmag_ir::EquilibriumSourceIR::Provided,
+            k_sampling: Some(fullmag_ir::KSamplingIR::Single { k_vector }),
+            bias_field_samples: Vec::new(),
+            normalization: fullmag_ir::EigenNormalizationIR::UnitL2,
+            damping_policy: fullmag_ir::EigenDampingPolicyIR::Ignore,
+            enable_exchange: true,
+            enable_demag: true,
+            interfacial_dmi: None,
+            dmi_interface_normal: None,
+            bulk_dmi: None,
+            external_field: None,
+            gyromagnetic_ratio: 2.211e5,
+            precision: fullmag_ir::ExecutionPrecision::Double,
+            exchange_bc: fullmag_ir::ExchangeBoundaryCondition::Neumann,
+            spin_wave_bc: fullmag_ir::SpinWaveBoundaryConditionIR::default(),
+            demag_realization: Some(demag_realization),
+            air_box_config: Some(fullmag_ir::AirBoxConfigIR {
+                factor: 4.0,
+                grading: 1.4,
+                boundary_marker: 20,
+                bc_kind: bc_kind.map(str::to_string),
+                robin_beta_mode: robin_beta_mode.map(str::to_string),
+                robin_beta_factor: Some(2.0),
+                shape: Some("bbox".to_string()),
+                factor_source: None,
+                boundary_marker_source: None,
+            }),
+            mode_tracking: None,
+            dispersion_validation: None,
+            k0_kittel_validation: None,
+            solver_policy: None,
+            magnetostatic_bc: fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox,
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
+            mtj_interfaces: None,
+        }
+    }
+
+    #[test]
+    fn c1_two_axis_periodic_floquet_emits_exact_dtn_robin_for_nonzero_k_parallel_and_pure_neumann_at_gamma() {
+        // 2-axis periodic (x, y), Robin planned:
+        // k = 0 -> pure_neumann
+        let gamma_plan = make_plan_with_periodic_axes(
+            2,
+            Some("robin"),
+            Some("dipole"),
+            fullmag_ir::ResolvedFemDemagIR::PoissonRobin,
+            [0.0, 0.0, 0.0],
+        );
+        assert_eq!(
+            shared_domain_modal_outer_boundary(&gamma_plan).unwrap(),
+            ("pure_neumann", 0.0)
+        );
+
+        // k_parallel != 0 -> exact DtN Robin beta = |k_parallel|
+        let k_plan = make_plan_with_periodic_axes(
+            2,
+            Some("robin"),
+            Some("dipole"),
+            fullmag_ir::ResolvedFemDemagIR::PoissonRobin,
+            [3.0e6, 4.0e6, 9.0e6],
+        );
+        let (kind, beta) = shared_domain_modal_outer_boundary(&k_plan).unwrap();
+        assert_eq!(kind, "dtn_robin");
+        assert!((beta - 5.0e6).abs() < 1.0e-6, "expected |k_parallel|=5e6, got {beta}");
+
+        // k_perp only (k_x = k_y = 0, k_z != 0) -> pure_neumann since |k_parallel| = 0
+        let (perp_kind, perp_beta) =
+            shared_domain_modal_outer_boundary_for_k(&gamma_plan, Some([0.0, 0.0, 7.0e6])).unwrap();
+        assert_eq!((perp_kind, perp_beta), ("pure_neumann", 0.0));
+
+        // Explicit dirichlet and pure_neumann remain honored even at nonzero k_parallel
+        let dir_plan = make_plan_with_periodic_axes(
+            2,
+            Some("dirichlet"),
+            None,
+            fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet,
+            [3.0e6, 4.0e6, 0.0],
+        );
+        assert_eq!(
+            shared_domain_modal_outer_boundary(&dir_plan).unwrap(),
+            ("dirichlet", 0.0)
+        );
+        let neu_plan = make_plan_with_periodic_axes(
+            2,
+            Some("pure_neumann"),
+            None,
+            fullmag_ir::ResolvedFemDemagIR::PoissonRobin,
+            [3.0e6, 4.0e6, 0.0],
+        );
+        assert_eq!(
+            shared_domain_modal_outer_boundary(&neu_plan).unwrap(),
+            ("pure_neumann", 0.0)
+        );
+    }
+
+    #[test]
+    fn r3_zero_and_one_axis_periodic_support_robin_local_dipole_and_dirichlet() {
+        for periodic_axes in [0_usize, 1_usize] {
+            let robin_plan = make_plan_with_periodic_axes(
+                periodic_axes,
+                Some("robin"),
+                Some("dipole"),
+                fullmag_ir::ResolvedFemDemagIR::PoissonRobin,
+                [1.0e6, 0.0, 0.0],
+            );
+            let (kind, beta) = shared_domain_modal_outer_boundary(&robin_plan).unwrap();
+            assert_eq!(kind, "robin");
+            assert!(beta > 0.0);
+
+            let local_plan = make_plan_with_periodic_axes(
+                periodic_axes,
+                Some("robin"),
+                Some("local_dipole"),
+                fullmag_ir::ResolvedFemDemagIR::PoissonRobin,
+                [0.0, 0.0, 0.0],
+            );
+            assert_eq!(
+                shared_domain_modal_outer_boundary(&local_plan).unwrap(),
+                ("robin_local", 2.0)
+            );
+
+            let dir_plan = make_plan_with_periodic_axes(
+                periodic_axes,
+                Some("robin"),
+                Some("dipole"),
+                fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet,
+                [0.0, 0.0, 0.0],
+            );
+            assert_eq!(
+                shared_domain_modal_outer_boundary(&dir_plan).unwrap(),
+                ("dirichlet", 0.0)
+            );
+        }
+    }
 
     #[test]
     fn robin_reference_extent_ignores_periodic_cell_width() {

@@ -13,7 +13,6 @@ import {
 
 import type { ScriptCursorSelectionRef } from "@/kernel/selection/selectionTypes";
 import {
-  buildInsertKwargEdit,
   buildQuickInsertEdit,
   scriptEditorStore,
   type ByteRange,
@@ -28,8 +27,8 @@ import { Button } from "@/shared/ui/Button";
 
 import type { InspectorDomain, InspectorSpec, InspectorTone } from "../../shared";
 
+import { OptionalParamsControls } from "./scriptCommandControls";
 import {
-  defaultSnippetForParam,
   describeProtectionReason,
   isDirectlyEditable,
   lineNumberForByteOffset,
@@ -129,44 +128,13 @@ export function buildIncompleteCallSpec(
             label: "Insert arguments",
             wide: true,
             render: () => (
-              <div
-                className="fm-script-inspector__actions"
-                data-testid="incomplete-quick-insert"
-              >
-                {visibleParams.slice(0, 8).map((param) => (
-                  <Button
-                    key={`insert-${param.name}`}
-                    size="sm"
-                    type="button"
-                    variant={param.required ? "primary" : "secondary"}
-                    onClick={() => {
-                      const snap = scriptEditorStore.getSnapshot();
-                      if (
-                        snap.analyzedBufferRevision === null ||
-                        snap.analyzedBufferRevision !== snap.bufferRevision
-                      ) {
-                        return;
-                      }
-                      const edit = buildInsertKwargEdit(
-                        snap.bufferSource,
-                        activeSpan,
-                        param.name,
-                        defaultSnippetForParam(param),
-                      );
-                      if (edit) {
-                        scriptEditorStore.applyInspectorTextPatch({
-                          edits: [edit],
-                          expectedBufferRevision: snap.analyzedBufferRevision,
-                          requireFreshAnalysis: true,
-                        });
-                      }
-                    }}
-                  >
-                    <Plus aria-hidden="true" size={12} />
-                    <span>{`${param.name}${param.required ? " *" : ""}`}</span>
-                  </Button>
-                ))}
-              </div>
+              <OptionalParamsControls
+                activeSpan={activeSpan}
+                optionalParams={visibleParams}
+                removableArgs={[]}
+                schema={ctx.editorState.dslSchema}
+                testId="incomplete-quick-insert"
+              />
             ),
           },
         ],

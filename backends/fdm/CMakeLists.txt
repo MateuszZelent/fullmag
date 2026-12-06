@@ -6,6 +6,7 @@
 set(FDM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fdm.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/mtj_abi_v1.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/mtj_tier2_abi_v1.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_cuda_wait_mode.h
 )
 
@@ -16,6 +17,8 @@ set(FDM_SOURCES
     cpu/elastodynamics/staggered_operators_avx512.cpp
     cpu/elastodynamics/imex_z_thomas_avx512.cpp
     cpu/elastodynamics/cpu_hpc_workspace.cpp
+    cpu/elastodynamics/v22_mechanics_cpu.cpp
+    cpu/elastodynamics/piezo_cpu.cpp
     cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp
     cpu/elastodynamics/mpi_halo_exchange.cpp
     cpu/elastodynamics/floquet_dispersion_1d.cpp
@@ -33,6 +36,7 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/transport/charge/device_solver.cu
         gpu/cuda/transport/charge/multilayer_tunnel_solver.cu
         gpu/cuda/transport/charge/cudss_solver.cpp
+        gpu/cuda/transport/tier2_multilayer_solver.cu
         gpu/cuda/transport/spin/device_solver.cu
         gpu/cuda/transport/spin/sparse_solver.cu
         gpu/cuda/runtime/context.cu
@@ -86,7 +90,9 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/elastodynamics/implicit_hht_gpu.cu
         gpu/cuda/elastodynamics/absorbers_drives_fdt.cu
         gpu/cuda/elastodynamics/elastic_cudss_solver.cu
+        gpu/cuda/elastodynamics/piezo_gpu.cu
         gpu/cuda/elastodynamics/geometric_mg_and_spectral_pcg.cu
+        gpu/cuda/elastodynamics/v22_mechanics_gpu.cu
         gpu/cuda/elastodynamics/floquet_dispersion_1d.cu
     )
 else()
@@ -273,6 +279,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         cpu/elastodynamics/staggered_operators_avx512.cpp
         cpu/elastodynamics/imex_z_thomas_avx512.cpp
         cpu/elastodynamics/cpu_hpc_workspace.cpp
+        cpu/elastodynamics/v22_mechanics_cpu.cpp
+        cpu/elastodynamics/piezo_cpu.cpp
         cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp
         cpu/elastodynamics/mpi_halo_exchange.cpp
         cpu/elastodynamics/floquet_dispersion_1d.cpp
@@ -493,7 +501,80 @@ if(FULLMAG_ENABLE_CUDA)
     set_tests_properties(mtj_m12_cuda_runtime_contract PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
     )
+
+    add_executable(mtj_m3_1d_tier2_cuda_contract
+        tests/mtj_m3_1d_tier2_cuda_contract.cpp
+    )
+    target_include_directories(mtj_m3_1d_tier2_cuda_contract PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(mtj_m3_1d_tier2_cuda_contract PRIVATE
+        fullmag_fdm
+        CUDA::cudart
+    )
+    set_target_properties(mtj_m3_1d_tier2_cuda_contract PROPERTIES
+        BUILD_RPATH "$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(mtj_m3_1d_tier2_cuda_contract PRIVATE
+            -Wall -Wextra -Wpedantic -Werror
+        )
+    endif()
+    add_test(NAME mtj_m3_1d_tier2_cuda_contract COMMAND mtj_m3_1d_tier2_cuda_contract)
+    set_tests_properties(mtj_m3_1d_tier2_cuda_contract PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+
+    add_executable(mtj_m3_2b_spatial_material_cuda_runtime
+        tests/mtj_m3_2b_spatial_material_cuda_runtime.cpp
+    )
+    target_include_directories(mtj_m3_2b_spatial_material_cuda_runtime PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(mtj_m3_2b_spatial_material_cuda_runtime PRIVATE
+        fullmag_fdm
+        CUDA::cudart
+    )
+    set_target_properties(mtj_m3_2b_spatial_material_cuda_runtime PROPERTIES
+        BUILD_RPATH "$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(mtj_m3_2b_spatial_material_cuda_runtime PRIVATE
+            -Wall -Wextra -Wpedantic -Werror
+        )
+    endif()
+    add_test(NAME fdm_mtj_m3_2b_spatial_material_cuda_runtime
+             COMMAND mtj_m3_2b_spatial_material_cuda_runtime)
+    set_tests_properties(fdm_mtj_m3_2b_spatial_material_cuda_runtime PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
 endif()
+
+add_executable(mtj_m3_2b_spatial_material_abi_contract
+    tests/mtj_m3_2b_spatial_material_abi_contract.cpp
+)
+target_include_directories(mtj_m3_2b_spatial_material_abi_contract PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(mtj_m3_2b_spatial_material_abi_contract PRIVATE fullmag_fdm)
+set_target_properties(mtj_m3_2b_spatial_material_abi_contract PROPERTIES
+    BUILD_RPATH "$<TARGET_FILE_DIR:fullmag_fdm>"
+)
+target_compile_definitions(mtj_m3_2b_spatial_material_abi_contract PRIVATE
+    FULLMAG_FDM_TEST_CUDA_BUILD=$<BOOL:${FULLMAG_ENABLE_CUDA}>
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(mtj_m3_2b_spatial_material_abi_contract PRIVATE
+        -Wall -Wextra -Wpedantic -Werror
+    )
+endif()
+add_test(NAME fdm_mtj_m3_2b_spatial_material_abi_contract
+         COMMAND mtj_m3_2b_spatial_material_abi_contract)
+set_tests_properties(fdm_mtj_m3_2b_spatial_material_abi_contract PROPERTIES
+    ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
+)
 
 add_executable(frozen_spins_abi_contract tests/frozen_spins_abi_contract.cpp)
 target_include_directories(frozen_spins_abi_contract PRIVATE

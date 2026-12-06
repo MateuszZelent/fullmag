@@ -345,6 +345,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_context(
         &[],
         stage_context,
         None,
+        None,
         output_dir,
         interrupt_requested,
         on_step,
@@ -473,6 +474,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     outputs: &[fullmag_ir::OutputIR],
     stage_context: &crate::types::FemStageExecutionContext,
     artifact_identity: Option<&FrequencyDomainArtifactIdentity>,
+    resolved_use_gpu: Option<bool>,
     output_dir: &Path,
     interrupt_requested: Option<&AtomicBool>,
     on_step: Option<&mut dyn FnMut(StepUpdate) -> StepAction>,
@@ -488,6 +490,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
             outputs,
             write_u_complex,
             requests_coupled_susceptibility(outputs),
+            resolved_use_gpu,
             output_dir,
         );
     }
@@ -3114,6 +3117,8 @@ fn frequency_response_demag_backend_plan(
             .and_then(|index| i32::try_from(index).ok()),
         mfem_device_string: Some(mfem_device_string),
         use_consistent_mass: None,
+        mtj_interfaces: None,
+        voronoi_realizations: Vec::new(),
     }
 }
 
@@ -6642,6 +6647,7 @@ mod tests {
                 &[],
                 &crate::types::FemStageExecutionContext::from_mesh_identity(stage_asset.identity),
                 Some(&identity),
+                None,
                 &output_dir,
                 None,
                 Some(&mut callback),
@@ -6704,6 +6710,7 @@ mod tests {
             &[],
             &context,
             Some(&identity),
+            None,
             &output_dir,
             None,
             None,
@@ -6729,6 +6736,7 @@ mod tests {
             &[],
             &context,
             Some(&identity),
+            None,
             &output_dir,
             None,
             None,

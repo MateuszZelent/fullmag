@@ -23,6 +23,7 @@ export * from "./antenna";
 export * from "./field-drives";
 export * from "./geometry";
 export * from "./material";
+export * from "./mechanics";
 export * from "./physics";
 export * from "./regions";
 export * from "./transport";

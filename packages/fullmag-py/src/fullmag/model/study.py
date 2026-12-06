@@ -24,6 +24,7 @@ from fullmag._validation import (
     auto_sinc_sampling_policy_ir,
     normalize_sampling_period,
     require_non_empty,
+    require_non_negative,
     require_positive,
 )
 
@@ -65,8 +66,49 @@ SUPPORTED_MECHANICAL_SCHEMES = (
     "central_difference",
     "generalized_alpha",
 )
+SUPPORTED_ELASTIC_KINEMATICS = ("small_strain", "green_lagrange")
 DEFAULT_QUASISTATIC_MAX_PICARD_ITERATIONS = 50
 DEFAULT_ELASTIC_RTOL = 1e-10
+
+
+def _normalize_optional_kinematics(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = require_non_empty(str(value), "kinematics").strip().lower()
+    if normalized not in SUPPORTED_ELASTIC_KINEMATICS:
+        raise ValueError(
+            f"kinematics must be one of {SUPPORTED_ELASTIC_KINEMATICS!r}, got {value!r}"
+        )
+    return normalized
+
+
+def _normalize_optional_positive_int(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a positive int, got {type(value).__name__}")
+    if value <= 0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    return int(value)
+
+
+def _normalize_optional_positive_float(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a positive float, got bool")
+    return require_positive(float(value), name)
+
+
+def _normalize_optional_non_negative_float(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a non-negative float, got bool")
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return val
 
 
 def _normalize_mechanics_mode(value: str | None, allowed: Sequence[str], context: str) -> str | None:
@@ -386,7 +428,11 @@ SUPPORTED_TABLE_AUTOSAVE_QUANTITIES = frozenset(
         "e_el",
         "e_mel",
         "e_kin_el",
+        "e_elec",
+        "h_piezo",
         "e_total",
+        "elastic_residual_norm",
+        "gauss_residual_norm",
         "max_dm_dt",
         "max_h_eff",
         "max_h_demag",
@@ -417,6 +463,8 @@ TABLE_AUTOSAVE_QUANTITY_ALIASES = {
     "E_el": "e_el",
     "E_mel": "e_mel",
     "E_kin_el": "e_kin_el",
+    "E_elec": "e_elec",
+    "H_piezo": "h_piezo",
     "max_torque_Apm": "max_torque",
 }
 
@@ -864,6 +912,11 @@ class TimeEvolution:
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
     elastic_rtol: float = DEFAULT_ELASTIC_RTOL
     mechanical_dt: float | None = None
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None
+    newton_max_iterations: int | None = None
+    newton_rtol: float | None = None
+    newton_atol: float | None = None
+    load_steps: int | None = None
 
     def __init__(
         self,
@@ -883,6 +936,11 @@ class TimeEvolution:
         mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
         elastic_rtol: float = DEFAULT_ELASTIC_RTOL,
         mechanical_dt: float | None = None,
+        kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+        newton_max_iterations: int | None = None,
+        newton_rtol: float | None = None,
+        newton_atol: float | None = None,
+        load_steps: int | None = None,
     ) -> None:
         object.__setattr__(self, "dynamics", dynamics)
         object.__setattr__(self, "outputs", outputs)
@@ -910,6 +968,27 @@ class TimeEvolution:
             require_positive(float(mechanical_dt), "mechanical_dt")
             if mechanical_dt is not None
             else None,
+        )
+        object.__setattr__(self, "kinematics", _normalize_optional_kinematics(kinematics))
+        object.__setattr__(
+            self,
+            "newton_max_iterations",
+            _normalize_optional_positive_int(newton_max_iterations, "newton_max_iterations"),
+        )
+        object.__setattr__(
+            self,
+            "newton_rtol",
+            _normalize_optional_positive_float(newton_rtol, "newton_rtol"),
+        )
+        object.__setattr__(
+            self,
+            "newton_atol",
+            _normalize_optional_non_negative_float(newton_atol, "newton_atol"),
+        )
+        object.__setattr__(
+            self,
+            "load_steps",
+            _normalize_optional_positive_int(load_steps, "load_steps"),
         )
         self.__post_init__()
 
@@ -961,6 +1040,11 @@ class TimeEvolution:
             mechanical_solver=self.mechanical_solver,
             elastic_rtol=self.elastic_rtol,
             mechanical_dt=self.mechanical_dt,
+            kinematics=self.kinematics,
+            newton_max_iterations=self.newton_max_iterations,
+            newton_rtol=self.newton_rtol,
+            newton_atol=self.newton_atol,
+            load_steps=self.load_steps,
         )
 
     def tableadd(self, expression: object) -> "TimeEvolution":
@@ -976,6 +1060,11 @@ class TimeEvolution:
             mechanical_solver=self.mechanical_solver,
             elastic_rtol=self.elastic_rtol,
             mechanical_dt=self.mechanical_dt,
+            kinematics=self.kinematics,
+            newton_max_iterations=self.newton_max_iterations,
+            newton_rtol=self.newton_rtol,
+            newton_atol=self.newton_atol,
+            load_steps=self.load_steps,
         )
 
     table_add = tableadd
@@ -1103,6 +1192,11 @@ class Relaxation:
     mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
     elastic_rtol: float = DEFAULT_ELASTIC_RTOL
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None
+    newton_max_iterations: int | None = None
+    newton_rtol: float | None = None
+    newton_atol: float | None = None
+    load_steps: int | None = None
     torque_tolerance: float | None = field(init=False)
     torque_tolerance_unit: str = field(init=False)
     energy_tolerance: float | None = field(init=False)
@@ -1126,6 +1220,11 @@ class Relaxation:
         mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
         elastic_rtol: float = DEFAULT_ELASTIC_RTOL,
         mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+        kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+        newton_max_iterations: int | None = None,
+        newton_rtol: float | None = None,
+        newton_atol: float | None = None,
+        load_steps: int | None = None,
     ) -> None:
         if torque_tolerance_unit not in {"T", "A/m"}:
             raise ValueError("torque_tolerance_unit must be 'T' or 'A/m'")
@@ -1158,6 +1257,27 @@ class Relaxation:
             self,
             "mechanical_solver",
             _normalize_mechanical_solver(mechanical_solver),
+        )
+        object.__setattr__(self, "kinematics", _normalize_optional_kinematics(kinematics))
+        object.__setattr__(
+            self,
+            "newton_max_iterations",
+            _normalize_optional_positive_int(newton_max_iterations, "newton_max_iterations"),
+        )
+        object.__setattr__(
+            self,
+            "newton_rtol",
+            _normalize_optional_positive_float(newton_rtol, "newton_rtol"),
+        )
+        object.__setattr__(
+            self,
+            "newton_atol",
+            _normalize_optional_non_negative_float(newton_atol, "newton_atol"),
+        )
+        object.__setattr__(
+            self,
+            "load_steps",
+            _normalize_optional_positive_int(load_steps, "load_steps"),
         )
         object.__setattr__(self, "torque_tolerance", self.stop.torque_tolerance_apm)
         object.__setattr__(self, "torque_tolerance_unit", torque_tolerance_unit)
@@ -1230,6 +1350,11 @@ class Relaxation:
             mechanics=self.mechanics,
             elastic_rtol=self.elastic_rtol,
             mechanical_solver=self.mechanical_solver,
+            kinematics=self.kinematics,
+            newton_max_iterations=self.newton_max_iterations,
+            newton_rtol=self.newton_rtol,
+            newton_atol=self.newton_atol,
+            load_steps=self.load_steps,
             table_autosave=TableAutosave(
                 every_steps=every_steps,
                 quantities=quantities,
@@ -1251,6 +1376,11 @@ class Relaxation:
             mechanics=self.mechanics,
             elastic_rtol=self.elastic_rtol,
             mechanical_solver=self.mechanical_solver,
+            kinematics=self.kinematics,
+            newton_max_iterations=self.newton_max_iterations,
+            newton_rtol=self.newton_rtol,
+            newton_atol=self.newton_atol,
+            load_steps=self.load_steps,
             table_autosave=self._table_autosave.add_expression(expression),
         )
 
@@ -1387,7 +1517,7 @@ class Eigenmodes:
                     "frequency_min/frequency_max require target='frequency_window'"
                 )
         elif self.target == "frequency_window":
-            require_positive(self.frequency_min, "frequency_min")
+            require_non_negative(self.frequency_min, "frequency_min")
             require_positive(self.frequency_max, "frequency_max")
             if self.frequency_min is not None and self.frequency_max is not None:
                 if self.frequency_min >= self.frequency_max:
@@ -1449,20 +1579,47 @@ class Eigenmodes:
             sampling = coerce_k_sampling(k_sampling=self.k_sampling, legacy_k_vector=self.k_vector)
             if sampling != {"kind": "single", "k_vector": [0.0, 0.0, 0.0]}:
                 raise ValueError("periodic_airbox_k0 requires k_vector=(0.0, 0.0, 0.0)")
-            if self.damping_policy != "ignore":
-                raise ValueError("periodic_airbox_k0 requires damping_policy='ignore'")
         if magnetostatic_bc == "open_airbox_k0":
             if not self.include_demag:
                 raise ValueError("open_airbox_k0 requires include_demag=True")
-            if _spin_wave_bc_kind(self.spin_wave_bc) != "free":
-                raise ValueError("open_airbox_k0 requires spin_wave_bc='free'")
+            if _spin_wave_bc_kind(self.spin_wave_bc) not in {"free", "surface_anisotropy"}:
+                raise ValueError(
+                    "open_airbox_k0 requires spin_wave_bc='free' or 'surface_anisotropy'"
+                )
             sampling = coerce_k_sampling(k_sampling=self.k_sampling, legacy_k_vector=self.k_vector)
             if sampling != {"kind": "single", "k_vector": [0.0, 0.0, 0.0]}:
                 raise ValueError("open_airbox_k0 requires k_vector=(0.0, 0.0, 0.0)")
-            if self.damping_policy != "ignore":
-                raise ValueError("open_airbox_k0 requires damping_policy='ignore'")
         # Validate alias / primary representation early to fail loudly.
         sampling = coerce_k_sampling(k_sampling=self.k_sampling, legacy_k_vector=self.k_vector)
+        bc_kind = _spin_wave_bc_kind(self.spin_wave_bc)
+        # C-5: Fail-closed routing for finite-sample BCs and floquet_airbox consistency.
+        if bc_kind in {"free", "pinned", "surface_anisotropy"} and sampling is not None:
+            if sampling.get("kind") == "path":
+                points = sampling.get("points") or []
+                has_nonzero_k = any(
+                    any(
+                        abs(float(c)) > 0.0
+                        for c in (point.get("k_vector") or [0.0, 0.0, 0.0])
+                    )
+                    for point in points
+                    if isinstance(point, dict)
+                )
+                if has_nonzero_k:
+                    raise ValueError(
+                        f"spin_wave_bc={bc_kind!r} does not support KPath dispersion sampling; "
+                        "use FloquetBC for k != 0 dispersion"
+                    )
+            k_vec = sampling.get("k_vector", [0.0, 0.0, 0.0])
+            if isinstance(k_vec, list) and any(abs(float(c)) > 0.0 for c in k_vec):
+                raise ValueError(
+                    f"spin_wave_bc={bc_kind!r} requires k_vector == (0.0, 0.0, 0.0); "
+                    "use FloquetBC for nonzero wavevectors"
+                )
+        if magnetostatic_bc == "floquet_airbox":
+            if not self.include_demag:
+                raise ValueError("floquet_airbox requires include_demag=True")
+            if bc_kind != "floquet":
+                raise ValueError("floquet_airbox requires spin_wave_bc=FloquetBC(...)")
         if self.bias_field_sweep is not None:
             if not isinstance(self.bias_field_sweep, BiasFieldSweep):
                 raise TypeError("bias_field_sweep must be a BiasFieldSweep")

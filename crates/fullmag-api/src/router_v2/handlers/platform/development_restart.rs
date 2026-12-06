@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fullmag_authoring::SceneDocument;
 use fullmag_runner::RuntimeStatus;
 use serde_json::Value;
-use tokio::sync::MutexGuard;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::{
     error::ApiError,
@@ -74,18 +74,26 @@ pub(crate) struct RestartableWorkspaceIdentity {
 /// Owns the freeze and transition guards for the lifetime of the captured
 /// workspace. Dropping it reopens mutation admission through `DevelopmentFreeze`.
 #[allow(dead_code)]
-pub(crate) struct WorkspaceRestartAcquisition<'a> {
+pub(crate) struct WorkspaceRestartAcquisition {
     _freeze: DevelopmentFreeze,
-    _transition: MutexGuard<'a, ()>,
+    _transition: OwnedMutexGuard<()>,
+    pub(crate) primary_state: std::sync::Arc<AppState>,
     pub(crate) workspace: RestartableWorkspace,
 }
 
-impl<'a> WorkspaceRestartAcquisition<'a> {
+impl WorkspaceRestartAcquisition {
     /// Arm closed-on-drop while retaining both the exclusive freeze and
     /// transition guards through durable completion.
     pub(crate) fn retain_closed_for_completion(mut self) -> Self {
         self._freeze.arm_closed_on_drop();
         self
+    }
+
+    /// Mark the managed live retirement for `operation_id` as durably committed:
+    /// workspace mutations remain fenced across errors or dropped requests, while
+    /// retries of the EXACT SAME `operation_id` can resume and finish completion.
+    pub(crate) fn arm_pending_retirement(&mut self, operation_id: &str) {
+        self._freeze.arm_pending_retirement(operation_id);
     }
 
     /// Reopen mutation admission only after the durable completion boundary
@@ -97,7 +105,7 @@ impl<'a> WorkspaceRestartAcquisition<'a> {
 
     /// Only the private owner coordinator calls this before attempting durable
     /// acceptance. An uncertain publication must not reopen HTTP mutations.
-    pub(crate) fn retain_closed_admission(self) -> MutexGuard<'a, ()> {
+    pub(crate) fn retain_closed_admission(self) -> OwnedMutexGuard<()> {
         self._freeze.keep_closed_until_shutdown();
         self._transition
     }
@@ -113,8 +121,8 @@ impl<'a> WorkspaceRestartAcquisition<'a> {
 #[allow(dead_code)]
 pub(crate) async fn acquire_workspace_for_restart(
     state: &AppState,
-) -> Result<WorkspaceRestartAcquisition<'_>, ApiError> {
-    acquire_workspace_for_restart_inner(state, false).await
+) -> Result<WorkspaceRestartAcquisition, ApiError> {
+    acquire_workspace_for_restart_inner(state, false, None).await
 }
 
 /// Acquire the same restart-safe workspace guards for the private terminal
@@ -125,23 +133,87 @@ pub(crate) async fn acquire_workspace_for_restart(
 #[allow(dead_code)]
 pub(crate) async fn acquire_workspace_for_live_retirement(
     state: &AppState,
-) -> Result<WorkspaceRestartAcquisition<'_>, ApiError> {
-    acquire_workspace_for_restart_inner(state, true).await
+) -> Result<WorkspaceRestartAcquisition, ApiError> {
+    acquire_workspace_for_restart_inner(state, true, None).await
+}
+
+/// Acquire workspace guards for managed live retirement `operation_id`,
+/// allowing retries of the exact same committed `operation_id` to re-enter
+/// while keeping normal workspace mutations fenced.
+pub(crate) async fn acquire_workspace_for_live_retirement_operation(
+    state: &AppState,
+    operation_id: &str,
+) -> Result<WorkspaceRestartAcquisition, ApiError> {
+    acquire_workspace_for_restart_inner(state, true, Some(operation_id)).await
 }
 
 async fn acquire_workspace_for_restart_inner(
     state: &AppState,
     allow_restored_terminal_without_display_timestamp: bool,
-) -> Result<WorkspaceRestartAcquisition<'_>, ApiError> {
-    let freeze = state.development_admission.begin_freeze().await?;
-    let transition = state.current_live_session_transition.lock().await;
-    let session_epoch = state
+    retirement_operation_id: Option<&str>,
+) -> Result<WorkspaceRestartAcquisition, ApiError> {
+    let freeze = match retirement_operation_id {
+        Some(operation_id) => {
+            state
+                .development_admission
+                .begin_freeze_for_retirement(operation_id)
+                .await?
+        }
+        None => state.development_admission.begin_freeze().await?,
+    };
+    let _registry_transition = state.session_registry_transition.lock().await;
+    let (primary_id, primary_ctx) = match state.current_live_session_entry() {
+        Some((id, ctx)) => (Some(id), ctx),
+        None => (None, state.bound_session.clone()),
+    };
+    let primary_state = state.with_live_session(primary_ctx.clone());
+    let transition = primary_ctx
+        .current_live_session_transition
+        .clone()
+        .lock_owned()
+        .await;
+    let session_epoch = primary_ctx
         .current_live_session_epoch
         .load(std::sync::atomic::Ordering::Acquire);
 
-    let snapshot = state.current_live_state.read().await.clone();
+    // Managed restart only hands off the primary active session. Inspect all
+    // other registered concurrent sessions and refuse cleanly if any additional
+    // live session exists (with an active scene or pending commands).
+    let mut additional_live_session_ids = Vec::new();
+    for (session_id, ctx) in state.all_live_sessions() {
+        if primary_id.as_deref() == Some(session_id.as_str())
+            || std::sync::Arc::ptr_eq(&ctx, &primary_ctx)
+        {
+            continue;
+        }
+        let has_live_state = ctx.current_live_state.read().await.is_some();
+        let has_queued_commands = !ctx.current_control_queue.lock().await.is_empty();
+        if has_live_state || has_queued_commands {
+            additional_live_session_ids.push(session_id);
+        }
+    }
+    if !std::sync::Arc::ptr_eq(&state.bound_session, &primary_ctx) {
+        let bound_snapshot = state.bound_session.current_live_state.read().await.clone();
+        let bound_queued = !state.bound_session.current_control_queue.lock().await.is_empty();
+        if let Some(bound_snap) = bound_snapshot {
+            if !additional_live_session_ids.contains(&bound_snap.session.session_id) {
+                additional_live_session_ids.push(bound_snap.session.session_id);
+            }
+        } else if bound_queued {
+            additional_live_session_ids.push("bound_session".to_string());
+        }
+    }
+    if !additional_live_session_ids.is_empty() {
+        additional_live_session_ids.sort();
+        return Err(not_restartable(&format!(
+            "cannot perform managed restart while additional live sessions are active: {}",
+            additional_live_session_ids.join(", ")
+        )));
+    }
+
+    let snapshot = primary_state.current_live_state.read().await.clone();
     {
-        let queue = state.current_control_queue.lock().await;
+        let queue = primary_state.current_control_queue.lock().await;
         if !queue.is_empty() {
             return Err(not_restartable(
                 "the current workspace still has queued commands",
@@ -149,13 +221,13 @@ async fn acquire_workspace_for_restart_inner(
         }
     }
     {
-        let ledger = state.current_command_ledger.lock().await;
+        let ledger = primary_state.current_command_ledger.lock().await;
         validate_command_ledger(ledger.iter())?;
     }
 
     let workspace = match snapshot.as_ref() {
         None => RestartableWorkspace::NoSession {
-            api_instance_id: state.request_scope_instance_id.clone(),
+            api_instance_id: primary_state.request_scope_instance_id.clone(),
             session_epoch,
         },
         Some(snapshot)
@@ -178,10 +250,10 @@ async fn acquire_workspace_for_restart_inner(
                     "the current workspace scene has no stable model identity",
                 ));
             }
-            validate_connectivity(state, false).await?;
+            validate_connectivity(&primary_state, false).await?;
             RestartableWorkspace::Session {
                 identity: RestartableWorkspaceIdentity {
-                    api_instance_id: state.request_scope_instance_id.clone(),
+                    api_instance_id: primary_state.request_scope_instance_id.clone(),
                     session_id: snapshot.session.session_id.clone(),
                     run_id: None,
                     scene_id: scene_id.to_string(),
@@ -197,7 +269,7 @@ async fn acquire_workspace_for_restart_inner(
             let imported_observation = allow_restored_terminal_without_display_timestamp
                 && snapshot.runtime_status.code == "imported_read_only";
             let kind = if imported_observation {
-                crate::imported_observation_retirement::collect(state, snapshot)
+                crate::imported_observation_retirement::collect(&primary_state, snapshot)
                     .map_err(|error| not_restartable(format!("imported observation evidence is invalid: {error:#}")))?;
                 RuntimeStatus::Completed
             } else {
@@ -228,12 +300,12 @@ async fn acquire_workspace_for_restart_inner(
             }
 
             let trusted_restore =
-                state
+                primary_state
                     .development_restored_authoring
                     .get()
                     .is_some_and(|identity| {
                         identity.matches(
-                            &state.request_scope_instance_id,
+                            &primary_state.request_scope_instance_id,
                             &snapshot.session.session_id,
                             scene_id,
                             session_epoch,
@@ -244,10 +316,10 @@ async fn acquire_workspace_for_restart_inner(
                 kind,
                 scene_id,
                 trusted_restore,
-                &state.current_workspace_root,
+                &primary_state.current_workspace_root,
             )?;
             let trusted_terminal_restore = trusted_restore
-                || state
+                || primary_state
                     .accepted_run_reattach_identity
                     .read()
                     .await
@@ -275,11 +347,11 @@ async fn acquire_workspace_for_restart_inner(
                         && (trusted_terminal_restore || imported_observation),
                 )?)
             };
-            validate_connectivity(state, is_scratch).await?;
+            validate_connectivity(&primary_state, is_scratch).await?;
 
             RestartableWorkspace::Session {
                 identity: RestartableWorkspaceIdentity {
-                    api_instance_id: state.request_scope_instance_id.clone(),
+                    api_instance_id: primary_state.request_scope_instance_id.clone(),
                     session_id: snapshot.session.session_id.clone(),
                     run_id,
                     scene_id: scene_id.to_string(),
@@ -293,6 +365,7 @@ async fn acquire_workspace_for_restart_inner(
     Ok(WorkspaceRestartAcquisition {
         _freeze: freeze,
         _transition: transition,
+        primary_state,
         workspace,
     })
 }
@@ -373,7 +446,12 @@ fn is_idle_scratch(
         // run. Only that exact workspace artifact is equivalent to no input
         // script; other managed scripts still require terminal-run evidence.
         && (snapshot.session.script_path.is_empty()
-            || Path::new(&snapshot.session.script_path) == workspace_root.join("scene_document.py"))
+            || Path::new(&snapshot.session.script_path) == workspace_root.join("scene_document.py")
+            || Path::new(&snapshot.session.script_path)
+                == crate::script::scratch_scene_script_path(
+                    workspace_root,
+                    &snapshot.session.session_id,
+                ))
         && snapshot.stage_execution.is_none()
         && snapshot.live_state.is_none()
         && (scene.scene.source_of_truth == "ui" || trusted_restore)
@@ -1097,6 +1175,10 @@ mod tests {
             device: "cpu".to_string(),
             precision: "double".to_string(),
             replace_current: false,
+            replace_session_id: None,
+            replace_session_epoch: None,
+            replace_session_scope: None,
+            create_new_slot: false,
             output_storage: None,
             gpu_selection: None,
         })

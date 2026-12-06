@@ -181,6 +181,20 @@ struct MetadataExecutionProvenance<'a> {
     thermal: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     spin_torque: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voronoi_realizations: Option<&'a [fullmag_ir::VoronoiRealizationProvenanceIR]>,
+}
+
+fn plan_voronoi_realizations(
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Option<&[fullmag_ir::VoronoiRealizationProvenanceIR]> {
+    let slice = match &plan.backend_plan {
+        fullmag_ir::BackendPlanIR::Fdm(fdm) => fdm.voronoi_realizations.as_slice(),
+        fullmag_ir::BackendPlanIR::FdmMultilayer(ml) => ml.voronoi_realizations.as_slice(),
+        fullmag_ir::BackendPlanIR::Fem(fem) => fem.voronoi_realizations.as_slice(),
+        _ => &[],
+    };
+    (!slice.is_empty()).then_some(slice)
 }
 
 struct RunMetadata<'a> {
@@ -384,12 +398,14 @@ fn fem_relaxation_producer_provenance_artifact(
         return Ok(None);
     };
 
-    let accepted_path = crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(
+    let accepted_path = crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
         &source_plan.material,
+        source_plan.mtj_interfaces.as_ref(),
     );
     let (certified_path, recomputed_path) =
-        crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+        crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
             &source_plan.material,
+            source_plan.mtj_interfaces.as_ref(),
         );
     let exact_bytes = |path: &str, label: &str| -> std::io::Result<&[u8]> {
         let mut matches = executed
@@ -2038,7 +2054,7 @@ pub(crate) fn fem_frequency_response_equilibrium_field_semantics(
     let BackendPlanIR::FemFrequencyResponse(response) = &plan.backend_plan else {
         return Ok(None);
     };
-    if response.fe_order != 1 {
+    if response.fe_order != 1 || response.is_elastic_only() {
         return Ok(None);
     }
     fullmag_ir::validate_mesh_for_execution(&response.mesh)
@@ -2058,12 +2074,22 @@ pub(crate) fn fem_frequency_response_equilibrium_field_semantics(
     support_plan.mesh_build_report = response.mesh_build_report.clone();
     support_plan.object_segments = response.object_segments.clone();
     support_plan.mesh_parts = response.mesh_parts.clone();
+    support_plan.mechanics = response.mechanical_plan.clone();
     let normalized_markers = normalized_runtime_element_markers(&support_plan)
         .map_err(|error| error.message)?;
+    let nm_solid_markers = crate::dispatch::non_magnetic_solid_element_markers(&support_plan);
+    let magnetic_support_markers: Vec<u32> = if nm_solid_markers.is_empty() {
+        normalized_markers
+    } else {
+        normalized_markers
+            .into_iter()
+            .map(|mk| if nm_solid_markers.contains(&mk) { 0 } else { mk })
+            .collect()
+    };
     let active_node_mask = crate::preview::mesh_quantity_active_mask_with_element_markers(
         "m",
         &response.mesh,
-        &normalized_markers,
+        &magnetic_support_markers,
     )
     .ok_or_else(|| "FEM frequency-response equilibrium magnetic support is unavailable".to_string())?;
     let topology_fingerprint = response.mesh.topology_fingerprint_v6();
@@ -2470,6 +2496,70 @@ fn frequency_publication_owner(
             "incomplete frequency-domain publication owner",
         )),
     }
+}
+
+pub(crate) fn validate_modal_publication_owner(
+    problem: &fullmag_ir::ProblemIR,
+    identity: &crate::eigen::FrequencyDomainArtifactIdentity,
+) -> std::io::Result<()> {
+    let owner = frequency_publication_owner(problem)?;
+    if owner.as_ref().is_none_or(|owner| {
+        owner.run_id != identity.run_id
+            || owner.stage_id != identity.stage_id
+            || owner.stage_kind != "eigenmodes"
+    }) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "modal arithmetic and publication must use the exact accepted run and eigenmodes stage",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn bind_exact_modal_manifest(
+    executed: &mut ExecutedRun,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    eigen: &fullmag_ir::FemEigenPlanIR,
+    identity: &crate::eigen::FrequencyDomainArtifactIdentity,
+) -> std::io::Result<()> {
+    let manifest = executed
+        .auxiliary_artifacts
+        .iter_mut()
+        .find(|artifact| artifact.relative_path == "frequency_domain/manifest.v1.json");
+    let Some(manifest) = manifest else {
+        return if executed.result.status == crate::RunStatus::Cancelled {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorKind::InvalidData, "native modal result is missing its manifest"))
+        };
+    };
+    let mut payload: serde_json::Value = serde_json::from_slice(&manifest.bytes)?;
+    if payload["schema_version"] != "frequency_domain_manifest.v1"
+        || payload["study_product"] != "modal_eigen"
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "wrong native modal manifest schema"));
+    }
+    let body = payload
+        .as_object_mut()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "native modal manifest is not an object"))?;
+    for (key, value) in [
+        ("session_id", identity.session_id.as_str()),
+        ("run_id", identity.run_id.as_str()),
+        ("stage_id", identity.stage_id.as_str()),
+        ("runtime_id", identity.runtime_id.as_str()),
+        ("stage_kind", "eigenmodes"),
+        ("scope_id", "scope:modal-eigen"),
+    ] {
+        body.insert(key.to_string(), serde_json::json!(value));
+    }
+    let requested = body
+        .get_mut("requested_execution")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "modal manifest has no requested execution"))?;
+    requested.insert("execution_mode".to_string(), serde_json::to_value(plan.common.execution_mode)?);
+    requested.insert("operator".to_string(), serde_json::to_value(eigen.operator.kind)?);
+    manifest.bytes = serde_json::to_vec_pretty(&payload)?;
+    Ok(())
 }
 
 fn validate_immutable_generation_references(
@@ -2881,6 +2971,7 @@ pub(crate) fn write_artifacts(
         physics_graph: graph_provenance.as_ref(),
         thermal: thermal.as_ref(),
         spin_torque: spin_torque_provenance.as_ref(),
+        voronoi_realizations: plan_voronoi_realizations(plan),
     };
     let artifact_pipeline = streamed.map_or(serde_json::Value::Null, |summary| {
         serde_json::json!({
@@ -5524,11 +5615,28 @@ impl ScalarsCsvSchema {
         let has_ml_transport = matches!(
             &plan.backend_plan,
             BackendPlanIR::FdmMultilayer(ml) if ml.mtj_transport.is_some()
+        ) || matches!(
+            &plan.backend_plan,
+            BackendPlanIR::Fem(fem)
+                if fem
+                    .mtj_interfaces
+                    .as_ref()
+                    .and_then(|m| m.tunnel_transport.as_ref())
+                    .is_some()
         );
         let has_ml_rf = matches!(
             &plan.backend_plan,
             BackendPlanIR::FdmMultilayer(ml)
                 if ml.mtj_circuit.as_ref().is_some_and(|c| c.rf_enabled)
+        ) || matches!(
+            &plan.backend_plan,
+            BackendPlanIR::Fem(fem)
+                if fem
+                    .mtj_interfaces
+                    .as_ref()
+                    .and_then(|m| m.tunnel_transport.as_ref())
+                    .and_then(|t| t.external_circuit.as_ref())
+                    .is_some_and(|c| c.rf_enabled)
         );
         let mut has_mtj_scalar = false;
         let mut has_spin_diode_scalar = false;
@@ -5549,6 +5657,23 @@ impl ScalarsCsvSchema {
             }
         }
         if let Some(table) = problem.study.sampling().table_autosave.as_ref() {
+            for qty in &table.quantities {
+                if qty.starts_with("mtj_") {
+                    has_mtj_scalar = true;
+                } else if qty.starts_with("spin_diode_") {
+                    has_spin_diode_scalar = true;
+                } else if qty.starts_with("vortex_core_") {
+                    has_vortex_scalar = true;
+                }
+            }
+        }
+        if let Some(table) = problem
+            .study
+            .sampling()
+            .stage_autosave
+            .as_ref()
+            .and_then(|stage| stage.table.as_ref())
+        {
             for qty in &table.quantities {
                 if qty.starts_with("mtj_") {
                     has_mtj_scalar = true;
@@ -5593,6 +5718,13 @@ fn mtj_observables_metadata(
     if !schema.include_mtj_electrical && !schema.include_spin_diode && !schema.include_vortex_core {
         return None;
     }
+    let circuit_topology_label = |topology: fullmag_ir::ExternalCircuitTopologyIR| match topology {
+        fullmag_ir::ExternalCircuitTopologyIR::FourTerminal => "four_terminal",
+        fullmag_ir::ExternalCircuitTopologyIR::TwoTerminalWithFieldLine => {
+            "two_terminal_field_line"
+        }
+        fullmag_ir::ExternalCircuitTopologyIR::SeriesRectenna => "series_rectenna",
+    };
     let (barrier_ids, circuit_id, terminal_mode, r_series_ohm) = match &plan.backend_plan {
         BackendPlanIR::FdmMultilayer(ml) => {
             let bids: Vec<String> = ml
@@ -5603,18 +5735,32 @@ fn mtj_observables_metadata(
             let (cid, topo, rs) = ml
                 .mtj_circuit
                 .as_ref()
-                .map(|c| {
-                    let t = match c.topology {
-                        fullmag_ir::ExternalCircuitTopologyIR::FourTerminal => "four_terminal",
-                        fullmag_ir::ExternalCircuitTopologyIR::TwoTerminalWithFieldLine => {
-                            "two_terminal_field_line"
-                        }
-                        fullmag_ir::ExternalCircuitTopologyIR::SeriesRectenna => "series_rectenna",
-                    };
-                    (Some(c.id.clone()), Some(t), c.r_series_ohm)
-                })
+                .map(|c| (Some(c.id.clone()), Some(circuit_topology_label(c.topology)), c.r_series_ohm))
                 .unwrap_or((None, None, 0.0));
             (bids, cid, topo, rs)
+        }
+        BackendPlanIR::Fem(fem) => {
+            if let Some(tr) = fem
+                .mtj_interfaces
+                .as_ref()
+                .and_then(|m| m.tunnel_transport.as_ref())
+            {
+                let bids: Vec<String> = tr.tunnel_barriers.iter().map(|b| b.id.clone()).collect();
+                let (cid, topo, rs) = tr
+                    .external_circuit
+                    .as_ref()
+                    .map(|c| {
+                        (
+                            Some(c.id.clone()),
+                            Some(circuit_topology_label(c.topology)),
+                            c.r_series_ohm,
+                        )
+                    })
+                    .unwrap_or((None, None, 0.0));
+                (bids, cid, topo, rs)
+            } else {
+                (Vec::new(), None, None, 0.0)
+            }
         }
         _ => (Vec::new(), None, None, 0.0),
     };
@@ -8661,6 +8807,7 @@ mod tests {
                 interfacial_anisotropies: Vec::new(),
                 mtj_transport: None,
                 mtj_circuit: None,
+                tier2_spin_transport: None,
                 planner_summary: FdmMultilayerSummaryIR {
                     requested_strategy: "multilayer_convolution".to_string(),
                     selected_strategy: "multilayer_convolution".to_string(),
@@ -8673,6 +8820,7 @@ mod tests {
                     warnings: Vec::new(),
                 },
                 elastodynamics: None,
+                voronoi_realizations: Vec::new(),
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -9428,6 +9576,8 @@ mod tests {
                 gpu_device_index: None,
                 mfem_device_string: None,
                 use_consistent_mass: None,
+                mtj_interfaces: None,
+                voronoi_realizations: Vec::new(),
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -9577,6 +9727,7 @@ mod tests {
                 k0_kittel_validation: None,
                 solver_policy: None,
                 magnetostatic_bc: Default::default(),
+                mtj_interfaces: None,
                 include_mechanics: false,
                 mechanical_plan: None,
                 equilibrium_mechanics: None,
@@ -10763,24 +10914,24 @@ mod tests {
         };
 
         let metadata = write_final_execution_test_metadata_without_fem_policy(
-            "cuda-fdm-ncg-realization",
-            &problem,
-            &plan,
-            provenance(crate::relaxation::CUDA_FDM_HOST_DIRECT_MINIMIZER_REALIZATION),
-        )
-        .expect("CUDA FDM NCG metadata should accept the host-orchestrated realization");
-        assert_eq!(
-            metadata["execution_provenance"]["energy_minimizer_realization"],
-            "cuda_fdm_host_tangent_gradient"
-        );
-
-        let error = write_final_execution_test_metadata_without_fem_policy(
             "cuda-fdm-ncg-native-realization",
             &problem,
             &plan,
             provenance("native_cuda_nonlinear_cg"),
         )
-        .expect_err("CUDA FDM metadata must reject the FEM GPU native realization ID");
+        .expect("CUDA FDM NCG metadata should accept the device-resident realization");
+        assert_eq!(
+            metadata["execution_provenance"]["energy_minimizer_realization"],
+            "native_cuda_nonlinear_cg"
+        );
+
+        let error = write_final_execution_test_metadata_without_fem_policy(
+            "cuda-fdm-ncg-host-realization",
+            &problem,
+            &plan,
+            provenance(crate::relaxation::CUDA_FDM_HOST_DIRECT_MINIMIZER_REALIZATION),
+        )
+        .expect_err("CUDA FDM NCG metadata must reject the host-orchestrated realization ID");
         assert!(error.to_string().contains("realization mismatch"));
     }
 
@@ -13101,6 +13252,8 @@ mod tests {
             fdm_cpu_native_hpc: None,
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
+            fem_mechanics_v21_telemetry: None,
+            piezoelectric_telemetry: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -14024,6 +14177,8 @@ mod tests {
             fdm_cpu_native_hpc: None,
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
+            fem_mechanics_v21_telemetry: None,
+            piezoelectric_telemetry: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -14779,5 +14934,301 @@ mod tests {
         );
 
         fs::remove_dir_all(output_dir).expect("temporary artifact directory should be removable");
+    }
+
+    #[test]
+    fn fem_frequency_response_equilibrium_field_semantics_masks_non_magnetic_bilayer_solid() {
+        let base_plan = test_fem_execution_plan();
+        let common = base_plan.common;
+        let output_plan = base_plan.output_plan;
+        let provenance = base_plan.provenance;
+        let BackendPlanIR::Fem(fem) = base_plan.backend_plan else {
+            panic!("test plan must be FEM");
+        };
+
+        let mut mesh = fullmag_ir::MeshIR {
+            mesh_name: "yig_ggg_bilayer_test".to_string(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0e-8, 0.0, 0.0],
+                [0.0, 1.0e-8, 0.0],
+                [0.0, 0.0, 1.0e-8],
+                [0.0, 0.0, -1.0e-8],
+            ],
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![
+                [0, 1, 2, 3],
+                [0, 2, 1, 4],
+            ]),
+            element_markers: vec![1, 2],
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        mesh.set_tri3_facets(vec![
+            [1, 2, 3],
+            [0, 3, 2],
+            [0, 1, 3],
+            [2, 1, 4],
+            [0, 2, 4],
+            [0, 4, 1],
+        ]);
+        mesh.boundary_markers = vec![1, 1, 1, 2, 2, 2];
+
+        let mesh_parts = vec![
+            fullmag_ir::FemMeshPartIR {
+                id: "yig-id".to_string(),
+                label: "yig".to_string(),
+                role: fullmag_ir::FemMeshPartRole::MagneticObject,
+                object_id: Some("yig-id".to_string()),
+                geometry_id: Some("yig_film".to_string()),
+                material_id: None,
+                element_selector: fullmag_ir::FemMeshPartSelector::ElementMarkerSet {
+                    markers: vec![1],
+                },
+                boundary_face_selector: fullmag_ir::FemMeshPartSelector::BoundaryFaceRange {
+                    start: 0,
+                    count: 3,
+                },
+                node_selector: fullmag_ir::FemMeshPartSelector::NodeRange { start: 0, count: 4 },
+                boundary_face_indices: vec![0, 1, 2],
+                node_indices: vec![0, 1, 2, 3],
+                facet_global_ordinals: Vec::new(),
+                bounds_min: None,
+                bounds_max: None,
+                parent_id: None,
+            },
+            fullmag_ir::FemMeshPartIR {
+                id: "ggg-id".to_string(),
+                label: "ggg".to_string(),
+                role: fullmag_ir::FemMeshPartRole::MagneticObject,
+                object_id: Some("ggg-id".to_string()),
+                geometry_id: Some("ggg_sub".to_string()),
+                material_id: None,
+                element_selector: fullmag_ir::FemMeshPartSelector::ElementMarkerSet {
+                    markers: vec![2],
+                },
+                boundary_face_selector: fullmag_ir::FemMeshPartSelector::BoundaryFaceRange {
+                    start: 3,
+                    count: 3,
+                },
+                node_selector: fullmag_ir::FemMeshPartSelector::NodeRange { start: 0, count: 5 },
+                boundary_face_indices: vec![3, 4, 5],
+                node_indices: vec![0, 1, 2, 4],
+                facet_global_ordinals: Vec::new(),
+                bounds_min: None,
+                bounds_max: None,
+                parent_id: None,
+            },
+        ];
+
+        let yig_voigt = [
+            269.0e9, 107.7e9, 107.7e9, 0.0, 0.0, 0.0,
+            269.0e9, 107.7e9, 0.0, 0.0, 0.0,
+            269.0e9, 0.0, 0.0, 0.0,
+            76.4e9, 0.0, 0.0,
+            76.4e9, 0.0,
+            76.4e9,
+        ];
+        let ggg_voigt = [
+            285.7e9, 114.9e9, 114.9e9, 0.0, 0.0, 0.0,
+            285.7e9, 114.9e9, 0.0, 0.0, 0.0,
+            285.7e9, 0.0, 0.0, 0.0,
+            90.2e9, 0.0, 0.0,
+            90.2e9, 0.0,
+            90.2e9,
+        ];
+        let identity_so3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mech_plan = fullmag_ir::FemMechanicalPlanIR {
+            mode: fullmag_ir::FemMechanicalModeIR::QuasistaticElasticity,
+            body: fullmag_ir::ElasticBodyIR {
+                name: "yig_film".to_string(),
+                geometry: "yig_film".to_string(),
+                elastic_material: "yig".to_string(),
+            },
+            elastic_material: fullmag_ir::ElasticMaterialIR {
+                name: "yig".to_string(),
+                c11: 269.0e9,
+                c12: 107.7e9,
+                c44: 76.4e9,
+                density: 5170.0,
+                mechanical_damping: None,
+            },
+            magnetostriction_law: fullmag_ir::MagnetostrictionLawIR::Cubic {
+                name: "yig_mel".to_string(),
+                b1: 0.348e6,
+                b2: 0.696e6,
+            },
+            mech_object_ids: vec!["yig-id".to_string(), "ggg-id".to_string()],
+            boundary_conditions: Vec::new(),
+            loads: Vec::new(),
+            same_mesh_only: true,
+            max_picard_iterations: None,
+            picard_tolerance: None,
+            mechanical_dt: None,
+            rho_inf: None,
+            materials_voigt_lab: vec![
+                fullmag_ir::ResolvedElasticMaterialPlanIR {
+                    material_id: 1,
+                    object_id: "yig-id".to_string(),
+                    geometry_name: "yig_film".to_string(),
+                    is_ferromagnet: true,
+                    density_kg_m3: 5170.0,
+                    stiffness_voigt_lab_upper_pa: yig_voigt,
+                    crystal_rotation_so3: identity_so3,
+                    theta_c: 1.0,
+                    interface_stabilizer_active: false,
+                    stiffness_min_eigenvalue_pa: 76.4e9,
+                    kelvin_mandel_stiffness_norm_pa: 484.4e9,
+                    v_max_m_s: 7213.0,
+                    v_max_kelvin_mandel_upper_m_s: 9680.0,
+                    nu_max_m2_s: 0.0,
+                    alpha_z: 1.0,
+                    alpha_kv_z: 2.0,
+                    damping: fullmag_ir::MechanicalDampingIR::None,
+                    nu_eff: 0.286,
+                    magnetostriction_law: Some(fullmag_ir::MagnetostrictionLawIR::Cubic {
+                        name: "yig_mel".to_string(),
+                        b1: 0.348e6,
+                        b2: 0.696e6,
+                    }),
+                    include_lattice_rotation: false,
+                    include_shape_rotation: false,
+                    shape_normal: [0.0, 0.0, 1.0],
+                    include_barnett_gyromagnetic: false,
+                    anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
+                    delta_kc1_ms_j_m3: 0.0,
+                    thermal_bath_enabled: false,
+                    kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                    constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+                    piezoelectric: None,
+                },
+                fullmag_ir::ResolvedElasticMaterialPlanIR {
+                    material_id: 2,
+                    object_id: "ggg-id".to_string(),
+                    geometry_name: "ggg_sub".to_string(),
+                    is_ferromagnet: false,
+                    density_kg_m3: 7080.0,
+                    stiffness_voigt_lab_upper_pa: ggg_voigt,
+                    crystal_rotation_so3: identity_so3,
+                    theta_c: 1.0,
+                    interface_stabilizer_active: false,
+                    stiffness_min_eigenvalue_pa: 90.2e9,
+                    kelvin_mandel_stiffness_norm_pa: 515.5e9,
+                    v_max_m_s: 6352.0,
+                    v_max_kelvin_mandel_upper_m_s: 8533.0,
+                    nu_max_m2_s: 0.0,
+                    alpha_z: 1.0,
+                    alpha_kv_z: 2.0,
+                    damping: fullmag_ir::MechanicalDampingIR::None,
+                    nu_eff: 0.287,
+                    magnetostriction_law: None,
+                    include_lattice_rotation: false,
+                    include_shape_rotation: false,
+                    shape_normal: [0.0, 0.0, 1.0],
+                    include_barnett_gyromagnetic: false,
+                    anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
+                    delta_kc1_ms_j_m3: 0.0,
+                    thermal_bath_enabled: false,
+                    kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                    constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+                    piezoelectric: None,
+                },
+            ],
+            acoustic_drives: Vec::new(),
+            time_scheme: fullmag_ir::FemMechanicalTimeSchemeIR::Quasistatic,
+            requested_linear_solver: fullmag_ir::FemMechanicalSolverKindIR::Auto,
+            resolved_linear_solver: fullmag_ir::FemMechanicalSolverKindIR::Auto,
+            use_mitc6_ans_eas: false,
+            use_b_bar_sri: false,
+            use_taylor_hood_p2_p1: false,
+            displacement_order: 1,
+            exclude_air_elements: true,
+            free_component_count: 1,
+            expected_rbm_nullspace_dim: 3,
+            thermal_temperature_k: 0.0,
+            thermal_rng_seed: 0,
+            absorbing_boundaries: Vec::new(),
+            mechanical_interfaces: Vec::new(),
+            kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            nonlinear_solver: None,
+            has_piezoelectricity: false,
+            electric_bcs: Vec::new(),
+            floating_electrode_count: 0,
+            unpinned_piezo_component_count: 0,
+            potential_order: 1,
+        };
+
+        let plan = ExecutionPlanIR {
+            common,
+            backend_plan: BackendPlanIR::FemFrequencyResponse(
+                fullmag_ir::FemFrequencyResponsePlanIR {
+                    mesh_build_report: None,
+                    mesh_name: mesh.mesh_name.clone(),
+                    mesh_source: None,
+                    mesh,
+                    object_segments: Vec::new(),
+                    mesh_parts,
+                    domain_mesh_mode: fullmag_ir::FemDomainMeshModeIR::MergedMagneticMesh,
+                    domain_mesh_workflow_mode: None,
+                    domain_frame: fem.domain_frame,
+                    fe_order: 1,
+                    hmax: 1.0e-8,
+                    equilibrium_magnetization: vec![
+                        [0.0, 0.0, 1.0],
+                        [0.0, 0.0, 1.0],
+                        [0.0, 0.0, 1.0],
+                        [0.0, 0.0, 1.0],
+                        [0.0, 0.0, 0.0],
+                    ],
+                    material: fem.material,
+                    operator: fullmag_ir::EigenOperatorConfigIR {
+                        kind: fullmag_ir::EigenOperatorIR::LinearizedLlg,
+                        include_demag: false,
+                    },
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::Provided,
+                    k_sampling: None,
+                    normalization: fullmag_ir::FrequencyResponseNormalizationIR::UnitMaxAmplitude,
+                    damping_policy: fullmag_ir::EigenDampingPolicyIR::Include,
+                    spin_wave_bc: fullmag_ir::SpinWaveBoundaryConditionIR::default(),
+                    magnetostatic_bc: fullmag_ir::MagnetostaticBoundaryConditionIR::default(),
+                    excitation: fullmag_ir::FrequencyExcitationIR {
+                        field_au_per_m: [100.0, 0.0, 0.0],
+                        phase_rad: 0.0,
+                    },
+                    frequencies_hz: fullmag_ir::FrequencySweepIR {
+                        values_hz: vec![1.1342e9],
+                    },
+                    solver_policy: None,
+                    enable_exchange: true,
+                    enable_demag: false,
+                    interfacial_dmi: None,
+                    dmi_interface_normal: None,
+                    bulk_dmi: None,
+                    external_field: Some([0.0, 0.0, 1.42e5]),
+                    gyromagnetic_ratio: 2.211e5,
+                    precision: fullmag_ir::ExecutionPrecision::Double,
+                    requested_device: fullmag_ir::ExecutionDevice::Cpu,
+                    exchange_bc: fullmag_ir::ExchangeBoundaryCondition::Neumann,
+                    demag_realization: None,
+                    air_box_config: None,
+                    demag_solver_policy: None,
+                    periodic_constraint_sets: Vec::new(),
+                    equilibrium_provenance: None,
+                    include_mechanics: true,
+                    mechanical_plan: Some(mech_plan),
+                    equilibrium_mechanics: None,
+                    mechanical_damping_policy: Some(fullmag_ir::EigenDampingPolicyIR::Include),
+                },
+            ),
+            output_plan,
+            provenance,
+        };
+
+        let semantics = fem_frequency_response_equilibrium_field_semantics(&plan)
+            .expect("bilayer YIG/GGG FEM frequency response semantics must not reject NM solid markers")
+            .expect("P1 coupled magnetic+solid frequency response should report equilibrium semantics");
+        assert_eq!(semantics.active_node_mask, vec![true, true, true, true, false]);
     }
 }

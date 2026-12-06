@@ -15,7 +15,7 @@ use super::eigen_output::{
     floquet_potential_payload_path, json_artifact, k_vector_json, modal_sample_id,
     modal_tangent_transport_diagnostics, normalization_label,
     requested_mode_indices_for_result, solver_kind_label, spin_wave_bc_json, spin_wave_bc_label,
-    write_eigen_v2_bundle_with_outputs,
+    write_eigen_v2_bundle_with_outputs, StreamingFourierProjector,
 };
 use super::eigen_policy::resolved_demag_realization;
 use super::eigen_projection::project_complex_2x2_mode_to_tangent_basis_with_periodic_map;
@@ -853,6 +853,38 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
     let mode_demag_kind = mode_provenance_value("demag_kind");
     let mode_boundary_gauge_digest = mode_provenance_value("boundary_gauge_digest");
 
+    let has_fourier_projection = outputs.iter().any(|output| {
+        matches!(
+            output,
+            OutputIR::EigenSpectrum {
+                fourier_projection: Some(_),
+                ..
+            }
+        )
+    });
+    let mut fourier_projector = if has_fourier_projection {
+        let volumes = if let Some(weights) = node_mass_weights {
+            let mut full = vec![0.0_f64; plan.mesh.nodes.len()];
+            for (&node_idx, &weight) in reduction.active_nodes.iter().zip(weights.iter()) {
+                if node_idx < full.len() {
+                    full[node_idx] = weight;
+                }
+            }
+            full
+        } else {
+            fullmag_engine::fem::MeshTopology::from_ir(&plan.mesh)
+                .map_err(|error| RunError {
+                    message: format!(
+                        "O-8 Fourier projection requires valid mesh topology volumes: {error}"
+                    ),
+                })?
+                .magnetic_node_volumes
+        };
+        StreamingFourierProjector::from_outputs(outputs, &plan.mesh, &volumes)?
+    } else {
+        None
+    };
+
     for (mode_index, mode) in modes.iter().enumerate() {
         let (real, imag, amplitude, phase, max_amplitude) =
             project_complex_2x2_mode_to_tangent_basis_with_periodic_map(
@@ -904,26 +936,24 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
             &imag,
             participation_solver_device,
         );
-        let q_real = mode
-            .q_vector
-            .iter()
-            .map(|value| value.re)
-            .collect::<Vec<_>>();
-        let q_imag = mode
-            .q_vector
-            .iter()
-            .map(|value| value.im)
-            .collect::<Vec<_>>();
-        let phi_real = mode
-            .phi_vector
-            .iter()
-            .map(|value| value.re)
-            .collect::<Vec<_>>();
-        let phi_imag = mode
-            .phi_vector
-            .iter()
-            .map(|value| value.im)
-            .collect::<Vec<_>>();
+        let damping_included =
+            matches!(plan.damping_policy, fullmag_ir::EigenDampingPolicyIR::Include);
+        let frequency_imag_hz = if damping_included && mode.eigenvalue_real.is_finite() {
+            mode.eigenvalue_real.abs() / std::f64::consts::TAU
+        } else {
+            0.0
+        };
+        let angular_frequency_imag_rad_per_s = frequency_imag_hz * std::f64::consts::TAU;
+        let linewidth_fwhm_hz = 2.0 * frequency_imag_hz;
+        if let Some(projector) = fourier_projector.as_mut() {
+            projector.project_mode(
+                mode_index,
+                mode.frequency_hz,
+                frequency_imag_hz,
+                &real,
+                &imag,
+            );
+        }
         let has_native_q_phi_payload = !mode.q_vector.is_empty() || !mode.phi_vector.is_empty();
         let floquet_certificate = floquet_certificate_summary(mode)?;
         let mut mode_summary = serde_json::json!({
@@ -934,10 +964,10 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
             "multiplicity": cluster_sizes.get(&mode.cluster_id).copied().unwrap_or(1),
             "frequency_hz": mode.frequency_hz,
             "frequency_real_hz": mode.frequency_hz,
-            "frequency_imag_hz": 0.0,
+            "frequency_imag_hz": frequency_imag_hz,
             "angular_frequency_rad_per_s": mode.omega_rad_s,
             "omega_rad_s": mode.omega_rad_s,
-            "angular_frequency_imag_rad_per_s": 0.0,
+            "angular_frequency_imag_rad_per_s": angular_frequency_imag_rad_per_s,
             "eigenvalue_field_au_per_m": mode.omega_rad_s / plan.gyromagnetic_ratio,
             "eigenvalue_real": mode.eigenvalue_real,
             "eigenvalue_imag": mode.eigenvalue_imag,
@@ -980,21 +1010,53 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
             "source_mesh_topology_sha256": mode_source_mesh_topology.clone(),
             "component_participation": component_participation.clone(),
         });
+        if damping_included {
+            if let Some(object) = mode_summary.as_object_mut() {
+                object.insert(
+                    "damping_rate_hz".to_string(),
+                    serde_json::json!(frequency_imag_hz),
+                );
+                object.insert(
+                    "linewidth_fwhm_hz".to_string(),
+                    serde_json::json!(linewidth_fwhm_hz),
+                );
+            }
+        }
         if let Some(certificate) = floquet_certificate.as_ref() {
             merge_object_fields(&mut mode_summary, certificate);
         }
         modes_summary.push(mode_summary.clone());
 
         if requested_modes.contains(&(mode_index as u32)) {
+            let q_real = mode
+                .q_vector
+                .iter()
+                .map(|value| value.re)
+                .collect::<Vec<_>>();
+            let q_imag = mode
+                .q_vector
+                .iter()
+                .map(|value| value.im)
+                .collect::<Vec<_>>();
+            let phi_real = mode
+                .phi_vector
+                .iter()
+                .map(|value| value.re)
+                .collect::<Vec<_>>();
+            let phi_imag = mode
+                .phi_vector
+                .iter()
+                .map(|value| value.im)
+                .collect::<Vec<_>>();
             let mut payload = serde_json::json!({
                 "index": mode_index,
                 "sample_index": sample_index,
                 "frequency_hz": mode.frequency_hz,
                 "frequency_real_hz": mode.frequency_hz,
-                "frequency_imag_hz": 0.0,
+                "frequency_imag_hz": frequency_imag_hz,
                 "angular_frequency_rad_per_s": mode.omega_rad_s,
                 "omega_rad_s": mode.omega_rad_s,
-                "angular_frequency_imag_rad_per_s": 0.0,
+                "angular_frequency_imag_rad_per_s": angular_frequency_imag_rad_per_s,
                 "eigenvalue_real": mode.eigenvalue_real,
                 "eigenvalue_imag": mode.eigenvalue_imag,
                 "phasor_convention": mode_phasor_convention,
@@ -1054,6 +1116,18 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
                 "phase": phase,
                 "component_participation": component_participation,
             });
+            if damping_included {
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert(
+                        "damping_rate_hz".to_string(),
+                        serde_json::json!(frequency_imag_hz),
+                    );
+                    object.insert(
+                        "linewidth_fwhm_hz".to_string(),
+                        serde_json::json!(linewidth_fwhm_hz),
+                    );
+                }
+            }
             if let Some(certificate) = floquet_certificate.as_ref() {
                 merge_object_fields(&mut payload, certificate);
                 if certificate
@@ -1115,6 +1189,9 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
 
     if wants_spectrum {
         auxiliary_artifacts.push(json_artifact("eigen/spectrum.json", &summary_payload)?);
+    }
+    if let Some(projector) = fourier_projector {
+        auxiliary_artifacts.push(projector.into_artifact()?);
     }
     auxiliary_artifacts.push(json_artifact(
         "eigen/metadata/eigen_summary.json",

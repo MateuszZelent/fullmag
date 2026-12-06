@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from numbers import Integral
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from fullmag._validation import (
     SamplingPeriod,
@@ -15,6 +16,7 @@ from fullmag._validation import (
 _SUPPORTED_RESPONSE_OBSERVABLES = {
     "m_complex",
     "u_complex",
+    "phi_e_complex",
     "strain_complex",
     "stress_complex",
     "susceptibility_tensor",
@@ -50,13 +52,18 @@ _KNOWN_SCALARS = {
     "e_dmi",
     "e_rotated_dmi",
     "e_total",
-    # Magnetoelastic / mechanical scalars
+    # Magnetoelastic / mechanical / piezoelectric scalars
     "E_el",
     "E_mel",
     "E_kin_el",
+    "E_elec",
+    "H_piezo",
     "e_el",
     "e_mel",
     "e_kin_el",
+    "e_elec",
+    "h_piezo",
+    "gauss_residual_norm",
     # MTJ / spin-diode / vortex canonical observables (docs/physics/1040)
     "mtj_resistance",
     "mtj_conductance",
@@ -155,8 +162,10 @@ _KNOWN_FIELDS = {
     # Second wave (QB-17)
     "dm_dt", "torque_stt", "torque_sot",
     "eden_ex", "eden_demag", "eden_ext", "eden_drive", "eden_ani", "eden_dmi", "eden_total",
-    # Magnetoelastic / phonon fields
-    "u", "u_dot", "eps", "sigma", "eden_el", "eden_mel", "eden_kin_el", "omega_rot", "sigma_rot",
+    # Magnetoelastic / phonon / piezoelectric fields
+    "u", "u_dot", "eps", "sigma", "eden_el", "eden_mel", "eden_kin_el",
+    "omega_rot", "sigma_rot", "pressure", "omega_lat_dot", "sigma_edh",
+    "phi_e", "e_field", "d_field",
 }
 _COMPONENTS = {"x", "y", "z"}
 
@@ -250,10 +259,230 @@ class SaveResponse:
         return {"kind": "frequency_response_output", "observable": self.observable}
 
 
+_SUPPORTED_FOURIER_COMPONENTS = ("x", "y", "z")
+_SUPPORTED_FOURIER_WEIGHTINGS = {"fem_volume"}
+
+
+def _normalize_finite_vec3_output(
+    value: Sequence[float],
+    name: str,
+) -> tuple[float, float, float]:
+    if isinstance(value, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must contain exactly three finite numbers")
+    try:
+        items = tuple(value)
+    except TypeError as exc:
+        raise ValueError(f"{name} must contain exactly three finite numbers") from exc
+    if len(items) != 3:
+        raise ValueError(f"{name} must contain exactly three finite numbers")
+    result: list[float] = []
+    for item in items:
+        if isinstance(item, bool):
+            raise ValueError(f"{name} must contain finite numeric components")
+        numeric = float(item)
+        if not math.isfinite(numeric):
+            raise ValueError(f"{name} must contain finite numeric components")
+        result.append(numeric)
+    return (result[0], result[1], result[2])
+
+
+@dataclass(frozen=True, slots=True)
+class FourierProjection:
+    """FEM-volume-weighted Fourier dispersion projection I(k, f_n).
+
+    Requests streaming evaluation of
+    ``F_n(k) = integral_{Omega_m} delta_m_n(r) exp(-i k.r) dV`` and
+    ``I(k, f_n) = ||F_n(k)||^2`` during finite-sample eigenmode runs so full 3D
+    mode fields do not need to be persisted to disk or retained in RAM.
+    """
+
+    k_grid_kind: str
+    direction: tuple[float, float, float] | None = None
+    k_min_rad_per_m: float | None = None
+    k_max_rad_per_m: float | None = None
+    count: int | None = None
+    k_vectors_rad_per_m: tuple[tuple[float, float, float], ...] = ()
+    components: tuple[str, ...] = ("x", "y", "z")
+    weighting: str = "fem_volume"
+    include_complex_amplitudes: bool = False
+
+    @classmethod
+    def line(
+        cls,
+        *,
+        direction: Sequence[float] = (1.0, 0.0, 0.0),
+        k_min: float,
+        k_max: float,
+        count: int,
+        components: Sequence[str] = ("x", "y", "z"),
+        weighting: str = "fem_volume",
+        include_complex_amplitudes: bool = False,
+    ) -> "FourierProjection":
+        """Build a uniform 1D k-grid along ``direction`` (rad/m)."""
+        return cls(
+            k_grid_kind="line",
+            direction=tuple(direction),  # type: ignore[arg-type]
+            k_min_rad_per_m=k_min,
+            k_max_rad_per_m=k_max,
+            count=count,
+            components=tuple(components),
+            weighting=weighting,
+            include_complex_amplitudes=include_complex_amplitudes,
+        )
+
+    @classmethod
+    def explicit(
+        cls,
+        k_vectors: Sequence[Sequence[float]],
+        *,
+        components: Sequence[str] = ("x", "y", "z"),
+        weighting: str = "fem_volume",
+        include_complex_amplitudes: bool = False,
+    ) -> "FourierProjection":
+        """Build a projection over an explicit sequence of 3D k-vectors (rad/m)."""
+        if isinstance(k_vectors, (str, bytes, bytearray)):
+            raise ValueError("k_vectors must be a sequence of 3D wavevectors")
+        return cls(
+            k_grid_kind="explicit",
+            k_vectors_rad_per_m=tuple(
+                _normalize_finite_vec3_output(vec, "k_vectors entry") for vec in k_vectors
+            ),
+            components=tuple(components),
+            weighting=weighting,
+            include_complex_amplitudes=include_complex_amplitudes,
+        )
+
+    @classmethod
+    def from_ir(cls, payload: Mapping[str, object]) -> "FourierProjection":
+        if not isinstance(payload, Mapping):
+            raise TypeError("fourier_projection must be a FourierProjection or mapping")
+        k_grid = payload.get("k_grid")
+        if not isinstance(k_grid, Mapping):
+            raise ValueError("fourier_projection.k_grid must be an object")
+        kind = k_grid.get("kind")
+        components = payload.get("components", ("x", "y", "z"))
+        weighting = payload.get("weighting", "fem_volume")
+        include_complex = payload.get("include_complex_amplitudes", False)
+        if isinstance(components, (str, bytes, bytearray)):
+            raise ValueError("fourier_projection.components must be a sequence of axes")
+        if kind == "line":
+            return cls.line(
+                direction=k_grid.get("direction"),  # type: ignore[arg-type]
+                k_min=k_grid.get("k_min_rad_per_m"),  # type: ignore[arg-type]
+                k_max=k_grid.get("k_max_rad_per_m"),  # type: ignore[arg-type]
+                count=k_grid.get("count"),  # type: ignore[arg-type]
+                components=tuple(components),  # type: ignore[arg-type]
+                weighting=str(weighting),
+                include_complex_amplitudes=include_complex,  # type: ignore[arg-type]
+            )
+        if kind == "explicit":
+            return cls.explicit(
+                k_vectors=k_grid.get("k_vectors_rad_per_m"),  # type: ignore[arg-type]
+                components=tuple(components),  # type: ignore[arg-type]
+                weighting=str(weighting),
+                include_complex_amplitudes=include_complex,  # type: ignore[arg-type]
+            )
+        raise ValueError(f"fourier_projection.k_grid.kind must be 'line' or 'explicit', got {kind!r}")
+
+    def __post_init__(self) -> None:
+        if type(self.include_complex_amplitudes) is not bool:
+            raise ValueError("include_complex_amplitudes must be a boolean")
+        weighting = require_non_empty(self.weighting, "weighting")
+        if weighting not in _SUPPORTED_FOURIER_WEIGHTINGS:
+            supported = ", ".join(sorted(_SUPPORTED_FOURIER_WEIGHTINGS))
+            raise ValueError(f"weighting must be one of: {supported}")
+        object.__setattr__(self, "weighting", weighting)
+
+        if isinstance(self.components, (str, bytes, bytearray)):
+            raise ValueError("components must be a non-empty sequence of 'x', 'y', 'z'")
+        normalized_components = tuple(str(c).strip().lower() for c in self.components)
+        if not normalized_components:
+            raise ValueError("components must not be empty")
+        if any(c not in _SUPPORTED_FOURIER_COMPONENTS for c in normalized_components):
+            raise ValueError("components entries must be chosen from 'x', 'y', 'z'")
+        if len(set(normalized_components)) != len(normalized_components):
+            raise ValueError("components entries must be unique")
+        object.__setattr__(self, "components", normalized_components)
+
+        if self.k_grid_kind == "line":
+            if self.direction is None:
+                raise ValueError("line FourierProjection requires direction")
+            direction = _normalize_finite_vec3_output(self.direction, "direction")
+            if math.hypot(*direction) <= 0.0:
+                raise ValueError("direction must have non-zero norm")
+            object.__setattr__(self, "direction", direction)
+            if (
+                self.k_min_rad_per_m is None
+                or self.k_max_rad_per_m is None
+                or isinstance(self.k_min_rad_per_m, bool)
+                or isinstance(self.k_max_rad_per_m, bool)
+            ):
+                raise ValueError("line FourierProjection requires finite k_min and k_max")
+            k_min = float(self.k_min_rad_per_m)
+            k_max = float(self.k_max_rad_per_m)
+            if not math.isfinite(k_min) or not math.isfinite(k_max):
+                raise ValueError("k_min and k_max must be finite")
+            if isinstance(self.count, bool) or not isinstance(self.count, Integral) or int(self.count) < 1:
+                raise ValueError("count must be a positive integer")
+            count = int(self.count)
+            if count == 1:
+                if k_min > k_max:
+                    raise ValueError("k_min must be <= k_max")
+            elif k_min >= k_max:
+                raise ValueError("k_min must be strictly less than k_max when count > 1")
+            if self.k_vectors_rad_per_m:
+                raise ValueError("line FourierProjection must not set k_vectors_rad_per_m")
+            object.__setattr__(self, "k_min_rad_per_m", k_min)
+            object.__setattr__(self, "k_max_rad_per_m", k_max)
+            object.__setattr__(self, "count", count)
+        elif self.k_grid_kind == "explicit":
+            if any(
+                value is not None
+                for value in (self.direction, self.k_min_rad_per_m, self.k_max_rad_per_m, self.count)
+            ):
+                raise ValueError(
+                    "explicit FourierProjection must not set line grid fields"
+                )
+            normalized_vectors = tuple(
+                _normalize_finite_vec3_output(vec, "k_vectors entry")
+                for vec in self.k_vectors_rad_per_m
+            )
+            if not normalized_vectors:
+                raise ValueError("explicit FourierProjection requires at least one k_vectors entry")
+            object.__setattr__(self, "k_vectors_rad_per_m", normalized_vectors)
+        else:
+            raise ValueError(
+                f"k_grid_kind must be 'line' or 'explicit', got {self.k_grid_kind!r}"
+            )
+
+    def to_ir(self) -> dict[str, object]:
+        if self.k_grid_kind == "line":
+            assert self.direction is not None
+            k_grid: dict[str, object] = {
+                "kind": "line",
+                "direction": list(self.direction),
+                "k_min_rad_per_m": self.k_min_rad_per_m,
+                "k_max_rad_per_m": self.k_max_rad_per_m,
+                "count": self.count,
+            }
+        else:
+            k_grid = {
+                "kind": "explicit",
+                "k_vectors_rad_per_m": [list(vec) for vec in self.k_vectors_rad_per_m],
+            }
+        return {
+            "k_grid": k_grid,
+            "components": list(self.components),
+            "weighting": self.weighting,
+            "include_complex_amplitudes": self.include_complex_amplitudes,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class SaveSpectrum:
     quantity: str = "eigenfrequency"
     scope: str = "per_sample"
+    fourier_projection: FourierProjection | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "quantity", require_non_empty(self.quantity, "quantity"))
@@ -266,9 +495,27 @@ class SaveSpectrum:
         if self.scope not in _SUPPORTED_SCOPES:
             supported = ", ".join(sorted(_SUPPORTED_SCOPES))
             raise ValueError(f"scope must be one of: {supported}")
+        if self.fourier_projection is not None:
+            if isinstance(self.fourier_projection, Mapping):
+                object.__setattr__(
+                    self,
+                    "fourier_projection",
+                    FourierProjection.from_ir(self.fourier_projection),
+                )
+            elif not isinstance(self.fourier_projection, FourierProjection):
+                raise TypeError(
+                    "fourier_projection must be a FourierProjection, mapping, or None"
+                )
 
     def to_ir(self) -> dict[str, object]:
-        return {"kind": "eigen_spectrum", "quantity": self.quantity, "scope": self.scope}
+        payload: dict[str, object] = {
+            "kind": "eigen_spectrum",
+            "quantity": self.quantity,
+            "scope": self.scope,
+        }
+        if self.fourier_projection is not None:
+            payload["fourier_projection"] = self.fourier_projection.to_ir()
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +648,8 @@ _KNOWN_QUANTITY_IDS = {
     # Second wave (QB-17)
     "eden_ex", "eden_demag", "eden_ext", "eden_ani", "eden_dmi", "eden_total",
     "dm_dt", "torque_stt", "torque_sot",
+    # Piezoelectric fields
+    "phi_e", "e_field", "d_field",
 }
 
 

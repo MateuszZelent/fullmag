@@ -18,6 +18,7 @@ import {
   PERSISTENCE_FIELD_STATE_IMPORT_INSPECTIONS_PATH,
   PERSISTENCE_FIELD_STATE_IMPORTS_PATH,
   PERSISTENCE_IMPORTS_PATH,
+  SESSIONS_PATH,
   SIMULATION_COMMANDS_PATH,
   SIMULATION_OBJECT_METRICS_PATH,
   SIMULATION_PREPARATION_PATH,
@@ -31,10 +32,12 @@ import {
 } from "../api/apiPaths";
 import {
   analysisContextStore,
+  buildActiveStudySourceId,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
   resolveStageAnalyzeTarget,
   type ActiveResultFieldRef,
+  type AnalysisContextStore,
   type AnalysisFocus,
   type AnalysisSource,
   type AnalyzeModuleId,
@@ -94,6 +97,12 @@ import {
   applyControlRoomUiState,
   exportControlRoomUiState,
 } from "../persistence/controlRoomUiState";
+import {
+  getLocalViewState,
+  hasLocalViewChanged,
+} from "../layout/localViewState";
+import { markPendingTabSessionReplacement } from "../layout/tabRoutes";
+import { remoteBackends } from "../remote/remoteBackends";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
 import {
   hasSessionActiveLaneDeclaration,
@@ -1200,6 +1209,7 @@ function invalidateImportedSessionResources(
   revision: string | number,
 ): void {
   invalidateRestoredStateResources(context, revision);
+  context.resources?.invalidate(SESSIONS_PATH, revision);
   context.resources?.invalidate(PERSISTENCE_IMPORTS_PATH, revision);
   context.resources?.invalidate(MODEL_SCENE_PATH, revision);
   context.resources?.invalidate(MODEL_READINESS_PATH, revision);
@@ -3178,29 +3188,177 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         return { message: "Control-room API is unavailable.", status: "failed" };
       }
 
+      const originLocalView = getLocalViewState();
+      const originRemoteSnapshot = remoteBackends.getSnapshot();
+      const originRemoteId = originRemoteSnapshot.activeRemoteId;
+      const originActivationGeneration = originRemoteSnapshot.activationGeneration;
+      const originRemoteSessionId =
+        originRemoteId !== null
+          ? (originRemoteSnapshot.connections.find(
+              (connection) => connection.id === originRemoteId,
+            )?.activeSessionId ?? null)
+          : null;
+
       const input = resolveImportStateInput(context.input);
       const fmsBase64 = input?.fmsBase64 ?? (await pickFmsFileBase64());
       if (!fmsBase64) {
         return { message: "No .fms file selected.", status: "cancelled" };
       }
 
+      if (
+        context.signal?.aborted ||
+        remoteBackends.getSnapshot().activationGeneration !== originActivationGeneration ||
+        hasLocalViewChanged(originLocalView)
+      ) {
+        return {
+          message: "A different session became active before the import response could be applied.",
+          status: "cancelled",
+        };
+      }
+
       assertCurrentSessionScope(context);
+      const originSessionId =
+        typeof context.api.getActiveSessionId === "function"
+          ? context.api.getActiveSessionId()
+          : null;
+      const originSessionGeneration =
+        typeof context.api.getActiveSessionGeneration === "function"
+          ? context.api.getActiveSessionGeneration()
+          : null;
       const response = await context.api.persistence.imports.commit({
         fms_base64: fmsBase64,
         restore_mode: input?.restoreMode ?? "resume",
       }, sessionRequestOptions(context));
+      const importedSessionId = response.session_id?.trim() || null;
+      const currentApiSessionId =
+        typeof context.api.getActiveSessionId === "function"
+          ? context.api.getActiveSessionId()
+          : null;
+      const currentSessionGeneration =
+        typeof context.api.getActiveSessionGeneration === "function"
+          ? context.api.getActiveSessionGeneration()
+          : null;
+      const commitRemoteSnapshot = remoteBackends.getSnapshot();
+      const remoteChangedDuringCommit =
+        commitRemoteSnapshot.activeRemoteId !== originRemoteId ||
+        commitRemoteSnapshot.activationGeneration !== originActivationGeneration ||
+        (originRemoteId !== null &&
+          originRemoteSessionId !== null &&
+          (commitRemoteSnapshot.connections.find(
+            (connection) => connection.id === originRemoteId,
+          )?.activeSessionId ?? null) !== originRemoteSessionId);
+      const localViewChangedDuringCommit = hasLocalViewChanged(originLocalView);
+      const generationChangedDuringCommit =
+        originSessionGeneration !== null &&
+        currentSessionGeneration !== originSessionGeneration;
+      const switchedAwayDuringCommit =
+        Boolean(context.signal?.aborted) ||
+        remoteChangedDuringCommit ||
+        localViewChangedDuringCommit ||
+        generationChangedDuringCommit ||
+        (originSessionId !== null
+          ? currentApiSessionId !== originSessionId &&
+            currentApiSessionId !== importedSessionId
+          : currentApiSessionId !== null &&
+            currentApiSessionId !== importedSessionId);
+      if (switchedAwayDuringCommit) {
+        context.resources?.invalidate(SESSIONS_PATH, response.session_id);
+        return {
+          message: "A different session became active before the import response could be applied.",
+          status: "cancelled",
+        };
+      }
+      if (
+        importedSessionId &&
+        typeof context.api.setActiveSessionId === "function"
+      ) {
+        if (
+          importedSessionId !== originSessionId &&
+          remoteBackends.getSnapshot().activeRemoteId === null
+        ) {
+          markPendingTabSessionReplacement(originSessionId, importedSessionId);
+        }
+        context.api.setActiveSessionId(importedSessionId);
+      }
+      const expectedSessionGeneration =
+        typeof context.api.getActiveSessionGeneration === "function"
+          ? context.api.getActiveSessionGeneration()
+          : null;
+      const expectedRemoteSessionId =
+        originRemoteId !== null
+          ? (remoteBackends
+              .getSnapshot()
+              .connections.find((connection) => connection.id === originRemoteId)
+              ?.activeSessionId ?? null)
+          : null;
       let activeStatus: LiveStatusResource;
       try {
-        activeStatus = await context.api.sessions.current.status();
+        activeStatus = context.signal
+          ? await context.api.sessions.current.status({ signal: context.signal })
+          : await context.api.sessions.current.status();
       } catch {
+        if (
+          context.signal?.aborted ||
+          remoteBackends.getSnapshot().activationGeneration !== originActivationGeneration ||
+          hasLocalViewChanged(originLocalView)
+        ) {
+          context.resources?.invalidate(SESSIONS_PATH, response.session_id);
+          return {
+            message: "A different session became active before the import response could be applied.",
+            status: "cancelled",
+          };
+        }
+        context.resources?.invalidate(SESSIONS_PATH, response.session_id);
         context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, response.session_id);
         return {
           message: "Import committed, but the active session could not be verified. Refresh the workspace before continuing.",
           status: "pending",
         };
       }
+      const postStatusRemoteSnapshot = remoteBackends.getSnapshot();
+      const postStatusRemoteChanged =
+        postStatusRemoteSnapshot.activeRemoteId !== originRemoteId ||
+        postStatusRemoteSnapshot.activationGeneration !== originActivationGeneration ||
+        (originRemoteId !== null &&
+          expectedRemoteSessionId !== null &&
+          (postStatusRemoteSnapshot.connections.find(
+            (connection) => connection.id === originRemoteId,
+          )?.activeSessionId ?? null) !== expectedRemoteSessionId);
+      const postStatusLocalViewChanged = hasLocalViewChanged(originLocalView);
+      const postStatusApiSessionId =
+        typeof context.api.getActiveSessionId === "function"
+          ? context.api.getActiveSessionId()
+          : null;
+      const postStatusSessionGeneration =
+        typeof context.api.getActiveSessionGeneration === "function"
+          ? context.api.getActiveSessionGeneration()
+          : null;
+      const postStatusSessionMismatch =
+        Boolean(importedSessionId) &&
+        typeof context.api.getActiveSessionId === "function" &&
+        (typeof context.api.setActiveSessionId === "function"
+          ? postStatusApiSessionId !== importedSessionId
+          : postStatusApiSessionId !== originSessionId &&
+            postStatusApiSessionId !== importedSessionId);
+      const postStatusGenerationChanged =
+        expectedSessionGeneration !== null &&
+        postStatusSessionGeneration !== expectedSessionGeneration;
+      if (
+        context.signal?.aborted ||
+        postStatusRemoteChanged ||
+        postStatusLocalViewChanged ||
+        postStatusSessionMismatch ||
+        postStatusGenerationChanged
+      ) {
+        context.resources?.invalidate(SESSIONS_PATH, response.session_id);
+        return {
+          message: "A different session became active before the import response could be applied.",
+          status: "cancelled",
+        };
+      }
       const activeIdentity = sessionResourceIdentityFromStatus(activeStatus);
       if (activeIdentity?.sessionId !== response.session_id) {
+        context.resources?.invalidate(SESSIONS_PATH, response.session_id);
         context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, response.session_id);
         return {
           message: "A different session became active before the import response could be applied.",
@@ -3209,6 +3367,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       }
       const activeScopeKey = sessionRequestScopeKey(activeIdentity);
       if (context.sessionScopeKey && activeScopeKey === context.sessionScopeKey) {
+        context.resources?.invalidate(SESSIONS_PATH, response.session_id);
         context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, response.session_id);
         return {
           message: "Import committed, but the active session transition is not visible yet. Refresh the workspace before continuing.",
@@ -3582,11 +3741,18 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (reason) {
         return { status: "failed", message: reason };
       }
+      const analysisContext = getStudyAnalysisContext(context);
+      const fallbackSessionId = context.api?.getActiveSessionId?.() ?? "current";
       const source =
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
-          id: "active-study:current",
-          sessionId: "current",
+          id: buildActiveStudySourceId({
+            apiBaseUrl: context.api?.getBaseUrl?.(),
+            sessionId: fallbackSessionId,
+            sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
+            runId: "current",
+          }),
+          sessionId: fallbackSessionId,
           runId: "current",
           status: "completed" as const,
           label: "Active Study",
@@ -3599,7 +3765,12 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           ...(moduleId ? { moduleId } : {}),
           ...(focus ? { focus } : {}),
         },
-        { layout: context.layout },
+        {
+          analysisContext,
+          ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+          ...(context.api ? { api: context.api } : {}),
+          layout: context.layout,
+        },
       );
       return {
         status: "completed",
@@ -3622,11 +3793,18 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (reason || !target) {
         return { status: "failed", message: reason ?? "No eigenmode selected." };
       }
+      const analysisContext = getStudyAnalysisContext(context);
+      const fallbackSessionId = context.api?.getActiveSessionId?.() ?? "current";
       const source =
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
-          id: "active-study:current",
-          sessionId: "current",
+          id: buildActiveStudySourceId({
+            apiBaseUrl: context.api?.getBaseUrl?.(),
+            sessionId: fallbackSessionId,
+            sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
+            runId: "current",
+          }),
+          sessionId: fallbackSessionId,
           runId: "current",
           ...(target.stageId ? { stageId: target.stageId } : {}),
           status: "completed" as const,
@@ -3644,14 +3822,19 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
             ...(target.frequencyHz !== undefined ? { frequencyHz: target.frequencyHz } : {}),
           },
         },
-        { layout: context.layout },
+        {
+          analysisContext,
+          ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+          ...(context.api ? { api: context.api } : {}),
+          layout: context.layout,
+        },
       );
       const fieldRef = buildSpatialFieldRefFromTarget(source, {
         ...target,
         sourceKind: "eigen-mode",
       });
       if (fieldRef) {
-        analysisContextStore.setActiveResultFieldRef(fieldRef);
+        analysisContext.setActiveResultFieldRef(fieldRef);
       }
       return {
         status: "completed",
@@ -3674,11 +3857,18 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (reason || !target) {
         return { status: "failed", message: reason ?? "No response field selected." };
       }
+      const analysisContext = getStudyAnalysisContext(context);
+      const fallbackSessionId = context.api?.getActiveSessionId?.() ?? "current";
       const source =
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
-          id: "active-study:current",
-          sessionId: "current",
+          id: buildActiveStudySourceId({
+            apiBaseUrl: context.api?.getBaseUrl?.(),
+            sessionId: fallbackSessionId,
+            sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
+            runId: "current",
+          }),
+          sessionId: fallbackSessionId,
           runId: "current",
           ...(target.stageId ? { stageId: target.stageId } : {}),
           status: "completed" as const,
@@ -3695,14 +3885,19 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
             ...(target.frequencyHz !== undefined ? { frequencyHz: target.frequencyHz } : {}),
           },
         },
-        { layout: context.layout },
+        {
+          analysisContext,
+          ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+          ...(context.api ? { api: context.api } : {}),
+          layout: context.layout,
+        },
       );
       const fieldRef = buildSpatialFieldRefFromTarget(source, {
         ...target,
         sourceKind: "frequency-response",
       });
       if (fieldRef) {
-        analysisContextStore.setActiveResultFieldRef(fieldRef);
+        analysisContext.setActiveResultFieldRef(fieldRef);
       }
       return {
         status: "completed",
@@ -3736,16 +3931,23 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           },
         });
       }
+      const analysisContext = getStudyAnalysisContext(context);
+      const fallbackSessionId = context.api?.getActiveSessionId?.() ?? "current";
       const source =
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
-          id: "active-study:current",
-          sessionId: "current",
+          id: buildActiveStudySourceId({
+            apiBaseUrl: context.api?.getBaseUrl?.(),
+            sessionId: fallbackSessionId,
+            sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
+            runId: "current",
+          }),
+          sessionId: fallbackSessionId,
           runId: "current",
           status: "completed" as const,
           label: "Active Study",
         };
-      const currentState = analysisContextStore.get();
+      const currentState = analysisContext.get();
       await openAnalyzeForSource(
         {
           source,
@@ -3758,7 +3960,12 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           splitMode:
             currentState.splitMode === "solo" ? "split-2d" : currentState.splitMode,
         },
-        { layout: context.layout },
+        {
+          analysisContext,
+          ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+          ...(context.api ? { api: context.api } : {}),
+          layout: context.layout,
+        },
       );
       return {
         status: "completed",
@@ -3782,16 +3989,23 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (reason) {
         return { status: "failed", message: reason };
       }
+      const analysisContext = getStudyAnalysisContext(context);
+      const fallbackSessionId = context.api?.getActiveSessionId?.() ?? "current";
       const source =
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
-          id: "active-study:current",
-          sessionId: "current",
+          id: buildActiveStudySourceId({
+            apiBaseUrl: context.api?.getBaseUrl?.(),
+            sessionId: fallbackSessionId,
+            sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
+            runId: "current",
+          }),
+          sessionId: fallbackSessionId,
           runId: "current",
           status: "completed" as const,
           label: "Active Study",
         };
-      analysisContextStore.pinCompareSource(source);
+      analysisContext.pinCompareSource(source);
       const modalTarget = selectedModalTargetInfo(context);
       const moduleId: AnalyzeModuleId = modalTarget
         ? modalTarget.isDispersion
@@ -3807,7 +4021,12 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           rightToolId: modalTarget ? "overlap" : "compare",
           ...(focus ? { focus } : {}),
         },
-        { layout: context.layout },
+        {
+          analysisContext,
+          ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+          ...(context.api ? { api: context.api } : {}),
+          layout: context.layout,
+        },
       );
       return {
         status: "completed",
@@ -3829,7 +4048,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (reason) {
         return { status: "failed", message: reason };
       }
-      const state = analysisContextStore.get();
+      const state = getStudyAnalysisContext(context).get();
       const selection = context.selection?.get() ?? null;
       const source = resolveStudyAnalyzeSource(context);
       const focus = resolveStudyFocusFromContext(context) ?? state.focus;
@@ -3867,7 +4086,12 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
             rightToolId: "export",
             ...(focus ? { focus } : {}),
           },
-          { layout: context.layout },
+          {
+            analysisContext: getStudyAnalysisContext(context),
+            ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+            ...(context.api ? { api: context.api } : {}),
+            layout: context.layout,
+          },
         );
       }
       return {
@@ -3950,12 +4174,16 @@ function studyCapabilityBlockedReason(
   return null;
 }
 
+function getStudyAnalysisContext(context: CommandContext): AnalysisContextStore {
+  return context.analysisContext ?? analysisContextStore;
+}
+
 function resolveStudyAnalyzeSource(context: CommandContext): AnalysisSource | null {
   const input = studyCommandInputRecord(context.input);
   if (isAnalysisSourceLike(input?.source)) {
     return input.source;
   }
-  const activeSource = analysisContextStore.get().activeSource;
+  const activeSource = getStudyAnalysisContext(context).get().activeSource;
   if (activeSource) return activeSource;
 
   const currentRun = context.resourceData?.[SIMULATION_RUN_CURRENT_PATH] as
@@ -3981,7 +4209,8 @@ function resolveStudyAnalyzeSource(context: CommandContext): AnalysisSource | nu
   const inputRunId = typeof input?.runId === "string" && input.runId.trim() ? input.runId.trim() : null;
   const inputStageId = typeof input?.stageId === "string" && input.stageId.trim() ? input.stageId.trim() : null;
   const runId = inputRunId ?? refRunId ?? currentRun?.run_id ?? status?.run?.run_id ?? null;
-  const sessionId = currentRun?.session_id ?? status?.session?.session_id ?? null;
+  const sessionId =
+    currentRun?.session_id ?? status?.session?.session_id ?? context.api?.getActiveSessionId?.() ?? null;
   const stageId = inputStageId ?? refStageId;
   const discretizationRaw = status?.domain?.discretization?.toLowerCase();
   const discretization =
@@ -3993,10 +4222,16 @@ function resolveStudyAnalyzeSource(context: CommandContext): AnalysisSource | nu
     return null;
   }
   const resolvedRunId = runId || "current";
+  const resolvedSessionId = sessionId || "current";
   return {
     kind: "active-study",
-    id: `active-study:${resolvedRunId}`,
-    sessionId: sessionId || "current",
+    id: buildActiveStudySourceId({
+      apiBaseUrl: context.api?.getBaseUrl?.(),
+      sessionId: resolvedSessionId,
+      sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
+      runId: resolvedRunId,
+    }),
+    sessionId: resolvedSessionId,
     runId: resolvedRunId,
     ...(stageId ? { stageId } : {}),
     status: currentRun?.status === "running" ? "partial" : "completed",
@@ -4083,7 +4318,7 @@ function selectedModalTargetInfo(context: CommandContext): {
   const input = studyCommandInputRecord(context.input);
   const selection = context.selection?.get();
   const ref = selection?.ref;
-  const activeField = analysisContextStore.get().activeResultFieldRef;
+  const activeField = getStudyAnalysisContext(context).get().activeResultFieldRef;
 
   if (
     typeof input?.fieldId === "string" ||
@@ -4165,7 +4400,7 @@ function selectedResponseFieldTargetInfo(context: CommandContext): {
   const input = studyCommandInputRecord(context.input);
   const selection = context.selection?.get();
   const ref = selection?.ref;
-  const activeField = analysisContextStore.get().activeResultFieldRef;
+  const activeField = getStudyAnalysisContext(context).get().activeResultFieldRef;
 
   if (
     typeof input?.fieldId === "string" ||
@@ -4243,7 +4478,7 @@ function openDynamicsWorkbenchDisabledReason(context: CommandContext): string | 
     capabilities.eigen_modes === false &&
     capabilities.frequency_response === false &&
     capabilities.binary_fields === false &&
-    !analysisContextStore.get().activeSource
+    !getStudyAnalysisContext(context).get().activeSource
   ) {
     return "Active backend does not publish dynamics or analysis field capabilities.";
   }
@@ -4273,7 +4508,7 @@ function plotSelectedResponseFieldDisabledReason(context: CommandContext): strin
 }
 
 function animatePhaseDisabledReason(context: CommandContext): string | null {
-  const activeField = analysisContextStore.get().activeResultFieldRef;
+  const activeField = getStudyAnalysisContext(context).get().activeResultFieldRef;
   const activeOverlay = context.analysisFieldOverlay?.getSnapshot?.() ?? null;
   const input = studyCommandInputRecord(context.input);
   const ref = context.selection?.get()?.ref;
@@ -4290,7 +4525,7 @@ function animatePhaseDisabledReason(context: CommandContext): string | null {
 function compareSelectedPeakDisabledReason(context: CommandContext): string | null {
   const input = studyCommandInputRecord(context.input);
   const ref = context.selection?.get()?.ref;
-  const activeSource = analysisContextStore.get().activeSource;
+  const activeSource = getStudyAnalysisContext(context).get().activeSource;
   const hasPeakOrMode =
     activeSource !== null ||
     typeof input?.frequencyHz === "number" ||
@@ -4309,7 +4544,7 @@ function compareSelectedPeakDisabledReason(context: CommandContext): string | nu
 function exportSelectedMetadataDisabledReason(context: CommandContext): string | null {
   const input = studyCommandInputRecord(context.input);
   const ref = context.selection?.get()?.ref;
-  const activeSource = analysisContextStore.get().activeSource;
+  const activeSource = getStudyAnalysisContext(context).get().activeSource;
   if (!ref && !activeSource && !input) {
     return "Select a study stage, mode, peak, or active analysis source to export metadata.";
   }

@@ -1,9 +1,13 @@
 "use client";
 
-import { useCallback, useRef, useSyncExternalStore } from "react";
+import { useCallback, useContext, useRef, useSyncExternalStore } from "react";
+
+import { normalizeControlRoomApiBase } from "@/kernel/api/apiRuntimeTarget";
+import { KernelContext } from "@/kernel/KernelContext";
 
 import {
   analysisContextStore,
+  buildDerivedDatasetOwnerKey,
   createAnalysisPersistenceAdapter,
   DEFAULT_FOLDER_BATCH_CONCURRENCY,
   derivedDatasetRegistry,
@@ -35,6 +39,7 @@ import {
   createTrajectoryPostprocessingClient,
   generateTrajectoryPythonScript,
   inferTrajectoryFormat,
+  type ControlRoomApiTargetLike,
   type TrajectoryFileSummary,
   type TrajectoryFolderScanResponse,
   type TrajectoryInspectResponse,
@@ -356,13 +361,79 @@ function buildEffectiveSourceForSingle(
   return activeSource;
 }
 
+const objectIdentityIds = new WeakMap<object, number>();
+let nextObjectIdentityId = 1;
+
+function getObjectIdentityId(value: object | null | undefined): number {
+  if (!value) return 0;
+  const existing = objectIdentityIds.get(value);
+  if (existing !== undefined) return existing;
+  const assigned = nextObjectIdentityId++;
+  objectIdentityIds.set(value, assigned);
+  return assigned;
+}
+
+interface PostprocessWorkspaceOwnerToken {
+  readonly ownerGeneration: number;
+  readonly workspaceOwnerKey: string;
+  readonly runtimeApi: ControlRoomApiTargetLike | null;
+  readonly analysisContext: AnalysisContextStore;
+  readonly sourceGenerationKey: string;
+}
+
+function createLinkedAbortController(externalSignal?: AbortSignal): {
+  readonly controller: AbortController;
+  readonly cleanup: () => void;
+} {
+  const controller = new AbortController();
+  if (!externalSignal) {
+    return { controller, cleanup: () => {} };
+  }
+  const onExternalAbort = () => controller.abort(externalSignal.reason);
+  if (externalSignal.aborted) {
+    controller.abort(externalSignal.reason);
+    return { controller, cleanup: () => {} };
+  }
+  externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  return {
+    controller,
+    cleanup: () => {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    },
+  };
+}
+
+function sourceGenerationKeyOf(source: AnalysisSource | null): string {
+  if (!source) return "__none__";
+  if (source.kind === "folder-batch") {
+    return `${source.id}#${source.discoveryRevision}`;
+  }
+  return source.id;
+}
+
 export class PostprocessWorkspaceController {
   private state: PostprocessWorkspaceState;
   private readonly listeners = new Set<WorkspaceListener>();
   private readonly deps: PostprocessWorkspaceDeps;
+  private runtimeApi: ControlRoomApiTargetLike | null = null;
+  private runtimeApiSessionUnsubscribe: (() => void) | null = null;
+  private runtimeApiSessionScopeUnsubscribe: (() => void) | null = null;
+  private runtimeAnalysisContext: AnalysisContextStore | null = null;
+  private runtimeDerivedRegistry: DerivedDatasetRegistry | null = null;
+  private lastBoundOwnerKey = "default";
+  private ownerGeneration = 0;
+  private activeListAbortController: AbortController | null = null;
+  private activeInspectAbortController: AbortController | null = null;
+  private activeSingleAbortController: AbortController | null = null;
+  private activeFolderScanAbortController: AbortController | null = null;
   private activeBatchAbortController: AbortController | null = null;
-  private batchRevision = 0;
+  private activeRecipeAbortController: AbortController | null = null;
+  private listRevision = 0;
+  private inspectRevision = 0;
   private singleRunRevision = 0;
+  private folderScanRevision = 0;
+  private batchRevision = 0;
+  private recipeRevision = 0;
 
   constructor(
     deps: PostprocessWorkspaceDeps = {},
@@ -373,6 +444,10 @@ export class PostprocessWorkspaceController {
       ...DEFAULT_POSTPROCESS_WORKSPACE_STATE,
       ...initialPatch,
     };
+    this.lastBoundOwnerKey = this.computeWorkspaceOwnerKey(
+      this.runtimeApi,
+      this.getContextStore(),
+    );
   }
 
   get(): PostprocessWorkspaceState {
@@ -390,25 +465,238 @@ export class PostprocessWorkspaceController {
     };
   }
 
-  reset(): void {
-    this.cancelBatchRecipe();
+  getWorkspaceOwnerKey(): string {
+    return this.computeWorkspaceOwnerKey(this.runtimeApi, this.getContextStore());
+  }
+
+  getDerivedDatasetOwnerKey(): string | undefined {
+    const effectiveApi = this.runtimeApi ?? this.deps.clientOptions?.api ?? null;
+    return buildDerivedDatasetOwnerKey({
+      api: effectiveApi,
+      apiBaseUrl: this.deps.clientOptions?.baseUrl,
+      sessionId: this.deps.clientOptions?.sessionId,
+      sessionScopeKey: this.deps.clientOptions?.sessionScopeKey,
+    });
+  }
+
+  private computeWorkspaceOwnerKey(
+    api: ControlRoomApiTargetLike | null,
+    contextStore: AnalysisContextStore,
+  ): string {
+    const effectiveApi = api ?? this.deps.clientOptions?.api ?? null;
+    const rawBaseUrl = effectiveApi?.getBaseUrl?.() ?? this.deps.clientOptions?.baseUrl ?? null;
+    const normalizedBase = rawBaseUrl
+      ? (normalizeControlRoomApiBase(rawBaseUrl) ?? rawBaseUrl.trim())
+      : null;
+    const apiId = getObjectIdentityId(effectiveApi);
+    const rawSessionId =
+      this.deps.clientOptions?.sessionId ?? effectiveApi?.getActiveSessionId?.() ?? null;
+    const normalizedSession = rawSessionId?.trim() || null;
+    const rawSessionScopeKey =
+      this.deps.clientOptions?.sessionScopeKey ?? effectiveApi?.getSessionScopeKey?.() ?? null;
+    const normalizedScope = rawSessionScopeKey?.trim() || null;
+    const ctxId = contextStore === analysisContextStore ? 0 : getObjectIdentityId(contextStore);
+    if (
+      effectiveApi === null &&
+      !normalizedBase &&
+      !normalizedSession &&
+      !normalizedScope &&
+      ctxId === 0
+    ) {
+      return "default";
+    }
+    return `ws:api=${apiId}:base=${encodeURIComponent(normalizedBase ?? "local")}:session=${encodeURIComponent(normalizedSession ?? "none")}:scope=${encodeURIComponent(normalizedScope ?? "none")}:ctx=${ctxId}`;
+  }
+
+  private captureOwnerToken(): PostprocessWorkspaceOwnerToken {
+    const analysisContext = this.getContextStore();
+    return {
+      ownerGeneration: this.ownerGeneration,
+      workspaceOwnerKey: this.computeWorkspaceOwnerKey(this.runtimeApi, analysisContext),
+      runtimeApi: this.runtimeApi,
+      analysisContext,
+      sourceGenerationKey: sourceGenerationKeyOf(analysisContext.get().activeSource),
+    };
+  }
+
+  private isOwnerCurrent(token: PostprocessWorkspaceOwnerToken): boolean {
+    const currentContext = this.getContextStore();
+    return (
+      this.ownerGeneration === token.ownerGeneration &&
+      this.runtimeApi === token.runtimeApi &&
+      currentContext === token.analysisContext &&
+      this.computeWorkspaceOwnerKey(this.runtimeApi, currentContext) === token.workspaceOwnerKey
+    );
+  }
+
+  private abortAllInFlightOperations(reason: string): void {
+    this.ownerGeneration += 1;
+    this.listRevision += 1;
+    this.inspectRevision += 1;
+    this.singleRunRevision += 1;
+    this.folderScanRevision += 1;
+    this.batchRevision += 1;
+    this.recipeRevision += 1;
+
+    const controllers = [
+      this.activeListAbortController,
+      this.activeInspectAbortController,
+      this.activeSingleAbortController,
+      this.activeFolderScanAbortController,
+      this.activeBatchAbortController,
+      this.activeRecipeAbortController,
+    ];
+    this.activeListAbortController = null;
+    this.activeInspectAbortController = null;
+    this.activeSingleAbortController = null;
+    this.activeFolderScanAbortController = null;
+    this.activeBatchAbortController = null;
+    this.activeRecipeAbortController = null;
+
+    for (const ctrl of controllers) {
+      if (ctrl && !ctrl.signal.aborted) {
+        ctrl.abort(reason);
+      }
+    }
+  }
+
+  private resetWorkspaceOwnedState(): void {
     this.commit({
       ...DEFAULT_POSTPROCESS_WORKSPACE_STATE,
       spec: createDefaultTrajectorySpec(),
     });
   }
 
+  private detachRuntimeApiSessionSubscription(): void {
+    this.runtimeApiSessionUnsubscribe?.();
+    this.runtimeApiSessionUnsubscribe = null;
+    this.runtimeApiSessionScopeUnsubscribe?.();
+    this.runtimeApiSessionScopeUnsubscribe = null;
+  }
+
+  private attachRuntimeApiSessionSubscription(api: ControlRoomApiTargetLike | null): void {
+    this.detachRuntimeApiSessionSubscription();
+    if (!api) return;
+    const handleOwnerScopeTransition = (reason: string) => {
+      if (this.runtimeApi !== api) return;
+      const nextOwnerKey = this.computeWorkspaceOwnerKey(api, this.getContextStore());
+      if (nextOwnerKey === this.lastBoundOwnerKey) return;
+      this.lastBoundOwnerKey = nextOwnerKey;
+      this.abortAllInFlightOperations(reason);
+      this.resetWorkspaceOwnedState();
+      this.syncFromAnalysisContext();
+    };
+    if (api.subscribeActiveSessionId) {
+      this.runtimeApiSessionUnsubscribe = api.subscribeActiveSessionId(() => {
+        handleOwnerScopeTransition("Postprocess active session switched");
+      });
+    }
+    if (api.subscribeSessionScope) {
+      this.runtimeApiSessionScopeUnsubscribe = api.subscribeSessionScope(() => {
+        handleOwnerScopeTransition("Postprocess session scope changed");
+      });
+    }
+  }
+
+  reset(): void {
+    this.abortAllInFlightOperations("Postprocess workspace reset");
+    this.resetWorkspaceOwnedState();
+  }
+
+  setRuntimeApi(api: ControlRoomApiTargetLike | null): void {
+    const nextOwnerKey = this.computeWorkspaceOwnerKey(api, this.getContextStore());
+    if (this.runtimeApi === api && this.lastBoundOwnerKey === nextOwnerKey) {
+      if (
+        api !== null &&
+        this.runtimeApiSessionUnsubscribe === null &&
+        this.runtimeApiSessionScopeUnsubscribe === null
+      ) {
+        this.attachRuntimeApiSessionSubscription(api);
+      }
+      return;
+    }
+    const ownerChanged = this.lastBoundOwnerKey !== nextOwnerKey;
+    const apiChanged = this.runtimeApi !== api;
+    this.runtimeApi = api;
+    this.lastBoundOwnerKey = nextOwnerKey;
+    if (
+      apiChanged ||
+      (this.runtimeApiSessionUnsubscribe === null &&
+        this.runtimeApiSessionScopeUnsubscribe === null)
+    ) {
+      this.attachRuntimeApiSessionSubscription(api);
+    }
+    if (ownerChanged) {
+      this.abortAllInFlightOperations("Postprocess workspace switched");
+      this.resetWorkspaceOwnedState();
+      if (api !== null) {
+        this.syncFromAnalysisContext();
+      }
+    }
+  }
+
+  clearRuntimeApiIf(api: ControlRoomApiTargetLike): void {
+    if (this.runtimeApi === api) {
+      this.detachRuntimeApiSessionSubscription();
+      this.abortAllInFlightOperations("Postprocess workspace unbound");
+      this.runtimeApi = null;
+      this.lastBoundOwnerKey = this.computeWorkspaceOwnerKey(null, this.getContextStore());
+      this.resetWorkspaceOwnedState();
+    }
+  }
+
+  setDerivedRegistry(registry: DerivedDatasetRegistry | null): void {
+    if (this.deps.derivedRegistry) return;
+    this.runtimeDerivedRegistry = registry;
+  }
+
+  setAnalysisContext(store: AnalysisContextStore | null): void {
+    if (this.deps.analysisContext) {
+      return;
+    }
+    const nextContext = store ?? analysisContextStore;
+    const nextOwnerKey = this.computeWorkspaceOwnerKey(this.runtimeApi, nextContext);
+    if (
+      (this.runtimeAnalysisContext ?? analysisContextStore) === nextContext &&
+      this.lastBoundOwnerKey === nextOwnerKey
+    ) {
+      return;
+    }
+    const ownerChanged = this.lastBoundOwnerKey !== nextOwnerKey;
+    this.runtimeAnalysisContext = store;
+    this.lastBoundOwnerKey = nextOwnerKey;
+    if (ownerChanged) {
+      this.abortAllInFlightOperations("Postprocess analysis context switched");
+      this.resetWorkspaceOwnedState();
+      this.syncFromAnalysisContext();
+    }
+  }
+
   private getContextStore(): AnalysisContextStore {
-    return this.deps.analysisContext ?? analysisContextStore;
+    return this.deps.analysisContext ?? this.runtimeAnalysisContext ?? analysisContextStore;
   }
 
   private getDerivedRegistry(): DerivedDatasetRegistry {
-    return this.deps.derivedRegistry ?? derivedDatasetRegistry;
+    return this.deps.derivedRegistry ?? this.runtimeDerivedRegistry ?? derivedDatasetRegistry;
   }
 
   private getClient(): TrajectoryPostprocessingClient {
     if (this.deps.client) return this.deps.client;
+    const activeSource = this.getContextStore().get().activeSource;
+    const activeStudySessionId =
+      activeSource?.kind === "active-study" &&
+      activeSource.sessionId.trim().length > 0 &&
+      activeSource.sessionId.trim() !== "current"
+        ? activeSource.sessionId.trim()
+        : undefined;
+    const sessionScopeKey =
+      this.deps.clientOptions?.sessionScopeKey?.trim() ||
+      this.runtimeApi?.getSessionScopeKey?.()?.trim() ||
+      null;
     return createTrajectoryPostprocessingClient({
+      ...(this.runtimeApi ? { api: this.runtimeApi } : {}),
+      ...(activeStudySessionId ? { sessionId: activeStudySessionId } : {}),
+      ...(sessionScopeKey ? { sessionScopeKey } : {}),
       sessionless: !this.isLiveSession(),
       fallbackToLocal: false,
       ...this.deps.clientOptions,
@@ -416,18 +704,22 @@ export class PostprocessWorkspaceController {
   }
 
   private isLiveSession(): boolean {
-    return this.deps.hasLiveSession ? this.deps.hasLiveSession() : false;
+    if (this.deps.hasLiveSession) {
+      return this.deps.hasLiveSession();
+    }
+    return this.getContextStore().get().activeSource?.kind === "active-study";
   }
 
   private getPersistenceAdapter(
     source: AnalysisSource | null,
+    explicitClient?: TrajectoryPostprocessingClient,
   ): AnalysisPersistenceAdapter {
     if (this.deps.persistenceFactory) {
       return this.deps.persistenceFactory(source);
     }
     const scope = resolvePersistenceScopeForSource(source, this.isLiveSession());
     return createAnalysisPersistenceAdapter(scope, {
-      client: this.getClient(),
+      client: explicitClient ?? this.getClient(),
       ...this.deps.persistenceDeps,
     });
   }
@@ -525,31 +817,82 @@ export class PostprocessWorkspaceController {
   }
 
   async refreshTrajectoryList(signal?: AbortSignal): Promise<readonly TrajectoryFileSummary[]> {
+    this.activeListAbortController?.abort("Superseded by newer trajectory list refresh");
+    const { controller, cleanup } = createLinkedAbortController(signal);
+    this.activeListAbortController = controller;
+    const listRev = ++this.listRevision;
+    const ownerToken = this.captureOwnerToken();
+    const pinnedClient = this.getClient();
+
     this.commit({ ...this.state, listLoading: true, listError: null });
     try {
-      const response = await this.getClient().listTrajectories({ signal });
+      const response = await pinnedClient.listTrajectories({ signal: controller.signal });
+      if (
+        !this.isOwnerCurrent(ownerToken) ||
+        this.listRevision !== listRev ||
+        controller.signal.aborted
+      ) {
+        return [];
+      }
+
       const trajectories = response.trajectories ?? [];
-      const selected =
-        this.state.selectedTrajectoryPath ?? trajectories[0]?.path ?? null;
+      const currentSelected = this.state.selectedTrajectoryPath;
+      const selectedStillInList =
+        currentSelected !== null &&
+        trajectories.some((item) => item.path === currentSelected);
+      const selected = selectedStillInList
+        ? currentSelected
+        : (trajectories[0]?.path ?? null);
+
+      const currentSpecPath = this.state.spec.path.trim();
+      const activeSource = this.getContextStore().get().activeSource;
+      const specMatchesActiveStandalone =
+        activeSource?.kind === "standalone-file" &&
+        activeSource.path === currentSpecPath;
+      const specPathStillValid =
+        currentSpecPath.length > 0 &&
+        (trajectories.some((item) => item.path === currentSpecPath) ||
+          specMatchesActiveStandalone);
+      const nextSpec = specPathStillValid
+        ? this.state.spec
+        : { ...this.state.spec, path: selected ?? "" };
+      const selectionReplaced = selected !== currentSelected;
+
       this.commit({
         ...this.state,
         availableTrajectories: trajectories,
         listLoading: false,
         listError: null,
         selectedTrajectoryPath: selected,
-        spec:
-          selected && !this.state.spec.path
-            ? { ...this.state.spec, path: selected }
-            : this.state.spec,
+        ...(selectionReplaced
+          ? {
+              inspectMeta: null,
+              inspectError: null,
+              inspectElapsedMs: null,
+            }
+          : {}),
+        spec: nextSpec,
       });
       return trajectories;
     } catch (error) {
+      if (
+        !this.isOwnerCurrent(ownerToken) ||
+        this.listRevision !== listRev ||
+        controller.signal.aborted
+      ) {
+        return [];
+      }
       this.commit({
         ...this.state,
         listLoading: false,
         listError: errorMessage(error),
       });
       return [];
+    } finally {
+      cleanup();
+      if (this.activeListAbortController === controller) {
+        this.activeListAbortController = null;
+      }
     }
   }
 
@@ -560,6 +903,14 @@ export class PostprocessWorkspaceController {
   ): Promise<TrajectoryInspectResponse | null> {
     const trimmed = path.trim();
     if (!trimmed) return null;
+
+    this.activeInspectAbortController?.abort("Superseded by newer trajectory inspect");
+    const { controller, cleanup } = createLinkedAbortController(signal);
+    this.activeInspectAbortController = controller;
+    const inspectRev = ++this.inspectRevision;
+    const ownerToken = this.captureOwnerToken();
+    const pinnedClient = this.getClient();
+
     const t0 = this.nowMs();
     this.commit({
       ...this.state,
@@ -573,13 +924,20 @@ export class PostprocessWorkspaceController {
       },
     });
     try {
-      const meta = await this.getClient().inspectTrajectory(
+      const meta = await pinnedClient.inspectTrajectory(
         {
           path: trimmed,
           ...(arrayName ? { array_name: arrayName } : {}),
         },
-        { signal },
+        { signal: controller.signal },
       );
+      if (
+        !this.isOwnerCurrent(ownerToken) ||
+        this.inspectRevision !== inspectRev ||
+        controller.signal.aborted
+      ) {
+        return null;
+      }
       const elapsedMs = Math.max(0.1, this.nowMs() - t0);
       const times = meta.time_s_preview ?? [];
       const firstT = times.length > 0 ? times[0]! : null;
@@ -614,12 +972,24 @@ export class PostprocessWorkspaceController {
       });
       return meta;
     } catch (error) {
+      if (
+        !this.isOwnerCurrent(ownerToken) ||
+        this.inspectRevision !== inspectRev ||
+        controller.signal.aborted
+      ) {
+        return null;
+      }
       this.commit({
         ...this.state,
         inspectLoading: false,
         inspectError: errorMessage(error),
       });
       return null;
+    } finally {
+      cleanup();
+      if (this.activeInspectAbortController === controller) {
+        this.activeInspectAbortController = null;
+      }
     }
   }
 
@@ -682,6 +1052,13 @@ export class PostprocessWorkspaceController {
     const store = this.getContextStore();
     const activeSourceAtDispatch = store.get().activeSource;
     const pinnedSource = buildEffectiveSourceForSingle(activeSourceAtDispatch, effectivePath);
+    const ownerToken = this.captureOwnerToken();
+    const pinnedClient = this.getClient();
+    const pinnedAdapter = this.getPersistenceAdapter(pinnedSource, pinnedClient);
+
+    this.activeSingleAbortController?.abort("Superseded by newer single trajectory pipeline run");
+    const { controller, cleanup } = createLinkedAbortController(options?.signal);
+    this.activeSingleAbortController = controller;
     const runRevision = ++this.singleRunRevision;
 
     this.commit({
@@ -692,9 +1069,15 @@ export class PostprocessWorkspaceController {
     });
 
     try {
-      const result = await this.getClient().runTrajectoryPipeline(finalSpec, {
-        signal: options?.signal,
+      const result = await pinnedClient.runTrajectoryPipeline(finalSpec, {
+        signal: controller.signal,
       });
+
+      // Drop late responses from a previous workspace/session owner BEFORE any
+      // DerivedDatasetRegistry registration, AnalysisContextStore mutation, or recipe persistence.
+      if (!this.isOwnerCurrent(ownerToken) || controller.signal.aborted) {
+        return null;
+      }
 
       const currentActiveSource = store.get().activeSource;
       const sourceStillCurrent =
@@ -722,7 +1105,18 @@ export class PostprocessWorkspaceController {
                 ? "STFT"
                 : "Core Q(t)";
 
+      const derivedOwnerKey =
+        this.getDerivedDatasetOwnerKey() ??
+        (ownerToken.workspaceOwnerKey !== "default" ? ownerToken.workspaceOwnerKey : undefined);
+      const hasExplicitOwner = Boolean(derivedOwnerKey);
       const derivedDataset = this.getDerivedRegistry().register({
+        ...(hasExplicitOwner
+          ? {
+              id: `derived:${derivedOwnerKey}:${result.cache_key}`,
+              payloadLeaseId: `lease:${derivedOwnerKey}:${result.cache_key}`,
+            }
+          : {}),
+        ...(derivedOwnerKey ? { ownerKey: derivedOwnerKey } : {}),
         cacheKey: result.cache_key,
         label: isSynthetic ? `${baseName} · ${opTag} (Synthetic preview)` : `${baseName} · ${opTag}`,
         parentSourceId: pinnedSource.id,
@@ -772,21 +1166,37 @@ export class PostprocessWorkspaceController {
         }
       }
 
-      if (!isSynthetic && (options?.persistRecipe ?? finalSpec.persist_to_results)) {
-        await this.saveRecipeInternal(pinnedSource, {
-          recordId: `recipe:single:${result.cache_key}`,
-          label: derivedDataset.label,
-          schemaVersion: "analysis.postprocess.single.v1",
-          payload: {
-            kind: "single-trajectory",
-            spec: finalSpec,
-            derivedDatasetId: derivedDataset.id,
-            datasetKind,
+      if (
+        !isSynthetic &&
+        (options?.persistRecipe ?? finalSpec.persist_to_results) &&
+        this.isOwnerCurrent(ownerToken)
+      ) {
+        await this.saveRecipeInternal(
+          pinnedSource,
+          {
+            recordId: `recipe:single:${result.cache_key}`,
+            label: derivedDataset.label,
+            schemaVersion: "analysis.postprocess.single.v1",
+            payload: {
+              kind: "single-trajectory",
+              spec: finalSpec,
+              derivedDatasetId: derivedDataset.id,
+              datasetKind,
+            },
           },
-        });
+          {
+            ownerToken,
+            adapter: pinnedAdapter,
+            commitToState: isLatestRun && sourceStillCurrent,
+          },
+        );
       }
 
-      if (isLatestRun && sourceStillCurrent) {
+      if (!this.isOwnerCurrent(ownerToken) || controller.signal.aborted) {
+        return null;
+      }
+
+      if (this.singleRunRevision === runRevision && sourceStillCurrent) {
         this.commit({
           ...this.state,
           runningSingle: false,
@@ -795,7 +1205,7 @@ export class PostprocessWorkspaceController {
           lastSingleDerivedDatasetId: derivedDataset.id,
           selectedPeakIndex: initialPeakIndex,
         });
-      } else if (isLatestRun) {
+      } else if (this.singleRunRevision === runRevision) {
         this.commit({
           ...this.state,
           runningSingle: false,
@@ -804,7 +1214,11 @@ export class PostprocessWorkspaceController {
 
       return { result, derivedDataset };
     } catch (error) {
-      if (this.singleRunRevision === runRevision) {
+      if (
+        this.isOwnerCurrent(ownerToken) &&
+        this.singleRunRevision === runRevision &&
+        !controller.signal.aborted
+      ) {
         this.commit({
           ...this.state,
           runningSingle: false,
@@ -812,6 +1226,11 @@ export class PostprocessWorkspaceController {
         });
       }
       return null;
+    } finally {
+      cleanup();
+      if (this.activeSingleAbortController === controller) {
+        this.activeSingleAbortController = null;
+      }
     }
   }
 
@@ -835,6 +1254,8 @@ export class PostprocessWorkspaceController {
     const effectivePath = this.state.spec.path || this.state.selectedTrajectoryPath || "";
     const store = this.getContextStore();
     const pinnedSource = buildEffectiveSourceForSingle(store.get().activeSource, effectivePath);
+    const ownerToken = this.captureOwnerToken();
+    const pinnedClient = this.getClient();
     const runRevision = this.singleRunRevision;
 
     let modeSlice = last.mode_slice_2d;
@@ -857,23 +1278,31 @@ export class PostprocessWorkspaceController {
         focus_frequency_hz: peak.frequency_hz,
       };
       try {
-        const peakResult = await this.getClient().runTrajectoryPipeline(peakSpec, {
+        const peakResult = await pinnedClient.runTrajectoryPipeline(peakSpec, {
           signal: options?.signal,
         });
+        if (!this.isOwnerCurrent(ownerToken) || this.singleRunRevision !== runRevision) {
+          return null;
+        }
         if (peakResult.synthetic_fallback === true) {
           return null;
         }
         if (peakResult.mode_slice_2d) {
           modeSlice = peakResult.mode_slice_2d;
           activeCacheKey = peakResult.cache_key;
-          leaseId = `lease:${peakResult.cache_key}:mode`;
+          leaseId =
+            ownerToken.workspaceOwnerKey !== "default"
+              ? `lease:${ownerToken.workspaceOwnerKey}:${peakResult.cache_key}:mode`
+              : `lease:${peakResult.cache_key}:mode`;
           this.getDerivedRegistry().putPayload(leaseId, modeSlice);
         }
       } catch (error) {
-        this.commit({
-          ...this.state,
-          runSingleError: errorMessage(error),
-        });
+        if (this.isOwnerCurrent(ownerToken) && this.singleRunRevision === runRevision) {
+          this.commit({
+            ...this.state,
+            runSingleError: errorMessage(error),
+          });
+        }
       }
     }
 
@@ -883,6 +1312,7 @@ export class PostprocessWorkspaceController {
 
     const currentActiveSource = store.get().activeSource;
     if (
+      !this.isOwnerCurrent(ownerToken) ||
       this.singleRunRevision !== runRevision ||
       (currentActiveSource && currentActiveSource.id !== pinnedSource.id)
     ) {
@@ -952,6 +1382,13 @@ export class PostprocessWorkspaceController {
       });
       return null;
     }
+    this.activeFolderScanAbortController?.abort("Superseded by newer folder scan");
+    const { controller, cleanup } = createLinkedAbortController(options?.signal);
+    this.activeFolderScanAbortController = controller;
+    const scanRev = ++this.folderScanRevision;
+    const ownerToken = this.captureOwnerToken();
+    const pinnedClient = this.getClient();
+
     const recursive = options?.recursive ?? this.state.folderScanRecursive;
     this.commit({
       ...this.state,
@@ -962,14 +1399,22 @@ export class PostprocessWorkspaceController {
     });
 
     try {
-      const scan = await this.getClient().scanTrajectoryFolder(
+      const scan = await pinnedClient.scanTrajectoryFolder(
         {
           folder_path: targetPath,
           recursive,
           ...(options?.glob ? { glob: options.glob } : {}),
         },
-        { signal: options?.signal },
+        { signal: controller.signal },
       );
+
+      if (
+        !this.isOwnerCurrent(ownerToken) ||
+        this.folderScanRevision !== scanRev ||
+        controller.signal.aborted
+      ) {
+        return null;
+      }
 
       const memberPaths = scan.members.map((m) => m.path);
       const paramName = scan.detected_sweep?.name ?? "index";
@@ -1016,17 +1461,30 @@ export class PostprocessWorkspaceController {
       });
 
       if (firstPath) {
-        await this.inspectTrajectoryPath(firstPath, undefined, options?.signal);
+        await this.inspectTrajectoryPath(firstPath, undefined, controller.signal);
       }
-      void this.loadSavedRecipes(batchSource, options?.signal);
+      if (this.isOwnerCurrent(ownerToken) && !controller.signal.aborted) {
+        void this.loadSavedRecipes(batchSource, controller.signal);
+      }
       return batchSource;
     } catch (error) {
-      this.commit({
-        ...this.state,
-        folderScanning: false,
-        folderScanError: errorMessage(error),
-      });
+      if (
+        this.isOwnerCurrent(ownerToken) &&
+        this.folderScanRevision === scanRev &&
+        !controller.signal.aborted
+      ) {
+        this.commit({
+          ...this.state,
+          folderScanning: false,
+          folderScanError: errorMessage(error),
+        });
+      }
       return null;
+    } finally {
+      cleanup();
+      if (this.activeFolderScanAbortController === controller) {
+        this.activeFolderScanAbortController = null;
+      }
     }
   }
 
@@ -1164,6 +1622,8 @@ export class PostprocessWorkspaceController {
 
     this.cancelBatchRecipe();
     const revision = ++this.batchRevision;
+    const ownerToken = this.captureOwnerToken();
+    const pinnedClient = this.getClient();
     const abortController = new AbortController();
     this.activeBatchAbortController = abortController;
 
@@ -1205,18 +1665,24 @@ export class PostprocessWorkspaceController {
     });
 
     try {
-      const persistence = this.getPersistenceAdapter(effectiveSource);
+      const persistence = this.getPersistenceAdapter(effectiveSource, pinnedClient);
+      const batchDerivedOwnerKey =
+        this.getDerivedDatasetOwnerKey() ??
+        (ownerToken.workspaceOwnerKey !== "default" ? ownerToken.workspaceOwnerKey : undefined);
       const outcome = await runFolderBatchRecipe(effectiveSource, batchSpec, {
         aggregationMode,
         concurrency,
         signal: abortController.signal,
-        client: this.getClient(),
+        client: pinnedClient,
         registry: this.getDerivedRegistry(),
+        ...(batchDerivedOwnerKey ? { ownerKey: batchDerivedOwnerKey } : {}),
         persistence,
         sweepParamName: effectiveSource.sweepParameter?.name,
         sweepParamUnit: effectiveSource.sweepParameter?.unit,
+        shouldCommitResult: () =>
+          this.isOwnerCurrent(ownerToken) && this.batchRevision === revision,
         onProgress: (progress) => {
-          if (this.batchRevision !== revision) return;
+          if (!this.isOwnerCurrent(ownerToken) || this.batchRevision !== revision) return;
           this.commit({
             ...this.state,
             batchProgress: progress,
@@ -1224,8 +1690,12 @@ export class PostprocessWorkspaceController {
         },
       });
 
-      if (this.batchRevision !== revision) {
-        return outcome;
+      if (
+        outcome.committed === false ||
+        !this.isOwnerCurrent(ownerToken) ||
+        this.batchRevision !== revision
+      ) {
+        return null;
       }
 
       const store = this.getContextStore();
@@ -1259,13 +1729,13 @@ export class PostprocessWorkspaceController {
         },
       });
 
-      if (batchSpec.persist_to_results) {
+      if (!outcome.cancelled && batchSpec.persist_to_results) {
         void this.loadSavedRecipes(effectiveSource);
       }
 
       return outcome;
     } catch (error) {
-      if (this.batchRevision === revision) {
+      if (this.isOwnerCurrent(ownerToken) && this.batchRevision === revision) {
         this.commit({
           ...this.state,
           batchRunning: false,
@@ -1341,6 +1811,8 @@ export class PostprocessWorkspaceController {
     }
     return openAnalyzeForSource(input, {
       analysisContext: store,
+      derivedRegistry: this.getDerivedRegistry(),
+      ...(this.runtimeApi ? { api: this.runtimeApi } : {}),
       ...this.deps.openAnalyzeDeps,
       ...options?.openAnalyzeDeps,
     });
@@ -1354,9 +1826,18 @@ export class PostprocessWorkspaceController {
       readonly schemaVersion: string;
       readonly payload: Readonly<Record<string, unknown>>;
     },
+    options?: {
+      readonly ownerToken?: PostprocessWorkspaceOwnerToken;
+      readonly adapter?: AnalysisPersistenceAdapter;
+      readonly commitToState?: boolean;
+    },
   ): Promise<SavedAnalysisRecord | null> {
+    const ownerToken = options?.ownerToken ?? this.captureOwnerToken();
+    if (!this.isOwnerCurrent(ownerToken)) {
+      return null;
+    }
     try {
-      const adapter = this.getPersistenceAdapter(source);
+      const adapter = options?.adapter ?? this.getPersistenceAdapter(source);
       const saved = await adapter.saveRecord(source, {
         recordId: input.recordId,
         kind: "postprocess-recipe",
@@ -1367,13 +1848,18 @@ export class PostprocessWorkspaceController {
         payload: input.payload,
         updatedAtIso: new Date().toISOString(),
       });
-      const existing = this.state.savedRecipes.filter(
-        (r) => r.recordId !== saved.recordId,
-      );
-      this.commit({
-        ...this.state,
-        savedRecipes: [saved, ...existing],
-      });
+      if (!this.isOwnerCurrent(ownerToken)) {
+        return null;
+      }
+      if (options?.commitToState !== false) {
+        const existing = this.state.savedRecipes.filter(
+          (r) => r.recordId !== saved.recordId,
+        );
+        this.commit({
+          ...this.state,
+          savedRecipes: [saved, ...existing],
+        });
+      }
       return saved;
     } catch {
       return null;
@@ -1397,6 +1883,8 @@ export class PostprocessWorkspaceController {
       return null;
     }
 
+    const ownerToken = this.captureOwnerToken();
+    const pinnedAdapter = this.getPersistenceAdapter(source, this.getClient());
     const mode =
       options?.mode ??
       (source.kind === "folder-batch" ? "folder-batch" : "single-trajectory");
@@ -1409,7 +1897,6 @@ export class PostprocessWorkspaceController {
     this.commit({ ...this.state, savingRecipe: true, recipeStatusMessage: null });
 
     try {
-      const adapter = this.getPersistenceAdapter(source);
       const record: SavedAnalysisRecord = {
         recordId: `recipe:${mode}:${Date.now()}`,
         kind: "postprocess-recipe",
@@ -1433,7 +1920,10 @@ export class PostprocessWorkspaceController {
         },
         updatedAtIso: new Date().toISOString(),
       };
-      const saved = await adapter.saveRecord(source, record);
+      const saved = await pinnedAdapter.saveRecord(source, record);
+      if (!this.isOwnerCurrent(ownerToken)) {
+        return null;
+      }
       const nextList = [
         saved,
         ...this.state.savedRecipes.filter((item) => item.recordId !== saved.recordId),
@@ -1442,15 +1932,17 @@ export class PostprocessWorkspaceController {
         ...this.state,
         savingRecipe: false,
         savedRecipes: nextList,
-        recipeStatusMessage: `Saved recipe "${saved.label}" (${adapter.scope}).`,
+        recipeStatusMessage: `Saved recipe "${saved.label}" (${pinnedAdapter.scope}).`,
       });
       return saved;
     } catch (error) {
-      this.commit({
-        ...this.state,
-        savingRecipe: false,
-        recipeStatusMessage: `Failed to save recipe: ${errorMessage(error)}`,
-      });
+      if (this.isOwnerCurrent(ownerToken)) {
+        this.commit({
+          ...this.state,
+          savingRecipe: false,
+          recipeStatusMessage: `Failed to save recipe: ${errorMessage(error)}`,
+        });
+      }
       return null;
     }
   }
@@ -1464,29 +1956,58 @@ export class PostprocessWorkspaceController {
       this.commit({ ...this.state, savedRecipes: [] });
       return [];
     }
+
+    this.activeRecipeAbortController?.abort("Superseded by newer saved recipe load");
+    const { controller, cleanup } = createLinkedAbortController(signal);
+    this.activeRecipeAbortController = controller;
+    const recipeRev = ++this.recipeRevision;
+    const ownerToken = this.captureOwnerToken();
+    const pinnedAdapter = this.getPersistenceAdapter(source, this.getClient());
+
     try {
-      const adapter = this.getPersistenceAdapter(source);
-      const all = await adapter.listRecords(source, signal);
+      const all = await pinnedAdapter.listRecords(source, controller.signal);
+      if (
+        !this.isOwnerCurrent(ownerToken) ||
+        this.recipeRevision !== recipeRev ||
+        controller.signal.aborted
+      ) {
+        return [];
+      }
       const recipes = all.filter((r) => r.kind === "postprocess-recipe");
       this.commit({ ...this.state, savedRecipes: recipes });
       return recipes;
     } catch {
+      if (
+        !this.isOwnerCurrent(ownerToken) ||
+        this.recipeRevision !== recipeRev ||
+        controller.signal.aborted
+      ) {
+        return [];
+      }
       return this.state.savedRecipes;
+    } finally {
+      cleanup();
+      if (this.activeRecipeAbortController === controller) {
+        this.activeRecipeAbortController = null;
+      }
     }
   }
 
   async deleteSavedRecipe(recordId: string): Promise<void> {
     const source = this.getContextStore().get().activeSource;
     if (!source) return;
+    const ownerToken = this.captureOwnerToken();
+    const pinnedAdapter = this.getPersistenceAdapter(source, this.getClient());
     try {
-      const adapter = this.getPersistenceAdapter(source);
-      await adapter.deleteRecord(source, recordId);
+      await pinnedAdapter.deleteRecord(source, recordId);
+      if (!this.isOwnerCurrent(ownerToken)) return;
       this.commit({
         ...this.state,
         savedRecipes: this.state.savedRecipes.filter((r) => r.recordId !== recordId),
         recipeStatusMessage: "Removed saved recipe.",
       });
     } catch (error) {
+      if (!this.isOwnerCurrent(ownerToken)) return;
       this.commit({
         ...this.state,
         recipeStatusMessage: `Delete failed: ${errorMessage(error)}`,
@@ -1532,6 +2053,51 @@ export function createPostprocessWorkspaceController(
 }
 
 export const postprocessWorkspaceController = new PostprocessWorkspaceController();
+
+const controllersByAnalysisContext = new WeakMap<
+  AnalysisContextStore,
+  PostprocessWorkspaceController
+>();
+
+/**
+ * Returns the dedicated `PostprocessWorkspaceController` scoped to a kernel's
+ * `AnalysisContextStore` (falling back to the default singleton only outside a kernel
+ * or when bound to the module-default `analysisContextStore`).
+ */
+export function getPostprocessWorkspaceControllerForContext(
+  contextStore?: AnalysisContextStore | null,
+  derivedRegistry?: DerivedDatasetRegistry | null,
+): PostprocessWorkspaceController {
+  if (!contextStore || contextStore === analysisContextStore) {
+    return postprocessWorkspaceController;
+  }
+  const existing = controllersByAnalysisContext.get(contextStore);
+  if (existing) {
+    if (derivedRegistry) {
+      existing.setDerivedRegistry(derivedRegistry);
+    }
+    return existing;
+  }
+  const created = new PostprocessWorkspaceController({
+    analysisContext: contextStore,
+    ...(derivedRegistry ? { derivedRegistry } : {}),
+  });
+  controllersByAnalysisContext.set(contextStore, created);
+  return created;
+}
+
+export function usePostprocessWorkspaceController(
+  explicitController?: PostprocessWorkspaceController,
+): PostprocessWorkspaceController {
+  const kernel = useContext(KernelContext);
+  return (
+    explicitController ??
+    getPostprocessWorkspaceControllerForContext(
+      kernel?.analysisContext,
+      kernel?.derivedDatasets,
+    )
+  );
+}
 
 export function usePostprocessWorkspaceSelector<T>(
   selector: (state: PostprocessWorkspaceState) => T,

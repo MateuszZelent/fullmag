@@ -8,6 +8,7 @@
  */
 
 import {
+  buildDerivedDatasetOwnerKey,
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
   type ActiveResultFieldRef,
   type AnalysisContextStore,
@@ -15,6 +16,7 @@ import {
   type DerivedDataset,
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
+import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { minMaxFinite } from "@/shared/charts/ScientificEChart";
 import {
   buildDispersionGrid2D,
@@ -462,6 +464,9 @@ export interface ResolveDispersionBundleInput {
   readonly angleDeg: number;
   readonly surfaceGridSize?: number;
   readonly ifcGridSize?: number;
+  readonly api?: ControlRoomApiTargetLike | null;
+  readonly sessionScopeKey?: string | null;
+  readonly ownerKey?: string | null;
 }
 
 function isSyntheticPayload(payload: unknown): boolean {
@@ -479,11 +484,18 @@ export function resolveDispersionBundle(
 ): ResolvedDispersionBundle {
   const physicsRegime = toPhysicsDispersionRegime(input.uiRegime, input.material.theta_H_deg);
   const activeSourceId = input.activeSource?.id;
-  // Strictly enforce source ownership whenever an activeSource is selected, and never admit synthetic fallback previews as SIMULATED.
+  const effectiveOwnerKey =
+    input.ownerKey?.trim() ||
+    buildDerivedDatasetOwnerKey({
+      api: input.api,
+      sessionScopeKey: input.sessionScopeKey,
+    });
+  // Strictly enforce source & session-scope ownership whenever activeSource or api/ownerKey is present,
+  // and never admit synthetic fallback previews as SIMULATED.
   const rawModuleDatasets =
     activeSourceId !== undefined
-      ? input.registry.listForModule("analysis.dispersion", activeSourceId)
-      : input.registry.listForModule("analysis.dispersion");
+      ? input.registry.listForModule("analysis.dispersion", activeSourceId, effectiveOwnerKey)
+      : input.registry.listForModule("analysis.dispersion", undefined, effectiveOwnerKey);
   const allDispersionDerived = rawModuleDatasets.filter((d) => {
     if (d.isSynthetic === true) return false;
     const payload = input.registry.getPayload(d.payloadLeaseId);
@@ -492,7 +504,7 @@ export function resolveDispersionBundle(
 
   let activeDerivedDataset: DerivedDataset | null = null;
   if (input.activeDerivedDatasetId) {
-    const direct = input.registry.get(input.activeDerivedDatasetId);
+    const direct = input.registry.get(input.activeDerivedDatasetId, effectiveOwnerKey);
     const matchesSource =
       activeSourceId === undefined || direct?.parentSourceId === activeSourceId;
     if (

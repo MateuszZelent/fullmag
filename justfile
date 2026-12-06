@@ -305,6 +305,10 @@ docker-dev-ledger-promote bootstrap_attempt bootstrap_sha256 source_root image_i
 docker-dev-ledger-finish promotion_attempt promotion_sha256 source_root image_id apply="false" completed_finish="" completed_finish_sha256="" failed_development="" failed_development_sha256="":
     @{{storage_python}} "{{repo_root}}/scripts/docker_group_ledger_finish_host.py" --repo-root "{{repo_root}}" --source-root {{quote(source_root)}} --promotion-attempt {{quote(promotion_attempt)}} --promotion-sha256 {{quote(promotion_sha256)}} --image-id {{quote(image_id)}} --completed-finish {{quote(completed_finish)}} --completed-finish-sha256 {{quote(completed_finish_sha256)}} --failed-development {{quote(failed_development)}} --failed-development-sha256 {{quote(failed_development_sha256)}}{{if apply == "true" { " --apply" } else if apply == "false" { "" } else { error("apply must be true or false") } }}
 
+# Preview or TERM-drain one Ready API SIGABRT; apply requires the exact reviewed plan.
+docker-dev-stop-api-exit attempt config_sha256 source_root backend_container_id frontend_container_id image_id process_receipt_sha256 port="3197" apply="false" plan_sha256="":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_volume_api_exit_stop.py" --repo-root "{{repo_root}}" --source-root {{quote(source_root)}} --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --port {{quote(port)}} --backend-container-id {{quote(backend_container_id)}} --frontend-container-id {{quote(frontend_container_id)}} --image-id {{quote(image_id)}} --process-receipt-sha256 {{quote(process_receipt_sha256)}}{{if apply == "true" { if plan_sha256 == "" { error("apply requires the reviewed plan SHA-256") } else { " --apply --plan-sha256 " + quote(plan_sha256) } } else if apply == "false" { if plan_sha256 == "" { " --preview" } else { error("preview does not accept a plan SHA-256") } } else { error("apply must be true or false") } }}
+
 # Drain an idle backend without starting it again; retain all data and cache.
 docker-dev-stop-idle attempt config_sha256 source_root port="3197" allow_prepared_session="false":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" restart-idle-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --stop-only{{if allow_prepared_session == "true" { " --allow-prepared-session" } else if allow_prepared_session == "false" { "" } else { error("allow_prepared_session must be true or false") } }}
@@ -647,8 +651,26 @@ runner-reconcile job:
 worktree-register task_id owner purpose:
     @{{storage_python}} "{{repo_root}}/scripts/fullmag_storage.py" register --repo-root "{{repo_root}}" --task-id {{quote(task_id)}} --owner {{quote(owner)}} --purpose {{quote(purpose)}}
 
-worktree-finish task_id owner purpose state="completed" retirement_resume="":
-    @{{storage_python}} "{{repo_root}}/scripts/fullmag_storage.py" finish --repo-root "{{repo_root}}" --task-id {{quote(task_id)}} --owner {{quote(owner)}} --purpose {{quote(purpose)}} --state {{quote(state)}}{{if retirement_resume == "" { "" } else { " --retirement-resume " + quote(retirement_resume) } }}
+worktree-finish task_id owner purpose state="completed" retirement_resume="" cleanup_ephemera="true":
+    @{{storage_python}} "{{repo_root}}/scripts/fullmag_storage.py" finish --repo-root "{{repo_root}}" --task-id {{quote(task_id)}} --owner {{quote(owner)}} --purpose {{quote(purpose)}} --state {{quote(state)}}{{if retirement_resume == "" { "" } else { " --retirement-resume " + quote(retirement_resume) } }}{{if state == "completed" { if cleanup_ephemera == "true" { " --cleanup-ephemera" } else { "" } } else { "" } }}
+
+worktree-cleanup-ephemera dry_run="false":
+    @{{storage_python}} "{{repo_root}}/scripts/fullmag_storage.py" cleanup-ephemera --repo-root "{{repo_root}}"{{if dry_run == "true" { " --dry-run" } else { "" } }}
+
+# One-command worktree closeout: stop/rm this worktree's Compose containers,
+# retire private Docker volumes & worktree image tags, and clean host ephemera.
+worktree-close task_id owner purpose remove_worktree="false":
+    @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" close --repo-root "{{repo_root}}" --task-id {{quote(task_id)}} --owner {{quote(owner)}} --purpose {{quote(purpose)}}{{if remove_worktree == "true" { " --remove-worktree" } else { "" } }}
+
+# Safe audit (default dry-run) or cleanup (apply="true") of merged clean
+# worktrees and orphaned fullmag-worktree-* containers/volumes/images/ephemera.
+worktree-gc apply="false":
+    @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" gc --repo-root "{{repo_root}}"{{if apply == "true" { " --apply" } else { "" } }}
+
+# Safe audit (default dry-run) or Fullmag-scoped trim (apply="true") of old
+# unused fullmag/development-*:inputs-* tags and BuildKit cache cap.
+docker-cache-trim apply="false" keep_images="2" keep_buildkit="25GB":
+    @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" trim-cache --repo-root "{{repo_root}}" --keep-images {{quote(keep_images)}} --keep-buildkit {{quote(keep_buildkit)}}{{if apply == "true" { " --apply" } else { "" } }}
 
 windows-doctor:
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "{{repo_root}}/scripts/windows/setup_fullmag.ps1"

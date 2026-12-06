@@ -33,8 +33,12 @@ import {
   resolveExplorerDomainLane,
 } from "./meshExplorerNodes";
 import {
+  buildAcousticDrivesNode,
   buildCouplingsNode,
   buildDefinitionsNode,
+  buildElectricBcsNode,
+  buildMechanicalBcsNode,
+  buildMechanicalInterfacesNode,
   buildObjectsRootNode,
   buildPhysicsGraphUnavailableNode,
   buildSessionRootNode,
@@ -136,6 +140,20 @@ export function buildModelTree(
 
   const couplingBranch = buildCouplingsNode(snapshot?.couplings ?? []);
   if (couplingBranch) sessionChildren.push(couplingBranch);
+
+  const mechanicalBcBranch = buildMechanicalBcsNode(snapshot?.mechanicalBcs ?? []);
+  if (mechanicalBcBranch) sessionChildren.push(mechanicalBcBranch);
+
+  const acousticDriveBranch = buildAcousticDrivesNode(snapshot?.acousticDrives ?? []);
+  if (acousticDriveBranch) sessionChildren.push(acousticDriveBranch);
+
+  const electricBcBranch = buildElectricBcsNode(snapshot?.electricBcs ?? []);
+  if (electricBcBranch) sessionChildren.push(electricBcBranch);
+
+  const mechanicalInterfaceBranch = buildMechanicalInterfacesNode(
+    snapshot?.mechanicalInterfaces ?? [],
+  );
+  if (mechanicalInterfaceBranch) sessionChildren.push(mechanicalInterfaceBranch);
 
   if (physicsGraphMode) {
     sessionChildren.push(...sessionPhysicsGraphNodes);

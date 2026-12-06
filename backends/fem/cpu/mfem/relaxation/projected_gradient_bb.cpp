@@ -62,7 +62,14 @@ void update_bb_step_size(
         previous_m.size() == previous_gradient.size() &&
         previous_m.size() % 3u == 0u) {
         const size_t nodes = previous_m.size() / 3u;
-        if (ctx.integration_weights.mfem_lumped_mass.size() == nodes &&
+        const bool dg0_lumped = ctx.material_fields.runtime &&
+            ctx.material_fields.runtime->has_elementwise_ms() &&
+            !ctx.exchange.mfem.use_consistent_mass;
+        std::vector<double> dg0_w_ms;
+        if (dg0_lumped) {
+            dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        }
+        if ((dg0_lumped ? dg0_w_ms.size() : ctx.integration_weights.mfem_lumped_mass.size()) == nodes &&
             (ctx.mesh.magnetic_node_mask.empty() ||
              ctx.mesh.magnetic_node_mask.size() == nodes)) {
             s_dot_s = 0.0;
@@ -79,24 +86,36 @@ void update_bb_step_size(
                         continue;
                     }
                 }
-                const double mass = ctx.integration_weights.mfem_lumped_mass[node];
-                if (!std::isfinite(mass) || mass <= 0.0) {
-                    s_dot_s = invalid_metric;
-                    s_dot_y = invalid_metric;
-                    y_dot_y = invalid_metric;
-                    break;
+                double moment_weight = 0.0;
+                if (dg0_lumped) {
+                    moment_weight = dg0_w_ms[node];
+                    if (!std::isfinite(moment_weight) || moment_weight <= 0.0) {
+                        s_dot_s = invalid_metric;
+                        s_dot_y = invalid_metric;
+                        y_dot_y = invalid_metric;
+                        break;
+                    }
+                } else {
+                    const double mass = ctx.integration_weights.mfem_lumped_mass[node];
+                    if (!std::isfinite(mass) || mass <= 0.0) {
+                        s_dot_s = invalid_metric;
+                        s_dot_y = invalid_metric;
+                        y_dot_y = invalid_metric;
+                        break;
+                    }
+                    const double ms = scalar_field_value(
+                        ctx.material_fields.Ms_field,
+                        node,
+                        ctx.material_fields.material.saturation_magnetisation);
+                    if (!std::isfinite(ms) || ms <= 0.0) {
+                        s_dot_s = invalid_metric;
+                        s_dot_y = invalid_metric;
+                        y_dot_y = invalid_metric;
+                        break;
+                    }
+                    moment_weight = ms * mass;
                 }
-                const double ms = scalar_field_value(
-                    ctx.material_fields.Ms_field,
-                    node,
-                    ctx.material_fields.material.saturation_magnetisation);
-                if (!std::isfinite(ms) || ms <= 0.0) {
-                    s_dot_s = invalid_metric;
-                    s_dot_y = invalid_metric;
-                    y_dot_y = invalid_metric;
-                    break;
-                }
-                const double energy_weight = kMu0 * ms * mass;
+                const double energy_weight = kMu0 * moment_weight;
                 const size_t base = node * 3u;
                 for (size_t component = 0; component < 3u; ++component) {
                     const size_t idx = base + component;

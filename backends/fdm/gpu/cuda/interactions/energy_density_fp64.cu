@@ -78,6 +78,9 @@ __global__ void energy_density_kernel(
     double anis_u_z,
     const double *ku1_field,
     const double *ku2_field,
+    const double *anis_ux,
+    const double *anis_uy,
+    const double *anis_uz,
     int has_cubic_anisotropy,
     double kc1,
     double kc2,
@@ -196,7 +199,10 @@ __global__ void energy_density_kernel(
         if (has_uniaxial_anisotropy) {
             const double ku1_value = ku1_field ? ku1_field[index] : ku1;
             const double ku2_value = ku2_field ? ku2_field[index] : ku2;
-            const double projection = mmx * anis_u_x + mmy * anis_u_y + mmz * anis_u_z;
+            const double ux = anis_ux ? anis_ux[index] : anis_u_x;
+            const double uy = anis_uy ? anis_uy[index] : anis_u_y;
+            const double uz = anis_uz ? anis_uz[index] : anis_u_z;
+            const double projection = mmx * ux + mmy * uy + mmz * uz;
             density -= ku1_value * projection * projection +
                 ku2_value * projection * projection * projection * projection;
         }
@@ -392,6 +398,9 @@ bool launch_energy_density_observable(
             ctx.anisU[0], ctx.anisU[1], ctx.anisU[2],
             ctx.ku1_field,
             ctx.ku2_field,
+            ctx.anisotropy_axis_x,
+            ctx.anisotropy_axis_y,
+            ctx.anisotropy_axis_z,
             ctx.has_cubic_anisotropy ? 1 : 0,
             ctx.Kc1,
             ctx.Kc2,
@@ -464,6 +473,9 @@ bool launch_energy_density_observable(
             ctx.anisU[0], ctx.anisU[1], ctx.anisU[2],
             ctx.ku1_field,
             ctx.ku2_field,
+            ctx.anisotropy_axis_x,
+            ctx.anisotropy_axis_y,
+            ctx.anisotropy_axis_z,
             ctx.has_cubic_anisotropy ? 1 : 0,
             ctx.Kc1,
             ctx.Kc2,

@@ -1191,7 +1191,13 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
   const viewportCommandState = useViewport3DCommandState();
   const inspectorDestination = useViewport3DInspectorDestination();
   const onViewCommand = useCallback((id: string) => {
-    void kernel.commands.execute(id, { source: "inspector", layout: kernel.layout, selection: kernel.selection, cameraRegistry: kernel.cameraRegistry });
+    void kernel.commands.execute(id, {
+      source: "inspector",
+      layout: kernel.layout,
+      selection: kernel.selection,
+      cameraRegistry: kernel.cameraRegistry,
+      visualizationSync: kernel.visualizationSync,
+    });
   }, [kernel]);
   useLayoutEffect(() => registerViewport3DProjectionOwner(sceneProps.cameraProjection, onCameraPatch), [cameraOwnerKey, onCameraPatch, sceneProps.cameraProjection]);
   const savedScopeKey = savedFieldIdentity ?? null;

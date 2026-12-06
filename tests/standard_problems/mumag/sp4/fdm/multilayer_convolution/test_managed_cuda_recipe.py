@@ -334,6 +334,7 @@ def test_cuda_v2_scenario_forces_identity_grid_with_distinct_materials() -> None
         "strategy": "multilayer_convolution",
         "mode": "three_d",
         "common_cells": [8, 4, 2],
+        "fft_backend": "auto",
     }
     saturation_values = {
         material["saturation_magnetisation"] for material in ir["materials"]

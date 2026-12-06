@@ -14,10 +14,21 @@ pub fn local_compute_operator_token_from_environment() -> Option<String> {
     }
 }
 
+pub const OPERATOR_TOKEN_HEADER: &str = "x-fullmag-operator-token";
+
 pub fn is_authorized(headers: &HeaderMap, expected: Option<&str>) -> bool {
     let Some(expected) = expected else {
         return false;
     };
+    // Prefer the dedicated operator token header so API Bearer auth
+    // (`Authorization: Bearer <api-token>`) and local operator capability
+    // never collide on the same request.
+    if let Some(candidate) = headers
+        .get(OPERATOR_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        return token_matches(candidate.trim(), expected);
+    }
     let Some(candidate) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())

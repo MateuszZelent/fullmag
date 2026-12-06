@@ -106,11 +106,57 @@ pub fn compile_accepted_closed_loop_pipeline(
             folded_inputs.insert(execution.execution_id.as_str());
             continue;
         }
-        if execution.stage.action.is_none() {
+        let is_state_producer = matches!(node,
+            crate::script_stage_contract::StudyPipelineNode::Primitive { stage_kind, .. }
+                if matches!(stage_kind.as_str(), "relax" | "run"));
+        if execution.stage.action.is_none() && is_state_producer {
             last_physical_exec_id = Some(execution.execution_id.as_str());
         } else {
             last_physical_exec_id = None;
         }
+    }
+    let accepted_executions: Vec<_> = compiled.executions.iter()
+        .filter(|execution| !folded_inputs.contains(execution.execution_id.as_str()))
+        .collect();
+    let mut eigen_relax_predecessors = BTreeMap::<String, String>::new();
+    let mut relax_handoff_owners = BTreeSet::<String>::new();
+    for (index, execution) in accepted_executions.iter().enumerate() {
+        let source = execution.stage.provenance.as_ref().context("compiled execution has no authored identity")?;
+        let node = crate::script_pipeline_compilation::authored_node(
+            &compiled.authored_pipeline.nodes, &source.authored_step_id,
+        ).context("compiled execution has no authored node")?;
+        let crate::script_stage_contract::StudyPipelineNode::Primitive { stage_kind, .. } = node else {
+            continue;
+        };
+        if stage_kind != "eigenmodes" { continue; }
+        let predecessor = index.checked_sub(1)
+            .and_then(|previous| accepted_executions.get(previous).copied())
+            .context("accepted FEM eigenmodes require an immediately preceding Relax task")?;
+        let predecessor_source = predecessor.stage.provenance.as_ref()
+            .context("compiled Relax execution has no authored identity")?;
+        let predecessor_node = crate::script_pipeline_compilation::authored_node(
+            &compiled.authored_pipeline.nodes, &predecessor_source.authored_step_id,
+        ).context("compiled Relax execution has no authored node")?;
+        if !matches!(predecessor_node,
+            crate::script_stage_contract::StudyPipelineNode::Primitive { stage_kind, .. }
+                if stage_kind == "relax")
+        {
+            bail!("accepted FEM eigenmodes require an immediately preceding Relax task");
+        }
+        let eigen_execution = if explicit {
+            snapshot_execution.get(&source.authored_step_id)
+                .context("eigenmodes snapshot lost its pinned execution profile")?
+        } else { &captured.execution };
+        let relax_execution = if explicit {
+            snapshot_execution.get(&predecessor_source.authored_step_id)
+                .context("Relax snapshot lost its pinned execution profile")?
+        } else { &captured.execution };
+        validate_physical_state_predecessor(Some(&predecessor.stage.ir), &execution.stage.ir)?;
+        validate_fem_cpu_strict_passive(&predecessor.stage.ir, relax_execution)?;
+        validate_fem_cpu_strict_passive(&execution.stage.ir, eigen_execution)?;
+        validate_floquet_eigen_configuration(node, &execution.stage.ir, &predecessor.execution_id)?;
+        eigen_relax_predecessors.insert(execution.execution_id.clone(), predecessor.execution_id.clone());
+        relax_handoff_owners.insert(predecessor.execution_id.clone());
     }
     for execution in &compiled.executions {
         if folded_inputs.contains(execution.execution_id.as_str()) {
@@ -122,7 +168,10 @@ pub fn compile_accepted_closed_loop_pipeline(
         let node = crate::script_pipeline_compilation::authored_node(
             &compiled.authored_pipeline.nodes, &source.authored_step_id,
         ).context("compiled execution has no authored node")?;
-        if execution.stage.action.is_none() {
+        let is_state_stage = matches!(node,
+            crate::script_stage_contract::StudyPipelineNode::Primitive { stage_kind, .. }
+                if matches!(stage_kind.as_str(), "relax" | "run"));
+        if execution.stage.action.is_none() && is_state_stage {
             validate_physical_state_predecessor(previous_physical, &execution.stage.ir)?;
         }
         let (kind,until_seconds,mut inputs,initial_state_overlay,mut outputs)=match &execution.stage.action {
@@ -153,11 +202,25 @@ pub fn compile_accepted_closed_loop_pipeline(
                 if replanned!=*input || request!=*requested_execution || selected!=*output_id {bail!("compiled action differs from canonical operation planning");}
                 (StudyStepKind::ClosedLoopInspection{stage_id:input.stage.id.clone(),port_mode_id:input.port.id.clone(),output_id:output_id.clone()},None,vec![],None,vec![StudyOutputPort{port_id:"inspection".into(),data_kind:StudyPortDataKind::Artifact}])
             },
-            None=>physical_step_contract(node,&execution.stage.ir,execution.stage.until_seconds,previous_state.as_deref(),
-                compiled.magnetization_assignments.get(&source.authored_step_id).map(|batch| batch.ordered.as_slice()).unwrap_or_default())?,
+            None=>{
+                if matches!(node, crate::script_stage_contract::StudyPipelineNode::Primitive { stage_kind, .. } if stage_kind == "eigenmodes") {
+                    let relax_id = eigen_relax_predecessors.get(&execution.execution_id)
+                        .context("accepted FEM eigenmodes lost its exact Relax handoff predecessor")?;
+                    floquet_eigen_step_contract(node, &execution.stage.ir, relax_id)?
+                } else {
+                    physical_step_contract(node,&execution.stage.ir,execution.stage.until_seconds,previous_state.as_deref(),
+                        compiled.magnetization_assignments.get(&source.authored_step_id).map(|batch| batch.ordered.as_slice()).unwrap_or_default())?
+                }
+            },
             _=>bail!("unsupported enabled accepted script execution `{}`; no partial Submit",execution.execution_id),
         };
         let mut stage_ir = execution.stage.ir.clone();
+        if relax_handoff_owners.contains(&execution.execution_id) {
+            outputs.push(StudyOutputPort {
+                port_id: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+                data_kind: StudyPortDataKind::Artifact,
+            });
+        }
         if let Some(extra_ports) = save_state_ports_by_exec.get(execution.execution_id.as_str()) {
             for artifact_name in extra_ports {
                 outputs.push(StudyOutputPort {
@@ -173,7 +236,9 @@ pub fn compile_accepted_closed_loop_pipeline(
             );
         }
         if compiled.authored_pipeline.version == "study_pipeline.v2"
-            && matches!(&kind, StudyStepKind::Primitive { .. })
+            && matches!(&kind, StudyStepKind::Primitive { stage_kind:
+                fullmag_authoring::StudyPrimitiveStageKind::Run
+                    | fullmag_authoring::StudyPrimitiveStageKind::Relax })
             && inputs.is_empty()
         {
             inputs.push(authored_initial_state_port(&execution.execution_id, &stage_ir)?);
@@ -190,7 +255,12 @@ pub fn compile_accepted_closed_loop_pipeline(
         let execution_binding=if explicit {snapshot_execution.get(&source.authored_step_id).context("physical snapshot lost its pinned execution profile")?} else {&captured.execution};
         entries.push(StudyProblemCatalogEntry::from_captured_materialized_step(&step, stage_ir, execution_binding.clone(), references.identity.clone()).with_context(||format!("unsupported execution-intent mutation in authored step `{}`; accepted v4 never rebinds the captured profile", source.authored_step_id))?);
         bindings.push(json!({"execution_id":execution.execution_id,"authored_step_id":source.authored_step_id,"expansion_index":source.expansion_index,"ancestor_group_ids":source.ancestor_group_ids,"label":source.label,"notes":source.notes,"source":source.source,"problem_sha256":references.identity.problem_sha256}));
-        if matches!(&step.kind,StudyStepKind::Primitive{..}) {previous_state=Some(execution.execution_id.clone());previous_physical=Some(&execution.stage.ir);}
+        if matches!(&step.kind, StudyStepKind::Primitive { stage_kind:
+            fullmag_authoring::StudyPrimitiveStageKind::Run
+                | fullmag_authoring::StudyPrimitiveStageKind::Relax }) {
+            previous_state = Some(execution.execution_id.clone());
+            previous_physical = Some(&execution.stage.ir);
+        }
         previous = Some(execution.execution_id.clone());
         steps.push(step);
     }
@@ -409,6 +479,107 @@ fn validate_physical_state_predecessor(previous: Option<&fullmag_ir::ProblemIR>,
     Ok(())
 }
 
+fn problem_has_no_current(problem: &fullmag_ir::ProblemIR) -> bool {
+    !problem.current_density.is_some_and(|density| {
+        density.iter().any(|value| !value.is_finite() || *value != 0.0)
+    })
+        && problem.current_modules.is_empty()
+        && problem.spin_torque_modules.is_empty()
+        && problem.spin_transport_modules.is_empty()
+        && problem.stt_degree.is_none()
+        && problem.stt_beta.is_none()
+        && problem.stt_spin_polarization.is_none()
+        && problem.stt_lambda.is_none()
+        && problem.stt_epsilon_prime.is_none()
+        && problem.stt_thickness.is_none()
+        && problem.stt_fixed_layer_position.is_none()
+}
+
+fn validate_fem_cpu_strict_passive(
+    problem: &fullmag_ir::ProblemIR,
+    execution: &fullmag_ir::MaterializedExecutionRequestIR,
+) -> Result<()> {
+    execution.validate_shape().map_err(anyhow::Error::msg)?;
+    if execution.requested.backend != fullmag_ir::BackendTarget::Fem
+        || execution.requested.device != fullmag_ir::ExecutionDevice::Cpu
+        || execution.requested.precision != fullmag_ir::ExecutionPrecision::Double
+        || execution.requested.mode != fullmag_ir::ExecutionMode::Strict
+        || execution.requested.resources.gpu.is_some()
+        || problem.backend_policy.requested_backend != fullmag_ir::BackendTarget::Fem
+        || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
+        || problem.validation_profile.execution_mode != fullmag_ir::ExecutionMode::Strict
+    {
+        bail!("accepted Relax→FemEigen handoff requires requested FEM CPU double strict execution");
+    }
+    if !problem_has_no_current(problem) {
+        bail!("accepted Relax→FemEigen handoff is limited to passive zero-current stages");
+    }
+    Ok(())
+}
+
+fn floquet_eigen_step_contract(
+    node: &crate::script_stage_contract::StudyPipelineNode,
+    problem: &fullmag_ir::ProblemIR,
+    relax_step_id: &str,
+) -> Result<(StudyStepKind, Option<f64>, Vec<StudyInputPort>, Option<StudyInitialStateOverlay>, Vec<StudyOutputPort>)> {
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { id, stage_kind, .. } = node else {
+        bail!("accepted FEM eigenmodes requires an authored primitive");
+    };
+    if stage_kind != "eigenmodes"
+        || problem.problem_meta.runtime_metadata.get("active_stage_id").and_then(Value::as_str) != Some(id.as_str())
+    {
+        bail!("accepted FEM eigenmodes activation differs from its authored node");
+    }
+    let fullmag_ir::StudyIR::Eigenmodes {
+        equilibrium,
+        k_sampling,
+        spin_wave_bc,
+        magnetostatic_bc,
+        include_mechanics,
+        ..
+    } = &problem.study else {
+        bail!("accepted eigenmodes node differs from captured Eigenmodes IR");
+    };
+    if *equilibrium != fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+        || !matches!(k_sampling, Some(fullmag_ir::KSamplingIR::Path { points, .. }) if points.len() >= 2)
+        || spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Floquet
+        || *magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+        || *include_mechanics
+        || !problem_has_no_current(problem)
+    {
+        bail!("accepted first-slice FemEigen requires passive RelaxedInitialState with a Floquet KPath and Floquet airbox");
+    }
+    let input = StudyInputPort {
+        port_id: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+        data_kind: StudyPortDataKind::Artifact,
+        required: true,
+        source: StudyInputSource::StepOutput {
+            step_id: relax_step_id.into(),
+            port: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+            case_id: "default".into(),
+        },
+    };
+    let output = StudyOutputPort {
+        port_id: crate::MODAL_EIGEN_OUTPUT_PORT.into(),
+        data_kind: StudyPortDataKind::Artifact,
+    };
+    Ok((
+        StudyStepKind::Primitive { stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Eigenmodes },
+        None,
+        vec![input],
+        None,
+        vec![output],
+    ))
+}
+
+fn validate_floquet_eigen_configuration(
+    node: &crate::script_stage_contract::StudyPipelineNode,
+    problem: &fullmag_ir::ProblemIR,
+    relax_step_id: &str,
+) -> Result<()> {
+    floquet_eigen_step_contract(node, problem, relax_step_id).map(|_| ())
+}
+
 /// Physical ports reuse the existing State payload; the input name is not its data kind.
 fn physical_step_contract(node:&crate::script_stage_contract::StudyPipelineNode,problem:&fullmag_ir::ProblemIR,until:f64,previous_state:Option<&str>,
     assignments:&[ScriptMagnetizationAssignment])
@@ -528,6 +699,12 @@ pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyP
                 bail!("enabled antenna primitive must own exactly one captured execution");
             }
             last_enabled_physical_authored_id = None;
+        } else if expected.effectively_enabled && matches!(authored_entry,
+            Some(crate::script_stage_contract::StudyPipelineNode::Primitive{stage_kind,..}) if stage_kind=="eigenmodes") {
+            if ids.len()!=1 {
+                bail!("enabled eigenmodes primitive must own exactly one captured execution");
+            }
+            last_enabled_physical_authored_id = None;
         }
         if authored_entry
             .is_some_and(crate::script_pipeline_compilation::is_input_configuration_node)
@@ -559,6 +736,51 @@ pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyP
         all_execution_ids.extend(ids.iter().cloned());
     }
     if all_execution_ids!=executions.iter().map(|execution|execution["execution_id"].clone()).collect::<Vec<_>>() { bail!("execution inventory is not a total ordered bijection"); }
+    let mut eigen_relax_predecessors = BTreeMap::<String, String>::new();
+    let mut relax_handoff_owners = BTreeSet::<String>::new();
+    for index in 0..executions.len() {
+        let authored_id = executions[index]["authored_step_id"].as_str().context("eigen source authored ID missing")?;
+        let is_eigen = matches!(crate::script_pipeline_compilation::authored_node(&authored.nodes, authored_id),
+            Some(crate::script_stage_contract::StudyPipelineNode::Primitive { stage_kind, .. }) if stage_kind == "eigenmodes");
+        if !is_eigen { continue; }
+        let predecessor_index = index.checked_sub(1)
+            .context("accepted FEM eigenmodes requires an immediately preceding Relax task")?;
+        let predecessor_source = &executions[predecessor_index];
+        let predecessor_authored_id = predecessor_source["authored_step_id"].as_str()
+            .context("Relax source authored ID missing")?;
+        let predecessor_is_relax = matches!(crate::script_pipeline_compilation::authored_node(&authored.nodes, predecessor_authored_id),
+            Some(crate::script_stage_contract::StudyPipelineNode::Primitive { stage_kind, .. }) if stage_kind == "relax");
+        if !predecessor_is_relax {
+            bail!("accepted FEM eigenmodes requires an immediately preceding Relax task");
+        }
+        let relax_step = &study.steps[predecessor_index];
+        let eigen_step = &study.steps[index];
+        if !matches!(&relax_step.kind, StudyStepKind::Primitive {
+            stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Relax
+        }) {
+            bail!("accepted FEM eigenmodes predecessor must be a Relax worker task");
+        }
+        let relax_entry = catalog.entries().iter()
+            .find(|entry| entry.step_id() == relax_step.step_id)
+            .context("accepted Relax catalog entry missing")?;
+        let eigen_entry = catalog.entries().iter()
+            .find(|entry| entry.step_id() == eigen_step.step_id)
+            .context("accepted Eigen catalog entry missing")?;
+        validate_physical_state_predecessor(Some(relax_entry.problem()), eigen_entry.problem())?;
+        validate_fem_cpu_strict_passive(
+            relax_entry.problem(),
+            relax_entry.execution_materialization().context("accepted Relax execution intent missing")?,
+        )?;
+        validate_fem_cpu_strict_passive(
+            eigen_entry.problem(),
+            eigen_entry.execution_materialization().context("accepted Eigen execution intent missing")?,
+        )?;
+        let eigen_node = crate::script_pipeline_compilation::authored_node(&authored.nodes, authored_id)
+            .context("accepted Eigen authored node missing")?;
+        validate_floquet_eigen_configuration(eigen_node, eigen_entry.problem(), &relax_step.step_id)?;
+        eigen_relax_predecessors.insert(eigen_step.step_id.clone(), relax_step.step_id.clone());
+        relax_handoff_owners.insert(relax_step.step_id.clone());
+    }
     fn authored_metadata<'a>(nodes:&'a [crate::script_stage_contract::StudyPipelineNode], id:&str)->Option<(&'a String,&'a Option<String>,&'a Option<String>)> {
         use crate::script_stage_contract::StudyPipelineNode;
         for node in nodes {
@@ -588,7 +810,12 @@ pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyP
         if execution["label"]!=json!(label) || execution["notes"]!=json!(notes) || execution["source"]!=json!(authored_source) || step.label!=*label || step.notes!=*notes || step.source.is_some() { bail!("source authored metadata differs from accepted execution"); }
         let authored_physical=matches!(crate::script_pipeline_compilation::authored_node(&authored.nodes,execution["authored_step_id"].as_str().context("source authored ID missing")?),
             Some(crate::script_stage_contract::StudyPipelineNode::Primitive{stage_kind,..}) if matches!(stage_kind.as_str(),"relax"|"run"));
+        let authored_eigen=matches!(crate::script_pipeline_compilation::authored_node(&authored.nodes,execution["authored_step_id"].as_str().context("source authored ID missing")?),
+            Some(crate::script_stage_contract::StudyPipelineNode::Primitive{stage_kind,..}) if stage_kind=="eigenmodes");
         if authored_physical && !matches!(&step.kind,StudyStepKind::Primitive{..}) {bail!("authored physical node cannot become a closed-loop or other operation");}
+        if authored_eigen && !matches!(&step.kind, StudyStepKind::Primitive { stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Eigenmodes }) {
+            bail!("authored eigenmodes node cannot become another operation");
+        }
         match &step.kind {
             StudyStepKind::RetainedCurrentFieldInspection{stage_id,port_mode_id,output_id}=>{
                 if step.until_seconds.is_some() || !step.inputs.is_empty() || step.outputs!=vec![StudyOutputPort{port_id:"inspection".into(),data_kind:StudyPortDataKind::Artifact}]
@@ -615,12 +842,33 @@ pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyP
                 if step.until_seconds.is_some() || !step.inputs.is_empty() || step.outputs!=vec![StudyOutputPort{port_id:"inspection".into(),data_kind:StudyPortDataKind::Artifact}] {bail!("closed-loop source cannot carry physical state ports or a horizon");}
                 fullmag_plan::validate_closed_loop_operation(entry.problem(),stage_id,port_mode_id,output_id)?;
             },
+            StudyStepKind::Primitive { stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Eigenmodes } => {
+                let node = crate::script_pipeline_compilation::authored_node(&authored.nodes, authored_id)
+                    .context("physical source node missing")?;
+                let relax_id = eigen_relax_predecessors.get(&step.step_id)
+                    .context("accepted FEM eigenmodes lost its exact Relax handoff predecessor")?;
+                let (kind, horizon, inputs, overlay, outputs) =
+                    floquet_eigen_step_contract(node, entry.problem(), relax_id)?;
+                if step.kind != kind || step.until_seconds != horizon || step.inputs != inputs
+                    || step.initial_state_overlay != overlay || step.outputs != outputs
+                    || !step.enabled || step.acceptance != StudyAcceptancePolicy::Any
+                    || step.acquisition != StudyAcquisitionPolicy::Exclusive || step.legacy_payload.is_some()
+                {
+                    bail!("accepted FemEigen operation or exact Relax handoff differs from its authored graph");
+                }
+            },
             StudyStepKind::Primitive{..}=>{
                 validate_physical_state_predecessor(previous_physical, entry.problem())?;
                 let authored_id = execution["authored_step_id"].as_str().context("physical source ID missing")?;
                 let node=crate::script_pipeline_compilation::authored_node(&authored.nodes,authored_id).context("physical source node missing")?;
                 let (kind,horizon,mut inputs,overlay,mut outputs)=physical_step_contract(node,entry.problem(),step.until_seconds.unwrap_or(0.0),previous_state.as_deref(),
                     magnetization_assignments.get(authored_id).map(|batch| batch.ordered.as_slice()).unwrap_or_default())?;
+                if relax_handoff_owners.contains(&step.step_id) {
+                    outputs.push(StudyOutputPort {
+                        port_id: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+                        data_kind: StudyPortDataKind::Artifact,
+                    });
+                }
                 if let Some(save_ports) = expected_save_ports_by_authored_id.get(authored_id) {
                     for port_id in save_ports {
                         outputs.push(StudyOutputPort {
@@ -629,7 +877,12 @@ pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyP
                         });
                     }
                 }
-                if authored.version == "study_pipeline.v2" && inputs.is_empty() {
+                if authored.version == "study_pipeline.v2"
+                    && matches!(&step.kind, StudyStepKind::Primitive { stage_kind:
+                        fullmag_authoring::StudyPrimitiveStageKind::Run
+                            | fullmag_authoring::StudyPrimitiveStageKind::Relax })
+                    && inputs.is_empty()
+                {
                     inputs.push(authored_initial_state_port(&step.step_id, entry.problem())?);
                 }
                 if let Some(duration) = horizon {
@@ -700,6 +953,174 @@ mod tests {
             StudyExecutionProfileReference {profile_id:profile.profile_id.clone(),version:profile.version.clone()},vec![],capture(),
             |_,_|Ok(profile.clone()),fullmag_ir::configure_project_autosave_policy)
     }
+    fn fem_physical_profile() -> ExecutionProfileIR {
+        ExecutionProfileIR {
+            profile_id: "fem-physical".into(),
+            version: "v1".into(),
+            defaults: fullmag_ir::ExecutionRequestPatchIR {
+                backend: fullmag_ir::FieldPatch::Value(fullmag_ir::BackendTarget::Fem),
+                device: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionDevice::Cpu),
+                precision: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionPrecision::Double),
+                mode: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionMode::Strict),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn compile_fem_relax_eigen_run() -> Result<AcceptedScriptPipeline> {
+        let mut base = fullmag_ir::ProblemIR::bootstrap_example();
+        base.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
+        base.energy_terms.push(fullmag_ir::EnergyTermIR::Demag {
+            realization: fullmag_ir::RequestedFemDemagIR::default(),
+        });
+        let mut relax = crate::script_stage_materialization::materialize_pipeline_relax(
+            &base,
+            &BTreeMap::from([("max_steps".into(), json!(4))]),
+        )?.ir;
+        relax.problem_meta.runtime_metadata.insert("active_stage_id".into(), json!("relax"));
+        let eigen_payload: BTreeMap<String, Value> = serde_json::from_value(json!({
+            "eigen_count": "4",
+            "eigen_calculation_mode": "dispersion_modal",
+            "eigen_target": "frequency_window",
+            "eigen_frequency_min": "9.5e9",
+            "eigen_frequency_max": "1.05e10",
+            "eigen_operator": "full_2x2",
+            "eigen_include_demag": true,
+            "eigen_equilibrium_source": "relax",
+            "eigen_normalization": "unit_l2",
+            "eigen_damping_policy": "ignore",
+            "eigen_k_path": "-60:-60000000,0,0; Γ:0,0,0; +60:60000000,0,0 | samples=12,12",
+            "eigen_spin_wave_bc": {
+                "kind": "floquet",
+                "pair_ids": ["x_periodic", "y_periodic"],
+                "phase_convention": "exp_minus_i_k_dot_delta_r"
+            },
+            "eigen_magnetostatic_bc": "floquet_airbox"
+        }))?;
+        let mut eigen = crate::script_stage_materialization::materialize_pipeline_eigenmodes(
+            &relax,
+            &eigen_payload,
+        )?.ir;
+        eigen.problem_meta.runtime_metadata.insert("active_stage_id".into(), json!("eigen"));
+        let mut run = base;
+        run.problem_meta.runtime_metadata.insert("active_stage_id".into(), json!("run"));
+        let pipeline = serde_json::from_value(json!({
+            "version": "study_pipeline.v1",
+            "nodes": [
+                {"node_kind":"primitive", "id":"relax", "label":"Relax", "stage_kind":"relax", "payload":{"max_steps":4}},
+                {"node_kind":"primitive", "id":"eigen", "label":"Floquet modes", "stage_kind":"eigenmodes", "payload":eigen_payload},
+                {"node_kind":"primitive", "id":"run", "label":"Continue dynamics", "stage_kind":"run", "payload":{"until_seconds":1e-12}}
+            ]
+        }))?;
+        let config = ScriptExecutionConfig {
+            ir: run.clone(),
+            antenna_inventory: Default::default(),
+            shared_geometry_assets: None,
+            default_until_seconds: Some(1e-12),
+            study_pipeline: Some(pipeline),
+            stages: vec![
+                crate::script_stage_contract::ScriptExecutionStage {
+                    ir: relax,
+                    default_until_seconds: None,
+                    entrypoint_kind: "flat_relax".into(),
+                    action: None,
+                },
+                crate::script_stage_contract::ScriptExecutionStage {
+                    ir: eigen,
+                    default_until_seconds: Some(0.0),
+                    entrypoint_kind: "flat_eigenmodes".into(),
+                    action: None,
+                },
+                crate::script_stage_contract::ScriptExecutionStage {
+                    ir: run,
+                    default_until_seconds: Some(1e-12),
+                    entrypoint_kind: "flat_run".into(),
+                    action: None,
+                },
+            ],
+        };
+        let profile = fem_physical_profile();
+        compile_accepted_closed_loop_pipeline(
+            config,
+            "fem-eigen-study".into(),
+            0,
+            StudyExecutionProfileReference {
+                profile_id: profile.profile_id.clone(),
+                version: profile.version.clone(),
+            },
+            vec![],
+            capture(),
+            |_, _| Ok(profile.clone()),
+            fullmag_ir::configure_project_autosave_policy,
+        )
+    }
+
+    #[test]
+    fn accepted_fem_eigen_uses_exact_relax_handoff_and_preserves_state_for_next_run() {
+        let compiled = compile_fem_relax_eigen_run().unwrap();
+        let relax = &compiled.study.steps[0];
+        let eigen = &compiled.study.steps[1];
+        let run = &compiled.study.steps[2];
+        assert_eq!(relax.outputs, vec![
+            StudyOutputPort { port_id: "final_state".into(), data_kind: StudyPortDataKind::State },
+            StudyOutputPort { port_id: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(), data_kind: StudyPortDataKind::Artifact },
+        ]);
+        assert_eq!(eigen.inputs, vec![StudyInputPort {
+            port_id: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+            data_kind: StudyPortDataKind::Artifact,
+            required: true,
+            source: StudyInputSource::StepOutput {
+                step_id: relax.step_id.clone(),
+                port: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+                case_id: "default".into(),
+            },
+        }]);
+        assert_eq!(eigen.outputs, vec![StudyOutputPort {
+            port_id: crate::MODAL_EIGEN_OUTPUT_PORT.into(),
+            data_kind: StudyPortDataKind::Artifact,
+        }]);
+        assert_eq!(eigen.completion_dependencies, vec![relax.step_id.clone()]);
+        assert_eq!(run.inputs, vec![StudyInputPort {
+            port_id: "initial_state".into(),
+            data_kind: StudyPortDataKind::State,
+            required: true,
+            source: StudyInputSource::StepOutput {
+                step_id: relax.step_id.clone(),
+                port: "final_state".into(),
+                case_id: "default".into(),
+            },
+        }]);
+        assert_eq!(run.completion_dependencies, vec![eigen.step_id.clone()]);
+        let fullmag_ir::StudyIR::Eigenmodes {
+            operator, target, equilibrium, k_sampling, spin_wave_bc, magnetostatic_bc, ..
+        } = &compiled.catalog.entries()[1].problem().study else {
+            panic!("expected captured FEM eigenmodes");
+        };
+        assert_eq!(operator.kind, fullmag_ir::EigenOperatorIR::Full2x2);
+        assert!(operator.include_demag);
+        assert_eq!(target, &fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: 9.5e9,
+            frequency_max_hz: 1.05e10,
+        });
+        assert_eq!(equilibrium, &fullmag_ir::EquilibriumSourceIR::RelaxedInitialState);
+        assert_eq!(spin_wave_bc.kind(), fullmag_ir::SpinWaveBoundaryKindIR::Floquet);
+        assert_eq!(*magnetostatic_bc, fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox);
+        let Some(fullmag_ir::KSamplingIR::Path { points, .. }) = k_sampling else {
+            panic!("expected signed FEM Floquet KPath");
+        };
+        assert_eq!(points.iter().map(|point| point.k_vector[0]).collect::<Vec<_>>(), vec![-60e6, 0.0, 60e6]);
+        validate_accepted_script_pipeline_source(&compiled.study, &compiled.catalog, &compiled.source_bytes).unwrap();
+
+        let mut missing_handoff = compiled.study.clone();
+        missing_handoff.steps[1].inputs.clear();
+        assert!(validate_accepted_script_pipeline_source(
+            &missing_handoff,
+            &compiled.catalog,
+            &compiled.source_bytes,
+        ).is_err());
+    }
+
     #[test]
     fn physical_runs_keep_cumulative_clock_and_saved_waveform_origin() {
         let mut config = physical_config();

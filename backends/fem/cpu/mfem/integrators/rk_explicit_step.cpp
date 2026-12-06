@@ -15,6 +15,8 @@
 #include "cpu/mfem/interactions/stt.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
 #include "cpu/mfem/interactions/transport_stage.hpp"
+#include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
+#include "cpu/mfem/transport/tier2_spin_transport.hpp"
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/integrators/adaptive_dt.hpp"
 #include "cpu/mfem/integrators/llg_rhs.hpp"
@@ -73,6 +75,15 @@ bool rk_rhs_allows_fsal_reuse(const fullmag::fem::Context &ctx)
         if (!oersted_allows || !transport_allows) {
             return false;
         }
+    }
+    if (ctx.tunnel_transport.enabled &&
+        (ctx.tunnel_transport.circuit_enabled ||
+         ctx.tunnel_transport.oersted_enabled ||
+         ctx.tunnel_transport.barrier.refresh_mode == FULLMAG_MTJ_REFRESH_MAG_THRESHOLD)) {
+        return false;
+    }
+    if (ctx.tier2_spin_transport.enabled) {
+        return false;
     }
     if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active) {
         return false;
@@ -252,10 +263,19 @@ bool context_step_explicit_rk_mfem(
         ElastodynamicsStateBackup backup{};
         mfem::Vector prev_u_curr;
         mfem::Vector prev_v_curr;
+        mfem::Vector prev_p_curr;
+        mfem::Vector prev_phi_curr;
+        std::vector<double> prev_dm_dt_curr_soa;
+        bool prev_barnett_synced = false;
+        double prev_max_p_res = 0.0;
         double prev_e_el = 0.0;
         double prev_e_kin = 0.0;
         double prev_e_mel = 0.0;
         double prev_res = 0.0;
+        double prev_e_elec = 0.0;
+        double prev_h_piezo = 0.0;
+        double prev_gauss_res = 0.0;
+        double prev_max_phi = 0.0;
 
         void init(FemCpuMechanicsRuntime *runtime_ptr, bool is_active) {
             rt = runtime_ptr;
@@ -264,22 +284,41 @@ bool context_step_explicit_rk_mfem(
                 backup = rt->dynamic_stepper.save_state();
                 prev_u_curr = rt->u_curr;
                 prev_v_curr = rt->v_curr;
+                prev_p_curr = rt->p_curr;
+                prev_phi_curr = rt->phi_curr;
+                prev_dm_dt_curr_soa = rt->dm_dt_curr_soa;
+                prev_barnett_synced = rt->barnett_initial_accel_synced;
+                prev_max_p_res = rt->max_pressure_residual_rel;
                 prev_e_el = rt->e_el_j;
                 prev_e_kin = rt->e_kin_el_j;
                 prev_e_mel = rt->e_mel_j;
                 prev_res = rt->elastic_residual_norm;
+                prev_e_elec = rt->e_elec_j;
+                prev_h_piezo = rt->h_piezo_j;
+                prev_gauss_res = rt->gauss_residual_norm;
+                prev_max_phi = rt->max_abs_phi_e_v;
             }
         }
         void restore() {
             if (active && rt != nullptr) {
                 rt->has_stage_u_override = false;
+                rt->has_stage_v_override = false;
                 rt->dynamic_stepper.restore_state(backup);
                 rt->u_curr = prev_u_curr;
                 rt->v_curr = prev_v_curr;
+                rt->p_curr = prev_p_curr;
+                rt->phi_curr = prev_phi_curr;
+                rt->dm_dt_curr_soa = prev_dm_dt_curr_soa;
+                rt->barnett_initial_accel_synced = prev_barnett_synced;
+                rt->max_pressure_residual_rel = prev_max_p_res;
                 rt->e_el_j = prev_e_el;
                 rt->e_kin_el_j = prev_e_kin;
                 rt->e_mel_j = prev_e_mel;
                 rt->elastic_residual_norm = prev_res;
+                rt->e_elec_j = prev_e_elec;
+                rt->h_piezo_j = prev_h_piezo;
+                rt->gauss_residual_norm = prev_gauss_res;
+                rt->max_abs_phi_e_v = prev_max_phi;
             }
         }
         void commit() { committed = true; }
@@ -288,6 +327,7 @@ bool context_step_explicit_rk_mfem(
                 restore();
             } else if (active && rt != nullptr) {
                 rt->has_stage_u_override = false;
+                rt->has_stage_v_override = false;
             }
         }
     };
@@ -296,6 +336,7 @@ bool context_step_explicit_rk_mfem(
     auto reset_mech_stage_override = [&]() {
         if (mech_elasto_active) {
             ctx.cpu_mechanics->has_stage_u_override = false;
+            ctx.cpu_mechanics->has_stage_v_override = false;
         }
     };
 
@@ -341,7 +382,10 @@ bool context_step_explicit_rk_mfem(
             if (mech_elasto_active) {
                 ctx.cpu_mechanics->dynamic_stepper.predict_displacement_at_stage(
                     tab.c[0], dt, ctx.cpu_mechanics->u_stage_override);
+                ctx.cpu_mechanics->dynamic_stepper.predict_velocity_at_stage(
+                    tab.c[0], dt, ctx.cpu_mechanics->v_stage_override);
                 ctx.cpu_mechanics->has_stage_u_override = true;
+                ctx.cpu_mechanics->has_stage_v_override = true;
             }
             double exchange_energy_s0 = 0.0;
             double demag_energy_s0 = 0.0;
@@ -374,7 +418,10 @@ bool context_step_explicit_rk_mfem(
             if (mech_elasto_active) {
                 ctx.cpu_mechanics->dynamic_stepper.predict_displacement_at_stage(
                     tab.c[s], dt, ctx.cpu_mechanics->u_stage_override);
+                ctx.cpu_mechanics->dynamic_stepper.predict_velocity_at_stage(
+                    tab.c[s], dt, ctx.cpu_mechanics->v_stage_override);
                 ctx.cpu_mechanics->has_stage_u_override = true;
+                ctx.cpu_mechanics->has_stage_v_override = true;
             }
             for (size_t i = 0; i < dof_len; ++i) {
                 double accum = 0.0;
@@ -611,12 +658,78 @@ bool context_step_explicit_rk_mfem(
         if (mech_elasto_active) {
             auto &rt = *ctx.cpu_mechanics;
             const uint32_t n_nodes = ctx.mesh.n_nodes;
+            const bool barnett_active = rt.operators.has_any_barnett();
             std::vector<double> m_cand_soa(3u * static_cast<size_t>(n_nodes));
             for (uint32_t i = 0; i < n_nodes; ++i) {
                 m_cand_soa[0u * n_nodes + i] = ws.m_candidate[3u * i + 0u];
                 m_cand_soa[1u * n_nodes + i] = ws.m_candidate[3u * i + 1u];
                 m_cand_soa[2u * n_nodes + i] = ws.m_candidate[3u * i + 2u];
             }
+
+            // Sync initial mechanical acceleration with exact initial dm/dt(t0) = ws.k[0] on step 0
+            // when Barnett/EdH is active so f_prev(0) carries the exact initial EdH torque!
+            std::vector<double> dm_dt_cand_soa;
+            if (barnett_active) {
+                if (!rt.barnett_initial_accel_synced) {
+                    std::vector<double> m0_soa(3u * static_cast<size_t>(n_nodes));
+                    std::vector<double> k0_soa(3u * static_cast<size_t>(n_nodes));
+                    for (uint32_t i = 0; i < n_nodes; ++i) {
+                        m0_soa[0u * n_nodes + i] = ctx.state.m_xyz[3u * i + 0u];
+                        m0_soa[1u * n_nodes + i] = ctx.state.m_xyz[3u * i + 1u];
+                        m0_soa[2u * n_nodes + i] = ctx.state.m_xyz[3u * i + 2u];
+                        k0_soa[0u * n_nodes + i] = ws.k[0][3u * i + 0u];
+                        k0_soa[1u * n_nodes + i] = ws.k[0][3u * i + 1u];
+                        k0_soa[2u * n_nodes + i] = ws.k[0][3u * i + 2u];
+                    }
+                    if (!rt.dynamic_stepper.initialize_acceleration(
+                            ctx.state.current_time,
+                            m0_soa.data(),
+                            n_nodes,
+                            nullptr,
+                            error,
+                            k0_soa.data())) {
+                        ws.fsal_valid = false;
+                        return false;
+                    }
+                    rt.barnett_initial_accel_synced = true;
+                    mech_guard.backup = rt.dynamic_stepper.save_state();
+                    mech_guard.prev_barnett_synced = true;
+                }
+
+                // Evaluate exact dm/dt at candidate endpoint (ws.m_candidate, t + dt) for EdH stress.
+                rt.dynamic_stepper.predict_displacement_at_stage(1.0, dt, rt.u_stage_override);
+                rt.dynamic_stepper.predict_velocity_at_stage(1.0, dt, rt.v_stage_override);
+                rt.has_stage_u_override = true;
+                rt.has_stage_v_override = true;
+                std::vector<double> k_cand_aos(dof_len, 0.0);
+                if (!evaluate_rk_stage_rhs(
+                        ctx,
+                        ws.m_candidate,
+                        ctx.state.current_time + dt,
+                        stage_identity(target_step, attempt_identity, 0x200u),
+                        ws,
+                        k_cand_aos,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        &timings,
+                        error)) {
+                    reset_mech_stage_override();
+                    ws.fsal_valid = false;
+                    if (ctx.interrupt.step_interrupted) {
+                        return true;
+                    }
+                    return false;
+                }
+                reset_mech_stage_override();
+                dm_dt_cand_soa.resize(3u * static_cast<size_t>(n_nodes));
+                for (uint32_t i = 0; i < n_nodes; ++i) {
+                    dm_dt_cand_soa[0u * n_nodes + i] = k_cand_aos[3u * i + 0u];
+                    dm_dt_cand_soa[1u * n_nodes + i] = k_cand_aos[3u * i + 1u];
+                    dm_dt_cand_soa[2u * n_nodes + i] = k_cand_aos[3u * i + 2u];
+                }
+            }
+
             ElastodynamicsStepDiagnostics mech_diag{};
             if (!rt.dynamic_stepper.advance_step(
                     ctx.state.current_time + dt,
@@ -625,7 +738,8 @@ bool context_step_explicit_rk_mfem(
                     n_nodes,
                     nullptr,
                     mech_diag,
-                    error)) {
+                    error,
+                    barnett_active ? dm_dt_cand_soa.data() : nullptr)) {
                 ws.fsal_valid = false;
                 return false;
             }
@@ -634,12 +748,16 @@ bool context_step_explicit_rk_mfem(
                 const mfem::Vector u_pred_end(rt.dynamic_stepper.u());
                 const mfem::Vector v_pred_end(rt.dynamic_stepper.v());
                 rt.dynamic_stepper.restore_state(mech_guard.backup);
-                // Re-evaluate RK stages with cubic Hermite displacement trajectory U(c_s).
+                // Re-evaluate RK stages with cubic Hermite displacement U(c_s) and velocity V(c_s).
                 for (int s = 0; s < tab.stages; ++s) {
                     GeneralizedAlphaStepper::hermite_interpolate_displacement(
                         mech_guard.backup.u, mech_guard.backup.v, u_pred_end, v_pred_end,
                         tab.c[s], dt, rt.u_stage_override);
+                    GeneralizedAlphaStepper::hermite_interpolate_velocity(
+                        mech_guard.backup.u, mech_guard.backup.v, u_pred_end, v_pred_end,
+                        tab.c[s], dt, rt.v_stage_override);
                     rt.has_stage_u_override = true;
+                    rt.has_stage_v_override = true;
                     if (s == 0) {
                         if (!evaluate_rk_stage_rhs(
                                 ctx, ctx.state.m_xyz, ctx.state.current_time,
@@ -681,6 +799,7 @@ bool context_step_explicit_rk_mfem(
                     total_rhs += 1;
                 }
                 rt.has_stage_u_override = false;
+                rt.has_stage_v_override = false;
                 for (size_t i = 0; i < dof_len; ++i) {
                     double accum = 0.0;
                     for (int s = 0; s < tab.stages; ++s) {
@@ -879,6 +998,38 @@ bool context_step_explicit_rk_mfem(
                         m_cand_soa[1u * n_nodes + i] = ws.m_candidate[3u * i + 1u];
                         m_cand_soa[2u * n_nodes + i] = ws.m_candidate[3u * i + 2u];
                     }
+                    if (barnett_active) {
+                        rt.u_stage_override = u_pred_end;
+                        rt.v_stage_override = v_pred_end;
+                        rt.has_stage_u_override = true;
+                        rt.has_stage_v_override = true;
+                        std::vector<double> k_cand_aos(dof_len, 0.0);
+                        if (!evaluate_rk_stage_rhs(
+                                ctx,
+                                ws.m_candidate,
+                                ctx.state.current_time + dt,
+                                stage_identity(target_step, attempt_identity, 0x300u),
+                                ws,
+                                k_cand_aos,
+                                nullptr,
+                                nullptr,
+                                nullptr,
+                                &timings,
+                                error)) {
+                            reset_mech_stage_override();
+                            ws.fsal_valid = false;
+                            if (ctx.interrupt.step_interrupted) {
+                                return true;
+                            }
+                            return false;
+                        }
+                        reset_mech_stage_override();
+                        for (uint32_t i = 0; i < n_nodes; ++i) {
+                            dm_dt_cand_soa[0u * n_nodes + i] = k_cand_aos[3u * i + 0u];
+                            dm_dt_cand_soa[1u * n_nodes + i] = k_cand_aos[3u * i + 1u];
+                            dm_dt_cand_soa[2u * n_nodes + i] = k_cand_aos[3u * i + 2u];
+                        }
+                    }
                     if (!rt.dynamic_stepper.advance_step(
                             ctx.state.current_time + dt,
                             dt,
@@ -886,7 +1037,8 @@ bool context_step_explicit_rk_mfem(
                             n_nodes,
                             nullptr,
                             mech_diag,
-                            error)) {
+                            error,
+                            barnett_active ? dm_dt_cand_soa.data() : nullptr)) {
                         ws.fsal_valid = false;
                         return false;
                     }
@@ -897,9 +1049,34 @@ bool context_step_explicit_rk_mfem(
             }
             rt.u_curr = rt.dynamic_stepper.u();
             rt.v_curr = rt.dynamic_stepper.v();
+            if (rt.taylor_hood_active) {
+                rt.p_curr = rt.dynamic_stepper.p();
+            }
+            if (rt.piezo_active) {
+                rt.phi_curr = rt.dynamic_stepper.phi();
+                rt.e_elec_j = mech_diag.e_elec_j;
+                rt.h_piezo_j = mech_diag.h_piezo_j;
+                rt.gauss_residual_norm = mech_diag.gauss_residual_norm;
+                rt.max_abs_phi_e_v = mech_diag.max_abs_phi_e_v;
+            }
+            if (barnett_active) {
+                rt.dm_dt_curr_soa = dm_dt_cand_soa;
+            }
             rt.e_el_j = mech_diag.e_el_j;
             rt.e_kin_el_j = mech_diag.e_kin_el_j;
             rt.elastic_residual_norm = mech_diag.linear_rel_residual;
+            rt.max_pressure_residual_rel = std::max(
+                rt.max_pressure_residual_rel, mech_diag.pressure_residual_rel);
+            rt.interface_energy_j = mech_diag.interface_energy_j;
+            if (rt.green_lagrange_active) {
+                rt.last_newton_iterations = mech_diag.newton_iterations;
+                rt.total_newton_iterations += mech_diag.newton_iterations;
+                rt.last_newton_rel_residual = mech_diag.newton_rel_residual;
+                rt.min_deformation_jacobian = std::min(
+                    rt.min_deformation_jacobian, mech_diag.min_deformation_jacobian);
+                rt.max_green_lagrange_strain = std::max(
+                    rt.max_green_lagrange_strain, mech_diag.max_green_lagrange_strain);
+            }
             rt.max_pcg_iters = std::max({
                 rt.max_pcg_iters,
                 static_cast<uint32_t>(std::max(0, mech_diag.linear_iterations)),
@@ -932,7 +1109,10 @@ bool context_step_explicit_rk_mfem(
                  ctx.oersted.stage_source_state_revision != 0);
             validity.transport = validity.time &&
                 (!ctx.stage_transport.has_stage_callback ||
-                 ctx.stage_transport.stage_source_state_revision != 0);
+                 ctx.stage_transport.stage_source_state_revision != 0) &&
+                !(ctx.tunnel_transport.enabled &&
+                  (ctx.tunnel_transport.circuit_enabled || ctx.tunnel_transport.oersted_enabled)) &&
+                !ctx.tier2_spin_transport.enabled;
             validity.projection = validity.state;
             final_stage_cache_valid = validity.valid();
         }
@@ -974,6 +1154,30 @@ bool context_step_explicit_rk_mfem(
         std::swap(ctx.effective_field.h_xyz, ws.h_eff_tmp);
     } else {
         endpoint_telemetry.endpoint_refreshes += 1u;
+        if (!evaluate_tunnel_transport_stage(
+                ctx,
+                ws.m_candidate,
+                ctx.state.current_time + dt,
+                stage_identity(target_step, attempt_identity, 0xffffu),
+                error)) {
+            if (ctx.interrupt.step_interrupted) {
+                ws.fsal_valid = false;
+                return true;
+            }
+            return false;
+        }
+        if (!evaluate_tier2_spin_transport_stage(
+                ctx,
+                ws.m_candidate,
+                ctx.state.current_time + dt,
+                stage_identity(target_step, attempt_identity, 0xffffu),
+                error)) {
+            if (ctx.interrupt.step_interrupted) {
+                ws.fsal_valid = false;
+                return true;
+            }
+            return false;
+        }
         if (!compute_effective_fields_for_magnetization(
                 ctx,
                 ws.m_candidate,
@@ -1020,6 +1224,7 @@ bool context_step_explicit_rk_mfem(
     if (ctx.frozen_spins.enabled()) {
         ctx.frozen_spins.project_onto_reference(ctx.state.m_xyz);
     }
+    commit_tunnel_transport_accepted_step(ctx, ctx.state.current_time, dt);
     ctx.state.current_time += dt;
     ctx.state.step_count += 1;
     ctx.exchange.mfem.ready = true;
@@ -1053,6 +1258,9 @@ bool context_step_explicit_rk_mfem(
             ctx.state.current_time,
             ctx.zeeman.stage_start_time_s);
         add_transport_stage_rhs(ctx, ctx.state.m_xyz, ws.k[0], max_rhs_final);
+        add_cpu_barnett_direct_torque_aos(ctx, ctx.state.m_xyz, ws.k[0], max_rhs_final);
+        add_interface_stt_rhs_aos(ctx, ctx.tunnel_transport.stt, ctx.state.m_xyz, ws.k[0], max_rhs_final);
+        add_tier2_spin_transport_rhs_aos(ctx, ctx.state.m_xyz, ws.k[0], max_rhs_final);
         zero_non_magnetic_nodes_aos(ws.k[0], ctx.mesh.magnetic_node_mask);
         if (ctx.frozen_spins.enabled()) {
             ctx.frozen_spins.zero_frozen_rhs(ws.k[0]);

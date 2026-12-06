@@ -68,6 +68,7 @@ export {
   type ScriptFoldToggleRequest,
   type ScriptInspectorPatchInput,
   type ScriptInspectorPatchTransaction,
+  type ScriptMaterialCatalogItem,
   type ScriptNavigationRequest,
   type ScriptOrigin,
   type ScriptSourceHydrationPayload,

@@ -34,13 +34,16 @@ import type {
   PlatformGpuInventoryResource,
 } from "../api/apiTypes";
 import { useKernel } from "../KernelContext";
+import { remoteBackends } from "../remote/remoteBackends";
 import { analyzeSessionTabs } from "./analyzeSessionTabs";
 import { createProblemWithPendingFormGuard } from "./createProblemWithPendingFormGuard";
-import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
+import { markPendingTabSessionReplacement } from "./tabRoutes";
+import { sessionRequestScopeKey } from "../resources/sessionResourceIdentity";
 import {
-  cancelDomainSetupNavigation,
-  requestDomainSetupNavigation,
-} from "./domainSetupNavigation";
+  SESSION_STATUS_RESOURCE_KEY,
+  useSessionResourceIdentity,
+} from "../resources/useSessionStatus";
+import { requestDomainSetupNavigation } from "./domainSetupNavigation";
 import { useOutputStorageDefaults } from "../resources/useOutputStorageDefaults";
 import { tauriInvoke } from "../persistence/ProjectDocumentController";
 import { createProjectAuthoringSessionBinding } from "../persistence/ProjectAuthoringSessionBinding";
@@ -198,6 +201,7 @@ export function NewProblemDialog({
   readonly open: boolean;
 }) {
   const kernel = useKernel();
+  const activeSessionIdentity = useSessionResourceIdentity();
   const defaults = useOutputStorageDefaults(open);
   const capabilities = useNewProblemCapabilities(open);
   const gpuInventory = useNewProblemGpuInventory(open);
@@ -219,7 +223,13 @@ export function NewProblemDialog({
   const [folderOverride, setFolderOverride] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<Partial<OutputStorageDefaultsRequest>>({});
   const [remember, setRemember] = useState(true);
-  const [replaceConfirmed, setReplaceConfirmed] = useState(false);
+  const [sessionMode, setSessionMode] = useState<"replace" | "concurrent">("concurrent");
+  const [confirmedReplaceTarget, setConfirmedReplaceTarget] = useState<{
+    readonly scope: string | null;
+    readonly sessionId: string | null;
+    readonly sessionEpoch: number | null;
+    readonly confirmedForReplace: boolean;
+  } | null>(null);
   const [pending, setPending] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const canBrowse = useSyncExternalStore(
@@ -277,7 +287,49 @@ export function NewProblemDialog({
   const hasManualOutputParent = Boolean(overrides.output_parent?.trim());
   const hasDirtyProject =
     projectDocument.state === "ready" && projectDocument.resource.dirty;
-  const mustConfirmReplacement = hasActiveSession || hasDirtyProject;
+  // Preserve explicit Replace mode across transient identity loss (never silently
+  // flipping an open Replace form to create_new_slot=true while identity reloads).
+  const replaceCurrent = sessionMode === "replace";
+  const targetSessionId =
+    activeSessionIdentity?.sessionId ??
+    (typeof kernel.api.getActiveSessionId === "function"
+      ? kernel.api.getActiveSessionId()
+      : null);
+  const currentReplaceScope = activeSessionIdentity
+    ? sessionRequestScopeKey(activeSessionIdentity)
+    : (kernel.commands?.getSessionScopeKey?.() ?? null);
+  const rawScopeEpoch = activeSessionIdentity?.requestScopeEpoch ?? null;
+  const scopeEpochTail =
+    rawScopeEpoch && rawScopeEpoch.includes(":")
+      ? rawScopeEpoch.slice(rawScopeEpoch.lastIndexOf(":") + 1)
+      : rawScopeEpoch;
+  const parsedScopeEpoch = scopeEpochTail ? Number(scopeEpochTail.trim()) : Number.NaN;
+  const currentReplaceEpoch =
+    Number.isSafeInteger(parsedScopeEpoch) && parsedScopeEpoch >= 0 ? parsedScopeEpoch : null;
+  const hasConfirmedReplaceTarget = Boolean(
+    hasActiveSession && activeSessionIdentity && targetSessionId && currentReplaceScope,
+  );
+  const liveIdentityKey = hasConfirmedReplaceTarget
+    ? `${targetSessionId}\u0000${currentReplaceScope}\u0000${currentReplaceEpoch ?? ""}`
+    : null;
+  const [lastLiveIdentityKey, setLastLiveIdentityKey] = useState<string | null>(liveIdentityKey);
+  if (lastLiveIdentityKey !== liveIdentityKey) {
+    setLastLiveIdentityKey(liveIdentityKey);
+    if (confirmedReplaceTarget !== null) {
+      setConfirmedReplaceTarget(null);
+    }
+  }
+  const replaceIdentityUnavailable = replaceCurrent && !hasConfirmedReplaceTarget;
+  const replaceConfirmed =
+    confirmedReplaceTarget !== null &&
+    confirmedReplaceTarget.confirmedForReplace === replaceCurrent &&
+    (!replaceCurrent ||
+      (hasConfirmedReplaceTarget &&
+        confirmedReplaceTarget.scope === currentReplaceScope &&
+        confirmedReplaceTarget.sessionId === targetSessionId &&
+        confirmedReplaceTarget.sessionEpoch === currentReplaceEpoch));
+  const gpuReservationOwnerId = replaceCurrent ? targetSessionId : null;
+  const mustConfirmReplacement = replaceCurrent || hasDirtyProject;
   const disabled = pending || browsing || creationAccepted;
   const execution = resolveNewProblemExecution(
     backend,
@@ -295,7 +347,7 @@ export function NewProblemDialog({
     (execution.creationDevice === "gpu" && detectedGpuCount > 0);
   const gpuSelectionError =
     gpuControlsActive && execution.canCreate
-      ? validateGpuSelectionDraft(gpuSelection, gpuInventory)
+      ? validateGpuSelectionDraft(gpuSelection, gpuInventory, gpuReservationOwnerId)
       : null;
 
   const blockingReasons = resolveNewProblemBlockingReasons({
@@ -313,6 +365,7 @@ export function NewProblemDialog({
     pendingOrBrowsing: pending || browsing,
     projectDocumentLoading: projectDocument.state === "loading",
     replaceConfirmed,
+    replaceIdentityUnavailable,
     storageDefaultsStatus: defaults.status,
     tempError,
     tempParentExplicit: settings.temp_parent,
@@ -413,27 +466,55 @@ export function NewProblemDialog({
 
   const create = async () => {
     if (!canCreate || !execution.creationDevice) return;
+    if (
+      replaceCurrent &&
+      (!replaceConfirmed ||
+        !hasConfirmedReplaceTarget ||
+        !confirmedReplaceTarget?.scope ||
+        !confirmedReplaceTarget.sessionId)
+    ) {
+      return;
+    }
     setPending(true);
     setError(null);
     try {
+      const submitSessionId = replaceCurrent
+        ? (confirmedReplaceTarget?.sessionId ?? targetSessionId)
+        : null;
+      const submitSessionEpoch = replaceCurrent
+        ? (confirmedReplaceTarget?.sessionEpoch ?? currentReplaceEpoch)
+        : null;
+      const submitSessionScope = replaceCurrent
+        ? (confirmedReplaceTarget?.scope ?? null)
+        : null;
+      const requestDevice = execution.sessionRequestDevice ?? execution.creationDevice;
       const includeGpuSelection =
-        preferredDevice === "gpu" ||
-        preferredDevice === "auto" ||
-        gpuSelection.selector !== "any_compatible" ||
-        gpuSelection.allocationMode === "session_reserved" ||
-        gpuSelection.selectionPolicy !== "auto" ||
-        gpuSelection.minVramGiB.trim().length > 0;
+        requestDevice !== "cpu" &&
+        (preferredDevice === "gpu" ||
+          preferredDevice === "auto" ||
+          gpuSelection.selector !== "any_compatible" ||
+          gpuSelection.allocationMode === "session_reserved" ||
+          gpuSelection.selectionPolicy !== "auto" ||
+          gpuSelection.minVramGiB.trim().length > 0);
       const gpuWire = includeGpuSelection ? gpuSelectionDraftToWire(gpuSelection) : null;
       const outcome = await createProblemWithPendingFormGuard(
         kernel.api.sessions,
         kernel.pendingForms,
         {
           backend,
-          device: execution.sessionRequestDevice ?? execution.creationDevice,
+          device: requestDevice,
           name: name.trim(),
           precision,
-          replace_current: hasActiveSession,
+          create_new_slot: !replaceCurrent,
+          replace_current: replaceCurrent,
           output_storage: storage,
+          ...(replaceCurrent
+            ? {
+                ...(submitSessionId ? { replace_session_id: submitSessionId } : {}),
+                ...(submitSessionEpoch !== null ? { replace_session_epoch: submitSessionEpoch } : {}),
+                ...(submitSessionScope ? { replace_session_scope: submitSessionScope } : {}),
+              }
+            : {}),
           ...(gpuWire
             ? {
                 gpu_selection: {
@@ -457,13 +538,18 @@ export function NewProblemDialog({
       // focus to the newly created live simulation tab.
       analyzeSessionTabs.deactivate();
       const response = outcome.response;
+      if (replaceCurrent && remoteBackends.getSnapshot().activeRemoteId === null) {
+        markPendingTabSessionReplacement(targetSessionId, response.session_id);
+      }
+      if (typeof kernel.api.setActiveSessionId === "function") {
+        kernel.api.setActiveSessionId(response.session_id);
+      }
       // Recorded before the session readback can confirm the new session;
       // the session connectors apply it once the identity is confirmed.
-      if (domainSetupChoice === "now") {
-        requestDomainSetupNavigation(response.session_id);
-      } else {
-        cancelDomainSetupNavigation();
-      }
+      requestDomainSetupNavigation(
+        response.session_id,
+        domainSetupChoice === "now" ? "universe" : "model",
+      );
       const revision = `session:${response.session_id}`;
       kernel.resources.invalidate(SESSIONS_PATH, revision);
       kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
@@ -638,7 +724,12 @@ export function NewProblemDialog({
                       { label: "FEM", value: "fem" },
                     ]}
                     value={backend}
-                    onValueChange={setBackend}
+                    onValueChange={(nextBackend) => {
+                      setBackend(nextBackend);
+                      if (nextBackend === "fem" && precision === "single") {
+                        setPrecision("double");
+                      }
+                    }}
                   />
                   <p className="fm-new-problem__hint">
                     {backend === "fdm"
@@ -653,7 +744,15 @@ export function NewProblemDialog({
                     disabled={disabled}
                     options={[
                       { label: "Double (f64)", value: "double" },
-                      { label: "Single (f32)", value: "single" },
+                      {
+                        accessibleLabel:
+                          backend === "fem"
+                            ? "Single (f32), unavailable for FEM"
+                            : undefined,
+                        disabled: backend === "fem",
+                        label: "Single (f32)",
+                        value: "single",
+                      },
                     ]}
                     value={precision}
                     onValueChange={(nextPrecision) => {
@@ -663,6 +762,11 @@ export function NewProblemDialog({
                       }
                     }}
                   />
+                  {backend === "fem" ? (
+                    <p className="fm-new-problem__hint">
+                      Single precision (f32) is not available for FEM yet.
+                    </p>
+                  ) : null}
                   <div
                     className="fm-new-problem__precision-overview"
                     aria-label={`${backend.toUpperCase()} precision support overview`}
@@ -803,6 +907,7 @@ export function NewProblemDialog({
                         onChange={setGpuSelection}
                         inventory={gpuInventory}
                         disabled={disabled}
+                        currentSessionId={gpuReservationOwnerId}
                         legend="CUDA GPU selection"
                       />
                       <GpuAllocationModeControl
@@ -1053,6 +1158,24 @@ export function NewProblemDialog({
                 </p>
               </div>
             </aside>
+            {(hasActiveSession || replaceCurrent) && !creationAccepted ? (
+              <div className="fm-new-problem__field fm-new-problem__replacement">
+                <span>Active simulation</span>
+                <SegmentedControl
+                  aria-label="Active simulation behavior"
+                  disabled={disabled}
+                  options={[
+                    { label: "Replace current", value: "replace" },
+                    { label: "Open as new concurrent session", value: "concurrent" },
+                  ]}
+                  value={sessionMode}
+                  onValueChange={(value) => {
+                    setSessionMode(value as "replace" | "concurrent");
+                    setConfirmedReplaceTarget(null);
+                  }}
+                />
+              </div>
+            ) : null}
             {mustConfirmReplacement && !creationAccepted ? (
               <label
                 className="fm-new-problem__check fm-new-problem__replacement"
@@ -1060,9 +1183,20 @@ export function NewProblemDialog({
               >
                 <Checkbox
                   checked={replaceConfirmed}
-                  disabled={disabled}
+                  disabled={disabled || replaceIdentityUnavailable}
                   id="fm-new-problem-replace"
-                  onChange={(event) => setReplaceConfirmed(event.target.checked)}
+                  onChange={(event) => {
+                    if (event.target.checked && !replaceIdentityUnavailable) {
+                      setConfirmedReplaceTarget({
+                        scope: currentReplaceScope,
+                        sessionId: targetSessionId,
+                        sessionEpoch: currentReplaceEpoch,
+                        confirmedForReplace: replaceCurrent,
+                      });
+                    } else {
+                      setConfirmedReplaceTarget(null);
+                    }
+                  }}
                 />
                 <span>
                   Replace the active simulation and its unsaved project changes.

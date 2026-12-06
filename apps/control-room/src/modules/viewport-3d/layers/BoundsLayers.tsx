@@ -2,7 +2,7 @@
 
 import type { ThreeEvent } from "@react-three/fiber";
 import { useCallback, useEffect, useId, useMemo, memo } from "react";
-import { BufferAttribute, BufferGeometry } from "three";
+import { BufferAttribute, BufferGeometry, type Material } from "three";
 import type { ColorRepresentation } from "three";
 import { RENDER_POLICIES, type RenderSemantic, materialPolicyProps } from "./viewport3DRenderPolicy";
 
@@ -17,6 +17,8 @@ import { createViewport3DGpuUploadManager } from "../build-engine/gpu/viewport3d
 import { resolveMeshPartBounds, selectionForMeshPart, type Viewport3DMeshPart, type Viewport3DPartSelection } from "../viewport3dDomainAdapter";
 import type { Viewport3DResourceTracker } from "../viewport3dDiagnostics";
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
+import { useViewport3DTrimAndPeelState } from "../viewport3dStore";
+import { applyViewport3DTrimShaderPatch } from "../viewport3dTrimShader";
 
 import { useViewport3DGeometryUpload } from "../hooks/useViewport3DGeometryUpload";
 import { useViewport3DScalarColorUpload } from "../hooks/useViewport3DScalarColorUpload";
@@ -120,21 +122,23 @@ export function BoundsVolumeWireframe({
   color,
   opacity,
   policySemantic,
+  divisions,
   tracker,
 }: {
   bounds: Viewport3DBounds | null;
   color: ColorRepresentation;
   opacity: number;
-  policySemantic: Extract<RenderSemantic, "featureEdges" | "hiddenEdges">;
+  policySemantic: Extract<RenderSemantic, "featureEdges" | "hiddenEdges" | "selectionShell">;
+  divisions?: number;
   tracker: Viewport3DResourceTracker;
 }) {
   const geometry = useMemo(() => {
-    const positions = buildBoundsVolumeWireframePositions(bounds);
+    const positions = buildBoundsVolumeWireframePositions(bounds, divisions);
     if (!positions) return null;
     const next = new BufferGeometry();
     next.setAttribute("position", new BufferAttribute(positions, 3));
     return next;
-  }, [bounds]);
+  }, [bounds, divisions]);
 
   useEffect(() => {
     if (!geometry) return undefined;
@@ -188,6 +192,20 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
   vectorStyle: VectorFieldLayerVectorStyle;
 }) {
   const invalidate = useBatchedInvalidate();
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
+  const airboxTrimApply = trim.mode !== "off" && trim.scope === "scene";
+  const airboxPeelApply = peel.enabled && peel.scope === "scene";
+  const airboxPeelAlphaActive = airboxPeelApply && peel.style === "alpha";
+  const attachAirboxTrimMaterial = useCallback(
+    (material: Material | null) => {
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, {
+        peelApply: airboxPeelApply,
+        trimApply: airboxTrimApply,
+      });
+    },
+    [airboxPeelApply, airboxTrimApply],
+  );
   const resolvedSettings =
     resolveAirboxTopologyVisualizationSettings(settings, topologyFreshness);
   const renderSettings = resolvedSettings;
@@ -432,6 +450,7 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
                 <lineBasicMaterial
                   color={wireframeColorFromSettings(renderSettings, colors.wire)}
                   opacity={renderPlan.wireframe.opacity}
+                  ref={attachAirboxTrimMaterial}
                   {...materialPolicyProps(airboxWireframeSemantic)}
                 />
               </lineSegments>
@@ -466,6 +485,7 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
               <pointsMaterial
                 color={pointColorFromSettings(renderSettings, colors.wire)}
                 opacity={renderPlan.points.opacity}
+                ref={attachAirboxTrimMaterial}
                 sizeAttenuation={false}
                 size={3}
                 {...materialPolicyProps("points")}
@@ -489,9 +509,12 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
             fieldBufferId={requestedFieldBufferId}
             opacity={renderPlan.vectors.opacity}
             pass={vectorLayerInput.complexGlyphs}
+            peelAlphaActive={airboxPeelAlphaActive}
+            peelApply={airboxPeelApply}
             sessionIdentity={sessionIdentity}
             style={vectorStyleFromSettings(renderSettings, vectorStyle)}
             tracker={tracker}
+            trimApply={airboxTrimApply}
           />
         ) : viewport3DVectorLayersEnabledFromBrowserConfig() &&
         renderPlan.vectors.visible ? (
@@ -505,11 +528,14 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
             colorScale={vectorLayerInput.colorScale}
             materialProfile={materialProfile.glyphs}
             opacity={renderPlan.vectors.opacity}
+            peelAlphaActive={airboxPeelAlphaActive}
+            peelApply={airboxPeelApply}
             fieldBufferId={requestedFieldBufferId}
             sessionIdentity={sessionIdentity}
             segments={vectorLayerInput.segments}
             style={vectorStyleFromSettings(renderSettings, vectorStyle)}
             tracker={tracker}
+            trimApply={airboxTrimApply}
           />
         ) : null}
       </group>
@@ -530,6 +556,7 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
           <meshBasicMaterial
             color={materialColor}
             opacity={opacity}
+            ref={attachAirboxTrimMaterial}
             toneMapped={materialProfile.airSurface.toneMapped}
             vertexColors={hasScalarColors}
             {...materialPolicyProps("airSurface")}
@@ -604,11 +631,14 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
           colorScale={vectorLayerInput.colorScale}
           materialProfile={materialProfile.glyphs}
           opacity={renderPlan.vectors.opacity}
+          peelAlphaActive={airboxPeelAlphaActive}
+          peelApply={airboxPeelApply}
           fieldBufferId={requestedFieldBufferId}
           sessionIdentity={sessionIdentity}
           segments={vectorLayerInput.segments}
           style={vectorStyleFromSettings(renderSettings, vectorStyle)}
           tracker={tracker}
+          trimApply={airboxTrimApply}
         />
       ) : null}
     </group>
@@ -1009,10 +1039,12 @@ export function SelectionHighlightLayerContent({
   bounds,
   colors,
   materialProfile,
+  tracker,
 }: {
   bounds: Viewport3DBounds | null;
   colors: Viewport3DColors;
   materialProfile: Viewport3DMaterialProfile;
+  tracker: Viewport3DResourceTracker;
 }) {
   const renderPlan = resolveViewport3DSelectionRenderPlan(
     Boolean(bounds),
@@ -1020,10 +1052,13 @@ export function SelectionHighlightLayerContent({
   );
   if (!renderPlan.visible) return null;
   return (
-    <BoundsBox
+    <BoundsVolumeWireframe
       bounds={bounds}
       color={colors.accent}
+      divisions={1}
       opacity={renderPlan.opacity}
+      policySemantic="selectionShell"
+      tracker={tracker}
     />
   );
 }

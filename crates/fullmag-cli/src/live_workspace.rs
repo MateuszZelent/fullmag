@@ -18,7 +18,7 @@ use crate::communication_policy::{
     LIVE_PUBLISH_FAST_INTERVAL, LIVE_PUBLISH_MIN_INTERVAL, LIVE_SCALAR_TELEMETRY_INTERVAL,
 };
 use crate::control_room::{
-    api_base_url, api_is_ready, api_port, current_live_api_client, sync_current_live_delta,
+    api_base_url, api_is_ready, api_port, sync_current_live_delta,
     sync_current_live_snapshot,
 };
 use crate::feature_flags::FeatureFlags;
@@ -1584,6 +1584,7 @@ pub(crate) struct CurrentLivePublisher {
     #[expect(dead_code, reason = "owned by the dormant bounded publisher close path")]
     completion: Arc<Mutex<Option<LivePublisherCompletion>>>,
     terminal: Arc<TerminalPublication>,
+    publisher_scope: Option<Arc<crate::control_room::live_publisher_scope::LivePublisherScope>>,
 }
 
 struct LivePublisherCompletion {
@@ -1733,6 +1734,12 @@ fn scalar_payload_finished(payload: &CurrentLiveSnapshotPayload) -> bool {
 }
 
 impl CurrentLivePublisher {
+    pub(crate) fn publisher_scope(
+        &self,
+    ) -> Option<Arc<crate::control_room::live_publisher_scope::LivePublisherScope>> {
+        self.publisher_scope.clone()
+    }
+
     pub(crate) fn unpublished_grid_refresh() -> Self {
         // A grid authoring operation has no scientific run to publish. Its
         // exact mesh receipt is sent synchronously at the terminal boundary.
@@ -1784,6 +1791,7 @@ impl CurrentLivePublisher {
             stopping: Arc::new(AtomicBool::new(false)),
             completion: Arc::new(Mutex::new(None)),
             terminal: Arc::new(TerminalPublication::new(false)),
+            publisher_scope: None,
         }
     }
 
@@ -1842,6 +1850,7 @@ impl CurrentLivePublisher {
         let worker_session_id = session_id.to_string();
         let terminal = Arc::new(TerminalPublication::new(true));
         let worker_terminal = Arc::clone(&terminal);
+        let stored_publisher_scope = publisher_scope.clone();
         let thread_name = format!("fullmag-live-publisher-{session_id}");
         let worker = std::thread::Builder::new()
             .name(thread_name)
@@ -1891,6 +1900,7 @@ impl CurrentLivePublisher {
                 receipt: receipt_rx, worker,
             }))),
             terminal,
+            publisher_scope: stored_publisher_scope,
         }
     }
 
@@ -5547,6 +5557,128 @@ mod tests {
             true
         ));
     }
+
+    #[test]
+    fn owner_session_lost_targets_explicit_session_status_with_scope_and_auth() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        struct AuthReset(Option<std::ffi::OsString>);
+        impl Drop for AuthReset {
+            fn drop(&mut self) {
+                crate::control_room::clear_pinned_api_auth_target_for_test();
+                match &self.0 {
+                    Some(v) => std::env::set_var("FULLMAG_API_AUTH_TOKEN", v),
+                    None => std::env::remove_var("FULLMAG_API_AUTH_TOKEN"),
+                }
+            }
+        }
+
+        let _guard = crate::control_room::TEST_AUTH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = AuthReset(std::env::var_os("FULLMAG_API_AUTH_TOKEN"));
+        let instance_id = "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = std::thread::spawn(move || {
+            let responses = [
+                (
+                    "200 OK",
+                    r#"{"session":{"session_id":"session-b","request_scope_epoch":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb:4"}}"#,
+                ),
+                ("404 Not Found", r#"{"code":"session_not_found"}"#),
+                ("404 Not Found", r#"{"code":"session_not_found"}"#),
+            ];
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().expect("accept owner_session_lost probe");
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                loop {
+                    let mut buf = [0u8; 4096];
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if req.starts_with("GET /healthz ") {
+                        let health = r#"{"status":"ok","service":"fullmag-api"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
+                            health.len()
+                        );
+                        stream.write_all(reply.as_bytes()).expect("write healthz");
+                        continue;
+                    }
+                    captured_srv.lock().unwrap().push(req);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).expect("write response");
+                    break;
+                }
+            }
+        });
+
+        std::env::set_var("FULLMAG_API_AUTH_TOKEN", "owner-lost-secret");
+        crate::control_room::pin_verified_api_auth_target_for_test(
+            "http",
+            "127.0.0.1",
+            port,
+            instance_id,
+        );
+        let bound_scope = crate::control_room::live_publisher_scope::LivePublisherScope::from_expected_scope_for_test(Some(
+            crate::control_room::live_publisher_scope::ExpectedSessionScope {
+                session_id: "session-b".to_string(),
+                session_epoch: "session-b@epoch-1".to_string(),
+                request_scope_epoch: format!("{instance_id}:4"),
+            },
+        ));
+        let unbound_scope = crate::control_room::live_publisher_scope::LivePublisherScope::from_expected_scope_for_test(None);
+        let api_base = format!("http://127.0.0.1:{port}");
+
+        assert!(
+            !super::owner_session_lost_at_base(&api_base, "session-b", Some(&bound_scope)),
+            "matching 200 on explicit /v2/sessions/session-b/status must not report owner lost"
+        );
+        assert!(
+            !super::owner_session_lost_at_base(&api_base, "session-b", Some(&unbound_scope)),
+            "404 before publisher_scope is bound must preserve bootstrap grace"
+        );
+        assert!(
+            super::owner_session_lost_at_base(&api_base, "session-b", Some(&bound_scope)),
+            "404 after publisher_scope is bound must report owner lost"
+        );
+
+        server.join().unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        for (idx, req) in reqs.iter().enumerate() {
+            assert!(
+                req.starts_with("GET /v2/sessions/session-b/status "),
+                "request {idx} must target explicit /v2/sessions/session-b/status, got: {req}"
+            );
+            let lower = req.to_ascii_lowercase();
+            assert!(
+                lower.contains("authorization: bearer owner-lost-secret"),
+                "request {idx} must include Bearer auth: {req}"
+            );
+            assert!(
+                lower.contains(&format!("x-fullmag-api-instance: {instance_id}")),
+                "request {idx} must include pinned instance header: {req}"
+            );
+        }
+        assert!(
+            reqs[0]
+                .to_ascii_lowercase()
+                .contains("x-fullmag-session-scope: session=session-b&"),
+            "bound session-b owner check must include x-fullmag-session-scope: {}",
+            reqs[0]
+        );
+    }
 }
 
 fn current_live_publisher_loop(
@@ -5582,7 +5714,7 @@ fn current_live_publisher_loop(
         match wake_rx.recv_timeout(LIVENESS_HEARTBEAT_INTERVAL) {
             Ok(()) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if owner_session_lost(&session_id, enable_api_fallback) {
+                if owner_session_lost(&session_id, enable_api_fallback, publisher_scope.as_deref()) {
                     return Err(anyhow!("live publication session owner changed"));
                 }
                 if let Err(error) = publish_idle_liveness_heartbeat(&session_id, &delta_sink) {
@@ -5596,7 +5728,7 @@ fn current_live_publisher_loop(
             publisher_scope.as_ref(),
             &delta_sink, &full_sink, &diagnostics, &mut successful_publish_window,
             &pending_scalar_rows, &state_source, &payload, &scalar_gate, &mut has_published);
-        if owner_session_lost(&session_id, enable_api_fallback) {
+        if owner_session_lost(&session_id, enable_api_fallback, publisher_scope.as_deref()) {
             return Err(anyhow!("live publication session owner changed"));
         }
         if !coalesce_delay.is_zero() {
@@ -5607,7 +5739,7 @@ fn current_live_publisher_loop(
                 publisher_scope.as_ref(),
                 &delta_sink, &full_sink, &diagnostics, &mut successful_publish_window,
                 &pending_scalar_rows, &state_source, &payload, &scalar_gate, &mut has_published);
-            if owner_session_lost(&session_id, enable_api_fallback) {
+            if owner_session_lost(&session_id, enable_api_fallback, publisher_scope.as_deref()) {
                 return Err(anyhow!("live publication session owner changed"));
             }
             let min_interval = configured_publish_interval.unwrap_or_else(|| {
@@ -5876,7 +6008,11 @@ fn publish_requested_terminal(
         let queued = payload.lock().map_err(|_| anyhow!("terminal pending payload lock poisoned"))?.clone();
         terminal_payload_owner(&queued, identity)?;
         let owner = if verify_api_owner {
-            match crate::control_room::capture_terminal_snapshot_owner(session_id, &identity.run_id)? {
+            match crate::control_room::capture_terminal_snapshot_owner_with_scope(
+                session_id,
+                &identity.run_id,
+                publisher_scope.map(Arc::as_ref),
+            )? {
                 Some(owner) => Some(owner),
                 None if !*has_published => {
                     let empty = crate::control_room::TerminalSnapshotOwner {
@@ -5890,7 +6026,11 @@ fn publish_requested_terminal(
                     let scope = publisher_scope.context("terminal publisher scope missing")?;
                     crate::control_room::sync_current_live_terminal_snapshot(session_id, &bootstrap, &empty, scope)?;
                     *has_published = true;
-                    Some(crate::control_room::capture_terminal_snapshot_owner(session_id, &identity.run_id)?
+                    Some(crate::control_room::capture_terminal_snapshot_owner_with_scope(
+                        session_id,
+                        &identity.run_id,
+                        publisher_scope.map(Arc::as_ref),
+                    )?
                         .ok_or_else(|| anyhow!("terminal bootstrap owner disappeared"))?)
                 }
                 None => return Err(anyhow!("previously published terminal owner disappeared")),
@@ -5923,7 +6063,11 @@ fn publish_requested_terminal(
             return Err(error);
         }
         if let Some(expected) = owner {
-            let actual = crate::control_room::capture_terminal_snapshot_owner(session_id, &identity.run_id)?;
+            let actual = crate::control_room::capture_terminal_snapshot_owner_with_scope(
+                session_id,
+                &identity.run_id,
+                publisher_scope.map(Arc::as_ref),
+            )?;
             if actual.as_ref() != Some(&expected) {
                 return Err(anyhow!("terminal publication owner changed before ACK"));
             }
@@ -5959,27 +6103,65 @@ fn terminal_workspace_owner(
     Ok(())
 }
 
-fn owner_session_lost(session_id: &str, enabled: bool) -> bool {
+fn owner_session_lost(
+    session_id: &str,
+    enabled: bool,
+    publisher_scope: Option<&crate::control_room::live_publisher_scope::LivePublisherScope>,
+) -> bool {
     if !enabled || !api_is_ready(api_port()) {
         return false;
     }
-    let Ok(response) = current_live_api_client()
-        .get(format!("{}/v2/sessions/current/status", api_base_url()))
-        .send()
-    else {
+    owner_session_lost_at_base(&api_base_url(), session_id, publisher_scope)
+}
+
+fn owner_session_lost_at_base(
+    api_base: &str,
+    session_id: &str,
+    publisher_scope: Option<&crate::control_room::live_publisher_scope::LivePublisherScope>,
+) -> bool {
+    let status_url = crate::control_room::session_status_api_url_for_base(api_base, session_id);
+    if crate::control_room::ensure_url_transport_security_for_auth(&status_url).is_err() {
+        return false;
+    }
+    let pinned_instance = crate::control_room::pinned_api_auth_instance_for_url(&status_url);
+    let mut extra_headers = Vec::new();
+    let mut fallback_instance = None;
+    if let Some(scope) = publisher_scope {
+        if let Ok(Some(scope_header)) = scope.current_scope_header_for_session(session_id) {
+            extra_headers.push((
+                crate::control_room::live_publisher_scope::HEADER_NAME.to_string(),
+                scope_header,
+            ));
+        }
+        if pinned_instance.is_none() && crate::control_room::api_auth_token_from_env().is_none() {
+            fallback_instance = scope.current_api_instance_id();
+        }
+    }
+    let Ok(response) = crate::control_room::send_verified_api_request(
+        "GET",
+        &status_url,
+        &extra_headers,
+        None,
+        fallback_instance.as_deref(),
+        std::time::Duration::from_secs(20),
+        crate::control_room::DEFAULT_MAX_API_RESPONSE_BYTES,
+    ) else {
         return false;
     };
     // A publisher can legitimately reach the API before its first snapshot
-    // has been accepted.  Treat the empty current workspace as a bootstrap
-    // state so the worker can publish that snapshot; only an explicitly
-    // different session means that another owner replaced us.
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return false;
+    // has been accepted. Treat an unbound 404 as bootstrap grace so the
+    // worker can publish that snapshot; once bound to a session slot, 404 or
+    // 409 means the owned session slot was retired or replaced.
+    if response.status == 404 {
+        return publisher_scope.is_some_and(|scope| scope.is_bound().unwrap_or(false));
+    }
+    if response.status == 409 {
+        return true;
     }
     let Some(current_session_id) = response
         .error_for_status()
         .ok()
-        .and_then(|response| response.json::<serde_json::Value>().ok())
+        .and_then(|()| response.json::<serde_json::Value>().ok())
         .and_then(|body| {
             body.get("session")
                 .and_then(|session| session.get("session_id"))

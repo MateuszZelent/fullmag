@@ -47,6 +47,10 @@ interface GlobalPhysicsDraft {
   activeCount: number;
   fieldDriveCount: number;
   couplingCount: number;
+  mechanicalBcCount: number;
+  acousticDriveCount: number;
+  electricBcCount: number;
+  mechanicalInterfaceCount: number;
 }
 
 export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelProps) {
@@ -147,6 +151,10 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
 
   const fieldDriveCount = extractFieldDriveItems(fieldDrives.data).length;
   const couplingCount = scene.data?.couplings?.length ?? 0;
+  const mechanicalBcCount = scene.data?.mechanical_bcs?.length ?? 0;
+  const acousticDriveCount = scene.data?.acoustic_drives?.length ?? 0;
+  const electricBcCount = scene.data?.electric_bcs?.length ?? 0;
+  const mechanicalInterfaceCount = scene.data?.mechanical_interfaces?.length ?? 0;
 
   const baseline = useMemo<GlobalPhysicsDraft>(
     () => ({
@@ -154,8 +162,20 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
       activeCount: terms.filter((t) => t.enabled).length,
       fieldDriveCount,
       couplingCount,
+      mechanicalBcCount,
+      acousticDriveCount,
+      electricBcCount,
+      mechanicalInterfaceCount,
     }),
-    [couplingCount, fieldDriveCount, terms],
+    [
+      acousticDriveCount,
+      couplingCount,
+      electricBcCount,
+      fieldDriveCount,
+      mechanicalBcCount,
+      mechanicalInterfaceCount,
+      terms,
+    ],
   );
 
   const handleToggleTerm = useCallback(
@@ -365,6 +385,50 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
                         "physics.couplings",
                         "model:physics:couplings",
                         "Couplings",
+                      ),
+                    },
+                    {
+                      id: "mechanical-bcs",
+                      title: "Mechanical BCs",
+                      subtitle: "Clamped, Dirichlet, traction, roller, periodic, Robin & PML",
+                      badge: `${ctx.draft.mechanicalBcCount}`,
+                      selection: buildRootSelection(
+                        "physics.mechanical-bcs",
+                        "model:physics:mechanical-bcs",
+                        "Mechanical BCs",
+                      ),
+                    },
+                    {
+                      id: "acoustic-drives",
+                      title: "Acoustic Drives",
+                      subtitle: "IDT surface acoustic waves, picosecond laser & harmonic traction",
+                      badge: `${ctx.draft.acousticDriveCount}`,
+                      selection: buildRootSelection(
+                        "physics.acoustic-drives",
+                        "model:physics:acoustic-drives",
+                        "Acoustic Drives",
+                      ),
+                    },
+                    {
+                      id: "electric-bcs",
+                      title: "Electric BCs",
+                      subtitle: "Grounded, open-circuit, Dirichlet V, floating Q₀ & IDT voltage",
+                      badge: `${ctx.draft.electricBcCount}`,
+                      selection: buildRootSelection(
+                        "physics.electric-bcs",
+                        "model:physics:electric-bcs",
+                        "Electric BCs",
+                      ),
+                    },
+                    {
+                      id: "mechanical-interfaces",
+                      title: "Mechanical Interfaces",
+                      subtitle: "Compliant Schoenberg linear-slip interfaces (K_if, D_if)",
+                      badge: `${ctx.draft.mechanicalInterfaceCount}`,
+                      selection: buildRootSelection(
+                        "physics.mechanical-interfaces",
+                        "model:physics:mechanical-interfaces",
+                        "Mechanical Interfaces",
                       ),
                     },
                   ]}

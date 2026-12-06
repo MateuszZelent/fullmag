@@ -5,7 +5,7 @@ use tree_sitter::Node;
 
 use crate::analyze::{clamp_to_char_boundary, extract_callee_info, CollectedCst, LineIndex};
 use crate::option_a::{
-    classify_and_eval_expression, classify_expression, compact_dotted_text, node_text,
+    classify_and_eval_expression, compact_dotted_text, node_text,
     ScopeContext, SymbolTable,
 };
 use crate::provenance_join::{
@@ -117,14 +117,10 @@ pub(crate) fn build_commands_and_static_bindings(
                 }
                 let rhs = site.node.child_by_field_name("right");
                 let (editability, evaluated_value) = match rhs {
-                    Some(r) if include_binding => {
+                    Some(r) if !r.is_missing() && !r.is_error() => {
                         classify_and_eval_expression(r, source, symbols, site.scope)
                     }
-                    Some(r) => (
-                        classify_expression(r, source, symbols, site.scope, None),
-                        None,
-                    ),
-                    None => (EditabilityClass::Unmapped, None),
+                    _ => (EditabilityClass::Unmapped, None),
                 };
 
                 if include_binding {
@@ -140,7 +136,7 @@ pub(crate) fn build_commands_and_static_bindings(
                             span: site.span,
                             value_span,
                             editability: editability.clone(),
-                            evaluated_value,
+                            evaluated_value: evaluated_value.clone(),
                             runtime_trace_index: None,
                         });
                     }
@@ -153,6 +149,21 @@ pub(crate) fn build_commands_and_static_bindings(
                         .or_else(|| Some(infer_attribute_domain(attr_name).to_string()));
                     let start = line_index.line_col(site.span.start);
                     let end = line_index.line_col(site.span.end);
+                    let rhs_arg = rhs
+                        .filter(|r| !r.is_missing() && !r.is_error())
+                        .map(|r| {
+                            let value_span = ByteRange::new(r.start_byte(), r.end_byte());
+                            ParsedCallArg {
+                                name: Some(attr_name.to_string()),
+                                positional_index: None,
+                                span: value_span,
+                                value_span,
+                                value_text: node_text(r, source).to_string(),
+                                is_kwargs_splat: false,
+                                editability: editability.clone(),
+                                evaluated_value: evaluated_value.clone(),
+                            }
+                        });
                     commands.push(ParsedCommand {
                         callee: site.callee.clone(),
                         command_id: attr_spec.map(|a| a.id.clone()),
@@ -166,7 +177,7 @@ pub(crate) fn build_commands_and_static_bindings(
                         func_end_line: site.func_end_line,
                         is_incomplete: site.is_incomplete,
                         has_kwargs_splat: false,
-                        args: Vec::new(),
+                        args: rhs_arg.into_iter().collect(),
                         editability,
                     });
                 }
@@ -867,10 +878,25 @@ fn resolve_assignment_cursor_context(
             let rhs = node.child_by_field_name("right");
             let incomplete =
                 node.has_error() || rhs.map_or(true, |r| r.is_missing() || r.is_error());
-            let editability = rhs
+            let (editability, evaluated_value) = rhs
                 .filter(|r| !r.is_missing() && !r.is_error())
-                .map(|r| classify_expression(r, source, symbols, scope, None))
-                .unwrap_or(EditabilityClass::Unmapped);
+                .map(|r| classify_and_eval_expression(r, source, symbols, scope))
+                .unwrap_or((EditabilityClass::Unmapped, None));
+            let rhs_arg = rhs
+                .filter(|r| !r.is_missing() && !r.is_error())
+                .map(|r| {
+                    let value_span = ByteRange::new(r.start_byte(), r.end_byte());
+                    ParsedCallArg {
+                        name: Some(attr_name.clone()),
+                        positional_index: None,
+                        span: value_span,
+                        value_span,
+                        value_text: node_text(r, source).to_string(),
+                        is_kwargs_splat: false,
+                        editability: editability.clone(),
+                        evaluated_value,
+                    }
+                });
             let domain = attr_spec
                 .map(|a| a.domain.clone())
                 .filter(|d| !d.is_empty())
@@ -889,9 +915,9 @@ fn resolve_assignment_cursor_context(
                 domain,
                 entity_id,
                 handle_var,
-                attribute_name: Some(attr_name),
-                active_param: None,
-                parsed_args: Vec::new(),
+                attribute_name: Some(attr_name.clone()),
+                active_param: Some(attr_name),
+                parsed_args: rhs_arg.into_iter().collect(),
                 const_name: None,
                 cell_index: None,
                 cell_title: None,

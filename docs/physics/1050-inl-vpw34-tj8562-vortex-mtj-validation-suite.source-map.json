@@ -1,69 +1,69 @@
 {
   "document": {
     "path": "docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md",
-    "audited_source_revision": "29fbab9b9ba422b4ca0da9083d4e4777a5674021"
+    "audited_source_revision": "4423b38da24fb82982872c8296a461b4cf1e8485"
   },
   "backend_matrix": [
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "unsupported",
-      "reason": "Benchmarks B1-B6 are semantic_only target contracts at HEAD 29fbab9b9b; plan_fdm_multilayer rejects couplings, STT, Oersted, thermal noise, and spatial fields, and MTJ tunnel/circuit/sweep runtime modules await Milestone 1 (B1-B4, B6) and Milestone 3 (B5)."
+      "status": "implemented_partial",
+      "reason": "Milestone 1/3.1/3.2 reference FP64 variable-dz multilayer B1-B4, B6, Tier-2 Valet-Fert, Voronoi granular disorder, Sampled spatial fields, and T=0 moving-aperture E_core (B5 T=0) verified against FDM GPU in development tests; thermal sLLG (T > 0, P_rf^t thermal sweeps) and Control Room API v2 wiring await Milestone 3.3 / release qualification."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "Benchmarks B1-B6 are semantic_only target contracts at HEAD 29fbab9b9b; device-resident CUDA multilayer tunnel charge, interfacial STT, native circuit stage DAE, cuFFT open-boundary Oersted, and Voronoi/thermal kernels await Milestone 1 (B1-B4, B6) and Milestone 3 (B5) with zero silent CPU fallback."
+      "status": "implemented_partial",
+      "reason": "Milestone 1/3.1/3.2 CUDA FP64 B1-B4, B6, Tier-2 cuDSS, Voronoi/Sampled spatial fields, and T=0 moving-aperture E_core (B5 T=0) parity contracts verified on RTX 3080 with zero warm-step full-vector H2D/D2H transfers and zero CPU fallback; thermal sLLG (CAP-THERM-GPU-001 at T>0), Control Room wiring, and formal managed release qualification receipts await Milestone 3.3 / release qualification."
     },
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "unsupported",
-      "reason": "Benchmarks B1-B6 are semantic_only target contracts at HEAD 29fbab9b9b; SteadyTransportOracle rejects MixingBrokenH1, classify_sweepability excludes frustum Cone, mixed_certificate_v3 and Formulation 2A broken-H1 Robin tunnel transport are unimplemented, and Full2x2 eigenmodes omit RKKY/EB/STT until Milestone 2 (B1-B4, B6) and Milestone 3 (B5)."
+      "status": "implemented_partial",
+      "reason": "Milestone 2/3.1/3.2 swept-prism (mixed_certificate_v3, frustum Cone), broken-H1 Robin (Formulation 2A) + VolumetricEffectiveSigma (Formulation 2B), Tier-2 Valet-Fert, SolvedAntennaDrive (0950), Voronoi/Sampled spatial fields, moving-aperture E_core, and B1-B4, B5 (T=0), B6 contracts verified in development tests; thermal sLLG (T>0) and formal managed release qualification receipts await Milestone 3.3 / release qualification."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "Benchmarks B1-B6 are semantic_only target contracts at HEAD 29fbab9b9b; backends/fem/gpu/cuda/transport/ does not exist, resolve_m1_fem_spin_transport rejects FEM GPU, CAP-THERM-GPU-001 blocks GPU thermal noise, and device-resident broken-H1 Robin/circuit kernels await Milestone 2 (B1-B4, B6) and Milestone 3 (B5) with zero silent CPU fallback."
+      "status": "implemented_partial",
+      "reason": "Milestone 2.2e/3.1/3.2 native CUDA FP64 (backends/fem/gpu/cuda/transport/, cuDSS Hermitian/general eigenmodes, Formulation 2B, SolvedAntennaDrive, Voronoi/Sampled spatial fields, and moving-aperture E_core) verified against FEM CPU and FDM CUDA on RTX 3080 with zero silent CPU fallback across B1-B4, B5 (T=0), and B6; thermal sLLG (CAP-THERM-GPU-001 at T>0), FP32, and formal managed release qualification receipts await Milestone 3.3 / release qualification."
     }
   ],
   "equations": [
     {
       "id": "eq-1050-saf-spinflop-inversion",
       "symbols": ["B", "B_eb", "B_ex", "B_sf_pm", "B_sf_pos", "B_sf_neg", "B_sat_ha"],
-      "sources": ["src-b1-contract", "src-coupling-registry", "src-hysteresis-point"]
+      "sources": ["src-b1-contract", "src-coupling-registry", "src-hysteresis-point", "test-fem-m21-b1-saf"]
     },
     {
       "id": "eq-1050-rh-transfer-scaling",
       "symbols": ["X_eq", "H_y", "C", "R", "L", "xi_v", "M_s", "kappa_ms", "mu_0", "my_avg", "R_2t", "d", "R_s", "RA_eff", "delta_d_etch"],
-      "sources": ["src-b2-contract", "src-hysteresis-point", "src-quantity-id"]
+      "sources": ["src-b2-contract", "src-hysteresis-point", "src-quantity-id", "test-fem-m22e-b2"]
     },
     {
       "id": "eq-1050-thiele-finite-beta",
       "symbols": ["G", "p", "L", "M_s", "gamma_e", "kappa_ms_thin", "mu_0", "R", "f_0", "beta", "kappa_ms", "A_alpha", "phi_alpha", "m_tilde_alpha", "x_i", "y_j", "f_k"],
-      "sources": ["src-b3-contract", "src-fft-trace", "src-psd-trace", "src-fit-lorentzian", "src-stno-report"]
+      "sources": ["src-b3-contract", "src-fft-trace", "src-psd-trace", "src-fit-lorentzian", "src-stno-report", "test-fem-m21-b3-eigen"]
     },
     {
       "id": "eq-1050-chirality-oft-parity",
       "symbols": ["H_oe", "J_z", "r", "phi_hat", "V_rec", "C", "H_y", "V_stt", "V_oft", "delta_V_chir"],
-      "sources": ["src-b4-contract", "src-vortex-preset", "src-vortex-track", "src-vortex-subpixel"]
+      "sources": ["src-b4-contract", "src-vortex-preset", "src-vortex-track", "src-vortex-subpixel", "test-fem-m22e-b4"]
     },
     {
       "id": "eq-1050-core-local-pinning",
       "symbols": ["E_core", "X_c", "r_perp", "r_ap", "e_total", "r_vec", "dV", "f_pm", "f_gm", "kappa_ms", "kappa_pin", "G"],
-      "sources": ["src-b5-contract", "src-vortex-subpixel", "src-orbit-metrics", "src-quantity-id"]
+      "sources": ["src-b5-contract", "src-vortex-subpixel", "src-orbit-metrics", "src-quantity-id", "test-b5-m32a-fem-voronoi", "test-b5-m32b-fdm-voronoi", "test-b5-m32c-vortex-energy"]
     },
     {
       "id": "eq-1050-bias-rectenna-sensitivity",
       "symbols": ["g_chord", "g_0", "V", "c_1", "c_2", "eta_bd", "t", "V_bd", "r_s", "Gamma_mgo", "delta_Phi", "V_th_peak", "Z_0", "P_inc", "S_diode", "V_rec", "eta_rf_dc", "P_dc_load"],
-      "sources": ["src-b6-contract", "src-stages-builder", "src-quantity-id"]
+      "sources": ["src-b6-contract", "src-stages-builder", "src-quantity-id", "test-fem-m22e-b6"]
     },
     {
       "id": "eq-1050-lane-parity-metrics",
       "symbols": ["delta_cg", "delta_cf", "Q", "Q_gpu", "Q_cpu", "Q_fem", "Q_fdm", "Q_floor"],
-      "sources": ["src-parity-contract", "src-fdm-multilayer-plan", "src-validate-coupling", "src-fem-transport-plan", "src-shifted-kernel", "src-gmsh-swept"]
+      "sources": ["src-parity-contract", "src-fdm-multilayer-plan", "src-validate-coupling", "src-fem-transport-plan", "src-shifted-kernel", "src-gmsh-swept", "test-fem-m21-b1-saf", "test-fem-m21-b3-eigen", "test-fem-m22e-b2", "test-fem-m22e-b4", "test-fem-m22e-b6"]
     }
   ],
   "symbols": [
@@ -312,8 +312,64 @@
       "id": "src-gmsh-swept",
       "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py",
       "symbol": "classify_sweepability",
-      "responsibility": "FEM swept-prism classifier targeted for conical frustum Cone extension in Milestone 2.",
+      "responsibility": "FEM swept-prism classifier supporting straight and conical frustum Cone meshes (mixed_certificate_v3).",
       "evidence_status": "source_implemented"
+    },
+    {
+      "id": "test-fem-m21-b1-saf",
+      "path": "crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs",
+      "symbol": "cuda_fem_b1_saf_rk4_and_pgbb_match_cpu_within_1e_8_with_zero_warm_transfers",
+      "responsibility": "M2.1 FEM CPU/GPU SAF B1 asymmetric spin-flop and zero warm-step H2D/D2H parity gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m21-b3-eigen",
+      "path": "crates/fullmag-runner/tests/mtj_m2_1_b3_fem_eigen.rs",
+      "symbol": "b3_gpu_cudss_hermitian_vs_general_cpu_parity_and_non_hermitian_stt_polarity",
+      "responsibility": "M2.1/M2.2e B3 FEM CUDA cuDSS Hermitian/general vs CPU eigenmode parity gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22e-b2",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2e_fem_gpu_parity.rs",
+      "symbol": "fem_gpu_time_evolution_linear_and_nonlinear_bdr_vcma_stt_split_demag_parity",
+      "responsibility": "M2.2e B2/B6 linear & nonlinear BDR, VCMA, STT, and split-interface demag CPU/GPU parity gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22e-b4",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2e_fem_gpu_parity.rs",
+      "symbol": "fem_gpu_tapered_cone_vortex_b4_chirality_and_rectenna_parity",
+      "responsibility": "M2.2e B4 tapered-cone C = +1/-1 chirality and SeriesRectenna CPU/GPU parity gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22e-b6",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2e_fem_gpu_parity.rs",
+      "symbol": "fem_gpu_iv_bias_rf_sweeps_parity",
+      "responsibility": "M2.2e B6 IvSweep, BiasCurrentSweep, RfFrequencySweep, and breakdown CPU/GPU parity gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-b5-m32a-fem-voronoi",
+      "path": "crates/fullmag-runner/tests/mtj_m3_2a_voronoi_fem_smoke.rs",
+      "symbol": "fem_voronoi_granular_cpu_gpu_parity_and_provenance",
+      "responsibility": "M3.2a FEM CPU/GPU Voronoi granular spatial-field parity and provenance gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-b5-m32b-fdm-voronoi",
+      "path": "crates/fullmag-runner/tests/mtj_m3_2b_fdm_voronoi_parity.rs",
+      "symbol": "fdm_multilayer_mtj_voronoi_and_sampled_fp64_cpu_cuda_parity",
+      "responsibility": "M3.2b variable-dz multilayer FDM CPU/CUDA Voronoi and Sampled FP64 parity gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-b5-m32c-vortex-energy",
+      "path": "crates/fullmag-runner/tests/mtj_m3_2c_b5_voronoi_vortex_energy.rs",
+      "symbol": "b5_t0_standalone_voronoi_vortex_4lane_core_energy_parity",
+      "responsibility": "M3.2c B5 (T=0) 4-lane Voronoi moving-aperture E_core parity gate.",
+      "evidence_status": "contract_test"
     }
   ],
   "public_api": {
@@ -325,7 +381,7 @@
         "si_unit": "\\mathrm{J\\,m^{-2}}",
         "validation": "Finite float; `ValueError` if NaN/Inf",
         "meaning": "Bilinear interlayer exchange ($J_1 < 0$ AFM Ru, $J_1 > 0$ FM Ta)",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`Full2x2`, `Relaxation`, `TimeEvolution`)",
         "problem_ir": "couplings[].parameters.J1"
       },
       {
@@ -335,7 +391,7 @@
         "si_unit": "\\mathrm{J\\,m^{-2}}",
         "validation": "Finite float or `None` (normalized to `0.0`)",
         "meaning": "Biquadratic interlayer exchange ($J_2 < 0$ favors $90^\\circ$)",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`Full2x2`, `Relaxation`, `TimeEvolution`)",
         "problem_ir": "couplings[].parameters.J2"
       },
       {
@@ -345,7 +401,7 @@
         "si_unit": "\\mathrm{J\\,m^{-2}}",
         "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$",
         "meaning": "Interfacial IrMn/CoFe30 unidirectional pinning energy density",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`Full2x2`, `Relaxation`, `TimeEvolution`)",
         "problem_ir": "interactions[].exchange_bias.J_eb"
       },
       {
@@ -355,7 +411,7 @@
         "si_unit": "\\Omega\\,\\mathrm{m^2}",
         "validation": "Strictly positive float; mutually exclusive with `g_p`",
         "meaning": "Parallel zero-bias resistance-area product $(RA)_{\\mathrm{P},0}$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`TimeEvolution` & sweeps; `Relaxation` fails closed)",
         "problem_ir": "transport.tunnel_barriers[].ra_p"
       },
       {
@@ -365,7 +421,7 @@
         "si_unit": "1",
         "validation": "Finite float $\\ge 0$; mutually exclusive with `g_ap`",
         "meaning": "Zero-bias tunneling magnetoresistance ratio $(g_{\\mathrm{P},0}-g_{\\mathrm{AP},0})/g_{\\mathrm{AP},0}$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`TimeEvolution` & sweeps; `Relaxation` fails closed)",
         "problem_ir": "transport.tunnel_barriers[].tmr_0"
       },
       {
@@ -375,7 +431,7 @@
         "si_unit": "\\mathrm{V}",
         "validation": "Strictly positive finite float; `ValueError` if $\\le 0$",
         "meaning": "Critical dielectric breakdown threshold $V_{\\mathrm{bd}}$ across MgO",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`TimeEvolution` & sweeps; `Relaxation` fails closed)",
         "problem_ir": "transport.tunnel_barriers[].v_breakdown"
       },
       {
@@ -385,7 +441,7 @@
         "si_unit": "1",
         "validation": "Enum in `{\"per_rk_stage\", \"unit_bias_linear_scaling\", \"magnetization_threshold\"}`",
         "meaning": "Quasi-static transport solve cadence inside RK stages",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`TimeEvolution` & sweeps; `Relaxation` fails closed)",
         "problem_ir": "transport.tunnel_barriers[].refresh_mode"
       },
       {
@@ -395,7 +451,7 @@
         "si_unit": "1",
         "validation": "Enum in `{\"broken_h1_robin\", \"volumetric_effective_sigma\"}`",
         "meaning": "Selects broken-$H^1$ Robin jump (Formulation 2A) vs volumetric $\\sigma_{\\mathrm{MgO}}$ (Formulation 2B)",
-        "backend_support": "Planned M1 (FVM face jump), M2 (2A), M3 (2B)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU (`broken_h1_robin` 2A); M3 (`volumetric_effective_sigma` 2B)",
         "problem_ir": "transport.tunnel_barriers[].barrier_formulation"
       },
       {
@@ -405,7 +461,7 @@
         "si_unit": "1",
         "validation": "Enum in `{\"four_terminal\", \"two_terminal_with_field_line\", \"series_rectenna\"}`",
         "meaning": "Electrical terminal and integrated field-line coupling topology",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "external_circuit.topology"
       },
       {
@@ -415,7 +471,7 @@
         "si_unit": "\\Omega",
         "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$",
         "meaning": "Two-terminal series lead and contact resistance $R_s$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "external_circuit.r_series"
       },
       {
@@ -425,7 +481,7 @@
         "si_unit": "1",
         "validation": "`None` or finite float in `[-120.0, 30.0]`",
         "meaning": "Incident microwave generator power $P_{\\mathrm{dBm}}$ into $Z_0$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "external_circuit.rf_power_dbm"
       },
       {
@@ -435,7 +491,7 @@
         "si_unit": "1",
         "validation": "Boolean; requires active `TunnelBarrierInterface` when `True`",
         "meaning": "Appends $R(H), G(H), V(H), I(H), \\mathrm{TMR}(H)$ to `HysteresisPoint`",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].hysteresis.record_electrical"
       },
       {
@@ -445,7 +501,7 @@
         "si_unit": "1",
         "validation": "Boolean; records per-layer $\\langle\\mathbf{m}_l\\rangle(H)$ columns",
         "meaning": "Separates SAF spin-flop from free-layer expulsion",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].hysteresis.per_layer_magnetization"
       },
       {
@@ -455,7 +511,7 @@
         "si_unit": "1",
         "validation": "Strictly positive finite float; aborts when $\\eta_{\\mathrm{bd}}$ exceeds cutoff",
         "meaning": "Dielectric breakdown safety stop ratio matching INL Fig. 20",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].iv_sweep.stop_on_breakdown_ratio"
       },
       {
@@ -465,7 +521,7 @@
         "si_unit": "\\mathrm{Hz}",
         "validation": "Non-empty sequence of strictly positive finite frequencies",
         "meaning": "Carrier frequency grid for spin-diode rectification sweeps",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M1 FDM CPU/GPU & M2 FEM CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].rf_frequency_sweep.frequencies_hz"
       },
       {
@@ -475,7 +531,7 @@
         "si_unit": "\\mathrm{m}",
         "validation": "Strictly positive finite float; `ValueError` if $\\le 0$",
         "meaning": "Mean lateral polycrystalline Voronoi grain diameter $D_g$",
-        "backend_support": "Planned M3 FDM/FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "M3.2 FDM/FEM CPU/GPU FP64 (`Voronoi`/`Sampled` $T=0$)",
         "problem_ir": "material_parameter_fields[].voronoi.grain_size"
       },
       {
@@ -485,7 +541,7 @@
         "si_unit": "\\mathrm{m}",
         "validation": "Strictly positive finite float; default $16\\;\\mathrm{nm}$ (INL Fig. 32)",
         "meaning": "Moving cylindrical aperture radius $r_{\\mathrm{ap}}$ around tracked core $\\mathbf{X}_c$",
-        "backend_support": "Planned M3 online observable + offline Python helper",
+        "backend_support": "M1/M3.2 FDM CPU/GPU FP64 & M3.2c FEM CPU/GPU FP64 online + offline Python helper",
         "problem_ir": "observables.vortex_core_local_energy.aperture_radius"
       },
       {

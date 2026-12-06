@@ -21,12 +21,42 @@ from typing import Any, Callable, Mapping, Optional
 
 from .errors import ApiError, DevelopmentRestartError, FullmagConnectionError, error_from_response
 
-__all__ = ["HttpResponse", "HttpTransport", "normalize_base_url"]
+__all__ = [
+    "HttpResponse",
+    "HttpTransport",
+    "is_loopback_host",
+    "normalize_base_url",
+    "validate_transport_security",
+]
 
 _USER_AGENT = "fullmag-python-live-client/1"
 _RETRY_INITIAL_S = 0.1
 _RETRY_MAX_S = 2.0
 _MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_loopback_host(host: Optional[str]) -> bool:
+    """Return True when ``host`` names a local loopback address."""
+    if not host:
+        return False
+    normalized = host.strip().lower().rstrip(".")
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    return normalized in _LOOPBACK_HOSTS
+
+
+def validate_transport_security(url: str, *, has_auth: bool) -> None:
+    """Reject cleartext ``http://`` or ``ws://`` URLs to non-loopback hosts when auth is configured."""
+    if not has_auth:
+        return
+    parsed = urllib.parse.urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme in {"http", "ws"} and not is_loopback_host(parsed.hostname):
+        raise ValueError(
+            f"Refusing to send authentication credentials over cleartext {scheme}:// "
+            f"to non-loopback host {parsed.hostname!r}; use https:// (or wss://) for remote connections"
+        )
 
 
 @dataclass(frozen=True)
@@ -79,6 +109,10 @@ class HttpTransport:
 
     def __post_init__(self) -> None:
         self.base_url = normalize_base_url(self.base_url)
+        if self.token is not None:
+            stripped = self.token.strip()
+            self.token = stripped or None
+        validate_transport_security(self.base_url, has_auth=bool(self.token))
         parsed = urllib.parse.urlsplit(self.base_url)
         self._scheme = parsed.scheme
         self._host = parsed.hostname or "127.0.0.1"
@@ -113,6 +147,11 @@ class HttpTransport:
             request_headers["Authorization"] = f"Bearer {self.token}"
         if headers:
             request_headers.update(headers)
+        has_auth = any(
+            name.lower() in {"authorization", "x-fullmag-operator-token"} and str(value).strip()
+            for name, value in request_headers.items()
+        )
+        validate_transport_security(self.base_url, has_auth=has_auth)
         deadline = time.monotonic() + self.retry_budget_s
         delay = _RETRY_INITIAL_S
         while True:

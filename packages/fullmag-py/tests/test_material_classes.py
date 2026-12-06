@@ -189,8 +189,30 @@ def test_elastic_material_v2_all_symmetries_options_and_catalog_roundtrip() -> N
     assert aniso.thermal_bath is True
     assert aniso.absorbing_boundary is abl
     assert aniso.to_module_ir("a")["stiffness"]["symmetry"] == "anisotropic_voigt21"
-    with pytest.raises(ValueError, match="Catalog properties only support"):
-        aniso.to_catalog_properties()
+    aniso_props = aniso.to_catalog_properties()
+    assert aniso_props["elastic_symmetry"] == "anisotropic"
+    assert aniso_props["voigt_21_pa"] == [float(v) for v in spd_21]
+    assert aniso_props["crystal_rotation_so3"] == orient.to_ir()
+    assert aniso_props["mechanical_damping"] == {
+        "kind": "rayleigh",
+        "alpha_r_per_s": 1e5,
+        "beta_r_s": 1e-14,
+    }
+    assert "mechanical_damping_eta_m_per_s" not in aniso_props
+    aniso_catalog = fm.ElasticMaterial(
+        "Aniso",
+        symmetry="anisotropic",
+        rho=5500.0,
+        voigt_21=spd_21,
+        crystal_axes=orient,
+        damping=fm.RayleighDamping(alpha_r_per_s=1e5, beta_r_s=1e-14),
+    )
+    assert fm.ElasticMaterial.from_catalog_properties("Aniso", aniso_props) == aniso_catalog
+    for alias in ("anisotropic_voigt21", "anisotropic_voigt_21", "general_anisotropic"):
+        assert (
+            fm.ElasticMaterial.from_catalog_properties("Aniso", {**aniso_props, "elastic_symmetry": alias})
+            == aniso_catalog
+        )
 
     # 6. Wrapping an existing Elasticity directly
     raw_el = fm.Elasticity.cubic(rho=7080.0, C11=285.7e9, C12=114.9e9, C44=90.2e9)
@@ -875,4 +897,692 @@ def test_problem_auto_derives_modules_from_first_class_materials_and_fails_on_du
             energy=(),
             elasticity_modules=(dup_solid_el,),
             study=fm.Eigenmodes(outputs=(fm.SaveSpectrum(),), count=4, include_demag=False, include_mechanics=True),
+        )
+
+
+# ── 7. v2.1 Full 7-Symmetry, SO(3) Orientation, and 5-Damping Catalog Round-Trip ──
+
+
+def test_v21_all_seven_symmetries_orientation_and_five_damping_catalog_roundtrip() -> None:
+    orient_111 = fm.CrystalOrientation.miller(x=(1, -1, 0), z=(1, 1, 1))
+    s2 = math.sqrt(0.5)
+    orient_45 = fm.CrystalOrientation.from_matrix(((s2, s2, 0.0), (-s2, s2, 0.0), (0.0, 0.0, 1.0)))
+
+    spd_21 = [
+        215e9, 55e9, 42e9, 6e9, -2e9, 1e9,
+        225e9, 48e9, -6e9, 1e9, 0.0,
+        240e9, 0.0, 2e9, 0.0,
+        72e9, 1e9, 0.0,
+        78e9, 4e9,
+        84e9,
+    ]
+    visc_psd_21 = [0.0] * 21
+    for idx, val in ((0, 0.012), (6, 0.012), (11, 0.014), (15, 0.004), (18, 0.004), (20, 0.005)):
+        visc_psd_21[idx] = val
+
+    # 1. All 7 elastic symmetries on ElasticMaterial (lossless to/from catalog)
+    elastic_cases = [
+        fm.ElasticMaterial("Iso", symmetry="isotropic", rho=2200.0, E=73e9, nu=0.17),
+        fm.ElasticMaterial("Cub", symmetry="cubic", rho=7080.0, C11=285.7e9, C12=114.9e9, C44=90.2e9),
+        fm.ElasticMaterial(
+            "Hex",
+            symmetry="hexagonal",
+            rho=8900.0,
+            C11=307e9,
+            C12=165e9,
+            C13=103e9,
+            C33=358e9,
+            C44=75.5e9,
+            crystal_axes=orient_45,
+        ),
+        fm.ElasticMaterial(
+            "Tri",
+            symmetry="trigonal_3m",
+            rho=4647.0,
+            C11=203e9,
+            C12=53e9,
+            C13=75e9,
+            C14=9e9,
+            C33=245e9,
+            C44=60e9,
+            crystal_axes=orient_111,
+        ),
+        fm.ElasticMaterial(
+            "Tet",
+            symmetry="tetragonal_4mmm",
+            rho=4250.0,
+            C11=270e9,
+            C12=176e9,
+            C13=149e9,
+            C33=480e9,
+            C44=124e9,
+            C66=192e9,
+            crystal_axes=orient_111,
+        ),
+        fm.ElasticMaterial(
+            "Ortho",
+            symmetry="orthorhombic",
+            rho=3900.0,
+            C11=210e9,
+            C12=62e9,
+            C13=54e9,
+            C22=235e9,
+            C23=58e9,
+            C33=260e9,
+            C44=74e9,
+            C55=81e9,
+            C66=88e9,
+            crystal_axes=orient_45,
+        ),
+        fm.ElasticMaterial(
+            "Aniso21",
+            symmetry="anisotropic",
+            rho=5100.0,
+            voigt_21=spd_21,
+            crystal_axes=orient_111,
+        ),
+    ]
+    for mat in elastic_cases:
+        props = mat.to_catalog_properties()
+        assert props["elastic_symmetry"] == mat.symmetry
+        rebuilt = fm.ElasticMaterial.from_catalog_properties(mat.name, props)
+        assert rebuilt == mat
+
+    # Verify tetragonal4mmm alias
+    tet_props = elastic_cases[4].to_catalog_properties()
+    assert (
+        fm.ElasticMaterial.from_catalog_properties("Tet", {**tet_props, "elastic_symmetry": "tetragonal4mmm"})
+        == elastic_cases[4]
+    )
+
+    # 2. All 5 mechanical damping models (including KelvinVoigt from_fQ & Rayleigh from_Q_window)
+    damping_cases = [
+        ("none_default", None, {}, None),
+        ("none_explicit", fm.NoMechanicalDamping(), {}, None),
+        ("mass_pos", fm.MassProportionalDamping(2.5e3), {"mechanical_damping_eta_m_per_s": 2.5e3}, None),
+        ("mass_zero", fm.MassProportionalDamping(0.0), {"mechanical_damping_eta_m_per_s": 0.0}, None),
+        (
+            "kv_direct",
+            fm.KelvinVoigtDamping(viscosity_voigt_pa_s=visc_psd_21),
+            {},
+            {"kind": "kelvin_voigt", "viscosity_voigt_pa_s": visc_psd_21},
+        ),
+        (
+            "kv_fq",
+            fm.KelvinVoigtDamping.from_fQ(fQ_longitudinal=1.0e13, fQ_transverse=5.0e12),
+            {},
+            {"kind": "kelvin_voigt", "fq_longitudinal_hz": 1.0e13, "fq_transverse_hz": 5.0e12},
+        ),
+        (
+            "rayleigh_qwin",
+            fm.RayleighDamping.from_Q_window(f1_hz=1.0e9, f2_hz=5.0e9, Q=500.0),
+            {},
+            "rayleigh",
+        ),
+        (
+            "combined",
+            fm.CombinedMechanicalDamping(eta_m_per_s=1.5e3, viscosity_voigt_pa_s=visc_psd_21),
+            {},
+            {"kind": "combined", "eta_m_per_s": 1.5e3, "viscosity_voigt_pa_s": visc_psd_21},
+        ),
+    ]
+    for label, damp, expected_legacy, expected_md in damping_cases:
+        mat = fm.ElasticMaterial(
+            f"GGG_{label}",
+            symmetry="cubic",
+            rho=7080.0,
+            C11=285.7e9,
+            C12=114.9e9,
+            C44=90.2e9,
+            crystal_axes=orient_111,
+            damping=damp,
+        )
+        props = mat.to_catalog_properties()
+        if expected_legacy:
+            assert props["mechanical_damping_eta_m_per_s"] == expected_legacy["mechanical_damping_eta_m_per_s"]
+            assert "mechanical_damping" not in props
+        elif expected_md is None:
+            assert "mechanical_damping_eta_m_per_s" not in props
+            assert "mechanical_damping" not in props
+        elif expected_md == "rayleigh":
+            assert "mechanical_damping_eta_m_per_s" not in props
+            assert props["mechanical_damping"]["kind"] == "rayleigh"
+            assert props["mechanical_damping"]["alpha_r_per_s"] == pytest.approx(damp.alpha_r_per_s)
+            assert props["mechanical_damping"]["beta_r_s"] == pytest.approx(damp.beta_r_s)
+        else:
+            assert "mechanical_damping_eta_m_per_s" not in props
+            assert props["mechanical_damping"] == expected_md
+
+        rebuilt = fm.ElasticMaterial.from_catalog_properties(mat.name, props)
+        assert rebuilt == mat
+        if label == "kv_fq":
+            assert isinstance(rebuilt.damping, fm.KelvinVoigtDamping)
+            assert rebuilt.damping.viscosity_voigt_pa_s is None
+            assert rebuilt.damping.fQ_longitudinal == 1.0e13
+            assert rebuilt.damping.fQ_transverse == 5.0e12
+
+    # 3. MagnetoelasticMaterial with tetragonal_4mmm, orthorhombic, anisotropic + orientation + v2 damping
+    mel_cases = [
+        fm.MagnetoelasticMaterial(
+            "TetMel",
+            Ms=1.1e6,
+            Aex=1.8e-11,
+            alpha=0.01,
+            symmetry="tetragonal_4mmm",
+            rho=8200.0,
+            C11=270e9,
+            C12=176e9,
+            C13=149e9,
+            C33=480e9,
+            C44=124e9,
+            C66=192e9,
+            crystal_axes=orient_111,
+            damping=fm.KelvinVoigtDamping.from_fQ(fQ_longitudinal=1.0e13, fQ_transverse=5.0e12),
+            magnetoelastic_kind="cubic",
+            B1=-4.0e6,
+            B2=6.0e6,
+        ),
+        fm.MagnetoelasticMaterial(
+            "OrthoMel",
+            Ms=9.0e5,
+            Aex=1.4e-11,
+            alpha=0.005,
+            symmetry="orthorhombic",
+            rho=7500.0,
+            C11=210e9,
+            C12=62e9,
+            C13=54e9,
+            C22=235e9,
+            C23=58e9,
+            C33=260e9,
+            C44=74e9,
+            C55=81e9,
+            C66=88e9,
+            crystal_axes=orient_45,
+            damping=fm.RayleighDamping.from_Q_window(f1_hz=1.0e9, f2_hz=4.0e9, Q=400.0),
+            magnetoelastic_kind="hexagonal",
+            B1=-8.0e6,
+            B2=-25.0e6,
+            B3=22.0e6,
+            B4=-18.0e6,
+        ),
+        fm.MagnetoelasticMaterial(
+            "AnisoMel",
+            Ms=5.0e5,
+            Aex=8.0e-12,
+            alpha=0.002,
+            symmetry="anisotropic",
+            rho=6200.0,
+            voigt_21=spd_21,
+            crystal_axes=orient_111,
+            damping=fm.CombinedMechanicalDamping(eta_m_per_s=2.0e3, viscosity_voigt_pa_s=visc_psd_21),
+            magnetoelastic_kind="cubic",
+            B1=0.5e6,
+            B2=0.9e6,
+        ),
+    ]
+    for mel in mel_cases:
+        props = mel.to_catalog_properties()
+        rebuilt = fm.MagnetoelasticMaterial.from_catalog_properties(mel.name, props)
+        assert rebuilt == mel
+
+    # Tetragonal/orthorhombic/anisotropic reject isotropic coupling & cubic lambda_100/lambda_111
+    with pytest.raises(ValueError, match="isotropic magnetoelastic coupling requires isotropic elasticity"):
+        fm.MagnetoelasticMaterial(
+            "BadTetIso",
+            Ms=1e6,
+            A=1e-11,
+            alpha=0.01,
+            symmetry="tetragonal_4mmm",
+            rho=8000.0,
+            C11=270e9,
+            C12=176e9,
+            C13=149e9,
+            C33=480e9,
+            C44=124e9,
+            C66=192e9,
+            magnetoelastic_kind="isotropic",
+            lambda_s=1e-6,
+        )
+    with pytest.raises(ValueError, match="requires cubic or isotropic elasticity"):
+        fm.MagnetoelasticMaterial(
+            "BadAnisoLam",
+            Ms=1e6,
+            A=1e-11,
+            alpha=0.01,
+            symmetry="anisotropic",
+            rho=6000.0,
+            voigt_21=spd_21,
+            magnetoelastic_kind="cubic",
+            lambda_100=1e-5,
+            lambda_111=1e-5,
+        )
+
+
+def test_v21_catalog_validation_born_spd_so3_psd_and_damping_coexistence() -> None:
+    from fullmag.runtime.material_assets import validate_material_properties_for_class
+
+    base_cubic = {
+        "density_kg_m3": 7080.0,
+        "elastic_symmetry": "cubic",
+        "c11_pa": 285.7e9,
+        "c12_pa": 114.9e9,
+        "c44_pa": 90.2e9,
+    }
+
+    # 1. Born SPD boundary failures for tetragonal_4mmm, orthorhombic (3x3 det < 0), anisotropic
+    with pytest.raises(ValueError, match="Born SPD"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                "density_kg_m3": 4250.0,
+                "elastic_symmetry": "tetragonal_4mmm",
+                "c11_pa": 270e9,
+                "c12_pa": 176e9,
+                "c13_pa": 149e9,
+                "c33_pa": 480e9,
+                "c44_pa": 124e9,
+                "c66_pa": 0.0,
+            },
+        )
+    with pytest.raises(ValueError, match="Born SPD"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                "density_kg_m3": 4250.0,
+                "elastic_symmetry": "tetragonal_4mmm",
+                "c11_pa": 100e9,
+                "c12_pa": 50e9,
+                "c13_pa": 100e9,
+                "c33_pa": 100e9,
+                "c44_pa": 50e9,
+                "c66_pa": 50e9,
+            },
+        )
+    # Orthorhombic with positive diagonals & positive 2x2 minors, but negative 3x3 determinant -> pivot 3 fails!
+    with pytest.raises(ValueError, match="pivot 3"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                "density_kg_m3": 3900.0,
+                "elastic_symmetry": "orthorhombic",
+                "c11_pa": 100e9,
+                "c22_pa": 100e9,
+                "c33_pa": 100e9,
+                "c12_pa": 70e9,
+                "c13_pa": 70e9,
+                "c23_pa": -70e9,
+                "c44_pa": 50e9,
+                "c55_pa": 50e9,
+                "c66_pa": 50e9,
+            },
+        )
+    # General anisotropic with negative eigenvalue
+    bad_v21 = [
+        100e9, 90e9, 0.0, 0.0, 0.0, 0.0,
+        80e9, 0.0, 0.0, 0.0, 0.0,
+        100e9, 0.0, 0.0, 0.0,
+        50e9, 0.0, 0.0,
+        50e9, 0.0,
+        50e9,
+    ]
+    with pytest.raises(ValueError, match="Born SPD"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                "density_kg_m3": 5000.0,
+                "elastic_symmetry": "anisotropic",
+                "voigt_21_pa": bad_v21,
+            },
+        )
+
+    # 2. Stiffness field exclusivity
+    with pytest.raises(ValueError, match="forbids stiffness constant"):
+        validate_material_properties_for_class("elastic_solid", {**base_cubic, "c66_pa": 90.0e9})
+    with pytest.raises(ValueError, match="forbids stiffness constant"):
+        validate_material_properties_for_class("elastic_solid", {**base_cubic, "voigt_21_pa": [0.0] * 21})
+
+    # 3. SO(3) crystal_rotation_so3 validation
+    with pytest.raises(ValueError, match="det\\(R\\) == \\+1"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {**base_cubic, "crystal_rotation_so3": [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]},
+        )
+    with pytest.raises(ValueError, match="orthonormal"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                **base_cubic,
+                "crystal_rotation_so3": [[1.0 + 2e-12, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            },
+        )
+
+    # 4. Mechanical damping validation + legacy coexistence rules (Section 2.2)
+    # Consistent pair: none + eta=0.0 -> valid, omits both
+    res_none_zero = validate_material_properties_for_class(
+        "elastic_solid",
+        {**base_cubic, "mechanical_damping": {"kind": "none"}, "mechanical_damping_eta_m_per_s": 0.0},
+    )
+    assert "mechanical_damping" not in res_none_zero
+    assert "mechanical_damping_eta_m_per_s" not in res_none_zero
+
+    # Consistent pair: mass_proportional(2500) + eta=2500 -> valid, canonicalizes to scalar eta
+    res_mass_pair = validate_material_properties_for_class(
+        "elastic_solid",
+        {
+            **base_cubic,
+            "mechanical_damping": {"kind": "mass_proportional", "eta_m_per_s": 2500.0},
+            "mechanical_damping_eta_m_per_s": 2500.0,
+        },
+    )
+    assert res_mass_pair["mechanical_damping_eta_m_per_s"] == 2500.0
+    assert "mechanical_damping" not in res_mass_pair
+
+    # Structured mass_proportional alone -> accepted and canonicalized
+    res_mass_only = validate_material_properties_for_class(
+        "elastic_solid",
+        {**base_cubic, "mechanical_damping": {"kind": "mass_proportional", "eta_m_per_s": 3100.0}},
+    )
+    assert res_mass_only["mechanical_damping_eta_m_per_s"] == 3100.0
+    assert "mechanical_damping" not in res_mass_only
+
+    # Conflicting pairs MUST reject with exact error message
+    for bad_pair in (
+        {"mechanical_damping": {"kind": "none"}, "mechanical_damping_eta_m_per_s": 1.0},
+        {"mechanical_damping": {"kind": "mass_proportional", "eta_m_per_s": 2500.0}, "mechanical_damping_eta_m_per_s": 2600.0},
+        {"mechanical_damping": {"kind": "rayleigh", "alpha_r_per_s": 1e4, "beta_r_s": 1e-13}, "mechanical_damping_eta_m_per_s": 0.0},
+    ):
+        with pytest.raises(
+            ValueError,
+            match="conflicting mechanical_damping and mechanical_damping_eta_m_per_s; specify only one",
+        ):
+            validate_material_properties_for_class("elastic_solid", {**base_cubic, **bad_pair})
+
+    # Kelvin-Voigt strict XOR and PSD check
+    valid_visc = [0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.005, 0.0, 0.0, 0.005, 0.0, 0.005]
+    with pytest.raises(ValueError, match="not both"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                **base_cubic,
+                "mechanical_damping": {
+                    "kind": "kelvin_voigt",
+                    "viscosity_voigt_pa_s": valid_visc,
+                    "fq_longitudinal_hz": 1e13,
+                    "fq_transverse_hz": 5e12,
+                },
+            },
+        )
+    with pytest.raises(ValueError, match="fq_longitudinal_hz"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {**base_cubic, "mechanical_damping": {"kind": "kelvin_voigt", "fq_longitudinal_hz": 1e13}},
+        )
+    non_psd_visc = list(valid_visc)
+    non_psd_visc[1] = 0.02  # off-diagonal 0.02 > sqrt(0.01 * 0.01) => indefinite
+    with pytest.raises(ValueError, match="positive semi-definite"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                **base_cubic,
+                "mechanical_damping": {"kind": "kelvin_voigt", "viscosity_voigt_pa_s": non_psd_visc},
+            },
+        )
+
+    # 5. Ferromagnet forbids all 7 new mechanical keys
+    base_fm = {"Ms": 8e5, "Aex": 1.3e-11, "alpha": 0.01, "Dind": None, "Dbulk": None}
+    for key, val in (
+        ("c22_pa", 200e9),
+        ("c23_pa", 50e9),
+        ("c55_pa", 75e9),
+        ("c66_pa", 80e9),
+        ("voigt_21_pa", [0.0] * 21),
+        ("crystal_rotation_so3", [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        ("mechanical_damping", {"kind": "none"}),
+    ):
+        with pytest.raises(ValueError, match="forbidden for ferromagnet"):
+            validate_material_properties_for_class("ferromagnet", {**base_fm, key: val})
+
+
+def test_reconcile_material_assets_property_signature_and_offline_script_roundtrip_v21(tmp_path) -> None:
+    from fullmag.runtime.material_assets import (
+        MATERIAL_ASSETS_VERSION,
+        _property_signature,
+        reconcile_material_assets,
+    )
+    from fullmag.runtime.scene_document import build_scene_document_from_builder
+    from fullmag.runtime.script_builder import (
+        export_builder_draft,
+        render_scene_document_as_script,
+    )
+
+    orient = fm.CrystalOrientation.miller(x=(1, -1, 0), z=(1, 1, 1))
+    orient_rot = orient.to_ir()
+    spd_21 = [
+        215e9, 55e9, 42e9, 6e9, -2e9, 1e9,
+        225e9, 48e9, -6e9, 1e9, 0.0,
+        240e9, 0.0, 2e9, 0.0,
+        72e9, 1e9, 0.0,
+        78e9, 4e9,
+        84e9,
+    ]
+    visc_psd_21 = [0.0] * 21
+    for idx, val in ((0, 0.012), (6, 0.012), (11, 0.014), (15, 0.004), (18, 0.004), (20, 0.005)):
+        visc_psd_21[idx] = val
+
+    # 1. _property_signature must be hashable for nested list/matrix/dict fields
+    aniso_solid = fm.ElasticMaterial(
+        "AnisoSolid",
+        symmetry="anisotropic",
+        rho=5100.0,
+        voigt_21=spd_21,
+        crystal_axes=orient,
+        damping=fm.CombinedMechanicalDamping(eta_m_per_s=1.2e3, viscosity_voigt_pa_s=visc_psd_21),
+    )
+    aniso_props = aniso_solid.to_catalog_properties()
+    sig = _property_signature("elastic_solid", aniso_props)
+    assert isinstance(hash(sig), int)
+
+    # 2. reconcile_material_assets deduplicates & forks cleanly without unhashable TypeError
+    shared_meta = {
+        "version": MATERIAL_ASSETS_VERSION,
+        "materials": [
+            {
+                "id": "mat:shared-aniso",
+                "name": "Shared Aniso",
+                "material_class": "elastic_solid",
+                "properties": aniso_props,
+                "references": [],
+            }
+        ],
+        "assignments": {"s0": "mat:shared-aniso", "s1": "mat:shared-aniso"},
+        "object_ids": {"S0": "s0", "S1": "s1"},
+    }
+    mod_s0 = aniso_solid.to_module_ir("s0")
+    edited_spd_21 = list(spd_21)
+    edited_spd_21[0] = 220e9
+    mod_s1 = fm.ElasticMaterial(
+        "AnisoSolidEdited",
+        symmetry="anisotropic",
+        rho=5100.0,
+        voigt_21=edited_spd_21,
+        crystal_axes=orient,
+        damping=fm.CombinedMechanicalDamping(eta_m_per_s=1.2e3, viscosity_voigt_pa_s=visc_psd_21),
+    ).to_module_ir("s1")
+    reconciled = reconcile_material_assets(
+        shared_meta,
+        [{"name": "S0", "object_id": "s0", "role": "solid"}, {"name": "S1", "object_id": "s1", "role": "solid"}],
+        elasticity_modules=[mod_s0, mod_s1],
+    )
+    assert reconciled["assignments"]["s0"] == "mat:shared-aniso"
+    assert reconciled["assignments"]["s1"] != "mat:shared-aniso"
+    mats_by_id = {m["id"]: m for m in reconciled["materials"]}
+    assert mats_by_id[reconciled["assignments"]["s0"]]["properties"]["voigt_21_pa"][0] == 215e9
+    assert mats_by_id[reconciled["assignments"]["s1"]]["properties"]["voigt_21_pa"][0] == 220e9
+    assert mats_by_id[reconciled["assignments"]["s1"]]["properties"]["crystal_rotation_so3"] == orient_rot
+    assert mats_by_id[reconciled["assignments"]["s1"]]["properties"]["mechanical_damping"]["kind"] == "combined"
+
+    # 3. Full world.py + script_builder offline round-trip for published anisotropic + from_fQ + tetragonal + Rayleigh
+    published_catalog = [
+        {
+            "source": {
+                "catalog_id": "custom:published:aniso_sub:v1",
+                "catalog_revision": 1,
+                "name": "Aniso Substrate",
+                "kind": "custom",
+                "material_class": "elastic_solid",
+                "properties": {
+                    "Ms": None,
+                    "Aex": None,
+                    "Dind": None,
+                    "Dbulk": None,
+                    "density_kg_m3": 5100.0,
+                    "elastic_symmetry": "anisotropic",
+                    "voigt_21_pa": spd_21,
+                    "crystal_rotation_so3": orient_rot,
+                    "mechanical_damping": {
+                        "kind": "kelvin_voigt",
+                        "fq_longitudinal_hz": 1.0e13,
+                        "fq_transverse_hz": 5.0e12,
+                    },
+                },
+                "references": [],
+                "version": {"family": "aniso_sub", "version": "v1"},
+            },
+            "display_name": "Aniso Substrate",
+            "archived": False,
+        },
+        {
+            "source": {
+                "catalog_id": "custom:published:tet_film:v1",
+                "catalog_revision": 1,
+                "name": "Tetragonal Film",
+                "kind": "custom",
+                "material_class": "magnetoelastic",
+                "properties": {
+                    "Ms": 1.1e6,
+                    "Aex": 1.8e-11,
+                    "alpha": 0.01,
+                    "Dind": None,
+                    "Dbulk": None,
+                    "density_kg_m3": 8200.0,
+                    "elastic_symmetry": "tetragonal_4mmm",
+                    "c11_pa": 270e9,
+                    "c12_pa": 176e9,
+                    "c13_pa": 149e9,
+                    "c33_pa": 480e9,
+                    "c44_pa": 124e9,
+                    "c66_pa": 192e9,
+                    "crystal_rotation_so3": orient_rot,
+                    "mechanical_damping": {
+                        "kind": "rayleigh",
+                        "alpha_r_per_s": 5.0e4,
+                        "beta_r_s": 2.0e-14,
+                    },
+                    "magnetoelastic_kind": "cubic",
+                    "b1_j_m3": -4.0e6,
+                    "b2_j_m3": 6.0e6,
+                    "anisotropy_reference": "stress_free",
+                    "include_lattice_rotation": True,
+                },
+                "references": [],
+                "version": {"family": "tet_film", "version": "v1"},
+            },
+            "display_name": "Tetragonal Film",
+            "archived": False,
+        },
+    ]
+    source = tmp_path / "v21_roundtrip.py"
+    source.write_text(
+        "import fullmag as fm\n"
+        "study = fm.study('v21_full_elastic')\n"
+        "study.engine('fem')\n"
+        "study.mode('strict')\n"
+        "sub = study.solid(fm.Box(2e-6, 1e-6, 400e-9).translate((0, 0, -200e-9)), name='Sub', object_id='sub-id')\n"
+        "film = study.geometry(fm.Box(2e-6, 1e-6, 80e-9).translate((0, 0, 40e-9)), name='Film', object_id='film-id')\n"
+        "sub.material = fm.materials.aniso_sub.v1\n"
+        "film.material = fm.materials.tet_film.v1\n"
+        "film.m = fm.texture.uniform(1, 0, 0)\n"
+        "sub.mechanical_bc.clamped(faces=('z-',))\n",
+        encoding="utf-8",
+    )
+    loaded = fm.load_problem_from_script(
+        source, lightweight_assets=True, material_catalog=published_catalog
+    )
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    script = render_scene_document_as_script(scene)
+    assert "fm.materials." not in script
+
+    offline = tmp_path / "v21_offline.py"
+    offline.write_text(script, encoding="utf-8")
+    replayed = fm.load_problem_from_script(
+        offline, lightweight_assets=True, material_catalog_unavailable=True
+    )
+    rebuilt = build_scene_document_from_builder(export_builder_draft(replayed))
+
+    assert rebuilt["materials"] == scene["materials"]
+    assert rebuilt["elasticity_modules"] == scene["elasticity_modules"]
+    assert rebuilt["magnetoelastic_modules"] == scene["magnetoelastic_modules"]
+    mats_by_class = {m["material_class"]: m for m in rebuilt["materials"]}
+    assert mats_by_class["elastic_solid"]["properties"]["elastic_symmetry"] == "anisotropic"
+    assert mats_by_class["elastic_solid"]["properties"]["crystal_rotation_so3"] == orient_rot
+    assert mats_by_class["elastic_solid"]["properties"]["mechanical_damping"] == {
+        "kind": "kelvin_voigt",
+        "fq_longitudinal_hz": 1.0e13,
+        "fq_transverse_hz": 5.0e12,
+    }
+    assert mats_by_class["magnetoelastic"]["properties"]["elastic_symmetry"] == "tetragonal_4mmm"
+    assert mats_by_class["magnetoelastic"]["properties"]["c66_pa"] == 192e9
+    assert mats_by_class["magnetoelastic"]["properties"]["crystal_rotation_so3"] == orient_rot
+    assert mats_by_class["magnetoelastic"]["properties"]["mechanical_damping"] == {
+        "kind": "rayleigh",
+        "alpha_r_per_s": 5.0e4,
+        "beta_r_s": 2.0e-14,
+    }
+
+
+def test_exact_zero_determinant_born_boundaries_rejected() -> None:
+    """Exact zero-determinant Born boundaries must fail even when FP64 sqrt rounds up by 0.5 ULP."""
+    with pytest.raises(ValueError, match="Born stability"):
+        fm.Elasticity(
+            symmetry="hexagonal",
+            rho=5000.0,
+            C11=20e9,
+            C12=0.0,
+            C13=10e9,
+            C33=10e9,
+            C44=50e9,
+        )
+    with pytest.raises(ValueError, match="Born stability"):
+        fm.Elasticity(
+            symmetry="tetragonal_4mmm",
+            rho=5000.0,
+            C11=20e9,
+            C12=0.0,
+            C13=10e9,
+            C33=10e9,
+            C44=50e9,
+            C66=50e9,
+        )
+    with pytest.raises(ValueError, match="Born stability"):
+        fm.Elasticity(
+            symmetry="trigonal_3m",
+            rho=5000.0,
+            C11=20e9,
+            C12=0.0,
+            C13=10e9,
+            C14=0.0,
+            C33=10e9,
+            C44=50e9,
+        )
+    with pytest.raises(ValueError, match="Born stability"):
+        fm.ElasticMaterial(
+            name="SingularHex",
+            rho=5000.0,
+            symmetry="hexagonal",
+            C11=20e9,
+            C12=0.0,
+            C13=10e9,
+            C33=10e9,
+            C44=50e9,
         )

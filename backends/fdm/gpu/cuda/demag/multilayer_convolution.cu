@@ -67,7 +67,8 @@ __global__ void push_multilayer_m_identity_fp64_kernel(
     uint32_t py,
     uint32_t pz,
     int has_active_mask,
-    double ms)
+    double ms,
+    const double * __restrict__ ms_field)
 {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t total = static_cast<uint64_t>(real_pitch_x) * py * pz;
@@ -81,9 +82,10 @@ __global__ void push_multilayer_m_identity_fp64_kernel(
     if (x < nx && y < ny && z < nz) {
         uint64_t src = (static_cast<uint64_t>(z) * ny + y) * nx + x;
         if (!has_active_mask || active_mask[src] != 0) {
-            fx[idx] = ms * mx[src];
-            fy[idx] = ms * my[src];
-            fz[idx] = ms * mz[src];
+            const double ms_i = ms_field ? ms_field[src] : ms;
+            fx[idx] = ms_i * mx[src];
+            fy[idx] = ms_i * my[src];
+            fz[idx] = ms_i * mz[src];
             return;
         }
     }
@@ -153,7 +155,8 @@ __global__ void push_multilayer_m_transfer_fp64_kernel(
     uint32_t pz,
     uint64_t push_cell_count,
     int has_active_mask,
-    double ms)
+    double ms,
+    const double * __restrict__ ms_field)
 {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t total = static_cast<uint64_t>(real_pitch_x) * py * pz;
@@ -191,14 +194,15 @@ __global__ void push_multilayer_m_transfer_fp64_kernel(
         if (has_active_mask && active_mask[src] == 0) continue;
 
         double weight = push_weights[entry];
-        acc_x += mx[src] * weight;
-        acc_y += my[src] * weight;
-        acc_z += mz[src] * weight;
+        const double ms_src = ms_field ? ms_field[src] : 1.0;
+        acc_x += mx[src] * ms_src * weight;
+        acc_y += my[src] * ms_src * weight;
+        acc_z += mz[src] * ms_src * weight;
         total_weight += weight;
     }
 
     if (total_weight > 0.0) {
-        const double scale = ms / total_weight;
+        const double scale = (ms_field ? 1.0 : ms) / total_weight;
         fx[idx] = acc_x * scale;
         fy[idx] = acc_y * scale;
         fz[idx] = acc_z * scale;
@@ -1057,7 +1061,8 @@ void launch_multilayer_demag_field_fp64_batched(Context &ctx) {
                 fft_grid.nz,
                 src.push_map.cell_count,
                 src.has_active_mask ? 1 : 0,
-                src.material.saturation_magnetisation);
+                src.material.saturation_magnetisation,
+                src.ms_field);
         } else {
             push_multilayer_m_identity_fp64_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
                 static_cast<const double *>(src.m.x),
@@ -1074,7 +1079,8 @@ void launch_multilayer_demag_field_fp64_batched(Context &ctx) {
                 fft_grid.ny,
                 fft_grid.nz,
                 src.has_active_mask ? 1 : 0,
-                src.material.saturation_magnetisation);
+                src.material.saturation_magnetisation,
+                src.ms_field);
         }
         if (!check_kernel_launch(ctx, "launch_multilayer_demag_field_fp64_batched(push)")) {
             break;
@@ -1512,7 +1518,8 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
                 kernel.fft_grid.nz,
                 src.push_map.cell_count,
                 src.has_active_mask ? 1 : 0,
-                src.material.saturation_magnetisation);
+                src.material.saturation_magnetisation,
+                src.ms_field);
             if (!check_kernel_launch(
                     ctx, "launch_multilayer_demag_field_fp64(push transfer)")) {
                 break;
@@ -1533,7 +1540,8 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
                 kernel.fft_grid.ny,
                 kernel.fft_grid.nz,
                 src.has_active_mask ? 1 : 0,
-                src.material.saturation_magnetisation);
+                src.material.saturation_magnetisation,
+                src.ms_field);
             if (!check_kernel_launch(
                     ctx, "launch_multilayer_demag_field_fp64(push identity)")) {
                 break;

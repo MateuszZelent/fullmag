@@ -2961,6 +2961,7 @@ export function useGpuTelemetryResource({
   enabled = true,
 }: RuntimeResourceOptions = {}) {
   const { api } = useKernel();
+  const hasEndpoint = typeof api?.diagnostics?.gpuTelemetry === "function";
   const load = useCallback(
     ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
       api.diagnostics.gpuTelemetry({ sessionScopeKey, signal }),
@@ -2968,7 +2969,7 @@ export function useGpuTelemetryResource({
   );
 
   return useResource<GpuTelemetryResource>({
-    enabled,
+    enabled: enabled && hasEndpoint,
     load,
     resolveRevision: (data) => data.sample_time_unix_ms,
     resourceKey: DIAGNOSTICS_GPU_PATH,

@@ -83,8 +83,11 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
         antenna_spectrum_requests: builder.antenna_spectrum_requests.clone(),
         elasticity_modules: builder.elasticity_modules.clone(),
         magnetoelastic_modules: builder.magnetoelastic_modules.clone(),
+        piezoelectric_modules: builder.piezoelectric_modules.clone(),
+        electric_bcs: builder.electric_bcs.clone(),
         acoustic_drives: Vec::new(),
         mechanical_bcs: Vec::new(),
+        mechanical_interfaces: Vec::new(),
         study: SceneStudyState {
             shared_domain_mesh_source: builder.shared_domain_mesh_source.clone(),
             interactive_session_requested: builder.interactive_session_requested,
@@ -320,6 +323,8 @@ pub fn scene_document_to_script_builder(
         antenna_spectrum_requests: normalized_scene.antenna_spectrum_requests.clone(),
         elasticity_modules: normalized_scene.elasticity_modules.clone(),
         magnetoelastic_modules: normalized_scene.magnetoelastic_modules.clone(),
+        piezoelectric_modules: normalized_scene.piezoelectric_modules.clone(),
+        electric_bcs: normalized_scene.electric_bcs.clone(),
         excitation_analysis: normalized_scene.current_modules.excitation_analysis.clone(),
     })
 }
@@ -370,25 +375,7 @@ fn elasticity_module_matches_properties(
     module: &fullmag_ir::ObjectElasticityModuleIR,
     object_id: &str,
 ) -> bool {
-    let Ok(derived) = properties.to_elasticity_module_ir(object_id) else {
-        return false;
-    };
-    if !approx_eq(derived.density_kg_m3, module.density_kg_m3) || derived.damping != module.damping {
-        return false;
-    }
-    match (&derived.stiffness, &module.stiffness) {
-        (
-            fullmag_ir::StiffnessTensorIR::Isotropic {
-                lambda_pa: la,
-                mu_pa: ma,
-            },
-            fullmag_ir::StiffnessTensorIR::Isotropic {
-                lambda_pa: lb,
-                mu_pa: mb,
-            },
-        ) => approx_eq(*la, *lb) && approx_eq(*ma, *mb),
-        (left, right) => left == right,
-    }
+    crate::elasticity_module_ir_matches(&properties.to_source_properties(), module, object_id)
 }
 
 fn magnetoelastic_module_matches_properties(
@@ -660,6 +647,7 @@ fn migrate_legacy_fdm_demag_realization(scene: &mut SceneDocument) {
         return;
     }
     scene.study.fdm = Some(SceneFdmDiscretizationState {
+        grid_shape: None,
         default_cell: None,
         per_object_grid: BTreeMap::new(),
         demag: Some(crate::ScriptBuilderFdmDemagState {
@@ -1121,6 +1109,9 @@ pub fn scene_document_to_script_builder_overrides(
         "mechanical_bcs": scene.mechanical_bcs.iter()
             .map(|bc| serde_json::to_value(bc).unwrap_or(Value::Null))
             .collect::<Vec<_>>(),
+        "mechanical_interfaces": scene.mechanical_interfaces.iter()
+            .map(|iface| serde_json::to_value(iface).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
         "excitation_analysis": builder.excitation_analysis.as_ref().map(|analysis| serde_json::json!({
             "source": analysis.source,
             "method": analysis.method,
@@ -1213,18 +1204,7 @@ fn solver_override_value(solver: &crate::ScriptBuilderSolverState) -> Value {
     } else if let Some(adaptive) = solver.adaptive_timestep.as_ref() {
         value.insert(
             "adaptive_timestep".to_string(),
-            serde_json::json!({
-                "atol": parse_optional_text_f64(&adaptive.atol),
-                "rtol": parse_optional_text_f64(&adaptive.rtol),
-                "dt_initial": parse_optional_text_f64(&adaptive.dt_initial),
-                "dt_min": parse_optional_text_f64(&adaptive.dt_min),
-                "dt_max": parse_optional_text_f64(&adaptive.dt_max),
-                "safety": parse_optional_text_f64(&adaptive.safety),
-                "growth_limit": parse_optional_text_f64(&adaptive.growth_limit),
-                "shrink_limit": parse_optional_text_f64(&adaptive.shrink_limit),
-                "max_spin_rotation": parse_optional_text_f64(&adaptive.max_spin_rotation),
-                "norm_tolerance": parse_optional_text_f64(&adaptive.norm_tolerance),
-            }),
+            adaptive_timestep_override_value(adaptive),
         );
     } else if [
         &solver.dt_initial,
@@ -1418,6 +1398,10 @@ fn geometry_override_value(geo: &ScriptBuilderGeometryEntry) -> Value {
         ("c13_pa", geo.material.c13_pa),
         ("c33_pa", geo.material.c33_pa),
         ("c14_pa", geo.material.c14_pa),
+        ("c22_pa", geo.material.c22_pa),
+        ("c23_pa", geo.material.c23_pa),
+        ("c55_pa", geo.material.c55_pa),
+        ("c66_pa", geo.material.c66_pa),
         (
             "mechanical_damping_eta_m_per_s",
             geo.material.mechanical_damping_eta_m_per_s,
@@ -1438,6 +1422,24 @@ fn geometry_override_value(geo: &ScriptBuilderGeometryEntry) -> Value {
         material_map.insert(
             "elastic_symmetry".to_string(),
             serde_json::to_value(sym).unwrap_or(Value::Null),
+        );
+    }
+    if let Some(voigt) = geo.material.voigt_21_pa {
+        material_map.insert(
+            "voigt_21_pa".to_string(),
+            serde_json::to_value(voigt).unwrap_or(Value::Null),
+        );
+    }
+    if let Some(rot) = geo.material.crystal_rotation_so3 {
+        material_map.insert(
+            "crystal_rotation_so3".to_string(),
+            serde_json::to_value(rot).unwrap_or(Value::Null),
+        );
+    }
+    if let Some(ref damping) = geo.material.mechanical_damping {
+        material_map.insert(
+            "mechanical_damping".to_string(),
+            serde_json::to_value(damping).unwrap_or(Value::Null),
         );
     }
     if let Some(kind) = geo.material.magnetoelastic_kind {
@@ -1898,6 +1900,7 @@ fn scene_fdm_from_builder(
         })
         .collect();
     Some(SceneFdmDiscretizationState {
+        grid_shape: None,
         default_cell: fdm.default_cell,
         per_object_grid,
         demag: fdm.demag.clone(),
@@ -3768,6 +3771,8 @@ mod tests {
             antenna_spectrum_requests: Vec::new(),
             elasticity_modules: Vec::new(),
             magnetoelastic_modules: Vec::new(),
+            piezoelectric_modules: Vec::new(),
+            electric_bcs: Vec::new(),
             excitation_analysis: Some(crate::ScriptBuilderExcitationAnalysisState {
                 source: "cpw_1".to_string(),
                 method: "dispersion".to_string(),
@@ -6282,6 +6287,8 @@ mod tests {
             damping: fullmag_ir::MechanicalDampingIR::None,
             absorbing_boundary: None,
             thermal_bath_enabled: false,
+            kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
         });
         exported.magnetoelastic_modules.push(fullmag_ir::ObjectMagnetoelasticModuleIR {
             id: "yig_film_mel".into(),
@@ -6295,6 +6302,7 @@ mod tests {
             include_shape_rotation: false,
             include_barnett_gyromagnetic: false,
             anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
+            shape_normal: [0.0, 0.0, 1.0],
         });
         let restored_active = scene_document_from_script_builder(&exported);
         let active_yig = restored_active
@@ -6345,6 +6353,8 @@ mod tests {
             damping: fullmag_ir::MechanicalDampingIR::None,
             absorbing_boundary: None,
             thermal_bath_enabled: false,
+            kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
         });
         exported.magnetoelastic_modules.push(fullmag_ir::ObjectMagnetoelasticModuleIR {
             id: "unassigned_yig_mel".into(),
@@ -6358,6 +6368,7 @@ mod tests {
             include_shape_rotation: false,
             include_barnett_gyromagnetic: false,
             anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::StressFree,
+            shape_normal: [0.0, 0.0, 1.0],
         });
 
         // Also add an unassigned pure-elastic geometry (no magnetic fields) with active elasticity.
@@ -6379,6 +6390,8 @@ mod tests {
             damping: fullmag_ir::MechanicalDampingIR::None,
             absorbing_boundary: None,
             thermal_bath_enabled: false,
+            kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
         });
 
         let restored = scene_document_from_script_builder(&exported);
@@ -6397,6 +6410,79 @@ mod tests {
         assert_eq!(solid_mat.properties.density_kg_m3, Some(7080.0));
         assert_eq!(solid_mat.properties.c11_pa, Some(285.7e9));
         assert!(solid_mat.properties.ms.is_none());
+    }
+
+    #[test]
+    fn restore_material_assets_preserves_fq_damping_and_full_elastic_symmetries() {
+        let mut builder = sample_builder();
+        builder.geometries[0].object_regions.clear();
+        builder.geometries[0].allocated_region_ids.clear();
+        let mut scene = scene_document_from_script_builder(&builder);
+        let rot = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        scene.objects[0].id = "ortho_film".into();
+        scene.materials[0].material_class = crate::MaterialClass::Magnetoelastic;
+        scene.materials[0].properties.density_kg_m3 = Some(3200.0);
+        scene.materials[0].properties.elastic_symmetry =
+            Some(crate::MaterialElasticSymmetry::Orthorhombic);
+        scene.materials[0].properties.c11_pa = Some(220.0e9);
+        scene.materials[0].properties.c12_pa = Some(60.0e9);
+        scene.materials[0].properties.c13_pa = Some(50.0e9);
+        scene.materials[0].properties.c22_pa = Some(200.0e9);
+        scene.materials[0].properties.c23_pa = Some(55.0e9);
+        scene.materials[0].properties.c33_pa = Some(240.0e9);
+        scene.materials[0].properties.c44_pa = Some(70.0e9);
+        scene.materials[0].properties.c55_pa = Some(65.0e9);
+        scene.materials[0].properties.c66_pa = Some(80.0e9);
+        scene.materials[0].properties.crystal_rotation_so3 = Some(rot);
+        scene.materials[0].properties.mechanical_damping =
+            Some(crate::MaterialMechanicalDamping::KelvinVoigt {
+                viscosity_voigt_pa_s: None,
+                fq_longitudinal_hz: Some(1.0e13),
+                fq_transverse_hz: Some(5.0e12),
+            });
+        scene.materials[0].properties.magnetoelastic_kind =
+            Some(crate::MaterialMagnetoelasticKind::Cubic);
+        scene.materials[0].properties.b1_j_m3 = Some(0.35e6);
+        scene.materials[0].properties.b2_j_m3 = Some(0.70e6);
+
+        let mut exported = scene_document_to_script_builder(&scene).unwrap();
+        let derived_el = scene.materials[0]
+            .properties
+            .to_elasticity_module_ir("ortho_film")
+            .unwrap();
+        exported.elasticity_modules.push(derived_el);
+
+        // Exported geometry overrides include the new elastic properties.
+        let overrides = scene_document_to_script_builder_overrides(&scene).unwrap();
+        let mat_json = &overrides["geometries"][0]["material"];
+        assert_eq!(mat_json["c22_pa"], serde_json::json!(200.0e9));
+        assert_eq!(mat_json["c66_pa"], serde_json::json!(80.0e9));
+        assert_eq!(mat_json["crystal_rotation_so3"], serde_json::json!(rot));
+        assert_eq!(
+            mat_json["mechanical_damping"]["kind"],
+            serde_json::json!("kelvin_voigt")
+        );
+
+        // Restoring with matching materialized Kelvin-Voigt module preserves original from_fQ representation!
+        let restored = scene_document_from_script_builder(&exported);
+        let restored_mat = restored
+            .materials
+            .iter()
+            .find(|m| m.id == restored.objects[0].material_ref)
+            .unwrap();
+        assert_eq!(
+            restored_mat.properties.elastic_symmetry,
+            Some(crate::MaterialElasticSymmetry::Orthorhombic)
+        );
+        assert_eq!(restored_mat.properties.crystal_rotation_so3, Some(rot));
+        assert_eq!(
+            restored_mat.properties.mechanical_damping,
+            Some(crate::MaterialMechanicalDamping::KelvinVoigt {
+                viscosity_voigt_pa_s: None,
+                fq_longitudinal_hz: Some(1.0e13),
+                fq_transverse_hz: Some(5.0e12),
+            })
+        );
     }
 
 }

@@ -37,7 +37,8 @@ bool initialize_backend_runtime(
             ctx.mesh.non_magnetic_solid_markers.empty()
                 ? nullptr
                 : &ctx.mesh.non_magnetic_solid_markers,
-            ctx.dmi.rotated_interfacial_enabled)) {
+            ctx.dmi.rotated_interfacial_enabled,
+            !ctx.mesh.scalar_potential_tie_pairs.empty())) {
         return false;
     }
     if (!context_from_plan(ctx, plan, error, canonical_boundary_marker)) {

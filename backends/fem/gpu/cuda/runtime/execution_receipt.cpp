@@ -29,6 +29,9 @@ static_assert(
 static_assert(
     FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG ==
     FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG);
+static_assert(
+    FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE ==
+    FULLMAG_FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE);
 
 namespace {
 
@@ -95,12 +98,15 @@ bool linear_solve_bits_are_consistent(uint64_t required) {
     const bool mech_krylov = (required & FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG) != 0;
     const bool mech_rhs =
         (required & FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION) != 0;
+    const bool piezo_gauss =
+        (required & FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE) != 0;
     const bool mech_solve = mech_direct || mech_krylov || mech_frozen;
     return !(krylov && direct) &&
         (!direct || (required & FEM_GPU_OPERATOR_DEMAG_SOLVE) != 0) &&
         !(mech_direct && mech_krylov) &&
         !(mech_frozen && mech_krylov) &&
-        (!mech_solve || mech_rhs);
+        (!mech_solve || mech_rhs) &&
+        (!piezo_gauss || mech_rhs);
 }
 
 bool plan_masks_are_valid(

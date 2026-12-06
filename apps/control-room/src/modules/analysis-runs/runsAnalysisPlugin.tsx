@@ -54,13 +54,15 @@ export const runsAnalysisPlugin: AnalyzeModulePlugin = {
       group: "analysis",
       category: "Analysis",
       scope: "global",
-      isEnabled: () => analysisContextStore.get().activeSource !== null,
-      disabledReason: () =>
-        analysisContextStore.get().activeSource
+      isEnabled: (context) =>
+        (context.analysisContext ?? analysisContextStore).get().activeSource !== null,
+      disabledReason: (context) =>
+        (context.analysisContext ?? analysisContextStore).get().activeSource
           ? null
           : "Select an analysis source before pinning for comparison.",
-      run: async () => {
-        const active = analysisContextStore.get().activeSource;
+      run: async (context) => {
+        const store = context.analysisContext ?? analysisContextStore;
+        const active = store.get().activeSource;
         if (!active) {
           return {
             status: "failed",
@@ -68,7 +70,7 @@ export const runsAnalysisPlugin: AnalyzeModulePlugin = {
             message: "No active analysis source selected.",
           };
         }
-        const ok = analysisContextStore.pinCompareSource(active);
+        const ok = store.pinCompareSource(active);
         return {
           status: ok ? "completed" : "failed",
           commandId: "analysis.runs.pin-active-for-compare",
@@ -97,7 +99,12 @@ export const runsAnalysisPlugin: AnalyzeModulePlugin = {
         }
         await openAnalyzeForSource(
           { source, moduleId: "analysis.runs" },
-          { layout: context.layout },
+          {
+            ...(context.analysisContext ? { analysisContext: context.analysisContext } : {}),
+            ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+            ...(context.api ? { api: context.api } : {}),
+            layout: context.layout,
+          },
         );
         return {
           status: "completed",

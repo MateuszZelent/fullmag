@@ -59,6 +59,13 @@ pub(crate) use crate::fem::eigen_output::modal_tangent_transport_diagnostics;
 pub(crate) use crate::fem::eigen_progress::{FemEigenProgress, FemEigenProgressCallback};
 pub(crate) use crate::fem::eigen_shared_domain::native_shared_domain_magnetic_assembly_available;
 
+/// Validate the narrow passive FEM Relax source scope used by accepted modal handoffs.
+pub fn validate_fem_relaxation_producer_source_scope(
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<(), crate::types::RunError> {
+    crate::fem::equilibrium_identity::validate_supported_relax_source(plan)
+}
+
 pub fn validate_recomputed_fem_linearization_certificate(
     plan: &fullmag_ir::FemPlanIR,
     source_mesh: &crate::types::FemMeshPayload,
@@ -70,8 +77,28 @@ pub fn validate_recomputed_fem_linearization_certificate(
     let reject = |reason: &str| crate::types::RunError {
         message: format!("recomputed_linearization_certificate_invalid: {reason}"),
     };
-    let has_uniaxial = plan.material.uniaxial_anisotropy.is_some();
-    let (schema, provider, field_schema) = if has_uniaxial {
+    let has_uniaxial =
+        crate::types::CertifiedFemEquilibriumFields::material_has_uniaxial_observable(
+            &plan.material,
+        );
+    let has_cubic =
+        crate::types::CertifiedFemEquilibriumFields::material_has_cubic_observable(&plan.material);
+    let has_interfacial_dmi =
+        crate::types::CertifiedFemEquilibriumFields::plan_has_interfacial_dmi_observable(
+            plan.interfacial_dmi,
+            plan.dind_field.as_deref(),
+            &plan.material,
+        );
+    let has_bulk_dmi = crate::types::CertifiedFemEquilibriumFields::plan_has_bulk_dmi_observable(
+        plan.bulk_dmi,
+        plan.dbulk_field.as_deref(),
+        &plan.material,
+    );
+    let has_mtj_surface = crate::types::plan_has_mtj_surface_terms(plan.mtj_interfaces.as_ref());
+    let (schema, provider, field_schema) = if has_mtj_surface {
+        ("RecomputedFemLinearizationCertificate.v3", "native_fem_final_state_refresh.v3",
+         "CertifiedFemEquilibriumFields.v3")
+    } else if has_uniaxial {
         ("RecomputedFemLinearizationCertificate.v2", "native_fem_final_state_refresh.v2",
          "CertifiedFemEquilibriumFields.v2")
     } else {
@@ -86,6 +113,15 @@ pub fn validate_recomputed_fem_linearization_certificate(
         || accepted_fields.h_anisotropy_a_per_m.is_some() != has_uniaxial
         || certified_fields.h_anisotropy_a_per_m.is_some() != has_uniaxial
         || certificate.max_h_anisotropy_difference_a_per_m.is_some() != has_uniaxial
+        || accepted_fields.h_mtj_a_per_m.is_some() != has_mtj_surface
+        || certified_fields.h_mtj_a_per_m.is_some() != has_mtj_surface
+        || certificate.max_h_mtj_difference_a_per_m.is_some() != has_mtj_surface
+        || accepted_fields.h_cubic_anisotropy_a_per_m.is_some() != has_cubic
+        || certified_fields.h_cubic_anisotropy_a_per_m.is_some() != has_cubic
+        || accepted_fields.h_dmi_a_per_m.is_some() != has_interfacial_dmi
+        || certified_fields.h_dmi_a_per_m.is_some() != has_interfacial_dmi
+        || accepted_fields.h_bulk_dmi_a_per_m.is_some() != has_bulk_dmi
+        || certified_fields.h_bulk_dmi_a_per_m.is_some() != has_bulk_dmi
     {
         return Err(reject("schema, status, provider, or material field mismatch"));
     }
@@ -99,6 +135,11 @@ pub fn validate_recomputed_fem_linearization_certificate(
         .is_some_and(|value| !value.is_finite() || value < 0.0)
     {
         return Err(reject("anisotropy comparison evidence is non-finite or negative"));
+    }
+    if certificate.max_h_mtj_difference_a_per_m
+        .is_some_and(|value| !value.is_finite() || value < 0.0)
+    {
+        return Err(reject("MTJ comparison evidence is non-finite or negative"));
     }
     if certificate.node_count != source_mesh.nodes.len()
         || certificate.node_count != equilibrium_magnetization.len()
@@ -234,6 +275,47 @@ pub fn validate_recomputed_fem_linearization_certificate(
             max_vector_amplitude(accepted_anisotropy)
                 .max(max_vector_amplitude(certified_anisotropy)),
         )?;
+    }
+    if let (Some(accepted_mtj), Some(certified_mtj)) = (
+        &accepted_fields.h_mtj_a_per_m,
+        &certified_fields.h_mtj_a_per_m,
+    ) {
+        let recorded_mtj = certificate
+            .max_h_mtj_difference_a_per_m
+            .ok_or_else(|| reject("V3 certificate is missing MTJ surface field difference"))?;
+        validate_field_difference(
+            "h_mtj0",
+            recorded_mtj,
+            max_vector_difference(accepted_mtj, certified_mtj),
+            max_vector_amplitude(accepted_mtj).max(max_vector_amplitude(certified_mtj)),
+        )?;
+    }
+    for (label, accepted_opt, certified_opt) in [
+        (
+            "h_cubic_anisotropy0",
+            &accepted_fields.h_cubic_anisotropy_a_per_m,
+            &certified_fields.h_cubic_anisotropy_a_per_m,
+        ),
+        ("h_dmi0", &accepted_fields.h_dmi_a_per_m, &certified_fields.h_dmi_a_per_m),
+        (
+            "h_bulk_dmi0",
+            &accepted_fields.h_bulk_dmi_a_per_m,
+            &certified_fields.h_bulk_dmi_a_per_m,
+        ),
+    ] {
+        if let (Some(accepted_field), Some(certified_field)) = (accepted_opt, certified_opt) {
+            let difference = max_vector_difference(accepted_field, certified_field)
+                .ok_or_else(|| reject(&format!("{label} accepted/recomputed field shapes differ")))?;
+            let scale = max_vector_amplitude(accepted_field)
+                .max(max_vector_amplitude(certified_field));
+            let tolerance = crate::types::FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M
+                + crate::types::FEM_LINEARIZATION_FIELD_RELATIVE_TOLERANCE * scale.max(1.0);
+            if !difference.is_finite() || difference > tolerance {
+                return Err(reject(&format!(
+                    "{label} accepted/recomputed difference exceeds tolerance"
+                )));
+            }
+        }
     }
     let max_phi_difference = max_scalar_difference(&accepted_fields.phi_a, &certified_fields.phi_a)
         .ok_or_else(|| reject("phi accepted/recomputed field shapes differ"))?;

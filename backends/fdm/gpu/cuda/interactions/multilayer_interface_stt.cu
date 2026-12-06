@@ -58,6 +58,10 @@ __global__ void multilayer_interface_stt_kernel(
     const uint8_t *__restrict__ fl_mask,
     double fl_pref_base, // (gamma_e_fl / Ms_fl) / vol_fl
     double rl_pref_base, // (gamma_e_rl / Ms_rl) / vol_rl
+    const double *__restrict__ fl_ms_field,
+    double fl_gamma_e_over_vol,
+    const double *__restrict__ rl_ms_field,
+    double rl_gamma_e_over_vol,
     double *__restrict__ fl_tx,
     double *__restrict__ fl_ty,
     double *__restrict__ fl_tz,
@@ -90,7 +94,22 @@ __global__ void multilayer_interface_stt_kernel(
     const double fl2 = fl_mz[cu];
     const double area = face_areas[f];
 
-    if (fl_pref_base > 0.0) {
+    double fl_pref_cell = fl_pref_base;
+    if (fl_ms_field != nullptr) {
+        const double ms_fl = fl_ms_field[cu];
+        fl_pref_cell = (ms_fl > 0.0 && fl_gamma_e_over_vol > 0.0)
+            ? (fl_gamma_e_over_vol / ms_fl)
+            : 0.0;
+    }
+    double rl_pref_cell = rl_pref_base;
+    if (rl_ms_field != nullptr) {
+        const double ms_rl = rl_ms_field[cl];
+        rl_pref_cell = (ms_rl > 0.0 && rl_gamma_e_over_vol > 0.0)
+            ? (rl_gamma_e_over_vol / ms_rl)
+            : 0.0;
+    }
+
+    if (fl_pref_cell > 0.0) {
         // m_fl x m_rl
         const double c0 = fl1 * rl2 - fl2 * rl1;
         const double c1 = fl2 * rl0 - fl0 * rl2;
@@ -100,13 +119,13 @@ __global__ void multilayer_interface_stt_kernel(
         const double d1 = fl2 * c0 - fl0 * c2;
         const double d2 = fl0 * c1 - fl1 * c0;
 
-        const double pref = fl_pref_base * area;
+        const double pref = fl_pref_cell * area;
         stt_atomicAdd_f64(&fl_tx[cu], pref * (tau_dl * d0 + tau_fl * c0));
         stt_atomicAdd_f64(&fl_ty[cu], pref * (tau_dl * d1 + tau_fl * c1));
         stt_atomicAdd_f64(&fl_tz[cu], pref * (tau_dl * d2 + tau_fl * c2));
     }
 
-    if (bp.reaction_on_reference != 0 && rl_pref_base > 0.0) {
+    if (bp.reaction_on_reference != 0 && rl_pref_cell > 0.0) {
         // m_rl x m_fl == -(m_fl x m_rl)
         const double r0 = rl1 * fl2 - rl2 * fl1;
         const double r1 = rl2 * fl0 - rl0 * fl2;
@@ -117,7 +136,7 @@ __global__ void multilayer_interface_stt_kernel(
         const double rd2 = rl0 * r1 - rl1 * r0;
 
         // +tau_fl guarantees tau_FL^FL + tau_FL^RL == 0 identically.
-        const double pref = rl_pref_base * area;
+        const double pref = rl_pref_cell * area;
         stt_atomicAdd_f64(&rl_tx[cl], pref * (-tau_dl * rd0 + tau_fl * r0));
         stt_atomicAdd_f64(&rl_ty[cl], pref * (-tau_dl * rd1 + tau_fl * r1));
         stt_atomicAdd_f64(&rl_tz[cl], pref * (-tau_dl * rd2 + tau_fl * r2));
@@ -165,11 +184,13 @@ bool launch_multilayer_interface_stt_fp64(Context &ctx) {
         const double rl_vol = rl.native_grid.dx * rl.native_grid.dy * rl.native_grid.dz;
         const double fl_gamma_e = fl.material.gyromagnetic_ratio / STT_MU0;
         const double rl_gamma_e = rl.material.gyromagnetic_ratio / STT_MU0;
+        const double fl_gamma_e_over_vol = fl_vol > 0.0 ? (fl_gamma_e / fl_vol) : 0.0;
+        const double rl_gamma_e_over_vol = rl_vol > 0.0 ? (rl_gamma_e / rl_vol) : 0.0;
         const double fl_pref_base = (fl.material.saturation_magnetisation > 0.0 && fl_vol > 0.0)
-            ? (fl_gamma_e / (fl.material.saturation_magnetisation * fl_vol))
+            ? (fl_gamma_e_over_vol / fl.material.saturation_magnetisation)
             : 0.0;
         const double rl_pref_base = (rl.material.saturation_magnetisation > 0.0 && rl_vol > 0.0)
-            ? (rl_gamma_e / (rl.material.saturation_magnetisation * rl_vol))
+            ? (rl_gamma_e_over_vol / rl.material.saturation_magnetisation)
             : 0.0;
 
         const uint64_t blocks = (b.params.pair_count + STT_BLOCK_SIZE - 1) / STT_BLOCK_SIZE;
@@ -195,6 +216,10 @@ bool launch_multilayer_interface_stt_fp64(Context &ctx) {
             fl.active_mask,
             fl_pref_base,
             rl_pref_base,
+            fl.ms_field,
+            fl_gamma_e_over_vol,
+            rl.ms_field,
+            rl_gamma_e_over_vol,
             static_cast<double *>(fl.t_mtj.x),
             static_cast<double *>(fl.t_mtj.y),
             static_cast<double *>(fl.t_mtj.z),

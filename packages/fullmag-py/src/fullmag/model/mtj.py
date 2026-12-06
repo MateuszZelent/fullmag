@@ -342,8 +342,6 @@ class InterfacialAnisotropy:
         if vcma_xi != 0.0:
             if barrier_thickness is None:
                 raise ValueError("barrier_thickness is required when vcma_xi != 0.0")
-            if tunnel_barrier_id is None:
-                raise ValueError("tunnel_barrier_id is required when vcma_xi != 0.0")
         if not isinstance(self.enabled, bool):
             raise TypeError("enabled must be a bool")
         resolved_id = (

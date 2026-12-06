@@ -17,8 +17,9 @@ import { PanelRightClose } from "lucide-react";
 import {
   ANALYZE_MODULE_REGISTRY,
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
-  derivedDatasetRegistry,
+  buildDerivedDatasetOwnerKey,
   useAnalysisContextSelector,
+  useDerivedDatasetRegistry,
   type AnalyzeModuleId,
   type AnalyzeModulePlugin,
 } from "@/kernel/analysis";
@@ -358,12 +359,21 @@ export function AnalyzeRightToolOutlet() {
   const loadError =
     cachedPlugin ? null : asyncState?.moduleId === activeModuleId ? asyncState.error : null;
 
+  const derivedRegistry = useDerivedDatasetRegistry(kernel.derivedDatasets);
+  const derivedVersion = useSyncExternalStore(
+    useCallback((cb) => derivedRegistry.subscribe(cb), [derivedRegistry]),
+    useCallback(() => derivedRegistry.listAll().length, [derivedRegistry]),
+    useCallback(() => derivedRegistry.listAll().length, [derivedRegistry]),
+  );
+
+  const derivedOwnerKey = buildDerivedDatasetOwnerKey({ api: kernel.api });
   const datasetKinds = useMemo(() => {
+    void derivedVersion;
     if (!activeSource) return [];
-    return derivedDatasetRegistry
-      .listForSource(activeSource.id)
+    return derivedRegistry
+      .listForSource(activeSource.id, derivedOwnerKey)
       .map((item) => item.datasetKind);
-  }, [activeSource]);
+  }, [activeSource, derivedOwnerKey, derivedRegistry, derivedVersion]);
 
   const availablePanels = useMemo(() => {
     if (!loadedPlugin) return [];

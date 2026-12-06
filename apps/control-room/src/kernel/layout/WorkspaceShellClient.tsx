@@ -75,11 +75,15 @@ export function WorkspaceShellClient() {
         createCommandContext("workspace", kernel, { input }),
       ),
     );
+    const unbindAnalysisContext = kernel.analysisContext
+      ? analyzeSessionTabs.bindAnalysisContext(kernel.analysisContext)
+      : () => {};
     const unbindViewport = analyzeSessionTabs.bindViewportRestore(
       () => kernel.layout.get().activeViewportMainModuleId,
       (moduleId) => kernel.layout.setActiveViewportMainModule(moduleId),
     );
     return () => {
+      unbindAnalysisContext();
       unbindViewport();
       kernel.layout.setCommandExecutor(null);
     };
@@ -112,7 +116,8 @@ export function WorkspaceShellClient() {
     ? activeAnalyzeTab.mode
     : resolveWorkspaceSessionMode({
         sessionReady: sessionState === "ready",
-        projectReady: project.state === "ready",
+        // Never flicker into read-only Analyze mode while a live session is loading or replacing.
+        projectReady: project.state === "ready" && sessionState !== "loading",
         hasSavedRun: Boolean(savedRun),
         hasStandaloneSavedPlayback: Boolean(
           savedPlayback && !savedPlayback.studyResult,
@@ -177,7 +182,7 @@ export function WorkspaceShellClient() {
     const previous = shownScopeKey.current;
     shownScopeKey.current = sessionScopeKey;
     if (previous === null && sessionScopeKey !== null) return;
-    homeView.close();
+    homeView.closeForActiveSession();
   }, [sessionScopeKey, startOwnsPage]);
 
   // If a live session connects while the user was in empty-session Analyze, clear the empty flag.
@@ -190,7 +195,11 @@ export function WorkspaceShellClient() {
   if (workspaceSessionMode !== null) {
     return (
       <UnifiedWorkspaceShell
-        key={activeAnalyzeTab ? `analyze-tab:${activeAnalyzeTab.id}` : "workspace-live"}
+        key={
+          activeAnalyzeTab
+            ? `analyze-tab:${activeAnalyzeTab.id}`
+            : `workspace-live:${identity?.sessionId ?? "current"}`
+        }
         mode={workspaceSessionMode}
       />
     );
@@ -241,13 +250,24 @@ function UnifiedWorkspaceShell({
 
   // In non-live modes, activate Analyze Studio immediately, keep Live tabs disabled,
   // and fold the empty live telemetry bottom dock so Analyze charts get full height.
+  // When returning to a live session after a non-live mode forced Analyze Studio,
+  // restore 3D View as the default live viewport surface.
   useEffect(() => {
-    if (mode === "live-session") return;
-    if (kernel.layout.get().activeViewportMainModuleId !== ANALYZE_VIEWPORT_MODULE_ID) {
-      kernel.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
+    if (mode !== "live-session") {
+      if (kernel.layout.get().activeViewportMainModuleId !== ANALYZE_VIEWPORT_MODULE_ID) {
+        kernel.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
+      }
+      analyzeShellState.setForcedAnalyzeByNonLiveMode(true);
+      analyzeShellState.setLeftDrawerView("analyze-module");
+      setBottomDockExpanded(false, { persist: false });
+      return;
     }
-    analyzeShellState.setLeftDrawerView("analyze-module");
-    setBottomDockExpanded(false, { persist: false });
+    if (analyzeShellState.getSnapshot().forcedAnalyzeByNonLiveMode) {
+      analyzeShellState.setForcedAnalyzeByNonLiveMode(false);
+      if (kernel.layout.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID) {
+        kernel.layout.setActiveViewportMainModule("viewport-3d");
+      }
+    }
   }, [kernel.layout, mode]);
 
   // Bridge legacy workspace.open-results-folder / savedPlayback into AnalysisContextStore.
@@ -451,6 +471,9 @@ function StartScreenLoadingFallback({
   );
 }
 
+export function ActiveWorkspaceShell() {
+  return <UnifiedWorkspaceShell mode="live-session" />;
+}
 function RuntimeDegradedBanner({
   hasWorkspaceDiagnostics = false,
 }: {

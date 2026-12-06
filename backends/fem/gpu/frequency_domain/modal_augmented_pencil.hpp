@@ -19,6 +19,10 @@ struct OpenAirboxAugmentedPencil {
     PoissonAirboxSharedDomainComplexCsrMatrix complex_csr;
     std::vector<double> equilibration;
     double potential_row_scale = 0.0;
+    // Set for pure_neumann k=0 when one potential DOF is grounded (phi(v0)=0)
+    // to remove the 1D constant nullspace while preserving sparsity, Hermiticity,
+    // and exact Sylvester inertia.
+    std::optional<std::uint32_t> grounded_phi_dof;
 };
 
 // Non-owning view over the original phase-reduced complex Floquet blocks.
@@ -200,28 +204,202 @@ inline bool equilibrate_and_check_hermitian(OpenAirboxAugmentedPencil &pencil)
     return true;
 }
 
+inline bool is_coercive_k0_boundary(const char *boundary_kind) noexcept
+{
+    return token_is(boundary_kind, "poisson_robin") ||
+        token_is(boundary_kind, "poisson_robin_local") ||
+        token_is(boundary_kind, "poisson_dtn_robin") ||
+        token_is(boundary_kind, "poisson_dirichlet");
+}
+
+inline bool valid_phi_mean_weights(const PoissonAirboxEigenBlockProblem &problem) noexcept
+{
+    if (problem.phi_mean_weights == nullptr ||
+        problem.phi_mean_weights_count != problem.phi_dof_count ||
+        problem.phi_dof_count < 2u) {
+        return false;
+    }
+    double sum = 0.0;
+    for (std::uint64_t i = 0; i < problem.phi_dof_count; ++i) {
+        const double w = problem.phi_mean_weights[i];
+        if (!std::isfinite(w) || w < 0.0) {
+            return false;
+        }
+        sum += w;
+    }
+    return std::isfinite(sum) && sum > 0.0;
+}
+
+inline double real_csr_value(const CsrMatrixView &matrix, std::uint64_t row, std::uint32_t column) noexcept
+{
+    const auto begin = matrix.column_indices + matrix.row_offsets[row];
+    const auto end = matrix.column_indices + matrix.row_offsets[row + 1u];
+    const auto found = std::lower_bound(begin, end, column);
+    return found != end && *found == column
+        ? matrix.values[static_cast<std::size_t>(found - matrix.column_indices)]
+        : 0.0;
+}
+
+inline bool real_csr_transpose_identity(
+    const CsrMatrixView &left, const CsrMatrixView &right, double scale_factor) noexcept
+{
+    if (!std::isfinite(scale_factor) ||
+        left.row_count != right.column_count || left.column_count != right.row_count) {
+        return false;
+    }
+    double scale = 0.0;
+    for (std::uint64_t i = 0; i < left.values_len; ++i) {
+        scale = std::max(scale, std::abs(left.values[i]));
+    }
+    for (std::uint64_t i = 0; i < right.values_len; ++i) {
+        scale = std::max(scale, std::abs(scale_factor * right.values[i]));
+    }
+    scale = std::max(scale, std::numeric_limits<double>::min());
+    const double tolerance = 256.0 * std::numeric_limits<double>::epsilon() * scale;
+    for (std::uint64_t row = 0; row < left.row_count; ++row) {
+        for (auto entry = left.row_offsets[row]; entry < left.row_offsets[row + 1u]; ++entry) {
+            const auto col = left.column_indices[entry];
+            const double expected = scale_factor * real_csr_value(right, col, static_cast<std::uint32_t>(row));
+            if (!std::isfinite(left.values[entry] - expected) ||
+                std::abs(left.values[entry] - expected) > tolerance) {
+                return false;
+            }
+        }
+    }
+    for (std::uint64_t row = 0; row < right.row_count; ++row) {
+        for (auto entry = right.row_offsets[row]; entry < right.row_offsets[row + 1u]; ++entry) {
+            const auto col = right.column_indices[entry];
+            const double expected = scale_factor * right.values[entry];
+            const double actual = real_csr_value(left, col, static_cast<std::uint32_t>(row));
+            if (!std::isfinite(actual - expected) || std::abs(actual - expected) > tolerance) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Verify pure-Neumann constant-vector nullspace (P*1 == 0 and A_qphi*1 == 0)
+// and select the potential DOF with largest positive diagonal for ground gauge.
+inline std::optional<std::uint32_t> select_pure_neumann_ground_dof(
+    const PoissonAirboxEigenBlockProblem &problem) noexcept
+{
+    const auto q = problem.q_dof_count;
+    const auto phi = problem.phi_dof_count;
+    if (phi < 2u) {
+        return std::nullopt;
+    }
+    double p_max_norm = 0.0;
+    double best_diag = 0.0;
+    std::uint32_t best_dof = 0u;
+    bool found_diag = false;
+    for (std::uint64_t row = 0; row < phi; ++row) {
+        double row_abs = 0.0;
+        for (auto entry = problem.A_phiphi.row_offsets[row];
+             entry < problem.A_phiphi.row_offsets[row + 1u]; ++entry) {
+            const double val = problem.A_phiphi.values[entry];
+            row_abs += std::abs(val);
+            if (problem.A_phiphi.column_indices[entry] == row && val > best_diag) {
+                best_diag = val;
+                best_dof = static_cast<std::uint32_t>(row);
+                found_diag = true;
+            }
+        }
+        p_max_norm = std::max(p_max_norm, row_abs);
+    }
+    if (!found_diag || !(best_diag > 0.0) || !(p_max_norm > 0.0)) {
+        return std::nullopt;
+    }
+    const double p_tol = 1024.0 * std::numeric_limits<double>::epsilon() * p_max_norm;
+    for (std::uint64_t row = 0; row < phi; ++row) {
+        double row_sum = 0.0;
+        for (auto entry = problem.A_phiphi.row_offsets[row];
+             entry < problem.A_phiphi.row_offsets[row + 1u]; ++entry) {
+            row_sum += problem.A_phiphi.values[entry];
+        }
+        if (!std::isfinite(row_sum) || std::abs(row_sum) > p_tol) {
+            return std::nullopt;
+        }
+    }
+    double qphi_max_norm = 0.0;
+    for (std::uint64_t row = 0; row < q; ++row) {
+        double row_abs = 0.0;
+        for (auto entry = problem.A_qphi.row_offsets[row];
+             entry < problem.A_qphi.row_offsets[row + 1u]; ++entry) {
+            row_abs += std::abs(problem.A_qphi.values[entry]);
+        }
+        qphi_max_norm = std::max(qphi_max_norm, row_abs);
+    }
+    if (qphi_max_norm > 0.0) {
+        const double qphi_tol = 1024.0 * std::numeric_limits<double>::epsilon() * qphi_max_norm;
+        for (std::uint64_t row = 0; row < q; ++row) {
+            double row_sum = 0.0;
+            for (auto entry = problem.A_qphi.row_offsets[row];
+                 entry < problem.A_qphi.row_offsets[row + 1u]; ++entry) {
+                row_sum += problem.A_qphi.values[entry];
+            }
+            if (!std::isfinite(row_sum) || std::abs(row_sum) > qphi_tol) {
+                return std::nullopt;
+            }
+        }
+    }
+    return best_dof;
+}
+
+inline bool validate_k0_problem_metadata(
+    const PoissonAirboxEigenBlockProblem &problem,
+    bool allow_periodic_k0,
+    bool &is_pure_neumann_k0) noexcept
+{
+    constexpr auto limit = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+    const auto q = problem.q_dof_count;
+    const auto phi = problem.phi_dof_count;
+    is_pure_neumann_k0 = false;
+    if (q == 0 || phi == 0 || phi > limit || q > limit - phi ||
+        !problem.k0_only || !problem.alpha_zero_required || !problem.real_fem_blocks) {
+        return false;
+    }
+    const bool open_k0 = token_is(problem.demag_kind, "open_airbox_k0") &&
+        problem.magnetic_pair_count == 0 && problem.airbox_pair_count == 0;
+    const bool periodic_k0 = allow_periodic_k0 &&
+        token_is(problem.demag_kind, "periodic_airbox_k0") &&
+        problem.magnetic_pair_count > 0 && problem.airbox_pair_count > 0;
+    if (!open_k0 && !periodic_k0) {
+        return false;
+    }
+    if (is_coercive_k0_boundary(problem.outer_boundary_kind)) {
+        const bool needs_positive_beta = periodic_k0 &&
+            (token_is(problem.outer_boundary_kind, "poisson_robin") ||
+             token_is(problem.outer_boundary_kind, "poisson_robin_local") ||
+             token_is(problem.outer_boundary_kind, "poisson_dtn_robin"));
+        if (needs_positive_beta && (!std::isfinite(problem.robin_beta) || problem.robin_beta <= 0.0)) {
+            return false;
+        }
+        return problem.phi_mean_weights_count == 0 && token_is(problem.gauge_policy, "none");
+    }
+    if (periodic_k0 && token_is(problem.outer_boundary_kind, "pure_neumann")) {
+        if (!token_is(problem.gauge_policy, "mean_zero_augmented") ||
+            !valid_phi_mean_weights(problem)) {
+            return false;
+        }
+        is_pure_neumann_k0 = true;
+        return true;
+    }
+    return false;
+}
+
 inline std::optional<OpenAirboxAugmentedPencil> assemble_real_airbox_augmented_pencil_impl(
     const PoissonAirboxEigenBlockProblem &problem,
     double operator_scale,
     double shifted_mass_coefficient,
     double mu0,
-    bool allow_periodic_robin)
+    bool allow_periodic_k0)
 {
     constexpr auto limit = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
     const auto q = problem.q_dof_count;
     const auto phi = problem.phi_dof_count;
-    const bool open_k0 = token_is(problem.demag_kind, "open_airbox_k0") &&
-        problem.magnetic_pair_count == 0 && problem.airbox_pair_count == 0;
-    const bool periodic_k0 = allow_periodic_robin &&
-        token_is(problem.demag_kind, "periodic_airbox_k0") &&
-        problem.magnetic_pair_count > 0 && problem.airbox_pair_count > 0 &&
-        std::isfinite(problem.robin_beta) && problem.robin_beta > 0.0;
-    if (q == 0 || phi == 0 || phi > limit || q > limit - phi ||
-        !problem.k0_only || !problem.alpha_zero_required || !problem.real_fem_blocks ||
-        (!open_k0 && !periodic_k0) ||
-        problem.phi_mean_weights_count != 0 ||
-        !token_is(problem.outer_boundary_kind, "poisson_robin") ||
-        !token_is(problem.gauge_policy, "none") ||
+    bool is_pure_neumann_k0 = false;
+    if (!validate_k0_problem_metadata(problem, allow_periodic_k0, is_pure_neumann_k0) ||
         !std::isfinite(operator_scale) || operator_scale <= 0.0 ||
         !std::isfinite(shifted_mass_coefficient) || !std::isfinite(mu0) || mu0 <= 0.0 ||
         !valid_ordered_csr(problem.A_qq, q, q) || !valid_ordered_csr(problem.B_qq, q, q) ||
@@ -230,8 +408,22 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_real_airbox_augmented_p
         return std::nullopt;
     }
 
+    std::optional<std::uint32_t> grounded_dof;
+    double grounded_diag = 0.0;
+    if (is_pure_neumann_k0) {
+        grounded_dof = select_pure_neumann_ground_dof(problem);
+        if (!grounded_dof.has_value()) {
+            return std::nullopt;
+        }
+        grounded_diag = real_csr_value(problem.A_phiphi, *grounded_dof, *grounded_dof);
+        if (!std::isfinite(grounded_diag) || grounded_diag <= 0.0) {
+            return std::nullopt;
+        }
+    }
+
     OpenAirboxAugmentedPencil result;
     result.potential_row_scale = -operator_scale * mu0;
+    result.grounded_phi_dof = grounded_dof;
     if (!std::isfinite(result.potential_row_scale) || result.potential_row_scale == 0.0) {
         return std::nullopt;
     }
@@ -251,9 +443,14 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_real_airbox_augmented_p
         }
     };
     const auto append_real_row = [&append_nonzero](
-        const CsrMatrixView &block, std::uint64_t row, std::uint32_t offset, double scale) {
+        const CsrMatrixView &block, std::uint64_t row, std::uint32_t offset, double scale,
+        std::optional<std::uint32_t> skip_column = std::nullopt) {
         for (auto entry = block.row_offsets[row]; entry < block.row_offsets[row + 1]; ++entry) {
-            append_nonzero(offset + block.column_indices[entry], scale * block.values[entry]);
+            const auto col = block.column_indices[entry];
+            if (skip_column.has_value() && col == *skip_column) {
+                continue;
+            }
+            append_nonzero(offset + col, scale * block.values[entry]);
         }
     };
     const auto commit_row = [&] {
@@ -285,14 +482,19 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_real_airbox_augmented_p
                 append_structural(column, {operator_scale * a_raw, -shifted_mass_coefficient * b_raw});
             }
         }
-        append_real_row(problem.A_qphi, row, q_offset, operator_scale);
+        append_real_row(problem.A_qphi, row, q_offset, operator_scale, grounded_dof);
         if (!commit_row()) {
             return std::nullopt;
         }
     }
     for (std::uint64_t row = 0; row < phi; ++row) {
-        append_real_row(problem.A_phiq, row, 0, result.potential_row_scale);
-        append_real_row(problem.A_phiphi, row, q_offset, result.potential_row_scale);
+        if (grounded_dof.has_value() && row == *grounded_dof) {
+            append_structural(q_offset + *grounded_dof,
+                              {result.potential_row_scale * grounded_diag, 0.0});
+        } else {
+            append_real_row(problem.A_phiq, row, 0, result.potential_row_scale);
+            append_real_row(problem.A_phiphi, row, q_offset, result.potential_row_scale, grounded_dof);
+        }
         if (!commit_row()) {
             return std::nullopt;
         }
@@ -316,11 +518,11 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_open_airbox_augmented_p
     double mu0)
 {
     return augmented_pencil_detail::assemble_real_airbox_augmented_pencil_impl(
-        problem, operator_scale, shifted_mass_coefficient, mu0, /*allow_periodic_robin=*/false);
+        problem, operator_scale, shifted_mass_coefficient, mu0, /*allow_periodic_k0=*/false);
 }
 
-// Supports both open_airbox_k0 and mathematically eligible coercive-Robin
-// periodic_airbox_k0 (gauge_policy="none", zero mean-weight rows, Hermitian/reciprocal blocks).
+// Supports open_airbox_k0 (Robin/local Robin/Dirichlet) and periodic_airbox_k0
+// (Robin/Dirichlet/pure_neumann with grounded gauge + post-solve mean subtraction).
 inline std::optional<OpenAirboxAugmentedPencil> assemble_k0_airbox_augmented_pencil(
     const PoissonAirboxEigenBlockProblem &problem,
     double operator_scale,
@@ -328,14 +530,33 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_k0_airbox_augmented_pen
     double mu0)
 {
     return augmented_pencil_detail::assemble_real_airbox_augmented_pencil_impl(
-        problem, operator_scale, shifted_mass_coefficient, mu0, /*allow_periodic_robin=*/true);
+        problem, operator_scale, shifted_mass_coefficient, mu0, /*allow_periodic_k0=*/true);
 }
 
+// Zero-allocation eligibility predicate (O-3: avoids building/copying the augmented CSR).
 inline bool k0_airbox_augmented_pencil_eligible(
     const PoissonAirboxEigenBlockProblem &problem,
-    double mu0)
+    double mu0) noexcept
 {
-    return assemble_k0_airbox_augmented_pencil(problem, 1.0, 0.0, mu0).has_value();
+    using namespace augmented_pencil_detail;
+    bool is_pure_neumann_k0 = false;
+    if (!validate_k0_problem_metadata(problem, /*allow_periodic_k0=*/true, is_pure_neumann_k0) ||
+        !std::isfinite(mu0) || mu0 <= 0.0 ||
+        !valid_ordered_csr(problem.A_qq, problem.q_dof_count, problem.q_dof_count) ||
+        !valid_ordered_csr(problem.B_qq, problem.q_dof_count, problem.q_dof_count) ||
+        !valid_ordered_csr(problem.A_qphi, problem.q_dof_count, problem.phi_dof_count) ||
+        !valid_ordered_csr(problem.A_phiq, problem.phi_dof_count, problem.q_dof_count) ||
+        !valid_ordered_csr(problem.A_phiphi, problem.phi_dof_count, problem.phi_dof_count) ||
+        !real_csr_transpose_identity(problem.A_qq, problem.A_qq, 1.0) ||
+        !real_csr_transpose_identity(problem.B_qq, problem.B_qq, -1.0) ||
+        !real_csr_transpose_identity(problem.A_phiphi, problem.A_phiphi, 1.0) ||
+        !real_csr_transpose_identity(problem.A_qphi, problem.A_phiq, -mu0)) {
+        return false;
+    }
+    if (is_pure_neumann_k0 && !select_pure_neumann_ground_dof(problem).has_value()) {
+        return false;
+    }
+    return true;
 }
 
 // Assemble the phase-reduced Floquet shift directly from the five original

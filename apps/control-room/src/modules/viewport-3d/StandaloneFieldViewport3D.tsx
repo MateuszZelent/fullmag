@@ -38,6 +38,7 @@ import {
 
 import { useViewport3DColors } from "./hooks/useViewport3DColors";
 import { ClipPlaneLayer } from "./layers/ClipPlaneLayer";
+import { Viewport3DCaptureSource } from "./layers/Viewport3DCaptureSource";
 import { Viewport3DBackground } from "./layers/Viewport3DBackground";
 import { Viewport3DLightingRig } from "./layers/Viewport3DLightingRig";
 import { resolveViewport3DMaterialProfile } from "./layers/viewport3DMaterialProfile";
@@ -51,6 +52,10 @@ import { Viewport3DCanvas } from "./Viewport3DCanvas";
 import { srgbToLinearRgb } from "./viewport3dColorSpace";
 import { Viewport3DResourceTracker } from "./viewport3dDiagnostics";
 import { Viewport3DErrorBoundary } from "./Viewport3DErrorBoundary";
+import {
+  captureViewport3DImage,
+  type Viewport3DImageCaptureOptions,
+} from "./viewport3dImageExport";
 import type { ScalarColorBuffer } from "./viewport3dFieldMapping";
 import type { Viewport3DBounds } from "./viewport3dRenderModel";
 import {
@@ -1090,6 +1095,7 @@ export function StandaloneFieldViewport3D({
           }}
         >
           <StandaloneSceneRenderPass />
+          <Viewport3DCaptureSource bounds={bounds} />
           <Viewport3DBackground
             colors={colors}
             mode={appearance.backgroundMode}
@@ -1168,25 +1174,39 @@ export function StandaloneFieldViewport3D({
       </Viewport3DErrorBoundary>
 
       {/* Compact live 3D mode & color scale HUD */}
-      <div className="pointer-events-none absolute bottom-2 left-2 right-2 flex items-end justify-between gap-2">
-        <span className="rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)]/90 px-2 py-0.5 text-[10px] font-medium text-[var(--fm-text-secondary)]">
+      <div
+        className="pointer-events-none absolute bottom-2 left-2 right-2 flex items-end justify-between gap-2"
+        data-standalone-viewport-3d-hud=""
+      >
+        <span
+          className="rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)]/90 px-2 py-0.5 text-[10px] font-medium text-[var(--fm-text-secondary)]"
+          data-standalone-viewport-3d-badge=""
+        >
           {renderMode === "presentation" ? "Presentation" : "Scientific"} · {qualityLabel}
         </span>
-        <div className="flex items-center gap-2 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)]/90 px-2 py-1 text-[10px] tabular-nums text-[var(--fm-text-primary)]">
-          <span className="font-mono font-semibold">{quantityId}</span>
+        <div
+          className="flex items-center gap-2 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)]/90 px-2 py-1 text-[10px] tabular-nums text-[var(--fm-text-primary)]"
+          data-standalone-viewport-3d-legend=""
+        >
+          <span className="font-mono font-semibold" data-export-annotation-text="">
+            {quantityId}
+          </span>
           {useDirectionColor ? (
-            <span className="text-[var(--fm-text-secondary)]">HSL direction</span>
+            <span className="text-[var(--fm-text-secondary)]" data-export-annotation-text="">
+              HSL direction
+            </span>
           ) : (
             <>
-              <span className="font-mono text-[var(--fm-text-muted)]">
+              <span className="font-mono text-[var(--fm-text-muted)]" data-export-annotation-text="">
                 {formatValueWithUnit(range.min, unitLabel || "1")}
               </span>
               <span
                 aria-hidden="true"
                 className="inline-block h-2.5 w-16 rounded-sm border border-[var(--fm-border-subtle)]"
+                data-export-annotation-ramp=""
                 style={{ background: scalarColorPaletteGradientCss(colormap) }}
               />
-              <span className="font-mono text-[var(--fm-text-muted)]">
+              <span className="font-mono text-[var(--fm-text-muted)]" data-export-annotation-text="">
                 {formatValueWithUnit(range.max, unitLabel || "1")}
               </span>
             </>
@@ -1195,4 +1215,20 @@ export function StandaloneFieldViewport3D({
       </div>
     </div>
   );
+}
+
+/**
+ * Captures a mounted `StandaloneFieldViewport3D` container as a bounded high-DPI PNG Blob
+ * using the exact live 3D Visualization capture pipeline (transparent/viewport background,
+ * 1×/2×/4× scale, optional HUD annotations, and optional axis alignment).
+ */
+export async function captureStandaloneViewport3DPng(
+  container: HTMLElement,
+  options: Viewport3DImageCaptureOptions,
+): Promise<Blob> {
+  const canvas = container.querySelector<HTMLCanvasElement>("canvas");
+  if (!canvas) {
+    throw new Error("Viewport PNG export failed: 3D canvas is not ready.");
+  }
+  return captureViewport3DImage(canvas, options);
 }

@@ -1,8 +1,10 @@
 import {
   analysisContextStore,
   ANALYZE_VIEWPORT_MODULE_ID,
+  buildActiveStudySourceId,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
+  type AnalysisContextStore,
   type AnalysisSource,
   type AnalyzeModuleId,
   type AnalyzeSplitMode,
@@ -116,6 +118,14 @@ export const RIBBON_PHYSICS_CREATE_SPIN_INTERFACE_COMMAND =
   "ribbon.physics.create-spin-interface";
 export const RIBBON_PHYSICS_CREATE_FROZEN_SPINS_COMMAND =
   "ribbon.physics.create-frozen-spins";
+export const RIBBON_PHYSICS_CREATE_MECHANICAL_BC_COMMAND =
+  "ribbon.physics.create-mechanical-bc";
+export const RIBBON_PHYSICS_CREATE_ACOUSTIC_DRIVE_COMMAND =
+  "ribbon.physics.create-acoustic-drive";
+export const RIBBON_PHYSICS_CREATE_ELECTRIC_BC_COMMAND =
+  "ribbon.physics.create-electric-bc";
+export const RIBBON_PHYSICS_CREATE_MECHANICAL_INTERFACE_COMMAND =
+  "ribbon.physics.create-mechanical-interface";
 export const RIBBON_CROSS_SECTION_BEGIN_DRAFT_COMMAND =
   "ribbon.cross-section.begin-draft";
 export const RIBBON_GEOMETRY_MOVE_SELECTED_COMMAND = "geometry.move-selected";
@@ -244,7 +254,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) => {
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       return (
         context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
         state.viewSurface === "charts" &&
@@ -262,7 +272,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) => {
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       return (
         context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
         state.viewSurface === "analyze-3d" &&
@@ -281,7 +291,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().splitMode === "split-3d",
+      getRibbonAnalysisContext(context).get().splitMode === "split-3d",
     run: (context) => applyAnalyzeSurfaceLayout(context, { viewSurface: "charts", splitMode: "split-3d" }),
   },
   {
@@ -306,7 +316,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().activeModuleId === "analysis.postprocess",
+      getRibbonAnalysisContext(context).get().activeModuleId === "analysis.postprocess",
     run: (context) => openRibbonAnalyzeTarget(context, { moduleId: "analysis.postprocess" }),
   },
   {
@@ -319,7 +329,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().activeModuleId === "analysis.runs",
+      getRibbonAnalysisContext(context).get().activeModuleId === "analysis.runs",
     run: (context) =>
       openRibbonAnalyzeTarget(context, {
         moduleId: "analysis.runs",
@@ -336,7 +346,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     run: async (context) => {
       const source = resolveRibbonAnalysisSource(context);
-      analysisContextStore.pinCompareSource(source);
+      getRibbonAnalysisContext(context).pinCompareSource(source);
       return openRibbonAnalyzeTarget(context, {
         moduleId: "analysis.runs",
         rightToolId: "compare",
@@ -353,7 +363,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().splitMode === "compare-ab",
+      getRibbonAnalysisContext(context).get().splitMode === "compare-ab",
     run: (context) => applyAnalyzeSurfaceLayout(context, { splitMode: "compare-ab" }),
   },
   {
@@ -365,7 +375,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) => {
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       return (
         context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
         state.viewSurface === "charts" &&
@@ -383,7 +393,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) => {
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       return (
         context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
         state.viewSurface === "analyze-2d" &&
@@ -401,7 +411,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) => {
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       return (
         context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
         state.viewSurface === "analyze-3d" &&
@@ -420,7 +430,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().splitMode === "split-2d",
+      getRibbonAnalysisContext(context).get().splitMode === "split-2d",
     run: (context) => applyAnalyzeSurfaceLayout(context, { splitMode: "split-2d" }),
   },
   {
@@ -433,7 +443,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().splitMode === "split-3d",
+      getRibbonAnalysisContext(context).get().splitMode === "split-3d",
     run: (context) => applyAnalyzeSurfaceLayout(context, { splitMode: "split-3d" }),
   },
   {
@@ -446,7 +456,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     run: (context) =>
       openRibbonAnalyzeTarget(context, {
-        moduleId: analysisContextStore.get().activeModuleId,
+        moduleId: getRibbonAnalysisContext(context).get().activeModuleId,
         rightToolId: "export",
       }),
   },
@@ -459,7 +469,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: () => true,
     run: async (context) => {
       const source = resolveRibbonAnalysisSource(context);
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       const snippet = buildRibbonAnalysisPythonSnippet(source, state.activeModuleId);
       try {
         if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -490,7 +500,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     run: (context) =>
       openRibbonAnalyzeTarget(context, {
-        moduleId: analysisContextStore.get().activeModuleId,
+        moduleId: getRibbonAnalysisContext(context).get().activeModuleId,
         rightToolId: "export",
       }),
   },
@@ -675,6 +685,54 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     run: createFieldDriveFromCommand,
   },
   {
+    id: RIBBON_PHYSICS_CREATE_MECHANICAL_BC_COMMAND,
+    title: "Create Mechanical Boundary Condition",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createMechanicalBcFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_ACOUSTIC_DRIVE_COMMAND,
+    title: "Create Acoustic Drive",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createAcousticDriveFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_ELECTRIC_BC_COMMAND,
+    title: "Create Electric Boundary Condition",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createElectricBcFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_MECHANICAL_INTERFACE_COMMAND,
+    title: "Create Mechanical Interface",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createMechanicalInterfaceFromCommand,
+  },
+  {
     id: RIBBON_PHYSICS_CREATE_MASK_ANTENNA_COMMAND,
     title: "Create Mask Antenna",
     group: "ribbon-physics",
@@ -727,15 +785,20 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
   },
 ];
 
+function getRibbonAnalysisContext(context: CommandContext): AnalysisContextStore {
+  return context.analysisContext ?? analysisContextStore;
+}
+
 function resolveRibbonAnalysisSource(context: CommandContext): AnalysisSource {
-  const active = analysisContextStore.get().activeSource;
+  const active = getRibbonAnalysisContext(context).get().activeSource;
   if (active) return active;
 
   const rawStatus = context.resourceData?.[SESSION_STATUS_RESOURCE_KEY];
   const record = asRecord(rawStatus);
   const status = (record?.data ?? rawStatus) as Partial<LiveStatusResource> | null | undefined;
   const runId = status?.run?.run_id ?? "current";
-  const sessionId = status?.session?.session_id ?? "current";
+  const sessionId =
+    status?.session?.session_id ?? context.api?.getActiveSessionId?.() ?? "current";
   const discretizationRaw = status?.domain?.discretization?.toLowerCase();
   const discretization =
     discretizationRaw === "fdm" || discretizationRaw === "fem"
@@ -744,7 +807,12 @@ function resolveRibbonAnalysisSource(context: CommandContext): AnalysisSource {
 
   return {
     kind: "active-study",
-    id: `active-study:${runId}`,
+    id: buildActiveStudySourceId({
+      apiBaseUrl: context.api?.getBaseUrl?.(),
+      sessionId,
+      sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
+      runId,
+    }),
     sessionId,
     runId,
     status: "completed",
@@ -765,6 +833,8 @@ async function openRibbonAnalyzeTarget(
   if (!context.layout) {
     return { status: "failed", message: "Workspace layout is unavailable." };
   }
+  const analysisContext = getRibbonAnalysisContext(context);
+  const capturedContextScope = context.sessionScopeKey ?? null;
   const source = resolveRibbonAnalysisSource(context);
   const outcome = await openAnalyzeForSource(
     {
@@ -774,8 +844,28 @@ async function openRibbonAnalyzeTarget(
       ...(options.splitMode ? { splitMode: options.splitMode } : {}),
       ...(options.viewSurface ? { viewSurface: options.viewSurface } : {}),
     },
-    { layout: context.layout },
+    {
+      analysisContext,
+      ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+      ...(context.api ? { api: context.api } : {}),
+      layout: context.layout,
+      shouldApply: () => {
+        if (context.signal?.aborted) return false;
+        const liveScope = context.api?.getSessionScopeKey?.() ?? null;
+        if (capturedContextScope && liveScope && capturedContextScope !== liveScope) {
+          return false;
+        }
+        return true;
+      },
+    },
   );
+  if (outcome.cancelled) {
+    return {
+      status: "cancelled",
+      commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+      message: "Cancelled opening Analyze Studio because the active session changed.",
+    };
+  }
   return {
     status: "completed",
     commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
@@ -793,11 +883,12 @@ function applyAnalyzeSurfaceLayout(
   if (!context.layout) {
     return { status: "failed", message: "Workspace layout is unavailable." };
   }
+  const analysisContext = getRibbonAnalysisContext(context);
   if (patch.viewSurface !== undefined) {
-    analysisContextStore.setViewSurface(patch.viewSurface);
+    analysisContext.setViewSurface(patch.viewSurface);
   }
   if (patch.splitMode !== undefined) {
-    analysisContextStore.setSplitMode(patch.splitMode);
+    analysisContext.setSplitMode(patch.splitMode);
   }
   context.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
   context.layout.setFocusedSlot("viewport-main");
@@ -1810,6 +1901,144 @@ function createSpinInterfaceFromCommand(context: CommandContext): CommandResult 
         kind: "physics.spin-interface",
         nodeId,
         type: "spin-interface",
+      },
+    },
+    context.source,
+  );
+  return { status: "completed" };
+}
+
+function createMechanicalBcFromCommand(context: CommandContext): CommandResult {
+  if (!context.selection) {
+    return {
+      message: "Selection controller is not available.",
+      status: "failed",
+    };
+  }
+  const inputRec = asRecord(context.input);
+  const defaultKind =
+    typeof inputRec?.kind === "string" && inputRec.kind.trim().length > 0
+      ? inputRec.kind.trim()
+      : undefined;
+  const nodeId = defaultKind
+    ? `model:physics:mechanical-bcs:draft:${defaultKind}`
+    : "model:physics:mechanical-bcs:draft";
+  context.selection.set(
+    {
+      kind: "physics.mechanical-bc",
+      label: "New mechanical BC",
+      nodeId,
+      objectId: null,
+      ref: {
+        ...(defaultKind ? { defaultKind } : {}),
+        draft: true,
+        kind: "physics.mechanical-bc",
+        nodeId,
+        type: "mechanical-bc",
+      },
+    },
+    context.source,
+  );
+  return { status: "completed" };
+}
+
+function createAcousticDriveFromCommand(context: CommandContext): CommandResult {
+  if (!context.selection) {
+    return {
+      message: "Selection controller is not available.",
+      status: "failed",
+    };
+  }
+  const inputRec = asRecord(context.input);
+  const defaultKind =
+    typeof inputRec?.kind === "string" && inputRec.kind.trim().length > 0
+      ? inputRec.kind.trim()
+      : undefined;
+  const current = context.selection.get() as Selection | null;
+  const objectId = current?.objectId ?? null;
+  const nodeId = defaultKind
+    ? `model:physics:acoustic-drives:draft:${defaultKind}`
+    : "model:physics:acoustic-drives:draft";
+  context.selection.set(
+    {
+      kind: "physics.acoustic-drive",
+      label: "New acoustic drive",
+      nodeId,
+      objectId,
+      ref: {
+        ...(defaultKind ? { defaultKind } : {}),
+        draft: true,
+        kind: "physics.acoustic-drive",
+        nodeId,
+        type: "acoustic-drive",
+      },
+    },
+    context.source,
+  );
+  return { status: "completed" };
+}
+
+function createElectricBcFromCommand(context: CommandContext): CommandResult {
+  if (!context.selection) {
+    return {
+      message: "Selection controller is not available.",
+      status: "failed",
+    };
+  }
+  const inputRec = asRecord(context.input);
+  const defaultKind =
+    typeof inputRec?.kind === "string" && inputRec.kind.trim().length > 0
+      ? inputRec.kind.trim()
+      : undefined;
+  const current = context.selection.get() as Selection | null;
+  const objectId = current?.objectId ?? null;
+  const nodeId = defaultKind
+    ? `model:physics:electric-bcs:draft:${defaultKind}`
+    : "model:physics:electric-bcs:draft";
+  context.selection.set(
+    {
+      kind: "physics.electric-bc",
+      label: "New electric BC",
+      nodeId,
+      objectId,
+      ref: {
+        ...(defaultKind ? { defaultKind } : {}),
+        draft: true,
+        kind: "physics.electric-bc",
+        nodeId,
+        type: "electric-bc",
+      },
+    },
+    context.source,
+  );
+  return { status: "completed" };
+}
+
+function createMechanicalInterfaceFromCommand(context: CommandContext): CommandResult {
+  if (!context.selection) {
+    return {
+      message: "Selection controller is not available.",
+      status: "failed",
+    };
+  }
+  const inputRec = asRecord(context.input);
+  const defaultKind =
+    typeof inputRec?.kind === "string" && inputRec.kind.trim().length > 0
+      ? inputRec.kind.trim()
+      : "schoenberg_linear_slip";
+  const nodeId = `model:physics:mechanical-interfaces:draft:${defaultKind}`;
+  context.selection.set(
+    {
+      kind: "physics.mechanical-interface",
+      label: "New Schoenberg interface",
+      nodeId,
+      objectId: null,
+      ref: {
+        defaultKind,
+        draft: true,
+        kind: "physics.mechanical-interface",
+        nodeId,
+        type: "mechanical-interface",
       },
     },
     context.source,

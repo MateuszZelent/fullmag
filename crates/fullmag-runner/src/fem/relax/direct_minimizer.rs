@@ -37,11 +37,42 @@ pub(crate) fn execute_direct_minimizer(
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
     control: &RelaxationControlIR,
+    current_stats: StepStats,
+    live: Option<&mut LiveStepConsumer<'_>>,
+    artifacts: &mut ArtifactRecorder,
+    steps: &mut Vec<StepStats>,
+    last_preview_revision: Option<u64>,
+) -> Result<DirectMinimizerExecution, RunError> {
+    execute_direct_minimizer_with_vortex(
+        backend,
+        engine,
+        plan,
+        fem_mesh_generation_id,
+        node_count,
+        control,
+        current_stats,
+        live,
+        artifacts,
+        steps,
+        last_preview_revision,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_direct_minimizer_with_vortex(
+    backend: &mut NativeFemBackend,
+    engine: FemEngine,
+    plan: &FemPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    node_count: usize,
+    control: &RelaxationControlIR,
     mut current_stats: StepStats,
     mut live: Option<&mut LiveStepConsumer<'_>>,
     artifacts: &mut ArtifactRecorder,
     steps: &mut Vec<StepStats>,
     mut last_preview_revision: Option<u64>,
+    vortex_during_run: Option<&crate::native_fem::mtj_transport::NativeFemVortexTrackerContext>,
 ) -> Result<DirectMinimizerExecution, RunError> {
     let mut latest_stats: Option<StepStats> = None;
     let mut terminal_stats: Option<StepStats> = None;
@@ -262,6 +293,9 @@ pub(crate) fn execute_direct_minimizer(
         accepted_steps += 1;
         terminal_stats = None;
         ensure_fem_object_scalars(&mut accepted_stats, plan);
+        if let Some(tracker) = vortex_during_run {
+            accepted_stats.vortex_core = backend.evaluate_vortex_core(plan, tracker)?;
+        }
 
         artifacts.observe_energy_evaluation();
         let artifact_metrics = artifacts.record_scalar(&accepted_stats)?;

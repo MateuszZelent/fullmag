@@ -21,6 +21,7 @@ import {
   axisVectorFromSymmetryAxis,
   buildCompositeGeometrySummary,
   createPolygonVertexRow,
+  hasValidPrimitiveMetricsDimensions,
   normalizePrimitiveKind,
   normalizeZero,
   parseImportedMeshUnitScale,
@@ -824,7 +825,7 @@ export function resolveMeshStatusFromObject(sceneObj: SceneObject): {
     return { tone: "err", label: "Mesh failed" };
   }
   if (tags.includes("mesh:dirty")) {
-    return { tone: "stale", label: "Mesh stale" };
+    return { tone: "stale", label: "Mesh build required" };
   }
   if (tags.includes("mesh:ready")) {
     return { tone: "ok", label: "Mesh current" };
@@ -843,6 +844,10 @@ export function computeDraftSummaryMetrics(draft: ObjectGeometrySpecDraft): {
       volumeText: null,
     };
   }
+  if (!hasValidPrimitiveMetricsDimensions(draft)) {
+    return { spanText: null, volumeText: null };
+  }
+
   switch (draft.primitiveKind) {
     case "Box":
       return {

@@ -1114,20 +1114,49 @@ def _render_solver_call(
         resolved_adaptive = None
     elif has_advanced_override:
         captured_policy = solver_override["adaptive_timestep"]
-        resolved_adaptive = _advanced_policy_with_overrides(
-            None if "tolerance_mode" in captured_policy else dynamics.adaptive_timestep,
-            captured_policy,
-        )
         mode = captured_policy.get("tolerance_mode", "advanced")
         if mode == "max_error":
-            candidate = AdaptiveTimestep._from_max_error(
-                max_err=resolved_adaptive.atol, dt_initial=resolved_adaptive.dt_initial,
-                dt_min=resolved_adaptive.dt_min, dt_max=resolved_adaptive.dt_max,
+            max_error_overrides: dict[str, object] = {}
+            if "atol" in captured_policy:
+                max_error_overrides["max_err"] = captured_policy["atol"]
+            elif "max_err" in captured_policy:
+                max_error_overrides["max_err"] = captured_policy["max_err"]
+            for key in ("dt_initial", "dt_max"):
+                if key in captured_policy:
+                    max_error_overrides[key] = captured_policy[key]
+            if (
+                "dt_min" in captured_policy
+                and _number_or_none(captured_policy.get("dt_min")) is not None
+            ):
+                max_error_overrides["dt_min"] = captured_policy["dt_min"]
+            candidate = _max_error_policy_with_overrides(
+                dynamics.adaptive_timestep,
+                max_error_overrides,
             )
-            if candidate != resolved_adaptive:
-                raise ValueError("max_error adaptive snapshot contains unrenderable advanced controls")
+            for adv_key in (
+                "rtol",
+                "safety",
+                "growth_limit",
+                "shrink_limit",
+                "max_spin_rotation",
+                "norm_tolerance",
+            ):
+                if adv_key not in captured_policy:
+                    continue
+                raw_val = captured_policy[adv_key]
+                if raw_val is None or raw_val == "":
+                    continue
+                if _number_or_none(raw_val) != getattr(candidate, adv_key):
+                    raise ValueError(
+                        "max_error adaptive snapshot contains unrenderable advanced controls"
+                    )
             resolved_adaptive = candidate
-        elif mode != "advanced":
+        elif mode == "advanced":
+            resolved_adaptive = _advanced_policy_with_overrides(
+                None if "tolerance_mode" in captured_policy else dynamics.adaptive_timestep,
+                captured_policy,
+            )
+        else:
             raise ValueError("adaptive timestep has unknown tolerance_mode")
         resolved_fixed = None
     elif has_convenience_override:
@@ -1438,12 +1467,23 @@ def _render_demag(
         "",
         "auto",
     }
-    if enabled and not explicit_realization:
+    air_box_policy = getattr(problem, "air_box_policy", None)
+    robin_beta_mode = air_box_policy.robin_beta_mode if air_box_policy is not None else None
+    robin_beta_factor = air_box_policy.robin_beta_factor if air_box_policy is not None else None
+    has_robin_override = robin_beta_mode is not None or robin_beta_factor is not None
+    if enabled and not explicit_realization and not has_robin_override:
         return []
     lines = ["# Outer boundary / demag"]
-    if explicit_realization:
+    if explicit_realization or has_robin_override:
+        demag_args: list[str] = []
+        if explicit_realization:
+            demag_args.append(f"realization={_py_repr(realization)}")
+        if robin_beta_mode is not None:
+            demag_args.append(f"robin_beta_mode={_py_repr(robin_beta_mode)}")
+        if robin_beta_factor is not None:
+            demag_args.append(f"robin_beta_factor={_py_float_roundtrip(robin_beta_factor)}")
         lines.append(
-            f"{_surface_call(surface, 'demag')}(realization={_py_repr(realization)})"
+            f"{_surface_call(surface, 'demag')}({', '.join(demag_args)})"
         )
     if not enabled:
         lines.append(f"{_surface_call(surface, 'disable_demag')}()")

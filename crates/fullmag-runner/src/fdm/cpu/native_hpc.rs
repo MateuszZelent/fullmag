@@ -47,7 +47,7 @@ mod native_impl {
     use std::ffi::{CStr, CString};
 
     use fullmag_engine::fdm::cpu::elastodynamics::absorbers_and_drives::{
-        CompiledAcousticDrive, CompiledTimeEnvelope,
+        compile_time_envelope, CompiledAcousticDrive, CompiledTimeEnvelope,
     };
     use fullmag_engine::fdm::cpu::elastodynamics::staggered_grid::CellMagneticAnisotropy;
     use fullmag_engine::{
@@ -59,9 +59,10 @@ mod native_impl {
     };
     use fullmag_fdm_sys as ffi;
     use fullmag_ir::{
-        parse_mechanical_surface_spec, AnisotropyReferenceIR, FdmMechanicalSolverKindIR,
-        MagnetostrictionLawIR, MechanicalBoundaryConditionIR, MechanicalDampingIR,
-        TimeEnvelopeExtrapolationIR, TimeEnvelopeIR, TimeEnvelopeInterpolationIR,
+        parse_mechanical_surface_spec, AnisotropyReferenceIR, ElectricBoundaryConditionIR,
+        FdmMechanicalSolverKindIR, MagnetostrictionLawIR, MechanicalBoundaryConditionIR,
+        MechanicalDampingIR, TimeEnvelopeExtrapolationIR, TimeEnvelopeIR,
+        TimeEnvelopeInterpolationIR,
     };
 
     const BC_KIND_LYSMER_KUHLEMEYER: u32 = 7;
@@ -113,10 +114,344 @@ mod native_impl {
         rel_force_balance_diff: f64,
     }
 
+    /// Owned backing storage for `fullmag_fdm_piezo_desc_v1` FFI marshaling (shared across
+    /// CPU Native HPC, CUDA GPU, and 3D Harmonic Balance spectral lanes).
+    pub(crate) struct PackedPiezoFfi {
+        materials: Vec<ffi::fullmag_fdm_piezo_material_v1>,
+        electric_bcs: Vec<ffi::fullmag_fdm_electric_bc_desc_v1>,
+        env_times_s: Vec<f64>,
+        env_values: Vec<f64>,
+        floating_electrode_count: u32,
+        gauss_solver_policy: u32,
+        gauss_rel_tol: f64,
+        gauss_abs_tol: f64,
+    }
+
+    impl PackedPiezoFfi {
+        pub(crate) fn as_ffi(&self) -> ffi::fullmag_fdm_piezo_desc_v1 {
+            ffi::fullmag_fdm_piezo_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_PIEZOELECTRIC_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_piezo_desc_v1>() as u32,
+                material_count: self.materials.len() as u32,
+                electric_bc_count: self.electric_bcs.len() as u32,
+                floating_electrode_count: self.floating_electrode_count,
+                gauss_solver_policy: self.gauss_solver_policy,
+                gauss_rel_tol: self.gauss_rel_tol,
+                gauss_abs_tol: self.gauss_abs_tol,
+                materials: if self.materials.is_empty() {
+                    std::ptr::null()
+                } else {
+                    self.materials.as_ptr()
+                },
+                electric_bcs: if self.electric_bcs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    self.electric_bcs.as_ptr()
+                },
+                env_times_s: if self.env_times_s.is_empty() {
+                    std::ptr::null()
+                } else {
+                    self.env_times_s.as_ptr()
+                },
+                env_values: if self.env_values.is_empty() {
+                    std::ptr::null()
+                } else {
+                    self.env_values.as_ptr()
+                },
+                env_table_len: self.env_times_s.len() as u64,
+            }
+        }
+    }
+
+    fn encode_piezo_envelope(
+        env_opt: Option<&TimeEnvelopeIR>,
+        tbl_t: &mut Vec<f64>,
+        tbl_v: &mut Vec<f64>,
+    ) -> Result<(u32, u32, u32, u32, [f64; 4]), RunError> {
+        let Some(env_ir) = env_opt else {
+            return Ok((0, 0, 0, 0, [0.0; 4]));
+        };
+        let compiled = compile_time_envelope(env_ir).map_err(|e| RunError {
+            message: format!("compiling piezoelectric electric BC time envelope failed: {e}"),
+        })?;
+        let mut kind = 0u32;
+        let mut table_offset = 0u32;
+        let mut table_count = 0u32;
+        let mut interp_extrap = 0u32;
+        let mut params = [0.0_f64; 4];
+        match compiled {
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::Constant { value }) => {
+                kind = 1;
+                params[0] = value;
+            }
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::Sinusoidal {
+                amplitude,
+                frequency_hz,
+                phase_rad,
+                offset,
+            }) => {
+                kind = 2;
+                params = [amplitude, frequency_hz, phase_rad, offset];
+            }
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::Pulse {
+                amplitude,
+                t_on_s,
+                t_off_s,
+            }) => {
+                kind = 3;
+                params = [amplitude, t_on_s, t_off_s, 0.0];
+            }
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::PiecewiseLinear { points }) => {
+                kind = 4;
+                table_offset = tbl_t.len() as u32;
+                table_count = points.len() as u32;
+                for pt in points {
+                    tbl_t.push(pt.time_s);
+                    tbl_v.push(pt.value);
+                }
+            }
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::Sinc {
+                amplitude,
+                center_s,
+                bandwidth_hz,
+                offset,
+            }) => {
+                kind = 5;
+                params = [amplitude, center_s, bandwidth_hz, offset];
+            }
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::Tabulated { .. }) => {
+                kind = 0;
+            }
+            CompiledTimeEnvelope::Tabulated {
+                points,
+                interpolation,
+                extrapolation,
+            } => {
+                kind = 6;
+                let interp_mode: u32 = match interpolation {
+                    TimeEnvelopeInterpolationIR::Linear => 0,
+                    TimeEnvelopeInterpolationIR::Previous => 1,
+                };
+                let extrap_mode: u32 = match extrapolation {
+                    TimeEnvelopeExtrapolationIR::Zero => 0,
+                    TimeEnvelopeExtrapolationIR::Hold => 1,
+                    TimeEnvelopeExtrapolationIR::Error => 2,
+                };
+                interp_extrap = (extrap_mode << 16) | (interp_mode & 0xFFFF);
+                table_offset = tbl_t.len() as u32;
+                table_count = points.len() as u32;
+                for (t, v) in points {
+                    tbl_t.push(t);
+                    tbl_v.push(v);
+                }
+            }
+        }
+        Ok((kind, table_offset, table_count, interp_extrap, params))
+    }
+
+    pub(crate) fn pack_piezo_ffi_desc(
+        elasto: &FdmElastodynamicsPlanIR,
+    ) -> Result<PackedPiezoFfi, RunError> {
+        let mut materials = Vec::with_capacity(elasto.materials_voigt_lab.len());
+        for row in &elasto.materials_voigt_lab {
+            if let Some(pz) = row.piezoelectric.as_ref() {
+                let mut e_flat = [0.0_f64; 18];
+                for r in 0..3 {
+                    for c in 0..6 {
+                        e_flat[r * 6 + c] = pz.e_voigt_lab_c_per_m2[r][c];
+                    }
+                }
+                materials.push(ffi::fullmag_fdm_piezo_material_v1 {
+                    piezo_active: 1,
+                    reserved0: 0,
+                    e_voigt_lab_c_m2: e_flat,
+                    epsilon_s_lab_upper: pz.epsilon_s_lab_upper_f_per_m,
+                    free_charge_density_c_m3: pz.free_charge_density_c_per_m3,
+                });
+            } else {
+                materials.push(ffi::fullmag_fdm_piezo_material_v1 {
+                    piezo_active: 0,
+                    reserved0: 0,
+                    e_voigt_lab_c_m2: [0.0; 18],
+                    epsilon_s_lab_upper: [0.0; 6],
+                    free_charge_density_c_m3: 0.0,
+                });
+            }
+        }
+
+        let mut electric_bcs = Vec::with_capacity(elasto.electric_bcs.len());
+        let mut env_times_s = Vec::<f64>::new();
+        let mut env_values = Vec::<f64>::new();
+        let mut max_float_count = elasto.floating_electrode_count;
+
+        for bc_plan in &elasto.electric_bcs {
+            let (owner_opt, selector) =
+                parse_mechanical_surface_spec(&bc_plan.surface).map_err(|e| RunError {
+                    message: format!("invalid electric BC surface '{}': {e}", bc_plan.surface),
+                })?;
+            let mut face_mask = 0u32;
+            for (slot, &on) in selector.faces.iter().enumerate() {
+                if on {
+                    face_mask |= 1u32 << slot;
+                }
+            }
+            let mat_id_zero_based: u32 = if let Some(mid) = bc_plan.material_id {
+                if mid >= 1 {
+                    (mid - 1) as u32
+                } else {
+                    u32::MAX
+                }
+            } else if let Some(oid) = bc_plan.object_id.as_deref().or(owner_opt) {
+                elasto
+                    .materials_voigt_lab
+                    .iter()
+                    .find(|m| m.object_id == oid || m.geometry_name == oid)
+                    .map_or(u32::MAX, |m| m.material_id.saturating_sub(1) as u32)
+            } else {
+                u32::MAX
+            };
+
+            let mut desc = ffi::fullmag_fdm_electric_bc_desc_v1 {
+                kind: ffi::FULLMAG_FDM_ELECTRIC_BC_OPEN_CIRCUIT,
+                face_mask,
+                material_id: mat_id_zero_based,
+                electrode_index: bc_plan.electrode_index.unwrap_or(0),
+                finger_pairs: 0,
+                bipolar: 0,
+                env_kind: 0,
+                env_table_offset: 0,
+                env_table_count: 0,
+                env_interp_extrap: 0,
+                voltage_v: 0.0,
+                voltage_phasor_re_im: [0.0, 0.0],
+                total_charge_c: 0.0,
+                center_m: [0.0; 3],
+                direction_unit: [1.0, 0.0, 0.0],
+                pitch_m: 0.0,
+                metallization_ratio: 0.5,
+                aperture_m: 0.0,
+                frequency_hz: 0.0,
+                phase_rad: 0.0,
+                env_params: [0.0; 4],
+            };
+
+            match &bc_plan.bc {
+                ElectricBoundaryConditionIR::OpenCircuit { .. } => {
+                    desc.kind = ffi::FULLMAG_FDM_ELECTRIC_BC_OPEN_CIRCUIT;
+                }
+                ElectricBoundaryConditionIR::Grounded { .. } => {
+                    desc.kind = ffi::FULLMAG_FDM_ELECTRIC_BC_GROUNDED;
+                }
+                ElectricBoundaryConditionIR::DirichletPotential {
+                    voltage_v,
+                    voltage_phasor_v,
+                    envelope,
+                    ..
+                } => {
+                    desc.kind = ffi::FULLMAG_FDM_ELECTRIC_BC_DIRICHLET_POTENTIAL;
+                    desc.voltage_v = *voltage_v;
+                    desc.voltage_phasor_re_im = voltage_phasor_v.unwrap_or([*voltage_v, 0.0]);
+                    let (ek, off, cnt, ie, params) = encode_piezo_envelope(
+                        envelope.as_ref(),
+                        &mut env_times_s,
+                        &mut env_values,
+                    )?;
+                    desc.env_kind = ek;
+                    desc.env_table_offset = off;
+                    desc.env_table_count = cnt;
+                    desc.env_interp_extrap = ie;
+                    desc.env_params = params;
+                }
+                ElectricBoundaryConditionIR::FloatingElectrode {
+                    total_charge_c, ..
+                } => {
+                    desc.kind = ffi::FULLMAG_FDM_ELECTRIC_BC_FLOATING_ELECTRODE;
+                    desc.total_charge_c = *total_charge_c;
+                    max_float_count = max_float_count.max(desc.electrode_index.saturating_add(1));
+                }
+                ElectricBoundaryConditionIR::IdtVoltageDrive {
+                    center_m,
+                    direction,
+                    pitch_m,
+                    finger_pairs,
+                    metallization_ratio,
+                    aperture_m,
+                    voltage_amplitude_v,
+                    voltage_phasor_v,
+                    frequency_hz,
+                    phase_rad,
+                    bipolar,
+                    envelope,
+                    ..
+                } => {
+                    desc.kind = ffi::FULLMAG_FDM_ELECTRIC_BC_IDT_VOLTAGE;
+                    desc.center_m = *center_m;
+                    let dn = (direction[0] * direction[0]
+                        + direction[1] * direction[1]
+                        + direction[2] * direction[2])
+                        .sqrt();
+                    desc.direction_unit = if dn > 1.0e-30 {
+                        [direction[0] / dn, direction[1] / dn, direction[2] / dn]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    desc.pitch_m = *pitch_m;
+                    desc.finger_pairs = *finger_pairs;
+                    desc.metallization_ratio = *metallization_ratio;
+                    desc.aperture_m = *aperture_m;
+                    desc.voltage_v = *voltage_amplitude_v;
+                    desc.voltage_phasor_re_im = voltage_phasor_v.unwrap_or([
+                        voltage_amplitude_v * phase_rad.cos(),
+                        voltage_amplitude_v * phase_rad.sin(),
+                    ]);
+                    desc.frequency_hz = *frequency_hz;
+                    desc.phase_rad = *phase_rad;
+                    desc.bipolar = u32::from(*bipolar);
+                    let (ek, off, cnt, ie, params) = encode_piezo_envelope(
+                        envelope.as_ref(),
+                        &mut env_times_s,
+                        &mut env_values,
+                    )?;
+                    desc.env_kind = ek;
+                    desc.env_table_offset = off;
+                    desc.env_table_count = cnt;
+                    desc.env_interp_extrap = ie;
+                    desc.env_params = params;
+                }
+            }
+            electric_bcs.push(desc);
+        }
+
+        let gauss_solver_policy = match elasto.requested_linear_solver {
+            FdmMechanicalSolverKindIR::DirectCudssMkl => ffi::FULLMAG_FDM_PIEZO_GAUSS_SOLVER_DIRECT,
+            FdmMechanicalSolverKindIR::GeometricMg
+            | FdmMechanicalSolverKindIR::SpectralZThomasPcg => {
+                ffi::FULLMAG_FDM_PIEZO_GAUSS_SOLVER_PCG
+            }
+            _ => ffi::FULLMAG_FDM_PIEZO_GAUSS_SOLVER_AUTO,
+        };
+        let gauss_rel_tol = elasto
+            .picard_tolerance
+            .map_or(1.0e-12, |t| t.clamp(1.0e-15, 1.0e-12));
+
+        Ok(PackedPiezoFfi {
+            materials,
+            electric_bcs,
+            env_times_s,
+            env_values,
+            floating_electrode_count: max_float_count,
+            gauss_solver_policy,
+            gauss_rel_tol,
+            gauss_abs_tol: 1.0e-15,
+        })
+    }
+
     pub(super) struct NativeCpuHpcHandle {
         raw: *mut ffi::fullmag_fdm_cpu_hpc_backend,
         n_cells: usize,
         dt_mech_s: f64,
+        has_any_barnett: bool,
+        has_piezoelectricity: bool,
     }
 
     impl Drop for NativeCpuHpcHandle {
@@ -770,7 +1105,14 @@ mod native_impl {
                     ffi::fullmag_fdm_mech_layout::FULLMAG_FDM_MECH_LAYOUT_PLANE_STRESS_2D
                 }
             };
-            let abi_solver = match elasto.requested_linear_solver {
+            let effective_solver_kind = if elasto.use_mixed_up_incompressible
+                && elasto.requested_linear_solver == FdmMechanicalSolverKindIR::Auto
+            {
+                elasto.resolved_linear_solver
+            } else {
+                elasto.requested_linear_solver
+            };
+            let abi_solver = match effective_solver_kind {
                 FdmMechanicalSolverKindIR::DirectCudssMkl => {
                     ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL
                 }
@@ -1032,11 +1374,203 @@ mod native_impl {
                         ),
                     });
                 }
+                let has_any_barnett = elasto
+                    .materials_voigt_lab
+                    .iter()
+                    .any(|m| m.is_ferromagnet && m.include_barnett_gyromagnetic);
                 let handle = Self {
                     raw,
                     n_cells,
                     dt_mech_s: engine.effective_substep_dt(),
+                    has_any_barnett,
+                    has_piezoelectricity: elasto.has_piezoelectricity,
                 };
+                let any_v21 = elasto.use_mixed_up_incompressible
+                    || has_any_barnett
+                    || elasto
+                        .materials_voigt_lab
+                        .iter()
+                        .any(|m| m.include_shape_rotation);
+                if any_v21 {
+                    let n_mats = elasto.materials_voigt_lab.len();
+                    let plan_gamma0 = single_plan
+                        .map(|sp| sp.gyromagnetic_ratio)
+                        .or_else(|| ml_plan.map(|mp| mp.gyromagnetic_ratio))
+                        .unwrap_or(2.2127615e5);
+                    let single_alpha = single_plan.map_or(0.0, |sp| sp.material.damping);
+                    let mut mat_include_barnett = Vec::with_capacity(n_mats);
+                    let mut mat_include_shape = Vec::with_capacity(n_mats);
+                    let mut mat_shape_normal_xyz = Vec::with_capacity(3 * n_mats);
+                    let mut mat_gamma0 = Vec::with_capacity(n_mats);
+                    let mut mat_alpha = Vec::with_capacity(n_mats);
+                    for row in &elasto.materials_voigt_lab {
+                        let alpha_val = if let Some(mp) = ml_plan {
+                            mp.layers
+                                .iter()
+                                .find(|l| {
+                                    l.object_id == row.object_id
+                                        || l.magnet_name == row.geometry_name
+                                })
+                                .map_or(0.0, |l| l.material.damping)
+                        } else if row.is_ferromagnet {
+                            single_alpha
+                        } else {
+                            0.0
+                        };
+                        mat_include_barnett.push(u8::from(row.include_barnett_gyromagnetic));
+                        mat_include_shape.push(u8::from(row.include_shape_rotation));
+                        mat_shape_normal_xyz.extend_from_slice(&row.shape_normal);
+                        mat_gamma0.push(if row.is_ferromagnet { plan_gamma0 } else { 0.0 });
+                        mat_alpha.push(alpha_val);
+                    }
+                    let v21_desc = ffi::fullmag_fdm_elastodynamics_v21_physics_desc_v1 {
+                        abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1,
+                        struct_size: std::mem::size_of::<
+                            ffi::fullmag_fdm_elastodynamics_v21_physics_desc_v1,
+                        >() as u32,
+                        material_count: n_mats as u32,
+                        use_mixed_up_incompressible: u32::from(elasto.use_mixed_up_incompressible),
+                        mat_include_barnett_gyromagnetic: if mat_include_barnett.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_include_barnett.as_ptr()
+                        },
+                        mat_include_shape_rotation: if mat_include_shape.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_include_shape.as_ptr()
+                        },
+                        mat_shape_normal_xyz: if mat_shape_normal_xyz.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_shape_normal_xyz.as_ptr()
+                        },
+                        mat_gamma0_m_a_s: if mat_gamma0.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_gamma0.as_ptr()
+                        },
+                        mat_alpha_llg: if mat_alpha.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_alpha.as_ptr()
+                        },
+                    };
+                    let rc_v21 = unsafe {
+                        ffi::fullmag_fdm_cpu_hpc_set_v21_physics_v1(handle.raw, &v21_desc)
+                    };
+                    if rc_v21 != ffi::FULLMAG_FDM_OK {
+                        return Err(RunError {
+                            message: format!(
+                                "fullmag_fdm_cpu_hpc_set_v21_physics_v1 failed with rc={rc_v21}"
+                            ),
+                        });
+                    }
+                }
+                let any_v22 = elasto.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange
+                    || !elasto.mechanical_interfaces.is_empty();
+                if any_v22 {
+                    let mat_kinematics: Vec<u32> = elasto
+                        .materials_voigt_lab
+                        .iter()
+                        .map(|row| match row.kinematics {
+                            fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                                ffi::FULLMAG_FDM_KINEMATICS_SMALL_STRAIN
+                            }
+                            fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                                ffi::FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE
+                            }
+                        })
+                        .collect();
+                    let mat_constitutive: Vec<u32> = elasto
+                        .materials_voigt_lab
+                        .iter()
+                        .map(|row| match row.constitutive_model {
+                            fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff => {
+                                ffi::FULLMAG_FDM_CONSTITUTIVE_SVK
+                            }
+                            fullmag_ir::FiniteStrainConstitutiveModelIR::NeoHookean => {
+                                ffi::FULLMAG_FDM_CONSTITUTIVE_NEO_HOOKEAN
+                            }
+                        })
+                        .collect();
+                    let iface_descs: Vec<ffi::fullmag_fdm_schoenberg_interface_v1> = elasto
+                        .mechanical_interfaces
+                        .iter()
+                        .map(|iface| ffi::fullmag_fdm_schoenberg_interface_v1 {
+                            material_id_a: u32::from(iface.material_id_a),
+                            material_id_b: u32::from(iface.material_id_b),
+                            axis: u32::from(iface.fdm_axis.unwrap_or(2)),
+                            reserved0: 0,
+                            normal_lab: iface.normal_lab,
+                            tangent1_lab: iface.tangent1_lab,
+                            tangent2_lab: iface.tangent2_lab,
+                            k_principal_pa_per_m: iface.k_principal_pa_per_m,
+                            d_principal_pa_s_per_m: iface.d_principal_pa_s_per_m,
+                            k_lab_upper6_pa_per_m: iface.k_lab_upper6_pa_per_m,
+                            d_lab_upper6_pa_s_per_m: iface.d_lab_upper6_pa_s_per_m,
+                        })
+                        .collect();
+                    let nl = elasto.nonlinear_solver.clone().unwrap_or_default();
+                    let v22_desc = ffi::fullmag_fdm_elastodynamics_v22_desc_v1 {
+                        abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1,
+                        struct_size: std::mem::size_of::<
+                            ffi::fullmag_fdm_elastodynamics_v22_desc_v1,
+                        >() as u32,
+                        kinematics: match elasto.kinematics {
+                            fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                                ffi::FULLMAG_FDM_KINEMATICS_SMALL_STRAIN
+                            }
+                            fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                                ffi::FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE
+                            }
+                        },
+                        newton_max_iterations: nl.newton_max_iterations,
+                        load_steps: nl.load_steps,
+                        material_count: elasto.materials_voigt_lab.len() as u32,
+                        newton_rtol: nl.newton_rtol,
+                        newton_atol: nl.newton_atol,
+                        mat_kinematics: if mat_kinematics.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_kinematics.as_ptr()
+                        },
+                        mat_constitutive_model: if mat_constitutive.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_constitutive.as_ptr()
+                        },
+                        interfaces: if iface_descs.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            iface_descs.as_ptr()
+                        },
+                        interface_count: iface_descs.len() as u64,
+                    };
+                    let rc_v22 =
+                        unsafe { ffi::fullmag_fdm_cpu_hpc_set_v22_v1(handle.raw, &v22_desc) };
+                    if rc_v22 != ffi::FULLMAG_FDM_OK {
+                        return Err(RunError {
+                            message: format!(
+                                "fullmag_fdm_cpu_hpc_set_v22_v1 failed with rc={rc_v22}"
+                            ),
+                        });
+                    }
+                }
+                if elasto.has_piezoelectricity {
+                    let packed = pack_piezo_ffi_desc(elasto)?;
+                    let piezo_desc = packed.as_ffi();
+                    let rc_pz = unsafe {
+                        ffi::fullmag_fdm_cpu_hpc_set_piezo_v1(handle.raw, &piezo_desc)
+                    };
+                    if rc_pz != ffi::FULLMAG_FDM_OK {
+                        return Err(RunError {
+                            message: format!(
+                                "fullmag_fdm_cpu_hpc_set_piezo_v1 failed with rc={rc_pz}"
+                            ),
+                        });
+                    }
+                }
                 let info = handle.runtime_info()?;
                 if info.proc_maps_has_libiomp5 {
                     return Err(RunError {
@@ -1093,6 +1627,42 @@ mod native_impl {
                 });
             }
             Ok(rel_res)
+        }
+
+        fn set_dm_dt(&mut self, dm_dt_mech: Option<&[[f64; 3]]>) -> Result<(), RunError> {
+            let flat = dm_dt_mech
+                .filter(|s| !s.is_empty())
+                .map(flatten_vec3_slice);
+            let (ptr, len) = match flat.as_ref() {
+                Some(f) => (f.as_ptr(), f.len() as u64),
+                None => (std::ptr::null(), 0u64),
+            };
+            let rc = unsafe { ffi::fullmag_fdm_cpu_hpc_set_dm_dt_v1(self.raw, ptr, len) };
+            drop(flat);
+            if rc != ffi::FULLMAG_FDM_OK {
+                return Err(RunError {
+                    message: format!("fdm_cpu_native_hpc set_dm_dt failed: rc={rc}"),
+                });
+            }
+            Ok(())
+        }
+
+        fn copy_omega_lat_dot(&self) -> Result<Vec<[f64; 3]>, RunError> {
+            let mut vals = vec![0.0_f64; 3 * self.n_cells];
+            let rc = unsafe {
+                ffi::fullmag_fdm_cpu_hpc_copy_mech_field_f64_v1(
+                    self.raw,
+                    ffi::FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT,
+                    vals.as_mut_ptr(),
+                    vals.len() as u64,
+                )
+            };
+            if rc != ffi::FULLMAG_FDM_OK {
+                return Err(RunError {
+                    message: format!("fdm_cpu_native_hpc copy omega_lat_dot failed: rc={rc}"),
+                });
+            }
+            Ok(vals.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
         }
 
         fn advance_stage(
@@ -1233,6 +1803,18 @@ mod native_impl {
                     message: format!("fdm_cpu_native_hpc eval_h_mel_and_energies failed: rc={rc}"),
                 });
             }
+            let (e_elec, h_piezo, gauss_residual_norm, max_abs_phi_e_v) =
+                if self.has_piezoelectricity {
+                    let pz = self.get_piezo_scalars()?;
+                    (
+                        pz.e_elec_j,
+                        pz.h_piezo_j,
+                        pz.gauss_residual_norm,
+                        pz.max_abs_phi_e_v,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
             let h_vec = h_flat.chunks_exact(3).map(|h| [h[0], h[1], h[2]]).collect();
             Ok((
                 h_vec,
@@ -1241,8 +1823,25 @@ mod native_impl {
                     e_mel,
                     e_kin_el: e_kin,
                     elastic_residual_norm: res_norm,
+                    e_elec,
+                    h_piezo,
+                    gauss_residual_norm,
+                    max_abs_phi_e_v,
                 },
             ))
+        }
+
+        fn get_piezo_scalars(&self) -> Result<ffi::fullmag_fdm_piezo_scalars_v1, RunError> {
+            let mut scalars = ffi::fullmag_fdm_piezo_scalars_v1::default();
+            let rc = unsafe {
+                ffi::fullmag_fdm_cpu_hpc_get_piezo_scalars_v1(self.raw, &mut scalars)
+            };
+            if rc != ffi::FULLMAG_FDM_OK {
+                return Err(RunError {
+                    message: format!("fullmag_fdm_cpu_hpc_get_piezo_scalars_v1 failed: rc={rc}"),
+                });
+            }
+            Ok(scalars)
         }
 
         fn snapshot_save(&mut self) -> Result<(), RunError> {
@@ -1302,6 +1901,15 @@ mod native_impl {
                 "eden_kin_el" => (ffi::FULLMAG_FDM_MECH_FIELD_EDEN_KIN_EL, 1usize, "scalar"),
                 "omega_rot" => (ffi::FULLMAG_FDM_MECH_FIELD_OMEGA_ROT, 3usize, "yz,xz,xy"),
                 "sigma_rot" => (ffi::FULLMAG_FDM_MECH_FIELD_SIGMA_ROT, 3usize, "yz,xz,xy"),
+                "omega_lat_dot" => (ffi::FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT, 3usize, "xyz"),
+                "sigma_edh" => (ffi::FULLMAG_FDM_MECH_FIELD_SIGMA_EDH, 3usize, "yz,xz,xy"),
+                "pressure" => (ffi::FULLMAG_FDM_MECH_FIELD_PRESSURE, 1usize, "scalar"),
+                "gl_strain" => (ffi::FULLMAG_FDM_MECH_FIELD_GL_STRAIN, 6usize, "xx,yy,zz,2yz,2xz,2xy"),
+                "pk2_stress" => (ffi::FULLMAG_FDM_MECH_FIELD_PK2_STRESS, 6usize, "xx,yy,zz,yz,xz,xy"),
+                "pk1_stress" => (ffi::FULLMAG_FDM_MECH_FIELD_PK1_STRESS, 9usize, "xx,xy,xz,yx,yy,yz,zx,zy,zz"),
+                "phi_e" => (ffi::FULLMAG_FDM_MECH_FIELD_PHI_E, 1usize, "scalar"),
+                "e_field" => (ffi::FULLMAG_FDM_MECH_FIELD_E_FIELD, 3usize, "xyz"),
+                "d_field" => (ffi::FULLMAG_FDM_MECH_FIELD_D_FIELD, 3usize, "xyz"),
                 other => {
                     return Err(RunError {
                         message: format!("unsupported mechanical field snapshot '{other}'"),
@@ -1430,6 +2038,107 @@ mod native_impl {
             }
         }
         out
+    }
+
+    fn map_barnett_omega_mech_to_mag(
+        mech_grid: &fullmag_engine::fdm::cpu::elastodynamics::staggered_grid::StaggeredVirieuxGrid,
+        mapping: &SingleGridMagneticMapping,
+        omega_mech: &[[f64; 3]],
+    ) -> Vec<[f64; 3]> {
+        let [mnx, mny, mnz] = mapping.mag_cells;
+        let [ox, oy, oz] = mapping.mag_subgrid_offset;
+        let mut omega_mag = vec![[0.0_f64; 3]; mnx * mny * mnz];
+        for iz in 0..mnz {
+            for iy in 0..mny {
+                for ix in 0..mnx {
+                    let mag_idx = iz * mny * mnx + iy * mnx + ix;
+                    if mapping
+                        .active_mask
+                        .as_ref()
+                        .is_some_and(|mask| !mask.get(mag_idx).copied().unwrap_or(false))
+                    {
+                        continue;
+                    }
+                    let (gx, gy, gz) = (ix + ox, iy + oy, iz + oz);
+                    if gx < mech_grid.nx && gy < mech_grid.ny && gz < mech_grid.nz {
+                        let c = mech_grid.cell_idx(gx, gy, gz);
+                        let mid = mech_grid.material_id_mask[c];
+                        if mid > 0 {
+                            let mat = &mech_grid.materials[mid as usize - 1];
+                            if mat.is_ferromagnet && mat.include_barnett_gyromagnetic {
+                                omega_mag[mag_idx] = omega_mech[c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        omega_mag
+    }
+
+    fn pull_ml_barnett_omega_to_layers(
+        mech_grid: &fullmag_engine::fdm::cpu::elastodynamics::staggered_grid::StaggeredVirieuxGrid,
+        mapping: &MultilayerMagneticMapping,
+        omega_mech: &[[f64; 3]],
+    ) -> Vec<Vec<[f64; 3]>> {
+        let mut out: Vec<_> = mapping
+            .layer_cells
+            .iter()
+            .map(|&[nx, ny, nz]| vec![[0.0; 3]; nx * ny * nz])
+            .collect();
+        for (c_mech, overlaps) in mapping.table.cell_overlaps.iter().enumerate() {
+            let mid = mech_grid.material_id_mask[c_mech];
+            if mid == 0 {
+                continue;
+            }
+            let mat = &mech_grid.materials[mid as usize - 1];
+            if !mat.is_ferromagnet || !mat.include_barnett_gyromagnetic {
+                continue;
+            }
+            let w_c = omega_mech[c_mech];
+            for ov in overlaps {
+                let weight = ov.overlap_vol / mapping.table.layer_native_volumes[ov.layer];
+                let dst = &mut out[ov.layer][ov.native_idx];
+                dst[0] += weight * w_c[0];
+                dst[1] += weight * w_c[1];
+                dst[2] += weight * w_c[2];
+            }
+        }
+        out
+    }
+
+    fn add_barnett_torque_to_rhs(
+        problem: &ExchangeLlgProblem,
+        m: &[Vector3],
+        omega_mag: &[[f64; 3]],
+        rhs: &mut [Vector3],
+    ) -> f64 {
+        let mut max_rhs = 0.0_f64;
+        for i in 0..m.len() {
+            let active = problem
+                .active_mask
+                .as_ref()
+                .is_none_or(|mask| mask.get(i).copied().unwrap_or(false));
+            let frozen = problem.frozen_spins().is_some_and(|fs| fs.is_frozen(i));
+            if !active || frozen {
+                rhs[i] = [0.0; 3];
+                continue;
+            }
+            let alpha = problem.alpha_at(i);
+            if alpha > 0.0 {
+                let tau = FdmCpuElastodynamicsEngine::eval_barnett_torque(
+                    m[i],
+                    omega_mag[i],
+                    alpha,
+                );
+                rhs[i][0] += tau[0];
+                rhs[i][1] += tau[1];
+                rhs[i][2] += tau[2];
+            }
+            let dm = rhs[i];
+            max_rhs = max_rhs.max((dm[0] * dm[0] + dm[1] * dm[1] + dm[2] * dm[2]).sqrt());
+        }
+        max_rhs
     }
 
     #[derive(Debug, Clone)]
@@ -1822,6 +2531,7 @@ mod native_impl {
         let mut m_b = vec![[0.0; 3]; n];
         let mut m_mech_a = Vec::new();
         let mut m_mech_b = Vec::new();
+        let mut dm_mech = Vec::new();
 
         macro_rules! advance_stage {
             ($th0:expr, $th1:expr, $m_cur:expr) => {{
@@ -1833,7 +2543,14 @@ mod native_impl {
                     lin_comb_m(m, h, &[(&k1, $th1)], &mut m_b);
                     map_to_mech(&m_a, &mut m_mech_a);
                     map_to_mech(&m_b, &mut m_mech_b);
+                    if handle.has_any_barnett {
+                        map_to_mech(&k1, &mut dm_mech);
+                        handle.set_dm_dt(Some(&dm_mech))?;
+                    }
                     handle.advance_stage(t_s + $th0 * h, ($th1 - $th0) * h, &m_mech_a, &m_mech_b)?;
+                    if handle.has_any_barnett {
+                        handle.set_dm_dt(None)?;
+                    }
                 }
             }};
         }
@@ -1964,6 +2681,10 @@ mod native_impl {
         let accepted = cfg.force_accept || (eta_total.is_finite() && eta_total <= 1.0);
 
         if accepted {
+            if !is_quasistatic && handle.has_any_barnett {
+                map_to_mech(&k7, &mut dm_mech);
+                handle.set_dm_dt(Some(&dm_mech))?;
+            }
             m.copy_from_slice(&m_next);
             *fsal_k1 = Some(k7);
         } else {
@@ -2022,6 +2743,7 @@ mod native_impl {
         let mut m_b = vec![[0.0; 3]; n];
         let mut m_mech_a = Vec::new();
         let mut m_mech_b = Vec::new();
+        let mut dm_mech = Vec::new();
 
         macro_rules! advance_stage {
             ($th0:expr, $th1:expr, $m_cur:expr) => {{
@@ -2033,7 +2755,14 @@ mod native_impl {
                     lin_comb_m(m, h, &[(&k1, $th1)], &mut m_b);
                     map_to_mech(&m_a, &mut m_mech_a);
                     map_to_mech(&m_b, &mut m_mech_b);
+                    if handle.has_any_barnett {
+                        map_to_mech(&k1, &mut dm_mech);
+                        handle.set_dm_dt(Some(&dm_mech))?;
+                    }
                     handle.advance_stage(t_s + $th0 * h, ($th1 - $th0) * h, &m_mech_a, &m_mech_b)?;
+                    if handle.has_any_barnett {
+                        handle.set_dm_dt(None)?;
+                    }
                 }
             }};
         }
@@ -2283,8 +3012,18 @@ mod native_impl {
                 e_mel: mech.e_mel,
                 e_el: mech.e_el,
                 e_kin_el: mech.e_kin_el,
-                e_total: obs.total_energy_joules + mech.e_el + mech.e_mel + mech.e_kin_el,
+                e_elec: mech.e_elec,
+                h_piezo: mech.h_piezo,
+                e_total: obs.total_energy_joules
+                    + if elasto_plan.has_piezoelectricity {
+                        mech.h_piezo
+                    } else {
+                        mech.e_el
+                    }
+                    + mech.e_mel
+                    + mech.e_kin_el,
                 elastic_residual_norm: mech.elastic_residual_norm,
+                gauss_residual_norm: mech.gauss_residual_norm,
                 max_dm_dt,
                 max_rhs_norm_per_s: max_dm_dt,
                 max_rhs_all_norm_per_s: max_dm_dt,
@@ -2392,7 +3131,13 @@ mod native_impl {
                 mapping.map_aos_to_mech(&setup_engine.grid, m_ev, &mut m_mech);
                 hnd.solve_quasistatic(&m_mech, start_time)?;
                 let (obs, _, me) = eval_coupled(m_ev, start_time, ws_in, hnd)?;
-                let e_red = obs.total_energy_joules + me.e_el + me.e_mel;
+                let e_red = obs.total_energy_joules
+                    + if elasto_plan.has_piezoelectricity {
+                        me.h_piezo
+                    } else {
+                        me.e_el
+                    }
+                    + me.e_mel;
                 let heff = obs.effective_field.clone();
                 Ok((e_red, heff, obs, me))
             };
@@ -2598,11 +3343,27 @@ mod native_impl {
             )?;
             let mut dt = timestep_policy.initial_dt();
             let target_end = start_time + until_seconds;
+            let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
+            let compute_single_rhs =
+                |hnd: &NativeCpuHpcHandle, m_in: &[Vector3], h_eff: &[Vector3]|
+                 -> Result<(Vec<Vector3>, f64), RunError> {
+                    let (mut rhs, mut max_rhs) =
+                        compute_llg_rhs(&problem, m_in, h_eff, pure_damping_relax);
+                    if hnd.has_any_barnett && !is_quasistatic && !pure_damping_relax {
+                        let omega_mech = hnd.copy_omega_lat_dot()?;
+                        let omega_mag = map_barnett_omega_mech_to_mag(
+                            &setup_engine.grid,
+                            &mapping,
+                            &omega_mech,
+                        );
+                        max_rhs = add_barnett_torque_to_rhs(&problem, m_in, &omega_mag, &mut rhs);
+                    }
+                    Ok((rhs, max_rhs))
+                };
 
             let (init_obs, _, init_mech) =
                 eval_coupled(&m, state.time_seconds, &mut ws, &mut handle)?;
-            let (_, init_dm) =
-                compute_llg_rhs(&problem, &m, &init_obs.effective_field, pure_damping_relax);
+            let (_, init_dm) = compute_single_rhs(&handle, &m, &init_obs.effective_field)?;
             let init_stats =
                 make_stats(0, state.time_seconds, 0.0, 0, &m, &init_obs, init_mech, init_dm);
             artifacts.record_scalar(&init_stats)?;
@@ -2633,18 +3394,31 @@ mod native_impl {
 
             let mut m_mech_a = Vec::new();
             let mut m_mech_b = Vec::new();
+            let mut dm_mech = Vec::new();
             let mut step_sync = |hnd: &mut NativeCpuHpcHandle,
                                  t0: f64,
                                  dt_s: f64,
                                  m0: &[Vector3],
-                                 m1: &[Vector3]|
+                                 m1: &[Vector3],
+                                 dm_dt_opt: Option<&[Vector3]>|
              -> Result<(), RunError> {
                 mapping.map_aos_to_mech(&setup_engine.grid, m0, &mut m_mech_a);
                 mapping.map_aos_to_mech(&setup_engine.grid, m1, &mut m_mech_b);
-                if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
+                if is_quasistatic {
                     hnd.solve_quasistatic(&m_mech_b, t0 + dt_s)?;
                 } else {
+                    if hnd.has_any_barnett {
+                        if let Some(dm_dt) = dm_dt_opt {
+                            mapping.map_aos_to_mech(&setup_engine.grid, dm_dt, &mut dm_mech);
+                            hnd.set_dm_dt(Some(&dm_mech))?;
+                        } else {
+                            hnd.set_dm_dt(None)?;
+                        }
+                    }
                     hnd.advance_stage(t0, dt_s, &m_mech_a, &m_mech_b)?;
+                    if hnd.has_any_barnett {
+                        hnd.set_dm_dt(None)?;
+                    }
                 }
                 Ok(())
             };
@@ -2653,7 +3427,6 @@ mod native_impl {
             let mut torque_confirmation = RelaxationTorqueConfirmation::default();
             let mut completion_metrics = RelaxationCompletionMetrics::default();
             let mut fsal_k1: Option<Vec<Vector3>> = None;
-            let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
 
             let max_total_steps: u64 = 10_000_000;
             while state.time_seconds + 1.0e-18 < target_end && step_count < max_total_steps {
@@ -2676,22 +3449,16 @@ mod native_impl {
                             handle.snapshot_save()?;
                         }
                         let (obs1, _, _) = eval_coupled(&m, t0, &mut ws, &mut handle)?;
-                        let (k1, _) =
-                            compute_llg_rhs(&problem, &m, &obs1.effective_field, pure_damping_relax);
+                        let (k1, _) = compute_single_rhs(&handle, &m, &obs1.effective_field)?;
                         let mut m_pred: Vec<Vector3> = m
                             .iter()
                             .zip(&k1)
                             .map(|(mi, ki)| [mi[0] + h * ki[0], mi[1] + h * ki[1], mi[2] + h * ki[2]])
                             .collect();
                         normalize_active_spins(&problem, &mut m_pred);
-                        step_sync(&mut handle, t0, h, &m, &m_pred)?;
+                        step_sync(&mut handle, t0, h, &m, &m_pred, Some(&k1))?;
                         let (obs2, _, _) = eval_coupled(&m_pred, t0 + h, &mut ws, &mut handle)?;
-                        let (k2, _) = compute_llg_rhs(
-                            &problem,
-                            &m_pred,
-                            &obs2.effective_field,
-                            pure_damping_relax,
-                        );
+                        let (k2, _) = compute_single_rhs(&handle, &m_pred, &obs2.effective_field)?;
                         let mut m_next: Vec<Vector3> = (0..m.len())
                             .map(|i| {
                                 [
@@ -2741,12 +3508,7 @@ mod native_impl {
                             handle.snapshot_save()?;
                         }
                         let (obs1, _, _) = eval_coupled(&m, t0, &mut ws, &mut handle)?;
-                        let (k1, _) = compute_llg_rhs(
-                            &problem,
-                            &m,
-                            &obs1.effective_field,
-                            pure_damping_relax,
-                        );
+                        let (k1, _) = compute_single_rhs(&handle, &m, &obs1.effective_field)?;
                         let mut m2: Vec<Vector3> = m
                             .iter()
                             .zip(&k1)
@@ -2759,14 +3521,9 @@ mod native_impl {
                             })
                             .collect();
                         normalize_active_spins(&problem, &mut m2);
-                        step_sync(&mut handle, t0, 0.5 * h, &m, &m2)?;
+                        step_sync(&mut handle, t0, 0.5 * h, &m, &m2, Some(&k1))?;
                         let (obs2, _, _) = eval_coupled(&m2, t0 + 0.5 * h, &mut ws, &mut handle)?;
-                        let (k2, _) = compute_llg_rhs(
-                            &problem,
-                            &m2,
-                            &obs2.effective_field,
-                            pure_damping_relax,
-                        );
+                        let (k2, _) = compute_single_rhs(&handle, &m2, &obs2.effective_field)?;
                         let mut m3: Vec<Vector3> = m
                             .iter()
                             .zip(&k2)
@@ -2780,12 +3537,7 @@ mod native_impl {
                             .collect();
                         normalize_active_spins(&problem, &mut m3);
                         let (obs3, _, _) = eval_coupled(&m3, t0 + 0.5 * h, &mut ws, &mut handle)?;
-                        let (k3, _) = compute_llg_rhs(
-                            &problem,
-                            &m3,
-                            &obs3.effective_field,
-                            pure_damping_relax,
-                        );
+                        let (k3, _) = compute_single_rhs(&handle, &m3, &obs3.effective_field)?;
                         let mut m4: Vec<Vector3> = m
                             .iter()
                             .zip(&k3)
@@ -2794,14 +3546,9 @@ mod native_impl {
                             })
                             .collect();
                         normalize_active_spins(&problem, &mut m4);
-                        step_sync(&mut handle, t0 + 0.5 * h, 0.5 * h, &m3, &m4)?;
+                        step_sync(&mut handle, t0 + 0.5 * h, 0.5 * h, &m3, &m4, Some(&k3))?;
                         let (obs4, _, _) = eval_coupled(&m4, t0 + h, &mut ws, &mut handle)?;
-                        let (k4, _) = compute_llg_rhs(
-                            &problem,
-                            &m4,
-                            &obs4.effective_field,
-                            pure_damping_relax,
-                        );
+                        let (k4, _) = compute_single_rhs(&handle, &m4, &obs4.effective_field)?;
                         let mut m_next: Vec<Vector3> = (0..m.len())
                             .map(|i| {
                                 [
@@ -2892,12 +3639,8 @@ mod native_impl {
                                           dm_out: &mut [[f64; 3]]|
                              -> Result<(), RunError> {
                                 let (obs_s, _, _) = eval_coupled(m_in, t_eval, &mut ws, hnd)?;
-                                let (rhs_v, _) = compute_llg_rhs(
-                                    &problem,
-                                    m_in,
-                                    &obs_s.effective_field,
-                                    pure_damping_relax,
-                                );
+                                let (rhs_v, _) =
+                                    compute_single_rhs(hnd, m_in, &obs_s.effective_field)?;
                                 dm_out.copy_from_slice(&rhs_v);
                                 Ok(())
                             };
@@ -3013,8 +3756,7 @@ mod native_impl {
                 let wall_ns = wall_t.elapsed().as_nanos() as u64;
                 let (obs_n, _, mech_n) =
                     eval_coupled(&m, state.time_seconds, &mut ws, &mut handle)?;
-                let (_, dm_n) =
-                    compute_llg_rhs(&problem, &m, &obs_n.effective_field, pure_damping_relax);
+                let (_, dm_n) = compute_single_rhs(&handle, &m, &obs_n.effective_field)?;
                 let mut stats_n = make_stats(
                     step_count,
                     state.time_seconds,
@@ -3112,7 +3854,7 @@ mod native_impl {
             );
         }
 
-        let provenance = build_hpc_provenance(
+        let mut provenance = build_hpc_provenance(
             &runtime_info,
             None,
             is_direct_min,
@@ -3120,6 +3862,21 @@ mod native_impl {
             plan.integrator,
             pure_damping_relax,
         );
+        if elasto_plan.has_piezoelectricity {
+            let pz = handle.get_piezo_scalars()?;
+            if let Some(piezo_tel) = super::super::elastodynamics_driver::build_fdm_piezo_telemetry(
+                elasto_plan,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.max_abs_phi_e_v,
+            ) {
+                provenance.piezoelectric_telemetry = Some(piezo_tel.clone());
+                let mut rec_prov = artifacts.provenance_snapshot();
+                rec_prov.piezoelectric_telemetry = Some(piezo_tel);
+                artifacts.replace_provenance_synchronously(rec_prov)?;
+            }
+        }
         let (field_snapshots, field_snapshot_count, _recorded_prov) = artifacts.finish();
         let _ = last_dt;
         Ok(ExecutedRun {
@@ -3190,6 +3947,11 @@ mod native_impl {
         if plan.field_refresh.is_some() {
             return Err(RunError {
                 message: "UnsupportedCapability(\"fdm_cpu_native_hpc_multilayer_field_refresh_unsupported\"): multilayer field_refresh policy is not supported on fdm_cpu_native_hpc".to_string(),
+            });
+        }
+        if plan.tier2_spin_transport.is_some() {
+            return Err(RunError {
+                message: "UnsupportedCapability(\"fdm_cpu_native_hpc_tier2_spin_transport_unsupported\"): multilayer Tier-2 spin transport is not supported on fdm_cpu_native_hpc; use fdm_cpu_reference or cuda_fdm".to_string(),
             });
         }
         if let Some(layer) = plan
@@ -3274,7 +4036,9 @@ mod native_impl {
                     per_node_field: None,
                     magnetoelastic: None,
                     uniaxial_anisotropy: (layer.material.uniaxial_anisotropy_ku1.is_some()
-                        || layer.material.uniaxial_anisotropy_ku2.is_some())
+                        || layer.material.uniaxial_anisotropy_ku2.is_some()
+                        || layer.material.ku1_field.is_some()
+                        || layer.material.ku2_field.is_some())
                     .then(|| UniaxialAnisotropyConfig {
                         ku1: layer.material.uniaxial_anisotropy_ku1.unwrap_or(0.0),
                         ku2: layer.material.uniaxial_anisotropy_ku2.unwrap_or(0.0),
@@ -3313,12 +4077,26 @@ mod native_impl {
             .map_err(|e| RunError {
                 message: format!("layer '{}' problem: {e}", layer.magnet_name),
             })?;
+            let exchange_operator = crate::fdm::exchange_operator::build_layer_exchange_operator(
+                layer,
+                plan.common_cells,
+                plan.periodicity.as_ref(),
+                plan.enable_exchange,
+            )?;
             prob = prob
                 .with_spatial_fields(
                     layer.material.ms_field.clone(),
                     layer.material.a_field.clone(),
                     layer.material.alpha_field.clone(),
                 )
+                .and_then(|prob| {
+                    prob.with_anisotropy_fields(
+                        layer.material.ku1_field.clone(),
+                        layer.material.ku2_field.clone(),
+                        layer.material.anisotropy_axis_field.clone(),
+                    )
+                })
+                .and_then(|prob| prob.with_exchange_operator(exchange_operator))
                 .map_err(|e| RunError {
                     message: format!(
                         "spatial material fields for layer '{}' magnet '{}': {e}",
@@ -3558,14 +4336,41 @@ mod native_impl {
         )?;
         let mut dt = timestep_policy.initial_dt();
 
+        let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
+        let compute_ml_rhs = |hnd: &NativeCpuHpcHandle,
+                              ms_in: &[Vec<Vector3>],
+                              he_in: &[Vec<Vector3>]|
+         -> Result<(Vec<Vec<Vector3>>, f64), RunError> {
+            let mut rhs_layers = Vec::with_capacity(ms_in.len());
+            let mut max_rhs = 0.0_f64;
+            for l in 0..ms_in.len() {
+                let (rl, r) =
+                    compute_llg_rhs(&layer_problems[l], &ms_in[l], &he_in[l], pure_damping_relax);
+                rhs_layers.push(rl);
+                max_rhs = max_rhs.max(r);
+            }
+            if hnd.has_any_barnett && !is_quasistatic && !pure_damping_relax {
+                let omega_mech = hnd.copy_omega_lat_dot()?;
+                let omega_layers =
+                    pull_ml_barnett_omega_to_layers(&setup_engine.grid, &mapping, &omega_mech);
+                max_rhs = 0.0;
+                for l in 0..ms_in.len() {
+                    let r = add_barnett_torque_to_rhs(
+                        &layer_problems[l],
+                        &ms_in[l],
+                        &omega_layers[l],
+                        &mut rhs_layers[l],
+                    );
+                    max_rhs = max_rhs.max(r);
+                }
+            }
+            Ok((rhs_layers, max_rhs))
+        };
+
         // Step 0 record
         let (h0, _, e_ex0, e_ext0, e_ani0, e_dmi0, e_mag0, max_h0, max_t0, mech0) =
             eval_ml_coupled(&layer_ms, cur_time, &mut layer_workspaces, &mut handle)?;
-        let mut dm0 = 0.0_f64;
-        for l in 0..layer_ms.len() {
-            let (_, r) = compute_llg_rhs(&layer_problems[l], &layer_ms[l], &h0[l], pure_damping_relax);
-            dm0 = dm0.max(r);
-        }
+        let (_, dm0) = compute_ml_rhs(&handle, &layer_ms, &h0)?;
         let mm0 = mean_ml_m(&layer_ms);
         // A legal multilayer plan cannot mix rotated and conventional DMI. Layer-scoped
         // rotated DMI contributes zero from all layers outside that scope.
@@ -3586,8 +4391,18 @@ mod native_impl {
             e_mel: mech0.e_mel,
             e_el: mech0.e_el,
             e_kin_el: mech0.e_kin_el,
-            e_total: e_mag0 + mech0.e_el + mech0.e_mel + mech0.e_kin_el,
+            e_elec: mech0.e_elec,
+            h_piezo: mech0.h_piezo,
+            e_total: e_mag0
+                + if elasto_plan.has_piezoelectricity {
+                    mech0.h_piezo
+                } else {
+                    mech0.e_el
+                }
+                + mech0.e_mel
+                + mech0.e_kin_el,
             elastic_residual_norm: mech0.elastic_residual_norm,
+            gauss_residual_norm: mech0.gauss_residual_norm,
             max_dm_dt: dm0,
             max_rhs_norm_per_s: dm0,
             max_rhs_all_norm_per_s: dm0,
@@ -3623,12 +4438,12 @@ mod native_impl {
             &mut artifacts,
         )?;
 
-        let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
         let sync_ml = |hnd: &mut NativeCpuHpcHandle,
                        t0: f64,
                        dt_s: f64,
                        ms0: &[Vec<Vector3>],
-                       ms1: &[Vec<Vector3>]|
+                       ms1: &[Vec<Vector3>],
+                       dm_dt_opt: Option<&[Vec<Vector3>]>|
          -> Result<(), RunError> {
             let r0: Vec<&[[f64; 3]]> = ms0.iter().map(|v| v.as_slice()).collect();
             let r1: Vec<&[[f64; 3]]> = ms1.iter().map(|v| v.as_slice()).collect();
@@ -3637,7 +4452,19 @@ mod native_impl {
             if is_quasistatic {
                 hnd.solve_quasistatic(&mm1, t0 + dt_s)?;
             } else {
+                if hnd.has_any_barnett {
+                    if let Some(dm_dt) = dm_dt_opt {
+                        let r_dm: Vec<&[[f64; 3]]> = dm_dt.iter().map(|v| v.as_slice()).collect();
+                        let dm_samples = gather_magnetic_samples(&mapping, &r_dm);
+                        hnd.set_dm_dt(Some(&dm_samples))?;
+                    } else {
+                        hnd.set_dm_dt(None)?;
+                    }
+                }
                 hnd.advance_stage(t0, dt_s, &mm0, &mm1)?;
+                if hnd.has_any_barnett {
+                    hnd.set_dm_dt(None)?;
+                }
             }
             Ok(())
         };
@@ -3695,18 +4522,7 @@ mod native_impl {
                     }
                     let (he1, _, _, _, _, _, _, _, _, _) =
                         eval_ml_coupled(&layer_ms, t0, &mut layer_workspaces, &mut handle)?;
-                    let mut k1 = Vec::with_capacity(layer_ms.len());
-                    for l in 0..layer_ms.len() {
-                        k1.push(
-                            compute_llg_rhs(
-                                &layer_problems[l],
-                                &layer_ms[l],
-                                &he1[l],
-                                pure_damping_relax,
-                            )
-                            .0,
-                        );
-                    }
+                    let (k1, _) = compute_ml_rhs(&handle, &layer_ms, &he1)?;
                     let mut m_pred = layer_ms.clone();
                     for l in 0..layer_ms.len() {
                         for i in 0..m_pred[l].len() {
@@ -3718,18 +4534,13 @@ mod native_impl {
                         }
                         normalize_active_spins(&layer_problems[l], &mut m_pred[l]);
                     }
-                    sync_ml(&mut handle, t0, h, &layer_ms, &m_pred)?;
+                    sync_ml(&mut handle, t0, h, &layer_ms, &m_pred, Some(&k1))?;
                     let (he2, _, _, _, _, _, _, _, _, _) =
                         eval_ml_coupled(&m_pred, t0 + h, &mut layer_workspaces, &mut handle)?;
-                    let mut k2_all = Vec::with_capacity(layer_ms.len());
+                    let (k2_all, _) = compute_ml_rhs(&handle, &m_pred, &he2)?;
                     let mut m_next = layer_ms.clone();
                     for l in 0..layer_ms.len() {
-                        let (k2, _) = compute_llg_rhs(
-                            &layer_problems[l],
-                            &m_pred[l],
-                            &he2[l],
-                            pure_damping_relax,
-                        );
+                        let k2 = &k2_all[l];
                         for i in 0..m_next[l].len() {
                             m_next[l][i] = [
                                 layer_ms[l][i][0] + 0.5 * h * (k1[l][i][0] + k2[i][0]),
@@ -3738,7 +4549,6 @@ mod native_impl {
                             ];
                         }
                         normalize_active_spins(&layer_problems[l], &mut m_next[l]);
-                        k2_all.push(k2);
                     }
                     if is_quasistatic {
                         let r: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
@@ -3775,18 +4585,7 @@ mod native_impl {
                     }
                     let (he1, _, _, _, _, _, _, _, _, _) =
                         eval_ml_coupled(&layer_ms, t0, &mut layer_workspaces, &mut handle)?;
-                    let mut k1 = Vec::with_capacity(layer_ms.len());
-                    for l in 0..layer_ms.len() {
-                        k1.push(
-                            compute_llg_rhs(
-                                &layer_problems[l],
-                                &layer_ms[l],
-                                &he1[l],
-                                pure_damping_relax,
-                            )
-                            .0,
-                        );
-                    }
+                    let (k1, _) = compute_ml_rhs(&handle, &layer_ms, &he1)?;
                     let mut m2 = layer_ms.clone();
                     for l in 0..layer_ms.len() {
                         for i in 0..m2[l].len() {
@@ -3798,19 +4597,13 @@ mod native_impl {
                         }
                         normalize_active_spins(&layer_problems[l], &mut m2[l]);
                     }
-                    sync_ml(&mut handle, t0, 0.5 * h, &layer_ms, &m2)?;
+                    sync_ml(&mut handle, t0, 0.5 * h, &layer_ms, &m2, Some(&k1))?;
                     let (he2, _, _, _, _, _, _, _, _, _) =
                         eval_ml_coupled(&m2, t0 + 0.5 * h, &mut layer_workspaces, &mut handle)?;
-                    let mut k2 = Vec::with_capacity(layer_ms.len());
+                    let (k2, _) = compute_ml_rhs(&handle, &m2, &he2)?;
                     let mut m3 = layer_ms.clone();
                     for l in 0..layer_ms.len() {
-                        let kl = compute_llg_rhs(
-                            &layer_problems[l],
-                            &m2[l],
-                            &he2[l],
-                            pure_damping_relax,
-                        )
-                        .0;
+                        let kl = &k2[l];
                         for i in 0..m3[l].len() {
                             m3[l][i] = [
                                 layer_ms[l][i][0] + 0.5 * h * kl[i][0],
@@ -3819,7 +4612,6 @@ mod native_impl {
                             ];
                         }
                         normalize_active_spins(&layer_problems[l], &mut m3[l]);
-                        k2.push(kl);
                     }
                     if is_quasistatic {
                         let r: Vec<&[[f64; 3]]> = m3.iter().map(|v| v.as_slice()).collect();
@@ -3828,16 +4620,10 @@ mod native_impl {
                     }
                     let (he3, _, _, _, _, _, _, _, _, _) =
                         eval_ml_coupled(&m3, t0 + 0.5 * h, &mut layer_workspaces, &mut handle)?;
-                    let mut k3 = Vec::with_capacity(layer_ms.len());
+                    let (k3, _) = compute_ml_rhs(&handle, &m3, &he3)?;
                     let mut m4 = layer_ms.clone();
                     for l in 0..layer_ms.len() {
-                        let kl = compute_llg_rhs(
-                            &layer_problems[l],
-                            &m3[l],
-                            &he3[l],
-                            pure_damping_relax,
-                        )
-                        .0;
+                        let kl = &k3[l];
                         for i in 0..m4[l].len() {
                             m4[l][i] = [
                                 layer_ms[l][i][0] + h * kl[i][0],
@@ -3846,21 +4632,14 @@ mod native_impl {
                             ];
                         }
                         normalize_active_spins(&layer_problems[l], &mut m4[l]);
-                        k3.push(kl);
                     }
-                    sync_ml(&mut handle, t0 + 0.5 * h, 0.5 * h, &m3, &m4)?;
+                    sync_ml(&mut handle, t0 + 0.5 * h, 0.5 * h, &m3, &m4, Some(&k3))?;
                     let (he4, _, _, _, _, _, _, _, _, _) =
                         eval_ml_coupled(&m4, t0 + h, &mut layer_workspaces, &mut handle)?;
-                    let mut k4_all = Vec::with_capacity(layer_ms.len());
+                    let (k4_all, _) = compute_ml_rhs(&handle, &m4, &he4)?;
                     let mut m_next = layer_ms.clone();
                     for l in 0..layer_ms.len() {
-                        let k4 = compute_llg_rhs(
-                            &layer_problems[l],
-                            &m4[l],
-                            &he4[l],
-                            pure_damping_relax,
-                        )
-                        .0;
+                        let k4 = &k4_all[l];
                         for i in 0..m_next[l].len() {
                             m_next[l][i] = [
                                 layer_ms[l][i][0]
@@ -3884,7 +4663,6 @@ mod native_impl {
                             ];
                         }
                         normalize_active_spins(&layer_problems[l], &mut m_next[l]);
-                        k4_all.push(k4);
                     }
                     if is_quasistatic {
                         let r: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
@@ -3942,14 +4720,10 @@ mod native_impl {
                             .collect();
                         let (he, _, _, _, _, _, _, _, _, _) =
                             eval_ml_coupled(&split, t_eval, &mut layer_workspaces, hnd)?;
+                        let (k_layers, _) = compute_ml_rhs(hnd, &split, &he)?;
                         for l in 0..split.len() {
-                            let (kl, _) = compute_llg_rhs(
-                                &layer_problems[l],
-                                &split[l],
-                                &he[l],
-                                pure_damping_relax,
-                            );
-                            dm_out[layer_offsets[l]..layer_offsets[l + 1]].copy_from_slice(&kl);
+                            dm_out[layer_offsets[l]..layer_offsets[l + 1]]
+                                .copy_from_slice(&k_layers[l]);
                         }
                         Ok(())
                     };
@@ -3996,12 +4770,7 @@ mod native_impl {
             let wall_ns = wall_t.elapsed().as_nanos() as u64;
             let (hn, _, e_ex, e_ext, e_ani, e_dmi, e_mag, max_h, max_t, mech_n) =
                 eval_ml_coupled(&layer_ms, cur_time, &mut layer_workspaces, &mut handle)?;
-            let mut dm_n = 0.0_f64;
-            for l in 0..layer_ms.len() {
-                let (_, r) =
-                    compute_llg_rhs(&layer_problems[l], &layer_ms[l], &hn[l], pure_damping_relax);
-                dm_n = dm_n.max(r);
-            }
+            let (_, dm_n) = compute_ml_rhs(&handle, &layer_ms, &hn)?;
             let mm = mean_ml_m(&layer_ms);
             let (e_dmi, e_rotated_dmi) = crate::types::split_rotated_only_dmi_energy(rotated_only, e_dmi);
             let st = StepStats {
@@ -4019,8 +4788,18 @@ mod native_impl {
                 e_mel: mech_n.e_mel,
                 e_el: mech_n.e_el,
                 e_kin_el: mech_n.e_kin_el,
-                e_total: e_mag + mech_n.e_el + mech_n.e_mel + mech_n.e_kin_el,
+                e_elec: mech_n.e_elec,
+                h_piezo: mech_n.h_piezo,
+                e_total: e_mag
+                    + if elasto_plan.has_piezoelectricity {
+                        mech_n.h_piezo
+                    } else {
+                        mech_n.e_el
+                    }
+                    + mech_n.e_mel
+                    + mech_n.e_kin_el,
                 elastic_residual_norm: mech_n.elastic_residual_norm,
+                gauss_residual_norm: mech_n.gauss_residual_norm,
                 max_dm_dt: dm_n,
                 max_rhs_norm_per_s: dm_n,
                 max_rhs_all_norm_per_s: dm_n,
@@ -4107,7 +4886,7 @@ mod native_impl {
             &mut artifacts,
         )?;
 
-        let provenance = build_hpc_provenance(
+        let mut provenance = build_hpc_provenance(
             &runtime_info,
             None,
             false,
@@ -4115,6 +4894,21 @@ mod native_impl {
             Some(plan.integrator),
             pure_damping_relax,
         );
+        if elasto_plan.has_piezoelectricity {
+            let pz = handle.get_piezo_scalars()?;
+            if let Some(piezo_tel) = super::super::elastodynamics_driver::build_fdm_piezo_telemetry(
+                elasto_plan,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.max_abs_phi_e_v,
+            ) {
+                provenance.piezoelectric_telemetry = Some(piezo_tel.clone());
+                let mut rec_prov = artifacts.provenance_snapshot();
+                rec_prov.piezoelectric_telemetry = Some(piezo_tel);
+                artifacts.replace_provenance_synchronously(rec_prov)?;
+            }
+        }
         let (field_snapshots, field_snapshot_count, _recorded_prov) = artifacts.finish();
         let _ = last_dt;
         let completion = resolve_stage_completion(
@@ -4199,6 +4993,9 @@ pub(crate) fn execute_native_hpc_fdm_multilayer<'a>(
         })
     }
 }
+
+#[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+pub(crate) use native_impl::{pack_piezo_ffi_desc, PackedPiezoFfi};
 
 #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
 pub(crate) fn with_elastodynamics_ffi_descs<R, F>(

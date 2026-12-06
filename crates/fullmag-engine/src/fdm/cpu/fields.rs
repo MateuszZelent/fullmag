@@ -293,6 +293,117 @@ mod spatial_ms_anisotropy_tests {
             assert_eq!(actual[2], [0.0; 3], "{lane} inactive cell must stay masked");
         }
     }
+
+    #[test]
+    fn spatial_uniaxial_anisotropy_fields_match_between_soa_aos_and_analytic_expectation() {
+        let ku1_field = vec![1.5e4, -0.5e4, 2.2e4];
+        let ku2_field = vec![0.4e4, 0.2e4, 0.0];
+        let raw_axes = vec![[1.0, 1.0, 0.0], [0.0, 2.0, 1.0], [0.0, 0.0, 0.0]];
+        let problem = ExchangeLlgProblem::with_terms_and_mask(
+            GridShape::new(3, 1, 1).unwrap(),
+            CellSize::new(2.0e-9, 2.0e-9, 2.0e-9).expect("valid cell size"),
+            MaterialParameters::new(800.0e3, 13.0e-12, 0.1).unwrap(),
+            LlgConfig::default(),
+            terms(None, None),
+            Some(vec![true, true, false]),
+        )
+        .unwrap()
+        .with_anisotropy_fields(Some(ku1_field.clone()), Some(ku2_field.clone()), Some(raw_axes))
+        .unwrap();
+        assert!(problem.soa_fast_path_supported());
+        assert!(problem.has_uniaxial_anisotropy());
+        assert!(problem.has_spatial_uniaxial_anisotropy());
+
+        let m = vec![[0.6, 0.8, 0.0], [0.2, -0.6, 0.7745966692414834], [0.0, 0.0, 1.0]];
+        let mut ws = problem.create_workspace();
+        let fused_aos = fused_aos_field(&problem, &m);
+        let fused_soa = fused_soa_field(&problem, &m);
+        let (comp_uni, _) = problem.anisotropy_field_components(&m);
+        let direct_field = problem.anisotropy_field(&m);
+        assert_fields_match("AoS fused vs SoA fused", &fused_aos, &fused_soa);
+        assert_fields_match("AoS components vs AoS fused", &comp_uni, &fused_aos);
+        assert_fields_match("direct field vs AoS fused", &direct_field, &fused_aos);
+
+        // Compare cell 0 and cell 1 against analytic uniaxial formula, cell 2 stays zero
+        assert_eq!(fused_aos[2], [0.0; 3]);
+        let ms = 800.0e3;
+        for cell in 0..2 {
+            let u = problem.anisotropy_axis_at(cell);
+            let m_dot_u = m[cell][0] * u[0] + m[cell][1] * u[1] + m[cell][2] * u[2];
+            let coeff = (2.0 * ku1_field[cell] * m_dot_u + 4.0 * ku2_field[cell] * m_dot_u.powi(3))
+                / (MU0 * ms);
+            for c in 0..3 {
+                assert!(
+                    (fused_aos[cell][c] - coeff * u[c]).abs() < 1e-8,
+                    "cell {cell} component {c}: {} vs {}",
+                    fused_aos[cell][c],
+                    coeff * u[c]
+                );
+            }
+        }
+
+        let m_soa = VectorFieldSoA::from_aos(&m);
+        let mut scratch = VectorFieldSoA::zeros(m.len());
+        let e_aos = problem.anisotropy_energy(&m);
+        let e_soa = problem.anisotropy_energy_from_soa(&m_soa);
+        let e_total_aos = problem.total_energy_from_vectors_ws(&m, &mut ws);
+        let e_total_soa = problem.total_energy_from_soa_ws(&m_soa, &mut ws, &mut scratch);
+        let e_dens = problem.anisotropy_energy_density_from_vectors(&m);
+        let expected_energy: f64 = (0..2)
+            .map(|cell| {
+                let u = problem.anisotropy_axis_at(cell);
+                let md = m[cell][0] * u[0] + m[cell][1] * u[1] + m[cell][2] * u[2];
+                -(ku1_field[cell] * md * md + ku2_field[cell] * md.powi(4))
+                    * problem.cell_size.volume()
+            })
+            .sum();
+        assert!((e_aos - expected_energy).abs() < 1e-28);
+        assert!((e_soa - expected_energy).abs() < 1e-28);
+        assert!((e_total_aos - expected_energy).abs() < 1e-28);
+        assert!((e_total_soa - expected_energy).abs() < 1e-28);
+        assert_eq!(e_dens[2], 0.0);
+
+        // Also check AoS lane with spatially varying Ms matches analytic formula
+        let problem_ms = problem
+            .with_spatial_fields(Some(vec![900.0e3, 450.0e3, 0.0]), None, None)
+            .unwrap();
+        assert!(!problem_ms.soa_fast_path_supported());
+        let ms_field_out = fused_aos_field(&problem_ms, &m);
+        for cell in 0..2 {
+            let ms_i = problem_ms.ms_at(cell);
+            let u = problem_ms.anisotropy_axis_at(cell);
+            let md = m[cell][0] * u[0] + m[cell][1] * u[1] + m[cell][2] * u[2];
+            let coeff =
+                (2.0 * ku1_field[cell] * md + 4.0 * ku2_field[cell] * md.powi(3)) / (MU0 * ms_i);
+            for c in 0..3 {
+                assert!((ms_field_out[cell][c] - coeff * u[c]).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_anisotropy_fields_reject_invalid_inputs_fail_closed() {
+        let base = ExchangeLlgProblem::with_terms_and_mask(
+            GridShape::new(2, 1, 1).unwrap(),
+            CellSize::new(2.0e-9, 2.0e-9, 2.0e-9).unwrap(),
+            MaterialParameters::new(800.0e3, 13.0e-12, 0.1).unwrap(),
+            LlgConfig::default(),
+            terms(None, None),
+            Some(vec![true, false]),
+        )
+        .unwrap();
+
+        assert!(base.clone().with_anisotropy_fields(Some(vec![1.0]), None, None).is_err());
+        assert!(base.clone().with_anisotropy_fields(Some(vec![f64::NAN, 0.0]), None, None).is_err());
+        assert!(base.clone().with_anisotropy_fields(None, Some(vec![f64::INFINITY, 0.0]), None).is_err());
+        assert!(base.clone().with_anisotropy_fields(None, None, Some(vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])).is_err());
+        // Inactive cell with zero-norm axis is normalized safely to +z fallback:
+        let valid = base
+            .with_anisotropy_fields(None, None, Some(vec![[0.0, 3.0, 4.0], [0.0, 0.0, 0.0]]))
+            .unwrap();
+        assert!((valid.anisotropy_axis_at(0)[1] - 0.6).abs() < 1e-14);
+        assert_eq!(valid.anisotropy_axis_at(1), [0.0, 0.0, 1.0]);
+    }
 }
 
 fn oersted_envelope_at_time(cfg: &OerstedCylinderConfig, time_seconds: f64) -> f64 {
@@ -688,6 +799,27 @@ impl ExchangeLlgProblem {
         let n = magnetization.len();
         debug_assert!(h_eff.len() >= n);
         debug_assert!(out.len() >= n);
+        #[cfg(feature = "parallel")]
+        {
+            const AOS_PAR_CHUNK: usize = 4096;
+            if n > AOS_PAR_CHUNK {
+                out[..n]
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, out_chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, slot) in out_chunk.iter_mut().enumerate() {
+                            let i = base + j;
+                            *slot = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                        }
+                    });
+            } else {
+                for i in 0..n {
+                    out[i] = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                }
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
         for i in 0..n {
             out[i] = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
         }
@@ -769,9 +901,22 @@ impl ExchangeLlgProblem {
 
         #[cfg(feature = "parallel")]
         {
-            h_eff.par_iter_mut().enumerate().for_each(|(i, h)| {
-                compute_noise(i, h);
-            });
+            const AOS_PAR_CHUNK: usize = 4096;
+            if h_eff.len() > AOS_PAR_CHUNK {
+                h_eff
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, h) in chunk.iter_mut().enumerate() {
+                            compute_noise(base + j, h);
+                        }
+                    });
+            } else {
+                for (i, h) in h_eff.iter_mut().enumerate() {
+                    compute_noise(i, h);
+                }
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {
@@ -802,11 +947,7 @@ impl ExchangeLlgProblem {
         let per_node_field = self.terms.per_node_field.as_ref();
         let static_field = self.static_external_field.as_ref();
 
-        let uni_data = self.terms.uniaxial_anisotropy.as_ref().map(|uni| {
-            let n = norm(uni.axis).max(1e-30);
-            let u = scale(uni.axis, 1.0 / n);
-            (u, uni.ku1, uni.ku2)
-        });
+        let uni_prepared = self.prepare_uniaxial_anisotropy();
         let cub_data = self.terms.cubic_anisotropy.as_ref().map(|cub| {
             let n1 = norm(cub.axis1).max(1e-30);
             let n2 = norm(cub.axis2).max(1e-30);
@@ -815,7 +956,7 @@ impl ExchangeLlgProblem {
             let c3 = cross(c1, c2);
             (c1, c2, c3, cub.kc1, cub.kc2, cub.kc3)
         });
-        let has_anisotropy = uni_data.is_some() || cub_data.is_some();
+        let has_anisotropy = uni_prepared.is_some() || cub_data.is_some();
 
         // Thermal noise setup.  Ms/alpha are resolved per cell below; only
         // the temperature, geometry and timestep factors are shared.
@@ -870,13 +1011,11 @@ impl ExchangeLlgProblem {
             }
 
             // Uniaxial anisotropy
-            if let Some((u, ku1, ku2)) = &uni_data {
-                let m_dot_u = dot(*m, *u);
-                let coeff = 2.0 * ku1 / (MU0 * ms_safe) * m_dot_u
-                    + 4.0 * ku2 / (MU0 * ms_safe) * m_dot_u * m_dot_u * m_dot_u;
-                h[0] += u[0] * coeff;
-                h[1] += u[1] * coeff;
-                h[2] += u[2] * coeff;
+            if let Some(ref uni) = uni_prepared {
+                let f = uni.field_at(i, *m, ms_safe);
+                h[0] += f[0];
+                h[1] += f[1];
+                h[2] += f[2];
             }
 
             // Cubic anisotropy
@@ -938,9 +1077,22 @@ impl ExchangeLlgProblem {
 
         #[cfg(feature = "parallel")]
         {
-            h_eff[..n].par_iter_mut().enumerate().for_each(|(i, h)| {
-                fused_cell(i, h);
-            });
+            const AOS_PAR_CHUNK: usize = 4096;
+            if n > AOS_PAR_CHUNK {
+                h_eff[..n]
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, h) in chunk.iter_mut().enumerate() {
+                            fused_cell(base + j, h);
+                        }
+                    });
+            } else {
+                for i in 0..n {
+                    fused_cell(i, &mut h_eff[i]);
+                }
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {
@@ -1305,12 +1457,23 @@ impl ExchangeLlgProblem {
         #[cfg(feature = "parallel")]
         {
             use rayon::prelude::*;
-            rhs_out[..n]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, out)| {
-                    *out = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
-                });
+            const AOS_PAR_CHUNK: usize = 4096;
+            if n > AOS_PAR_CHUNK {
+                rhs_out[..n]
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, out) in chunk.iter_mut().enumerate() {
+                            let i = base + j;
+                            *out = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                        }
+                    });
+            } else {
+                for i in 0..n {
+                    rhs_out[i] = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                }
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {
@@ -1407,12 +1570,23 @@ impl ExchangeLlgProblem {
         #[cfg(feature = "parallel")]
         {
             use rayon::prelude::*;
-            rhs_out[..n]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, out)| {
-                    *out = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
-                });
+            const AOS_PAR_CHUNK: usize = 4096;
+            if n > AOS_PAR_CHUNK {
+                rhs_out[..n]
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, out) in chunk.iter_mut().enumerate() {
+                            let i = base + j;
+                            *out = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                        }
+                    });
+            } else {
+                for i in 0..n {
+                    rhs_out[i] = self.llg_rhs_from_field_at(i, magnetization[i], h_eff[i]);
+                }
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {

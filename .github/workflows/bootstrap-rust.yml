@@ -70,6 +70,9 @@ jobs:
       - name: Run saved generated authoring restart contracts
         run: python -B -m unittest discover -s scripts -p 'test_docker_saved_authoring*.py'
 
+      - name: Run the Docker API-exit drain contracts
+        run: python -B -m unittest discover -s scripts -p 'test_docker_volume_api_exit_stop.py'
+
       - name: Run execution-intent roundtrip contracts
         env:
           RUST_MIN_STACK: 8388608
@@ -338,11 +341,11 @@ jobs:
           cargo test -p fullmag-api --bin fullmag-api accepted_fms_persistence_tests
           cargo test -p fullmag-api --bin fullmag-api context_bound_export_rejects_session_identity_before_script_read
 
-      - name: Run fail-closed compact workspace import regression
+      - name: Run compact workspace archive regressions
         if: ${{ !cancelled() && steps.install-rust.outcome == 'success' && steps.install-python-runtime.outcome == 'success' }}
         env:
           RUST_MIN_STACK: 8388608
-        run: cargo test -p fullmag-api --bin fullmag-api compact_session_import_missing_declared_artifact_preserves_active_workspace
+        run: cargo test -p fullmag-api --bin fullmag-api compact_session_
 
       - name: Run runner retention preview cancellation contracts
         env:
@@ -597,6 +600,22 @@ jobs:
           FULLMAG_REPO_ROOT: ${{ github.workspace }}
           RUST_MIN_STACK: 8388608
         run: cargo test -p fullmag-api --bin fullmag-api scene_pbc_overrides_roundtrip_via_python_helper
+
+      - name: Run model-authoring and field-publication regression tests
+        env:
+          FULLMAG_REPO_ROOT: ${{ github.workspace }}
+          RUST_MIN_STACK: 16777216
+        run: |
+          python3 -B -m unittest discover -s packages/fullmag-py/tests -p test_fdm_ui_roundtrip.py
+          cargo test --locked -p fullmag-authoring --lib fdm_grid_shape --no-fail-fast
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --test physics_graph_resolution fdm_grid_certificate_publishes_the_immutable_object_identity -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::resolved_spatial_field::tests::fdm_legacy_aliases_resolve_to_one_canonical_magnetic_object -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::model::script_authoring::tests::script_authoring_routes::patch_object_insert_emits_custom_region_name -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_execution::tests::accepted_compute_preparation_releases_transition_and_rejects_competing_scene_edit -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::accepted_compute_handoff_requires_the_run_command_and_live_scope -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api script::python_command_env_tests::applied_run_config_budget_admits_mesh_payload_without_loosening_authoring -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::simulation::commands::tests::live_command_submission_does_not_embed_mesh_preparation_future -- --exact
+          env -u RUST_MIN_STACK python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api api_runtime_tests::production_api_worker_has_stack_headroom_for_accepted_commands -- --exact
 
       - name: Run typed compute resource authoring bridge regressions
         env:

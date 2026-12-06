@@ -5,6 +5,10 @@ import type {
   PhysicsGraphModuleResource,
 } from "@/kernel/api/apiTypes";
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import {
+  DEFAULT_SHAPE_NORMAL,
+  normalizeShapeNormal,
+} from "@/shared/domain/material/elasticMath";
 
 import {
   TEMPERATURE_UNITS,
@@ -12,6 +16,7 @@ import {
 import type { InspectorRowSpec } from "../../../template";
 import { ElasticityModuleCard } from "./ElasticityModuleCard";
 import { MagnetoelasticModuleCard } from "./MagnetoelasticModuleCard";
+import { PiezoelectricModuleCard } from "./PiezoelectricModuleCard";
 import { asJsonRecord, type PhysicsModuleDraft } from "./physicsShared";
 
 function buildStiffnessFromDraft(draft: PhysicsModuleDraft): JsonObject {
@@ -113,14 +118,22 @@ export function buildElasticityAndMagnetoelasticObjectParams(
 ): JsonObject | null {
   if (draft.moduleKind === "elasticity") {
     const preserved = draft.rawElasticityParams
-      ? (JSON.parse(JSON.stringify(draft.rawElasticityParams)) as JsonObject)
+      ? (structuredClone(draft.rawElasticityParams) as JsonObject)
       : {};
+    delete preserved.kinematics;
+    delete preserved.constitutive_model;
     return {
       ...preserved,
       density_kg_m3: draft.elasticDensityKgM3,
       stiffness: buildStiffnessFromDraft(draft),
       damping: buildDampingFromDraft(draft),
       thermal_bath_enabled: draft.elasticThermalBathEnabled,
+      ...(draft.elasticKinematics !== "small_strain"
+        ? { kinematics: draft.elasticKinematics }
+        : {}),
+      ...(draft.elasticConstitutiveModel !== "saint_venant_kirchhoff"
+        ? { constitutive_model: draft.elasticConstitutiveModel }
+        : {}),
     };
   }
   if (draft.moduleKind === "magnetoelastic") {
@@ -156,19 +169,18 @@ export function buildElasticityAndMagnetoelasticObjectParams(
         b2: draft.b2,
       };
     }
+    const normalizedNormal = normalizeShapeNormal(draft.melShapeNormal);
+    const shapeNormalPayload: [number, number, number] = normalizedNormal.ok
+      ? normalizedNormal.unit
+      : [...DEFAULT_SHAPE_NORMAL];
     return {
       ...preserved,
       law,
       include_lattice_rotation: draft.melIncludeLatticeRotation,
-      include_shape_rotation:
-        typeof preserved.include_shape_rotation === "boolean"
-          ? preserved.include_shape_rotation
-          : false,
-      include_barnett_gyromagnetic:
-        typeof preserved.include_barnett_gyromagnetic === "boolean"
-          ? preserved.include_barnett_gyromagnetic
-          : false,
+      include_shape_rotation: draft.melIncludeShapeRotation,
+      include_barnett_gyromagnetic: draft.melIncludeBarnettGyromagnetic,
       anisotropy_reference: draft.melAnisotropyReference,
+      shape_normal: shapeNormalPayload,
     };
   }
   return null;
@@ -300,8 +312,22 @@ export function buildThermalElasticAndPbcRows(
             massProportionalEtaPerS: d.elasticMassProportionalEtaPerS,
             kelvinVoigtViscosityPaS: d.elasticKelvinVoigtViscosityPaS,
             thermalBathEnabled: d.elasticThermalBathEnabled,
+            kinematics: d.elasticKinematics,
+            constitutiveModel: d.elasticConstitutiveModel,
             hasCrystalRotation: d.rawElasticityParams?.crystal_rotation_so3 != null,
             hasAbsorbingBoundary: d.rawElasticityParams?.absorbing_boundary != null,
+            displacementOrder:
+              typeof asJsonRecord(sceneStudy)?.displacement_order === "number"
+                ? (asJsonRecord(sceneStudy)?.displacement_order as number)
+                : typeof d.rawElasticityParams?.displacement_order === "number"
+                  ? (d.rawElasticityParams.displacement_order as number)
+                  : null,
+            useTaylorHoodP2P1:
+              typeof asJsonRecord(sceneStudy)?.use_taylor_hood_p2_p1 === "boolean"
+                ? (asJsonRecord(sceneStudy)?.use_taylor_hood_p2_p1 as boolean)
+                : typeof d.rawElasticityParams?.use_taylor_hood_p2_p1 === "boolean"
+                  ? (d.rawElasticityParams.use_taylor_hood_p2_p1 as boolean)
+                  : null,
           }}
           onChange={(patch) => {
             if (patch.symmetry !== undefined) setField("elasticSymmetry", patch.symmetry);
@@ -337,6 +363,42 @@ export function buildThermalElasticAndPbcRows(
             if (patch.thermalBathEnabled !== undefined) {
               setField("elasticThermalBathEnabled", patch.thermalBathEnabled);
             }
+            if (patch.kinematics !== undefined) {
+              setField("elasticKinematics", patch.kinematics);
+            }
+            if (patch.constitutiveModel !== undefined) {
+              setField("elasticConstitutiveModel", patch.constitutiveModel);
+            }
+          }}
+        />
+      ),
+    },
+    /* Coupled Piezoelectricity interactive module card */
+    {
+      type: "custom",
+      wide: true,
+      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "piezoelectricity",
+      render: ({ draft: d, setField }) => (
+        <PiezoelectricModuleCard
+          value={{
+            eVoigtCPerM2: d.piezoEVoigtCPerM2,
+            epsilonSUpperFPerM: d.piezoEpsilonSUpperFPerM,
+            freeChargeDensityCPerM3: d.piezoFreeChargeDensityCPerM3,
+            crystalRotationSo3: d.piezoCrystalRotationSo3,
+          }}
+          onChange={(patch) => {
+            if (patch.eVoigtCPerM2 !== undefined) {
+              setField("piezoEVoigtCPerM2", patch.eVoigtCPerM2);
+            }
+            if (patch.epsilonSUpperFPerM !== undefined) {
+              setField("piezoEpsilonSUpperFPerM", patch.epsilonSUpperFPerM);
+            }
+            if (patch.freeChargeDensityCPerM3 !== undefined) {
+              setField("piezoFreeChargeDensityCPerM3", patch.freeChargeDensityCPerM3);
+            }
+            if (patch.crystalRotationSo3 !== undefined) {
+              setField("piezoCrystalRotationSo3", patch.crystalRotationSo3);
+            }
           }}
         />
       ),
@@ -356,10 +418,10 @@ export function buildThermalElasticAndPbcRows(
             b4Pa: d.melB4Pa,
             lambdaS: d.melLambdaS,
             includeLatticeRotation: d.melIncludeLatticeRotation,
+            includeBarnettGyromagnetic: d.melIncludeBarnettGyromagnetic,
+            includeShapeRotation: d.melIncludeShapeRotation,
+            shapeNormal: d.melShapeNormal,
             anisotropyReference: d.melAnisotropyReference,
-            hasPreservedV21Flags:
-              d.rawMagnetoelasticParams?.include_shape_rotation === true ||
-              d.rawMagnetoelasticParams?.include_barnett_gyromagnetic === true,
           }}
           onChange={(patch) => {
             if (patch.lawKind !== undefined) setField("melLawKind", patch.lawKind);
@@ -370,6 +432,15 @@ export function buildThermalElasticAndPbcRows(
             if (patch.lambdaS !== undefined) setField("melLambdaS", patch.lambdaS);
             if (patch.includeLatticeRotation !== undefined) {
               setField("melIncludeLatticeRotation", patch.includeLatticeRotation);
+            }
+            if (patch.includeBarnettGyromagnetic !== undefined) {
+              setField("melIncludeBarnettGyromagnetic", patch.includeBarnettGyromagnetic);
+            }
+            if (patch.includeShapeRotation !== undefined) {
+              setField("melIncludeShapeRotation", patch.includeShapeRotation);
+            }
+            if (patch.shapeNormal !== undefined) {
+              setField("melShapeNormal", patch.shapeNormal);
             }
             if (patch.anisotropyReference !== undefined) {
               setField("melAnisotropyReference", patch.anisotropyReference);
@@ -433,6 +504,7 @@ export function buildThermalElasticAndPbcRows(
       showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "periodic_bc",
       options: [
         { value: "truncated_images", label: "Truncated images" },
+        { value: "periodic_airbox_k0", label: "Periodic airbox k=0" },
         { value: "open", label: "Open (no demag)" },
       ],
       validate: (val: string, d: PhysicsModuleDraft) => {
@@ -443,7 +515,7 @@ export function buildThermalElasticAndPbcRows(
           studyRec?.demag_enabled !== false &&
           val === "open"
         ) {
-          return "Periodic axes with active demagnetization require 'Truncated images'.";
+          return "Periodic axes with active demagnetization require 'Truncated images' or 'Periodic airbox k=0'.";
         }
         return null;
       },

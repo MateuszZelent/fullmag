@@ -567,6 +567,92 @@ class ScriptBuilderEigenOutputRoundTripTests(unittest.TestCase):
             for stage in loaded.stages
         ]
 
+    def test_explicit_dispersion_output_survives_pipeline_export_roundtrip(self) -> None:
+        script = """
+        import fullmag as fm
+
+        study = fm.study("eigen-dispersion-pipeline-output")
+        study.engine("fem")
+        film = study.geometry(fm.Box(100e-9, 20e-9, 5e-9), name="film")
+        film.Ms = 800e3
+        film.Aex = 13e-12
+        film.alpha = 0.01
+        film.m = fm.texture.uniform(1, 0, 0)
+        study.save("spectrum")
+        study.save("dispersion")
+        study.stages.add_eigenmodes(
+            stage_id="dispersion",
+            count=4,
+            bc=fm.FloquetBC(["x_faces"]),
+            k_sampling=fm.KPath(
+                points=[
+                    fm.KPoint("Left", (-60.0e6, 0.0, 0.0)),
+                    fm.KPoint("Right", (60.0e6, 0.0, 0.0)),
+                ],
+                samples_per_segment=[41],
+            ),
+        )
+        study.clear_outputs()
+        study.save("spectrum")
+        study.stages.add_eigenmodes(
+            stage_id="spectrum-only-path",
+            count=4,
+            bc=fm.FloquetBC(["x_faces"]),
+            k_sampling=fm.KPath(
+                points=[
+                    fm.KPoint("Left", (-60.0e6, 0.0, 0.0)),
+                    fm.KPoint("Right", (60.0e6, 0.0, 0.0)),
+                ],
+                samples_per_segment=[41],
+            ),
+        )
+        """
+
+        with TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            loaded = _load_text(script, root, "eigen_dispersion_pipeline.py")
+            pipeline = loaded.study_pipeline_document()
+            self.assertIsNotNone(pipeline)
+            pipeline_payloads = [node["payload"] for node in pipeline["nodes"]]
+            self.assertEqual(pipeline_payloads[0]["eigen_calculation_mode"], "dispersion_modal")
+            self.assertNotIn("eigen_calculation_mode", pipeline_payloads[1])
+            expected_k_path = "Left:-60000000,0,0; Right:60000000,0,0 | samples=41"
+            self.assertEqual(pipeline_payloads[0]["eigen_k_path"], expected_k_path)
+            stage_outputs = [
+                [output["kind"] for output in stage["sampling"]["outputs"]]
+                for stage in self._study_ir_by_stage(loaded)
+            ]
+            self.assertEqual(
+                stage_outputs,
+                [["eigen_spectrum", "dispersion_curve"], ["eigen_spectrum"]],
+            )
+
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            scene_payloads = [
+                node["payload"] for node in scene["study"]["study_pipeline"]["nodes"]
+            ]
+            self.assertEqual(scene_payloads[0]["eigen_calculation_mode"], "dispersion_modal")
+            self.assertEqual(scene_payloads[0]["eigen_k_path"], expected_k_path)
+            self.assertNotIn("eigen_calculation_mode", scene_payloads[1])
+            rendered_scene_script = render_scene_document_as_script(scene)
+            self.assertEqual(rendered_scene_script.count('study.save("dispersion")'), 1)
+            rewritten = _load_text(
+                rendered_scene_script,
+                root,
+                "eigen_dispersion_pipeline_rewritten.py",
+            )
+
+        rewritten_payloads = [
+            node["payload"] for node in rewritten.study_pipeline_document()["nodes"]
+        ]
+        self.assertEqual(rewritten_payloads[0]["eigen_calculation_mode"], "dispersion_modal")
+        self.assertEqual(rewritten_payloads[0]["eigen_k_path"], expected_k_path)
+        self.assertNotIn("eigen_calculation_mode", rewritten_payloads[1])
+        self.assertEqual(
+            self._study_ir_by_stage(rewritten),
+            self._study_ir_by_stage(loaded),
+        )
+
     def test_eigen_stage_output_selectors_do_not_leak_across_stages(self) -> None:
         script = """
         import fullmag as fm
@@ -616,6 +702,11 @@ class ScriptBuilderEigenOutputRoundTripTests(unittest.TestCase):
             self._study_ir_by_stage(rewritten),
             self._study_ir_by_stage(loaded),
         )
+        pipeline_payloads = [
+            node["payload"] for node in loaded.study_pipeline_document()["nodes"]
+        ]
+        self.assertNotIn("eigen_calculation_mode", pipeline_payloads[0])
+        self.assertNotIn("eigen_calculation_mode", pipeline_payloads[1])
         first_stage = rendered.index(
             'study.stages.add_eigenmodes(stage_id="spectrum-and-mode"'
         )

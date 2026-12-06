@@ -155,6 +155,7 @@ pub(super) fn verify() -> Result<()> {
     emit_owner_probe_process_started(pid, api_port())?;
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
     let url = format!(

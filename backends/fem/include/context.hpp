@@ -14,10 +14,15 @@
 #include "cpu/mfem/interactions/dmi.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
 #include "cpu/mfem/interactions/exchange.hpp"
+#include "cpu/mfem/interactions/exchange_bias.hpp"
 #include "cpu/mfem/interactions/frozen_spins.hpp"
+#include "cpu/mfem/interactions/interfacial_anisotropy.hpp"
+#include "cpu/mfem/interactions/interlayer_exchange.hpp"
 #include "cpu/mfem/interactions/magnetoelastic_prescribed_strain.hpp"
 #include "cpu/mfem/interactions/oersted.hpp"
 #include "cpu/mfem/interactions/transport_stage.hpp"
+#include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
+#include "cpu/mfem/transport/tier2_spin_transport.hpp"
 #include "cpu/mfem/interactions/stt.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
 #include "cpu/mfem/interactions/thermal_brown_sampler.hpp"
@@ -88,10 +93,15 @@ struct Context {
 
     SttRuntimeState stt{};
     SotRuntimeState sot{};
+    InterlayerExchangeRuntimeState interlayer_exchange{};
+    ExchangeBiasRuntimeState exchange_bias{};
+    InterfacialAnisotropyRuntimeState interfacial_anisotropy{};
 
     // ── Oersted field (cylindrical conductor or explicit nodal H field) ──
     OerstedRuntimeState oersted{};
     TransportStageRuntimeState stage_transport{};
+    TunnelTransportRuntimeState tunnel_transport{};
+    Tier2SpinTransportRuntimeState tier2_spin_transport{};
 
     ThermalBrownRuntimeState thermal_brown{};
 

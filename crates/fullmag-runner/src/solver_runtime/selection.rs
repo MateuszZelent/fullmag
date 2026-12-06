@@ -865,6 +865,11 @@ pub(crate) fn resolve_and_bind_problem_gpu(
             .as_ref()
             .and_then(|g| g.vram_per_device_bytes),
         current_owner_id: owner_id.clone(),
+        current_owner_generation: None,
+        expected_prior_reservation: None,
+        transferable_owner_id: None,
+        transferable_owner_generation: None,
+        transferable_owner_target: None,
         require_process_cuda_visibility: true,
     };
 
@@ -895,6 +900,7 @@ pub(crate) fn resolve_and_bind_problem_gpu(
                     owner_id: run_owner,
                     owner_label: format!("{} compute ({})", backend.to_uppercase(), problem.problem_meta.name),
                     api_instance_id: None,
+                    owner_generation: None,
                     ttl_ms: Some(DEFAULT_COMPUTE_RESERVATION_TTL_MS),
                     replace_owner_reservations: false,
                 },

@@ -159,7 +159,14 @@ fn fdm_plan_enables_quantity(plan: &FdmPlanIR, id: QuantityId) -> bool {
         | QuantityId::EdenMel
         | QuantityId::EdenKinEl
         | QuantityId::OmegaRot
-        | QuantityId::SigmaRot => plan.elastodynamics.is_some(),
+        | QuantityId::SigmaRot
+        | QuantityId::Pressure
+        | QuantityId::OmegaLatDot
+        | QuantityId::SigmaEdh => plan.elastodynamics.is_some(),
+        QuantityId::PhiE | QuantityId::EField | QuantityId::DField => plan
+            .elastodynamics
+            .as_ref()
+            .is_some_and(|elasto| elasto.has_piezoelectricity),
         QuantityId::HTherm => plan
             .temperature
             .is_some_and(|temperature| temperature > 0.0),
@@ -269,7 +276,14 @@ fn fdm_multilayer_quantity_is_active(plan: &FdmMultilayerPlanIR, id: QuantityId)
         | QuantityId::EdenMel
         | QuantityId::EdenKinEl
         | QuantityId::OmegaRot
-        | QuantityId::SigmaRot => plan.elastodynamics.is_some(),
+        | QuantityId::SigmaRot
+        | QuantityId::Pressure
+        | QuantityId::OmegaLatDot
+        | QuantityId::SigmaEdh => plan.elastodynamics.is_some(),
+        QuantityId::PhiE | QuantityId::EField | QuantityId::DField => plan
+            .elastodynamics
+            .as_ref()
+            .is_some_and(|elasto| elasto.has_piezoelectricity),
         QuantityId::HOe => plan
             .mtj_transport
             .as_ref()
@@ -439,6 +453,12 @@ fn fem_plan_enables_quantity(plan: &FemPlanIR, id: QuantityId) -> bool {
         | QuantityId::EdenKinEl
         | QuantityId::OmegaRot
         | QuantityId::SigmaRot
+        | QuantityId::Pressure
+        | QuantityId::OmegaLatDot
+        | QuantityId::SigmaEdh
+        | QuantityId::PhiE
+        | QuantityId::EField
+        | QuantityId::DField
         | QuantityId::ModeHybridizationIndex
         | QuantityId::MtjResistance
         | QuantityId::MtjConductance
@@ -572,6 +592,7 @@ mod tests {
             interfacial_anisotropies: Vec::new(),
             mtj_transport: None,
             mtj_circuit: None,
+            tier2_spin_transport: None,
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),
@@ -584,6 +605,7 @@ mod tests {
                 warnings: Vec::new(),
             },
             elastodynamics: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 
@@ -743,6 +765,8 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 

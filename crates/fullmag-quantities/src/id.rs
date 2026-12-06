@@ -102,6 +102,18 @@ pub enum QuantityId {
     OmegaRot,
     /// Antisymmetric Melcher magnetorotational stress [sigma_rot_23, sigma_rot_13, sigma_rot_12] (Pa).
     SigmaRot,
+    /// Hydrostatic / mixed u-p mechanical pressure p = -tr(sigma)/3 (Pa).
+    Pressure,
+    /// Local lattice angular velocity Omega_lat = 1/2 curl(v) [Omega_x, Omega_y, Omega_z] (rad/s).
+    OmegaLatDot,
+    /// Antisymmetric Einstein-de Haas / Barnett stress [sigma_EdH_23, sigma_EdH_13, sigma_EdH_12] (Pa).
+    SigmaEdh,
+    /// Quasi-electrostatic piezoelectric scalar potential phi_e (V).
+    PhiE,
+    /// Quasi-electrostatic piezoelectric electric field E = -grad(phi_e) [Ex, Ey, Ez] (V/m).
+    EField,
+    /// Piezoelectric electric displacement field D = e:eps + eps^S E [Dx, Dy, Dz] (C/m^2).
+    DField,
     /// Dimensionless phonon participation index chi_ph in [0, 1] per coupled eigenmode.
     ModeHybridizationIndex,
     /// Two-terminal / differential MTJ stack resistance.
@@ -200,6 +212,12 @@ impl QuantityId {
             Self::EdenKinEl => "eden_kin_el",
             Self::OmegaRot => "omega_rot",
             Self::SigmaRot => "sigma_rot",
+            Self::Pressure => "pressure",
+            Self::OmegaLatDot => "omega_lat_dot",
+            Self::SigmaEdh => "sigma_edh",
+            Self::PhiE => "phi_e",
+            Self::EField => "e_field",
+            Self::DField => "d_field",
             Self::ModeHybridizationIndex => "mode_hybridization_index",
             Self::MtjResistance => "mtj_resistance",
             Self::MtjConductance => "mtj_conductance",
@@ -284,6 +302,12 @@ impl QuantityId {
         Self::EdenKinEl,
         Self::OmegaRot,
         Self::SigmaRot,
+        Self::Pressure,
+        Self::OmegaLatDot,
+        Self::SigmaEdh,
+        Self::PhiE,
+        Self::EField,
+        Self::DField,
         Self::ModeHybridizationIndex,
         Self::MtjResistance,
         Self::MtjConductance,
@@ -392,6 +416,12 @@ pub fn normalize_quantity_id(requested: &str) -> Result<QuantityId, QuantityIdEr
         "eden_kin_el" => Ok(QuantityId::EdenKinEl),
         "omega_rot" => Ok(QuantityId::OmegaRot),
         "sigma_rot" => Ok(QuantityId::SigmaRot),
+        "pressure" => Ok(QuantityId::Pressure),
+        "omega_lat_dot" => Ok(QuantityId::OmegaLatDot),
+        "sigma_edh" => Ok(QuantityId::SigmaEdh),
+        "phi_e" | "piezo_phi" => Ok(QuantityId::PhiE),
+        "e_field" | "E_field" => Ok(QuantityId::EField),
+        "d_field" | "D_field" => Ok(QuantityId::DField),
         "mode_hybridization_index" => Ok(QuantityId::ModeHybridizationIndex),
         "mtj_resistance" => Ok(QuantityId::MtjResistance),
         "mtj_conductance" => Ok(QuantityId::MtjConductance),

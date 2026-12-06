@@ -81,27 +81,168 @@ _VIZ_HINT_OWNERS: frozenset[str] = frozenset(
         "MagnetHandle.visualization",
         "fm.visualization",
         "study.visualization",
+        "study.airbox.visualization",
+        "StudyAirboxVisualizationHandle.__call__",
     }
 )
+_ENGINE_HINT_OWNERS: frozenset[str] = frozenset({"study.engine", "fm.engine", "engine", "fm.Problem", "Problem", "fm.Simulation", "Simulation"})
+_DEVICE_HINT_OWNERS: frozenset[str] = frozenset({"study.device", "fm.device", "device", "study.stages.change_device", "change_device"})
+_MODE_HINT_OWNERS: frozenset[str] = frozenset({"study.mode", "fm.mode", "mode"})
+_DEMAG_HINT_OWNERS: frozenset[str] = frozenset({"study.demag", "fm.demag", "demag", "fm.Demag", "Demag"})
+_BOUNDARY_CORR_OWNERS: frozenset[str] = frozenset({"study.boundary_correction", "fm.boundary_correction", "boundary_correction"})
+_FEM_BB_PRECOND_OWNERS: frozenset[str] = frozenset({"study.fem_bb_preconditioner", "fm.fem_bb_preconditioner", "fem_bb_preconditioner"})
+_HYSTERESIS_HINT_OWNERS: frozenset[str] = frozenset(
+    {
+        "fm.Hysteresis",
+        "Hysteresis",
+        "study.stages.add_hysteresis_sweep",
+        "study.stages.add_hysteresis_branch",
+        "fm.HysteresisStorage",
+        "HysteresisStorage",
+        "fm.SaturationProbe",
+        "SaturationProbe",
+        "fm.MinorLoop",
+        "MinorLoop",
+        "fm.FieldSegment",
+        "FieldSegment",
+        "fm.FieldOrientation",
+        "FieldOrientation",
+        "fm.FieldOrientation.preset",
+        "fm.SettleBranch",
+        "SettleBranch",
+        "fm.SettleStep",
+        "SettleStep",
+        "fm.RelaxStep",
+        "RelaxStep",
+        "fm.MinimizeStep",
+        "MinimizeStep",
+        "fm.DynamicsSettleStep",
+        "DynamicsSettleStep",
+    }
+)
+_TABLE_AUTOSAVE_OWNERS: frozenset[str] = frozenset(
+    {
+        "study.tableautosave",
+        "fm.tableautosave",
+        "tableautosave",
+        "RelaxStageBuilder.tableautosave",
+        "study.stages.tableautosave",
+        "fm.TableAutosave",
+        "TableAutosave",
+    }
+)
+_FIELD_AUTOSAVE_OWNERS: frozenset[str] = frozenset(
+    {
+        "fm.StageAutosave",
+        "StageAutosave",
+        "fm.FieldAutosave",
+        "FieldAutosave",
+        "study.stages.autosave",
+        "RelaxStageBuilder.autosave",
+        "RunStageBuilder.autosave",
+    }
+)
+_MESH_CONFIG_OWNERS: frozenset[str] = frozenset(
+    {
+        "GeometryMeshHandle.configure",
+        "GeometryMeshHandle.__call__",
+        "study.objects.mesh.defaults",
+        "study.universe.mesh",
+        "study.mesh",
+        "fm.mesh",
+        "fm.FEM",
+        "FEM",
+        "fm.PerObjectMeshRecipe",
+        "PerObjectMeshRecipe",
+        "fm.MeshSizeControls",
+        "MeshSizeControls",
+    }
+)
+_MODE_TRACKING_OWNERS: frozenset[str] = frozenset({"fm.ModeTracking", "ModeTracking"})
+_DISPERSION_VAL_OWNERS: frozenset[str] = frozenset(
+    {
+        "study.dispersion_validation",
+        "fm.dispersion_validation",
+        "fm.ThinFilmDEBVDispersionValidation",
+        "ThinFilmDEBVDispersionValidation",
+        "fm.DispersionValidationScenario",
+        "DispersionValidationScenario",
+    }
+)
+_KITTEL_VAL_OWNERS: frozenset[str] = frozenset(
+    {
+        "study.k0_kittel_validation",
+        "fm.k0_kittel_validation",
+        "fm.K0KittelFieldSweepValidation",
+        "K0KittelFieldSweepValidation",
+    }
+)
+_BC_OWNERS: frozenset[str] = frozenset({"fm.FloquetBC", "FloquetBC", "fm.PeriodicBC", "PeriodicBC"})
+_RELAX_MECH_OWNERS: frozenset[str] = frozenset({"fm.Relaxation", "Relaxation", "fm.relax_stage", "study.stages.add_relax"})
+_RUN_MECH_OWNERS: frozenset[str] = frozenset({"fm.TimeEvolution", "TimeEvolution", "fm.run_stage", "study.stages.add_run"})
 
 _SCOPED_PARAM_ENUM_HINTS: tuple[tuple[frozenset[str], str, str], ...] = (
+    (_ENGINE_HINT_OWNERS, "backend", "BackendTarget"),
+    (_ENGINE_HINT_OWNERS, "target", "BackendTarget"),
+    (_DEVICE_HINT_OWNERS, "spec", "ExecutionDevice"),
+    (_DEVICE_HINT_OWNERS, "device", "ExecutionDevice"),
+    (_DEVICE_HINT_OWNERS, "precision", "ExecutionPrecision"),
+    (_MODE_HINT_OWNERS, "mode", "ExecutionMode"),
+    (_MODE_HINT_OWNERS, "execution_mode", "ExecutionMode"),
+    (_BOUNDARY_CORR_OWNERS, "mode", "BoundaryCorrection"),
+    (_DEMAG_HINT_OWNERS, "realization", "DemagRealization"),
+    (_DEMAG_HINT_OWNERS, "model", "DemagRealization"),
+    (_DEMAG_HINT_OWNERS, "variant", "DemagRealization"),
+    (_FEM_BB_PRECOND_OWNERS, "policy", "FemBbPreconditioner"),
+    (_FEM_BB_PRECOND_OWNERS, "preconditioner", "FemBbPreconditioner"),
     (_SOLVER_HINT_OWNERS, "integrator", "SUPPORTED_INTEGRATORS"),
     (_RELAX_HINT_OWNERS, "algorithm", "SUPPORTED_RELAXATION_ALGORITHMS"),
     (_RELAX_HINT_OWNERS, "relax_algorithm", "SUPPORTED_RELAXATION_ALGORITHMS"),
+    (_RELAX_MECH_OWNERS, "mechanics", "SUPPORTED_RELAX_MECHANICS"),
+    (_RUN_MECH_OWNERS, "mechanics", "SUPPORTED_RUN_MECHANICS"),
     (_EIGEN_HINT_OWNERS, "target", "SUPPORTED_EIGEN_TARGETS"),
     (_SPECTRAL_HINT_OWNERS, "operator", "SUPPORTED_EIGEN_OPERATORS"),
     (_SPECTRAL_HINT_OWNERS, "equilibrium_source", "SUPPORTED_EQUILIBRIUM_SOURCES"),
     (_SPECTRAL_HINT_OWNERS, "normalization", "SUPPORTED_EIGEN_NORMALIZATIONS"),
     (_SPECTRAL_HINT_OWNERS, "damping_policy", "SUPPORTED_EIGEN_DAMPING_POLICIES"),
     (_SPECTRAL_HINT_OWNERS, "magnetostatic_bc", "SUPPORTED_MAGNETOSTATIC_BCS"),
+    (_FREQ_RESPONSE_HINT_OWNERS | {"fm.FrequencyResponseSolverPolicy", "FrequencyResponseSolverPolicy"}, "solver_method", "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS"),
+    (_FREQ_RESPONSE_HINT_OWNERS | {"fm.FrequencyResponseSolverPolicy", "FrequencyResponseSolverPolicy"}, "method", "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS"),
+    (_FREQ_RESPONSE_HINT_OWNERS | {"fm.FrequencyResponseSolverPolicy", "FrequencyResponseSolverPolicy"}, "preconditioner", "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS"),
     (_MECHANICAL_STAGE_HINT_OWNERS, "mechanical_solver", "SUPPORTED_MECHANICAL_SOLVERS"),
     (_MECHANICAL_STAGE_HINT_OWNERS, "mechanical_scheme", "SUPPORTED_MECHANICAL_SCHEMES"),
-    (_AUTOSAVE_HINT_OWNERS, "layout", "SUPPORTED_AUTOSAVE_LAYOUTS"),
+    (_MECHANICAL_STAGE_HINT_OWNERS, "kinematics", "SUPPORTED_ELASTIC_KINEMATICS"),
+    (_FIELD_AUTOSAVE_OWNERS, "layout", "SUPPORTED_AUTOSAVE_LAYOUTS"),
+    (_FIELD_AUTOSAVE_OWNERS, "format", "SUPPORTED_AUTOSAVE_FORMATS"),
+    (_TABLE_AUTOSAVE_OWNERS, "quantities", "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES"),
+    (_HYSTERESIS_HINT_OWNERS, "branch_mode", "SUPPORTED_HYSTERESIS_BRANCH_MODES"),
+    (_HYSTERESIS_HINT_OWNERS, "initial_protocol", "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS"),
+    (_HYSTERESIS_HINT_OWNERS, "measurement_axis", "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES"),
+    (_HYSTERESIS_HINT_OWNERS, "continuation_policy", "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES"),
+    (_HYSTERESIS_HINT_OWNERS, "magnetization", "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION"),
+    (_HYSTERESIS_HINT_OWNERS, "endpoint_policy", "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES"),
+    (_HYSTERESIS_HINT_OWNERS, "preset", "SUPPORTED_FIELD_ORIENTATION_PRESETS"),
+    (_HYSTERESIS_HINT_OWNERS, "failure_policy", "SUPPORTED_SATURATION_FAILURE_POLICIES"),
+    (_HYSTERESIS_HINT_OWNERS, "on_non_convergence", "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES"),
+    (_HYSTERESIS_HINT_OWNERS, "applies_to", "SUPPORTED_SETTLE_APPLIES_TO"),
+    (_HYSTERESIS_HINT_OWNERS, "stop_criteria_group", "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS"),
+    (_MODE_TRACKING_OWNERS, "method", "SUPPORTED_TRACKING_METHODS"),
+    (_DISPERSION_VAL_OWNERS, "geometry", "SUPPORTED_DISPERSION_VALIDATION_GEOMETRIES"),
+    (_KITTEL_VAL_OWNERS, "model", "SUPPORTED_K0_KITTEL_MODELS"),
+    (_KITTEL_VAL_OWNERS, "demag_kind", "SUPPORTED_K0_KITTEL_DEMAG_KINDS"),
+    (_BC_OWNERS, "spin_wave_bc", "SUPPORTED_SPIN_WAVE_BCS"),
+    (_BC_OWNERS, "magnetostatic_bc", "SUPPORTED_MAGNETOSTATIC_BCS"),
+    (_MESH_CONFIG_OWNERS, "preset", "MESH_SIZE_PRESETS"),
+    (_MESH_CONFIG_OWNERS, "calibration", "MESH_SIZE_CALIBRATIONS"),
+    (_VIZ_HINT_OWNERS, "mode", "VISUALIZATION_MODE"),
     (_VIZ_HINT_OWNERS, "surface_color_source", "SURFACE_COLOR_SOURCE"),
     (_VIZ_HINT_OWNERS, "geometry_scope", "GEOMETRY_SCOPE"),
     (_VIZ_HINT_OWNERS, "vector_domain", "VECTOR_DOMAIN"),
     (_VIZ_HINT_OWNERS, "vector_color_mode", "VECTOR_COLOR_MODE"),
     (_VIZ_HINT_OWNERS, "field_component", "FIELD_COMPONENT"),
+    (_VIZ_HINT_OWNERS, "color_mode", "SUPPORTED_COLOR_MODES"),
+    (_VIZ_HINT_OWNERS, "complex_representation", "SUPPORTED_COMPLEX_REPRESENTATIONS"),
+    (_VIZ_HINT_OWNERS, "coordinate_scale", "SUPPORTED_COORDINATE_SCALES"),
 )
 
 
@@ -406,6 +547,7 @@ _DOMAIN_BY_METHOD_PREFIX: tuple[tuple[tuple[str, ...], str], ...] = (
             "storage",
             "SaveField",
             "SaveScalar",
+            "FourierProjection",
             "SaveSpectrum",
             "SaveMode",
             "SaveDispersion",
@@ -506,6 +648,7 @@ _CORE_MODEL_TARGETS: tuple[tuple[str, str], ...] = (
     # Energy & waveforms
     ("fullmag/model/energy.py", "Exchange"),
     ("fullmag/model/energy.py", "Demag"),
+    ("fullmag/model/energy.py", "AirBoxPolicy"),
     ("fullmag/model/energy.py", "InterfacialDMI"),
     ("fullmag/model/energy.py", "RotatedInterfacialDMI"),
     ("fullmag/model/energy.py", "BulkDMI"),
@@ -554,6 +697,7 @@ _CORE_MODEL_TARGETS: tuple[tuple[str, str], ...] = (
     # Outputs & monitors & constraints
     ("fullmag/model/outputs.py", "SaveField"),
     ("fullmag/model/outputs.py", "SaveScalar"),
+    ("fullmag/model/outputs.py", "FourierProjection"),
     ("fullmag/model/outputs.py", "SaveSpectrum"),
     ("fullmag/model/outputs.py", "SaveMode"),
     ("fullmag/model/outputs.py", "SaveDispersion"),
@@ -638,17 +782,29 @@ def _normalize_si_unit(raw: object) -> str | None:
     if not isinstance(raw, str):
         return None
     text = raw.strip()
-    if not text or text in {"—", "-", "N/A", "n/a", "none", "None", "text", "bool", "str", "enum"}:
+    if not text or text in {"—", "-", "N/A", "n/a", "none", "None", "text", "bool", "str", "enum", "mixed"}:
+        return None
+    if text.lower().startswith("mixed"):
         return None
     # Strip surrounding Markdown / LaTeX math delimiters
     if text.startswith("`") and text.endswith("`") and len(text) >= 2:
         text = text[1:-1].strip()
     if text.startswith("$") and text.endswith("$") and len(text) >= 2:
         text = text[1:-1].strip()
-    # Unwrap \mathrm{...} and \text{...}
-    text = re.sub(r"\\(?:mathrm|text|operatorname)\{([^{}]+)\}", r"\1", text)
-    text = text.replace("\\cdot", "*").replace("\\,", " ").replace("\\;", " ").strip()
-    text = re.sub(r"\s+", " ", text)
+    # Simplify brace-wrapped exponents like `^{-1}`, `^{2}`, `^{3}` BEFORE unwrapping `\mathrm{...}`
+    text = re.sub(r"\^\{([^{}]+)\}", r"^\1", text)
+    text = re.sub(r"_\{([^{}]+)\}", r"_\1", text)
+    # Iteratively unwrap \mathrm{...}, \text{...}, \operatorname{...} (handles nesting)
+    for _ in range(4):
+        updated = re.sub(r"\\(?:mathrm|text|operatorname)\{([^{}]+)\}", r"\1", text)
+        if updated == text:
+            break
+        text = updated
+    # Remove any leftover bare \mathrm / \text tokens
+    text = re.sub(r"\\(?:mathrm|text|operatorname)\b", "", text)
+    text = text.replace("\\cdot", "*").replace("\\times", "*").replace("\\,", " ").replace("\\;", " ").replace("\\ ", " ")
+    text = text.replace("\\Omega", "Ohm").replace("Ω", "Ohm").replace("µ", "u").replace("°", "deg")
+    text = re.sub(r"\s+", " ", text).strip()
     # Normalize common fractions like \frac{A}{m}
     frac_match = re.fullmatch(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", text)
     if frac_match:
@@ -656,9 +812,528 @@ def _normalize_si_unit(raw: object) -> str | None:
     text = text.replace("{", "").replace("}", "").strip()
     if text.lower() in {"dimensionless", "unitless"}:
         return "1"
-    if not text or text in {"—", "-"}:
+    if not text or text in {"—", "-"} or "\\" in text:
+        return None
+    # Canonicalize exponent SI spellings to clean ASCII SI keys matching UNIT_CATALOG_BY_SI
+    canonical_si_map = {
+        "A m^-1": "A/m",
+        "A*m^-1": "A/m",
+        "A / m": "A/m",
+        "A m^-2": "A/m^2",
+        "A*m^-2": "A/m^2",
+        "A / m^2": "A/m^2",
+        "J m^-1": "J/m",
+        "J*m^-1": "J/m",
+        "J / m": "J/m",
+        "J m^-2": "J/m^2",
+        "J*m^-2": "J/m^2",
+        "J / m^2": "J/m^2",
+        "J m^-3": "J/m^3",
+        "J*m^-3": "J/m^3",
+        "J / m^3": "J/m^3",
+        "kg m^-3": "kg/m^3",
+        "kg*m^-3": "kg/m^3",
+        "S m^-1": "S/m",
+        "S*m^-1": "S/m",
+        "S m^-2": "S/m^2",
+        "S*m^-2": "S/m^2",
+        "rad m^-1": "rad/m",
+        "rad*m^-1": "rad/m",
+        "rad s^-1": "rad/s",
+        "rad*s^-1": "rad/s",
+        "rad s^-1 T^-1": "rad/(s*T)",
+        "rad / (s T)": "rad/(s*T)",
+        "m A^-1 s^-1": "m/(A*s)",
+        "m / (A s)": "m/(A*s)",
+        "m s^-1": "m/s",
+        "m*s^-1": "m/s",
+        "s^-1": "1/s",
+        "N m^-2": "Pa",
+        "N*m^-2": "Pa",
+        "W m^-1 K^-1": "W/(m*K)",
+        "J kg^-1 K^-1": "J/(kg*K)",
+        "Ohm m": "Ohm*m",
+        "Ohm*m": "Ohm*m",
+        "T m^-1": "T/m",
+        "A m^-1 m^-1": "A/m^2",
+        "V m^-1": "V/m",
+        "deg": "deg",
+        "degrees": "deg",
+        "radians": "rad",
+    }
+    if text in canonical_si_map:
+        return canonical_si_map[text]
+    if len(text) > 28 or " or " in text.lower() or " and " in text.lower():
         return None
     return text
+
+
+_CURATED_ENUM_LABELS: dict[str, str] = {
+    "auto": "Auto (recommended)",
+    "fdm": "FDM (Finite Difference)",
+    "fem": "FEM (Finite Element)",
+    "hybrid": "Hybrid (FDM + FEM)",
+    "cpu": "CPU",
+    "gpu": "GPU (CUDA)",
+    "cuda": "CUDA GPU",
+    "single": "Single (FP32)",
+    "double": "Double (FP64)",
+    "full_double": "Full Double (FP64)",
+    "single_storage_fp64_reduction": "FP32 Storage + FP64 Reduction",
+    "strict": "Strict (qualified scope)",
+    "extended": "Extended",
+    "none": "None",
+    "volume": "Volume correction",
+    "full": "Full boundary correction",
+    "fft": "FFT Convolution",
+    "exact": "Exact Direct Summation",
+    "fmm": "Fast Multipole (FMM)",
+    "hmatrix": "H-Matrix Compression",
+    "treecode": "Treecode",
+    "fem_open": "FEM Open Boundary",
+    "fem_periodic": "FEM Periodic Boundary",
+    "poisson_robin": "Poisson (Robin BC)",
+    "jacobi": "Jacobi Preconditioner",
+    "amg": "AMG (Algebraic Multigrid)",
+    "rk45": "RK45 (Dormand-Prince)",
+    "rk23": "RK23 (Bogacki-Shampine)",
+    "rk4": "RK4 (Classic 4th-Order)",
+    "heun": "Heun (2nd-Order Predictor-Corrector)",
+    "abm3": "ABM3 (Adams-Bashforth-Moulton)",
+    "coupled_imex_ark2": "Coupled IMEX ARK2 (Magnetoelastic)",
+    "llg_overdamped": "LLG Overdamped Dynamics",
+    "projected_gradient_bb": "Projected Gradient (Barzilai-Borwein)",
+    "nonlinear_cg": "Nonlinear Conjugate Gradient",
+    "tangent_plane_implicit": "Tangent-Plane Implicit",
+    "prescribed_strain": "Prescribed Strain",
+    "quasistatic": "Quasistatic Elasticity",
+    "elastodynamics": "Full Elastodynamics",
+    "direct": "Direct Sparse Solver",
+    "iterative": "Iterative Krylov Solver",
+    "verlet": "Velocity Verlet",
+    "imex_z": "IMEX-Z",
+    "implicit_hht": "Implicit HHT-alpha",
+    "central_difference": "Central Difference",
+    "generalized_alpha": "Generalized-alpha",
+    "full_2x2": "Full 2x2 Linearized Operator",
+    "linearized_llg": "Linearized LLG Operator",
+    "lowest": "Lowest Frequencies",
+    "nearest": "Nearest Target Frequency",
+    "frequency_window": "Frequency Window",
+    "unit_l2": "Unit L2 Norm",
+    "unit_max_amplitude": "Unit Max Amplitude",
+    "ignore": "Ignore Damping (Conservative)",
+    "include": "Include Gilbert Damping",
+    "open": "Open Boundary",
+    "open_airbox_k0": "Open Airbox (k=0)",
+    "periodic_airbox_k0": "Periodic Airbox (k=0)",
+    "floquet_airbox": "Floquet-Bloch Airbox",
+    "cpu_sparse_direct": "CPU Sparse Direct",
+    "gpu_sparse_direct": "GPU Sparse Direct (cuDSS)",
+    "gpu_device_krylov": "GPU Device Krylov",
+    "gpu_operator_host_krylov": "GPU Operator + Host Krylov",
+    "full_coupled_field_split": "Full Coupled Field-Split",
+    "dense_reference": "Dense Reference",
+    "modal_reduced": "Modal Reduced-Order",
+    "block_jacobi": "Block Jacobi",
+    "demag_coarse": "Demag Coarse-Grid",
+    "graph_demag_coarse": "Graph Demag Coarse-Grid",
+    "zarr": "Zarr v3 Store",
+    "hdf5": "HDF5 Archive",
+    "txt": "Plain Text Table",
+    "continuous": "Continuous Timeline",
+    "separate": "Separate Per-Stage Files",
+    "major_loop": "Major Hysteresis Loop",
+    "major_with_minor_loops": "Major + Minor Loops",
+    "virgin_curve": "Virgin Curve Only",
+    "virgin_then_major_loop": "Virgin Curve + Major Loop",
+    "in_plane_x": "In-Plane (+x)",
+    "in_plane_y": "In-Plane (+y)",
+    "oop_positive": "Out-of-Plane (+z)",
+    "oop_negative": "Out-of-Plane (-z)",
+    "overlap_greedy": "Overlap Greedy",
+    "overlap_hungarian": "Overlap Hungarian (Optimal)",
+    "x": "X Component",
+    "y": "Y Component",
+    "z": "Z Component",
+    "magnitude": "Magnitude |v|",
+    "surface": "Surface",
+    "vectors": "Vectors (Arrows)",
+    "wireframe": "Wireframe",
+    "surface+edges": "Surface + Mesh Edges",
+    "points": "Point Cloud",
+}
+
+
+def _human_label_for_enum_value(value: object) -> str:
+    s = str(value)
+    if s in _CURATED_ENUM_LABELS:
+        return _CURATED_ENUM_LABELS[s]
+    cleaned = s.replace("_", " ").replace("-", " ").strip()
+    if not cleaned:
+        return s
+    acronyms = {"fdm", "fem", "gpu", "cpu", "cuda", "llg", "dmi", "rkky", "mtj", "sot", "stt", "rf", "cpw", "bc", "bcs", "si", "nm", "um", "mm", "fft", "amg", "pbc", "sal", "idt", "oop"}
+    words = [w.upper() if w.lower() in acronyms else w.capitalize() for w in cleaned.split()]
+    return " ".join(words)
+
+
+def _annotation_allows_numeric(
+    node: ast.AST | None,
+    literal_aliases: dict[str, list[object]],
+    numeric_aliases: set[str],
+) -> bool:
+    """Return True when a type annotation permits numeric values (int/float) in addition to any Literal."""
+    if node is None:
+        return False
+    if isinstance(node, ast.Name):
+        return node.id in {"float", "int", "Real", "Number"} or node.id in numeric_aliases
+    if isinstance(node, ast.Attribute):
+        return node.attr in {"float", "int", "Real", "Number"}
+    if isinstance(node, ast.Subscript):
+        base = node.value
+        base_name = base.id if isinstance(base, ast.Name) else (
+            base.attr if isinstance(base, ast.Attribute) else ""
+        )
+        if base_name == "Annotated" and isinstance(node.slice, ast.Tuple) and node.slice.elts:
+            return _annotation_allows_numeric(node.slice.elts[0], literal_aliases, numeric_aliases)
+        if base_name in {"Optional", "Union"}:
+            elts = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+            return any(_annotation_allows_numeric(e, literal_aliases, numeric_aliases) for e in elts)
+        return False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _annotation_allows_numeric(node.left, literal_aliases, numeric_aliases) or _annotation_allows_numeric(
+            node.right, literal_aliases, numeric_aliases
+        )
+    return False
+
+
+def _is_non_numeric_annotation(ann_str: str | None) -> bool:
+    if not ann_str:
+        return False
+    low = ann_str.replace(" ", "").lower()
+    if any(tok in low for tok in ("float", "int", "real", "number", "samplingperiod", "vec", "array")):
+        return False
+    return any(
+        tok in low
+        for tok in ("str", "bool", "path", "literal", "mapping", "dict", "callable", "none", "sequence[str]", "list[str]")
+    )
+
+
+_INFERRED_SI_UNIT_BY_PARAM: dict[str, str] = {
+    "dx": "m", "dy": "m", "dz": "m", "radius": "m", "radius_bottom": "m", "radius_top": "m",
+    "inner_radius": "m", "outer_radius": "m", "height": "m", "thickness": "m", "width": "m",
+    "length": "m", "size": "m", "size_or_x": "m", "hmax": "m", "hmin": "m",
+    "maximum_element_size": "m", "minimum_element_size": "m", "interface_hmax": "m",
+    "edge_hmax": "m", "corner_hmax": "m", "interface_maximum_element_size": "m",
+    "edge_maximum_element_size": "m", "corner_maximum_element_size": "m",
+    "boundary_layer_thickness": "m", "wall_width": "m", "arch_height": "m",
+    "padding_m": "m", "pitch_m": "m", "center_m": "m", "origin": "m", "center": "m",
+    "position": "m", "spacing": "m", "gap": "m", "wavelength": "m", "cell_size": "m",
+    "dt": "s", "fix_dt": "s", "dt_initial": "s", "dt_min": "s", "dt_max": "s",
+    "duration": "s", "until": "s", "max_time": "s", "t0": "s", "t_start": "s", "t_end": "s",
+    "t_sampling": "s", "t_sampl": "s", "every": "s", "demag_interval_s": "s",
+    "mechanical_dt": "s", "pulse_width": "s", "rise_time": "s", "fall_time": "s", "delay": "s",
+    "freq": "Hz", "frequency": "Hz", "f0": "Hz", "f_min": "Hz", "f_max": "Hz",
+    "f_cut": "Hz", "cutoff": "Hz", "bandwidth": "Hz", "frequency_window_hz": "Hz",
+    "bx": "T", "by": "T", "bz": "T", "b_min": "T", "b_max": "T", "b_step": "T",
+    "b_amp": "T", "tolT": "T",
+    "Ms": "A/m", "ms": "A/m", "tolA": "A/m",
+    "A": "J/m", "Aex": "J/m", "aex": "J/m", "inter_exchange": "J/m",
+    "Dind": "J/m^2", "Dbulk": "J/m^2", "dind": "J/m^2", "dbulk": "J/m^2", "J1": "J/m^2", "J2": "J/m^2",
+    "Ku": "J/m^3", "Ku1": "J/m^3", "Ku2": "J/m^3", "Kc1": "J/m^3", "Kc2": "J/m^3", "Kc3": "J/m^3",
+    "B1": "J/m^3", "B2": "J/m^3", "B3": "J/m^3", "B4": "J/m^3",
+    "C11": "Pa", "C12": "Pa", "C13": "Pa", "C33": "Pa", "C44": "Pa", "C14": "Pa",
+    "E": "Pa", "youngs_modulus": "Pa", "shear_modulus": "Pa", "bulk_modulus": "Pa",
+    "traction_amplitude_pa": "Pa", "traction_phasor_pa": "Pa",
+    "rho": "kg/m^3", "density": "kg/m^3", "density_kg_m3": "kg/m^3",
+    "temperature": "K", "temp": "K", "temperature_k": "K",
+    "current": "A", "dc_bias_current": "A", "current_density": "A/m^2",
+    "voltage": "V", "conductivity": "S/m", "conductivity_s_per_m": "S/m", "sigma": "S/m",
+    "theta": "deg", "phi": "deg",
+}
+
+_QUANTITY_ID_BY_PARAM: dict[str, str] = {
+    "Ms": "mat_ms", "ms": "mat_ms",
+    "A": "mat_aex", "Aex": "mat_aex", "aex": "mat_aex",
+    "alpha": "mat_alpha",
+    "Dind": "mat_dind", "dind": "mat_dind",
+    "Dbulk": "mat_dbulk", "dbulk": "mat_dbulk",
+    "m": "m", "m0": "m",
+}
+
+_CANONICAL_PARAM_MEANINGS: dict[str, str] = {
+    "name": "Human-readable name identifying this entity, object, or stage.",
+    "problem_name": "Title of the micromagnetic study / problem.",
+    "object_id": "Immutable identifier linking this object across scene, mesh, and script bindings.",
+    "stage_id": "Unique identifier for this study stage in the execution pipeline.",
+    "backend": "Requested numerical solver backend (auto, fdm, fem, or hybrid).",
+    "spec": "Requested execution device target (auto, cpu, or gpu).",
+    "device": "Execution compute device target (auto, cpu, or gpu).",
+    "precision": "Floating-point arithmetic precision (single FP32 or double FP64).",
+    "mode": "Operational mode governing behavior or qualification scope.",
+    "threads": "Maximum number of CPU worker threads to allocate.",
+    "dx": "FDM grid cell size along the x axis (m).",
+    "dy": "FDM grid cell size along the y axis (m).",
+    "dz": "FDM grid cell size along the z axis (m).",
+    "size": "3D bounding extents (Lx, Ly, Lz) in meters.",
+    "size_or_x": "Either full 3D extents tuple (Lx, Ly, Lz) or scalar length Lx in meters.",
+    "radius": "Circular or spherical radius in meters.",
+    "radius_bottom": "Bottom radius of the frustum or cone in meters.",
+    "radius_top": "Top radius of the frustum or cone in meters.",
+    "inner_radius": "Inner radius in meters.",
+    "outer_radius": "Outer radius in meters.",
+    "height": "Height along the extrusion or symmetry axis in meters.",
+    "thickness": "Layer or slab thickness in meters.",
+    "width": "Lateral width in meters.",
+    "length": "Longitudinal length in meters.",
+    "center": "3D center coordinates (x, y, z) in meters.",
+    "origin": "3D reference origin coordinates (x, y, z) in meters.",
+    "position": "3D position coordinates (x, y, z) in meters.",
+    "axis": "Direction axis vector (ax, ay, az).",
+    "direction": "Unit or unnormalized 3D direction vector.",
+    "normal": "Surface or interface normal vector (nx, ny, nz).",
+    "padding": "Airbox/universe margin around scene objects in meters.",
+    "padding_m": "Margin padding in meters.",
+    "shape": "Geometry primitive, CSG tree, or imported mesh defining the spatial domain.",
+    "geometry": "Spatial geometry defining the domain of this object or region.",
+    "material": "Material parameter definition or library preset assigned to this body.",
+    "Ms": "Saturation magnetization in A/m.",
+    "A": "Exchange stiffness constant in J/m.",
+    "Aex": "Exchange stiffness constant in J/m.",
+    "alpha": "Dimensionless Gilbert damping parameter.",
+    "Ku1": "First-order uniaxial magnetocrystalline anisotropy constant in J/m^3.",
+    "Ku2": "Second-order uniaxial magnetocrystalline anisotropy constant in J/m^3.",
+    "anisU": "Uniaxial anisotropy easy-axis direction vector.",
+    "Kc1": "First-order cubic anisotropy constant in J/m^3.",
+    "Kc2": "Second-order cubic anisotropy constant in J/m^3.",
+    "Kc3": "Third-order cubic anisotropy constant in J/m^3.",
+    "anisC1": "First cubic crystallographic axis vector.",
+    "anisC2": "Second cubic crystallographic axis vector.",
+    "Dind": "Interfacial Dzyaloshinskii-Moriya interaction constant in J/m^2.",
+    "Dbulk": "Bulk Dzyaloshinskii-Moriya interaction constant in J/m^2.",
+    "dmi_interface_normal": "Interface normal vector for interfacial DMI.",
+    "m0": "Initial reduced magnetization texture on this body.",
+    "pbc": "Periodic boundary repeat counts or flags along (x, y, z).",
+    "realization": "Numerical realization strategy for demagnetization.",
+    "integrator": "Time-integration scheme for LLG / coupled dynamics.",
+    "fix_dt": "Fixed integration timestep in seconds.",
+    "dt": "Integration or relaxation timestep in seconds (or 'auto' where supported).",
+    "dt_initial": "Initial adaptive integration timestep in seconds.",
+    "dt_min": "Minimum allowed adaptive timestep in seconds.",
+    "dt_max": "Maximum allowed adaptive timestep in seconds.",
+    "max_err": "Maximum per-step error tolerance for adaptive time integration.",
+    "max_error": "Alias for max_err adaptive integration error tolerance.",
+    "gamma": "Gyromagnetic ratio in m/(A*s).",
+    "g": "Dimensionless Lande g-factor.",
+    "lande_g": "Dimensionless Lande g-factor.",
+    "algorithm": "Relaxation or numerical algorithm selection.",
+    "tol": "Convergence stopping tolerance.",
+    "tolA": "Torque stopping tolerance in A/m.",
+    "tolT": "Torque stopping tolerance in Tesla.",
+    "max_steps": "Maximum number of solver iterations or steps.",
+    "relax_alpha": "Temporary Gilbert damping factor used during relaxation.",
+    "duration": "Total simulated physical time duration in seconds.",
+    "until": "Target end time or stopping condition for time evolution.",
+    "every": "Sampling cadence in seconds (or 'auto').",
+    "every_steps": "Sampling cadence measured in solver step intervals.",
+    "t_sampling": "Scalar table autosave interval in seconds (or 'auto').",
+    "t_sampl": "Scalar table autosave interval in seconds (or 'auto').",
+    "quantities": "List of canonical physical quantity identifiers to record.",
+    "quantity": "Canonical physical quantity identifier.",
+    "hmax": "Maximum finite-element mesh edge length in meters.",
+    "hmin": "Minimum finite-element mesh edge length in meters.",
+    "maximum_element_size": "Maximum finite-element mesh edge length in meters.",
+    "minimum_element_size": "Minimum finite-element mesh edge length in meters.",
+    "order": "Finite-element polynomial interpolation order (1 = P1, 2 = P2).",
+    "algorithm_2d": "Gmsh 2D surface meshing algorithm identifier.",
+    "algorithm_3d": "Gmsh 3D volume meshing algorithm identifier.",
+    "growth_rate": "Maximum adjacent element size growth ratio.",
+    "maximum_element_growth_rate": "Maximum adjacent element size growth ratio.",
+    "optimize": "Enable post-generation mesh quality optimization.",
+    "curvature_factor": "Curvature-driven mesh refinement sensitivity factor.",
+    "narrow_region_resolution": "Element resolution control across narrow geometric features.",
+    "through_thickness_elements": "Target number of finite elements across thin-film thickness.",
+    "mesh_strategy": "Meshing strategy (e.g. tetrahedral, swept_prism).",
+    "topology": "Domain mesh topology mode.",
+    "magnitude": "Field magnitude in Tesla (or x-component when by/bz are given).",
+    "bx": "External magnetic flux density x-component in Tesla.",
+    "by": "External magnetic flux density y-component in Tesla.",
+    "bz": "External magnetic flux density z-component in Tesla.",
+    "theta": "Polar inclination angle from +z in degrees.",
+    "phi": "Azimuthal angle in the xy-plane in degrees.",
+    "temperature": "Thermal bath temperature in Kelvin.",
+    "seed": "Deterministic pseudorandom number generator seed.",
+    "current": "Electric current in Amperes.",
+    "current_density": "Electric current density in A/m^2.",
+    "polarization": "Spin polarization efficiency factor (dimensionless).",
+    "xi": "Non-adiabatic spin-transfer torque parameter (dimensionless).",
+    "J1": "Bilinear interlayer exchange coupling energy per unit area in J/m^2.",
+    "J2": "Biquadratic interlayer exchange coupling energy per unit area in J/m^2.",
+    "inter_exchange": "Direct inter-object exchange stiffness in J/m.",
+    "mechanics": "Coupled mechanical / elasticity physics mode for this stage.",
+    "mechanical_solver": "Linear solver selection for mechanical elasticity system.",
+    "mechanical_scheme": "Time-integration scheme for elastodynamics.",
+    "mechanical_dt": "Mechanical sub-step or explicit elastodynamics timestep in seconds.",
+    "rho": "Mass density in kg/m^3.",
+    "density_kg_m3": "Mass density in kg/m^3.",
+    "E": "Young's elastic modulus in Pascals.",
+    "nu": "Dimensionless Poisson's ratio.",
+    "C11": "Elastic stiffness tensor component C11 in Pascals.",
+    "C12": "Elastic stiffness tensor component C12 in Pascals.",
+    "C13": "Elastic stiffness tensor component C13 in Pascals.",
+    "C33": "Elastic stiffness tensor component C33 in Pascals.",
+    "C44": "Elastic stiffness tensor component C44 in Pascals.",
+    "C14": "Elastic stiffness tensor component C14 in Pascals.",
+    "B1": "First cubic magnetoelastic coupling constant in J/m^3.",
+    "B2": "Second cubic magnetoelastic coupling constant in J/m^3.",
+    "B3": "Third hexagonal magnetoelastic coupling constant in J/m^3.",
+    "B4": "Fourth hexagonal magnetoelastic coupling constant in J/m^3.",
+    "lambda_s": "Isotropic saturation magnetostriction constant (dimensionless).",
+    "lambda_100": "Cubic [100] magnetostriction constant (dimensionless).",
+    "lambda_111": "Cubic [111] magnetostriction constant (dimensionless).",
+    "chirality": "Topological texture winding chirality (+1 or -1).",
+    "core_polarity": "Core out-of-plane polarity (+1 or -1).",
+    "wall_width": "Domain-wall or skyrmion-wall width parameter in meters.",
+    "target": "Target entity, object, or eigenmode selection target.",
+    "source": "Source entity, surface, or equilibrium source.",
+    "operator": "Operator specification.",
+    "damping_policy": "Treatment of Gilbert damping in eigenmode/spectral calculation.",
+    "normalization": "Mode or drive normalization convention.",
+    "equilibrium_source": "Source of static equilibrium state for linearization.",
+    "num_modes": "Number of lowest/nearest eigenmodes to compute.",
+    "k_points": "Reciprocal-space wavevector sampling path or points.",
+    "enabled": "Enable or disable this feature or stage.",
+    "interactive": "Keep the interactive Control Room / live session active.",
+    "wait_for_solve": "Block script execution until the triggered solve completes.",
+    "show": "Toggle visibility of this layer or overlay.",
+    "wireframe": "Render geometry/mesh as wireframe overlay.",
+    "active_quantity_id": "Physical quantity ID displayed on this visualization layer.",
+    "preset_version": "Version identifier of the analytical texture preset.",
+    "faces": "Boundary face selectors (e.g. 'x-', 'x+', 'y-', 'y+', 'z-', 'z+').",
+    "path": "Filesystem path to the referenced asset or output artifact.",
+    "filepath": "Filesystem path to load from or save to.",
+    "filename": "Target file path for persistence.",
+    "output_dir": "Output directory path for simulation artifacts.",
+}
+
+
+def _parse_docstring_param_docs(doc: str | None) -> dict[str, str]:
+    """Extract parameter descriptions from Google/NumPy-style ``Args:`` / ``Parameters:`` docstrings."""
+    if not doc:
+        return {}
+    out: dict[str, str] = {}
+    in_section = False
+    current_param: str | None = None
+    buf: list[str] = []
+
+    def _flush() -> None:
+        nonlocal current_param, buf
+        if current_param and buf:
+            text = " ".join(s.strip() for s in buf if s.strip()).strip()
+            if text:
+                out[current_param] = text
+        current_param = None
+        buf = []
+
+    for raw_line in doc.splitlines():
+        stripped = raw_line.strip()
+        if re.fullmatch(r"(?:Args|Arguments|Parameters|Attributes|Keyword Arguments)\s*:?", stripped):
+            _flush()
+            in_section = True
+            continue
+        if in_section and re.fullmatch(r"(?:Returns|Yields|Raises|Notes|Examples|See Also)\s*:?", stripped):
+            _flush()
+            in_section = False
+            continue
+        if not in_section:
+            continue
+        if not stripped or set(stripped) <= {"-", "="}:
+            continue
+        m = re.match(r"^\*{0,2}([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*:\s*(.*)$", stripped)
+        if m:
+            _flush()
+            current_param = m.group(1)
+            if m.group(2).strip():
+                buf.append(m.group(2).strip())
+        elif current_param and (raw_line.startswith(" ") or raw_line.startswith("\t")):
+            buf.append(stripped)
+    _flush()
+    return out
+
+
+def _infer_param_control(
+    name: str,
+    ann_str: str | None,
+    *,
+    unit: str | None,
+    choices: list[object],
+    choices_ref: str | None,
+    allows_numeric_and_auto: bool,
+) -> str:
+    if allows_numeric_and_auto:
+        return "quantity_or_auto" if unit and unit != "1" else "number_or_auto"
+    low = (ann_str or "").replace(" ", "").lower()
+    if (
+        name in {"quantities", "faces", "stage_ids", "tags", "object_ids"}
+        or "sequence[str]" in low
+        or "list[str]" in low
+        or "tuple[str,...]" in low
+        or "iterable[str]" in low
+    ):
+        return "string_list"
+    if choices or choices_ref:
+        return "select"
+    if low in {"bool", "bool|none", "optional[bool]"}:
+        return "switch"
+    if (
+        "tuple[float,float,float]" in low
+        or "tuple[int,int,int]" in low
+        or "tuple[bool,bool,bool]" in low
+        or "vec3" in low
+        or (name in {"size", "center", "origin", "position", "axis", "direction", "normal", "anisU", "anisC1", "anisC2", "dmi_interface_normal", "padding", "pbc", "offset", "vector", "displacement", "traction"} and ("tuple" in low or "sequence" in low))
+    ):
+        return "vec3"
+    if "tuple[float,float]" in low or "tuple[int,int]" in low or "vec2" in low:
+        return "vec2"
+    if name in {"material", "material_ref"} or any(
+        tok in low for tok in ("material", "publishedmaterialversion", "elasticmaterial", "magnetoelasticmaterial")
+    ):
+        if "field" not in low and "override" not in low and "transition" not in low:
+            return "material_ref"
+    if name in {"m", "m0", "texture"} or "initialmagnetization" in low or "presettexture" in low:
+        return "magnetization"
+    if "path" in low or name.endswith(("_path", "_file", "_dir")) or name in {"path", "filepath", "filename", "output_dir"}:
+        return "file_path"
+    if low in {"int", "int|none", "optional[int]"} and not unit:
+        return "integer"
+    if unit and unit != "1" and not _is_non_numeric_annotation(ann_str):
+        return "quantity"
+    if any(tok in low for tok in ("float", "int", "real", "number")) and not ("tuple" in low or "sequence" in low or "list" in low):
+        return "number"
+    if low in {"str", "str|none", "optional[str]"}:
+        return "text"
+    return "expression"
+
+
+def _synthesize_param_meaning(
+    name: str,
+    owner_label: str,
+    ann_str: str | None,
+    unit: str | None,
+    kind: str,
+) -> str:
+    if kind == "var_positional":
+        return f"Additional positional arguments forwarded to {owner_label}."
+    if kind == "var_keyword":
+        return f"Additional keyword configuration options forwarded to {owner_label}."
+    if name in _CANONICAL_PARAM_MEANINGS:
+        return _CANONICAL_PARAM_MEANINGS[name]
+    readable = name.replace("_", " ").strip()
+    if unit and unit != "1":
+        return f"{readable.capitalize()} parameter for {owner_label} ({unit})."
+    if ann_str:
+        return f"{readable.capitalize()} parameter for {owner_label} ({ann_str})."
+    return f"{readable.capitalize()} parameter for {owner_label}."
 
 
 def _safe_json_literal(node: ast.AST | None) -> tuple[bool, object]:
@@ -757,10 +1432,11 @@ def _extract_param_meta(
 
 def _extract_enums_and_literal_aliases(
     src_root: Path,
-) -> tuple[dict[str, dict[str, object]], dict[str, list[object]]]:
-    """Scan all ``SUPPORTED_*``, promoted visualization sets, ``Enum`` classes, and ``Literal`` aliases."""
+) -> tuple[dict[str, dict[str, object]], dict[str, list[object]], set[str]]:
+    """Scan all ``SUPPORTED_*``, promoted visualization/meshing sets, ``Enum`` classes, and ``Literal`` aliases."""
     enums: dict[str, dict[str, object]] = {}
     literal_aliases: dict[str, list[object]] = {}
+    numeric_union_aliases: set[str] = set()
 
     promoted_world_constants = {
         "VISUALIZATION_MODE",
@@ -769,6 +1445,8 @@ def _extract_enums_and_literal_aliases(
         "VECTOR_DOMAIN",
         "VECTOR_COLOR_MODE",
         "FIELD_COMPONENT",
+        "MESH_SIZE_PRESETS",
+        "MESH_SIZE_CALIBRATIONS",
     }
 
     for py_path in sorted((src_root / "fullmag").rglob("*.py")):
@@ -787,6 +1465,8 @@ def _extract_enums_and_literal_aliases(
                 lit_vals = _extract_literal_values(node.value, literal_aliases)
                 if lit_vals:
                     literal_aliases[name] = lit_vals
+                    if _annotation_allows_numeric(node.value, literal_aliases, numeric_union_aliases):
+                        numeric_union_aliases.add(name)
                     continue
                 if not (name.startswith("SUPPORTED_") or name in promoted_world_constants):
                     continue
@@ -796,6 +1476,7 @@ def _extract_enums_and_literal_aliases(
                     enums[name] = {
                         "id": name,
                         "values": values,
+                        "labels": {str(v): _human_label_for_enum_value(v) for v in values},
                         "description": f"Promoted choices from {rel_mod}:{node.lineno}",
                     }
             elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
@@ -817,6 +1498,7 @@ def _extract_enums_and_literal_aliases(
                         enums[node.name] = {
                             "id": node.name,
                             "values": vals,
+                            "labels": {str(v): _human_label_for_enum_value(v) for v in vals},
                             "description": _first_summary_line(ast.get_docstring(node))
                             or f"Enum choices from {rel_mod}:{node.lineno}",
                         }
@@ -827,7 +1509,7 @@ def _extract_enums_and_literal_aliases(
         ("BoundaryCorrection", ["none", "volume", "full"], "FDM boundary correction mode."),
         (
             "DemagRealization",
-            ["auto", "fft", "exact", "fmm", "hmatrix", "treecode", "fem_open", "fem_periodic"],
+            ["auto", "fft", "exact", "fmm", "hmatrix", "treecode", "fem_open", "fem_periodic", "poisson_robin"],
             "Demagnetization operator realization.",
         ),
         (
@@ -836,9 +1518,17 @@ def _extract_enums_and_literal_aliases(
             "FEM Barzilai-Borwein preconditioner policy.",
         ),
     ):
-        enums.setdefault(key, {"id": key, "values": vals, "description": desc})
+        enums.setdefault(
+            key,
+            {
+                "id": key,
+                "values": vals,
+                "labels": {str(v): _human_label_for_enum_value(v) for v in vals},
+                "description": desc,
+            },
+        )
 
-    return enums, literal_aliases
+    return enums, literal_aliases, numeric_union_aliases
 
 
 def _eval_choice_collection(node: ast.AST, local_sets: dict[str, list[object]]) -> list[object]:
@@ -931,8 +1621,6 @@ def _load_source_map_index(
                 owner_clean = owner_part.removeprefix("fm.")
                 by_owner_param[(owner_clean, param_part)] = entry
                 by_owner_param[(owner_clean.rsplit(".", 1)[-1], param_part)] = entry
-                doc_path_by_owner.setdefault(owner_clean, doc_rel)
-                doc_path_by_owner.setdefault(owner_clean.rsplit(".", 1)[-1], doc_rel)
                 by_param_candidates.setdefault(param_part, []).append(entry)
             else:
                 if owner_field:
@@ -959,10 +1647,12 @@ def _params_from_fn_ast(
     *,
     owner_candidates: tuple[str, ...],
     literal_aliases: dict[str, list[object]],
+    numeric_union_aliases: set[str],
     enums: dict[str, dict[str, object]],
     source_map_by_owner: dict[tuple[str, str], dict[str, object]],
     source_map_by_param: dict[str, dict[str, object]],
     skip_first: bool,
+    extra_param_docs: dict[str, str] | None = None,
 ) -> list[dict[str, object]]:
     args = fn_node.args
     pos_args = list(args.posonlyargs) + list(args.args)
@@ -970,6 +1660,11 @@ def _params_from_fn_ast(
         pos_args = pos_args[1:]
     pos_only_count = len(args.posonlyargs) - (1 if skip_first and args.posonlyargs and args.posonlyargs[0].arg in {"self", "cls"} else 0)
     pos_defaults_offset = len(pos_args) - len(args.defaults)
+    doc_param_docs = _parse_docstring_param_docs(ast.get_docstring(fn_node))
+    if extra_param_docs:
+        for k, v in extra_param_docs.items():
+            doc_param_docs.setdefault(k, v)
+    owner_label = owner_candidates[0] if owner_candidates else fn_node.name
 
     params: list[dict[str, object]] = []
 
@@ -1006,7 +1701,29 @@ def _params_from_fn_ast(
         if sm_entry is None and arg.arg not in _AMBIGUOUS_SOURCE_MAP_PARAMS and arg.arg in source_map_by_param:
             unit_fallback = source_map_by_param[arg.arg].get("unit")
 
-        unit = meta.get("unit") or (sm_entry.get("unit") if sm_entry else unit_fallback)
+        raw_unit = meta.get("unit") or (sm_entry.get("unit") if sm_entry else unit_fallback)
+        unit = _normalize_si_unit(raw_unit) if isinstance(raw_unit, str) else None
+        if unit == "1" and _is_non_numeric_annotation(ann_str):
+            unit = None
+        if unit is None and not _is_non_numeric_annotation(ann_str):
+            inferred = _INFERRED_SI_UNIT_BY_PARAM.get(arg.arg)
+            if inferred is None:
+                if arg.arg.endswith("_m"):
+                    inferred = "m"
+                elif arg.arg.endswith("_s"):
+                    inferred = "s"
+                elif arg.arg.endswith("_hz"):
+                    inferred = "Hz"
+                elif arg.arg.endswith("_pa"):
+                    inferred = "Pa"
+                elif arg.arg.endswith("_deg"):
+                    inferred = "deg"
+                elif arg.arg.endswith("_rad"):
+                    inferred = "rad"
+                elif arg.arg.endswith("_apm"):
+                    inferred = "A/m"
+            if inferred is not None:
+                unit = inferred
         if isinstance(unit, str) and unit:
             spec["unit"] = unit
 
@@ -1021,22 +1738,50 @@ def _params_from_fn_ast(
             spec["alias_of"] = _PARAM_ALIAS_HINTS[arg.arg]
 
         # Extract Literal[...] choices from annotation or choices_ref or command-scoped hint
-        choices = _extract_literal_values(inner_ann, literal_aliases)
+        lit_choices = _extract_literal_values(inner_ann, literal_aliases)
+        allows_numeric = _annotation_allows_numeric(inner_ann, literal_aliases, numeric_union_aliases)
+        allows_numeric_and_auto = bool(
+            allows_numeric and lit_choices and all(str(v) == "auto" for v in lit_choices)
+        )
+        choices: list[object] = [] if allows_numeric_and_auto else list(lit_choices)
         choices_ref = spec.get("choices_ref")
-        if not choices_ref:
+        if not choices_ref and not allows_numeric_and_auto:
             hint_key = _resolve_scoped_enum_hint(owner_candidates, arg.arg)
             if hint_key is not None and hint_key in enums:
                 choices_ref = hint_key
                 spec["choices_ref"] = hint_key
+            elif ann_str:
+                for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", ann_str):
+                    if tok in enums and not allows_numeric:
+                        choices_ref = tok
+                        spec["choices_ref"] = tok
+                        break
         if not choices and isinstance(choices_ref, str) and choices_ref in enums:
             choices = list(enums[choices_ref]["values"])  # type: ignore[arg-type]
         if choices:
             spec["choices"] = choices
 
+        if "quantity_id" not in spec and arg.arg in _QUANTITY_ID_BY_PARAM:
+            spec["quantity_id"] = _QUANTITY_ID_BY_PARAM[arg.arg]
+
+        if "control" not in spec:
+            spec["control"] = _infer_param_control(
+                arg.arg,
+                ann_str,
+                unit=unit,
+                choices=choices,
+                choices_ref=str(choices_ref) if isinstance(choices_ref, str) else None,
+                allows_numeric_and_auto=allows_numeric_and_auto,
+            )
+
         if sm_entry:
             for skey in ("problem_ir", "meaning", "validation"):
                 if sm_entry.get(skey):
                     spec[skey] = sm_entry[skey]
+        if not spec.get("meaning"):
+            spec["meaning"] = doc_param_docs.get(arg.arg) or _synthesize_param_meaning(
+                arg.arg, owner_label, ann_str, unit, kind
+            )
         return spec
 
     for idx, arg in enumerate(pos_args):
@@ -1060,11 +1805,14 @@ def _params_from_dataclass_ast(
     *,
     owner_candidates: tuple[str, ...],
     literal_aliases: dict[str, list[object]],
+    numeric_union_aliases: set[str],
     enums: dict[str, dict[str, object]],
     source_map_by_owner: dict[tuple[str, str], dict[str, object]],
     source_map_by_param: dict[str, dict[str, object]],
 ) -> list[dict[str, object]]:
     params: list[dict[str, object]] = []
+    doc_param_docs = _parse_docstring_param_docs(ast.get_docstring(cls_node))
+    owner_label = owner_candidates[0] if owner_candidates else cls_node.name
     for item in cls_node.body:
         if not isinstance(item, ast.AnnAssign) or not isinstance(item.target, ast.Name):
             continue
@@ -1096,7 +1844,29 @@ def _params_from_dataclass_ast(
         unit_fallback: object = None
         if sm_entry is None and item.target.id not in _AMBIGUOUS_SOURCE_MAP_PARAMS and item.target.id in source_map_by_param:
             unit_fallback = source_map_by_param[item.target.id].get("unit")
-        unit = meta.get("unit") or (sm_entry.get("unit") if sm_entry else unit_fallback)
+        raw_unit = meta.get("unit") or (sm_entry.get("unit") if sm_entry else unit_fallback)
+        unit = _normalize_si_unit(raw_unit) if isinstance(raw_unit, str) else None
+        if unit == "1" and _is_non_numeric_annotation(ann_str):
+            unit = None
+        if unit is None and not _is_non_numeric_annotation(ann_str):
+            inferred = _INFERRED_SI_UNIT_BY_PARAM.get(item.target.id)
+            if inferred is None:
+                if item.target.id.endswith("_m"):
+                    inferred = "m"
+                elif item.target.id.endswith("_s"):
+                    inferred = "s"
+                elif item.target.id.endswith("_hz"):
+                    inferred = "Hz"
+                elif item.target.id.endswith("_pa"):
+                    inferred = "Pa"
+                elif item.target.id.endswith("_deg"):
+                    inferred = "deg"
+                elif item.target.id.endswith("_rad"):
+                    inferred = "rad"
+                elif item.target.id.endswith("_apm"):
+                    inferred = "A/m"
+            if inferred is not None:
+                unit = inferred
         if isinstance(unit, str) and unit:
             spec["unit"] = unit
         for mkey in ("min", "max", "control", "group", "alias_of", "choices_ref", "scene_field"):
@@ -1104,21 +1874,47 @@ def _params_from_dataclass_ast(
                 spec[mkey] = meta[mkey]
         if meta.get("exclusive_min") is True:
             spec["exclusive_min"] = True
-        choices = _extract_literal_values(inner_ann, literal_aliases)
+        lit_choices = _extract_literal_values(inner_ann, literal_aliases)
+        allows_numeric = _annotation_allows_numeric(inner_ann, literal_aliases, numeric_union_aliases)
+        allows_numeric_and_auto = bool(
+            allows_numeric and lit_choices and all(str(v) == "auto" for v in lit_choices)
+        )
+        choices: list[object] = [] if allows_numeric_and_auto else list(lit_choices)
         choices_ref = spec.get("choices_ref")
-        if not choices_ref:
+        if not choices_ref and not allows_numeric_and_auto:
             hint_key = _resolve_scoped_enum_hint(owner_candidates, item.target.id)
             if hint_key is not None and hint_key in enums:
                 choices_ref = hint_key
                 spec["choices_ref"] = hint_key
+            elif ann_str:
+                for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", ann_str):
+                    if tok in enums and not allows_numeric:
+                        choices_ref = tok
+                        spec["choices_ref"] = tok
+                        break
         if not choices and isinstance(choices_ref, str) and choices_ref in enums:
             choices = list(enums[choices_ref]["values"])  # type: ignore[arg-type]
         if choices:
             spec["choices"] = choices
+        if "quantity_id" not in spec and item.target.id in _QUANTITY_ID_BY_PARAM:
+            spec["quantity_id"] = _QUANTITY_ID_BY_PARAM[item.target.id]
+        if "control" not in spec:
+            spec["control"] = _infer_param_control(
+                item.target.id,
+                ann_str,
+                unit=unit,
+                choices=choices,
+                choices_ref=str(choices_ref) if isinstance(choices_ref, str) else None,
+                allows_numeric_and_auto=allows_numeric_and_auto,
+            )
         if sm_entry:
             for skey in ("problem_ir", "meaning", "validation"):
                 if sm_entry.get(skey):
                     spec[skey] = sm_entry[skey]
+        if not spec.get("meaning"):
+            spec["meaning"] = doc_param_docs.get(item.target.id) or _synthesize_param_meaning(
+                item.target.id, owner_label, ann_str, unit, "positional_or_keyword"
+            )
         params.append(spec)
     return params
 
@@ -1379,6 +2175,8 @@ def _canonical_attributes(
         }
         if resolved_unit:
             entry["unit"] = resolved_unit
+        if name in _QUANTITY_ID_BY_PARAM:
+            entry["quantity_id"] = _QUANTITY_ID_BY_PARAM[name]
         if min_v is not None:
             entry["min"] = min_v
         if ex_min:
@@ -1401,6 +2199,16 @@ def _canonical_attributes(
         "scene_field": "elasticity",
         "summary": "Linear elasticity constitutive module attached to this non-magnetic solid.",
     }
+    attrs["SolidHandle.material"] = {
+        "id": "SolidHandle.material",
+        "name": "material",
+        "owner": "SolidHandle",
+        "domain": "geometry_materials",
+        "annotation": "ElasticMaterial | PublishedMaterialVersion | None",
+        "control": "material_ref",
+        "scene_field": "material_ref",
+        "summary": "Elastic material preset or library version assigned to this non-magnetic solid.",
+    }
     attrs["ObjectRegion.texture"] = {
         "id": "ObjectRegion.texture",
         "name": "texture",
@@ -1408,6 +2216,7 @@ def _canonical_attributes(
         "domain": "geometry_materials",
         "annotation": "InitialMagnetization | None",
         "unit": "1",
+        "quantity_id": "m",
         "control": "magnetization",
         "scene_field": "regions.texture_override",
         "summary": "Region-scoped initial magnetization texture override.",
@@ -1420,7 +2229,7 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
     root = Path(repo_root).resolve() if repo_root is not None else _REPO_ROOT_DEFAULT
     src_root = root / "packages" / "fullmag-py" / "src"
 
-    enums, literal_aliases = _extract_enums_and_literal_aliases(src_root)
+    enums, literal_aliases, numeric_union_aliases = _extract_enums_and_literal_aliases(src_root)
     source_map_by_owner, source_map_by_param, doc_path_by_owner = _load_source_map_index(root)
     param_groups = _canonical_param_groups()
 
@@ -1436,8 +2245,9 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
         aliases: list[str],
         params: list[dict[str, object]],
         doc_path: str | None = None,
+        domain_override: str | None = None,
     ) -> None:
-        domain = _infer_domain(name, owner)
+        domain = domain_override or _infer_domain(name, owner)
         resolved_summary = summary.strip() or _FALLBACK_SUMMARIES.get(cmd_id) or (
             f"Configure or invoke {owner}.{name} in the Fullmag Python DSL."
         )
@@ -1492,26 +2302,36 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
                             if doc_line:
                                 delegate_docs[(cls_owner, elt.elts[0].value)] = doc_line
 
-    world_class_specs: dict[str, tuple[str, list[str], bool]] = {
-        "StudyBuilder": ("study.", ["study", "build_fn"], False),
-        "StudyStagesBuilder": ("study.stages.", ["study", "build_fn"], False),
-        "StudyCouplingsHandle": ("study.couplings.", ["study", "build_fn"], False),
-        "StudyMeshHandle": ("study.mesh.", ["study", "build_fn"], False),
-        "StudyObjectsMeshHandle": ("study.objects.mesh.", ["study", "build_fn"], False),
-        "StudyUniverseHandle": ("study.universe.", ["study", "build_fn"], True),
-        "StudyAirboxHandle": ("study.airbox.", ["study", "build_fn"], True),
-        "StudyAcousticDriveRegistry": ("study.acoustic_drives.", ["study", "build_fn"], False),
-        "MagnetHandle": ("MagnetHandle.", ["study", "flat", "build_fn"], False),
-        "GeometryMeshHandle": ("GeometryMeshHandle.", ["study", "flat", "build_fn"], False),
-        "RelaxStageBuilder": ("RelaxStageBuilder.", ["study", "build_fn"], False),
-        "RunStageBuilder": ("RunStageBuilder.", ["study", "build_fn"], False),
-        "SolidHandle": ("SolidHandle.", ["study", "flat", "build_fn"], False),
+    world_class_specs: dict[str, tuple[str, list[str], bool, str | None]] = {
+        "StudyBuilder": ("study.", ["study", "build_fn"], False, None),
+        "StudyStagesBuilder": ("study.stages.", ["study", "build_fn"], False, "stages"),
+        "StudyCouplingsHandle": ("study.couplings.", ["study", "build_fn"], False, "couplings_boundaries"),
+        "StudyMeshHandle": ("study.mesh.", ["study", "build_fn"], True, "mesh_workflow"),
+        "StudyObjectsMeshHandle": ("study.objects.mesh.", ["study", "build_fn"], False, "mesh_workflow"),
+        "StudyUniverseHandle": ("study.universe.", ["study", "build_fn"], True, "mesh_workflow"),
+        "StudyAirboxHandle": ("study.airbox.", ["study", "build_fn"], True, "mesh_workflow"),
+        "StudyAirboxVisualizationHandle": ("study.airbox.visualization.", ["study", "build_fn"], True, "mesh_workflow"),
+        "StudyAcousticDriveRegistry": ("study.acoustic_drives.", ["study", "build_fn"], False, "mechanics"),
+        "StudyFieldDriveRegistry": ("study.field_drives.", ["study", "build_fn"], False, "antennas_fields"),
+        "StudySimpleAntennaFactory": ("study.add_simpleantenna.", ["study", "build_fn"], False, "antennas_fields"),
+        "ScopedSimpleAntennaFactory": ("MagnetHandle.add_simpleantenna.", ["study", "flat", "build_fn"], False, "antennas_fields"),
+        "StudyEnergyTermRegistry": ("study.terms.", ["study", "build_fn"], False, "runtime_solver"),
+        "MechanicalBoundaryHandle": ("MechanicalBoundaryHandle.", ["study", "flat", "build_fn"], False, "mechanics"),
+        "AlphaControl": ("AlphaControl.", ["study", "flat", "build_fn"], False, "couplings_boundaries"),
+        "MagnetizationHandle": ("MagnetizationHandle.", ["study", "flat", "build_fn"], False, "geometry_materials"),
+        "RegionRegistry": ("RegionRegistry.", ["study", "flat", "build_fn"], False, "geometry_materials"),
+        "StudyRegionRegistry": ("study.regions.", ["study", "build_fn"], False, "geometry_materials"),
+        "MagnetHandle": ("MagnetHandle.", ["study", "flat", "build_fn"], False, None),
+        "GeometryMeshHandle": ("GeometryMeshHandle.", ["study", "flat", "build_fn"], False, "mesh_workflow"),
+        "RelaxStageBuilder": ("RelaxStageBuilder.", ["study", "build_fn"], False, "stages"),
+        "RunStageBuilder": ("RunStageBuilder.", ["study", "build_fn"], False, "stages"),
+        "SolidHandle": ("SolidHandle.", ["study", "flat", "build_fn"], False, None),
     }
 
     for node in world_tree.body:
         if not isinstance(node, ast.ClassDef) or node.name not in world_class_specs:
             continue
-        prefix, surface, include_call = world_class_specs[node.name]
+        prefix, surface, include_call, domain_override = world_class_specs[node.name]
         # Keep the last definition when a method name is overridden inside a class (e.g. StudyBuilder.save)
         methods_by_name: dict[str, ast.FunctionDef] = {}
         for item in node.body:
@@ -1541,7 +2361,7 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
                 leaf_name = mname
                 aliases = [f"{node.name}.{mname}"] if not cmd_id.startswith(f"{node.name}.") else []
                 if node.name == "GeometryMeshHandle" and mname == "configure":
-                    aliases.append("MagnetHandle.mesh")
+                    aliases.extend(["MagnetHandle.mesh", "SolidHandle.mesh", "GeometryMeshHandle.__call__"])
 
             summary = (
                 _first_summary_line(ast.get_docstring(fn_node))
@@ -1552,6 +2372,7 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
                 fn_node,
                 owner_candidates=(cmd_id, f"{node.name}.{mname}", leaf_name),
                 literal_aliases=literal_aliases,
+                numeric_union_aliases=numeric_union_aliases,
                 enums=enums,
                 source_map_by_owner=source_map_by_owner,
                 source_map_by_param=source_map_by_param,
@@ -1571,6 +2392,7 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
                 aliases=aliases,
                 params=params,
                 doc_path=doc_path,
+                domain_override=domain_override,
             )
 
     # Parse fullmag/__init__.py exports so internal world.py helpers never leak into fm.*
@@ -1591,19 +2413,23 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
             fn_node,
             owner_candidates=(f"fm.{fname}", fname, f"study.{fname}"),
             literal_aliases=literal_aliases,
+            numeric_union_aliases=numeric_union_aliases,
             enums=enums,
             source_map_by_owner=source_map_by_owner,
             source_map_by_param=source_map_by_param,
             skip_first=False,
         )
         doc_path = doc_path_by_owner.get(f"fm.{fname}") or doc_path_by_owner.get(fname)
+        aliases = [fname]
+        if fname == "name":
+            aliases.extend(["set_name", "fm.set_name"])
         _register_command(
             cmd_id=cmd_id,
             name=fname,
             owner="fullmag",
             surface=["flat", "study", "build_fn"] if fname == "study" else ["flat"],
             summary=summary,
-            aliases=[fname],
+            aliases=aliases,
             params=params,
             doc_path=doc_path,
         )
@@ -1622,6 +2448,7 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
             defaults_fn,
             owner_candidates=("study.objects.mesh.defaults", "GeometryMeshHandle.configure", "object_mesh_defaults"),
             literal_aliases=literal_aliases,
+            numeric_union_aliases=numeric_union_aliases,
             enums=enums,
             source_map_by_owner=source_map_by_owner,
             source_map_by_param=source_map_by_param,
@@ -1638,16 +2465,47 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
             params=defaults_params,
             doc_path=doc_path_by_owner.get("study.objects.mesh.defaults")
             or doc_path_by_owner.get("GeometryMeshHandle.configure"),
+            domain_override="mesh_workflow",
         )
 
-    # 2. Extract core model classes/constructors/factories + ObjectRegion methods
+    # 2. Extract ALL public model classes/constructors/factories exported in fullmag.__all__
+    #    (starting with _CORE_MODEL_TARGETS, then auto-discovering every remaining exported symbol).
     parsed_files: dict[str, ast.Module] = {}
-    for rel_file, cls_name in _CORE_MODEL_TARGETS:
-        if cls_name not in init_bound_exports:
-            continue
+
+    def _get_tree(rel_file: str) -> ast.Module | None:
+        fpath = src_root / rel_file
+        if not fpath.is_file():
+            return None
         if rel_file not in parsed_files:
-            parsed_files[rel_file] = ast.parse((src_root / rel_file).read_text(encoding="utf-8"))
-        tree = parsed_files[rel_file]
+            parsed_files[rel_file] = ast.parse(fpath.read_text(encoding="utf-8"))
+        return parsed_files[rel_file]
+
+    # Static/classmethod constructors commonly emitted by script_builder and authored in scripts
+    factory_class_names: frozenset[str] = frozenset(
+        {
+            "FieldTarget",
+            "MonitorTarget",
+            "PlanarExtent",
+            "PlanarFrame",
+            "SurfaceBoundary",
+            "FieldOrientation",
+            "PiecewiseFieldSchedule",
+            "VectorMask",
+            "MaterialParameterField",
+        }
+    )
+
+    def _register_class_or_fn_target(
+        rel_file: str,
+        cls_name: str,
+        *,
+        cmd_prefix: str = "fm.",
+        owner_name: str = "fullmag",
+        domain_override: str | None = None,
+    ) -> ast.ClassDef | None:
+        tree = _get_tree(rel_file)
+        if tree is None:
+            return None
         target_node = next(
             (
                 n
@@ -1657,20 +2515,33 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
             None,
         )
         if target_node is None:
-            continue
-        owner_cands = (cls_name, f"fm.{cls_name}")
+            return None
+        # Skip pure Enum classes already indexed under schema.enums
+        if isinstance(target_node, ast.ClassDef):
+            base_names = {
+                (b.id if isinstance(b, ast.Name) else (b.attr if isinstance(b, ast.Attribute) else ""))
+                for b in target_node.bases
+            }
+            if "Enum" in base_names or "StrEnum" in base_names:
+                return None
+
+        cmd_id = f"{cmd_prefix}{cls_name}"
+        if cmd_id in commands:
+            return target_node if isinstance(target_node, ast.ClassDef) else None
+        owner_cands = (cls_name, cmd_id)
         if isinstance(target_node, ast.FunctionDef):
             params = _params_from_fn_ast(
                 target_node,
                 owner_candidates=owner_cands,
                 literal_aliases=literal_aliases,
+                numeric_union_aliases=numeric_union_aliases,
                 enums=enums,
                 source_map_by_owner=source_map_by_owner,
                 source_map_by_param=source_map_by_param,
                 skip_first=False,
             )
             summary = _first_summary_line(ast.get_docstring(target_node)) or (
-                f"Construct a Fullmag {cls_name} model object."
+                f"Construct or invoke {cmd_id} in the Fullmag Python DSL."
             )
             cls_node = None
         else:
@@ -1684,16 +2555,19 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
                     init_fn,
                     owner_candidates=owner_cands,
                     literal_aliases=literal_aliases,
+                    numeric_union_aliases=numeric_union_aliases,
                     enums=enums,
                     source_map_by_owner=source_map_by_owner,
                     source_map_by_param=source_map_by_param,
                     skip_first=True,
+                    extra_param_docs=_parse_docstring_param_docs(ast.get_docstring(cls_node)),
                 )
             else:
                 params = _params_from_dataclass_ast(
                     cls_node,
                     owner_candidates=owner_cands,
                     literal_aliases=literal_aliases,
+                    numeric_union_aliases=numeric_union_aliases,
                     enums=enums,
                     source_map_by_owner=source_map_by_owner,
                     source_map_by_param=source_map_by_param,
@@ -1701,17 +2575,61 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
             summary = _first_summary_line(ast.get_docstring(cls_node)) or (
                 f"Construct a Fullmag {cls_name} model object."
             )
-        cmd_id = f"fm.{cls_name}"
         _register_command(
             cmd_id=cmd_id,
             name=cls_name,
-            owner="fullmag",
+            owner=owner_name,
             surface=["study", "flat", "build_fn"],
             summary=summary,
-            aliases=[cls_name],
+            aliases=[cls_name] if cmd_prefix == "fm." else [],
             params=params,
             doc_path=doc_path_by_owner.get(cls_name),
+            domain_override=domain_override,
         )
+
+        # Register public @classmethod / @staticmethod factory constructors on key model classes
+        if cls_node is not None and cls_name in factory_class_names:
+            for item in cls_node.body:
+                if not isinstance(item, ast.FunctionDef) or item.name.startswith("_"):
+                    continue
+                if item.name in {"to_ir", "from_ir", "to_dict", "from_dict"}:
+                    continue
+                is_factory = any(
+                    isinstance(d, ast.Name) and d.id in {"classmethod", "staticmethod"}
+                    for d in item.decorator_list
+                )
+                if not is_factory:
+                    continue
+                fac_id = f"{cmd_id}.{item.name}"
+                is_cm = any(isinstance(d, ast.Name) and d.id == "classmethod" for d in item.decorator_list)
+                fac_params = _params_from_fn_ast(
+                    item,
+                    owner_candidates=(fac_id, f"{cls_name}.{item.name}", item.name),
+                    literal_aliases=literal_aliases,
+                    numeric_union_aliases=numeric_union_aliases,
+                    enums=enums,
+                    source_map_by_owner=source_map_by_owner,
+                    source_map_by_param=source_map_by_param,
+                    skip_first=is_cm,
+                )
+                _register_command(
+                    cmd_id=fac_id,
+                    name=item.name,
+                    owner=cls_name,
+                    surface=["study", "flat", "build_fn"],
+                    summary=_first_summary_line(ast.get_docstring(item))
+                    or f"Construct {cls_name} via {cls_name}.{item.name}.",
+                    aliases=[f"{cls_name}.{item.name}"],
+                    params=fac_params,
+                    doc_path=doc_path_by_owner.get(cls_name),
+                    domain_override=domain_override or _infer_domain(cls_name),
+                )
+        return cls_node
+
+    for rel_file, cls_name in _CORE_MODEL_TARGETS:
+        if cls_name not in init_bound_exports:
+            continue
+        cls_node = _register_class_or_fn_target(rel_file, cls_name)
 
         # Also extract public methods on ObjectRegion (set_material, freeze_spins, mesh, material_transition)
         if cls_node is not None and cls_name == "ObjectRegion":
@@ -1732,6 +2650,7 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
                     item,
                     owner_candidates=(reg_cmd_id, item.name),
                     literal_aliases=literal_aliases,
+                    numeric_union_aliases=numeric_union_aliases,
                     enums=enums,
                     source_map_by_owner=source_map_by_owner,
                     source_map_by_param=source_map_by_param,
@@ -1749,36 +2668,292 @@ def build_dsl_schema_v1(repo_root: Path | None = None) -> dict[str, object]:
                     doc_path=doc_path_by_owner.get(reg_cmd_id),
                 )
 
-    # 3. Extract texture.* helpers from fullmag/init/{magnetization,textures}.py
-    for rel_file in ("fullmag/init/magnetization.py", "fullmag/init/textures.py"):
-        fpath = src_root / rel_file
-        if not fpath.is_file():
+    # 2b. Auto-discover ALL remaining public symbols in fullmag.__all__ from model/*.py & top-level modules
+    _AUTO_DISCOVERY_DIRS_AND_FILES: tuple[tuple[str, str | None], ...] = (
+        ("fullmag/model/geometry.py", "geometry_materials"),
+        ("fullmag/model/structure.py", "geometry_materials"),
+        ("fullmag/model/energy.py", "runtime_solver"),
+        ("fullmag/model/study.py", "stages"),
+        ("fullmag/model/eigen.py", "stages"),
+        ("fullmag/model/dynamics.py", "stages"),
+        ("fullmag/model/discretization.py", "mesh_workflow"),
+        ("fullmag/model/problem.py", "runtime_solver"),
+        ("fullmag/model/execution_profile.py", "runtime_solver"),
+        ("fullmag/model/compute_resources.py", "runtime_solver"),
+        ("fullmag/model/output_storage.py", "outputs_monitors"),
+        ("fullmag/model/outputs.py", "outputs_monitors"),
+        ("fullmag/model/planar_monitor.py", "outputs_monitors"),
+        ("fullmag/model/constraints.py", "outputs_monitors"),
+        ("fullmag/model/absorbing_boundary.py", "couplings_boundaries"),
+        ("fullmag/model/couplings.py", "couplings_boundaries"),
+        ("fullmag/model/mtj.py", "couplings_boundaries"),
+        ("fullmag/model/circuit.py", "couplings_boundaries"),
+        ("fullmag/model/mechanics.py", "mechanics"),
+        ("fullmag/model/current_transport.py", "transport_spin"),
+        ("fullmag/model/spin_transport.py", "transport_spin"),
+        ("fullmag/model/spin_torque.py", "transport_spin"),
+        ("fullmag/model/antenna.py", "antennas_fields"),
+        ("fullmag/model/mask_field_drive.py", "antennas_fields"),
+        ("fullmag/model/mask_function.py", "antennas_fields"),
+        ("fullmag/model/space_time.py", "antennas_fields"),
+        ("fullmag/model/vector_mask.py", "antennas_fields"),
+        ("fullmag/model/field_function.py", "geometry_materials"),
+        ("fullmag/model/selection.py", "geometry_materials"),
+        ("fullmag/model/parameters.py", "runtime_solver"),
+        ("fullmag/model/authoring.py", "runtime_solver"),
+        ("fullmag/model/physics_scope.py", "runtime_solver"),
+        ("fullmag/shapes.py", "geometry_materials"),
+        ("fullmag/gpu_selection.py", "runtime_solver"),
+        ("fullmag/runtime/simulation.py", "runtime_solver"),
+        ("fullmag/runtime/loader.py", "runtime_solver"),
+        ("fullmag/init/magnetization.py", "geometry_materials"),
+        ("fullmag/init/textures.py", "geometry_materials"),
+        ("fullmag/init/state_io.py", "outputs_monitors"),
+        ("fullmag/init/preset_eval.py", "geometry_materials"),
+        ("fullmag/meshing/mesh_generator.py", "mesh_workflow"),
+        ("fullmag/meshing/mesh_controls.py", "mesh_workflow"),
+        ("fullmag/analysis/vortex_core.py", "outputs_monitors"),
+        ("fullmag/analysis/spatial_fft.py", "outputs_monitors"),
+    )
+    for rel_file, dom in _AUTO_DISCOVERY_DIRS_AND_FILES:
+        tree = _get_tree(rel_file)
+        if tree is None:
             continue
-        tree = ast.parse(fpath.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if not isinstance(node, (ast.ClassDef, ast.FunctionDef)):
+                continue
+            if node.name.startswith("_") or node.name not in init_all_exports:
+                continue
+            if node.name in enums:
+                continue
+            _register_class_or_fn_target(rel_file, node.name, domain_override=dom)
+
+    # 2c. StudyMonitorRegistry (study.monitors.add_planar / items) from model/planar_monitor.py
+    pm_tree = _get_tree("fullmag/model/planar_monitor.py")
+    if pm_tree is not None:
+        for node in pm_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "StudyMonitorRegistry":
+                for item in node.body:
+                    if not isinstance(item, ast.FunctionDef) or item.name.startswith("_"):
+                        continue
+                    mon_id = f"study.monitors.{item.name}"
+                    mon_params = _params_from_fn_ast(
+                        item,
+                        owner_candidates=(mon_id, f"StudyMonitorRegistry.{item.name}", item.name),
+                        literal_aliases=literal_aliases,
+                        numeric_union_aliases=numeric_union_aliases,
+                        enums=enums,
+                        source_map_by_owner=source_map_by_owner,
+                        source_map_by_param=source_map_by_param,
+                        skip_first=True,
+                    )
+                    _register_command(
+                        cmd_id=mon_id,
+                        name=item.name,
+                        owner="StudyMonitorRegistry",
+                        surface=["study", "build_fn"],
+                        summary=_first_summary_line(ast.get_docstring(item))
+                        or f"Configure {item.name} on study.monitors.",
+                        aliases=[f"StudyMonitorRegistry.{item.name}"],
+                        params=mon_params,
+                        doc_path=doc_path_by_owner.get("PlanarMonitor"),
+                        domain_override="outputs_monitors",
+                    )
+
+    # 2d. Fluent Geometry operations from _GeometryOps (`.translate`, `.rotate`, `.scale`, `.union`, etc.)
+    geom_tree = _get_tree("fullmag/model/geometry.py")
+    if geom_tree is not None:
+        for node in geom_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "_GeometryOps":
+                for item in node.body:
+                    if not isinstance(item, ast.FunctionDef) or item.name.startswith("_"):
+                        continue
+                    op_id = f"Geometry.{item.name}"
+                    op_params = _params_from_fn_ast(
+                        item,
+                        owner_candidates=(op_id, f"Geometry.{item.name}", item.name),
+                        literal_aliases=literal_aliases,
+                        numeric_union_aliases=numeric_union_aliases,
+                        enums=enums,
+                        source_map_by_owner=source_map_by_owner,
+                        source_map_by_param=source_map_by_param,
+                        skip_first=True,
+                    )
+                    _register_command(
+                        cmd_id=op_id,
+                        name=item.name,
+                        owner="Geometry",
+                        surface=["study", "flat", "build_fn"],
+                        summary=_first_summary_line(ast.get_docstring(item))
+                        or f"Apply fluent geometry operation .{item.name}(...) on a shape.",
+                        aliases=[],
+                        params=op_params,
+                        doc_path=doc_path_by_owner.get("Box"),
+                        domain_override="geometry_materials",
+                    )
+
+    # 2e. Public submodule namespaces (fm.fields.*, fm.shapes.*, fm.select.*, fm.couplings.*, fm.mesh.*, fm.antennas.*, fm.live.*)
+    _SUBMODULE_NAMESPACES: tuple[tuple[str, str, str, str], ...] = (
+        ("fullmag/fields.py", "fm.fields.", "fields", "geometry_materials"),
+        ("fullmag/shapes.py", "fm.shapes.", "shapes", "geometry_materials"),
+        ("fullmag/select.py", "fm.select.", "select", "geometry_materials"),
+        ("fullmag/couplings.py", "fm.couplings.", "couplings", "couplings_boundaries"),
+        ("fullmag/antennas.py", "fm.antennas.", "antennas", "antennas_fields"),
+        ("fullmag/meshing/mesh_controls.py", "fm.mesh.", "mesh", "mesh_workflow"),
+        ("fullmag/live/__init__.py", "fm.live.", "live", "runtime_solver"),
+    )
+    for rel_file, prefix, ns_owner, dom in _SUBMODULE_NAMESPACES:
+        tree = _get_tree(rel_file)
+        if tree is None:
+            continue
         for node in tree.body:
             if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
                 continue
-            cmd_id = f"fm.texture.{node.name}"
-            params = _params_from_fn_ast(
+            sub_id = f"{prefix}{node.name}"
+            if sub_id in commands:
+                continue
+            sub_params = _params_from_fn_ast(
                 node,
-                owner_candidates=(f"texture.{node.name}", cmd_id, node.name),
+                owner_candidates=(sub_id, f"{ns_owner}.{node.name}", node.name),
                 literal_aliases=literal_aliases,
+                numeric_union_aliases=numeric_union_aliases,
                 enums=enums,
                 source_map_by_owner=source_map_by_owner,
                 source_map_by_param=source_map_by_param,
                 skip_first=False,
             )
             _register_command(
-                cmd_id=cmd_id,
+                cmd_id=sub_id,
                 name=node.name,
-                owner="texture",
+                owner=ns_owner,
                 surface=["study", "flat", "build_fn"],
                 summary=_first_summary_line(ast.get_docstring(node))
-                or f"Construct a {node.name} initial magnetization texture.",
-                aliases=[f"texture.{node.name}"],
-                params=params,
-                doc_path=doc_path_by_owner.get(f"texture.{node.name}"),
+                or f"Invoke {sub_id} helper in the Fullmag Python DSL.",
+                aliases=[f"{ns_owner}.{node.name}"],
+                params=sub_params,
+                doc_path=doc_path_by_owner.get(sub_id),
+                domain_override=dom,
             )
+
+    # Also register fm.fields.function (re-exported in fields.py from model/field_function.py)
+    ff_tree = _get_tree("fullmag/model/field_function.py")
+    if ff_tree is not None:
+        for node in ff_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "function":
+                ff_params = _params_from_fn_ast(
+                    node,
+                    owner_candidates=("fm.fields.function", "fields.function", "function"),
+                    literal_aliases=literal_aliases,
+                    numeric_union_aliases=numeric_union_aliases,
+                    enums=enums,
+                    source_map_by_owner=source_map_by_owner,
+                    source_map_by_param=source_map_by_param,
+                    skip_first=False,
+                )
+                _register_command(
+                    cmd_id="fm.fields.function",
+                    name="function",
+                    owner="fields",
+                    surface=["study", "flat", "build_fn"],
+                    summary=_first_summary_line(ast.get_docstring(node))
+                    or "Create a spatially varying field from an analytical Python function.",
+                    aliases=["fields.function"],
+                    params=ff_params,
+                    domain_override="geometry_materials",
+                )
+
+    # 2f. PublishedMaterialVersion conversion helpers (`fm.materials.<family>.<version>.to_*`)
+    mat_ver_tree = _get_tree("fullmag/_material_versions.py")
+    if mat_ver_tree is not None:
+        for node in mat_ver_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "PublishedMaterialVersion":
+                for item in node.body:
+                    if not isinstance(item, ast.FunctionDef) or item.name.startswith("_"):
+                        continue
+                    is_prop = any(isinstance(d, ast.Name) and d.id == "property" for d in item.decorator_list)
+                    if is_prop:
+                        continue
+                    mv_id = f"PublishedMaterialVersion.{item.name}"
+                    mv_params = _params_from_fn_ast(
+                        item,
+                        owner_candidates=(mv_id, item.name),
+                        literal_aliases=literal_aliases,
+                        numeric_union_aliases=numeric_union_aliases,
+                        enums=enums,
+                        source_map_by_owner=source_map_by_owner,
+                        source_map_by_param=source_map_by_param,
+                        skip_first=True,
+                    )
+                    _register_command(
+                        cmd_id=mv_id,
+                        name=item.name,
+                        owner="PublishedMaterialVersion",
+                        surface=["study", "flat", "build_fn"],
+                        summary=_first_summary_line(ast.get_docstring(item))
+                        or f"Convert a Material Library entry via .{item.name}().",
+                        aliases=[],
+                        params=mv_params,
+                        domain_override="geometry_materials",
+                    )
+
+    # 3. Extract ALL 21 texture.* presets from `class texture:` in fullmag/init/textures.py
+    #    plus PresetTexture fluent transformation methods.
+    tex_tree = _get_tree("fullmag/init/textures.py")
+    if tex_tree is not None:
+        for node in tex_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "texture":
+                for item in node.body:
+                    if not isinstance(item, ast.FunctionDef) or item.name.startswith("_"):
+                        continue
+                    cmd_id = f"fm.texture.{item.name}"
+                    params = _params_from_fn_ast(
+                        item,
+                        owner_candidates=(f"texture.{item.name}", cmd_id, item.name),
+                        literal_aliases=literal_aliases,
+                        numeric_union_aliases=numeric_union_aliases,
+                        enums=enums,
+                        source_map_by_owner=source_map_by_owner,
+                        source_map_by_param=source_map_by_param,
+                        skip_first=False,
+                    )
+                    _register_command(
+                        cmd_id=cmd_id,
+                        name=item.name,
+                        owner="texture",
+                        surface=["study", "flat", "build_fn"],
+                        summary=_first_summary_line(ast.get_docstring(item))
+                        or f"Construct a {item.name} initial magnetization texture preset.",
+                        aliases=[f"texture.{item.name}"],
+                        params=params,
+                        doc_path=doc_path_by_owner.get(f"texture.{item.name}"),
+                        domain_override="geometry_materials",
+                    )
+            elif isinstance(node, ast.ClassDef) and node.name == "PresetTexture":
+                for item in node.body:
+                    if not isinstance(item, ast.FunctionDef) or item.name.startswith("_") or item.name in {"to_ir", "copy"}:
+                        continue
+                    pt_id = f"PresetTexture.{item.name}"
+                    pt_params = _params_from_fn_ast(
+                        item,
+                        owner_candidates=(pt_id, item.name),
+                        literal_aliases=literal_aliases,
+                        numeric_union_aliases=numeric_union_aliases,
+                        enums=enums,
+                        source_map_by_owner=source_map_by_owner,
+                        source_map_by_param=source_map_by_param,
+                        skip_first=True,
+                    )
+                    _register_command(
+                        cmd_id=pt_id,
+                        name=item.name,
+                        owner="PresetTexture",
+                        surface=["study", "flat", "build_fn"],
+                        summary=_first_summary_line(ast.get_docstring(item))
+                        or f"Transform or map a magnetization PresetTexture via .{item.name}(...).",
+                        aliases=[],
+                        params=pt_params,
+                        domain_override="geometry_materials",
+                    )
 
     attributes = _canonical_attributes(source_map_by_owner)
 

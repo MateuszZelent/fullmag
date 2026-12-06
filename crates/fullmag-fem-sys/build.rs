@@ -193,6 +193,87 @@ fn generate_mechanics_abi_v1_assertions(out_dir: &std::path::Path) {
                 ("out_modes_q_u_re_im", 32),
             ],
         ),
+        (
+            "fullmag_fem_region_piezo_v1",
+            208,
+            8,
+            &[
+                ("cell_marker", 0),
+                ("piezo_active", 4),
+                ("e_voigt_lab_c_m2", 8),
+                ("epsilon_s_lab_upper", 152),
+                ("free_charge_density_c_m3", 200),
+            ],
+        ),
+        (
+            "fullmag_fem_electric_bc_desc_v1",
+            200,
+            8,
+            &[
+                ("facet_marker", 0),
+                ("kind", 4),
+                ("face_mask", 8),
+                ("region_marker", 12),
+                ("electrode_index", 16),
+                ("finger_pairs", 20),
+                ("bipolar", 24),
+                ("env_kind", 28),
+                ("env_table_offset", 32),
+                ("env_table_count", 36),
+                ("env_interp_extrap", 40),
+                ("reserved0", 44),
+                ("voltage_v", 48),
+                ("voltage_phasor_re_im", 56),
+                ("total_charge_c", 72),
+                ("center_m", 80),
+                ("direction_unit", 104),
+                ("pitch_m", 128),
+                ("metallization_ratio", 136),
+                ("aperture_m", 144),
+                ("frequency_hz", 152),
+                ("phase_rad", 160),
+                ("env_params", 168),
+            ],
+        ),
+        (
+            "fullmag_fem_mechanics_piezo_ext_v1",
+            96,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("potential_order", 8),
+                ("floating_electrode_count", 12),
+                ("gauss_solver_policy", 16),
+                ("reserved0", 20),
+                ("gauss_rel_tol", 24),
+                ("gauss_abs_tol", 32),
+                ("region_piezo", 40),
+                ("region_piezo_count", 48),
+                ("electric_bcs", 56),
+                ("electric_bc_count", 64),
+                ("env_times_s", 72),
+                ("env_values", 80),
+                ("env_table_len", 88),
+            ],
+        ),
+        (
+            "fullmag_fem_mechanics_piezo_telemetry_v1",
+            64,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("piezo_active", 8),
+                ("potential_order", 12),
+                ("potential_dofs", 16),
+                ("floating_electrode_dofs", 24),
+                ("e_elec_j", 32),
+                ("h_piezo_j", 40),
+                ("gauss_residual_norm", 48),
+                ("max_abs_phi_e_v", 56),
+            ],
+        ),
     ];
 
     let mut generated = String::from(
@@ -201,7 +282,10 @@ fn generate_mechanics_abi_v1_assertions(out_dir: &std::path::Path) {
          \x20   assert!(FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION == (1_u64 << 13));\n\
          \x20   assert!(FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE == (1_u64 << 14));\n\
          \x20   assert!(FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG == (1_u64 << 15));\n\
-         \x20   assert!(FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG == (1_u64 << 16));\n",
+         \x20   assert!(FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG == (1_u64 << 16));\n\
+         \x20   assert!(FULLMAG_FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE == (1_u64 << 17));\n\
+         \x20   assert!(FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION == 1);\n\
+         \x20   assert!(FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION == 1);\n",
     );
     for (struct_name, size, align, fields) in structs {
         generated.push_str(&format!(

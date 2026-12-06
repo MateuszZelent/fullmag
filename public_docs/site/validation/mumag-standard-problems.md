@@ -147,13 +147,22 @@ $4\,096$ cells), FullMag FDM S-state relaxation agrees closely with MuMax3 3.12:
 
 ### Current SP4 status
 
-Relaxed S-state and reversal-run artifacts exist for FEM CPU and FEM GPU (coarse/baseline), and
-FDM S-state relaxation matches MuMax3 to $0.03\%$ in total energy. However, the FEM time-domain
-`qualification` record currently reports `not_evaluated` / `unvalidated` for adaptive RK reversal
-runs: artifact creation alone is not validation, and the full NIST/convergence/CPU-GPU/no-fallback
-gate (`just verify-fem-standard-problem-4`) has not yet been closed. SP4 acceptance requires, per
-lane: NIST trajectory agreement, three-mesh and two-airbox convergence, CPU/GPU parity within
-documented tolerances, and zero silent fallback.
+Clean-tree RTX 4080 SUPER (`sm_89`) **FEM GPU (`FP64`, `coarse` $3.0\;\mathrm{nm}$ / `baseline` airbox, `mumax3_sp4_v1`)** receipts were collected on **2026-12-06** (`1b6503b28abd`, `source_snapshot_id = 2522003809ec...`, `device_hypre_poisson`, `lossy_fallback_used = false`, `provenance_errors = []` across relaxations, dynamics, and bracketing zero-crossing replays; $11/11$ NIST reference manifest files verified):
+
+| SP4 GPU `coarse/baseline` phase | Measured clean-tree result | NIST reference / gate | Phase check |
+|---|---|---|---|
+| S-state relaxation (`projected_gradient_bb`) | $E_{\mathrm{total}} = 6.230721 \times 10^{-19}\;\mathrm{J}$, $87$ samples, $\tau_{\max} = 9.80 \times 10^{-6}\;\mathrm{T}$, norm defect $2.22 \times 10^{-16}$, midplane corr. **`0.999918`** (RMSE `[0.0074, 0.0105, 5.2e-5]`) | OOMMF `stdprob4-start.omf` ($\ge 0.90$, RMSE $\le 0.15$) | **PASS** |
+| S-state relaxation (`nonlinear_cg`) | $E_{\mathrm{total}} = 6.230721 \times 10^{-19}\;\mathrm{J}$, $572$ samples, $\tau_{\max} = 9.93 \times 10^{-6}\;\mathrm{T}$, norm defect $2.22 \times 10^{-16}$, midplane corr. **`0.999918`** (RMSE `[0.0074, 0.0105, 5.2e-5]`) | OOMMF `stdprob4-start.omf` ($\ge 0.90$, RMSE $\le 0.15$) | **PASS** |
+| Field 1 (`case-a`, $1.0\;\mathrm{ns}$, $25\,547$ rows + replays) | Crossing **`138.185 ps`**; envelope `norm_rms = [0.349, 0.532, 0.300]`, `norm_p99 = [0.837, 1.417, 0.626]`; zero-crossing map corr. **`0.999855`**, RMSE `[0.0122, 0.0111, 0.0044]` | Crossing `[137.969, 139.897] ps`, `norm_rms <= 1.0`, `norm_p99 <= 3.0`, map corr. $\ge 0.90$ | **PASS** ($1\;\mathrm{ns}$ NIST envelope & map; $5\;\mathrm{ns}$ equilibrium open) |
+| Field 2 (`case-b`, $1.0\;\mathrm{ns}$, $25\,487$ rows + replays) | Crossing **`136.095 ps`** (`0.125 ps` / `0.09%` ahead of NIST lower bound); `norm_rms = [1.483, 1.636, 0.932]`, `norm_p99 = [5.030, 5.442, 2.699]`; zero-crossing map corr. **`0.998315`**, RMSE `[0.0391, 0.0423, 0.0073]` | Crossing `[136.220, 138.239] ps`, `norm_rms <= 1.0`, `norm_p99 <= 3.0`, map corr. $\ge 0.90$ | **Spatial map PASS; `coarse` $h=3\;\mathrm{nm}$ timing/envelope open** |
+
+FDM S-state relaxation matches MuMax3 to $0.03\%$ in total energy. However, full FEM time-domain SP4
+qualification (`just verify-fem-standard-problem-4 --qualifying`) truthfully remains
+**`unvalidated` / `partial`**: the `coarse` ($3.0\;\mathrm{nm}$) GPU Field 2 (`case-b`) reversal
+exhibits a `0.125 ps` phase lead relative to the NIST reference interval, and closing the full
+16-run `5 ns` matrix across all three meshes (`coarse`/`medium`/`fine`), both airboxes
+(`baseline`/`expanded`), and strict CPU↔GPU parity (`coarse` GPU $1\;\mathrm{ns} \approx 13.3\;\mathrm{min}$,
+so full `fine` CPU $5\;\mathrm{ns}$ requires a multi-day batch campaign) remains open.
 
 ## µMAG Standard Problem 5 (SP5) — bounded FDM qualification
 
@@ -193,12 +202,25 @@ Using the explicit MuMax3 `DemagAccuracy = 24` full-field reference (`converged_
   bitwise-checkpoint coverage, but has no managed SP5 qualification receipt. Adaptive RK45, `FP32`,
   general grids, and the canonical `zhang_li.fullmag.v1` family remain unvalidated.
 - **FEM SP5 counterpart:** [`examples/mumax_standard_problem_5_fem.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/examples/mumax_standard_problem_5_fem.py)
-  uses the separate `zhang_li.fullmag.v1` / `zl_central_reference_v1` operator. Full $1\;\mathrm{ns}$
-  CPU trajectories and $1\;\mathrm{ps}$ GPU smokes execute as diagnostics, and exact affine-$P_1$
-  volume restriction
+  uses the separate `zhang_li.fullmag.v1` / `zl_central_reference_v1` operator. On **2026-12-06**
+  (clean-tree `1b6503b28abd`, RTX 4080 SUPER `sm_89`, `FP64`, `lossy_fallback_used = false`),
+  a full **$1.0\;\mathrm{ns}$ FEM GPU diagnostic trajectory** (`fem_native_gpu`, `projected_gradient_bb`
+  relax `tolT = 1e-6`, $h_{\max} = 8\;\mathrm{nm}$, $761\,825$ steps, $751\,825$ scalar rows)
+  completed to $t = 1.0\;\mathrm{ns}$ with $\bar{\mathbf{m}} = (0.01858, -0.13434, 0.01892)$,
+  $E_{\mathrm{ex}} = 2.7105 \times 10^{-18}\;\mathrm{J}$, and $E_{\mathrm{demag}} = 8.6630 \times 10^{-19}\;\mathrm{J}$
+  ($E_{\mathrm{total}} = 3.5768 \times 10^{-18}\;\mathrm{J}$). On the same clean build, fixed-step
+  `heun` ($\Delta t = 10^{-13}\;\mathrm{s}$) FDM GPU vs FDM CPU SP5 matched to
+  $\|\Delta\bar{\mathbf{m}}\|_2 = 3.56 \times 10^{-14}$ and $|\Delta E_{\mathrm{total}}| = 5.32 \times 10^{-32}\;\mathrm{J}$
+  ($\bar{\mathbf{m}} = (-0.23466, -0.09451, 0.02294)$, $E_{\mathrm{ex}} = 2.7333 \times 10^{-18}\;\mathrm{J}$,
+  $E_{\mathrm{demag}} = 1.1940 \times 10^{-18}\;\mathrm{J}$). Comparing the coarse $h_{\max} = 8\;\mathrm{nm}$
+  FEM GPU endpoint against FDM (`scripts/compare_sp5_scalar_runs.py`, `status = "diagnostic"`,
+  `equivalence_established = false`) shows $E_{\mathrm{ex}}$ within $0.83\%$ but a $-27.4\%$
+  demagnetization energy deficit and $\|\Delta\bar{\mathbf{m}}\|_2 = 0.2564$ because $h_{\max} = 8\;\mathrm{nm}$
+  is coarser than the Permalloy exchange length $\ell_{\mathrm{ex}} \approx 5.7\;\mathrm{nm}$ at the
+  vortex core. Exact affine-$P_1$ volume restriction
   ([`build_tet4_cartesian_restriction`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/analysis/fem_cartesian_restriction.py#L603))
-  is implemented; however, three-level FEM $h$-refinement ($h_{\max} = 6\;\mathrm{nm}$ torque stop),
-  controlled $\Delta t$ sweeps, and FEM qualification remain open.
+  is implemented, while three-level FEM $h$-refinement ($h_{\max} \le 6\;\mathrm{nm}$), controlled
+  $\Delta t$ sweeps, and FEM SP5 qualification remain open.
 
 ## COMSOL-aligned nonzero-$k$ spin-wave dispersion harness
 
@@ -223,7 +245,7 @@ antidot lattice:
     with external comparison target $\varepsilon_{\max} = 0.005$).
 - **Gate status (`proposed_not_executed` / `NOT VERIFIED`):** Authoring, `ProblemIR` lowering,
   Bloch phase convention ($\exp(-i\mathbf{k}\cdot\Delta\mathbf{r})$), mesh-contract, and parameter
-  consistency tests pass in
+  consistency tests pass (**14/14 PASS**, updated 2026-12-06 for `runtime_selection.parallel_execution`) in
   [`test_contract.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/tests/standard_problems/mumag/comsol_nonzero_k_dispersion/test_contract.py),
   while full managed runtime execution and external COMSOL 8-band frequency validation remain open.
 

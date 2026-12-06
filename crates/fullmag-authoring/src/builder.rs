@@ -594,7 +594,21 @@ pub struct ScriptBuilderMaterialState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c14_pa: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c22_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c23_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c55_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c66_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voigt_21_pa: Option<[f64; 21]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crystal_rotation_so3: Option<[[f64; 3]; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanical_damping_eta_m_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_damping: Option<crate::MaterialMechanicalDamping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnetoelastic_kind: Option<crate::MaterialMagnetoelasticKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -642,7 +656,14 @@ impl ScriptBuilderMaterialState {
             || self.c13_pa.is_some()
             || self.c33_pa.is_some()
             || self.c14_pa.is_some()
+            || self.c22_pa.is_some()
+            || self.c23_pa.is_some()
+            || self.c55_pa.is_some()
+            || self.c66_pa.is_some()
+            || self.voigt_21_pa.is_some()
+            || self.crystal_rotation_so3.is_some()
             || self.mechanical_damping_eta_m_per_s.is_some()
+            || self.mechanical_damping.is_some()
     }
 
     pub fn has_magnetoelastic_fields(&self) -> bool {
@@ -675,7 +696,14 @@ impl ScriptBuilderMaterialState {
             c13_pa: self.c13_pa,
             c33_pa: self.c33_pa,
             c14_pa: self.c14_pa,
+            c22_pa: self.c22_pa,
+            c23_pa: self.c23_pa,
+            c55_pa: self.c55_pa,
+            c66_pa: self.c66_pa,
+            voigt_21_pa: self.voigt_21_pa,
+            crystal_rotation_so3: self.crystal_rotation_so3,
             mechanical_damping_eta_m_per_s: self.mechanical_damping_eta_m_per_s,
+            mechanical_damping: self.mechanical_damping.clone(),
             magnetoelastic_kind: self.magnetoelastic_kind,
             b1_j_m3: self.b1_j_m3,
             b2_j_m3: self.b2_j_m3,
@@ -711,7 +739,14 @@ impl ScriptBuilderMaterialState {
             c13_pa: props.c13_pa,
             c33_pa: props.c33_pa,
             c14_pa: props.c14_pa,
+            c22_pa: props.c22_pa,
+            c23_pa: props.c23_pa,
+            c55_pa: props.c55_pa,
+            c66_pa: props.c66_pa,
+            voigt_21_pa: props.voigt_21_pa,
+            crystal_rotation_so3: props.crystal_rotation_so3,
             mechanical_damping_eta_m_per_s: props.mechanical_damping_eta_m_per_s,
+            mechanical_damping: props.mechanical_damping.clone(),
             magnetoelastic_kind: props.magnetoelastic_kind,
             b1_j_m3: props.b1_j_m3,
             b2_j_m3: props.b2_j_m3,
@@ -751,7 +786,14 @@ impl ScriptBuilderMaterialState {
         self.c13_pa = other.c13_pa;
         self.c33_pa = other.c33_pa;
         self.c14_pa = other.c14_pa;
+        self.c22_pa = other.c22_pa;
+        self.c23_pa = other.c23_pa;
+        self.c55_pa = other.c55_pa;
+        self.c66_pa = other.c66_pa;
+        self.voigt_21_pa = other.voigt_21_pa;
+        self.crystal_rotation_so3 = other.crystal_rotation_so3;
         self.mechanical_damping_eta_m_per_s = other.mechanical_damping_eta_m_per_s;
+        self.mechanical_damping = other.mechanical_damping.clone();
     }
 
     pub fn copy_magnetoelastic_fields_from(&mut self, other: &Self) {
@@ -777,6 +819,11 @@ impl ScriptBuilderMaterialState {
         self.c13_pa = None;
         self.c33_pa = None;
         self.c14_pa = None;
+        self.c22_pa = None;
+        self.c23_pa = None;
+        self.c55_pa = None;
+        self.c66_pa = None;
+        self.voigt_21_pa = None;
         match &module.stiffness {
             fullmag_ir::StiffnessTensorIR::Isotropic { lambda_pa, mu_pa } => {
                 self.elastic_symmetry = Some(crate::MaterialElasticSymmetry::Isotropic);
@@ -827,15 +874,91 @@ impl ScriptBuilderMaterialState {
                 self.c33_pa = Some(*c33_pa);
                 self.c44_pa = Some(*c44_pa);
             }
-            _ => {
-                self.elastic_symmetry = None;
+            fullmag_ir::StiffnessTensorIR::Tetragonal4mmm {
+                c11_pa,
+                c12_pa,
+                c13_pa,
+                c33_pa,
+                c44_pa,
+                c66_pa,
+            } => {
+                self.elastic_symmetry = Some(crate::MaterialElasticSymmetry::Tetragonal4mmm);
+                self.c11_pa = Some(*c11_pa);
+                self.c12_pa = Some(*c12_pa);
+                self.c13_pa = Some(*c13_pa);
+                self.c33_pa = Some(*c33_pa);
+                self.c44_pa = Some(*c44_pa);
+                self.c66_pa = Some(*c66_pa);
+            }
+            fullmag_ir::StiffnessTensorIR::Orthorhombic {
+                c11_pa,
+                c12_pa,
+                c13_pa,
+                c22_pa,
+                c23_pa,
+                c33_pa,
+                c44_pa,
+                c55_pa,
+                c66_pa,
+            } => {
+                self.elastic_symmetry = Some(crate::MaterialElasticSymmetry::Orthorhombic);
+                self.c11_pa = Some(*c11_pa);
+                self.c12_pa = Some(*c12_pa);
+                self.c13_pa = Some(*c13_pa);
+                self.c22_pa = Some(*c22_pa);
+                self.c23_pa = Some(*c23_pa);
+                self.c33_pa = Some(*c33_pa);
+                self.c44_pa = Some(*c44_pa);
+                self.c55_pa = Some(*c55_pa);
+                self.c66_pa = Some(*c66_pa);
+            }
+            fullmag_ir::StiffnessTensorIR::AnisotropicVoigt21 { upper_triangle_pa } => {
+                self.elastic_symmetry = Some(crate::MaterialElasticSymmetry::Anisotropic);
+                self.voigt_21_pa = Some(*upper_triangle_pa);
             }
         }
-        self.mechanical_damping_eta_m_per_s = match &module.damping {
-            fullmag_ir::MechanicalDampingIR::MassProportional { eta_m_per_s }
-            | fullmag_ir::MechanicalDampingIR::Combined { eta_m_per_s, .. } => Some(*eta_m_per_s),
-            _ => None,
-        };
+        self.crystal_rotation_so3 = module.crystal_rotation_so3;
+        match &module.damping {
+            fullmag_ir::MechanicalDampingIR::None => {
+                self.mechanical_damping_eta_m_per_s = None;
+                self.mechanical_damping = None;
+            }
+            fullmag_ir::MechanicalDampingIR::MassProportional { eta_m_per_s } => {
+                self.mechanical_damping_eta_m_per_s =
+                    if *eta_m_per_s > 0.0 { Some(*eta_m_per_s) } else { None };
+                self.mechanical_damping = None;
+            }
+            fullmag_ir::MechanicalDampingIR::KelvinVoigt {
+                viscosity_voigt_pa_s,
+            } => {
+                self.mechanical_damping_eta_m_per_s = None;
+                self.mechanical_damping = Some(crate::MaterialMechanicalDamping::KelvinVoigt {
+                    viscosity_voigt_pa_s: Some(*viscosity_voigt_pa_s),
+                    fq_longitudinal_hz: None,
+                    fq_transverse_hz: None,
+                });
+            }
+            fullmag_ir::MechanicalDampingIR::Rayleigh {
+                alpha_r_per_s,
+                beta_r_s,
+            } => {
+                self.mechanical_damping_eta_m_per_s = None;
+                self.mechanical_damping = Some(crate::MaterialMechanicalDamping::Rayleigh {
+                    alpha_r_per_s: *alpha_r_per_s,
+                    beta_r_s: *beta_r_s,
+                });
+            }
+            fullmag_ir::MechanicalDampingIR::Combined {
+                eta_m_per_s,
+                viscosity_voigt_pa_s,
+            } => {
+                self.mechanical_damping_eta_m_per_s = None;
+                self.mechanical_damping = Some(crate::MaterialMechanicalDamping::Combined {
+                    eta_m_per_s: *eta_m_per_s,
+                    viscosity_voigt_pa_s: *viscosity_voigt_pa_s,
+                });
+            }
+        }
     }
 
     pub fn apply_magnetoelastic_module_ir(
@@ -1378,6 +1501,10 @@ pub struct ScriptBuilderState {
     pub elasticity_modules: Vec<fullmag_ir::ObjectElasticityModuleIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub magnetoelastic_modules: Vec<fullmag_ir::ObjectMagnetoelasticModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piezoelectric_modules: Vec<fullmag_ir::ObjectPiezoelectricModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electric_bcs: Vec<fullmag_ir::ElectricBoundaryConditionIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excitation_analysis: Option<ScriptBuilderExcitationAnalysisState>,
 }

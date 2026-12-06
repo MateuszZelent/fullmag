@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  buildActiveStudySourceId,
+  buildDerivedDatasetOwnerKey,
   createAnalysisContextStore,
   createDerivedDatasetRegistry,
   type FolderBatchSweepMapPayload,
 } from "@/kernel/analysis";
+import { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { MU0 } from "@/shared/domain/analysis/magnonicsPhysics";
 import {
   evalKittelCurveGHz,
@@ -702,5 +705,130 @@ describe("analysis-resonance plugin (FMR, Virtual Antenna, Kittel & Gilbert Deci
     // Row r=0, freqIdx=0 is at bottom-left: c = height - 1 = 2, r = 0
     const bottomLeftAlpha = px.rgba[(2 * 2 + 0) * 4 + 3];
     expect(bottomLeftAlpha).toBe(0);
+  });
+
+  it("does not auto-select or load a prior session epoch's temporal_fft derived dataset after session reopen", () => {
+    const scopeA1 = "session=sess-a&epoch=ep-a1&request_scope_epoch=inst-1%3A1";
+    const scopeA2 = "session=sess-a&epoch=ep-a2&request_scope_epoch=inst-1%3A2";
+    const api = new ControlRoomApi({
+      baseUrl: "https://resonance-scope.example/api",
+      sessionId: "sess-a",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    api.setSessionScopeKey(scopeA1);
+
+    const sourceIdA1 = buildActiveStudySourceId({
+      apiBaseUrl: api.getBaseUrl(),
+      sessionId: "sess-a",
+      runId: "run-1",
+      sessionScopeKey: scopeA1,
+    });
+    const sourceIdA2 = buildActiveStudySourceId({
+      apiBaseUrl: api.getBaseUrl(),
+      sessionId: "sess-a",
+      runId: "run-1",
+      sessionScopeKey: scopeA2,
+    });
+
+    const registry = createDerivedDatasetRegistry();
+    const dsA1 = registry.register({
+      cacheKey: "res-a1-fft",
+      label: "A@1 12 GHz FFT",
+      ownerKey: buildDerivedDatasetOwnerKey({ api, sessionScopeKey: scopeA1 }),
+      parentSourceId: sourceIdA1,
+      parentSourceKind: "active-study",
+      datasetKind: "fmr_spectrum",
+      recipe: {
+        kind: "single-trajectory",
+        spec: {
+          path: "/a1/m.zarr",
+          baseline: "initial",
+          roi_crop_absorber: false,
+          window: "hann",
+          zero_pad_factor: 1,
+          component: "mz",
+          operation: "temporal_fft",
+          persist_to_results: false,
+        },
+      },
+      payload: {
+        freqsHz: [10e9, 12e9, 14e9],
+        chiReal: [-0.2, 0.0, 0.2],
+        chiImag: [0.05, 1.0, 0.05],
+      },
+    });
+
+    const bundleA1 = resolveResonanceBundle({
+      activeSource: {
+        kind: "active-study",
+        id: sourceIdA1,
+        sessionId: "sess-a",
+        runId: "run-1",
+        status: "completed",
+        label: "Study A@1",
+      },
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: false,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+      api,
+    });
+    expect(bundleA1.isAnalyticSpectrum).toBe(false);
+    expect(bundleA1.spectrumBadge).toBe("SIMULATED");
+    expect(bundleA1.activeDerivedDataset?.id).toBe(dsA1.id);
+
+    // Transition SAME sessionId & runId to A@2 -> MUST NOT auto-select or load A@1's 12 GHz FFT!
+    api.setSessionScopeKey(scopeA2);
+
+    const bundleA2NoSource = resolveResonanceBundle({
+      activeSource: null,
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: false,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+      api,
+    });
+    expect(bundleA2NoSource.isAnalyticSpectrum).toBe(true);
+    expect(bundleA2NoSource.spectrumBadge).toBe("ANALYTIC MODEL");
+    expect(bundleA2NoSource.activeDerivedDataset).toBeNull();
+
+    const bundleA2ExplicitStaleId = resolveResonanceBundle({
+      activeSource: {
+        kind: "active-study",
+        id: sourceIdA2,
+        sessionId: "sess-a",
+        runId: "run-1",
+        status: "completed",
+        label: "Study A@2",
+      },
+      activeDerivedDatasetId: dsA1.id,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: false,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+      api,
+    });
+    expect(bundleA2ExplicitStaleId.isAnalyticSpectrum).toBe(true);
+    expect(bundleA2ExplicitStaleId.spectrumBadge).toBe("ANALYTIC MODEL");
+    expect(bundleA2ExplicitStaleId.activeDerivedDataset).toBeNull();
   });
 });

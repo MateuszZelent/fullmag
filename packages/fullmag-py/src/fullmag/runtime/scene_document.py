@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from fullmag.runtime.execution_intent import validate_execution_intent_fields
@@ -1295,6 +1296,12 @@ def _canonical_scene_stage(raw_stage: object) -> object:
     stage.pop("relax_algorithm", None)
     if had_algorithm:
         stage["algorithm"] = algorithm
+    if isinstance(stage.get("adaptive_timestep"), dict):
+        stage["adaptive_timestep"] = {
+            key: value
+            for key, value in stage["adaptive_timestep"].items()
+            if value is not None
+        }
     return stage
 
 
@@ -1350,6 +1357,16 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
     object_ids = material_metadata["object_ids"] if material_metadata is not None else {}
     magnetization_assets: list[dict[str, Any]] = []
     hidden_object_ids = set(builder.get("hidden_scene_object_ids") or [])
+    raw_object_notes = builder.get("scene_object_notes")
+    object_notes: dict[str, str] = (
+        {
+            str(obj_id): str(note)
+            for obj_id, note in raw_object_notes.items()
+            if isinstance(note, str) and note != ""
+        }
+        if isinstance(raw_object_notes, Mapping)
+        else {}
+    )
 
     for geometry in geometries:
         name = str(geometry.get("name", "object"))
@@ -1412,7 +1429,9 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
                 "absorbing_boundary": geometry.get("absorbing_boundary"),
                 "allocated_region_ids": allocated_region_ids,
                 "material_parameter_fields": geometry.get("material_parameter_fields") or [],
+                "voronoi_fields": geometry.get("voronoi_fields") or [],
                 "visualization_hint": geometry.get("visualization_hint") or {},
+                **({"notes": object_notes[object_id]} if object_id in object_notes else {}),
                 "visible": object_id not in hidden_object_ids,
                 "locked": False,
                 "tags": [f"role:{role}"] if is_auxiliary else [],
@@ -1605,8 +1624,11 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
     for collection in (
         "elasticity_modules",
         "magnetoelastic_modules",
+        "piezoelectric_modules",
+        "electric_bcs",
         "acoustic_drives",
         "mechanical_bcs",
+        "mechanical_interfaces",
     ):
         if collection in builder:
             value = builder[collection]
@@ -1649,7 +1671,85 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
     return document
 
 
-def build_builder_from_scene_document(scene: dict[str, Any]) -> dict[str, Any]:
+def _fdm_default_cell_from_grid_shape(
+    grid_shape: object,
+    geometry_entries: Sequence[Mapping[str, Any]],
+    *,
+    source_root: str | Path | None = None,
+) -> tuple[float, float, float]:
+    if (
+        isinstance(grid_shape, (str, bytes))
+        or not isinstance(grid_shape, Sequence)
+        or len(grid_shape) != 3
+    ):
+        raise ValueError("SceneDocument.study.fdm.grid_shape must contain three positive integers.")
+    counts: list[int] = []
+    for value in grid_shape:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("SceneDocument.study.fdm.grid_shape must contain three positive integers.")
+        count = int(value)
+        if count <= 0 or float(value) != count:
+            raise ValueError("SceneDocument.study.fdm.grid_shape must contain three positive integers.")
+        counts.append(count)
+
+    from fullmag.model.domain_frame import geometry_bounds
+    from fullmag.runtime.script_builder.direct_problem import _build_shape
+
+    root = Path(source_root).resolve() if source_root is not None else Path.cwd().resolve()
+
+    def bounds_vector(value: object) -> tuple[float, float, float] | None:
+        if (
+            isinstance(value, (str, bytes))
+            or not isinstance(value, Sequence)
+            or len(value) != 3
+            or any(isinstance(component, bool) or not isinstance(component, (int, float))
+                   for component in value)
+        ):
+            return None
+        result = tuple(float(component) for component in value)
+        return result if all(math.isfinite(component) for component in result) else None
+
+    magnetic_bounds: list[
+        tuple[tuple[float, float, float], tuple[float, float, float]]
+    ] = []
+    for entry in geometry_entries:
+        if entry.get("role", "magnet") != "magnet":
+            continue
+        object_name = entry.get("name") or entry.get("object_id") or "magnetic object"
+        bounds_min = bounds_vector(entry.get("bounds_min"))
+        bounds_max = bounds_vector(entry.get("bounds_max"))
+        if bounds_min is not None and bounds_max is not None and all(
+            bounds_min[axis] <= bounds_max[axis] for axis in range(3)
+        ):
+            # SceneDocument object bounds are the server's post-boolean realization.
+            magnetic_bounds.append((bounds_min, bounds_max))
+            continue
+        try:
+            shape = _build_shape(entry, source_root=root)
+            shape_bounds = geometry_bounds(shape, source_root=root)
+        except Exception as exc:
+            raise ValueError(
+                f"FDM cell-count sizing needs measurable bounds for '{object_name}'."
+            ) from exc
+        if shape_bounds[0] is None or shape_bounds[1] is None:
+            raise ValueError(
+                f"FDM cell-count sizing needs measurable bounds for '{object_name}'."
+            )
+        magnetic_bounds.append((shape_bounds[0], shape_bounds[1]))
+
+    if not magnetic_bounds:
+        raise ValueError("FDM cell-count sizing needs at least one bounded magnetic object.")
+    bounds_min = tuple(min(bounds[0][axis] for bounds in magnetic_bounds) for axis in range(3))
+    bounds_max = tuple(max(bounds[1][axis] for bounds in magnetic_bounds) for axis in range(3))
+    extent = tuple(bounds_max[axis] - bounds_min[axis] for axis in range(3))
+    if any(not math.isfinite(value) or value <= 0.0 for value in extent):
+        raise ValueError("FDM cell-count sizing needs positive magnetic bounds along x, y, and z.")
+    return tuple(extent[axis] / counts[axis] for axis in range(3))  # type: ignore[return-value]
+
+
+def build_builder_from_scene_document(
+    scene: dict[str, Any], *, source_root: str | Path | None = None
+) -> dict[str, Any]:
     raw_study = scene.get("study")
     materials = {
         str(material.get("id", "")): dict(material.get("properties") or {})
@@ -1798,6 +1898,7 @@ def build_builder_from_scene_document(scene: dict[str, Any]) -> dict[str, Any]:
             "object_regions": obj.get("regions") or [],
             "allocated_region_ids": obj.get("allocated_region_ids") or [],
             "material_parameter_fields": obj.get("material_parameter_fields") or [],
+            "voronoi_fields": obj.get("voronoi_fields") or [],
             "visualization_hint": obj.get("visualization_hint") or {},
         }
         if not is_auxiliary:
@@ -1970,6 +2071,20 @@ def build_builder_from_scene_document(scene: dict[str, Any]) -> dict[str, Any]:
         "hidden_scene_object_ids": sorted(
             obj["id"] for obj in scene.get("objects") or [] if obj.get("visible") is False
         ),
+        "scene_object_notes": {
+            str(obj["id"]): str(obj["notes"])
+            for obj in sorted(
+                (
+                    entry
+                    for entry in (scene.get("objects") or [])
+                    if isinstance(entry, Mapping)
+                    and entry.get("id")
+                    and isinstance(entry.get("notes"), str)
+                    and entry.get("notes") != ""
+                ),
+                key=lambda entry: str(entry["id"]),
+            )
+        },
         "material_assets": material_assets_from_scene(scene) if materials else None,
         "couplings": scene.get("couplings") or [],
         "current_modules": [*antenna_modules, *transports],
@@ -1998,7 +2113,19 @@ def build_builder_from_scene_document(scene: dict[str, Any]) -> dict[str, Any]:
     if "pbc" in study:
         builder["pbc"] = _scene_pbc_to_ir(study["pbc"])
     if "fdm" in study:
-        builder["fdm"] = copy.deepcopy(study.get("fdm"))
+        raw_fdm = study.get("fdm")
+        if isinstance(raw_fdm, Mapping):
+            fdm = copy.deepcopy(dict(raw_fdm))
+            requested_grid_shape = fdm.pop("grid_shape", None)
+            if requested_grid_shape is not None:
+                fdm["default_cell"] = list(
+                    _fdm_default_cell_from_grid_shape(
+                        requested_grid_shape, geometries, source_root=source_root
+                    )
+                )
+            builder["fdm"] = fdm
+        else:
+            builder["fdm"] = copy.deepcopy(raw_fdm)
     if "visualization_hint" in study and study["visualization_hint"] is not None:
         raw_viz_hint = study["visualization_hint"]
         if not isinstance(raw_viz_hint, Mapping):
@@ -2100,8 +2227,11 @@ def build_builder_from_scene_document(scene: dict[str, Any]) -> dict[str, Any]:
         "antenna_spectrum_requests",
         "elasticity_modules",
         "magnetoelastic_modules",
+        "piezoelectric_modules",
+        "electric_bcs",
         "acoustic_drives",
         "mechanical_bcs",
+        "mechanical_interfaces",
     ):
         if collection in scene:
             value = scene[collection]
@@ -2191,8 +2321,10 @@ def _owner_frame_translation(
     return translation[0], translation[1], translation[2]
 
 
-def builder_overrides_from_scene_document(scene: dict[str, Any]) -> dict[str, Any]:
-    builder = build_builder_from_scene_document(scene)
+def builder_overrides_from_scene_document(
+    scene: dict[str, Any], *, source_root: str | Path | None = None
+) -> dict[str, Any]:
+    builder = build_builder_from_scene_document(scene, source_root=source_root)
     solver = dict(builder.get("solver") or {})
     advanced_adaptive = solver.get("adaptive_timestep")
     advanced_adaptive_override = None
@@ -2409,6 +2541,31 @@ def builder_overrides_from_scene_document(scene: dict[str, Any]) -> dict[str, An
                     else {}
                 ),
                 **(
+                    {"kinematics": stage.get("kinematics")}
+                    if stage.get("kinematics") is not None
+                    else {}
+                ),
+                **(
+                    {"newton_max_iterations": int(stage["newton_max_iterations"])}
+                    if stage.get("newton_max_iterations") is not None
+                    else {}
+                ),
+                **(
+                    {"newton_rtol": _number_or_none(stage.get("newton_rtol"))}
+                    if stage.get("newton_rtol") is not None
+                    else {}
+                ),
+                **(
+                    {"newton_atol": _number_or_none(stage.get("newton_atol"))}
+                    if stage.get("newton_atol") is not None
+                    else {}
+                ),
+                **(
+                    {"load_steps": int(stage["load_steps"])}
+                    if stage.get("load_steps") is not None
+                    else {}
+                ),
+                **(
                     {"eigen_include_mechanics": bool(stage.get("eigen_include_mechanics"))}
                     if "eigen_include_mechanics" in stage
                     else {}
@@ -2447,6 +2604,7 @@ def builder_overrides_from_scene_document(scene: dict[str, Any]) -> dict[str, An
         "initial_state": builder.get("initial_state"),
         "geometries": builder.get("geometries") or [],
         "hidden_scene_object_ids": builder["hidden_scene_object_ids"],
+        "scene_object_notes": dict(builder.get("scene_object_notes") or {}),
         "material_assets": builder.get("material_assets"),
         "couplings": builder.get("couplings") or [],
         "field_drives": builder.get("field_drives") or [],
@@ -2511,8 +2669,11 @@ def builder_overrides_from_scene_document(scene: dict[str, Any]) -> dict[str, An
     _copy_present_collection(builder, overrides, "antenna_spectrum_requests")
     _copy_present_collection(builder, overrides, "elasticity_modules")
     _copy_present_collection(builder, overrides, "magnetoelastic_modules")
+    _copy_present_collection(builder, overrides, "piezoelectric_modules")
+    _copy_present_collection(builder, overrides, "electric_bcs")
     _copy_present_collection(builder, overrides, "acoustic_drives")
     _copy_present_collection(builder, overrides, "mechanical_bcs")
+    _copy_present_collection(builder, overrides, "mechanical_interfaces")
     if "fdm" in builder:
         fdm = copy.deepcopy(builder.get("fdm"))
         if isinstance(fdm, dict):

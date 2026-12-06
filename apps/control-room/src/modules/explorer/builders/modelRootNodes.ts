@@ -5,8 +5,12 @@ import type { PlanarMonitorDraft } from "@/kernel/workspace/crossSectionWorkspac
 import type {
   ExplorerNode,
   ExplorerNodeStatus,
+  ModelTreeAcousticDriveSnapshot,
   ModelTreeCouplingSnapshot,
+  ModelTreeElectricBcSnapshot,
   ModelTreeFieldDriveSnapshot,
+  ModelTreeMechanicalBcSnapshot,
+  ModelTreeMechanicalInterfaceSnapshot,
   ModelTreeObjectSnapshot,
   ModelTreeSnapshot,
 } from "../explorerTypes";
@@ -255,6 +259,120 @@ export function buildFieldDrivesNode(
         drive.driveKind === "mask" ? "mask_field_drive" : "regional_field_drive",
       physicsScopeKind: "global" as const,
       status: drive.enabled === false ? ("degraded" as const) : ("ready" as const),
+      contextCommands: ["workspace.focus-selection"],
+    })),
+  };
+}
+
+export function buildMechanicalBcsNode(
+  mechanicalBcs: readonly ModelTreeMechanicalBcSnapshot[],
+): ExplorerNode | null {
+  if (mechanicalBcs.length === 0) return null;
+  return {
+    id: "model:physics:mechanical-bcs",
+    kind: "physics.mechanical-bcs",
+    label: "Mechanical BCs",
+    parentId: "model:session",
+    badge: `${mechanicalBcs.length}`,
+    icon: "shield",
+    selectable: true,
+    status: "ready",
+    contextCommands: ["workspace.focus-selection"],
+    children: mechanicalBcs.map((bc) => ({
+      id: `model:physics:mechanical-bcs:${bc.index}`,
+      kind: "physics.mechanical-bc" as const,
+      label: bc.label,
+      parentId: "model:physics:mechanical-bcs",
+      badge: bc.badge,
+      icon: "shield" as const,
+      mechanicalBcIndex: bc.index,
+      status: "ready" as const,
+      contextCommands: ["workspace.focus-selection"],
+    })),
+  };
+}
+
+export function buildAcousticDrivesNode(
+  acousticDrives: readonly ModelTreeAcousticDriveSnapshot[],
+): ExplorerNode | null {
+  if (acousticDrives.length === 0) return null;
+  return {
+    id: "model:physics:acoustic-drives",
+    kind: "physics.acoustic-drives",
+    label: "Acoustic Drives",
+    parentId: "model:session",
+    badge: `${acousticDrives.length}`,
+    icon: "wave",
+    selectable: true,
+    status: "ready",
+    contextCommands: ["workspace.focus-selection"],
+    children: acousticDrives.map((drive) => ({
+      id: `model:physics:acoustic-drives:${drive.driveId}`,
+      kind: "physics.acoustic-drive" as const,
+      label: drive.label,
+      parentId: "model:physics:acoustic-drives",
+      badge: drive.badge,
+      icon: "wave" as const,
+      acousticDriveId: drive.driveId,
+      objectId: drive.objectId || undefined,
+      status: "ready" as const,
+      contextCommands: ["workspace.focus-selection"],
+    })),
+  };
+}
+
+export function buildElectricBcsNode(
+  electricBcs: readonly ModelTreeElectricBcSnapshot[],
+): ExplorerNode | null {
+  if (electricBcs.length === 0) return null;
+  return {
+    id: "model:physics:electric-bcs",
+    kind: "physics.electric-bcs",
+    label: "Electric BCs",
+    parentId: "model:session",
+    badge: `${electricBcs.length}`,
+    icon: "sparkles",
+    selectable: true,
+    status: "ready",
+    contextCommands: ["workspace.focus-selection"],
+    children: electricBcs.map((bc) => ({
+      id: `model:physics:electric-bcs:${bc.index}`,
+      kind: "physics.electric-bc" as const,
+      label: bc.label,
+      parentId: "model:physics:electric-bcs",
+      badge: bc.badge,
+      icon: "sparkles" as const,
+      electricBcIndex: bc.index,
+      objectId: bc.objectId || undefined,
+      status: "ready" as const,
+      contextCommands: ["workspace.focus-selection"],
+    })),
+  };
+}
+
+export function buildMechanicalInterfacesNode(
+  mechanicalInterfaces: readonly ModelTreeMechanicalInterfaceSnapshot[],
+): ExplorerNode | null {
+  if (mechanicalInterfaces.length === 0) return null;
+  return {
+    id: "model:physics:mechanical-interfaces",
+    kind: "physics.mechanical-interfaces",
+    label: "Mechanical Interfaces",
+    parentId: "model:session",
+    badge: `${mechanicalInterfaces.length}`,
+    icon: "layers",
+    selectable: true,
+    status: "ready",
+    contextCommands: ["workspace.focus-selection"],
+    children: mechanicalInterfaces.map((iface) => ({
+      id: `model:physics:mechanical-interfaces:${iface.id}`,
+      kind: "physics.mechanical-interface" as const,
+      label: iface.label,
+      parentId: "model:physics:mechanical-interfaces",
+      badge: iface.badge,
+      icon: "layers" as const,
+      mechanicalInterfaceId: iface.id,
+      status: "ready" as const,
       contextCommands: ["workspace.focus-selection"],
     })),
   };

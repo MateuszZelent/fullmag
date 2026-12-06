@@ -200,6 +200,11 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 message: "bidirectional multilayer FDM CPU elastodynamics does not support direct PG-BB minimization yet; use LLG overdamped relaxation or single-grid PG-BB".to_string(),
             });
         }
+        if plan.tier2_spin_transport.is_some() {
+            return Err(RunError {
+                message: "combined multilayer elastodynamics + Tier-2 spin transport is unsupported in v1".to_string(),
+            });
+        }
         if plan.integrator == IntegratorChoice::Abm3 {
             return Err(RunError {
                 message: "IntegratorChoice::Abm3 is not supported for bidirectional multilayer FDM CPU elastodynamics; select Heun, Rk4, Rk23, or Rk45".to_string(),
@@ -207,6 +212,11 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         }
     }
     if direct_multilayer_bb {
+        if plan.tier2_spin_transport.is_some() {
+            return Err(RunError {
+                message: "mtj_relaxation_nonconservative_stt_forbidden: multilayer FDM ProjectedGradientBb relaxation forbids non-conservative Tier-2 spin-transport torque".to_string(),
+            });
+        }
         validate_multilayer_bb_scope(plan)?;
         if checkpoint.is_some() {
             return Err(RunError {
@@ -216,6 +226,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     } else {
         crate::fdm::reject_adaptive_multilayer_plan(plan)?;
     }
+    let mut tier2_driver = super::multilayer_tier2_driver::MultilayerTier2Driver::from_plan(plan)?;
     if let Some(layer) = plan
         .layers
         .iter()
@@ -359,6 +370,8 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         fem_gpu_execution_receipt: None,
         fem_gpu_minimizer_execution_receipt: None,
         fem_mech_submesh_node_indices: None,
+        fem_mechanics_v21_telemetry: None,
+        piezoelectric_telemetry: None,
         executed_physics_kinds: Vec::new(),
         executed_physics_module_ids: Vec::new(),
         execution_engine: "cpu_reference_multilayer".to_string(),
@@ -510,6 +523,20 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             .map_err(|e| RunError {
                 message: format!("initializing multilayer FDM CPU elastodynamics engine: {e}"),
             })?;
+        let mut mat_gamma0 = Vec::with_capacity(elasto_plan.materials_voigt_lab.len());
+        let mut mat_alpha = Vec::with_capacity(elasto_plan.materials_voigt_lab.len());
+        for row in &elasto_plan.materials_voigt_lab {
+            let matched = plan.layers.iter().find(|layer| {
+                layer.object_id == row.object_id || layer.magnet_name == row.geometry_name
+            });
+            mat_gamma0.push(if row.is_ferromagnet {
+                plan.gyromagnetic_ratio
+            } else {
+                0.0
+            });
+            mat_alpha.push(matched.map_or(0.0, |layer| layer.material.damping));
+        }
+        engine.set_barnett_material_params(&mat_gamma0, &mat_alpha);
         let mut mech_state = engine.initial_state();
         let mapping =
             MultilayerMagneticMapping::from_multilayer_plan(plan, &engine.grid).map_err(|e| {
@@ -567,13 +594,20 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         Ok(Some((summary, layer_h_mel)))
     };
 
+    let has_piezo = plan
+        .elastodynamics
+        .as_ref()
+        .is_some_and(|p| p.has_piezoelectricity);
     let apply_mech_to_stats = |stats: &mut StepStats, summary: Option<MechanicalEnergySummary>| {
         if let Some(m) = summary {
             stats.e_mel = m.e_mel;
             stats.e_el = m.e_el;
             stats.e_kin_el = m.e_kin_el;
+            stats.e_elec = m.e_elec;
+            stats.h_piezo = m.h_piezo;
             stats.elastic_residual_norm = m.elastic_residual_norm;
-            stats.e_total += m.e_el + m.e_mel + m.e_kin_el;
+            stats.gauss_residual_norm = m.gauss_residual_norm;
+            stats.e_total += if has_piezo { m.h_piezo } else { m.e_el } + m.e_mel + m.e_kin_el;
         }
     };
 
@@ -694,6 +728,13 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         let views = build_mtj_layer_views(&contexts, &layer_m_refs);
         driver.initialize_consistent_state(&views, current_time(&states))?;
     }
+    if let Some(ref mut driver) = tier2_driver {
+        let layer_ms = states
+            .iter()
+            .map(|s| s.magnetization().to_vec())
+            .collect::<Vec<_>>();
+        driver.initialize_consistent_state(&layer_ms, current_time(&states))?;
+    }
 
     let initial_mech = eval_ml_mech_summary_and_h_mel(&mut mech_coupled, &states)?;
     let initial_mech_summary = initial_mech.as_ref().map(|(s, _)| *s);
@@ -703,6 +744,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         demag_runtime.as_ref(),
         initial_mech.as_ref().map(|(_, h)| h.as_slice()),
         mtj_driver.as_ref(),
+        tier2_driver.as_ref(),
     )?;
     let all_active_dofs_frozen = frozen_spins
         .as_ref()
@@ -772,6 +814,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 abm3_history.as_mut(),
                 mech_coupled.as_mut(),
                 mtj_driver.as_mut(),
+                tier2_driver.as_mut(),
             )?;
             let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
             last_accepted_dt = dt_step;
@@ -798,6 +841,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 demag_runtime.as_ref(),
                 step_mech.as_ref().map(|(_, h)| h.as_slice()),
                 mtj_driver.as_ref(),
+                tier2_driver.as_ref(),
             )?;
             let mut latest_stats = make_step_stats(
                 step_count,
@@ -1010,6 +1054,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 &states,
                 demag_runtime.as_ref(),
                 mtj_driver.as_ref(),
+                tier2_driver.as_ref(),
             )?;
             let time = current_time(&states);
             let mut stats = make_step_stats(step_count, time, 0.0, 0, &observables);
@@ -1067,6 +1112,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         demag_runtime.as_ref(),
         final_mech.as_ref().map(|(_, h)| h.as_slice()),
         mtj_driver.as_ref(),
+        tier2_driver.as_ref(),
     )?;
     let mut final_stats = make_step_stats(
         step_count,
@@ -1225,6 +1271,22 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         }
     }
 
+    if let (Some(elasto_plan), Some((_, mst, _))) =
+        (plan.elastodynamics.as_ref(), mech_coupled.as_ref())
+    {
+        if let Some(piezo_tel) = super::elastodynamics_driver::build_fdm_piezo_telemetry(
+            elasto_plan,
+            mst.last_e_elec,
+            mst.last_h_piezo,
+            mst.last_gauss_residual_norm,
+            mst.last_max_abs_phi_e_v,
+        ) {
+            let mut rec_prov = artifacts.provenance_snapshot();
+            rec_prov.piezoelectric_telemetry = Some(piezo_tel);
+            artifacts.replace_provenance_synchronously(rec_prov)?;
+        }
+    }
+
     let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
     let mut auxiliary_artifacts = Vec::new();
     if let Some(checkpoint) = final_abm3_checkpoint {
@@ -1244,6 +1306,18 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 .to_string(),
             bytes: serde_json::to_vec_pretty(&electrical).map_err(|error| RunError {
                 message: format!("serializing final MTJ electrical artifact: {error}"),
+            })?,
+        });
+    }
+    if let Some(tier2_artifact) = tier2_driver
+        .as_ref()
+        .and_then(super::multilayer_tier2_driver::MultilayerTier2Driver::final_tier2_artifact)
+    {
+        auxiliary_artifacts.push(crate::types::AuxiliaryArtifact {
+            relative_path: super::multilayer_tier2_driver::MTJ_TIER2_FINAL_ARTIFACT_PATH
+                .to_string(),
+            bytes: serde_json::to_vec_pretty(&tier2_artifact).map_err(|error| RunError {
+                message: format!("serializing final Tier-2 spin transport artifact: {error}"),
             })?,
         });
     }
@@ -1369,6 +1443,10 @@ fn evaluate_cpu_vortex_core_row(
         h_demag_apm: h_demag_slice,
         external_field_apm: context.problem.terms.external_field,
         uniaxial_anisotropy: context.problem.terms.uniaxial_anisotropy.clone(),
+        ms_field: context.problem.ms_field.as_deref(),
+        ku1_field: context.problem.ku1_field.as_deref(),
+        ku2_field: context.problem.ku2_field.as_deref(),
+        anisotropy_axis_field: context.problem.anisotropy_axis_field.as_deref(),
         cubic_anisotropy: context.problem.terms.cubic_anisotropy.clone(),
         h_dmi_apm: h_dmi_slice,
         h_rotated_dmi_apm: h_rot_dmi_slice,
@@ -1442,6 +1520,11 @@ impl PersistentCpuMultilayerMtjSession {
             .map(|c| c.problem.material.damping)
             .collect();
         let mut mtj_driver = super::multilayer_mtj_driver::MultilayerMtjDriver::from_plan(plan)?;
+        if plan.tier2_spin_transport.is_some() {
+            return Err(RunError {
+                message: "mtj_tier2_unsupported_persistent_session: PersistentCpuMultilayerMtjSession does not support Tier-2 sweeps yet".to_string(),
+            });
+        }
         let demag_runtime = if plan.enable_demag {
             Some(build_multilayer_demag_runtime(plan)?)
         } else {
@@ -1684,6 +1767,7 @@ impl PersistentCpuMultilayerMtjSession {
             None,
             None,
             self.mtj_driver.as_mut(),
+            None,
         )?;
         let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
         self.step_count += 1;
@@ -1692,6 +1776,7 @@ impl PersistentCpuMultilayerMtjSession {
             &self.states,
             self.demag_runtime.as_ref(),
             self.mtj_driver.as_ref(),
+            None,
         )?;
         let mut stats = make_step_stats(
             self.step_count,
@@ -1722,6 +1807,7 @@ impl PersistentCpuMultilayerMtjSession {
             &self.states,
             self.demag_runtime.as_ref(),
             self.mtj_driver.as_ref(),
+            None,
         )?;
         let mut stats = make_step_stats(
             self.step_count,
@@ -2400,7 +2486,21 @@ pub(crate) fn observe_accepted_state(
         let views = build_mtj_layer_views(&contexts, &layer_m_refs);
         driver.initialize_consistent_state(&views, time_seconds)?;
     }
-    observe_multilayer_with_mtj(&contexts, &states, demag_runtime.as_ref(), mtj_driver.as_ref())
+    let mut tier2_driver = super::multilayer_tier2_driver::MultilayerTier2Driver::from_plan(plan)?;
+    if let Some(ref mut driver) = tier2_driver {
+        let layer_ms = states
+            .iter()
+            .map(|s| s.magnetization().to_vec())
+            .collect::<Vec<_>>();
+        driver.initialize_consistent_state(&layer_ms, time_seconds)?;
+    }
+    observe_multilayer_with_mtj(
+        &contexts,
+        &states,
+        demag_runtime.as_ref(),
+        mtj_driver.as_ref(),
+        tier2_driver.as_ref(),
+    )
 }
 
 fn snapshot_fields(
@@ -2441,11 +2541,20 @@ fn snapshot_fields(
         let views = build_mtj_layer_views(&contexts, &layer_m_refs);
         driver.initialize_consistent_state(&views, current_time(&states))?;
     }
+    let mut tier2_driver = super::multilayer_tier2_driver::MultilayerTier2Driver::from_plan(plan)?;
+    if let Some(ref mut driver) = tier2_driver {
+        let layer_ms = states
+            .iter()
+            .map(|s| s.magnetization().to_vec())
+            .collect::<Vec<_>>();
+        driver.initialize_consistent_state(&layer_ms, current_time(&states))?;
+    }
     let observables = observe_multilayer_with_mtj(
         &contexts,
         &states,
         demag_runtime.as_ref(),
         mtj_driver.as_ref(),
+        tier2_driver.as_ref(),
     )?;
     snapshot_fields_from_observables(plan, &contexts, &states, &observables, None, mtj_driver.as_ref(), quantities, request)
 }
@@ -2957,7 +3066,9 @@ fn build_contexts_and_states(
                         strain: fullmag_engine::magnetoelastic::PrescribedStrainField::Quadratic(forms),
                     }),
                 uniaxial_anisotropy: (layer.material.uniaxial_anisotropy_ku1.is_some()
-                    || layer.material.uniaxial_anisotropy_ku2.is_some())
+                    || layer.material.uniaxial_anisotropy_ku2.is_some()
+                    || layer.material.ku1_field.is_some()
+                    || layer.material.ku2_field.is_some())
                 .then(|| UniaxialAnisotropyConfig {
                     ku1: layer.material.uniaxial_anisotropy_ku1.unwrap_or(0.0),
                     ku2: layer.material.uniaxial_anisotropy_ku2.unwrap_or(0.0),
@@ -2999,12 +3110,26 @@ fn build_contexts_and_states(
                 layer.magnet_name, error
             ),
         })?;
+        let exchange_operator = crate::fdm::exchange_operator::build_layer_exchange_operator(
+            layer,
+            plan.common_cells,
+            plan.periodicity.as_ref(),
+            plan.enable_exchange,
+        )?;
         problem = problem
             .with_spatial_fields(
                 layer.material.ms_field.clone(),
                 layer.material.a_field.clone(),
                 layer.material.alpha_field.clone(),
             )
+            .and_then(|problem| {
+                problem.with_anisotropy_fields(
+                    layer.material.ku1_field.clone(),
+                    layer.material.ku2_field.clone(),
+                    layer.material.anisotropy_axis_field.clone(),
+                )
+            })
+            .and_then(|problem| problem.with_exchange_operator(exchange_operator))
             .map_err(|error| RunError {
                 message: format!(
                     "spatial material fields for layer '{}' magnet '{}': {}",
@@ -3334,7 +3459,7 @@ fn observe_multilayer(
     states: &[ExchangeLlgState],
     demag_runtime: Option<&MultilayerDemagRuntime>,
 ) -> Result<StateObservables, RunError> {
-    observe_multilayer_with_extra_and_mtj(contexts, states, demag_runtime, None, None)
+    observe_multilayer_with_extra_and_mtj(contexts, states, demag_runtime, None, None, None)
 }
 
 fn observe_multilayer_with_mtj(
@@ -3342,8 +3467,16 @@ fn observe_multilayer_with_mtj(
     states: &[ExchangeLlgState],
     demag_runtime: Option<&MultilayerDemagRuntime>,
     mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
+    tier2_driver: Option<&super::multilayer_tier2_driver::MultilayerTier2Driver>,
 ) -> Result<StateObservables, RunError> {
-    observe_multilayer_with_extra_and_mtj(contexts, states, demag_runtime, None, mtj_driver)
+    observe_multilayer_with_extra_and_mtj(
+        contexts,
+        states,
+        demag_runtime,
+        None,
+        mtj_driver,
+        tier2_driver,
+    )
 }
 
 fn observe_multilayer_with_extra_and_mtj(
@@ -3352,6 +3485,7 @@ fn observe_multilayer_with_extra_and_mtj(
     demag_runtime: Option<&MultilayerDemagRuntime>,
     extra_h_mel: Option<&[Vec<[f64; 3]>]>,
     mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
+    tier2_driver: Option<&super::multilayer_tier2_driver::MultilayerTier2Driver>,
 ) -> Result<StateObservables, RunError> {
     let mut layer_demag = compute_demag_fields(contexts, states, demag_runtime)?;
     let layer_m_refs = states
@@ -3359,7 +3493,13 @@ fn observe_multilayer_with_extra_and_mtj(
         .map(ExchangeLlgState::magnetization)
         .collect::<Vec<_>>();
     let mtj_views = build_mtj_layer_views(contexts, &layer_m_refs);
-    let mtj_coupling = mtj_driver.and_then(|d| d.latest_observation_coupling(&mtj_views));
+    let mtj_coupling = mtj_driver
+        .and_then(|d| d.latest_observation_coupling(&mtj_views))
+        .or_else(|| {
+            tier2_driver.and_then(
+                super::multilayer_tier2_driver::MultilayerTier2Driver::latest_observation_coupling,
+            )
+        });
     let mtj_acc = accumulate_multilayer_mtj_for_contexts_with_vcma(
         contexts,
         &layer_m_refs,
@@ -3649,6 +3789,7 @@ fn step_multilayer(
         MultilayerMagneticMapping,
     )>,
     mtj_driver: Option<&mut super::multilayer_mtj_driver::MultilayerMtjDriver>,
+    tier2_driver: Option<&mut super::multilayer_tier2_driver::MultilayerTier2Driver>,
 ) -> Result<(), RunError> {
     if integrator == IntegratorChoice::Abm3 {
         if mech_coupled.is_some() {
@@ -3656,9 +3797,9 @@ fn step_multilayer(
                 message: "IntegratorChoice::Abm3 is not supported for bidirectional multilayer FDM CPU elastodynamics".to_string(),
             });
         }
-        if mtj_driver.is_some() {
+        if mtj_driver.is_some() || tier2_driver.is_some() {
             return Err(RunError {
-                message: "multilayer MTJ transport/circuit requires fixed-step heun, rk4, or rk23 (abm3 is unsupported)".to_string(),
+                message: "multilayer MTJ/Tier-2 transport requires fixed-step heun, rk4, or rk23 (abm3 is unsupported)".to_string(),
             });
         }
         let history = abm3_history.ok_or_else(|| RunError {
@@ -3679,9 +3820,9 @@ fn step_multilayer(
     // When bidirectional elastodynamics is active, synchronize mechanical stages directly inside
     // every magnetic RK stage (Heun, RK4, RK23+Hermite, DP45+Hermite)!
     if let Some((eng, mst, map)) = mech_coupled.as_deref_mut() {
-        if mtj_driver.is_some() {
+        if mtj_driver.is_some() || tier2_driver.is_some() {
             return Err(RunError {
-                message: "combined multilayer elastodynamics + MTJ transport/circuit is unsupported in v1".to_string(),
+                message: "combined multilayer elastodynamics + MTJ/Tier-2 transport is unsupported in v1".to_string(),
             });
         }
         let eval_ml_rhs = |eng_in: &mut FdmCpuElastodynamicsEngine,
@@ -3714,11 +3855,86 @@ fn step_multilayer(
                 Some(&layer_h_mel),
                 None,
             )?;
+            let pure_damping = contexts
+                .first()
+                .is_some_and(|ctx| !ctx.problem.dynamics.precession_enabled);
+            if eng_in.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+                && !pure_damping
+                && eng_in.has_any_barnett()
+            {
+                let omega_mech = eng_in.compute_cell_omega_lat(mst_in);
+                let mut omega_layers: Vec<Vec<[f64; 3]>> = map
+                    .layer_cells
+                    .iter()
+                    .map(|&[nx, ny, nz]| vec![[0.0; 3]; nx * ny * nz])
+                    .collect();
+                for (c_mech, overlaps) in map.table.cell_overlaps.iter().enumerate() {
+                    let mid = eng_in.grid.material_id_mask[c_mech];
+                    if mid == 0 {
+                        continue;
+                    }
+                    let mat = &eng_in.grid.materials[mid as usize - 1];
+                    if !mat.is_ferromagnet || !mat.include_barnett_gyromagnetic {
+                        continue;
+                    }
+                    let w_c = omega_mech[c_mech];
+                    for ov in overlaps {
+                        let weight = ov.overlap_vol / map.table.layer_native_volumes[ov.layer];
+                        let dst = &mut omega_layers[ov.layer][ov.native_idx];
+                        dst[0] += weight * w_c[0];
+                        dst[1] += weight * w_c[1];
+                        dst[2] += weight * w_c[2];
+                    }
+                }
+                for (l, ctx) in contexts.iter().enumerate() {
+                    for i in 0..constrained[l].len() {
+                        let active = ctx
+                            .problem
+                            .active_mask
+                            .as_ref()
+                            .is_none_or(|mask| mask.get(i).copied().unwrap_or(false));
+                        if !active {
+                            continue;
+                        }
+                        let alpha = ctx.problem.alpha_at(i);
+                        if alpha > 0.0 {
+                            let tau = FdmCpuElastodynamicsEngine::eval_barnett_torque(
+                                constrained[l][i],
+                                omega_layers[l][i],
+                                alpha,
+                            );
+                            rhs[l][i][0] += tau[0];
+                            rhs[l][i][1] += tau[1];
+                            rhs[l][i][2] += tau[2];
+                        }
+                    }
+                }
+            }
             if let Some(frozen) = frozen_spins {
                 zero_frozen_rhs_by_layer_offsets(frozen, &mut rhs)?;
             }
             Ok(rhs)
         };
+
+        let push_ml_dm_dt_to_mech =
+            |eng_in: &FdmCpuElastodynamicsEngine, k_layers: &[Vec<[f64; 3]>]| -> Vec<[f64; 3]> {
+                let mut dm_dt_mech = vec![[0.0; 3]; eng_in.grid.cell_count()];
+                for (c_mech, overlaps) in map.table.cell_overlaps.iter().enumerate() {
+                    let mut vol_sum = 0.0_f64;
+                    let mut acc = [0.0_f64; 3];
+                    for ov in overlaps {
+                        vol_sum += ov.overlap_vol;
+                        let v = k_layers[ov.layer][ov.native_idx];
+                        acc[0] += ov.overlap_vol * v[0];
+                        acc[1] += ov.overlap_vol * v[1];
+                        acc[2] += ov.overlap_vol * v[2];
+                    }
+                    if vol_sum > 0.0 {
+                        dm_dt_mech[c_mech] = [acc[0] / vol_sum, acc[1] / vol_sum, acc[2] / vol_sum];
+                    }
+                }
+                dm_dt_mech
+            };
 
         let mut corrected: Vec<Vec<[f64; 3]>> = match integrator {
             IntegratorChoice::Heun => {
@@ -3730,10 +3946,19 @@ fn step_multilayer(
                 let mech_pre = mst.clone();
                 let refs0: Vec<&[[f64; 3]]> = m0.iter().map(|v| v.as_slice()).collect();
                 let refs_p: Vec<&[[f64; 3]]> = m_pred.iter().map(|v| v.as_slice()).collect();
+                if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic && eng.has_any_barnett()
+                {
+                    let dm_dt_mech = push_ml_dm_dt_to_mech(eng, &k1);
+                    FdmCpuElastodynamicsEngine::set_dm_dt_mech(mst, Some(&dm_dt_mech));
+                }
                 eng.advance_stage_subcycled_multilayer(mst, map, t_now, dt, &refs0, &refs_p)
                     .map_err(|e| RunError {
                         message: format!("multilayer Heun stage mechanics failed: {e}"),
                     })?;
+                if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic && eng.has_any_barnett()
+                {
+                    FdmCpuElastodynamicsEngine::set_dm_dt_mech(mst, None);
+                }
                 let k2 = eval_ml_rhs(eng, mst, &m_pred, t_now + dt)?;
                 let mut m_next = combine_abm3_normalized(&m0, &[(&k1, 0.5), (&k2, 0.5)], dt)?;
                 if let Some(frozen) = frozen_spins {
@@ -3759,6 +3984,11 @@ fn step_multilayer(
                     .map_err(|e| RunError {
                         message: format!("multilayer Heun Hermite corrector failed: {e}"),
                     })?;
+                if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic && eng.has_any_barnett()
+                {
+                    let dm_dt_mech = push_ml_dm_dt_to_mech(eng, &k2);
+                    FdmCpuElastodynamicsEngine::set_dm_dt_mech(mst, Some(&dm_dt_mech));
+                }
                 m_next
             }
             IntegratorChoice::Rk4 => {
@@ -3772,6 +4002,15 @@ fn step_multilayer(
                 {
                     let r0: Vec<&[[f64; 3]]> = m0.iter().map(|v| v.as_slice()).collect();
                     let r2: Vec<&[[f64; 3]]> = m2.iter().map(|v| v.as_slice()).collect();
+                    if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+                        && eng.has_any_barnett()
+                    {
+                        let dm_dt_mech = push_ml_dm_dt_to_mech(eng, &k1);
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(
+                            &mut mech_work,
+                            Some(&dm_dt_mech),
+                        );
+                    }
                     eng.advance_stage_subcycled_multilayer(
                         &mut mech_work,
                         map,
@@ -3783,6 +4022,11 @@ fn step_multilayer(
                     .map_err(|e| RunError {
                         message: format!("multilayer RK4 stage 2 mechanics failed: {e}"),
                     })?;
+                    if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+                        && eng.has_any_barnett()
+                    {
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(&mut mech_work, None);
+                    }
                 }
                 let k2 = eval_ml_rhs(eng, &mut mech_work, &m2, t_now + 0.5 * dt)?;
                 let mut m3 = combine_abm3_normalized(&m0, &[(&k2, 0.5)], dt)?;
@@ -3797,6 +4041,15 @@ fn step_multilayer(
                 {
                     let r3: Vec<&[[f64; 3]]> = m3.iter().map(|v| v.as_slice()).collect();
                     let r4: Vec<&[[f64; 3]]> = m4.iter().map(|v| v.as_slice()).collect();
+                    if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+                        && eng.has_any_barnett()
+                    {
+                        let dm_dt_mech = push_ml_dm_dt_to_mech(eng, &k3);
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(
+                            &mut mech_work,
+                            Some(&dm_dt_mech),
+                        );
+                    }
                     eng.advance_stage_subcycled_multilayer(
                         &mut mech_work,
                         map,
@@ -3808,6 +4061,11 @@ fn step_multilayer(
                     .map_err(|e| RunError {
                         message: format!("multilayer RK4 stage 4 mechanics failed: {e}"),
                     })?;
+                    if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+                        && eng.has_any_barnett()
+                    {
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(&mut mech_work, None);
+                    }
                 }
                 let k4 = eval_ml_rhs(eng, &mut mech_work, &m4, t_now + dt)?;
                 let mut m_next = combine_abm3_normalized(
@@ -3843,6 +4101,11 @@ fn step_multilayer(
                     .map_err(|e| RunError {
                         message: format!("multilayer RK4 Hermite corrector failed: {e}"),
                     })?;
+                if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic && eng.has_any_barnett()
+                {
+                    let dm_dt_mech = push_ml_dm_dt_to_mech(eng, &k4);
+                    FdmCpuElastodynamicsEngine::set_dm_dt_mech(mst, Some(&dm_dt_mech));
+                }
                 m_next
             }
             IntegratorChoice::Rk23 | IntegratorChoice::Rk45 => {
@@ -3975,6 +4238,55 @@ fn step_multilayer(
         let next_views = build_mtj_layer_views(contexts, &next_refs);
         if let Err(err) = driver.commit_accepted_step(&next_views, t0 + dt, dt) {
             driver.rollback_step(mtj_snap);
+            return Err(err);
+        }
+        accepted
+    } else if let Some(driver) = tier2_driver {
+        let t2_snap = driver.begin_step_snapshot();
+        let stage_result = crate::fdm::multilayer::explicit_rk_step_staged(
+            &m0,
+            t0,
+            dt,
+            integrator,
+            |_stage_idx, t_stage, _dt_stage, m| {
+                let mut constrained = m.to_vec();
+                if let Some(frozen) = frozen_spins {
+                    restore_frozen_reference_by_layer_offsets(frozen, &mut constrained)
+                        .map_err(|error| error.message)?;
+                }
+                let coupling = driver
+                    .evaluate_stage(&constrained, t_stage)
+                    .map_err(|error| error.message)?;
+                let mut rhs = llg_rhs_multilayer_with_extra_and_mtj(
+                    contexts,
+                    &constrained,
+                    demag_runtime,
+                    None,
+                    Some(&coupling),
+                )
+                .map_err(|error| error.message)?;
+                if let Some(frozen) = frozen_spins {
+                    zero_frozen_rhs_by_layer_offsets(frozen, &mut rhs)
+                        .map_err(|error| error.message)?;
+                }
+                Ok(rhs)
+            },
+        );
+        let mut accepted = match stage_result {
+            Ok(next) => next,
+            Err(message) => {
+                driver.rollback_step(t2_snap);
+                return Err(RunError { message });
+            }
+        };
+        if let Some(frozen) = frozen_spins {
+            if let Err(err) = restore_frozen_reference_by_layer_offsets(frozen, &mut accepted) {
+                driver.rollback_step(t2_snap);
+                return Err(err);
+            }
+        }
+        if let Err(err) = driver.commit_accepted_step(&accepted, t0 + dt) {
+            driver.rollback_step(t2_snap);
             return Err(err);
         }
         accepted
@@ -4943,6 +5255,7 @@ mod tests {
             interfacial_anisotropies: Vec::new(),
             mtj_transport: None,
             mtj_circuit: None,
+            tier2_spin_transport: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),
@@ -4955,6 +5268,7 @@ mod tests {
                 warnings: Vec::new(),
             },
             elastodynamics: None,
+            voronoi_realizations: Vec::new(),
         };
         let topology_tokens = fullmag_ir::fdm_multilayer_topology_tokens(&plan.mode, &plan.layers);
         plan.grid_certificate = Some(

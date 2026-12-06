@@ -1163,6 +1163,7 @@ void sharp_ms_demag_context(fullmag::fem::Context &ctx) {
     ctx.material_fields.material.saturation_magnetisation = 800e3;
     ctx.material_fields.Ms_element_field = {0.7e6, 1.1e6, 0.0};
     ctx.material_fields.A_element_field = {0.0, 0.0, 0.0};
+    ctx.exchange.mfem.use_consistent_mass = true;
     std::string error;
     check(fullmag::fem::initialize_material_runtime(ctx, error),
           "sharp demag fixture must build the typed material runtime");
@@ -3018,6 +3019,19 @@ void mixed_operator_csr_assembly_matches_row_maps_bytewise() {
             std::numeric_limits<double>::quiet_NaN();
         check_operator_assembly_paths_match(ctx, false, "non-finite-Ms all-tet P2 operator A/B build");
         ctx.material_fields.material.saturation_magnetisation = 1.0;
+        ctx.material_fields.Ms_element_field.resize(static_cast<size_t>(mesh.GetNE()));
+        ctx.material_fields.A_element_field.assign(static_cast<size_t>(mesh.GetNE()), 0.0);
+        for (int i = 0; i < mesh.GetNE(); ++i) {
+            ctx.material_fields.Ms_element_field[static_cast<size_t>(i)] =
+                ctx.mesh.magnetic_element_mask[static_cast<size_t>(i)] ? 0.7 + 0.1 * i : 0.0;
+        }
+        check_result(fullmag::fem::initialize_material_runtime(ctx, error), error,
+                     "DG0-lumped all-tet P2 operator A/B material setup");
+        ctx.exchange.mfem.use_consistent_mass = false;
+        check_operator_assembly_paths_match(ctx, true, "DG0-lumped all-tet P2 operator A/B build");
+        ctx.material_fields.Ms_element_field.clear();
+        ctx.material_fields.A_element_field.clear();
+        ctx.material_fields.runtime.reset();
         fullmag::fem::context_destroy_poisson(ctx);
     }
     {

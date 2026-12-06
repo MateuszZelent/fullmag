@@ -28,7 +28,11 @@ export function createProjectAuthoringSessionBinding(
       api.sessions.list(),
       api.sessions.current.status(scope ? { sessionScopeKey: scope } : undefined),
     ]);
-    const current = confirmedSessionResourceIdentity(sessionResourceIdentityFromStatus(status), collection);
+    const current = confirmedSessionResourceIdentity(
+      sessionResourceIdentityFromStatus(status),
+      collection,
+      acceptedSessionId,
+    );
     if (api.resourceCacheScope !== apiScope || !current || current.sessionId !== acceptedSessionId ||
         (pinned !== null && !sessionResourceIdentitiesEqual(pinned, current))) {
       throw new Error("The project's workspace changed. Save was stopped before writing a file.");

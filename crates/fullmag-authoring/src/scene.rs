@@ -63,9 +63,15 @@ pub struct SceneDocument {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub magnetoelastic_modules: Vec<fullmag_ir::ObjectMagnetoelasticModuleIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piezoelectric_modules: Vec<fullmag_ir::ObjectPiezoelectricModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electric_bcs: Vec<fullmag_ir::ElectricBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acoustic_drives: Vec<fullmag_ir::AcousticDriveIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_bcs: Vec<fullmag_ir::MechanicalBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_interfaces: Vec<fullmag_ir::MechanicalInterfaceIR>,
     #[serde(default)]
     pub study: SceneStudyState,
     #[serde(default)]
@@ -105,8 +111,11 @@ impl Default for SceneDocument {
             antenna_spectrum_requests: Vec::new(),
             elasticity_modules: Vec::new(),
             magnetoelastic_modules: Vec::new(),
+            piezoelectric_modules: Vec::new(),
+            electric_bcs: Vec::new(),
             acoustic_drives: Vec::new(),
             mechanical_bcs: Vec::new(),
+            mechanical_interfaces: Vec::new(),
             study: SceneStudyState::default(),
             outputs: SceneOutputsState::default(),
             editor: SceneEditorState::default(),
@@ -1326,6 +1335,13 @@ pub struct SceneFemDomainMeshReference {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct SceneFdmDiscretizationState {
+    /// Requested structured cell counts, retained as authoring intent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_scene_fdm_grid_shape"
+    )]
+    pub grid_shape: Option<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_cell: Option<[f64; 3]>,
     #[serde(
@@ -1343,6 +1359,25 @@ pub struct SceneFdmDiscretizationState {
     pub boundary_phi_floor: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_delta_min: Option<f64>,
+}
+
+fn deserialize_scene_fdm_grid_shape<'de, D>(deserializer: D) -> Result<Option<[u32; 3]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(values) = Option::<[f64; 3]>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let mut shape = [0; 3];
+    for (index, value) in values.into_iter().enumerate() {
+        if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > u32::MAX as f64 {
+            return Err(serde::de::Error::custom(
+                "study.fdm.grid_shape must contain three unsigned integer counts",
+            ));
+        }
+        shape[index] = value as u32;
+    }
+    Ok(Some(shape))
 }
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -2261,6 +2296,66 @@ mod spin_authoring_tests {
             serde_json::from_value(value).expect("Python FDM scene must accept null per_magnet");
         let fdm = scene.study.fdm.expect("FDM state");
         assert!(fdm.per_object_grid.is_empty());
+    }
+
+    #[test]
+    fn scene_document_preserves_requested_fdm_grid_shape_through_typed_round_trip() {
+        let value = serde_json::json!({
+            "version": "scene.v2",
+            "study": {
+                "fdm": {
+                    "grid_shape": [300.0, 160, 6],
+                    "default_cell": [6.25e-9, 10.15625e-9, 3.0e-9],
+                    "per_magnet": null
+                }
+            }
+        });
+
+        let scene: SceneDocument =
+            serde_json::from_value(value).expect("canonical FDM cell counts deserialize");
+        let serialized = serde_json::to_value(&scene).expect("typed scene serializes");
+        assert_eq!(
+            serialized["study"]["fdm"]["grid_shape"],
+            serde_json::json!([300, 160, 6])
+        );
+        assert!(serialized["study"]["fdm"].get("per_magnet").is_none());
+
+        let restored: SceneDocument =
+            serde_json::from_value(serialized).expect("serialized scene deserializes");
+        assert_eq!(
+            restored.study.fdm.as_ref().unwrap().grid_shape,
+            Some([300, 160, 6])
+        );
+    }
+
+    #[test]
+    fn scene_document_rejects_fractional_fdm_grid_shape_counts() {
+        let error = serde_json::from_value::<SceneDocument>(serde_json::json!({
+            "version": "scene.v2",
+            "study": {"fdm": {"grid_shape": [300.5, 160, 6]}}
+        }))
+        .expect_err("cell counts cannot be fractional");
+        assert!(error.to_string().contains("study.fdm.grid_shape"));
+    }
+
+    #[test]
+    fn scene_document_accepts_missing_or_null_fdm_grid_shape() {
+        for fdm in [
+            serde_json::json!({"default_cell": [2e-9, 2e-9, 2e-9]}),
+            serde_json::json!({"grid_shape": null}),
+        ] {
+            let scene: SceneDocument = serde_json::from_value(serde_json::json!({
+                "version": "scene.v2",
+                "study": {"fdm": fdm}
+            }))
+            .expect("missing and nullable legacy grid shape remain compatible");
+            let fdm = scene.study.fdm.expect("FDM state is retained");
+            assert_eq!(fdm.grid_shape, None);
+            assert!(serde_json::to_value(fdm)
+                .unwrap()
+                .get("grid_shape")
+                .is_none());
+        }
     }
 
     #[test]

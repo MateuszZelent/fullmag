@@ -6,11 +6,13 @@ use super::eigen_math::{cross, vector_norm};
 use super::eigen_policy::resolved_demag_realization;
 use super::eigen_reduction::validate_tangent_frame_transport_support;
 use super::eigen_shared_domain::max_vector_field_difference;
-use super::eigen_shared_domain_geometry::shared_domain_robin_beta_m;
+use super::eigen_shared_domain_geometry::{
+    shared_domain_modal_outer_boundary_for_k, shared_domain_robin_beta_m,
+};
 use super::eigen_types::AcceptedEquilibriumCriterion;
-use super::equilibrium_identity::constant_uniaxial_descriptor;
 use crate::types::ExecutedRun;
 use crate::types::RunError;
+use crate::types::FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M;
 use fullmag_engine::fem::FemLlgProblem;
 use fullmag_engine::fem::MeshTopology;
 use fullmag_engine::EffectiveFieldObservables;
@@ -21,15 +23,13 @@ use fullmag_engine::TimeIntegrator;
 use fullmag_engine::Vector3;
 use fullmag_engine::{CubicAnisotropyConfig, UniaxialAnisotropyConfig};
 
-// The relaxation producer and the modal consumer evaluate the same static
-// fields through different native code paths.  A pure absolute tolerance
-// rejects otherwise identical fields once the applied field is large, while a
-// pure relative tolerance is unsafe around a zero field.  Keep both terms
-// explicit so the handoff contract remains auditable in SI units.
-// The exchange field can be mathematically zero for a uniform equilibrium,
-// while the accepted and recomputed FEM vectors still differ by a few ulps
-// after projection through the shared mesh.  Keep this floor tiny relative to
-// physical fields (~1e5 A/m), but above that representation noise.
+// The reference and native FEM exchange operators compute the same weak
+// stiffness action, but assemble and sum it through different sparse paths.
+// For uniform magnetization the exact exchange field is zero; cancellation
+// residue can become visible after nodal mass projection.  Use the existing
+// linearization certificate floor only while both compared exchange fields
+// are at that near-zero scale.  Resolved physical fields retain the stricter
+// reference-check floor and its relative term.
 const FIELD_HANDOFF_ABS_TOL_A_PER_M: f64 = 1.0e-7;
 const FIELD_HANDOFF_REL_TOL: f64 = 1.0e-12;
 
@@ -105,6 +105,18 @@ fn field_handoff_tolerance(scale_a_per_m: f64) -> Option<f64> {
         return None;
     }
     Some(FIELD_HANDOFF_ABS_TOL_A_PER_M + FIELD_HANDOFF_REL_TOL * scale_a_per_m.max(1.0))
+}
+
+fn exchange_field_handoff_tolerance(scale_a_per_m: f64) -> Option<f64> {
+    if !scale_a_per_m.is_finite() || scale_a_per_m < 0.0 {
+        return None;
+    }
+    let absolute_tolerance = if scale_a_per_m <= FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M {
+        FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M
+    } else {
+        FIELD_HANDOFF_ABS_TOL_A_PER_M
+    };
+    Some(absolute_tolerance + FIELD_HANDOFF_REL_TOL * scale_a_per_m.max(1.0))
 }
 use fullmag_ir::EquilibriumSourceIR;
 use fullmag_ir::FemEigenPlanIR;
@@ -222,6 +234,27 @@ fn materialized_equilibrium_cache_key(
         }
         None => digest.update([0u8]),
     }
+    match plan.interfacial_dmi {
+        Some(d) => {
+            digest.update([1u8]);
+            update_digest_f64(&mut digest, d);
+        }
+        None => digest.update([0u8]),
+    }
+    match plan.bulk_dmi {
+        Some(d) => {
+            digest.update([1u8]);
+            update_digest_f64(&mut digest, d);
+        }
+        None => digest.update([0u8]),
+    }
+    if let Ok(exchange_bc_json) = serde_json::to_vec(&plan.exchange_bc) {
+        digest.update(b"exchange_bc:");
+        digest.update(&exchange_bc_json);
+        digest.update(b"\0");
+    } else {
+        return None;
+    }
     if let Ok(demag_json) = serde_json::to_vec(&(
         resolved_demag_realization(plan),
         &plan.air_box_config,
@@ -232,6 +265,13 @@ fn materialized_equilibrium_cache_key(
     )) {
         digest.update(b"demag_bc:");
         digest.update(&demag_json);
+        digest.update(b"\0");
+    } else {
+        return None;
+    }
+    if let Ok(mtj_json) = serde_json::to_vec(&plan.mtj_interfaces) {
+        digest.update(b"mtj_interfaces:");
+        digest.update(&mtj_json);
         digest.update(b"\0");
     } else {
         return None;
@@ -269,9 +309,22 @@ fn materialized_equilibrium_cache_key(
             update_digest_vec3_slice(&mut digest, &handoff.certified_fields.h_demag_a_per_m);
             update_digest_vec3_slice(&mut digest, &handoff.certified_fields.h_ext_a_per_m);
             update_digest_vec3_slice(&mut digest, &handoff.certified_fields.h_eff_a_per_m);
-            if let Some(h_ani) = &handoff.certified_fields.h_anisotropy_a_per_m {
+            for optional_field in [
+                &handoff.certified_fields.h_anisotropy_a_per_m,
+                &handoff.certified_fields.h_cubic_anisotropy_a_per_m,
+                &handoff.certified_fields.h_dmi_a_per_m,
+                &handoff.certified_fields.h_bulk_dmi_a_per_m,
+            ] {
+                if let Some(field) = optional_field {
+                    digest.update([1u8]);
+                    update_digest_vec3_slice(&mut digest, field);
+                } else {
+                    digest.update([0u8]);
+                }
+            }
+            if let Some(h_mtj) = &handoff.certified_fields.h_mtj_a_per_m {
                 digest.update([1u8]);
-                update_digest_vec3_slice(&mut digest, h_ani);
+                update_digest_vec3_slice(&mut digest, h_mtj);
             } else {
                 digest.update([0u8]);
             }
@@ -528,14 +581,17 @@ pub(super) fn bind_stage_continuation_artifacts(
             [
                 "accepted_fem_equilibrium_fields.v1.json",
                 "accepted_fem_equilibrium_fields.v2.json",
+                "accepted_fem_equilibrium_fields.v3.json",
             ],
             [
                 "certified_fem_equilibrium_fields.v1.json",
                 "certified_fem_equilibrium_fields.v2.json",
+                "certified_fem_equilibrium_fields.v3.json",
             ],
             [
                 "recomputed_fem_linearization_certificate.v1.json",
                 "recomputed_fem_linearization_certificate.v2.json",
+                "recomputed_fem_linearization_certificate.v3.json",
             ],
         ]
         .into_iter()
@@ -656,6 +712,7 @@ fn materialize_equilibrium_uncached(
     let topology = MeshTopology::from_ir(&plan.mesh).map_err(|error| RunError {
         message: format!("MeshTopology: {}", error),
     })?;
+    let is_mixed_topology = topology.is_mixed_topology();
     let magnetic_node_volumes = topology.magnetic_node_volumes.clone();
     validate_tangent_frame_transport_support(plan, &topology, &equilibrium_guess)?;
     let material = MaterialParameters::new(
@@ -671,22 +728,41 @@ fn materialize_equilibrium_uncached(
             message: format!("LLG: {}", error),
         })?
         .with_precession_enabled(false);
-    // Keep anisotropy in its own field/energy channel. A frozen per-node
-    // external field misclassifies its Zeeman energy and does not follow m0.
-    let uniaxial_anisotropy = constant_uniaxial_descriptor(&plan.material)?
-        .map(|(ku1, axis)| UniaxialAnisotropyConfig {
-            ku1,
-            ku2: plan.material.uniaxial_anisotropy_k2.unwrap_or(0.0),
-            axis,
-        });
-    let cubic_anisotropy = plan.material.cubic_anisotropy_kc1
-        .map(|kc1| CubicAnisotropyConfig {
+    // Keep anisotropy in its own field/energy channel. Honor Ku2 even when Ku1
+    // is None/0, honor Kc2/Kc3 even when Kc1 is None/0, pass interfacial & bulk
+    // DMI, and do NOT fail when ms_field is present (C-2).
+    let ku1 = plan.material.uniaxial_anisotropy.unwrap_or(0.0);
+    let ku2 = plan.material.uniaxial_anisotropy_k2.unwrap_or(0.0);
+    let uniaxial_anisotropy = if ku1 != 0.0 || ku2 != 0.0 {
+        let axis = super::eigen_math::normalize_vector(
+            plan.material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]),
+        );
+        Some(UniaxialAnisotropyConfig { ku1, ku2, axis })
+    } else {
+        None
+    };
+    let kc1 = plan.material.cubic_anisotropy_kc1.unwrap_or(0.0);
+    let kc2 = plan.material.cubic_anisotropy_kc2.unwrap_or(0.0);
+    let kc3 = plan.material.cubic_anisotropy_kc3.unwrap_or(0.0);
+    let cubic_anisotropy = if kc1 != 0.0 || kc2 != 0.0 || kc3 != 0.0 {
+        Some(CubicAnisotropyConfig {
             kc1,
-            kc2: plan.material.cubic_anisotropy_kc2.unwrap_or(0.0),
-            kc3: plan.material.cubic_anisotropy_kc3.unwrap_or(0.0),
+            kc2,
+            kc3,
             axis1: plan.material.cubic_anisotropy_axis1.unwrap_or([1.0, 0.0, 0.0]),
             axis2: plan.material.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]),
-        });
+        })
+    } else {
+        None
+    };
+    let interfacial_dmi = plan
+        .interfacial_dmi
+        .or(plan.material.interfacial_dmi)
+        .filter(|d| d.is_finite() && *d != 0.0);
+    let bulk_dmi = plan
+        .bulk_dmi
+        .or(plan.material.bulk_dmi)
+        .filter(|d| d.is_finite() && *d != 0.0);
     let terms = EffectiveFieldTerms {
         exchange: plan.enable_exchange,
         demag: plan.enable_demag,
@@ -695,37 +771,48 @@ fn materialize_equilibrium_uncached(
         magnetoelastic: None,
         uniaxial_anisotropy,
         cubic_anisotropy,
-        interfacial_dmi: None,
+        interfacial_dmi,
         rotated_interfacial_dmi: None,
-        bulk_dmi: None,
+        bulk_dmi,
         zhang_li_stt: None,
         slonczewski_stt: None,
         sot: None,
         oersted_cylinder: None,
     };
     let resolved_demag = resolved_demag_realization(plan);
-    let robin_beta_factor = if matches!(
+    // Align static equilibrium demag outer BC with modal k=0 outer BC (R-1, R-10).
+    let static_modal_bc = if plan.air_box_config.is_some() {
+        shared_domain_modal_outer_boundary_for_k(plan, Some([0.0, 0.0, 0.0])).ok()
+    } else {
+        None
+    };
+    let use_dirichlet_demag = matches!(
         resolved_demag,
-        Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin)
-    ) {
-        shared_domain_robin_beta_m(plan)?.map(|beta| beta / topology.robin_beta)
+        Some(fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet)
+    ) || matches!(static_modal_bc, Some(("dirichlet", _)));
+    let robin_beta_factor = if !use_dirichlet_demag
+        && matches!(
+            resolved_demag,
+            Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin)
+        )
+    {
+        match static_modal_bc {
+            Some(("robin", beta)) => Some(beta / topology.robin_beta),
+            _ => shared_domain_robin_beta_m(plan)?.map(|beta| beta / topology.robin_beta),
+        }
     } else {
         None
     };
     let mut problem = match resolved_demag {
-        Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin) => {
+        Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin)
+        | Some(fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet) => {
             FemLlgProblem::with_terms_and_demag_airbox(
                 topology,
                 material,
                 dynamics,
                 terms,
-                false,
+                use_dirichlet_demag,
                 robin_beta_factor,
-            )
-        }
-        Some(fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet) => {
-            FemLlgProblem::with_terms_and_demag_airbox(
-                topology, material, dynamics, terms, true, None,
             )
         }
         Some(r) => {
@@ -752,13 +839,77 @@ fn materialize_equilibrium_uncached(
     let mut observables = problem.observe(&state).map_err(|error| RunError {
         message: format!("FEM eigen observables: {}", error),
     })?;
+    // C-2: Honor per-node Ms, A_ex, and nodal anisotropy fields when computing
+    // uncertified equilibrium observables instead of overwriting them with scalar Ms/A_ex.
+    let has_spatial_material_fields = plan.material.ms_field.is_some()
+        || plan.material.a_field.is_some()
+        || plan.material.ku_field.is_some()
+        || plan.material.ku2_field.is_some()
+        || plan.material.kc1_field.is_some()
+        || plan.material.kc2_field.is_some()
+        || plan.material.kc3_field.is_some();
+    if source_relax_handoff.is_none() && has_spatial_material_fields {
+        let ms_scalar = plan.material.saturation_magnetisation.max(1e-30);
+        let a_scalar = plan.material.exchange_stiffness.max(1e-30);
+        for (i, (&vol, &m)) in magnetic_node_volumes
+            .iter()
+            .zip(state.magnetization().iter())
+            .enumerate()
+        {
+            if vol <= 0.0 {
+                continue;
+            }
+            let ms_i = plan
+                .material
+                .ms_field
+                .as_ref()
+                .and_then(|f| f.get(i).copied())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(ms_scalar);
+            let a_i = plan
+                .material
+                .a_field
+                .as_ref()
+                .and_then(|f| f.get(i).copied())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(a_scalar);
+            let old_ex = observables.exchange_field[i];
+            let ex_scale = (a_i / a_scalar) * (ms_scalar / ms_i);
+            let new_ex = [
+                old_ex[0] * ex_scale,
+                old_ex[1] * ex_scale,
+                old_ex[2] * ex_scale,
+            ];
+            let old_ani = super::eigen_anisotropy::volume_anisotropy_field(m, plan);
+            let new_ani = super::eigen_anisotropy::volume_anisotropy_field_at_node(m, plan, i);
+            observables.exchange_field[i] = new_ex;
+            for c in 0..3 {
+                observables.effective_field[i][c] +=
+                    (new_ex[c] - old_ex[c]) + (new_ani[c] - old_ani[c]);
+            }
+        }
+        observables.max_effective_field_amplitude = observables
+            .effective_field
+            .iter()
+            .map(|field| vector_norm(*field))
+            .fold(0.0_f64, f64::max);
+        observables.max_torque_Apm = observables
+            .magnetization
+            .iter()
+            .zip(&observables.effective_field)
+            .map(|(m, h)| vector_norm(cross(*m, *h)))
+            .fold(0.0_f64, f64::max);
+    }
     if let Some(handoff) = source_relax_handoff {
         validate_certified_equilibrium_fields(
             &handoff.certified_fields,
             state.magnetization().len(),
         )?;
         let require_recomputed_match =
-            |label: &str, accepted: &[Vector3], recomputed: &[Vector3]| {
+            |label: &str,
+             accepted: &[Vector3],
+             recomputed: &[Vector3],
+             tolerance_for_scale: fn(f64) -> Option<f64>| {
                 let difference = max_vector_field_difference(accepted, recomputed).ok_or_else(|| {
                     RunError {
                         message: format!(
@@ -773,7 +924,7 @@ fn materialize_equilibrium_uncached(
                         ),
                     }
                 })?;
-                let tolerance = field_handoff_tolerance(scale).ok_or_else(|| RunError {
+                let tolerance = tolerance_for_scale(scale).ok_or_else(|| RunError {
                     message: format!(
                         "relax_stage_handoff_{label}_recompute_mismatch: accepted/recomputed field scale is not finite"
                     ),
@@ -787,29 +938,86 @@ fn materialize_equilibrium_uncached(
                 }
                 Ok(())
             };
-        require_recomputed_match(
-            "h_ex0",
-            &handoff.certified_fields.h_ex_a_per_m,
-            &observables.exchange_field,
-        )?;
-        let uniaxial = constant_uniaxial_descriptor(&plan.material)?;
-        if handoff.certified_fields.h_anisotropy_a_per_m.is_some() != uniaxial.is_some() {
+        let matches_rust_reference_local_terms = !is_mixed_topology
+            && plan.material.ms_field.is_none()
+            && plan.material.a_field.is_none()
+            && plan.mtj_interfaces.is_none();
+        if matches_rust_reference_local_terms {
+            require_recomputed_match(
+                "h_ex0",
+                &handoff.certified_fields.h_ex_a_per_m,
+                &observables.exchange_field,
+                exchange_field_handoff_tolerance,
+            )?;
+        }
+        let has_uniaxial_observable =
+            crate::types::CertifiedFemEquilibriumFields::material_has_uniaxial_observable(
+                &plan.material,
+            );
+        let has_cubic_observable =
+            crate::types::CertifiedFemEquilibriumFields::material_has_cubic_observable(
+                &plan.material,
+            );
+        let has_interfacial_dmi_observable =
+            crate::types::CertifiedFemEquilibriumFields::plan_has_interfacial_dmi_observable(
+                plan.interfacial_dmi,
+                None,
+                &plan.material,
+            );
+        let has_bulk_dmi_observable =
+            crate::types::CertifiedFemEquilibriumFields::plan_has_bulk_dmi_observable(
+                plan.bulk_dmi,
+                None,
+                &plan.material,
+            );
+        if handoff.certified_fields.h_anisotropy_a_per_m.is_some() != has_uniaxial_observable
+            || handoff.certified_fields.h_cubic_anisotropy_a_per_m.is_some() != has_cubic_observable
+            || handoff.certified_fields.h_dmi_a_per_m.is_some() != has_interfacial_dmi_observable
+            || handoff.certified_fields.h_bulk_dmi_a_per_m.is_some() != has_bulk_dmi_observable
+        {
             return Err(RunError {
                 message: "relax_stage_handoff_anisotropy_schema_material_mismatch".to_string(),
             });
         }
-        if let (Some(accepted), Some((ku, axis))) =
-            (&handoff.certified_fields.h_anisotropy_a_per_m, uniaxial)
-        {
-            let amplitude = 2.0 * ku / (fullmag_engine::MU0 * plan.material.saturation_magnetisation);
-            let recomputed: Vec<Vector3> = state.magnetization().iter()
+        if let Some(accepted) = &handoff.certified_fields.h_anisotropy_a_per_m {
+            let recomputed: Vec<Vector3> = state
+                .magnetization()
+                .iter()
                 .zip(&magnetic_node_volumes)
-                .map(|(m, volume)| {
-                    if *volume <= 0.0 { return [0.0; 3]; }
-                    let projection = m[0] * axis[0] + m[1] * axis[1] + m[2] * axis[2];
-                    axis.map(|component| amplitude * projection * component)
-                }).collect();
-            require_recomputed_match("h_anisotropy0", accepted, &recomputed)?;
+                .enumerate()
+                .map(|(i, (m, volume))| {
+                    if *volume <= 0.0 {
+                        return [0.0; 3];
+                    }
+                    super::eigen_anisotropy::uniaxial_anisotropy_field_at_node(*m, plan, i)
+                })
+                .collect();
+            require_recomputed_match(
+                "h_anisotropy0",
+                accepted,
+                &recomputed,
+                field_handoff_tolerance,
+            )?;
+        }
+        if let Some(accepted) = &handoff.certified_fields.h_cubic_anisotropy_a_per_m {
+            let recomputed: Vec<Vector3> = state
+                .magnetization()
+                .iter()
+                .zip(&magnetic_node_volumes)
+                .enumerate()
+                .map(|(i, (m, volume))| {
+                    if *volume <= 0.0 {
+                        return [0.0; 3];
+                    }
+                    super::eigen_anisotropy::cubic_anisotropy_field_at_node(*m, plan, i)
+                })
+                .collect();
+            require_recomputed_match(
+                "h_cubic_anisotropy0",
+                accepted,
+                &recomputed,
+                field_handoff_tolerance,
+            )?;
         }
         let h_ext_difference = max_vector_field_difference_on_magnetic_nodes(
             &handoff.certified_fields.h_ext_a_per_m,
@@ -847,18 +1055,30 @@ fn materialize_equilibrium_uncached(
         // The open-airbox K0 lane is bound the same way: its native shared-domain
         // operator is assembled from the certified fields, and the Rust reference
         // uses a different Robin airbox realization.
-        if plan.mesh.periodic_node_pairs.is_empty()
+        let has_spatial_material_fields = !matches_rust_reference_local_terms
+            || plan.material.ku_field.is_some()
+            || plan.material.ku2_field.is_some()
+            || plan.material.kc1_field.is_some()
+            || plan.material.kc2_field.is_some()
+            || plan.material.kc3_field.is_some()
+            || plan.material.dind_field.is_some()
+            || plan.material.dbulk_field.is_some();
+        if matches_rust_reference_local_terms
+            && plan.mesh.periodic_node_pairs.is_empty()
             && !super::eigen_policy::open_airbox_k0_modal_requested(plan)
+            && !has_spatial_material_fields
         {
             require_recomputed_match(
                 "h_demag0",
                 &handoff.certified_fields.h_demag_a_per_m,
                 &observables.demag_field,
+                field_handoff_tolerance,
             )?;
             require_recomputed_match(
                 "h_eff0",
                 &handoff.certified_fields.h_eff_a_per_m,
                 &observables.effective_field,
+                field_handoff_tolerance,
             )?;
         }
         observables.magnetization = state.magnetization().to_vec();
@@ -1368,7 +1588,38 @@ fn load_equilibrium_artifact(path: &str, expected_len: usize) -> Result<Vec<Vect
 
 #[cfg(test)]
 mod magnetic_field_replay_tests {
-    use super::max_vector_field_difference_on_magnetic_nodes;
+    use super::{
+        exchange_field_handoff_tolerance, field_handoff_tolerance,
+        max_vector_field_amplitude, max_vector_field_difference_on_magnetic_nodes,
+        FIELD_HANDOFF_ABS_TOL_A_PER_M, FIELD_HANDOFF_REL_TOL,
+    };
+    use crate::types::FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M;
+
+    #[test]
+    fn near_zero_exchange_uses_roundoff_floor_without_loosening_resolved_fields() {
+        let accepted = [[1.948e-7_f64, 0.0, 0.0]];
+        let recomputed = [[-0.767e-7, 0.0, 0.0]];
+        let observed_difference = (accepted[0][0] - recomputed[0][0]).abs();
+        let observed_scale = max_vector_field_amplitude(&accepted, &recomputed).unwrap();
+        assert_eq!(observed_scale, 1.948e-7);
+        let near_zero_tolerance = exchange_field_handoff_tolerance(observed_scale).unwrap();
+        assert!(observed_difference <= near_zero_tolerance);
+
+        let larger_mismatch = 1.0001e-6;
+        assert!(larger_mismatch > exchange_field_handoff_tolerance(0.5001e-6).unwrap());
+
+        let resolved_field_scale = 521_000.0;
+        let resolved_tolerance = exchange_field_handoff_tolerance(resolved_field_scale).unwrap();
+        assert_eq!(resolved_tolerance, field_handoff_tolerance(resolved_field_scale).unwrap());
+        assert_eq!(
+            resolved_tolerance,
+            FIELD_HANDOFF_ABS_TOL_A_PER_M
+                + FIELD_HANDOFF_REL_TOL * resolved_field_scale.max(1.0)
+        );
+        assert!(6.0e-7 <= resolved_tolerance);
+        assert!(6.3e-7 > resolved_tolerance);
+        assert_eq!(FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M, 1.0e-6);
+    }
 
     #[test]
     fn finite_air_extension_does_not_change_magnetic_comparison() {

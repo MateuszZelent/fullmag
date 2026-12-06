@@ -69,6 +69,79 @@ print(json.dumps(result))
     return proof
 
 
+def _stdout_text(result):
+    raw = result.stdout
+    return raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw)
+
+
+def _prune_worktree_images(compose_project):
+    """Remove per-worktree derived image tags (fullmag/<compose_project>-*) safely without -f."""
+    if not isinstance(compose_project, str) or not compose_project.startswith('fullmag-worktree-'):
+        return []
+    prefix = f'fullmag/{compose_project}-'
+    try:
+        listed = _stdout_text(docker_capture(
+            'image', 'ls', '--format', '{{.Repository}}:{{.Tag}}',
+            '--filter', f'reference={prefix}*',
+        ))
+    except (BuildControlError, OSError):
+        return []
+    removed = []
+    for raw in listed.splitlines():
+        ref = raw.strip()
+        if not ref or not ref.startswith(prefix) or ref.endswith(':<none>'):
+            continue
+        try:
+            docker_capture('image', 'rm', ref)
+            removed.append(ref)
+        except (BuildControlError, OSError):
+            # Keep any tag still referenced by an active container or external pin.
+            continue
+    return sorted(set(removed))
+
+
+def _has_no_docker_state(identity, layout):
+    """Return True only when read-only Docker probes confirm zero containers, volumes, or images for this worktree."""
+    project = identity.get('project_name')
+    worktree_id = identity.get('worktree_id') or layout.get('worktree_id')
+    if not isinstance(project, str) or not project.startswith('fullmag-worktree-'):
+        return False
+    try:
+        from bootstrap_docker_toolchain import control_volume_name
+        control_vol = control_volume_name(project)
+        if _stdout_text(docker_capture(
+            'ps', '-a', '--format', '{{.ID}}',
+            '--filter', f'label=com.docker.compose.project={project}',
+        )).strip():
+            return False
+        for label_filter in (
+            f'label=com.docker.compose.project={project}',
+            f'label=org.fullmag.compose.project={project}',
+            *(
+                (f'label=org.fullmag.source.worktree-id={worktree_id}',)
+                if isinstance(worktree_id, str) and worktree_id else ()
+            ),
+        ):
+            if _stdout_text(docker_capture('volume', 'ls', '--format', '{{.Name}}', '--filter', label_filter)).strip():
+                return False
+        all_volumes = [
+            line.strip()
+            for line in _stdout_text(docker_capture('volume', 'ls', '--format', '{{.Name}}')).splitlines()
+            if line.strip()
+        ]
+        for vol in all_volumes:
+            if vol == control_vol or project in vol or (isinstance(worktree_id, str) and worktree_id and worktree_id in vol):
+                return False
+        if _stdout_text(docker_capture(
+            'image', 'ls', '--format', '{{.Repository}}:{{.Tag}}',
+            '--filter', f'reference=fullmag/{project}-*',
+        )).strip():
+            return False
+    except (BuildControlError, OSError, ImportError):
+        return False
+    return True
+
+
 def finish(layout, task_id, owner, *, resume=None, helper_image=None):
     """Called under storage's worktree lock after exact registry owner validation."""
     from docker_backend_volume_cache import _safe_project_id
@@ -76,6 +149,14 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None):
     identity = compose_project_identity(layout)
     if identity['checkout_kind'] != 'worktree':
         raise BuildControlError('Automatic worktree completion cannot retire the main checkout')
+    if resume is None and helper_image is None and _has_no_docker_state(identity, layout):
+        return {
+            'state': 'succeeded',
+            'mode': 'no-docker-state',
+            'compose_project': identity['project_name'],
+            'control_helper_image': None,
+            'receipt': None,
+        }
     selected = Path(identity['source_root'])
     if helper_image is not None:
         # A source-only historical checkout need not contain today's Compose
@@ -95,6 +176,13 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None):
     result = retire(control, layout, task_id, owner, resume=resume,
         retire_namespaces=lambda keys, operation: _retire_groups(
             control, selected, cache_project_id, keys, operation))
-    return {'state': result['state'], 'compose_project': control.project,
-            'control_helper_image': control.image,
-            'receipt': 'docker-volume://'+control.volume+'/'+control.subpath('cache-retirement/result.json')}
+    removed_images = _prune_worktree_images(control.project) if result.get('state') == 'succeeded' else []
+    receipt = {
+        'state': result['state'],
+        'compose_project': control.project,
+        'control_helper_image': control.image,
+        'receipt': 'docker-volume://' + control.volume + '/' + control.subpath('cache-retirement/result.json'),
+    }
+    if removed_images:
+        receipt['removed_worktree_images'] = removed_images
+    return receipt

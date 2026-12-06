@@ -501,14 +501,23 @@ const MAGNETIC_SURFACE_OPTIONS: readonly GroupedSurfaceQuantityOption[] = [
 const MAGNETOELASTIC_SURFACE_OPTIONS: readonly GroupedSurfaceQuantityOption[] = [
   { value: "H_mel", label: "Magnetoelastic field H_mel", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
   { value: "sigma_rot", label: "Magnetorotational stress \u03c3_rot", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
+  { value: "sigma_edh", label: "Einstein-de Haas stress \u03c3_EdH", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
   { value: "eden_mel", label: "Magnetoelastic energy density", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
 ];
 
 const MECHANICAL_SURFACE_OPTIONS: readonly GroupedSurfaceQuantityOption[] = [
   { value: "u", label: "Displacement u", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
   { value: "sigma", label: "Cauchy stress tensor \u03c3", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "pressure", label: "Hydrostatic pressure p", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
   { value: "eps", label: "Strain tensor \u03b5", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "gl_strain", label: "Green-Lagrange strain E_GL", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "pk2_stress", label: "2nd Piola-Kirchhoff stress S_PK2", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "pk1_stress", label: "1st Piola-Kirchhoff stress P_PK1", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "phi_e", label: "Electric potential \u03c6_e", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "e_field", label: "Electric field E", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "d_field", label: "Electric displacement D", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
   { value: "u_dot", label: "Mechanical velocity u_dot", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "omega_lat_dot", label: "Lattice angular velocity \u03a9_lat", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
   { value: "eden_el", label: "Elastic energy density", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
 ];
 

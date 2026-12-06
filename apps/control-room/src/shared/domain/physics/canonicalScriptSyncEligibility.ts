@@ -27,18 +27,45 @@ function hasNonZeroAnisotropy(properties: unknown): boolean {
 }
 
 /**
- * Returns `false` only when a full `SceneResource` explicitly shows magnetic
- * objects with empty `physics_stack` arrays and no enabled global/material
- * physics terms (meaning `POST /model/syncs` is guaranteed to return
- * `400 scene_incomplete_physics`). Minimal test fixtures that omit
- * `physics_stack` return `true` so existing unit tests stay unaffected.
+ * Returns a user-readable reason when canonical rendering cannot safely run.
+ * This catches both explicitly incomplete magnetic physics and references that
+ * the SceneDocument renderer would reject before producing a script.
  */
-export function sceneAllowsCanonicalScriptSync(
+export function canonicalScriptSyncPendingReason(
   scene: SceneResource | null | undefined,
-): boolean {
-  if (!scene) return true;
+): string | null {
+  if (!scene) return null;
   const objects = Array.isArray(scene.objects) ? scene.objects : [];
-  if (objects.length === 0) return false;
+  if (objects.length === 0) {
+    return "Canonical script sync is pending until the scene contains an object.";
+  }
+
+  const sceneRec = scene as unknown as Record<string, unknown>;
+  const rawAssets = sceneRec.magnetization_assets;
+  const assetIds = Array.isArray(rawAssets)
+    ? new Set(
+        rawAssets
+          .map((asset) => asRecord(asset)?.id)
+          .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+      )
+    : null;
+
+  const magneticObjects = objects.filter((object) => {
+    const role = String(object?.role ?? "magnet").trim().toLowerCase();
+    return role === "magnet" || role === "ferromagnet" || role === "magnetic";
+  });
+
+  for (const object of magneticObjects) {
+    const objectRec = object as unknown as Record<string, unknown>;
+    const reference = objectRec.magnetization_ref;
+    if (
+      typeof reference !== "string" ||
+      reference.trim().length === 0 ||
+      (assetIds !== null && !assetIds.has(reference))
+    ) {
+      return "Canonical script sync is pending until each magnetic object has a valid magnetization texture.";
+    }
+  }
 
   const study = asRecord(scene.study);
   if (
@@ -48,7 +75,7 @@ export function sceneAllowsCanonicalScriptSync(
     (study?.rotated_interfacial_dmi !== undefined &&
       study?.rotated_interfacial_dmi !== null)
   ) {
-    return true;
+    return null;
   }
   const physicsMode = String(study?.physics_mode ?? "").trim().toLowerCase();
   if (
@@ -56,11 +83,10 @@ export function sceneAllowsCanonicalScriptSync(
     physicsMode === "antenna" ||
     physicsMode === "elastic_only"
   ) {
-    return true;
+    return null;
   }
 
   // If any global/study physics terms or couplings exist, allow sync.
-  const sceneRec = scene as unknown as Record<string, unknown>;
   for (const key of [
     "couplings",
     "field_drives",
@@ -69,35 +95,39 @@ export function sceneAllowsCanonicalScriptSync(
     "magnetoelastic_modules",
   ]) {
     const arr = sceneRec[key];
-    if (Array.isArray(arr) && arr.length > 0) return true;
+    if (Array.isArray(arr) && arr.length > 0) return null;
   }
 
   // Check material-level anisotropy properties.
   const materials = Array.isArray(scene.materials) ? scene.materials : [];
   if (materials.some((mat) => hasNonZeroAnisotropy(mat?.properties))) {
-    return true;
+    return null;
   }
 
-  let sawExplicitPhysicsStack = false;
-  for (const obj of objects) {
-    const role = String(obj?.role ?? "magnet").trim().toLowerCase();
-    if (role !== "magnet" && role !== "ferromagnet" && role !== "magnetic") {
-      return true;
-    }
-    const stack = obj?.physics_stack;
-    if (!Array.isArray(stack)) {
-      continue;
-    }
-    sawExplicitPhysicsStack = true;
+  if (magneticObjects.length === 0) return null;
+  for (const object of magneticObjects) {
+    const stack = object?.physics_stack;
+    if (!Array.isArray(stack)) continue;
     if (
       stack.some((entry) => {
         const rec = asRecord(entry);
         return rec !== null && rec.enabled !== false;
       })
     ) {
-      return true;
+      return null;
     }
   }
 
-  return !sawExplicitPhysicsStack;
+  return "Canonical script sync is pending until the scene has at least one interaction or material anisotropy.";
+}
+
+/**
+ * Returns false when a full scene shows magnetic references or physics that
+ * the canonical SceneDocument renderer cannot yet represent. The API omits
+ * an empty physics_stack in committed scenes.
+ */
+export function sceneAllowsCanonicalScriptSync(
+  scene: SceneResource | null | undefined,
+): boolean {
+  return canonicalScriptSyncPendingReason(scene) === null;
 }

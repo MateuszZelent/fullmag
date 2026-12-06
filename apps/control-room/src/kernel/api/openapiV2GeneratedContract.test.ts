@@ -9,6 +9,7 @@ import {
   openApiV2Path,
 } from "./generated/openapi-v2-paths";
 import * as apiPaths from "./apiPaths";
+import { rewriteSessionScopedApiPath } from "./apiRuntimeTarget";
 
 describe("generated OpenAPI v2 transport", () => {
   it("documents every field-vector response header with its generated schema type", () => {
@@ -285,9 +286,27 @@ describe("generated OpenAPI v2 transport", () => {
         typeof value === "string" && value.startsWith("/v2/") ? [value] : [],
       ),
     );
+    const EXPLICIT_SESSION_PREFIX = "/v2/sessions/{session_id}/";
+    const CURRENT_SESSION_PREFIX = "/v2/sessions/current/";
 
     expect(
-      openApiV2PathLiterals.filter((path) => !promotedPaths.has(path)),
+      openApiV2PathLiterals.filter((path) => {
+        if (promotedPaths.has(path)) {
+          return false;
+        }
+        // Explicit multi-session sub-routes are addressed via canonical
+        // `/v2/sessions/current/...` constants rewritten at runtime by
+        // `rewriteSessionScopedApiPath` (ADR 0069).
+        if (path.startsWith(EXPLICIT_SESSION_PREFIX)) {
+          const canonical = `${CURRENT_SESSION_PREFIX}${path.slice(EXPLICIT_SESSION_PREFIX.length)}`;
+          return (
+            !promotedPaths.has(canonical) ||
+            rewriteSessionScopedApiPath(canonical, "session-a") !==
+              `/v2/sessions/session-a/${path.slice(EXPLICIT_SESSION_PREFIX.length)}`
+          );
+        }
+        return true;
+      }),
     ).toEqual([]);
   });
 

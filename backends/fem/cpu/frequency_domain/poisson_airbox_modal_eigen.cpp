@@ -1,6 +1,11 @@
 #include "cpu/frequency_domain/poisson_airbox_modal_eigen.hpp"
+#include "fullmag_fem_mtj_eigen.h"
 #include "core/petsc_slepc_runtime.hpp"
+#include "cpu/frequency_domain/mfem_linearized_operator.hpp"
+#include "cpu/frequency_domain/operators/poisson_airbox_shared_domain.hpp"
 #include "cpu/frequency_domain/poisson_airbox_schur_matshell.hpp"
+#include "frequency_domain/canonical_digest.hpp"
+#include "frequency_domain/modal_gpu_krylov.hpp"
 #include "frequency_domain/mode_kinematics.hpp"
 #include "frequency_domain/real_frequency_rotated_pencil.hpp"
 
@@ -10,7 +15,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #if FULLMAG_FEM_WITH_SLEPC
@@ -20,8 +27,22 @@
 
 namespace fullmag::fem::frequency_domain {
 
+inline void reset_modal_eigen_result_in_place(
+    PoissonAirboxModalEigenResult *result) noexcept
+{
+    result->~PoissonAirboxModalEigenResult();
+    ::new (static_cast<void *>(result)) PoissonAirboxModalEigenResult{};
+}
+
 #ifndef FULLMAG_FEM_WITH_SLEPC
 #define FULLMAG_FEM_WITH_SLEPC 0
+#endif
+
+#if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_WITH_SLEPC && FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_augmented_robin(
+    const PoissonAirboxEigenBlockProblem &problem,
+    double mu0,
+    PoissonAirboxModalEigenResult *result) noexcept;
 #endif
 
 namespace {
@@ -144,6 +165,20 @@ bool csr_has_nonzero_value(const CsrMatrixView &matrix) noexcept
         }
     }
     return false;
+}
+
+double csr_max_abs(const CsrMatrixView &matrix) noexcept
+{
+    double max_val = 0.0;
+    for (std::uint64_t i = 0; i < matrix.values_len; ++i) {
+        max_val = std::max(max_val, std::abs(matrix.values[i]));
+    }
+    return max_val;
+}
+
+bool is_non_hermitian_problem(const PoissonAirboxEigenBlockProblem &problem) noexcept
+{
+    return !problem.alpha_zero_required;
 }
 
 void write_diagnostics_json(
@@ -378,7 +413,7 @@ FrequencyDomainStatus validate_problem(
     if (result == nullptr) {
         return FrequencyDomainStatus::validation_error;
     }
-    *result = PoissonAirboxModalEigenResult{};
+    reset_modal_eigen_result_in_place(result);
     result->q_dof_count = problem.q_dof_count;
     result->phi_dof_count = problem.phi_dof_count;
     result->augmented_dof_count = augmented_dof_count_for(problem);
@@ -436,13 +471,15 @@ FrequencyDomainStatus validate_problem(
             problem,
             result,
             FrequencyDomainStatus::validation_error,
-            "PA-E2 Poisson-airbox modal eigensolver requires ABI version 3",
+            "PA-E2 Poisson-airbox modal eigensolver requires ABI version 6",
             "poisson_airbox_eigen_unsupported_abi");
     }
     const bool robin = string_equals(problem.outer_boundary_kind, "poisson_robin");
+    const bool dtn_robin = string_equals(problem.outer_boundary_kind, "poisson_dtn_robin");
+    const bool robin_local = string_equals(problem.outer_boundary_kind, "poisson_robin_local");
     const bool dirichlet = string_equals(problem.outer_boundary_kind, "poisson_dirichlet");
     const bool pure_neumann = string_equals(problem.outer_boundary_kind, "pure_neumann");
-    if (!robin && !dirichlet && !pure_neumann) {
+    if (!robin && !dtn_robin && !robin_local && !dirichlet && !pure_neumann) {
         return fail(
             problem,
             result,
@@ -450,16 +487,19 @@ FrequencyDomainStatus validate_problem(
             "PA-E2 Poisson-airbox modal eigensolver requires a supported outer boundary kind",
             "poisson_airbox_eigen_unsupported_outer_boundary");
     }
-    if (!std::isfinite(problem.robin_beta) ||
-        (robin ? !(problem.robin_beta > 0.0) : problem.robin_beta != 0.0)) {
+    const bool valid_robin_beta = std::isfinite(problem.robin_beta) &&
+        ((robin || dtn_robin)
+             ? (problem.robin_beta > 0.0)
+             : (robin_local ? (problem.robin_beta >= 0.0) : (problem.robin_beta == 0.0)));
+    if (!valid_robin_beta) {
         return fail(
             problem,
             result,
             FrequencyDomainStatus::validation_error,
-            "PA-E2 Poisson-airbox modal eigensolver requires positive robin_beta only for poisson_robin",
+            "PA-E2 Poisson-airbox modal eigensolver requires valid robin_beta for the selected boundary kind",
             "poisson_airbox_eigen_invalid_robin_beta");
     }
-    if ((robin || dirichlet) && !string_equals(problem.gauge_policy, "none")) {
+    if ((robin || dtn_robin || robin_local || dirichlet) && !string_equals(problem.gauge_policy, "none")) {
         return fail(
             problem,
             result,
@@ -497,7 +537,7 @@ FrequencyDomainStatus validate_problem(
             "PA-E2 Poisson-airbox modal eigensolver requires a supported assembled operator",
             "poisson_airbox_eigen_unsupported_assembly_kind");
     }
-    if ((robin || dirichlet) &&
+    if ((robin || dtn_robin || robin_local || dirichlet) &&
         (problem.phi_mean_weights != nullptr || problem.phi_mean_weights_count != 0)) {
         return fail(
             problem,
@@ -567,16 +607,17 @@ FrequencyDomainStatus validate_problem(
                 "poisson_airbox_eigen_requires_mean_zero_gauge");
         }
     }
-    // open_airbox_k0: isolated body, Robin on the whole outer boundary, no
-    // periodic seams; only the production shared-domain assembly may claim it.
+    // open_airbox_k0: isolated body, coercive BC (robin, robin_local, dirichlet)
+    // on the outer boundary, no periodic seams; only the production shared-domain
+    // assembly may claim it (R-3).
     const bool open_airbox = string_equals(problem.demag_kind, "open_airbox_k0");
     if (!string_equals(problem.demag_kind, "periodic_airbox_k0") &&
-        !(open_airbox && shared_domain && robin)) {
+        !(open_airbox && shared_domain && (robin || robin_local || dirichlet))) {
         return fail(
             problem,
             result,
             FrequencyDomainStatus::validation_error,
-            "PA-E2 Poisson-airbox modal eigensolver requires demag_kind=periodic_airbox_k0 or a Robin shared-domain open_airbox_k0",
+            "PA-E2 Poisson-airbox modal eigensolver requires demag_kind=periodic_airbox_k0 or a coercive shared-domain open_airbox_k0",
             "poisson_airbox_eigen_requires_periodic_airbox_k0");
     }
     if (!string_equals(problem.phasor_convention, "exp_plus_i_omega_t") ||
@@ -598,8 +639,10 @@ FrequencyDomainStatus validate_problem(
             "PA-E2 Poisson-airbox modal residual evaluator requires a supported CPU/GPU SLEPc adapter",
             "poisson_airbox_eigen_solver_adapter_mismatch");
     }
+    const bool gpu_adapter =
+        string_equals(problem.solver_adapter, "k0_poisson_airbox_gpu_petsc_slepc");
     if (!problem.k0_only ||
-        !problem.alpha_zero_required ||
+        (!problem.alpha_zero_required && gpu_adapter) ||
         !problem.symmetric_mesh_certificate_required ||
         !problem.periodic_mesh_certificate_required ||
         !problem.real_fem_blocks) {
@@ -607,7 +650,7 @@ FrequencyDomainStatus validate_problem(
             problem,
             result,
             FrequencyDomainStatus::validation_error,
-            "PA-E2 Poisson-airbox modal eigensolver is limited to k=0, alpha=0, real FEM blocks with a mesh certificate",
+            "PA-E2 Poisson-airbox modal eigensolver is limited to k=0 real FEM blocks with a mesh certificate",
             "poisson_airbox_eigen_pa_e2_scope_mismatch");
     }
     const bool certificate_v5 =
@@ -952,9 +995,17 @@ bool ensure_slepc_initialized(PoissonAirboxModalEigenResult *result)
         copy_message(result->error_message, sizeof(result->error_message), "SLEPc initialization query failed");
         return false;
     }
-    if (!initialized && SlepcInitializeNoArguments() != 0) {
-        copy_message(result->error_message, sizeof(result->error_message), "SLEPc initialization failed");
-        return false;
+    if (!initialized) {
+        int argc = 3;
+        char program[] = "fullmag-fem";
+        char option[] = "-use_gpu_aware_mpi";
+        char value[] = "0";
+        char *arguments[] = {program, option, value, nullptr};
+        char **argv = arguments;
+        if (SlepcInitialize(&argc, &argv, nullptr, nullptr) != 0) {
+            copy_message(result->error_message, sizeof(result->error_message), "SLEPc initialization failed");
+            return false;
+        }
     }
     return true;
 }
@@ -1167,7 +1218,11 @@ double petsc_eigenvalue_imaginary_part(PetscScalar kr, PetscScalar ki)
     return static_cast<double>(PetscRealPart(ki));
 }
 
-std::vector<Complex> copy_real_split_eigenvector(Vec xr, Vec xi, PetscInt base_size)
+std::vector<Complex> copy_real_split_eigenvector_variant(
+    Vec xr,
+    Vec xi,
+    PetscInt base_size,
+    double imag_sign)
 {
     std::vector<Complex> vector;
     const PetscScalar *real_values = nullptr;
@@ -1192,13 +1247,14 @@ std::vector<Complex> copy_real_split_eigenvector(Vec xr, Vec xi, PetscInt base_s
             static_cast<double>(PetscRealPart(real_values[index + base_size])),
             static_cast<double>(PetscImaginaryPart(real_values[index + base_size]))};
         const Complex value = real_half + Complex{0.0, 1.0} * imag_half;
+        (void)imag_sign;
 #else
         const Complex real_half{
             static_cast<double>(PetscRealPart(real_values[index])),
-            static_cast<double>(PetscRealPart(imag_values[index]))};
+            imag_sign * static_cast<double>(PetscRealPart(imag_values[index]))};
         const Complex imag_half{
             static_cast<double>(PetscRealPart(real_values[index + base_size])),
-            static_cast<double>(PetscRealPart(imag_values[index + base_size]))};
+            imag_sign * static_cast<double>(PetscRealPart(imag_values[index + base_size]))};
         const Complex value = real_half + Complex{0.0, 1.0} * imag_half;
 #endif
         if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
@@ -1210,6 +1266,99 @@ std::vector<Complex> copy_real_split_eigenvector(Vec xr, Vec xi, PetscInt base_s
     VecRestoreArrayRead(xr, &real_values);
     VecRestoreArrayRead(xi, &imag_values);
     return vector;
+}
+
+std::vector<Complex> copy_real_split_eigenvector(Vec xr, Vec xi, PetscInt base_size)
+{
+    return copy_real_split_eigenvector_variant(xr, xi, base_size, 1.0);
+}
+
+double csr_row_inf_norm(const CsrMatrixView &matrix) noexcept
+{
+    double max_row_sum = 0.0;
+    for (std::uint64_t row = 0; row < matrix.row_count; ++row) {
+        double sum = 0.0;
+        for (std::uint32_t idx = matrix.row_offsets[row];
+             idx < matrix.row_offsets[row + 1]; ++idx) {
+            sum += std::abs(matrix.values[idx]);
+        }
+        max_row_sum = std::max(max_row_sum, sum);
+    }
+    return max_row_sum;
+}
+
+void build_scaled_csr(
+    const CsrMatrixView &source,
+    double factor,
+    OwnedCsrMatrix *out)
+{
+    out->row_offsets.assign(source.row_offsets, source.row_offsets + source.row_count + 1);
+    out->column_indices.assign(source.column_indices, source.column_indices + source.values_len);
+    out->values.resize(static_cast<std::size_t>(source.values_len));
+    for (std::uint64_t i = 0; i < source.values_len; ++i) {
+        out->values[static_cast<std::size_t>(i)] = factor * source.values[i];
+    }
+}
+
+struct BalancedNonHermitianSystem {
+    OwnedCsrMatrix a_qq{};
+    OwnedCsrMatrix a_qphi{};
+    OwnedCsrMatrix a_phiq{};
+    OwnedCsrMatrix a_phiphi{};
+    OwnedCsrMatrix b_qq{};
+    std::vector<double> scaled_weights{};
+    PoissonAirboxEigenBlockProblem problem{};
+    double omega_scale = 1.0;
+    double phi_column_scale = 1.0;
+};
+
+bool build_balanced_non_hermitian_system(
+    const PoissonAirboxEigenBlockProblem &source,
+    BalancedNonHermitianSystem *out) noexcept
+{
+    if (out == nullptr) {
+        return false;
+    }
+    *out = BalancedNonHermitianSystem{};
+    const double op_norm = std::max(1.0e-300, csr_row_inf_norm(source.A_qq));
+    const double mass_norm = std::max(1.0e-300, csr_row_inf_norm(source.B_qq));
+    const double phi_norm = std::max(1.0e-300, csr_row_inf_norm(source.A_phiphi));
+    const double qphi_norm = std::max(1.0e-300, csr_max_abs(source.A_qphi));
+    const double phiq_norm = std::max(1.0e-300, csr_max_abs(source.A_phiq));
+    const double omega_scale = std::max(1.0, op_norm / mass_norm);
+    const double row_q = 1.0 / op_norm;
+    const double b_scale = omega_scale * row_q;
+    const double coupling_ratio = std::max(1.0e-12, qphi_norm / phiq_norm);
+    const double phi_column_scale = std::sqrt(op_norm / (coupling_ratio * phi_norm));
+    const double row_phi = -std::sqrt(coupling_ratio / (op_norm * phi_norm));
+    if (!std::isfinite(omega_scale) || !std::isfinite(row_q) || !std::isfinite(b_scale) ||
+        !std::isfinite(phi_column_scale) || !std::isfinite(row_phi) ||
+        !(phi_column_scale > 0.0) || !(omega_scale > 0.0)) {
+        return false;
+    }
+    build_scaled_csr(source.A_qq, row_q, &out->a_qq);
+    build_scaled_csr(source.A_qphi, row_q * phi_column_scale, &out->a_qphi);
+    build_scaled_csr(source.A_phiq, row_phi, &out->a_phiq);
+    build_scaled_csr(source.A_phiphi, row_phi * phi_column_scale, &out->a_phiphi);
+    build_scaled_csr(source.B_qq, b_scale, &out->b_qq);
+
+    out->problem = source;
+    out->problem.A_qq = out->a_qq.view(source.q_dof_count, source.q_dof_count);
+    out->problem.A_qphi = out->a_qphi.view(source.q_dof_count, source.phi_dof_count);
+    out->problem.A_phiq = out->a_phiq.view(source.phi_dof_count, source.q_dof_count);
+    out->problem.A_phiphi = out->a_phiphi.view(source.phi_dof_count, source.phi_dof_count);
+    out->problem.B_qq = out->b_qq.view(source.q_dof_count, source.q_dof_count);
+    if (uses_mean_zero_gauge(source) && source.phi_mean_weights != nullptr) {
+        out->scaled_weights.resize(static_cast<std::size_t>(source.phi_dof_count));
+        for (std::uint64_t i = 0; i < source.phi_dof_count; ++i) {
+            out->scaled_weights[static_cast<std::size_t>(i)] =
+                row_phi * phi_column_scale * source.phi_mean_weights[i];
+        }
+        out->problem.phi_mean_weights = out->scaled_weights.data();
+    }
+    out->omega_scale = omega_scale;
+    out->phi_column_scale = phi_column_scale;
+    return true;
 }
 #endif
 
@@ -1229,15 +1378,21 @@ FrequencyDomainStatus evaluate_poisson_airbox_modal_residuals(
         return FrequencyDomainStatus::validation_error;
     }
     *out_metrics = PoissonAirboxModalResidualMetrics{};
-    PoissonAirboxModalEigenResult validation_result{};
-    if (validate_problem(problem, &validation_result) != FrequencyDomainStatus::ok) {
+    std::unique_ptr<PoissonAirboxModalEigenResult> validation_result(
+        new (std::nothrow) PoissonAirboxModalEigenResult{});
+    if (!validation_result) {
+        return FrequencyDomainStatus::operator_error;
+    }
+    if (validate_problem(problem, validation_result.get()) != FrequencyDomainStatus::ok) {
         return FrequencyDomainStatus::validation_error;
     }
     const std::uint64_t expected_count = augmented_dof_count_for(problem);
+    const bool backward_unavailable = std::isnan(slepc_reported_backward_error);
     if (full_vector_real == nullptr || full_vector_count != expected_count ||
         !std::isfinite(lambda_real) || !std::isfinite(lambda_imag) ||
-        !std::isfinite(slepc_reported_backward_error) ||
-        slepc_reported_backward_error < 0.0) {
+        (!backward_unavailable &&
+         (!std::isfinite(slepc_reported_backward_error) ||
+          slepc_reported_backward_error < 0.0))) {
         return FrequencyDomainStatus::validation_error;
     }
     std::vector<Complex> full_vector(static_cast<std::size_t>(full_vector_count));
@@ -1249,13 +1404,24 @@ FrequencyDomainStatus evaluate_poisson_airbox_modal_residuals(
         }
         full_vector[static_cast<std::size_t>(index)] = Complex{real, imag};
     }
+    // Reject collapsed/zero magnetic eigenvectors before residual evaluation:
+    // dividing a zero residual by the regularization denominator 1e-30 would
+    // otherwise falsely certify q = 0 with relative residual 0.0.
+    const double q_l2_norm = complex_l2_norm(slice(full_vector, 0, problem.q_dof_count));
+    if (!std::isfinite(q_l2_norm) ||
+        !(q_l2_norm > std::sqrt(std::numeric_limits<double>::epsilon()))) {
+        *out_metrics = PoissonAirboxModalResidualMetrics{};
+        return FrequencyDomainStatus::operator_error;
+    }
     const ResidualMetrics residuals = compute_residual_metrics(
         problem,
         full_vector,
         Complex{lambda_real, lambda_imag});
     out_metrics->slepc_reported_backward_error = slepc_reported_backward_error;
     out_metrics->reconstructed_full_descriptor_backward_error = residuals.full_relative;
-    if (slepc_reported_backward_error > 0.0) {
+    if (backward_unavailable) {
+        out_metrics->reconstruction_vs_slepc_ratio = std::numeric_limits<double>::quiet_NaN();
+    } else if (slepc_reported_backward_error > 0.0) {
         const long double ratio =
             static_cast<long double>(residuals.full_relative) /
             static_cast<long double>(slepc_reported_backward_error);
@@ -1275,7 +1441,7 @@ FrequencyDomainStatus evaluate_poisson_airbox_modal_residuals(
     out_metrics->poisson_residual_l2 = residuals.phi_l2;
     out_metrics->gauge_residual_abs = residuals.gauge_abs;
     if (!std::isfinite(out_metrics->reconstructed_full_descriptor_backward_error) ||
-        !std::isfinite(out_metrics->reconstruction_vs_slepc_ratio) ||
+        (!backward_unavailable && !std::isfinite(out_metrics->reconstruction_vs_slepc_ratio)) ||
         !std::isfinite(out_metrics->magnetic_block_backward_error) ||
         !std::isfinite(out_metrics->poisson_block_backward_error) ||
         !std::isfinite(out_metrics->gauge_constraint_backward_error) ||
@@ -1303,9 +1469,13 @@ FrequencyDomainStatus apply_poisson_airbox_modal_residual_certification(
         std::max(
             metrics.poisson_block_backward_error,
             metrics.gauge_constraint_backward_error));
-    if (!std::isfinite(metrics.slepc_reported_backward_error) ||
+    const bool backward_unavailable = std::isnan(metrics.slepc_reported_backward_error);
+    if ((!backward_unavailable &&
+         (!std::isfinite(metrics.slepc_reported_backward_error) ||
+          !std::isfinite(metrics.reconstruction_vs_slepc_ratio) ||
+          metrics.slepc_reported_backward_error < 0.0)) ||
+        (backward_unavailable && !std::isnan(metrics.reconstruction_vs_slepc_ratio)) ||
         !std::isfinite(metrics.reconstructed_full_descriptor_backward_error) ||
-        !std::isfinite(metrics.reconstruction_vs_slepc_ratio) ||
         !std::isfinite(metrics.magnetic_block_backward_error) ||
         !std::isfinite(metrics.poisson_block_backward_error) ||
         !std::isfinite(metrics.gauge_constraint_backward_error) ||
@@ -1313,7 +1483,6 @@ FrequencyDomainStatus apply_poisson_airbox_modal_residual_certification(
         !std::isfinite(metrics.poisson_residual_l2) ||
         !std::isfinite(metrics.gauge_residual_abs) ||
         !std::isfinite(metrics.gauge_mean_abs) ||
-        metrics.slepc_reported_backward_error < 0.0 ||
         metrics.reconstructed_full_descriptor_backward_error < 0.0 ||
         metrics.magnetic_block_backward_error < 0.0 ||
         metrics.poisson_block_backward_error < 0.0 ||
@@ -1324,8 +1493,11 @@ FrequencyDomainStatus apply_poisson_airbox_modal_residual_certification(
         metrics.reconstructed_full_descriptor_backward_error != expected_full) {
         return FrequencyDomainStatus::operator_error;
     }
-    out_result->eigen_residual_relative = metrics.slepc_reported_backward_error;
+    out_result->eigen_residual_relative = backward_unavailable
+        ? metrics.reconstructed_full_descriptor_backward_error
+        : metrics.slepc_reported_backward_error;
     out_result->slepc_reported_backward_error = metrics.slepc_reported_backward_error;
+    out_result->slepc_reported_relative_error = metrics.slepc_reported_relative_error;
     out_result->reconstructed_full_descriptor_backward_error =
         metrics.reconstructed_full_descriptor_backward_error;
     out_result->reconstruction_vs_slepc_ratio = metrics.reconstruction_vs_slepc_ratio;
@@ -1368,14 +1540,23 @@ FrequencyDomainStatus apply_poisson_airbox_modal_shift_invert_action_cpu_referen
     out_result->sigma_real = sigma_real;
     out_result->sigma_imag = sigma_imag;
 
-    PoissonAirboxModalEigenResult validation_result{};
-    FrequencyDomainStatus status = validate_problem(problem, &validation_result);
+    std::unique_ptr<PoissonAirboxModalEigenResult> validation_result(
+        new (std::nothrow) PoissonAirboxModalEigenResult{});
+    if (!validation_result) {
+        return fail_shift_invert_action(
+            problem,
+            out_result,
+            FrequencyDomainStatus::operator_error,
+            "failed to allocate modal validation result",
+            "poisson_airbox_shift_invert_action_oom");
+    }
+    FrequencyDomainStatus status = validate_problem(problem, validation_result.get());
     if (status != FrequencyDomainStatus::ok) {
         return fail_shift_invert_action(
             problem,
             out_result,
             status,
-            validation_result.error_message,
+            validation_result->error_message,
             "poisson_airbox_shift_invert_action_invalid_problem");
     }
     if (v_q_real == nullptr ||
@@ -1492,6 +1673,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
     // the requested adapter in the Schur diagnostics so the resolution is
     // auditable; non-gauged synthetic fixtures still exercise the bounded
     // full-coupled oracle.
+    const bool non_hermitian = is_non_hermitian_problem(problem);
     const bool requested_frequency_window = string_equals(
         problem.target_kind,
         "frequency_window");
@@ -1499,19 +1681,30 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
         problem.assembly_kind,
         "mfem_weak_form_shared_domain");
     const bool production_shared_domain = problem.production_shared_domain && shared_domain;
-    if (string_equals(problem.solver_adapter, "k0_poisson_airbox_cpu_schur_slepc") ||
-        (string_equals(problem.solver_adapter, "k0_poisson_airbox_cpu_full_coupled_slepc") &&
-         (uses_mean_zero_gauge(problem) ||
-          (requested_frequency_window && production_shared_domain)))) {
-        return solve_poisson_airbox_modal_eigen_cpu_schur(problem, out_result);
-    }
-    if (requested_frequency_window) {
-        return fail(
-            problem,
-            out_result,
-            FrequencyDomainStatus::validation_error,
-            "PA-E2 frequency_window requires the CPU Schur selected-spectrum adapter",
-            "poisson_airbox_eigen_frequency_window_requires_schur_adapter");
+    if (non_hermitian) {
+        if (string_equals(problem.solver_adapter, "k0_poisson_airbox_cpu_schur_slepc")) {
+            return fail(
+                problem,
+                out_result,
+                FrequencyDomainStatus::validation_error,
+                "PA-E2 non-Hermitian MTJ eigensolver requires full-coupled SLEPc adapter",
+                "poisson_airbox_eigen_non_hermitian_requires_full_coupled");
+        }
+    } else {
+        if (string_equals(problem.solver_adapter, "k0_poisson_airbox_cpu_schur_slepc") ||
+            (string_equals(problem.solver_adapter, "k0_poisson_airbox_cpu_full_coupled_slepc") &&
+             (uses_mean_zero_gauge(problem) ||
+              (requested_frequency_window && production_shared_domain)))) {
+            return solve_poisson_airbox_modal_eigen_cpu_schur(problem, out_result);
+        }
+        if (requested_frequency_window) {
+            return fail(
+                problem,
+                out_result,
+                FrequencyDomainStatus::validation_error,
+                "PA-E2 frequency_window requires the CPU Schur selected-spectrum adapter",
+                "poisson_airbox_eigen_frequency_window_requires_schur_adapter");
+        }
     }
 
 #if !FULLMAG_FEM_WITH_SLEPC
@@ -1538,6 +1731,24 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
             "slepc_initialization_failed");
     }
 
+    BalancedNonHermitianSystem balanced{};
+    const PoissonAirboxEigenBlockProblem *solve_problem = &problem;
+    double omega_scale = 1.0;
+    double phi_column_scale = 1.0;
+    if (non_hermitian) {
+        if (!build_balanced_non_hermitian_system(problem, &balanced)) {
+            return fail(
+                problem,
+                out_result,
+                FrequencyDomainStatus::operator_error,
+                "PA-E2 failed to scale non-Hermitian system",
+                "poisson_airbox_eigen_scaling_failed");
+        }
+        solve_problem = &balanced.problem;
+        omega_scale = balanced.omega_scale;
+        phi_column_scale = balanced.phi_column_scale;
+    }
+
     Mat A = nullptr;
     Mat B = nullptr;
     EPS eps = nullptr;
@@ -1555,7 +1766,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
     }
     const PetscInt base_total = static_cast<PetscInt>(base_total_u64);
     const PetscInt total = static_cast<PetscInt>(2u * base_total_u64);
-    if (!assemble_monolithic_matrices(problem, &A, &B)) {
+    if (!assemble_monolithic_matrices(*solve_problem, &A, &B)) {
         destroy_slepc_objects(nullptr, nullptr, nullptr, &A, &B);
         return fail(
             problem,
@@ -1571,7 +1782,13 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
     const PetscInt requested_pairs = std::max<PetscInt>(
         1,
         static_cast<PetscInt>(std::max<std::uint32_t>(1, problem.requested_mode_count) * 2));
-    const PetscInt nev = std::min<PetscInt>(total, requested_pairs);
+    const PetscInt nev = non_hermitian
+        ? std::min<PetscInt>(
+              total,
+              std::max<PetscInt>(
+                  requested_pairs * 2,
+                  requested_frequency_window ? 32 : 12))
+        : std::min<PetscInt>(total, requested_pairs);
     const PetscReal tolerance = static_cast<PetscReal>(problem.residual_tolerance);
     const PetscInt max_outer = problem.max_outer_iterations > 0 ?
         static_cast<PetscInt>(problem.max_outer_iterations) :
@@ -1579,8 +1796,12 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
     const PetscInt max_linear = problem.max_linear_iterations > 0 ?
         static_cast<PetscInt>(problem.max_linear_iterations) :
         PETSC_DEFAULT;
-    const double target_omega =
-        omega_rad_s_from_frequency_hz(std::max(0.0, problem.target_frequency_hz));
+    const double effective_target_hz =
+        (requested_frequency_window && problem.target_frequency_hz == 0.0)
+        ? 0.5 * (problem.frequency_min_hz + problem.frequency_max_hz)
+        : std::max(0.0, problem.target_frequency_hz);
+    const double target_omega = omega_rad_s_from_frequency_hz(effective_target_hz);
+    const double scaled_target_omega = target_omega / omega_scale;
     bool configured =
         EPSCreate(PETSC_COMM_SELF, &eps) == 0 &&
         EPSSetOperators(eps, A, B) == 0 &&
@@ -1590,15 +1811,20 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
         EPSGetST(eps, &st) == 0 &&
         STSetType(st, STSINVERT) == 0 &&
         EPSSetWhichEigenpairs(eps, EPS_TARGET_MAGNITUDE) == 0 &&
-        // The real-scalar representation has eigenvalues tau=+/-omega.  The
-        // target is therefore the real angular frequency, never i*omega on
-        // the unrotated complex-axis descriptor.
-        EPSSetTarget(eps, static_cast<PetscScalar>(target_omega)) == 0 &&
+        // The real-scalar representation has eigenvalues tau=+/-omega (scaled by omega_scale).
+        EPSSetTarget(eps, static_cast<PetscScalar>(scaled_target_omega)) == 0 &&
         EPSSetTolerances(eps, tolerance, max_outer) == 0 &&
         STGetKSP(st, &ksp) == 0 &&
         KSPSetType(ksp, KSPPREONLY) == 0 &&
         KSPGetPC(ksp, &pc) == 0 &&
         PCSetType(pc, PCLU) == 0 &&
+#if defined(PETSC_HAVE_MUMPS)
+        (!non_hermitian ||
+         PCFactorSetMatSolverType(pc, MATSOLVERMUMPS) == 0) &&
+        (non_hermitian ||
+         (PCFactorReorderForNonzeroDiagonal(pc, 1.0e-12) == 0 &&
+          PCFactorSetShiftType(pc, MAT_SHIFT_NONE) == 0)) &&
+#else
         // Solver-name macros are defined by PETSc headers regardless of
         // whether that optional package was configured. Let PETSc select its
         // available sequential LU implementation for this bounded oracle.
@@ -1608,6 +1834,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
         // the diagonal without perturbing the operator.
         PCFactorReorderForNonzeroDiagonal(pc, 1.0e-12) == 0 &&
         PCFactorSetShiftType(pc, MAT_SHIFT_NONE) == 0 &&
+#endif
         KSPSetTolerances(ksp, std::min(0.01 * tolerance, 1.0e-10), 1.0e-14, PETSC_DEFAULT, max_linear) == 0 &&
         VecCreateSeq(PETSC_COMM_SELF, total, &xr) == 0 &&
         VecCreateSeq(PETSC_COMM_SELF, total, &xi) == 0;
@@ -1681,24 +1908,25 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
         const double split_eigenvalue = petsc_eigenvalue_real_part(kr);
         const double split_eigenvalue_imag =
             petsc_eigenvalue_imaginary_part(kr, ki);
-        // The rotated real-scalar descriptor is mathematically real, but
-        // SLEPc may return a tiny projected imaginary component.  Compare it
-        // in the dimensionless scaled pencil, where the solver tolerance is
-        // defined; comparing the unscaled rad/s value against 1e-10 would
-        // reject harmless roundoff after the physical scaling.
-        const double scaled_real_axis_tolerance = std::max(
-            1.0e-8,
-            10.0 * std::max(problem.residual_tolerance, 0.0));
-        if (std::abs(split_eigenvalue_imag) >
-            scaled_real_axis_tolerance * std::max(1.0, std::abs(split_eigenvalue))) {
-            continue;
+        if (!non_hermitian) {
+            // The rotated real-scalar descriptor is mathematically real, but
+            // SLEPc may return a tiny projected imaginary component.  Compare it
+            // in the dimensionless scaled pencil, where the solver tolerance is
+            // defined; comparing the unscaled rad/s value against 1e-10 would
+            // reject harmless roundoff after the physical scaling.
+            const double scaled_real_axis_tolerance = std::max(
+                1.0e-8,
+                10.0 * std::max(problem.residual_tolerance, 0.0));
+            if (std::abs(split_eigenvalue_imag) >
+                scaled_real_axis_tolerance * std::max(1.0, std::abs(split_eigenvalue))) {
+                continue;
+            }
         }
-        // Recover the original lambda=i*omega convention after solving the
-        // real-frequency-rotated pencil.
-        const double lambda_real = 0.0;
-        const double lambda_imag = split_eigenvalue;
+        // Recover lambda = -Gamma + i * omega from tau = omega / s + i * Gamma / s.
+        double accepted_lambda_real = non_hermitian ? (-split_eigenvalue_imag * omega_scale) : 0.0;
+        const double lambda_imag = split_eigenvalue * omega_scale;
         const ModeKinematics kinematics = map_eigenvalue(
-            {lambda_real, lambda_imag},
+            {accepted_lambda_real, lambda_imag},
             FrequencyDomainPhaseConvention::exp_i_omega_t);
         if (!select_positive_frequency_mode(
                 kinematics,
@@ -1706,29 +1934,124 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
             continue;
         }
         saw_positive = true;
-        if (static_cast<double>(residual) > problem.residual_tolerance) {
+        if (requested_frequency_window &&
+            (kinematics.frequency_hz < problem.frequency_min_hz ||
+             kinematics.frequency_hz > problem.frequency_max_hz)) {
             continue;
         }
-        std::vector<Complex> vector = copy_real_split_eigenvector(xr, xi, base_total);
-        if (vector.size() != static_cast<std::size_t>(base_total)) {
+        const double slepc_accept_tol = non_hermitian
+            ? std::max(1.0e-6, 100.0 * std::max(problem.residual_tolerance, 0.0))
+            : problem.residual_tolerance;
+        if (static_cast<double>(residual) > slepc_accept_tol) {
             continue;
+        }
+
+        std::vector<Complex> best_vector;
+        double best_full_error = std::numeric_limits<double>::infinity();
+        if (!non_hermitian) {
+            best_vector = copy_real_split_eigenvector(xr, xi, base_total);
+            if (best_vector.size() != static_cast<std::size_t>(base_total)) {
+                continue;
+            }
+        } else {
+            const double imag_signs[2] = {1.0, -1.0};
+#if defined(PETSC_USE_COMPLEX)
+            const int sign_attempts = 1;
+#else
+            const int sign_attempts = std::abs(split_eigenvalue_imag) > 0.0 ? 2 : 1;
+#endif
+            for (int attempt = 0; attempt < sign_attempts; ++attempt) {
+                const double try_sign = imag_signs[attempt];
+                std::vector<Complex> vec = copy_real_split_eigenvector_variant(
+                    xr, xi, base_total, try_sign);
+                if (vec.size() != static_cast<std::size_t>(base_total)) {
+                    continue;
+                }
+                for (std::uint64_t row = problem.q_dof_count; row < base_total_u64; ++row) {
+                    vec[static_cast<std::size_t>(row)] *= phi_column_scale;
+                }
+                if (!(complex_l2_norm(vec) > 0.0)) {
+                    continue;
+                }
+                std::vector<double> vr(vec.size(), 0.0);
+                std::vector<double> vi(vec.size(), 0.0);
+                for (std::size_t c = 0; c < vec.size(); ++c) {
+                    vr[c] = vec[c].real();
+                    vi[c] = vec[c].imag();
+                }
+#if defined(PETSC_USE_COMPLEX)
+                const double attempt_lambda_real = -split_eigenvalue_imag * omega_scale;
+#else
+                const double attempt_lambda_real = -try_sign * split_eigenvalue_imag * omega_scale;
+#endif
+                PoissonAirboxModalResidualMetrics check_metrics{};
+                if (evaluate_poisson_airbox_modal_residuals(
+                        problem,
+                        vr.data(),
+                        vi.data(),
+                        static_cast<std::uint64_t>(vec.size()),
+                        attempt_lambda_real,
+                        lambda_imag,
+                        static_cast<double>(residual),
+                        &check_metrics) != FrequencyDomainStatus::ok) {
+                    continue;
+                }
+                if (check_metrics.reconstructed_full_descriptor_backward_error < best_full_error) {
+                    best_full_error = check_metrics.reconstructed_full_descriptor_backward_error;
+                    accepted_lambda_real = attempt_lambda_real;
+                    best_vector = std::move(vec);
+                }
+            }
+            if (best_vector.size() != static_cast<std::size_t>(base_total) ||
+                best_full_error > problem.residual_tolerance) {
+                continue;
+            }
+            bool duplicate = false;
+            const double norm_best = complex_l2_norm(best_vector);
+            for (const Candidate &prev : candidates) {
+                if (std::abs(prev.frequency_hz - kinematics.frequency_hz) <=
+                        1.0e-6 * std::max(1.0, prev.frequency_hz) &&
+                    std::abs(prev.lambda_real - accepted_lambda_real) <=
+                        1.0e-6 * std::max(1.0, kinematics.omega_rad_s)) {
+                    const double norm_prev = complex_l2_norm(prev.full_vector);
+                    if (norm_prev > 0.0 && norm_best > 0.0) {
+                        Complex dot{};
+                        for (std::size_t k = 0; k < best_vector.size(); ++k) {
+                            dot += std::conj(prev.full_vector[k]) * best_vector[k];
+                        }
+                        if (std::abs(dot) / (norm_prev * norm_best) > 0.999) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
         }
         candidates.push_back(Candidate{
             index,
             std::abs(kinematics.omega_rad_s - target_omega),
-            lambda_real,
+            accepted_lambda_real,
             lambda_imag,
             kinematics.frequency_hz,
             kinematics.omega_rad_s,
             static_cast<double>(residual),
-            std::move(vector)});
+            std::move(best_vector)});
     }
     destroy_slepc_objects(&eps, &xr, &xi, &A, &B);
 
     std::sort(
         candidates.begin(),
         candidates.end(),
-        [](const Candidate &left, const Candidate &right) {
+        [requested_frequency_window](const Candidate &left, const Candidate &right) {
+            if (requested_frequency_window) {
+                if (left.frequency_hz != right.frequency_hz) {
+                    return left.frequency_hz < right.frequency_hz;
+                }
+                return left.eigenpair_index < right.eigenpair_index;
+            }
             if (left.target_distance != right.target_distance) {
                 return left.target_distance < right.target_distance;
             }
@@ -1761,6 +2084,36 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
                 candidate.slepc_residual,
                 &metrics) != FrequencyDomainStatus::ok ||
             metrics.reconstructed_full_descriptor_backward_error > problem.residual_tolerance) {
+            continue;
+        }
+        // Collapse real-split J-copies (q and i*q represent the same physical
+        // complex eigenmode) using magnetic tangent-block overlap.
+        const std::size_t q_len = static_cast<std::size_t>(problem.q_dof_count);
+        bool is_j_duplicate = false;
+        for (const AcceptedCandidate &existing : accepted_candidates) {
+            const double freq_tol = std::max(
+                1.0,
+                1.0e-8 * std::max(std::abs(existing.candidate.frequency_hz),
+                                  std::abs(candidate.frequency_hz)));
+            if (std::abs(existing.candidate.frequency_hz - candidate.frequency_hz) > freq_tol) {
+                continue;
+            }
+            Complex overlap{0.0, 0.0};
+            double norm_a_sq = 0.0;
+            double norm_b_sq = 0.0;
+            for (std::size_t idx = 0u; idx < q_len; ++idx) {
+                overlap += std::conj(existing.candidate.full_vector[idx]) *
+                    candidate.full_vector[idx];
+                norm_a_sq += std::norm(existing.candidate.full_vector[idx]);
+                norm_b_sq += std::norm(candidate.full_vector[idx]);
+            }
+            const double denom = std::sqrt(norm_a_sq * norm_b_sq);
+            if (denom > 0.0 && (std::abs(overlap) / denom) >= 0.90) {
+                is_j_duplicate = true;
+                break;
+            }
+        }
+        if (is_j_duplicate) {
             continue;
         }
         accepted_candidates.push_back(AcceptedCandidate{std::move(candidate), metrics});
@@ -1861,3 +2214,412 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_slepc(
 }
 
 } // namespace fullmag::fem::frequency_domain
+
+extern "C" {
+
+int32_t fullmag_fem_modal_mtj_extension_v1_validate(
+    const FullmagFemModalMtjExtensionV1 *extension,
+    uint32_t term_presence_mask,
+    uint64_t node_count,
+    uint64_t element_count,
+    char *out_error_message,
+    uint64_t out_error_message_capacity)
+{
+    if (out_error_message != nullptr && out_error_message_capacity > 0u) {
+        out_error_message[0] = '\0';
+    }
+    if (extension == nullptr) {
+        if (out_error_message != nullptr && out_error_message_capacity > 0u) {
+            std::strncpy(out_error_message,
+                         "FullmagFemModalMtjExtensionV1 pointer is null",
+                         static_cast<std::size_t>(out_error_message_capacity - 1u));
+            out_error_message[out_error_message_capacity - 1u] = '\0';
+        }
+        return static_cast<int32_t>(
+            fullmag::fem::frequency_domain::FrequencyDomainStatus::validation_error);
+    }
+    char error_buf[256]{};
+    const auto status = fullmag::fem::frequency_domain::validate_modal_mtj_extension_v1(
+        *extension, term_presence_mask, node_count, element_count, error_buf);
+    if (out_error_message != nullptr && out_error_message_capacity > 0u) {
+        std::strncpy(out_error_message, error_buf,
+                     static_cast<std::size_t>(out_error_message_capacity - 1u));
+        out_error_message[out_error_message_capacity - 1u] = '\0';
+    }
+    return static_cast<int32_t>(status);
+}
+
+int32_t fullmag_fem_modal_mtj_shared_domain_solve_v1(
+    const FullmagFemModalMtjSolveRequestV1 *request,
+    FullmagFemModalMtjSolveResultV1 *out_result)
+{
+    using fullmag::fem::frequency_domain::FrequencyDomainStatus;
+
+    if (out_result == nullptr) {
+        return static_cast<int32_t>(FrequencyDomainStatus::validation_error);
+    }
+    *out_result = FullmagFemModalMtjSolveResultV1{};
+    out_result->prefix.abi_version = FULLMAG_MTJ_ABI_V1;
+    out_result->prefix.struct_version = FULLMAG_MTJ_STRUCT_VERSION_V1;
+    out_result->prefix.struct_size = sizeof(FullmagFemModalMtjSolveResultV1);
+    out_result->status = static_cast<int32_t>(FrequencyDomainStatus::validation_error);
+    const auto write_mtj_error = [&](FrequencyDomainStatus st, const char *msg, const char *reason) {
+        out_result->status = static_cast<int32_t>(st);
+        std::strncpy(out_result->error_message, msg != nullptr ? msg : "",
+                     sizeof(out_result->error_message) - 1u);
+        std::strncpy(out_result->stop_reason, reason != nullptr ? reason : "",
+                     sizeof(out_result->stop_reason) - 1u);
+        std::snprintf(
+            out_result->diagnostics_json,
+            sizeof(out_result->diagnostics_json),
+            "{\"status\":\"%s\",\"reason\":\"%s\",\"is_non_hermitian\":%u,"
+            "\"used_cudss_mtype_general\":%u,\"used_cudss_mtype_hermitian\":%u,"
+            "\"cudss_matrix_type_code\":%u,\"cudss_matrix_view_code\":%u,"
+            "\"cpu_fallback_used\":%u,\"cpu_fallback\":\"%s\",\"fallback_used\":%s}",
+            st == FrequencyDomainStatus::ok ? "ok" : "error",
+            reason != nullptr ? reason : "",
+            out_result->is_non_hermitian,
+            out_result->used_cudss_mtype_general,
+            out_result->used_cudss_mtype_hermitian,
+            out_result->cudss_matrix_type_code,
+            out_result->cudss_matrix_view_code,
+            out_result->cpu_fallback_used,
+            request != nullptr && request->execution_target == FULLMAG_FEM_MODAL_MTJ_EXECUTION_GPU
+                ? "disabled"
+                : (out_result->cpu_fallback_used ? "used" : "not_needed"),
+            out_result->cpu_fallback_used ? "true" : "false");
+        return out_result->status;
+    };
+
+#if !FULLMAG_HAS_MFEM_STACK
+    return write_mtj_error(
+        FrequencyDomainStatus::unavailable,
+        "MTJ shared-domain modal solver requires FULLMAG_HAS_MFEM_STACK=1",
+        "mfem_stack_unavailable");
+#else
+    using fullmag::fem::frequency_domain::CanonicalDigestBuilder;
+    using fullmag::fem::frequency_domain::PoissonAirboxEigenBlockProblem;
+    using fullmag::fem::frequency_domain::PoissonAirboxModalEigenResult;
+    using fullmag::fem::frequency_domain::PoissonAirboxSharedDomainAssemblyResult;
+    using fullmag::fem::frequency_domain::assemble_poisson_airbox_shared_domain_payload;
+    using fullmag::fem::frequency_domain::kPoissonAirboxEigenBlockProblemAbiVersion;
+    using fullmag::fem::frequency_domain::solve_poisson_airbox_modal_eigen_cpu_slepc;
+
+    if (request == nullptr ||
+        request->prefix.abi_version != FULLMAG_MTJ_ABI_V1 ||
+        request->prefix.struct_version != FULLMAG_MTJ_STRUCT_VERSION_V1 ||
+        request->prefix.struct_size < FULLMAG_FEM_MODAL_MTJ_SOLVE_REQUEST_V1_MIN_SIZE ||
+        request->prefix.reserved_flags != 0u ||
+        (request->prefix.required_features & ~FULLMAG_MTJ_KNOWN_FEATURES_V1) != 0u ||
+        request->prefix.reserved0 != 0u ||
+        request->shared_domain_payload == nullptr ||
+        request->shared_domain_payload->linearization_descriptor == nullptr) {
+        return write_mtj_error(
+            FrequencyDomainStatus::validation_error,
+            "Invalid FullmagFemModalMtjSolveRequestV1 header or null shared-domain payload",
+            "mtj_solve_v1_invalid_request");
+    }
+    if (request->execution_target != FULLMAG_FEM_MODAL_MTJ_EXECUTION_AUTO &&
+        request->execution_target != FULLMAG_FEM_MODAL_MTJ_EXECUTION_CPU &&
+        request->execution_target != FULLMAG_FEM_MODAL_MTJ_EXECUTION_GPU) {
+        return write_mtj_error(
+            FrequencyDomainStatus::validation_error,
+            "Unknown FullmagFemModalMtjSolveRequestV1 execution_target",
+            "mtj_solve_v1_invalid_execution_target");
+    }
+    if (!std::isfinite(request->alpha_uniform) || request->alpha_uniform < 0.0 ||
+        !std::isfinite(request->gamma0_m_per_a_s) || !(request->gamma0_m_per_a_s > 0.0) ||
+        !std::isfinite(request->mu0_t_m_a) || !(request->mu0_t_m_a > 0.0)) {
+        return write_mtj_error(
+            FrequencyDomainStatus::validation_error,
+            "Invalid gyromagnetic, permeability, or damping constants in MTJ modal request",
+            "mtj_solve_v1_invalid_constants");
+    }
+
+    const FullmagFemModalSharedDomainPayload &base_payload = *request->shared_domain_payload;
+    constexpr double kSiMu0 = 1.256637061435917295385e-6;
+    if (std::abs(request->gamma0_m_per_a_s - base_payload.gamma0_m_per_a_s) >
+            1.0e-12 * std::max(1.0, std::abs(base_payload.gamma0_m_per_a_s)) ||
+        std::abs(request->mu0_t_m_a - kSiMu0) > 1.0e-12 * kSiMu0) {
+        return write_mtj_error(
+            FrequencyDomainStatus::validation_error,
+            "MTJ solve request gamma0 or mu0 diverges from shared-domain payload or SI permeability",
+            "mtj_solve_v1_constants_mismatch");
+    }
+    FullmagFemModalSharedDomainPayload effective_payload = base_payload;
+    FullmagFemModalLinearizationDescriptor effective_descriptor =
+        *base_payload.linearization_descriptor;
+    std::vector<double> synthesized_alpha_per_node;
+    FullmagFemModalMtjExtensionV1 effective_mtj_ext{};
+    std::string synthesized_ext_digest;
+    const FullmagFemModalMtjExtensionV1 *effective_mtj_ptr = request->mtj_extension;
+
+    if (request->include_gilbert_damping != 0) {
+        if (effective_descriptor.alpha_per_node == nullptr) {
+            synthesized_alpha_per_node.assign(
+                static_cast<std::size_t>(effective_descriptor.node_count),
+                request->alpha_uniform);
+            effective_descriptor.alpha_per_node = synthesized_alpha_per_node.data();
+            effective_descriptor.alpha_per_node_count =
+                static_cast<std::uint64_t>(synthesized_alpha_per_node.size());
+            effective_payload.linearization_descriptor = &effective_descriptor;
+        }
+        if (effective_mtj_ptr != nullptr) {
+            effective_mtj_ext = *effective_mtj_ptr;
+            effective_mtj_ext.mtj_flags |=
+                FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_GILBERT_DAMPING |
+                FULLMAG_FEM_MODAL_MTJ_FLAG_NON_HERMITIAN;
+        } else {
+            effective_mtj_ext.prefix.abi_version = FULLMAG_MTJ_ABI_V1;
+            effective_mtj_ext.prefix.struct_version = FULLMAG_MTJ_STRUCT_VERSION_V1;
+            effective_mtj_ext.prefix.struct_size = sizeof(FullmagFemModalMtjExtensionV1);
+            effective_mtj_ext.schema_version = FULLMAG_FEM_MODAL_MTJ_EXTENSION_V1_SCHEMA;
+            CanonicalDigestBuilder d("mtj_modal_extension_gilbert_synth.v1");
+            d.add_double("alpha_uniform", request->alpha_uniform);
+            d.add_u64("node_count", effective_descriptor.node_count);
+            synthesized_ext_digest = d.sha256_hex();
+            effective_mtj_ext.mtj_extension_digest = synthesized_ext_digest.c_str();
+            effective_mtj_ext.mtj_flags =
+                FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_GILBERT_DAMPING |
+                FULLMAG_FEM_MODAL_MTJ_FLAG_NON_HERMITIAN;
+        }
+        effective_mtj_ptr = &effective_mtj_ext;
+    }
+
+    PoissonAirboxSharedDomainAssemblyResult assembly{};
+    const FrequencyDomainStatus assembly_status = assemble_poisson_airbox_shared_domain_payload(
+        effective_payload,
+        &assembly,
+        nullptr,
+        0u,
+        nullptr,
+        nullptr,
+        true,
+        effective_mtj_ptr);
+    if (assembly_status != FrequencyDomainStatus::ok ||
+        assembly.status != FrequencyDomainStatus::ok) {
+        return write_mtj_error(
+            assembly_status != FrequencyDomainStatus::ok ? assembly_status : assembly.status,
+            assembly.error_message,
+            "mtj_solve_v1_assembly_failed");
+    }
+
+    PoissonAirboxEigenBlockProblem problem{};
+    problem.abi_version = kPoissonAirboxEigenBlockProblemAbiVersion;
+    problem.struct_size = sizeof(PoissonAirboxEigenBlockProblem);
+    problem.q_dof_count = assembly.q_dof_count;
+    problem.phi_dof_count = assembly.phi_dof_count;
+    problem.A_qq = assembly.a_qq.view();
+    problem.A_qphi = assembly.a_qphi.view();
+    problem.A_phiq = assembly.a_phiq.view();
+    problem.A_phiphi = assembly.p.view();
+    problem.B_qq = assembly.b_qq.view();
+    if (!assembly.phi_mean_weights.empty()) {
+        problem.phi_mean_weights = assembly.phi_mean_weights.data();
+        problem.phi_mean_weights_count =
+            static_cast<std::uint64_t>(assembly.phi_mean_weights.size());
+    }
+    problem.k0_demag_probe = &assembly.k0_demag_probe;
+    problem.target_kind =
+        request->target_kind != nullptr ? request->target_kind : "nearest_frequency";
+    problem.target_frequency_hz = request->target_frequency_hz;
+    problem.frequency_min_hz = request->frequency_min_hz;
+    problem.frequency_max_hz = request->frequency_max_hz;
+    problem.residual_tolerance =
+        request->residual_tolerance > 0.0 ? request->residual_tolerance : 1.0e-10;
+    problem.requested_mode_count = std::max<std::uint32_t>(1u, request->requested_mode_count);
+    problem.max_outer_iterations = request->max_outer_iterations > 0
+        ? static_cast<std::uint32_t>(request->max_outer_iterations)
+        : 64u;
+    problem.max_linear_iterations = request->max_linear_iterations > 0
+        ? static_cast<std::uint32_t>(request->max_linear_iterations)
+        : 128u;
+    problem.outer_boundary_kind = assembly.boundary_kind;
+    problem.robin_beta = effective_payload.robin_beta;
+    problem.gauge_policy = assembly.gauge_policy;
+    problem.gauge_reason = std::strcmp(assembly.gauge_policy, "mean_zero_augmented") == 0
+        ? "pure_neumann_nullspace"
+        : "coercive_outer_boundary";
+    problem.assembly_kind = "mfem_weak_form_shared_domain";
+    problem.demag_kind = (effective_payload.magnetic_pair_count == 0u &&
+                          effective_payload.airbox_pair_count == 0u)
+        ? "open_airbox_k0"
+        : "periodic_airbox_k0";
+    problem.phasor_convention = "exp_plus_i_omega_t";
+    problem.eigenvalue_convention = "lambda_imag_positive_frequency";
+    problem.periodic_mesh_certificate_schema = effective_payload.mesh_certificate_schema;
+    problem.magnetic_pair_count = effective_payload.magnetic_pair_count;
+    problem.airbox_pair_count = effective_payload.airbox_pair_count;
+    problem.mesh_generation_identity = effective_payload.mesh_certificate_digest;
+    problem.equilibrium_digest = effective_payload.equilibrium_digest;
+    problem.bias_field_sample_signature = effective_payload.bias_field_sample_signature;
+    problem.boundary_gauge_digest = effective_payload.boundary_gauge_digest;
+    problem.operator_input_digest = assembly.operator_digest;
+    problem.k0_only = true;
+    const bool is_non_hermitian = assembly.non_hermitian ||
+        (request->include_gilbert_damping != 0);
+    problem.alpha_zero_required = !is_non_hermitian;
+    problem.symmetric_mesh_certificate_required = true;
+    problem.periodic_mesh_certificate_required = true;
+    problem.real_fem_blocks = true;
+    problem.production_shared_domain = true;
+    problem.require_cudss_general =
+        effective_mtj_ptr != nullptr &&
+        (effective_mtj_ptr->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_REQUIRE_CUDSS_GENERAL) != 0u;
+    out_result->is_non_hermitian = is_non_hermitian ? 1u : 0u;
+    out_result->q_dof_count = assembly.q_dof_count;
+    out_result->phi_dof_count = assembly.phi_dof_count;
+
+    std::unique_ptr<PoissonAirboxModalEigenResult> eigen_result_storage(
+        new (std::nothrow) PoissonAirboxModalEigenResult{});
+    if (!eigen_result_storage) {
+        return write_mtj_error(
+            FrequencyDomainStatus::operator_error,
+            "failed to allocate modal eigen result",
+            "mtj_solve_v1_oom");
+    }
+    PoissonAirboxModalEigenResult &eigen_result = *eigen_result_storage;
+    FrequencyDomainStatus solve_status = FrequencyDomainStatus::unavailable;
+    bool attempted_gpu = false;
+    bool solved_on_gpu = false;
+    if (request->execution_target == FULLMAG_FEM_MODAL_MTJ_EXECUTION_GPU ||
+        request->execution_target == FULLMAG_FEM_MODAL_MTJ_EXECUTION_AUTO) {
+        attempted_gpu = true;
+#if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_WITH_SLEPC
+        problem.solver_adapter = "k0_poisson_airbox_gpu_petsc_slepc";
+#if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+        if (!is_non_hermitian && !problem.require_cudss_general) {
+            solve_status = fullmag::fem::frequency_domain::solve_poisson_airbox_modal_eigen_gpu_augmented_robin(
+                problem, request->mu0_t_m_a, &eigen_result);
+        } else {
+            solve_status = fullmag::fem::frequency_domain::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
+                problem, &eigen_result);
+        }
+#else
+        solve_status = fullmag::fem::frequency_domain::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
+            problem, &eigen_result);
+#endif
+        out_result->cudss_matrix_type_code = eigen_result.cudss_matrix_type_code;
+        out_result->cudss_matrix_view_code = eigen_result.cudss_matrix_view_code;
+        out_result->used_cudss_mtype_general =
+            eigen_result.cudss_matrix_type_code == FULLMAG_FEM_CUDSS_MTYPE_GENERAL ? 1u : 0u;
+        out_result->used_cudss_mtype_hermitian =
+            eigen_result.cudss_matrix_type_code == FULLMAG_FEM_CUDSS_MTYPE_HERMITIAN ? 1u : 0u;
+        if (solve_status == FrequencyDomainStatus::ok) {
+            solved_on_gpu = true;
+        }
+#else
+        solve_status = FrequencyDomainStatus::unavailable;
+        std::strncpy(
+            eigen_result.error_message,
+            "GPU modal eigensolver requires FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_WITH_SLEPC",
+            sizeof(eigen_result.error_message) - 1u);
+        std::strncpy(
+            eigen_result.stop_reason,
+            "gpu_modal_slepc_unavailable",
+            sizeof(eigen_result.stop_reason) - 1u);
+#endif
+        if (request->execution_target == FULLMAG_FEM_MODAL_MTJ_EXECUTION_GPU &&
+            solve_status != FrequencyDomainStatus::ok) {
+            out_result->cpu_fallback_used = 0u;
+            std::strncpy(out_result->solver_adapter, "k0_poisson_airbox_gpu_petsc_slepc",
+                         sizeof(out_result->solver_adapter) - 1u);
+            return write_mtj_error(
+                solve_status,
+                eigen_result.error_message,
+                eigen_result.stop_reason[0] != '\0'
+                    ? eigen_result.stop_reason
+                    : "mtj_gpu_solve_failed_no_cpu_fallback");
+        }
+    }
+
+    if (!solved_on_gpu) {
+        if (attempted_gpu && request->execution_target == FULLMAG_FEM_MODAL_MTJ_EXECUTION_AUTO &&
+            solve_status != FrequencyDomainStatus::unavailable) {
+            out_result->cpu_fallback_used = 0u;
+            std::strncpy(out_result->solver_adapter, "k0_poisson_airbox_gpu_petsc_slepc",
+                         sizeof(out_result->solver_adapter) - 1u);
+            return write_mtj_error(solve_status, eigen_result.error_message, eigen_result.stop_reason);
+        }
+        if (attempted_gpu && request->execution_target == FULLMAG_FEM_MODAL_MTJ_EXECUTION_AUTO) {
+            out_result->cpu_fallback_used = 1u;
+        }
+        out_result->cudss_matrix_type_code = FULLMAG_FEM_CUDSS_MTYPE_NONE;
+        out_result->cudss_matrix_view_code = FULLMAG_FEM_CUDSS_MVIEW_NONE;
+        out_result->used_cudss_mtype_general = 0u;
+        out_result->used_cudss_mtype_hermitian = 0u;
+        fullmag::fem::frequency_domain::reset_modal_eigen_result_in_place(&eigen_result);
+        problem.solver_adapter = is_non_hermitian
+            ? "k0_poisson_airbox_cpu_full_coupled_slepc"
+            : "k0_poisson_airbox_cpu_schur_slepc";
+        solve_status = solve_poisson_airbox_modal_eigen_cpu_slepc(problem, &eigen_result);
+    }
+
+    std::strncpy(out_result->solver_adapter, problem.solver_adapter,
+                 sizeof(out_result->solver_adapter) - 1u);
+    std::strncpy(out_result->stop_reason, eigen_result.stop_reason,
+                 sizeof(out_result->stop_reason) - 1u);
+    if (solve_status != FrequencyDomainStatus::ok || eigen_result.accepted_modes.empty()) {
+        return write_mtj_error(
+            solve_status != FrequencyDomainStatus::ok
+                ? solve_status
+                : FrequencyDomainStatus::solve_error,
+            eigen_result.error_message,
+            eigen_result.stop_reason);
+    }
+
+    const std::size_t n_modes = eigen_result.accepted_modes.size();
+    out_result->accepted_mode_count = static_cast<std::uint32_t>(n_modes);
+    out_result->relative_residual = eigen_result.eigen_residual_relative;
+    out_result->magnetic_block_backward_error = eigen_result.magnetic_block_backward_error;
+    out_result->poisson_block_backward_error = eigen_result.poisson_block_backward_error;
+    out_result->slepc_reported_backward_error = eigen_result.slepc_reported_backward_error;
+    out_result->eigenvalue_real_per_s = new double[n_modes]{};
+    out_result->eigenvalue_imag_rad_per_s = new double[n_modes]{};
+    out_result->omega_rad_s = new double[n_modes]{};
+    out_result->frequency_hz = new double[n_modes]{};
+    out_result->decay_rate_per_s = new double[n_modes]{};
+    out_result->mode_relative_residuals = new double[n_modes]{};
+    if (request->export_eigenvectors != 0 && assembly.q_dof_count > 0u) {
+        const std::uint64_t len = 2u * assembly.q_dof_count * static_cast<std::uint64_t>(n_modes);
+        out_result->mode_q_real_imag = new double[static_cast<std::size_t>(len)]{};
+        out_result->mode_q_real_imag_len = len;
+    }
+    for (std::size_t m = 0u; m < n_modes; ++m) {
+        const auto &mode = eigen_result.accepted_modes[m];
+        out_result->eigenvalue_real_per_s[m] = mode.eigenvalue_real;
+        out_result->eigenvalue_imag_rad_per_s[m] = mode.eigenvalue_imag;
+        out_result->omega_rad_s[m] = mode.omega_rad_s;
+        out_result->frequency_hz[m] = mode.frequency_hz;
+        out_result->decay_rate_per_s[m] = -mode.eigenvalue_real;
+        out_result->mode_relative_residuals[m] = mode.relative_residual;
+        if (out_result->mode_q_real_imag != nullptr) {
+            const std::size_t base = m * static_cast<std::size_t>(2u * assembly.q_dof_count);
+            for (std::size_t k = 0u; k < static_cast<std::size_t>(assembly.q_dof_count); ++k) {
+                if (k < mode.full_vector.size()) {
+                    out_result->mode_q_real_imag[base + 2u * k] = mode.full_vector[k].real();
+                    out_result->mode_q_real_imag[base + 2u * k + 1u] = mode.full_vector[k].imag();
+                }
+            }
+        }
+    }
+    return write_mtj_error(FrequencyDomainStatus::ok, "", eigen_result.stop_reason);
+#endif
+}
+
+void fullmag_fem_modal_mtj_result_v1_destroy(FullmagFemModalMtjSolveResultV1 *result)
+{
+    if (result == nullptr) {
+        return;
+    }
+    delete[] result->eigenvalue_real_per_s;
+    delete[] result->eigenvalue_imag_rad_per_s;
+    delete[] result->omega_rad_s;
+    delete[] result->frequency_hz;
+    delete[] result->decay_rate_per_s;
+    delete[] result->mode_relative_residuals;
+    delete[] result->mode_q_real_imag;
+    *result = FullmagFemModalMtjSolveResultV1{};
+}
+
+} // extern "C"

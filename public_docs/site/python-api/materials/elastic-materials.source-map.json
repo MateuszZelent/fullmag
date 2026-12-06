@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/materials/elastic-materials.md",
-    "reviewed_revision": "bb3c72e2e336f02e1bdc5334c7e4a231dec226ed",
+    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
     "reviewed_at": "2026-12-04"
   },
   "backend_matrix": [
@@ -9,25 +9,25 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, damping, and elastic_only verified in FP64 across G1-G8 and 4-rank MPI G8."
+      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, damping, Taylor-Hood P2/P1 for nu_eff >= 0.499 (G11), and elastic_only verified in FP64 across G1-G11 and 4-rank MPI G8."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, damping, and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G8."
+      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, damping, Taylor-Hood P2/P1 cuDSS for nu_eff >= 0.499 (G11), and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G11."
     },
     {
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, Virieux/Lebedev/IMEX-z, damping, and elastic_only verified in FP64 against G1-G8."
+      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, Virieux/Lebedev/IMEX-z, staggered mixed u-p for nu_eff >= 0.499 (G11), damping, and elastic_only verified in FP64 against G1-G11."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "CUDA Virieux/IMEX-z, cuDSS/GMG quasistatics, damping, and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G8."
+      "reason": "CUDA Virieux/IMEX-z, cuDSS/GMG quasistatics, staggered mixed u-p cuDSS for nu_eff >= 0.499 (G11), damping, and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G11."
     }
   ],
   "equations": [],
@@ -50,6 +50,18 @@
       "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
       "symbol": "class KelvinVoigtDamping",
       "responsibility": "anisotropic viscosity and congruent SPD from_fQ damping model"
+    },
+    {
+      "id": "source_rayleigh_damping",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class RayleighDamping",
+      "responsibility": "proportional Rayleigh damping (alpha_r_per_s, beta_r_s) and from_Q_window constructor"
+    },
+    {
+      "id": "source_combined_damping",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class CombinedMechanicalDamping",
+      "responsibility": "combined mass-proportional and Kelvin-Voigt viscous damping model"
     },
     {
       "id": "source_elastic_material",
@@ -92,6 +104,12 @@
       "path": "crates/fullmag-authoring/src/material_source.rs",
       "symbol": "MaterialClass",
       "responsibility": "canonical material-class enum and Born/domain validation across Rust and API v2"
+    },
+    {
+      "id": "source_material_elastic_symmetry",
+      "path": "crates/fullmag-authoring/src/material_source.rs",
+      "symbol": "MaterialElasticSymmetry",
+      "responsibility": "7-symmetry catalog elastic enum with Cholesky Born SPD and IR lowering"
     }
   ],
   "public_api": {

@@ -407,6 +407,9 @@ __global__ void combine_effective_field_fp64_kernel(
     double uz,
     const double * __restrict__ ku1_field,
     const double * __restrict__ ku2_field,
+    const double * __restrict__ anis_ux,
+    const double * __restrict__ anis_uy,
+    const double * __restrict__ anis_uz,
     double ms_scalar,
     const double * __restrict__ ms_field,
     double exchange_stiffness,
@@ -501,15 +504,18 @@ __global__ void combine_effective_field_fp64_kernel(
         double mu0 = 4.0 * kFullmagPi * 1e-7;
         double ku1_val = ku1_field ? ku1_field[idx] : Ku1;
         double ku2_val = ku2_field ? ku2_field[idx] : Ku2;
-        
-        double m_dot_u = mx * ux + my * uy + mz * uz;
+        const double u_x = anis_ux ? anis_ux[idx] : ux;
+        const double u_y = anis_uy ? anis_uy[idx] : uy;
+        const double u_z = anis_uz ? anis_uz[idx] : uz;
+
+        double m_dot_u = mx * u_x + my * u_y + mz * u_z;
         double prefactor = 2.0 / (mu0 * ms);
-        
+
         double term = prefactor * (ku1_val * m_dot_u + 2.0 * ku2_val * m_dot_u * m_dot_u * m_dot_u);
-        
-        hx += term * ux;
-        hy += term * uy;
-        hz += term * uz;
+
+        hx += term * u_x;
+        hy += term * u_y;
+        hz += term * u_z;
     }
 
     if (has_cubic_anisotropy && ms > 0.0) {
@@ -733,6 +739,9 @@ __global__ void anisotropy_field_fp64_kernel(
     double uz,
     const double * __restrict__ ku1_field,
     const double * __restrict__ ku2_field,
+    const double * __restrict__ anis_ux,
+    const double * __restrict__ anis_uy,
+    const double * __restrict__ anis_uz,
     double ms_scalar,
     const double * __restrict__ ms_field,
     int has_cubic_anisotropy,
@@ -762,12 +771,15 @@ __global__ void anisotropy_field_fp64_kernel(
             double mu0 = 4.0 * kFullmagPi * 1e-7;
             double ku1_val = ku1_field ? ku1_field[idx] : Ku1;
             double ku2_val = ku2_field ? ku2_field[idx] : Ku2;
-            double m_dot_u = mx * ux + my * uy + mz * uz;
+            const double u_x = anis_ux ? anis_ux[idx] : ux;
+            const double u_y = anis_uy ? anis_uy[idx] : uy;
+            const double u_z = anis_uz ? anis_uz[idx] : uz;
+            double m_dot_u = mx * u_x + my * u_y + mz * u_z;
             double prefactor = 2.0 / (mu0 * ms);
             double term = prefactor * (ku1_val * m_dot_u + 2.0 * ku2_val * m_dot_u * m_dot_u * m_dot_u);
-            hx += term * ux;
-            hy += term * uy;
-            hz += term * uz;
+            hx += term * u_x;
+            hy += term * u_y;
+            hz += term * u_z;
         }
 
         if (has_cubic_anisotropy && ms > 0.0) {
@@ -1135,6 +1147,9 @@ static void launch_effective_field_fp64_impl(
         ctx.anisU[2],
         ctx.ku1_field,
         ctx.ku2_field,
+        ctx.anisotropy_axis_x,
+        ctx.anisotropy_axis_y,
+        ctx.anisotropy_axis_z,
         ctx.Ms,
         ctx.ms_field,
         ctx.A,
@@ -1342,6 +1357,9 @@ void launch_anisotropy_field_fp64(Context &ctx) {
         ctx.anisU[2],
         ctx.ku1_field,
         ctx.ku2_field,
+        ctx.anisotropy_axis_x,
+        ctx.anisotropy_axis_y,
+        ctx.anisotropy_axis_z,
         ctx.Ms,
         ctx.ms_field,
         ctx.has_cubic_anisotropy ? 1 : 0,

@@ -1,12 +1,13 @@
 """Read-only readiness of the actual container process tree."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
 import socket
 import stat
-import urllib.request
+import uuid
 from typing import Any, Mapping
 
 
@@ -31,6 +32,9 @@ def backend_receipt_path(environment: Mapping[str, str] | None = None) -> Path:
 
 BACKEND_RECEIPT_PATH = backend_receipt_path()
 MAX_BACKEND_RECEIPT_BYTES = 512 * 1024
+MAX_BACKEND_RESPONSE_BYTES = 512 * 1024
+BACKEND_INTERNAL_HOST = "127.0.0.1"
+BACKEND_INTERNAL_PORT = 8081
 # The native control probe may use three seconds before Windows-folder I/O.
 BACKEND_LIVENESS_TIMEOUT_SECONDS = 5.0
 
@@ -224,26 +228,204 @@ def _check_frontend_dev_liveness(
         raise RuntimeError(f"frontend TCP liveness failed: {error}") from error
 
 
-def _check_backend_readiness(receipt_path: Path = BACKEND_RECEIPT_PATH) -> None:
+def _api_auth_token() -> str | None:
+    token = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
+    if not token:
+        return None
+    if "\r" in token or "\n" in token:
+        raise RuntimeError("FULLMAG_API_AUTH_TOKEN contains invalid header characters")
+    return token
+
+
+def _validate_canonical_nonzero_uuid(raw: Any, label: str) -> str:
+    if not isinstance(raw, str):
+        raise RuntimeError(f"{label} must be a canonical nonzero UUID")
+    value = raw.strip()
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as error:
+        raise RuntimeError(f"{label} must be a canonical nonzero UUID") from error
+    if parsed.int == 0 or str(parsed) != value:
+        raise RuntimeError(f"{label} must be a canonical nonzero UUID")
+    return value
+
+
+def _expected_api_instance_id(receipt: Mapping[str, Any]) -> str | None:
+    raw_receipt = receipt.get("api_instance_id")
+    receipt_instance = (
+        _validate_canonical_nonzero_uuid(raw_receipt, "backend receipt api_instance_id")
+        if raw_receipt is not None
+        else None
+    )
+    raw_env = os.environ.get("FULLMAG_API_INSTANCE_ID")
+    env_instance = (
+        _validate_canonical_nonzero_uuid(raw_env, "FULLMAG_API_INSTANCE_ID")
+        if raw_env is not None and raw_env.strip()
+        else None
+    )
+    if (
+        receipt_instance is not None
+        and env_instance is not None
+        and receipt_instance != env_instance
+    ):
+        raise RuntimeError("FULLMAG_API_INSTANCE_ID differs from backend receipt api_instance_id")
+    return receipt_instance or env_instance
+
+
+def _optional_single_header(response: Any, name: str) -> str | None:
+    getter = getattr(response, "getheaders", None)
+    if not callable(getter):
+        return None
+    headers = getter()
+    values = [str(value).strip() for key, value in headers if str(key).lower() == name.lower()]
+    if not values:
+        return None
+    if len(values) != 1 or not values[0]:
+        raise RuntimeError(f"backend probe header {name} is ambiguous or empty")
+    return values[0]
+
+
+def _read_bounded_response_body(response: Any, path: str) -> bytes:
+    body = response.read(MAX_BACKEND_RESPONSE_BYTES + 1)
+    if len(body) > MAX_BACKEND_RESPONSE_BYTES:
+        raise RuntimeError(f"backend probe {path} exceeded its size bound")
+    return body
+
+
+def _check_backend_readiness(
+    receipt_path: Path = BACKEND_RECEIPT_PATH,
+    *,
+    api_port: int = BACKEND_INTERNAL_PORT,
+) -> None:
     receipt = _read_bounded_json(
         receipt_path, "backend process-tree receipt", MAX_BACKEND_RECEIPT_BYTES
     )
     if (receipt.get("schema") != "fullmag.docker-process-tree.v1"
             or receipt.get("state") != "ready"):
         raise RuntimeError("backend supervisor has not confirmed startup readiness")
-    with urllib.request.urlopen("http://127.0.0.1:8081/healthz", timeout=2) as response:
-        if response.status != 200:
-            raise RuntimeError("backend API is unavailable")
-    with urllib.request.urlopen(
-        "http://127.0.0.1:8081/v2/platform/runtime-service",
+    if not 1 <= api_port <= 65535:
+        raise RuntimeError("invalid loopback backend probe port")
+    expected_api_instance_id = _expected_api_instance_id(receipt)
+    api_auth_token = _api_auth_token()
+    if api_auth_token is not None and expected_api_instance_id is None:
+        raise RuntimeError(
+            "FULLMAG_API_AUTH_TOKEN requires a trusted api_instance_id in the backend receipt "
+            "or FULLMAG_API_INSTANCE_ID"
+        )
+
+    connection = http.client.HTTPConnection(
+        BACKEND_INTERNAL_HOST,
+        api_port,
         timeout=BACKEND_LIVENESS_TIMEOUT_SECONDS,
-    ) as response:
-        status = json.load(response)
-        if (response.status != 200
-                or status.get("schema_version") != "application_service_status.v1"
-                or status.get("state") != "ready"
-                or status.get("configured") is not True):
+    )
+    try:
+        # 1. Confirm fullmag-api and expected instance on an unauthenticated
+        #    keep-alive GET /healthz before sending any Bearer credential.
+        connection.request(
+            "GET",
+            "/healthz",
+            headers={
+                "Host": f"{BACKEND_INTERNAL_HOST}:{api_port}",
+                "Accept": "application/json",
+                "Connection": "keep-alive",
+            },
+        )
+        health_resp = connection.getresponse()
+        health_body = _read_bounded_response_body(health_resp, "/healthz")
+        if 300 <= health_resp.status < 400:
+            raise RuntimeError("backend /healthz redirect is not allowed")
+        if health_resp.status != 200:
+            raise RuntimeError("backend API is unavailable")
+        try:
+            health_doc = json.loads(
+                health_body.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise RuntimeError(f"backend /healthz JSON is invalid: {error}") from error
+        if (
+            not isinstance(health_doc, dict)
+            or health_doc.get("status") != "ok"
+            or health_doc.get("service") != "fullmag-api"
+        ):
+            raise RuntimeError("backend /healthz did not confirm fullmag-api identity")
+        health_contract = _optional_single_header(health_resp, "x-api-contract-version")
+        if health_contract is not None and health_contract != "1.0.0":
+            raise RuntimeError("backend /healthz returned unsupported API contract version")
+        health_instance = _optional_single_header(health_resp, "x-fullmag-api-instance")
+        verified_instance_id: str | None = None
+        if expected_api_instance_id is not None:
+            if health_instance != expected_api_instance_id:
+                raise RuntimeError(
+                    "backend /healthz x-fullmag-api-instance differs from expected API instance"
+                )
+            verified_instance_id = expected_api_instance_id
+        elif health_instance is not None:
+            verified_instance_id = _validate_canonical_nonzero_uuid(
+                health_instance, "backend /healthz x-fullmag-api-instance"
+            )
+        if getattr(health_resp, "will_close", False) or getattr(connection, "sock", None) is None:
+            raise RuntimeError(
+                "backend /healthz closed keep-alive connection before readiness probe"
+            )
+        orig_sock = connection.sock
+
+        # 2. Send GET /v2/platform/runtime-service on THAT EXACT SAME live socket.
+        runtime_headers = {
+            "Host": f"{BACKEND_INTERNAL_HOST}:{api_port}",
+            "Accept": "application/json",
+            "Connection": "close",
+        }
+        if verified_instance_id is not None:
+            runtime_headers["x-fullmag-api-instance"] = verified_instance_id
+        if api_auth_token is not None:
+            runtime_headers["Authorization"] = f"Bearer {api_auth_token}"
+        if connection.sock is not orig_sock:
+            raise RuntimeError(
+                "backend keep-alive socket changed before sending readiness probe"
+            )
+        connection.request("GET", "/v2/platform/runtime-service", headers=runtime_headers)
+        if connection.sock is not orig_sock:
+            raise RuntimeError(
+                "backend keep-alive socket reconnected during readiness probe"
+            )
+        runtime_resp = connection.getresponse()
+        runtime_body = _read_bounded_response_body(
+            runtime_resp, "/v2/platform/runtime-service"
+        )
+        if 300 <= runtime_resp.status < 400:
+            raise RuntimeError("backend readiness redirect is not allowed")
+        if runtime_resp.status != 200:
             raise RuntimeError("native backend readiness is not confirmed")
+        runtime_instance = _optional_single_header(runtime_resp, "x-fullmag-api-instance")
+        if expected_api_instance_id is not None:
+            if runtime_instance != expected_api_instance_id:
+                raise RuntimeError(
+                    "backend readiness x-fullmag-api-instance differs from expected API instance"
+                )
+        elif (
+            verified_instance_id is not None
+            and runtime_instance is not None
+            and runtime_instance != verified_instance_id
+        ):
+            raise RuntimeError(
+                "backend readiness x-fullmag-api-instance changed from /healthz identity"
+            )
+    except (OSError, http.client.HTTPException) as error:
+        raise RuntimeError(f"backend readiness probe failed: {error}") from error
+    finally:
+        connection.close()
+
+    try:
+        status = json.loads(
+            runtime_body.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"native backend readiness JSON is invalid: {error}") from error
+    if (not isinstance(status, dict)
+            or status.get("schema_version") != "application_service_status.v1"
+            or status.get("state") != "ready"
+            or status.get("configured") is not True):
+        raise RuntimeError("native backend readiness is not confirmed")
 
 
 def _run() -> None:

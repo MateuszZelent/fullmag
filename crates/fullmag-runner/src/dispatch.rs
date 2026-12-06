@@ -65,7 +65,9 @@ pub(crate) use crate::solver_runtime::selection::{
 };
 #[cfg(test)]
 pub(crate) use crate::solvers::fdm::execute::execute_fdm;
-pub(crate) use crate::solvers::fdm::execute::{execute_fdm_in_mode, execute_fdm_multilayer};
+pub(crate) use crate::solvers::fdm::execute::{
+    execute_fdm_in_mode, execute_fdm_in_mode_with_terminal_vortex, execute_fdm_multilayer,
+};
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 use crate::types::FemPoissonDemagProvenance;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -439,70 +441,85 @@ fn magnetic_markers_from_mesh_parts(plan: &FemPlanIR) -> BTreeSet<u32> {
 }
 
 pub(crate) fn non_magnetic_solid_element_markers(plan: &FemPlanIR) -> BTreeSet<u32> {
-    let Some(mech) = plan.mechanics.as_ref() else {
-        return BTreeSet::new();
-    };
-    if plan.is_elastic_only() || mech.materials_voigt_lab.is_empty() {
-        return BTreeSet::new();
-    }
-    let distinct_nonzero: Vec<u32> = plan
-        .mesh
-        .element_markers
-        .iter()
-        .copied()
-        .filter(|m| *m != 0)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let resolve_marker = |object_id: &str, geometry_name: &str, fallback: u32| -> u32 {
-        for part in &plan.mesh_parts {
-            let matches = part.object_id.as_deref() == Some(object_id)
-                || part.id == object_id
-                || part.geometry_id.as_deref() == Some(geometry_name);
-            if !matches {
-                continue;
-            }
-            match &part.element_selector {
-                fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
-                    if let Some(&m) = markers.iter().find(|&&m| m != 0) {
-                        return m;
-                    }
-                }
-                fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
-                    let s = *start as usize;
-                    let e = s
-                        .saturating_add(*count as usize)
-                        .min(plan.mesh.element_markers.len());
-                    if let Some(&m) = plan.mesh.element_markers[s..e].iter().find(|&&m| m != 0) {
-                        return m;
-                    }
-                }
-                fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
-                | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
-            }
-        }
-        if distinct_nonzero.len() == 1 {
-            return distinct_nonzero[0];
-        }
-        if fallback != 0 {
-            fallback
-        } else {
-            distinct_nonzero.first().copied().unwrap_or(1)
-        }
-    };
     let mut fm_markers = BTreeSet::new();
     let mut nm_markers = BTreeSet::new();
-    for mat in &mech.materials_voigt_lab {
-        let mk = resolve_marker(&mat.object_id, &mat.geometry_name, u32::from(mat.material_id));
-        if mat.is_ferromagnet {
-            fm_markers.insert(mk);
-        } else if mk != 0 {
-            nm_markers.insert(mk);
+    if let Some(mech) = plan.mechanics.as_ref() {
+        if !plan.is_elastic_only() && !mech.materials_voigt_lab.is_empty() {
+            let distinct_nonzero: Vec<u32> = plan
+                .mesh
+                .element_markers
+                .iter()
+                .copied()
+                .filter(|m| *m != 0)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let resolve_marker = |object_id: &str, geometry_name: &str, fallback: u32| -> u32 {
+                for part in &plan.mesh_parts {
+                    let matches = part.object_id.as_deref() == Some(object_id)
+                        || part.id == object_id
+                        || part.geometry_id.as_deref() == Some(geometry_name);
+                    if !matches {
+                        continue;
+                    }
+                    match &part.element_selector {
+                        fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                            if let Some(&m) = markers.iter().find(|&&m| m != 0) {
+                                return m;
+                            }
+                        }
+                        fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                            let s = *start as usize;
+                            let e = s
+                                .saturating_add(*count as usize)
+                                .min(plan.mesh.element_markers.len());
+                            if let Some(&m) = plan.mesh.element_markers[s..e].iter().find(|&&m| m != 0) {
+                                return m;
+                            }
+                        }
+                        fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
+                        | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
+                    }
+                }
+                if distinct_nonzero.len() == 1 {
+                    return distinct_nonzero[0];
+                }
+                if fallback != 0 {
+                    fallback
+                } else {
+                    distinct_nonzero.first().copied().unwrap_or(1)
+                }
+            };
+            for mat in &mech.materials_voigt_lab {
+                let mk = resolve_marker(&mat.object_id, &mat.geometry_name, u32::from(mat.material_id));
+                if mat.is_ferromagnet {
+                    fm_markers.insert(mk);
+                } else if mk != 0 {
+                    nm_markers.insert(mk);
+                }
+            }
+        }
+    }
+    for resolved in &plan.spin_transport_plans {
+        if let Some(tier2) = resolved.fem_tier2_broken_h1.as_ref() {
+            if tier2.element_materials.len() == plan.mesh.element_markers.len() {
+                for (elem_idx, mat) in tier2.element_materials.iter().enumerate() {
+                    let marker = plan.mesh.element_markers[elem_idx];
+                    if marker == 0 {
+                        continue;
+                    }
+                    if mat.is_magnetic {
+                        fm_markers.insert(marker);
+                    } else {
+                        nm_markers.insert(marker);
+                    }
+                }
+            }
         }
     }
     nm_markers
         .into_iter()
-        .filter(|m| !fm_markers.contains(m))
+        .filter(|m| *m != 0 && !fm_markers.contains(m))
         .collect()
 }
 
@@ -959,6 +976,39 @@ fn fem_gpu_rk_plan_ineligible_error(message: String) -> RunError {
 
 fn fem_plan_gpu_request_is_forced(requested_device: &str) -> bool {
     matches!(requested_device, "gpu" | "all_in_gpu")
+}
+
+fn fem_plan_is_mtj_coupled(plan: &FemPlanIR) -> bool {
+    plan.mtj_interfaces
+        .as_ref()
+        .is_some_and(|mtj| mtj.tunnel_transport.is_some())
+        || plan
+            .mesh_build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+            .is_some_and(|cert| !cert.scalar_potential_tie_pairs.is_empty())
+}
+
+fn require_forced_mtj_fem_gpu_no_fallback(
+    plan: Option<&FemPlanIR>,
+    requested_device: &str,
+    resolved_engine: FemEngine,
+    fallback: Option<&ResolvedFallback>,
+) -> Result<(), RunError> {
+    if plan.is_some_and(fem_plan_is_mtj_coupled)
+        && fem_plan_gpu_request_is_forced(requested_device)
+        && resolved_engine != FemEngine::NativeGpu
+    {
+        return Err(RunError {
+            message: format!(
+                "mtj_forced_gpu_fallback_forbidden: forced GPU requested for FEM MTJ plan cannot fall back to CPU ({})",
+                fallback
+                    .map(|f| f.message.as_str())
+                    .unwrap_or("native FEM GPU unavailable")
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn fem_gpu_min_nodes_threshold() -> Option<usize> {
@@ -1518,6 +1568,7 @@ fn resolve_fem_engine_with_registry(
         }
     }
 
+    require_forced_mtj_fem_gpu_no_fallback(plan, &requested_device, engine, fallback.as_ref())?;
     let fem_crossover_decision = reconcile_pinned_fem_crossover_decision(
         fem_crossover_decision,
         &resolved.device,
@@ -1886,7 +1937,11 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
             fem_crossover_decision: None,
         });
     }
-    if !plan.spin_transport_plans.is_empty() {
+    if plan
+        .spin_transport_plans
+        .iter()
+        .any(|p| p.fem_tier2_broken_h1.is_none())
+    {
         if fem_gpu_execution_forced() || strict_fem_gpu_requested(problem) {
             return Err(RunError {
                 message: "FEM steady spin transport is qualified only for CPU-double; an explicit GPU execution request cannot fall back before provenance".to_string(),
@@ -1900,12 +1955,19 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     }
     let fem_crossover_decision =
         (requested_device == "auto").then(|| resolve_auto_fem_plan_device(plan, preview_enabled));
-    apply_fem_gpu_plan_constraints(
+    let result = apply_fem_gpu_plan_constraints(
         plan,
         resolve_fem_engine_with_effective_request(problem, &requested_device)?,
         fem_plan_gpu_request_is_forced(&requested_device),
         fem_crossover_decision,
-    )
+    )?;
+    require_forced_mtj_fem_gpu_no_fallback(
+        Some(plan),
+        &requested_device,
+        result.engine,
+        result.fallback.as_ref(),
+    )?;
+    Ok(result)
 }
 
 pub(crate) fn snapshot_fdm_preview(
@@ -2186,7 +2248,7 @@ impl FemStaticPbcDecision {
 /// | exchange + demag + anisotropy        | NativeDemagPoisson       |
 /// | exchange + demag + DMI               | NativeDemagPoisson       |
 /// | thermal / STT / Oersted / MEL        | Unsupported              |
-fn fem_static_periodic_decision(plan: &FemPlanIR) -> FemStaticPbcDecision {
+pub(crate) fn fem_static_periodic_decision(plan: &FemPlanIR) -> FemStaticPbcDecision {
     if plan.mesh.periodic_node_pairs.is_empty() {
         return FemStaticPbcDecision::native(FemStaticPbcLane::None);
     }
@@ -2674,6 +2736,8 @@ fn execute_pure_elastic_native_fem(
         (None, None)
     };
     let initial_resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
+    let initial_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
+    let initial_piezo_telemetry = backend.mechanics_piezo_telemetry_provenance()?;
     let mut provenance = ExecutionProvenance {
         execution_engine: if use_gpu {
             "fem_native_gpu".to_string()
@@ -2686,6 +2750,8 @@ fn execute_pure_elastic_native_fem(
         hypre_version,
         resolved_linear_solver: initial_resolved_solver,
         fem_mech_submesh_node_indices: Some(backend.copy_mech_vertex_to_parent()?),
+        fem_mechanics_v21_telemetry: initial_v21_telemetry,
+        piezoelectric_telemetry: initial_piezo_telemetry,
         ..ExecutionProvenance::default()
     };
     let mut artifacts = match artifact_writer {
@@ -2718,7 +2784,7 @@ fn execute_pure_elastic_native_fem(
             ..StepStats::default()
         };
         backend.populate_mechanics_step_stats(&mut s)?;
-        s.e_total = s.e_el + s.e_kin_el;
+        s.e_total = s.e_el + s.e_kin_el + s.e_elec;
         Ok(s)
     };
 
@@ -2830,8 +2896,22 @@ fn execute_pure_elastic_native_fem(
     }
 
     let resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
+    let final_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
+    let final_piezo_telemetry = backend.mechanics_piezo_telemetry_provenance()?;
+    let mut provenance_changed = false;
     if resolved_solver.is_some() && resolved_solver != provenance.resolved_linear_solver {
         provenance.resolved_linear_solver = resolved_solver;
+        provenance_changed = true;
+    }
+    if final_v21_telemetry != provenance.fem_mechanics_v21_telemetry {
+        provenance.fem_mechanics_v21_telemetry = final_v21_telemetry;
+        provenance_changed = true;
+    }
+    if final_piezo_telemetry != provenance.piezoelectric_telemetry {
+        provenance.piezoelectric_telemetry = final_piezo_telemetry;
+        provenance_changed = true;
+    }
+    if provenance_changed {
         artifacts.replace_provenance_synchronously(provenance.clone())?;
     }
     let completion = crate::relaxation::resolve_stage_completion(
@@ -2855,6 +2935,7 @@ fn execute_pure_elastic_native_fem(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_fem_with_context_in_mode<'a>(
     engine: FemEngine,
     plan: &FemPlanIR,
@@ -2868,6 +2949,37 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
     >,
     execution_mode: ExecutionMode,
 ) -> Result<ExecutedRun, RunError> {
+    execute_fem_with_context_in_mode_and_vortex(
+        engine,
+        plan,
+        stage_context,
+        until_seconds,
+        outputs,
+        live,
+        artifact_writer,
+        physics_execution_context,
+        execution_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
+    engine: FemEngine,
+    plan: &FemPlanIR,
+    stage_context: &FemStageExecutionContext,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    live: Option<LiveStepConsumer<'a>>,
+    artifact_writer: Option<ArtifactPipelineSender>,
+    physics_execution_context: Option<
+        &crate::physics_graph_execution::PhysicsGraphExecutionContext,
+    >,
+    execution_mode: ExecutionMode,
+    vortex_terminal_override: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+) -> Result<ExecutedRun, RunError> {
+    #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+    let _ = vortex_terminal_override;
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     let _ = physics_execution_context;
     let normalized_plan = normalized_fem_plan_for_runtime(plan)?;
@@ -2903,15 +3015,45 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
     {
         None
     } else {
-        if engine != FemEngine::CpuNative {
-            return Err(RunError {
-                message: "FEM charge/spin transport resolved CPU-double, but runtime selected GPU; refusing hidden fallback before provenance".to_string(),
-            });
+        let has_tier2_spin_transport =
+            crate::native_fem::plan_has_tier2_spin_transport(&normalized_plan);
+        let has_conforming_spin_transport = normalized_plan
+            .spin_transport_plans
+            .iter()
+            .any(|p| p.fem_tier2_broken_h1.is_none());
+        if has_tier2_spin_transport {
+            for resolved in &normalized_plan.spin_transport_plans {
+                if resolved.fem_tier2_broken_h1.is_some() {
+                    if resolved.resolved_device == fullmag_ir::ExecutionDevice::Gpu
+                        && engine != FemEngine::NativeGpu
+                    {
+                        return Err(RunError {
+                            message: "FEM Tier-2 spin transport resolved GPU, but runtime selected CPU; refusing silent fallback".to_string(),
+                        });
+                    }
+                    if resolved.resolved_device == fullmag_ir::ExecutionDevice::Cpu
+                        && engine != FemEngine::CpuNative
+                    {
+                        return Err(RunError {
+                            message: "FEM Tier-2 spin transport resolved CPU, but runtime selected GPU; refusing device mismatch".to_string(),
+                        });
+                    }
+                }
+            }
         }
-        let charge =
-            crate::native_fem::execute_native_fem_charge_transport_plans(&normalized_plan)?;
-        let spin = crate::native_fem::execute_native_fem_steady_transport_plans(&normalized_plan)?;
-        merge_native_fem_transport_bundles(charge, spin)?
+        if has_conforming_spin_transport || !normalized_plan.charge_transport_plans.is_empty() {
+            if engine != FemEngine::CpuNative {
+                return Err(RunError {
+                    message: "FEM charge/spin transport resolved CPU-double, but runtime selected GPU; refusing hidden fallback before provenance".to_string(),
+                });
+            }
+            let charge =
+                crate::native_fem::execute_native_fem_charge_transport_plans(&normalized_plan)?;
+            let spin = crate::native_fem::execute_native_fem_steady_transport_plans(&normalized_plan)?;
+            merge_native_fem_transport_bundles(charge, spin)?
+        } else {
+            None
+        }
     };
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     if let Some(field) = transport_bundle
@@ -3033,7 +3175,7 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
     };
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     let runtime_outputs = outputs;
-    let executed = match engine {
+    let mut executed = match engine {
         FemEngine::CpuNative => {
             let cpu_plan = fem_plan_for_cpu_native(&normalized_plan);
             execute_native_fem(
@@ -3045,6 +3187,7 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
                 live,
                 artifact_writer,
                 execution_mode,
+                vortex_terminal_override,
             )
         }
         FemEngine::NativeGpu => {
@@ -3058,11 +3201,10 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
                 live,
                 artifact_writer,
                 execution_mode,
+                vortex_terminal_override,
             )
         }
     }?;
-    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-    let mut executed = executed;
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     if let Some(mut bundle) = transport_bundle {
         if let Some(context) = physics_execution_context {
@@ -3098,6 +3240,35 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
             executed.field_snapshots.extend(bundle.field_snapshots);
         }
         executed.auxiliary_artifacts.extend(bundle.artifacts);
+    }
+    if executed.result.status == crate::types::RunStatus::Completed
+        && !normalized_plan.mesh.periodic_node_pairs.is_empty()
+        && normalized_plan.relaxation.is_some()
+        && matches!(
+            pbc_decision.lane,
+            FemStaticPbcLane::NativeExchangeOnly
+                | FemStaticPbcLane::NativeAnisotropy
+                | FemStaticPbcLane::NativeDemagPoisson
+        )
+    {
+        let attestation =
+            crate::fem_static_pbc_attestation::FemStaticPbcLaneAttestationV1::from_completed_native_dispatch(
+                plan,
+                &pbc_decision,
+                &executed.provenance.execution_engine,
+                &executed.provenance.precision,
+            )?
+            .auxiliary_artifact()?;
+        if executed
+            .auxiliary_artifacts
+            .iter()
+            .any(|artifact| artifact.relative_path == attestation.relative_path)
+        {
+            return Err(RunError {
+                message: "duplicate_fem_static_pbc_lane_attestation".into(),
+            });
+        }
+        executed.auxiliary_artifacts.push(attestation);
     }
     Ok(executed)
 }
@@ -3941,6 +4112,7 @@ fn record_native_fem_initial_field_snapshots(
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+#[allow(clippy::too_many_arguments)]
 fn execute_native_fem(
     engine: FemEngine,
     plan: &FemPlanIR,
@@ -3950,6 +4122,7 @@ fn execute_native_fem(
     mut live: Option<LiveStepConsumer<'_>>,
     artifact_writer: Option<ArtifactPipelineSender>,
     execution_mode: ExecutionMode,
+    vortex_terminal_override: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 ) -> Result<ExecutedRun, RunError> {
     #[cfg(not(feature = "fem-gpu"))]
     if engine == FemEngine::NativeGpu {
@@ -4124,10 +4297,38 @@ fn execute_native_fem(
             )?)
         };
     let dt_is_fixed = plan.fixed_timestep.is_some();
+    let requests_vortex_during_run = artifact_writer
+        .as_ref()
+        .is_some_and(ArtifactPipelineSender::requests_vortex_core)
+        || crate::fdm::multilayer::outputs_request_vortex_core(outputs);
+    let resolved_vortex_params_owned = artifact_writer
+        .as_ref()
+        .and_then(ArtifactPipelineSender::vortex_tracker_params)
+        .cloned()
+        .or_else(|| vortex_terminal_override.cloned());
+    let vortex_during_run = if requests_vortex_during_run {
+        crate::native_fem::mtj_transport::NativeFemVortexTrackerContext::from_plan(
+            plan,
+            resolved_vortex_params_owned.as_ref(),
+        )
+    } else {
+        None
+    };
+    let vortex_terminal = vortex_during_run.clone().or_else(|| {
+        vortex_terminal_override.and_then(|params| {
+            crate::native_fem::mtj_transport::NativeFemVortexTrackerContext::from_plan(
+                plan,
+                Some(params),
+            )
+        })
+    });
     let mut steps = Vec::new();
     let current_stats = if needs_initial_snapshot {
         let mut stats = backend.snapshot_step_stats(node_count)?;
         ensure_fem_object_scalars(&mut stats, plan);
+        if let Some(tracker) = vortex_during_run.as_ref() {
+            stats.vortex_core = backend.evaluate_vortex_core(plan, tracker)?;
+        }
         stats
     } else {
         StepStats::default()
@@ -4258,6 +4459,8 @@ fn execute_native_fem(
     if backend.has_cpu_mechanics() {
         provenance.fem_mech_submesh_node_indices = Some(backend.copy_mech_vertex_to_parent()?);
         provenance.resolved_linear_solver = backend.mechanics_resolved_linear_solver()?;
+        provenance.fem_mechanics_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
+        provenance.piezoelectric_telemetry = backend.mechanics_piezo_telemetry_provenance()?;
     }
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)
@@ -4300,7 +4503,7 @@ fn execute_native_fem(
             crate::fem::relax::algorithm::is_direct_minimizer(control.algorithm)
         });
     if let Some(native_step_control) = native_relaxation_step {
-        let outcome = crate::fem::relax::direct_minimizer::execute_direct_minimizer(
+        let outcome = crate::fem::relax::direct_minimizer::execute_direct_minimizer_with_vortex(
             &mut backend,
             engine,
             plan,
@@ -4312,6 +4515,7 @@ fn execute_native_fem(
             &mut artifacts,
             &mut steps,
             last_preview_revision,
+            vortex_during_run.as_ref(),
         )?;
         latest_stats = outcome.latest_stats;
         terminal_stats = outcome.terminal_stats;
@@ -4325,7 +4529,7 @@ fn execute_native_fem(
             .as_ref()
             .expect("LLG execution requires a resolved timestep policy")
             .initial_dt();
-        let outcome = crate::fem::relax::llg_overdamped::execute_llg_overdamped(
+        let outcome = crate::fem::relax::llg_overdamped::execute_llg_overdamped_with_vortex(
             &mut backend,
             engine,
             plan,
@@ -4345,6 +4549,7 @@ fn execute_native_fem(
             &mut energy_plateau,
             &mut field_schedules,
             last_preview_revision,
+            vortex_during_run.as_ref(),
         )?;
         latest_stats = outcome.latest_stats;
         terminal_stats = None;
@@ -4354,7 +4559,7 @@ fn execute_native_fem(
         preview_handoff = outcome.preview_handoff;
     }
 
-    crate::fem::relax::finalize::finalize_native_fem_relaxation(
+    crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
         &mut backend,
         engine,
         plan,
@@ -4382,6 +4587,8 @@ fn execute_native_fem(
                 }
             }),
         },
+        vortex_terminal.as_ref(),
+        requests_vortex_during_run,
     )
 }
 
@@ -4479,6 +4686,7 @@ pub(crate) fn fem_poisson_demag_provenance(
 }
 
 #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+#[allow(clippy::too_many_arguments)]
 fn execute_native_fem(
     _engine: FemEngine,
     _plan: &FemPlanIR,
@@ -4488,6 +4696,7 @@ fn execute_native_fem(
     _live: Option<LiveStepConsumer<'_>>,
     _artifact_writer: Option<ArtifactPipelineSender>,
     _execution_mode: ExecutionMode,
+    _vortex_terminal_override: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 ) -> Result<ExecutedRun, RunError> {
     Err(RunError {
         message:
@@ -5472,6 +5681,8 @@ mod tests {
             mfem_device_string: None,
             dmi_interface_normal: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 
@@ -5567,6 +5778,7 @@ mod tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
             include_mechanics: false,
             mechanical_plan: None,
             equilibrium_mechanics: None,
@@ -7375,6 +7587,7 @@ mod tests {
         let no_dispersion = vec![OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }];
         assert_eq!(
             eigen_path_public_mode_indices(&no_dispersion, 2),
@@ -7454,6 +7667,7 @@ mod tests {
             &[OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         )
         .expect_err("provided equilibrium without a certified handoff must fail closed");
@@ -9281,6 +9495,7 @@ mod tests {
             &[OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         )
         .expect("K0-3a synthetic demag factor path should bypass Floquet dynamic-demag guard");
@@ -9673,6 +9888,7 @@ mod tests {
                 OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 },
                 OutputIR::DispersionCurve {
                     name: "dispersion".to_string(),

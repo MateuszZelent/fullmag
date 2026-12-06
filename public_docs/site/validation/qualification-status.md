@@ -23,12 +23,24 @@ FullMag enforces a fail-closed qualification policy across all four execution la
   a lane.** In particular, the superseded July 2026 relaxation snapshot is retired and is not valid
   evidence for current production promotion.
 - **Universal matrix gates vs per-feature A/B verification:** The universal four-lane relaxation
-  production matrix gate (`FM-RELAX-017`, covering 16 legal cells across
-  `FDM/FEM × CPU/GPU × FP64/FP32 × algorithm` plus 4 explicit `not_applicable` TPI cells) remains
-  `BLOCKED` pending clean-tree, source-bound, independent-oracle receipts across all 16 cells.
-  Targeted November 2026 A/B parity and performance verifications (PRs `#539`, `#558`, `#561`,
-  `#562`, `#564`, `#567`, `#577`, `#578`) qualify only their explicitly tested workloads and device
-  contracts as summarized below.
+  production matrix gate (**`FM-RELAX-017`**, covering **16/16 legal cells** across
+  `FDM/FEM × CPU/GPU × FP64/FP32 × {llg_overdamped, projected_gradient_bb, nonlinear_cg, tangent_plane_implicit}`
+  plus **4/4 explicit `not_applicable` TPI cells**) is **`QUALIFIED`** on a **December 2026 clean-tree
+  RTX 4080 SUPER (`sm_89`)** build (`bacb2046c210`, `source_tree_sha256 = e9e03d79b063...`,
+  manifest `checksum_sha256 = a5c47e34f7b8815ed3590dcb5cda78f54fd88b7016b20400a34296ffa79d741d`,
+  single-OpenMP `libgomp.so.1` 3/3 PASS). All four official lanes (`fdm_cpu_reference` 3/3,
+  `fdm_gpu_production` 6/6 FP64+FP32, `fem_cpu_public` 4/4 incl. `tangent_plane_implicit`,
+  `fem_gpu_public` 3/3) passed independent-oracle verification (including exact FEM tetrahedral
+  lumped-volume weighting and `active_node_mask` airbox checks), three-level mesh refinement,
+  five-run repeatability (`0.0` spread), zero silent fallback, and strict CPU↔GPU parity
+  (`FP64` $\Delta E_{\mathrm{rel}} \le 1.56\times 10^{-14}$, $\Delta m \le 1.81\times 10^{-14}$;
+  `FP32` $\Delta E_{\mathrm{rel}} \le 7.08\times 10^{-8}$, $\Delta m \le 1.72\times 10^{-7}$),
+  backed by the new device-resident single-layer CUDA `native_cuda_nonlinear_cg` realization
+  (zero hot-loop H2D/D2H transfers), two-stage FP32 Armijo backtracking, and unified `1e-11`
+  FEM CPU/GPU exchange-mass preconditioning.
+  Targeted November–December 2026 A/B parity, GPU rig, and performance verifications (PRs `#539`,
+  `#558`, `#561`, `#562`, `#564`, `#567`, `#577`, `#578`, `#660`) qualify only their explicitly
+  tested workloads and device contracts as summarized below.
 - **No silent fallback:** Unsupported heterogeneous CUDA payloads, unsupported adaptive/tableau
   combinations, over-budget forced `cuDSS` requests, and unavailable explicit GPU requests fail
   closed at capability or preflight checks rather than substituting CPU execution, Heun, another
@@ -56,16 +68,16 @@ verifications (RTX 4080 SUPER SM 8.9 and RTX 5050, `FP64` unless stated). See
 
 | Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Qualification boundary & Nov 2026 evidence |
 |---|---|---|---|---|---|
-| `llg_overdamped` relaxation | `reference_executable` | `development_executable` | `development_executable` | `development_executable` | Universal 16-cell `FM-RELAX-017` gate `BLOCKED` pending clean-tree receipts; see {doc}`../numerical-methods/relaxation/index` |
-| `projected_gradient_bb` relaxation | `reference_executable` | `development_executable` | `development_executable` | `development_executable` | **Nov 2026 A/B PASS:** PR #561 single-layer `native_cuda_pgbb` strict receipt (`0` hot-loop transfers, `5.84×–9.65×`); PR #578 GPU `bb_exchange_mass` default (`6.18×–10.52×` fewer steps, `2.82×–6.11×`, parity $\le 9\times 10^{-12}$); PR #577 `pure_prism_p2` film relaxation (`-0.43%` vs FDM). Universal `FM-RELAX-017` matrix still open |
-| `nonlinear_cg` relaxation | `reference_executable` | `development_executable` | `development_executable` | `development_executable` | Same `FM-RELAX-017` clean-tree release gate; FEM demag requires `rtol <= 1e-12` |
-| `tangent_plane_implicit` relaxation | `unsupported` | `unsupported` | `development_executable` (`extended` only) | `unsupported` | Fail-closed in `strict` mode and on GPU/FDM |
+| `llg_overdamped` relaxation | `qualified` (`reference_executable`) | `qualified` (`FP64` & `FP32`) | `qualified` | `qualified` | **Dec 2026 clean-tree `FM-RELAX-017 QUALIFIED` (`bacb2046c210`, manifest `a5c47e34f7b8`, RTX 4080 SUPER):** all 5 legal cells (`FDM CPU/GPU FP64+FP32`, `FEM CPU/GPU FP64`) passed independent oracle, 3-level refinement, repeatability, and CPU↔GPU parity (`FDM FP64` $\Delta E_{\mathrm{rel}} \le 4.14\times 10^{-16}$, `FDM FP32` $\le 7.08\times 10^{-8}$, `FEM FP64` $\le 8.38\times 10^{-16}$); see {doc}`../numerical-methods/relaxation/index` |
+| `projected_gradient_bb` relaxation | `qualified` (`reference_executable`) | `qualified` (`FP64` & `FP32`) | `qualified` | `qualified` | **Dec 2026 clean-tree `FM-RELAX-017 QUALIFIED` (`bacb2046c210`, manifest `a5c47e34f7b8`):** all 5 legal cells passed (`FDM FP64` $\Delta E_{\mathrm{rel}} \le 1.56\times 10^{-14}$ / $\Delta m \le 5.00\times 10^{-16}$, `FDM FP32` $\le 7.54\times 10^{-9}$, `FEM FP64` $\le 8.38\times 10^{-16}$ / $\Delta m \le 7.77\times 10^{-16}$). Prior Nov–Dec 2026 A/B PASS: PR #561 `native_cuda_pgbb` (`0` hot-loop transfers, `5.84×–9.65×`), PR #578 GPU `bb_exchange_mass` default (`6.18×–10.52×` fewer steps, `2.82×–6.11×`), PR #577 `pure_prism_p2` (`-0.43%` vs FDM), and SP4 FEM coarse baseline (`mumax3_sp4_v1`, `E = 6.2307e-19 J`) |
+| `nonlinear_cg` relaxation | `qualified` (`reference_executable`) | `qualified` (`FP64` & `FP32`, `native_cuda_nonlinear_cg`) | `qualified` | `qualified` | **Dec 2026 clean-tree `FM-RELAX-017 QUALIFIED` (`bacb2046c210`, manifest `a5c47e34f7b8`):** all 5 legal cells passed with new device-resident single-layer `native_cuda_nonlinear_cg` (`0` hot-loop H2D/D2H transfers): `FDM FP64` $\Delta E_{\mathrm{rel}} \le 7.78\times 10^{-15}$, `FDM FP32` $\le 8.21\times 10^{-9}$, `FEM FP64` $\Delta E_{\mathrm{rel}} = 0.0$ / $\Delta m \le 8.88\times 10^{-16}$; FEM demag requires `rtol <= 1e-12` |
+| `tangent_plane_implicit` relaxation | `not_applicable` (`unsupported`) | `not_applicable` (`unsupported`) | `qualified` (`extended` only) | `not_applicable` (`unsupported`) | **Dec 2026 clean-tree `FM-RELAX-017 QUALIFIED` (`bacb2046c210`, manifest `a5c47e34f7b8`):** `fem_cpu_public` `FP64` cell qualified with zero fallback across all 3 mesh levels; fail-closed in `strict` mode and on GPU/FDM (`4/4` explicit `not_applicable`) |
 | Single-grid LLG precision policies (`full_double` & `single_storage_fp64_reduction`) | `implemented` | `physics_validated` (exact workloads) | `implemented` | `implemented` | Source-bound CUDA single-grid receipt (Heun/RK4/RK23/DP45/ABM3 + Newell thin-film/periodic oracles) + **PR #561** D2Z/Z2D & R2C/C2R cuFFT A/B (`34` cases, FP64 rel. $\Delta E \le 2.63\times 10^{-14}$). FP32 PBC, boundary-correction, thermal, heterogeneous, and multilayer fail closed |
 | Fixed-step `abm3` (`time_integrator.abm3.fixed.v1`) | `reference_executable` | `unsupported` | `source_visible` | `unsupported` | Single-grid CPU FP64 with exact checkpoint/resume; adaptive ABM3 and GPU fail closed |
-| FEM GPU core demag (`Poisson` / `FEM-BEM` / `PBC`) & explicit RK FSAL/predictor | `unsupported` | `unsupported` | `production_executable` (reference oracles) | `production_executable` (Nov 2026 A/B PASS) | **PR #550 / #564:** `gpu_strategy` (`"auto"`, `"cg_amg"`, `"cudss"`), `19.1×–218.4×` open Poisson, `26.8×–35.5×` PBC 1D/2D, `34.6×` GPU FEM/BEM (`4.88e-14` vs CPU), fail-closed VRAM cap. **PR #578 Track 2:** short-range GPU kernels `1.80×` E2E RK4 (`< 2e-15` parity) |
+| FEM GPU core demag (`Poisson` / `FEM-BEM` / `PBC`) & explicit RK FSAL/predictor | `unsupported` | `unsupported` | `production_executable` (reference oracles) | `production_executable` (Nov–Dec 2026 A/B PASS) | **PR #550 / #564:** `gpu_strategy` (`"auto"`, `"cg_amg"`, `"cudss"`), `19.1×–218.4×` open Poisson, `26.8×–35.5×` PBC 1D/2D, `34.6×` GPU FEM/BEM (`4.88e-14` vs CPU), fail-closed VRAM cap. **PR #578 Track 2:** short-range GPU kernels `1.80×` E2E RK4 (`< 2e-15` parity). **PR #660 (Issue #584) + Dec 2026 clean-tree (`67bbb7cba`):** CUDA-Graph batched HYPRE PCG/AMG (`4.75×` speedup, `17.7×` / `-94.3%` PCIe RX reduction via NVML probe), deterministic 1-thread Gmsh, and `cuDSS 0.8` deterministic mode **100% bitwise identical** across 110 steps at `hmax = 4 nm` (`verify_cudss_determinism.py`: `passed = true`, `bitwise_identical = true`, `max_abs_diff = 0.0`, identical SHA-256 `scalars.csv` & `samples.csv`) |
 | FEM `pure_prism_p2` & unified CSR GPU DMI | `unsupported` | `unsupported` | `implemented` (CPU MFEM ref) | `implemented` (Nov 2026 A/B PASS) | **PR #577:** `pure_prism_p2` `L=2` Aharoni `-0.60%`, CPU/GPU RK4 $\le 10^{-10}$ & PGBB $\le 10^{-9}$; CSR DMI across 15 configs ($h_{\mathrm{rel}} \le 1.12\times 10^{-15}$, `780×–4,812×` vs CPU) |
 | FDM periodic demag (`fdm_periodic_demag_boundary_semantics`) | `reference_executable` | `production_executable` | `unsupported` | `unsupported` | Truncated-images realization on CPU/CUDA; periodic local exchange/DMI with `demag="open"` fails closed |
-| FDM multilayer fixed-step explicit RK | `reference_executable` | `implemented` | `unsupported` | `unsupported` | Bounded D-07 CUDA FP64 Heun slice has source/contract coverage; managed source-bound CUDA parity receipt pending |
+| FDM multilayer fixed-step explicit RK | `reference_executable` | `implemented` (`cuda-fp64` D-07 bounded PASS) | `unsupported` | `unsupported` | **Dec 2026 clean-tree RTX 4080 SUPER D-07 bounded `cuda-fp64` receipt (`1b6503b28abd`):** `scenario_l3_cuda_v2_small.py` passed `verify_fdm_multilayer_cuda_parity.py --lane cuda-fp64` (`status = "qualified"`, `cuda_native_multilayer_demag_v2`, `cuFFT`, `warm_step_h2d = 0`, `warm_step_d2h = 0`, `max_abs_apm = 1.91e-7 A/m` vs `2.66e-3 A/m` gate). `cuda-fp32` multilayer fails closed at strict grid-certificate admission, and full Phase E production matrix (`L=1..16`, shifts, Airbox) remains open |
 
 ### Spin torques, transport, and Oersted fields
 
@@ -79,29 +91,48 @@ verifications (RTX 4080 SUPER SM 8.9 and RTX 5050, `FP64` unless stated). See
 | M2 reciprocal iSHE & AMR/PHE/AHE | `reference_executable` (bounded manufactured) | `semantic_only` | `reference_executable` (`fem_bounded_m2.v1`) | `implemented` (`cuda_cudss_lu` A/B PASS) | Onsager sweeps, heterogeneous/interface nonlinear coupling, and cross-backend parity remain open |
 | M3 transient spin drift-diffusion (`coupled_imex_ark2.v1`) | `reference_executable` (`validated` M3 ref) | `semantic_only` | `semantic_only` | `semantic_only` | `just verify-fdm-transient-spin-m3-reference` on single-grid FP64 CPU |
 | Oersted fields (legacy cylinder/midpoint & canonical OE-F1 / OE-F2 / OE-T0) | `reference_executable` (legacy) | `production_executable` (legacy) | `production_executable` (legacy) / `semantic_only` (canonical OE-F1/F2) | `production_executable` (legacy) / `semantic_only` (canonical OE-F1/F2) | **PR #567** native Wave 2 A/B PASS: OE-F2 sparse MUMPS/HYPRE (`68×–105×`, up to `68 921` DOFs), OE-F1 CPU `13.53×` 0-ULP & `GpuHybridFarField` `18.93×` (`5.59e-17`), OE-T0 2-rank MPI bit-exact. Normal-runtime canonical stage admission remains open |
+| MTJ Milestone 3.1 — Tier-2 Valet–Fert transport (`mtj.tier2_valet_fert_transport.m3_1.v1`) | `reference_executable` | `implemented` | `implemented` | `implemented` | **PR #670 (`de22f5732d`):** 3D coupled $(\Phi,\boldsymbol{\mu}_s)$ Valet–Fert drift-diffusion with reciprocal SHE/ISHE, AMR/AHE, Onsager-symmetric `MixingConductance`, `SpinMemoryLossReservoir`, optional MgO `BrokenH1Robin`, and Gilbert torque on variable-`dz` multilayer FDM & swept-prism FEM (`FP64`, CPU & CUDA `cuDSS`, `0` warm H2D/D2H, CPU↔CUDA `<= 1e-10`, FDM↔FEM `< 1%` in dev suites); `Relaxation` with STT and `FP32` fail closed; managed release receipt `unvalidated` |
+| MTJ Milestone 3.1 — Volumetric MgO reference (`mtj.tunnel_barrier.volumetric_ref.fem_m3_1.v1`) | `unsupported` | `unsupported` | `implemented` | `implemented` | **PR #670 (`de22f5732d`):** Swept-prism FEM `FP64` Formulation 2B explicit meshed MgO volumetric reference (`fem_charge_tunnel_volumetric_sigma_eff.v1`) verifying convergence vs Formulation 2A (`BrokenH1Robin`); FDM, `FP32`, and `Relaxation` fail closed; managed release receipt `unvalidated` |
+| MTJ Milestone 3.1 — Solved-antenna circuit drive (`mtj.external_circuit.solved_antenna_drive.m3_1.v1`) | `unsupported` | `unsupported` | `implemented` | `implemented` | **PR #670 (`de22f5732d`):** Couples solved `0950` antenna drive (`mtj_solved_antenna_drive_0950.v1`) into swept-prism FEM `FP64` `ExternalCircuit` DAE (`series_rectenna`, `two_terminal_with_field_line`); FDM, `FP32`, and missing antenna stage fail closed; managed release receipt `unvalidated` |
+| MTJ Milestone 3.2 — Granular Voronoi, Sampled materials & moving-aperture vortex energy (`mtj.voronoi_granular_and_vortex_energy.m3_2.v1`) | `reference_executable` | `implemented` | `implemented` | `implemented` | **PR #674 (`e0d03caf0d`):** `voronoi_granular_field.v1` (`Ms`, `Ku1`, `axis_distribution`, `gb_exchange_scale`), inline `Sampled` `Ku1`/`AnisotropyAxis`, online polarity-agnostic `VortexCoreState`, and moving-aperture `VortexCoreLocalEnergy` ($r_{\mathrm{ap}} = 16\;\mathrm{nm}$, superseding M2 FEM `0.0` placeholder at $T=0$) across `FP64` FDM/FEM CPU/GPU; `FP32` spatial fields fail closed, thermal sLLG ($T > 0$) awaits M3.3, and managed release receipt remains `unvalidated` |
 
 ### Magnetoelasticity and pure-phonon elastodynamics
 
-Re-qualified in **PR #631** (2026-12-03, build snapshot `sbb798cd7d959`) across `G1`–`G8`
-(91/91 individual checks), 4-rank MPI `G8` (`scripts/docker_dev_mpi.py --np 4`), and zero-magnet
-`elastic_only` (6/6 benchmark groups) in `FP64` on `NVIDIA GeForce RTX 4080 SUPER` (`sm_89`) with
-single-OpenMP `libgomp.so.1` linkage, including true-residual PCG restart on `quasistatic` solves
-and two-step device-resident iterative refinement in `GpuElasticCudssSolver`:
+Re-qualified in **PR #631** (2026-12-03, `G1`–`G8`), **PR #652** (2026-12-04, `G6` coupled FEM
+HBAR `FrequencyResponse`), **v2.1 PR 2** (2026-12-04, `G9`–`G11`, build `s3de96f6f97f5`),
+**v2.2 Track B1 PR #661** (2026-12-05, clean-tree `62d79fda4f45` / `0fa4ee01e14c`, `G12`), and
+**v2.2 Track B2 PR #662** (2026-12-05, **clean-tree** build `0.1.0-dev.20261205.gb60a91d142c5+9835`,
+`source_snapshot_sha256 = ddc51af11ce88c8be2210f56737bc9801788bbf921bf48fbd08d489dc1f9264c`, `G13`)
+across **13/13 canonical qualification gates (`G1`–`G13`, 300/300 checks)**, 4-rank MPI `G8`
+(`scripts/docker_dev_mpi.py --np 4`), and zero-magnet `elastic_only` (6/6 benchmark groups) in
+`FP64` on `NVIDIA GeForce RTX 4080 SUPER` (`sm_89`) with single-OpenMP `libgomp.so.1` linkage
+(3/3 binaries PASS, zero `libiomp5.so`, zero `not found`):
 
-| Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Qualification boundary & Dec 2026 (PR #631) evidence |
+| Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Qualification boundary & Dec 2026 (v2.0 + v2.1) evidence |
 |---|---|---|---|---|---|
 | Mode 1 prescribed strain (`B1`, `B2`) | `validated` | `validated` | `validated` | `validated` | Exact `B1`/`B2` field, engineering-shear halving, and Mode 1 vs. Mode 2 hydrostatic offset (`2.27e-16`) verified in `G1` |
 | Bidirectional quasistatic & elastodynamics (`G1`–`G8`) | `validated` | `validated` | `validated` | `validated` | All 7 crystal symmetries, Bond $SO(3)$, hexagonal `B1..B4`, Melcher $\mathcal{O}(\omega^2)$ rotation, 5 damping models, Flauger Ni/Al bilayer `< 8.51e-14` across all 4 lanes (PCG residual-replacement restart + 2-step `cuDSS` GPU refinement), `ABL` / `Lysmer–Kuhlemeyer` / `ADE-CFS-PML` ($R < 10^{-3}$), Langevin FDT (`< 3%`), CPU$\leftrightarrow$GPU parity `< 2.72e-16`, FDM$\leftrightarrow$FEM `3.69e-5` |
 | Coupled magnon–polaron spectrum (`G5` native probes) | `validated` | `validated` | `validated` | `validated` | FDM and FEM spectral probes reproduce the YIG 5 GHz 1-TA (`79.6312 MHz`) and 3D doublet (`112.6155 MHz`) gaps within `0.003%` (`0.251%` time-domain FFT) |
-| Coupled HBAR `FrequencyResponse` (`G6`) | `validated` (`PARDISO`) | `validated` (`cuDSS`) | Not measured in G6 | Not measured in G6 | Active FMR-pumped YIG/GGG HBAR sweep reproduced Mason `f_peak` to `0.000%` (`34.7×` peak/off-resonance, CPU$\leftrightarrow$GPU `2.07e-12`, `NPIVOTS=0`). Separate FEM GPU Sylvester-inertia check found 9/9 modes (`4.35e-15`, `NPIVOTS=0`) |
+| Coupled HBAR `FrequencyResponse` (`G6`) | `validated` (`PARDISO`) | `validated` (`cuDSS`) | `validated` (`PARDISO`) | `validated` (`cuDSS`) | Active FMR-pumped YIG/GGG HBAR sweep reproduced Mason `f_peak = 1.1343 GHz` to `0.000%` across all 4 lanes: FDM (`34.7×` peak/off-resonance, CPU$\leftrightarrow$GPU `1.99e-12`, `NPIVOTS=0`) and conforming Tet4 FEM (`28.1×` peak/off-resonance, CPU$\leftrightarrow$GPU `3.40e-11`, `max_block_residual = 2.98e-13`, `NPIVOTS=0`). FEM GPU Sylvester-inertia check found 9/9 modes (`7.03e-15`, `NPIVOTS=0`) |
 | 4-rank MPI coupled FEM (`G8`) | `validated` (column halo) | `not_applicable` | `validated` (`ParMETIS` `ncon=3` + `MUMPS`) | `not_applicable` | `scripts/docker_dev_mpi.py --np 4` exact batch exit `0` with bit-identical terminal energy across 4 ranks (`final_E_total=-7.681120e-20 J`, deterministic 1-thread Gmsh); FDM halo `1.79e-16`, FEM MUMPS signed displacement `4.41e-14` (`np=4` $L_\infty$ `2.50e-14`) |
 | Pure-phonon `elastic_only` mode (`0` magnets) | `validated` | `validated` | `validated` | `validated` | Bulk LA/TA (`3.63e-14` FEM), Lamb (`0.004%`–`0.434%`), Rayleigh SAW (`0.013%` `YZ-LiNbO3`), Love (`0.022%`–`0.561%`), Sezawa (`0.026%`–`0.819%`); magnetic terms fail closed |
+| Barnett gyromagnetic & Einstein–de Haas (`G9`, `include_barnett_gyromagnetic=True`) | `validated` | `validated` | `validated` | `validated` | **v2.1 `G9` (20/20 PASS, 22 Zarr archives):** $\alpha=0$ lab-frame invariance `0.0` across all 4 lanes; Barnett ODE (`4.06e-14` FDM CPU, `1.72e-14` FDM GPU, `7.29e-10` FEM CPU/GPU; parity `1.67e-15` FDM / `2.99e-12` FEM); Einstein–de Haas $\mathbf{L}_{\mathrm{lat}}+\mathbf{S}_{\mathrm{spin}}$ conservation (`1.42e-6`–`1.57e-6`), rotational Gilbert power balance (`5.67e-6`), quasistatic null ($\le 2.88\times 10^{-16}$), `omega_lat_dot` & `sigma_edh` export; $(k,\omega)$ cross-susceptibility `2.64e-9` (FDM) / `8.61e-16` (FEM CPU) / `6.60e-16` (FEM GPU) + 1D-$z$ Floquet chiral dichroism (`2.57e-8`) |
+| Nanson surface-tilt shape rotation & chiral SAW (`G10`, `include_shape_rotation=True`) | `validated` | `validated` | `validated` | `validated` | **v2.1 `G10` (24/24 PASS, 26 Zarr archives):** central-FD variational adjoint `< 5.57e-10` ($\partial E/\partial\mathbf{m}$) & `< 6.56e-13` ($\partial E/\partial\mathbf{u}$) on canonical $\hat{\mathbf{z}}$ and oblique $(1,2,3)/\sqrt{14}$ normals across all 4 lanes (parity `4.29e-15`–`5.94e-15` FDM, `2.80e-13`–`3.46e-13` FEM); HBAR null ($\le 1.72\times 10^{-14}$), pure tilt ($\le 2.90\times 10^{-12}$), Goldstone energy ($\le 4.60\times 10^{-8}$) & spectral cancellation (`3.01e-5`, `23,328×` suppression); Xu *et al.* chiral SAW nonreciprocity `31.99–32.02 dB` (`rel_err = 2.57e-5` FDM, `1.58e-3` FEM; parity `2.85e-10` FDM / `1.04e-10` FEM) |
+| Near-incompressible mixed $u$–$p$ & Taylor–Hood `P2/P1` (`G11`, $\nu_{\mathrm{eff}} \ge 0.499$) | `validated` (AL-Uzawa / `PARDISO mtype=-2`) | `validated` (`cuDSS` sym. indef.) | `validated` (`P2/P1` `PARDISO mtype=-2` / `MUMPS`) | `validated` (`P2/P1` `cuDSS` sym. indef.) | **v2.1 `G11` (30/30 PASS, 32 Zarr archives, $\nu \in \{0.499, 0.4999, 0.49999\}$):** FEM `Tet10/P1` quadratic patch `u` `1.79e-14`–`1.82e-12`, `p` `5.19e-16`–`2.68e-12`, residual $\le 5.78\times 10^{-16}$, CPU$\leftrightarrow$GPU $\le 3.93\times 10^{-13}$; FDM staggered $u$–$p$ exact $\mathcal{O}(h^2)$ (`2.002` across all $\nu$), `p` $\le 2.61\times 10^{-12}$; 3D cantilever locking drift `0.0665%` (FDM) / `0.1015%` (FEM); coupled free cube at $\nu=0.4999$ (`4`-lane parity `2.18e-14`, $\|p\|_\infty/\lvert B_{\mathrm{iso}}\rvert \le 6.39\times 10^{-15}$) and lossless dynamics (`8.78e-15` FEM CPU / `1.25e-15` FEM GPU / `3.73e-7` FDM) |
+| Coupled 2D/3D piezoelectricity & SAW-FMR (`G12`, `fm.Piezoelectricity` / `fm.PiezoelectricMaterial`) | `validated` (`PARDISO` + GMRES / `zgeev`) | `validated` (`cuDSS` / `cusolverDnXgeev`) | `validated` (`PARDISO` / `MUMPS` / `SLEPc`) | `validated` (`cuDSS` / Block-Ritz) | **v2.2 Track B1 `G12` clean-tree (`0fa4ee01e14c`, 87/87 PASS, 95 Zarr archives):** 1D `AlN`/`ZnO` actuator, open-circuit sensor & floating electrode (`4.44e-16`–`1.17e-14`, Gauss `6.92e-34`–`6.56e-15`); 8×8 Stroh SAW dispersion across all 5 SI presets (`0.093%`–`0.183%`, strict $K^2$ hierarchy, vacuum DtN `0.120%`, parity `8.21e-14` FDM / `5.99e-15` FEM); IDT FRF, lossless Hann-burst enthalpy (`1.63e-16`, FEM GPU drift `4.90e-16`), TX$\leftrightarrow$RX reciprocity (`0.00`–`1.17e-10`), `Ni/YZ-LiNbO3` SAW-FMR gap (`74.03`/`71.43 MHz` vs `70.81 MHz` oracle) & IDT-driven SAW-FMR (`3.3×` FDM / `16.0×` FEM, `B=0` $\le 4.17\times 10^{-21}$, parity `1.33e-10` FDM / `2.80e-13` FEM); 4×6 fail-closed negative gates + `G1` regression (28/28) |
+| FEM Taylor–Hood `P2/P1` coupled spectral (`G13.1`, $\nu_{\mathrm{eff}} \ge 0.499$) | `not_applicable` | `not_applicable` | `validated` (`PARDISO mtype=13` / `SLEPc`) | `validated` (`cuDSS CUDSS_C_64F` / Block-Ritz) | **v2.2 Track B2 `G13.1` clean-tree (`ddc51af11ce8`, 7/7 PASS):** free elastomer plate ($\nu=0.4995$, $k_x d=1$): `A0=0.001%`, `SH0/S0=0.000%`, zero spurious pressure modes, residual `1.47e-13` CPU / `7.03e-11` GPU, CPU$\leftrightarrow$GPU **`3.21e-14`** (`Tet4` $\nu=0.485$ blocked, $\nu=0.475$ `+10.6%` locking); coupled YIG/elastomer `FrequencyResponse` vs `Eigenmodes` (`1.40e-8`), Kramers–Kronig power **`8.05e-16` / `8.28e-16`**, CPU$\leftrightarrow$GPU **`2.13e-12`** |
+| Compliant Schoenberg linear-slip interfaces (`G13.2`, `fm.SchoenbergInterface`, `K_if`, `D_if`) | `validated` | `validated` | `validated` (split facets) | `validated` (split facets) | **v2.2 Track B2 `G13.2` clean-tree (`ddc51af11ce8`, 22/22 PASS):** static $\llbracket u\rrbracket = K_{\mathrm{if}}^{-1}t$ & $E_{\mathrm{if}}$ (`1.13e-15`–`5.65e-13`, 4 lanes); spectral $P/S$ $R/T$ unitarity **`1.49e-14`** (FDM) / **`1.34e-13`** (FEM), damped $D_{\mathrm{if}}>0$ (`0.28%`–`0.34%`), parity `1.13e-14`/`3.02e-14`, Floquet `0.009%`; thin-layer $h\to 0$ exact $\mathcal{O}(h)$ halving; lossless TD drift **`3.29e-15`/`3.89e-15`** (FEM) / `5.30e-5` (FDM), parity **`7.67e-15`** FEM |
+| Finite-strain Green–Lagrange nonlinear elasticity (`G13.3`, `kinematics="green_lagrange"`, SVK & Neo-Hookean) | `validated` (Total-Lagrangian NR + Verlet/HHT) | `validated` (CUDA NR + Verlet, 0 H2D hot-loop) | `validated` (Total-Lagrangian NR + Gen-$\alpha$/CD) | `validated` (CUDA NR + Gen-$\alpha$/CD) | **v2.2 Track B2 `G13.3` clean-tree (`ddc51af11ce8`, 18/18 PASS):** exact $SO(3)$ objectivity (`3.89e-16`–`8.88e-16`, `90°` `0.00`–`7.41e-16`); uniaxial SVK & Neo-Hookean ($\lambda \in [1.05, 1.30]$, 1D & 3D free lateral): `P33_err = 1.77e-13`, `Psi_err = 2.66e-13`, **4-lane parity `2.63e-14`**; large-amplitude lossless TD (`peak \lvert E\rvert = 0.895 / 0.938`, parity `2.44e-15` FDM / `1.17e-15` FEM); 12/12 fail-closed negative gates incl. $J \le 0$ inversion |
 
-**Fail-closed v2.0 boundaries:** `Float32` coupled/spectral/FEM mechanics, `Hybrid` coupling,
-`include_shape_rotation=True`, `include_barnett_gyromagnetic=True`, incompressible Taylor–Hood
-elements ($\nu_{\mathrm{eff}} \ge 0.499$), piezoelectric Gauss-law PDE solves, and compliant
-Schoenberg interfaces fail closed at planning. See {doc}`../examples/magnetoelastic/index` for
-reproducible scripts.
+**Remaining fail-closed mechanics boundaries:** `Float32` coupled/spectral/FEM/piezoelectric/finite-strain
+mechanics, `Hybrid` coupling, anisotropic Neo-Hookean, Green–Lagrange in linear spectral stages,
+element inversion ($J = \det\mathbf{F} \le 0$), `Tet4` at $\nu_{\mathrm{eff}} \ge 0.48$, `PlaneStress2D`
+monolayer FDM ($N_z = 1$) with non-in-plane `shape_normal` (`|n0.z| > 1e-12`), FDM `GeometricMg` or
+`SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$, and FEM Taylor–Hood `P2/P1` paired with
+explicit `CentralDifference` or SPD `HypreBoomerAMG` fail closed at planning or runtime. See
+{doc}`../examples/magnetoelastic/index` and
+{doc}`../examples/magnetoelastic/v22-piezo-nonlinear/index` for reproducible scripts and `G12`–`G13`
+worked examples.
 
 ### Spectral, frequency-domain, and specialized capabilities
 
@@ -119,12 +150,29 @@ reproducible scripts.
 ## Frozen-spins qualification
 
 `frozen_spins` constraints are implemented via the typed `FrozenSpins` contract in API and planner
-inputs and governed by the `frozen_spins.v1` qualification scope (`scope_revision: 1`,
+inputs and governed by the `frozen_spins.v1` qualification scope (`scope_revision: 2`,
 `product_version: frozen_spins.v1`). Across FDM CPU (single-grid and multilayer), FDM CUDA
 (FP64/FP32 single-grid), FEM CPU, FEM GPU, API v2, and Control Room WebGL preview/solver parity,
-implementation status is `RUNTIME_CONFIRMED` with passing isolated receipts, while release
-`qualification_status` remains `UNQUALIFIED` until a unified clean-tree release receipt closes the
-full matrix (CUDA multilayer v2 remains explicitly fail-closed).
+implementation status is `RUNTIME_CONFIRMED` with passing clean-tree receipts — re-verified on
+**2026-12-06 (`1b6503b28abd`, `source_snapshot_id = sha256:93160056635ed8df...`, RTX 4080 SUPER)**
+across scope/authoring/aggregator unit tests (`13/13 PASS`), `fdm-cpu` scientific (`14/14 PASS` +
+ABM3 checkpoint), `fdm-multilayer` + stateful ABM3 (`30/30 PASS`), `cross-discretization` runtime
+(`6/6` FDM↔FEM plans PASS, relative error `0.0`), `fdm-cuda` single-grid (`FP64`+`FP32`,
+`max_abs_component_diff = 1.110e-16`, `max_normalized_error = 2.220e-11`, capability/boundary/hot-rebuild
+PASS), `fem-gpu` (`MFEM 4.10` / `Hypre 3.1.0` / `CUDA 12.6`, `0` hot-loop transfers, hot-rebuild PASS),
+and the `fullmag-bench frozen-spins-performance` million-site probe (after chunking AoS Rayon hot loops
+by `4096` cells: `4 096` sites `partial_mask` dropped from `133.0 ms` to `1.49 ms`, `1.02×` vs
+`no_mask` with `0` steady-state allocations; `1 000 000` sites `partial_mask` dropped from `1 168 ms`
+to `724 ms`, `1.58×` vs `no_mask`, within the `<= 3.0×` median ratio threshold). Release
+`qualification_status` truthfully remains **`UNQUALIFIED`** (fail-closed) due to three explicit open
+gates: (1) `frozen_spins_performance_thresholds.v1.json` remains `provisional_engineering_gate` /
+`draft_pending_owner_approval`, requires `RAYON_NUM_THREADS = 48` (exceeding the 40-thread host where
+oversubscription triggers 2× `1520 B` Rayon queue allocations > `max_allocation_count_per_sample = 1`
+on 1M sites), and leaves global `FS-P15-PERFORMANCE` / `FS-P15-MILLION-SITES` unclaimed by CPU-only
+probes; (2) clean-tree live browser WebGL receipts (`FS-P15-BROWSER-QUANTITY`,
+`FS-P15-PREVIEW-SOLVER-PARITY`) remain pending; and (3) unified P16
+`fullmag.frozen_spins_qualification.v1` release receipts covering all `60` required `FS-P*` case IDs
+remain open (CUDA multilayer v2 remains explicitly fail-closed).
 
 Feature coverage is verified through dedicated commands (`just verify-frozen-spins-qualification`
 and lane companions) rather than by inference from relaxation or dynamics tables, covering:
@@ -225,8 +273,7 @@ qualification matrices:
 
 ## Not yet qualified
 
-- Universal 16-cell four-lane relaxation production matrix (`FM-RELAX-017` clean-tree release receipts).
-- Time-domain NIST µMAG SP4 reversal (`not_evaluated` / `unvalidated`) and FEM SP5 convergence sweep.
+- Full 3-mesh/2-airbox CPU+GPU `5 ns` time-domain NIST µMAG SP4 FEM qualification (`just verify-fem-standard-problem-4 --qualifying` remains `unvalidated` / `partial`; clean-tree 2026-12-06 RTX 4080 SUPER `coarse/baseline` GPU `1 ns` receipts passed S-state `pgbb`/`ncg` `0.999918`, `case-a` crossing `138.185 ps` + NIST envelope + map `0.999855`, and `case-b` map `0.998315`, while `coarse` $h=3\;\mathrm{nm}$ `case-b` showed a `0.125 ps` phase lead and full `medium`/`fine` `5 ns` convergence + CPU↔GPU parity remain open) and FEM SP5 $h/\Delta t$ convergence qualification (full $1\;\mathrm{ns}$ FEM GPU diagnostic executed at $h_{\max}=8\;\mathrm{nm}$).
 - COMSOL nonzero-$k$ spin-wave dispersion runtime execution and multi-$k$ GPU Floquet workflow qualification.
 - Full-matrix `box500` managed FEM GPU strict-residency rerun and automated cross-backend FDM $\leftrightarrow$ FEM differential suite.
 - Unified clean-tree release receipt for `frozen_spins.v1`.

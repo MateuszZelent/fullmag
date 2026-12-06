@@ -1,8 +1,8 @@
 # FDM magnetoelastic small-strain
 
-- Status: reference contract (v2 staggered Virieux + IMEX-$z$ HEVI)
+- Status: reference contract (v2.1 staggered Virieux + IMEX-$z$ HEVI + Barnett/EdH, Nanson shape rotation, and mixed $u$–$p$)
 - Owners: fullmag-core
-- Last updated: 2026-11-26
+- Last updated: 2026-12-04
 - Parent note: `docs/physics/0700-shared-magnetoelastic-semantics.md`
 - Related specs: `docs/specs/problem-ir-magnetoelastic-v1.md`, `docs/specs/mechanical-bc-policy-v0.md`, `docs/specs/output-naming-policy-magnetoelastic-v1.md`
 
@@ -240,6 +240,71 @@ equilibrium. For a cube with $C_{11}=200$ GPa and $K_{u1}=1$ J/m$^3$, a
 uniaxial easy-axis spin leaves four rigid modes and a hard-axis spin gives a
 negative mode. At $K_{u1}=0$ all six modes remain.
 
+### 2.5 v2.1 Barnett/EdH, Nanson shape rotation, and staggered mixed $u$–$p$ ($\nu_{\text{eff}} \ge 0.499$)
+
+- **Barnett / Einstein–de Haas on staggered Virieux (`include_barnett_gyromagnetic = true`):**
+  The cell-center lattice angular velocity $\boldsymbol{\Omega}_c := \mathcal{I}_{c \leftarrow e}(\frac{1}{2}\nabla_h \times \mathbf{v})$
+  uses the exact discrete adjoint of the edge-to-cell shear/rotation average $\mathcal{I}^*_{e \leftarrow c}$
+  (and vanishes identically in quasistatics). The direct Barnett torque
+  $\boldsymbol{\tau}_{\text{Barnett}}(\mathbf{m}_c, \boldsymbol{\Omega}_c)$ (`0700` §2.5) is injected
+  directly into the magnetic RK stage RHS (vanishing identically at $\alpha = 0$), while the
+  reciprocal antisymmetric dissipative stress $\boldsymbol{\sigma}^{\text{EdH,diss}}_c$ is
+  accumulated into `edge_sigma_rot` and the viscoelastic `BDF2` Schur ghost-cell closure. Explicit
+  `Velocity-Verlet` and `IMEX-z` CFL bounds augment the Kelvin–Mandel parabolic diffusivity
+  $\nu_{\max}$ with the rotational Gilbert kinematic viscosity
+  $\nu_{\text{Barnett},c} := \frac{\alpha\mu_0 M_{s,c}}{4\rho_c\gamma_0}$ [$\mathrm{m^2\,s^{-1}}$].
+- **Nanson shape rotation on staggered Virieux (`include_shape_rotation = true`):**
+  The linearized surface tilt $\mathbf{s}_c = -\mathbf{P}_\perp(\overline{\mathbf{G}}_c^{\mathsf{T}}\hat{\mathbf{n}}_0)$
+  (`0700` §2.6) is evaluated directly from the existing cell-averaged displacement gradient
+  $\overline{\mathbf{G}}_c = \overline{\boldsymbol{\varepsilon}}_c + \overline{\boldsymbol{\omega}}_c$
+  with zero additional field buffers. The asymmetric stress $\sigma^{\text{shape}}_{ij} = -n_{0,i}p^{\text{shape}}_j$
+  decomposes into its symmetric part (normal cells + edge symmetric stress) and antisymmetric part
+  (`edge_sigma_rot`), sharing the variational Schur ghost closure. Because `PlaneStress2D` ($N_z = 1$)
+  eliminates out-of-plane displacement gradients, `include_shape_rotation = true` requires a 3D
+  Virieux grid with mechanical thickness $\ge 2$ and fails closed on `PlaneStress2D`
+  (`shape_rotation_requires_3d_virieux_thickness_ge_2`).
+- **Staggered mixed $u$–$p$ formulation for near-incompressible solids ($\nu_{\text{eff}} \ge 0.499$):**
+  When any active 3D mechanical material has $\nu_{\text{eff}} \ge 0.499$ (`layout != PlaneStress2D`),
+  the planner activates `use_mixed_up_incompressible = true`, splitting each cell stiffness into a
+  well-conditioned reduced tensor plus an exact isotropic bulk part,
+  $\mathbf{C}_c = \mathbf{C}_{\text{red},c} + \lambda_{\text{split},c}\mathbf{m}_{\text{tr}}\mathbf{m}_{\text{tr}}^{\mathsf{T}}$
+  with $\mathbf{m}_{\text{tr}} := (1, 1, 1, 0, 0, 0)^{\mathsf{T}}$ and
+  $\lambda_{\text{split},c} = \max(0, K_{\text{eff},c} - \frac{2}{3}\mu_{\text{eff},c}) > 0$
+  so $\mathbf{C}_{\text{red},c}$ remains strictly positive definite ($\kappa(\mathbf{C}_{\text{red}}) = \mathcal{O}(1)$).
+  Introducing cell-centered pressure $p_c = -\lambda_{\text{split},c}\operatorname{tr}(\boldsymbol{\varepsilon}_c)$
+  on $\mathcal{G}_c$ (naturally inf–sup stable with face-staggered displacements $\mathbf{u}_f$ via
+  $\mathbf{B}_{c,f} = -V_c(D_\alpha^+)_{c,f}$) and diagonal congruence scaling
+  $\alpha_p := \mu_{\text{ref}} / h_{\text{ref}}$ [$\mathrm{Pa\,m^{-1}}$] yields the scale-balanced
+  symmetric indefinite saddle-point system:
+
+```{math}
+:label: eq-fdm-mixed-up-saddle
+\begin{aligned}
+\begin{pmatrix}
+\mathbf{A}_{uu}^{\text{red}} & \alpha_p \mathbf{B}^{\mathsf{T}} \\
+\alpha_p \mathbf{B} & -\alpha_p^2 \mathbf{C}_{pp}
+\end{pmatrix}
+\begin{pmatrix}
+\mathbf{u} \\ \hat{\mathbf{p}}
+\end{pmatrix}
+&=
+\begin{pmatrix}
+\mathbf{f}_u \\ \mathbf{0}
+\end{pmatrix}, \qquad
+\mathbf{p} = \alpha_p \hat{\mathbf{p}}, \qquad
+(\mathbf{C}_{pp})_{cc} = \frac{V_c}{\lambda_{\text{split},c}}, \\
+\boldsymbol{\sigma}_{V,c}^{\text{el}} &= \mathbf{C}_{\text{red},c}\boldsymbol{\varepsilon}_{V,c} - p_c\mathbf{m}_{\text{tr}}, \qquad
+e_{\text{el},c} = \frac{1}{2}\boldsymbol{\varepsilon}_{V,c}^{\mathsf{T}}\mathbf{C}_{\text{red},c}\boldsymbol{\varepsilon}_{V,c} + \frac{p_c^2}{2\lambda_{\text{split},c}}.
+\end{aligned}
+```
+
+  Quasistatic mixed $u$–$p$ solves dispatch to `oneMKL PARDISO` (`mtype = -2`, symmetric indefinite)
+  on `fdm_cpu_native_hpc`, `cuDSS` (`CUDSS_MTYPE_SYMMETRIC`, `CUDSS_PIVOT_EPSILON_ALG_SCALED`, 2-step
+  iterative refinement) on `fdm_gpu_cuda`, and Augmented-Lagrangian Uzawa ($\gamma_{\text{AL}} = 10\mu_{\text{ref}}$)
+  on `fdm_cpu_reference`. Displacement RBM pinning acts strictly on displacement DOFs (never on pressure
+  DOFs). Requesting `GeometricMG` on $\nu_{\text{eff}} \ge 0.499$ fails closed with
+  `fdm_gmg_unsupported_for_incompressible_nu_ge_0_499`.
+
 (fdm-mel-symbols-and-si-units)=
 ## 3. Symbols and SI units
 
@@ -262,6 +327,11 @@ negative mode. At $K_{u1}=0$ all six modes remain.
 | $\Delta t_{\text{IMEX-}z}^{\text{hyp}}$ | horizontal hyperbolic CFL limit for IMEX-$z$ | $\mathrm{s}$ |
 | $V_c$ | FDM cell volume $\Delta x \Delta y \Delta z$ | $\mathrm{m^3}$ |
 | $c_{\text{safety}}$ | CFL safety factor | $1$ |
+| $\boldsymbol{\Omega}_c$ | cell-averaged lattice angular velocity $\mathcal{I}_{c\leftarrow e}(\frac{1}{2}\nabla_h\times\mathbf{v})$ | $\mathrm{rad\,s^{-1}}$ |
+| $\nu_{\text{Barnett},c}$ | rotational Gilbert kinematic viscosity $\frac{\alpha\mu_0 M_{s,c}}{4\rho_c\gamma_0}$ | $\mathrm{m^2\,s^{-1}}$ |
+| $\lambda_{\text{split},c}$ | volumetric bulk split modulus extracted into mixed pressure | $\mathrm{Pa}$ |
+| $\alpha_p$ | diagonal congruence pressure scaling factor $\mu_{\text{ref}}/h_{\text{ref}}$ | $\mathrm{Pa\,m^{-1}}$ |
+| $\mathbf{C}_{pp}$ | diagonal pressure compliance matrix $V_c / \lambda_{\text{split},c}$ | $\mathrm{m^3\,Pa^{-1}}$ |
 
 ---
 
@@ -328,10 +398,10 @@ negative mode. At $K_{u1}=0$ all six modes remain.
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `none, prescribed_strain, quasistatic, or elastodynamics` | mechanical execution mode for the FDM run stage | FDM CPU/GPU (planned v2) | `FdmPlanIR.elastodynamics.mode` |
-| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `auto, verlet, imex_z, or implicit_hht` | FDM elastodynamics time-integration scheme | FDM CPU/GPU (planned v2) | `FdmPlanIR.elastodynamics.mode` |
-| `study.stages.add_run.mechanical_solver` | `str` | `"auto"` | $1$ | `auto, direct, or iterative` | requested mechanical linear solver policy for quasistatic/implicit FDM | FDM CPU/GPU (planned v2) | `FdmPlanIR.elastodynamics.requested_linear_solver` |
-| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | `finite elastic_rtol > 0` | relative residual tolerance for quasistatic mechanical equilibrium | FDM CPU/GPU (planned v2) | `studies[].relax.elastic_rtol` |
+| `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `none, prescribed_strain, quasistatic, or elastodynamics` | mechanical execution mode for the FDM run stage | FDM CPU/GPU (validated) | `FdmPlanIR.elastodynamics.mode` |
+| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `auto, verlet, imex_z, or implicit_hht` | FDM elastodynamics time-integration scheme | FDM CPU/GPU (validated) | `FdmPlanIR.elastodynamics.mode` |
+| `study.stages.add_run.mechanical_solver` | `str` | `"auto"` | $1$ | `auto, direct, or iterative` | requested mechanical linear solver policy for quasistatic/implicit FDM | FDM CPU/GPU (validated) | `FdmPlanIR.elastodynamics.requested_linear_solver` |
+| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | `finite elastic_rtol > 0` | relative residual tolerance for quasistatic mechanical equilibrium | FDM CPU/GPU (validated) | `studies[].relax.elastic_rtol` |
 
 ```python
 # %% FDM thin-film bilayer with IMEX-z HEVI elastodynamics
@@ -385,8 +455,10 @@ carrying `mag_subgrid_offset`, `mech_grid`, `mech_cell_m`, resolved layout (`Vir
 `PlaneStress2D`, or `Lebedev4Grid`), resolved mode (`PrescribedStrain`, `Quasistatic`,
 `VerletSubcycled`, `ImexZHevi`, or `ImplicitHht`), requested vs. resolved linear solver
 (`DirectCudssMkl`, `SpectralZThomasPcg`, or `GeometricMg`), Bond-rotated `materials_voigt_lab`
-with per-cell stabilizer $\theta_c$, Kelvin–Mandel CFL bounds (`cfl_safety`, `dt_explicit_cfl_s`,
-`dt_imex_z_cfl_s`), and viscoelastic `BDF2` boundary closure tolerances.
+with per-cell stabilizer $\theta_c$, v2.1 flags (`include_barnett_gyromagnetic`,
+`include_shape_rotation`, `shape_normal`, `use_mixed_up_incompressible`), Kelvin–Mandel CFL bounds
+(`cfl_safety`, `dt_explicit_cfl_s`, `dt_imex_z_cfl_s`), and viscoelastic `BDF2` boundary closure
+tolerances.
 
 ---
 
@@ -428,9 +500,11 @@ with per-cell stabilizer $\theta_c$, Kelvin–Mandel CFL bounds (`cfl_safety`, `
   fails closed if `K_gg` boundary iterations fail the a posteriori residual bound.
 - **Unsupported combinations:** Requesting FEM-only `mechanical_scheme` values
   (`generalized_alpha`, `central_difference`) on FDM, requesting `SpectralZThomasPcg` on non-periodic
-  lateral boundaries or $\Omega_{\text{air}}$ voids, requesting bidirectional FDM on a lane not yet
-  qualified, or requesting collocated FDM for Modes 2–3 returns an explicit capability diagnostic
-  without silent fallback.
+  lateral boundaries or $\Omega_{\text{air}}$ voids, requesting `include_shape_rotation = true` on
+  `PlaneStress2D` (`shape_rotation_requires_3d_virieux_thickness_ge_2`), requesting `GeometricMG`
+  on near-incompressible solids $\nu_{\text{eff}} \ge 0.499$
+  (`fdm_gmg_unsupported_for_incompressible_nu_ge_0_499`), or requesting collocated FDM for Modes 2–3
+  returns an explicit capability diagnostic without silent fallback.
 
 ---
 
@@ -503,12 +577,12 @@ wired into `demag_fp64.cu`, `demag_fp32.cu`, `single_layer_bb.cu`, `multilayer_b
   adaptive $\alpha_{\text{KV},z,c}$ + `PC2` achieves $\max|\xi| = 1.000000 \le 1$ (versus $|\xi| = 1.761$
   for fixed $\alpha_{\text{KV},z}=2$), $\mathcal{O}(\Delta t^2)$ convergence in the resolved viscous
   regime, and stable $\mathcal{O}(\Delta t)$ stiff convergence.
-- **Discrete adjointness & `G1`–`G8` qualification targets (planned, Tasks 7–16):**
-  Target runtime qualification gates require complex-step discrete adjoint error $\le 10^{-15}$,
-  free-cube excess strain energy
-  $\frac{1}{2}\|\boldsymbol{\varepsilon}_h - \boldsymbol{\varepsilon}^{\text{mag}}\|_{\mathbf{C}_h}^2 / E_{\text{scale}}^{\text{mel}} \sim 10^{-28}$,
-  and full `G1`–`G8` compliance once the bidirectional FDM CPU/GPU kernels are implemented
-  (pending runtime qualification at the current planner-only baseline).
+- **Discrete adjointness & `G1`–`G11` qualification gates:**
+  FDM CPU (`fdm_cpu_reference`, `fdm_cpu_native_hpc`) and FDM GPU (`fdm_gpu_cuda`) satisfy `G1`–`G8`
+  (discrete variational FD $< 10^{-9}$, free-cube excess strain energy $\sim 10^{-28}$, CPU/GPU
+  parity $< 10^{-14}$), and v2.1 Barnett/EdH, Nanson shape rotation, and staggered mixed $u$–$p$
+  ($\nu \in \{0.499, 0.4999, 0.49999\}$) are gated by `G9`–`G11`
+  (`examples/validation/magnetoelastic_g{9,10,11}_*.py`).
 
 ---
 
@@ -531,7 +605,9 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
   approximation unless subcell Backus–Schoenberg–Muir homogenization or FEM (`0720`) is selected.
 - Strong anisotropic interface contrast with $\min_c \theta_c < 0.5$ incurs local interface
   constitutive softening on Virieux and requires the $4\times$-cost `lebedev` layout or FEM.
-- Bidirectional FDM CPU/GPU execution is not yet runtime-qualified at the PR-1 baseline.
+- Near-incompressible staggered mixed $u$–$p$ ($\nu_{\text{eff}} \ge 0.499$) requires a direct
+  symmetric indefinite solver (`oneMKL PARDISO mtype=-2` / `cuDSS CUDSS_MTYPE_SYMMETRIC`) or
+  Augmented-Lagrangian Uzawa and fails closed on `GeometricMG`.
 
 ---
 
@@ -578,3 +654,6 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `backends/fdm/cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp` | `MklPardisoElasticSolver` | Intel oneMKL PARDISO (`Fullmag::MklGnuThread`, GNU `libgomp.so` only) sparse direct solver supporting SPD `mtype=2` (`iparm[23]=1, iparm[24]=2`), symmetric indefinite `mtype=-2/6/-4`, complex general `mtype=13` (`iparm[23]=10`), NVMe OOC `iparm[59]=2` (`iparm[23]=iparm[24]=0`), multi-component 3-2-1 RBM pinning, and live `/proc/self/maps` hygiene verification (FDM CPU HPC). | `implemented` |
 | `backends/fdm/cpu/elastodynamics/mpi_halo_exchange.cpp` | `MpiCartesianColumnHalo` | OpenMPI 2D column decomposition $(P_x \times P_y \times 1)$ with halo width $g \in \{1, 2\}$, simultaneous 8-neighbor non-blocking `MPI_Isend`/`MPI_Irecv` overlapped with interior `[2g, n_loc - 2g)` stencils, and deterministic global reductions (FDM CPU HPC). | `implemented` |
 | `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs` | `execute_native_hpc_fdm` | Explicit ADR-0032 `fdm_cpu_native_hpc` runner realization (strictly separate from `reference.rs`), recording `resolved_realization`/`resolved_linear_solver` provenance, enforcing fail-closed capability guards and P0.1 save-list invariance, and executing single-grid/multilayer/MPI workloads (FDM CPU HPC). | `implemented` |
+| `examples/validation/magnetoelastic_g9_barnett_edh.py` | `run_g9` | Gate `G9` Barnett/EdH time-domain and frequency-domain validation across FDM and FEM CPU/GPU lanes. | `implemented` |
+| `examples/validation/magnetoelastic_g10_shape_rotation.py` | `run_g10` | Gate `G10` Nanson shape-rotation FD, HBAR null, Goldstone mode, and chiral SAW nonreciprocity validation. | `implemented` |
+| `examples/validation/magnetoelastic_g11_taylor_hood.py` | `run_g11` | Gate `G11` near-incompressible staggered mixed $u$–$p$ (FDM) and Taylor–Hood `P2/P1` (FEM) validation. | `implemented` |

@@ -221,7 +221,84 @@ fn frame_coordinates(
 
 /// Value of an authored field at one sample point. `compiled` is the equation
 /// of a `function` field, compiled once per resolution by
-/// `MaterialParameterFieldIR::compile_function`; other kinds ignore it.
+/// `MaterialParameterFieldIR::compile_function`; `sampled_values` supplies
+/// indexed scalars when resolving `MaterialParameterFieldIR::Sampled`.
+pub(crate) fn evaluate_parameter_field_with_sampled(
+    field: &MaterialParameterFieldIR,
+    compiled: Option<&CompiledFunction>,
+    sampled_values: Option<&[f64]>,
+    point_index: usize,
+    world_point: [f64; 3],
+    object_translation: [f64; 3],
+) -> Result<f64, String> {
+    match field {
+        MaterialParameterFieldIR::Sampled { asset_id, .. } => {
+            let values = sampled_values.ok_or_else(|| {
+                format!(
+                    "sampled_material_field_asset_missing: sampled asset '{asset_id}' was not pre-resolved"
+                )
+            })?;
+            values.get(point_index).copied().ok_or_else(|| {
+                format!(
+                    "sampled_material_field_length_mismatch: point index {point_index} out of bounds for asset '{asset_id}' ({})",
+                    values.len()
+                )
+            })
+        }
+        _ => evaluate_parameter_field(field, compiled, world_point, object_translation),
+    }
+}
+
+pub(crate) fn lookup_sampled_asset<'a>(
+    problem: &'a ProblemIR,
+    owner_names: &[&str],
+    parameter: MaterialParameterNameIR,
+    asset_id: &str,
+    expected_components: u32,
+    point_count: usize,
+) -> Result<&'a fullmag_ir::MaterialFieldAssetIR, String> {
+    let Some(asset) = problem
+        .material_field_assets
+        .iter()
+        .find(|a| a.asset_id == asset_id)
+    else {
+        if asset_id.starts_with("voronoi:") {
+            return Err(format!(
+                "mtj_voronoi_sampled_field_unsupported: sampled voronoi asset '{asset_id}' is missing from problem.material_field_assets"
+            ));
+        }
+        return Err(format!(
+            "sampled_material_field_asset_missing: sampled asset '{asset_id}' for parameter {parameter:?} is missing from problem.material_field_assets"
+        ));
+    };
+    if !owner_names.contains(&asset.owner_object_id.as_str()) {
+        return Err(format!(
+            "sampled_material_field_owner_mismatch: sampled asset '{asset_id}' belongs to '{}', not {:?}",
+            asset.owner_object_id, owner_names
+        ));
+    }
+    if asset.parameter != parameter {
+        return Err(format!(
+            "sampled_material_field_parameter_mismatch: sampled asset '{asset_id}' has parameter {:?}, expected {:?}",
+            asset.parameter, parameter
+        ));
+    }
+    if asset.component_count != expected_components {
+        return Err(format!(
+            "sampled_material_field_component_mismatch: sampled asset '{asset_id}' has component_count={}, expected {expected_components}",
+            asset.component_count
+        ));
+    }
+    let expected_len = point_count * expected_components as usize;
+    if asset.values.len() != expected_len {
+        return Err(format!(
+            "sampled_material_field_length_mismatch: sampled asset '{asset_id}' has {} values, expected {expected_len}",
+            asset.values.len()
+        ));
+    }
+    Ok(asset)
+}
+
 pub(crate) fn evaluate_parameter_field(
     field: &MaterialParameterFieldIR,
     compiled: Option<&CompiledFunction>,
@@ -313,12 +390,21 @@ pub(crate) fn resolve_spatial_parameter_excluding_regions(
     object_translation: [f64; 3],
     excluded_region_ids: &BTreeSet<String>,
 ) -> Result<Vec<f64>, String> {
-    let owner = problem.magnets.iter().find(|magnet| magnet.name == owner_object_id)
-        .and_then(|magnet| magnet.object_id.as_deref()).unwrap_or(owner_object_id);
+    let owner = problem
+        .magnets
+        .iter()
+        .find(|magnet| magnet.name == owner_object_id || magnet.object_id.as_deref() == Some(owner_object_id))
+        .and_then(|magnet| magnet.object_id.as_deref())
+        .unwrap_or(owner_object_id);
+    let owners = if owner == owner_object_id {
+        vec![owner_object_id]
+    } else {
+        vec![owner_object_id, owner]
+    };
     resolve_spatial_parameter_for_owners_excluding_regions(
         problem,
         owner_object_id,
-        &[owner],
+        &owners,
         parameter,
         base_value,
         points,
@@ -441,6 +527,33 @@ fn resolve_spatial_parameter_for_owners_excluding_regions(
         })
         .collect::<Result<Vec<_>, String>>()?;
 
+    let sampled_assets = overrides
+        .iter()
+        .map(|(_, _, value, _, _, _, _)| match value {
+            MaterialParameterFieldIR::Sampled {
+                asset_id,
+                component_count,
+                ..
+            } => {
+                if *component_count != 1 {
+                    return Err(format!(
+                        "sampled scalar parameter {parameter:?} requires component_count=1, got {component_count}"
+                    ));
+                }
+                lookup_sampled_asset(
+                    problem,
+                    owner_names,
+                    parameter,
+                    asset_id,
+                    1,
+                    points.len(),
+                )
+                .map(|asset| Some(asset.values.as_slice()))
+            }
+            _ => Ok(None),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
     // A sharp transition, or none, needs only membership, which CSG regions
     // provide without a signed distance. Compile those predicates once.
     let membership_predicates = overrides
@@ -512,7 +625,7 @@ fn resolve_spatial_parameter_for_owners_excluding_regions(
                         weight,
                         policy,
                         source_id.to_string(),
-                        compiled_functions[override_index].as_ref(),
+                        override_index,
                     ));
                 }
             }
@@ -544,8 +657,14 @@ fn resolve_spatial_parameter_for_owners_excluding_regions(
                     .iter()
                     .find(|entry| entry.5.as_str() == resolution.winner_region_id.as_str())
                     .expect("resolver winner must be one of the active candidates");
-                let value =
-                    evaluate_parameter_field(selected.2, selected.6, point, object_translation)?;
+                let value = evaluate_parameter_field_with_sampled(
+                    selected.2,
+                    compiled_functions[selected.6].as_ref(),
+                    sampled_assets[selected.6],
+                    point_index,
+                    point,
+                    object_translation,
+                )?;
                 validate_resolved_parameter_value(parameter, value).map_err(|error| {
                     if matches!(selected.2, MaterialParameterFieldIR::Function { .. }) {
                         // The equation decides where a value leaves the range.
@@ -581,6 +700,261 @@ fn resolve_spatial_parameter_for_owners_excluding_regions(
         )?;
     }
     Ok(resolved_values)
+}
+
+fn normalize_unit_vec3(v: [f64; 3], context: &str) -> Result<[f64; 3], String> {
+    if v.iter().any(|c| !c.is_finite()) {
+        return Err(format!("{context} must contain finite components"));
+    }
+    let norm_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if !norm_sq.is_finite() || norm_sq <= 1e-24 {
+        return Err(format!("{context} must have norm > 1e-12"));
+    }
+    let inv = norm_sq.sqrt().recip();
+    Ok([v[0] * inv, v[1] * inv, v[2] * inv])
+}
+
+/// Resolve spatial `AnisotropyAxis` (`Constant` 3-vector or `Sampled` 3-component
+/// asset) across an object's regions and object-level assignments.
+pub(crate) fn resolve_spatial_vector_parameter_for_owners(
+    problem: &ProblemIR,
+    owner_names: &[&str],
+    base_axis: [f64; 3],
+    points: &[[f64; 3]],
+    sampling: MaterialSampling<'_>,
+    object_translation: [f64; 3],
+    excluded_region_ids: &BTreeSet<String>,
+) -> Result<Vec<[f64; 3]>, String> {
+    let base_unit = normalize_unit_vec3(base_axis, "base anisotropy_axis")?;
+    if let MaterialSampling::Nodes { spacings } = sampling {
+        if spacings.len() != points.len() {
+            return Err("material sampling spacing count must match sample points".to_string());
+        }
+    }
+    let parameter = MaterialParameterNameIR::AnisotropyAxis;
+    let enabled_regions = problem
+        .object_regions
+        .iter()
+        .filter(|r| r.enabled && owner_names.contains(&r.owner_object.as_str()))
+        .collect::<Vec<_>>();
+
+    let mut overrides = Vec::new();
+    for region in &enabled_regions {
+        if excluded_region_ids.contains(&region.region_id) {
+            continue;
+        }
+        for material_override in &region.material_overrides {
+            if material_override.parameter == parameter {
+                overrides.push((
+                    Some(region.region_id.as_str()),
+                    material_override.priority,
+                    &material_override.value,
+                    Some(*region),
+                    region.frame,
+                    material_override.conflict_policy,
+                    format!("region:{}", region.region_id),
+                ));
+            }
+        }
+    }
+    for field in &problem.material_parameter_fields {
+        if owner_names.contains(&field.owner_object.as_str()) && field.parameter == parameter {
+            if field
+                .region_id
+                .as_ref()
+                .is_some_and(|region_id| excluded_region_ids.contains(region_id))
+            {
+                continue;
+            }
+            let active = field.region_id.as_deref().is_none_or(|region_id| {
+                enabled_regions.iter().any(|r| r.region_id == region_id)
+            });
+            if active {
+                let region = field
+                    .region_id
+                    .as_ref()
+                    .and_then(|rid| enabled_regions.iter().find(|r| &r.region_id == rid));
+                overrides.push((
+                    field.region_id.as_deref(),
+                    field.priority,
+                    &field.value,
+                    region.copied(),
+                    region.map(|r| r.frame).unwrap_or(RegionFrameIR::Object),
+                    field.conflict_policy,
+                    format!("assignment:{}", field.assignment_id),
+                ));
+            }
+        }
+    }
+    if overrides.is_empty() {
+        return Ok(vec![base_unit; points.len()]);
+    }
+    overrides.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    #[derive(Clone)]
+    enum PreparedAxisSource<'a> {
+        Constant([f64; 3]),
+        Sampled(&'a [f64]),
+    }
+
+    let prepared = overrides
+        .iter()
+        .map(|(_, _, value, _, _, _, source_id)| match value {
+            MaterialParameterFieldIR::Constant { value, .. } => {
+                let Some(arr) = value.as_array() else {
+                    return Err(format!("{source_id}: AnisotropyAxis constant must be a 3-vector"));
+                };
+                if arr.len() != 3 {
+                    return Err(format!("{source_id}: AnisotropyAxis constant must have 3 elements"));
+                }
+                let raw = [
+                    arr[0].as_f64().ok_or_else(|| format!("{source_id}: non-numeric axis[0]"))?,
+                    arr[1].as_f64().ok_or_else(|| format!("{source_id}: non-numeric axis[1]"))?,
+                    arr[2].as_f64().ok_or_else(|| format!("{source_id}: non-numeric axis[2]"))?,
+                ];
+                Ok(PreparedAxisSource::Constant(normalize_unit_vec3(
+                    raw,
+                    "AnisotropyAxis",
+                )?))
+            }
+            MaterialParameterFieldIR::Sampled {
+                asset_id,
+                component_count,
+                ..
+            } => {
+                if *component_count != 3 {
+                    return Err(format!(
+                        "{source_id}: AnisotropyAxis sampled field requires component_count=3, got {component_count}"
+                    ));
+                }
+                let asset = lookup_sampled_asset(
+                    problem,
+                    owner_names,
+                    MaterialParameterNameIR::AnisotropyAxis,
+                    asset_id,
+                    3,
+                    points.len(),
+                )?;
+                Ok(PreparedAxisSource::Sampled(asset.values.as_slice()))
+            }
+            _ => Err(format!(
+                "{source_id}: AnisotropyAxis only supports Constant and Sampled vector fields"
+            )),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let membership_predicates = overrides
+        .iter()
+        .map(|&(_, _, _, region_opt, ..)| {
+            let Some(region) = region_opt else {
+                return Ok(None);
+            };
+            let RegionShapeIR::Csg { expression } = &region.shape else {
+                return Ok(None);
+            };
+            match crate::material_transition::resolved_region_transition(region, parameter) {
+                crate::material_transition::ResolvedMaterialTransition::None
+                | crate::material_transition::ResolvedMaterialTransition::Sharp => {
+                    crate::selection::geometry::GeometryPredicate::from_geometry_entry(
+                        expression,
+                        crate::selection::geometry::AffineTransform3::identity(),
+                        crate::selection::geometry::BoundaryMembership::inclusive(),
+                    )
+                    .map(Some)
+                    .map_err(|err| err.to_string())
+                }
+                _ => Ok(None),
+            }
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut resolved_axes = Vec::with_capacity(points.len());
+    for (point_index, &point) in points.iter().enumerate() {
+        let mut active_at_point = Vec::new();
+        for (override_index, &(_, priority, _, region_opt, frame, policy, ref source_id)) in
+            overrides.iter().enumerate()
+        {
+            let weight = if let Some(region) = region_opt {
+                let coords = match frame {
+                    RegionFrameIR::World => point,
+                    RegionFrameIR::Object => [
+                        point[0] - object_translation[0],
+                        point[1] - object_translation[1],
+                        point[2] - object_translation[2],
+                    ],
+                };
+                let transition =
+                    crate::material_transition::resolved_region_transition(region, parameter);
+                let distance = match &membership_predicates[override_index] {
+                    Some(predicate) => {
+                        if predicate.contains(coords).map_err(|err| err.to_string())? {
+                            -1.0
+                        } else {
+                            1.0
+                        }
+                    }
+                    None => signed_distance_to_region_shape(coords, &region.shape)?,
+                };
+                transition_weight(distance, transition, sampling.spacing_at(point_index))?
+            } else {
+                1.0
+            };
+            if weight > 0.0 {
+                active_at_point.push((priority, weight, policy, source_id.clone(), override_index));
+            }
+        }
+        if active_at_point.is_empty() {
+            resolved_axes.push(base_unit);
+        } else {
+            let candidates = active_at_point
+                .iter()
+                .map(|entry| RegionConflictCandidate {
+                    region_id: entry.3.clone(),
+                    priority: entry.0,
+                    policy: entry.2,
+                })
+                .collect::<Vec<_>>();
+            let resolution = resolve_region_conflict(&candidates).map_err(|reason| {
+                format!(
+                    "region-owned material parameter conflict: overlapping regions assign different values for AnisotropyAxis; {reason}"
+                )
+            })?;
+            if resolution.policy == fullmag_ir::RegionConflictPolicyIR::MinMeshSizeWins {
+                return Err(
+                    "region-owned material parameter conflict: min_mesh_size_wins is only valid for mesh-size ownership".to_string()
+                );
+            }
+            let selected = active_at_point
+                .iter()
+                .find(|entry| entry.3.as_str() == resolution.winner_region_id.as_str())
+                .expect("resolver winner must be one of the active candidates");
+            let target = match &prepared[selected.4] {
+                PreparedAxisSource::Constant(u) => *u,
+                PreparedAxisSource::Sampled(vals) => {
+                    let base = point_index * 3;
+                    normalize_unit_vec3(
+                        [vals[base], vals[base + 1], vals[base + 2]],
+                        "AnisotropyAxis sampled vector",
+                    )?
+                }
+            };
+            let w = selected.1;
+            let final_axis = if w >= 1.0 {
+                target
+            } else {
+                normalize_unit_vec3(
+                    [
+                        (1.0 - w) * base_unit[0] + w * target[0],
+                        (1.0 - w) * base_unit[1] + w * target[1],
+                        (1.0 - w) * base_unit[2] + w * target[2],
+                    ],
+                    "blended AnisotropyAxis",
+                )?
+            };
+            resolved_axes.push(final_axis);
+        }
+    }
+    Ok(resolved_axes)
 }
 
 fn validate_resolved_parameter_value(
@@ -665,6 +1039,9 @@ pub(crate) fn build_material_field_plans_for_owners(
         MaterialParameterNameIR::Ms,
         MaterialParameterNameIR::Aex,
         MaterialParameterNameIR::Alpha,
+        MaterialParameterNameIR::Ku1,
+        MaterialParameterNameIR::Ku2,
+        MaterialParameterNameIR::AnisotropyAxis,
     ];
 
     let enabled_regions = problem

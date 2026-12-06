@@ -285,6 +285,14 @@ def export_builder_draft(
             module.to_ir(elasticity=elasticity_by_object.get(module.object_id))
             for module in base_problem.magnetoelastic_modules
         ]
+    if base_problem.piezoelectric_modules:
+        draft["piezoelectric_modules"] = [
+            module.to_ir() for module in base_problem.piezoelectric_modules
+        ]
+    if base_problem.electric_bcs:
+        draft["electric_bcs"] = [
+            bc.to_ir() for bc in base_problem.electric_bcs
+        ]
     if base_problem.acoustic_drives:
         draft["acoustic_drives"] = [
             drive.to_ir() for drive in base_problem.acoustic_drives
@@ -293,9 +301,22 @@ def export_builder_draft(
         draft["mechanical_bcs"] = [
             bc.to_ir() for bc in base_problem.mechanical_bcs
         ]
+    if base_problem.mechanical_interfaces:
+        draft["mechanical_interfaces"] = [
+            iface.to_ir() for iface in base_problem.mechanical_interfaces
+        ]
     hidden_object_ids = authored_problem.runtime_metadata.get("hidden_scene_object_ids")
     if hidden_object_ids:
         draft["hidden_scene_object_ids"] = hidden_object_ids
+    object_notes = authored_problem.runtime_metadata.get("scene_object_notes")
+    if isinstance(object_notes, Mapping) and object_notes:
+        normalized_notes = {
+            str(obj_id): str(note)
+            for obj_id, note in sorted(object_notes.items())
+            if isinstance(note, str) and note != ""
+        }
+        if normalized_notes:
+            draft["scene_object_notes"] = normalized_notes
     from fullmag.runtime.domain_mesh_source import source_from_problem
     shared_source = source_from_problem(base_problem)
     if shared_source is not None:

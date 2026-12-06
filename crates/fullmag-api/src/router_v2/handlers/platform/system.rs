@@ -34,10 +34,40 @@ fn run_performance_request_scope(
 )]
 pub async fn get_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
     let fence = state.development_admission.refresh_runtime_failure_fence().await;
-    let current = tokio::time::timeout(std::time::Duration::from_millis(100), state.current_live_state.read()).await;
-    // A busy snapshot cannot prove the workspace is empty for a managed stop.
-    let degraded = fence != Some(false) || current.is_err();
-    let active = current.map(|snapshot| snapshot.is_some()).unwrap_or(true);
+    let mut degraded = fence != Some(false);
+    let mut active = false;
+
+    let mut contexts = Vec::new();
+    for (_, ctx) in state.all_live_sessions() {
+        contexts.push(ctx);
+    }
+    if !contexts
+        .iter()
+        .any(|ctx| Arc::ptr_eq(ctx, &state.bound_session))
+    {
+        contexts.push(state.bound_session.clone());
+    }
+
+    for ctx in contexts {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            ctx.current_live_state.read(),
+        )
+        .await
+        {
+            Ok(snapshot) => {
+                if snapshot.is_some() {
+                    active = true;
+                }
+            }
+            Err(_) => {
+                // A busy snapshot cannot prove the workspace is empty for a managed stop.
+                degraded = true;
+                active = true;
+            }
+        }
+    }
+
     let uptime = state.api_started_at.elapsed().as_secs();
 
     Json(HealthResponse {

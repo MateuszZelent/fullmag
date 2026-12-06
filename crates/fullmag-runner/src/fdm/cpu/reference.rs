@@ -1248,6 +1248,13 @@ fn materialize_reference_problem(
             plan.material.a_field.clone(),
             plan.material.alpha_field.clone(),
         )
+        .and_then(|problem| {
+            problem.with_anisotropy_fields(
+                plan.material.ku1_field.clone(),
+                plan.material.ku2_field.clone(),
+                plan.material.anisotropy_axis_field.clone(),
+            )
+        })
         .and_then(|problem| problem.with_exchange_operator(exchange_operator))
         .map_err(|e| RunError {
             message: format!("Spatial fields: {}", e),
@@ -1335,7 +1342,9 @@ fn build_reference_problem(plan: &FdmPlanIR) -> Result<ExchangeLlgProblem, RunEr
             per_node_field: resolved_per_node_external_field(plan, 0.0),
             magnetoelastic: build_mel(plan)?,
             uniaxial_anisotropy: (plan.material.uniaxial_anisotropy_ku1.is_some()
-                || plan.material.uniaxial_anisotropy_ku2.is_some())
+                || plan.material.uniaxial_anisotropy_ku2.is_some()
+                || plan.material.ku1_field.is_some()
+                || plan.material.ku2_field.is_some())
             .then(|| {
                 UniaxialAnisotropyConfig {
                     ku1: plan.material.uniaxial_anisotropy_ku1.unwrap_or(0.0),
@@ -1635,10 +1644,33 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     plan: &FdmPlanIR,
     until_seconds: f64,
     outputs: &[OutputIR],
+    live: Option<LiveStepConsumer<'_>>,
+    artifact_writer: Option<ArtifactPipelineSender>,
+    coupled_checkpoint: Option<serde_json::Value>,
+    terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+) -> Result<ExecutedRun, RunError> {
+    execute_reference_fdm_with_terminal_context_and_vortex(
+        plan,
+        until_seconds,
+        outputs,
+        live,
+        artifact_writer,
+        coupled_checkpoint,
+        terminal,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
+    plan: &FdmPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
     mut live: Option<LiveStepConsumer<'_>>,
     artifact_writer: Option<ArtifactPipelineSender>,
     coupled_checkpoint: Option<serde_json::Value>,
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+    terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
 ) -> Result<ExecutedRun, RunError> {
     if terminal.is_some() && coupled_checkpoint.is_some() {
         return Err(RunError { message: "terminal publication context cannot authorize checkpoint resume".into() });
@@ -2111,6 +2143,25 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
         .map_err(|message| RunError { message })?;
     }
     let default_scalar_trace = scalar_schedules.is_empty();
+    let vortex_during_run: Option<fullmag_engine::mtj_observables::VortexTrackerConfig> =
+        if crate::fdm::multilayer::outputs_request_vortex_core(outputs)
+            || artifacts.requests_vortex_core()
+        {
+            Some(
+                terminal_vortex
+                    .cloned()
+                    .or_else(|| {
+                        artifacts
+                            .vortex_tracker_params()
+                            .map(|params| params.config.clone())
+                    })
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
+    let vortex_any: Option<fullmag_engine::mtj_observables::VortexTrackerConfig> =
+        vortex_during_run.clone().or_else(|| terminal_vortex.cloned());
     #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
     let autosave_initial_field_names = artifacts.due_accepted_step_fields(step_count, false);
     #[cfg(not(any(feature = "cuda", feature = "fem-gpu")))]
@@ -2145,7 +2196,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     }
 
     // The activation state owns both the implicit scalar row and the first requested fields.
-    scheduled_field_snapshot_metrics.add(record_due_outputs_with_extra_fields(
+    scheduled_field_snapshot_metrics.add(record_due_outputs_with_extra_fields_and_vortex(
         &problem,
         &state,
         Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
@@ -2159,6 +2210,8 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
         &mut artifacts,
         &autosave_initial_field_names,
         default_scalar_trace,
+        Some(plan),
+        vortex_during_run.as_ref(),
     )?);
 
     // --- Create FFT workspace once for the entire simulation ---
@@ -2211,7 +2264,8 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
                         Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
                         &mut artifacts,
                         &mut steps,
-                    );
+                    )
+                    .with_vortex_context(plan, vortex_during_run.clone());
                     let result = match control.algorithm {
                         RelaxationAlgorithmIR::ProjectedGradientBb => {
                             execute_projected_gradient_bb_with_observer(
@@ -2301,6 +2355,15 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
             &observables,
             &problem,
         );
+        if let Some(ref cfg) = vortex_during_run {
+            final_stats.vortex_core = Some(evaluate_single_grid_cpu_vortex_core(
+                plan,
+                &problem,
+                &state,
+                &observables,
+                cfg,
+            ));
+        }
         final_stats.pseudo_time_s = None;
         let direct_metrics = final_stats
             .per_object_scalars
@@ -2917,7 +2980,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
             )?;
 
             if !default_scalar_trace || !field_schedules.is_empty() {
-                let due_output_metrics = record_due_outputs(
+                let due_output_metrics = record_due_outputs_with_extra_fields_and_vortex(
                     &problem,
                     &state,
                     Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
@@ -2929,6 +2992,10 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
                     &mut field_schedules,
                     &mut steps,
                     &mut artifacts,
+                    &[],
+                    false,
+                    Some(plan),
+                    vortex_during_run.as_ref(),
                 )?;
                 scheduled_field_snapshot_metrics.add(due_output_metrics);
                 apply_step_field_copy_metrics(&mut latest_stats, due_output_metrics);
@@ -3245,7 +3312,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     };
     #[cfg(not(any(feature = "cuda", feature = "fem-gpu")))]
     let autosave_final_field_names: Vec<String> = Vec::new();
-    let finalization_field_snapshot_metrics = record_final_outputs(
+    let finalization_field_snapshot_metrics = record_final_outputs_with_vortex(
         &problem,
         &state,
         Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
@@ -3256,6 +3323,8 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
         &field_schedules,
         &mut steps,
         &mut artifacts,
+        Some(plan),
+        vortex_any.as_ref(),
     )?;
     if force_direct_final_fields {
         for schedule in &mut field_schedules {
@@ -4097,6 +4166,10 @@ struct FdmCpuDirectMinimizerAutosaveObserver<'a> {
     next_fields: Vec<String>,
     next_scalar: bool,
     terminal_fields: Vec<String>,
+    vortex_context: Option<(
+        &'a FdmPlanIR,
+        fullmag_engine::mtj_observables::VortexTrackerConfig,
+    )>,
 }
 
 #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
@@ -4118,7 +4191,19 @@ impl<'a> FdmCpuDirectMinimizerAutosaveObserver<'a> {
             next_fields: Vec::new(),
             next_scalar: false,
             terminal_fields: Vec::new(),
+            vortex_context: None,
         }
+    }
+
+    fn with_vortex_context(
+        mut self,
+        plan: &'a FdmPlanIR,
+        config: Option<fullmag_engine::mtj_observables::VortexTrackerConfig>,
+    ) -> Self {
+        if let Some(cfg) = config {
+            self.vortex_context = Some((plan, cfg));
+        }
+        self
     }
 
     fn take_terminal_fields(&mut self) -> Vec<String> {
@@ -4185,6 +4270,15 @@ impl<'a> FdmCpuDirectMinimizerAutosaveObserver<'a> {
         apply_step_field_copy_metrics(&mut stats, copy_metrics);
 
         if pending.scalar {
+            if let Some((plan, ref cfg)) = self.vortex_context {
+                stats.vortex_core = Some(evaluate_single_grid_cpu_vortex_core(
+                    plan,
+                    self.problem,
+                    &sampled_state,
+                    &observables,
+                    cfg,
+                ));
+            }
             self.artifacts.record_scalar(&stats)?;
             self.steps.push(stats);
         }
@@ -4272,6 +4366,46 @@ fn apply_finalization_field_copy_metrics(stats: &mut StepStats, metrics: FieldCo
         .saturating_add(metrics.wall_time_ns);
 }
 
+fn evaluate_single_grid_cpu_vortex_core(
+    plan: &FdmPlanIR,
+    problem: &ExchangeLlgProblem,
+    state: &ExchangeLlgState,
+    observables: &crate::types::StateObservables,
+    config: &fullmag_engine::mtj_observables::VortexTrackerConfig,
+) -> fullmag_quantities::step_data::VortexCoreObservablesRow {
+    let view = fullmag_engine::mtj_observables::VortexLayerFieldView {
+        grid: [
+            plan.grid.cells[0] as usize,
+            plan.grid.cells[1] as usize,
+            plan.grid.cells[2] as usize,
+        ],
+        cell_size_m: plan.cell_size,
+        origin_xy_m: [plan.origin_m[0], plan.origin_m[1]],
+        ms_apm: problem.material.saturation_magnetisation,
+        m: &observables.magnetization,
+        active_mask: problem.active_mask.as_deref(),
+        e_total_j_per_m3: None,
+        h_ex_apm: Some(&observables.exchange_field),
+        h_demag_apm: Some(&observables.demag_field),
+        external_field_apm: problem.terms.external_field,
+        uniaxial_anisotropy: problem.terms.uniaxial_anisotropy.clone(),
+        ms_field: problem.ms_field.as_deref(),
+        ku1_field: problem.ku1_field.as_deref(),
+        ku2_field: problem.ku2_field.as_deref(),
+        anisotropy_axis_field: problem.anisotropy_axis_field.as_deref(),
+        cubic_anisotropy: problem.terms.cubic_anisotropy.clone(),
+        h_dmi_apm: Some(&observables.dmi_field),
+        h_rotated_dmi_apm: Some(&observables.rotated_dmi_field),
+    };
+    let obs = fullmag_engine::mtj_observables::evaluate_vortex_core_observables(
+        &view,
+        config,
+        state.time_seconds,
+    );
+    crate::fdm::multilayer::vortex_core_row_from_engine(&obs)
+}
+
+#[cfg(test)]
 fn record_due_outputs(
     problem: &ExchangeLlgProblem,
     state: &ExchangeLlgState,
@@ -4302,6 +4436,7 @@ fn record_due_outputs(
     )
 }
 
+#[cfg(test)]
 fn record_due_outputs_with_extra_fields(
     problem: &ExchangeLlgProblem,
     state: &ExchangeLlgState,
@@ -4316,6 +4451,43 @@ fn record_due_outputs_with_extra_fields(
     artifacts: &mut ArtifactRecorder,
     extra_field_names: &[String],
     force_initial_scalar: bool,
+) -> Result<FieldCopyMetrics, RunError> {
+    record_due_outputs_with_extra_fields_and_vortex(
+        problem,
+        state,
+        antenna_field,
+        step,
+        solver_dt,
+        wall_time_ns,
+        step_report,
+        scalar_schedules,
+        field_schedules,
+        steps,
+        artifacts,
+        extra_field_names,
+        force_initial_scalar,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_due_outputs_with_extra_fields_and_vortex(
+    problem: &ExchangeLlgProblem,
+    state: &ExchangeLlgState,
+    antenna_field: Option<Vec<Vector3>>,
+    step: u64,
+    solver_dt: f64,
+    wall_time_ns: u64,
+    step_report: Option<&StepReport>,
+    scalar_schedules: &mut [OutputSchedule],
+    field_schedules: &mut [OutputSchedule],
+    steps: &mut Vec<StepStats>,
+    artifacts: &mut ArtifactRecorder,
+    extra_field_names: &[String],
+    force_initial_scalar: bool,
+    plan: Option<&FdmPlanIR>,
+    vortex_cfg: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
 ) -> Result<FieldCopyMetrics, RunError> {
     let mut copy_metrics = FieldCopyMetrics::default();
     let scalar_due = force_initial_scalar || scalar_schedules
@@ -4348,7 +4520,7 @@ fn record_due_outputs_with_extra_fields(
     if due_field_names
         .iter()
         .all(|(_, name)| scheduled_direct_field_available(name))
-        && (!scalar_due || step_report.is_some())
+        && (!scalar_due || (step_report.is_some() && vortex_cfg.is_none()))
     {
         if let Some(report) = step_report.filter(|_| scalar_due) {
             let stats = make_step_stats_from_report(
@@ -4399,7 +4571,7 @@ fn record_due_outputs_with_extra_fields(
     let observables = observe_state_with_antenna_field(problem, state, antenna_field)?;
 
     if scalar_due {
-        let stats = make_step_stats(
+        let mut stats = make_step_stats(
             step,
             state.time_seconds,
             solver_dt,
@@ -4407,6 +4579,15 @@ fn record_due_outputs_with_extra_fields(
             &observables,
             problem,
         );
+        if let (Some(plan), Some(cfg)) = (plan, vortex_cfg) {
+            stats.vortex_core = Some(evaluate_single_grid_cpu_vortex_core(
+                plan,
+                problem,
+                state,
+                &observables,
+                cfg,
+            ));
+        }
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
         advance_due_schedules(scalar_schedules, state.time_seconds);
@@ -4498,6 +4679,7 @@ fn terminal_live_stats_for_state(
     ))
 }
 
+#[cfg(test)]
 fn record_final_outputs(
     problem: &ExchangeLlgProblem,
     state: &ExchangeLlgState,
@@ -4510,10 +4692,45 @@ fn record_final_outputs(
     steps: &mut Vec<StepStats>,
     artifacts: &mut ArtifactRecorder,
 ) -> Result<FieldCopyMetrics, RunError> {
+    record_final_outputs_with_vortex(
+        problem,
+        state,
+        antenna_field,
+        step,
+        solver_dt,
+        final_step_report,
+        autosave_final_field_names,
+        field_schedules,
+        steps,
+        artifacts,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_final_outputs_with_vortex(
+    problem: &ExchangeLlgProblem,
+    state: &ExchangeLlgState,
+    antenna_field: Option<Vec<Vector3>>,
+    step: u64,
+    solver_dt: f64,
+    final_step_report: Option<&StepReport>,
+    autosave_final_field_names: &[String],
+    field_schedules: &[OutputSchedule],
+    steps: &mut Vec<StepStats>,
+    artifacts: &mut ArtifactRecorder,
+    plan: Option<&FdmPlanIR>,
+    vortex_cfg: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
+) -> Result<FieldCopyMetrics, RunError> {
     artifacts.record_history_final_cause(step, state.time_seconds)?;
     let mut copy_metrics = FieldCopyMetrics::default();
     // The schedule tolerance admits a deadline; it cannot identify two accepted states.
     let need_scalar = steps.last().is_none_or(|stats| stats.step != step || stats.time != state.time_seconds);
+    let need_vortex_terminal = vortex_cfg.is_some()
+        && steps
+            .last()
+            .is_some_and(|stats| stats.vortex_core.is_none());
 
     let mut requested_field_names = field_schedules
         .iter()
@@ -4534,11 +4751,12 @@ fn record_final_outputs(
         })
         .collect::<Vec<_>>();
 
-    if !need_scalar && missing_field_names.is_empty() {
+    if !need_scalar && !need_vortex_terminal && missing_field_names.is_empty() {
         return Ok(copy_metrics);
     }
 
     if !need_scalar
+        && !need_vortex_terminal
         && missing_field_names
             .iter()
             .all(|name| scheduled_direct_field_available(name))
@@ -4562,6 +4780,7 @@ fn record_final_outputs(
     }
 
     if need_scalar
+        && vortex_cfg.is_none()
         && final_step_report
             .is_some_and(|report| report.time_seconds == state.time_seconds)
         && missing_field_names
@@ -4591,7 +4810,7 @@ fn record_final_outputs(
     let observables = observe_state_with_antenna_field(problem, state, antenna_field)?;
 
     if need_scalar {
-        let stats = make_step_stats(
+        let mut stats = make_step_stats(
             step,
             state.time_seconds,
             solver_dt,
@@ -4599,8 +4818,24 @@ fn record_final_outputs(
             &observables,
             problem,
         );
+        if let (Some(plan), Some(cfg)) = (plan, vortex_cfg) {
+            stats.vortex_core = Some(evaluate_single_grid_cpu_vortex_core(
+                plan,
+                problem,
+                state,
+                &observables,
+                cfg,
+            ));
+        }
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
+    } else if need_vortex_terminal {
+        if let (Some(plan), Some(cfg)) = (plan, vortex_cfg) {
+            let vc = evaluate_single_grid_cpu_vortex_core(plan, problem, state, &observables, cfg);
+            if let Some(stats) = steps.last_mut() {
+                stats.vortex_core = Some(vc);
+            }
+        }
     }
 
     let mut direct_fields = DirectFieldSnapshotCache::new(problem, state);

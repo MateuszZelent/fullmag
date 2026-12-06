@@ -72,8 +72,11 @@ def test_exchange_bias_and_interfacial_anisotropy_validation() -> None:
 
     with pytest.raises(ValueError, match="barrier_thickness"):
         fm.InterfacialAnisotropy(target="fl_cofeb", K_s=1e-3, vcma_xi=30e-15, tunnel_barrier_id="mgo")
-    with pytest.raises(ValueError, match="tunnel_barrier_id"):
-        fm.InterfacialAnisotropy(target="fl_cofeb", K_s=1e-3, vcma_xi=30e-15, barrier_thickness=1e-9)
+    static_vcma = fm.InterfacialAnisotropy(
+        target="fl_cofeb", K_s=1e-3, vcma_xi=30e-15, barrier_thickness=1e-9
+    )
+    assert static_vcma.tunnel_barrier_id is None
+    assert static_vcma.to_ir()["tunnel_barrier_id"] is None
 
 
 def test_tunnel_barrier_and_external_circuit_validations() -> None:
@@ -134,6 +137,62 @@ def test_tunnel_barrier_and_external_circuit_validations() -> None:
         )
     with pytest.raises(ValueError, match="field_line_drive"):
         fm.ExternalCircuit(topology="series_rectenna", tunnel_barrier=barrier)
+
+    rect_ref_circ = fm.ExternalCircuit(
+        topology="series_rectenna",
+        tunnel_barrier=barrier,
+        rf_power_dbm=-15.0,
+        rf_frequency_hz=1.2e9,
+        field_line_drive="ant_drive_1",
+    )
+    assert rect_ref_circ.to_ir()["field_line_drive"] == {"drive_id": "ant_drive_1"}
+
+    with pytest.raises(ValueError, match="independent TimeEnvelope"):
+        fm.ExternalCircuit(
+            topology="series_rectenna",
+            tunnel_barrier=barrier,
+            rf_power_dbm=-15.0,
+            rf_frequency_hz=1.2e9,
+            field_line_drive={
+                "drive_id": "ant_drive_1",
+                "waveform": {"kind": "sinusoidal", "frequency_hz": 1e9, "phase_rad": 0.0, "offset": 0.0},
+            },
+        )
+
+    from fullmag.model.antenna import SolvedAntennaDrive
+    from fullmag.model.energy import Sinusoidal
+
+    solved_drive = SolvedAntennaDrive(
+        id="ant_drive_1",
+        name="Field line antenna",
+        projection_ref="proj_mtj",
+        port_mode_id="port_1",
+        peak_current_a=2.5e-3,
+        waveform=Sinusoidal(frequency_hz=1.2e9),
+    )
+    assert solved_drive.as_field_line_ref() == {"drive_id": "ant_drive_1"}
+    rect_from_helper = fm.ExternalCircuit(
+        topology="series_rectenna",
+        tunnel_barrier=barrier,
+        rf_power_dbm=-15.0,
+        rf_frequency_hz=1.2e9,
+        field_line_drive=solved_drive.as_field_line_ref(),
+    )
+    assert rect_from_helper.to_ir()["field_line_drive"] == {"drive_id": "ant_drive_1"}
+    two_term_from_drive = fm.ExternalCircuit(
+        topology="two_terminal_with_field_line",
+        tunnel_barrier=barrier,
+        field_line_drive=solved_drive.as_field_line_ref(),
+    )
+    assert two_term_from_drive.to_ir()["field_line_drive"] == {"drive_id": "ant_drive_1"}
+    with pytest.raises(ValueError, match="independent TimeEnvelope"):
+        fm.ExternalCircuit(
+            topology="series_rectenna",
+            tunnel_barrier=barrier,
+            rf_power_dbm=-15.0,
+            rf_frequency_hz=1.2e9,
+            field_line_drive=solved_drive,
+        )
 
 
 def test_b1_study_lowering_emits_additive_mtj_ir_and_legacy_ir_stays_clean() -> None:

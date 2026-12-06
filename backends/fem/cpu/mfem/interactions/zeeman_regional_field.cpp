@@ -811,13 +811,19 @@ double regional_field_drive_energy(const Context &ctx, const std::vector<double>
     if (ctx.zeeman.regional_drives.empty()) {
         return 0.0;
     }
-    if (!ctx.material_fields.Ms_element_field.empty() &&
-        ctx.material_fields.runtime.has_value()) {
+    const bool has_dg0_ms = !ctx.material_fields.Ms_element_field.empty() &&
+        ctx.material_fields.runtime.has_value();
+    if (has_dg0_ms && ctx.exchange.mfem.use_consistent_mass) {
         return -kMu0 * ctx.material_fields.runtime->ms_weighted_aos3_mass_bilinear(
             m_xyz, ctx.zeeman.h_drive_xyz);
     }
+    const bool dg0_lumped = has_dg0_ms && !ctx.exchange.mfem.use_consistent_mass;
+    std::vector<double> dg0_w_ms;
+    if (dg0_lumped) {
+        dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+    }
     const size_t nodes = std::min({
-        ctx.integration_weights.mfem_lumped_mass.size(),
+        dg0_lumped ? dg0_w_ms.size() : ctx.integration_weights.mfem_lumped_mass.size(),
         m_xyz.size() / 3u,
         ctx.zeeman.h_drive_xyz.size() / 3u});
     double energy = 0.0;
@@ -826,10 +832,13 @@ double regional_field_drive_energy(const Context &ctx, const std::vector<double>
         const double mdoth = m_xyz[base] * ctx.zeeman.h_drive_xyz[base] +
             m_xyz[base + 1] * ctx.zeeman.h_drive_xyz[base + 1] +
             m_xyz[base + 2] * ctx.zeeman.h_drive_xyz[base + 2];
-        const double ms = scalar_field_value(
-            ctx.material_fields.Ms_field, node,
-            ctx.material_fields.material.saturation_magnetisation);
-        energy += -kMu0 * ms * mdoth * ctx.integration_weights.mfem_lumped_mass[node];
+        const double moment_weight = dg0_lumped
+            ? dg0_w_ms[node]
+            : scalar_field_value(
+                  ctx.material_fields.Ms_field, node,
+                  ctx.material_fields.material.saturation_magnetisation) *
+                ctx.integration_weights.mfem_lumped_mass[node];
+        energy += -kMu0 * moment_weight * mdoth;
     }
     return energy;
 }

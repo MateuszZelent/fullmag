@@ -18,6 +18,7 @@
 #include "fullmag_coupled_susceptibility.hpp"
 #include "harmonic_tensor_fields.hpp"
 #include "elastodynamics_cpu.hpp"
+#include "../../core/piezo_common.hpp"
 
 #if defined(FULLMAG_WITH_MKL) && FULLMAG_WITH_MKL
 #include <mkl_lapack.h>
@@ -781,10 +782,329 @@ bool cpu_mkl_zgeev_colmajor(
  * 5. 1D-in-z Virieux Staggered Floquet-Bloch Pencil Assembly & Certification
  * ============================================================================ */
 
+struct ParsedSpectralV21Entry {
+    bool barnett = false;
+    bool shape = false;
+    double n0[3]{0.0, 0.0, 1.0};
+};
+
+bool parse_spectral_v21_desc(
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    uint32_t expected_entries,
+    std::vector<ParsedSpectralV21Entry> &out,
+    bool &out_any_barnett,
+    bool &out_any_shape,
+    std::string &err_out)
+{
+    out.assign(static_cast<size_t>(expected_entries), ParsedSpectralV21Entry{});
+    out_any_barnett = false;
+    out_any_shape = false;
+    if (v21 == nullptr) return true;
+    if (v21->abi_version != FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1) {
+        err_out = "spectral v21: unsupported abi_version";
+        return false;
+    }
+    if (v21->struct_size != sizeof(fullmag_fdm_spectral_v21_physics_desc_v1)) {
+        err_out = "spectral v21: struct_size mismatch";
+        return false;
+    }
+    if (v21->entry_count != expected_entries) {
+        err_out = "spectral v21: entry_count mismatch (got " + std::to_string(v21->entry_count) +
+                  ", expected " + std::to_string(expected_entries) + ")";
+        return false;
+    }
+    for (uint32_t i = 0; i < expected_entries; ++i) {
+        ParsedSpectralV21Entry e{};
+        e.barnett = (v21->include_barnett_gyromagnetic != nullptr &&
+                     v21->include_barnett_gyromagnetic[i] != 0u);
+        e.shape = (v21->include_shape_rotation != nullptr &&
+                   v21->include_shape_rotation[i] != 0u);
+        if (v21->shape_normal_xyz != nullptr) {
+            const double nx = v21->shape_normal_xyz[3u * i + 0u];
+            const double ny = v21->shape_normal_xyz[3u * i + 1u];
+            const double nz = v21->shape_normal_xyz[3u * i + 2u];
+            const bool finite = std::isfinite(nx) && std::isfinite(ny) && std::isfinite(nz);
+            const double norm = finite ? std::sqrt(nx * nx + ny * ny + nz * nz) : 0.0;
+            if (e.shape) {
+                if (!finite || !(norm > 1.0e-12)) {
+                    err_out = "spectral v21: shape rotation requires finite non-zero shape_normal";
+                    return false;
+                }
+                e.n0[0] = nx / norm; e.n0[1] = ny / norm; e.n0[2] = nz / norm;
+            } else if (finite && norm > 1.0e-12) {
+                e.n0[0] = nx / norm; e.n0[1] = ny / norm; e.n0[2] = nz / norm;
+            }
+        }
+        if (e.barnett) out_any_barnett = true;
+        if (e.shape) out_any_shape = true;
+        out[static_cast<size_t>(i)] = e;
+    }
+    return true;
+}
+
+struct ParsedSpectralV22Seam {
+    int face_j = -1;
+    double k_lab[3][3]{};
+    double d_lab[3][3]{};
+};
+
+void unpack_upper6_3x3_spectral(const double u6[6], double out[3][3]) {
+    out[0][0] = u6[0]; out[0][1] = u6[1]; out[0][2] = u6[2];
+    out[1][0] = u6[1]; out[1][1] = u6[3]; out[1][2] = u6[4];
+    out[2][0] = u6[2]; out[2][1] = u6[4]; out[2][2] = u6[5];
+}
+
+bool check_sym3_spd_psd_spectral(const double m[3][3], bool strict_spd) {
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            if (!std::isfinite(m[i][j])) return false;
+    const double d1 = m[0][0];
+    const double d2 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    const double d3 = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                    - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                    + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if (strict_spd) {
+        return (d1 > 0.0) && (d2 > 0.0) && (d3 > 0.0);
+    }
+    const double scale = std::max({std::fabs(m[0][0]), std::fabs(m[1][1]), std::fabs(m[2][2]), 1.0});
+    const double tol1 = 1.0e-12 * scale;
+    const double tol2 = 1.0e-12 * scale * scale;
+    const double tol3 = 1.0e-12 * scale * scale * scale;
+    const double m11 = m[1][1], m22 = m[2][2];
+    const double c02 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+    const double c12 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    return (d1 >= -tol1) && (m11 >= -tol1) && (m22 >= -tol1) &&
+           (d2 >= -tol2) && (c02 >= -tol2) && (c12 >= -tol2) && (d3 >= -tol3);
+}
+
+bool parse_spectral_v22_floquet_desc(
+    const fullmag_fdm_spectral_v22_interfaces_desc_v1 *v22,
+    uint32_t nz,
+    bool periodic_z,
+    std::vector<ParsedSpectralV22Seam> &out,
+    std::string &err_out)
+{
+    out.clear();
+    if (v22 == nullptr) return true;
+    if (v22->abi_version != FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1) {
+        err_out = "spectral v22: unsupported abi_version";
+        return false;
+    }
+    if (v22->struct_size != sizeof(fullmag_fdm_spectral_v22_interfaces_desc_v1)) {
+        err_out = "spectral v22: struct_size mismatch";
+        return false;
+    }
+    if (v22->interface_count == 0u) return true;
+    if (v22->interfaces == nullptr || v22->floquet_layer_z_index == nullptr) {
+        err_out = "spectral v22 floquet: null interfaces or floquet_layer_z_index pointer";
+        return false;
+    }
+    const int n_z_faces = periodic_z ? static_cast<int>(nz) : static_cast<int>(nz + 1u);
+    std::vector<bool> used_face(static_cast<size_t>(n_z_faces), false);
+    out.reserve(v22->interface_count);
+    for (uint32_t i = 0; i < v22->interface_count; ++i) {
+        const auto &iface = v22->interfaces[i];
+        const uint32_t seam_z = v22->floquet_layer_z_index[i];
+        if (periodic_z) {
+            if (seam_z >= nz) {
+                err_out = "spectral v22 floquet: floquet_layer_z_index out of range for periodic stack";
+                return false;
+            }
+        } else {
+            if (seam_z + 1u >= nz) {
+                err_out = "spectral v22 floquet: floquet_layer_z_index out of interior range [0, nz-2]";
+                return false;
+            }
+        }
+        const int face_j = periodic_z ? static_cast<int>((seam_z + 1u) % nz)
+                                      : static_cast<int>(seam_z + 1u);
+        if (used_face[static_cast<size_t>(face_j)]) {
+            err_out = "spectral v22 floquet: duplicate Schoenberg interface on the same z seam";
+            return false;
+        }
+        used_face[static_cast<size_t>(face_j)] = true;
+        ParsedSpectralV22Seam seam{};
+        seam.face_j = face_j;
+        unpack_upper6_3x3_spectral(iface.k_lab_upper6_pa_per_m, seam.k_lab);
+        unpack_upper6_3x3_spectral(iface.d_lab_upper6_pa_s_per_m, seam.d_lab);
+        if (!check_sym3_spd_psd_spectral(seam.k_lab, true)) {
+            err_out = "spectral v22 floquet: Schoenberg K_lab must be finite and strictly SPD";
+            return false;
+        }
+        if (!check_sym3_spd_psd_spectral(seam.d_lab, false)) {
+            err_out = "spectral v22 floquet: Schoenberg D_lab must be finite and PSD";
+            return false;
+        }
+        out.push_back(seam);
+    }
+    return true;
+}
+
+/* PR 2 (v2.1) Pillar 2: Exact second derivatives of e_shape(m, s) at static (m0, s0)
+ * around S^2 tangent basis (e1, e2, m0):
+ *   out_kqq[a][b] = e_a^T H_shape e_b - (m0 . g_shape) delta_{ab}
+ *   out_gqs[a][j] = d^2 e_shape / (d q_a d s_j)
+ *   out_kss[i][j] = d^2 e_shape / (d s_i d s_j) = e_d * (m0_perp_i m0_perp_j - m0_n^2 delta_{ij}) */
+void eval_shape_rotation_spectral_tensors(
+    double ms,
+    const double n0[3],
+    const double m0[3],
+    const double e1[3],
+    const double e2[3],
+    const double eps0[6],
+    const double rot0[3],
+    double out_kqq[2][2],
+    double out_gqs[2][3],
+    double out_kss[3][3])
+{
+    for (int a = 0; a < 2; ++a) {
+        for (int b = 0; b < 2; ++b) out_kqq[a][b] = 0.0;
+        for (int j = 0; j < 3; ++j) out_gqs[a][j] = 0.0;
+    }
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) out_kss[i][j] = 0.0;
+    if (!(ms > 0.0)) return;
+
+    const double g00 = eps0[0], g11 = eps0[1], g22 = eps0[2];
+    const double g01 = 0.5 * eps0[5] + rot0[2], g10 = 0.5 * eps0[5] - rot0[2];
+    const double g02 = 0.5 * eps0[4] + rot0[1], g20 = 0.5 * eps0[4] - rot0[1];
+    const double g12 = 0.5 * eps0[3] + rot0[0], g21 = 0.5 * eps0[3] - rot0[0];
+    const double gtn0 = g00 * n0[0] + g10 * n0[1] + g20 * n0[2];
+    const double gtn1 = g01 * n0[0] + g11 * n0[1] + g21 * n0[2];
+    const double gtn2 = g02 * n0[0] + g12 * n0[1] + g22 * n0[2];
+    const double gtn_n = gtn0 * n0[0] + gtn1 * n0[1] + gtn2 * n0[2];
+    const double s0[3] = {
+        -(gtn0 - gtn_n * n0[0]),
+        -(gtn1 - gtn_n * n0[1]),
+        -(gtn2 - gtn_n * n0[2]),
+    };
+
+    const double m0n = m0[0] * n0[0] + m0[1] * n0[1] + m0[2] * n0[2];
+    const double m0p[3] = {
+        m0[0] - m0n * n0[0],
+        m0[1] - m0n * n0[1],
+        m0[2] - m0n * n0[2],
+    };
+    const double m0s = m0[0] * s0[0] + m0[1] * s0[1] + m0[2] * s0[2];
+    const double s02 = s0[0] * s0[0] + s0[1] * s0[1] + s0[2] * s0[2];
+    const double e_d = fullmag::fdm::mel::vacuum_permeability * ms * ms;
+
+    const double g_shape[3] = {
+        e_d * ((m0s - m0n * s02) * n0[0] + (m0n + m0s) * s0[0]),
+        e_d * ((m0s - m0n * s02) * n0[1] + (m0n + m0s) * s0[1]),
+        e_d * ((m0s - m0n * s02) * n0[2] + (m0n + m0s) * s0[2]),
+    };
+    const double m0_dot_g = m0[0] * g_shape[0] + m0[1] * g_shape[1] + m0[2] * g_shape[2];
+
+    double H_sh[3][3]{};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            H_sh[i][j] = e_d * (n0[i] * s0[j] + s0[i] * n0[j] + s0[i] * s0[j] - s02 * n0[i] * n0[j]);
+        }
+    }
+    const double *ea[2] = {e1, e2};
+    for (int a = 0; a < 2; ++a) {
+        for (int b = 0; b < 2; ++b) {
+            double h_ab = 0.0;
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                    h_ab += ea[a][i] * H_sh[i][j] * ea[b][j];
+            out_kqq[a][b] = h_ab - ((a == b) ? m0_dot_g : 0.0);
+        }
+        const double ea_n = ea[a][0] * n0[0] + ea[a][1] * n0[1] + ea[a][2] * n0[2];
+        const double ea_s = ea[a][0] * s0[0] + ea[a][1] * s0[1] + ea[a][2] * s0[2];
+        for (int j = 0; j < 3; ++j) {
+            out_gqs[a][j] = e_d * ((ea_n + ea_s) * m0[j] - 2.0 * m0n * ea_n * s0[j] + (m0n + m0s) * ea[a][j]);
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            out_kss[i][j] = e_d * (m0p[i] * m0p[j] - ((i == j) ? (m0n * m0n) : 0.0));
+        }
+    }
+}
+
+/* Exact unitary Hermitian Jacobi eigensolver for tiny n x n (n <= 4) ghost damping matrices:
+ *   A_in = Q * diag(eigs) * Q^H, with Q^H * Q = I */
+void hermitian_jacobi_eigen_small(
+    DenseCMat A,
+    std::vector<double> &eigs,
+    DenseCMat &Q)
+{
+    const int n = A.rows;
+    eigs.assign(static_cast<size_t>(n), 0.0);
+    Q = DenseCMat(n, n);
+    for (int i = 0; i < n; ++i) Q(i, i) = Complex(1.0, 0.0);
+    if (n <= 0) return;
+
+    double scale = 0.0;
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+            scale = std::max(scale, std::abs(A(i, j)));
+    if (!(scale > 0.0)) return;
+    const double inv_scale = 1.0 / scale;
+    for (int i = 0; i < n; ++i) {
+        A(i, i) = Complex(A(i, i).real() * inv_scale, 0.0);
+        for (int j = i + 1; j < n; ++j) {
+            const Complex v = 0.5 * (A(i, j) + std::conj(A(j, i))) * inv_scale;
+            A(i, j) = v;
+            A(j, i) = std::conj(v);
+        }
+    }
+
+    for (int sweep = 0; sweep < 64; ++sweep) {
+        double max_off = 0.0;
+        for (int p = 0; p < n; ++p) {
+            for (int q = p + 1; q < n; ++q) {
+                const Complex apq = A(p, q);
+                const double r = std::abs(apq);
+                max_off = std::max(max_off, r);
+                if (r <= 1.0e-18) continue;
+                const Complex phase = apq / r;          /* e^{+i phi} */
+                const Complex phase_c = std::conj(phase); /* e^{-i phi} */
+                const double app = A(p, p).real();
+                const double aqq = A(q, q).real();
+                const double tau = (aqq - app) / (2.0 * r);
+                const double t = (tau >= 0.0)
+                    ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                    : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                const double c = 1.0 / std::sqrt(1.0 + t * t);
+                const double s = t * c;
+                A(p, p) = Complex(app - t * r, 0.0);
+                A(q, q) = Complex(aqq + t * r, 0.0);
+                A(p, q) = Complex(0.0, 0.0);
+                A(q, p) = Complex(0.0, 0.0);
+                for (int k = 0; k < n; ++k) {
+                    if (k == p || k == q) continue;
+                    const Complex akp = A(k, p);
+                    const Complex akq = A(k, q);
+                    const Complex nkp = c * akp - s * phase_c * akq;
+                    const Complex nkq = s * phase * akp + c * akq;
+                    A(k, p) = nkp;
+                    A(p, k) = std::conj(nkp);
+                    A(k, q) = nkq;
+                    A(q, k) = std::conj(nkq);
+                }
+                for (int k = 0; k < n; ++k) {
+                    const Complex qkp = Q(k, p);
+                    const Complex qkq = Q(k, q);
+                    Q(k, p) = c * qkp - s * phase_c * qkq;
+                    Q(k, q) = s * phase * qkp + c * qkq;
+                }
+            }
+        }
+        if (max_off <= 1.0e-16) break;
+    }
+    for (int i = 0; i < n; ++i) eigs[static_cast<size_t>(i)] = scale * A(i, i).real();
+}
+
 struct Floquet1DPencil {
     int n_q = 0;
     int n_u = 0;
-    int n_g_visc = 0; /* Dynamically retained free-surface ghost shear DOFs when D_gg != 0 (<= 4) */
+    int base_n_u = 0; /* Pre-split u DOF count exported to C ABI (matches FdmModeGrid) */
+    int n_g_visc = 0; /* Dynamically retained free-surface ghost / Schoenberg viscous slip DOFs */
+    bool has_barnett_d = false; /* PR 2 (v2.1): nonzero D_qu / D_qg Barnett Rayleigh coupling */
+    std::vector<std::pair<int, int>> split_pairs; /* (dof_uz_minus, dof_uz_plus) for Schoenberg seams */
     double vc = 0.0;
     double gamma0 = kDefaultGamma0;
     double ms_ref = 140.0e3;
@@ -809,12 +1129,16 @@ struct Floquet1DPencil {
     DenseCMat D_uu;
     DenseCMat B_qq;
 
-    /* Non-empty only when n_g_visc > 0 (exact frequency-dependent KV / Rayleigh-beta boundary traction balance) */
+    /* Non-empty only when n_g_visc > 0 (exact frequency-dependent KV / Rayleigh-beta / Barnett boundary balance) */
     DenseCMat K_qg;
     DenseCMat K_ug;
     DenseCMat K_gg;
     DenseCMat D_ug;
     DenseCMat D_gg;
+
+    /* PR 2 (v2.1) Pillar 1: Barnett Hermitian PSD off-diagonal blocks (D_uq = D_qu^H, D_gq = D_qg^H) */
+    DenseCMat D_qu;
+    DenseCMat D_qg;
 };
 
 struct CertifiedMode1D {
@@ -837,7 +1161,10 @@ bool assemble_floquet_1d_pencil(
     const fullmag_fdm_floquet_1d_ext_desc_v1 &desc,
     double kx, double ky, double kz,
     Floquet1DPencil &p,
-    std::string &err_out)
+    std::string &err_out,
+    const std::vector<ParsedSpectralV21Entry> *v21_layers = nullptr,
+    const fullmag_fdm_floquet_1d_piezo_desc_v1 *piezo_desc = nullptr,
+    const std::vector<ParsedSpectralV22Seam> *v22_seams = nullptr)
 {
     err_out.clear();
     const int nz = static_cast<int>(desc.nz);
@@ -871,6 +1198,17 @@ bool assemble_floquet_1d_pencil(
     p.vc = vc;
     p.gamma0 = gamma0;
 
+    bool any_v21_layer = false;
+    if (v21_layers != nullptr) {
+        for (const auto &v : *v21_layers) {
+            if (v.barnett || v.shape) {
+                any_v21_layer = true;
+                break;
+            }
+        }
+    }
+    const double mu0_eff = any_v21_layer ? fullmag::fdm::mel::vacuum_permeability : kMu0;
+
     /* Map FM layers to magnetic DOF pairs */
     std::vector<int> q_pair_of_layer(static_cast<size_t>(nz), -1);
     std::vector<std::array<double, 3>> m0_list(static_cast<size_t>(nz));
@@ -885,7 +1223,7 @@ bool assemble_floquet_1d_pencil(
         if (L.is_ferromagnet != 0u && L.ms_a_m > 0.0) {
             q_pair_of_layer[static_cast<size_t>(k)] = static_cast<int>(p.fm_layer_of_qpair.size());
             p.fm_layer_of_qpair.push_back(k);
-            p.c_k_per_fm.push_back((kMu0 * L.ms_a_m * vc) / gamma0);
+            p.c_k_per_fm.push_back((mu0_eff * L.ms_a_m * vc) / gamma0);
             p.alpha_per_fm.push_back(L.alpha_llg);
             ms_max = std::max(ms_max, L.ms_a_m);
             build_tangent_basis(L.m0, e1_list[static_cast<size_t>(k)].data(),
@@ -904,6 +1242,15 @@ bool assemble_floquet_1d_pencil(
     std::vector<int> dof_uy(static_cast<size_t>(nz), -1);
     const int n_z_faces = periodic_z ? nz : (nz + 1);
     std::vector<int> dof_uz(static_cast<size_t>(n_z_faces), -1);
+    std::vector<int> dof_uz_plus(static_cast<size_t>(n_z_faces), -1);
+    std::vector<int> seam_at_face(static_cast<size_t>(n_z_faces), -1);
+    const bool has_v22_seams = (include_mech && v22_seams != nullptr && !v22_seams->empty());
+    if (has_v22_seams) {
+        for (size_t s = 0; s < v22_seams->size(); ++s) {
+            const int fj = (*v22_seams)[s].face_j;
+            if (fj >= 0 && fj < n_z_faces) seam_at_face[static_cast<size_t>(fj)] = static_cast<int>(s);
+        }
+    }
 
     if (include_mech) {
         int next_u = 0;
@@ -935,11 +1282,28 @@ bool assemble_floquet_1d_pencil(
                 p.m_uu_diag.push_back(mass);
             }
         }
+        p.base_n_u = next_u;
+        if (has_v22_seams) {
+            for (size_t s = 0; s < v22_seams->size(); ++s) {
+                const int j = (*v22_seams)[s].face_j;
+                const int km = (j + nz - 1) % nz;
+                const int kp = j % nz;
+                if (dof_uz[static_cast<size_t>(j)] < 0) {
+                    err_out = "assemble_floquet_1d_pencil: Schoenberg seam z-face is constrained";
+                    return false;
+                }
+                p.m_uu_diag[static_cast<size_t>(dof_uz[static_cast<size_t>(j)])] =
+                    0.5 * desc.layers[km].rho_kg_m3 * vc;
+                dof_uz_plus[static_cast<size_t>(j)] = next_u++;
+                p.m_uu_diag.push_back(0.5 * desc.layers[kp].rho_kg_m3 * vc);
+                p.split_pairs.push_back({dof_uz[static_cast<size_t>(j)], dof_uz_plus[static_cast<size_t>(j)]});
+            }
+        }
         p.n_u = next_u;
     }
 
     /* Boundary ghost shear variables g: (gamma_xz_0, gamma_yz_0, gamma_xz_nz, gamma_yz_nz)
-     * present on non-periodic z-boundaries that are NOT clamped (free, roller, LK). */
+     * plus dimensionless tangential Schoenberg slip strains (w_x/dz, w_y/dz) per v2.2 seam. */
     int g_xz_bot = -1, g_yz_bot = -1, g_xz_top = -1, g_yz_top = -1;
     int n_g = 0;
     if (include_mech && !periodic_z) {
@@ -952,6 +1316,16 @@ bool assemble_floquet_1d_pencil(
             g_yz_top = n_g++;
         }
     }
+    std::vector<int> g_wx_seam;
+    std::vector<int> g_wy_seam;
+    if (has_v22_seams) {
+        g_wx_seam.resize(v22_seams->size(), -1);
+        g_wy_seam.resize(v22_seams->size(), -1);
+        for (size_t s = 0; s < v22_seams->size(); ++s) {
+            g_wx_seam[s] = n_g++;
+            g_wy_seam[s] = n_g++;
+        }
+    }
 
     const int n_q = p.n_q;
     const int n_u = p.n_u;
@@ -960,8 +1334,10 @@ bool assemble_floquet_1d_pencil(
     DenseCMat K_qq(n_q, n_q);
     DenseCMat K_qug(n_q, n_ug);
     DenseCMat K_ugug(n_ug, n_ug);
+    DenseCMat D_qug(n_q, n_ug);
     DenseCMat D_ugug(n_ug, n_ug);
     DenseCMat B_qq(n_q, n_q);
+    bool has_barnett_d = false;
 
     /* Canonical Virieux staggered Fourier symbols in exp(-i*k.dr) convention */
     const Complex d_x(0.0, -(2.0 / dx) * std::sin(0.5 * kx * dx));
@@ -989,7 +1365,7 @@ bool assemble_floquet_1d_pencil(
 
         /* Zeeman static parallel stiffness: +mu0 * Ms * Vc * (m0 . H_ext) * I_2 */
         const double h_ext_par = dot3(m0_list[static_cast<size_t>(k)].data(), L.h_ext);
-        const double k_zee = kMu0 * L.ms_a_m * vc * h_ext_par;
+        const double k_zee = mu0_eff * L.ms_a_m * vc * h_ext_par;
         K_qq(r0 + 0, r0 + 0) += Complex(k_zee, 0.0);
         K_qq(r0 + 1, r0 + 1) += Complex(k_zee, 0.0);
 
@@ -1064,7 +1440,7 @@ bool assemble_floquet_1d_pencil(
             const double ms_k = desc.layers[k].ms_a_m;
             const double mz_k = m0_list[static_cast<size_t>(k)][2];
             const double hd0_z = periodic_z ? -(ms_k * mz_k - mean_ms_mz) : -(ms_k * mz_k);
-            const double k_d0 = kMu0 * ms_k * vc * (mz_k * hd0_z);
+            const double k_d0 = mu0_eff * ms_k * vc * (mz_k * hd0_z);
             K_qq(2 * f + 0, 2 * f + 0) += Complex(k_d0, 0.0);
             K_qq(2 * f + 1, 2 * f + 1) += Complex(k_d0, 0.0);
         }
@@ -1079,7 +1455,7 @@ bool assemble_floquet_1d_pencil(
                 const double *eb[2] = {e1_list[static_cast<size_t>(kb)].data(), e2_list[static_cast<size_t>(kb)].data()};
                 Complex Nblk[3][3]{};
                 eval_demag_1d_kernel_block(ka, kb, nz, dz, periodic_z, kx, ky, kz, Nblk);
-                const double pref = kMu0 * vc * msa * msb;
+                const double pref = mu0_eff * vc * msa * msb;
                 for (int r = 0; r < 2; ++r) {
                     for (int s = 0; s < 2; ++s) {
                         Complex val(0.0, 0.0);
@@ -1119,30 +1495,45 @@ bool assemble_floquet_1d_pencil(
 
     if (include_mech) {
         for (int j = 0; j < n_z_faces; ++j) {
+            const int seam_idx = seam_at_face[static_cast<size_t>(j)];
+            auto append_uz_term = [&](LinExpr &expr, Complex coeff) {
+                if (seam_idx >= 0) {
+                    expr.push_back({dof_uz[static_cast<size_t>(j)], 0.5 * coeff});
+                    expr.push_back({dof_uz_plus[static_cast<size_t>(j)], 0.5 * coeff});
+                } else {
+                    expr.push_back({dof_uz[static_cast<size_t>(j)], coeff});
+                }
+            };
             if (periodic_z) {
                 const int km = (j + nz - 1) % nz;
                 const Complex ph_m = (j == 0) ? kz_phase_minus : Complex(1.0, 0.0);
-                /* gamma_xz = (ux[j] - ph_m * ux[km]) / dz + d_x * uz[j] */
+                /* gamma_xz = (ux[j] - ph_m * ux[km]) / dz + d_x * uz_avg[j] (- w_x/dz if Schoenberg seam) */
                 edge_gxz[static_cast<size_t>(j)] = {
                     {dof_ux[static_cast<size_t>(j)], Complex(+inv_dz, 0.0)},
                     {dof_ux[static_cast<size_t>(km)], Complex(-inv_dz, 0.0) * ph_m},
-                    {dof_uz[static_cast<size_t>(j)], d_x},
                 };
+                append_uz_term(edge_gxz[static_cast<size_t>(j)], d_x);
                 edge_oxz[static_cast<size_t>(j)] = {
                     {dof_ux[static_cast<size_t>(j)], Complex(+0.5 * inv_dz, 0.0)},
                     {dof_ux[static_cast<size_t>(km)], Complex(-0.5 * inv_dz, 0.0) * ph_m},
-                    {dof_uz[static_cast<size_t>(j)], -0.5 * d_x},
                 };
+                append_uz_term(edge_oxz[static_cast<size_t>(j)], -0.5 * d_x);
                 edge_gyz[static_cast<size_t>(j)] = {
                     {dof_uy[static_cast<size_t>(j)], Complex(+inv_dz, 0.0)},
                     {dof_uy[static_cast<size_t>(km)], Complex(-inv_dz, 0.0) * ph_m},
-                    {dof_uz[static_cast<size_t>(j)], d_y},
                 };
+                append_uz_term(edge_gyz[static_cast<size_t>(j)], d_y);
                 edge_oyz[static_cast<size_t>(j)] = {
                     {dof_uy[static_cast<size_t>(j)], Complex(+0.5 * inv_dz, 0.0)},
                     {dof_uy[static_cast<size_t>(km)], Complex(-0.5 * inv_dz, 0.0) * ph_m},
-                    {dof_uz[static_cast<size_t>(j)], -0.5 * d_y},
                 };
+                append_uz_term(edge_oyz[static_cast<size_t>(j)], -0.5 * d_y);
+                if (seam_idx >= 0) {
+                    edge_gxz[static_cast<size_t>(j)].push_back({n_u + g_wx_seam[static_cast<size_t>(seam_idx)], Complex(-1.0, 0.0)});
+                    edge_oxz[static_cast<size_t>(j)].push_back({n_u + g_wx_seam[static_cast<size_t>(seam_idx)], Complex(-0.5, 0.0)});
+                    edge_gyz[static_cast<size_t>(j)].push_back({n_u + g_wy_seam[static_cast<size_t>(seam_idx)], Complex(-1.0, 0.0)});
+                    edge_oyz[static_cast<size_t>(j)].push_back({n_u + g_wy_seam[static_cast<size_t>(seam_idx)], Complex(-0.5, 0.0)});
+                }
             } else if (j == 0) {
                 if (desc.bc_z_minus == kBcClamped) {
                     edge_gxz[0] = {{dof_ux[0], Complex(+2.0 * inv_dz, 0.0)}};
@@ -1176,23 +1567,29 @@ bool assemble_floquet_1d_pencil(
                 edge_gxz[static_cast<size_t>(j)] = {
                     {dof_ux[static_cast<size_t>(j)], Complex(+inv_dz, 0.0)},
                     {dof_ux[static_cast<size_t>(j - 1)], Complex(-inv_dz, 0.0)},
-                    {dof_uz[static_cast<size_t>(j)], d_x},
                 };
+                append_uz_term(edge_gxz[static_cast<size_t>(j)], d_x);
                 edge_oxz[static_cast<size_t>(j)] = {
                     {dof_ux[static_cast<size_t>(j)], Complex(+0.5 * inv_dz, 0.0)},
                     {dof_ux[static_cast<size_t>(j - 1)], Complex(-0.5 * inv_dz, 0.0)},
-                    {dof_uz[static_cast<size_t>(j)], -0.5 * d_x},
                 };
+                append_uz_term(edge_oxz[static_cast<size_t>(j)], -0.5 * d_x);
                 edge_gyz[static_cast<size_t>(j)] = {
                     {dof_uy[static_cast<size_t>(j)], Complex(+inv_dz, 0.0)},
                     {dof_uy[static_cast<size_t>(j - 1)], Complex(-inv_dz, 0.0)},
-                    {dof_uz[static_cast<size_t>(j)], d_y},
                 };
+                append_uz_term(edge_gyz[static_cast<size_t>(j)], d_y);
                 edge_oyz[static_cast<size_t>(j)] = {
                     {dof_uy[static_cast<size_t>(j)], Complex(+0.5 * inv_dz, 0.0)},
                     {dof_uy[static_cast<size_t>(j - 1)], Complex(-0.5 * inv_dz, 0.0)},
-                    {dof_uz[static_cast<size_t>(j)], -0.5 * d_y},
                 };
+                append_uz_term(edge_oyz[static_cast<size_t>(j)], -0.5 * d_y);
+                if (seam_idx >= 0) {
+                    edge_gxz[static_cast<size_t>(j)].push_back({n_u + g_wx_seam[static_cast<size_t>(seam_idx)], Complex(-1.0, 0.0)});
+                    edge_oxz[static_cast<size_t>(j)].push_back({n_u + g_wx_seam[static_cast<size_t>(seam_idx)], Complex(-0.5, 0.0)});
+                    edge_gyz[static_cast<size_t>(j)].push_back({n_u + g_wy_seam[static_cast<size_t>(seam_idx)], Complex(-1.0, 0.0)});
+                    edge_oyz[static_cast<size_t>(j)].push_back({n_u + g_wy_seam[static_cast<size_t>(seam_idx)], Complex(-0.5, 0.0)});
+                }
             }
         }
 
@@ -1243,6 +1640,15 @@ bool assemble_floquet_1d_pencil(
         }
         for (int j = 0; j < n_z_faces; ++j) {
             if (dof_uz[static_cast<size_t>(j)] < 0) continue;
+            if (seam_at_face[static_cast<size_t>(j)] >= 0) {
+                const int km = (j + nz - 1) % nz;
+                const int kp = j % nz;
+                const double dm_m = 0.5 * desc.layers[km].eta_mass_1_s * desc.layers[km].rho_kg_m3 * vc;
+                const double dm_p = 0.5 * desc.layers[kp].eta_mass_1_s * desc.layers[kp].rho_kg_m3 * vc;
+                if (dm_m > 0.0) D_ugug(dof_uz[static_cast<size_t>(j)], dof_uz[static_cast<size_t>(j)]) += Complex(dm_m, 0.0);
+                if (dm_p > 0.0) D_ugug(dof_uz_plus[static_cast<size_t>(j)], dof_uz_plus[static_cast<size_t>(j)]) += Complex(dm_p, 0.0);
+                continue;
+            }
             double dm = 0.0;
             if (periodic_z) {
                 const int km = (j + nz - 1) % nz;
@@ -1258,6 +1664,32 @@ bool assemble_floquet_1d_pencil(
             }
             if (dm > 0.0) {
                 D_ugug(dof_uz[static_cast<size_t>(j)], dof_uz[static_cast<size_t>(j)]) += Complex(dm, 0.0);
+            }
+        }
+        /* Track B2 (v2.2): Schoenberg linear-slip interface stiffness K_lab and viscous damping D_lab */
+        if (has_v22_seams) {
+            const double area_xy = dx * dy;
+            for (size_t s = 0; s < v22_seams->size(); ++s) {
+                const auto &seam = (*v22_seams)[s];
+                const int j = seam.face_j;
+                const std::array<LinExpr, 3> w_expr = {
+                    LinExpr{{n_u + g_wx_seam[s], Complex(dz, 0.0)}},
+                    LinExpr{{n_u + g_wy_seam[s], Complex(dz, 0.0)}},
+                    LinExpr{
+                        {dof_uz_plus[static_cast<size_t>(j)], Complex(+1.0, 0.0)},
+                        {dof_uz[static_cast<size_t>(j)], Complex(-1.0, 0.0)},
+                    },
+                };
+                for (int a = 0; a < 3; ++a) {
+                    for (int b = 0; b < 3; ++b) {
+                        if (seam.k_lab[a][b] != 0.0) {
+                            add_outer_herm(K_ugug, Complex(area_xy * seam.k_lab[a][b], 0.0), w_expr[a], w_expr[b]);
+                        }
+                        if (seam.d_lab[a][b] != 0.0) {
+                            add_outer_herm(D_ugug, Complex(area_xy * seam.d_lab[a][b], 0.0), w_expr[a], w_expr[b]);
+                        }
+                    }
+                }
             }
         }
         if (!periodic_z) {
@@ -1285,6 +1717,8 @@ bool assemble_floquet_1d_pencil(
      * 5C. Per-Cell Elastic Normal, xy-Edge Shear, Off-Diag Anisotropy,
      *     Magnetocrystalline Anisotropy, Mel0, K_qu, & Melcher Rotation K_uu^rot
      * ------------------------------------------------------------------------ */
+    std::vector<std::array<LinExpr, 6>> layer_cell_eps(
+        (include_mech && piezo_desc != nullptr) ? static_cast<size_t>(nz) : 0u);
     for (int k = 0; k < nz; ++k) {
         const auto &L = desc.layers[k];
         const int f = q_pair_of_layer[static_cast<size_t>(k)];
@@ -1297,8 +1731,11 @@ bool assemble_floquet_1d_pencil(
             cell_eps[1] = {{dof_uy[static_cast<size_t>(k)], d_y}};
             const int j_top = periodic_z ? ((k + 1) % nz) : (k + 1);
             const Complex ph_top = (periodic_z && k == nz - 1) ? kz_phase_plus : Complex(1.0, 0.0);
-            if (dof_uz[static_cast<size_t>(k)] >= 0) {
-                cell_eps[2].push_back({dof_uz[static_cast<size_t>(k)], Complex(-inv_dz, 0.0)});
+            const int uz_bot = (dof_uz_plus[static_cast<size_t>(k)] >= 0)
+                                   ? dof_uz_plus[static_cast<size_t>(k)]
+                                   : dof_uz[static_cast<size_t>(k)];
+            if (uz_bot >= 0) {
+                cell_eps[2].push_back({uz_bot, Complex(-inv_dz, 0.0)});
             }
             if (dof_uz[static_cast<size_t>(j_top)] >= 0) {
                 cell_eps[2].push_back({dof_uz[static_cast<size_t>(j_top)], Complex(+inv_dz, 0.0) * ph_top});
@@ -1339,6 +1776,10 @@ bool assemble_floquet_1d_pencil(
             add_scaled(cell_eps[4], edge_gxz[static_cast<size_t>(j_top)], Complex(0.5 * mu_x, 0.0) * ph_top);
             add_scaled(cell_rot[1], edge_oxz[static_cast<size_t>(k)], Complex(0.5 * mu_x, 0.0));
             add_scaled(cell_rot[1], edge_oxz[static_cast<size_t>(j_top)], Complex(0.5 * mu_x, 0.0) * ph_top);
+
+            if (!layer_cell_eps.empty()) {
+                layer_cell_eps[static_cast<size_t>(k)] = cell_eps;
+            }
 
             /* Normal 3x3 elastic stiffness & KV/Rayleigh damping + off-diagonal Delta C_anis */
             for (int I = 0; I < 6; ++I) {
@@ -1435,129 +1876,663 @@ bool assemble_floquet_1d_pencil(
                 }
             }
         }
+
+        /* PR 2 (v2.1) Pillar 2: Nanson surface-tilt shape-anisotropy coupling */
+        if (v21_layers != nullptr && (*v21_layers)[static_cast<size_t>(k)].shape) {
+            const double *n0 = (*v21_layers)[static_cast<size_t>(k)].n0;
+            double kqq_sh[2][2]{}, gqs_sh[2][3]{}, kss_sh[3][3]{};
+            eval_shape_rotation_spectral_tensors(
+                L.ms_a_m, n0,
+                m0_list[static_cast<size_t>(k)].data(),
+                e1_list[static_cast<size_t>(k)].data(),
+                e2_list[static_cast<size_t>(k)].data(),
+                L.eps0_voigt, L.rot0_xyz,
+                kqq_sh, gqs_sh, kss_sh);
+            for (int a = 0; a < 2; ++a) {
+                for (int b = 0; b < 2; ++b) {
+                    K_qq(r0 + a, r0 + b) += Complex(vc * kqq_sh[a][b], 0.0);
+                }
+            }
+            if (include_mech) {
+                auto add_scaled_real = [](LinExpr &dst, const LinExpr &src, double sc) {
+                    if (sc == 0.0) return;
+                    for (const auto &t : src) dst.push_back({t.dof, t.coeff * sc});
+                };
+                /* delta_G[i][j] = delta_eps_{ij} + delta_omega_{ij} -> gtn[j] = sum_i delta_G[i][j] * n0[i] */
+                std::array<LinExpr, 3> gtn;
+                /* j = 0: G00*n0 + G10*n1 + G20*n2 */
+                add_scaled_real(gtn[0], cell_eps[0], n0[0]);
+                add_scaled_real(gtn[0], cell_eps[5], 0.5 * n0[1]);
+                add_scaled_real(gtn[0], cell_rot[2], -n0[1]);
+                add_scaled_real(gtn[0], cell_eps[4], 0.5 * n0[2]);
+                add_scaled_real(gtn[0], cell_rot[1], -n0[2]);
+                /* j = 1: G01*n0 + G11*n1 + G21*n2 */
+                add_scaled_real(gtn[1], cell_eps[5], 0.5 * n0[0]);
+                add_scaled_real(gtn[1], cell_rot[2], +n0[0]);
+                add_scaled_real(gtn[1], cell_eps[1], n0[1]);
+                add_scaled_real(gtn[1], cell_eps[3], 0.5 * n0[2]);
+                add_scaled_real(gtn[1], cell_rot[0], -n0[2]);
+                /* j = 2: G02*n0 + G12*n1 + G22*n2 */
+                add_scaled_real(gtn[2], cell_eps[4], 0.5 * n0[0]);
+                add_scaled_real(gtn[2], cell_rot[1], +n0[0]);
+                add_scaled_real(gtn[2], cell_eps[3], 0.5 * n0[1]);
+                add_scaled_real(gtn[2], cell_rot[0], +n0[1]);
+                add_scaled_real(gtn[2], cell_eps[2], n0[2]);
+
+                LinExpr gtn_dot_n0;
+                for (int j = 0; j < 3; ++j) add_scaled_real(gtn_dot_n0, gtn[static_cast<size_t>(j)], n0[j]);
+                std::array<LinExpr, 3> B_s;
+                for (int j = 0; j < 3; ++j) {
+                    add_scaled_real(B_s[static_cast<size_t>(j)], gtn[static_cast<size_t>(j)], -1.0);
+                    add_scaled_real(B_s[static_cast<size_t>(j)], gtn_dot_n0, +n0[j]);
+                }
+
+                for (int a = 0; a < 2; ++a) {
+                    for (int j = 0; j < 3; ++j) {
+                        const double gv = vc * gqs_sh[a][j];
+                        if (gv == 0.0) continue;
+                        for (const auto &t : B_s[static_cast<size_t>(j)]) {
+                            K_qug(r0 + a, t.dof) += Complex(gv, 0.0) * t.coeff;
+                        }
+                    }
+                }
+                /* Always assemble K_uu^shape (variational second variation of e_shape) */
+                for (int i = 0; i < 3; ++i) {
+                    for (int j = 0; j < 3; ++j) {
+                        const double kv = vc * kss_sh[i][j];
+                        if (kv == 0.0) continue;
+                        add_outer_herm(K_ugug, Complex(kv, 0.0),
+                                       B_s[static_cast<size_t>(i)],
+                                       B_s[static_cast<size_t>(j)]);
+                    }
+                }
+            }
+        }
+
+        /* PR 2 (v2.1) Pillar 1: Barnett gyromagnetic / EdH Hermitian PSD Rayleigh block */
+        if (include_mech && v21_layers != nullptr &&
+            (*v21_layers)[static_cast<size_t>(k)].barnett && L.alpha_llg > 0.0) {
+            const double w_bar = p.c_k_per_fm[static_cast<size_t>(f)] * L.alpha_llg;
+            const double v_bar[2][3] = {
+                {-e2_list[static_cast<size_t>(k)][0], -e2_list[static_cast<size_t>(k)][1], -e2_list[static_cast<size_t>(k)][2]},
+                {+e1_list[static_cast<size_t>(k)][0], +e1_list[static_cast<size_t>(k)][1], +e1_list[static_cast<size_t>(k)][2]},
+            };
+            for (int a = 0; a < 2; ++a) {
+                LinExpr L_bar;
+                const double s0 = -v_bar[a][0];
+                const double s1 = +v_bar[a][1];
+                const double s2 = -v_bar[a][2];
+                if (s0 != 0.0) for (const auto &t : cell_rot[0]) L_bar.push_back({t.dof, t.coeff * s0});
+                if (s1 != 0.0) for (const auto &t : cell_rot[1]) L_bar.push_back({t.dof, t.coeff * s1});
+                if (s2 != 0.0) for (const auto &t : cell_rot[2]) L_bar.push_back({t.dof, t.coeff * s2});
+                for (const auto &t : L_bar) {
+                    D_qug(r0 + a, t.dof) += Complex(w_bar, 0.0) * t.coeff;
+                }
+                add_outer_herm(D_ugug, Complex(w_bar, 0.0), L_bar, L_bar);
+            }
+            has_barnett_d = true;
+        }
+    }
+
+    /* ------------------------------------------------------------------------
+     * 5C-bis. Track B1: 1D-z Coupled Piezoelectric Electrostatic Schur Complement
+     *   Eliminates phi BEFORE Step 5D ghost shear elimination so free-surface
+     *   total shear traction T_xz = C^E eps - e^T E = 0 is enforced exactly!
+     *   Supports Grounded (phi=0), OpenCircuit (D_z=0), and VacuumHalfSpace
+     *   (D_n = +eps_0 |k_par| phi on exterior z- / z+ faces).
+     * ------------------------------------------------------------------------ */
+    if (include_mech && piezo_desc != nullptr) {
+        if (piezo_desc->abi_version != FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 ||
+            piezo_desc->struct_size < sizeof(fullmag_fdm_floquet_1d_piezo_desc_v1)) {
+            err_out = "assemble_floquet_1d_pencil: piezo_desc ABI version or struct_size mismatch";
+            return false;
+        }
+        if (piezo_desc->layer_count != static_cast<uint32_t>(nz) || piezo_desc->layers == nullptr) {
+            err_out = "assemble_floquet_1d_pencil: piezo layer_count mismatch or null layers";
+            return false;
+        }
+        if (piezo_desc->electric_bc_z_minus > FULLMAG_FDM_ELECTRIC_BC_VACUUM_HALFSPACE ||
+            piezo_desc->electric_bc_z_plus > FULLMAG_FDM_ELECTRIC_BC_VACUUM_HALFSPACE) {
+            err_out = "assemble_floquet_1d_pencil: unsupported 1D Floquet electric BC code";
+            return false;
+        }
+
+        auto is_grounded_bc = [](uint32_t bc_kind) -> bool {
+            return bc_kind == FULLMAG_FDM_ELECTRIC_BC_GROUNDED ||
+                   bc_kind == FULLMAG_FDM_ELECTRIC_BC_DIRICHLET_POTENTIAL ||
+                   bc_kind == FULLMAG_FDM_ELECTRIC_BC_IDT_VOLTAGE;
+        };
+
+        std::vector<int> layer_to_pdof(static_cast<size_t>(nz), -1);
+        std::vector<double> layer_eps_s(static_cast<size_t>(nz) * 9u, 0.0);
+        int n_pcell = 0;
+        for (int k = 0; k < nz; ++k) {
+            const auto &pl = piezo_desc->layers[k];
+            if (pl.piezo_active == 0u) continue;
+            for (int i = 0; i < 18; ++i) {
+                if (!std::isfinite(pl.e_voigt_lab_c_m2[i])) {
+                    err_out = "assemble_floquet_1d_pencil: non-finite piezoelectric e_voigt_lab_c_m2";
+                    return false;
+                }
+            }
+            double eps_m[3][3]{};
+            piezo_common::unpack_eps_s_upper(pl.epsilon_s_lab_upper, eps_m);
+            if (!piezo_common::is_spd_3x3(eps_m)) {
+                err_out = "invalid_piezoelectric_permittivity_not_spd: 1D Floquet permittivity must be strictly SPD";
+                return false;
+            }
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    layer_eps_s[static_cast<size_t>(k) * 9u + static_cast<size_t>(3 * r + c)] = eps_m[r][c];
+            layer_to_pdof[static_cast<size_t>(k)] = n_pcell++;
+        }
+
+        if (n_pcell > 0) {
+            std::vector<int> bot_face_dof(static_cast<size_t>(nz), -1);
+            std::vector<int> top_face_dof(static_cast<size_t>(nz), -1);
+            std::vector<uint8_t> layer_has_ground(static_cast<size_t>(nz), 0u);
+            std::vector<int> vac_face_dofs;
+            int next_pdof = n_pcell;
+
+            for (int k = 0; k < nz; ++k) {
+                if (layer_to_pdof[static_cast<size_t>(k)] < 0) continue;
+                /* Bottom face (z-) of piezo cell k */
+                const int km = (k > 0) ? (k - 1) : (periodic_z ? (nz - 1) : -1);
+                if (km < 0 || layer_to_pdof[static_cast<size_t>(km)] < 0) {
+                    const bool is_ext_bot = (!periodic_z && k == 0);
+                    if (is_ext_bot && is_grounded_bc(piezo_desc->electric_bc_z_minus)) {
+                        layer_has_ground[static_cast<size_t>(k)] = 1u;
+                    } else {
+                        const int fd = next_pdof++;
+                        bot_face_dof[static_cast<size_t>(k)] = fd;
+                        if (is_ext_bot && piezo_desc->electric_bc_z_minus == FULLMAG_FDM_ELECTRIC_BC_VACUUM_HALFSPACE) {
+                            vac_face_dofs.push_back(fd);
+                        }
+                    }
+                }
+                /* Top face (z+) of piezo cell k */
+                const int kp = (k + 1 < nz) ? (k + 1) : (periodic_z ? 0 : -1);
+                if (kp < 0 || layer_to_pdof[static_cast<size_t>(kp)] < 0) {
+                    const bool is_ext_top = (!periodic_z && k == nz - 1);
+                    if (is_ext_top && is_grounded_bc(piezo_desc->electric_bc_z_plus)) {
+                        layer_has_ground[static_cast<size_t>(k)] = 1u;
+                    } else {
+                        const int fd = next_pdof++;
+                        top_face_dof[static_cast<size_t>(k)] = fd;
+                        if (is_ext_top && piezo_desc->electric_bc_z_plus == FULLMAG_FDM_ELECTRIC_BC_VACUUM_HALFSPACE) {
+                            vac_face_dofs.push_back(fd);
+                        }
+                    }
+                }
+            }
+
+            const int n_phi = next_pdof;
+            DenseCMat K_pp(n_phi, n_phi);
+            DenseCMat K_p_ug(n_phi, n_ug);
+
+            for (int k = 0; k < nz; ++k) {
+                const int pd = layer_to_pdof[static_cast<size_t>(k)];
+                if (pd < 0) continue;
+                const auto &pl = piezo_desc->layers[k];
+                const double *em = &layer_eps_s[static_cast<size_t>(k) * 9u];
+                const double e_self_zz = em[8];
+
+                for (int side = 0; side < 2; ++side) {
+                    LinExpr gz;
+                    if (side == 0) {
+                        const int km = (k > 0) ? (k - 1) : (periodic_z ? (nz - 1) : -1);
+                        if (km >= 0 && layer_to_pdof[static_cast<size_t>(km)] >= 0) {
+                            const Complex ph_m = (periodic_z && k == 0) ? kz_phase_minus : Complex(1.0, 0.0);
+                            const double e_nb_zz = layer_eps_s[static_cast<size_t>(km) * 9u + 8u];
+                            const double w_side = (2.0 * e_nb_zz) / (e_self_zz + e_nb_zz);
+                            gz.push_back({pd, Complex(+w_side * inv_dz, 0.0)});
+                            gz.push_back({layer_to_pdof[static_cast<size_t>(km)], Complex(-w_side * inv_dz, 0.0) * ph_m});
+                        } else if (bot_face_dof[static_cast<size_t>(k)] >= 0) {
+                            gz.push_back({pd, Complex(+2.0 * inv_dz, 0.0)});
+                            gz.push_back({bot_face_dof[static_cast<size_t>(k)], Complex(-2.0 * inv_dz, 0.0)});
+                        } else {
+                            gz.push_back({pd, Complex(+2.0 * inv_dz, 0.0)});
+                        }
+                    } else {
+                        const int kp = (k + 1 < nz) ? (k + 1) : (periodic_z ? 0 : -1);
+                        if (kp >= 0 && layer_to_pdof[static_cast<size_t>(kp)] >= 0) {
+                            const Complex ph_p = (periodic_z && k == nz - 1) ? kz_phase_plus : Complex(1.0, 0.0);
+                            const double e_nb_zz = layer_eps_s[static_cast<size_t>(kp) * 9u + 8u];
+                            const double w_side = (2.0 * e_nb_zz) / (e_self_zz + e_nb_zz);
+                            gz.push_back({layer_to_pdof[static_cast<size_t>(kp)], Complex(+w_side * inv_dz, 0.0) * ph_p});
+                            gz.push_back({pd, Complex(-w_side * inv_dz, 0.0)});
+                        } else if (top_face_dof[static_cast<size_t>(k)] >= 0) {
+                            gz.push_back({top_face_dof[static_cast<size_t>(k)], Complex(+2.0 * inv_dz, 0.0)});
+                            gz.push_back({pd, Complex(-2.0 * inv_dz, 0.0)});
+                        } else {
+                            gz.push_back({pd, Complex(-2.0 * inv_dz, 0.0)});
+                        }
+                    }
+
+                    const std::array<LinExpr, 3> g_vec = {
+                        LinExpr{{pd, d_x}},
+                        LinExpr{{pd, d_y}},
+                        gz,
+                    };
+                    const double half_vc = 0.5 * vc;
+                    for (int a = 0; a < 3; ++a) {
+                        for (int b = 0; b < 3; ++b) {
+                            const double eab = em[3 * a + b];
+                            if (eab != 0.0) {
+                                add_outer_herm(K_pp, Complex(half_vc * eab, 0.0),
+                                               g_vec[static_cast<size_t>(a)], g_vec[static_cast<size_t>(b)]);
+                            }
+                        }
+                        for (int I = 0; I < 6; ++I) {
+                            const double eaI = pl.e_voigt_lab_c_m2[a * 6 + I];
+                            if (eaI == 0.0) continue;
+                            const double w = half_vc * eaI;
+                            for (const auto &tp : g_vec[static_cast<size_t>(a)]) {
+                                for (const auto &tu : layer_cell_eps[static_cast<size_t>(k)][static_cast<size_t>(I)]) {
+                                    K_p_ug.add(tp.dof, tu.dof, w * std::conj(tp.coeff) * tu.coeff);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Exact vacuum half-space Dirichlet-to-Neumann impedance: D_n = +eps_0 * |k_par| * phi_face */
+            const double k_par = std::hypot(kx, ky);
+            if (!vac_face_dofs.empty() && k_par > 0.0) {
+                const double y_vac = piezo_common::kEps0 * k_par * dx * dy;
+                for (int fd : vac_face_dofs) {
+                    K_pp(fd, fd) += Complex(y_vac, 0.0);
+                }
+            }
+
+            /* Gauge-pin constant potential nullspace on any floating component at k_par == 0 */
+            if (k_par <= 1.0e-30 && (!periodic_z || std::fabs(std::remainder(kz * static_cast<double>(nz) * dz, kTwoPi)) <= 1.0e-14)) {
+                std::vector<uint8_t> vis(static_cast<size_t>(nz), 0u);
+                for (int k0 = 0; k0 < nz; ++k0) {
+                    if (layer_to_pdof[static_cast<size_t>(k0)] < 0 || vis[static_cast<size_t>(k0)] != 0u) continue;
+                    std::vector<int> comp;
+                    bool has_gnd = false;
+                    std::vector<int> q_bfs = {k0};
+                    vis[static_cast<size_t>(k0)] = 1u;
+                    for (size_t qi = 0; qi < q_bfs.size(); ++qi) {
+                        const int cur = q_bfs[qi];
+                        comp.push_back(cur);
+                        if (layer_has_ground[static_cast<size_t>(cur)] != 0u) has_gnd = true;
+                        const int nbs[2] = {
+                            (cur > 0) ? (cur - 1) : (periodic_z ? (nz - 1) : -1),
+                            (cur + 1 < nz) ? (cur + 1) : (periodic_z ? 0 : -1),
+                        };
+                        for (int nb : nbs) {
+                            if (nb >= 0 && layer_to_pdof[static_cast<size_t>(nb)] >= 0 && vis[static_cast<size_t>(nb)] == 0u) {
+                                vis[static_cast<size_t>(nb)] = 1u;
+                                q_bfs.push_back(nb);
+                            }
+                        }
+                    }
+                    if (!has_gnd && !comp.empty()) {
+                        const int pin = layer_to_pdof[static_cast<size_t>(comp[0])];
+                        for (int c = 0; c < n_phi; ++c) {
+                            K_pp(pin, c) = Complex(0.0, 0.0);
+                            K_pp(c, pin) = Complex(0.0, 0.0);
+                        }
+                        K_pp(pin, pin) = Complex(1.0, 0.0);
+                        for (int c = 0; c < n_ug; ++c) K_p_ug(pin, c) = Complex(0.0, 0.0);
+                    }
+                }
+            }
+
+            /* Enforce exact Hermiticity and symmetrically equilibrate K_pp before Schur solve */
+            std::vector<double> inv_sqrt_d(static_cast<size_t>(n_phi), 1.0);
+            for (int i = 0; i < n_phi; ++i) {
+                const double d_ii = K_pp(i, i).real();
+                if (!(d_ii > 0.0) || !std::isfinite(d_ii)) {
+                    err_out = "assemble_floquet_1d_pencil: singular piezoelectric K_{phi,phi} diagonal";
+                    return false;
+                }
+                inv_sqrt_d[static_cast<size_t>(i)] = 1.0 / std::sqrt(d_ii);
+            }
+            DenseCMat K_pp_eq(n_phi, n_phi);
+            for (int i = 0; i < n_phi; ++i) {
+                K_pp_eq(i, i) = Complex(1.0, 0.0);
+                for (int j = i + 1; j < n_phi; ++j) {
+                    const Complex avg = 0.5 * (K_pp(i, j) + std::conj(K_pp(j, i))) *
+                                        (inv_sqrt_d[static_cast<size_t>(i)] * inv_sqrt_d[static_cast<size_t>(j)]);
+                    K_pp_eq(i, j) = avg;
+                    K_pp_eq(j, i) = std::conj(avg);
+                }
+            }
+            DenseCMat K_p_ug_eq(n_phi, n_ug);
+            for (int r = 0; r < n_phi; ++r) {
+                const double sr = inv_sqrt_d[static_cast<size_t>(r)];
+                for (int c = 0; c < n_ug; ++c) {
+                    K_p_ug_eq(r, c) = K_p_ug(r, c) * sr;
+                }
+            }
+            DenseCMat X_p_ug = K_p_ug_eq;
+            if (!solve_small_complex_system(K_pp_eq, X_p_ug)) {
+                err_out = "assemble_floquet_1d_pencil: singular piezoelectric electrostatic stiffness K_{phi,phi}";
+                return false;
+            }
+            for (int r = 0; r < n_ug; ++r) {
+                for (int c = 0; c < n_ug; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int p_idx = 0; p_idx < n_phi; ++p_idx) {
+                        s += std::conj(K_p_ug_eq(p_idx, r)) * X_p_ug(p_idx, c);
+                    }
+                    K_ugug(r, c) += s;
+                }
+            }
+        }
     }
 
     /* ------------------------------------------------------------------------
      * 5D. Exact Partitioning of Free-Surface Boundary Ghost Variables g:
-     *   - Lossless ghost DOFs (zero row/col in D_ugug) -> exact static Schur elimination
-     *   - Viscous ghost DOFs (D_gg != 0 from KV or Rayleigh-beta) -> retained dynamically
-     *     in (K_qg, K_ug, K_gg, D_ug, D_gg) so i*omega*D_gg and K_gq*q are exact! (<= 4 DOFs)
+     *   - Standard path (!has_barnett_d): lossless ghost DOFs -> static Schur,
+     *     viscous ghost DOFs (D_gg != 0 from KV/Rayleigh-beta) -> retained.
+     *   - Barnett path (has_barnett_d && n_g > 0): unitary Hermitian Jacobi split
+     *     D_gg = Q * diag(lam) * Q^H so any rank-deficient Barnett subspace (e.g.
+     *     tilted in-plane m0 with eta_KV = 0) goes to exact static Schur while the
+     *     active dissipative subspace has strictly SPD D_vv > 0!
      * ------------------------------------------------------------------------ */
-    std::vector<int> g_static;
-    std::vector<int> g_visc;
-    for (int i = 0; i < n_g; ++i) {
-        double row_d_norm = 0.0;
-        for (int j = 0; j < n_ug; ++j) {
-            row_d_norm += std::norm(D_ugug(n_u + i, j)) + std::norm(D_ugug(j, n_u + i));
-        }
-        if (row_d_norm > 0.0) {
-            if (D_ugug(n_u + i, n_u + i).real() <= 0.0) {
-                err_out = "assemble_floquet_1d_pencil: boundary ghost viscosity block D_gg has non-positive diagonal "
-                          "with nonzero off-diagonal coupling (non-PSD viscosity tensor)";
-                return false;
-            }
-            g_visc.push_back(i);
-        } else {
-            g_static.push_back(i);
-        }
-    }
-    const int n_gs = static_cast<int>(g_static.size());
-    const int n_gv = static_cast<int>(g_visc.size());
-    p.n_g_visc = n_gv;
-
-    p.K_qq = K_qq;
-    p.K_qu = DenseCMat(n_q, n_u);
-    p.K_uu = DenseCMat(n_u, n_u);
-    p.D_uu = DenseCMat(n_u, n_u);
-    p.B_qq = B_qq;
-    p.K_qg = DenseCMat(n_q, n_gv);
-    p.K_ug = DenseCMat(n_u, n_gv);
-    p.K_gg = DenseCMat(n_gv, n_gv);
-    p.D_ug = DenseCMat(n_u, n_gv);
-    p.D_gg = DenseCMat(n_gv, n_gv);
-
-    for (int r = 0; r < n_q; ++r) {
-        for (int c = 0; c < n_u; ++c) p.K_qu(r, c) = K_qug(r, c);
-        for (int c = 0; c < n_gv; ++c) p.K_qg(r, c) = K_qug(r, n_u + g_visc[static_cast<size_t>(c)]);
-    }
-    for (int r = 0; r < n_u; ++r) {
-        for (int c = 0; c < n_u; ++c) {
-            p.K_uu(r, c) = K_ugug(r, c);
-            p.D_uu(r, c) = D_ugug(r, c);
-        }
-        for (int c = 0; c < n_gv; ++c) {
-            const int gc = n_u + g_visc[static_cast<size_t>(c)];
-            p.K_ug(r, c) = K_ugug(r, gc);
-            p.D_ug(r, c) = D_ugug(r, gc);
-        }
-    }
-    for (int r = 0; r < n_gv; ++r) {
-        const int gr = n_u + g_visc[static_cast<size_t>(r)];
-        for (int c = 0; c < n_gv; ++c) {
-            const int gc = n_u + g_visc[static_cast<size_t>(c)];
-            p.K_gg(r, c) = K_ugug(gr, gc);
-            p.D_gg(r, c) = D_ugug(gr, gc);
-        }
+    p.has_barnett_d = has_barnett_d;
+    p.D_qu = DenseCMat(n_q, n_u);
+    if (has_barnett_d) {
+        for (int r = 0; r < n_q; ++r)
+            for (int c = 0; c < n_u; ++c)
+                p.D_qu(r, c) = D_qug(r, c);
     }
 
-    if (n_gs > 0) {
-        const int n_rem = n_q + n_u + n_gv;
-        DenseCMat K_ss(n_gs, n_gs);
-        DenseCMat K_s_rem(n_gs, n_rem);
-        for (int i = 0; i < n_gs; ++i) {
-            const int gi = n_u + g_static[static_cast<size_t>(i)];
-            for (int j = 0; j < n_gs; ++j) {
-                K_ss(i, j) = K_ugug(gi, n_u + g_static[static_cast<size_t>(j)]);
-            }
-            for (int c = 0; c < n_q; ++c) K_s_rem(i, c) = std::conj(K_qug(c, gi));
-            for (int c = 0; c < n_u; ++c) K_s_rem(i, n_q + c) = K_ugug(gi, c);
-            for (int c = 0; c < n_gv; ++c) {
-                K_s_rem(i, n_q + n_u + c) = K_ugug(gi, n_u + g_visc[static_cast<size_t>(c)]);
+    if ((has_barnett_d || has_v22_seams) && n_g > 0) {
+        DenseCMat D_gg_raw(n_g, n_g);
+        for (int i = 0; i < n_g; ++i) {
+            for (int j = 0; j < n_g; ++j) {
+                D_gg_raw(i, j) = D_ugug(n_u + i, n_u + j);
             }
         }
-        DenseCMat X_s_rem = K_s_rem; /* K_ss^{-1} * K_s_rem */
-        if (!solve_small_complex_system(K_ss, X_s_rem)) {
-            err_out = "assemble_floquet_1d_pencil: singular static boundary ghost block K_ss";
-            return false;
-        }
-        /* Exact Schur complement on K blocks (D rows/cols of g_static are identically zero!) */
-        for (int r = 0; r < n_q; ++r) {
-            for (int c = 0; c < n_q; ++c) {
-                Complex s(0.0, 0.0);
-                for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, r)) * X_s_rem(g, c);
-                p.K_qq(r, c) -= s;
+        std::vector<double> eig_g;
+        DenseCMat Q_g;
+        hermitian_jacobi_eigen_small(D_gg_raw, eig_g, Q_g);
+        double lam_max = 0.0;
+        for (double ev : eig_g) lam_max = std::max(lam_max, ev);
+        const double active_tol = (lam_max > 0.0) ? (1.0e-14 * lam_max) : 0.0;
+
+        std::vector<int> s_cols, v_cols;
+        for (int i = 0; i < n_g; ++i) {
+            if (lam_max > 0.0 && eig_g[static_cast<size_t>(i)] > active_tol) {
+                v_cols.push_back(i);
+            } else {
+                s_cols.push_back(i);
             }
+        }
+        const int n_gs = static_cast<int>(s_cols.size());
+        const int n_gv = static_cast<int>(v_cols.size());
+        p.n_g_visc = n_gv;
+
+        DenseCMat Q_s(n_g, n_gs), Q_v(n_g, n_gv);
+        for (int r = 0; r < n_g; ++r) {
+            for (int c = 0; c < n_gs; ++c) Q_s(r, c) = Q_g(r, s_cols[static_cast<size_t>(c)]);
+            for (int c = 0; c < n_gv; ++c) Q_v(r, c) = Q_g(r, v_cols[static_cast<size_t>(c)]);
+        }
+
+        p.K_qq = K_qq;
+        p.K_qu = DenseCMat(n_q, n_u);
+        p.K_uu = DenseCMat(n_u, n_u);
+        p.D_uu = DenseCMat(n_u, n_u);
+        p.B_qq = B_qq;
+        p.K_qg = DenseCMat(n_q, n_gv);
+        p.K_ug = DenseCMat(n_u, n_gv);
+        p.K_gg = DenseCMat(n_gv, n_gv);
+        p.D_qg = DenseCMat(n_q, n_gv);
+        p.D_ug = DenseCMat(n_u, n_gv);
+        p.D_gg = DenseCMat(n_gv, n_gv);
+
+        for (int r = 0; r < n_q; ++r)
+            for (int c = 0; c < n_u; ++c)
+                p.K_qu(r, c) = K_qug(r, c);
+        for (int r = 0; r < n_u; ++r) {
             for (int c = 0; c < n_u; ++c) {
-                Complex s(0.0, 0.0);
-                for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, r)) * X_s_rem(g, n_q + c);
-                p.K_qu(r, c) -= s;
+                p.K_uu(r, c) = K_ugug(r, c);
+                p.D_uu(r, c) = D_ugug(r, c);
             }
-            for (int c = 0; c < n_gv; ++c) {
-                Complex s(0.0, 0.0);
-                for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, r)) * X_s_rem(g, n_q + n_u + c);
-                p.K_qg(r, c) -= s;
+        }
+        /* Rotate dynamic ghost columns by Q_v */
+        for (int r = 0; r < n_q; ++r) {
+            for (int cv = 0; cv < n_gv; ++cv) {
+                Complex sk(0.0, 0.0), sd(0.0, 0.0);
+                for (int g = 0; g < n_g; ++g) {
+                    sk += K_qug(r, n_u + g) * Q_v(g, cv);
+                    sd += D_qug(r, n_u + g) * Q_v(g, cv);
+                }
+                p.K_qg(r, cv) = sk;
+                p.D_qg(r, cv) = sd;
             }
         }
         for (int r = 0; r < n_u; ++r) {
+            for (int cv = 0; cv < n_gv; ++cv) {
+                Complex sk(0.0, 0.0), sd(0.0, 0.0);
+                for (int g = 0; g < n_g; ++g) {
+                    sk += K_ugug(r, n_u + g) * Q_v(g, cv);
+                    sd += D_ugug(r, n_u + g) * Q_v(g, cv);
+                }
+                p.K_ug(r, cv) = sk;
+                p.D_ug(r, cv) = sd;
+            }
+        }
+        for (int rv = 0; rv < n_gv; ++rv) {
+            for (int cv = 0; cv < n_gv; ++cv) {
+                Complex sk(0.0, 0.0), sd(0.0, 0.0);
+                for (int gi = 0; gi < n_g; ++gi) {
+                    const Complex q_r = std::conj(Q_v(gi, rv));
+                    for (int gj = 0; gj < n_g; ++gj) {
+                        const Complex q_c = Q_v(gj, cv);
+                        sk += q_r * K_ugug(n_u + gi, n_u + gj) * q_c;
+                        sd += q_r * D_ugug(n_u + gi, n_u + gj) * q_c;
+                    }
+                }
+                p.K_gg(rv, cv) = sk;
+                p.D_gg(rv, cv) = sd;
+            }
+        }
+
+        /* Exact static Schur elimination on rotated lossless subspace Q_s */
+        if (n_gs > 0) {
+            const int n_rem = n_q + n_u + n_gv;
+            DenseCMat K_ss(n_gs, n_gs);
+            DenseCMat K_s_rem(n_gs, n_rem);
+            for (int rs = 0; rs < n_gs; ++rs) {
+                for (int cs = 0; cs < n_gs; ++cs) {
+                    Complex sk(0.0, 0.0);
+                    for (int gi = 0; gi < n_g; ++gi) {
+                        const Complex q_r = std::conj(Q_s(gi, rs));
+                        for (int gj = 0; gj < n_g; ++gj) {
+                            sk += q_r * K_ugug(n_u + gi, n_u + gj) * Q_s(gj, cs);
+                        }
+                    }
+                    K_ss(rs, cs) = sk;
+                }
+                for (int c = 0; c < n_q; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int gi = 0; gi < n_g; ++gi) s += std::conj(Q_s(gi, rs)) * std::conj(K_qug(c, n_u + gi));
+                    K_s_rem(rs, c) = s;
+                }
+                for (int c = 0; c < n_u; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int gi = 0; gi < n_g; ++gi) s += std::conj(Q_s(gi, rs)) * K_ugug(n_u + gi, c);
+                    K_s_rem(rs, n_q + c) = s;
+                }
+                for (int cv = 0; cv < n_gv; ++cv) {
+                    Complex s(0.0, 0.0);
+                    for (int gi = 0; gi < n_g; ++gi) {
+                        const Complex q_r = std::conj(Q_s(gi, rs));
+                        for (int gj = 0; gj < n_g; ++gj) {
+                            s += q_r * K_ugug(n_u + gi, n_u + gj) * Q_v(gj, cv);
+                        }
+                    }
+                    K_s_rem(rs, n_q + n_u + cv) = s;
+                }
+            }
+            DenseCMat X_s_rem = K_s_rem;
+            if (!solve_small_complex_system(K_ss, X_s_rem)) {
+                err_out = "assemble_floquet_1d_pencil: singular static boundary ghost block K_ss (v21 rotated)";
+                return false;
+            }
+            for (int r = 0; r < n_q; ++r) {
+                for (int c = 0; c < n_q; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, r)) * X_s_rem(g, c);
+                    p.K_qq(r, c) -= s;
+                }
+                for (int c = 0; c < n_u; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, r)) * X_s_rem(g, n_q + c);
+                    p.K_qu(r, c) -= s;
+                }
+                for (int c = 0; c < n_gv; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, r)) * X_s_rem(g, n_q + n_u + c);
+                    p.K_qg(r, c) -= s;
+                }
+            }
+            for (int r = 0; r < n_u; ++r) {
+                for (int c = 0; c < n_u; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, n_q + r)) * X_s_rem(g, n_q + c);
+                    p.K_uu(r, c) -= s;
+                }
+                for (int c = 0; c < n_gv; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, n_q + r)) * X_s_rem(g, n_q + n_u + c);
+                    p.K_ug(r, c) -= s;
+                }
+            }
+            for (int r = 0; r < n_gv; ++r) {
+                for (int c = 0; c < n_gv; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, n_q + n_u + r)) * X_s_rem(g, n_q + n_u + c);
+                    p.K_gg(r, c) -= s;
+                }
+            }
+        }
+    } else {
+        std::vector<int> g_static;
+        std::vector<int> g_visc;
+        for (int i = 0; i < n_g; ++i) {
+            double row_d_norm = 0.0;
+            for (int j = 0; j < n_ug; ++j) {
+                row_d_norm += std::norm(D_ugug(n_u + i, j)) + std::norm(D_ugug(j, n_u + i));
+            }
+            if (row_d_norm > 0.0) {
+                if (D_ugug(n_u + i, n_u + i).real() <= 0.0) {
+                    err_out = "assemble_floquet_1d_pencil: boundary ghost viscosity block D_gg has non-positive diagonal "
+                              "with nonzero off-diagonal coupling (non-PSD viscosity tensor)";
+                    return false;
+                }
+                g_visc.push_back(i);
+            } else {
+                g_static.push_back(i);
+            }
+        }
+        const int n_gs = static_cast<int>(g_static.size());
+        const int n_gv = static_cast<int>(g_visc.size());
+        p.n_g_visc = n_gv;
+
+        p.K_qq = K_qq;
+        p.K_qu = DenseCMat(n_q, n_u);
+        p.K_uu = DenseCMat(n_u, n_u);
+        p.D_uu = DenseCMat(n_u, n_u);
+        p.B_qq = B_qq;
+        p.K_qg = DenseCMat(n_q, n_gv);
+        p.K_ug = DenseCMat(n_u, n_gv);
+        p.K_gg = DenseCMat(n_gv, n_gv);
+        p.D_qg = DenseCMat(n_q, n_gv);
+        p.D_ug = DenseCMat(n_u, n_gv);
+        p.D_gg = DenseCMat(n_gv, n_gv);
+
+        for (int r = 0; r < n_q; ++r) {
+            for (int c = 0; c < n_u; ++c) p.K_qu(r, c) = K_qug(r, c);
+            for (int c = 0; c < n_gv; ++c) p.K_qg(r, c) = K_qug(r, n_u + g_visc[static_cast<size_t>(c)]);
+        }
+        for (int r = 0; r < n_u; ++r) {
             for (int c = 0; c < n_u; ++c) {
-                Complex s(0.0, 0.0);
-                for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, n_q + r)) * X_s_rem(g, n_q + c);
-                p.K_uu(r, c) -= s;
+                p.K_uu(r, c) = K_ugug(r, c);
+                p.D_uu(r, c) = D_ugug(r, c);
             }
             for (int c = 0; c < n_gv; ++c) {
-                Complex s(0.0, 0.0);
-                for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, n_q + r)) * X_s_rem(g, n_q + n_u + c);
-                p.K_ug(r, c) -= s;
+                const int gc = n_u + g_visc[static_cast<size_t>(c)];
+                p.K_ug(r, c) = K_ugug(r, gc);
+                p.D_ug(r, c) = D_ugug(r, gc);
             }
         }
         for (int r = 0; r < n_gv; ++r) {
+            const int gr = n_u + g_visc[static_cast<size_t>(r)];
             for (int c = 0; c < n_gv; ++c) {
-                Complex s(0.0, 0.0);
-                for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, n_q + n_u + r)) * X_s_rem(g, n_q + n_u + c);
-                p.K_gg(r, c) -= s;
+                const int gc = n_u + g_visc[static_cast<size_t>(c)];
+                p.K_gg(r, c) = K_ugug(gr, gc);
+                p.D_gg(r, c) = D_ugug(gr, gc);
+            }
+        }
+
+        if (n_gs > 0) {
+            const int n_rem = n_q + n_u + n_gv;
+            DenseCMat K_ss(n_gs, n_gs);
+            DenseCMat K_s_rem(n_gs, n_rem);
+            for (int i = 0; i < n_gs; ++i) {
+                const int gi = n_u + g_static[static_cast<size_t>(i)];
+                for (int j = 0; j < n_gs; ++j) {
+                    K_ss(i, j) = K_ugug(gi, n_u + g_static[static_cast<size_t>(j)]);
+                }
+                for (int c = 0; c < n_q; ++c) K_s_rem(i, c) = std::conj(K_qug(c, gi));
+                for (int c = 0; c < n_u; ++c) K_s_rem(i, n_q + c) = K_ugug(gi, c);
+                for (int c = 0; c < n_gv; ++c) {
+                    K_s_rem(i, n_q + n_u + c) = K_ugug(gi, n_u + g_visc[static_cast<size_t>(c)]);
+                }
+            }
+            DenseCMat X_s_rem = K_s_rem; /* K_ss^{-1} * K_s_rem */
+            if (!solve_small_complex_system(K_ss, X_s_rem)) {
+                err_out = "assemble_floquet_1d_pencil: singular static boundary ghost block K_ss";
+                return false;
+            }
+            /* Exact Schur complement on K blocks (D rows/cols of g_static are identically zero!) */
+            for (int r = 0; r < n_q; ++r) {
+                for (int c = 0; c < n_q; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, r)) * X_s_rem(g, c);
+                    p.K_qq(r, c) -= s;
+                }
+                for (int c = 0; c < n_u; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, r)) * X_s_rem(g, n_q + c);
+                    p.K_qu(r, c) -= s;
+                }
+                for (int c = 0; c < n_gv; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, r)) * X_s_rem(g, n_q + n_u + c);
+                    p.K_qg(r, c) -= s;
+                }
+            }
+            for (int r = 0; r < n_u; ++r) {
+                for (int c = 0; c < n_u; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, n_q + r)) * X_s_rem(g, n_q + c);
+                    p.K_uu(r, c) -= s;
+                }
+                for (int c = 0; c < n_gv; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, n_q + r)) * X_s_rem(g, n_q + n_u + c);
+                    p.K_ug(r, c) -= s;
+                }
+            }
+            for (int r = 0; r < n_gv; ++r) {
+                for (int c = 0; c < n_gv; ++c) {
+                    Complex s(0.0, 0.0);
+                    for (int g = 0; g < n_gs; ++g) s += std::conj(K_s_rem(g, n_q + n_u + r)) * X_s_rem(g, n_q + n_u + c);
+                    p.K_gg(r, c) -= s;
+                }
             }
         }
     }
+    const int n_gv = p.n_g_visc;
 
     /* Enforce exact numerical Hermiticity on K_qq, K_uu, D_uu, K_gg, D_gg */
     for (int i = 0; i < n_q; ++i) {
@@ -1624,9 +2599,9 @@ bool assemble_floquet_1d_pencil(
         p.v_ref = w_ref;
         p.g_ref = 1.0 / dz;
     } else {
-        p.c_ref = (kMu0 * p.ms_ref * vc) / gamma0;
+        p.c_ref = (mu0_eff * p.ms_ref * vc) / gamma0;
         p.e_scale = p.c_ref * w_ref;
-        p.u_ref = std::sqrt((kMu0 * p.ms_ref) / (gamma0 * p.rho_ref * w_ref));
+        p.u_ref = std::sqrt((mu0_eff * p.ms_ref) / (gamma0 * p.rho_ref * w_ref));
         p.v_ref = w_ref * p.u_ref;
         p.g_ref = p.u_ref / dz;
     }
@@ -1699,6 +2674,92 @@ bool build_congruently_scaled_standard_matrix(
     const double w_ref = p.omega_ref;
     const Complex minus_i(0.0, -1.0);
     const Complex plus_i(0.0, +1.0);
+
+    if (p.has_barnett_d) {
+        const int n_qg = n_q + n_gv;
+        DenseCMat M_qg(n_qg, n_qg);
+        DenseCMat R_qg(n_qg, n_tot);
+        const double bqq_sc = w_ref * inv_e;
+        const double dqu_sc = w_ref * u_ref * inv_e;
+        const double dqg_sc = w_ref * g_ref * inv_e;
+        const double dug_sc = w_ref * u_ref * g_ref * inv_e;
+        const double dgg_sc = w_ref * g_ref * g_ref * inv_e;
+        const double kqu_sc = u_ref * inv_e;
+        const double kqg_sc = g_ref * inv_e;
+        const double kug_sc = u_ref * g_ref * inv_e;
+        const double kgg_sc = g_ref * g_ref * inv_e;
+
+        for (int r = 0; r < n_q; ++r) {
+            for (int c = 0; c < n_q; ++c) {
+                M_qg(r, c) = p.B_qq(r, c) * bqq_sc;
+                R_qg(r, c) = p.K_qq(r, c) * inv_e;
+            }
+            for (int c = 0; c < n_u; ++c) {
+                R_qg(r, n_q + c) = p.K_qu(r, c) * kqu_sc;
+                R_qg(r, n_q + n_u + c) = p.D_qu(r, c) * dqu_sc;
+            }
+            for (int c = 0; c < n_gv; ++c) {
+                M_qg(r, n_q + c) = -p.D_qg(r, c) * dqg_sc;
+                R_qg(r, n_q + 2 * n_u + c) = p.K_qg(r, c) * kqg_sc;
+            }
+        }
+        for (int r = 0; r < n_gv; ++r) {
+            for (int c = 0; c < n_q; ++c) {
+                M_qg(n_q + r, c) = -std::conj(p.D_qg(c, r)) * dqg_sc;
+                R_qg(n_q + r, c) = std::conj(p.K_qg(c, r)) * kqg_sc;
+            }
+            for (int c = 0; c < n_u; ++c) {
+                R_qg(n_q + r, n_q + c) = std::conj(p.K_ug(c, r)) * kug_sc;
+                R_qg(n_q + r, n_q + n_u + c) = std::conj(p.D_ug(c, r)) * dug_sc;
+            }
+            for (int c = 0; c < n_gv; ++c) {
+                M_qg(n_q + r, n_q + c) = -p.D_gg(r, c) * dgg_sc;
+                R_qg(n_q + r, n_q + 2 * n_u + c) = p.K_gg(r, c) * kgg_sc;
+            }
+        }
+
+        DenseCMat QG_op = R_qg;
+        if (n_qg > 0 && !solve_small_complex_system(M_qg, QG_op)) {
+            err_out = "build_congruently_scaled_standard_matrix: singular Barnett (q, g_visc) operator M_qg";
+            return false;
+        }
+        for (int r = 0; r < n_q; ++r) {
+            for (int c = 0; c < n_tot; ++c) A(r, c) = minus_i * QG_op(r, c);
+        }
+        for (int i = 0; i < n_u; ++i) {
+            A(n_q + i, n_q + n_u + i) = minus_i;
+        }
+        for (int r = 0; r < n_gv; ++r) {
+            const int rg = n_q + 2 * n_u + r;
+            for (int c = 0; c < n_tot; ++c) A(rg, c) = minus_i * QG_op(n_q + r, c);
+        }
+        for (int i = 0; i < n_u; ++i) {
+            const double m_tilde = (v_ref * v_ref * inv_e) * p.m_uu_diag[static_cast<size_t>(i)];
+            const double inv_mt = 1.0 / m_tilde;
+            const int rv = n_q + n_u + i;
+            for (int c = 0; c < n_tot; ++c) {
+                Complex val(0.0, 0.0);
+                if (c < n_q) {
+                    val = std::conj(p.K_qu(c, i)) * kqu_sc;
+                } else if (c < n_q + n_u) {
+                    val = p.K_uu(i, c - n_q) * (u_ref * u_ref * inv_e);
+                } else if (c < n_q + 2 * n_u) {
+                    val = p.D_uu(i, c - n_q - n_u) * (w_ref * u_ref * u_ref * inv_e);
+                } else {
+                    val = p.K_ug(i, c - n_q - 2 * n_u) * kug_sc;
+                }
+                for (int q = 0; q < n_q; ++q) {
+                    val += (std::conj(p.D_qu(q, i)) * dqu_sc) * QG_op(q, c);
+                }
+                for (int g = 0; g < n_gv; ++g) {
+                    val += (p.D_ug(i, g) * dug_sc) * QG_op(n_q + g, c);
+                }
+                A(rv, c) = plus_i * (inv_mt * val);
+            }
+        }
+        A_out = std::move(A);
+        return true;
+    }
 
     /* 1. Magnetic rows: -i * B_qq_tilde^{-1} * [K_qq_tilde, K_qu_tilde, 0, K_qg_tilde] */
     const int n_fm = n_q / 2;
@@ -1820,6 +2881,8 @@ struct PencilFrobNorms1D {
     double kuu = 0.0;
     double kug = 0.0;
     double kgg = 0.0;
+    double dqu = 0.0;
+    double dqg = 0.0;
     double duu = 0.0;
     double dug = 0.0;
     double dgg = 0.0;
@@ -1877,8 +2940,9 @@ CertifiedMode1D certify_unscaled_mode_1d(
     out.chi_ph = (e_tot > 0.0) ? std::clamp(e_ph / e_tot, 0.0, 1.0) : 0.0;
 
     auto block_rel = [](double res_n, double act_n, double coupled_scale) -> double {
-        const double dec_thresh = 1.0e-12 * coupled_scale;
-        if (coupled_scale > kEpsMinResidual && act_n <= dec_thresh && res_n <= dec_thresh) {
+        if (coupled_scale > kEpsMinResidual &&
+            res_n <= 1.0e-12 * coupled_scale &&
+            act_n <= 1.0e-6 * coupled_scale) {
             return res_n / (coupled_scale + kEpsMinResidual);
         }
         return res_n / (act_n + kEpsMinResidual);
@@ -1889,32 +2953,48 @@ CertifiedMode1D certify_unscaled_mode_1d(
     const double v_norm = vec_l2(v_unscaled);
     const double g_norm = vec_l2(g_unscaled);
 
-    /* 2. Magnetic block residual: K_qq q + K_qu u + K_qg g - i*omega*B_qq q = 0 */
+    /* 2. Magnetic block residual: K_qq q + K_qu u + K_qg g - i*omega*B_qq q + i*omega*(D_qu u + D_qg g) = 0 */
     if (n_q > 0) {
         const auto kqq_q = matvec(p.K_qq, q_unscaled);
         const auto bqq_q = matvec(p.B_qq, q_unscaled);
         std::vector<Complex> kqu_u(static_cast<size_t>(n_q), Complex(0.0, 0.0));
-        if (n_u > 0) kqu_u = matvec(p.K_qu, u_unscaled);
+        std::vector<Complex> dqu_u(static_cast<size_t>(n_q), Complex(0.0, 0.0));
+        if (n_u > 0) {
+            kqu_u = matvec(p.K_qu, u_unscaled);
+            if (p.has_barnett_d) dqu_u = matvec(p.D_qu, u_unscaled);
+        }
         std::vector<Complex> kqg_g(static_cast<size_t>(n_q), Complex(0.0, 0.0));
-        if (n_gv > 0) kqg_g = matvec(p.K_qg, g_unscaled);
+        std::vector<Complex> dqg_g(static_cast<size_t>(n_q), Complex(0.0, 0.0));
+        if (n_gv > 0) {
+            kqg_g = matvec(p.K_qg, g_unscaled);
+            if (p.has_barnett_d) dqg_g = matvec(p.D_qg, g_unscaled);
+        }
         std::vector<Complex> rq(static_cast<size_t>(n_q));
         for (int i = 0; i < n_q; ++i) {
             rq[static_cast<size_t>(i)] = kqq_q[static_cast<size_t>(i)] + kqu_u[static_cast<size_t>(i)] +
-                                         kqg_g[static_cast<size_t>(i)] - lam * bqq_q[static_cast<size_t>(i)];
+                                         kqg_g[static_cast<size_t>(i)] - lam * bqq_q[static_cast<size_t>(i)] +
+                                         lam * (dqu_u[static_cast<size_t>(i)] + dqg_g[static_cast<size_t>(i)]);
         }
-        const double act_q = vec_l2(kqq_q) + vec_l2(kqu_u) + vec_l2(kqg_g) + abs_w * vec_l2(bqq_q);
-        const double csc_q = fn.kqq * q_norm + fn.kqu * u_norm + fn.kqg * g_norm;
+        const double act_q = vec_l2(kqq_q) + vec_l2(kqu_u) + vec_l2(kqg_g) +
+                             abs_w * (vec_l2(bqq_q) + vec_l2(dqu_u) + vec_l2(dqg_g));
+        const double csc_q = fn.kqq * q_norm + (fn.kqu + abs_w * fn.dqu) * u_norm +
+                             (fn.kqg + abs_w * fn.dqg) * g_norm;
         out.eps_q = block_rel(vec_l2(rq), act_q, csc_q);
     }
 
     /* 3. Mechanical momentum & kinematic block residuals */
     if (n_u > 0) {
         std::vector<Complex> kuq_q(static_cast<size_t>(n_u), Complex(0.0, 0.0));
+        std::vector<Complex> duq_q(static_cast<size_t>(n_u), Complex(0.0, 0.0));
         if (n_q > 0) {
             for (int r = 0; r < n_u; ++r) {
-                Complex s(0.0, 0.0);
-                for (int c = 0; c < n_q; ++c) s += std::conj(p.K_qu(c, r)) * q_unscaled[static_cast<size_t>(c)];
-                kuq_q[static_cast<size_t>(r)] = s;
+                Complex sk(0.0, 0.0), sd(0.0, 0.0);
+                for (int c = 0; c < n_q; ++c) {
+                    sk += std::conj(p.K_qu(c, r)) * q_unscaled[static_cast<size_t>(c)];
+                    if (p.has_barnett_d) sd += std::conj(p.D_qu(c, r)) * q_unscaled[static_cast<size_t>(c)];
+                }
+                kuq_q[static_cast<size_t>(r)] = sk;
+                duq_q[static_cast<size_t>(r)] = sd;
             }
         }
         const auto kuu_u = matvec(p.K_uu, u_unscaled);
@@ -1934,13 +3014,14 @@ CertifiedMode1D certify_unscaled_mode_1d(
             muu_v[static_cast<size_t>(i)] = m * v_unscaled[static_cast<size_t>(i)];
             muu_u[static_cast<size_t>(i)] = m * u_unscaled[static_cast<size_t>(i)];
             ru[static_cast<size_t>(i)] = kuq_q[static_cast<size_t>(i)] + kuu_u[static_cast<size_t>(i)] +
-                                         kug_g[static_cast<size_t>(i)] + lam * duu_u[static_cast<size_t>(i)] +
+                                         kug_g[static_cast<size_t>(i)] + lam * duq_q[static_cast<size_t>(i)] +
+                                         lam * duu_u[static_cast<size_t>(i)] +
                                          lam * dug_g[static_cast<size_t>(i)] + lam * muu_v[static_cast<size_t>(i)];
             rv[static_cast<size_t>(i)] = muu_v[static_cast<size_t>(i)] - lam * muu_u[static_cast<size_t>(i)];
         }
         const double act_u = vec_l2(kuq_q) + vec_l2(kuu_u) + vec_l2(kug_g) +
-                             abs_w * vec_l2(duu_u) + abs_w * vec_l2(dug_g) + abs_w * vec_l2(muu_v);
-        const double csc_u = fn.kqu * q_norm + fn.kuu * u_norm + fn.kug * g_norm +
+                             abs_w * (vec_l2(duq_q) + vec_l2(duu_u) + vec_l2(dug_g) + vec_l2(muu_v));
+        const double csc_u = (fn.kqu + abs_w * fn.dqu) * q_norm + fn.kuu * u_norm + fn.kug * g_norm +
                              abs_w * fn.duu * u_norm + abs_w * fn.dug * g_norm + abs_w * fn.muu * v_norm;
         out.eps_u = block_rel(vec_l2(ru), act_u, csc_u);
 
@@ -1950,14 +3031,19 @@ CertifiedMode1D certify_unscaled_mode_1d(
     }
 
     /* 4. Dynamic boundary ghost traction balance residual (when n_g_visc > 0):
-     *    K_gq q + K_gu u + K_gg g + i*omega*(D_gu u + D_gg g) = 0 */
+     *    K_gq q + K_gu u + K_gg g + i*omega*(D_gq q + D_gu u + D_gg g) = 0 */
     if (n_gv > 0) {
         std::vector<Complex> kgq_q(static_cast<size_t>(n_gv), Complex(0.0, 0.0));
+        std::vector<Complex> dgq_q(static_cast<size_t>(n_gv), Complex(0.0, 0.0));
         if (n_q > 0) {
             for (int r = 0; r < n_gv; ++r) {
-                Complex s(0.0, 0.0);
-                for (int c = 0; c < n_q; ++c) s += std::conj(p.K_qg(c, r)) * q_unscaled[static_cast<size_t>(c)];
-                kgq_q[static_cast<size_t>(r)] = s;
+                Complex sk(0.0, 0.0), sd(0.0, 0.0);
+                for (int c = 0; c < n_q; ++c) {
+                    sk += std::conj(p.K_qg(c, r)) * q_unscaled[static_cast<size_t>(c)];
+                    if (p.has_barnett_d) sd += std::conj(p.D_qg(c, r)) * q_unscaled[static_cast<size_t>(c)];
+                }
+                kgq_q[static_cast<size_t>(r)] = sk;
+                dgq_q[static_cast<size_t>(r)] = sd;
             }
         }
         std::vector<Complex> kgu_u(static_cast<size_t>(n_gv), Complex(0.0, 0.0));
@@ -1978,12 +3064,13 @@ CertifiedMode1D certify_unscaled_mode_1d(
         std::vector<Complex> rg(static_cast<size_t>(n_gv));
         for (int i = 0; i < n_gv; ++i) {
             rg[static_cast<size_t>(i)] = kgq_q[static_cast<size_t>(i)] + kgu_u[static_cast<size_t>(i)] +
-                                         kgg_g[static_cast<size_t>(i)] + lam * dgu_u[static_cast<size_t>(i)] +
+                                         kgg_g[static_cast<size_t>(i)] + lam * dgq_q[static_cast<size_t>(i)] +
+                                         lam * dgu_u[static_cast<size_t>(i)] +
                                          lam * dgg_g[static_cast<size_t>(i)];
         }
         const double act_g = vec_l2(kgq_q) + vec_l2(kgu_u) + vec_l2(kgg_g) +
-                             abs_w * vec_l2(dgu_u) + abs_w * vec_l2(dgg_g);
-        const double csc_g = fn.kqg * q_norm + (fn.kug + abs_w * fn.dug) * u_norm +
+                             abs_w * (vec_l2(dgq_q) + vec_l2(dgu_u) + vec_l2(dgg_g));
+        const double csc_g = (fn.kqg + abs_w * fn.dqg) * q_norm + (fn.kug + abs_w * fn.dug) * u_norm +
                              (fn.kgg + abs_w * fn.dgg) * g_norm;
         out.eps_g = block_rel(vec_l2(rg), act_g, csc_g);
     }
@@ -2048,12 +3135,20 @@ CertifiedMode1D polish_mode_quadratic_newton(
                 tpx += tprc * x[static_cast<size_t>(c)];
             }
             for (int c = 0; c < n_u; ++c) {
-                const Complex trc = p.K_qu(r, c) * (u_sc * inv_e);
+                Complex trc = p.K_qu(r, c) * (u_sc * inv_e);
+                if (p.has_barnett_d) {
+                    trc += (iw * p.D_qu(r, c)) * (u_sc * inv_e);
+                    tpx += (Complex(0.0, w_loc) * p.D_qu(r, c)) * (u_sc * inv_e) * x[static_cast<size_t>(n_q + c)];
+                }
                 M(r, n_q + c) = trc;
                 tx += trc * x[static_cast<size_t>(n_q + c)];
             }
             for (int c = 0; c < n_gv; ++c) {
-                const Complex trc = p.K_qg(r, c) * (g_sc * inv_e);
+                Complex trc = p.K_qg(r, c) * (g_sc * inv_e);
+                if (p.has_barnett_d) {
+                    trc += (iw * p.D_qg(r, c)) * (g_sc * inv_e);
+                    tpx += (Complex(0.0, w_loc) * p.D_qg(r, c)) * (g_sc * inv_e) * x[static_cast<size_t>(n_q + n_u + c)];
+                }
                 M(r, n_q + n_u + c) = trc;
                 tx += trc * x[static_cast<size_t>(n_q + n_u + c)];
             }
@@ -2066,7 +3161,11 @@ CertifiedMode1D polish_mode_quadratic_newton(
             Complex tx(0.0, 0.0);
             Complex tpx(0.0, 0.0);
             for (int c = 0; c < n_q; ++c) {
-                const Complex trc = std::conj(p.K_qu(c, r)) * (u_sc * inv_e);
+                Complex trc = std::conj(p.K_qu(c, r)) * (u_sc * inv_e);
+                if (p.has_barnett_d) {
+                    trc += (iw * std::conj(p.D_qu(c, r))) * (u_sc * inv_e);
+                    tpx += (Complex(0.0, w_loc) * std::conj(p.D_qu(c, r))) * (u_sc * inv_e) * x[static_cast<size_t>(c)];
+                }
                 M(rr, c) = trc;
                 tx += trc * x[static_cast<size_t>(c)];
             }
@@ -2098,7 +3197,11 @@ CertifiedMode1D polish_mode_quadratic_newton(
             Complex tx(0.0, 0.0);
             Complex tpx(0.0, 0.0);
             for (int c = 0; c < n_q; ++c) {
-                const Complex trc = std::conj(p.K_qg(c, r)) * (g_sc * inv_e);
+                Complex trc = std::conj(p.K_qg(c, r)) * (g_sc * inv_e);
+                if (p.has_barnett_d) {
+                    trc += (iw * std::conj(p.D_qg(c, r))) * (g_sc * inv_e);
+                    tpx += (Complex(0.0, w_loc) * std::conj(p.D_qg(c, r))) * (g_sc * inv_e) * x[static_cast<size_t>(c)];
+                }
                 M(rr, c) = trc;
                 tx += trc * x[static_cast<size_t>(c)];
             }
@@ -2170,13 +3273,16 @@ bool solve_floquet_1d_single_k(
     Floquet1DPencil &pencil,
     std::vector<CertifiedMode1D> &out_all_modes,
     bool &out_used_gpu,
-    std::string &err_out)
+    std::string &err_out,
+    const std::vector<ParsedSpectralV21Entry> *v21_layers = nullptr,
+    const fullmag_fdm_floquet_1d_piezo_desc_v1 *piezo_desc = nullptr,
+    const std::vector<ParsedSpectralV22Seam> *v22_seams = nullptr)
 {
     err_out.clear();
     out_all_modes.clear();
     out_used_gpu = false;
 
-    if (!assemble_floquet_1d_pencil(desc, kx, ky, kz, pencil, err_out)) {
+    if (!assemble_floquet_1d_pencil(desc, kx, ky, kz, pencil, err_out, v21_layers, piezo_desc, v22_seams)) {
         return false;
     }
     const int n_tot = pencil.n_q + 2 * pencil.n_u + pencil.n_g_visc;
@@ -2209,6 +3315,8 @@ bool solve_floquet_1d_single_k(
     fn.kuu = pencil.K_uu.frob_norm();
     fn.kug = pencil.K_ug.frob_norm();
     fn.kgg = pencil.K_gg.frob_norm();
+    fn.dqu = pencil.has_barnett_d ? pencil.D_qu.frob_norm() : 0.0;
+    fn.dqg = pencil.has_barnett_d ? pencil.D_qg.frob_norm() : 0.0;
     fn.duu = pencil.D_uu.frob_norm();
     fn.dug = pencil.D_ug.frob_norm();
     fn.dgg = pencil.D_gg.frob_norm();
@@ -3002,8 +4110,13 @@ bool run_probe_yig_anticrossing(bool use_gpu, std::string &out_json, std::string
  * Public Entrypoint 1: 1D-in-z Virieux Floquet-Bloch Multilayer Eigensolver
  * ============================================================================ */
 
-bool solve_floquet_1d_ext(
+namespace {
+
+bool solve_floquet_1d_impl(
     const fullmag_fdm_floquet_1d_ext_desc_v1 &desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    const fullmag_fdm_spectral_v22_interfaces_desc_v1 *v22,
+    const fullmag_fdm_floquet_1d_piezo_desc_v1 *piezo,
     fullmag_fdm_floquet_1d_ext_result_v1 &out,
     std::string &err_out)
 {
@@ -3030,6 +4143,20 @@ bool solve_floquet_1d_ext(
         return false;
     }
 
+    std::vector<ParsedSpectralV21Entry> v21_layers;
+    bool any_barnett_v21 = false, any_shape_v21 = false;
+    if (!parse_spectral_v21_desc(v21, desc.nz, v21_layers, any_barnett_v21, any_shape_v21, err_out)) {
+        return false;
+    }
+    const std::vector<ParsedSpectralV21Entry> *v21_ptr =
+        (any_barnett_v21 || any_shape_v21) ? &v21_layers : nullptr;
+
+    std::vector<ParsedSpectralV22Seam> v22_seams;
+    if (!parse_spectral_v22_floquet_desc(v22, desc.nz, desc.periodic_z != 0u, v22_seams, err_out)) {
+        return false;
+    }
+    const std::vector<ParsedSpectralV22Seam> *v22_ptr = v22_seams.empty() ? nullptr : &v22_seams;
+
     const uint32_t nk = desc.k_point_count;
     const uint32_t req = desc.requested_mode_count;
     const double resid_tol = (desc.modal_residual_tol > 0.0) ? desc.modal_residual_tol : 1.0e-8;
@@ -3047,7 +4174,7 @@ bool solve_floquet_1d_ext(
         Floquet1DPencil pen{};
         std::vector<CertifiedMode1D> all_modes;
         bool ug = false;
-        if (!solve_floquet_1d_single_k(desc, kx, ky, kz, pen, all_modes, ug, err_out)) {
+        if (!solve_floquet_1d_single_k(desc, kx, ky, kz, pen, all_modes, ug, err_out, v21_ptr, piezo, v22_ptr)) {
             return false;
         }
         if (ki == 0u) ref_pencil = pen;
@@ -3155,7 +4282,10 @@ bool solve_floquet_1d_ext(
     const auto branch_ids = track_branches_m_track(ref_pencil, selected_per_k);
 
     const uint32_t cap = out.capacity_modes_per_k;
-    const uint32_t want_stride = static_cast<uint32_t>(2 * (ref_pencil.n_q + ref_pencil.n_u));
+    const int export_n_u = (ref_pencil.base_n_u > 0 || ref_pencil.n_u == 0)
+                               ? ref_pencil.base_n_u
+                               : ref_pencil.n_u;
+    const uint32_t want_stride = static_cast<uint32_t>(2 * (ref_pencil.n_q + export_n_u));
     uint32_t total_found = 0u;
 
     for (uint32_t ki = 0; ki < nk; ++ki) {
@@ -3178,7 +4308,16 @@ bool solve_floquet_1d_ext(
                     double *dst = out.out_modes_q_u_re_im + slot * static_cast<size_t>(out.mode_stride_doubles);
                     size_t off = 0;
                     for (const auto &c : m.q) { dst[off++] = c.real(); dst[off++] = c.imag(); }
-                    for (const auto &c : m.u) { dst[off++] = c.real(); dst[off++] = c.imag(); }
+                    if (ref_pencil.split_pairs.empty()) {
+                        for (const auto &c : m.u) { dst[off++] = c.real(); dst[off++] = c.imag(); }
+                    } else {
+                        std::vector<Complex> u_exp(m.u.begin(), m.u.begin() + export_n_u);
+                        for (const auto &sp : ref_pencil.split_pairs) {
+                            u_exp[static_cast<size_t>(sp.first)] =
+                                0.5 * (m.u[static_cast<size_t>(sp.first)] + m.u[static_cast<size_t>(sp.second)]);
+                        }
+                        for (const auto &c : u_exp) { dst[off++] = c.real(); dst[off++] = c.imag(); }
+                    }
                 }
             } else {
                 out.out_omega_re_rad_s[slot] = 0.0;
@@ -3195,11 +4334,49 @@ bool solve_floquet_1d_ext(
 
     out.out_used_gpu = used_gpu_any ? 1u : 0u;
     out.out_n_q_dof = static_cast<uint32_t>(ref_pencil.n_q);
-    out.out_n_u_dof = static_cast<uint32_t>(ref_pencil.n_u);
+    out.out_n_u_dof = static_cast<uint32_t>(export_n_u);
     out.out_total_modes_found = total_found;
     out.out_raw_si_scale_ratio = raw_ratio_max;
     out.out_scaled_scale_ratio = scaled_ratio_max;
     return true;
+}
+
+} // namespace
+
+bool solve_floquet_1d_v22(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 &desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    const fullmag_fdm_spectral_v22_interfaces_desc_v1 *v22,
+    fullmag_fdm_floquet_1d_ext_result_v1 &out,
+    std::string &err_out)
+{
+    return solve_floquet_1d_impl(desc, v21, v22, nullptr, out, err_out);
+}
+
+bool solve_floquet_1d_v21(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 &desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    fullmag_fdm_floquet_1d_ext_result_v1 &out,
+    std::string &err_out)
+{
+    return solve_floquet_1d_impl(desc, v21, nullptr, nullptr, out, err_out);
+}
+
+bool solve_floquet_1d_piezo(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 &desc,
+    const fullmag_fdm_floquet_1d_piezo_desc_v1 &piezo,
+    fullmag_fdm_floquet_1d_ext_result_v1 &out,
+    std::string &err_out)
+{
+    return solve_floquet_1d_impl(desc, nullptr, nullptr, &piezo, out, err_out);
+}
+
+bool solve_floquet_1d_ext(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 &desc,
+    fullmag_fdm_floquet_1d_ext_result_v1 &out,
+    std::string &err_out)
+{
+    return solve_floquet_1d_impl(desc, nullptr, nullptr, nullptr, out, err_out);
 }
 
 /* ============================================================================
@@ -3208,10 +4385,17 @@ bool solve_floquet_1d_ext(
  *   GPU: NVIDIA cuDSS CUDSS_C_64F (CUDSS_DATA_NPIVOTS == 0 verified!)
  * ============================================================================ */
 
-bool solve_harmonic_balance_3d(
+namespace {
+
+bool solve_harmonic_balance_3d_impl(
     const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    const fullmag_fdm_spectral_v22_interfaces_desc_v1 *v22,
+    const fullmag_fdm_piezo_desc_v1 *piezo,
     fullmag_fdm_harmonic_balance_3d_result_v1 &out,
-    std::string &err_out, double *out_u_cell_re_im, uint64_t u_double_count,
+    std::string &err_out,
+    double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_phi_e_re_im, uint64_t phi_e_double_count,
     double *out_strain, double *out_stress, uint64_t tensor_double_count)
 {
     err_out.clear();
@@ -3229,6 +4413,25 @@ bool solve_harmonic_balance_3d(
         err_out = "solve_harmonic_balance_3d: null required input pointer";
         return false;
     }
+    if (v22 != nullptr) {
+        if (v22->abi_version != FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1 ||
+            v22->struct_size != sizeof(fullmag_fdm_spectral_v22_interfaces_desc_v1)) {
+            err_out = "solve_harmonic_balance_3d_v22: v22 ABI version or struct_size mismatch";
+            return false;
+        }
+        if (v22->interface_count > 0u && v22->interfaces == nullptr) {
+            err_out = "solve_harmonic_balance_3d_v22: null interfaces pointer with nonzero interface_count";
+            return false;
+        }
+    }
+
+    std::vector<ParsedSpectralV21Entry> v21_mats;
+    bool any_barnett_v21 = false, any_shape_v21 = false;
+    if (!parse_spectral_v21_desc(v21, desc.mech_desc->material_count, v21_mats,
+                                 any_barnett_v21, any_shape_v21, err_out)) {
+        return false;
+    }
+    const bool any_v21_active = any_barnett_v21 || any_shape_v21;
     double *susceptibility = nullptr;
     if (desc.struct_size == sizeof(fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1)) {
         const auto *fields = reinterpret_cast<const fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1 *>(&desc);
@@ -3252,11 +4455,37 @@ bool solve_harmonic_balance_3d(
     if (!cpu::cpu_hpc_workspace_init(ws, *desc.mech_desc, desc.mech_ext, err_out)) {
         return false;
     }
+    if (desc.include_mechanics != 0u && v22 != nullptr && v22->interface_count > 0u) {
+        const uint32_t nmat = desc.mech_desc->material_count;
+        std::vector<uint32_t> mat_kin(nmat, FULLMAG_FDM_KINEMATICS_SMALL_STRAIN);
+        std::vector<uint32_t> mat_con(nmat, FULLMAG_FDM_CONSTITUTIVE_SVK);
+        fullmag_fdm_elastodynamics_v22_desc_v1 v22_ws{};
+        v22_ws.abi_version = FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1;
+        v22_ws.struct_size = static_cast<uint32_t>(sizeof(v22_ws));
+        v22_ws.kinematics = FULLMAG_FDM_KINEMATICS_SMALL_STRAIN;
+        v22_ws.newton_max_iterations = 1u;
+        v22_ws.load_steps = 1u;
+        v22_ws.material_count = nmat;
+        v22_ws.newton_rtol = 1.0e-10;
+        v22_ws.newton_atol = 1.0e-12;
+        v22_ws.mat_kinematics = mat_kin.data();
+        v22_ws.mat_constitutive_model = mat_con.data();
+        v22_ws.interfaces = v22->interfaces;
+        v22_ws.interface_count = v22->interface_count;
+        if (!cpu::cpu_hpc_set_v22(ws, v22_ws, err_out)) {
+            return false;
+        }
+    }
     const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
     const uint64_t n_cells = ws.n_cells;
     if ((out_u_cell_re_im == nullptr && u_double_count != 0u) ||
         (out_u_cell_re_im != nullptr && n_cells > u_double_count / (6ull * desc.freq_count))) {
         err_out = "solve_harmonic_balance_3d: displacement phasor buffer too short";
+        return false;
+    }
+    if ((out_phi_e_re_im == nullptr && phi_e_double_count != 0u) ||
+        (out_phi_e_re_im != nullptr && n_cells > phi_e_double_count / (2ull * desc.freq_count))) {
+        err_out = "solve_harmonic_balance_3d: electric potential phasor buffer too short";
         return false;
     }
     const bool output_tensors = out_strain || out_stress;
@@ -3312,6 +4541,36 @@ bool solve_harmonic_balance_3d(
     const bool include_mag_damp = (desc.include_mag_damping != 0u);
     const bool include_mech_damp = (desc.include_mech_damping != 0u);
 
+    /* 1b. Optional Track B1 piezoelectric 8-octant FVM topology & K_{phi,phi} assembly */
+    std::vector<Complex> piezo_bc_phasors;
+    if (piezo != nullptr) {
+        fullmag_fdm_piezo_desc_v1 piezo_cfg = *piezo;
+        piezo_cfg.gauss_solver_policy = FULLMAG_FDM_PIEZO_GAUSS_SOLVER_PCG;
+        if (!cpu::cpu_hpc_set_piezo(ws, piezo_cfg, err_out)) {
+            return false;
+        }
+        piezo_bc_phasors.resize(ws.piezo.bcs.size(), Complex(0.0, 0.0));
+        for (size_t bi = 0; bi < ws.piezo.bcs.size(); ++bi) {
+            const auto &bc = ws.piezo.bcs[bi];
+            if (bc.kind == FULLMAG_FDM_ELECTRIC_BC_GROUNDED) {
+                piezo_bc_phasors[bi] = Complex(0.0, 0.0);
+            } else if (bc.kind == FULLMAG_FDM_ELECTRIC_BC_DIRICHLET_POTENTIAL ||
+                       bc.kind == FULLMAG_FDM_ELECTRIC_BC_IDT_VOLTAGE) {
+                const double pr = bc.voltage_phasor_re_im[0];
+                const double pi = bc.voltage_phasor_re_im[1];
+                if (!std::isfinite(pr) || !std::isfinite(pi)) {
+                    err_out = "solve_harmonic_balance_3d: non-finite electric BC voltage_phasor_re_im";
+                    return false;
+                }
+                if (pr != 0.0 || pi != 0.0) {
+                    piezo_bc_phasors[bi] = Complex(pr, pi);
+                } else {
+                    piezo_bc_phasors[bi] = bc.voltage_v * std::polar(1.0, bc.phase_rad);
+                }
+            }
+        }
+    }
+
     /* 2. Index FM cells and build local tangent frames */
     std::vector<int> q_pair_of_cell(static_cast<size_t>(n_cells), -1);
     std::vector<uint64_t> cell_of_qpair;
@@ -3343,9 +4602,15 @@ bool solve_harmonic_balance_3d(
         probes.magnetic_volume_m3 = n_fm * vc;
     }
 
-    const int n_u = include_mech ? static_cast<int>(ws.n_dof) : 0;
-    const int n_g = include_mech ? static_cast<int>(ws.ghost_edges.size()) : 0;
-    const int n_tot = n_q + n_u + n_g;
+    const bool has_schoenberg = include_mech && ws.v22.has_schoenberg;
+    const int n_u_base = include_mech ? static_cast<int>(ws.n_dof) : 0;
+    const int n_u_split = has_schoenberg ? static_cast<int>(ws.v22.split_faces.size()) : 0;
+    const int n_u = n_u_base + n_u_split;
+    const int n_g_base = include_mech ? static_cast<int>(ws.ghost_edges.size()) : 0;
+    const int n_g_slip = has_schoenberg ? static_cast<int>(ws.v22.slip_edges.size()) : 0;
+    const int n_g = n_g_base + n_g_slip;
+    const int n_phi = ws.piezo.active ? static_cast<int>(ws.piezo.n_dof) : 0;
+    const int n_tot = n_q + n_u + n_g + n_phi;
     if (n_tot <= 0) {
         err_out = "solve_harmonic_balance_3d: empty 3D harmonic balance system";
         return false;
@@ -3358,7 +4623,7 @@ bool solve_harmonic_balance_3d(
     if (ms_ref <= 0.0) ms_ref = 140.0e3;
     if (rho_ref <= 0.0) rho_ref = 5170.0;
 
-    /* 3. Reference frequency & congruent scaling S = diag(I_q, u_ref * I_u, gamma_ref * I_g) */
+    /* 3. Reference frequency & congruent scaling S = diag(I_q, u_ref * I_u, gamma_ref * I_g, phi_ref * I_phi) */
     double f_sum = 0.0;
     for (uint32_t fi = 0; fi < desc.freq_count; ++fi) {
         if (!std::isfinite(desc.frequencies_hz[fi]) || desc.frequencies_hz[fi] <= 0.0) {
@@ -3367,20 +4632,37 @@ bool solve_harmonic_balance_3d(
         }
         f_sum += desc.frequencies_hz[fi];
     }
+    const double mu0_eff = any_v21_active ? fullmag::fdm::mel::vacuum_permeability : kMu0;
     const double w_ref = kTwoPi * (f_sum / static_cast<double>(desc.freq_count));
     const double c_ref = (n_q == 0)
         ? (rho_ref * vc * w_ref)
-        : ((kMu0 * ms_ref * vc) / gamma0);
+        : ((mu0_eff * ms_ref * vc) / gamma0);
     const double e_scale = c_ref * w_ref;
     const double u_ref = (n_q == 0)
         ? 1.0
-        : std::sqrt((kMu0 * ms_ref) / (gamma0 * rho_ref * w_ref));
+        : std::sqrt((mu0_eff * ms_ref) / (gamma0 * rho_ref * w_ref));
     const double h_ref = std::min({ws.dx, ws.dy, ws.dz});
     const double g_ref = u_ref / h_ref;
+    double phi_ref = 1.0;
+    if (n_phi > 0) {
+        double eps_sum = 0.0;
+        uint64_t pcnt = 0u;
+        for (const auto &cd : ws.piezo.cells) {
+            const uint16_t pmid = ws.material_id_mask[cd.cell_idx];
+            if (pmid > 0u && pmid < ws.piezo.materials.size() && ws.piezo.materials[pmid].active) {
+                const auto &pm = ws.piezo.materials[pmid];
+                eps_sum += (pm.eps_s[0][0] + pm.eps_s[1][1] + pm.eps_s[2][2]) / 3.0;
+                ++pcnt;
+            }
+        }
+        const double eps_ref = (pcnt > 0u) ? (eps_sum / static_cast<double>(pcnt)) : piezo_common::kEps0;
+        phi_ref = h_ref * std::sqrt(e_scale / std::max(eps_ref * vc, 1.0e-90));
+    }
 
     std::vector<double> dof_scale(static_cast<size_t>(n_tot), 1.0);
     for (int i = 0; i < n_u; ++i) dof_scale[static_cast<size_t>(n_q + i)] = u_ref;
     for (int i = 0; i < n_g; ++i) dof_scale[static_cast<size_t>(n_q + n_u + i)] = g_ref;
+    for (int i = 0; i < n_phi; ++i) dof_scale[static_cast<size_t>(n_q + n_u + n_g + i)] = phi_ref;
 
     const double inv_e = 1.0 / e_scale;
 
@@ -3454,6 +4736,28 @@ bool solve_harmonic_balance_3d(
         else d = ws.faces_z[static_cast<size_t>(f)].dof_idx;
         return (d >= 0) ? (n_q + static_cast<int>(d)) : -1;
     };
+    auto split_face_plus_dof = [&](uint8_t axis, int32_t f) -> int {
+        if (f < 0) return -1;
+        if (has_schoenberg) {
+            const uint32_t sp = ws.v22.face_to_split[axis][static_cast<size_t>(f)];
+            if (sp != UINT32_MAX) return n_q + n_u_base + static_cast<int>(sp);
+        }
+        return face_dof(axis, f);
+    };
+    auto fx_idx_of = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+        return static_cast<int32_t>((static_cast<uint64_t>(iz) * ny + iy) * ws.fx_nx + ix);
+    };
+    auto fy_idx_of = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+        return static_cast<int32_t>((static_cast<uint64_t>(iz) * ws.fy_ny + iy) * nx + ix);
+    };
+    auto fz_idx_of = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+        return static_cast<int32_t>((static_cast<uint64_t>(iz) * ny + iy) * nx + ix);
+    };
+    auto slip_edge_dof = [&](int fam, size_t ei) -> int {
+        if (!has_schoenberg) return -1;
+        const uint32_t se = ws.v22.edge_to_slip[fam][ei];
+        return (se != UINT32_MAX) ? (n_q + n_u + n_g_base + static_cast<int>(se)) : -1;
+    };
 
     /* 5A. Magnetic Blocks (Zeeman, B_qq, Bond Exchange, optional 3D Newell Demag) */
     const double kx = desc.k_vector_rad_per_m[0];
@@ -3471,7 +4775,7 @@ bool solve_harmonic_balance_3d(
         const uint64_t c = cell_of_qpair[static_cast<size_t>(f)];
         const double ms_c = desc.ms_cell[c];
         const double al_c = include_mag_damp ? desc.alpha_cell[c] : 0.0;
-        const double ck = (kMu0 * ms_c * vc) / gamma0;
+        const double ck = (mu0_eff * ms_c * vc) / gamma0;
         const int r0 = 2 * f;
 
         /* -i*omega * B_qq -> B1_si = -B_qq = ck * [[+alpha, -1], [+1, +alpha]] */
@@ -3482,7 +4786,7 @@ bool solve_harmonic_balance_3d(
 
         /* Zeeman static parallel stiffness */
         const double *he = (desc.h_ext_cell_aos != nullptr) ? (desc.h_ext_cell_aos + 3u * c) : desc.h_ext_a_m;
-        const double k_zee = kMu0 * ms_c * vc * dot3(m0_cell[c].data(), he);
+        const double k_zee = mu0_eff * ms_c * vc * dot3(m0_cell[c].data(), he);
         add_L_both(r0 + 0, r0 + 0, Complex(k_zee, 0.0));
         add_L_both(r0 + 1, r0 + 1, Complex(k_zee, 0.0));
 
@@ -3497,7 +4801,7 @@ bool solve_harmonic_balance_3d(
             hrf[1] = Complex(desc.h_rf_re_a_m[1], desc.h_rf_im_a_m[1]);
             hrf[2] = Complex(desc.h_rf_re_a_m[2], desc.h_rf_im_a_m[2]);
         }
-        const double pref_rf = kMu0 * ms_c * vc;
+        const double pref_rf = mu0_eff * ms_c * vc;
         if (susceptibility) {
             for (int axis = 0; axis < 3; ++axis) {
                 probes.loads[axis][r0] = pref_rf * e1_cell[c][axis];
@@ -3584,7 +4888,7 @@ bool solve_harmonic_balance_3d(
                 for (int i = 0; i < 3; ++i)
                     for (int j = 0; j < 3; ++j)
                         hd0[i] -= N3[i][j] * msb * m0_cell[cb][j];
-                const double pref = kMu0 * vc * msa * msb;
+                const double pref = mu0_eff * vc * msa * msb;
                 for (int r = 0; r < 2; ++r) {
                     for (int s = 0; s < 2; ++s) {
                         double val = 0.0;
@@ -3595,7 +4899,7 @@ bool solve_harmonic_balance_3d(
                     }
                 }
             }
-            const double kd0 = kMu0 * msa * vc * dot3(m0_cell[ca].data(), hd0);
+            const double kd0 = mu0_eff * msa * vc * dot3(m0_cell[ca].data(), hd0);
             add_L_both(2 * fa + 0, 2 * fa + 0, Complex(kd0, 0.0));
             add_L_both(2 * fa + 1, 2 * fa + 1, Complex(kd0, 0.0));
         }
@@ -3623,6 +4927,17 @@ bool solve_harmonic_balance_3d(
         add_face_diags(ws.faces_x);
         add_face_diags(ws.faces_y);
         add_face_diags(ws.faces_z);
+        if (has_schoenberg) {
+            for (size_t sp = 0; sp < ws.v22.split_faces.size(); ++sp) {
+                const auto &sf = ws.v22.split_faces[sp];
+                const int d_sp = n_q + n_u_base + static_cast<int>(sp);
+                add_M2_both(d_sp, d_sp, Complex(sf.mass_plus, 0.0));
+                if (include_mech_damp) {
+                    const double damp = sf.mass_plus * (sf.rayleigh_plus + sf.abl_plus);
+                    if (damp > 0.0) add_B1_both(d_sp, d_sp, Complex(damp, 0.0));
+                }
+            }
+        }
 
         /* Edge shear & rotation expressions matching edge_known_gammas_cpu 1:1 */
         for (int fam = 0; fam < 3; ++fam) {
@@ -3642,33 +4957,49 @@ bool solve_harmonic_balance_3d(
                 auto push_dof = [](LinExpr3D &v, int d, double w) {
                     if (d >= 0 && w != 0.0) v.push_back({d, w});
                 };
+                auto push_face_avg = [&](LinExpr3D &v, uint8_t ax, int32_t f_idx, double w) {
+                    if (f_idx < 0 || w == 0.0) return;
+                    if (has_schoenberg && ws.v22.face_to_split[ax][static_cast<size_t>(f_idx)] != UINT32_MAX) {
+                        push_dof(v, face_dof(ax, f_idx), 0.5 * w);
+                        push_dof(v, split_face_plus_dof(ax, f_idx), 0.5 * w);
+                    } else {
+                        push_dof(v, face_dof(ax, f_idx), w);
+                    }
+                };
 
                 if (e.kind == kEdgeInterior || e.kind == kEdgeDirichletP || e.kind == kEdgeGhostP) {
                     if (e.f_p_m >= 0 && e.f_p_p >= 0) {
-                        push_dof(g1, face_dof(p_ax, e.f_p_m), -inv_dq);
-                        push_dof(g1, face_dof(p_ax, e.f_p_p), +inv_dq);
+                        push_face_avg(g1, p_ax, e.f_p_m, -inv_dq);
+                        push_face_avg(g1, p_ax, e.f_p_p, +inv_dq);
                     } else if (e.f_p_m >= 0) {
-                        push_dof(g1, face_dof(p_ax, e.f_p_m), -2.0 * inv_dq);
+                        push_face_avg(g1, p_ax, e.f_p_m, -2.0 * inv_dq);
                     } else if (e.f_p_p >= 0) {
-                        push_dof(g1, face_dof(p_ax, e.f_p_p), +2.0 * inv_dq);
+                        push_face_avg(g1, p_ax, e.f_p_p, +2.0 * inv_dq);
                     }
                 } else if (e.kind == kEdgeDirichletQ || e.kind == kEdgeCornerBothDirichlet) {
-                    if (e.f_p_m >= 0) push_dof(g1, face_dof(p_ax, e.f_p_m), -2.0 * inv_dq);
-                    else if (e.f_p_p >= 0) push_dof(g1, face_dof(p_ax, e.f_p_p), +2.0 * inv_dq);
+                    if (e.f_p_m >= 0) push_face_avg(g1, p_ax, e.f_p_m, -2.0 * inv_dq);
+                    else if (e.f_p_p >= 0) push_face_avg(g1, p_ax, e.f_p_p, +2.0 * inv_dq);
                 }
 
                 if (e.kind == kEdgeInterior || e.kind == kEdgeDirichletQ || e.kind == kEdgeGhostQ) {
                     if (e.f_q_m >= 0 && e.f_q_p >= 0) {
-                        push_dof(g2, face_dof(q_ax, e.f_q_m), -inv_dp);
-                        push_dof(g2, face_dof(q_ax, e.f_q_p), +inv_dp);
+                        push_face_avg(g2, q_ax, e.f_q_m, -inv_dp);
+                        push_face_avg(g2, q_ax, e.f_q_p, +inv_dp);
                     } else if (e.f_q_m >= 0) {
-                        push_dof(g2, face_dof(q_ax, e.f_q_m), -2.0 * inv_dp);
+                        push_face_avg(g2, q_ax, e.f_q_m, -2.0 * inv_dp);
                     } else if (e.f_q_p >= 0) {
-                        push_dof(g2, face_dof(q_ax, e.f_q_p), +2.0 * inv_dp);
+                        push_face_avg(g2, q_ax, e.f_q_p, +2.0 * inv_dp);
                     }
                 } else if (e.kind == kEdgeDirichletP || e.kind == kEdgeCornerBothDirichlet) {
-                    if (e.f_q_m >= 0) push_dof(g2, face_dof(q_ax, e.f_q_m), -2.0 * inv_dp);
-                    else if (e.f_q_p >= 0) push_dof(g2, face_dof(q_ax, e.f_q_p), +2.0 * inv_dp);
+                    if (e.f_q_m >= 0) push_face_avg(g2, q_ax, e.f_q_m, -2.0 * inv_dp);
+                    else if (e.f_q_p >= 0) push_face_avg(g2, q_ax, e.f_q_p, +2.0 * inv_dp);
+                }
+
+                const int sd = slip_edge_dof(fam, ei);
+                if (sd >= 0) {
+                    const uint32_t se_idx = ws.v22.edge_to_slip[fam][ei];
+                    if (ws.v22.slip_edges[se_idx].normal_is_q) g1.push_back({sd, -1.0});
+                    else g2.push_back({sd, -1.0});
                 }
 
                 LinExpr3D gam, omg;
@@ -3744,6 +5075,83 @@ bool solve_harmonic_balance_3d(
                     }
                 }
             }
+            if (any_v21_active) {
+                /* Pass-2 corner edge rotation copy matching compute_edge_kinematics_cpu so
+                 * rigid-body rotation and pure film tilt are exact on free-cube corners! */
+                for (size_t ei = 0; ei < ne; ++ei) {
+                    const auto &e = ws.edges[fam][ei];
+                    if (e.kind == kEdgeCornerBothFree && e.opp_edge_idx >= 0) {
+                        edge_omega[fam][ei] = edge_omega[fam][static_cast<size_t>(e.opp_edge_idx)];
+                    }
+                }
+            }
+        }
+
+        /* Track B2 (v2.2): Schoenberg linear-slip interface K_lab + i*omega*D_lab assembly */
+        if (has_schoenberg) {
+            for (size_t sp = 0; sp < ws.v22.split_faces.size(); ++sp) {
+                const auto &sf = ws.v22.split_faces[sp];
+                const auto &iface = ws.v22.interfaces[sf.iface_idx];
+                const int d_m = face_dof(sf.axis, static_cast<int32_t>(sf.face_idx));
+                const int d_p = n_q + n_u_base + static_cast<int>(sp);
+                LinExpr3D wn_expr;
+                wn_expr.push_back({d_p, +1.0});
+                if (d_m >= 0) wn_expr.push_back({d_m, -1.0});
+                if (sf.k_nn != 0.0) add_bilinear_L(sf.area * sf.k_nn, wn_expr, wn_expr);
+                if (include_mech_damp && sf.d_nn > 0.0) add_bilinear_B1(sf.area * sf.d_nn, wn_expr, wn_expr);
+
+                const bool has_offdiag_d = (iface.d_lab[0][1] != 0.0) || (iface.d_lab[0][2] != 0.0) || (iface.d_lab[1][2] != 0.0);
+                const bool any_offdiag = iface.has_offdiag_k || (include_mech_damp && has_offdiag_d);
+                if (any_offdiag) {
+                    LinExpr3D wt_expr[2];
+                    for (int slot = 0; slot < 2; ++slot) {
+                        const int cnt = sf.tan_slip_counts[slot];
+                        if (cnt <= 0) continue;
+                        const double inv_cnt = 1.0 / static_cast<double>(cnt);
+                        for (int k = 0; k < cnt; ++k) {
+                            const uint32_t se_idx = sf.tan_slip_edges[slot][k];
+                            const int d_se = n_q + n_u + n_g_base + static_cast<int>(se_idx);
+                            wt_expr[slot].push_back({d_se, inv_cnt * ws.v22.slip_edges[se_idx].h_axis});
+                        }
+                    }
+                    for (int slot = 0; slot < 2; ++slot) {
+                        if (wt_expr[slot].empty()) continue;
+                        const double k_nt = iface.k_lab[sf.axis][sf.tan_axes[slot]];
+                        if (k_nt != 0.0) {
+                            add_bilinear_L(sf.area * k_nt, wn_expr, wt_expr[slot]);
+                            add_bilinear_L(sf.area * k_nt, wt_expr[slot], wn_expr);
+                        }
+                        if (include_mech_damp) {
+                            const double d_nt = iface.d_lab[sf.axis][sf.tan_axes[slot]];
+                            if (d_nt != 0.0) {
+                                add_bilinear_B1(sf.area * d_nt, wn_expr, wt_expr[slot]);
+                                add_bilinear_B1(sf.area * d_nt, wt_expr[slot], wn_expr);
+                            }
+                        }
+                    }
+                    if (!wt_expr[0].empty() && !wt_expr[1].empty()) {
+                        const double k_12 = iface.k_lab[sf.tan_axes[0]][sf.tan_axes[1]];
+                        if (k_12 != 0.0) {
+                            add_bilinear_L(sf.area * k_12, wt_expr[0], wt_expr[1]);
+                            add_bilinear_L(sf.area * k_12, wt_expr[1], wt_expr[0]);
+                        }
+                        if (include_mech_damp) {
+                            const double d_12 = iface.d_lab[sf.tan_axes[0]][sf.tan_axes[1]];
+                            if (d_12 != 0.0) {
+                                add_bilinear_B1(sf.area * d_12, wt_expr[0], wt_expr[1]);
+                                add_bilinear_B1(sf.area * d_12, wt_expr[1], wt_expr[0]);
+                            }
+                        }
+                    }
+                }
+            }
+            for (size_t se_idx = 0; se_idx < ws.v22.slip_edges.size(); ++se_idx) {
+                const auto &se = ws.v22.slip_edges[se_idx];
+                const int d_se = n_q + n_u + n_g_base + static_cast<int>(se_idx);
+                const LinExpr3D w_expr = {{d_se, se.h_axis}};
+                if (se.k_slip != 0.0) add_bilinear_L(se.area_e * se.k_slip, w_expr, w_expr);
+                if (include_mech_damp && se.d_slip > 0.0) add_bilinear_B1(se.area_e * se.d_slip, w_expr, w_expr);
+            }
         }
 
         /* Harmonic acoustic drives (meta.kind == 2 -> CompiledAcousticDrive::Harmonic) */
@@ -3751,7 +5159,12 @@ bool solve_harmonic_balance_3d(
             if (fe.drive_idx >= ws.drives.meta.size()) continue;
             if (ws.drives.meta[fe.drive_idx].kind != 2u) continue;
             const int d = face_dof(fe.axis, static_cast<int32_t>(fe.face_idx));
-            if (d >= 0) {
+            if (has_schoenberg && ws.v22.face_to_split[fe.axis][fe.face_idx] != UINT32_MAX) {
+                const int dp = split_face_plus_dof(fe.axis, static_cast<int32_t>(fe.face_idx));
+                const Complex half_f(0.5 * fe.re_force_n, 0.5 * fe.im_force_n);
+                if (d >= 0) f_si[static_cast<size_t>(d)] += half_f;
+                if (dp >= 0) f_si[static_cast<size_t>(dp)] += half_f;
+            } else if (d >= 0) {
                 f_si[static_cast<size_t>(d)] += Complex(fe.re_force_n, fe.im_force_n);
             }
         }
@@ -3811,11 +5224,11 @@ bool solve_harmonic_balance_3d(
                 if (include_mech && mid > 0u) {
                     const auto &mat = ws.materials[mid];
                     auto push = [](LinExpr3D &v, int d, double w) { if (d >= 0 && w != 0.0) v.push_back({d, w}); };
-                    push(cell_eps[0], fx_dof(ix, iy, iz), -ws.inv_dx);
+                    push(cell_eps[0], split_face_plus_dof(0u, fx_idx_of(ix, iy, iz)), -ws.inv_dx);
                     push(cell_eps[0], fx_dof(ixp, iy, iz), +ws.inv_dx);
-                    push(cell_eps[1], fy_dof(ix, iy, iz), -ws.inv_dy);
+                    push(cell_eps[1], split_face_plus_dof(1u, fy_idx_of(ix, iy, iz)), -ws.inv_dy);
                     push(cell_eps[1], fy_dof(ix, iyp, iz), +ws.inv_dy);
-                    push(cell_eps[2], fz_dof(ix, iy, iz), -ws.inv_dz);
+                    push(cell_eps[2], split_face_plus_dof(2u, fz_idx_of(ix, iy, iz)), -ws.inv_dz);
                     push(cell_eps[2], fz_dof(ix, iy, izp), +ws.inv_dz);
 
                     auto e_yz = [&](uint32_t y_, uint32_t z_) -> size_t { return static_cast<size_t>((static_cast<uint64_t>(z_) * ey_yz + y_) * nx + ix); };
@@ -3864,6 +5277,69 @@ bool solve_harmonic_balance_3d(
                                 if (eij != 0.0) {
                                     add_bilinear_B1(vc * eij, cell_eps[static_cast<size_t>(I)], cell_eps[static_cast<size_t>(J)]);
                                 }
+                            }
+                        }
+                    }
+
+                    /* Track B1: Cell-level piezoelectric K_oc, K_{ug,phi}, K_{phi,ug}, and complex voltage RHS */
+                    if (n_phi > 0 && ws.piezo.cell_to_phi_dof[c] >= 0) {
+                        const auto &cd = ws.piezo.cells[static_cast<size_t>(ws.piezo.cell_to_phi_dof[c])];
+                        const int phi_off = n_q + n_u + n_g;
+                        for (int I = 0; I < 6; ++I) {
+                            for (int J = 0; J < 6; ++J) {
+                                if (cd.c_oc[I][J] != 0.0) {
+                                    add_bilinear_L(vc * cd.c_oc[I][J],
+                                                   cell_eps[static_cast<size_t>(I)],
+                                                   cell_eps[static_cast<size_t>(J)]);
+                                }
+                            }
+                        }
+                        Complex g_dir[6]{};
+                        for (uint8_t a = 0; a < cd.k_count; ++a) {
+                            const uint8_t sa = cd.k_slots[a];
+                            const int32_t pdofs[2] = {cd.slot_d0[sa], cd.slot_d1[sa]};
+                            const double pw[2] = {cd.slot_w0[sa], cd.slot_w1[sa]};
+                            if (cd.slot_kind[sa] == piezo_common::kSlotDirichlet && cd.slot_bc_idx[sa] >= 0) {
+                                const double out_s = ((sa & 1u) == 1u) ? 1.0 : -1.0;
+                                const double inv_ha = (sa / 2u == 0u) ? ws.inv_dx : ((sa / 2u == 1u) ? ws.inv_dy : ws.inv_dz);
+                                g_dir[sa] = (2.0 * out_s * inv_ha * cd.slot_bc_weight[sa]) *
+                                            piezo_bc_phasors[static_cast<size_t>(cd.slot_bc_idx[sa])];
+                            }
+                            for (int I = 0; I < 6; ++I) {
+                                const double pt = cd.p_tilde[sa][I];
+                                if (pt == 0.0) continue;
+                                const double coeff = vc * pt;
+                                for (const auto &tu : cell_eps[static_cast<size_t>(I)]) {
+                                    for (int kp = 0; kp < 2; ++kp) {
+                                        const int32_t dp = pdofs[kp];
+                                        if (dp < 0 || ws.piezo.is_gauge_pinned[static_cast<size_t>(dp)] != 0u) continue;
+                                        const double val = coeff * tu.w * pw[kp];
+                                        add_L_both(tu.dof, phi_off + dp, Complex(val, 0.0));
+                                        add_L_both(phi_off + dp, tu.dof, Complex(val, 0.0));
+                                    }
+                                    if (g_dir[sa] != Complex(0.0, 0.0)) {
+                                        f_si[static_cast<size_t>(tu.dof)] -= (coeff * tu.w) * g_dir[sa];
+                                    }
+                                }
+                            }
+                        }
+                        for (uint8_t b = 0; b < cd.k_count; ++b) {
+                            const uint8_t sb = cd.k_slots[b];
+                            Complex sum_gd(0.0, 0.0);
+                            for (uint8_t a = 0; a < cd.k_count; ++a) {
+                                const uint8_t sa = cd.k_slots[a];
+                                if (g_dir[sa] != Complex(0.0, 0.0) && cd.e_tilde[sb][sa] != 0.0) {
+                                    sum_gd += cd.e_tilde[sb][sa] * g_dir[sa];
+                                }
+                            }
+                            if (sum_gd == Complex(0.0, 0.0)) continue;
+                            const Complex flux_b = vc * sum_gd;
+                            const int32_t pdofs[2] = {cd.slot_d0[sb], cd.slot_d1[sb]};
+                            const double pw[2] = {cd.slot_w0[sb], cd.slot_w1[sb]};
+                            for (int kp = 0; kp < 2; ++kp) {
+                                const int32_t dp = pdofs[kp];
+                                if (dp < 0 || ws.piezo.is_gauge_pinned[static_cast<size_t>(dp)] != 0u) continue;
+                                f_si[static_cast<size_t>(phi_off + dp)] += pw[kp] * flux_b;
                             }
                         }
                     }
@@ -3959,6 +5435,171 @@ bool solve_harmonic_balance_3d(
                         }
                     }
                 }
+
+                /* PR 2 (v2.1) Pillar 2: Nanson surface-tilt shape-anisotropy coupling in 3D HB */
+                if (has_mat && any_shape_v21 &&
+                    static_cast<size_t>(mid - 1u) < v21_mats.size() &&
+                    v21_mats[static_cast<size_t>(mid - 1u)].shape) {
+                    const double *n0 = v21_mats[static_cast<size_t>(mid - 1u)].n0;
+                    const double ms_c = desc.ms_cell[c];
+                    double kqq_sh[2][2]{}, gqs_sh[2][3]{}, kss_sh[3][3]{};
+                    eval_shape_rotation_spectral_tensors(
+                        ms_c, n0,
+                        m0_cell[c].data(), e1_cell[c].data(), e2_cell[c].data(),
+                        eps0_cell[static_cast<size_t>(c)].data(),
+                        rot0_cell[static_cast<size_t>(c)].data(),
+                        kqq_sh, gqs_sh, kss_sh);
+                    for (int a = 0; a < 2; ++a)
+                        for (int b = 0; b < 2; ++b)
+                            add_L_both(r0 + a, r0 + b, Complex(vc * kqq_sh[a][b], 0.0));
+
+                    if (out_stress) {
+                        /* Add linearized shape symmetric stress d(sigma_shape_sym_I)/dq_a to tensor_cells */
+                        double P_perp[3][3]{};
+                        for (int i = 0; i < 3; ++i)
+                            for (int j = 0; j < 3; ++j)
+                                P_perp[i][j] = ((i == j) ? 1.0 : 0.0) - n0[i] * n0[j];
+                        for (int a = 0; a < 2; ++a) {
+                            double p_a[3]{};
+                            for (int j = 0; j < 3; ++j)
+                                for (int k = 0; k < 3; ++k)
+                                    p_a[j] += P_perp[j][k] * gqs_sh[a][k];
+                            tensor_cells[c].magnetic_stress[a][0] += -n0[0] * p_a[0];
+                            tensor_cells[c].magnetic_stress[a][1] += -n0[1] * p_a[1];
+                            tensor_cells[c].magnetic_stress[a][2] += -n0[2] * p_a[2];
+                            tensor_cells[c].magnetic_stress[a][3] += -0.5 * (n0[1] * p_a[2] + n0[2] * p_a[1]);
+                            tensor_cells[c].magnetic_stress[a][4] += -0.5 * (n0[0] * p_a[2] + n0[2] * p_a[0]);
+                            tensor_cells[c].magnetic_stress[a][5] += -0.5 * (n0[0] * p_a[1] + n0[1] * p_a[0]);
+                        }
+                    }
+
+                    if (include_mech) {
+                        auto accum_s = [](LinExpr3D &dst, const LinExpr3D &src, double sc) {
+                            if (sc == 0.0) return;
+                            for (const auto &t : src) dst.push_back({t.dof, t.w * sc});
+                        };
+                        std::array<LinExpr3D, 3> gtn;
+                        accum_s(gtn[0], cell_eps[0], n0[0]);
+                        accum_s(gtn[0], cell_eps[5], 0.5 * n0[1]);
+                        accum_s(gtn[0], cell_rot[2], -n0[1]);
+                        accum_s(gtn[0], cell_eps[4], 0.5 * n0[2]);
+                        accum_s(gtn[0], cell_rot[1], -n0[2]);
+
+                        accum_s(gtn[1], cell_eps[5], 0.5 * n0[0]);
+                        accum_s(gtn[1], cell_rot[2], +n0[0]);
+                        accum_s(gtn[1], cell_eps[1], n0[1]);
+                        accum_s(gtn[1], cell_eps[3], 0.5 * n0[2]);
+                        accum_s(gtn[1], cell_rot[0], -n0[2]);
+
+                        accum_s(gtn[2], cell_eps[4], 0.5 * n0[0]);
+                        accum_s(gtn[2], cell_rot[1], +n0[0]);
+                        accum_s(gtn[2], cell_eps[3], 0.5 * n0[1]);
+                        accum_s(gtn[2], cell_rot[0], +n0[1]);
+                        accum_s(gtn[2], cell_eps[2], n0[2]);
+
+                        LinExpr3D gtn_dot_n0;
+                        for (int j = 0; j < 3; ++j) accum_s(gtn_dot_n0, gtn[static_cast<size_t>(j)], n0[j]);
+                        std::array<LinExpr3D, 3> B_s;
+                        for (int j = 0; j < 3; ++j) {
+                            accum_s(B_s[static_cast<size_t>(j)], gtn[static_cast<size_t>(j)], -1.0);
+                            accum_s(B_s[static_cast<size_t>(j)], gtn_dot_n0, +n0[j]);
+                        }
+
+                        for (int a = 0; a < 2; ++a) {
+                            for (int j = 0; j < 3; ++j) {
+                                const double gv = vc * gqs_sh[a][j];
+                                if (gv == 0.0) continue;
+                                for (const auto &t : B_s[static_cast<size_t>(j)]) {
+                                    add_L_both(r0 + a, t.dof, Complex(gv * t.w, 0.0));
+                                    add_L_both(t.dof, r0 + a, Complex(gv * t.w, 0.0));
+                                }
+                            }
+                        }
+                        for (int i = 0; i < 3; ++i) {
+                            for (int j = 0; j < 3; ++j) {
+                                const double kv = vc * kss_sh[i][j];
+                                if (kv != 0.0) {
+                                    add_bilinear_L(kv, B_s[static_cast<size_t>(i)], B_s[static_cast<size_t>(j)]);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                /* PR 2 (v2.1) Pillar 1: Barnett gyromagnetic / EdH Rayleigh block in 3D HB (B1) */
+                if (include_mech && has_mat && any_barnett_v21 &&
+                    static_cast<size_t>(mid - 1u) < v21_mats.size() &&
+                    v21_mats[static_cast<size_t>(mid - 1u)].barnett) {
+                    const double ms_c = desc.ms_cell[c];
+                    const double al_c = include_mag_damp ? desc.alpha_cell[c] : 0.0;
+                    if (ms_c > 0.0 && al_c > 0.0) {
+                        const double w_bar = ((mu0_eff * ms_c * vc) / gamma0) * al_c;
+                        const double v_bar[2][3] = {
+                            {-e2_cell[c][0], -e2_cell[c][1], -e2_cell[c][2]},
+                            {+e1_cell[c][0], +e1_cell[c][1], +e1_cell[c][2]},
+                        };
+                        for (int a = 0; a < 2; ++a) {
+                            LinExpr3D L_bar;
+                            const double s0 = -v_bar[a][0];
+                            const double s1 = +v_bar[a][1];
+                            const double s2 = -v_bar[a][2];
+                            if (s0 != 0.0) for (const auto &t : cell_rot[0]) L_bar.push_back({t.dof, t.w * s0});
+                            if (s1 != 0.0) for (const auto &t : cell_rot[1]) L_bar.push_back({t.dof, t.w * s1});
+                            if (s2 != 0.0) for (const auto &t : cell_rot[2]) L_bar.push_back({t.dof, t.w * s2});
+                            for (const auto &t : L_bar) {
+                                add_B1_both(r0 + a, t.dof, Complex(w_bar * t.w, 0.0));
+                                add_B1_both(t.dof, r0 + a, Complex(w_bar * t.w, 0.0));
+                            }
+                            add_bilinear_B1(w_bar, L_bar, L_bar);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* 5D. Lower-right electrostatic block -K_{phi,phi} (and pure-electrostatic voltage lifting when !include_mech) */
+    if (n_phi > 0) {
+        const int phi_off = n_q + n_u + n_g;
+        for (int r = 0; r < n_phi; ++r) {
+            const int64_t beg = ws.piezo.full_ia[static_cast<size_t>(r)];
+            const int64_t end = ws.piezo.full_ia[static_cast<size_t>(r + 1)];
+            for (int64_t p = beg; p < end; ++p) {
+                const int col = static_cast<int>(ws.piezo.full_ja[static_cast<size_t>(p)]);
+                add_L_both(phi_off + r, phi_off + col, Complex(-ws.piezo.full_vals[static_cast<size_t>(p)], 0.0));
+            }
+        }
+        if (!include_mech) {
+            for (const auto &cd : ws.piezo.cells) {
+                Complex g_dir[6]{};
+                for (uint8_t a = 0; a < cd.k_count; ++a) {
+                    const uint8_t sa = cd.k_slots[a];
+                    if (cd.slot_kind[sa] == piezo_common::kSlotDirichlet && cd.slot_bc_idx[sa] >= 0) {
+                        const double out_s = ((sa & 1u) == 1u) ? 1.0 : -1.0;
+                        const double inv_ha = (sa / 2u == 0u) ? ws.inv_dx : ((sa / 2u == 1u) ? ws.inv_dy : ws.inv_dz);
+                        g_dir[sa] = (2.0 * out_s * inv_ha * cd.slot_bc_weight[sa]) *
+                                    piezo_bc_phasors[static_cast<size_t>(cd.slot_bc_idx[sa])];
+                    }
+                }
+                for (uint8_t b = 0; b < cd.k_count; ++b) {
+                    const uint8_t sb = cd.k_slots[b];
+                    Complex sum_gd(0.0, 0.0);
+                    for (uint8_t a = 0; a < cd.k_count; ++a) {
+                        const uint8_t sa = cd.k_slots[a];
+                        if (g_dir[sa] != Complex(0.0, 0.0) && cd.e_tilde[sb][sa] != 0.0) {
+                            sum_gd += cd.e_tilde[sb][sa] * g_dir[sa];
+                        }
+                    }
+                    if (sum_gd == Complex(0.0, 0.0)) continue;
+                    const Complex flux_b = vc * sum_gd;
+                    const int32_t pdofs[2] = {cd.slot_d0[sb], cd.slot_d1[sb]};
+                    const double pw[2] = {cd.slot_w0[sb], cd.slot_w1[sb]};
+                    for (int kp = 0; kp < 2; ++kp) {
+                        const int32_t dp = pdofs[kp];
+                        if (dp < 0 || ws.piezo.is_gauge_pinned[static_cast<size_t>(dp)] != 0u) continue;
+                        f_si[static_cast<size_t>(phi_off + dp)] += pw[kp] * flux_b;
+                    }
+                }
             }
         }
     }
@@ -3979,19 +5620,21 @@ bool solve_harmonic_balance_3d(
     }
 
     /* 8. Unscale Solutions, Certify Exact 04 §3.4.5 Unscaled Per-Block Residuals (<= 1e-8), & Compute Observables */
+    constexpr int kNumBlocks = 4;
     auto dof_block = [&](int idx) -> int {
         if (idx < n_q) return 0;
         if (idx < n_q + n_u) return 1;
-        return 2;
+        if (idx < n_q + n_u + n_g) return 2;
+        return 3;
     };
     /* Precompute unscaled SI block Frobenius norms ||L_ab||_F, ||B1_ab||_F, ||M2_ab||_F and ||f_a||_2 */
-    double frob_L[3][3]{};
-    double frob_B1[3][3]{};
-    double frob_M2[3][3]{};
-    std::vector<std::array<double, 3>> load_norms(columns);
+    double frob_L[kNumBlocks][kNumBlocks]{};
+    double frob_B1[kNumBlocks][kNumBlocks]{};
+    double frob_M2[kNumBlocks][kNumBlocks]{};
+    std::vector<std::array<double, kNumBlocks>> load_norms(columns);
     for (size_t column = 0; column < columns; ++column) {
         const auto &rhs = physical_rhs(column);
-        for (size_t i = 0; i < rhs.size(); ++i) load_norms[column][dof_block(i)] += std::norm(rhs[i]);
+        for (size_t i = 0; i < rhs.size(); ++i) load_norms[column][dof_block(static_cast<int>(i))] += std::norm(rhs[i]);
         for (auto &value : load_norms[column]) value = std::sqrt(value);
     }
     for (int r = 0; r < n_tot; ++r) {
@@ -4004,14 +5647,14 @@ bool solve_harmonic_balance_3d(
             frob_M2[a][b] += std::norm(csr_si.M2_val[static_cast<size_t>(k)]);
         }
     }
-    for (int a = 0; a < 3; ++a) {
-        for (int b = 0; b < 3; ++b) {
+    for (int a = 0; a < kNumBlocks; ++a) {
+        for (int b = 0; b < kNumBlocks; ++b) {
             frob_L[a][b] = std::sqrt(frob_L[a][b]);
             frob_B1[a][b] = std::sqrt(frob_B1[a][b]);
             frob_M2[a][b] = std::sqrt(frob_M2[a][b]);
         }
     }
-    const int blk_size[3] = {n_q, n_u, n_g};
+    const int blk_size[kNumBlocks] = {n_q, n_u, n_g, n_phi};
     auto block_rel_hb = [](double res_n, double act_n, double coupled_scale) -> double {
         const double dec_thresh = 1.0e-12 * coupled_scale;
         if (coupled_scale > kEpsMinResidual && act_n <= dec_thresh && res_n <= dec_thresh) {
@@ -4028,7 +5671,7 @@ bool solve_harmonic_balance_3d(
         const double om2 = omega * omega;
 
         std::vector<Complex> x_si(static_cast<size_t>(n_tot));
-        double x_blk_norm[3]{};
+        double x_blk_norm[kNumBlocks]{};
         for (int i = 0; i < n_tot; ++i) {
             const Complex xi = solution[i] * dof_scale[static_cast<size_t>(i)];
             if (!std::isfinite(xi.real()) || !std::isfinite(xi.imag())) {
@@ -4038,20 +5681,18 @@ bool solve_harmonic_balance_3d(
             x_si[static_cast<size_t>(i)] = xi;
             x_blk_norm[dof_block(i)] += std::norm(xi);
         }
-        for (int b = 0; b < 3; ++b) x_blk_norm[b] = std::sqrt(x_blk_norm[b]);
+        for (int b = 0; b < kNumBlocks; ++b) x_blk_norm[b] = std::sqrt(x_blk_norm[b]);
 
-        /* Exact 04 §3.4.5 unscaled per-block operator-norm residual:
-         *   eps_a = ||(L x + i*w*B1 x - w^2*M2 x - f)_a||_2 /
-         *           (sum_b (||L_ab x_b||_2 + w ||B1_ab x_b||_2 + w^2 ||M2_ab x_b||_2) + ||f_a||_2 + eps_min) */
-        double res2[3]{};
-        double norm2_L[3][3]{};
-        double norm2_B1[3][3]{};
-        double norm2_M2[3][3]{};
+        /* Exact 04 §3.4.5 unscaled per-block operator-norm residual (4 blocks: q, u, g, phi) */
+        double res2[kNumBlocks]{};
+        double norm2_L[kNumBlocks][kNumBlocks]{};
+        double norm2_B1[kNumBlocks][kNumBlocks]{};
+        double norm2_M2[kNumBlocks][kNumBlocks]{};
         for (int r = 0; r < n_tot; ++r) {
             const int a = dof_block(r);
-            Complex row_L[3]{};
-            Complex row_B1[3]{};
-            Complex row_M2[3]{};
+            Complex row_L[kNumBlocks]{};
+            Complex row_B1[kNumBlocks]{};
+            Complex row_M2[kNumBlocks]{};
             for (int k = csr_si.row_offsets[static_cast<size_t>(r)];
                  k < csr_si.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
                 const int c = csr_si.col_indices[static_cast<size_t>(k)];
@@ -4062,7 +5703,7 @@ bool solve_harmonic_balance_3d(
                 row_M2[b] += csr_si.M2_val[static_cast<size_t>(k)] * xc;
             }
             Complex zx(0.0, 0.0);
-            for (int b = 0; b < 3; ++b) {
+            for (int b = 0; b < kNumBlocks; ++b) {
                 zx += row_L[b] + Complex(0.0, omega) * row_B1[b] - om2 * row_M2[b];
                 norm2_L[a][b] += std::norm(row_L[b]);
                 norm2_B1[a][b] += std::norm(row_B1[b]);
@@ -4071,12 +5712,12 @@ bool solve_harmonic_balance_3d(
             res2[a] += std::norm(zx - (static_cast<size_t>(r) < rhs.size() ? rhs[r] : Complex{}));
         }
 
-        double eps_blk[3]{};
-        for (int a = 0; a < 3; ++a) {
+        double eps_blk[kNumBlocks]{};
+        for (int a = 0; a < kNumBlocks; ++a) {
             if (blk_size[a] <= 0) continue;
             double act_a = f_blk_norm[a];
             double csc_a = f_blk_norm[a];
-            for (int b = 0; b < 3; ++b) {
+            for (int b = 0; b < kNumBlocks; ++b) {
                 act_a += std::sqrt(norm2_L[a][b]) + omega * std::sqrt(norm2_B1[a][b]) + om2 * std::sqrt(norm2_M2[a][b]);
                 csc_a += (frob_L[a][b] + omega * frob_B1[a][b] + om2 * frob_M2[a][b]) * x_blk_norm[b];
             }
@@ -4085,12 +5726,14 @@ bool solve_harmonic_balance_3d(
         const double eps_q = eps_blk[0];
         const double eps_u = eps_blk[1];
         const double eps_g = eps_blk[2];
-        const double max_res = std::max({eps_q, eps_u, eps_g});
+        const double eps_phi = eps_blk[3];
+        const double max_res = std::max({eps_q, eps_u, eps_g, eps_phi});
         if (!std::isfinite(max_res) || max_res > kHbResidualTol) {
             std::ostringstream ess;
             ess << std::scientific << std::setprecision(3)
                 << "solve_harmonic_balance_3d: unscaled per-block residual " << max_res
                 << " (eps_q=" << eps_q << ", eps_u=" << eps_u << ", eps_g=" << eps_g
+                << ", eps_phi=" << eps_phi
                 << ") exceeded certification gate " << kHbResidualTol
                 << " for RHS " << column << " at freq_idx=" << fi << " (f=" << desc.frequencies_hz[fi] << " Hz)";
             err_out = ess.str();
@@ -4098,7 +5741,7 @@ bool solve_harmonic_balance_3d(
         }
 
         if (column != 0) {
-            if (!probes.record_column(column - 1, x_si.data(), max_res, kMu0, susceptibility + 22 * fi)) {
+            if (!probes.record_column(column - 1, x_si.data(), max_res, mu0_eff, susceptibility + 22 * fi)) {
                 err_out = "nonfinite magnetic moment or volume in coupled susceptibility";
                 return false;
             }
@@ -4112,6 +5755,19 @@ bool solve_harmonic_balance_3d(
         }
         const double p_abs = 0.5 * omega * xhf.imag();
 
+        if (out_phi_e_re_im != nullptr) {
+            double *phi_dst = out_phi_e_re_im + 2u * static_cast<size_t>(n_cells) * fi;
+            std::fill_n(phi_dst, 2u * static_cast<size_t>(n_cells), 0.0);
+            if (n_phi > 0) {
+                const int phi_off = n_q + n_u + n_g;
+                for (const auto &cd : ws.piezo.cells) {
+                    const Complex pv = x_si[static_cast<size_t>(phi_off + cd.phi_dof)];
+                    phi_dst[2u * static_cast<size_t>(cd.cell_idx) + 0u] = pv.real();
+                    phi_dst[2u * static_cast<size_t>(cd.cell_idx) + 1u] = pv.imag();
+                }
+            }
+        }
+
         if (output_tensors) {
             const size_t offset = 12 * static_cast<size_t>(n_cells) * fi;
             if (!write_harmonic_cell_tensors(ws, tensor_cells, edge_gamma, q_pair_of_cell, x_si,
@@ -4119,6 +5775,47 @@ bool solve_harmonic_balance_3d(
                     out_stress ? out_stress + offset : nullptr)) {
                 err_out = "nonfinite harmonic strain/stress from assembled Virieux and ghost stencils";
                 return false;
+            }
+            if (out_stress != nullptr && n_phi > 0) {
+                double *st_dst = out_stress + offset;
+                const int phi_off = n_q + n_u + n_g;
+                for (const auto &cd : ws.piezo.cells) {
+                    const size_t cc = static_cast<size_t>(cd.cell_idx);
+                    std::array<Complex, 6> eps_c{};
+                    for (int I = 0; I < 6; ++I) {
+                        Complex s(0.0, 0.0);
+                        for (const auto &t : tensor_cells[cc].engineering_strain[static_cast<size_t>(I)]) {
+                            s += t.w * x_si[static_cast<size_t>(t.dof)];
+                        }
+                        eps_c[static_cast<size_t>(I)] = s;
+                    }
+                    Complex g_k[6]{};
+                    for (uint8_t a = 0; a < cd.k_count; ++a) {
+                        const uint8_t sa = cd.k_slots[a];
+                        Complex gv(0.0, 0.0);
+                        if (cd.slot_d0[sa] >= 0) gv += cd.slot_w0[sa] * x_si[static_cast<size_t>(phi_off + cd.slot_d0[sa])];
+                        if (cd.slot_d1[sa] >= 0) gv += cd.slot_w1[sa] * x_si[static_cast<size_t>(phi_off + cd.slot_d1[sa])];
+                        if (cd.slot_kind[sa] == piezo_common::kSlotDirichlet && cd.slot_bc_idx[sa] >= 0) {
+                            const double out_s = ((sa & 1u) == 1u) ? 1.0 : -1.0;
+                            const double inv_ha = (sa / 2u == 0u) ? ws.inv_dx : ((sa / 2u == 1u) ? ws.inv_dy : ws.inv_dz);
+                            gv += (2.0 * out_s * inv_ha * cd.slot_bc_weight[sa]) *
+                                  piezo_bc_phasors[static_cast<size_t>(cd.slot_bc_idx[sa])];
+                        }
+                        g_k[sa] = gv;
+                    }
+                    for (int I = 0; I < 6; ++I) {
+                        Complex sp(0.0, 0.0);
+                        for (uint8_t a = 0; a < cd.k_count; ++a) {
+                            const uint8_t sa = cd.k_slots[a];
+                            sp += cd.p_tilde[sa][I] * g_k[sa];
+                        }
+                        for (int J = 0; J < 6; ++J) {
+                            sp += cd.c_oc[I][J] * eps_c[static_cast<size_t>(J)];
+                        }
+                        st_dst[12u * cc + 2u * static_cast<size_t>(I) + 0u] += sp.real();
+                        st_dst[12u * cc + 2u * static_cast<size_t>(I) + 1u] += sp.imag();
+                    }
+                }
             }
         }
         /* Pack full 3D magnetization phasor delta_m = q1*e1 + q2*e2 and q1, q2 */
@@ -4162,9 +5859,9 @@ bool solve_harmonic_balance_3d(
                         const uint64_t c = cell_idx(ix, iy, iz);
                         if (ws.material_id_mask[c] == 0u) continue;
                         auto rd = [&](int d) -> Complex { return (d >= 0) ? x_si[static_cast<size_t>(d)] : Complex(0.0, 0.0); };
-                        const Complex ux = 0.5 * (rd(fx_dof(ix, iy, iz)) + rd(fx_dof(ixp, iy, iz)));
-                        const Complex uy = 0.5 * (rd(fy_dof(ix, iy, iz)) + rd(fy_dof(ix, iyp, iz)));
-                        const Complex uz = 0.5 * (rd(fz_dof(ix, iy, iz)) + rd(fz_dof(ix, iy, izp)));
+                        const Complex ux = 0.5 * (rd(split_face_plus_dof(0u, fx_idx_of(ix, iy, iz))) + rd(fx_dof(ixp, iy, iz)));
+                        const Complex uy = 0.5 * (rd(split_face_plus_dof(1u, fy_idx_of(ix, iy, iz))) + rd(fy_dof(ix, iyp, iz)));
+                        const Complex uz = 0.5 * (rd(split_face_plus_dof(2u, fz_idx_of(ix, iy, iz))) + rd(fz_dof(ix, iy, izp)));
                         const Complex displacement[3] = {ux, uy, uz};
                         for (int component = 0; component < 3; ++component) {
                             mean_u[component] += displacement[component];
@@ -4259,6 +5956,62 @@ bool solve_harmonic_balance_3d(
     out.out_n_u_dof = static_cast<uint32_t>(n_u);
     out.out_n_ghost_dof = static_cast<uint32_t>(n_g);
     return true;
+}
+
+} // namespace
+
+bool solve_harmonic_balance_3d_v22(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    const fullmag_fdm_spectral_v22_interfaces_desc_v1 *v22,
+    fullmag_fdm_harmonic_balance_3d_result_v1 &out,
+    std::string &err_out, double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count)
+{
+    return solve_harmonic_balance_3d_impl(
+        desc, v21, v22, nullptr, out, err_out,
+        out_u_cell_re_im, u_double_count, nullptr, 0u,
+        out_strain, out_stress, tensor_double_count);
+}
+
+bool solve_harmonic_balance_3d_v21(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    fullmag_fdm_harmonic_balance_3d_result_v1 &out,
+    std::string &err_out, double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count)
+{
+    return solve_harmonic_balance_3d_impl(
+        desc, v21, nullptr, nullptr, out, err_out,
+        out_u_cell_re_im, u_double_count, nullptr, 0u,
+        out_strain, out_stress, tensor_double_count);
+}
+
+bool solve_harmonic_balance_3d_piezo(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
+    const fullmag_fdm_piezo_desc_v1 &piezo,
+    fullmag_fdm_harmonic_balance_3d_result_v1 &out,
+    std::string &err_out,
+    double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_phi_e_re_im, uint64_t phi_e_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count)
+{
+    return solve_harmonic_balance_3d_impl(
+        desc, nullptr, nullptr, &piezo, out, err_out,
+        out_u_cell_re_im, u_double_count, out_phi_e_re_im, phi_e_double_count,
+        out_strain, out_stress, tensor_double_count);
+}
+
+bool solve_harmonic_balance_3d(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 &out,
+    std::string &err_out, double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count)
+{
+    return solve_harmonic_balance_3d_impl(
+        desc, nullptr, nullptr, nullptr, out, err_out,
+        out_u_cell_re_im, u_double_count, nullptr, 0u,
+        out_strain, out_stress, tensor_double_count);
 }
 
 /* ============================================================================
@@ -4515,6 +6268,251 @@ bool run_probe_kv_free_surface_ghost_damping(bool use_gpu, std::string &out_json
     return true;
 }
 
+bool run_probe_piezo_saw_vacuum(bool use_gpu, std::string &out_json, std::string &err_out) {
+    err_out.clear();
+    struct PiezoSawPreset {
+        const char *name;
+        double rho;
+        double c_cryst[6][6];
+        double e_cryst[3][6];
+        double eps_r_11;
+        double eps_r_33;
+        double rot[9]; /* lab = R * cryst */
+    };
+
+    auto make_trigonal_c = [](double c11, double c12, double c13, double c14, double c33, double c44, double out_c[6][6]) {
+        for (int i = 0; i < 6; ++i)
+            for (int j = 0; j < 6; ++j) out_c[i][j] = 0.0;
+        const double c66 = 0.5 * (c11 - c12);
+        out_c[0][0] = c11; out_c[1][1] = c11; out_c[2][2] = c33;
+        out_c[0][1] = out_c[1][0] = c12;
+        out_c[0][2] = out_c[2][0] = c13;
+        out_c[1][2] = out_c[2][1] = c13;
+        out_c[0][3] = out_c[3][0] = +c14;
+        out_c[1][3] = out_c[3][1] = -c14;
+        out_c[3][3] = c44;
+        out_c[4][4] = c44;
+        out_c[5][5] = c66;
+        out_c[4][5] = out_c[5][4] = +c14;
+    };
+    auto make_hex_c = [](double c11, double c12, double c13, double c33, double c44, double out_c[6][6]) {
+        for (int i = 0; i < 6; ++i)
+            for (int j = 0; j < 6; ++j) out_c[i][j] = 0.0;
+        out_c[0][0] = c11; out_c[1][1] = c11; out_c[2][2] = c33;
+        out_c[0][1] = out_c[1][0] = c12;
+        out_c[0][2] = out_c[2][0] = c13;
+        out_c[1][2] = out_c[2][1] = c13;
+        out_c[3][3] = c44;
+        out_c[4][4] = c44;
+        out_c[5][5] = 0.5 * (c11 - c12);
+    };
+    auto make_trigonal_e = [](double e15, double e22, double e31, double e33, double out_e[3][6]) {
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 6; ++j) out_e[i][j] = 0.0;
+        out_e[0][4] = e15; out_e[0][5] = -e22;
+        out_e[1][0] = -e22; out_e[1][1] = e22; out_e[1][3] = e15;
+        out_e[2][0] = e31; out_e[2][1] = e31; out_e[2][2] = e33;
+    };
+    auto make_hex_e = [](double e15, double e31, double e33, double out_e[3][6]) {
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 6; ++j) out_e[i][j] = 0.0;
+        out_e[0][4] = e15;
+        out_e[1][3] = e15;
+        out_e[2][0] = e31; out_e[2][1] = e31; out_e[2][2] = e33;
+    };
+
+    const double th128 = 128.0 * kPi / 180.0;
+    const double c128 = std::cos(th128), s128 = std::sin(th128);
+    PiezoSawPreset presets[5]{};
+
+    presets[0].name = "YZ-LiNbO3";
+    presets[0].rho = 4647.0;
+    make_trigonal_c(203.0e9, 53.0e9, 75.0e9, 9.0e9, 245.0e9, 60.0e9, presets[0].c_cryst);
+    make_trigonal_e(3.70, 2.50, 0.20, 1.30, presets[0].e_cryst);
+    presets[0].eps_r_11 = 44.0; presets[0].eps_r_33 = 29.0;
+    { const double r[9] = {0.0, 0.0, 1.0,  1.0, 0.0, 0.0,  0.0, 1.0, 0.0}; std::memcpy(presets[0].rot, r, sizeof(r)); }
+
+    presets[1].name = "128YX-LiNbO3";
+    presets[1].rho = 4647.0;
+    make_trigonal_c(203.0e9, 53.0e9, 75.0e9, 9.0e9, 245.0e9, 60.0e9, presets[1].c_cryst);
+    make_trigonal_e(3.70, 2.50, 0.20, 1.30, presets[1].e_cryst);
+    presets[1].eps_r_11 = 44.0; presets[1].eps_r_33 = 29.0;
+    { const double r[9] = {1.0, 0.0, 0.0,  0.0, s128, -c128,  0.0, c128, s128}; std::memcpy(presets[1].rot, r, sizeof(r)); }
+
+    presets[2].name = "YX-LiTaO3";
+    presets[2].rho = 7454.0;
+    make_trigonal_c(233.0e9, 47.0e9, 80.0e9, -11.0e9, 275.0e9, 94.0e9, presets[2].c_cryst);
+    make_trigonal_e(2.60, 1.60, 0.0, 1.90, presets[2].e_cryst);
+    presets[2].eps_r_11 = 41.0; presets[2].eps_r_33 = 43.0;
+    { const double r[9] = {1.0, 0.0, 0.0,  0.0, 0.0, -1.0,  0.0, 1.0, 0.0}; std::memcpy(presets[2].rot, r, sizeof(r)); }
+
+    presets[3].name = "AlN";
+    presets[3].rho = 3260.0;
+    make_hex_c(345.0e9, 125.0e9, 120.0e9, 395.0e9, 118.0e9, presets[3].c_cryst);
+    make_hex_e(-0.48, -0.58, 1.55, presets[3].e_cryst);
+    presets[3].eps_r_11 = 8.0; presets[3].eps_r_33 = 9.5;
+    { const double r[9] = {1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 1.0}; std::memcpy(presets[3].rot, r, sizeof(r)); }
+
+    presets[4].name = "ZnO";
+    presets[4].rho = 5680.0;
+    make_hex_c(209.7e9, 121.1e9, 105.1e9, 210.9e9, 42.47e9, presets[4].c_cryst);
+    make_hex_e(-0.48, -0.573, 1.32, presets[4].e_cryst);
+    presets[4].eps_r_11 = 8.55; presets[4].eps_r_33 = 10.2;
+    { const double r[9] = {1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 1.0}; std::memcpy(presets[4].rot, r, sizeof(r)); }
+
+    const uint32_t nz = 96u;
+    const double h_sub = 1.8e-6;
+    const double dz = h_sub / static_cast<double>(nz);
+    const double k_saw = 1.0e7; /* k*H = 18 */
+    const double k_vec[3] = {k_saw, 0.0, 0.0};
+    bool used_gpu_any = false;
+
+    std::ostringstream oss;
+    oss << std::setprecision(16)
+        << "{\"case\":\"" << (use_gpu ? "piezo_saw_vacuum_gpu" : "piezo_saw_vacuum_cpu") << "\""
+        << ",\"used_gpu\":";
+
+    std::ostringstream mats_ss;
+    mats_ss << std::setprecision(16) << "{";
+
+    for (int pi = 0; pi < 5; ++pi) {
+        const auto &pr = presets[pi];
+        double bond[6][6]{};
+        build_bond_m_sigma(pr.rot, bond);
+
+        /* Rotate C_lab = M_sigma * C_cryst * M_sigma^T */
+        double c_lab[36]{};
+        for (int I = 0; I < 6; ++I) {
+            for (int J = 0; J < 6; ++J) {
+                double s = 0.0;
+                for (int a = 0; a < 6; ++a)
+                    for (int b = 0; b < 6; ++b)
+                        s += bond[I][a] * pr.c_cryst[a][b] * bond[J][b];
+                c_lab[I * 6 + J] = s;
+            }
+        }
+        /* Rotate e_lab = R * e_cryst * M_sigma^T */
+        double e_lab[18]{};
+        for (int i = 0; i < 3; ++i) {
+            for (int J = 0; J < 6; ++J) {
+                double s = 0.0;
+                for (int a = 0; a < 3; ++a)
+                    for (int b = 0; b < 6; ++b)
+                        s += pr.rot[3 * i + a] * pr.e_cryst[a][b] * bond[J][b];
+                e_lab[i * 6 + J] = s;
+            }
+        }
+        /* Rotate eps_lab = R * diag(eps_11, eps_11, eps_33) * R^T */
+        const double eps_diag[3] = {
+            pr.eps_r_11 * piezo_common::kEps0,
+            pr.eps_r_11 * piezo_common::kEps0,
+            pr.eps_r_33 * piezo_common::kEps0,
+        };
+        double eps_m[3][3]{};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                for (int a = 0; a < 3; ++a)
+                    eps_m[i][j] += pr.rot[3 * i + a] * eps_diag[a] * pr.rot[3 * j + a];
+        const double eps_upper[6] = {
+            eps_m[0][0], eps_m[0][1], eps_m[0][2],
+            eps_m[1][1], eps_m[1][2], eps_m[2][2],
+        };
+
+        std::vector<fullmag_fdm_floquet_1d_layer_v1> layers(nz);
+        std::vector<fullmag_fdm_floquet_1d_piezo_layer_v1> p_layers(nz);
+        for (uint32_t k = 0; k < nz; ++k) {
+            layers[k].rho_kg_m3 = pr.rho;
+            std::memcpy(layers[k].c_voigt_lab, c_lab, sizeof(c_lab));
+            std::memcpy(layers[k].crystal_rot_row_major, pr.rot, sizeof(pr.rot));
+            layers[k].is_ferromagnet = 0u;
+            p_layers[k].piezo_active = 1u;
+            std::memcpy(p_layers[k].e_voigt_lab_c_m2, e_lab, sizeof(e_lab));
+            std::memcpy(p_layers[k].epsilon_s_lab_upper, eps_upper, sizeof(eps_upper));
+        }
+
+        auto solve_v_saw = [&](uint32_t top_elec_bc, double &v_out) -> bool {
+            fullmag_fdm_floquet_1d_ext_desc_v1 d{};
+            d.abi_version = FULLMAG_FDM_FLOQUET_1D_EXT_ABI_V1;
+            d.struct_size = sizeof(d);
+            d.nz = nz;
+            d.dx_m = 2.0e-9;
+            d.dy_m = 2.0e-9;
+            d.dz_m = dz;
+            d.gamma0_m_a_s = kDefaultGamma0;
+            d.periodic_z = 0u;
+            d.bc_z_minus = kBcClamped;
+            d.bc_z_plus = kBcFree;
+            d.include_exchange = 0u;
+            d.include_demag = 0u;
+            d.include_mechanics = 1u;
+            d.include_k_rot_uu = 0u;
+            d.use_gpu = use_gpu ? 1u : 0u;
+            d.target_kind = kTargetLowest;
+            d.requested_mode_count = 4u;
+            d.modal_residual_tol = 1.0e-8;
+            d.layers = layers.data();
+            d.k_point_count = 1u;
+            d.k_vectors_rad_per_m = k_vec;
+
+            fullmag_fdm_floquet_1d_piezo_desc_v1 pd{};
+            pd.abi_version = FULLMAG_FDM_PIEZOELECTRIC_ABI_V1;
+            pd.struct_size = sizeof(pd);
+            pd.layer_count = nz;
+            pd.electric_bc_z_minus = FULLMAG_FDM_ELECTRIC_BC_GROUNDED;
+            pd.electric_bc_z_plus = top_elec_bc;
+            pd.layers = p_layers.data();
+
+            Floquet1DPencil pen{};
+            std::vector<CertifiedMode1D> all_modes;
+            bool ug = false;
+            if (!solve_floquet_1d_single_k(d, k_saw, 0.0, 0.0, pen, all_modes, ug, err_out, nullptr, &pd)) {
+                return false;
+            }
+            used_gpu_any = used_gpu_any || ug;
+            double best_w = std::numeric_limits<double>::infinity();
+            for (const auto &m : all_modes) {
+                if (!std::isfinite(m.omega_rad_s.real())) continue;
+                if (m.omega_rad_s.real() > 1.0e5 && m.omega_rad_s.real() < best_w) {
+                    best_w = m.omega_rad_s.real();
+                }
+            }
+            if (!std::isfinite(best_w)) {
+                err_out = std::string("run_probe_piezo_saw_vacuum: no SAW mode found for ") + pr.name;
+                return false;
+            }
+            v_out = best_w / k_saw;
+            return true;
+        };
+
+        double v_sh = 0.0, v_vac = 0.0, v_dn0 = 0.0;
+        if (!solve_v_saw(FULLMAG_FDM_ELECTRIC_BC_GROUNDED, v_sh) ||
+            !solve_v_saw(FULLMAG_FDM_ELECTRIC_BC_VACUUM_HALFSPACE, v_vac) ||
+            !solve_v_saw(FULLMAG_FDM_ELECTRIC_BC_OPEN_CIRCUIT, v_dn0)) {
+            return false;
+        }
+        const double k2_vac = 2.0 * (v_vac - v_sh) / v_vac;
+        const double k2_dn0 = 2.0 * (v_dn0 - v_sh) / v_dn0;
+        if (pi > 0) mats_ss << ",";
+        mats_ss << "\"" << pr.name << "\":{"
+                << "\"v_short_m_s\":" << v_sh
+                << ",\"v_open_vac_m_s\":" << v_vac
+                << ",\"v_open_dn0_m_s\":" << v_dn0
+                << ",\"k2_vac\":" << k2_vac
+                << ",\"k2_dn0\":" << k2_dn0
+                << "}";
+    }
+    mats_ss << "}";
+
+    oss << (used_gpu_any ? "true" : "false")
+        << ",\"ok\":true"
+        << ",\"k_rad_per_m\":" << k_saw
+        << ",\"nz\":" << nz
+        << ",\"materials\":" << mats_ss.str()
+        << "}";
+    out_json = oss.str();
+    return true;
+}
+
 } // namespace
 
 bool run_fdm_spectral_probe(
@@ -4536,6 +6534,8 @@ bool run_fdm_spectral_probe(
     if (c == "anisotropy_and_rayleigh_checks") return run_probe_anisotropy_and_rayleigh_checks(out_json, err_out);
     if (c == "kv_free_surface_ghost_damping_cpu") return run_probe_kv_free_surface_ghost_damping(false, out_json, err_out);
     if (c == "kv_free_surface_ghost_damping_gpu") return run_probe_kv_free_surface_ghost_damping(true, out_json, err_out);
+    if (c == "piezo_saw_vacuum_cpu") return run_probe_piezo_saw_vacuum(false, out_json, err_out);
+    if (c == "piezo_saw_vacuum_gpu") return run_probe_piezo_saw_vacuum(true, out_json, err_out);
     err_out = "run_fdm_spectral_probe: unknown probe case '" + c + "'";
     return false;
 }

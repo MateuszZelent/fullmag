@@ -11,12 +11,15 @@ export interface AnalyzeShellUiState {
   readonly leftDrawerView: AnalyzeLeftDrawerView;
   /** While Analyze is active, right drawer shows either Selection (false) or active plugin RightToolPanel (true). */
   readonly rightAnalyzeToolActive: boolean;
+  /** True when a non-live shell mode forced Analyze Studio in layout so returning to a live session restores 3D View. */
+  readonly forcedAnalyzeByNonLiveMode: boolean;
 }
 
 const INITIAL_STATE: AnalyzeShellUiState = {
   emptySessionAnalyzeActive: false,
   leftDrawerView: "analyze-module",
   rightAnalyzeToolActive: false,
+  forcedAnalyzeByNonLiveMode: false,
 };
 
 let snapshot: AnalyzeShellUiState = INITIAL_STATE;
@@ -33,7 +36,8 @@ function patch(next: Partial<AnalyzeShellUiState>): void {
   if (
     merged.emptySessionAnalyzeActive === snapshot.emptySessionAnalyzeActive &&
     merged.leftDrawerView === snapshot.leftDrawerView &&
-    merged.rightAnalyzeToolActive === snapshot.rightAnalyzeToolActive
+    merged.rightAnalyzeToolActive === snapshot.rightAnalyzeToolActive &&
+    merged.forcedAnalyzeByNonLiveMode === snapshot.forcedAnalyzeByNonLiveMode
   ) {
     return;
   }
@@ -64,6 +68,9 @@ export const analyzeShellState = {
   },
   setRightAnalyzeToolActive: (rightAnalyzeToolActive: boolean): void => {
     patch({ rightAnalyzeToolActive });
+  },
+  setForcedAnalyzeByNonLiveMode: (forcedAnalyzeByNonLiveMode: boolean): void => {
+    patch({ forcedAnalyzeByNonLiveMode });
   },
   resetForTests: (): void => {
     snapshot = INITIAL_STATE;

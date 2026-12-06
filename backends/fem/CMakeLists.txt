@@ -29,6 +29,9 @@ set(FEM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_cuda_wait_mode.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_cuda_trace.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_interfaces.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_transport.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_eigen.h
 )
 
 set(FEM_SOURCES
@@ -48,6 +51,12 @@ set(FEM_SOURCES
     core/fem_plan_fields.cpp
     core/fem_state.cpp
     cpu/mfem/transport/steady_transport_c_api.cpp
+    cpu/mfem/transport/tunnel_barrier_robin_c_api.cpp
+    cpu/mfem/transport/tunnel_barrier_robin.cpp
+    cpu/mfem/transport/tier2_spin_transport_c_api.cpp
+    cpu/mfem/transport/tier2_spin_transport.cpp
+    cpu/mfem/transport/mtj_circuit_bridge.cpp
+    ${FULLMAG_BACKENDS_ROOT}/fdm/core/circuit_network.cpp
     cpu/mfem/workflows/antenna_field_solve/frozen_surface_rt0.cpp
     cpu/mfem/workflows/antenna_field_solve/frozen_direct_rt0.cpp
     gpu/cuda/exchange/exchange_plan.cpp
@@ -110,6 +119,7 @@ set(FEM_SOURCES
     cpu/mfem/interactions/demag_poisson_hypre.cpp
     cpu/mfem/interactions/demag_poisson_lifecycle.cpp
     cpu/mfem/interactions/demag_poisson_periodic.cpp
+    cpu/mfem/interactions/demag_poisson_tie.cpp
     cpu/mfem/interactions/demag_poisson_ready.cpp
     cpu/mfem/interactions/demag_poisson_recovery.cpp
     cpu/mfem/interactions/demag_poisson_rhs.cpp
@@ -129,11 +139,17 @@ set(FEM_SOURCES
     cpu/mfem/interactions/exchange_operator.cpp
     cpu/mfem/interactions/exchange_runtime.cpp
     cpu/mfem/interactions/frozen_spins.cpp
+    cpu/mfem/interactions/interlayer_exchange.cpp
+    cpu/mfem/interactions/interface_stt.cpp
+    cpu/mfem/interactions/exchange_bias.cpp
+    cpu/mfem/interactions/interfacial_anisotropy.cpp
+    cpu/mfem/interactions/mtj_interfaces_c_api.cpp
     cpu/mfem/interactions/magnetoelastic.cpp
     cpu/mfem/interactions/magnetoelastic_field.cpp
     cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp
     cpu/mfem/mechanics/absorbers_drives_fdt.cpp
     cpu/mfem/mechanics/elastic_operators.cpp
+    cpu/mfem/mechanics/piezo_operators.cpp
     cpu/mfem/mechanics/generalized_alpha_stepper.cpp
     cpu/mfem/mechanics/hypre_elastic_amg_solver.cpp
     cpu/mfem/mechanics/mechanics_runtime.cpp
@@ -225,6 +241,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/spectral_transform.cpp
     gpu/cuda/demag_poisson/cudss_direct_solver.cpp
     gpu/cuda/demag_poisson/hypre_device_solver.cpp
+    gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cpp
     gpu/cuda/demag_poisson/hypre_residual_certification.cpp
     gpu/cuda/demag_poisson/hypre_validation_policy.cpp
     gpu/cuda/runtime/hypre_device_policy.cpp
@@ -382,6 +399,13 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/interactions/dmi/dmi_csr_kernels.cu
             gpu/cuda/interactions/dmi/dmi_kernels.cu
             gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu
+            gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu
+            gpu/cuda/interactions/mtj/exchange_bias_kernels.cu
+            gpu/cuda/interactions/mtj/interfacial_anisotropy_kernels.cu
+            gpu/cuda/transport/mtj_circuit_gpu_bridge.cu
+            gpu/cuda/transport/interface_stt_gpu.cu
+            gpu/cuda/transport/tunnel_barrier_robin_gpu.cu
+            gpu/cuda/transport/tier2_spin_transport_gpu.cu
             gpu/cuda/interactions/oersted/oersted_kernels.cu
             gpu/cuda/interactions/oersted/direct_tetra_farfield_kernels.cu
             gpu/cuda/interactions/stt/stt_kernels.cu
@@ -391,6 +415,7 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/interactions/zeeman/regional_field_kernels.cu
             gpu/cuda/demag_poisson/demag_kernels.cu
             gpu/cuda/demag_poisson/demag_predictor.cu
+            gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cu
             gpu/cuda/demag_fem_bem/fem_bem_kernels.cu
             gpu/cuda/observables/observable_kernels.cu
             gpu/cuda/relaxation/pgbb_kernels.cu
@@ -568,6 +593,13 @@ target_include_directories(fullmag_fem
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+set_source_files_properties(
+    cpu/mfem/transport/mtj_circuit_bridge.cpp
+    gpu/cuda/transport/mtj_circuit_gpu_bridge.cu
+    ${FULLMAG_BACKENDS_ROOT}/fdm/core/circuit_network.cpp
+    PROPERTIES
+    INCLUDE_DIRECTORIES "${FULLMAG_BACKENDS_ROOT}/fdm/core;${FULLMAG_BACKENDS_ROOT}/fdm/include;${CMAKE_SOURCE_DIR}/include"
 )
 
 if(FULLMAG_USE_MFEM_STACK)
@@ -2194,6 +2226,31 @@ add_test(
     COMMAND fem_cudss_poisson_budget_contract
 )
 
+add_executable(
+    fem_hypre_pcg_graph_contract
+    tests/hypre_pcg_graph_contract.cpp
+)
+target_link_libraries(fem_hypre_pcg_graph_contract PRIVATE fullmag_fem)
+target_include_directories(fem_hypre_pcg_graph_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA)
+    target_link_libraries(fem_hypre_pcg_graph_contract PRIVATE CUDA::cudart)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_hypre_pcg_graph_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_hypre_pcg_graph_contract PRIVATE mfem)
+    endif()
+    if(MFEM_USE_MPI)
+        target_link_libraries(fem_hypre_pcg_graph_contract PRIVATE MPI::MPI_CXX)
+    endif()
+endif()
+add_test(
+    NAME fem_hypre_pcg_graph_contract
+    COMMAND fem_hypre_pcg_graph_contract
+)
+
 add_executable(fem_state_io_contract tests/state_io_contract.cpp)
 target_link_libraries(fem_state_io_contract PRIVATE fullmag_fem)
 target_include_directories(fem_state_io_contract PRIVATE
@@ -2478,6 +2535,207 @@ add_executable(fem_contract_validation tests/contract_validation.cpp)
 target_link_libraries(fem_contract_validation PRIVATE fullmag_fem)
 target_include_directories(fem_contract_validation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME fem_contract_validation COMMAND fem_contract_validation)
+
+add_executable(fem_mtj_interfaces_variational_fd_test tests/fem_mtj_interfaces_variational_fd_test.cpp)
+target_link_libraries(fem_mtj_interfaces_variational_fd_test PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_interfaces_variational_fd_test PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_interfaces_variational_fd_test PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_interfaces_variational_fd_test PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_mtj_interfaces_variational_fd_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_interfaces_variational_fd_test COMMAND fem_mtj_interfaces_variational_fd_test)
+set_tests_properties(fem_mtj_interfaces_variational_fd_test PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(fem_mtj_tunnel_barrier_robin_contract tests/mtj_tunnel_barrier_robin_contract.cpp)
+target_link_libraries(fem_mtj_tunnel_barrier_robin_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_tunnel_barrier_robin_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_tunnel_barrier_robin_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_tunnel_barrier_robin_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_mtj_tunnel_barrier_robin_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_tunnel_barrier_robin_contract COMMAND fem_mtj_tunnel_barrier_robin_contract)
+
+add_executable(fem_tier2_spin_transport_contract tests/tier2_spin_transport_contract.cpp)
+target_link_libraries(fem_tier2_spin_transport_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_tier2_spin_transport_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_tier2_spin_transport_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_tier2_spin_transport_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_tier2_spin_transport_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_tier2_spin_transport_contract COMMAND fem_tier2_spin_transport_contract)
+
+add_executable(fem_mtj_interface_stt_contract tests/mtj_interface_stt_contract.cpp)
+target_link_libraries(fem_mtj_interface_stt_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_interface_stt_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_interface_stt_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_interface_stt_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_mtj_interface_stt_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_interface_stt_contract COMMAND fem_mtj_interface_stt_contract)
+
+add_executable(fem_mtj_circuit_oersted_contract tests/mtj_circuit_oersted_contract.cpp)
+target_link_libraries(fem_mtj_circuit_oersted_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_circuit_oersted_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_circuit_oersted_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_circuit_oersted_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_mtj_circuit_oersted_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_circuit_oersted_contract COMMAND fem_mtj_circuit_oersted_contract)
+
+add_executable(fem_mtj_split_demag_contract tests/fem_mtj_split_demag_contract.cpp)
+target_link_libraries(fem_mtj_split_demag_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_split_demag_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_split_demag_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_split_demag_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_mtj_split_demag_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_split_demag_contract COMMAND fem_mtj_split_demag_contract)
+
+add_executable(fem_mtj_gpu_zero_warm_transfer_test tests/fem_mtj_gpu_zero_warm_transfer_test.cpp)
+target_link_libraries(fem_mtj_gpu_zero_warm_transfer_test PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_gpu_zero_warm_transfer_test PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_gpu_zero_warm_transfer_test PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_gpu_zero_warm_transfer_test PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_mtj_gpu_zero_warm_transfer_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_gpu_zero_warm_transfer_test COMMAND fem_mtj_gpu_zero_warm_transfer_test)
+set_tests_properties(fem_mtj_gpu_zero_warm_transfer_test PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(fem_mtj_gpu_tunnel_transport_contract tests/fem_mtj_gpu_tunnel_transport_contract.cpp)
+target_link_libraries(fem_mtj_gpu_tunnel_transport_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_gpu_tunnel_transport_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_gpu_tunnel_transport_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_gpu_tunnel_transport_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+    if(FULLMAG_FEM_CUDSS_SUPPORTED)
+        target_compile_definitions(fem_mtj_gpu_tunnel_transport_contract PRIVATE
+            FULLMAG_FEM_CUDSS_ENABLED=1)
+    endif()
+endif()
+target_include_directories(fem_mtj_gpu_tunnel_transport_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_gpu_tunnel_transport_contract COMMAND fem_mtj_gpu_tunnel_transport_contract)
+set_tests_properties(fem_mtj_gpu_tunnel_transport_contract PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(fem_eigen_mtj_analytical_test tests/fem_eigen_mtj_analytical_test.cpp)
+target_link_libraries(fem_eigen_mtj_analytical_test PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_eigen_mtj_analytical_test PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_eigen_mtj_analytical_test PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_eigen_mtj_analytical_test PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+    if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+        target_compile_definitions(fem_eigen_mtj_analytical_test PRIVATE
+            FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1)
+    endif()
+endif()
+target_include_directories(fem_eigen_mtj_analytical_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_eigen_mtj_analytical_test COMMAND fem_eigen_mtj_analytical_test)
+set_tests_properties(fem_eigen_mtj_analytical_test PROPERTIES TIMEOUT 180)
 
 # S14: PA vs Assembled benchmark (opt-in)
 if(FULLMAG_USE_MFEM_STACK)

@@ -55,6 +55,8 @@ pub use antenna_field_solution::{
     load_published_antenna_closed_loop_inspection, LoadedAntennaClosedLoopInspection,
     load_antenna_field_solution_samples, load_antenna_field_solution_samples_for_spectrum,
     load_solved_antenna_drive_basis_projected,
+    materialize_fdm_multilayer_solved_antenna_drives,
+    materialize_fdm_multilayer_solved_antenna_drives_v03,
     materialize_fdm_solved_antenna_drives, materialize_fdm_solved_antenna_drives_v03,
     materialize_fem_solved_antenna_drives, materialize_fem_solved_antenna_drives_v03,
     verify_antenna_field_solution_asset, verify_antenna_field_solution_signatures,
@@ -105,7 +107,16 @@ pub mod gpu_reservations;
 pub mod gpu_selector;
 mod derived_fields;
 mod dispatch;
+mod fem_static_pbc_attestation;
 pub use dispatch::{scripted_stage_step_time_frame, stage_step_time_frame, StageStepTimeFrame};
+pub use fem_static_pbc_attestation::{
+    accepted_fem_static_pbc_lane,
+    decode_and_validate_fem_static_pbc_lane_attestation_v1,
+    FemStaticPbcLaneAttestationV1,
+    FemStaticPbcNativeLane,
+    FEM_STATIC_PBC_LANE_ATTESTATION_RELATIVE_PATH,
+    FEM_STATIC_PBC_LANE_ATTESTATION_V1,
+};
 pub mod eigen;
 mod fdm;
 pub use fdm::live_layout::{live_fdm_grid_layout, live_fdm_multilayer_grid_layout};
@@ -194,6 +205,12 @@ pub use native_fem_cuda_trace::{fem_cuda_trace_available, FemCudaTrace, FemCudaT
 pub use native_fem::prepare_fem_mesh_space;
 #[cfg(feature = "fem-gpu")]
 pub use native_fem::finalize_native_fem_gpu_modal_runtime;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub use native_fem::{
+    attempt_fem_tier2_pgbb_relax_step, run_fem_tier2_spin_transport_session,
+    solve_fem_mtj_tunnel_transport_cpu, FemTier2FieldsSnapshot, FemTier2InterfaceObsSummary,
+    FemTier2SessionResult, FemTier2SpinStateSummary, FemTunnelOracleResult,
+};
 pub mod mechanical_equilibrium;
 mod observation;
 mod observation_runtime;
@@ -666,7 +683,8 @@ pub use capabilities::{
     MIXED_P1_MESH_FEATURE_CAPABILITY_IDS,
 };
 pub use fem_eigen::{
-    fem_relax_equilibrium_identity_signatures, validate_recomputed_fem_linearization_certificate,
+    fem_relax_equilibrium_identity_signatures, validate_fem_relaxation_producer_source_scope,
+    validate_recomputed_fem_linearization_certificate,
     AcceptedFemRelaxExactArtifacts, AcceptedFemRelaxStageHandoff,
     FemRelaxationProducerBuildIdentity, FemRelaxationProducerPayloadRef,
     FemRelaxationProducerPayloads, FemRelaxationProducerPlanSnapshot,
@@ -674,6 +692,7 @@ pub use fem_eigen::{
     FEM_RELAXATION_PRODUCER_PROVENANCE_RELATIVE_PATH, FEM_RELAXATION_PRODUCER_PROVENANCE_V1,
     accepted_antenna_equilibrium_artifacts, publish_accepted_antenna_equilibrium, load_verified_antenna_equilibrium, AntennaEquilibriumBinding, VerifiedAntennaEquilibriumContext,
 };
+pub use fem::eigen_equilibrium_contract::materialize_accepted_fem_eigen_relax_handoff;
 pub use interactive::backend::BackendGeometry;
 pub use interactive::checkpoints::RunOutcome;
 pub use interactive::commands::{
@@ -1728,6 +1747,24 @@ fn fem_engine_kind(engine: dispatch::FemEngine) -> fem::engine::FemEngineKind {
     }
 }
 
+fn resolve_fem_coupled_frequency_response_engine(
+    problem: &ProblemIR,
+    response: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<Option<dispatch::EngineResolution<dispatch::FemEngine>>, RunError> {
+    if !(response.include_mechanics || response.mechanical_plan.is_some()) {
+        return Ok(None);
+    }
+    validate_fem_frequency_response_mechanics_execution_support(response)?;
+    let resolution = dispatch::resolve_fem_engine_with_trail(problem)?;
+    let use_gpu = matches!(resolution.engine, dispatch::FemEngine::NativeGpu);
+    if matches!(response.requested_device, fullmag_ir::ExecutionDevice::Gpu) && !use_gpu {
+        return Err(RunError {
+            message: "Coupled FEM frequency_response requested GPU execution, but FEM engine resolved to CPU; refusing silent fallback".to_string(),
+        });
+    }
+    Ok(Some(resolution))
+}
+
 pub(crate) fn attach_resolved_fallback_to_executed_run(
     executed: &mut types::ExecutedRun,
     fallback: Option<ResolvedFallback>,
@@ -2078,6 +2115,7 @@ fn require_supported_mixed_v2_runtime_scope(
         || !problem.elastic_bodies.is_empty()
         || !problem.magnetostriction_laws.is_empty()
         || !problem.mechanical_bcs.is_empty()
+        || !problem.mechanical_interfaces.is_empty()
         || !problem.mechanical_loads.is_empty()
         || problem.pbc.is_some()
     {
@@ -2219,11 +2257,17 @@ fn require_supported_fem_topology(
     let has_pure_prism_certificate = build_report.is_some_and(|report| {
         report.pure_prism_topology_certificate.is_some()
     });
+    let has_v3_certificate = build_report.is_some_and(|report| {
+        report.mixed_layer_topology_certificate_v3.is_some()
+    });
     let certificate_count = usize::from(has_v1_certificate)
         + usize::from(has_v2_certificate)
-        + usize::from(has_pure_prism_certificate);
+        + usize::from(has_pure_prism_certificate)
+        + usize::from(has_v3_certificate);
     if certificate_count > 1 {
-        let message = if has_v1_certificate && has_v2_certificate && !has_pure_prism_certificate {
+        let message = if has_v3_certificate {
+            "fem_mixed_p1_runtime_certificate_rejected: V1, V2, pure_prism, and V3 certificates cannot be carried together; fallback=none"
+        } else if has_v1_certificate && has_v2_certificate && !has_pure_prism_certificate {
             "fem_mixed_p1_runtime_certificate_rejected: V1 and V2 certificates cannot be carried together; fallback=none"
         } else {
             "fem_mixed_p1_runtime_certificate_rejected: V1, V2, and pure_prism certificates cannot be carried together; fallback=none"
@@ -2236,6 +2280,7 @@ fn require_supported_fem_topology(
         has_v1_certificate
             || has_v2_certificate
             || has_pure_prism_certificate
+            || has_v3_certificate
             || report.mixed_topology_provenance.is_some()
     });
     if tetrahedral {
@@ -2316,7 +2361,7 @@ fn require_supported_fem_topology(
         return Err(RunError {
             message: format!(
                 "{}: fallbacks_triggered={:?}; degraded={}; required=fallbacks_triggered[]+degraded_false; fallback=none",
-                if qualified_pure_prism_family {
+                if qualified_pure_prism_family && !has_v3_certificate {
                     "fem_pure_prism_p2_runtime_build_report_rejected"
                 } else {
                     "fem_mixed_p1_runtime_build_report_rejected"
@@ -2325,6 +2370,17 @@ fn require_supported_fem_topology(
                 report.degraded
             ),
         });
+    }
+    if let Some(certificate) = report.mixed_layer_topology_certificate_v3.as_ref() {
+        return validate_and_check_mixed_v3_runtime_scope(
+            problem,
+            mesh,
+            report,
+            certificate,
+            study_kind,
+            precision,
+            fem_plan,
+        );
     }
     let (
         is_pure_prism,
@@ -2770,6 +2826,9 @@ fn require_supported_fem_topology(
     if !problem.mechanical_bcs.is_empty() {
         failed_predicates.push("mechanical_bcs_present");
     }
+    if !problem.mechanical_interfaces.is_empty() {
+        failed_predicates.push("mechanical_interfaces_present");
+    }
     if !problem.mechanical_loads.is_empty() {
         failed_predicates.push("mechanical_loads_present");
     }
@@ -2841,6 +2900,287 @@ fn require_supported_fem_topology(
     Ok(())
 }
 
+fn validate_mixed_v3_certificate_on_mesh(
+    mesh: &fullmag_ir::MeshIR,
+    certificate: &fullmag_ir::MixedLayerTopologyCertificateV3IR,
+    error_prefix: &str,
+) -> Result<String, RunError> {
+    if certificate.topology_fingerprint_version != "v3" {
+        return Err(RunError {
+            message: format!(
+                "{error_prefix}_rejected: unsupported fingerprint version {}; required=v3; fallback=none",
+                certificate.topology_fingerprint_version
+            ),
+        });
+    }
+    let fingerprint = mesh.mixed_topology_fingerprint_v3().map_err(|error| RunError {
+        message: format!("{error_prefix}_rejected: {error}; fallback=none"),
+    })?;
+    if certificate.topology_fingerprint != fingerprint {
+        return Err(RunError {
+            message: format!(
+                "{error_prefix}_stale: certificate={} mesh={fingerprint}; fallback=none",
+                certificate.topology_fingerprint
+            ),
+        });
+    }
+    fullmag_ir::validate_mixed_layer_topology_certificate_v3_against_mesh(mesh, certificate)
+        .map_err(|reasons| RunError {
+            message: format!(
+                "{error_prefix}_rejected: {}; fallback=none",
+                reasons.join("; ")
+            ),
+        })?;
+    Ok(fingerprint)
+}
+
+fn validate_and_check_mixed_v3_runtime_scope(
+    problem: &ProblemIR,
+    mesh: &fullmag_ir::MeshIR,
+    report: &fullmag_ir::FemSharedDomainBuildReportIR,
+    certificate: &fullmag_ir::MixedLayerTopologyCertificateV3IR,
+    study_kind: &str,
+    precision: fullmag_ir::ExecutionPrecision,
+    fem_plan: Option<&fullmag_ir::FemPlanIR>,
+) -> Result<(), RunError> {
+    let fingerprint = validate_mixed_v3_certificate_on_mesh(
+        mesh,
+        certificate,
+        "fem_mixed_v3_runtime_certificate",
+    )?;
+    let metadata_device =
+        crate::solver_runtime::selection::effective_fem_device_request_from_metadata(problem);
+    let requested_device = if let Some(provenance) = report.mixed_topology_provenance.as_ref() {
+        if provenance.accepted_certificate_fingerprint != fingerprint
+            || provenance.precision != precision
+            || precision != problem.backend_policy.execution_precision
+        {
+            return Err(RunError {
+                message: "fem_mixed_v3_runtime_provenance_stale: plan provenance does not match the exact mesh fingerprint/precision; fallback=none".to_string(),
+            });
+        }
+        let expected_device = match metadata_device.as_str() {
+            "cpu" => fullmag_ir::ExecutionDevice::Cpu,
+            "gpu" | "cuda" => fullmag_ir::ExecutionDevice::Gpu,
+            _ => fullmag_ir::ExecutionDevice::Auto,
+        };
+        if provenance.requested_device != expected_device {
+            return Err(RunError {
+                message: "fem_mixed_v3_runtime_provenance_stale: authored/managed device metadata does not match plan-bound effective device; fallback=none".to_string(),
+            });
+        }
+        if provenance.capability_status != fullmag_ir::FemMixedTopologyCapabilityStatusIR::Implemented
+        {
+            return Err(RunError {
+                message: "fem_mixed_v3_runtime_provenance_stale: capability status must be implemented; fallback=none".to_string(),
+            });
+        }
+        match provenance.requested_device {
+            fullmag_ir::ExecutionDevice::Cpu => "cpu",
+            fullmag_ir::ExecutionDevice::Gpu => "gpu",
+            fullmag_ir::ExecutionDevice::Auto => "auto",
+        }
+    } else {
+        match metadata_device.as_str() {
+            "cpu" => "cpu",
+            "gpu" | "cuda" => "gpu",
+            _ => "auto",
+        }
+    };
+
+    let mut failed_predicates = Vec::new();
+    if problem.backend_policy.requested_backend != fullmag_ir::BackendTarget::Fem {
+        failed_predicates.push("backend_not_fem");
+    }
+    if problem.validation_profile.execution_mode != fullmag_ir::ExecutionMode::Strict {
+        failed_predicates.push("execution_mode_not_strict");
+    }
+    if problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
+        || precision != fullmag_ir::ExecutionPrecision::Double
+    {
+        failed_predicates.push("execution_precision_not_double");
+    }
+    if certificate.magnetic_regions.is_empty() {
+        failed_predicates.push("v3_magnetic_regions_empty");
+    }
+    if !certificate.fallbacks_triggered.is_empty() {
+        failed_predicates.push("certificate_fallbacks_triggered");
+    }
+
+    let mut exchange_count = 0usize;
+    let mut demag_count = 0usize;
+    let mut demag_realization_supported = true;
+    let mut energy_supported = true;
+    let resolved_demag_is_supported_poisson = fem_plan.is_some_and(|fem| {
+        !fem.enable_demag
+            || matches!(
+                fem.demag_realization,
+                Some(
+                    fullmag_ir::ResolvedFemDemagIR::PoissonRobin
+                        | fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet
+                )
+            )
+    });
+    for term in &problem.energy_terms {
+        match term {
+            fullmag_ir::EnergyTermIR::Exchange => exchange_count += 1,
+            fullmag_ir::EnergyTermIR::Demag { realization } => {
+                demag_count += 1;
+                if !matches!(
+                    realization,
+                    fullmag_ir::RequestedFemDemagIR::PoissonRobin
+                        | fullmag_ir::RequestedFemDemagIR::PoissonDirichlet
+                ) && !(*realization == fullmag_ir::RequestedFemDemagIR::Auto
+                    && (study_kind == "fem_eigen" || resolved_demag_is_supported_poisson))
+                {
+                    demag_realization_supported = false;
+                }
+            }
+            fullmag_ir::EnergyTermIR::Zeeman { .. }
+            | fullmag_ir::EnergyTermIR::InterfacialDmi { .. }
+            | fullmag_ir::EnergyTermIR::BulkDmi { .. }
+            | fullmag_ir::EnergyTermIR::RotatedInterfacialDmi { .. }
+            | fullmag_ir::EnergyTermIR::OerstedCylinder { .. } => {}
+            fullmag_ir::EnergyTermIR::OerstedField {
+                model: fullmag_ir::OerstedFieldModelIR::FromCurrentSolution,
+                ..
+            } if fem_plan.is_some_and(|fem| {
+                fem.mtj_interfaces
+                    .as_ref()
+                    .and_then(|m| m.tunnel_transport.as_ref())
+                    .is_some_and(|t| t.oersted.enabled)
+            }) => {}
+            _ => energy_supported = false,
+        }
+    }
+    if exchange_count == 0 {
+        failed_predicates.push("exchange_missing");
+    } else if exchange_count > 1 {
+        failed_predicates.push("exchange_count_above_one");
+    }
+    if demag_count > 1 {
+        failed_predicates.push("demag_count_above_one");
+    }
+    if !demag_realization_supported {
+        failed_predicates.push("demag_realization_not_poisson_robin_or_dirichlet");
+    }
+    if !energy_supported {
+        failed_predicates.push("unsupported_energy_term");
+    }
+
+    match study_kind {
+        "fem" => {
+            let Some(fem) = fem_plan else {
+                failed_predicates.push("fem_plan_missing");
+                return Err(RunError {
+                    message: format!(
+                        "fem_mixed_v3_runtime_scope_rejected: study={study_kind}; requested_device={requested_device}; precision={precision:?}; failed_predicates=[{}]; fallback=none",
+                        failed_predicates.join(",")
+                    ),
+                });
+            };
+            if fem.fe_order != 1 {
+                failed_predicates.push("fem_fe_order_not_p1");
+            }
+            if fem.precision != fullmag_ir::ExecutionPrecision::Double {
+                failed_predicates.push("fem_precision_not_double");
+            }
+            if !fem.enable_exchange {
+                failed_predicates.push("fem_exchange_disabled");
+            }
+            if fem.enable_demag
+                && !matches!(
+                    fem.demag_realization,
+                    Some(
+                        fullmag_ir::ResolvedFemDemagIR::PoissonRobin
+                            | fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet
+                    )
+                )
+            {
+                failed_predicates.push("fem_demag_realization_not_poisson_robin_or_dirichlet");
+            }
+            if fem.temperature.is_some() {
+                failed_predicates.push("fem_temperature_present");
+            }
+            if fem.magnetoelastic.is_some() {
+                failed_predicates.push("fem_magnetoelastic_present");
+            }
+            let supports_time = mixed_p1_runtime_supports_time_evolution(problem, Some(fem));
+            match &problem.study {
+                fullmag_ir::StudyIR::Relaxation { algorithm, .. } => {
+                    if !matches!(
+                        algorithm,
+                        fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+                            | fullmag_ir::RelaxationAlgorithmIR::NonlinearCg
+                            | fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped
+                    ) || fem.relaxation.as_ref().is_none_or(|r| r.algorithm != *algorithm)
+                    {
+                        failed_predicates.push("study_relaxation_algorithm_unsupported");
+                    }
+                }
+                fullmag_ir::StudyIR::TimeEvolution { .. } => {
+                    if !supports_time {
+                        failed_predicates.push("study_time_evolution_integrator_unsupported");
+                    }
+                }
+                fullmag_ir::StudyIR::Hysteresis { .. } => {
+                    if !matches!(
+                        fem.integrator,
+                        Some(
+                            fullmag_ir::IntegratorChoice::Heun
+                                | fullmag_ir::IntegratorChoice::Rk4
+                                | fullmag_ir::IntegratorChoice::Rk23
+                                | fullmag_ir::IntegratorChoice::Rk45
+                        )
+                    ) {
+                        failed_predicates.push("study_hysteresis_integrator_unsupported");
+                    }
+                }
+                fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. } => {
+                    if !fem
+                        .mtj_interfaces
+                        .as_ref()
+                        .and_then(|m| m.tunnel_transport.as_ref())
+                        .is_some_and(|t| !t.tunnel_barriers.is_empty())
+                    {
+                        failed_predicates.push("mtj_sweep_tunnel_transport_missing");
+                    }
+                    if !matches!(
+                        fem.integrator,
+                        Some(
+                            fullmag_ir::IntegratorChoice::Heun
+                                | fullmag_ir::IntegratorChoice::Rk4
+                                | fullmag_ir::IntegratorChoice::Rk23
+                                | fullmag_ir::IntegratorChoice::Rk45
+                        )
+                    ) {
+                        failed_predicates.push("study_mtj_sweep_integrator_unsupported");
+                    }
+                }
+                _ => failed_predicates.push("study_not_supported_for_mixed_v3"),
+            }
+        }
+        "fem_eigen" => {
+            if !matches!(problem.study, fullmag_ir::StudyIR::Eigenmodes { .. }) {
+                failed_predicates.push("study_not_eigenmodes");
+            }
+        }
+        _ => failed_predicates.push("study_kind_unsupported_for_mixed_v3"),
+    }
+
+    if !failed_predicates.is_empty() {
+        return Err(RunError {
+            message: format!(
+                "fem_mixed_v3_runtime_scope_rejected: study={study_kind}; requested_device={requested_device}; precision={precision:?}; failed_predicates=[{}]; fallback=none",
+                failed_predicates.join(",")
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn require_tetrahedral_fem_plan_mesh(
     mesh: &fullmag_ir::MeshIR,
     build_report: Option<&fullmag_ir::FemSharedDomainBuildReportIR>,
@@ -2860,6 +3200,7 @@ fn require_tetrahedral_fem_plan_mesh(
     let has_mixed_metadata = build_report.is_some_and(|report| {
         report.mixed_layer_topology_certificate.is_some()
             || report.mixed_layer_topology_certificate_v2.is_some()
+            || report.mixed_layer_topology_certificate_v3.is_some()
             || report.pure_prism_topology_certificate.is_some()
             || report.mixed_topology_provenance.is_some()
     });
@@ -4469,15 +4810,35 @@ fn run_planned_problem_with_artifact_context(
             let stage_context =
                 types::FemStageExecutionContext::from_backend_plan(&plan.backend_plan)
                     .expect("FEM stage context");
-            frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
-                response,
-                &plan.output_plan.outputs,
-                &stage_context,
-                artifact_identity,
-                output_dir,
-                None,
-                None,
-            )
+            let coupled_resolution =
+                resolve_fem_coupled_frequency_response_engine(problem, response)?;
+            let resolved_use_gpu = coupled_resolution
+                .as_ref()
+                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu));
+            let bound_gpu = if resolved_use_gpu == Some(true) {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
+            let mut executed =
+                frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
+                    response,
+                    &plan.output_plan.outputs,
+                    &stage_context,
+                    artifact_identity,
+                    resolved_use_gpu,
+                    output_dir,
+                    None,
+                    None,
+                )?;
+            if let Some(resolution) = coupled_resolution {
+                attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            }
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
+            Ok(executed)
         }
     });
     drop(drain_writer);
@@ -4894,8 +5255,8 @@ pub fn run_planned_problem_with_callback_and_fem_mesh_identity_and_relax_handoff
     )
 }
 
-/// Execute an FMR plan with exact artifact ownership.
-/// Native execution requires the FEM feature; dense execution must be explicit.
+/// Execute a FEM frequency response or modal plan with exact artifact ownership.
+/// Exact modal publication requires a certified Relax handoff.
 /// Identity is runner-owned and does not change the canonical ProblemIR.
 pub fn run_planned_problem_with_callback_and_artifact_identity(
     problem: &ProblemIR,
@@ -4958,8 +5319,27 @@ fn run_planned_problem_with_callback_artifact_context(
     }
     require_magnetic_execution_plan(plan)?;
     validate_execution_plan_mechanics_support(plan)?;
-    require_frequency_response_artifact_identity(plan, artifact_identity)?;
+    let modal_identity = match (&plan.backend_plan, artifact_identity) {
+        (BackendPlanIR::FemEigen(_), Some(identity)) => {
+            identity.validate().map_err(|error| RunError { message: error.to_string() })?;
+            if relax_handoff.is_none() {
+                return Err(RunError {
+                    message: "exact modal publication requires a certified FEM Relax handoff"
+                        .to_string(),
+                });
+            }
+            Some(identity)
+        }
+        _ => {
+            require_frequency_response_artifact_identity(plan, artifact_identity)?;
+            None
+        }
+    };
     let execution_problem = bind_fem_execution_stage_identity(problem, plan)?;
+    if let Some(identity) = modal_identity {
+        artifacts::validate_modal_publication_owner(execution_problem.as_ref(), identity)
+            .map_err(|error| RunError { message: error.to_string() })?;
+    }
     let problem = execution_problem.as_ref();
     require_resolved_runtime_sampling(problem, plan)?;
     require_physics_graph_runtime_provenance(problem, plan)?;
@@ -5190,15 +5570,35 @@ fn run_planned_problem_with_callback_artifact_context(
             )
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
-            frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
-                response,
-                &plan.output_plan.outputs,
-                fem_stage_context.as_ref().expect("FEM stage context"),
-                artifact_identity,
-                output_dir,
-                None,
-                Some(&mut on_step as &mut dyn FnMut(StepUpdate) -> StepAction),
-            )
+            let coupled_resolution =
+                resolve_fem_coupled_frequency_response_engine(problem, response)?;
+            let resolved_use_gpu = coupled_resolution
+                .as_ref()
+                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu));
+            let bound_gpu = if resolved_use_gpu == Some(true) {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
+            let mut executed =
+                frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
+                    response,
+                    &plan.output_plan.outputs,
+                    fem_stage_context.as_ref().expect("FEM stage context"),
+                    artifact_identity,
+                    resolved_use_gpu,
+                    output_dir,
+                    None,
+                    Some(&mut on_step as &mut dyn FnMut(StepUpdate) -> StepAction),
+                )?;
+            if let Some(resolution) = coupled_resolution {
+                attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            }
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
+            Ok(executed)
         }
     });
     drop(drain_writer);
@@ -5221,6 +5621,12 @@ fn run_planned_problem_with_callback_artifact_context(
         }
     };
     let pipeline_summary = pipeline_summary?;
+    if let (Some(identity), BackendPlanIR::FemEigen(eigen)) =
+        (modal_identity, &plan.backend_plan)
+    {
+        artifacts::bind_exact_modal_manifest(&mut executed, plan, eigen, identity)
+            .map_err(|error| RunError { message: error.to_string() })?;
+    }
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
@@ -6059,15 +6465,35 @@ fn run_planned_problem_with_live_preview_artifact_context(
             )
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
-            frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
-                response,
-                &plan.output_plan.outputs,
-                fem_stage_context.as_ref().expect("FEM stage context"),
-                artifact_identity,
-                output_dir,
-                interrupt_requested,
-                Some(&mut on_step as &mut dyn FnMut(StepUpdate) -> StepAction),
-            )
+            let coupled_resolution =
+                resolve_fem_coupled_frequency_response_engine(problem, response)?;
+            let resolved_use_gpu = coupled_resolution
+                .as_ref()
+                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu));
+            let bound_gpu = if resolved_use_gpu == Some(true) {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
+            let mut executed =
+                frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
+                    response,
+                    &plan.output_plan.outputs,
+                    fem_stage_context.as_ref().expect("FEM stage context"),
+                    artifact_identity,
+                    resolved_use_gpu,
+                    output_dir,
+                    interrupt_requested,
+                    Some(&mut on_step as &mut dyn FnMut(StepUpdate) -> StepAction),
+                )?;
+            if let Some(resolution) = coupled_resolution {
+                attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            }
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
+            Ok(executed)
         }
     });
     drop(drain_writer);
@@ -8085,9 +8511,12 @@ where
             return pool.install(f);
         }
         _ => {
-            // Build a new pool (first call or thread count changed)
+            // Build a new pool (first call or thread count changed).
+            // Match fullmag-cli's 16 MiB stack size so native FEM C++/SLEPc
+            // calls never overflow a 2 MiB default Rayon worker stack.
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(cpu_threads)
+                .stack_size(16 * 1024 * 1024)
                 .build()
                 .map_err(|error| RunError {
                     message: format!("failed to configure CPU thread pool: {error}"),
@@ -8298,11 +8727,23 @@ pub fn run_reference_fem_eigen(
     plan: &fullmag_ir::FemEigenPlanIR,
     outputs: &[OutputIR],
 ) -> Result<types::FemEigenRunResult, RunError> {
-    require_tetrahedral_fem_plan_mesh(
-        &plan.mesh,
-        plan.mesh_build_report.as_ref(),
-        "fem_eigen_reference",
-    )?;
+    if let Some(certificate) = plan
+        .mesh_build_report
+        .as_ref()
+        .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+    {
+        validate_mixed_v3_certificate_on_mesh(
+            &plan.mesh,
+            certificate,
+            "fem_eigen_mixed_v3_certificate",
+        )?;
+    } else {
+        require_tetrahedral_fem_plan_mesh(
+            &plan.mesh,
+            plan.mesh_build_report.as_ref(),
+            "fem_eigen_reference",
+        )?;
+    }
     let executed = dispatch::execute_fem_eigen(
         fem::eigen_execution_resolution::PlannedFemEigenExecution::legacy(
             fem::eigen_execution_resolution::FemEigenExecutionLane::Cpu,

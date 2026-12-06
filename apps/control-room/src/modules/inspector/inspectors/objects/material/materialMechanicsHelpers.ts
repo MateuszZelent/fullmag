@@ -1,14 +1,23 @@
 import type {
-  JsonObject,
-  JsonValue,
   MaterialAnisotropyReference,
   MaterialClass,
   MaterialElasticSymmetry,
   MaterialMagnetoelasticKind,
+  MaterialMechanicalDamping,
   MaterialPropertiesResource,
-  SceneResource,
 } from "@/kernel/api/apiTypes";
-import { validateElasticBornStability } from "@/shared/domain/material/materialLibrary";
+import {
+  analyzeCrystalRotationSo3,
+  assembleVoigt6x6FromProperties,
+  canonicalDampingProperties,
+  computeEffectiveVoigtPoissonRatio,
+  normalizeElasticSymmetry as normalizeCatalogElasticSymmetry,
+  validateElasticBornStability,
+  validateFiniteStrainElasticityCompatibility,
+  validateMaterialMechanicalDamping,
+  validateShapeNormal,
+} from "@/shared/domain/material/materialLibrary";
+import { validatePiezoelectricModuleDraft } from "@/shared/domain/physics/piezoelectricPresets";
 
 import type { UnifiedObjectMaterialDraft } from "./materialDraftTypes";
 
@@ -38,16 +47,7 @@ export function firstFiniteNumber(
 }
 
 export function normalizeElasticSymmetry(value: unknown): MaterialElasticSymmetry | null {
-  if (
-    value === "isotropic" ||
-    value === "cubic" ||
-    value === "hexagonal" ||
-    value === "trigonal_3m"
-  ) {
-    return value;
-  }
-  if (value === "trigonal3m") return "trigonal_3m";
-  return null;
+  return normalizeCatalogElasticSymmetry(value);
 }
 
 export function normalizeMagnetoelasticKind(
@@ -79,7 +79,7 @@ export function youngsAndPoissonFromLame(
   return { E, nu };
 }
 
-/* ── Elastic Born Stability & Wave Speed Helpers ── */
+/* ── Elastic Born Stability, SO(3), Damping & Wave Speed Helpers ── */
 
 export function validateBornCubicStability(
   c11: number,
@@ -101,20 +101,41 @@ export function validateBornCubicStability(
   return null;
 }
 
-export function validateDraftBornStability(
-  draft: Pick<
-    UnifiedObjectMaterialDraft,
-    | "elasticSymmetry"
-    | "youngsModulusPa"
-    | "poissonsRatio"
-    | "c11"
-    | "c12"
-    | "c44"
-    | "c13"
-    | "c33"
-    | "c14"
-  >,
-): string | null {
+export type DraftElasticMathSlice = Pick<
+  UnifiedObjectMaterialDraft,
+  | "elasticSymmetry"
+  | "youngsModulusPa"
+  | "poissonsRatio"
+  | "c11"
+  | "c12"
+  | "c44"
+  | "c13"
+  | "c33"
+  | "c14"
+> &
+  Partial<Pick<UnifiedObjectMaterialDraft, "c22" | "c23" | "c55" | "c66" | "voigt21Pa">>;
+
+export function draftToStiffness6x6(draft: DraftElasticMathSlice): number[][] | null {
+  const assembled = assembleVoigt6x6FromProperties({
+    elastic_symmetry: draft.elasticSymmetry,
+    youngs_modulus_pa: draft.youngsModulusPa,
+    poissons_ratio: draft.poissonsRatio,
+    c11_pa: draft.c11,
+    c12_pa: draft.c12,
+    c44_pa: draft.c44,
+    c13_pa: draft.c13,
+    c33_pa: draft.c33,
+    c14_pa: draft.c14,
+    c22_pa: draft.c22 ?? draft.c11,
+    c23_pa: draft.c23 ?? draft.c12,
+    c55_pa: draft.c55 ?? draft.c44,
+    c66_pa: draft.c66 ?? draft.c44,
+    voigt_21_pa: draft.voigt21Pa ? [...draft.voigt21Pa] : null,
+  });
+  return assembled.ok ? assembled.matrix : null;
+}
+
+export function validateDraftBornStability(draft: DraftElasticMathSlice): string | null {
   if (draft.elasticSymmetry === "cubic") {
     return validateBornCubicStability(draft.c11, draft.c12, draft.c44);
   }
@@ -127,14 +148,194 @@ export function validateDraftBornStability(
     c13_pa: draft.c13,
     c33_pa: draft.c33,
     c14_pa: draft.c14,
+    c22_pa: draft.c22 ?? draft.c11,
+    c23_pa: draft.c23 ?? draft.c12,
+    c55_pa: draft.c55 ?? draft.c44,
+    c66_pa: draft.c66 ?? draft.c44,
+    voigt_21_pa: draft.voigt21Pa ? [...draft.voigt21Pa] : null,
   });
+}
+
+export function validateDraftCrystalOrientation(
+  draft: Pick<UnifiedObjectMaterialDraft, "crystalRotationSo3">,
+): string | null {
+  if (draft.crystalRotationSo3 == null) return null;
+  const analysis = analyzeCrystalRotationSo3(draft.crystalRotationSo3);
+  return analysis.valid ? null : analysis.error ?? "Invalid crystal_rotation_so3 matrix.";
+}
+
+export function computeEffectivePoissonRatioForDraft(
+  draft: DraftElasticMathSlice,
+): number | null {
+  const stiffness = draftToStiffness6x6(draft);
+  return stiffness ? computeEffectiveVoigtPoissonRatio(stiffness) : null;
+}
+
+export function validateDraftShapeNormal(
+  draft: Pick<
+    UnifiedObjectMaterialDraft,
+    "isMagneticBody" | "magnetoelasticEnabled" | "includeShapeRotation" | "shapeNormal"
+  >,
+): string | null {
+  if (!draft.isMagneticBody || !draft.magnetoelasticEnabled) return null;
+  return validateShapeNormal(draft.shapeNormal, draft.includeShapeRotation);
+}
+
+export function validateDraftFiniteStrainCompatibility(
+  draft: Pick<
+    UnifiedObjectMaterialDraft,
+    | "isElasticSolidBody"
+    | "isMagneticBody"
+    | "elasticityEnabled"
+    | "magnetoelasticEnabled"
+    | "elasticSymmetry"
+    | "elasticKinematics"
+    | "finiteStrainConstitutiveModel"
+  >,
+): string | null {
+  const elasticityActive =
+    draft.isElasticSolidBody ||
+    (draft.isMagneticBody && (draft.elasticityEnabled || draft.magnetoelasticEnabled));
+  if (!elasticityActive) return null;
+  return validateFiniteStrainElasticityCompatibility(
+    draft.elasticKinematics,
+    draft.finiteStrainConstitutiveModel,
+    draft.elasticSymmetry,
+  );
+}
+
+export function validateDraftPiezoelectricModule(
+  draft: Pick<
+    UnifiedObjectMaterialDraft,
+    | "isElasticSolidBody"
+    | "isMagneticBody"
+    | "elasticityEnabled"
+    | "magnetoelasticEnabled"
+    | "piezoelectricEnabled"
+    | "piezoEVoigtCPerM2"
+    | "piezoEpsilonSUpperFPerM"
+    | "piezoFreeChargeDensityCPerM3"
+  >,
+): string | null {
+  if (!draft.piezoelectricEnabled) return null;
+  const elasticityActive =
+    draft.isElasticSolidBody ||
+    (draft.isMagneticBody && (draft.elasticityEnabled || draft.magnetoelasticEnabled));
+  if (!elasticityActive) {
+    return "Coupled piezoelectricity requires an active elasticity module on this object.";
+  }
+  return validatePiezoelectricModuleDraft({
+    eVoigtCPerM2: draft.piezoEVoigtCPerM2,
+    epsilonSUpperFPerM: draft.piezoEpsilonSUpperFPerM,
+    freeChargeDensityCPerM3: draft.piezoFreeChargeDensityCPerM3,
+  });
+}
+
+export type DraftDampingSlice = Pick<UnifiedObjectMaterialDraft, "mechanicalDampingEta"> &
+  Partial<
+    Pick<
+      UnifiedObjectMaterialDraft,
+      | "mechanicalDampingKind"
+      | "kelvinVoigtMode"
+      | "kelvinVoigtFqL"
+      | "kelvinVoigtFqT"
+      | "kelvinVoigtPaS"
+      | "rayleighAlphaR"
+      | "rayleighBetaR"
+    >
+  >;
+
+export function draftToMaterialMechanicalDamping(
+  draft: DraftDampingSlice,
+): MaterialMechanicalDamping {
+  const kind =
+    draft.mechanicalDampingKind ??
+    (Number.isFinite(draft.mechanicalDampingEta) && draft.mechanicalDampingEta > 0
+      ? "mass_proportional"
+      : "none");
+  switch (kind) {
+    case "none":
+      return { kind: "none" };
+    case "mass_proportional":
+      return { kind: "mass_proportional", eta_m_per_s: draft.mechanicalDampingEta };
+    case "kelvin_voigt":
+      if (draft.kelvinVoigtMode === "voigt21") {
+        return {
+          kind: "kelvin_voigt",
+          viscosity_voigt_pa_s: [...(draft.kelvinVoigtPaS ?? new Array<number>(21).fill(0))],
+        };
+      }
+      return {
+        kind: "kelvin_voigt",
+        fq_longitudinal_hz: draft.kelvinVoigtFqL ?? 1e13,
+        fq_transverse_hz: draft.kelvinVoigtFqT ?? 1e13,
+      };
+    case "rayleigh":
+      return {
+        kind: "rayleigh",
+        alpha_r_per_s: draft.rayleighAlphaR ?? 0,
+        beta_r_s: draft.rayleighBetaR ?? 0,
+      };
+    case "combined":
+      return {
+        kind: "combined",
+        eta_m_per_s: draft.mechanicalDampingEta,
+        viscosity_voigt_pa_s: [...(draft.kelvinVoigtPaS ?? new Array<number>(21).fill(0))],
+      };
+  }
+}
+
+export function patchDraftFromMechanicalDamping(
+  next: MaterialMechanicalDamping,
+  current: UnifiedObjectMaterialDraft,
+): Partial<UnifiedObjectMaterialDraft> {
+  switch (next.kind) {
+    case "none":
+      return { mechanicalDampingKind: "none", mechanicalDampingEta: 0 };
+    case "mass_proportional":
+      return {
+        mechanicalDampingKind: "mass_proportional",
+        mechanicalDampingEta: next.eta_m_per_s,
+      };
+    case "kelvin_voigt":
+      if (Array.isArray(next.viscosity_voigt_pa_s)) {
+        return {
+          mechanicalDampingKind: "kelvin_voigt",
+          kelvinVoigtMode: "voigt21",
+          kelvinVoigtPaS: [...next.viscosity_voigt_pa_s],
+        };
+      }
+      return {
+        mechanicalDampingKind: "kelvin_voigt",
+        kelvinVoigtMode: "fq",
+        kelvinVoigtFqL: next.fq_longitudinal_hz ?? current.kelvinVoigtFqL,
+        kelvinVoigtFqT: next.fq_transverse_hz ?? current.kelvinVoigtFqT,
+      };
+    case "rayleigh":
+      return {
+        mechanicalDampingKind: "rayleigh",
+        rayleighAlphaR: next.alpha_r_per_s,
+        rayleighBetaR: next.beta_r_s,
+      };
+    case "combined":
+      return {
+        mechanicalDampingKind: "combined",
+        mechanicalDampingEta: next.eta_m_per_s,
+        kelvinVoigtPaS: [...next.viscosity_voigt_pa_s],
+      };
+  }
+}
+
+export function validateDraftMechanicalDamping(draft: DraftDampingSlice): string | null {
+  return validateMaterialMechanicalDamping(draftToMaterialMechanicalDamping(draft));
 }
 
 export function computeEffectiveC11Pa(
   draft: Pick<
     UnifiedObjectMaterialDraft,
     "elasticSymmetry" | "youngsModulusPa" | "poissonsRatio" | "c11"
-  >,
+  > &
+    Partial<Pick<UnifiedObjectMaterialDraft, "voigt21Pa">>,
 ): number | null {
   if (draft.elasticSymmetry === "isotropic") {
     const E = draft.youngsModulusPa;
@@ -144,6 +345,10 @@ export function computeEffectiveC11Pa(
     }
     return (E * (1 - nu)) / ((1 + nu) * (1 - 2 * nu));
   }
+  if (draft.elasticSymmetry === "anisotropic") {
+    const c11 = draft.voigt21Pa?.[0];
+    return typeof c11 === "number" && Number.isFinite(c11) && c11 > 0 ? c11 : null;
+  }
   return Number.isFinite(draft.c11) && draft.c11 > 0 ? draft.c11 : null;
 }
 
@@ -151,7 +356,8 @@ export function computeLongitudinalWaveSpeedMetersPerSec(
   draft: Pick<
     UnifiedObjectMaterialDraft,
     "density" | "elasticSymmetry" | "youngsModulusPa" | "poissonsRatio" | "c11"
-  >,
+  > &
+    Partial<Pick<UnifiedObjectMaterialDraft, "voigt21Pa">>,
 ): number | null {
   const c11Eff = computeEffectiveC11Pa(draft);
   if (c11Eff === null || !Number.isFinite(draft.density) || draft.density <= 0) {
@@ -204,28 +410,66 @@ function buildElasticPropertiesFromDraft(
     | "c33"
     | "c14"
     | "mechanicalDampingEta"
-  >,
+  > &
+    Partial<
+      Pick<
+        UnifiedObjectMaterialDraft,
+        | "c22"
+        | "c23"
+        | "c55"
+        | "c66"
+        | "voigt21Pa"
+        | "crystalRotationSo3"
+        | "mechanicalDampingKind"
+        | "kelvinVoigtMode"
+        | "kelvinVoigtFqL"
+        | "kelvinVoigtFqT"
+        | "kelvinVoigtPaS"
+        | "rayleighAlphaR"
+        | "rayleighBetaR"
+      >
+    >,
 ): Partial<MaterialPropertiesResource> {
+  const damping = draftToMaterialMechanicalDamping(draft);
   const base: Partial<MaterialPropertiesResource> = {
     density_kg_m3: draft.density,
     elastic_symmetry: draft.elasticSymmetry,
-    ...(Number.isFinite(draft.mechanicalDampingEta) && draft.mechanicalDampingEta > 0
-      ? { mechanical_damping_eta_m_per_s: draft.mechanicalDampingEta }
+    ...canonicalDampingProperties(damping),
+    ...(draft.crystalRotationSo3 != null
+      ? { crystal_rotation_so3: draft.crystalRotationSo3.map((row) => [...row]) }
       : {}),
   };
   if (draft.elasticSymmetry === "isotropic") {
     base.youngs_modulus_pa = draft.youngsModulusPa;
     base.poissons_ratio = draft.poissonsRatio;
+  } else if (draft.elasticSymmetry === "anisotropic") {
+    base.voigt_21_pa = [...(draft.voigt21Pa ?? new Array<number>(21).fill(0))];
   } else {
     base.c11_pa = draft.c11;
     base.c12_pa = draft.c12;
     base.c44_pa = draft.c44;
-    if (draft.elasticSymmetry === "hexagonal" || draft.elasticSymmetry === "trigonal_3m") {
+    if (
+      draft.elasticSymmetry === "hexagonal" ||
+      draft.elasticSymmetry === "trigonal_3m" ||
+      draft.elasticSymmetry === "tetragonal_4mmm" ||
+      draft.elasticSymmetry === "orthorhombic"
+    ) {
       base.c13_pa = draft.c13;
       base.c33_pa = draft.c33;
     }
     if (draft.elasticSymmetry === "trigonal_3m") {
       base.c14_pa = draft.c14;
+    }
+    if (
+      draft.elasticSymmetry === "tetragonal_4mmm" ||
+      draft.elasticSymmetry === "orthorhombic"
+    ) {
+      base.c66_pa = draft.c66 ?? draft.c44;
+    }
+    if (draft.elasticSymmetry === "orthorhombic") {
+      base.c22_pa = draft.c22 ?? draft.c11;
+      base.c23_pa = draft.c23 ?? draft.c12;
+      base.c55_pa = draft.c55 ?? draft.c44;
     }
   }
   return base;
@@ -285,7 +529,20 @@ export function resolveMaterialPropertiesFromDraft(
         | "c13"
         | "c33"
         | "c14"
+        | "c22"
+        | "c23"
+        | "c55"
+        | "c66"
+        | "voigt21Pa"
+        | "crystalRotationSo3"
+        | "mechanicalDampingKind"
         | "mechanicalDampingEta"
+        | "kelvinVoigtMode"
+        | "kelvinVoigtFqL"
+        | "kelvinVoigtFqT"
+        | "kelvinVoigtPaS"
+        | "rayleighAlphaR"
+        | "rayleighBetaR"
         | "magnetoelasticEnabled"
         | "magnetoelasticKind"
         | "lambdaS"
@@ -319,7 +576,20 @@ export function resolveMaterialPropertiesFromDraft(
         c13: draft.c13 ?? 75e9,
         c33: draft.c33 ?? 245e9,
         c14: draft.c14 ?? 9e9,
+        c22: draft.c22,
+        c23: draft.c23,
+        c55: draft.c55,
+        c66: draft.c66,
+        voigt21Pa: draft.voigt21Pa,
+        crystalRotationSo3: draft.crystalRotationSo3,
+        mechanicalDampingKind: draft.mechanicalDampingKind,
         mechanicalDampingEta: draft.mechanicalDampingEta ?? 0,
+        kelvinVoigtMode: draft.kelvinVoigtMode,
+        kelvinVoigtFqL: draft.kelvinVoigtFqL,
+        kelvinVoigtFqT: draft.kelvinVoigtFqT,
+        kelvinVoigtPaS: draft.kelvinVoigtPaS,
+        rayleighAlphaR: draft.rayleighAlphaR,
+        rayleighBetaR: draft.rayleighBetaR,
       }),
     };
   }
@@ -357,8 +627,7 @@ export function resolveMaterialPropertiesFromDraft(
   };
 
   const isMagnetoelastic =
-    draft.magnetoelasticEnabled === true ||
-    draft.materialClass === "magnetoelastic";
+    draft.magnetoelasticEnabled === true || draft.materialClass === "magnetoelastic";
   if (!isMagnetoelastic) {
     return magnetic;
   }
@@ -376,7 +645,20 @@ export function resolveMaterialPropertiesFromDraft(
       c13: draft.c13 ?? 75e9,
       c33: draft.c33 ?? 245e9,
       c14: draft.c14 ?? 9e9,
+      c22: draft.c22,
+      c23: draft.c23,
+      c55: draft.c55,
+      c66: draft.c66,
+      voigt21Pa: draft.voigt21Pa,
+      crystalRotationSo3: draft.crystalRotationSo3,
+      mechanicalDampingKind: draft.mechanicalDampingKind,
       mechanicalDampingEta: draft.mechanicalDampingEta ?? 0,
+      kelvinVoigtMode: draft.kelvinVoigtMode,
+      kelvinVoigtFqL: draft.kelvinVoigtFqL,
+      kelvinVoigtFqT: draft.kelvinVoigtFqT,
+      kelvinVoigtPaS: draft.kelvinVoigtPaS,
+      rayleighAlphaR: draft.rayleighAlphaR,
+      rayleighBetaR: draft.rayleighBetaR,
     }),
     ...buildMagnetoelasticPropertiesFromDraft({
       magnetoelasticKind: draft.magnetoelasticKind ?? "cubic",
@@ -389,303 +671,4 @@ export function resolveMaterialPropertiesFromDraft(
       includeLatticeRotation: draft.includeLatticeRotation ?? true,
     }),
   };
-}
-
-/**
- * Builds canonical `fullmag_ir::ObjectElasticityModuleIR` JSON for `scene.elasticity_modules`
- * and `objects[i].physics_stack` (`kind: "elasticity"`).
- */
-export function buildCanonicalElasticityModuleIR(
-  objectId: string,
-  draft: Pick<
-    UnifiedObjectMaterialDraft,
-    | "density"
-    | "elasticSymmetry"
-    | "youngsModulusPa"
-    | "poissonsRatio"
-    | "c11"
-    | "c12"
-    | "c44"
-    | "c13"
-    | "c33"
-    | "c14"
-    | "mechanicalDampingEta"
-  >,
-  existingModule?: Record<string, unknown> | null,
-): JsonObject {
-  let stiffness: JsonObject;
-  switch (draft.elasticSymmetry) {
-    case "isotropic": {
-      const E = draft.youngsModulusPa;
-      const nu = draft.poissonsRatio;
-      const muPa = E / (2 * (1 + nu));
-      const lambdaPa = (E * nu) / ((1 + nu) * (1 - 2 * nu));
-      stiffness = {
-        symmetry: "isotropic",
-        lambda_pa: lambdaPa,
-        mu_pa: muPa,
-      };
-      break;
-    }
-    case "cubic":
-      stiffness = {
-        symmetry: "cubic",
-        c11_pa: draft.c11,
-        c12_pa: draft.c12,
-        c44_pa: draft.c44,
-      };
-      break;
-    case "hexagonal":
-      stiffness = {
-        symmetry: "hexagonal",
-        c11_pa: draft.c11,
-        c12_pa: draft.c12,
-        c13_pa: draft.c13,
-        c33_pa: draft.c33,
-        c44_pa: draft.c44,
-      };
-      break;
-    case "trigonal_3m":
-      // fullmag-ir StiffnessTensorIR::Trigonal3m serializes as "trigonal3m" under snake_case.
-      stiffness = {
-        symmetry: "trigonal3m",
-        c11_pa: draft.c11,
-        c12_pa: draft.c12,
-        c13_pa: draft.c13,
-        c14_pa: draft.c14,
-        c33_pa: draft.c33,
-        c44_pa: draft.c44,
-      };
-      break;
-  }
-
-  const existingDamping = asRecord(existingModule?.damping);
-  const existingDampingKind =
-    typeof existingDamping?.kind === "string" ? existingDamping.kind : null;
-  const hasPositiveEta =
-    Number.isFinite(draft.mechanicalDampingEta) && draft.mechanicalDampingEta > 0;
-
-  let damping: JsonObject;
-  if (
-    existingDampingKind === "combined" &&
-    Array.isArray(existingDamping?.viscosity_voigt_pa_s)
-  ) {
-    damping = hasPositiveEta
-      ? {
-          kind: "combined",
-          eta_m_per_s: draft.mechanicalDampingEta,
-          viscosity_voigt_pa_s: existingDamping.viscosity_voigt_pa_s as JsonValue,
-        }
-      : {
-          kind: "kelvin_voigt",
-          viscosity_voigt_pa_s: existingDamping.viscosity_voigt_pa_s as JsonValue,
-        };
-  } else if (
-    existingDampingKind === "kelvin_voigt" &&
-    Array.isArray(existingDamping?.viscosity_voigt_pa_s)
-  ) {
-    damping = hasPositiveEta
-      ? {
-          kind: "combined",
-          eta_m_per_s: draft.mechanicalDampingEta,
-          viscosity_voigt_pa_s: existingDamping.viscosity_voigt_pa_s as JsonValue,
-        }
-      : (existingDamping as JsonObject);
-  } else if (existingDampingKind === "rayleigh" && !hasPositiveEta) {
-    damping = existingDamping as JsonObject;
-  } else if (hasPositiveEta) {
-    damping = { kind: "mass_proportional", eta_m_per_s: draft.mechanicalDampingEta };
-  } else {
-    damping = { kind: "none" };
-  }
-
-  return {
-    id:
-      typeof existingModule?.id === "string" && existingModule.id.trim().length > 0
-        ? existingModule.id
-        : `${objectId}_elasticity`,
-    object_id: objectId,
-    density_kg_m3: draft.density,
-    stiffness,
-    damping,
-    ...(existingModule?.crystal_rotation_so3 != null
-      ? { crystal_rotation_so3: existingModule.crystal_rotation_so3 as JsonValue }
-      : {}),
-    ...(existingModule?.absorbing_boundary != null
-      ? { absorbing_boundary: existingModule.absorbing_boundary as JsonValue }
-      : {}),
-    thermal_bath_enabled:
-      typeof existingModule?.thermal_bath_enabled === "boolean"
-        ? existingModule.thermal_bath_enabled
-        : false,
-  };
-}
-
-/**
- * Builds canonical `fullmag_ir::ObjectMagnetoelasticModuleIR` JSON for
- * `scene.magnetoelastic_modules` and `objects[i].physics_stack` (`kind: "magnetoelastic"`).
- */
-export function buildCanonicalMagnetoelasticModuleIR(
-  objectId: string,
-  draft: Pick<
-    UnifiedObjectMaterialDraft,
-    | "magnetoelasticKind"
-    | "lambdaS"
-    | "b1"
-    | "b2"
-    | "b3"
-    | "b4"
-    | "anisotropyReference"
-    | "includeLatticeRotation"
-  >,
-  existingModule?: Record<string, unknown> | null,
-): JsonObject {
-  const existingLaw = asRecord(existingModule?.law);
-  const lawName =
-    typeof existingLaw?.name === "string" && existingLaw.name.trim().length > 0
-      ? existingLaw.name
-      : `${objectId}_mel`;
-
-  let law: JsonObject;
-  switch (draft.magnetoelasticKind) {
-    case "isotropic":
-      law = {
-        kind: "isotropic",
-        name: lawName,
-        lambda_s: draft.lambdaS,
-      };
-      break;
-    case "cubic":
-      law = {
-        kind: "cubic",
-        name: lawName,
-        b1: draft.b1,
-        b2: draft.b2,
-      };
-      break;
-    case "hexagonal":
-      law = {
-        kind: "hexagonal",
-        name: lawName,
-        b1_pa: draft.b1,
-        b2_pa: draft.b2,
-        b3_pa: draft.b3,
-        b4_pa: draft.b4,
-      };
-      break;
-  }
-
-  return {
-    id:
-      typeof existingModule?.id === "string" && existingModule.id.trim().length > 0
-        ? existingModule.id
-        : `${objectId}_magnetoelastic`,
-    object_id: objectId,
-    law,
-    include_lattice_rotation: draft.includeLatticeRotation,
-    include_shape_rotation:
-      typeof existingModule?.include_shape_rotation === "boolean"
-        ? existingModule.include_shape_rotation
-        : false,
-    include_barnett_gyromagnetic:
-      typeof existingModule?.include_barnett_gyromagnetic === "boolean"
-        ? existingModule.include_barnett_gyromagnetic
-        : false,
-    anisotropy_reference: draft.anisotropyReference,
-  };
-}
-
-export function buildConstitutiveMergePatch(
-  constitutiveKey: string,
-  draft: Pick<
-    UnifiedObjectMaterialDraft,
-    | "objectId"
-    | "isMagneticBody"
-    | "gamma"
-    | "landeG"
-    | "sigma"
-    | "density"
-    | "magnetoelasticEnabled"
-    | "b1"
-    | "b2"
-    | "c11"
-    | "c12"
-    | "c44"
-  >,
-  currentTransports?: SceneResource["current_transports"],
-  syncTransportSigma = false,
-): JsonObject {
-  let updatedCurrentTransports: SceneResource["current_transports"] | undefined;
-  if (
-    syncTransportSigma &&
-    Array.isArray(currentTransports) &&
-    currentTransports.length > 0 &&
-    draft.objectId
-  ) {
-    let touched = false;
-    const mapped = currentTransports.map((entry) => {
-      const rec = asRecord(entry);
-      const mats = Array.isArray(rec?.materials) ? rec.materials : null;
-      if (!rec || !mats) return entry;
-      let entryTouched = false;
-      const nextMats = mats.map((assignment) => {
-        const assignRec = asRecord(assignment);
-        const regionRec = asRecord(assignRec?.region);
-        const matRec = asRecord(assignRec?.material);
-        if (
-          regionRec?.object_id === draft.objectId &&
-          !regionRec.region_id &&
-          matRec &&
-          typeof matRec.sigma_Spm === "number"
-        ) {
-          entryTouched = true;
-          touched = true;
-          return {
-            ...assignRec,
-            material: {
-              ...matRec,
-              sigma_Spm: draft.sigma,
-            },
-          };
-        }
-        return assignment;
-      });
-      return entryTouched ? ({ ...rec, materials: nextMats } as typeof entry) : entry;
-    });
-    if (touched) {
-      updatedCurrentTransports = mapped;
-    }
-  }
-
-  const mergePatch: JsonObject = {
-    study: {
-      ...(draft.isMagneticBody && Number.isFinite(draft.gamma) && draft.gamma > 0
-        ? { solver: { gamma: String(draft.gamma) } }
-        : {}),
-      visualization_hint: {
-        material_constitutive: {
-          [constitutiveKey]: {
-            gamma: draft.gamma,
-            lande_g: draft.landeG,
-            conductivity: draft.sigma,
-            density: draft.density,
-            magnetoelastic: {
-              enabled: draft.magnetoelasticEnabled,
-              b1: draft.b1,
-              b2: draft.b2,
-              c11: draft.c11,
-              c12: draft.c12,
-              c44: draft.c44,
-            },
-          },
-        },
-      },
-    },
-  };
-  if (updatedCurrentTransports) {
-    mergePatch.current_transports = JSON.parse(
-      JSON.stringify(updatedCurrentTransports),
-    ) as JsonValue;
-  }
-  return mergePatch;
 }

@@ -20,6 +20,10 @@ pub(crate) mod accepted_terminal_charge;
 mod charge_transport;
 mod eigen;
 mod frequency_domain;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+mod mtj_interfaces;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) mod mtj_transport;
 mod plan;
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
 mod object_average;
@@ -35,6 +39,32 @@ mod stage_oersted;
 mod stage_transport;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod steady_transport;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) mod tier2_spin_transport;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub use mtj_transport::{solve_fem_mtj_tunnel_transport_cpu, FemTunnelOracleResult};
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub use tier2_spin_transport::{
+    attempt_fem_tier2_pgbb_relax_step, run_fem_tier2_spin_transport_session,
+    FemTier2FieldsSnapshot, FemTier2InterfaceObsSummary, FemTier2SessionResult,
+    FemTier2SpinStateSummary,
+};
+
+/// Returns the `SolvedAntennaDrive` ID consumed by an MTJ circuit field line, if any.
+pub(crate) fn mtj_circuit_consumed_antenna_drive_id(plan: &fullmag_ir::FemPlanIR) -> Option<&str> {
+    match plan
+        .mtj_interfaces
+        .as_ref()
+        .and_then(|mtj| mtj.tunnel_transport.as_ref())
+        .and_then(|tr| tr.oersted.field_line_basis.as_ref())
+    {
+        Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+            drive_id,
+            ..
+        }) => Some(drive_id.as_str()),
+        _ => None,
+    }
+}
 #[allow(unused_imports)]
 pub(crate) use availability::{
     is_cpu_available, is_gpu_available, native_availability, native_frequency_domain_availability,
@@ -51,6 +81,9 @@ pub(crate) use charge_transport::{
 pub(crate) use eigen::{gpu_eigen_dense_solve, GpuEigenResult};
 #[cfg(test)]
 pub(crate) use frequency_domain::measured_modal_gpu_attestation_fixture;
+#[allow(unused_imports)]
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) use frequency_domain::solve_native_modal_eigen_with_mtj_extension;
 #[allow(unused_imports)]
 pub(crate) use frequency_domain::{
     solve_native_driven_frequency_response, solve_native_driven_response_contract,
@@ -69,6 +102,7 @@ pub(crate) use frequency_domain::{
     NativeModalEigenPoissonAirboxBlockProblem, NativeModalEigenRequest,
     NativeModalEigenSharedDomainProblem, NativeModalEigenSparseOperatorProblem, NativeModalEigenTypedResult,
     NativeModalExecutionTarget, NativeModalGpuAttestation, NativeModalGpuOperatorKind,
+    NativeModalIecPair, NativeModalInteractionsExtension,
 };
 #[allow(unused_imports)]
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
@@ -103,6 +137,8 @@ pub(crate) use stage_coupled::StageM2CoupledProvider;
 pub(crate) use stage_oersted::{plan_requests_stage_oersted_callback, StageOerstedProvider};
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) use stage_transport::{plan_requests_stage_transport_callback, StageTransportProvider};
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) use tier2_spin_transport::plan_has_tier2_spin_transport;
 #[cfg(all(test, any(feature = "fem-gpu", feature = "fem-native")))]
 pub(crate) use steady_transport::test_resolved_plan as test_resolved_steady_transport_plan;
 #[allow(unused_imports)]
@@ -614,6 +650,94 @@ impl PackedNativeMesh {
         }
     }
 
+    pub(crate) fn normalize_v3_one_owner_material_interfaces(
+        &mut self,
+        mesh: &fullmag_ir::MeshIR,
+    ) {
+        use std::collections::HashMap;
+        fn tri_key(a: u32, b: u32, c: u32) -> [u32; 4] {
+            let mut k = [a, b, c, u32::MAX];
+            k[..3].sort_unstable();
+            k
+        }
+        fn quad_key(a: u32, b: u32, c: u32, d: u32) -> [u32; 4] {
+            let mut k = [a, b, c, d];
+            k.sort_unstable();
+            k
+        }
+
+        let mut face_owners: HashMap<[u32; 4], u32> = HashMap::new();
+        for (cell_idx, cell_type) in mesh.cells.types.iter().enumerate() {
+            let Some(nodes) = mesh.cells.item_nodes(cell_idx) else {
+                continue;
+            };
+            match cell_type {
+                fullmag_ir::FemCellTypeIR::Tet4 if nodes.len() == 4 => {
+                    for f in [
+                        tri_key(nodes[0], nodes[1], nodes[2]),
+                        tri_key(nodes[0], nodes[1], nodes[3]),
+                        tri_key(nodes[1], nodes[2], nodes[3]),
+                        tri_key(nodes[2], nodes[0], nodes[3]),
+                    ] {
+                        *face_owners.entry(f).or_insert(0) += 1;
+                    }
+                }
+                fullmag_ir::FemCellTypeIR::Prism6 if nodes.len() == 6 => {
+                    for f in [
+                        tri_key(nodes[0], nodes[1], nodes[2]),
+                        tri_key(nodes[3], nodes[4], nodes[5]),
+                        quad_key(nodes[0], nodes[1], nodes[4], nodes[3]),
+                        quad_key(nodes[1], nodes[2], nodes[5], nodes[4]),
+                        quad_key(nodes[2], nodes[0], nodes[3], nodes[5]),
+                    ] {
+                        *face_owners.entry(f).or_insert(0) += 1;
+                    }
+                }
+                fullmag_ir::FemCellTypeIR::Pyramid5 if nodes.len() == 5 => {
+                    for f in [
+                        quad_key(nodes[0], nodes[1], nodes[2], nodes[3]),
+                        tri_key(nodes[0], nodes[1], nodes[4]),
+                        tri_key(nodes[1], nodes[2], nodes[4]),
+                        tri_key(nodes[2], nodes[3], nodes[4]),
+                        tri_key(nodes[3], nodes[0], nodes[4]),
+                    ] {
+                        *face_owners.entry(f).or_insert(0) += 1;
+                    }
+                }
+                fullmag_ir::FemCellTypeIR::Hex8 if nodes.len() == 8 => {
+                    for f in [
+                        quad_key(nodes[0], nodes[1], nodes[2], nodes[3]),
+                        quad_key(nodes[4], nodes[5], nodes[6], nodes[7]),
+                        quad_key(nodes[0], nodes[1], nodes[5], nodes[4]),
+                        quad_key(nodes[1], nodes[2], nodes[6], nodes[5]),
+                        quad_key(nodes[2], nodes[3], nodes[7], nodes[6]),
+                        quad_key(nodes[3], nodes[0], nodes[4], nodes[7]),
+                    ] {
+                        *face_owners.entry(f).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (facet_idx, role) in self.facet_roles.iter_mut().enumerate() {
+            if *role != ffi::FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE {
+                continue;
+            }
+            let Some(nodes) = mesh.facets.item_nodes(facet_idx) else {
+                continue;
+            };
+            let key = match nodes.len() {
+                3 => tri_key(nodes[0], nodes[1], nodes[2]),
+                4 => quad_key(nodes[0], nodes[1], nodes[2], nodes[3]),
+                _ => continue,
+            };
+            if face_owners.get(&key).copied().unwrap_or(0) == 1 {
+                *role = ffi::FULLMAG_FEM_FACET_ROLE_EXTERIOR;
+            }
+        }
+    }
+
     pub(crate) fn descriptor(&self, mesh: &fullmag_ir::MeshIR) -> ffi::fullmag_fem_mesh_desc {
         ffi::fullmag_fem_mesh_desc {
             abi_version: ffi::FULLMAG_FEM_MESH_DESC_ABI_VERSION,
@@ -696,9 +820,94 @@ fn pack_native_mixed_body_certificate(
     let Some(report) = plan.mesh_build_report.as_ref() else {
         return Ok(None);
     };
-    let Some(certificate) = report.mixed_layer_topology_certificate_v2.as_ref() else {
-        return Ok(None);
-    };
+    let (regions, pairs): (Vec<(&str, u32)>, Vec<(&str, &str, &str, f64)>) =
+        if let Some(certificate) = report.mixed_layer_topology_certificate_v2.as_ref() {
+            (
+                certificate
+                    .magnetic_regions
+                    .iter()
+                    .map(|r| (r.object_id.as_str(), r.body_marker))
+                    .collect(),
+                certificate
+                    .body_separation_pairs
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.body_a.as_str(),
+                            p.body_b.as_str(),
+                            p.contact_state.as_str(),
+                            p.min_gap_m,
+                        )
+                    })
+                    .collect(),
+            )
+        } else if let Some(v3) = report.mixed_layer_topology_certificate_v3.as_ref() {
+            let (nm_solid_markers_vec, _) = non_magnetic_solid_markers_and_objects(plan);
+            let nm_solid_markers: BTreeSet<u32> = nm_solid_markers_vec.into_iter().collect();
+            let mag_regions: Vec<(&str, u32)> = v3
+                .magnetic_regions
+                .iter()
+                .filter(|r| !nm_solid_markers.contains(&r.body_marker))
+                .map(|r| (r.object_id.as_str(), r.body_marker))
+                .collect();
+            if mag_regions.is_empty() {
+                return Ok(None);
+            }
+            let mag_object_ids: BTreeSet<&str> =
+                mag_regions.iter().map(|&(oid, _)| oid).collect();
+            let mag_pairs: Vec<_> = v3
+                .body_separation_pairs
+                .iter()
+                .filter(|p| {
+                    mag_object_ids.contains(p.body_a.as_str())
+                        && mag_object_ids.contains(p.body_b.as_str())
+                })
+                .collect();
+
+            let split_demag_admitted = !plan.enable_demag
+                || (!v3.scalar_potential_tie_pairs.is_empty()
+                    && matches!(
+                        plan.demag_realization,
+                        Some(
+                            fullmag_ir::ResolvedFemDemagIR::PoissonRobin
+                                | fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet
+                        )
+                    ));
+            if !mag_pairs.iter().all(|pair| {
+                (matches!(
+                    pair.contact_state.as_str(),
+                    "separated" | "spacer_coupled"
+                ) && pair.shared_node_count == 0
+                    && pair.min_gap_m > 0.0)
+                    || (split_demag_admitted
+                        && pair.contact_state == "touching_split_interface"
+                        && pair.shared_node_count == 0
+                        && pair.min_gap_m == 0.0)
+            }) {
+                return Ok(None);
+            }
+            (
+                mag_regions,
+                mag_pairs
+                    .into_iter()
+                    .map(|p| {
+                        let mapped_state = if p.contact_state == "touching_split_interface" {
+                            "touching_split_interface"
+                        } else {
+                            "separated"
+                        };
+                        (
+                            p.body_a.as_str(),
+                            p.body_b.as_str(),
+                            mapped_state,
+                            p.min_gap_m,
+                        )
+                    })
+                    .collect(),
+            )
+        } else {
+            return Ok(None);
+        };
     if plan.mesh.element_markers.len() != plan.mesh.cells.types.len() {
         return Err(RunError {
             message: "mixed-body certificate requires one element marker per realized cell"
@@ -706,26 +915,25 @@ fn pack_native_mixed_body_certificate(
         });
     }
 
-    let mut body_markers = Vec::with_capacity(certificate.magnetic_regions.len());
+    let mut body_markers = Vec::with_capacity(regions.len());
     let mut body_node_offsets = vec![0u64];
     let mut body_node_indices = Vec::new();
     let mut body_index_by_object = HashMap::new();
-    for (body_index, region) in certificate.magnetic_regions.iter().enumerate() {
+    for (body_index, &(object_id, body_marker)) in regions.iter().enumerate() {
         if body_index_by_object
-            .insert(region.object_id.as_str(), body_index as u32)
+            .insert(object_id, body_index as u32)
             .is_some()
         {
             return Err(RunError {
                 message: format!(
-                    "mixed-body certificate repeats magnetic object '{}'",
-                    region.object_id
+                    "mixed-body certificate repeats magnetic object '{object_id}'"
                 ),
             });
         }
-        body_markers.push(region.body_marker);
+        body_markers.push(body_marker);
         let mut nodes = BTreeSet::new();
         for cell in 0..plan.mesh.cells.types.len() {
-            if plan.mesh.element_markers[cell] != region.body_marker {
+            if plan.mesh.element_markers[cell] != body_marker {
                 continue;
             }
             let cell_nodes = plan.mesh.cells.item_nodes(cell).ok_or_else(|| RunError {
@@ -738,8 +946,7 @@ fn pack_native_mixed_body_certificate(
         if nodes.is_empty() {
             return Err(RunError {
                 message: format!(
-                    "mixed-body certificate body marker {} has no realized cells",
-                    region.body_marker
+                    "mixed-body certificate body marker {body_marker} has no realized cells"
                 ),
             });
         }
@@ -747,21 +954,19 @@ fn pack_native_mixed_body_certificate(
         body_node_offsets.push(body_node_indices.len() as u64);
     }
 
-    let mut pair_body_a = Vec::with_capacity(certificate.body_separation_pairs.len());
-    let mut pair_body_b = Vec::with_capacity(certificate.body_separation_pairs.len());
-    let mut pair_min_gap_m = Vec::with_capacity(certificate.body_separation_pairs.len());
-    let mut pair_contact_state = Vec::with_capacity(certificate.body_separation_pairs.len());
-    for pair in &certificate.body_separation_pairs {
-        let body_a = *body_index_by_object.get(pair.body_a.as_str()).ok_or_else(|| RunError {
+    let mut pair_body_a = Vec::with_capacity(pairs.len());
+    let mut pair_body_b = Vec::with_capacity(pairs.len());
+    let mut pair_min_gap_m = Vec::with_capacity(pairs.len());
+    let mut pair_contact_state = Vec::with_capacity(pairs.len());
+    for (raw_a, raw_b, contact_state, min_gap_m) in pairs {
+        let body_a = *body_index_by_object.get(raw_a).ok_or_else(|| RunError {
             message: format!(
-                "mixed-body separation pair references unknown body '{}'",
-                pair.body_a
+                "mixed-body separation pair references unknown body '{raw_a}'"
             ),
         })?;
-        let body_b = *body_index_by_object.get(pair.body_b.as_str()).ok_or_else(|| RunError {
+        let body_b = *body_index_by_object.get(raw_b).ok_or_else(|| RunError {
             message: format!(
-                "mixed-body separation pair references unknown body '{}'",
-                pair.body_b
+                "mixed-body separation pair references unknown body '{raw_b}'"
             ),
         })?;
         if body_a == body_b {
@@ -776,9 +981,11 @@ fn pack_native_mixed_body_certificate(
         };
         pair_body_a.push(body_a);
         pair_body_b.push(body_b);
-        pair_min_gap_m.push(pair.min_gap_m);
-        pair_contact_state.push(if pair.contact_state == "separated" {
+        pair_min_gap_m.push(min_gap_m);
+        pair_contact_state.push(if contact_state == "separated" {
             ffi::FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED
+        } else if contact_state == "touching_split_interface" {
+            ffi::FULLMAG_FEM_MIXED_BODY_CONTACT_TOUCHING_SPLIT_INTERFACE
         } else {
             0
         });
@@ -1165,31 +1372,59 @@ fn resolve_fem_object_element_marker(
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn non_magnetic_solid_markers_and_objects(
+pub(super) fn non_magnetic_solid_markers_and_objects(
     plan: &fullmag_ir::FemPlanIR,
 ) -> (Vec<u32>, BTreeSet<String>) {
-    let Some(mech) = plan.mechanics.as_ref() else {
-        return (Vec::new(), BTreeSet::new());
-    };
-    if plan.is_elastic_only() || mech.materials_voigt_lab.is_empty() {
-        return (Vec::new(), BTreeSet::new());
-    }
     let mut fm_markers = BTreeSet::new();
     let mut nm_markers = BTreeSet::new();
     let mut nm_objects = BTreeSet::new();
-    for mat in &mech.materials_voigt_lab {
-        let marker = resolve_fem_object_element_marker(
-            plan,
-            &mat.object_id,
-            &mat.geometry_name,
-            u32::from(mat.material_id),
-        );
-        if mat.is_ferromagnet {
-            fm_markers.insert(marker);
-        } else {
-            nm_markers.insert(marker);
-            nm_objects.insert(mat.object_id.clone());
-            nm_objects.insert(mat.geometry_name.clone());
+    if let Some(mech) = plan.mechanics.as_ref() {
+        if !plan.is_elastic_only() && !mech.materials_voigt_lab.is_empty() {
+            for mat in &mech.materials_voigt_lab {
+                let marker = resolve_fem_object_element_marker(
+                    plan,
+                    &mat.object_id,
+                    &mat.geometry_name,
+                    u32::from(mat.material_id),
+                );
+                if mat.is_ferromagnet {
+                    fm_markers.insert(marker);
+                } else {
+                    nm_markers.insert(marker);
+                    nm_objects.insert(mat.object_id.clone());
+                    nm_objects.insert(mat.geometry_name.clone());
+                }
+            }
+        }
+    }
+    if let Ok(Some((_, tier2))) = tier2_spin_transport::tier2_plan_entry(plan) {
+        if tier2.element_materials.len() == plan.mesh.element_markers.len() {
+            for (elem_idx, mat) in tier2.element_materials.iter().enumerate() {
+                let marker = plan.mesh.element_markers[elem_idx];
+                if marker == 0 {
+                    continue;
+                }
+                if mat.is_magnetic {
+                    fm_markers.insert(marker);
+                } else {
+                    nm_markers.insert(marker);
+                }
+            }
+            for seg in &plan.object_segments {
+                let start = seg.element_start as usize;
+                let end = start.saturating_add(seg.element_count as usize);
+                if start < end
+                    && end <= tier2.element_materials.len()
+                    && tier2.element_materials[start..end]
+                        .iter()
+                        .all(|mat| !mat.is_magnetic)
+                {
+                    nm_objects.insert(seg.object_id.clone());
+                    if let Some(gid) = seg.geometry_id.as_ref() {
+                        nm_objects.insert(gid.clone());
+                    }
+                }
+            }
         }
     }
     let pure_nm_markers: Vec<u32> = nm_markers
@@ -1211,6 +1446,7 @@ fn normalized_native_runtime_element_markers(
     let nm_solid_markers: BTreeSet<u32> = nm_solid_markers_vec.into_iter().collect();
 
     let preserve_body_markers = preserve_mixed_body_markers_for_runtime(plan)
+        || tier2_spin_transport::plan_has_tier2_spin_transport(plan)
         || plan.mechanics.as_ref().is_some_and(|m| {
             m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain
                 && m.materials_voigt_lab.len() > 1
@@ -1419,7 +1655,11 @@ pub(crate) struct NativeFemBackend {
     adaptive_max_error: Option<f64>,
     backend_create_wall_time_ns: Option<u64>,
     rotated_dmi_only: bool,
+    has_mtj_interfaces: bool,
+    mtj_transport_info: Option<mtj_transport::MtjTransportRuntimeInfo>,
+    is_gpu_device: bool,
     has_cpu_mechanics: bool,
+    has_piezo_mechanics: bool,
     /// (core periodic map revision, local node count, map SHA-256); the map is
     /// copied and hashed again only when its native revision changes.
     local_node_map_identity: std::sync::Mutex<Option<(u64, u64, String)>>,
@@ -1432,6 +1672,330 @@ struct Dg0EnergyProjection {
     elements: Arc<[[u32; 4]]>,
     magnetic_elements: Arc<[bool]>,
     saturation_magnetisation_by_element: Arc<[f64]>,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+struct PackedFemPiezoExt {
+    region_piezo: Vec<ffi::fullmag_fem_region_piezo_v1>,
+    electric_bcs: Vec<ffi::fullmag_fem_electric_bc_desc_v1>,
+    env_times_s: Vec<f64>,
+    env_values: Vec<f64>,
+    potential_order: u32,
+    floating_electrode_count: u32,
+    gauss_solver_policy: u32,
+    gauss_rel_tol: f64,
+    gauss_abs_tol: f64,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+impl PackedFemPiezoExt {
+    fn as_ffi(&self) -> ffi::fullmag_fem_mechanics_piezo_ext_v1 {
+        ffi::fullmag_fem_mechanics_piezo_ext_v1 {
+            abi_version: ffi::FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_piezo_ext_v1>() as u32,
+            potential_order: self.potential_order,
+            floating_electrode_count: self.floating_electrode_count,
+            gauss_solver_policy: self.gauss_solver_policy,
+            reserved0: 0,
+            gauss_rel_tol: self.gauss_rel_tol,
+            gauss_abs_tol: self.gauss_abs_tol,
+            region_piezo: if self.region_piezo.is_empty() {
+                std::ptr::null()
+            } else {
+                self.region_piezo.as_ptr()
+            },
+            region_piezo_count: self.region_piezo.len() as u64,
+            electric_bcs: if self.electric_bcs.is_empty() {
+                std::ptr::null()
+            } else {
+                self.electric_bcs.as_ptr()
+            },
+            electric_bc_count: self.electric_bcs.len() as u64,
+            env_times_s: if self.env_times_s.is_empty() {
+                std::ptr::null()
+            } else {
+                self.env_times_s.as_ptr()
+            },
+            env_values: if self.env_values.is_empty() {
+                std::ptr::null()
+            } else {
+                self.env_values.as_ptr()
+            },
+            env_table_len: self.env_times_s.len() as u64,
+        }
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn pack_piezo_time_envelope(
+    env_ir: Option<&fullmag_ir::TimeEnvelopeIR>,
+    env_times_s: &mut Vec<f64>,
+    env_values: &mut Vec<f64>,
+) -> Result<(u32, u32, u32, u32, [f64; 4]), RunError> {
+    let Some(env) = env_ir else {
+        return Ok((0, 0, 0, 0, [0.0; 4]));
+    };
+    use fullmag_engine::fdm::cpu::elastodynamics::absorbers_and_drives::{
+        compile_time_envelope, CompiledTimeEnvelope,
+    };
+    let compiled = compile_time_envelope(env).map_err(|err| RunError {
+        message: format!("FEM piezoelectric electric BC time envelope compile failed: {err}"),
+    })?;
+    match compiled {
+        CompiledTimeEnvelope::Inline(fullmag_ir::TimeEnvelopeIR::Constant { value }) => {
+            Ok((1, 0, 0, 0, [value, 0.0, 0.0, 0.0]))
+        }
+        CompiledTimeEnvelope::Inline(fullmag_ir::TimeEnvelopeIR::Sinusoidal {
+            amplitude,
+            frequency_hz,
+            phase_rad,
+            offset,
+        }) => Ok((2, 0, 0, 0, [amplitude, frequency_hz, phase_rad, offset])),
+        CompiledTimeEnvelope::Inline(fullmag_ir::TimeEnvelopeIR::Pulse {
+            amplitude,
+            t_on_s,
+            t_off_s,
+        }) => Ok((3, 0, 0, 0, [amplitude, t_on_s, t_off_s, 0.0])),
+        CompiledTimeEnvelope::Inline(fullmag_ir::TimeEnvelopeIR::PiecewiseLinear { points }) => {
+            let offset = u32::try_from(env_times_s.len()).map_err(|_| RunError {
+                message: "FEM piezoelectric envelope table offset exceeds u32".to_string(),
+            })?;
+            let count = u32::try_from(points.len()).map_err(|_| RunError {
+                message: "FEM piezoelectric envelope table length exceeds u32".to_string(),
+            })?;
+            for pt in &points {
+                env_times_s.push(pt.time_s);
+                env_values.push(pt.value);
+            }
+            // interp_mode = Linear (0), extrap_mode = Hold (1) in upper 16 bits
+            Ok((4, offset, count, 1u32 << 16, [0.0; 4]))
+        }
+        CompiledTimeEnvelope::Inline(fullmag_ir::TimeEnvelopeIR::Sinc {
+            amplitude,
+            center_s,
+            bandwidth_hz,
+            offset,
+        }) => Ok((5, 0, 0, 0, [amplitude, center_s, bandwidth_hz, offset])),
+        CompiledTimeEnvelope::Inline(fullmag_ir::TimeEnvelopeIR::Tabulated { .. }) => Err(RunError {
+            message: "piezoelectric tabulated time envelope was not materialized by compile_time_envelope"
+                .to_string(),
+        }),
+        CompiledTimeEnvelope::Tabulated {
+            points,
+            interpolation,
+            extrapolation,
+        } => {
+            let offset = u32::try_from(env_times_s.len()).map_err(|_| RunError {
+                message: "FEM piezoelectric tabulated envelope offset exceeds u32".to_string(),
+            })?;
+            let count = u32::try_from(points.len()).map_err(|_| RunError {
+                message: "FEM piezoelectric tabulated envelope length exceeds u32".to_string(),
+            })?;
+            for (t, v) in &points {
+                env_times_s.push(*t);
+                env_values.push(*v);
+            }
+            let interp_mode = match interpolation {
+                fullmag_ir::TimeEnvelopeInterpolationIR::Linear => 0u32,
+                fullmag_ir::TimeEnvelopeInterpolationIR::Previous => 1u32,
+            };
+            let extrap_mode = match extrapolation {
+                fullmag_ir::TimeEnvelopeExtrapolationIR::Zero => 0u32,
+                fullmag_ir::TimeEnvelopeExtrapolationIR::Hold => 1u32,
+                fullmag_ir::TimeEnvelopeExtrapolationIR::Error => 2u32,
+            };
+            Ok((6, offset, count, interp_mode | (extrap_mode << 16), [0.0; 4]))
+        }
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn pack_fem_piezo_ext(
+    mech: &fullmag_ir::FemMechanicalPlanIR,
+    region_piezo: Vec<ffi::fullmag_fem_region_piezo_v1>,
+    object_to_marker: &HashMap<String, u32>,
+    material_id_to_marker: &HashMap<u16, u32>,
+) -> Result<PackedFemPiezoExt, RunError> {
+    let mut electric_bcs = Vec::with_capacity(mech.electric_bcs.len());
+    let mut env_times_s = Vec::new();
+    let mut env_values = Vec::new();
+
+    for resolved in &mech.electric_bcs {
+        let (owner_opt, sel) = fullmag_ir::parse_mechanical_surface_spec(&resolved.surface)
+            .map_err(|msg| RunError {
+                message: format!("FEM piezoelectric electric BC surface parse failed: {msg}"),
+            })?;
+        let mut face_mask: u32 = 0;
+        for (i, &enabled) in sel.faces.iter().enumerate() {
+            if enabled {
+                face_mask |= 1u32 << i;
+            }
+        }
+        if sel.all_exterior {
+            face_mask |= 1u32 << 6;
+        }
+        let default_owner = match &resolved.bc {
+            fullmag_ir::ElectricBoundaryConditionIR::IdtVoltageDrive { object_id, .. } => {
+                resolved.object_id.as_deref().or(Some(object_id.as_str()))
+            }
+            _ => resolved.object_id.as_deref(),
+        };
+        let region_marker = if let Some(owner) = owner_opt.or(default_owner) {
+            object_to_marker
+                .get(owner)
+                .copied()
+                .filter(|&marker| marker > 0)
+                .ok_or_else(|| RunError {
+                    message: format!(
+                        "FEM piezoelectric electric BC owner '{owner}' has no encodable material marker"
+                    ),
+                })?
+        } else if let Some(mid) = resolved.material_id {
+            material_id_to_marker
+                .get(&mid)
+                .copied()
+                .unwrap_or_else(|| u32::from(mid))
+        } else {
+            0
+        };
+
+        let mut desc = ffi::fullmag_fem_electric_bc_desc_v1 {
+            facet_marker: 0,
+            kind: ffi::FULLMAG_FEM_ELECTRIC_BC_OPEN_CIRCUIT,
+            face_mask,
+            region_marker,
+            electrode_index: resolved.electrode_index.unwrap_or(0),
+            finger_pairs: 0,
+            bipolar: 0,
+            env_kind: 0,
+            env_table_offset: 0,
+            env_table_count: 0,
+            env_interp_extrap: 0,
+            reserved0: 0,
+            voltage_v: 0.0,
+            voltage_phasor_re_im: [0.0; 2],
+            total_charge_c: 0.0,
+            center_m: [0.0; 3],
+            direction_unit: [0.0; 3],
+            pitch_m: 0.0,
+            metallization_ratio: 0.0,
+            aperture_m: 0.0,
+            frequency_hz: 0.0,
+            phase_rad: 0.0,
+            env_params: [0.0; 4],
+        };
+
+        match &resolved.bc {
+            fullmag_ir::ElectricBoundaryConditionIR::OpenCircuit { .. } => {
+                desc.kind = ffi::FULLMAG_FEM_ELECTRIC_BC_OPEN_CIRCUIT;
+            }
+            fullmag_ir::ElectricBoundaryConditionIR::Grounded { .. } => {
+                desc.kind = ffi::FULLMAG_FEM_ELECTRIC_BC_GROUNDED;
+            }
+            fullmag_ir::ElectricBoundaryConditionIR::DirichletPotential {
+                voltage_v,
+                voltage_phasor_v,
+                envelope,
+                ..
+            } => {
+                desc.kind = ffi::FULLMAG_FEM_ELECTRIC_BC_DIRICHLET_POTENTIAL;
+                desc.voltage_v = *voltage_v;
+                desc.voltage_phasor_re_im = voltage_phasor_v.unwrap_or([*voltage_v, 0.0]);
+                let (ek, eoff, ecnt, eie, eparams) =
+                    pack_piezo_time_envelope(envelope.as_ref(), &mut env_times_s, &mut env_values)?;
+                desc.env_kind = ek;
+                desc.env_table_offset = eoff;
+                desc.env_table_count = ecnt;
+                desc.env_interp_extrap = eie;
+                desc.env_params = eparams;
+            }
+            fullmag_ir::ElectricBoundaryConditionIR::FloatingElectrode {
+                total_charge_c, ..
+            } => {
+                desc.kind = ffi::FULLMAG_FEM_ELECTRIC_BC_FLOATING_ELECTRODE;
+                desc.total_charge_c = *total_charge_c;
+            }
+            fullmag_ir::ElectricBoundaryConditionIR::IdtVoltageDrive {
+                center_m,
+                direction,
+                pitch_m,
+                finger_pairs,
+                metallization_ratio,
+                aperture_m,
+                voltage_amplitude_v,
+                voltage_phasor_v,
+                frequency_hz,
+                phase_rad,
+                bipolar,
+                envelope,
+                ..
+            } => {
+                let d_norm = (direction[0] * direction[0]
+                    + direction[1] * direction[1]
+                    + direction[2] * direction[2])
+                .sqrt();
+                if !d_norm.is_finite() || !(d_norm > 1.0e-12) {
+                    return Err(RunError {
+                        message: "FEM IdtVoltageDrive requires finite non-zero propagation direction"
+                            .to_string(),
+                    });
+                }
+                desc.kind = ffi::FULLMAG_FEM_ELECTRIC_BC_IDT_VOLTAGE;
+                desc.finger_pairs = *finger_pairs;
+                desc.bipolar = u32::from(*bipolar);
+                desc.voltage_v = *voltage_amplitude_v;
+                desc.voltage_phasor_re_im = voltage_phasor_v.unwrap_or([
+                    *voltage_amplitude_v * phase_rad.cos(),
+                    *voltage_amplitude_v * phase_rad.sin(),
+                ]);
+                desc.center_m = *center_m;
+                desc.direction_unit = [
+                    direction[0] / d_norm,
+                    direction[1] / d_norm,
+                    direction[2] / d_norm,
+                ];
+                desc.pitch_m = *pitch_m;
+                desc.metallization_ratio = *metallization_ratio;
+                desc.aperture_m = *aperture_m;
+                desc.frequency_hz = *frequency_hz;
+                desc.phase_rad = *phase_rad;
+                let (ek, eoff, ecnt, eie, eparams) =
+                    pack_piezo_time_envelope(envelope.as_ref(), &mut env_times_s, &mut env_values)?;
+                desc.env_kind = ek;
+                desc.env_table_offset = eoff;
+                desc.env_table_count = ecnt;
+                desc.env_interp_extrap = eie;
+                desc.env_params = eparams;
+            }
+        }
+        electric_bcs.push(desc);
+    }
+
+    let gauss_solver_policy = match mech.requested_linear_solver {
+        fullmag_ir::FemMechanicalSolverKindIR::Auto
+        | fullmag_ir::FemMechanicalSolverKindIR::ExplicitLumpedMass => {
+            ffi::FULLMAG_FEM_PIEZO_GAUSS_SOLVER_AUTO
+        }
+        fullmag_ir::FemMechanicalSolverKindIR::DirectCudssMkl
+        | fullmag_ir::FemMechanicalSolverKindIR::MpiSuperluDistMumps => {
+            ffi::FULLMAG_FEM_PIEZO_GAUSS_SOLVER_DIRECT
+        }
+        fullmag_ir::FemMechanicalSolverKindIR::PcgBoomeramgRbm => {
+            ffi::FULLMAG_FEM_PIEZO_GAUSS_SOLVER_PCG
+        }
+    };
+
+    Ok(PackedFemPiezoExt {
+        region_piezo,
+        electric_bcs,
+        env_times_s,
+        env_values,
+        potential_order: mech.potential_order,
+        floating_electrode_count: mech.floating_electrode_count,
+        gauss_solver_policy,
+        gauss_rel_tol: mech.picard_tolerance.unwrap_or(1.0e-12).min(1.0e-12),
+        gauss_abs_tol: 1.0e-15,
+    })
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -1863,11 +2427,13 @@ fn pack_native_regional_field_drives(
     let mut marker_storage = Vec::with_capacity(plan.field_drives.len());
     let mut point_storage = Vec::with_capacity(plan.field_drives.len());
     let mut geometry_node_storage = Vec::with_capacity(plan.field_drives.len());
+    let consumed_mtj_antenna = mtj_circuit_consumed_antenna_drive_id(plan);
     if let Some(inactive) = plan.solved_antenna_drive_bases.iter().find(|basis| {
-        !basis.drive.activation.is_active_for(
-            plan.time_stage.study_kind,
-            plan.time_stage.active_stage_id.as_deref(),
-        )
+        Some(basis.drive.id.as_str()) != consumed_mtj_antenna
+            && !basis.drive.activation.is_active_for(
+                plan.time_stage.study_kind,
+                plan.time_stage.active_stage_id.as_deref(),
+            )
     }) {
         return Err(RunError {
             message: format!(
@@ -1876,7 +2442,11 @@ fn pack_native_regional_field_drives(
             ),
         });
     }
-    let resolved_solved_bases = &plan.solved_antenna_drive_bases;
+    let resolved_solved_bases: Vec<&fullmag_ir::ResolvedSolvedAntennaDriveBasisIR> = plan
+        .solved_antenna_drive_bases
+        .iter()
+        .filter(|basis| Some(basis.drive.id.as_str()) != consumed_mtj_antenna)
+        .collect();
     let mut basis_storage = resolved_solved_bases
         .iter()
         .map(|basis| {
@@ -2144,7 +2714,7 @@ fn pack_native_regional_field_drives(
             },
         });
     }
-    for (index, (basis, values)) in resolved_solved_bases.iter().zip(&basis_storage).enumerate() {
+    for (index, (basis, values)) in resolved_solved_bases.iter().copied().zip(&basis_storage).enumerate() {
         if basis.field_xyz_apm_per_a.len() != plan.mesh.nodes.len() {
             return Err(RunError {
                 message: format!(
@@ -2807,6 +3377,8 @@ fn make_test_plan() -> fullmag_ir::FemPlanIR {
         gpu_device_index: None,
         mfem_device_string: None,
         use_consistent_mass: None,
+        mtj_interfaces: None,
+        voronoi_realizations: Vec::new(),
     }
 }
 
@@ -3200,6 +3772,20 @@ fn native_fem_plan_has_uniaxial_anisotropy(plan: &fullmag_ir::FemPlanIR) -> bool
             .ku2_field
             .as_ref()
             .is_some_and(|values| !values.is_empty())
+        || plan.region_materials.iter().any(|rm| {
+            rm.material.uniaxial_anisotropy.is_some()
+                || rm.material.uniaxial_anisotropy_k2.is_some()
+                || rm
+                    .material
+                    .ku_field
+                    .as_ref()
+                    .is_some_and(|values| !values.is_empty())
+                || rm
+                    .material
+                    .ku2_field
+                    .as_ref()
+                    .is_some_and(|values| !values.is_empty())
+        })
 }
 
 fn native_fem_plan_has_cubic_anisotropy(plan: &fullmag_ir::FemPlanIR) -> bool {
@@ -3228,6 +3814,14 @@ fn project_element_scalars_to_nodes(
     mesh: &fullmag_ir::MeshIR,
     element_values: &[f64],
 ) -> Result<Vec<f64>, RunError> {
+    if mesh
+        .cells
+        .types
+        .iter()
+        .any(|cell_type| *cell_type != fullmag_ir::FemCellTypeIR::Tet4)
+    {
+        return mtj_interfaces::project_mixed_element_scalars_to_nodes(mesh, element_values);
+    }
     let elements = mesh.require_tet4_elements().map_err(|error| RunError {
         message: format!(
             "native FEM DG0 projection requires tet4 cells; mixed-cell execution is unavailable: {error}"
@@ -3313,7 +3907,7 @@ fn project_element_scalars_to_nodes(
 fn resolved_saturation_magnetisation_by_node(
     plan: &fullmag_ir::FemPlanIR,
 ) -> Result<Vec<f64>, RunError> {
-    let values = if let Some(element_values) = plan.ms_element_field.as_deref() {
+    let values = if let Some(element_values) = mtj_interfaces::effective_ms_element_field(plan) {
         project_element_scalars_to_nodes(&plan.mesh, element_values)?
     } else if let Some(node_values) = plan.material.ms_field.as_ref() {
         if node_values.len() != plan.mesh.nodes.len() {
@@ -3770,6 +4364,7 @@ pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub disp_amplitude_m: Vec<f64>,
     pub mean_delta_u_re_im: Vec<f64>,
     pub modes_q_u_re_im: Vec<f64>,
+    pub phi_e_complex: Option<Vec<f64>>,
     pub strain_complex: Option<Vec<f64>>,
     pub stress_complex: Option<Vec<f64>>,
     pub branch_ids: Vec<u32>,
@@ -3886,6 +4481,27 @@ impl NativeFemBackend {
         Self::create_with_initial_effective_field(plan, true)
     }
 
+    pub(crate) fn create_for_coupled_spectral(
+        plan: &fullmag_ir::FemPlanIR,
+    ) -> Result<Self, RunError> {
+        #[cfg(feature = "fem-gpu")]
+        {
+            Self::create_backend_with_options(plan, false, false)
+        }
+        #[cfg(not(feature = "fem-gpu"))]
+        {
+            if native_fem_plan_requests_gpu_mfem_device(plan) {
+                return Err(RunError {
+                    message: "native FEM CPU execution cannot satisfy an explicit GPU device request; select the fem-gpu feature and GPU engine"
+                        .to_string(),
+                });
+            }
+            let mut cpu_plan = plan.clone();
+            cpu_plan.mfem_device_string = Some("cpu".to_string());
+            Self::create_backend_with_options(&cpu_plan, false, false)
+        }
+    }
+
     pub fn create_with_initial_effective_field(
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
@@ -3920,6 +4536,14 @@ impl NativeFemBackend {
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
     ) -> Result<Self, RunError> {
+        Self::create_backend_with_options(plan, eager_initial_effective_field, true)
+    }
+
+    fn create_backend_with_options(
+        plan: &fullmag_ir::FemPlanIR,
+        eager_initial_effective_field: bool,
+        configure_time_domain_mechanics: bool,
+    ) -> Result<Self, RunError> {
         let allow_native_mechanics = (native_fem_plan_requests_gpu_mfem_device(plan)
             || plan.mfem_device_string.as_deref() == Some("cpu"))
             && plan.precision == fullmag_ir::ExecutionPrecision::Double;
@@ -3938,11 +4562,11 @@ impl NativeFemBackend {
             });
         }
         let backend_create_started = std::time::Instant::now();
+        let has_mtj_interfaces = mtj_interfaces::plan_has_mtj_interfaces(plan);
+        let is_gpu_device = native_fem_plan_requests_gpu_mfem_device(plan);
         // Resolve ownership before runtime marker normalization can merge
         // authored domain markers into magnetic/nonmagnetic attributes.
-        let object_element_indices = plan
-            .ms_element_field
-            .as_ref()
+        let object_element_indices = mtj_interfaces::effective_ms_element_field(plan)
             .map(|_| object_average::object_element_indices(plan))
             .transpose()?;
         configure_managed_openmpi_environment();
@@ -3981,38 +4605,52 @@ impl NativeFemBackend {
             });
         }
         let saturation_magnetisation_by_node = resolved_saturation_magnetisation_by_node(plan)?;
-        let dg0_energy_projection =
-            if plan.enable_exchange && plan.use_consistent_mass == Some(true) {
-                plan.ms_element_field
-                    .as_ref()
-                    .map(|values| -> Result<_, RunError> {
-                        let elements =
-                            plan.mesh
-                                .require_tet4_elements()
-                                .map_err(|error| RunError {
-                                    message: format!(
-                                        "DG0 consistent-mass projection is tet4-only: {error}"
-                                    ),
-                                })?;
-                        Ok(Arc::new(Dg0EnergyProjection {
-                            nodes: plan.mesh.nodes.clone().into(),
-                            elements: elements.into(),
-                            magnetic_elements: plan
-                                .mesh
-                                .element_markers
-                                .iter()
-                                .map(|marker| *marker != 0)
-                                .collect::<Vec<_>>()
-                                .into(),
-                            saturation_magnetisation_by_element: values.clone().into(),
-                        }))
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
+        let dg0_energy_projection = if plan.enable_exchange
+            && plan.use_consistent_mass == Some(true)
+            && plan
+                .mesh
+                .cells
+                .types
+                .iter()
+                .all(|cell_type| *cell_type == fullmag_ir::FemCellTypeIR::Tet4)
+        {
+            mtj_interfaces::effective_ms_element_field(plan)
+                .map(|values| -> Result<_, RunError> {
+                    let elements =
+                        plan.mesh
+                            .require_tet4_elements()
+                            .map_err(|error| RunError {
+                                message: format!(
+                                    "DG0 consistent-mass projection is tet4-only: {error}"
+                                ),
+                            })?;
+                    Ok(Arc::new(Dg0EnergyProjection {
+                        nodes: plan.mesh.nodes.clone().into(),
+                        elements: elements.into(),
+                        magnetic_elements: plan
+                            .mesh
+                            .element_markers
+                            .iter()
+                            .map(|marker| *marker != 0)
+                            .collect::<Vec<_>>()
+                            .into(),
+                        saturation_magnetisation_by_element: values.to_vec().into(),
+                    }))
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let cubic_energy_density = resolved_cubic_energy_density(plan)?;
-        let packed_mesh = PackedNativeMesh::new(&plan.mesh);
+        let mut packed_mesh = PackedNativeMesh::new(&plan.mesh);
+        if plan
+            .mesh_build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+            .is_some()
+        {
+            packed_mesh.normalize_v3_one_owner_material_interfaces(&plan.mesh);
+        }
         let m_flat: Vec<f64> = plan
             .initial_magnetization
             .iter()
@@ -4429,16 +5067,14 @@ impl NativeFemBackend {
                 .kc3_field
                 .as_ref()
                 .map_or(0, |v| v.len() as u64),
-            ms_element_field: plan
-                .ms_element_field
-                .as_deref()
+            ms_element_field: mtj_interfaces::effective_ms_element_field(plan)
                 .map_or(std::ptr::null(), |s| s.as_ptr()),
-            ms_element_field_len: plan.ms_element_field.as_ref().map_or(0, |v| v.len() as u64),
-            a_element_field: plan
-                .a_element_field
-                .as_deref()
+            ms_element_field_len: mtj_interfaces::effective_ms_element_field(plan)
+                .map_or(0, |v| v.len() as u64),
+            a_element_field: mtj_interfaces::effective_a_element_field(plan)
                 .map_or(std::ptr::null(), |s| s.as_ptr()),
-            a_element_field_len: plan.a_element_field.as_ref().map_or(0, |v| v.len() as u64),
+            a_element_field_len: mtj_interfaces::effective_a_element_field(plan)
+                .map_or(0, |v| v.len() as u64),
             has_zhang_li_stt: if has_zhang_li_stt(plan) { 1 } else { 0 },
             has_slonczewski_stt: if has_slonczewski_stt(plan) { 1 } else { 0 },
             stt_current_density_am2: plan.current_density.unwrap_or([0.0, 0.0, 0.0]),
@@ -4551,7 +5187,8 @@ impl NativeFemBackend {
             // FEM-030 fix: pass explicit MFEM device string from plan.
             mfem_device_string: std::ptr::null(), // set below if present
             gpu_demag_mode: native_fem_gpu_demag_mode(plan),
-            // FND-013: pass consistent-mass flag.
+            // FND-013: default to lumped-moment mass even for DG0 Ms so GPU,
+            // relaxation, and MTJ interfaces remain variationally consistent.
             use_consistent_mass: if plan.use_consistent_mass.unwrap_or(false) {
                 1
             } else {
@@ -4637,16 +5274,50 @@ impl NativeFemBackend {
             .as_ref()
             .map_or(std::ptr::null(), |cfg| cfg as *const _);
         let (nm_solid_markers, nm_solid_objects) = non_magnetic_solid_markers_and_objects(plan);
-        let handle = if nm_solid_markers.is_empty() {
-            unsafe { ffi::fullmag_fem_backend_create_v6(&plan_desc_v5, adaptive_ptr) }
-        } else {
-            unsafe {
-                ffi::fullmag_fem_backend_create_v6_with_nm_markers_v1(
-                    &plan_desc_v5,
-                    adaptive_ptr,
-                    nm_solid_markers.as_ptr(),
-                    nm_solid_markers.len() as u64,
-                )
+        let tie_pairs_flat: Vec<u32> = plan
+            .mesh_build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+            .map(|cert| {
+                cert.scalar_potential_tie_pairs
+                    .iter()
+                    .flat_map(|&[u, v]| [u, v])
+                    .collect()
+            })
+            .unwrap_or_default();
+        // mfem::Device::Setup in C++ backend creation is not mutex-guarded; serialize creation so parallel test threads cannot race.
+        static NATIVE_FEM_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let handle = {
+            let _create_guard = NATIVE_FEM_CREATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !tie_pairs_flat.is_empty() {
+                let nm_ptr = if nm_solid_markers.is_empty() {
+                    std::ptr::null()
+                } else {
+                    nm_solid_markers.as_ptr()
+                };
+                unsafe {
+                    ffi::fullmag_fem_backend_create_v6_with_mtj_ties_v1(
+                        &plan_desc_v5,
+                        adaptive_ptr,
+                        nm_ptr,
+                        nm_solid_markers.len() as u64,
+                        tie_pairs_flat.as_ptr(),
+                        (tie_pairs_flat.len() / 2) as u64,
+                    )
+                }
+            } else if nm_solid_markers.is_empty() {
+                unsafe { ffi::fullmag_fem_backend_create_v6(&plan_desc_v5, adaptive_ptr) }
+            } else {
+                unsafe {
+                    ffi::fullmag_fem_backend_create_v6_with_nm_markers_v1(
+                        &plan_desc_v5,
+                        adaptive_ptr,
+                        nm_solid_markers.as_ptr(),
+                        nm_solid_markers.len() as u64,
+                    )
+                }
             }
         };
         if handle.is_null() {
@@ -4740,10 +5411,37 @@ impl NativeFemBackend {
                 && plan.bulk_dmi.is_none()
                 && plan.dind_field.is_none()
                 && plan.dbulk_field.is_none(),
+            has_mtj_interfaces,
+            mtj_transport_info: None,
+            is_gpu_device,
             has_cpu_mechanics: false,
+            has_piezo_mechanics: false,
             local_node_map_identity: std::sync::Mutex::new(None),
         };
-        backend.configure_cpu_mechanics_if_needed(plan)?;
+        mtj_interfaces::configure_from_plan(backend.handle, plan)?;
+        if tier2_spin_transport::plan_has_tier2_spin_transport(plan) {
+            if let Some(tunnel) = plan
+                .mtj_interfaces
+                .as_ref()
+                .and_then(|mtj| mtj.tunnel_transport.as_ref())
+            {
+                if tunnel.external_circuit.is_some()
+                    || tunnel.oersted.enabled
+                    || tunnel.bind_vcma_voltage_view
+                {
+                    return Err(RunError {
+                        message: "FEM Tier-2 spin transport does not yet support simultaneous Tier-1 MTJ external_circuit, solved oersted, or VCMA coupling".to_string(),
+                    });
+                }
+            }
+            backend.mtj_transport_info = None;
+        } else {
+            backend.mtj_transport_info = mtj_transport::configure_from_plan(backend.handle, plan)?;
+        }
+        tier2_spin_transport::configure_from_plan(backend.handle, plan, backend.is_gpu_device)?;
+        if configure_time_domain_mechanics {
+            backend.configure_cpu_mechanics_if_needed(plan)?;
+        }
         if let Some(policy) = plan.gpu_bb_preconditioner {
             let rc = unsafe {
                 ffi::fullmag_fem_backend_set_gpu_bb_preconditioner(backend.handle, policy.native_id())
@@ -4905,7 +5603,11 @@ impl NativeFemBackend {
         };
 
         let mut object_to_marker: HashMap<String, u32> = HashMap::new();
+        let mut material_id_to_marker: HashMap<u16, u32> = HashMap::new();
         let mut region_descs: Vec<ffi::fullmag_fem_elastic_region_desc_v1> = Vec::new();
+        let mut region_v21_descs: Vec<ffi::fullmag_fem_region_v21_physics_v1> = Vec::new();
+        let mut region_v22_descs: Vec<ffi::fullmag_fem_region_v22_kinematics_v1> = Vec::new();
+        let mut region_piezo_descs: Vec<ffi::fullmag_fem_region_piezo_v1> = Vec::new();
         if !mech.materials_voigt_lab.is_empty() {
             for mat in &mech.materials_voigt_lab {
                 let cell_marker = resolve_object_marker(
@@ -4915,6 +5617,7 @@ impl NativeFemBackend {
                 );
                 object_to_marker.insert(mat.object_id.clone(), cell_marker);
                 object_to_marker.insert(mat.geometry_name.clone(), cell_marker);
+                material_id_to_marker.insert(mat.material_id, cell_marker);
 
                 let c = mat.stiffness_voigt_lab_upper_pa;
                 // Effective Voigt shear modulus for isotropic magnetostriction: B = -3 * mu_eff * lambda_s.
@@ -4979,6 +5682,56 @@ impl NativeFemBackend {
                     include_lattice_rotation: u32::from(mat.include_lattice_rotation),
                     reserved_pad: 0,
                 });
+                region_v21_descs.push(ffi::fullmag_fem_region_v21_physics_v1 {
+                    cell_marker,
+                    include_barnett_gyromagnetic: u32::from(mat.include_barnett_gyromagnetic),
+                    include_shape_rotation: u32::from(mat.include_shape_rotation),
+                    reserved0: 0,
+                    shape_normal_lab: mat.shape_normal,
+                });
+                region_v22_descs.push(ffi::fullmag_fem_region_v22_kinematics_v1 {
+                    cell_marker,
+                    kinematics: match mat.kinematics {
+                        fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                            ffi::FULLMAG_FEM_KINEMATICS_SMALL_STRAIN
+                        }
+                        fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                            ffi::FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE
+                        }
+                    },
+                    constitutive_model: match mat.constitutive_model {
+                        fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff => {
+                            ffi::FULLMAG_FEM_CONSTITUTIVE_SVK
+                        }
+                        fullmag_ir::FiniteStrainConstitutiveModelIR::NeoHookean => {
+                            ffi::FULLMAG_FEM_CONSTITUTIVE_NEO_HOOKEAN
+                        }
+                    },
+                    reserved0: 0,
+                });
+                if let Some(piezo) = mat.piezoelectric.as_ref() {
+                    let mut e18 = [0.0; 18];
+                    for r in 0..3 {
+                        for col in 0..6 {
+                            e18[r * 6 + col] = piezo.e_voigt_lab_c_per_m2[r][col];
+                        }
+                    }
+                    region_piezo_descs.push(ffi::fullmag_fem_region_piezo_v1 {
+                        cell_marker,
+                        piezo_active: 1,
+                        e_voigt_lab_c_m2: e18,
+                        epsilon_s_lab_upper: piezo.epsilon_s_lab_upper_f_per_m,
+                        free_charge_density_c_m3: piezo.free_charge_density_c_per_m3,
+                    });
+                } else {
+                    region_piezo_descs.push(ffi::fullmag_fem_region_piezo_v1 {
+                        cell_marker,
+                        piezo_active: 0,
+                        e_voigt_lab_c_m2: [0.0; 18],
+                        epsilon_s_lab_upper: [0.0; 6],
+                        free_charge_density_c_m3: 0.0,
+                    });
+                }
             }
         } else {
             let cell_marker = distinct_nonzero_markers.first().copied().unwrap_or(1);
@@ -5021,6 +5774,19 @@ impl NativeFemBackend {
                 b_mel_constants_pa: b_mel,
                 include_lattice_rotation: 0,
                 reserved_pad: 0,
+            });
+            region_v21_descs.push(ffi::fullmag_fem_region_v21_physics_v1 {
+                cell_marker,
+                include_barnett_gyromagnetic: 0,
+                include_shape_rotation: 0,
+                reserved0: 0,
+                shape_normal_lab: [0.0, 0.0, 1.0],
+            });
+            region_v22_descs.push(ffi::fullmag_fem_region_v22_kinematics_v1 {
+                cell_marker,
+                kinematics: ffi::FULLMAG_FEM_KINEMATICS_SMALL_STRAIN,
+                constitutive_model: ffi::FULLMAG_FEM_CONSTITUTIVE_SVK,
+                reserved0: 0,
             });
         }
 
@@ -5511,7 +6277,7 @@ impl NativeFemBackend {
             abi_version: ffi::FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION,
             struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_desc_v1>() as u32,
             mode: mode_code,
-            displacement_order: plan.fe_order.clamp(1, 2) as u32,
+            displacement_order: mech.displacement_order.clamp(1, 2),
             time_scheme: time_scheme_code,
             linear_solver_policy: solver_policy_code,
             rho_inf: mech.rho_inf.unwrap_or(0.8),
@@ -5565,14 +6331,258 @@ impl NativeFemBackend {
             mech_abs_tol: 1.0e-30,
         };
 
-        let rc = unsafe {
-            ffi::fullmag_fem_backend_configure_mechanics_ext_v1(self.handle, &desc, &ext)
+        let mut iface_v22_descs: Vec<ffi::fullmag_fem_schoenberg_interface_v1> =
+            Vec::with_capacity(mech.mechanical_interfaces.len());
+        for iface in &mech.mechanical_interfaces {
+            let cell_marker_a = *object_to_marker.get(&iface.object_a).ok_or_else(|| RunError {
+                message: format!(
+                    "FEM Schoenberg interface '{}' references unknown mechanical object '{}'",
+                    iface.id, iface.object_a
+                ),
+            })?;
+            let cell_marker_b = *object_to_marker.get(&iface.object_b).ok_or_else(|| RunError {
+                message: format!(
+                    "FEM Schoenberg interface '{}' references unknown mechanical object '{}'",
+                    iface.id, iface.object_b
+                ),
+            })?;
+            iface_v22_descs.push(ffi::fullmag_fem_schoenberg_interface_v1 {
+                cell_marker_a,
+                cell_marker_b,
+                interface_facet_marker: 0,
+                reserved0: 0,
+                normal_lab: iface.normal_lab,
+                tangent1_lab: iface.tangent1_lab,
+                tangent2_lab: iface.tangent2_lab,
+                k_principal_pa_per_m: iface.k_principal_pa_per_m,
+                d_principal_pa_s_per_m: iface.d_principal_pa_s_per_m,
+                k_lab_upper6_pa_per_m: iface.k_lab_upper6_pa_per_m,
+                d_lab_upper6_pa_s_per_m: iface.d_lab_upper6_pa_s_per_m,
+            });
+        }
+
+        let any_v21 = mech.use_taylor_hood_p2_p1
+            || region_v21_descs.iter().any(|r| {
+                r.include_barnett_gyromagnetic != 0 || r.include_shape_rotation != 0
+            });
+        let any_v22 = mech.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange
+            || !iface_v22_descs.is_empty();
+        let any_piezo = mech.has_piezoelectricity;
+        if any_piezo && any_v21 {
+            return Err(RunError {
+                message: "fem_piezo_with_v21_unsupported: simultaneous piezoelectricity and v2.1 Taylor-Hood/Barnett/shape-rotation mechanics cannot be configured in a single ABI call".to_string(),
+            });
+        }
+        if any_piezo && any_v22 {
+            return Err(RunError {
+                message: "fem_piezo_with_v22_unsupported: simultaneous piezoelectricity and v2.2 Schoenberg/Green-Lagrange mechanics cannot be configured in a single ABI call".to_string(),
+            });
+        }
+        let rc = if any_piezo {
+            let packed_piezo = pack_fem_piezo_ext(
+                mech,
+                region_piezo_descs,
+                &object_to_marker,
+                &material_id_to_marker,
+            )?;
+            let piezo_ffi = packed_piezo.as_ffi();
+            unsafe {
+                ffi::fullmag_fem_backend_configure_mechanics_piezo_v1(
+                    self.handle,
+                    &desc,
+                    &ext,
+                    &piezo_ffi,
+                )
+            }
+        } else if any_v22 {
+            let v21 = ffi::fullmag_fem_mechanics_v21_ext_v1 {
+                abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION,
+                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_ext_v1>() as u32,
+                use_taylor_hood_p2_p1: u32::from(mech.use_taylor_hood_p2_p1),
+                reserved0: 0,
+                region_physics: if region_v21_descs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    region_v21_descs.as_ptr()
+                },
+                region_physics_count: region_v21_descs.len() as u64,
+            };
+            let nl = mech.nonlinear_solver.clone().unwrap_or_default();
+            let v22 = ffi::fullmag_fem_mechanics_v22_ext_v1 {
+                abi_version: ffi::FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION,
+                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v22_ext_v1>() as u32,
+                kinematics: match mech.kinematics {
+                    fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                        ffi::FULLMAG_FEM_KINEMATICS_SMALL_STRAIN
+                    }
+                    fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                        ffi::FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE
+                    }
+                },
+                newton_max_iterations: nl.newton_max_iterations,
+                load_steps: nl.load_steps,
+                enable_taylor_hood_spectral: 0,
+                newton_rtol: nl.newton_rtol,
+                newton_atol: nl.newton_atol,
+                region_kinematics: if region_v22_descs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    region_v22_descs.as_ptr()
+                },
+                region_kinematics_count: region_v22_descs.len() as u64,
+                interfaces: if iface_v22_descs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    iface_v22_descs.as_ptr()
+                },
+                interface_count: iface_v22_descs.len() as u64,
+            };
+            unsafe {
+                ffi::fullmag_fem_backend_configure_mechanics_v22_v1(
+                    self.handle,
+                    &desc,
+                    &ext,
+                    if any_v21 { &v21 } else { std::ptr::null() },
+                    &v22,
+                )
+            }
+        } else if any_v21 {
+            let v21 = ffi::fullmag_fem_mechanics_v21_ext_v1 {
+                abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION,
+                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_ext_v1>() as u32,
+                use_taylor_hood_p2_p1: u32::from(mech.use_taylor_hood_p2_p1),
+                reserved0: 0,
+                region_physics: if region_v21_descs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    region_v21_descs.as_ptr()
+                },
+                region_physics_count: region_v21_descs.len() as u64,
+            };
+            unsafe {
+                ffi::fullmag_fem_backend_configure_mechanics_v21_v1(self.handle, &desc, &ext, &v21)
+            }
+        } else {
+            unsafe {
+                ffi::fullmag_fem_backend_configure_mechanics_ext_v1(self.handle, &desc, &ext)
+            }
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("FEM CPU mechanics configuration failed"));
         }
         self.has_cpu_mechanics = true;
+        self.has_piezo_mechanics = any_piezo;
         Ok(())
+    }
+
+    pub(crate) fn get_mechanics_piezo_telemetry(
+        &self,
+    ) -> Result<ffi::fullmag_fem_mechanics_piezo_telemetry_v1, RunError> {
+        if !self.has_cpu_mechanics {
+            return Err(RunError {
+                message: "FEM mechanics piezoelectric telemetry requested without active mechanics runtime"
+                    .to_string(),
+            });
+        }
+        let mut out = ffi::fullmag_fem_mechanics_piezo_telemetry_v1::default();
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_get_mechanics_piezo_telemetry_v1(self.handle, &mut out)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM mechanics piezoelectric telemetry query failed"));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn mechanics_piezo_telemetry_provenance(
+        &self,
+    ) -> Result<Option<crate::types::PiezoelectricExecutionTelemetry>, RunError> {
+        if !self.has_cpu_mechanics || !self.has_piezo_mechanics {
+            return Ok(None);
+        }
+        let raw = self.get_mechanics_piezo_telemetry()?;
+        if raw.piezo_active == 0 {
+            return Ok(None);
+        }
+        Ok(Some(crate::types::PiezoelectricExecutionTelemetry {
+            piezo_active: true,
+            potential_order: raw.potential_order,
+            potential_dofs: raw.potential_dofs,
+            floating_electrode_dofs: raw.floating_electrode_dofs,
+            e_elec_j: raw.e_elec_j,
+            h_piezo_j: raw.h_piezo_j,
+            gauss_residual_norm: raw.gauss_residual_norm,
+            max_abs_phi_e_v: raw.max_abs_phi_e_v,
+        }))
+    }
+
+    pub(crate) fn get_mechanics_v21_telemetry(
+        &self,
+    ) -> Result<ffi::fullmag_fem_mechanics_v21_telemetry_v1, RunError> {
+        if !self.has_cpu_mechanics {
+            return Err(RunError {
+                message: "FEM mechanics v2.1 telemetry requested without active mechanics runtime"
+                    .to_string(),
+            });
+        }
+        let mut out = ffi::fullmag_fem_mechanics_v21_telemetry_v1 {
+            abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_telemetry_v1>() as u32,
+            ..Default::default()
+        };
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_get_mechanics_v21_telemetry_v1(self.handle, &mut out)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM mechanics v2.1 telemetry query failed"));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn get_mechanics_v22_telemetry(
+        &self,
+    ) -> Result<ffi::fullmag_fem_mechanics_v22_telemetry_v1, RunError> {
+        if !self.has_cpu_mechanics {
+            return Err(RunError {
+                message: "FEM mechanics v2.2 telemetry requested without active mechanics runtime"
+                    .to_string(),
+            });
+        }
+        let mut out = ffi::fullmag_fem_mechanics_v22_telemetry_v1 {
+            abi_version: ffi::FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v22_telemetry_v1>() as u32,
+            ..Default::default()
+        };
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_get_mechanics_v22_telemetry_v1(self.handle, &mut out)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM mechanics v2.2 telemetry query failed"));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn mechanics_v21_telemetry_provenance(
+        &self,
+    ) -> Result<Option<crate::types::FemMechanicsV21Telemetry>, RunError> {
+        if !self.has_cpu_mechanics {
+            return Ok(None);
+        }
+        let raw = self.get_mechanics_v21_telemetry()?;
+        let taylor_hood_active = raw.taylor_hood_active != 0;
+        let barnett_active = raw.barnett_active != 0;
+        let shape_rotation_active = raw.shape_rotation_active != 0;
+        if !taylor_hood_active && !barnett_active && !shape_rotation_active {
+            return Ok(None);
+        }
+        Ok(Some(crate::types::FemMechanicsV21Telemetry {
+            taylor_hood_active,
+            barnett_active,
+            shape_rotation_active,
+            displacement_dofs: raw.displacement_dofs,
+            pressure_dofs: raw.pressure_dofs,
+            max_pressure_residual_rel: raw.max_pressure_residual_rel,
+        }))
     }
 
     pub(crate) fn copy_mech_vertex_to_parent(&self) -> Result<Vec<u32>, RunError> {
@@ -5638,7 +6648,11 @@ impl NativeFemBackend {
 
         let mech = req.mech;
         let mut object_to_marker: HashMap<String, u32> = HashMap::new();
+        let mut material_id_to_marker: HashMap<u16, u32> = HashMap::new();
         let mut region_descs: Vec<ffi::fullmag_fem_elastic_region_desc_v1> = Vec::new();
+        let mut region_v21_descs: Vec<ffi::fullmag_fem_region_v21_physics_v1> = Vec::new();
+        let mut region_v22_descs: Vec<ffi::fullmag_fem_region_v22_kinematics_v1> = Vec::new();
+        let mut region_piezo_descs: Vec<ffi::fullmag_fem_region_piezo_v1> = Vec::new();
         if !mech.materials_voigt_lab.is_empty() {
             for mat in &mech.materials_voigt_lab {
                 let cell_marker = resolve_object_marker(
@@ -5648,6 +6662,7 @@ impl NativeFemBackend {
                 );
                 object_to_marker.insert(mat.object_id.clone(), cell_marker);
                 object_to_marker.insert(mat.geometry_name.clone(), cell_marker);
+                material_id_to_marker.insert(mat.material_id, cell_marker);
 
                 let c = mat.stiffness_voigt_lab_upper_pa;
                 let mu_eff = (c[0] + c[6] + c[11] - c[1] - c[2] - c[7]
@@ -5711,6 +6726,56 @@ impl NativeFemBackend {
                     include_lattice_rotation: u32::from(mat.include_lattice_rotation),
                     reserved_pad: 0,
                 });
+                region_v21_descs.push(ffi::fullmag_fem_region_v21_physics_v1 {
+                    cell_marker,
+                    include_barnett_gyromagnetic: u32::from(mat.include_barnett_gyromagnetic),
+                    include_shape_rotation: u32::from(mat.include_shape_rotation),
+                    reserved0: 0,
+                    shape_normal_lab: mat.shape_normal,
+                });
+                region_v22_descs.push(ffi::fullmag_fem_region_v22_kinematics_v1 {
+                    cell_marker,
+                    kinematics: match mat.kinematics {
+                        fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                            ffi::FULLMAG_FEM_KINEMATICS_SMALL_STRAIN
+                        }
+                        fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                            ffi::FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE
+                        }
+                    },
+                    constitutive_model: match mat.constitutive_model {
+                        fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff => {
+                            ffi::FULLMAG_FEM_CONSTITUTIVE_SVK
+                        }
+                        fullmag_ir::FiniteStrainConstitutiveModelIR::NeoHookean => {
+                            ffi::FULLMAG_FEM_CONSTITUTIVE_NEO_HOOKEAN
+                        }
+                    },
+                    reserved0: 0,
+                });
+                if let Some(piezo) = mat.piezoelectric.as_ref() {
+                    let mut e18 = [0.0; 18];
+                    for r in 0..3 {
+                        for col in 0..6 {
+                            e18[r * 6 + col] = piezo.e_voigt_lab_c_per_m2[r][col];
+                        }
+                    }
+                    region_piezo_descs.push(ffi::fullmag_fem_region_piezo_v1 {
+                        cell_marker,
+                        piezo_active: 1,
+                        e_voigt_lab_c_m2: e18,
+                        epsilon_s_lab_upper: piezo.epsilon_s_lab_upper_f_per_m,
+                        free_charge_density_c_m3: piezo.free_charge_density_c_per_m3,
+                    });
+                } else {
+                    region_piezo_descs.push(ffi::fullmag_fem_region_piezo_v1 {
+                        cell_marker,
+                        piezo_active: 0,
+                        e_voigt_lab_c_m2: [0.0; 18],
+                        epsilon_s_lab_upper: [0.0; 6],
+                        free_charge_density_c_m3: 0.0,
+                    });
+                }
             }
         } else {
             let cell_marker = distinct_nonzero_markers.first().copied().unwrap_or(1);
@@ -5753,6 +6818,19 @@ impl NativeFemBackend {
                 b_mel_constants_pa: b_mel,
                 include_lattice_rotation: 0,
                 reserved_pad: 0,
+            });
+            region_v21_descs.push(ffi::fullmag_fem_region_v21_physics_v1 {
+                cell_marker,
+                include_barnett_gyromagnetic: 0,
+                include_shape_rotation: 0,
+                reserved0: 0,
+                shape_normal_lab: [0.0, 0.0, 1.0],
+            });
+            region_v22_descs.push(ffi::fullmag_fem_region_v22_kinematics_v1 {
+                cell_marker,
+                kinematics: ffi::FULLMAG_FEM_KINEMATICS_SMALL_STRAIN,
+                constitutive_model: ffi::FULLMAG_FEM_CONSTITUTIVE_SVK,
+                reserved0: 0,
             });
         }
 
@@ -5969,7 +7047,7 @@ impl NativeFemBackend {
             abi_version: ffi::FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION,
             struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_desc_v1>() as u32,
             mode: 3, // Elastodynamic coupled spectral
-            displacement_order: req.fe_order.clamp(1, 2),
+            displacement_order: mech.displacement_order.clamp(1, 2),
             time_scheme: 1,
             linear_solver_policy: if req.use_gpu { 1 } else { 2 },
             rho_inf: mech.rho_inf.unwrap_or(0.8),
@@ -6085,19 +7163,186 @@ impl NativeFemBackend {
         let mut max_pivots = -2;
         let mut branch_ids = if is_driven { Vec::new() } else { vec![u32::MAX; n_items] };
         let mut tracking_omega_ref_rad_s = 0.0;
-        let rc = unsafe {
-            ffi::fullmag_fem_solve_coupled_magnon_polaron_tensors_v1(
-                &mp_desc,
-                &mp_ext.base,
-                &mut mp_out,
-                &mut max_pivots,
-                if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
-                branch_ids.len() as u64,
-                if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
-                strain_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-                stress_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-                tensor_len as u64,
-            )
+        let mut iface_v22_descs: Vec<ffi::fullmag_fem_schoenberg_interface_v1> =
+            Vec::with_capacity(mech.mechanical_interfaces.len());
+        for iface in &mech.mechanical_interfaces {
+            let cell_marker_a = *object_to_marker.get(&iface.object_a).ok_or_else(|| RunError {
+                message: format!(
+                    "FEM spectral Schoenberg interface '{}' references unknown mechanical object '{}'",
+                    iface.id, iface.object_a
+                ),
+            })?;
+            let cell_marker_b = *object_to_marker.get(&iface.object_b).ok_or_else(|| RunError {
+                message: format!(
+                    "FEM spectral Schoenberg interface '{}' references unknown mechanical object '{}'",
+                    iface.id, iface.object_b
+                ),
+            })?;
+            iface_v22_descs.push(ffi::fullmag_fem_schoenberg_interface_v1 {
+                cell_marker_a,
+                cell_marker_b,
+                interface_facet_marker: 0,
+                reserved0: 0,
+                normal_lab: iface.normal_lab,
+                tangent1_lab: iface.tangent1_lab,
+                tangent2_lab: iface.tangent2_lab,
+                k_principal_pa_per_m: iface.k_principal_pa_per_m,
+                d_principal_pa_s_per_m: iface.d_principal_pa_s_per_m,
+                k_lab_upper6_pa_per_m: iface.k_lab_upper6_pa_per_m,
+                d_lab_upper6_pa_s_per_m: iface.d_lab_upper6_pa_s_per_m,
+            });
+        }
+
+        let any_v21 = mech.use_taylor_hood_p2_p1
+            || region_v21_descs.iter().any(|r| {
+                r.include_barnett_gyromagnetic != 0 || r.include_shape_rotation != 0
+            });
+        let any_v22 = mech.use_taylor_hood_p2_p1 || !iface_v22_descs.is_empty();
+        let any_piezo = mech.has_piezoelectricity;
+        if any_piezo && any_v21 {
+            return Err(RunError {
+                message: "fem_coupled_spectral_piezo_with_v21_unsupported: simultaneous piezoelectricity and v2.1 Taylor-Hood/Barnett/shape-rotation spectral solve is unsupported".to_string(),
+            });
+        }
+        if any_piezo && any_v22 {
+            return Err(RunError {
+                message: "fem_coupled_spectral_piezo_with_v22_unsupported: simultaneous piezoelectricity and v2.2 Taylor-Hood/Schoenberg spectral solve is unsupported".to_string(),
+            });
+        }
+        let mut phi_e_complex = if any_piezo {
+            let phi_len = n_items
+                .checked_mul(n_parent)
+                .and_then(|n| n.checked_mul(2))
+                .filter(|&n| n <= isize::MAX as usize / std::mem::size_of::<f64>())
+                .ok_or_else(|| RunError {
+                    message: "FEM spectral piezoelectric potential buffer exceeds address space"
+                        .to_string(),
+                })?;
+            Some(vec![0.0_f64; phi_len])
+        } else {
+            None
+        };
+        let rc = if any_piezo {
+            let packed_piezo = pack_fem_piezo_ext(
+                mech,
+                region_piezo_descs,
+                &object_to_marker,
+                &material_id_to_marker,
+            )?;
+            let piezo_ffi = packed_piezo.as_ffi();
+            let phi_len = phi_e_complex.as_ref().map_or(0u64, |v| v.len() as u64);
+            unsafe {
+                ffi::fullmag_fem_solve_coupled_magnon_polaron_piezo_v1(
+                    &mp_desc,
+                    &mp_ext.base,
+                    &piezo_ffi,
+                    &mut mp_out,
+                    &mut max_pivots,
+                    if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
+                    branch_ids.len() as u64,
+                    if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
+                    phi_e_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    phi_len,
+                    strain_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    stress_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    tensor_len as u64,
+                )
+            }
+        } else if any_v22 {
+            let v21 = ffi::fullmag_fem_mechanics_v21_ext_v1 {
+                abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION,
+                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_ext_v1>() as u32,
+                use_taylor_hood_p2_p1: u32::from(mech.use_taylor_hood_p2_p1),
+                reserved0: 0,
+                region_physics: if region_v21_descs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    region_v21_descs.as_ptr()
+                },
+                region_physics_count: region_v21_descs.len() as u64,
+            };
+            let nl = mech.nonlinear_solver.clone().unwrap_or_default();
+            let v22 = ffi::fullmag_fem_mechanics_v22_ext_v1 {
+                abi_version: ffi::FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION,
+                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v22_ext_v1>() as u32,
+                kinematics: ffi::FULLMAG_FEM_KINEMATICS_SMALL_STRAIN,
+                newton_max_iterations: nl.newton_max_iterations,
+                load_steps: nl.load_steps,
+                enable_taylor_hood_spectral: u32::from(mech.use_taylor_hood_p2_p1),
+                newton_rtol: nl.newton_rtol,
+                newton_atol: nl.newton_atol,
+                region_kinematics: if region_v22_descs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    region_v22_descs.as_ptr()
+                },
+                region_kinematics_count: region_v22_descs.len() as u64,
+                interfaces: if iface_v22_descs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    iface_v22_descs.as_ptr()
+                },
+                interface_count: iface_v22_descs.len() as u64,
+            };
+            unsafe {
+                ffi::fullmag_fem_solve_coupled_magnon_polaron_v22_v1(
+                    &mp_desc,
+                    &mp_ext.base,
+                    if any_v21 { &v21 } else { std::ptr::null() },
+                    &v22,
+                    &mut mp_out,
+                    &mut max_pivots,
+                    if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
+                    branch_ids.len() as u64,
+                    if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
+                    strain_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    stress_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    tensor_len as u64,
+                )
+            }
+        } else if any_v21 {
+            let v21 = ffi::fullmag_fem_mechanics_v21_ext_v1 {
+                abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION,
+                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_ext_v1>() as u32,
+                use_taylor_hood_p2_p1: u32::from(mech.use_taylor_hood_p2_p1),
+                reserved0: 0,
+                region_physics: if region_v21_descs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    region_v21_descs.as_ptr()
+                },
+                region_physics_count: region_v21_descs.len() as u64,
+            };
+            unsafe {
+                ffi::fullmag_fem_solve_coupled_magnon_polaron_v21_v1(
+                    &mp_desc,
+                    &mp_ext.base,
+                    &v21,
+                    &mut mp_out,
+                    &mut max_pivots,
+                    if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
+                    branch_ids.len() as u64,
+                    if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
+                    strain_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    stress_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    tensor_len as u64,
+                )
+            }
+        } else {
+            unsafe {
+                ffi::fullmag_fem_solve_coupled_magnon_polaron_tensors_v1(
+                    &mp_desc,
+                    &mp_ext.base,
+                    &mut mp_out,
+                    &mut max_pivots,
+                    if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
+                    branch_ids.len() as u64,
+                    if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
+                    strain_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    stress_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    tensor_len as u64,
+                )
+            }
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("Coupled FEM magnon-polaron solve failed"));
@@ -6112,6 +7357,7 @@ impl NativeFemBackend {
             disp_amplitude_m: out_disp_amp,
             mean_delta_u_re_im: out_mean_u,
             modes_q_u_re_im: out_modes_q_u,
+            phi_e_complex,
             strain_complex,
             stress_complex,
             branch_ids,
@@ -6172,6 +7418,14 @@ impl NativeFemBackend {
             if rc_stats == ffi::FULLMAG_FEM_OK {
                 step_stats.mech_max_pcg_iters = max_pcg;
                 step_stats.mech_dt_refactor_count = dt_refactors;
+            }
+            if self.has_piezo_mechanics {
+                let piezo_tel = self.get_mechanics_piezo_telemetry()?;
+                if piezo_tel.piezo_active != 0 {
+                    step_stats.e_elec = piezo_tel.e_elec_j;
+                    step_stats.h_piezo = piezo_tel.h_piezo_j;
+                    step_stats.gauss_residual_norm = piezo_tel.gauss_residual_norm;
+                }
             }
         }
         Ok(())
@@ -6271,6 +7525,15 @@ impl NativeFemBackend {
             "eden_kin_el" => (6u32, 1usize, "scalar"),
             "omega_rot" => (7u32, 3usize, "yz,xz,xy"),
             "sigma_rot" => (8u32, 3usize, "yz,xz,xy"),
+            "pressure" => (9u32, 1usize, "scalar"),
+            "omega_lat_dot" => (10u32, 3usize, "xyz"),
+            "sigma_edh" => (11u32, 3usize, "yz,xz,xy"),
+            "gl_strain" => (12u32, 6usize, "xx,yy,zz,yz,xz,xy"),
+            "pk2_stress" => (13u32, 6usize, "xx,yy,zz,yz,xz,xy"),
+            "pk1_stress" => (14u32, 9usize, "xx,xy,xz,yx,yy,yz,zx,zy,zz"),
+            "phi_e" => (ffi::FULLMAG_FEM_MECH_FIELD_PHI_E, 1usize, "scalar"),
+            "e_field" => (ffi::FULLMAG_FEM_MECH_FIELD_E_FIELD, 3usize, "xyz"),
+            "d_field" => (ffi::FULLMAG_FEM_MECH_FIELD_D_FIELD, 3usize, "xyz"),
             other => {
                 return Err(RunError {
                     message: format!("unsupported FEM CPU mechanics field snapshot '{other}'"),
@@ -7060,6 +8323,7 @@ impl NativeFemBackend {
                 weighted_object_scalars(&step_stats, &self.object_weights)
             };
         self.attach_native_object_average_m(&mut step_stats)?;
+        self.attach_mtj_electrical_observables(&mut step_stats)?;
         self.attach_transfer_audit(&mut step_stats)?;
         Ok(Some(step_stats))
     }
@@ -7524,6 +8788,7 @@ impl NativeFemBackend {
                 weighted_object_scalars(&step_stats, &self.object_weights)
             };
         self.attach_native_object_average_m(&mut step_stats)?;
+        self.attach_mtj_electrical_observables(&mut step_stats)?;
         self.attach_transfer_audit(&mut step_stats)?;
         Ok(Some(step_stats))
     }
@@ -7923,8 +9188,27 @@ impl NativeFemBackend {
                 weighted_object_scalars(&step_stats, &self.object_weights)
             };
         self.attach_native_object_average_m(&mut step_stats)?;
+        self.attach_mtj_electrical_observables(&mut step_stats)?;
         self.attach_transfer_audit(&mut step_stats)?;
         Ok(step_stats)
+    }
+
+    fn attach_mtj_electrical_observables(&self, stats: &mut StepStats) -> Result<(), RunError> {
+        if self.mtj_transport_info.is_some() {
+            stats.mtj_electrical =
+                Some(mtj_transport::query_electrical_observables_row(self.handle)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mtj_electrical_final_artifact(
+        &self,
+    ) -> Result<Option<crate::fdm::cpu::multilayer_mtj_driver::MtjElectricalFinalArtifactV1>, RunError>
+    {
+        let Some(info) = self.mtj_transport_info else {
+            return Ok(None);
+        };
+        mtj_transport::build_final_electrical_artifact(self.handle, info).map(Some)
     }
 
     pub fn copy_h_ex(&self, node_count: usize) -> Result<Vec<[f64; 3]>, RunError> {
@@ -8017,6 +9301,260 @@ impl NativeFemBackend {
             ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_THERM,
             node_count,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconfigure_mtj_circuit_for_sweep(
+        &mut self,
+        circ: &fullmag_ir::mtj::ResolvedFdmExternalCircuitIR,
+        oersted_enabled: bool,
+        oersted_lead_closure: fullmag_ir::mtj::MtjOerstedLeadClosureIR,
+        field_line_h_basis_xyz: Option<&[f64]>,
+        lockin_window_start_s: f64,
+        lockin_window_end_s: Option<f64>,
+        v_dc_baseline_v: f64,
+    ) -> Result<(), RunError> {
+        mtj_transport::reconfigure_circuit_for_sweep(
+            self.handle,
+            circ,
+            oersted_enabled,
+            oersted_lead_closure,
+            field_line_h_basis_xyz,
+            lockin_window_start_s,
+            lockin_window_end_s,
+            v_dc_baseline_v,
+        )
+    }
+
+    pub(crate) fn mtj_electrical_summary_detail(&self) -> Result<(f64, f64, f64), RunError> {
+        mtj_transport::query_electrical_summary_detail(self.handle)
+    }
+
+    pub(crate) fn compute_total_energy_density_for_vortex(
+        &self,
+        plan: &fullmag_ir::FemPlanIR,
+        magnetization: &[[f64; 3]],
+    ) -> Result<Vec<f64>, RunError> {
+        let node_count = plan.mesh.nodes.len();
+        if magnetization.len() != node_count
+            || self.saturation_magnetisation_by_node.len() != node_count
+            || self.magnetic_node_mask.len() != node_count
+        {
+            return Err(RunError {
+                message: "native FEM vortex energy-density snapshot node count mismatch"
+                    .to_string(),
+            });
+        }
+        let mut values = vec![0.0_f64; node_count];
+        for (name, prefactor) in self
+            .energy_density_terms
+            .observables_for("eden_total")
+            .unwrap_or_default()
+        {
+            let obs = match name {
+                "H_ex" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EX,
+                "H_demag" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DEMAG,
+                "H_ext" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EXT,
+                "H_ani" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_ANI,
+                "H_dmi" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DMI,
+                "H_dmi_bulk" => ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DMI_BULK,
+                other => {
+                    return Err(RunError {
+                        message: format!(
+                            "native FEM vortex energy density encountered unsupported field '{other}'"
+                        ),
+                    });
+                }
+            };
+            let field = self.copy_field(obs, node_count)?;
+            if let Some(projection) = self.dg0_energy_projection.as_deref() {
+                accumulate_dg0_field_dot_energy_density(
+                    &mut values,
+                    magnetization,
+                    &field,
+                    projection,
+                    prefactor,
+                )?;
+            } else {
+                accumulate_energy_density_term(
+                    &mut values,
+                    magnetization,
+                    &field,
+                    &self.saturation_magnetisation_by_node,
+                    &self.magnetic_node_mask,
+                    prefactor,
+                )?;
+            }
+        }
+        if let Some(cubic) = self.cubic_energy_density.as_deref() {
+            accumulate_cubic_energy_density(
+                &mut values,
+                magnetization,
+                cubic,
+                &self.magnetic_node_mask,
+            )?;
+        }
+
+        // Uniaxial -0.5 * mu0 * Ms * (m . H_ani) evaluates to -Ku1 * a^2 - 2 * Ku2 * a^4;
+        // add +Ku2 * a^4 on active magnetic nodes to match exact -Ku1 * a^2 - Ku2 * a^4.
+        let has_global_ku2 = plan
+            .material
+            .uniaxial_anisotropy_k2
+            .is_some_and(|v| v != 0.0)
+            || plan
+                .material
+                .ku2_field
+                .as_ref()
+                .is_some_and(|vals| vals.iter().any(|&v| v != 0.0));
+        let has_region_ku2 = plan.region_materials.iter().any(|rm| {
+            rm.material.uniaxial_anisotropy_k2.is_some_and(|v| v != 0.0)
+                || rm
+                    .material
+                    .ku2_field
+                    .as_ref()
+                    .is_some_and(|vals| vals.iter().any(|&v| v != 0.0))
+        });
+        if has_global_ku2 || has_region_ku2 {
+            let normalize_or_default = |v: [f64; 3], fallback: [f64; 3]| -> [f64; 3] {
+                let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if n.is_finite() && n > 1.0e-18 {
+                    [v[0] / n, v[1] / n, v[2] / n]
+                } else {
+                    fallback
+                }
+            };
+            let default_axis = normalize_or_default(
+                plan.material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]),
+                [0.0, 0.0, 1.0],
+            );
+            let mut ku2_by_node = plan
+                .material
+                .ku2_field
+                .as_ref()
+                .filter(|vals| vals.len() == node_count)
+                .cloned()
+                .unwrap_or_else(|| {
+                    vec![
+                        plan.material.uniaxial_anisotropy_k2.unwrap_or(0.0);
+                        node_count
+                    ]
+                });
+            let mut axis_by_node: Vec<[f64; 3]> = plan
+                .anisotropy_axis_field
+                .as_ref()
+                .filter(|vals| vals.len() == node_count)
+                .map(|vals| {
+                    vals.iter()
+                        .map(|&v| normalize_or_default(v, default_axis))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![default_axis; node_count]);
+
+            if !plan.region_materials.is_empty()
+                && (plan.material.ku2_field.is_none() || plan.anisotropy_axis_field.is_none())
+            {
+                let mut marker_map = std::collections::BTreeMap::new();
+                for rm in &plan.region_materials {
+                    marker_map.insert(rm.element_marker, &rm.material);
+                }
+                let mut ku2_w_sum = vec![0.0_f64; node_count];
+                let mut vol_sum = vec![0.0_f64; node_count];
+                let mut axis_w_sum = vec![[0.0_f64; 3]; node_count];
+                for elem_idx in 0..plan.mesh.cells.types.len() {
+                    let marker = plan.mesh.element_markers.get(elem_idx).copied().unwrap_or(0);
+                    let Some(mat) = marker_map.get(&marker).copied() else {
+                        continue;
+                    };
+                    let Some(nodes) = plan.mesh.cells.item_nodes(elem_idx) else {
+                        continue;
+                    };
+                    if nodes.is_empty() {
+                        continue;
+                    }
+                    let elem_ku2 = mat.uniaxial_anisotropy_k2.unwrap_or(0.0);
+                    let elem_ax = normalize_or_default(
+                        mat.anisotropy_axis.unwrap_or(default_axis),
+                        default_axis,
+                    );
+                    let pts: Vec<[f64; 3]> = nodes
+                        .iter()
+                        .filter_map(|&nid| plan.mesh.nodes.get(nid as usize).copied())
+                        .collect();
+                    let vol = if pts.len() == nodes.len() {
+                        fullmag_ir::cell_volume(plan.mesh.cells.types[elem_idx], &pts)
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(1.0)
+                    } else {
+                        1.0
+                    };
+                    let w = vol / (nodes.len() as f64);
+                    for &nid in nodes {
+                        let idx = nid as usize;
+                        if idx < node_count {
+                            ku2_w_sum[idx] += w * elem_ku2;
+                            vol_sum[idx] += w;
+                            axis_w_sum[idx][0] += w * elem_ax[0];
+                            axis_w_sum[idx][1] += w * elem_ax[1];
+                            axis_w_sum[idx][2] += w * elem_ax[2];
+                        }
+                    }
+                }
+                for idx in 0..node_count {
+                    if vol_sum[idx] > 0.0 {
+                        if plan.material.ku2_field.is_none() {
+                            ku2_by_node[idx] = ku2_w_sum[idx] / vol_sum[idx];
+                        }
+                        if plan.anisotropy_axis_field.is_none() {
+                            axis_by_node[idx] = normalize_or_default(axis_w_sum[idx], default_axis);
+                        }
+                    }
+                }
+            }
+
+            for idx in 0..node_count {
+                if !self.magnetic_node_mask[idx] {
+                    continue;
+                }
+                let ku2_i = ku2_by_node[idx];
+                if ku2_i.is_finite() && ku2_i != 0.0 {
+                    let a = dot(magnetization[idx], axis_by_node[idx]);
+                    let a2 = a * a;
+                    values[idx] += ku2_i * a2 * a2;
+                }
+            }
+        }
+        Ok(values)
+    }
+
+    pub(crate) fn evaluate_vortex_core(
+        &self,
+        plan: &fullmag_ir::FemPlanIR,
+        tracker: &mtj_transport::NativeFemVortexTrackerContext,
+    ) -> Result<Option<fullmag_quantities::step_data::VortexCoreObservablesRow>, RunError> {
+        let m = self.copy_m(plan.mesh.nodes.len())?;
+        let e_total = self.compute_total_energy_density_for_vortex(plan, &m)?;
+        Ok(mtj_transport::compute_fem_vortex_core(
+            &plan.mesh,
+            &tracker.fl_nodes,
+            &tracker.fl_weights,
+            &m,
+            Some(&e_total),
+            &tracker.config,
+        ))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mtj_tunnel_transport_resolved_solver(&self) -> Result<Option<String>, RunError> {
+        if self.mtj_transport_info.is_none() {
+            return Ok(None);
+        }
+        let state = mtj_transport::query_state(self.handle)?;
+        let raw = state.resolved_solver;
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let bytes: Vec<u8> = raw[..end].iter().map(|&b| b as u8).collect();
+        let solver = String::from_utf8_lossy(&bytes).trim().to_string();
+        Ok((!solver.is_empty()).then_some(solver))
     }
 
     pub fn begin_live_preview_snapshot(
@@ -9156,6 +10694,7 @@ struct NativeFemSessionKey {
     ms_bits: u64,
     a_bits: u64,
     alpha_bits: u64,
+    alpha_field_hash: u64,
     gamma_bits: u64,
     ku1_bits: Option<u64>,
     ku2_bits: Option<u64>,
@@ -9166,6 +10705,7 @@ struct NativeFemSessionKey {
     mechanical_context_digest: Option<[u8; 32]>,
     has_oersted: bool,
     has_spin_torque: bool,
+    mtj_interfaces_signature: u64,
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -9219,6 +10759,18 @@ impl NativeFemSessionKey {
             ms_bits: plan.material.saturation_magnetisation.to_bits(),
             a_bits: plan.material.exchange_stiffness.to_bits(),
             alpha_bits: plan.material.damping.to_bits(),
+            alpha_field_hash: {
+                let mut h: u64 = 0xcbf29ce484222325;
+                if let Some(alpha_field) = plan.material.alpha_field.as_ref() {
+                    h ^= alpha_field.len() as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                    for v in alpha_field {
+                        h ^= v.to_bits();
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                }
+                h
+            },
             gamma_bits: plan.gyromagnetic_ratio.to_bits(),
             ku1_bits: plan.material.uniaxial_anisotropy.map(f64::to_bits),
             ku2_bits: plan.material.uniaxial_anisotropy_k2.map(f64::to_bits),
@@ -9235,6 +10787,7 @@ impl NativeFemSessionKey {
             has_spin_torque: plan.spin_torque_contract.is_some()
                 || has_zhang_li_stt(plan)
                 || has_slonczewski_stt(plan),
+            mtj_interfaces_signature: mtj_interfaces::session_key_signature(plan),
         })
     }
 }
@@ -9245,6 +10798,19 @@ pub(crate) struct PersistentNativeFemSession {
     key: Option<NativeFemSessionKey>,
     resident_magnetization: Option<Vec<[f64; 3]>>,
     stats: PersistentNativeFemSessionStats,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn fem_plan_for_engine_session(
+    engine: crate::dispatch::FemEngine,
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<fullmag_ir::FemPlanIR, RunError> {
+    persistent_fem_plan_for_engine(engine, plan)
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn fem_execution_mode_label(plan: &fullmag_ir::FemPlanIR) -> &'static str {
+    persistent_fem_execution_mode(plan)
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -9309,10 +10875,15 @@ fn validate_persistent_fem_initial_magnetization(
             ),
         });
     }
+    let (nm_solid_markers_vec, _) = non_magnetic_solid_markers_and_objects(plan);
+    let nm_solid_markers: BTreeSet<u32> = nm_solid_markers_vec.into_iter().collect();
     let mut active_nodes = vec![plan.mesh.element_markers.is_empty(); node_count];
     for cell in plan.mesh.cells.iter() {
-        if !plan.mesh.element_markers.is_empty() && plan.mesh.element_markers[cell.ordinal] == 0 {
-            continue;
+        if !plan.mesh.element_markers.is_empty() {
+            let marker = plan.mesh.element_markers[cell.ordinal];
+            if marker == 0 || nm_solid_markers.contains(&marker) {
+                continue;
+            }
         }
         for node in cell.nodes {
             let node = *node as usize;
@@ -9365,6 +10936,16 @@ fn persistent_fem_execution_mode(plan: &fullmag_ir::FemPlanIR) -> &'static str {
     } else {
         "all_in_gpu_legacy_sparse"
     }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn plan_requests_gpu_mfem_device(plan: &fullmag_ir::FemPlanIR) -> bool {
+    native_fem_plan_requests_gpu_mfem_device(plan)
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn cpu_execution_engine_name(plan: &fullmag_ir::FemPlanIR) -> &'static str {
+    persistent_fem_execution_engine(plan)
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -9424,6 +11005,7 @@ impl PersistentNativeFemSession {
             && plan.frozen_spins.is_none()
             && !plan_requests_stage_oersted_callback(plan)
             && !plan_requests_stage_transport_callback(plan)
+            && !mtj_transport::plan_has_tunnel_transport(plan)
             && plan.mesh.periodic_node_pairs.is_empty()
             && plan.mesh.periodic_boundary_pairs.is_empty()
             && plan.field_drives.is_empty()
@@ -9442,8 +11024,30 @@ impl PersistentNativeFemSession {
         plan: &fullmag_ir::FemPlanIR,
         stage_context: &crate::types::FemStageExecutionContext,
         until_seconds: f64,
+        live: Option<crate::types::LiveStepConsumer<'a>>,
+        execution_mode: fullmag_ir::ExecutionMode,
+    ) -> Result<crate::types::ExecutedRun, RunError> {
+        self.execute_relax_with_context_and_vortex(
+            engine_kind,
+            plan,
+            stage_context,
+            until_seconds,
+            live,
+            execution_mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_relax_with_context_and_vortex<'a>(
+        &mut self,
+        engine_kind: crate::fem::engine::FemEngineKind,
+        plan: &fullmag_ir::FemPlanIR,
+        stage_context: &crate::types::FemStageExecutionContext,
+        until_seconds: f64,
         mut live: Option<crate::types::LiveStepConsumer<'a>>,
         execution_mode: fullmag_ir::ExecutionMode,
+        vortex_terminal: Option<&mtj_transport::NativeFemVortexTrackerContext>,
     ) -> Result<crate::types::ExecutedRun, RunError> {
         crate::fem::relax::algorithm::check_algorithm_support(plan.relaxation.as_ref(), engine_kind)?;
         let engine = match engine_kind {
@@ -9480,9 +11084,16 @@ impl PersistentNativeFemSession {
         let fem_mesh_generation_id = stage_context.generation_id();
         let native_relaxation_step =
             crate::fem::relax::algorithm::native_step_control(runtime_plan.relaxation.as_ref());
+        let consumed_mtj_antenna = mtj_circuit_consumed_antenna_drive_id(&runtime_plan);
+        let standalone_solved_bases: Vec<_> = runtime_plan
+            .solved_antenna_drive_bases
+            .iter()
+            .filter(|basis| Some(basis.drive.id.as_str()) != consumed_mtj_antenna)
+            .cloned()
+            .collect();
         let time_events = crate::time_events::build_native_fem_stage_event_schedule(
             &runtime_plan.field_drives,
-            &runtime_plan.solved_antenna_drive_bases,
+            &standalone_solved_bases,
             &runtime_plan.time_stage,
             until_seconds,
             &[],
@@ -9883,7 +11494,7 @@ impl PersistentNativeFemSession {
             preview_handoff = outcome.preview_handoff;
         }
 
-        let executed = crate::fem::relax::finalize::finalize_native_fem_relaxation(
+        let executed = crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
             &mut backend,
             engine,
             &runtime_plan,
@@ -9911,6 +11522,8 @@ impl PersistentNativeFemSession {
                     }
                 }),
             },
+            vortex_terminal,
+            false,
         )?;
         self.resident_magnetization = Some(executed.result.final_magnetization.clone());
         self.key = Some(key);
@@ -11947,6 +13560,8 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 

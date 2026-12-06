@@ -110,14 +110,27 @@ export function useComputeProbe(): ComputeProbeController {
   const [desktopRefreshId, setDesktopRefreshId] = useState(0);
   const operatorCapability = useRef<string | null>(null);
   const [hasLocalComputeOperator, setHasLocalComputeOperator] = useState(false);
+  const localAuthoringPinAllowed =
+    typeof api.isLocalAuthoringPinAllowed === "function"
+      ? api.isLocalAuthoringPinAllowed()
+      : true;
   const needsDesktop = cpu.status === "error" && gpu.status === "error" && !cpu.data && !gpu.data;
   const desktopRefreshing = needsDesktop && pendingDesktopRefresh === desktopRefreshId;
 
   useEffect(() => {
+    if (!localAuthoringPinAllowed) {
+      operatorCapability.current = null;
+      return;
+    }
     const invoke = tauriInvoke();
     if (!invoke) return;
     let cancelled = false;
-    void invoke<unknown>("local_compute_operator_capability").then((value) => {
+    const targetApiBase =
+      typeof api.getBaseUrl === "function" ? api.getBaseUrl() : undefined;
+    const invokePromise = targetApiBase
+      ? invoke<unknown>("local_compute_operator_capability", { targetApiBase })
+      : invoke<unknown>("local_compute_operator_capability");
+    void invokePromise.then((value) => {
       if (cancelled) return;
       if (typeof value === "string" && /^[0-9a-f]{32}$/.test(value)) {
         operatorCapability.current = value;
@@ -133,7 +146,7 @@ export function useComputeProbe(): ComputeProbeController {
       cancelled = true;
       operatorCapability.current = null;
     };
-  }, []);
+  }, [api, localAuthoringPinAllowed]);
 
   useEffect(() => {
     let cancelled = false;
@@ -270,8 +283,8 @@ export function useComputeProbe(): ComputeProbeController {
   return {
     compute,
     nodeInventory,
-    canEditNodePolicy: hasLocalComputeOperator,
-    canPublishExecutionProfiles: hasLocalComputeOperator,
+    canEditNodePolicy: localAuthoringPinAllowed && hasLocalComputeOperator,
+    canPublishExecutionProfiles: localAuthoringPinAllowed && hasLocalComputeOperator,
     refreshing: (needsDesktop && desktopRefreshing) ||
       nodeInventoryResource.status === "loading" ||
       (nodeInventoryResource.status === "stale" && !nodeInventoryResource.refreshError) ||

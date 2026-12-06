@@ -8,6 +8,7 @@ import math
 import re
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 from fullmag.runtime import helper as runtime_helper
@@ -453,7 +454,14 @@ class PeriodicAntidotRelaxationExampleTests(unittest.TestCase):
 
     def test_uniform_slab_scenario_relaxes_minimal_periodic_pbc_demag_control(self) -> None:
         self.assert_example_is_plain_python("uniform_slab")
-        payload = self.export_run_config("uniform_slab")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            payload = self.export_run_config("uniform_slab")
+        self.assertEqual(
+            [str(item.message) for item in caught],
+            [],
+            "uniform_slab example should export cleanly without DeprecationWarning",
+        )
         self.assert_problem_ir_declares_xy_pbc(payload)
 
         self.assertEqual(

@@ -528,7 +528,11 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
       typeof rawInput === "object" &&
       "source" in (rawInput as Record<string, unknown>)
         ? (rawInput as OpenAnalyzeForSourceInput)
-        : buildOpenAnalyzeInputForLink(link);
+        : buildOpenAnalyzeInputForLink(link, {
+            sessionId: kernel.api?.getActiveSessionId?.() ?? null,
+            sessionScopeKey: kernel.api?.getSessionScopeKey?.() ?? null,
+            apiBaseUrl: kernel.api?.getBaseUrl?.() ?? null,
+          });
     if (kernel.commands?.get?.(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID)) {
       void kernel.commands.execute(
         OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
@@ -541,6 +545,7 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
     }
     void openAnalyzeForSource(input, {
       analysisContext: kernel.analysisContext,
+      api: kernel.api,
       layout: kernel.layout,
     });
   }
@@ -851,6 +856,10 @@ export function ExplorerTreeView({
   tabId,
 }: ExplorerTreeViewProps) {
   const treeRef = useRef<HTMLDivElement | null>(null);
+  const previousRevealTarget = useRef<{
+    activeNodeId: string | null;
+    materialized: boolean;
+  }>({ activeNodeId: null, materialized: false });
   const [viewport, setViewport] = useState({ height: 420, scrollTop: 0 });
   const runtimeResourceData = useRuntimeCommandControlResourceData({
     includeSharedDomainReadiness: false,
@@ -965,6 +974,22 @@ export function ExplorerTreeView({
   }, []);
 
   useEffect(() => {
+    const previous = previousRevealTarget.current;
+    const selectionChanged = activeNodeId !== previous.activeNodeId;
+    const wasMaterialized = !selectionChanged && previous.materialized;
+    const isMaterialized =
+      activeNodeId !== null &&
+      rows.some((row) => row.node.id === activeNodeId);
+    const shouldReveal =
+      activeNodeId !== null &&
+      isMaterialized &&
+      (selectionChanged || !wasMaterialized);
+    previousRevealTarget.current = {
+      activeNodeId,
+      materialized: activeNodeId !== null && (wasMaterialized || isMaterialized),
+    };
+    if (!shouldReveal) return;
+
     const tree = treeRef.current;
     if (!tree) return;
     const nextScrollTop = resolveExplorerRevealScrollTop({

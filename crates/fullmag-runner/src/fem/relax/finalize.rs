@@ -165,27 +165,109 @@ fn terminal_scheduled_field_actions(
 }
 
 fn copy_native_equilibrium_evaluation(
-    backend: &NativeFemBackend, node_count: usize, demag_enabled: bool,
-    has_uniaxial: bool,
+    backend: &NativeFemBackend,
+    node_count: usize,
+    plan: &FemPlanIR,
 ) -> Result<NativeEquilibriumEvaluation, RunError> {
-    let phi_a = if demag_enabled { backend.copy_demag_phi(node_count)? }
-        else { vec![0.0; node_count] };
-    let h_ex = backend.copy_linearization_field(
-        fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EX, node_count)?;
-    let h_demag = backend.copy_linearization_field(
-        fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DEMAG, node_count)?;
-    let h_ext = backend.copy_linearization_field(
-        fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EXT, node_count)?;
-    let h_eff = backend.copy_linearization_field(
-        fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EFF, node_count)?;
-    let fields = if has_uniaxial {
-        let h_anisotropy = backend.copy_linearization_field(
-            fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_ANI, node_count)?;
-        CertifiedFemEquilibriumFields::from_fields_with_anisotropy(
-            h_ex, h_demag, h_ext, h_anisotropy, h_eff, phi_a)?
+    let phi_a = if plan.enable_demag {
+        backend.copy_demag_phi(node_count)?
     } else {
-        CertifiedFemEquilibriumFields::from_fields(h_ex, h_demag, h_ext, h_eff, phi_a)?
+        vec![0.0; node_count]
     };
+    let h_ex = backend.copy_linearization_field(
+        fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EX,
+        node_count,
+    )?;
+    let h_demag = backend.copy_linearization_field(
+        fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DEMAG,
+        node_count,
+    )?;
+    let h_ext = backend.copy_linearization_field(
+        fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EXT,
+        node_count,
+    )?;
+    let h_eff = backend.copy_linearization_field(
+        fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EFF,
+        node_count,
+    )?;
+    let h_anisotropy = if CertifiedFemEquilibriumFields::material_has_uniaxial_observable(
+        &plan.material,
+    ) {
+        Some(backend.copy_linearization_field(
+            fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_ANI,
+            node_count,
+        )?)
+    } else {
+        None
+    };
+    let h_cubic_anisotropy = if CertifiedFemEquilibriumFields::material_has_cubic_observable(
+        &plan.material,
+    ) {
+        Some(backend.copy_linearization_field(
+            fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_ANI_CUBIC,
+            node_count,
+        )?)
+    } else {
+        None
+    };
+    let h_dmi = if CertifiedFemEquilibriumFields::plan_has_interfacial_dmi_observable(
+        plan.interfacial_dmi,
+        plan.dind_field.as_deref(),
+        &plan.material,
+    ) {
+        Some(backend.copy_linearization_field(
+            fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DMI,
+            node_count,
+        )?)
+    } else {
+        None
+    };
+    let h_bulk_dmi = if CertifiedFemEquilibriumFields::plan_has_bulk_dmi_observable(
+        plan.bulk_dmi,
+        plan.dbulk_field.as_deref(),
+        &plan.material,
+    ) {
+        Some(backend.copy_linearization_field(
+            fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DMI_BULK,
+            node_count,
+        )?)
+    } else {
+        None
+    };
+    let has_mtj_surface = crate::types::plan_has_mtj_surface_terms(plan.mtj_interfaces.as_ref());
+    let h_mtj = if has_mtj_surface {
+        let mut computed = Vec::with_capacity(node_count);
+        for node in 0..node_count {
+            let mut row = [0.0; 3];
+            for c in 0..3 {
+                let ani = h_anisotropy.as_ref().map_or(0.0, |a| a[node][c]);
+                let cubic = h_cubic_anisotropy.as_ref().map_or(0.0, |a| a[node][c]);
+                let dmi = h_dmi.as_ref().map_or(0.0, |a| a[node][c]);
+                let bdmi = h_bulk_dmi.as_ref().map_or(0.0, |a| a[node][c]);
+                row[c] = h_eff[node][c]
+                    - ((((h_ex[node][c] + h_demag[node][c]) + ani) + h_ext[node][c])
+                        + cubic
+                        + dmi
+                        + bdmi);
+            }
+            computed.push(row);
+        }
+        Some(computed)
+    } else {
+        None
+    };
+    let fields = CertifiedFemEquilibriumFields::from_all_component_fields(
+        h_ex,
+        h_demag,
+        h_ext,
+        h_anisotropy,
+        h_mtj,
+        h_cubic_anisotropy,
+        h_dmi,
+        h_bulk_dmi,
+        h_eff,
+        phi_a,
+    )?;
     Ok(NativeEquilibriumEvaluation {
         magnetization: copy_native_fem_field_snapshot(backend, "m", node_count)?,
         fields,
@@ -246,9 +328,31 @@ fn certify_native_linearization_recompute(
         &accepted.fields, accepted.magnetization.len())?;
     crate::fem::eigen_equilibrium_contract::validate_certified_equilibrium_fields(
         &recomputed.fields, recomputed.magnetization.len())?;
+    let has_mtj_surface = crate::types::plan_has_mtj_surface_terms(plan.mtj_interfaces.as_ref());
+    let has_uniaxial =
+        CertifiedFemEquilibriumFields::material_has_uniaxial_observable(&plan.material);
+    let has_cubic = CertifiedFemEquilibriumFields::material_has_cubic_observable(&plan.material);
+    let has_interfacial_dmi = CertifiedFemEquilibriumFields::plan_has_interfacial_dmi_observable(
+        plan.interfacial_dmi,
+        plan.dind_field.as_deref(),
+        &plan.material,
+    );
+    let has_bulk_dmi = CertifiedFemEquilibriumFields::plan_has_bulk_dmi_observable(
+        plan.bulk_dmi,
+        plan.dbulk_field.as_deref(),
+        &plan.material,
+    );
     if accepted.fields.schema_version != recomputed.fields.schema_version
-        || accepted.fields.h_anisotropy_a_per_m.is_some() != plan.material.uniaxial_anisotropy.is_some()
-        || recomputed.fields.h_anisotropy_a_per_m.is_some() != plan.material.uniaxial_anisotropy.is_some()
+        || accepted.fields.h_anisotropy_a_per_m.is_some() != has_uniaxial
+        || recomputed.fields.h_anisotropy_a_per_m.is_some() != has_uniaxial
+        || accepted.fields.h_mtj_a_per_m.is_some() != has_mtj_surface
+        || recomputed.fields.h_mtj_a_per_m.is_some() != has_mtj_surface
+        || accepted.fields.h_cubic_anisotropy_a_per_m.is_some() != has_cubic
+        || recomputed.fields.h_cubic_anisotropy_a_per_m.is_some() != has_cubic
+        || accepted.fields.h_dmi_a_per_m.is_some() != has_interfacial_dmi
+        || recomputed.fields.h_dmi_a_per_m.is_some() != has_interfacial_dmi
+        || accepted.fields.h_bulk_dmi_a_per_m.is_some() != has_bulk_dmi
+        || recomputed.fields.h_bulk_dmi_a_per_m.is_some() != has_bulk_dmi
     {
         return Err(RunError { message: "native_linearization_recompute_anisotropy_schema_mismatch".to_string() });
     }
@@ -290,11 +394,47 @@ fn certify_native_linearization_recompute(
                 .max(max_vector_amplitude(&recomputed.fields.h_eff_a_per_m)),
         ),
     ];
+    let mut max_h_anisotropy_difference_a_per_m = None;
     if let (Some(accepted_anisotropy), Some(recomputed_anisotropy)) =
         (&accepted.fields.h_anisotropy_a_per_m, &recomputed.fields.h_anisotropy_a_per_m)
     {
-        compared.push(("h_anisotropy0", max_vector_difference(accepted_anisotropy, recomputed_anisotropy),
-            max_vector_amplitude(accepted_anisotropy).max(max_vector_amplitude(recomputed_anisotropy))));
+        let diff = max_vector_difference(accepted_anisotropy, recomputed_anisotropy);
+        max_h_anisotropy_difference_a_per_m = Some(diff.unwrap_or(f64::INFINITY));
+        compared.push((
+            "h_anisotropy0",
+            diff,
+            max_vector_amplitude(accepted_anisotropy).max(max_vector_amplitude(recomputed_anisotropy)),
+        ));
+    }
+    for (label, accepted_opt, recomputed_opt) in [
+        (
+            "h_cubic_anisotropy0",
+            &accepted.fields.h_cubic_anisotropy_a_per_m,
+            &recomputed.fields.h_cubic_anisotropy_a_per_m,
+        ),
+        ("h_dmi0", &accepted.fields.h_dmi_a_per_m, &recomputed.fields.h_dmi_a_per_m),
+        (
+            "h_bulk_dmi0",
+            &accepted.fields.h_bulk_dmi_a_per_m,
+            &recomputed.fields.h_bulk_dmi_a_per_m,
+        ),
+    ] {
+        if let (Some(accepted_field), Some(recomputed_field)) = (accepted_opt, recomputed_opt) {
+            compared.push((
+                label,
+                max_vector_difference(accepted_field, recomputed_field),
+                max_vector_amplitude(accepted_field).max(max_vector_amplitude(recomputed_field)),
+            ));
+        }
+    }
+    let mut mtj_diff: Option<f64> = None;
+    if let (Some(accepted_mtj), Some(recomputed_mtj)) =
+        (&accepted.fields.h_mtj_a_per_m, &recomputed.fields.h_mtj_a_per_m)
+    {
+        let diff = max_vector_difference(accepted_mtj, recomputed_mtj);
+        mtj_diff = diff;
+        compared.push(("h_mtj0", diff,
+            max_vector_amplitude(accepted_mtj).max(max_vector_amplitude(recomputed_mtj))));
     }
     for (label, difference, scale) in compared.iter().copied() {
         let difference = difference.ok_or_else(|| RunError {
@@ -333,10 +473,17 @@ fn certify_native_linearization_recompute(
     let mesh_topology_sha256 = crate::types::fem_mesh_topology_fingerprint(&mesh);
     let identity =
         crate::fem::equilibrium_identity::EquilibriumIdentitySignaturesV1::from_relax_plan(plan)?;
+    let (schema_version, recompute_provider) = if has_mtj_surface {
+        ("RecomputedFemLinearizationCertificate.v3", "native_fem_final_state_refresh.v3")
+    } else if has_uniaxial {
+        ("RecomputedFemLinearizationCertificate.v2", "native_fem_final_state_refresh.v2")
+    } else {
+        ("RecomputedFemLinearizationCertificate.v1", "native_fem_final_state_refresh.v1")
+    };
     let mut certificate = RecomputedFemLinearizationCertificateV1 {
-        schema_version: if compared.len() == 5 { "RecomputedFemLinearizationCertificate.v2" } else { "RecomputedFemLinearizationCertificate.v1" }.to_string(),
+        schema_version: schema_version.to_string(),
         status: "matched".to_string(),
-        recompute_provider: if compared.len() == 5 { "native_fem_final_state_refresh.v2" } else { "native_fem_final_state_refresh.v1" }.to_string(),
+        recompute_provider: recompute_provider.to_string(),
         node_count: accepted.magnetization.len(),
         equilibrium_content_sha256,
         // The runtime plan may normalize element markers before native
@@ -352,7 +499,12 @@ fn certify_native_linearization_recompute(
         max_h_ex_difference_a_per_m: compared[0].1.unwrap_or(f64::INFINITY),
         max_h_demag_difference_a_per_m: compared[1].1.unwrap_or(f64::INFINITY),
         max_h_ext_difference_a_per_m: compared[2].1.unwrap_or(f64::INFINITY),
-        max_h_anisotropy_difference_a_per_m: compared.get(4).map(|entry| entry.1.unwrap_or(f64::INFINITY)),
+        max_h_anisotropy_difference_a_per_m,
+        max_h_mtj_difference_a_per_m: if has_mtj_surface {
+            Some(mtj_diff.unwrap_or(f64::INFINITY))
+        } else {
+            None
+        },
         max_h_eff_difference_a_per_m: compared[3].1.unwrap_or(f64::INFINITY),
         max_phi_difference_a,
         field_absolute_tolerance_a_per_m: FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M,
@@ -371,11 +523,44 @@ pub(crate) fn finalize_native_fem_relaxation(
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
     initial_magnetization: Vec<[f64; 3]>,
+    field_schedules: Vec<OutputSchedule>,
+    live: Option<&mut LiveStepConsumer<'_>>,
+    artifacts: ArtifactRecorder,
+    steps: Vec<StepStats>,
+    finalization: NativeFemRelaxationFinalization,
+) -> Result<ExecutedRun, RunError> {
+    finalize_native_fem_relaxation_with_vortex(
+        backend,
+        engine,
+        plan,
+        fem_mesh_generation_id,
+        node_count,
+        initial_magnetization,
+        field_schedules,
+        live,
+        artifacts,
+        steps,
+        finalization,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_native_fem_relaxation_with_vortex(
+    backend: &mut NativeFemBackend,
+    engine: FemEngine,
+    plan: &FemPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    node_count: usize,
+    initial_magnetization: Vec<[f64; 3]>,
     mut field_schedules: Vec<OutputSchedule>,
     mut live: Option<&mut LiveStepConsumer<'_>>,
     artifacts: ArtifactRecorder,
     mut steps: Vec<StepStats>,
     finalization: NativeFemRelaxationFinalization,
+    vortex_terminal: Option<&crate::native_fem::mtj_transport::NativeFemVortexTrackerContext>,
+    vortex_during_run: bool,
 ) -> Result<ExecutedRun, RunError> {
     // Modal certification covers a narrower static physics contract than
     // time-domain execution. Keep that gate on the certificate itself; a
@@ -488,6 +673,11 @@ pub(crate) fn finalize_native_fem_relaxation(
         // provenance. The artifact writer marks same-step observations as
         // non-accepted, so this cannot inflate accepted-step telemetry.
         ensure_fem_object_scalars(&mut terminal_stats, plan);
+        if terminal_stats.vortex_core.is_none() {
+            if let Some(tracker) = vortex_terminal.filter(|_| vortex_during_run) {
+                terminal_stats.vortex_core = backend.evaluate_vortex_core(plan, tracker)?;
+            }
+        }
         artifacts.record_scalar(&terminal_stats)?;
         steps.push(terminal_stats);
     }
@@ -516,14 +706,38 @@ pub(crate) fn finalize_native_fem_relaxation(
     // snapshot. The post-refresh evaluation below is compared against this
     // value and bound into a linearization certificate.
     let accepted_native_equilibrium = if certification_unavailable.is_none() {
-        Some(copy_native_equilibrium_evaluation(backend, node_count, plan.enable_demag,
-            plan.material.uniaxial_anisotropy.is_some())?)
+        Some(copy_native_equilibrium_evaluation(backend, node_count, plan)?)
     } else { None };
 
     // Refresh device-resident component fields at the accepted final state
     // before any synchronous or asynchronous field snapshot selects H_eff.
     // This is required for strict GPU runs without device Poisson demag too.
     let _refreshed_final_snapshot_stats = backend.snapshot_step_stats(node_count)?;
+    if let Some(tracker) = vortex_terminal {
+        let missing_final = final_stats.vortex_core.is_none();
+        let missing_last = steps
+            .last()
+            .is_none_or(|last| last.vortex_core.is_none());
+        if missing_final || missing_last {
+            let vc = backend.evaluate_vortex_core(plan, tracker)?;
+            if final_stats.vortex_core.is_none() {
+                final_stats.vortex_core = vc.clone();
+            }
+            if let Some(last) = steps.last_mut() {
+                if last.vortex_core.is_none() {
+                    last.vortex_core = vc;
+                }
+            } else if !finalization.cancelled && !finalization.paused {
+                let mut refreshed = _refreshed_final_snapshot_stats.clone();
+                ensure_fem_object_scalars(&mut refreshed, plan);
+                refreshed.vortex_core = vc;
+                if vortex_during_run {
+                    artifacts.record_scalar(&refreshed)?;
+                }
+                steps.push(refreshed);
+            }
+        }
+    }
 
     if let Some(live) = live.as_mut() {
         let mut publication =
@@ -901,11 +1115,10 @@ pub(crate) fn finalize_native_fem_relaxation(
     let copy_start = std::time::Instant::now();
     let mut equilibrium_artifacts = Vec::new();
     let (final_magnetization, final_representation) = if let Some(accepted) = accepted_native_equilibrium {
-        let recomputed = copy_native_equilibrium_evaluation(backend, node_count,
-            plan.enable_demag, plan.material.uniaxial_anisotropy.is_some())?;
+        let recomputed = copy_native_equilibrium_evaluation(backend, node_count, plan)?;
         let certificate = certify_native_linearization_recompute(plan, &accepted, &recomputed)?;
-        let accepted_path = CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(&plan.material);
-        let (fields_path, refresh_path) = CertifiedFemEquilibriumFields::artifact_paths_for_material(&plan.material);
+        let accepted_path = CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(&plan.material, plan.mtj_interfaces.as_ref());
+        let (fields_path, refresh_path) = CertifiedFemEquilibriumFields::artifact_paths_for_plan(&plan.material, plan.mtj_interfaces.as_ref());
         for (relative_path, bytes) in [
             (accepted_path, serde_json::to_vec_pretty(&accepted.fields)),
             (fields_path, serde_json::to_vec_pretty(&recomputed.fields)),
@@ -976,6 +1189,16 @@ pub(crate) fn finalize_native_fem_relaxation(
     } else {
         None
     };
+    let final_mech_v21_telemetry = if backend.has_cpu_mechanics() {
+        backend.mechanics_v21_telemetry_provenance()?
+    } else {
+        None
+    };
+    let final_piezo_telemetry = if backend.has_cpu_mechanics() {
+        backend.mechanics_piezo_telemetry_provenance()?
+    } else {
+        None
+    };
     let mut replace_provenance = false;
     if final_cpu_fixed_coupling.is_some() {
         final_stats.cpu_fixed_coupling = final_cpu_fixed_coupling.clone();
@@ -990,6 +1213,18 @@ pub(crate) fn finalize_native_fem_relaxation(
     }
     if final_mech_solver.is_some() && final_provenance.resolved_linear_solver != final_mech_solver {
         final_provenance.resolved_linear_solver = final_mech_solver;
+        replace_provenance = true;
+    }
+    if final_mech_v21_telemetry.is_some()
+        && final_provenance.fem_mechanics_v21_telemetry != final_mech_v21_telemetry
+    {
+        final_provenance.fem_mechanics_v21_telemetry = final_mech_v21_telemetry;
+        replace_provenance = true;
+    }
+    if final_piezo_telemetry.is_some()
+        && final_provenance.piezoelectric_telemetry != final_piezo_telemetry
+    {
+        final_provenance.piezoelectric_telemetry = final_piezo_telemetry;
         replace_provenance = true;
     }
     if replace_provenance {
@@ -1031,6 +1266,15 @@ pub(crate) fn finalize_native_fem_relaxation(
             relative_path: "transport/fem_stage_transport_callback.v1.json".into(),
             bytes: serde_json::to_vec_pretty(&telemetry).map_err(|error| RunError {
                 message: format!("failed to encode FEM stage transport telemetry: {error}"),
+            })?,
+        });
+    }
+    if let Some(artifact) = backend.mtj_electrical_final_artifact()? {
+        auxiliary_artifacts.push(AuxiliaryArtifact {
+            relative_path:
+                crate::fdm::cpu::multilayer_mtj_driver::MTJ_ELECTRICAL_FINAL_ARTIFACT_PATH.into(),
+            bytes: serde_json::to_vec_pretty(&artifact).map_err(|error| RunError {
+                message: format!("failed to encode FEM MTJ final electrical artifact: {error}"),
             })?,
         });
     }

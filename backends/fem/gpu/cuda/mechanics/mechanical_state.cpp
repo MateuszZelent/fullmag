@@ -105,11 +105,14 @@ bool gpu_alloc_zero(size_t count, T **d_ptr, const char *label, std::string &err
            check_cuda(cudaStreamSynchronize(nullptr), label, error);
 }
 
-DeviceMelMaterial pack_device_mel_material(const ElasticRegionMaterial &m)
+DeviceMelMaterial pack_device_mel_material(const ElasticRegionMaterial &m, bool use_taylor_hood = false)
 {
     DeviceMelMaterial out{};
     out.mel_kind = m.is_ferromagnet ? static_cast<uint32_t>(m.mel_kind) : 0u;
     out.include_rotation = (m.is_ferromagnet && m.include_lattice_rotation) ? 1u : 0u;
+    out.include_barnett = (m.is_ferromagnet && m.include_barnett_gyromagnetic) ? 1u : 0u;
+    out.include_shape_rotation = (m.is_ferromagnet && m.include_shape_rotation) ? 1u : 0u;
+    out.use_taylor_hood = use_taylor_hood ? 1u : 0u;
     out.b1 = m.b1_j_m3;
     out.b2 = m.b2_j_m3;
     out.b3 = m.b3_j_m3;
@@ -120,7 +123,13 @@ DeviceMelMaterial pack_device_mel_material(const ElasticRegionMaterial &m)
     out.kc1 = m.kc1_j_m3;
     out.kc2 = m.kc2_j_m3;
     out.kc3 = m.kc3_j_m3;
-    for (int i = 0; i < 3; ++i) out.easy_axis[i] = m.easy_axis_lab[i];
+    out.gamma0 = m.gamma0_m_a_s;
+    out.alpha = m.alpha_llg;
+    out.lambda_split = m.lambda_split_pa;
+    for (int i = 0; i < 3; ++i) {
+        out.easy_axis[i] = m.easy_axis_lab[i];
+        out.shape_normal[i] = m.shape_normal_lab[i];
+    }
     for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
             out.R_cryst_to_lab[i * 3 + j] = m.crystal_rotation[i][j];
@@ -128,15 +137,21 @@ DeviceMelMaterial pack_device_mel_material(const ElasticRegionMaterial &m)
         }
     }
     out.viscous_stress = m.has_kelvin_voigt || m.rayleigh_beta_s > 0.0;
+    const Mat6 &c_rayleigh = use_taylor_hood ? m.c_red_lab : m.c_lab;
     int k = 0;
     for (int r = 0; r < 6; ++r) {
         for (int c = r; c < 6; ++c, ++k) {
             out.C21[k] = m.c_lab[r][c];
+            out.C_red21[k] = m.c_red_lab[r][c];
             out.eta21[k] = (m.has_kelvin_voigt ? m.eta_lab[r][c] : 0.0) +
-                           m.rayleigh_beta_s * m.c_lab[r][c];
+                           m.rayleigh_beta_s * c_rayleigh[r][c];
         }
     }
     out.rho = m.density_kg_m3;
+    out.kinematics = m.kinematics;
+    out.constitutive_model = m.constitutive_model;
+    out.lambda_eff = m.lambda_eff_pa;
+    out.mu_eff = m.mu_eff_pa;
     return out;
 }
 
@@ -219,22 +234,22 @@ void build_union_csr_from_mfem(
     accumulate(Kr, 2);
     if (Krotr != nullptr) {
         accumulate(*Krotr, 3);
-        // Ensure EVERY element DOF pair (vd_i, vd_j) exists in the CSR union sparsity pattern
-        // so dynamic K_rot(m) reassembly for ANY future m never drops an entry that was 0 at m_0!
-        if (krot_pattern_fes != nullptr && krot_pattern_fes->GetMesh() != nullptr) {
-            mfem::Array<int> vdofs;
-            const int ne = krot_pattern_fes->GetMesh()->GetNE();
-            for (int e = 0; e < ne; ++e) {
-                get_element_interleaved_vdofs(*krot_pattern_fes, e, vdofs);
-                const int m_e = vdofs.Size();
-                for (int i = 0; i < m_e; ++i) {
-                    const int ri = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
-                    if (ri < 0 || ri >= n) continue;
-                    for (int j = 0; j < m_e; ++j) {
-                        const int cj = (vdofs[j] >= 0) ? vdofs[j] : (-1 - vdofs[j]);
-                        if (cj < 0 || cj >= n) continue;
-                        (void)rows[static_cast<size_t>(ri)][cj];
-                    }
+    }
+    // Ensure EVERY element DOF pair (vd_i, vd_j) exists in the CSR union sparsity pattern
+    // whenever K_rot(m) or Green-Lagrange tangent K_T(u) is assembled dynamically on GPU!
+    if (krot_pattern_fes != nullptr && krot_pattern_fes->GetMesh() != nullptr) {
+        mfem::Array<int> vdofs;
+        const int ne = krot_pattern_fes->GetMesh()->GetNE();
+        for (int e = 0; e < ne; ++e) {
+            get_element_interleaved_vdofs(*krot_pattern_fes, e, vdofs);
+            const int m_e = vdofs.Size();
+            for (int i = 0; i < m_e; ++i) {
+                const int ri = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
+                if (ri < 0 || ri >= n) continue;
+                for (int j = 0; j < m_e; ++j) {
+                    const int cj = (vdofs[j] >= 0) ? vdofs[j] : (-1 - vdofs[j]);
+                    if (cj < 0 || cj >= n) continue;
+                    (void)rows[static_cast<size_t>(ri)][cj];
                 }
             }
         }
@@ -280,6 +295,479 @@ void build_union_csr_from_mfem(
         out_full.offsets[static_cast<size_t>(r + 1)] = static_cast<int>(out_full.columns.size());
         out_lower.offsets[static_cast<size_t>(r + 1)] = static_cast<int>(out_lower.columns.size());
     }
+}
+
+/// Build scaled symmetric indefinite Taylor-Hood union CSR of size (N_u + N_p) x (N_u + N_p):
+///   M_mixed = diag(Q M Q^T, 0),  D_mixed = diag(Q D Q^T, 0),  Krot_mixed = diag(Q Krot Q^T, 0),
+///   K_mixed = [ Q A_uu Q^T     , +alpha_p (B Q^T)^T ]
+///             [ +alpha_p B Q^T , -alpha_p^2 C_pp    ]
+/// so cM*M + cD*D + cK*(K + Krot) produces the exact symmetric saddle-point system for BOTH
+/// quasistatics (cK = 1) and Generalized-alpha (cK = 1 - alpha_f) with zero H2D in the hot loop.
+void build_mixed_saddle_union_csr_from_mfem(
+    const mfem::SparseMatrix &M,
+    const mfem::SparseMatrix &D,
+    const mfem::SparseMatrix &A_uu,
+    const mfem::SparseMatrix *Krot,
+    const mfem::SparseMatrix &B_pu,
+    const mfem::SparseMatrix &C_pp,
+    double alpha_p,
+    const std::vector<double> *roller_Q9,
+    HostUnionCsrData &out_lower,
+    HostUnionCsrData &out_full,
+    const mfem::FiniteElementSpace *krot_pattern_fes = nullptr)
+{
+    const int n_u = A_uu.Height();
+    const int n_p = C_pp.Height();
+    const int n_tot = n_u + n_p;
+    const bool use_Q = (roller_Q9 != nullptr && roller_Q9->size() == static_cast<size_t>(n_u / 3) * 9u);
+
+    std::unique_ptr<mfem::SparseMatrix> Q_mat;
+    std::unique_ptr<mfem::SparseMatrix> QT_mat;
+    if (use_Q) {
+        Q_mat = std::make_unique<mfem::SparseMatrix>(n_u, n_u);
+        const int nn = n_u / 3;
+        for (int node = 0; node < nn; ++node) {
+            const double *q = roller_Q9->data() + static_cast<size_t>(node) * 9u;
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    if (q[r * 3 + c] != 0.0) {
+                        Q_mat->Set(3 * node + r, 3 * node + c, q[r * 3 + c]);
+                    }
+                }
+            }
+        }
+        Q_mat->Finalize();
+        QT_mat.reset(mfem::Transpose(*Q_mat));
+    }
+
+    auto rotate_uu = [&](const mfem::SparseMatrix &A) -> std::unique_ptr<mfem::SparseMatrix> {
+        if (!use_Q) return nullptr;
+        std::unique_ptr<mfem::SparseMatrix> QA(mfem::Mult(*Q_mat, A));
+        return std::unique_ptr<mfem::SparseMatrix>(mfem::Mult(*QA, *QT_mat));
+    };
+    auto M_rot = rotate_uu(M);
+    auto D_rot = rotate_uu(D);
+    auto A_rot = rotate_uu(A_uu);
+    auto Krot_rot = (Krot != nullptr) ? rotate_uu(*Krot) : nullptr;
+    std::unique_ptr<mfem::SparseMatrix> B_rot;
+    if (use_Q) {
+        B_rot.reset(mfem::Mult(B_pu, *QT_mat));
+    }
+
+    const mfem::SparseMatrix &Mr = M_rot ? *M_rot : M;
+    const mfem::SparseMatrix &Dr = D_rot ? *D_rot : D;
+    const mfem::SparseMatrix &Ar = A_rot ? *A_rot : A_uu;
+    const mfem::SparseMatrix *Krotr = Krot_rot ? Krot_rot.get() : Krot;
+    const mfem::SparseMatrix &Br = B_rot ? *B_rot : B_pu;
+
+    struct RowAcc {
+        double m = 0.0, d = 0.0, k = 0.0, kr = 0.0;
+    };
+    std::vector<std::map<int, RowAcc>> rows(static_cast<size_t>(n_tot));
+
+    auto acc_uu = [&](const mfem::SparseMatrix &A, int slot) {
+        const int *I = A.HostReadI();
+        const int *J = A.HostReadJ();
+        const double *V = A.HostReadData();
+        for (int r = 0; r < n_u; ++r) {
+            for (int p = I[r]; p < I[r + 1]; ++p) {
+                const int c = J[p];
+                const double v = V[p];
+                auto &acc = rows[static_cast<size_t>(r)][c];
+                if (slot == 0) acc.m += v;
+                else if (slot == 1) acc.d += v;
+                else if (slot == 2) acc.k += v;
+                else acc.kr += v;
+                (void)rows[static_cast<size_t>(c)][r];
+            }
+            (void)rows[static_cast<size_t>(r)][r];
+        }
+    };
+
+    acc_uu(Mr, 0);
+    acc_uu(Dr, 1);
+    acc_uu(Ar, 2);
+    if (Krotr != nullptr) {
+        acc_uu(*Krotr, 3);
+        if (krot_pattern_fes != nullptr && krot_pattern_fes->GetMesh() != nullptr) {
+            mfem::Array<int> vdofs;
+            const int ne = krot_pattern_fes->GetMesh()->GetNE();
+            for (int e = 0; e < ne; ++e) {
+                get_element_interleaved_vdofs(*krot_pattern_fes, e, vdofs);
+                const int m_e = vdofs.Size();
+                for (int i = 0; i < m_e; ++i) {
+                    const int ri = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
+                    if (ri < 0 || ri >= n_u) continue;
+                    for (int j = 0; j < m_e; ++j) {
+                        const int cj = (vdofs[j] >= 0) ? vdofs[j] : (-1 - vdofs[j]);
+                        if (cj < 0 || cj >= n_u) continue;
+                        (void)rows[static_cast<size_t>(ri)][cj];
+                    }
+                }
+            }
+        }
+    }
+
+    // Off-diagonal coupling blocks: +alpha_p * B in (p, u) and +alpha_p * B^T in (u, p)
+    {
+        const int *Ib = Br.HostReadI();
+        const int *Jb = Br.HostReadJ();
+        const double *Vb = Br.HostReadData();
+        for (int a = 0; a < n_p; ++a) {
+            const int rp = n_u + a;
+            (void)rows[static_cast<size_t>(rp)][rp];
+            for (int p = Ib[a]; p < Ib[a + 1]; ++p) {
+                const int j = Jb[p];
+                if (j < 0 || j >= n_u) continue;
+                const double sv = alpha_p * Vb[p];
+                rows[static_cast<size_t>(rp)][j].k += sv;
+                rows[static_cast<size_t>(j)][rp].k += sv;
+            }
+        }
+    }
+
+    // Pressure-pressure penalty block: -alpha_p^2 * C_pp in (p, p)
+    {
+        const double neg_ap2 = -(alpha_p * alpha_p);
+        const int *Ic = C_pp.HostReadI();
+        const int *Jc = C_pp.HostReadJ();
+        const double *Vc = C_pp.HostReadData();
+        for (int a = 0; a < n_p; ++a) {
+            const int rp = n_u + a;
+            (void)rows[static_cast<size_t>(rp)][rp];
+            for (int p = Ic[a]; p < Ic[a + 1]; ++p) {
+                const int b = Jc[p];
+                if (b < 0 || b >= n_p) continue;
+                const int cp = n_u + b;
+                rows[static_cast<size_t>(rp)][cp].k += neg_ap2 * Vc[p];
+                (void)rows[static_cast<size_t>(cp)][rp];
+            }
+        }
+    }
+
+    for (int r = 0; r < n_tot; ++r) {
+        for (auto &[c, acc] : rows[static_cast<size_t>(r)]) {
+            if (c > r) {
+                auto &sym = rows[static_cast<size_t>(c)][r];
+                acc.m = sym.m = 0.5 * (acc.m + sym.m);
+                acc.d = sym.d = 0.5 * (acc.d + sym.d);
+                acc.k = sym.k = 0.5 * (acc.k + sym.k);
+                acc.kr = sym.kr = 0.5 * (acc.kr + sym.kr);
+            }
+        }
+    }
+
+    out_lower = HostUnionCsrData{};
+    out_full = HostUnionCsrData{};
+    out_lower.n_dofs = n_tot;
+    out_full.n_dofs = n_tot;
+    out_lower.offsets.assign(static_cast<size_t>(n_tot) + 1u, 0);
+    out_full.offsets.assign(static_cast<size_t>(n_tot) + 1u, 0);
+    const bool has_krot = (Krotr != nullptr);
+
+    for (int r = 0; r < n_tot; ++r) {
+        for (const auto &[c, acc] : rows[static_cast<size_t>(r)]) {
+            out_full.columns.push_back(c);
+            out_full.M_val.push_back(acc.m);
+            out_full.D_val.push_back(acc.d);
+            out_full.K_val.push_back(acc.k);
+            if (has_krot) out_full.Krot_val.push_back(acc.kr);
+
+            if (c <= r) {
+                out_lower.columns.push_back(c);
+                out_lower.M_val.push_back(acc.m);
+                out_lower.D_val.push_back(acc.d);
+                out_lower.K_val.push_back(acc.k);
+                if (has_krot) out_lower.Krot_val.push_back(acc.kr);
+            }
+        }
+        out_full.offsets[static_cast<size_t>(r + 1)] = static_cast<int>(out_full.columns.size());
+        out_lower.offsets[static_cast<size_t>(r + 1)] = static_cast<int>(out_lower.columns.size());
+    }
+}
+
+/// Build lower & full coupled symmetric indefinite piezoelectric saddle-point union CSR
+/// of size (N_u + N_phi) with congruent scaling s_phi:
+///   [ cM*M + cD*D + cK*(K + Krot)      +cK * s_phi * K_u_phi_rot ]
+///   [ +cK * s_phi * K_phi_u_rot        -cK * s_phi^2 * K_phi_phi ]
+/// Stored in M_val, D_val, K_val, Krot_val so GpuElasticCudssSolver handles arbitrary
+/// (cM, cD, cK) dynamically with zero host reassembly!
+void build_piezo_saddle_union_csr_from_mfem(
+    const mfem::SparseMatrix &M,
+    const mfem::SparseMatrix &D,
+    const mfem::SparseMatrix &K,
+    const mfem::SparseMatrix *Krot,
+    const mfem::SparseMatrix &K_phi_u,
+    const mfem::SparseMatrix &K_phi_phi,
+    double s_phi,
+    const std::vector<double> *roller_Q9,
+    HostUnionCsrData &out_lower,
+    HostUnionCsrData &out_full,
+    const mfem::FiniteElementSpace *krot_pattern_fes = nullptr)
+{
+    build_mixed_saddle_union_csr_from_mfem(
+        M, D, K, Krot, K_phi_u, K_phi_phi, s_phi, roller_Q9,
+        out_lower, out_full, krot_pattern_fes);
+}
+
+/// Build lower & full SPD union CSR of size N_phi from K_phi_phi (M=0, D=0, K=K_phi_phi)
+/// for dedicated pre-factored GPU cuDSS Gauss solver (CUDSS_MTYPE_SPD).
+void build_piezo_gauss_spd_union_csr_from_mfem(
+    const mfem::SparseMatrix &K_phi_phi,
+    HostUnionCsrData &out_lower,
+    HostUnionCsrData &out_full)
+{
+    const int n = K_phi_phi.Height();
+    std::vector<std::map<int, double>> rows(static_cast<size_t>(n));
+    const int *I = K_phi_phi.HostReadI();
+    const int *J = K_phi_phi.HostReadJ();
+    const double *V = K_phi_phi.HostReadData();
+    for (int r = 0; r < n; ++r) {
+        (void)rows[static_cast<size_t>(r)][r];
+        for (int p = I[r]; p < I[r + 1]; ++p) {
+            const int c = J[p];
+            if (c < 0 || c >= n) continue;
+            rows[static_cast<size_t>(r)][c] += V[p];
+            (void)rows[static_cast<size_t>(c)][r];
+        }
+    }
+    for (int r = 0; r < n; ++r) {
+        for (auto &[c, v] : rows[static_cast<size_t>(r)]) {
+            if (c > r) {
+                auto &sym = rows[static_cast<size_t>(c)][r];
+                v = sym = 0.5 * (v + sym);
+            }
+        }
+    }
+    out_lower = HostUnionCsrData{};
+    out_full = HostUnionCsrData{};
+    out_lower.n_dofs = n;
+    out_full.n_dofs = n;
+    out_lower.offsets.assign(static_cast<size_t>(n) + 1u, 0);
+    out_full.offsets.assign(static_cast<size_t>(n) + 1u, 0);
+    for (int r = 0; r < n; ++r) {
+        for (const auto &[c, v] : rows[static_cast<size_t>(r)]) {
+            out_full.columns.push_back(c);
+            out_full.M_val.push_back(0.0);
+            out_full.D_val.push_back(0.0);
+            out_full.K_val.push_back(v);
+            if (c <= r) {
+                out_lower.columns.push_back(c);
+                out_lower.M_val.push_back(0.0);
+                out_lower.D_val.push_back(0.0);
+                out_lower.K_val.push_back(v);
+            }
+        }
+        out_full.offsets[static_cast<size_t>(r + 1)] = static_cast<int>(out_full.columns.size());
+        out_lower.offsets[static_cast<size_t>(r + 1)] = static_cast<int>(out_lower.columns.size());
+    }
+}
+
+/// Build GPU-resident piezoelectric quadrature reconstruction tables matching CPU
+/// FemPiezoOperators::reconstruct_piezo_fields and evaluate_element_piezo_stress_at_ip.
+bool build_device_piezo_recon_table(
+    const MechanicalSubMeshSpace &mesh_space,
+    const FemElasticOperators &elastic_ops,
+    const FemPiezoOperators &piezo_ops,
+    DevicePiezoReconTable &out,
+    std::string &error)
+{
+    out.release();
+    if (!piezo_ops.active() || piezo_ops.phi_fespace() == nullptr || !mesh_space.submesh) {
+        return true;
+    }
+    mfem::Mesh &mesh = *mesh_space.submesh;
+    const mfem::FiniteElementSpace &u_fes = elastic_ops.u_fespace();
+    const mfem::FiniteElementSpace &phi_fes = *piezo_ops.phi_fespace();
+    const int n_verts = mesh.GetNV();
+    const int n_elems = mesh.GetNE();
+    const auto &raw_to_cond = piezo_ops.raw_to_cond();
+
+    std::vector<int> vertex_to_cond(static_cast<size_t>(n_verts), -1);
+    std::vector<double> vertex_mech_vol(static_cast<size_t>(n_verts), 0.0);
+    std::vector<double> vertex_piezo_vol(static_cast<size_t>(n_verts), 0.0);
+
+    std::vector<DevicePiezoMaterial> mats;
+    std::unordered_map<const PiezoRegionMaterial *, int> mat_to_idx;
+    std::vector<int> elem_mat;
+    std::vector<int> elem_vert_offsets(1, 0);
+    std::vector<int> elem_verts;
+    std::vector<int> elem_u_dof_offsets(1, 0);
+    std::vector<int> elem_u_sdofs;
+    std::vector<int> elem_phi_dof_offsets(1, 0);
+    std::vector<int> elem_phi_cond_dofs;
+    std::vector<int> q_elem;
+    std::vector<int> q_shape_offsets;
+    std::vector<int> q_u_grad_offsets;
+    std::vector<int> q_phi_grad_offsets;
+    std::vector<double> q_vert_shape;
+    std::vector<double> q_u_grad;
+    std::vector<double> q_phi_grad;
+    std::vector<double> q_weight;
+
+    mfem::Array<int> verts, u_sdofs, phi_raw_dofs;
+    mfem::Vector vshape;
+    mfem::DenseMatrix u_dshape_ref, u_dshape_phys, phi_dshape_ref, phi_dshape_phys;
+
+    for (int e = 0; e < n_elems; ++e) {
+        const mfem::FiniteElement *u_fe = u_fes.GetFE(e);
+        mfem::ElementTransformation *tr = mesh.GetElementTransformation(e);
+        mesh.GetElementVertices(e, verts);
+        const int nv_e = verts.Size();
+        const int order = std::max(2 * u_fe->GetOrder(), 2);
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(u_fe->GetGeomType(), order);
+        const mfem::FiniteElement *geom_fe = mesh.GetNodalFESpace()
+            ? mesh.GetNodalFESpace()->GetFE(e)
+            : nullptr;
+
+        auto eval_vert_weights = [&](const mfem::IntegrationPoint &ip, mfem::Vector &w_out) {
+            if (geom_fe != nullptr && geom_fe->GetDof() == nv_e) {
+                w_out.SetSize(nv_e);
+                geom_fe->CalcShape(ip, w_out);
+            } else {
+                w_out.SetSize(nv_e);
+                w_out = 1.0 / static_cast<double>(std::max(1, nv_e));
+            }
+        };
+
+        const PiezoRegionMaterial *pm = piezo_ops.material_for_element(e);
+        int pe_idx = -1;
+        if (pm != nullptr && pm->piezo_active) {
+            auto it = mat_to_idx.find(pm);
+            int midx = 0;
+            if (it == mat_to_idx.end()) {
+                midx = static_cast<int>(mats.size());
+                DevicePiezoMaterial dpm{};
+                for (int k = 0; k < 3; ++k) {
+                    for (int m = 0; m < 6; ++m) {
+                        dpm.e_voigt[k * 6 + m] = pm->e_voigt_lab[k][m];
+                    }
+                    for (int j = 0; j < 3; ++j) {
+                        dpm.eps_s[k * 3 + j] = pm->eps_s_lab[k][j];
+                    }
+                }
+                mats.push_back(dpm);
+                mat_to_idx.emplace(pm, midx);
+            } else {
+                midx = it->second;
+            }
+            pe_idx = static_cast<int>(elem_mat.size());
+            elem_mat.push_back(midx);
+
+            for (int a = 0; a < nv_e; ++a) {
+                const int mv = verts[a];
+                elem_verts.push_back(mv);
+                if (mv >= 0 && mv < static_cast<int>(raw_to_cond.size()) &&
+                    raw_to_cond[static_cast<size_t>(mv)] >= 0) {
+                    vertex_to_cond[static_cast<size_t>(mv)] = raw_to_cond[static_cast<size_t>(mv)];
+                }
+            }
+            elem_vert_offsets.push_back(static_cast<int>(elem_verts.size()));
+
+            u_fes.GetElementDofs(e, u_sdofs);
+            for (int a = 0; a < u_sdofs.Size(); ++a) {
+                const int sd = (u_sdofs[a] >= 0) ? u_sdofs[a] : (-1 - u_sdofs[a]);
+                elem_u_sdofs.push_back(sd);
+            }
+            elem_u_dof_offsets.push_back(static_cast<int>(elem_u_sdofs.size()));
+
+            phi_fes.GetElementDofs(e, phi_raw_dofs);
+            for (int a = 0; a < phi_raw_dofs.Size(); ++a) {
+                const int rd = (phi_raw_dofs[a] >= 0) ? phi_raw_dofs[a] : (-1 - phi_raw_dofs[a]);
+                const int cd = (rd >= 0 && rd < static_cast<int>(raw_to_cond.size()))
+                    ? raw_to_cond[static_cast<size_t>(rd)] : -1;
+                elem_phi_cond_dofs.push_back(cd);
+            }
+            elem_phi_dof_offsets.push_back(static_cast<int>(elem_phi_cond_dofs.size()));
+        }
+
+        const mfem::FiniteElement *phi_fe = (pe_idx >= 0) ? phi_fes.GetFE(e) : nullptr;
+        const int n_u_e = u_fe->GetDof();
+        const int n_p_e = (phi_fe != nullptr) ? phi_fe->GetDof() : 0;
+        if (pe_idx >= 0) {
+            u_dshape_ref.SetSize(n_u_e, 3);
+            u_dshape_phys.SetSize(n_u_e, 3);
+            phi_dshape_ref.SetSize(n_p_e, 3);
+            phi_dshape_phys.SetSize(n_p_e, 3);
+        }
+
+        for (int q = 0; q < ir.GetNPoints(); ++q) {
+            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+            tr->SetIntPoint(&ip);
+            const double w = ip.weight * tr->Weight();
+            eval_vert_weights(ip, vshape);
+            for (int a = 0; a < nv_e; ++a) {
+                const int mv = verts[a];
+                const double wa = w * vshape(a);
+                vertex_mech_vol[static_cast<size_t>(mv)] += wa;
+                if (pe_idx >= 0) {
+                    vertex_piezo_vol[static_cast<size_t>(mv)] += wa;
+                }
+            }
+            if (pe_idx < 0) continue;
+
+            u_fe->CalcDShape(ip, u_dshape_ref);
+            mfem::Mult(u_dshape_ref, tr->InverseJacobian(), u_dshape_phys);
+            phi_fe->CalcDShape(ip, phi_dshape_ref);
+            mfem::Mult(phi_dshape_ref, tr->InverseJacobian(), phi_dshape_phys);
+
+            q_elem.push_back(pe_idx);
+            q_shape_offsets.push_back(static_cast<int>(q_vert_shape.size()));
+            for (int a = 0; a < nv_e; ++a) {
+                q_vert_shape.push_back(vshape(a));
+            }
+            q_u_grad_offsets.push_back(static_cast<int>(q_u_grad.size() / 3u));
+            for (int a = 0; a < n_u_e; ++a) {
+                q_u_grad.push_back(u_dshape_phys(a, 0));
+                q_u_grad.push_back(u_dshape_phys(a, 1));
+                q_u_grad.push_back(u_dshape_phys(a, 2));
+            }
+            q_phi_grad_offsets.push_back(static_cast<int>(q_phi_grad.size() / 3u));
+            for (int a = 0; a < n_p_e; ++a) {
+                q_phi_grad.push_back(phi_dshape_phys(a, 0));
+                q_phi_grad.push_back(phi_dshape_phys(a, 1));
+                q_phi_grad.push_back(phi_dshape_phys(a, 2));
+            }
+            q_weight.push_back(w);
+        }
+    }
+
+    std::vector<double> inv_mech_vol(static_cast<size_t>(n_verts), 0.0);
+    std::vector<double> inv_piezo_vol(static_cast<size_t>(n_verts), 0.0);
+    for (int v = 0; v < n_verts; ++v) {
+        if (vertex_mech_vol[static_cast<size_t>(v)] > 0.0) {
+            inv_mech_vol[static_cast<size_t>(v)] = 1.0 / vertex_mech_vol[static_cast<size_t>(v)];
+        }
+        if (vertex_piezo_vol[static_cast<size_t>(v)] > 0.0) {
+            inv_piezo_vol[static_cast<size_t>(v)] = 1.0 / vertex_piezo_vol[static_cast<size_t>(v)];
+        }
+    }
+
+    out.n_mech_vertices = n_verts;
+    out.n_piezo_rows = static_cast<int>(q_elem.size());
+    if (!gpu_upload_vector(vertex_to_cond, &out.d_vertex_to_cond, "piezo recon v2c", error) ||
+        !gpu_upload_vector(inv_piezo_vol, &out.d_vertex_inv_piezo_vol, "piezo recon inv_pv", error) ||
+        !gpu_upload_vector(inv_mech_vol, &out.d_vertex_inv_mech_vol, "piezo recon inv_mv", error) ||
+        !gpu_upload_vector(mats, &out.d_materials, "piezo recon mats", error) ||
+        !gpu_upload_vector(q_elem, &out.d_q_elem, "piezo recon q_elem", error) ||
+        !gpu_upload_vector(elem_mat, &out.d_elem_mat, "piezo recon elem_mat", error) ||
+        !gpu_upload_vector(elem_vert_offsets, &out.d_elem_vert_offsets, "piezo recon ev_off", error) ||
+        !gpu_upload_vector(elem_verts, &out.d_elem_verts, "piezo recon ev", error) ||
+        !gpu_upload_vector(elem_u_dof_offsets, &out.d_elem_u_dof_offsets, "piezo recon eu_off", error) ||
+        !gpu_upload_vector(elem_u_sdofs, &out.d_elem_u_sdofs, "piezo recon eu", error) ||
+        !gpu_upload_vector(elem_phi_dof_offsets, &out.d_elem_phi_dof_offsets, "piezo recon ep_off", error) ||
+        !gpu_upload_vector(elem_phi_cond_dofs, &out.d_elem_phi_cond_dofs, "piezo recon ep", error) ||
+        !gpu_upload_vector(q_shape_offsets, &out.d_q_shape_offsets, "piezo recon qs_off", error) ||
+        !gpu_upload_vector(q_u_grad_offsets, &out.d_q_u_grad_offsets, "piezo recon qu_off", error) ||
+        !gpu_upload_vector(q_phi_grad_offsets, &out.d_q_phi_grad_offsets, "piezo recon qp_off", error) ||
+        !gpu_upload_vector(q_vert_shape, &out.d_q_vert_shape, "piezo recon qvs", error) ||
+        !gpu_upload_vector(q_u_grad, &out.d_q_u_grad, "piezo recon qug", error) ||
+        !gpu_upload_vector(q_phi_grad, &out.d_q_phi_grad, "piezo recon qpg", error) ||
+        !gpu_upload_vector(q_weight, &out.d_q_weight, "piezo recon qw", error)) {
+        out.release();
+        return false;
+    }
+    return true;
 }
 
 /// Build per-node orthogonal roller transforms Q_node (3x3) and essential DOF mask from MechanicalConstraintSet.
@@ -450,7 +938,7 @@ void build_roller_transforms_and_essential_mask(
 bool build_component_rigid_basis(const mfem::Mesh &mesh, const mfem::FiniteElementSpace &u_fes,
     const mfem::SparseMatrix &mass_mat, const std::vector<uint8_t> &essential,
     const std::vector<double> *roller_Q9, HostRigidBodyBasis &basis, std::vector<int> &pins,
-    std::string &error)
+    std::string &error, const std::vector<SchoenbergSplitFacet> *schoenberg_facets = nullptr)
 {
     basis = {};
     pins.clear();
@@ -489,6 +977,22 @@ bool build_component_rigid_basis(const mfem::Mesh &mesh, const mfem::FiniteEleme
         for (int j = 1; j < edofs.Size(); ++j) {
             adjacency[edofs[0]].push_back(edofs[j]);
             adjacency[edofs[j]].push_back(edofs[0]);
+        }
+    }
+    // Bridge Schoenberg cohesive split-interface facets so SPD-bonded layers form one elastic component.
+    if (schoenberg_facets != nullptr && !schoenberg_facets->empty()) {
+        mfem::Array<int> bdofs_a, bdofs_b;
+        for (const auto &sf : *schoenberg_facets) {
+            u_fes.GetBdrElementDofs(sf.bdr_elem_a, bdofs_a);
+            u_fes.GetBdrElementDofs(sf.bdr_elem_b, bdofs_b);
+            if (bdofs_a.Size() > 0 && bdofs_b.Size() > 0) {
+                const int da = bdofs_a[0] >= 0 ? bdofs_a[0] : (-1 - bdofs_a[0]);
+                const int db = bdofs_b[0] >= 0 ? bdofs_b[0] : (-1 - bdofs_b[0]);
+                if (da >= 0 && da < n_sdofs && db >= 0 && db < n_sdofs) {
+                    adjacency[da].push_back(db);
+                    adjacency[db].push_back(da);
+                }
+            }
         }
     }
     const int *mi = mass_mat.HostReadI(), *mj = mass_mat.HostReadJ();
@@ -676,7 +1180,7 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
     std::vector<DeviceMelMaterial> materials;
     for (const auto &[marker, mat] : ops.materials_by_marker()) {
         mat_indices.emplace(marker, static_cast<int>(materials.size()));
-        materials.push_back(pack_device_mel_material(mat));
+        materials.push_back(pack_device_mel_material(mat, ops.use_taylor_hood()));
     }
 
     std::vector<int> elem_q{0}, elem_v{0}, elem_d{0}, vertices, parents, dofs, elem_mat;
@@ -717,7 +1221,9 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
             return false;
         }
         const bool active = mat->is_ferromagnet &&
-            (mat->mel_kind != MagnetostrictionKind::None || ops.rotation_active(*mat));
+            (mat->mel_kind != MagnetostrictionKind::None ||
+             ops.rotation_active(*mat) ||
+             ops.shape_rotation_active(*mat));
         elem_mat.push_back(mat_indices.at(mat->element_marker));
         coupled.push_back(active);
         for (const int v : ev) {
@@ -816,7 +1322,16 @@ bool build_device_field_recon_data(int nv, DeviceFieldReconData &out, std::strin
         !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_out_eden_mel, "recon eden_mel", error) ||
         !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_out_eden_kin, "recon eden_kin", error) ||
         !gpu_alloc_zero(static_cast<size_t>(nv) * 3u, &out.d_out_omega3, "recon omega", error) ||
-        !gpu_alloc_zero(static_cast<size_t>(nv) * 3u, &out.d_out_sigma_rot3, "recon sigma_rot", error)) {
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 3u, &out.d_out_sigma_rot3, "recon sigma_rot", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_out_pressure, "recon pressure", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 3u, &out.d_out_omega_lat_dot3, "recon omega_lat_dot", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 3u, &out.d_out_sigma_edh3, "recon sigma_edh", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 6u, &out.d_out_gl_strain6, "recon gl_strain", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 6u, &out.d_out_pk2_stress6, "recon pk2_stress", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 9u, &out.d_out_pk1_stress9, "recon pk1_stress", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_out_phi_e, "recon phi_e", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 3u, &out.d_out_e_field3, "recon e_field", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 3u, &out.d_out_d_field3, "recon d_field", error)) {
         out.release();
         return false;
     }
@@ -1104,7 +1619,8 @@ bool build_device_krot_table(const FemElasticOperators &ops,
     const size_t max_entries = std::vector<int>().max_size();
     for (int e = 0; e < fes.GetNE(); ++e) {
         const auto *mat = ops.material_for_element(e);
-        if (mat && mat->is_ferromagnet && ops.rotation_active(*mat)) {
+        if (mat && mat->is_ferromagnet &&
+            (ops.rotation_active(*mat) || ops.shape_rotation_active(*mat))) {
             const size_t n = size_t(3) * fes.GetFE(e)->GetDof();
             if (n == 0 || n > (max_entries - count.full) / n) {
                 error = "FEM rotational stiffness scatter exceeds the address space";
@@ -1171,6 +1687,171 @@ bool build_device_krot_table(const FemElasticOperators &ops,
         !gpu_upload_vector(h_sol_full_idx, &out.d_distinct_solver_full_csr_idx, "krot sol full idx", error)) {
         out.release();
         return false;
+    }
+    return true;
+}
+
+/// Extract K_if values aligned to an existing union CSR sparsity pattern (applying optional Q K_if Q^T).
+void extract_kif_aligned_values(
+    const mfem::SparseMatrix &k_if,
+    const HostUnionCsrData &target_csr,
+    const std::vector<double> *roller_Q9,
+    bool lower_only,
+    std::vector<double> &out_val)
+{
+    const int n = k_if.Height();
+    out_val.assign(target_csr.columns.size(), 0.0);
+    const bool use_Q = (roller_Q9 != nullptr && roller_Q9->size() == static_cast<size_t>(n / 3) * 9u);
+    std::unique_ptr<mfem::SparseMatrix> rot_owned;
+    const mfem::SparseMatrix *src = &k_if;
+    if (use_Q) {
+        mfem::SparseMatrix Q(n, n);
+        const int nn = n / 3;
+        for (int node = 0; node < nn; ++node) {
+            const double *q = roller_Q9->data() + static_cast<size_t>(node) * 9u;
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    if (q[r * 3 + c] != 0.0) Q.Set(3 * node + r, 3 * node + c, q[r * 3 + c]);
+                }
+            }
+        }
+        Q.Finalize();
+        std::unique_ptr<mfem::SparseMatrix> QT(mfem::Transpose(Q));
+        std::unique_ptr<mfem::SparseMatrix> QA(mfem::Mult(Q, k_if));
+        rot_owned.reset(mfem::Mult(*QA, *QT));
+        src = rot_owned.get();
+    }
+    const int *I = src->HostReadI();
+    const int *J = src->HostReadJ();
+    const double *V = src->HostReadData();
+    for (int r = 0; r < n && r < target_csr.n_dofs; ++r) {
+        const int t_beg = target_csr.offsets[static_cast<size_t>(r)];
+        const int t_end = target_csr.offsets[static_cast<size_t>(r + 1)];
+        for (int p = I[r]; p < I[r + 1]; ++p) {
+            const int c = J[p];
+            if (lower_only && c > r) continue;
+            const auto it = std::lower_bound(
+                target_csr.columns.begin() + t_beg, target_csr.columns.begin() + t_end, c);
+            if (it != target_csr.columns.begin() + t_end && *it == c) {
+                out_val[static_cast<size_t>(it - target_csr.columns.begin())] += V[p];
+            }
+        }
+    }
+}
+
+bool build_device_nonlinear_table(
+    const FemElasticOperators &ops,
+    const HostUnionCsrData &lab_full_csr,
+    const HostUnionCsrData &solver_lower_csr,
+    const HostUnionCsrData &solver_full_csr,
+    const std::vector<double> *roller_Q9,
+    DeviceNonlinearTable &out,
+    std::string &error)
+{
+    out.release();
+    const auto &fes = ops.u_fespace();
+    const int ne = fes.GetNE();
+    const int nv = fes.GetVSize();
+    if (ne <= 0 || nv <= 0) return true;
+
+    std::vector<KrotScatterOffset> offsets;
+    offsets.reserve(static_cast<size_t>(ne));
+    KrotScatterOffset count{};
+    const size_t max_entries = std::vector<int>().max_size();
+    for (int e = 0; e < ne; ++e) {
+        const size_t n = size_t(3) * fes.GetFE(e)->GetDof();
+        if (n == 0 || n > (max_entries - count.full) / n) {
+            error = "FEM nonlinear tangent scatter exceeds address space";
+            return false;
+        }
+        offsets.push_back(count);
+        count.full += n * n;
+        count.lower += n * (n - 1) / 2 + n;
+    }
+
+    auto find_csr_idx = [](const HostUnionCsrData &csr, int row, int col) -> int {
+        if (row < 0 || row >= csr.n_dofs || col < 0 || col >= csr.n_dofs) return -1;
+        const int begin = csr.offsets[static_cast<size_t>(row)];
+        const int end = csr.offsets[static_cast<size_t>(row + 1)];
+        const auto it = std::lower_bound(
+            csr.columns.begin() + begin, csr.columns.begin() + end, col);
+        if (it != csr.columns.begin() + end && *it == col) {
+            return static_cast<int>(it - csr.columns.begin());
+        }
+        return -1;
+    };
+
+    out.enabled = true;
+    out.n_elems = ne;
+    out.lab_full_nnz = static_cast<int>(lab_full_csr.columns.size());
+    out.solver_lower_nnz = static_cast<int>(solver_lower_csr.columns.size());
+    out.solver_full_nnz = static_cast<int>(solver_full_csr.columns.size());
+
+    const bool shared_full = lab_full_csr.offsets == solver_full_csr.offsets &&
+                             lab_full_csr.columns == solver_full_csr.columns;
+    std::vector<int> h_lab_full_idx(count.full, -1);
+    std::vector<int> h_sol_lower_idx(solver_lower_csr.columns.empty() ? 0 : count.lower, -1);
+    std::vector<int> h_sol_full_idx(shared_full ? 0 : count.full, -1);
+
+    mfem::Array<int> vdofs;
+    for (int e = 0; e < ne; ++e) {
+        get_element_interleaved_vdofs(fes, e, vdofs);
+        const int stride = vdofs.Size();
+        const auto base = offsets[static_cast<size_t>(e)];
+        for (int r_loc = 0; r_loc < stride; ++r_loc) {
+            const int gr = vdofs[r_loc] >= 0 ? vdofs[r_loc] : (-1 - vdofs[r_loc]);
+            for (int c_loc = 0; c_loc < stride; ++c_loc) {
+                const int gc = vdofs[c_loc] >= 0 ? vdofs[c_loc] : (-1 - vdofs[c_loc]);
+                const size_t off = base.full + static_cast<size_t>(r_loc) * stride + c_loc;
+                h_lab_full_idx[off] = find_csr_idx(lab_full_csr, gr, gc);
+                if (!h_sol_lower_idx.empty() && gc <= gr) {
+                    h_sol_lower_idx[base.lower + krot_lower_pair(r_loc, c_loc)] =
+                        find_csr_idx(solver_lower_csr, gr, gc);
+                }
+                if (!shared_full) {
+                    h_sol_full_idx[off] = find_csr_idx(solver_full_csr, gr, gc);
+                }
+            }
+        }
+    }
+
+    const std::vector<double> diag_init_h = {0.0, 1.0e300, 0.0, 0.0};
+    if (!gpu_upload_vector(offsets, &out.d_scatter_offsets, "nl scatter offsets", error) ||
+        !gpu_upload_vector(h_lab_full_idx, &out.d_elem_lab_full_csr_idx, "nl lab idx", error) ||
+        !gpu_upload_vector(h_sol_lower_idx, &out.d_elem_solver_lower_csr_idx, "nl sol lower idx", error) ||
+        !gpu_upload_vector(h_sol_full_idx, &out.d_distinct_solver_full_csr_idx, "nl sol full idx", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_r_int, "nl r_int", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_u_trial, "nl u_trial", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_du_lab, "nl du_lab", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_du_ess, "nl du_ess", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_f_step, "nl f_step", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_u_alpha, "nl u_alpha", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_v_alpha, "nl v_alpha", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_a_alpha, "nl a_alpha", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_a_next, "nl a_next", error) ||
+        !gpu_alloc_zero(4u, &out.d_diag, "nl diag", error) ||
+        !gpu_upload_vector(diag_init_h, &out.d_diag_init, "nl diag init", error)) {
+        out.release();
+        return false;
+    }
+
+    if (ops.k_if_matrix() != nullptr) {
+        if (!solver_lower_csr.columns.empty()) {
+            std::vector<double> kif_lo;
+            extract_kif_aligned_values(*ops.k_if_matrix(), solver_lower_csr, roller_Q9, true, kif_lo);
+            if (!gpu_upload_vector(kif_lo, &out.d_Kif_solver_lower_val, "nl Kif lower", error)) {
+                out.release();
+                return false;
+            }
+        }
+        if (!solver_full_csr.columns.empty()) {
+            std::vector<double> kif_fu;
+            extract_kif_aligned_values(*ops.k_if_matrix(), solver_full_csr, roller_Q9, false, kif_fu);
+            if (!gpu_upload_vector(kif_fu, &out.d_Kif_solver_full_val, "nl Kif full", error)) {
+                out.release();
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -1376,6 +2057,234 @@ bool runtime_spmv(
                CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, rt.d_spmv_buf), "spmv", error);
 }
 
+bool runtime_spmv_B(
+    FemGpuMechanicsRuntime &rt,
+    bool transpose,
+    const double *d_x,
+    double *d_y,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.use_taylor_hood || rt.spmv_B == nullptr) {
+        error = "runtime_spmv_B called without initialized Taylor-Hood B matrix";
+        return false;
+    }
+    cusparseDnVecDescr_t vx = transpose ? rt.spmv_vec_p_in : rt.spmv_vec_x;
+    cusparseDnVecDescr_t vy = transpose ? rt.spmv_vec_y : rt.spmv_vec_p_out;
+    const cusparseOperation_t op =
+        transpose ? CUSPARSE_OPERATION_TRANSPOSE : CUSPARSE_OPERATION_NON_TRANSPOSE;
+    return check_cusparse(cusparseSetStream(rt.spmv_handle, stream), "spmv_B stream", error) &&
+           check_cusparse(cusparseDnVecSetValues(vx, const_cast<double *>(d_x)), "spmv_B x", error) &&
+           check_cusparse(cusparseDnVecSetValues(vy, d_y), "spmv_B y", error) &&
+           check_cusparse(cusparseSpMV(
+               rt.spmv_handle, op, rt.d_one, rt.spmv_B, vx, rt.d_zero, vy,
+               CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, rt.d_th_spmv_buf), "spmv_B", error);
+}
+
+bool runtime_spmv_Cpp(
+    FemGpuMechanicsRuntime &rt,
+    const double *d_p_in,
+    double *d_p_out,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.use_taylor_hood) {
+        error = "runtime_spmv_Cpp called without initialized Taylor-Hood runtime";
+        return false;
+    }
+    if (rt.c_pp_nnz == 0 || rt.spmv_Cpp == nullptr) {
+        if (rt.n_p_dofs > 0) {
+            return check_cuda(cudaMemsetAsync(d_p_out, 0, static_cast<size_t>(rt.n_p_dofs) * sizeof(double), stream),
+                              "zero spmv_Cpp output", error);
+        }
+        return true;
+    }
+    return check_cusparse(cusparseSetStream(rt.spmv_handle, stream), "spmv_Cpp stream", error) &&
+           check_cusparse(cusparseDnVecSetValues(rt.spmv_vec_p_in, const_cast<double *>(d_p_in)), "spmv_Cpp x", error) &&
+           check_cusparse(cusparseDnVecSetValues(rt.spmv_vec_p_out, d_p_out), "spmv_Cpp y", error) &&
+           check_cusparse(cusparseSpMV(
+               rt.spmv_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+               rt.d_one, rt.spmv_Cpp, rt.spmv_vec_p_in, rt.d_zero, rt.spmv_vec_p_out,
+               CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, rt.d_th_spmv_buf), "spmv_Cpp", error);
+}
+
+/// Update device-resident max relative pressure residual ||B U - C_pp P||_2 / (max(||B U||_2, ||C_pp P||_2) + 1e-30).
+/// Zero host sync, zero D2H, zero allocation!
+bool runtime_record_pressure_residual_gpu(
+    FemGpuMechanicsRuntime &rt,
+    const double *d_u_eval,
+    const double *d_p_eval,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.use_taylor_hood || rt.n_p_dofs <= 0 || rt.d_max_pressure_res_rel == nullptr) return true;
+    const int np = rt.n_p_dofs;
+    if (!runtime_spmv_B(rt, false, d_u_eval, rt.d_p_tmp1, stream, error) ||
+        !runtime_spmv_Cpp(rt, d_p_eval, rt.d_p_tmp2, stream, error) ||
+        !check_cublas(cublasSetStream(rt.cublas_handle, stream), "p_res stream", error) ||
+        !check_cublas(cublasDnrm2(rt.cublas_handle, np, rt.d_p_tmp1, 1, rt.d_scalar_tmp + 1), "p_res ||BU||", error) ||
+        !check_cublas(cublasDnrm2(rt.cublas_handle, np, rt.d_p_tmp2, 1, rt.d_scalar_tmp + 2), "p_res ||Cp||", error)) {
+        return false;
+    }
+    launch_axpy_combine3_kernel(np, 1.0, rt.d_p_tmp1, -1.0, rt.d_p_tmp2, 0.0, nullptr, rt.d_p_tmp1, stream);
+    if (!check_cublas(cublasDnrm2(rt.cublas_handle, np, rt.d_p_tmp1, 1, rt.d_scalar_tmp + 0), "p_res ||r_p||", error)) {
+        return false;
+    }
+    launch_update_max_pressure_residual_kernel(
+        rt.d_scalar_tmp + 0, rt.d_scalar_tmp + 1, rt.d_scalar_tmp + 2, rt.d_max_pressure_res_rel, stream);
+    return check_cuda(cudaPeekAtLastError(), "runtime_record_pressure_residual_gpu", error);
+}
+
+bool runtime_spmv_Kpu(
+    FemGpuMechanicsRuntime &rt,
+    bool transpose,
+    const double *d_x,
+    double *d_y,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.piezo.active || rt.piezo.n_phi_cond <= 0) {
+        error = "runtime_spmv_Kpu called without initialized piezoelectric operators";
+        return false;
+    }
+    if (rt.piezo.kpu_nnz == 0 || rt.piezo.spmv_Kpu == nullptr) {
+        const size_t out_n = transpose ? static_cast<size_t>(rt.n_vdofs)
+                                       : static_cast<size_t>(rt.piezo.n_phi_cond);
+        return check_cuda(cudaMemsetAsync(d_y, 0, out_n * sizeof(double), stream),
+                          "zero spmv_Kpu output", error);
+    }
+    cusparseDnVecDescr_t vx = transpose ? rt.piezo.spmv_vec_phi_in : rt.spmv_vec_x;
+    cusparseDnVecDescr_t vy = transpose ? rt.spmv_vec_y : rt.piezo.spmv_vec_phi_out;
+    const cusparseOperation_t op =
+        transpose ? CUSPARSE_OPERATION_TRANSPOSE : CUSPARSE_OPERATION_NON_TRANSPOSE;
+    return check_cusparse(cusparseSetStream(rt.spmv_handle, stream), "spmv_Kpu stream", error) &&
+           check_cusparse(cusparseDnVecSetValues(vx, const_cast<double *>(d_x)), "spmv_Kpu x", error) &&
+           check_cusparse(cusparseDnVecSetValues(vy, d_y), "spmv_Kpu y", error) &&
+           check_cusparse(cusparseSpMV(
+               rt.spmv_handle, op, rt.d_one, rt.piezo.spmv_Kpu, vx, rt.d_zero, vy,
+               CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, rt.piezo.d_piezo_spmv_buf), "spmv_Kpu", error);
+}
+
+bool runtime_spmv_Kpp(
+    FemGpuMechanicsRuntime &rt,
+    const double *d_phi_in,
+    double *d_phi_out,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.piezo.active || rt.piezo.n_phi_cond <= 0) {
+        error = "runtime_spmv_Kpp called without initialized piezoelectric operators";
+        return false;
+    }
+    if (rt.piezo.kpp_nnz == 0 || rt.piezo.spmv_Kpp == nullptr) {
+        return check_cuda(cudaMemsetAsync(d_phi_out, 0,
+                                          static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double), stream),
+                          "zero spmv_Kpp output", error);
+    }
+    return check_cusparse(cusparseSetStream(rt.spmv_handle, stream), "spmv_Kpp stream", error) &&
+           check_cusparse(cusparseDnVecSetValues(rt.piezo.spmv_vec_phi_in, const_cast<double *>(d_phi_in)), "spmv_Kpp x", error) &&
+           check_cusparse(cusparseDnVecSetValues(rt.piezo.spmv_vec_phi_out, d_phi_out), "spmv_Kpp y", error) &&
+           check_cusparse(cusparseSpMV(
+               rt.spmv_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+               rt.d_one, rt.piezo.spmv_Kpp, rt.piezo.spmv_vec_phi_in, rt.d_zero, rt.piezo.spmv_vec_phi_out,
+               CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, rt.piezo.d_piezo_spmv_buf), "spmv_Kpp", error);
+}
+
+void pack_tabulated_piezo_bc(
+    DevicePiezoData &piezo,
+    const TabulatedTimeEnvelope &table,
+    DevicePiezoElectricBcSpec &spec,
+    std::vector<double> &times,
+    std::vector<double> &values)
+{
+    spec.interp_mode = static_cast<uint32_t>(table.interpolation);
+    spec.extrap_mode = static_cast<uint32_t>(table.extrapolation);
+    spec.tab_offset = static_cast<int>(times.size());
+    spec.tab_count = static_cast<int>(table.times_s.size());
+    times.insert(times.end(), table.times_s.begin(), table.times_s.end());
+    values.insert(values.end(), table.values.begin(), table.values.end());
+    if (table.extrapolation == EnvelopeExtrapolationPolicy::Error) {
+        piezo.elec_time_min = std::max(piezo.elec_time_min, table.times_s.front());
+        piezo.elec_time_max = std::min(piezo.elec_time_max, table.times_s.back());
+    }
+}
+
+bool runtime_evaluate_piezo_dirichlet_gpu(
+    FemGpuMechanicsRuntime &rt,
+    double t_s,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.piezo.active || rt.piezo.n_phi_cond <= 0) return true;
+    if (!std::isfinite(t_s)) {
+        error = "piezo electric BC evaluation received non-finite time";
+        return false;
+    }
+    if (t_s < rt.piezo.elec_time_min || t_s > rt.piezo.elec_time_max) {
+        error = "tabulated_envelope_extrapolation_error: electric BC evaluation time lies outside declared table";
+        return false;
+    }
+    launch_evaluate_piezo_dirichlet_kernel(
+        rt.piezo.n_phi_cond,
+        rt.piezo.d_phi_ess_mask,
+        rt.piezo.d_phi_ess_bc_owner,
+        rt.piezo.d_phi_ess_weight,
+        rt.piezo.n_elec_bcs,
+        rt.piezo.d_elec_bc_specs,
+        rt.piezo.d_elec_tab_times,
+        rt.piezo.d_elec_tab_values,
+        t_s,
+        rt.piezo.d_phi_dir,
+        stream);
+    return check_cuda(cudaPeekAtLastError(), "runtime_evaluate_piezo_dirichlet_gpu", error);
+}
+
+/// Solve pre-factored SPD Gauss system K_phi_phi * phi = K_phi_u * u + q_gauss_rhs
+/// subject to phi|_D = phi_D(t_s) on GPU via dedicated SPD cuDSS solver (zero refactorization!).
+bool runtime_solve_piezo_gauss_gpu(
+    Context &ctx,
+    FemGpuMechanicsRuntime &rt,
+    const double *d_u_in,
+    double t_s,
+    double *d_phi_out,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.piezo.active || !rt.piezo.gauss_solver || !rt.piezo.gauss_solver->is_initialized()) {
+        error = "runtime_solve_piezo_gauss_gpu called without initialized GPU SPD piezo Gauss solver";
+        return false;
+    }
+    const int nphi = rt.piezo.n_phi_cond;
+    if (!runtime_evaluate_piezo_dirichlet_gpu(rt, t_s, stream, error) ||
+        !runtime_spmv_Kpu(rt, false, d_u_in, rt.piezo.d_phi_tmp1, stream, error) ||
+        !runtime_spmv_Kpp(rt, rt.piezo.d_phi_dir, rt.piezo.d_phi_tmp2, stream, error)) {
+        return false;
+    }
+    // rhs_gauss = K_phi_u * u + q_gauss_rhs - K_phi_phi * phi_dir
+    launch_axpy_combine3_kernel(
+        nphi, 1.0, rt.piezo.d_phi_tmp1, 1.0, rt.piezo.d_q_gauss_rhs, -1.0, rt.piezo.d_phi_tmp2,
+        rt.piezo.d_phi_tmp1, stream);
+    launch_mask_pinned_rhs_kernel(
+        nphi, rt.piezo.d_phi_ess_mask, rt.piezo.d_phi_tmp1, rt.piezo.d_phi_tmp1, stream);
+
+    auto *audit = &ctx.transfer_audit.audit;
+    GpuElasticCudssSolveResult gres{};
+    if (!rt.piezo.gauss_solver->solve(
+            rt.piezo.d_phi_tmp1, rt.piezo.d_phi_tmp2, false, 0.0,
+            0.0, 0.0, 1.0, false, false, false, stream, audit, gres, error)) {
+        return false;
+    }
+    launch_combine_piezo_potential_kernel(
+        nphi, rt.piezo.d_phi_ess_mask, 1.0, rt.piezo.d_phi_tmp2, rt.piezo.d_phi_dir,
+        d_phi_out, stream);
+    if (gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt)) {
+        gpu_execution_receipt_note_device(
+            ctx.gpu_state.execution_receipt,
+            FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION | FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE);
+    }
+    return check_cuda(cudaPeekAtLastError(), "runtime_solve_piezo_gauss_gpu", error);
+}
+
 // Tables are validated on input. Their intersection is the admissible time range
 // for explicit Error policies and is checked without a device transfer.
 void pack_tabulated_drive(FemGpuMechanicsRuntime &rt, const TabulatedTimeEnvelope &table,
@@ -1497,6 +2406,9 @@ bool reassemble_gpu_krot(
                 stream);
         }
     }
+    if (rt.cudss_solver && rt.cudss_solver->is_initialized()) {
+        rt.cudss_solver->mark_krot_dirty();
+    }
     return check_cuda(cudaPeekAtLastError(), "reassemble_gpu_krot", error);
 }
 
@@ -1570,6 +2482,7 @@ bool restore_gpu_solver_krot_from_ref(
                 return false;
             }
         }
+        rt.cudss_solver->mark_krot_dirty();
     }
     return true;
 }
@@ -1636,7 +2549,8 @@ bool runtime_linear_solve(
             return false;
         }
         const bool adaptive_frozen =
-            (rt.mode == kFemMechModeElastodynamics && ctx.adaptive_dt.enabled) || rt.krot_table.enabled;
+            !rt.use_taylor_hood && !rt.piezo.active && !rt.green_lagrange_active &&
+            ((rt.mode == kFemMechModeElastodynamics && ctx.adaptive_dt.enabled) || rt.krot_table.enabled);
         GpuElasticCudssSolveResult cres{};
         if (!rt.cudss_solver->solve(
                 rhs_in, sol_out, has_initial_guess, dt_s, cM, cD, cK, use_krot,
@@ -1666,6 +2580,548 @@ bool runtime_linear_solve(
     return check_cuda(cudaPeekAtLastError(), "linear solve post-transform", error);
 }
 
+/// Helper: solve mixed Taylor-Hood saddle-point system (N_u + N_p) on GPU via symmetric indefinite cuDSS.
+/// NEVER invokes SPD Frozen-Factor PCG! Applies oblique RollerSymmetry rotation on the displacement block only.
+bool runtime_linear_solve_mixed(
+    Context &ctx,
+    FemGpuMechanicsRuntime &rt,
+    const double *d_rhs_u_lab,
+    const double *d_rhs_p,
+    double *d_sol_u_lab,
+    double *d_sol_p_scaled,
+    double dt_s,
+    double cM,
+    double cD,
+    double cK,
+    bool use_krot,
+    cudaStream_t stream,
+    double &out_rel_res,
+    std::string &error)
+{
+    out_rel_res = 0.0;
+    if (!rt.use_taylor_hood || !rt.cudss_solver || !rt.cudss_solver->is_initialized()) {
+        error = "FemGpuMechanicsRuntime Taylor-Hood cuDSS solver not initialized";
+        return false;
+    }
+    const size_t u_bytes = static_cast<size_t>(rt.n_vdofs) * sizeof(double);
+    const size_t p_bytes = static_cast<size_t>(rt.n_p_dofs) * sizeof(double);
+    if (rt.has_oblique_roller) {
+        launch_apply_roller_transform_kernel(
+            rt.n_mech_scalar_dofs, rt.d_roller_Q9, false, d_rhs_u_lab, rt.d_mixed_rhs, stream);
+    } else {
+        if (!check_cuda(cudaMemcpyAsync(rt.d_mixed_rhs, d_rhs_u_lab, u_bytes,
+                                        cudaMemcpyDeviceToDevice, stream), "pack mixed rhs_u", error)) {
+            return false;
+        }
+    }
+    if (!check_cuda(cudaMemcpyAsync(rt.d_mixed_rhs + rt.n_vdofs, d_rhs_p, p_bytes,
+                                    cudaMemcpyDeviceToDevice, stream), "pack mixed rhs_p", error)) {
+        return false;
+    }
+
+    auto *audit = &ctx.transfer_audit.audit;
+    GpuElasticCudssSolveResult cres{};
+    if (!rt.cudss_solver->solve(
+            rt.d_mixed_rhs, rt.d_mixed_sol, false, dt_s, cM, cD, cK, use_krot,
+            false, false, stream, audit, cres, error)) {
+        return false;
+    }
+    rt.last_step_used_frozen_pcg = false;
+    rt.dt_refactor_count = rt.cudss_solver->dt_refactor_count();
+    out_rel_res = cres.true_rel_residual;
+    rt.last_elastic_residual_norm = cres.true_rel_residual;
+    if (gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt)) {
+        gpu_execution_receipt_note_device(
+            ctx.gpu_state.execution_receipt,
+            FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION | FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE);
+    }
+
+    if (rt.has_oblique_roller) {
+        launch_apply_roller_transform_kernel(
+            rt.n_mech_scalar_dofs, rt.d_roller_Q9, true, rt.d_mixed_sol, d_sol_u_lab, stream);
+    } else {
+        if (!check_cuda(cudaMemcpyAsync(d_sol_u_lab, rt.d_mixed_sol, u_bytes,
+                                        cudaMemcpyDeviceToDevice, stream), "unpack mixed sol_u", error)) {
+            return false;
+        }
+    }
+    if (!check_cuda(cudaMemcpyAsync(d_sol_p_scaled, rt.d_mixed_sol + rt.n_vdofs, p_bytes,
+                                    cudaMemcpyDeviceToDevice, stream), "unpack mixed sol_p", error)) {
+        return false;
+    }
+    return check_cuda(cudaPeekAtLastError(), "runtime_linear_solve_mixed", error);
+}
+
+/// Evaluate Total-Lagrangian Green-Lagrange internal force R_int(u), strain energy (+ E_if),
+/// min det(F), max |E_ij|, and optionally exact consistent tangent K_T(u) = K_M + K_G (+ K_if) on GPU!
+/// Fails closed immediately if J = det(F) <= 0 at any quadrature point.
+bool eval_gpu_green_lagrange_residual_and_tangent(
+    Context &ctx,
+    FemGpuMechanicsRuntime &rt,
+    const double *d_u,
+    double *d_r_int_out,
+    bool assemble_tangent,
+    double &out_e_el,
+    double &out_min_j,
+    double &out_max_e,
+    cudaStream_t stream,
+    std::string &error)
+{
+    out_e_el = 0.0;
+    out_min_j = 1.0;
+    out_max_e = 0.0;
+    if (!rt.nl_table.enabled) {
+        error = "eval_gpu_green_lagrange_residual_and_tangent called without initialized DeviceNonlinearTable";
+        return false;
+    }
+    const int nv = rt.n_vdofs;
+    const size_t vec_bytes = static_cast<size_t>(nv) * sizeof(double);
+
+    // Zero-H2D reset of 4 diagnostic scalars via D2D copy from pre-uploaded {0, 1e300, 0, 0}.
+    if (!check_cuda(cudaMemcpyAsync(rt.nl_table.d_diag, rt.nl_table.d_diag_init, 4u * sizeof(double),
+                                    cudaMemcpyDeviceToDevice, stream), "reset nl diag", error)) {
+        return false;
+    }
+
+    // Initialize d_r_int_out with Schoenberg cohesive force K_if * u (or 0 if no interfaces).
+    if (rt.spmv_Kif != nullptr) {
+        if (!runtime_spmv(rt, rt.spmv_Kif, d_u, d_r_int_out, stream, error) ||
+            !check_cublas(cublasSetStream(rt.cublas_handle, stream), "nl Kif stream", error) ||
+            !check_cublas(cublasDdot(rt.cublas_handle, nv, d_u, 1, d_r_int_out, 1, rt.d_scalar_tmp + 6),
+                          "nl uKifu", error)) {
+            return false;
+        }
+    } else {
+        if (!check_cuda(cudaMemsetAsync(d_r_int_out, 0, vec_bytes, stream), "zero nl r_int", error) ||
+            !check_cuda(cudaMemsetAsync(rt.d_scalar_tmp + 6, 0, sizeof(double), stream), "zero nl e_if", error)) {
+            return false;
+        }
+    }
+
+    if (assemble_tangent) {
+        double *d_sol_lower = nullptr;
+        double *d_sol_full = nullptr;
+        if (rt.using_hypre_krylov_amg) {
+            if (rt.hypre_solver && rt.hypre_solver->is_initialized()) {
+                d_sol_full = rt.hypre_solver->fine_k_values();
+            }
+        } else if (rt.cudss_solver && rt.cudss_solver->is_initialized()) {
+            d_sol_lower = rt.cudss_solver->lower_k_values();
+            d_sol_full = rt.cudss_solver->full_k_values();
+        }
+
+        // Initialize tangent CSR arrays with Schoenberg K_if (or 0).
+        if (rt.base_csr.d_K_val != nullptr && rt.nl_table.lab_full_nnz > 0) {
+            const size_t bytes = static_cast<size_t>(rt.nl_table.lab_full_nnz) * sizeof(double);
+            if (rt.d_Kif_lab_val != nullptr) {
+                if (!check_cuda(cudaMemcpyAsync(rt.base_csr.d_K_val, rt.d_Kif_lab_val, bytes,
+                                                cudaMemcpyDeviceToDevice, stream), "init lab K from Kif", error)) {
+                    return false;
+                }
+            } else if (!check_cuda(cudaMemsetAsync(rt.base_csr.d_K_val, 0, bytes, stream), "zero lab K", error)) {
+                return false;
+            }
+        }
+        if (d_sol_lower != nullptr && rt.nl_table.solver_lower_nnz > 0) {
+            const size_t bytes = static_cast<size_t>(rt.nl_table.solver_lower_nnz) * sizeof(double);
+            if (rt.nl_table.d_Kif_solver_lower_val != nullptr) {
+                if (!check_cuda(cudaMemcpyAsync(d_sol_lower, rt.nl_table.d_Kif_solver_lower_val, bytes,
+                                                cudaMemcpyDeviceToDevice, stream), "init sol lower K from Kif", error)) {
+                    return false;
+                }
+            } else if (!check_cuda(cudaMemsetAsync(d_sol_lower, 0, bytes, stream), "zero sol lower K", error)) {
+                return false;
+            }
+        }
+        if (d_sol_full != nullptr && rt.nl_table.solver_full_nnz > 0) {
+            const size_t bytes = static_cast<size_t>(rt.nl_table.solver_full_nnz) * sizeof(double);
+            if (rt.nl_table.d_Kif_solver_full_val != nullptr) {
+                if (!check_cuda(cudaMemcpyAsync(d_sol_full, rt.nl_table.d_Kif_solver_full_val, bytes,
+                                                cudaMemcpyDeviceToDevice, stream), "init sol full K from Kif", error)) {
+                    return false;
+                }
+            } else if (!check_cuda(cudaMemsetAsync(d_sol_full, 0, bytes, stream), "zero sol full K", error)) {
+                return false;
+            }
+        }
+
+        if (!rt.has_oblique_roller && !rt.nl_table.d_distinct_solver_full_csr_idx) {
+            launch_eval_green_lagrange_residual_and_tangent_kernel(
+                rt.nl_table, rt.csr_triple, d_u, nullptr, true,
+                d_r_int_out, rt.nl_table.d_diag,
+                rt.nl_table.d_elem_solver_lower_csr_idx, d_sol_lower,
+                rt.nl_table.d_elem_lab_full_csr_idx, rt.base_csr.d_K_val,
+                stream);
+            if (d_sol_full != nullptr && rt.base_csr.d_K_val != nullptr && rt.nl_table.lab_full_nnz > 0) {
+                if (!check_cuda(cudaMemcpyAsync(d_sol_full, rt.base_csr.d_K_val,
+                                                static_cast<size_t>(rt.nl_table.lab_full_nnz) * sizeof(double),
+                                                cudaMemcpyDeviceToDevice, stream), "copy lab K to sol full K", error)) {
+                    return false;
+                }
+            }
+        } else {
+            launch_eval_green_lagrange_residual_and_tangent_kernel(
+                rt.nl_table, rt.csr_triple, d_u, nullptr, true,
+                d_r_int_out, rt.nl_table.d_diag,
+                nullptr, nullptr,
+                rt.nl_table.d_elem_lab_full_csr_idx, rt.base_csr.d_K_val,
+                stream);
+            if (d_sol_lower != nullptr || d_sol_full != nullptr) {
+                launch_eval_green_lagrange_residual_and_tangent_kernel(
+                    rt.nl_table, rt.csr_triple, d_u, rt.has_oblique_roller ? rt.d_roller_Q9 : nullptr, true,
+                    nullptr, nullptr,
+                    rt.nl_table.d_elem_solver_lower_csr_idx, d_sol_lower,
+                    rt.nl_table.solver_full_indices(), d_sol_full,
+                    stream);
+            }
+        }
+        if (rt.cudss_solver && rt.cudss_solver->is_initialized()) {
+            rt.cudss_solver->mark_k_dirty();
+        }
+    } else {
+        launch_eval_green_lagrange_residual_and_tangent_kernel(
+            rt.nl_table, rt.csr_triple, d_u, nullptr, false,
+            d_r_int_out, rt.nl_table.d_diag,
+            nullptr, nullptr, nullptr, nullptr,
+            stream);
+    }
+
+    double h_diag[4] = {0.0, 1.0, 0.0, 0.0};
+    double h_if_quad = 0.0;
+    if (!check_cuda(cudaMemcpyAsync(h_diag, rt.nl_table.d_diag, sizeof(h_diag),
+                                    cudaMemcpyDeviceToHost, stream), "read nl diag", error) ||
+        !check_cuda(cudaMemcpyAsync(&h_if_quad, rt.d_scalar_tmp + 6, sizeof(double),
+                                    cudaMemcpyDeviceToHost, stream), "read nl e_if", error) ||
+        !check_cuda(cudaStreamSynchronize(stream), "sync nl eval", error)) {
+        return false;
+    }
+    record_device_control_scalar_to_host(ctx.transfer_audit.audit, 5u * sizeof(double));
+
+    if (h_diag[3] > 0.5 || !std::isfinite(h_diag[1]) || !(h_diag[1] > 0.0)) {
+        out_min_j = h_diag[1];
+        error = "element_inversion_negative_jacobian: non-positive deformation gradient determinant det(F) = " +
+                std::to_string(h_diag[1]) + " <= 0 on GPU";
+        return false;
+    }
+    out_e_el = h_diag[0] + 0.5 * h_if_quad;
+    out_min_j = (h_diag[1] < 1.0e299) ? h_diag[1] : 1.0;
+    out_max_e = h_diag[2];
+    return check_cuda(cudaPeekAtLastError(), "eval_gpu_green_lagrange_residual_and_tangent", error);
+}
+
+/// GPU Total-Lagrangian Green-Lagrange quasistatic Newton-Raphson solver with incremental load-stepping,
+/// inhomogeneous Dirichlet lifting, backtracking line search for strict det(F) > 0, and exact consistent tangent.
+bool runtime_quasistatic_solve_green_lagrange_gpu(
+    Context &ctx,
+    FemGpuMechanicsRuntime &rt,
+    const double *d_f_lab,
+    double *d_u_out,
+    cusparseSpMatDescr_t krot_spmv_opt,
+    cudaStream_t stream,
+    bool &out_used_frozen_pcg,
+    double &out_rel_res,
+    std::string &error)
+{
+    out_used_frozen_pcg = false;
+    out_rel_res = 0.0;
+
+    const int n = rt.n_vdofs;
+    const size_t vec_bytes = static_cast<size_t>(n) * sizeof(double);
+    const uint32_t max_iters = std::max(1u, rt.nl_max_iterations);
+    const uint32_t load_steps = std::max(1u, rt.nl_load_steps);
+    const double rtol = (rt.nl_rtol > 0.0 && std::isfinite(rt.nl_rtol)) ? rt.nl_rtol : 1.0e-10;
+    const double atol = (rt.nl_atol > 0.0 && std::isfinite(rt.nl_atol)) ? rt.nl_atol : 1.0e-12;
+
+    double *d_u_curr = rt.d_u_pred; // isolated working displacement vector (does not alias d_f_lab)
+    if (!check_cuda(cudaMemsetAsync(d_u_curr, 0, vec_bytes, stream), "zero nl u_curr", error)) {
+        return false;
+    }
+
+    // Compute ||u_dir||_2 once for relative BC tolerance scaling
+    double u_dir_norm = 0.0;
+    if (rt.has_nonzero_dirichlet) {
+        if (!check_cublas(cublasSetStream(rt.cublas_handle, stream), "nl udir norm stream", error) ||
+            !check_cublas(cublasDnrm2(rt.cublas_handle, n, rt.d_u_dirichlet, 1, rt.d_scalar_tmp + 5), "nl udir norm", error) ||
+            !check_cuda(cudaMemcpyAsync(&u_dir_norm, rt.d_scalar_tmp + 5, sizeof(double),
+                                        cudaMemcpyDeviceToHost, stream), "read udir norm", error) ||
+            !check_cuda(cudaStreamSynchronize(stream), "sync udir norm", error)) {
+            return false;
+        }
+        record_device_control_scalar_to_host(ctx.transfer_audit.audit, sizeof(double));
+    }
+
+    auto eval_res_and_bc = [&](
+            const double *d_u_vec,
+            const double *d_r_int_vec,
+            double alpha,
+            double &out_free_res,
+            double &out_rel_r,
+            double &out_bc_err,
+            bool &out_bc_ok) -> bool {
+        // d_tmp3 = f_step - r_int (- K_rot * u)
+        launch_axpy_combine3_kernel(n, 1.0, rt.nl_table.d_f_step, -1.0, d_r_int_vec, 0.0, nullptr, rt.d_tmp3, stream);
+        if (krot_spmv_opt != nullptr) {
+            if (!runtime_spmv(rt, krot_spmv_opt, d_u_vec, rt.d_tmp1, stream, error)) return false;
+            launch_axpy_combine3_kernel(n, 1.0, rt.d_tmp3, -1.0, rt.d_tmp1, 0.0, nullptr, rt.d_tmp3, stream);
+        }
+        // Compute free residual norm in rotated solver frame
+        const double *d_res_rot = rt.d_tmp3;
+        if (rt.has_oblique_roller) {
+            launch_apply_roller_transform_kernel(
+                rt.n_mech_scalar_dofs, rt.d_roller_Q9, false, rt.d_tmp3, rt.d_tmp1, stream);
+            d_res_rot = rt.d_tmp1;
+        }
+        launch_mask_pinned_rhs_kernel(n, rt.d_ess_mask, d_res_rot, rt.d_tmp2, stream);
+        if (!check_cuda(cudaMemsetAsync(rt.d_scalar_tmp + 3, 0, sizeof(double), stream), "zero bc_err", error)) {
+            return false;
+        }
+        launch_compute_dirichlet_increment_kernel(
+            n, rt.d_dirichlet_lab_mask, rt.d_u_dirichlet, alpha, d_u_vec,
+            rt.nl_table.d_du_ess, rt.d_scalar_tmp + 3, stream);
+        if (!check_cublas(cublasSetStream(rt.cublas_handle, stream), "nl res norm stream", error) ||
+            !check_cublas(cublasDnrm2(rt.cublas_handle, n, rt.d_tmp2, 1, rt.d_scalar_tmp + 0), "nl free res norm", error) ||
+            !check_cublas(cublasDnrm2(rt.cublas_handle, n, rt.nl_table.d_f_step, 1, rt.d_scalar_tmp + 1), "nl fstep norm", error) ||
+            !check_cublas(cublasDnrm2(rt.cublas_handle, n, d_r_int_vec, 1, rt.d_scalar_tmp + 2), "nl rint norm", error) ||
+            !check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 4u * sizeof(double),
+                                        cudaMemcpyDeviceToHost, stream), "read nl res scalars", error) ||
+            !check_cuda(cudaStreamSynchronize(stream), "sync nl res scalars", error)) {
+            return false;
+        }
+        record_device_control_scalar_to_host(ctx.transfer_audit.audit, 4u * sizeof(double));
+        out_free_res = rt.h_scalar_pinned[0];
+        const double force_scale = std::max({rt.h_scalar_pinned[1], rt.h_scalar_pinned[2], 1.0e-30});
+        out_rel_r = (force_scale > 1.0e-30) ? (out_free_res / force_scale) : out_free_res;
+        out_bc_err = rt.h_scalar_pinned[3];
+        out_bc_ok = (out_bc_err <= 1.0e-13 * std::max(alpha * u_dir_norm, 1.0));
+        return true;
+    };
+
+    double e_el = 0.0, min_j = 1.0, max_gl_e = 0.0;
+    uint32_t total_newton_iters = 0u;
+    double final_rel_res = 0.0;
+
+    for (uint32_t step_idx = 1u; step_idx <= load_steps; ++step_idx) {
+        const double alpha = static_cast<double>(step_idx) / static_cast<double>(load_steps);
+        launch_axpy_combine3_kernel(n, alpha, d_f_lab, 0.0, nullptr, 0.0, nullptr, rt.nl_table.d_f_step, stream);
+
+        bool step_converged = false;
+        std::string last_inversion_err;
+        double step_rel_res = 0.0;
+        bool step_bc_ok = false;
+
+        for (uint32_t iter = 0u; iter < max_iters; ++iter) {
+            if (!eval_gpu_green_lagrange_residual_and_tangent(
+                    ctx, rt, d_u_curr, rt.nl_table.d_r_int, true,
+                    e_el, min_j, max_gl_e, stream, error)) {
+                return false;
+            }
+            double free_res = 0.0, rel_res = 0.0, bc_err = 0.0;
+            bool bc_ok = false;
+            if (!eval_res_and_bc(d_u_curr, rt.nl_table.d_r_int, alpha, free_res, rel_res, bc_err, bc_ok)) {
+                return false;
+            }
+            step_rel_res = rel_res;
+            step_bc_ok = bc_ok;
+            if (bc_ok && (rel_res <= rtol || free_res <= atol)) {
+                step_converged = true;
+                break;
+            }
+
+            // Lift inhomogeneous Dirichlet increment du_ess into rhs: d_rhs = res_lab - (K_T + K_rot) * du_ess
+            const double *rhs_for_solve = rt.d_tmp3;
+            if (rt.has_nonzero_dirichlet && bc_err > 0.0) {
+                if (!runtime_spmv(rt, rt.spmv_K, rt.nl_table.d_du_ess, rt.d_tmp1, stream, error)) return false;
+                if (krot_spmv_opt != nullptr) {
+                    if (!runtime_spmv(rt, krot_spmv_opt, rt.nl_table.d_du_ess, rt.d_tmp2, stream, error)) return false;
+                    launch_axpy_combine3_kernel(n, 1.0, rt.d_tmp3, -1.0, rt.d_tmp1, -1.0, rt.d_tmp2, rt.d_rhs, stream);
+                } else {
+                    launch_axpy_combine3_kernel(n, 1.0, rt.d_tmp3, -1.0, rt.d_tmp1, 0.0, nullptr, rt.d_rhs, stream);
+                }
+                rhs_for_solve = rt.d_rhs;
+            }
+
+            bool lin_fpcg = false;
+            double lin_rel = 0.0;
+            if (!runtime_linear_solve(
+                    ctx, rt, rhs_for_solve, rt.nl_table.d_du_lab, false, 0.0, 0.0, 0.0, 1.0,
+                    rt.krot_table.enabled, stream, lin_fpcg, lin_rel, error)) {
+                if (!last_inversion_err.empty()) error = last_inversion_err;
+                return false;
+            }
+            out_used_frozen_pcg = out_used_frozen_pcg || lin_fpcg;
+
+            if (rt.has_nonzero_dirichlet && bc_err > 0.0) {
+                launch_apply_dirichlet_values_kernel(
+                    n, rt.d_dirichlet_lab_mask, rt.nl_table.d_du_ess, rt.nl_table.d_du_lab, stream);
+            }
+            if (rt.has_oblique_roller) {
+                launch_project_oblique_roller_vector_kernel(
+                    rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, rt.nl_table.d_du_lab, stream);
+            }
+
+            // Backtracking line search enforcing strict det(F) > 0 everywhere
+            bool accepted = false;
+            double step_len = 1.0;
+            double e_trial = 0.0, min_j_trial = 1.0, max_e_trial = 0.0;
+            double t_free_res = 0.0, t_rel_res = 0.0, t_bc_err = 0.0;
+            bool t_bc_ok = false;
+
+            for (int ls = 0; ls < 12; ++ls) {
+                launch_axpy_combine3_kernel(
+                    n, 1.0, d_u_curr, step_len, rt.nl_table.d_du_lab, 0.0, nullptr, rt.nl_table.d_u_trial, stream);
+                std::string trial_err;
+                if (!eval_gpu_green_lagrange_residual_and_tangent(
+                        ctx, rt, rt.nl_table.d_u_trial, rt.nl_table.d_r_int, false,
+                        e_trial, min_j_trial, max_e_trial, stream, trial_err)) {
+                    last_inversion_err = trial_err;
+                    step_len *= 0.5;
+                    continue;
+                }
+                if (!eval_res_and_bc(
+                        rt.nl_table.d_u_trial, rt.nl_table.d_r_int, alpha,
+                        t_free_res, t_rel_res, t_bc_err, t_bc_ok)) {
+                    return false;
+                }
+                const bool bc_lift = !bc_ok;
+                const bool res_ok = (t_free_res <= 1.05 * free_res) || (t_rel_res <= rtol) || (t_free_res <= atol);
+                if (bc_lift || res_ok || ls == 11) {
+                    accepted = true;
+                    break;
+                }
+                step_len *= 0.5;
+            }
+            if (!accepted) {
+                error = !last_inversion_err.empty()
+                    ? last_inversion_err
+                    : "element_inversion_negative_jacobian: GPU Newton line search could not maintain det(F) > 0";
+                return false;
+            }
+
+            if (!check_cuda(cudaMemcpyAsync(d_u_curr, rt.nl_table.d_u_trial, vec_bytes,
+                                            cudaMemcpyDeviceToDevice, stream), "accept nl u_trial", error)) {
+                return false;
+            }
+            e_el = e_trial;
+            min_j = min_j_trial;
+            max_gl_e = max_e_trial;
+            ++total_newton_iters;
+            step_rel_res = t_rel_res;
+            step_bc_ok = t_bc_ok;
+
+            if (t_bc_ok && (t_rel_res <= rtol || t_free_res <= atol)) {
+                step_converged = true;
+                break;
+            }
+        }
+
+        final_rel_res = step_rel_res;
+        if (!step_converged) {
+            if (!step_bc_ok && !last_inversion_err.empty()) {
+                error = last_inversion_err;
+            } else {
+                error = "green_lagrange_newton_did_not_converge: GPU load step " +
+                        std::to_string(step_idx) + "/" + std::to_string(load_steps) +
+                        " reached max_iterations=" + std::to_string(max_iters) +
+                        " with rel_residual=" + std::to_string(step_rel_res);
+            }
+            return false;
+        }
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(d_u_out, d_u_curr, vec_bytes,
+                                    cudaMemcpyDeviceToDevice, stream), "commit nl u_out", error)) {
+        return false;
+    }
+    if (rt.has_oblique_roller) {
+        launch_project_oblique_roller_vector_kernel(
+            rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, d_u_out, stream);
+    }
+
+    out_rel_res = final_rel_res;
+    rt.last_newton_iterations = total_newton_iters;
+    rt.total_newton_iterations += total_newton_iters;
+    rt.last_newton_rel_residual = final_rel_res;
+    rt.last_elastic_residual_norm = final_rel_res;
+    rt.last_e_el_j = e_el;
+    rt.min_deformation_jacobian = std::min(rt.min_deformation_jacobian, min_j);
+    rt.max_green_lagrange_strain = std::max(rt.max_green_lagrange_strain, max_gl_e);
+    return check_cuda(cudaPeekAtLastError(), "runtime_quasistatic_solve_green_lagrange_gpu", error);
+}
+
+/// Helper: solve coupled symmetric indefinite piezoelectric saddle-point system (N_u + N_phi) on GPU
+/// via CUDSS_MTYPE_SYMMETRIC. Records BOTH MECHANICS_DIRECT_SOLVE and PIEZO_GAUSS_SOLVE receipt bits!
+bool runtime_linear_solve_piezo(
+    Context &ctx,
+    FemGpuMechanicsRuntime &rt,
+    const double *d_rhs_u_lab,
+    const double *d_rhs_phi,
+    double *d_sol_u_lab,
+    double *d_sol_phi_scaled,
+    double dt_s,
+    double cM,
+    double cD,
+    double cK,
+    bool use_krot,
+    cudaStream_t stream,
+    double &out_rel_res,
+    std::string &error)
+{
+    out_rel_res = 0.0;
+    if (!rt.piezo.active || !rt.cudss_solver || !rt.cudss_solver->is_initialized()) {
+        error = "FemGpuMechanicsRuntime piezo cuDSS saddle-point solver not initialized";
+        return false;
+    }
+    const size_t u_bytes = static_cast<size_t>(rt.n_vdofs) * sizeof(double);
+    const size_t phi_bytes = static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double);
+    if (rt.has_oblique_roller) {
+        launch_apply_roller_transform_kernel(
+            rt.n_mech_scalar_dofs, rt.d_roller_Q9, false, d_rhs_u_lab, rt.d_mixed_rhs, stream);
+    } else {
+        if (!check_cuda(cudaMemcpyAsync(rt.d_mixed_rhs, d_rhs_u_lab, u_bytes,
+                                        cudaMemcpyDeviceToDevice, stream), "pack piezo rhs_u", error)) {
+            return false;
+        }
+    }
+    if (!check_cuda(cudaMemcpyAsync(rt.d_mixed_rhs + rt.n_vdofs, d_rhs_phi, phi_bytes,
+                                    cudaMemcpyDeviceToDevice, stream), "pack piezo rhs_phi", error)) {
+        return false;
+    }
+
+    auto *audit = &ctx.transfer_audit.audit;
+    GpuElasticCudssSolveResult cres{};
+    if (!rt.cudss_solver->solve(
+            rt.d_mixed_rhs, rt.d_mixed_sol, false, dt_s, cM, cD, cK, use_krot,
+            false, false, stream, audit, cres, error)) {
+        return false;
+    }
+    rt.last_step_used_frozen_pcg = false;
+    rt.dt_refactor_count = rt.cudss_solver->dt_refactor_count();
+    out_rel_res = cres.true_rel_residual;
+    rt.last_elastic_residual_norm = cres.true_rel_residual;
+    if (gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt)) {
+        gpu_execution_receipt_note_device(
+            ctx.gpu_state.execution_receipt,
+            FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION |
+            FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE |
+            FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE);
+    }
+
+    if (rt.has_oblique_roller) {
+        launch_apply_roller_transform_kernel(
+            rt.n_mech_scalar_dofs, rt.d_roller_Q9, true, rt.d_mixed_sol, d_sol_u_lab, stream);
+    } else {
+        if (!check_cuda(cudaMemcpyAsync(d_sol_u_lab, rt.d_mixed_sol, u_bytes,
+                                        cudaMemcpyDeviceToDevice, stream), "unpack piezo sol_u", error)) {
+            return false;
+        }
+    }
+    if (!check_cuda(cudaMemcpyAsync(d_sol_phi_scaled, rt.d_mixed_sol + rt.n_vdofs, phi_bytes,
+                                    cudaMemcpyDeviceToDevice, stream), "unpack piezo sol_phi", error)) {
+        return false;
+    }
+    return check_cuda(cudaPeekAtLastError(), "runtime_linear_solve_piezo", error);
+}
+
 /// Helper: quasistatic GPU solve with exact non-zero Dirichlet BC lifting
 ///   rhs_lifted = f_lab - (K + K_rot) * u_dir  ->  solve free DOFs  ->  write u_dir onto essential DOFs!
 /// Preserves exact reaction residuals r = (K + K_rot)*u - f on Dirichlet DOFs for primal-dual Delta E_mech*!
@@ -1678,8 +3134,15 @@ bool runtime_quasistatic_solve_with_dirichlet(
     cudaStream_t stream,
     bool &out_used_frozen_pcg,
     double &out_rel_res,
-    std::string &error)
+    std::string &error,
+    double *d_p_out = nullptr,
+    double eval_time_s = 0.0,
+    double *d_phi_out = nullptr)
 {
+    if (rt.green_lagrange_active) {
+        return runtime_quasistatic_solve_green_lagrange_gpu(
+            ctx, rt, d_f_lab, d_u_out, krot_spmv_opt, stream, out_used_frozen_pcg, out_rel_res, error);
+    }
     const double *rhs_for_solve = d_f_lab;
     if (rt.has_nonzero_dirichlet) {
         if (!runtime_spmv(rt, rt.spmv_K, rt.d_u_dirichlet, rt.d_tmp1, stream, error)) {
@@ -1696,6 +3159,96 @@ bool runtime_quasistatic_solve_with_dirichlet(
                 rt.n_vdofs, 1.0, d_f_lab, -1.0, rt.d_tmp1, 0.0, nullptr, rt.d_rhs, stream);
         }
         rhs_for_solve = rt.d_rhs;
+    }
+
+    if (rt.piezo.active) {
+        out_used_frozen_pcg = false;
+        const int nphi = rt.piezo.n_phi_cond;
+        if (!runtime_evaluate_piezo_dirichlet_gpu(rt, eval_time_s, stream, error) ||
+            !runtime_spmv_Kpu(rt, true, rt.piezo.d_phi_dir, rt.d_tmp1, stream, error)) {
+            return false;
+        }
+        // Momentum RHS lift: rhs_u = rhs_for_solve - K_u_phi * phi_dir
+        launch_axpy_combine3_kernel(
+            rt.n_vdofs, 1.0, rhs_for_solve, -1.0, rt.d_tmp1, 0.0, nullptr, rt.d_rhs, stream);
+
+        // Gauss RHS lift: rhs_phi = s_phi * (q_phi_static - K_phi_u * u_dir + K_phi_phi * phi_dir)
+        if (!runtime_spmv_Kpp(rt, rt.piezo.d_phi_dir, rt.piezo.d_phi_tmp2, stream, error)) {
+            return false;
+        }
+        if (rt.has_nonzero_dirichlet) {
+            if (!runtime_spmv_Kpu(rt, false, rt.d_u_dirichlet, rt.piezo.d_phi_tmp3, stream, error)) {
+                return false;
+            }
+            launch_axpy_combine3_kernel(
+                nphi, 1.0, rt.piezo.d_q_phi_static, 1.0, rt.piezo.d_phi_tmp2, -1.0, rt.piezo.d_phi_tmp3,
+                rt.piezo.d_phi_tmp1, stream);
+        } else {
+            launch_axpy_combine3_kernel(
+                nphi, 1.0, rt.piezo.d_q_phi_static, 1.0, rt.piezo.d_phi_tmp2, 0.0, nullptr,
+                rt.piezo.d_phi_tmp1, stream);
+        }
+        launch_axpy_combine3_kernel(
+            nphi, rt.piezo.s_phi_scale, rt.piezo.d_phi_tmp1, 0.0, nullptr, 0.0, nullptr,
+            rt.piezo.d_phi_tmp1, stream);
+        launch_mask_pinned_rhs_kernel(
+            nphi, rt.piezo.d_phi_ess_mask, rt.piezo.d_phi_tmp1, rt.piezo.d_phi_tmp1, stream);
+
+        if (!runtime_linear_solve_piezo(
+                ctx, rt, rt.d_rhs, rt.piezo.d_phi_tmp1, d_u_out, rt.piezo.d_phi_tmp2,
+                0.0, 0.0, 0.0, 1.0, rt.krot_table.enabled, stream, out_rel_res, error)) {
+            return false;
+        }
+        if (rt.has_nonzero_dirichlet) {
+            launch_apply_dirichlet_values_kernel(
+                rt.n_vdofs, rt.d_dirichlet_lab_mask, rt.d_u_dirichlet, d_u_out, stream);
+        }
+        if (rt.has_oblique_roller) {
+            launch_project_oblique_roller_vector_kernel(
+                rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, d_u_out, stream);
+        }
+        double *phi_target = (d_phi_out != nullptr) ? d_phi_out : rt.piezo.d_phi;
+        launch_combine_piezo_potential_kernel(
+            nphi, rt.piezo.d_phi_ess_mask, rt.piezo.s_phi_scale,
+            rt.piezo.d_phi_tmp2, rt.piezo.d_phi_dir, phi_target, stream);
+        return check_cuda(cudaPeekAtLastError(), "runtime_quasistatic_solve_with_dirichlet (piezo)", error);
+    }
+
+    if (rt.use_taylor_hood) {
+        out_used_frozen_pcg = false;
+        const int np = rt.n_p_dofs;
+        if (rt.has_nonzero_dirichlet) {
+            if (!runtime_spmv_B(rt, false, rt.d_u_dirichlet, rt.d_p_tmp1, stream, error)) {
+                return false;
+            }
+            launch_axpy_combine3_kernel(
+                np, -rt.alpha_p_scale, rt.d_p_tmp1, 0.0, nullptr, 0.0, nullptr, rt.d_p_tmp1, stream);
+        } else {
+            if (!check_cuda(cudaMemsetAsync(rt.d_p_tmp1, 0, static_cast<size_t>(np) * sizeof(double), stream),
+                            "zero qs rhs_p", error)) {
+                return false;
+            }
+        }
+        if (!runtime_linear_solve_mixed(
+                ctx, rt, rhs_for_solve, rt.d_p_tmp1, d_u_out, rt.d_p_tmp2,
+                0.0, 0.0, 0.0, 1.0, rt.krot_table.enabled, stream, out_rel_res, error)) {
+            return false;
+        }
+        if (rt.has_nonzero_dirichlet) {
+            launch_apply_dirichlet_values_kernel(
+                rt.n_vdofs, rt.d_dirichlet_lab_mask, rt.d_u_dirichlet, d_u_out, stream);
+        }
+        if (rt.has_oblique_roller) {
+            launch_project_oblique_roller_vector_kernel(
+                rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, d_u_out, stream);
+        }
+        double *p_target = (d_p_out != nullptr) ? d_p_out : rt.d_p;
+        launch_axpy_combine3_kernel(
+            np, rt.alpha_p_scale, rt.d_p_tmp2, 0.0, nullptr, 0.0, nullptr, p_target, stream);
+        if (!runtime_record_pressure_residual_gpu(rt, d_u_out, p_target, stream, error)) {
+            return false;
+        }
+        return check_cuda(cudaPeekAtLastError(), "runtime_quasistatic_solve_with_dirichlet (TH)", error);
     }
 
     if (!runtime_linear_solve(
@@ -1735,6 +3288,7 @@ void MechDeviceCsrTriple::release() noexcept
     f(d_grad_xyz); f(d_q_weight); f(d_vertex_inv_volume); f(d_parent_inv_mu0_ms_w);
     f(d_materials); f(d_q_anisotropy); f(d_row_energy);
 #endif
+    d_alpha_node = nullptr; d_ms_node = nullptr;
     n_rows = 0; n_mech_scalar_dofs = 0; n_parent_nodes = 0;
 }
 
@@ -1769,8 +3323,79 @@ void DeviceFieldReconData::release() noexcept
     auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
     f(d_out_eps6); f(d_out_sigma6); f(d_out_eden_el); f(d_out_eden_mel);
     f(d_out_eden_kin); f(d_out_omega3); f(d_out_sigma_rot3);
+    f(d_out_pressure); f(d_out_omega_lat_dot3); f(d_out_sigma_edh3);
+    f(d_out_gl_strain6); f(d_out_pk2_stress6); f(d_out_pk1_stress9);
+    f(d_out_phi_e); f(d_out_e_field3); f(d_out_d_field3);
 #endif
     n_mech_vertices = 0;
+}
+
+void DeviceNonlinearTable::release() noexcept
+{
+#if FULLMAG_HAS_CUDA_RUNTIME
+    auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
+    f(d_scatter_offsets);
+    f(d_elem_lab_full_csr_idx); f(d_elem_solver_lower_csr_idx); f(d_distinct_solver_full_csr_idx);
+    f(d_Kif_solver_lower_val); f(d_Kif_solver_full_val);
+    f(d_r_int); f(d_u_trial); f(d_du_lab); f(d_du_ess); f(d_f_step);
+    f(d_u_alpha); f(d_v_alpha); f(d_a_alpha); f(d_a_next);
+    f(d_diag); f(d_diag_init);
+#endif
+    enabled = false; n_elems = 0;
+    lab_full_nnz = 0; solver_lower_nnz = 0; solver_full_nnz = 0;
+}
+
+void DevicePiezoReconTable::release() noexcept
+{
+#if FULLMAG_HAS_CUDA_RUNTIME
+    auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
+    f(d_vertex_to_cond); f(d_vertex_inv_piezo_vol); f(d_vertex_inv_mech_vol);
+    f(d_materials); f(d_q_elem); f(d_elem_mat);
+    f(d_elem_vert_offsets); f(d_elem_verts);
+    f(d_elem_u_dof_offsets); f(d_elem_u_sdofs);
+    f(d_elem_phi_dof_offsets); f(d_elem_phi_cond_dofs);
+    f(d_q_shape_offsets); f(d_q_u_grad_offsets); f(d_q_phi_grad_offsets);
+    f(d_q_vert_shape); f(d_q_u_grad); f(d_q_phi_grad); f(d_q_weight);
+#endif
+    n_mech_vertices = 0;
+    n_piezo_rows = 0;
+}
+
+void DevicePiezoData::release() noexcept
+{
+#if FULLMAG_HAS_CUDA_RUNTIME
+    gauss_solver.reset();
+    if (spmv_vec_phi_in != nullptr) { cusparseDestroyDnVec(spmv_vec_phi_in); spmv_vec_phi_in = nullptr; }
+    if (spmv_vec_phi_out != nullptr) { cusparseDestroyDnVec(spmv_vec_phi_out); spmv_vec_phi_out = nullptr; }
+    if (spmv_Kpu != nullptr) { cusparseDestroySpMat(spmv_Kpu); spmv_Kpu = nullptr; }
+    if (spmv_Kpp != nullptr) { cusparseDestroySpMat(spmv_Kpp); spmv_Kpp = nullptr; }
+    if (d_piezo_spmv_buf != nullptr) { cudaFree(d_piezo_spmv_buf); d_piezo_spmv_buf = nullptr; }
+    piezo_spmv_buf_bytes = 0;
+    auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
+    f(d_phi); f(d_phi_prev); f(d_phi_snap); f(d_phi_prev_snap); f(d_phi_trial);
+    f(d_phi_dir); f(d_q_phi_static); f(d_q_gauss_rhs);
+    f(d_phi_tmp1); f(d_phi_tmp2); f(d_phi_tmp3);
+    f(d_pd_phi0); f(d_pd_phi_trial); f(d_pd_rphi0);
+    f(d_phi_ess_mask); f(d_phi_ess_bc_owner); f(d_phi_ess_weight);
+    f(d_elec_bc_specs); f(d_elec_tab_times); f(d_elec_tab_values);
+    f(d_Kpu_offsets); f(d_Kpu_columns); f(d_Kpu_val);
+    f(d_Kpp_offsets); f(d_Kpp_columns); f(d_Kpp_val);
+    kpu_nnz = 0; kpp_nnz = 0;
+#endif
+    recon_table.release();
+#if FULLMAG_HAS_MFEM_STACK
+    cpu_piezo_ops.reset();
+#endif
+    active = false;
+    potential_order = 1u;
+    n_phi_raw = 0;
+    n_phi_cond = 0;
+    n_floating_dofs = 0;
+    s_phi_scale = 1.0;
+    has_time_varying_dirichlet = false;
+    n_elec_bcs = 0;
+    elec_time_min = -std::numeric_limits<double>::infinity();
+    elec_time_max = std::numeric_limits<double>::infinity();
 }
 
 void DeviceKrotTable::release() noexcept
@@ -1793,13 +3418,21 @@ void FemGpuMechanicsRuntime::release() noexcept
 
     if (spmv_vec_x != nullptr) { cusparseDestroyDnVec(spmv_vec_x); spmv_vec_x = nullptr; }
     if (spmv_vec_y != nullptr) { cusparseDestroyDnVec(spmv_vec_y); spmv_vec_y = nullptr; }
+    if (spmv_vec_p_in != nullptr) { cusparseDestroyDnVec(spmv_vec_p_in); spmv_vec_p_in = nullptr; }
+    if (spmv_vec_p_out != nullptr) { cusparseDestroyDnVec(spmv_vec_p_out); spmv_vec_p_out = nullptr; }
     if (spmv_M != nullptr) { cusparseDestroySpMat(spmv_M); spmv_M = nullptr; }
     if (spmv_D != nullptr) { cusparseDestroySpMat(spmv_D); spmv_D = nullptr; }
     if (spmv_K != nullptr) { cusparseDestroySpMat(spmv_K); spmv_K = nullptr; }
     if (spmv_Krot != nullptr) { cusparseDestroySpMat(spmv_Krot); spmv_Krot = nullptr; }
     if (spmv_Krot_trial != nullptr) { cusparseDestroySpMat(spmv_Krot_trial); spmv_Krot_trial = nullptr; }
+    if (spmv_Kif != nullptr) { cusparseDestroySpMat(spmv_Kif); spmv_Kif = nullptr; }
+    if (d_Kif_lab_val != nullptr) { cudaFree(d_Kif_lab_val); d_Kif_lab_val = nullptr; }
+    if (spmv_B != nullptr) { cusparseDestroySpMat(spmv_B); spmv_B = nullptr; }
+    if (spmv_Cpp != nullptr) { cusparseDestroySpMat(spmv_Cpp); spmv_Cpp = nullptr; }
     if (d_spmv_buf != nullptr) { cudaFree(d_spmv_buf); d_spmv_buf = nullptr; }
     spmv_buf_bytes = 0;
+    if (d_th_spmv_buf != nullptr) { cudaFree(d_th_spmv_buf); d_th_spmv_buf = nullptr; }
+    th_spmv_buf_bytes = 0;
     if (spmv_handle != nullptr) { cusparseDestroy(spmv_handle); spmv_handle = nullptr; }
     if (cublas_handle != nullptr) { cublasDestroy(cublas_handle); cublas_handle = nullptr; }
 
@@ -1811,6 +3444,13 @@ void FemGpuMechanicsRuntime::release() noexcept
     f(d_u_pred); f(d_v_pred); f(d_a_pred); f(d_u_interp);
     f(d_rhs); f(d_du); f(d_tmp1); f(d_tmp2); f(d_tmp3); f(d_v_half);
     f(d_ga_r_static); f(d_ga_u_trial); f(d_ga_v_trial); f(d_ga_f_tot);
+    f(d_parent_omega_lat); f(d_parent_omega_weight); f(d_dm_dt_parent);
+    f(d_v_stage_override); f(d_barnett_pcg_status);
+    f(d_p); f(d_p_prev); f(d_p_snap); f(d_p_prev_snap); f(d_p_trial);
+    f(d_pd_p0); f(d_pd_p_trial); f(d_pd_rp0); f(d_p_tmp1); f(d_p_tmp2);
+    f(d_mixed_rhs); f(d_mixed_sol); f(d_max_pressure_res_rel);
+    f(d_B_offsets); f(d_B_columns); f(d_B_val);
+    f(d_Cpp_offsets); f(d_Cpp_columns); f(d_Cpp_val);
     f(d_snap_u); f(d_snap_v); f(d_snap_a); f(d_snap_u_prev); f(d_snap_v_prev);
     f(d_snap_f_mel); f(d_snap_f_prev);
     f(d_pd_u0); f(d_pd_f0); f(d_pd_r0); f(d_pd_Krot0_u0);
@@ -1822,6 +3462,7 @@ void FemGpuMechanicsRuntime::release() noexcept
     f(d_one); f(d_zero); f(d_scalar_tmp);
     if (h_scalar_pinned != nullptr) { cudaFreeHost(h_scalar_pinned); h_scalar_pinned = nullptr; }
     pd_solver_lower_nnz = 0; pd_solver_full_nnz = 0;
+    b_pu_nnz = 0; c_pp_nnz = 0;
 
     base_csr.release();
     csr_triple.release();
@@ -1829,9 +3470,33 @@ void FemGpuMechanicsRuntime::release() noexcept
     fdt.release();
     recon.release();
     krot_table.release();
+    nl_table.release();
+    piezo.release();
 #endif
     cpu_ops.reset();
     mesh_space.reset();
+    has_barnett = false;
+    has_shape_rotation = false;
+    use_taylor_hood = false;
+    green_lagrange_active = false;
+    schoenberg_interface_count = 0u;
+    split_interface_dof_count = 0ull;
+    last_newton_iterations = 0u;
+    total_newton_iterations = 0u;
+    last_newton_rel_residual = 0.0;
+    last_interface_energy_j = 0.0;
+    min_deformation_jacobian = 1.0;
+    max_green_lagrange_strain = 0.0;
+    n_p_dofs = 0;
+    alpha_p_scale = 1.0;
+    rho_ref_kg_m3 = 0.0;
+    max_pressure_residual_rel = 0.0;
+    barnett_t0_initialized = false;
+    snap_barnett_t0_initialized = false;
+    last_e_elec_j = 0.0;
+    last_h_piezo_j = 0.0;
+    last_gauss_residual_norm = 0.0;
+    last_max_abs_phi_e_v = 0.0;
     active = false;
 }
 
@@ -1844,18 +3509,32 @@ bool gpu_mechanics_is_active(const Context &ctx) noexcept
     return ctx.gpu_mechanics != nullptr && ctx.gpu_mechanics->active;
 }
 
+bool gpu_mechanics_has_barnett_direct_torque(const Context &ctx) noexcept
+{
+    return gpu_mechanics_is_active(ctx) &&
+           ctx.gpu_mechanics->has_barnett &&
+           ctx.gpu_mechanics->mode == kFemMechModeElastodynamics;
+}
+
 uint64_t gpu_mechanics_required_operator_mask(const Context &ctx) noexcept
 {
     if (!gpu_mechanics_is_active(ctx)) return 0ull;
     const auto &rt = *ctx.gpu_mechanics;
     uint64_t mask = FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION;
+    if (gpu_mechanics_has_barnett_direct_torque(ctx)) {
+        mask |= FEM_GPU_OPERATOR_DIRECT_TORQUES;
+    }
+    if (rt.piezo.active) {
+        mask |= FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE;
+    }
     if (rt.mode == kFemMechModeElastodynamics && rt.time_scheme == kFemMechTimeSchemeCentralDifference) {
-        return mask; // Explicit central difference has no linear solve!
+        return mask; // Explicit central difference has no elastic linear solve (piezo Gauss bit already set if active)
     }
     if (rt.using_hypre_krylov_amg) {
         mask |= FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG;
-    } else if ((rt.mode == kFemMechModeElastodynamics && ctx.adaptive_dt.enabled) ||
-               rt.krot_table.enabled) {
+    } else if (!rt.use_taylor_hood && !rt.piezo.active && !rt.green_lagrange_active &&
+               ((rt.mode == kFemMechModeElastodynamics && ctx.adaptive_dt.enabled) ||
+                rt.krot_table.enabled)) {
         mask |= FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG;
     } else {
         mask |= FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE;
@@ -1885,7 +3564,10 @@ bool configure_gpu_mechanics_from_abi(
     Context &ctx,
     const fullmag_fem_mechanics_desc_v1 &desc,
     const fullmag_fem_mechanics_ext_v1 *ext,
-    std::string &error)
+    std::string &error,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo)
 {
 #if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME
     error.clear();
@@ -1963,6 +3645,130 @@ bool configure_gpu_mechanics_from_abi(
         }
     }
 
+    // Parse optional append-only v2.1 physics extension (Barnett/EdH, Nanson shape rotation, Taylor-Hood)
+    bool use_taylor_hood = false;
+    std::unordered_map<uint32_t, fullmag_fem_region_v21_physics_v1> v21_region_map;
+    if (v21 != nullptr) {
+        if (v21->abi_version != FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION ||
+            v21->struct_size != sizeof(fullmag_fem_mechanics_v21_ext_v1)) {
+            error = "FEM GPU mechanics v2.1 extension descriptor ABI version/size mismatch";
+            return false;
+        }
+        if (v21->region_physics_count > 0u && v21->region_physics == nullptr) {
+            error = "FEM GPU mechanics v2.1 extension has non-zero region_physics_count with null pointer";
+            return false;
+        }
+        use_taylor_hood = (v21->use_taylor_hood_p2_p1 != 0u);
+        for (uint64_t i = 0; i < v21->region_physics_count; ++i) {
+            const auto &rp = v21->region_physics[i];
+            v21_region_map[rp.cell_marker] = rp;
+        }
+    }
+
+    // Parse optional append-only v2.2 physics extension (Green-Lagrange finite strain & Schoenberg interfaces)
+    uint32_t default_kinematics = FULLMAG_FEM_KINEMATICS_SMALL_STRAIN;
+    uint32_t nl_max_iters = 25u;
+    uint32_t nl_load_steps = 1u;
+    double nl_rtol = 1.0e-10;
+    double nl_atol = 1.0e-12;
+    std::unordered_map<uint32_t, fullmag_fem_region_v22_kinematics_v1> v22_region_map;
+    std::vector<SchoenbergInterfaceSpec> schoenberg_specs;
+    if (v22 != nullptr) {
+        if (v22->abi_version != FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION ||
+            v22->struct_size != sizeof(fullmag_fem_mechanics_v22_ext_v1)) {
+            error = "FEM GPU mechanics v2.2 extension descriptor ABI version/size mismatch";
+            return false;
+        }
+        if (v22->kinematics > FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE) {
+            error = "FEM GPU mechanics v2.2 invalid kinematics=" + std::to_string(v22->kinematics);
+            return false;
+        }
+        if (v22->region_kinematics_count > 0u && v22->region_kinematics == nullptr) {
+            error = "FEM GPU mechanics v2.2 has non-zero region_kinematics_count with null pointer";
+            return false;
+        }
+        if (v22->interface_count > 0u && v22->interfaces == nullptr) {
+            error = "FEM GPU mechanics v2.2 has non-zero interface_count with null pointer";
+            return false;
+        }
+        default_kinematics = v22->kinematics;
+        if (v22->newton_max_iterations > 0u) nl_max_iters = v22->newton_max_iterations;
+        if (v22->load_steps > 0u) nl_load_steps = v22->load_steps;
+        if (std::isfinite(v22->newton_rtol) && v22->newton_rtol > 0.0) nl_rtol = v22->newton_rtol;
+        if (std::isfinite(v22->newton_atol) && v22->newton_atol > 0.0) nl_atol = v22->newton_atol;
+        for (uint64_t i = 0; i < v22->region_kinematics_count; ++i) {
+            const auto &rk = v22->region_kinematics[i];
+            if (rk.kinematics > FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE ||
+                rk.constitutive_model > FULLMAG_FEM_CONSTITUTIVE_NEO_HOOKEAN) {
+                error = "FEM GPU mechanics v2.2 region_kinematics invalid enum value";
+                return false;
+            }
+            v22_region_map[rk.cell_marker] = rk;
+        }
+        schoenberg_specs.reserve(static_cast<size_t>(v22->interface_count));
+        for (uint64_t i = 0; i < v22->interface_count; ++i) {
+            SchoenbergInterfaceSpec sp{};
+            if (!parse_schoenberg_interface_abi(v22->interfaces[i], sp, error)) {
+                return false;
+            }
+            schoenberg_specs.push_back(sp);
+        }
+    }
+    if (use_taylor_hood) {
+        if (desc.mode == kFemMechModeElastodynamics &&
+            desc.time_scheme == kFemMechTimeSchemeCentralDifference) {
+            error =
+                "taylor_hood_incompatible_with_explicit_central_difference: Taylor-Hood mixed "
+                "P2/P1 incompressible elastodynamics requires GeneralizedAlpha";
+            return false;
+        }
+        if (desc.linear_solver_policy == kFemMechLinearSolverCeedHyprePcgAmg) {
+            error =
+                "taylor_hood_requires_symmetric_indefinite_direct_solver: HypreBoomerAMG is "
+                "SPD-only and cannot solve mixed Taylor-Hood saddle-point systems";
+            return false;
+        }
+        if (desc.displacement_order != 2u) {
+            error =
+                "taylor_hood_requires_quadratic_displacement_order_2: Taylor-Hood "
+                "[H1(P2)]^3 x H1(P1^cont) requires displacement_order == 2";
+            return false;
+        }
+    }
+
+    // Parse optional append-only Track B1 piezoelectricity extension
+    bool has_piezo_requested = false;
+    if (piezo != nullptr) {
+        if (piezo->abi_version != FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION ||
+            piezo->struct_size != sizeof(fullmag_fem_mechanics_piezo_ext_v1)) {
+            error = "FEM GPU mechanics piezo extension descriptor ABI version/size mismatch";
+            return false;
+        }
+        if (piezo->region_piezo_count > 0u && piezo->region_piezo == nullptr) {
+            error = "FEM GPU mechanics piezo extension has non-zero region_piezo_count with null pointer";
+            return false;
+        }
+        for (uint64_t i = 0; i < piezo->region_piezo_count; ++i) {
+            if (piezo->region_piezo[i].piezo_active != 0u) {
+                has_piezo_requested = true;
+                break;
+            }
+        }
+        if (has_piezo_requested && use_taylor_hood) {
+            error = "FEM GPU mechanics does not support simultaneous Taylor-Hood u-p and piezoelectricity";
+            return false;
+        }
+        if (has_piezo_requested &&
+            desc.linear_solver_policy == kFemMechLinearSolverCeedHyprePcgAmg &&
+            !(desc.mode == kFemMechModeElastodynamics &&
+              desc.time_scheme == kFemMechTimeSchemeCentralDifference)) {
+            error =
+                "piezo_requires_symmetric_indefinite_direct_solver: HypreBoomerAMG is "
+                "SPD-only and cannot solve coupled piezoelectric saddle-point systems";
+            return false;
+        }
+    }
+
     // 1. Import and validate per-region elastic materials (matching Task 10 Context fields!)
     const double default_ms = ctx.material_fields.material.saturation_magnetisation;
     const double default_ku1 = ctx.anisotropy.uniaxial_enabled ? ctx.anisotropy.uniaxial_Ku : 0.0;
@@ -1985,12 +3791,18 @@ bool configure_gpu_mechanics_from_abi(
     std::unordered_map<uint32_t, ElasticRegionMaterial> mats_by_marker;
     std::vector<uint32_t> mech_markers;
     std::set<uint32_t> fm_markers;
+    double rho_ref_kg_m3 = 0.0;
     for (uint64_t i = 0; i < desc.region_count; ++i) {
         const auto &rdesc = desc.regions[i];
+        const auto v21_it = v21_region_map.find(rdesc.cell_marker);
+        const bool rp_barnett = (v21_it != v21_region_map.end() &&
+                                 v21_it->second.include_barnett_gyromagnetic != 0u);
+        const bool rp_shape = (v21_it != v21_region_map.end() &&
+                               v21_it->second.include_shape_rotation != 0u);
         const bool has_b = (rdesc.b_mel_constants_pa[0] != 0.0 || rdesc.b_mel_constants_pa[1] != 0.0 ||
                             rdesc.b_mel_constants_pa[2] != 0.0 || rdesc.b_mel_constants_pa[3] != 0.0);
         const bool is_fm = (ctx_mag_markers.find(rdesc.cell_marker) != ctx_mag_markers.end()) ||
-                           has_b || (rdesc.include_lattice_rotation != 0u);
+                           has_b || (rdesc.include_lattice_rotation != 0u) || rp_barnett || rp_shape;
         ElasticRegionMaterial mat{};
         if (!import_elastic_region_material(
                 rdesc, is_fm, default_ms, default_ku1, default_ku2,
@@ -2001,6 +3813,25 @@ bool configure_gpu_mechanics_from_abi(
             mat.set_magnetic_cubic_frame(ctx.anisotropy.cubic_Kc2, ctx.anisotropy.cubic_Kc3,
                 ctx.anisotropy.cubic_axis1, ctx.anisotropy.cubic_axis2);
         }
+        if (v21_it != v21_region_map.end()) {
+            const auto &rp = v21_it->second;
+            mat.include_barnett_gyromagnetic = (rp.include_barnett_gyromagnetic != 0u);
+            mat.gamma0_m_a_s = ctx.material_fields.material.gyromagnetic_ratio;
+            mat.alpha_llg = ctx.material_fields.material.damping;
+            mat.include_shape_rotation = (rp.include_shape_rotation != 0u);
+            if (mat.include_shape_rotation) {
+                const double nx = rp.shape_normal_lab[0];
+                const double ny = rp.shape_normal_lab[1];
+                const double nz = rp.shape_normal_lab[2];
+                const double nrm = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) || !(nrm > 1.0e-12)) {
+                    error = "FEM mechanics v2.1 shape_normal_lab must be finite with norm > 1e-12";
+                    return false;
+                }
+                mat.shape_normal_lab = {nx / nrm, ny / nrm, nz / nrm};
+            }
+        }
+        rho_ref_kg_m3 = std::max(rho_ref_kg_m3, mat.density_kg_m3);
         for (const auto &abl : sponge_abls) {
             if (!std::isfinite(abl.thickness_m) || !(abl.thickness_m > 0.0) ||
                 !std::isfinite(abl.max_damping_per_s) || abl.max_damping_per_s < 0.0 ||
@@ -2019,6 +3850,13 @@ bool configure_gpu_mechanics_from_abi(
                 mat.sponge_abls.push_back(prof);
                 mat.has_sponge_abl = true;
             }
+        }
+        mat.kinematics = default_kinematics;
+        mat.constitutive_model = FULLMAG_FEM_CONSTITUTIVE_SVK;
+        const auto v22_it = v22_region_map.find(rdesc.cell_marker);
+        if (v22_it != v22_region_map.end()) {
+            mat.kinematics = v22_it->second.kinematics;
+            mat.constitutive_model = v22_it->second.constitutive_model;
         }
         mech_markers.push_back(mat.element_marker);
         if (mat.is_ferromagnet) fm_markers.insert(mat.element_marker);
@@ -2057,7 +3895,8 @@ bool configure_gpu_mechanics_from_abi(
                                ? static_cast<int>(desc.displacement_order)
                                : 1;
     rt->mesh_space = std::make_unique<MechanicalSubMeshSpace>();
-    if (!rt->mesh_space->build_from_parent(ctx.mesh, mech_markers, fm_markers, disp_order, error)) {
+    if (!rt->mesh_space->build_from_parent(
+            ctx.mesh, mech_markers, fm_markers, disp_order, error, schoenberg_specs)) {
         return false;
     }
     if (rt->mode == kFemMechModeQuasistatic && !rt->mesh_space->validate_quasistatic_topology(error)) {
@@ -2068,13 +3907,15 @@ bool configure_gpu_mechanics_from_abi(
     // 4. Two-pass Task 10 FemElasticOperators init: create u_fespace -> resolve BCs -> re-init & assemble M, D, K!
     MechanicalConstraintSet constraints{};
     rt->cpu_ops = std::make_unique<FemElasticOperators>();
-    if (!rt->cpu_ops->initialize(*rt->mesh_space, materials, MechanicalConstraintSet{}, use_mitc6, use_bbar, error)) {
+    if (!rt->cpu_ops->initialize(*rt->mesh_space, materials, MechanicalConstraintSet{},
+                                 use_mitc6, use_bbar, error, use_taylor_hood)) {
         return false;
     }
     if (!rt->mesh_space->resolve_boundary_conditions(rt->cpu_ops->u_fespace(), bc_vec, constraints, error)) {
         return false;
     }
-    if (!rt->cpu_ops->initialize(*rt->mesh_space, materials, constraints, use_mitc6, use_bbar, error)) {
+    if (!rt->cpu_ops->initialize(*rt->mesh_space, materials, constraints,
+                                 use_mitc6, use_bbar, error, use_taylor_hood)) {
         return false;
     }
     // Attach all spatially varying magnetic material fields if present
@@ -2116,9 +3957,55 @@ bool configure_gpu_mechanics_from_abi(
         smf.ea_z_node = ctx.anisotropy.uniaxial_axis_z_field.data();
         smf.ea_node_len = static_cast<uint32_t>(ctx.anisotropy.uniaxial_axis_x_field.size());
     }
+    if (!ctx.material_fields.alpha_field.empty()) {
+        smf.alpha_node = ctx.material_fields.alpha_field.data();
+        smf.alpha_node_len = static_cast<uint32_t>(ctx.material_fields.alpha_field.size());
+    }
     rt->cpu_ops->set_spatial_magnetic_fields(smf);
     if (!rt->cpu_ops->assemble_base_matrices(error)) {
         return false;
+    }
+    rt->has_barnett = rt->cpu_ops->has_any_barnett();
+    rt->has_shape_rotation = rt->cpu_ops->has_any_shape_rotation();
+    rt->use_taylor_hood = rt->cpu_ops->use_taylor_hood();
+    rt->n_p_dofs = rt->use_taylor_hood ? rt->cpu_ops->n_p_dofs() : 0;
+    rt->rho_ref_kg_m3 = rho_ref_kg_m3;
+    rt->green_lagrange_active = rt->cpu_ops->has_any_green_lagrange();
+    rt->schoenberg_interface_count = static_cast<uint32_t>(schoenberg_specs.size());
+    rt->split_interface_dof_count = rt->cpu_ops->split_interface_dof_count();
+    rt->nl_max_iterations = nl_max_iters;
+    rt->nl_load_steps = nl_load_steps;
+    rt->nl_rtol = nl_rtol;
+    rt->nl_atol = nl_atol;
+    rt->last_newton_iterations = 0u;
+    rt->total_newton_iterations = 0u;
+    rt->last_newton_rel_residual = 0.0;
+    rt->last_interface_energy_j = 0.0;
+    rt->min_deformation_jacobian = 1.0;
+    rt->max_green_lagrange_strain = 0.0;
+    if (rt->use_taylor_hood &&
+        (!rt->cpu_ops->b_pu_matrix() || !rt->cpu_ops->c_pp_matrix() || rt->n_p_dofs <= 0)) {
+        error = "FEM GPU Taylor-Hood failed: B/C_pp mixed matrices were not assembled";
+        return false;
+    }
+
+    if (piezo != nullptr && has_piezo_requested) {
+        rt->piezo.cpu_piezo_ops = std::make_unique<FemPiezoOperators>();
+        if (!rt->piezo.cpu_piezo_ops->initialize(*rt->mesh_space, *rt->cpu_ops, *piezo, error)) {
+            return false;
+        }
+        rt->piezo.active = rt->piezo.cpu_piezo_ops->active();
+        if (rt->piezo.active) {
+            rt->piezo.potential_order = rt->piezo.cpu_piezo_ops->potential_order();
+            rt->piezo.n_phi_raw = rt->piezo.cpu_piezo_ops->num_raw_dofs();
+            rt->piezo.n_phi_cond = rt->piezo.cpu_piezo_ops->num_condensed_dofs();
+            rt->piezo.n_floating_dofs = rt->piezo.cpu_piezo_ops->num_floating_dofs();
+            rt->piezo.has_time_varying_dirichlet = rt->piezo.cpu_piezo_ops->has_time_varying_dirichlet();
+            if (rt->piezo.n_phi_cond <= 0) {
+                error = "FEM GPU piezoelectricity initialization produced zero condensed potential DOFs";
+                return false;
+            }
+        }
     }
 
     // Apply ADE-CFS-PML mass & damping matrix corrections before building GPU CSR!
@@ -2173,7 +4060,7 @@ bool configure_gpu_mechanics_from_abi(
     if (rt->mode == kFemMechModeQuasistatic) {
         if (!build_component_rigid_basis(*rt->mesh_space->submesh, rt->cpu_ops->u_fespace(),
                 rt->cpu_ops->mass_matrix(), rt->essential_mask_host, rt->has_oblique_roller ? &roller_Q9_host : nullptr,
-                rigid_basis, rt->pin_dofs_host, error)) return false;
+                rigid_basis, rt->pin_dofs_host, error, &rt->mesh_space->schoenberg_split_facets)) return false;
         rt->num_rbm = rigid_basis.num_modes;
     } else {
         // Elastodynamics (cM > 0): K_tilde is strictly SPD; never pin or project out dynamic RBMs!
@@ -2184,6 +4071,53 @@ bool configure_gpu_mechanics_from_abi(
     // Bound the actual explicit operator. The implicit predictor retains its geometric time scale.
     if (rt->time_scheme == kFemMechTimeSchemeCentralDifference) {
         if (!rt->cpu_ops->central_difference_limit(rt->cfl_max_dt_s, rt->cd_has_damping_remainder, error)) return false;
+        if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+            // Tighten explicit CFL bound using piezo-stiffened Schur operator K_uu + K_u_phi K_phi_phi^{-1} K_u_phi^T!
+            const int n_u = rt->n_vdofs;
+            const auto &ml = rt->cpu_ops->lumped_mass();
+            mfem::Vector q(n_u), w(n_u), y(n_u);
+            double norm2 = 0.0;
+            for (int i = 0; i < n_u; ++i) {
+                if (rt->dirichlet_lab_mask_host[static_cast<size_t>(i)] != 0u || !(ml(i) > 0.0)) {
+                    q(i) = 0.0;
+                } else {
+                    const double v = std::sin(static_cast<double>(i + 1) * 1.61803398875);
+                    q(i) = v;
+                    norm2 += v * v;
+                }
+            }
+            if (norm2 > 0.0) {
+                q /= std::sqrt(norm2);
+                double lam_max = 0.0;
+                for (int it = 0; it < 28; ++it) {
+                    for (int i = 0; i < n_u; ++i) {
+                        w(i) = (rt->dirichlet_lab_mask_host[static_cast<size_t>(i)] == 0u && ml(i) > 0.0)
+                            ? (q(i) / std::sqrt(ml(i))) : 0.0;
+                    }
+                    rt->cpu_ops->stiffness_matrix().Mult(w, y);
+                    if (!rt->piezo.cpu_piezo_ops->apply_schur_stiffness(w, y, error)) {
+                        return false;
+                    }
+                    double nrm = 0.0;
+                    for (int i = 0; i < n_u; ++i) {
+                        if (rt->dirichlet_lab_mask_host[static_cast<size_t>(i)] == 0u && ml(i) > 0.0) {
+                            y(i) /= std::sqrt(ml(i));
+                            nrm += y(i) * y(i);
+                        } else {
+                            y(i) = 0.0;
+                        }
+                    }
+                    if (!(nrm > 0.0)) break;
+                    lam_max = std::sqrt(nrm);
+                    q = y;
+                    q /= lam_max;
+                }
+                if (lam_max > 0.0) {
+                    const double dt_stiff = 0.90 * (2.0 / std::sqrt(lam_max));
+                    rt->cfl_max_dt_s = std::min(rt->cfl_max_dt_s, dt_stiff);
+                }
+            }
+        }
     } else {
         double dt_cfl = std::numeric_limits<double>::infinity();
         const mfem::Mesh &sm = *rt->mesh_space->submesh;
@@ -2199,23 +4133,121 @@ bool configure_gpu_mechanics_from_abi(
         rt->cfl_max_dt_s = std::isfinite(dt_cfl) ? dt_cfl : 1.0e-12;
     }
 
-    // 7. Build lower & full union CSR (in roller frame if oblique roller active!)
-    const mfem::FiniteElementSpace *krot_fes = rt->cpu_ops->has_any_rotation() ? &rt->cpu_ops->u_fespace() : nullptr;
-    HostUnionCsrData lower_csr, full_csr;
-    build_union_csr_from_mfem(
-        rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
-        rt->cpu_ops->k_rot_matrix(),
-        rt->has_oblique_roller ? &roller_Q9_host : nullptr,
-        lower_csr, full_csr, krot_fes);
+    // 6b. Precompute reference (cM_ref, cD_ref, cK_ref, dt_ref) and Taylor-Hood scaling alpha_p
+    const double dt_ref = (ctx.base_plan.dt_seconds > 0.0)
+                              ? ctx.base_plan.dt_seconds
+                              : ((ctx.adaptive_dt.current_dt > 0.0) ? ctx.adaptive_dt.current_dt : 1.0e-13);
+    double cM_ref = 0.0, cD_ref = 0.0, cK_ref = 1.0;
+    if (rt->mode == kFemMechModeElastodynamics && rt->time_scheme == kFemMechTimeSchemeGeneralizedAlpha) {
+        const double am = (2.0 * rt->rho_inf - 1.0) / (rt->rho_inf + 1.0);
+        const double af = rt->rho_inf / (rt->rho_inf + 1.0);
+        const double gamma = 0.5 - am + af;
+        const double beta = 0.25 * (1.0 - am + af) * (1.0 - am + af);
+        cM_ref = (1.0 - am) / (beta * dt_ref * dt_ref);
+        cD_ref = (1.0 - af) * gamma / (beta * dt_ref);
+        cK_ref = (1.0 - af);
+    }
+    if (rt->use_taylor_hood) {
+        const double ap_stat = std::max(rt->cpu_ops->alpha_p_static(), 1.0);
+        if (rt->mode == kFemMechModeElastodynamics &&
+            rt->time_scheme == kFemMechTimeSchemeGeneralizedAlpha &&
+            cM_ref > 0.0 && cK_ref > 0.0 && rt->rho_ref_kg_m3 > 0.0) {
+            const double ap_dyn = (cM_ref / std::max(cK_ref, 1.0e-12)) *
+                                  rt->rho_ref_kg_m3 * rt->cpu_ops->h_ref_m() + ap_stat;
+            rt->alpha_p_scale = (std::isfinite(ap_dyn) && ap_dyn > 0.0) ? ap_dyn : ap_stat;
+        } else {
+            rt->alpha_p_scale = ap_stat;
+        }
+    }
+    if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+        const double s_stat = rt->piezo.cpu_piezo_ops->compute_congruent_phi_scale(
+            rt->cpu_ops->stiffness_matrix());
+        if (rt->mode == kFemMechModeElastodynamics &&
+            rt->time_scheme == kFemMechTimeSchemeGeneralizedAlpha &&
+            cM_ref > 0.0 && cK_ref > 0.0) {
+            double max_keff = 0.0;
+            const auto &M_mat = rt->cpu_ops->mass_matrix();
+            const auto &D_mat = rt->cpu_ops->damping_matrix();
+            const auto &K_mat = rt->cpu_ops->stiffness_matrix();
+            for (int i = 0; i < rt->n_vdofs; ++i) {
+                const double dv = std::abs(cM_ref * M_mat(i, i) + cD_ref * D_mat(i, i) + cK_ref * K_mat(i, i));
+                max_keff = std::max(max_keff, dv);
+            }
+            double max_kpp = 0.0;
+            const auto &Kpp = rt->piezo.cpu_piezo_ops->k_phi_phi();
+            for (int a = 0; a < rt->piezo.n_phi_cond; ++a) {
+                max_kpp = std::max(max_kpp, std::abs(Kpp(a, a)));
+            }
+            const double s_dyn = (max_keff > 0.0 && max_kpp > 0.0)
+                ? std::sqrt(max_keff / (cK_ref * max_kpp))
+                : s_stat;
+            rt->piezo.s_phi_scale = (std::isfinite(s_dyn) && s_dyn > 0.0) ? s_dyn : s_stat;
+        } else {
+            rt->piezo.s_phi_scale = (std::isfinite(s_stat) && s_stat > 0.0) ? s_stat : 1.0;
+        }
+    }
 
-    // Also build unrotated lab-frame full CSR for M, D, K, K_rot SpMV (Central Diff, Gen-alpha RHS, energies!)
+    // 7. Build lower & full union CSR (in roller frame if oblique roller active,
+    //    mixed N_u + N_p if Taylor-Hood, or N_u + N_phi if Piezoelectric!)
+    const mfem::FiniteElementSpace *krot_fes =
+        (rt->cpu_ops->has_any_rotation() || rt->green_lagrange_active)
+            ? &rt->cpu_ops->u_fespace()
+            : nullptr;
+    HostUnionCsrData lower_csr, full_csr;
     HostUnionCsrData lab_lower_dummy, lab_full_csr;
-    if (rt->has_oblique_roller) {
+    HostUnionCsrData disp_rot_lower_dummy, disp_rot_full_csr;
+    if (rt->use_taylor_hood) {
+        build_mixed_saddle_union_csr_from_mfem(
+            rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
+            rt->cpu_ops->k_rot_matrix(),
+            *rt->cpu_ops->b_pu_matrix(), *rt->cpu_ops->c_pp_matrix(),
+            rt->alpha_p_scale,
+            rt->has_oblique_roller ? &roller_Q9_host : nullptr,
+            lower_csr, full_csr, krot_fes);
         build_union_csr_from_mfem(
             rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
             rt->cpu_ops->k_rot_matrix(), nullptr, lab_lower_dummy, lab_full_csr, krot_fes);
+        if (rt->has_oblique_roller) {
+            build_union_csr_from_mfem(
+                rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
+                rt->cpu_ops->k_rot_matrix(), &roller_Q9_host, disp_rot_lower_dummy, disp_rot_full_csr, krot_fes);
+        } else {
+            disp_rot_full_csr = lab_full_csr;
+        }
+    } else if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+        build_piezo_saddle_union_csr_from_mfem(
+            rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
+            rt->cpu_ops->k_rot_matrix(),
+            rt->piezo.cpu_piezo_ops->k_phi_u(), rt->piezo.cpu_piezo_ops->k_phi_phi(),
+            rt->piezo.s_phi_scale,
+            rt->has_oblique_roller ? &roller_Q9_host : nullptr,
+            lower_csr, full_csr, krot_fes);
+        build_union_csr_from_mfem(
+            rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
+            rt->cpu_ops->k_rot_matrix(), nullptr, lab_lower_dummy, lab_full_csr, krot_fes);
+        if (rt->has_oblique_roller) {
+            build_union_csr_from_mfem(
+                rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
+                rt->cpu_ops->k_rot_matrix(), &roller_Q9_host, disp_rot_lower_dummy, disp_rot_full_csr, krot_fes);
+        } else {
+            disp_rot_full_csr = lab_full_csr;
+        }
     } else {
-        lab_full_csr = full_csr;
+        build_union_csr_from_mfem(
+            rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
+            rt->cpu_ops->k_rot_matrix(),
+            rt->has_oblique_roller ? &roller_Q9_host : nullptr,
+            lower_csr, full_csr, krot_fes);
+
+        // Also build unrotated lab-frame full CSR for M, D, K, K_rot SpMV (Central Diff, Gen-alpha RHS, energies!)
+        if (rt->has_oblique_roller) {
+            build_union_csr_from_mfem(
+                rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
+                rt->cpu_ops->k_rot_matrix(), nullptr, lab_lower_dummy, lab_full_csr, krot_fes);
+        } else {
+            lab_full_csr = full_csr;
+        }
+        disp_rot_full_csr = full_csr;
     }
 
     // 8. Upload GPU state vectors, mappings, base CSR, DeviceCsrTriple, K_rot table, PML, FDT, Recon & Drives!
@@ -2251,10 +4283,97 @@ bool configure_gpu_mechanics_from_abi(
         !gpu_upload_vector(roller_Q9_host, &rt->d_roller_Q9, "d_roller_Q9", error) ||
         !gpu_upload_vector(rt->mech_vertex_to_parent, &rt->d_mech_vertex_to_parent, "d_v2p", error) ||
         !gpu_upload_vector(rt->fm_vertex_to_mech, &rt->d_fm_vertex_to_mech, "d_fm2m", error) ||
-        !gpu_alloc_zero(8, &rt->d_scalar_tmp, "d_scalar_tmp", error) ||
-        !check_cuda(cudaMallocHost(reinterpret_cast<void **>(&rt->h_scalar_pinned), 8u * sizeof(double)),
+        !gpu_alloc_zero(12, &rt->d_scalar_tmp, "d_scalar_tmp", error) ||
+        !check_cuda(cudaMallocHost(reinterpret_cast<void **>(&rt->h_scalar_pinned), 12u * sizeof(double)),
                     "h_scalar_pinned", error)) {
         return false;
+    }
+
+    // Pre-allocate v2.1 Barnett / EdH device buffers (ZERO hot-loop malloc!)
+    if (rt->has_barnett) {
+        if (!gpu_alloc_zero(static_cast<size_t>(n_parent) * 3u, &rt->d_parent_omega_lat, "d_parent_omega_lat", error) ||
+            !gpu_alloc_zero(static_cast<size_t>(n_parent), &rt->d_parent_omega_weight, "d_parent_omega_weight", error) ||
+            !gpu_alloc_zero(static_cast<size_t>(n_parent) * 3u, &rt->d_dm_dt_parent, "d_dm_dt_parent", error) ||
+            !alloc_v(&rt->d_v_stage_override, "d_v_stage_override") ||
+            !gpu_alloc_zero(2u, &rt->d_barnett_pcg_status, "d_barnett_pcg_status", error)) {
+            return false;
+        }
+    }
+
+    // Pre-allocate v2.1 Taylor-Hood pressure & mixed saddle-point buffers (ZERO hot-loop malloc!)
+    if (rt->use_taylor_hood) {
+        const size_t np = static_cast<size_t>(rt->n_p_dofs);
+        const size_t ntot = static_cast<size_t>(nv) + np;
+        if (!gpu_alloc_zero(np, &rt->d_p, "d_p", error) ||
+            !gpu_alloc_zero(np, &rt->d_p_prev, "d_p_prev", error) ||
+            !gpu_alloc_zero(np, &rt->d_p_snap, "d_p_snap", error) ||
+            !gpu_alloc_zero(np, &rt->d_p_prev_snap, "d_p_prev_snap", error) ||
+            !gpu_alloc_zero(np, &rt->d_p_trial, "d_p_trial", error) ||
+            !gpu_alloc_zero(np, &rt->d_pd_p0, "d_pd_p0", error) ||
+            !gpu_alloc_zero(np, &rt->d_pd_p_trial, "d_pd_p_trial", error) ||
+            !gpu_alloc_zero(np, &rt->d_pd_rp0, "d_pd_rp0", error) ||
+            !gpu_alloc_zero(np, &rt->d_p_tmp1, "d_p_tmp1", error) ||
+            !gpu_alloc_zero(np, &rt->d_p_tmp2, "d_p_tmp2", error) ||
+            !gpu_alloc_zero(ntot, &rt->d_mixed_rhs, "d_mixed_rhs", error) ||
+            !gpu_alloc_zero(ntot, &rt->d_mixed_sol, "d_mixed_sol", error) ||
+            !gpu_alloc_zero(1u, &rt->d_max_pressure_res_rel, "d_max_pressure_res_rel", error)) {
+            return false;
+        }
+    }
+
+    // Pre-allocate Track B1 piezoelectric state, work, BC & saddle-point buffers (ZERO hot-loop malloc!)
+    if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+        const auto &pops = *rt->piezo.cpu_piezo_ops;
+        const size_t nphi = static_cast<size_t>(rt->piezo.n_phi_cond);
+        const size_t ntot = static_cast<size_t>(nv) + nphi;
+        std::vector<double> q_static_h(nphi), q_gauss_h(nphi);
+        std::memcpy(q_static_h.data(), pops.q_phi_static().HostRead(), nphi * sizeof(double));
+        std::memcpy(q_gauss_h.data(), pops.q_gauss_rhs().HostRead(), nphi * sizeof(double));
+
+        std::vector<DevicePiezoElectricBcSpec> gpu_elec_specs;
+        std::vector<double> elec_tab_times, elec_tab_vals;
+        gpu_elec_specs.reserve(pops.electric_bcs().size());
+        for (const auto &bc : pops.electric_bcs()) {
+            DevicePiezoElectricBcSpec gs{};
+            gs.kind = bc.kind;
+            gs.voltage_v = bc.voltage_v;
+            gs.freq_hz = bc.frequency_hz;
+            gs.phase_rad = bc.phase_rad;
+            if (bc.envelope.is_active()) {
+                gs.env_kind = bc.envelope.kind;
+                for (int k = 0; k < 4; ++k) gs.env_params[k] = bc.envelope.params[k];
+                if (bc.envelope.kind == 4u || bc.envelope.kind == 6u) {
+                    pack_tabulated_piezo_bc(rt->piezo, bc.envelope.tabulated, gs, elec_tab_times, elec_tab_vals);
+                }
+            }
+            gpu_elec_specs.push_back(gs);
+        }
+        rt->piezo.n_elec_bcs = static_cast<int>(gpu_elec_specs.size());
+
+        if (!gpu_alloc_zero(nphi, &rt->piezo.d_phi, "piezo d_phi", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_prev, "piezo d_phi_prev", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_snap, "piezo d_phi_snap", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_prev_snap, "piezo d_phi_prev_snap", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_trial, "piezo d_phi_trial", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_dir, "piezo d_phi_dir", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_tmp1, "piezo d_phi_tmp1", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_tmp2, "piezo d_phi_tmp2", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_tmp3, "piezo d_phi_tmp3", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_pd_phi0, "piezo d_pd_phi0", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_pd_phi_trial, "piezo d_pd_phi_trial", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_pd_rphi0, "piezo d_pd_rphi0", error) ||
+            !gpu_alloc_zero(ntot, &rt->d_mixed_rhs, "piezo d_mixed_rhs", error) ||
+            !gpu_alloc_zero(ntot, &rt->d_mixed_sol, "piezo d_mixed_sol", error) ||
+            !gpu_upload_vector(q_static_h, &rt->piezo.d_q_phi_static, "piezo q_static", error) ||
+            !gpu_upload_vector(q_gauss_h, &rt->piezo.d_q_gauss_rhs, "piezo q_gauss", error) ||
+            !gpu_upload_vector(pops.ess_mask(), &rt->piezo.d_phi_ess_mask, "piezo ess_mask", error) ||
+            !gpu_upload_vector(pops.ess_bc_owner(), &rt->piezo.d_phi_ess_bc_owner, "piezo ess_owner", error) ||
+            !gpu_upload_vector(pops.ess_spatial_weight(), &rt->piezo.d_phi_ess_weight, "piezo ess_wt", error) ||
+            !gpu_upload_vector(gpu_elec_specs, &rt->piezo.d_elec_bc_specs, "piezo bc specs", error) ||
+            !gpu_upload_vector(elec_tab_times, &rt->piezo.d_elec_tab_times, "piezo tab times", error) ||
+            !gpu_upload_vector(elec_tab_vals, &rt->piezo.d_elec_tab_values, "piezo tab vals", error)) {
+            return false;
+        }
     }
 
     // Upload lumped mass & lumped damping
@@ -2317,6 +4436,154 @@ bool configure_gpu_mechanics_from_abi(
         !check_cuda(cudaMalloc(&rt->d_spmv_buf, rt->spmv_buf_bytes), "alloc spmv buf", error)) {
         return false;
     }
+    if (rt->cpu_ops->k_if_matrix() != nullptr) {
+        std::vector<double> kif_lab_val;
+        extract_kif_aligned_values(*rt->cpu_ops->k_if_matrix(), lab_full_csr, nullptr, false, kif_lab_val);
+        if (!gpu_upload_vector(kif_lab_val, &rt->d_Kif_lab_val, "base Kif", error) ||
+            !check_cusparse(cusparseCreateCsr(&rt->spmv_Kif, nv, nv, base_nnz,
+                rt->base_csr.d_offsets, rt->base_csr.d_columns, rt->d_Kif_lab_val,
+                CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F), "spmv_Kif", error)) {
+            return false;
+        }
+    }
+
+    // Upload Taylor-Hood B (N_p x N_u) and C_pp (N_p x N_p) CSR matrices and create cuSPARSE descriptors
+    if (rt->use_taylor_hood) {
+        const auto &b_mat = *rt->cpu_ops->b_pu_matrix();
+        const auto &c_mat = *rt->cpu_ops->c_pp_matrix();
+        const int np = rt->n_p_dofs;
+        const int b_nnz = b_mat.HostReadI()[np];
+        const int c_nnz = c_mat.HostReadI()[np];
+        rt->b_pu_nnz = b_nnz;
+        rt->c_pp_nnz = c_nnz;
+        std::vector<int> b_I(b_mat.HostReadI(), b_mat.HostReadI() + np + 1);
+        std::vector<int> b_J(b_mat.HostReadJ(), b_mat.HostReadJ() + b_nnz);
+        std::vector<double> b_V(b_mat.HostReadData(), b_mat.HostReadData() + b_nnz);
+        std::vector<int> c_I(c_mat.HostReadI(), c_mat.HostReadI() + np + 1);
+        std::vector<int> c_J(c_mat.HostReadJ(), c_mat.HostReadJ() + c_nnz);
+        std::vector<double> c_V(c_mat.HostReadData(), c_mat.HostReadData() + c_nnz);
+        size_t buf_b = 0, buf_bt = 0, buf_cpp = 0;
+        if (!gpu_upload_vector(b_I, &rt->d_B_offsets, "TH B I", error) ||
+            !gpu_upload_vector(b_J, &rt->d_B_columns, "TH B J", error) ||
+            !gpu_upload_vector(b_V, &rt->d_B_val, "TH B V", error) ||
+            !gpu_upload_vector(c_I, &rt->d_Cpp_offsets, "TH Cpp I", error) ||
+            !gpu_upload_vector(c_J, &rt->d_Cpp_columns, "TH Cpp J", error) ||
+            !gpu_upload_vector(c_V, &rt->d_Cpp_val, "TH Cpp V", error) ||
+            !check_cusparse(cusparseCreateDnVec(&rt->spmv_vec_p_in, np, rt->d_p, CUDA_R_64F), "spmv p_in", error) ||
+            !check_cusparse(cusparseCreateDnVec(&rt->spmv_vec_p_out, np, rt->d_p_tmp1, CUDA_R_64F), "spmv p_out", error) ||
+            !check_cusparse(cusparseCreateCsr(&rt->spmv_B, np, nv, b_nnz,
+                rt->d_B_offsets, rt->d_B_columns, rt->d_B_val,
+                CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F), "spmv_B", error) ||
+            !check_cusparse(cusparseSpMV_bufferSize(
+                rt->spmv_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                rt->d_one, rt->spmv_B, rt->spmv_vec_x, rt->d_zero, rt->spmv_vec_p_out,
+                CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, &buf_b), "spmv_B buf", error) ||
+            !check_cusparse(cusparseSpMV_bufferSize(
+                rt->spmv_handle, CUSPARSE_OPERATION_TRANSPOSE,
+                rt->d_one, rt->spmv_B, rt->spmv_vec_p_in, rt->d_zero, rt->spmv_vec_y,
+                CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, &buf_bt), "spmv_BT buf", error)) {
+            return false;
+        }
+        if (c_nnz > 0) {
+            if (!check_cusparse(cusparseCreateCsr(&rt->spmv_Cpp, np, np, c_nnz,
+                    rt->d_Cpp_offsets, rt->d_Cpp_columns, rt->d_Cpp_val,
+                    CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F), "spmv_Cpp", error) ||
+                !check_cusparse(cusparseSpMV_bufferSize(
+                    rt->spmv_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    rt->d_one, rt->spmv_Cpp, rt->spmv_vec_p_in, rt->d_zero, rt->spmv_vec_p_out,
+                    CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, &buf_cpp), "spmv_Cpp buf", error)) {
+                return false;
+            }
+        }
+        rt->th_spmv_buf_bytes = std::max({buf_b, buf_bt, buf_cpp});
+        if (rt->th_spmv_buf_bytes > 0 &&
+            !check_cuda(cudaMalloc(&rt->d_th_spmv_buf, rt->th_spmv_buf_bytes), "alloc TH spmv buf", error)) {
+            return false;
+        }
+    }
+
+    // Upload Track B1 piezoelectric K_phi_u (N_phi x N_u) and K_phi_phi (N_phi x N_phi) CSR matrices,
+    // cuSPARSE descriptors, GPU piezo reconstruction table, and pre-factored SPD cuDSS Gauss solver!
+    if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+        const auto &pops = *rt->piezo.cpu_piezo_ops;
+        const auto &kpu_mat = pops.k_phi_u();
+        const auto &kpp_mat = pops.k_phi_phi();
+        const int nphi = rt->piezo.n_phi_cond;
+        const int kpu_nnz = kpu_mat.HostReadI()[nphi];
+        const int kpp_nnz = kpp_mat.HostReadI()[nphi];
+        rt->piezo.kpu_nnz = kpu_nnz;
+        rt->piezo.kpp_nnz = kpp_nnz;
+        std::vector<int> kpu_I(kpu_mat.HostReadI(), kpu_mat.HostReadI() + nphi + 1);
+        std::vector<int> kpu_J(kpu_mat.HostReadJ(), kpu_mat.HostReadJ() + kpu_nnz);
+        std::vector<double> kpu_V(kpu_mat.HostReadData(), kpu_mat.HostReadData() + kpu_nnz);
+        std::vector<int> kpp_I(kpp_mat.HostReadI(), kpp_mat.HostReadI() + nphi + 1);
+        std::vector<int> kpp_J(kpp_mat.HostReadJ(), kpp_mat.HostReadJ() + kpp_nnz);
+        std::vector<double> kpp_V(kpp_mat.HostReadData(), kpp_mat.HostReadData() + kpp_nnz);
+        size_t buf_kpu = 0, buf_kup = 0, buf_kpp = 0;
+        if (!gpu_upload_vector(kpu_I, &rt->piezo.d_Kpu_offsets, "piezo Kpu I", error) ||
+            !gpu_upload_vector(kpu_J, &rt->piezo.d_Kpu_columns, "piezo Kpu J", error) ||
+            !gpu_upload_vector(kpu_V, &rt->piezo.d_Kpu_val, "piezo Kpu V", error) ||
+            !gpu_upload_vector(kpp_I, &rt->piezo.d_Kpp_offsets, "piezo Kpp I", error) ||
+            !gpu_upload_vector(kpp_J, &rt->piezo.d_Kpp_columns, "piezo Kpp J", error) ||
+            !gpu_upload_vector(kpp_V, &rt->piezo.d_Kpp_val, "piezo Kpp V", error) ||
+            !check_cusparse(cusparseCreateDnVec(&rt->piezo.spmv_vec_phi_in, nphi, rt->piezo.d_phi, CUDA_R_64F), "spmv phi_in", error) ||
+            !check_cusparse(cusparseCreateDnVec(&rt->piezo.spmv_vec_phi_out, nphi, rt->piezo.d_phi_tmp1, CUDA_R_64F), "spmv phi_out", error)) {
+            return false;
+        }
+        if (kpu_nnz > 0) {
+            if (!check_cusparse(cusparseCreateCsr(&rt->piezo.spmv_Kpu, nphi, nv, kpu_nnz,
+                    rt->piezo.d_Kpu_offsets, rt->piezo.d_Kpu_columns, rt->piezo.d_Kpu_val,
+                    CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F), "spmv_Kpu", error) ||
+                !check_cusparse(cusparseSpMV_bufferSize(
+                    rt->spmv_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    rt->d_one, rt->piezo.spmv_Kpu, rt->spmv_vec_x, rt->d_zero, rt->piezo.spmv_vec_phi_out,
+                    CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, &buf_kpu), "spmv_Kpu buf", error) ||
+                !check_cusparse(cusparseSpMV_bufferSize(
+                    rt->spmv_handle, CUSPARSE_OPERATION_TRANSPOSE,
+                    rt->d_one, rt->piezo.spmv_Kpu, rt->piezo.spmv_vec_phi_in, rt->d_zero, rt->spmv_vec_y,
+                    CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, &buf_kup), "spmv_Kup buf", error)) {
+                return false;
+            }
+        }
+        if (kpp_nnz > 0) {
+            if (!check_cusparse(cusparseCreateCsr(&rt->piezo.spmv_Kpp, nphi, nphi, kpp_nnz,
+                    rt->piezo.d_Kpp_offsets, rt->piezo.d_Kpp_columns, rt->piezo.d_Kpp_val,
+                    CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F), "spmv_Kpp", error) ||
+                !check_cusparse(cusparseSpMV_bufferSize(
+                    rt->spmv_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    rt->d_one, rt->piezo.spmv_Kpp, rt->piezo.spmv_vec_phi_in, rt->d_zero, rt->piezo.spmv_vec_phi_out,
+                    CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, &buf_kpp), "spmv_Kpp buf", error)) {
+                return false;
+            }
+        }
+        rt->piezo.piezo_spmv_buf_bytes = std::max({buf_kpu, buf_kup, buf_kpp});
+        if (rt->piezo.piezo_spmv_buf_bytes > 0 &&
+            !check_cuda(cudaMalloc(&rt->piezo.d_piezo_spmv_buf, rt->piezo.piezo_spmv_buf_bytes),
+                        "alloc piezo spmv buf", error)) {
+            return false;
+        }
+        if (!build_device_piezo_recon_table(*rt->mesh_space, *rt->cpu_ops, pops, rt->piezo.recon_table, error)) {
+            return false;
+        }
+        // Pre-factor SPD K_phi_phi_elim ONCE on GPU via cuDSS (CUDSS_MTYPE_SPD) for Central Difference & t=0 init!
+        HostUnionCsrData kpp_lower, kpp_full;
+        build_piezo_gauss_spd_union_csr_from_mfem(kpp_mat, kpp_lower, kpp_full);
+        GpuElasticCudssConfig gcfg{};
+        gcfg.rel_tol = std::min(rt->mech_rel_tol, pops.gauss_rel_tol());
+        gcfg.abs_tol = std::min(rt->mech_abs_tol, pops.gauss_abs_tol());
+        gcfg.force_direct_policy = true;
+        gcfg.symmetric_indefinite = false;
+        HostRigidBodyBasis empty_rbm{};
+        std::vector<int> empty_pins;
+        bool gauss_vram_fb = false;
+        rt->piezo.gauss_solver = std::make_unique<GpuElasticCudssSolver>();
+        if (!rt->piezo.gauss_solver->initialize(
+                kpp_lower, kpp_full, pops.ess_mask(), empty_pins, empty_rbm,
+                gcfg, 0.0, 0.0, 1.0, 0.0, stream, gauss_vram_fb, error)) {
+            error = "FEM GPU piezo SPD Gauss cuDSS initialization failed: " + error;
+            return false;
+        }
+    }
 
     // Copy the parent magnetic lumped volume once at setup for the field normalization.
     std::vector<double> parent_lumped_vol;
@@ -2329,6 +4596,12 @@ bool configure_gpu_mechanics_from_abi(
         }
     }
     if (!build_device_csr_triple(*rt->cpu_ops, parent_lumped_vol, rt->csr_triple, error)) return false;
+    if (!ctx.material_fields.alpha_field.empty() && ctx.gpu_state.device.materials.alpha != nullptr) {
+        rt->csr_triple.d_alpha_node = ctx.gpu_state.device.materials.alpha;
+    }
+    if (!ctx.material_fields.Ms_field.empty() && ctx.gpu_state.device.materials.ms != nullptr) {
+        rt->csr_triple.d_ms_node = ctx.gpu_state.device.materials.ms;
+    }
 
     if (!build_device_field_recon_data(rt->mesh_space->submesh->GetNV(), rt->recon, error) ||
         !build_device_pml_data(*rt->mesh_space, *rt->cpu_ops, cpu_pml, rt->pml, error) ||
@@ -2352,6 +4625,15 @@ bool configure_gpu_mechanics_from_abi(
                                  "pd_solver_full_Krot0", error))) {
                 return false;
             }
+        }
+    }
+
+    if (rt->green_lagrange_active) {
+        if (!build_device_nonlinear_table(
+                *rt->cpu_ops, lab_full_csr, lower_csr, full_csr,
+                rt->has_oblique_roller ? &roller_Q9_host : nullptr,
+                rt->nl_table, error)) {
+            return false;
         }
     }
 
@@ -2436,27 +4718,15 @@ bool configure_gpu_mechanics_from_abi(
         }
     }
 
-    // 9. Compute reference (cM, cD, cK, dt_ref) & initialize linear solver (cuDSS vs Ceed+Hypre GPU BoomerAMG)!
-    const double dt_ref = (ctx.base_plan.dt_seconds > 0.0)
-                              ? ctx.base_plan.dt_seconds
-                              : ((ctx.adaptive_dt.current_dt > 0.0) ? ctx.adaptive_dt.current_dt : 1.0e-13);
-    double cM_ref = 0.0, cD_ref = 0.0, cK_ref = 1.0;
-    if (rt->mode == kFemMechModeElastodynamics && rt->time_scheme == kFemMechTimeSchemeGeneralizedAlpha) {
-        const double am = (2.0 * rt->rho_inf - 1.0) / (rt->rho_inf + 1.0);
-        const double af = rt->rho_inf / (rt->rho_inf + 1.0);
-        const double gamma = 0.5 - am + af;
-        const double beta = 0.25 * (1.0 - am + af) * (1.0 - am + af);
-        cM_ref = (1.0 - am) / (beta * dt_ref * dt_ref);
-        cD_ref = (1.0 - af) * gamma / (beta * dt_ref);
-        cK_ref = (1.0 - af);
-    }
-
+    // 9. Initialize linear solver (cuDSS direct / symmetric indefinite vs Ceed+Hypre GPU BoomerAMG)!
     const bool needs_linear_solver =
         !(rt->mode == kFemMechModeElastodynamics && rt->time_scheme == kFemMechTimeSchemeCentralDifference);
 
     if (needs_linear_solver) {
-        bool want_hypre = (rt->linear_solver_policy == kFemMechLinearSolverCeedHyprePcgAmg) ||
-                          (rt->linear_solver_policy == kFemMechLinearSolverAuto && nv > 150000);
+        const bool is_saddle = rt->use_taylor_hood || rt->piezo.active;
+        bool want_hypre = !is_saddle &&
+                          ((rt->linear_solver_policy == kFemMechLinearSolverCeedHyprePcgAmg) ||
+                           (rt->linear_solver_policy == kFemMechLinearSolverAuto && nv > 150000));
         if (!want_hypre) {
             GpuElasticCudssConfig ccfg{};
             ccfg.rel_tol = rt->mech_rel_tol;
@@ -2464,16 +4734,44 @@ bool configure_gpu_mechanics_from_abi(
             ccfg.dt_refactor_min_ratio = rt->dt_refactor_min_ratio;
             ccfg.dt_refactor_max_ratio = rt->dt_refactor_max_ratio;
             ccfg.max_frozen_pcg_iters = rt->max_frozen_pcg_iters;
-            ccfg.force_direct_policy = (rt->linear_solver_policy == kFemMechLinearSolverCudssDirect);
+            ccfg.force_direct_policy =
+                (rt->linear_solver_policy == kFemMechLinearSolverCudssDirect) || is_saddle;
+            ccfg.symmetric_indefinite = is_saddle || rt->green_lagrange_active;
+
+            std::vector<uint8_t> solver_ess_mask = rt->essential_mask_host;
+            if (is_saddle || rt->green_lagrange_active) {
+                if (rt->use_taylor_hood) {
+                    solver_ess_mask.resize(static_cast<size_t>(nv) + static_cast<size_t>(rt->n_p_dofs), 0u);
+                } else if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+                    const auto &p_ess = rt->piezo.cpu_piezo_ops->ess_mask();
+                    solver_ess_mask.insert(solver_ess_mask.end(), p_ess.begin(), p_ess.end());
+                }
+                double max_diag = 1.0;
+                for (int r = 0; r < nv; ++r) {
+                    for (int p = full_csr.offsets[static_cast<size_t>(r)];
+                         p < full_csr.offsets[static_cast<size_t>(r + 1)]; ++p) {
+                        if (full_csr.columns[static_cast<size_t>(p)] == r) {
+                            const double dv = std::abs(
+                                cM_ref * full_csr.M_val[static_cast<size_t>(p)] +
+                                cD_ref * full_csr.D_val[static_cast<size_t>(p)] +
+                                cK_ref * full_csr.K_val[static_cast<size_t>(p)]);
+                            max_diag = std::max(max_diag, dv);
+                            break;
+                        }
+                    }
+                }
+                ccfg.pinned_diag_scale = max_diag;
+            }
 
             rt->cudss_solver = std::make_unique<GpuElasticCudssSolver>();
             bool vram_fallback = false;
             std::string cudss_err;
             if (!rt->cudss_solver->initialize(
-                    lower_csr, full_csr, rt->essential_mask_host, rt->pin_dofs_host,
+                    lower_csr, full_csr, solver_ess_mask, rt->pin_dofs_host,
                     rigid_basis,
                     ccfg, cM_ref, cD_ref, cK_ref, dt_ref, stream, vram_fallback, cudss_err)) {
-                if (vram_fallback && rt->linear_solver_policy == kFemMechLinearSolverAuto) {
+                if (vram_fallback && !is_saddle &&
+                    rt->linear_solver_policy == kFemMechLinearSolverAuto) {
                     rt->cudss_solver.reset();
                     want_hypre = true;
                 } else {
@@ -2488,7 +4786,8 @@ bool configure_gpu_mechanics_from_abi(
         if (want_hypre) {
             rt->using_hypre_krylov_amg = true;
             const bool can_use_ceed = !use_mitc6 && !use_bbar && !rt->has_oblique_roller &&
-                                      !rt->cpu_ops->has_any_rotation() && !pml_cfg.enabled;
+                                      !rt->cpu_ops->has_any_rotation() && !pml_cfg.enabled &&
+                                      !rt->green_lagrange_active && rt->schoenberg_interface_count == 0u;
             std::unique_ptr<mfem::SparseMatrix> coarse_mat;
             std::vector<uint8_t> coarse_ess;
             CeedElasticOperator *ceed_ptr = nullptr;
@@ -2566,6 +4865,14 @@ bool configure_gpu_mechanics_from_abi(
     sig = mix64(sig, f64_bits(rt->rho_inf));
     sig = mix64(sig, f64_bits(rt->mech_rel_tol));
     sig = mix64(sig, static_cast<uint64_t>(rt->n_drives));
+    sig = mix64(sig, rt->has_barnett ? 1ull : 0ull);
+    sig = mix64(sig, rt->has_shape_rotation ? 1ull : 0ull);
+    sig = mix64(sig, rt->use_taylor_hood ? 1ull : 0ull);
+    sig = mix64(sig, static_cast<uint64_t>(rt->n_p_dofs));
+    sig = mix64(sig, rt->green_lagrange_active ? 1ull : 0ull);
+    sig = mix64(sig, static_cast<uint64_t>(rt->schoenberg_interface_count));
+    sig = mix64(sig, rt->piezo.active ? 1ull : 0ull);
+    sig = mix64(sig, static_cast<uint64_t>(rt->piezo.n_phi_cond));
     rt->config_signature = sig;
 
     rt->active = true;
@@ -2598,7 +4905,10 @@ bool configure_gpu_mechanics_from_abi(
             double rel_r = 0.0;
             if (!runtime_quasistatic_solve_with_dirichlet(
                     ctx, active_rt, active_rt.d_f_prev, active_rt.d_u, active_rt.spmv_Krot,
-                    stream, used_fpcg, rel_r, error)) {
+                    stream, used_fpcg, rel_r, error,
+                    active_rt.use_taylor_hood ? active_rt.d_p : nullptr,
+                    ctx.state.current_time,
+                    active_rt.piezo.active ? active_rt.piezo.d_phi : nullptr)) {
                 destroy_gpu_mechanics_runtime(ctx);
                 return false;
             }
@@ -2613,10 +4923,53 @@ bool configure_gpu_mechanics_from_abi(
                     active_rt.n_mech_scalar_dofs, active_rt.d_roller_Q9,
                     active_rt.d_oblique_roller_lock_count, active_rt.d_u, stream);
             }
-            // Residual r^0 = f^0 - (K + K_rot(m0)) U^0  (V^0 = 0 at t = 0)
-            if (!runtime_spmv(active_rt, active_rt.spmv_K, active_rt.d_u, active_rt.d_tmp1, stream, error)) {
-                destroy_gpu_mechanics_runtime(ctx);
-                return false;
+            // Residual r^0 = f^0 - (K + K_rot(m0)) U^0 [- B^T P^0]  (V^0 = 0 at t = 0)
+            if (active_rt.use_taylor_hood && active_rt.has_nonzero_dirichlet && active_rt.n_p_dofs > 0) {
+                // Solve C_pp * P^0 = B * U^0 on host at setup so B U^0 - C_pp P^0 = 0 at t = 0.
+                const auto &b_mat = *active_rt.cpu_ops->b_pu_matrix();
+                const auto &c_mat = *active_rt.cpu_ops->c_pp_matrix();
+                mfem::Vector u0_h(active_rt.n_vdofs);
+                std::memcpy(u0_h.GetData(), u_dir_host.data(),
+                            static_cast<size_t>(active_rt.n_vdofs) * sizeof(double));
+                mfem::Vector bu0(active_rt.n_p_dofs), p0_h(active_rt.n_p_dofs);
+                b_mat.Mult(u0_h, bu0);
+                p0_h = 0.0;
+                if (bu0.Norml2() > 1.0e-30) {
+                    mfem::DSmoother prec(c_mat);
+                    mfem::CGSolver cg;
+                    cg.SetOperator(c_mat);
+                    cg.SetPreconditioner(prec);
+                    cg.SetRelTol(1.0e-13);
+                    cg.SetAbsTol(1.0e-28);
+                    cg.SetMaxIter(500);
+                    cg.SetPrintLevel(0);
+                    cg.Mult(bu0, p0_h);
+                }
+                const size_t pbytes = static_cast<size_t>(active_rt.n_p_dofs) * sizeof(double);
+                if (!check_cuda(cudaMemcpy(active_rt.d_p, p0_h.HostRead(), pbytes, cudaMemcpyHostToDevice),
+                                "upload TH P^0", error) ||
+                    !check_cuda(cudaMemcpy(active_rt.d_p_prev, active_rt.d_p, pbytes, cudaMemcpyDeviceToDevice),
+                                "copy TH P^0 prev", error) ||
+                    !check_cuda(cudaStreamSynchronize(nullptr), "sync TH P^0", error)) {
+                    destroy_gpu_mechanics_runtime(ctx);
+                    return false;
+                }
+            }
+            if (active_rt.green_lagrange_active) {
+                double e0 = 0.0, mj0 = 1.0, me0 = 0.0;
+                if (!eval_gpu_green_lagrange_residual_and_tangent(
+                        ctx, active_rt, active_rt.d_u, active_rt.d_tmp1, false,
+                        e0, mj0, me0, stream, error)) {
+                    destroy_gpu_mechanics_runtime(ctx);
+                    return false;
+                }
+                active_rt.min_deformation_jacobian = std::min(active_rt.min_deformation_jacobian, mj0);
+                active_rt.max_green_lagrange_strain = std::max(active_rt.max_green_lagrange_strain, me0);
+            } else {
+                if (!runtime_spmv(active_rt, active_rt.spmv_K, active_rt.d_u, active_rt.d_tmp1, stream, error)) {
+                    destroy_gpu_mechanics_runtime(ctx);
+                    return false;
+                }
             }
             if (active_rt.krot_table.enabled && active_rt.spmv_Krot != nullptr) {
                 if (!runtime_spmv(active_rt, active_rt.spmv_Krot, active_rt.d_u, active_rt.d_tmp2, stream, error)) {
@@ -2631,6 +4984,31 @@ bool configure_gpu_mechanics_from_abi(
                     active_rt.n_vdofs, 1.0, active_rt.d_f_prev, -1.0, active_rt.d_tmp1, 0.0, nullptr,
                     active_rt.d_rhs, stream);
             }
+            if (active_rt.use_taylor_hood && active_rt.has_nonzero_dirichlet && active_rt.n_p_dofs > 0) {
+                if (!runtime_spmv_B(active_rt, true, active_rt.d_p, active_rt.d_tmp1, stream, error)) {
+                    destroy_gpu_mechanics_runtime(ctx);
+                    return false;
+                }
+                launch_axpy_combine3_kernel(
+                    active_rt.n_vdofs, 1.0, active_rt.d_rhs, -1.0, active_rt.d_tmp1, 0.0, nullptr,
+                    active_rt.d_rhs, stream);
+            }
+            if (active_rt.piezo.active) {
+                const size_t phibytes = static_cast<size_t>(active_rt.piezo.n_phi_cond) * sizeof(double);
+                if (!runtime_solve_piezo_gauss_gpu(
+                        ctx, active_rt, active_rt.d_u, ctx.state.current_time,
+                        active_rt.piezo.d_phi, stream, error) ||
+                    !check_cuda(cudaMemcpyAsync(active_rt.piezo.d_phi_prev, active_rt.piezo.d_phi,
+                                                phibytes, cudaMemcpyDeviceToDevice, stream),
+                                "copy piezo phi0->prev", error) ||
+                    !runtime_spmv_Kpu(active_rt, true, active_rt.piezo.d_phi, active_rt.d_tmp1, stream, error)) {
+                    destroy_gpu_mechanics_runtime(ctx);
+                    return false;
+                }
+                launch_axpy_combine3_kernel(
+                    active_rt.n_vdofs, 1.0, active_rt.d_rhs, -1.0, active_rt.d_tmp1, 0.0, nullptr,
+                    active_rt.d_rhs, stream);
+            }
             if (active_rt.time_scheme == kFemMechTimeSchemeCentralDifference) {
                 launch_lumped_mass_accel_kernel(
                     active_rt.n_vdofs, active_rt.d_dirichlet_lab_mask, active_rt.d_lumped_mass,
@@ -2642,7 +5020,7 @@ bool configure_gpu_mechanics_from_abi(
                 }
             } else {
                 if (!solve_initial_mass_system_gpu(
-                        active_rt, full_csr, active_rt.d_rhs, active_rt.d_a, stream, error)) {
+                        active_rt, disp_rot_full_csr, active_rt.d_rhs, active_rt.d_a, stream, error)) {
                     destroy_gpu_mechanics_runtime(ctx);
                     return false;
                 }
@@ -2659,7 +5037,7 @@ bool configure_gpu_mechanics_from_abi(
     }
     return true;
 #else
-    (void)ctx; (void)desc; (void)ext;
+    (void)ctx; (void)desc; (void)ext; (void)v21; (void)v22; (void)piezo;
     error = "FEM GPU mechanics requires MFEM + CUDA build";
     return false;
 #endif
@@ -2683,6 +5061,67 @@ double gpu_mechanics_stiffness_filter(double dt_s, double dt_cfl_s) noexcept
     }
     const double z = 2.0 * r - 1.0;
     return 1.0 - 3.0 * z * z + 2.0 * z * z * z;
+}
+
+bool evaluate_gpu_mechanics_barnett_direct_torque(
+    Context &ctx,
+    const FemGpuComponentField &m_field,
+    FemGpuComponentField &rhs_io,
+    double evaluation_time_s,
+    cudaStream_t stream,
+    std::string &error)
+{
+#if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME
+    if (!gpu_mechanics_has_barnett_direct_torque(ctx)) return true;
+    auto &rt = *ctx.gpu_mechanics;
+    if (rt.d_parent_omega_lat == nullptr || rt.d_parent_omega_weight == nullptr ||
+        rt.d_v_stage_override == nullptr) {
+        error = "evaluate_gpu_mechanics_barnett_direct_torque missing pre-allocated Barnett buffers";
+        return false;
+    }
+
+    const double *v_eval = rt.d_v;
+    if (rt.use_hermite_stage_override && rt.step_t1_s > rt.step_t0_s) {
+        const double dt_int = rt.step_t1_s - rt.step_t0_s;
+        const double s = std::clamp((evaluation_time_s - rt.step_t0_s) / dt_int, 0.0, 1.0);
+        launch_hermite_interpolate_v_kernel(
+            rt.n_vdofs, s, dt_int, rt.d_snap_u, rt.d_snap_v, rt.d_u_pred, rt.d_v_pred,
+            rt.d_v_stage_override, stream);
+        v_eval = rt.d_v_stage_override;
+    } else {
+        const double tau = evaluation_time_s - rt.current_mech_time_s;
+        if (tau > 0.0) {
+            const double dt_step = (ctx.adaptive_dt.current_dt > 0.0)
+                                       ? ctx.adaptive_dt.current_dt
+                                       : ((ctx.base_plan.dt_seconds > 0.0) ? ctx.base_plan.dt_seconds : tau);
+            const double phi = gpu_mechanics_stiffness_filter(dt_step, rt.cfl_max_dt_s);
+            launch_axpy_combine3_kernel(
+                rt.n_vdofs, 1.0, rt.d_v, phi * tau, rt.d_a, 0.0, nullptr,
+                rt.d_v_stage_override, stream);
+            v_eval = rt.d_v_stage_override;
+        }
+    }
+
+    launch_eval_barnett_omega_lat_kernel(
+        rt.csr_triple, v_eval, rt.d_parent_omega_lat, rt.d_parent_omega_weight, stream);
+
+    const auto &gpu = ctx.gpu_state.device;
+    const double *d_alpha = !ctx.material_fields.alpha_field.empty() ? gpu.materials.alpha : nullptr;
+    launch_add_barnett_direct_torque_kernel(
+        rt.n_parent_nodes,
+        m_field.x, m_field.y, m_field.z,
+        rt.d_parent_omega_lat,
+        d_alpha,
+        ctx.material_fields.material.damping,
+        gpu.mesh_regions.magnetic_node_mask,
+        gpu.mesh_regions.frozen_mask,
+        rhs_io.x, rhs_io.y, rhs_io.z,
+        stream);
+    return check_cuda(cudaPeekAtLastError(), "evaluate_gpu_mechanics_barnett_direct_torque", error);
+#else
+    (void)ctx; (void)m_field; (void)rhs_io; (void)evaluation_time_s; (void)stream; (void)error;
+    return true;
+#endif
 }
 
 bool evaluate_gpu_mechanics_h_mel(
@@ -2724,8 +5163,11 @@ bool evaluate_gpu_mechanics_h_mel(
         bool used_fpcg = false;
         double rel_r = 0.0;
         cusparseSpMatDescr_t krot_spmv = trial_mode ? rt.spmv_Krot_trial : rt.spmv_Krot;
+        double *p_buf = rt.use_taylor_hood ? (trial_mode ? rt.d_pd_p_trial : rt.d_p) : nullptr;
+        double *phi_buf = rt.piezo.active ? (trial_mode ? rt.piezo.d_pd_phi_trial : rt.piezo.d_phi) : nullptr;
         const bool solve_ok = runtime_quasistatic_solve_with_dirichlet(
-            ctx, rt, rt.d_tmp3, u_buf, krot_spmv, stream, used_fpcg, rel_r, error);
+            ctx, rt, rt.d_tmp3, u_buf, krot_spmv, stream, used_fpcg, rel_r, error,
+            p_buf, evaluation_time_s, phi_buf);
         if (trial_mode && rt.krot_table.enabled && rt.pd_ref_valid) {
             std::string restore_err;
             restore_gpu_solver_krot_from_ref(rt, stream, restore_err);
@@ -2772,7 +5214,10 @@ bool advance_gpu_mechanics_elastodynamics(
     double t_n_s,
     double dt_s,
     bool &out_used_frozen_pcg,
-    std::string &error)
+    std::string &error,
+    const FemGpuComponentField *dm_dt_next_opt,
+    const FemGpuComponentField *m_prev_opt,
+    const FemGpuComponentField *dm_dt_prev_opt)
 {
     out_used_frozen_pcg = false;
 #if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME
@@ -2794,10 +5239,162 @@ bool advance_gpu_mechanics_elastodynamics(
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
     const size_t vec_bytes = static_cast<size_t>(rt.n_vdofs) * sizeof(double);
 
-    // Save (u_n, v_n) into (u_prev, v_prev) for Hermite interpolation & PML memory update
+    // Step-0 Barnett initialization: incorporate f_EdH(t_0) into d_f_prev and M^{-1} f_EdH(t_0) into d_a
+    // so Generalized-alpha has exact initial acceleration & load at t = 0 (Gate G9b conservation < 1e-4!).
+    // 100% device-resident, zero allocations, zero host sync!
+    if (rt.has_barnett && !rt.barnett_t0_initialized) {
+        if (m_prev_opt != nullptr && dm_dt_prev_opt != nullptr &&
+            m_prev_opt->x != nullptr && dm_dt_prev_opt->x != nullptr) {
+            const int n = rt.n_vdofs;
+            if (!check_cuda(cudaMemsetAsync(rt.d_u_pred, 0, vec_bytes, stream), "zero f_edh_0", error)) {
+                return false;
+            }
+            launch_accumulate_barnett_edh_rhs_kernel(
+                rt.csr_triple, m_prev_opt->x, m_prev_opt->y, m_prev_opt->z,
+                dm_dt_prev_opt->x, dm_dt_prev_opt->y, dm_dt_prev_opt->z,
+                rt.d_v, true, rt.d_u_pred, stream);
+            launch_axpy_combine3_kernel(n, 1.0, rt.d_f_prev, 1.0, rt.d_u_pred, 0.0, nullptr, rt.d_f_prev, stream);
+
+            if (rt.time_scheme == kFemMechTimeSchemeCentralDifference) {
+                launch_lumped_mass_accel_kernel(
+                    n, rt.d_dirichlet_lab_mask, rt.d_lumped_mass, rt.d_u_pred, rt.d_v_pred, stream);
+                if (rt.has_oblique_roller) {
+                    launch_project_oblique_roller_vector_kernel(
+                        rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, rt.d_v_pred, stream);
+                }
+                launch_axpy_combine3_kernel(n, 1.0, rt.d_a, 1.0, rt.d_v_pred, 0.0, nullptr, rt.d_a, stream);
+            } else {
+                // Zero-alloc sync-free Jacobi-PCG on consistent mass M: M * da_0 = f_EdH_0
+                double *d_b = rt.d_u_pred;
+                double *d_x = rt.d_du;
+                double *d_r = rt.d_rhs;
+                double *d_z = rt.d_v_pred;
+                double *d_p = rt.d_a_pred;
+                double *d_q = rt.d_tmp1;
+                double *d_bnorm2 = rt.d_scalar_tmp + 0;
+                double *d_tol2 = rt.d_scalar_tmp + 1;
+                double *d_rz = rt.d_scalar_tmp + 2;
+                double *d_rz_new = rt.d_scalar_tmp + 3;
+                double *d_pAp = rt.d_scalar_tmp + 4;
+                double *d_rnorm2 = rt.d_scalar_tmp + 5;
+                double *d_final_rnorm2 = rt.d_scalar_tmp + 6;
+                int *d_status = rt.d_barnett_pcg_status;
+
+                launch_mask_pinned_rhs_kernel(n, rt.d_dirichlet_lab_mask, d_b, d_b, stream);
+                if (rt.has_oblique_roller) {
+                    launch_project_oblique_roller_vector_kernel(
+                        rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, d_b, stream);
+                }
+                if (!check_cuda(cudaMemsetAsync(d_x, 0, vec_bytes, stream), "zero da0", error) ||
+                    !check_cuda(cudaMemcpyAsync(d_r, d_b, vec_bytes, cudaMemcpyDeviceToDevice, stream), "r0=b0", error) ||
+                    !check_cublas(cublasSetStream(rt.cublas_handle, stream), "barnett0 cublas", error) ||
+                    !check_cublas(cublasDdot(rt.cublas_handle, n, d_b, 1, d_b, 1, d_bnorm2), "barnett0 bnorm2", error)) {
+                    return false;
+                }
+                launch_pcg_init_check_kernel(
+                    d_bnorm2, d_bnorm2, 1.0e-13, 1.0e-30, d_tol2, d_final_rnorm2, d_status, nullptr, stream);
+                launch_lumped_mass_accel_kernel(n, rt.d_dirichlet_lab_mask, rt.d_lumped_mass, d_r, d_z, stream);
+                if (rt.has_oblique_roller) {
+                    launch_project_oblique_roller_vector_kernel(
+                        rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, d_z, stream);
+                }
+                if (!check_cuda(cudaMemcpyAsync(d_p, d_z, vec_bytes, cudaMemcpyDeviceToDevice, stream), "p0=z0", error) ||
+                    !check_cublas(cublasDdot(rt.cublas_handle, n, d_r, 1, d_z, 1, d_rz), "barnett0 rz0", error)) {
+                    return false;
+                }
+                constexpr int kBarnettMassPcgIters = 64;
+                for (int iter = 1; iter <= kBarnettMassPcgIters; ++iter) {
+                    if (!runtime_spmv(rt, rt.spmv_M, d_p, d_q, stream, error)) return false;
+                    launch_mask_pinned_rhs_kernel(n, rt.d_dirichlet_lab_mask, d_q, d_q, stream);
+                    if (rt.has_oblique_roller) {
+                        launch_project_oblique_roller_vector_kernel(
+                            rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, d_q, stream);
+                    }
+                    if (!check_cublas(cublasDdot(rt.cublas_handle, n, d_p, 1, d_q, 1, d_pAp), "barnett0 pAp", error)) {
+                        return false;
+                    }
+                    launch_pcg_alpha_update_kernel(n, d_status, d_rz, d_pAp, d_p, d_q, d_x, d_r, stream);
+                    if (!check_cublas(cublasDdot(rt.cublas_handle, n, d_r, 1, d_r, 1, d_rnorm2), "barnett0 rn2", error)) {
+                        return false;
+                    }
+                    launch_pcg_check_convergence_kernel(
+                        iter, 0, d_rnorm2, d_bnorm2, d_tol2, d_final_rnorm2, d_status, nullptr, stream);
+                    if (iter < kBarnettMassPcgIters) {
+                        launch_lumped_mass_accel_kernel(n, rt.d_dirichlet_lab_mask, rt.d_lumped_mass, d_r, d_z, stream);
+                        if (rt.has_oblique_roller) {
+                            launch_project_oblique_roller_vector_kernel(
+                                rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, d_z, stream);
+                        }
+                        if (!check_cublas(cublasDdot(rt.cublas_handle, n, d_r, 1, d_z, 1, d_rz_new), "barnett0 rz_new", error)) {
+                            return false;
+                        }
+                        launch_pcg_beta_update_kernel(n, d_status, d_rz_new, d_rz, d_z, d_p, stream);
+                    }
+                }
+                launch_axpy_combine3_kernel(n, 1.0, rt.d_a, 1.0, d_x, 0.0, nullptr, rt.d_a, stream);
+                launch_mask_pinned_rhs_kernel(n, rt.d_dirichlet_lab_mask, rt.d_a, rt.d_a, stream);
+                if (rt.has_oblique_roller) {
+                    launch_project_oblique_roller_vector_kernel(
+                        rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, rt.d_a, stream);
+                }
+            }
+            rt.barnett_t0_initialized = true;
+        }
+    }
+
+    // Prepare endpoint dm/dt on parent nodes when Barnett EdH is active (for RHS & sigma_edh export)
+    const double *dm_x = nullptr;
+    const double *dm_y = nullptr;
+    const double *dm_z = nullptr;
+    if (rt.has_barnett && rt.d_dm_dt_parent != nullptr) {
+        const int np = rt.n_parent_nodes;
+        const size_t pbytes = static_cast<size_t>(np) * sizeof(double);
+        double *dst_x = rt.d_dm_dt_parent;
+        double *dst_y = rt.d_dm_dt_parent + np;
+        double *dst_z = rt.d_dm_dt_parent + 2 * np;
+        if (dm_dt_next_opt != nullptr && dm_dt_next_opt->x != nullptr &&
+            dm_dt_next_opt->y != nullptr && dm_dt_next_opt->z != nullptr) {
+            if (dm_dt_next_opt->x != dst_x) {
+                if (!check_cuda(cudaMemcpyAsync(dst_x, dm_dt_next_opt->x, pbytes, cudaMemcpyDeviceToDevice, stream), "copy dmdt x", error) ||
+                    !check_cuda(cudaMemcpyAsync(dst_y, dm_dt_next_opt->y, pbytes, cudaMemcpyDeviceToDevice, stream), "copy dmdt y", error) ||
+                    !check_cuda(cudaMemcpyAsync(dst_z, dm_dt_next_opt->z, pbytes, cudaMemcpyDeviceToDevice, stream), "copy dmdt z", error)) {
+                    return false;
+                }
+            }
+        } else if (m_prev_opt != nullptr && m_prev_opt->x != nullptr &&
+                   m_prev_opt->y != nullptr && m_prev_opt->z != nullptr) {
+            launch_compute_dm_dt_fd_perp_kernel(
+                np, 1.0 / dt_s,
+                m_prev_opt->x, m_prev_opt->y, m_prev_opt->z,
+                m_next.x, m_next.y, m_next.z,
+                rt.d_dm_dt_parent, stream);
+        } else {
+            if (!check_cuda(cudaMemsetAsync(rt.d_dm_dt_parent, 0, 3u * pbytes, stream), "zero dmdt", error)) {
+                return false;
+            }
+        }
+        dm_x = dst_x;
+        dm_y = dst_y;
+        dm_z = dst_z;
+    }
+
+    // Save (u_n, v_n[, p_n]) into (u_prev, v_prev[, p_prev]) for Hermite interpolation & PML memory update
     if (!check_cuda(cudaMemcpyAsync(rt.d_u_prev, rt.d_u, vec_bytes, cudaMemcpyDeviceToDevice, stream), "save u_prev", error) ||
         !check_cuda(cudaMemcpyAsync(rt.d_v_prev, rt.d_v, vec_bytes, cudaMemcpyDeviceToDevice, stream), "save v_prev", error)) {
         return false;
+    }
+    if (rt.use_taylor_hood && rt.n_p_dofs > 0) {
+        if (!check_cuda(cudaMemcpyAsync(rt.d_p_prev, rt.d_p, static_cast<size_t>(rt.n_p_dofs) * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, stream), "save p_prev", error)) {
+            return false;
+        }
+    }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi_prev, rt.piezo.d_phi,
+                                        static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, stream), "save phi_prev", error)) {
+            return false;
+        }
     }
 
     // Reassemble K_rot(m_next) into lab base_csr AND active solver CSR BEFORE advancing!
@@ -2832,15 +5429,42 @@ bool advance_gpu_mechanics_elastodynamics(
             launch_project_oblique_roller_vector_kernel(
                 rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, rt.d_u, stream);
         }
-        if (!runtime_spmv(rt, rt.spmv_K, rt.d_u, rt.d_tmp1, stream, error)) return false;
+        if (rt.green_lagrange_active) {
+            double e_cd = 0.0, mj_cd = 1.0, me_cd = 0.0;
+            if (!eval_gpu_green_lagrange_residual_and_tangent(
+                    ctx, rt, rt.d_u, rt.d_tmp1, false, e_cd, mj_cd, me_cd, stream, error)) {
+                return false;
+            }
+            rt.last_e_el_j = e_cd;
+            rt.min_deformation_jacobian = std::min(rt.min_deformation_jacobian, mj_cd);
+            rt.max_green_lagrange_strain = std::max(rt.max_green_lagrange_strain, me_cd);
+        } else {
+            if (!runtime_spmv(rt, rt.spmv_K, rt.d_u, rt.d_tmp1, stream, error)) return false;
+        }
         if (rt.krot_table.enabled && rt.spmv_Krot != nullptr) {
             if (!runtime_spmv(rt, rt.spmv_Krot, rt.d_u, rt.d_tmp2, stream, error)) return false;
             launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, rt.d_tmp1, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_tmp1, stream);
+        }
+        if (rt.piezo.active) {
+            // Solve pre-factored SPD K_phi_phi phi^{n+1} = K_phi_u u^{n+1} + q_gauss (with V(t^{n+1}) lift)
+            // and add piezoelectric internal force +K_u_phi phi^{n+1} into Ku_next (d_tmp1)!
+            if (!runtime_solve_piezo_gauss_gpu(
+                    ctx, rt, rt.d_u, t_n_s + dt_s, rt.piezo.d_phi, stream, error) ||
+                !runtime_spmv_Kpu(rt, true, rt.piezo.d_phi, rt.d_tmp2, stream, error)) {
+                return false;
+            }
+            launch_axpy_combine3_kernel(
+                rt.n_vdofs, 1.0, rt.d_tmp1, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_tmp1, stream);
         }
         if (rt.pml.enabled) {
             // Advance PML memory synchronously to t^{n+1} BEFORE RHS correction (zero 1-step splitting lag!)
             launch_pml_advance_memory_kernel(rt.pml, rt.d_u_prev, rt.d_u, rt.d_v_half, rt.d_v_half, dt_s, stream);
             launch_pml_rhs_correction_kernel(rt.pml, rt.d_u, rt.d_tmp3, stream);
+        }
+        if (rt.has_barnett) {
+            launch_accumulate_barnett_edh_rhs_kernel(
+                rt.csr_triple, m_next.x, m_next.y, m_next.z, dm_x, dm_y, dm_z,
+                rt.d_v_half, true, rt.d_tmp3, stream);
         }
         double *const provisional = rt.cd_has_damping_remainder ? rt.d_a_pred : rt.d_a;
         if (rt.cd_has_damping_remainder && !runtime_spmv(rt, rt.spmv_D, rt.d_v_half, rt.d_tmp2, stream, error)) return false;
@@ -2899,6 +5523,237 @@ bool advance_gpu_mechanics_elastodynamics(
                 rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, rt.d_v_pred, stream);
         }
 
+        if (rt.green_lagrange_active) {
+            // Total-Lagrangian Green-Lagrange Generalized-alpha Newton-Raphson corrector on GPU!
+            const int nv = rt.n_vdofs;
+            const uint32_t max_iters = std::max(1u, rt.nl_max_iterations);
+            const double rtol = (rt.nl_rtol > 0.0 && std::isfinite(rt.nl_rtol)) ? rt.nl_rtol : 1.0e-10;
+            const double atol = (rt.nl_atol > 0.0 && std::isfinite(rt.nl_atol)) ? rt.nl_atol : 1.0e-12;
+            const double inv_beta_dt2 = 1.0 / (beta * dt_s * dt_s);
+            const size_t psi_bytes = rt.pml.enabled
+                                         ? (static_cast<size_t>(rt.pml.n_total_qpts) * 9u * sizeof(double))
+                                         : 0u;
+            if (rt.pml.enabled) {
+                if (!check_cuda(cudaMemcpyAsync(rt.pml.d_ga_psi_save, rt.pml.d_psi_q, psi_bytes,
+                                                cudaMemcpyDeviceToDevice, stream), "save ga nl pml psi", error) ||
+                    !check_cuda(cudaMemcpyAsync(rt.pml.d_ga_pv_save, rt.pml.d_p_v, rt.pml.inertia_bytes(),
+                                                cudaMemcpyDeviceToDevice, stream), "save ga nl pml pv", error)) {
+                    return false;
+                }
+            }
+
+            auto update_kinematics_gpu = [&](const double *d_a_cand) {
+                launch_axpy_combine3_kernel(nv, 1.0, rt.d_u_pred, beta * dt_s * dt_s, d_a_cand, 0.0, nullptr, rt.d_ga_u_trial, stream);
+                launch_axpy_combine3_kernel(nv, 1.0, rt.d_v_pred, gamma * dt_s, d_a_cand, 0.0, nullptr, rt.d_ga_v_trial, stream);
+                if (rt.has_nonzero_dirichlet) {
+                    launch_apply_dirichlet_values_kernel(nv, rt.d_dirichlet_lab_mask, rt.d_u_dirichlet, rt.d_ga_u_trial, stream);
+                } else {
+                    launch_mask_pinned_rhs_kernel(nv, rt.d_dirichlet_lab_mask, rt.d_ga_u_trial, rt.d_ga_u_trial, stream);
+                }
+                launch_mask_pinned_rhs_kernel(nv, rt.d_dirichlet_lab_mask, rt.d_ga_v_trial, rt.d_ga_v_trial, stream);
+                if (rt.has_oblique_roller) {
+                    launch_project_oblique_roller_vector_kernel(rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, rt.d_ga_u_trial, stream);
+                    launch_project_oblique_roller_vector_kernel(rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, rt.d_ga_v_trial, stream);
+                }
+                launch_axpy_combine3_kernel(nv, one_m_af, rt.d_ga_u_trial, af, rt.d_u_prev, 0.0, nullptr, rt.nl_table.d_u_alpha, stream);
+                launch_axpy_combine3_kernel(nv, one_m_af, rt.d_ga_v_trial, af, rt.d_v_prev, 0.0, nullptr, rt.nl_table.d_v_alpha, stream);
+                launch_axpy_combine3_kernel(nv, one_m_am, d_a_cand, am, rt.d_a, 0.0, nullptr, rt.nl_table.d_a_alpha, stream);
+            };
+
+            // Seed a_next = a_prev (fallback to 0 if u_alpha inverts)
+            if (!check_cuda(cudaMemcpyAsync(rt.nl_table.d_a_next, rt.d_a, vec_bytes,
+                                            cudaMemcpyDeviceToDevice, stream), "init nl a_next", error)) {
+                return false;
+            }
+            update_kinematics_gpu(rt.nl_table.d_a_next);
+            {
+                double e_p = 0.0, mj_p = 1.0, me_p = 0.0;
+                std::string probe_err;
+                if (!eval_gpu_green_lagrange_residual_and_tangent(
+                        ctx, rt, rt.nl_table.d_u_alpha, rt.nl_table.d_r_int, false,
+                        e_p, mj_p, me_p, stream, probe_err)) {
+                    if (!check_cuda(cudaMemsetAsync(rt.nl_table.d_a_next, 0, vec_bytes, stream), "zero nl a_next", error)) {
+                        return false;
+                    }
+                    update_kinematics_gpu(rt.nl_table.d_a_next);
+                }
+            }
+
+            auto eval_dyn_res_gpu = [&](
+                    const double *d_a_cand,
+                    bool assemble_tan,
+                    double &out_free_norm,
+                    double &out_rel_res,
+                    std::string &eval_err) -> bool {
+                update_kinematics_gpu(d_a_cand);
+                double e_t = 0.0, mj_t = 1.0, me_t = 0.0;
+                if (!eval_gpu_green_lagrange_residual_and_tangent(
+                        ctx, rt, rt.nl_table.d_u_alpha, rt.nl_table.d_r_int, assemble_tan,
+                        e_t, mj_t, me_t, stream, eval_err)) {
+                    return false;
+                }
+                if (rt.krot_table.enabled && rt.spmv_Krot != nullptr) {
+                    if (!runtime_spmv(rt, rt.spmv_Krot, rt.nl_table.d_u_alpha, rt.d_tmp1, stream, eval_err)) return false;
+                    launch_axpy_combine3_kernel(nv, 1.0, rt.nl_table.d_r_int, 1.0, rt.d_tmp1, 0.0, nullptr, rt.nl_table.d_r_int, stream);
+                }
+                if (!check_cuda(cudaMemcpyAsync(rt.d_ga_f_tot, rt.d_tmp3, vec_bytes,
+                                                cudaMemcpyDeviceToDevice, stream), "copy nl f_base", eval_err)) {
+                    return false;
+                }
+                if (rt.pml.enabled) {
+                    if (!check_cuda(cudaMemcpyAsync(rt.pml.d_psi_q, rt.pml.d_ga_psi_save, psi_bytes,
+                                                    cudaMemcpyDeviceToDevice, stream), "restore nl pml psi", eval_err) ||
+                        !check_cuda(cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_ga_pv_save, rt.pml.inertia_bytes(),
+                                                    cudaMemcpyDeviceToDevice, stream), "restore nl pml pv", eval_err)) {
+                        return false;
+                    }
+                    launch_pml_advance_memory_kernel(rt.pml, rt.d_u_prev, rt.d_ga_u_trial, rt.d_v_prev, rt.d_ga_v_trial, dt_s, stream);
+                    launch_pml_rhs_correction_kernel(rt.pml, rt.d_ga_u_trial, rt.d_ga_f_tot, stream);
+                }
+                if (rt.has_barnett) {
+                    launch_accumulate_barnett_edh_rhs_kernel(
+                        rt.csr_triple, m_next.x, m_next.y, m_next.z, dm_x, dm_y, dm_z,
+                        rt.d_ga_v_trial, true, rt.d_ga_f_tot, stream);
+                }
+                launch_axpy_combine3_kernel(nv, one_m_af, rt.d_ga_f_tot, af, rt.d_f_prev, 0.0, nullptr, rt.nl_table.d_f_step, stream);
+                if (!runtime_spmv(rt, rt.spmv_M, rt.nl_table.d_a_alpha, rt.d_tmp1, stream, eval_err) ||
+                    !runtime_spmv(rt, rt.spmv_D, rt.nl_table.d_v_alpha, rt.d_tmp2, stream, eval_err)) {
+                    return false;
+                }
+                launch_axpy_combine3_kernel(nv, 1.0, rt.nl_table.d_f_step, -1.0, rt.d_tmp1, -1.0, rt.d_tmp2, rt.d_rhs, stream);
+                launch_axpy_combine3_kernel(nv, 1.0, rt.d_rhs, -1.0, rt.nl_table.d_r_int, 0.0, nullptr, rt.d_rhs, stream);
+
+                // Compute ||M*a_alpha||_2 before overwriting d_tmp1/d_tmp2 for roller masking
+                if (!check_cublas(cublasSetStream(rt.cublas_handle, stream), "nl dyn norm stream", eval_err) ||
+                    !check_cublas(cublasDnrm2(rt.cublas_handle, nv, rt.d_tmp1, 1, rt.d_scalar_tmp + 1), "nl dyn Ma norm", eval_err) ||
+                    !check_cublas(cublasDnrm2(rt.cublas_handle, nv, rt.nl_table.d_f_step, 1, rt.d_scalar_tmp + 2), "nl dyn f norm", eval_err) ||
+                    !check_cublas(cublasDnrm2(rt.cublas_handle, nv, rt.nl_table.d_r_int, 1, rt.d_scalar_tmp + 3), "nl dyn rint norm", eval_err)) {
+                    return false;
+                }
+                const double *d_res_rot = rt.d_rhs;
+                if (rt.has_oblique_roller) {
+                    launch_apply_roller_transform_kernel(
+                        rt.n_mech_scalar_dofs, rt.d_roller_Q9, false, rt.d_rhs, rt.d_tmp1, stream);
+                    d_res_rot = rt.d_tmp1;
+                }
+                launch_mask_pinned_rhs_kernel(nv, rt.d_ess_mask, d_res_rot, rt.d_tmp2, stream);
+                if (!check_cublas(cublasDnrm2(rt.cublas_handle, nv, rt.d_tmp2, 1, rt.d_scalar_tmp + 0), "nl dyn free norm", eval_err) ||
+                    !check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 4u * sizeof(double),
+                                                cudaMemcpyDeviceToHost, stream), "read nl dyn norms", eval_err) ||
+                    !check_cuda(cudaStreamSynchronize(stream), "sync nl dyn norms", eval_err)) {
+                    return false;
+                }
+                record_device_control_scalar_to_host(ctx.transfer_audit.audit, 4u * sizeof(double));
+                out_free_norm = rt.h_scalar_pinned[0];
+                const double scale = std::max({rt.h_scalar_pinned[1], rt.h_scalar_pinned[2], rt.h_scalar_pinned[3], 1.0e-30});
+                out_rel_res = (scale > 1.0e-30) ? (out_free_norm / scale) : out_free_norm;
+                return true;
+            };
+
+            bool converged = false;
+            uint32_t newton_iters = 0u;
+            double last_rel = 0.0;
+            for (uint32_t iter = 0u; iter < max_iters; ++iter) {
+                double free_norm = 0.0, rel_res = 0.0;
+                if (!eval_dyn_res_gpu(rt.nl_table.d_a_next, true, free_norm, rel_res, error)) {
+                    return false;
+                }
+                last_rel = rel_res;
+                if (rel_res <= rtol || free_norm <= atol) {
+                    converged = true;
+                    break;
+                }
+                bool pass_fpcg = false;
+                double lin_rel = 0.0;
+                if (!runtime_linear_solve(
+                        ctx, rt, rt.d_rhs, rt.nl_table.d_du_lab, false, dt_s, cM, cD, cK,
+                        rt.krot_table.enabled, stream, pass_fpcg, lin_rel, error)) {
+                    return false;
+                }
+                out_used_frozen_pcg = out_used_frozen_pcg || pass_fpcg;
+                launch_mask_pinned_rhs_kernel(nv, rt.d_dirichlet_lab_mask, rt.nl_table.d_du_lab, rt.nl_table.d_du_lab, stream);
+                if (rt.has_oblique_roller) {
+                    launch_project_oblique_roller_vector_kernel(
+                        rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, rt.nl_table.d_du_lab, stream);
+                }
+
+                bool accepted = false;
+                double step_len = 1.0;
+                std::string last_inv_err;
+                for (int ls = 0; ls < 10; ++ls) {
+                    launch_axpy_combine3_kernel(
+                        nv, 1.0, rt.nl_table.d_a_next, step_len * inv_beta_dt2, rt.nl_table.d_du_lab,
+                        0.0, nullptr, rt.nl_table.d_u_trial, stream);
+                    double t_free = 0.0, t_rel = 0.0;
+                    std::string t_err;
+                    if (!eval_dyn_res_gpu(rt.nl_table.d_u_trial, false, t_free, t_rel, t_err)) {
+                        last_inv_err = t_err;
+                        step_len *= 0.5;
+                        continue;
+                    }
+                    if (t_free <= 1.05 * free_norm || t_rel <= rtol || t_free <= atol || ls == 9) {
+                        if (!check_cuda(cudaMemcpyAsync(rt.nl_table.d_a_next, rt.nl_table.d_u_trial, vec_bytes,
+                                                        cudaMemcpyDeviceToDevice, stream), "accept nl dyn a", error)) {
+                            return false;
+                        }
+                        last_rel = t_rel;
+                        ++newton_iters;
+                        accepted = true;
+                        if (t_rel <= rtol || t_free <= atol) converged = true;
+                        break;
+                    }
+                    step_len *= 0.5;
+                }
+                if (!accepted) {
+                    error = !last_inv_err.empty()
+                        ? last_inv_err
+                        : "element_inversion_negative_jacobian: GPU dynamic Newton could not maintain det(F) > 0";
+                    return false;
+                }
+                if (converged) break;
+            }
+            if (!converged) {
+                error = "green_lagrange_dynamic_newton_did_not_converge: GPU reached max_iterations=" +
+                        std::to_string(max_iters) + " with rel_residual=" + std::to_string(last_rel);
+                return false;
+            }
+
+            update_kinematics_gpu(rt.nl_table.d_a_next);
+            double e_el_end = 0.0, mj_end = 1.0, me_end = 0.0;
+            if (!eval_gpu_green_lagrange_residual_and_tangent(
+                    ctx, rt, rt.d_ga_u_trial, rt.nl_table.d_r_int, false,
+                    e_el_end, mj_end, me_end, stream, error)) {
+                return false;
+            }
+            if (!check_cuda(cudaMemcpyAsync(rt.d_u, rt.d_ga_u_trial, vec_bytes, cudaMemcpyDeviceToDevice, stream), "commit nl ga u", error) ||
+                !check_cuda(cudaMemcpyAsync(rt.d_v, rt.d_ga_v_trial, vec_bytes, cudaMemcpyDeviceToDevice, stream), "commit nl ga v", error) ||
+                !check_cuda(cudaMemcpyAsync(rt.d_a, rt.nl_table.d_a_next, vec_bytes, cudaMemcpyDeviceToDevice, stream), "commit nl ga a", error) ||
+                !check_cuda(cudaMemcpyAsync(rt.d_f_prev, rt.d_ga_f_tot, vec_bytes, cudaMemcpyDeviceToDevice, stream), "commit nl ga f_prev", error)) {
+                return false;
+            }
+            if (rt.pml.enabled) {
+                if (!check_cuda(cudaMemcpyAsync(rt.pml.d_psi_q, rt.pml.d_ga_psi_save, psi_bytes,
+                                                cudaMemcpyDeviceToDevice, stream), "final restore nl pml psi", error) ||
+                    !check_cuda(cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_ga_pv_save, rt.pml.inertia_bytes(),
+                                                cudaMemcpyDeviceToDevice, stream), "final restore nl pml pv", error)) {
+                    return false;
+                }
+                launch_pml_advance_memory_kernel(rt.pml, rt.d_u_prev, rt.d_u, rt.d_v_prev, rt.d_v, dt_s, stream);
+            }
+            rt.last_newton_iterations = newton_iters;
+            rt.total_newton_iterations += newton_iters;
+            rt.last_newton_rel_residual = last_rel;
+            rt.last_elastic_residual_norm = last_rel;
+            rt.last_e_el_j = e_el_end;
+            rt.min_deformation_jacobian = std::min(rt.min_deformation_jacobian, mj_end);
+            rt.max_green_lagrange_strain = std::max(rt.max_green_lagrange_strain, me_end);
+            rt.step_t0_s = t_n_s;
+            rt.step_t1_s = t_n_s + dt_s;
+            rt.current_mech_time_s = t_n_s + dt_s;
+            rt.has_hermite_interval = true;
+            return check_cuda(cudaPeekAtLastError(), "advance_gpu_mechanics_elastodynamics (GL)", error);
+        }
+
         // 2. Precompute PML-independent static portion of Generalized-alpha RHS ONCE:
         //      u_alpha = (1-af)*u_pred + af*u_prev,  v_alpha = (1-af)*v_pred + af*v_prev
         //      r_static = af*f_prev - am*M*a_n - D*v_alpha - (K + K_rot)*u_alpha
@@ -2915,8 +5770,43 @@ bool advance_gpu_mechanics_elastodynamics(
         }
         launch_axpy_combine3_kernel(rt.n_vdofs, af, rt.d_f_prev, -am, rt.d_du, -1.0, rt.d_u_interp, rt.d_ga_r_static, stream);
         launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, rt.d_ga_r_static, -1.0, rt.d_v_half, 0.0, nullptr, rt.d_ga_r_static, stream);
+        if (rt.use_taylor_hood && rt.n_p_dofs > 0) {
+            // Subtract alpha_f * B^T P^n from momentum static RHS, and build constant pressure RHS
+            // r_p = -cK * alpha_p * B * u_pred so B U^{n+1} - C_pp P^{n+1} = 0 at every step!
+            if (!runtime_spmv_B(rt, true, rt.d_p_prev, rt.d_u_interp, stream, error) ||
+                !runtime_spmv_B(rt, false, rt.d_u_pred, rt.d_p_tmp1, stream, error)) {
+                return false;
+            }
+            launch_axpy_combine3_kernel(
+                rt.n_vdofs, 1.0, rt.d_ga_r_static, -af, rt.d_u_interp, 0.0, nullptr, rt.d_ga_r_static, stream);
+            launch_axpy_combine3_kernel(
+                rt.n_p_dofs, -cK * rt.alpha_p_scale, rt.d_p_tmp1, 0.0, nullptr, 0.0, nullptr, rt.d_p_tmp1, stream);
+        }
+        if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+            // Evaluate V_D(t^{n+1}), lift -af*K_u_phi*Phi^n - one_m_af*K_u_phi*Phi_D^{n+1} into r_static,
+            // and form Gauss RHS r_phi = cK * s_phi * (q_phi_static - K_phi_u * u_pred + K_phi_phi * phi_dir)!
+            const int nphi = rt.piezo.n_phi_cond;
+            if (!runtime_evaluate_piezo_dirichlet_gpu(rt, t_n_s + dt_s, stream, error) ||
+                !runtime_spmv_Kpu(rt, true, rt.piezo.d_phi_prev, rt.d_u_interp, stream, error) ||
+                !runtime_spmv_Kpu(rt, true, rt.piezo.d_phi_dir, rt.d_du, stream, error) ||
+                !runtime_spmv_Kpu(rt, false, rt.d_u_pred, rt.piezo.d_phi_tmp2, stream, error) ||
+                !runtime_spmv_Kpp(rt, rt.piezo.d_phi_dir, rt.piezo.d_phi_tmp3, stream, error)) {
+                return false;
+            }
+            launch_axpy_combine3_kernel(
+                rt.n_vdofs, 1.0, rt.d_ga_r_static, -af, rt.d_u_interp, -one_m_af, rt.d_du,
+                rt.d_ga_r_static, stream);
+            launch_axpy_combine3_kernel(
+                nphi, 1.0, rt.piezo.d_q_phi_static, -1.0, rt.piezo.d_phi_tmp2, 1.0, rt.piezo.d_phi_tmp3,
+                rt.piezo.d_phi_tmp1, stream);
+            launch_axpy_combine3_kernel(
+                nphi, cK * rt.piezo.s_phi_scale, rt.piezo.d_phi_tmp1, 0.0, nullptr, 0.0, nullptr,
+                rt.piezo.d_phi_tmp1, stream);
+            launch_mask_pinned_rhs_kernel(
+                nphi, rt.piezo.d_phi_ess_mask, rt.piezo.d_phi_tmp1, rt.piezo.d_phi_tmp1, stream);
+        }
 
-        // 3. Synchronized 3-pass predictor-corrector when ADE-CFS-PML is active (matching CPU verbatim!)
+        // 3. Synchronized predictor-corrector passes: 3 for PML, 2 for Barnett EdH (reusing factorized solver!), 1 otherwise
         const size_t psi_bytes = rt.pml.enabled
                                      ? (static_cast<size_t>(rt.pml.n_total_qpts) * 9u * sizeof(double))
                                      : 0u;
@@ -2935,7 +5825,7 @@ bool advance_gpu_mechanics_elastodynamics(
             return false;
         }
 
-        const int n_passes = rt.pml.enabled ? 3 : 1;
+        const int n_passes = rt.pml.enabled ? 3 : (rt.has_barnett ? 2 : 1);
         for (int pass = 0; pass < n_passes; ++pass) {
             if (!check_cuda(cudaMemcpyAsync(rt.d_ga_f_tot, rt.d_tmp3, vec_bytes,
                                             cudaMemcpyDeviceToDevice, stream), "copy f_base_next", error)) {
@@ -2952,13 +5842,40 @@ bool advance_gpu_mechanics_elastodynamics(
                     rt.pml, rt.d_u_prev, rt.d_ga_u_trial, rt.d_v_prev, rt.d_ga_v_trial, dt_s, stream);
                 launch_pml_rhs_correction_kernel(rt.pml, rt.d_ga_u_trial, rt.d_ga_f_tot, stream);
             }
+            if (rt.has_barnett) {
+                launch_accumulate_barnett_edh_rhs_kernel(
+                    rt.csr_triple, m_next.x, m_next.y, m_next.z, dm_x, dm_y, dm_z,
+                    rt.d_ga_v_trial, true, rt.d_ga_f_tot, stream);
+            }
             launch_axpy_combine3_kernel(
                 rt.n_vdofs, 1.0, rt.d_ga_r_static, one_m_af, rt.d_ga_f_tot, 0.0, nullptr, rt.d_rhs, stream);
 
             double rel_r = 0.0;
             bool pass_fpcg = false;
-            if (!runtime_linear_solve(ctx, rt, rt.d_rhs, rt.d_du, false, dt_s, cM, cD, cK,
-                                      rt.krot_table.enabled, stream, pass_fpcg, rel_r, error)) {
+            bool solve_ok = false;
+            if (rt.use_taylor_hood) {
+                solve_ok = runtime_linear_solve_mixed(
+                    ctx, rt, rt.d_rhs, rt.d_p_tmp1, rt.d_du, rt.d_p_tmp2,
+                    dt_s, cM, cD, cK, rt.krot_table.enabled, stream, rel_r, error);
+                if (solve_ok) {
+                    launch_axpy_combine3_kernel(
+                        rt.n_p_dofs, rt.alpha_p_scale, rt.d_p_tmp2, 0.0, nullptr, 0.0, nullptr, rt.d_p_trial, stream);
+                }
+            } else if (rt.piezo.active) {
+                solve_ok = runtime_linear_solve_piezo(
+                    ctx, rt, rt.d_rhs, rt.piezo.d_phi_tmp1, rt.d_du, rt.piezo.d_phi_tmp2,
+                    dt_s, cM, cD, cK, rt.krot_table.enabled, stream, rel_r, error);
+                if (solve_ok) {
+                    launch_combine_piezo_potential_kernel(
+                        rt.piezo.n_phi_cond, rt.piezo.d_phi_ess_mask, rt.piezo.s_phi_scale,
+                        rt.piezo.d_phi_tmp2, rt.piezo.d_phi_dir, rt.piezo.d_phi_trial, stream);
+                }
+            } else {
+                solve_ok = runtime_linear_solve(
+                    ctx, rt, rt.d_rhs, rt.d_du, false, dt_s, cM, cD, cK,
+                    rt.krot_table.enabled, stream, pass_fpcg, rel_r, error);
+            }
+            if (!solve_ok) {
                 if (rt.pml.enabled) {
                     cudaMemcpyAsync(rt.pml.d_psi_q, rt.pml.d_ga_psi_save, psi_bytes, cudaMemcpyDeviceToDevice, stream);
                     cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_ga_pv_save, rt.pml.inertia_bytes(), cudaMemcpyDeviceToDevice, stream);
@@ -2981,7 +5898,7 @@ bool advance_gpu_mechanics_elastodynamics(
             }
         }
 
-        // Commit converged (u^{n+1}, v^{n+1}, f_prev) & final synchronized PML memory advance!
+        // Commit converged (u^{n+1}, v^{n+1}, [p^{n+1},] f_prev) & final synchronized PML memory advance!
         if (!check_cuda(cudaMemcpyAsync(rt.d_u, rt.d_ga_u_trial, vec_bytes, cudaMemcpyDeviceToDevice, stream),
                         "commit ga u", error) ||
             !check_cuda(cudaMemcpyAsync(rt.d_v, rt.d_ga_v_trial, vec_bytes, cudaMemcpyDeviceToDevice, stream),
@@ -2989,6 +5906,21 @@ bool advance_gpu_mechanics_elastodynamics(
             !check_cuda(cudaMemcpyAsync(rt.d_f_prev, rt.d_ga_f_tot, vec_bytes, cudaMemcpyDeviceToDevice, stream),
                         "commit ga f_prev", error)) {
             return false;
+        }
+        if (rt.use_taylor_hood && rt.n_p_dofs > 0) {
+            if (!check_cuda(cudaMemcpyAsync(rt.d_p, rt.d_p_trial,
+                                            static_cast<size_t>(rt.n_p_dofs) * sizeof(double),
+                                            cudaMemcpyDeviceToDevice, stream), "commit ga p", error) ||
+                !runtime_record_pressure_residual_gpu(rt, rt.d_u, rt.d_p, stream, error)) {
+                return false;
+            }
+        }
+        if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+            if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi, rt.piezo.d_phi_trial,
+                                            static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double),
+                                            cudaMemcpyDeviceToDevice, stream), "commit ga phi", error)) {
+                return false;
+            }
         }
         if (rt.pml.enabled) {
             if (!check_cuda(cudaMemcpyAsync(rt.pml.d_psi_q, rt.pml.d_ga_psi_save, psi_bytes,
@@ -3008,6 +5940,7 @@ bool advance_gpu_mechanics_elastodynamics(
     return check_cuda(cudaPeekAtLastError(), "advance_gpu_mechanics_elastodynamics", error);
 #else
     (void)ctx; (void)m_next; (void)t_n_s; (void)dt_s; (void)error;
+    (void)dm_dt_next_opt; (void)m_prev_opt; (void)dm_dt_prev_opt;
     return true;
 #endif
 }
@@ -3037,6 +5970,21 @@ bool capture_gpu_mechanics_snapshot(Context &ctx, std::string &error)
             return false;
         }
     }
+    if (rt.use_taylor_hood && rt.n_p_dofs > 0) {
+        const size_t pbytes = static_cast<size_t>(rt.n_p_dofs) * sizeof(double);
+        if (!check_cuda(cudaMemcpyAsync(rt.d_p_snap, rt.d_p, pbytes, cudaMemcpyDeviceToDevice, stream), "snap p", error) ||
+            !check_cuda(cudaMemcpyAsync(rt.d_p_prev_snap, rt.d_p_prev, pbytes, cudaMemcpyDeviceToDevice, stream), "snap p_prev", error)) {
+            return false;
+        }
+    }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        const size_t phibytes = static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double);
+        if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi_snap, rt.piezo.d_phi, phibytes, cudaMemcpyDeviceToDevice, stream), "snap phi", error) ||
+            !check_cuda(cudaMemcpyAsync(rt.piezo.d_phi_prev_snap, rt.piezo.d_phi_prev, phibytes, cudaMemcpyDeviceToDevice, stream), "snap phi_prev", error)) {
+            return false;
+        }
+    }
+    rt.snap_barnett_t0_initialized = rt.barnett_t0_initialized;
     rt.fdt.snap_step_counter = rt.fdt.step_counter;
     rt.snap_current_mech_time_s = rt.current_mech_time_s;
     rt.snap_step_t0_s = rt.step_t0_s;
@@ -3075,6 +6023,21 @@ bool restore_gpu_mechanics_snapshot(Context &ctx, std::string &error)
             return false;
         }
     }
+    if (rt.use_taylor_hood && rt.n_p_dofs > 0) {
+        const size_t pbytes = static_cast<size_t>(rt.n_p_dofs) * sizeof(double);
+        if (!check_cuda(cudaMemcpyAsync(rt.d_p, rt.d_p_snap, pbytes, cudaMemcpyDeviceToDevice, stream), "restore p", error) ||
+            !check_cuda(cudaMemcpyAsync(rt.d_p_prev, rt.d_p_prev_snap, pbytes, cudaMemcpyDeviceToDevice, stream), "restore p_prev", error)) {
+            return false;
+        }
+    }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        const size_t phibytes = static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double);
+        if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi, rt.piezo.d_phi_snap, phibytes, cudaMemcpyDeviceToDevice, stream), "restore phi", error) ||
+            !check_cuda(cudaMemcpyAsync(rt.piezo.d_phi_prev, rt.piezo.d_phi_prev_snap, phibytes, cudaMemcpyDeviceToDevice, stream), "restore phi_prev", error)) {
+            return false;
+        }
+    }
+    rt.barnett_t0_initialized = rt.snap_barnett_t0_initialized;
     rt.fdt.step_counter = rt.fdt.snap_step_counter;
     rt.current_mech_time_s = rt.snap_current_mech_time_s;
     rt.step_t0_s = rt.snap_step_t0_s;
@@ -3140,6 +6103,20 @@ bool restore_gpu_mechanics_primal_dual_reference(
                     "restore PD u0->d_u", error)) {
         return false;
     }
+    if (rt.use_taylor_hood && rt.n_p_dofs > 0 && rt.d_p != nullptr && rt.d_pd_p0 != nullptr) {
+        if (!check_cuda(cudaMemcpyAsync(rt.d_p, rt.d_pd_p0,
+                                        static_cast<size_t>(rt.n_p_dofs) * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, stream), "restore PD p0->d_p", error)) {
+            return false;
+        }
+    }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0 && rt.piezo.d_phi != nullptr && rt.piezo.d_pd_phi0 != nullptr) {
+        if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi, rt.piezo.d_pd_phi0,
+                                        static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, stream), "restore PD phi0->d_phi", error)) {
+            return false;
+        }
+    }
     return restore_gpu_solver_krot_from_ref(rt, stream, error);
 #else
     (void)ctx; (void)error;
@@ -3177,17 +6154,34 @@ bool capture_gpu_mechanics_primal_dual_reference(
     if (!runtime_evaluate_acoustic_drives(rt, ctx.state.current_time, stream, error)) return false;
     launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, rt.d_f_mel, 1.0, rt.d_f_ext, 0.0, nullptr, rt.d_pd_f0, stream);
 
-    // Solve u0 for m0 (fresh equilibrium with exact non-zero Dirichlet lift & K_rot(m0)!)
+    // Solve u0 (and p0 if Taylor-Hood, or phi0 if Piezo) for m0 (fresh equilibrium with exact non-zero Dirichlet lift & K_rot(m0)!)
     bool used_fpcg = false;
     double rel_r = 0.0;
     if (!runtime_quasistatic_solve_with_dirichlet(
-            ctx, rt, rt.d_pd_f0, rt.d_pd_u0, rt.spmv_Krot, stream, used_fpcg, rel_r, error)) {
+            ctx, rt, rt.d_pd_f0, rt.d_pd_u0, rt.spmv_Krot, stream, used_fpcg, rel_r, error,
+            rt.use_taylor_hood ? rt.d_pd_p0 : nullptr,
+            ctx.state.current_time,
+            rt.piezo.active ? rt.piezo.d_pd_phi0 : nullptr)) {
         return false;
     }
     if (!check_cuda(cudaMemcpyAsync(rt.d_u, rt.d_pd_u0, bytes, cudaMemcpyDeviceToDevice, stream), "copy u0->d_u", error)) {
         return false;
     }
-    // Compute residual r0 = (K + K_rot(m0)) * u0 - f0 (preserves exact non-zero Dirichlet reaction!)
+    if (rt.use_taylor_hood && rt.n_p_dofs > 0) {
+        if (!check_cuda(cudaMemcpyAsync(rt.d_p, rt.d_pd_p0,
+                                        static_cast<size_t>(rt.n_p_dofs) * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, stream), "copy p0->d_p", error)) {
+            return false;
+        }
+    }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi, rt.piezo.d_pd_phi0,
+                                        static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, stream), "copy phi0->d_phi", error)) {
+            return false;
+        }
+    }
+    // Compute residual r0 = (K + K_rot(m0)) * u0 [+ B^T * p0 | + K_u_phi * phi0] - f0 (preserves exact non-zero Dirichlet reaction!)
     if (!runtime_spmv(rt, rt.spmv_K, rt.d_pd_u0, rt.d_tmp1, stream, error)) return false;
     if (rt.krot_table.enabled && rt.spmv_Krot != nullptr) {
         if (!runtime_spmv(rt, rt.spmv_Krot, rt.d_pd_u0, rt.d_pd_Krot0_u0, stream, error)) return false;
@@ -3195,6 +6189,29 @@ bool capture_gpu_mechanics_primal_dual_reference(
     } else {
         if (!check_cuda(cudaMemsetAsync(rt.d_pd_Krot0_u0, 0, bytes, stream), "zero Krot0_u0", error)) return false;
         launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, rt.d_tmp1, -1.0, rt.d_pd_f0, 0.0, nullptr, rt.d_pd_r0, stream);
+    }
+    if (rt.use_taylor_hood && rt.n_p_dofs > 0) {
+        if (!runtime_spmv_B(rt, true, rt.d_pd_p0, rt.d_tmp2, stream, error)) return false;
+        launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, rt.d_pd_r0, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_pd_r0, stream);
+        // Compute reference pressure residual r_p0 = B * u0 - C_pp * p0 for exact mixed primal-dual Delta E_mech*!
+        if (!runtime_spmv_B(rt, false, rt.d_pd_u0, rt.d_p_tmp1, stream, error) ||
+            !runtime_spmv_Cpp(rt, rt.d_pd_p0, rt.d_p_tmp2, stream, error)) {
+            return false;
+        }
+        launch_axpy_combine3_kernel(
+            rt.n_p_dofs, 1.0, rt.d_p_tmp1, -1.0, rt.d_p_tmp2, 0.0, nullptr, rt.d_pd_rp0, stream);
+    }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        if (!runtime_spmv_Kpu(rt, true, rt.piezo.d_pd_phi0, rt.d_tmp2, stream, error)) return false;
+        launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, rt.d_pd_r0, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_pd_r0, stream);
+        // Reference Gauss residual r_phi0 = K_phi_u * u0 - K_phi_phi * phi0 + q_gauss_rhs
+        if (!runtime_spmv_Kpu(rt, false, rt.d_pd_u0, rt.piezo.d_phi_tmp1, stream, error) ||
+            !runtime_spmv_Kpp(rt, rt.piezo.d_pd_phi0, rt.piezo.d_phi_tmp2, stream, error)) {
+            return false;
+        }
+        launch_axpy_combine3_kernel(
+            rt.piezo.n_phi_cond, 1.0, rt.piezo.d_phi_tmp1, -1.0, rt.piezo.d_phi_tmp2, 1.0, rt.piezo.d_q_gauss_rhs,
+            rt.piezo.d_pd_rphi0, stream);
     }
     rt.pd_ref_valid = true;
     return true;
@@ -3238,11 +6255,14 @@ bool evaluate_gpu_mechanics_primal_dual_increment(
     if (!runtime_evaluate_acoustic_drives(rt, ctx.state.current_time, stream, error)) return false;
     launch_axpy_combine3_kernel(n, 1.0, rt.d_tmp3, 1.0, rt.d_f_ext, 0.0, nullptr, rt.d_pd_f_trial, stream);
 
-    // 3. Solve (K + K_rot(m_trial)) * u1 = f1 into d_pd_u_trial with exact non-zero Dirichlet lift!
+    // 3. Solve (K + K_rot(m_trial)) * u1 [+ B^T p1] = f1 into d_pd_u_trial with exact non-zero Dirichlet lift!
     bool used_fpcg = false;
     double rel_r = 0.0;
     const bool solve_ok = runtime_quasistatic_solve_with_dirichlet(
-        ctx, rt, rt.d_pd_f_trial, rt.d_pd_u_trial, rt.spmv_Krot_trial, stream, used_fpcg, rel_r, error);
+        ctx, rt, rt.d_pd_f_trial, rt.d_pd_u_trial, rt.spmv_Krot_trial, stream, used_fpcg, rel_r, error,
+        rt.use_taylor_hood ? rt.d_pd_p_trial : nullptr,
+        ctx.state.current_time,
+        rt.piezo.active ? rt.piezo.d_pd_phi_trial : nullptr);
     // Restore active solver K_rot(m0) immediately so even rejected trials leave ZERO side effects!
     if (rt.krot_table.enabled) {
         std::string restore_err;
@@ -3255,7 +6275,34 @@ bool evaluate_gpu_mechanics_primal_dual_increment(
         return false;
     }
 
-    // 4. Residual r1 = (K + K_rot(m1)) * u1 - f1 (using isolated spmv_Krot_trial!)
+    if (rt.green_lagrange_active) {
+        double e_el0 = 0.0, mj0 = 1.0, me0 = 0.0;
+        double e_el1 = 0.0, mj1 = 1.0, me1 = 0.0;
+        if (!eval_gpu_green_lagrange_residual_and_tangent(
+                ctx, rt, rt.d_pd_u0, rt.d_tmp1, false, e_el0, mj0, me0, stream, error) ||
+            !eval_gpu_green_lagrange_residual_and_tangent(
+                ctx, rt, rt.d_pd_u_trial, rt.d_tmp1, false, e_el1, mj1, me1, stream, error)) {
+            return false;
+        }
+        auto &h_mel = ctx.gpu_state.device.fields.h_mel;
+        runtime_project_h_mel(
+            rt, m_trial.x, m_trial.y, m_trial.z, rt.d_pd_u_trial,
+            h_mel.x, h_mel.y, h_mel.z, rt.d_scalar_tmp + 2, stream);
+        if (!check_cublas(cublasSetStream(rt.cublas_handle, stream), "GL PD stream", error) ||
+            !check_cublas(cublasDdot(rt.cublas_handle, n, rt.d_pd_f0, 1, rt.d_pd_u0, 1, rt.d_scalar_tmp + 0), "GL f0u0", error) ||
+            !check_cublas(cublasDdot(rt.cublas_handle, n, rt.d_pd_f_trial, 1, rt.d_pd_u_trial, 1, rt.d_scalar_tmp + 1), "GL f1u1", error) ||
+            !check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 3u * sizeof(double),
+                                        cudaMemcpyDeviceToHost, stream), "read GL PD", error) ||
+            !check_cuda(cudaStreamSynchronize(stream), "sync GL PD", error)) {
+            return false;
+        }
+        record_device_control_scalar_to_host(ctx.transfer_audit.audit, 3u * sizeof(double));
+        out_delta_e_mech_star_j = (e_el1 - rt.h_scalar_pinned[1]) - (e_el0 - rt.h_scalar_pinned[0]);
+        out_e_mel_trial_j = rt.h_scalar_pinned[2];
+        return true;
+    }
+
+    // 4. Residual r1 = (K + K_rot(m1)) * u1 [+ B^T * p1] - f1 (using isolated spmv_Krot_trial!)
     if (!runtime_spmv(rt, rt.spmv_K, rt.d_pd_u_trial, rt.d_tmp1, stream, error)) return false;
     const bool has_krot_diff = (rt.krot_table.enabled && rt.spmv_Krot_trial != nullptr);
     if (has_krot_diff) {
@@ -3264,10 +6311,19 @@ bool evaluate_gpu_mechanics_primal_dual_increment(
     } else {
         launch_axpy_combine3_kernel(n, 1.0, rt.d_tmp1, -1.0, rt.d_pd_f_trial, 0.0, nullptr, rt.d_pd_r_trial, stream);
     }
+    if (rt.use_taylor_hood && rt.n_p_dofs > 0) {
+        if (!runtime_spmv_B(rt, true, rt.d_pd_p_trial, rt.d_tmp2, stream, error)) return false;
+        launch_axpy_combine3_kernel(n, 1.0, rt.d_pd_r_trial, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_pd_r_trial, stream);
+    }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        if (!runtime_spmv_Kpu(rt, true, rt.piezo.d_pd_phi_trial, rt.d_tmp2, stream, error)) return false;
+        launch_axpy_combine3_kernel(n, 1.0, rt.d_pd_r_trial, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_pd_r_trial, stream);
+    }
 
-    // 5. Exact primal-dual identity on GPU (04 §2.3 & Task 10 Fix Round 1):
+    // 5. Exact primal-dual identity on GPU (04 §2.3 & v2.1 mixed Taylor-Hood):
     //      Delta E_mech* = -0.5 * (f1 - f0)^T (u1 + u0) + 0.5 * (r1 + r0)^T (u1 - u0)
     //                      + 0.5 * u1^T (K_rot(m1) - K_rot(m0)) u0
+    //                      - 0.5 * (p1 + p0)^T (r_p1 - r_p0)
     launch_axpy_combine3_kernel(n, 1.0, rt.d_pd_f_trial, -1.0, rt.d_pd_f0, 0.0, nullptr, rt.d_tmp1, stream); // f1 - f0
     launch_axpy_combine3_kernel(n, 1.0, rt.d_pd_u_trial,  1.0, rt.d_pd_u0, 0.0, nullptr, rt.d_tmp2, stream); // u1 + u0
     launch_axpy_combine3_kernel(n, 1.0, rt.d_pd_r_trial,  1.0, rt.d_pd_r0, 0.0, nullptr, rt.d_rhs, stream);  // r1 + r0
@@ -3288,6 +6344,47 @@ bool evaluate_gpu_mechanics_primal_dual_increment(
     } else {
         cudaMemsetAsync(rt.d_scalar_tmp + 3, 0, sizeof(double), stream);
     }
+    if (rt.use_taylor_hood && rt.n_p_dofs > 0) {
+        const int np = rt.n_p_dofs;
+        if (!runtime_spmv_B(rt, false, rt.d_pd_u_trial, rt.d_p_tmp1, stream, error) ||
+            !runtime_spmv_Cpp(rt, rt.d_pd_p_trial, rt.d_p_tmp2, stream, error)) {
+            return false;
+        }
+        // d_p_tmp1 = r_p1 - r_p0 = (B*u1 - C_pp*p1) - r_p0; d_p_tmp2 = p1 + p0
+        launch_axpy_combine3_kernel(np, 1.0, rt.d_p_tmp1, -1.0, rt.d_p_tmp2, -1.0, rt.d_pd_rp0, rt.d_p_tmp1, stream);
+        launch_axpy_combine3_kernel(np, 1.0, rt.d_pd_p_trial, 1.0, rt.d_pd_p0, 0.0, nullptr, rt.d_p_tmp2, stream);
+        if (!check_cublas(cublasDdot(rt.cublas_handle, np, rt.d_p_tmp2, 1, rt.d_p_tmp1, 1, rt.d_scalar_tmp + 4),
+                          "PD pressure residual term", error)) {
+            return false;
+        }
+    } else {
+        cudaMemsetAsync(rt.d_scalar_tmp + 4, 0, sizeof(double), stream);
+    }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        const int nphi = rt.piezo.n_phi_cond;
+        if (!runtime_spmv_Kpu(rt, false, rt.d_pd_u_trial, rt.piezo.d_phi_tmp1, stream, error) ||
+            !runtime_spmv_Kpp(rt, rt.piezo.d_pd_phi_trial, rt.piezo.d_phi_tmp2, stream, error)) {
+            return false;
+        }
+        // r_phi1 = K_phi_u * u1 - K_phi_phi * phi1 + q_gauss_rhs
+        launch_axpy_combine3_kernel(
+            nphi, 1.0, rt.piezo.d_phi_tmp1, -1.0, rt.piezo.d_phi_tmp2, 1.0, rt.piezo.d_q_gauss_rhs,
+            rt.piezo.d_phi_tmp1, stream);
+        // d_phi_tmp1 = r_phi1 + r_phi0; d_phi_tmp2 = phi1 - phi0
+        launch_axpy_combine3_kernel(
+            nphi, 1.0, rt.piezo.d_phi_tmp1, 1.0, rt.piezo.d_pd_rphi0, 0.0, nullptr,
+            rt.piezo.d_phi_tmp1, stream);
+        launch_axpy_combine3_kernel(
+            nphi, 1.0, rt.piezo.d_pd_phi_trial, -1.0, rt.piezo.d_pd_phi0, 0.0, nullptr,
+            rt.piezo.d_phi_tmp2, stream);
+        if (!check_cublas(cublasDdot(rt.cublas_handle, nphi, rt.piezo.d_phi_tmp1, 1,
+                                     rt.piezo.d_phi_tmp2, 1, rt.d_scalar_tmp + 5),
+                          "PD piezo residual term", error)) {
+            return false;
+        }
+    } else {
+        cudaMemsetAsync(rt.d_scalar_tmp + 5, 0, sizeof(double), stream);
+    }
 
     // Also compute E_mel(m_trial, u_trial) into d_scalar_tmp[2] (exact quadrature for rotational part!)
     auto &h_mel = ctx.gpu_state.device.fields.h_mel;
@@ -3295,15 +6392,17 @@ bool evaluate_gpu_mechanics_primal_dual_increment(
         rt, m_trial.x, m_trial.y, m_trial.z, rt.d_pd_u_trial,
         h_mel.x, h_mel.y, h_mel.z, rt.d_scalar_tmp + 2, stream);
 
-    if (!check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 4u * sizeof(double),
+    if (!check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 6u * sizeof(double),
                                     cudaMemcpyDeviceToHost, stream), "read PD scalars", error) ||
         !check_cuda(cudaStreamSynchronize(stream), "sync PD scalars", error)) {
         return false;
     }
-    record_device_control_scalar_to_host(ctx.transfer_audit.audit, 4u * sizeof(double));
+    record_device_control_scalar_to_host(ctx.transfer_audit.audit, 6u * sizeof(double));
 
     out_delta_e_mech_star_j =
-        -0.5 * rt.h_scalar_pinned[0] + 0.5 * rt.h_scalar_pinned[1] + 0.5 * rt.h_scalar_pinned[3];
+        -0.5 * rt.h_scalar_pinned[0] + 0.5 * rt.h_scalar_pinned[1] +
+        0.5 * rt.h_scalar_pinned[3] - 0.5 * rt.h_scalar_pinned[4] +
+        0.5 * rt.h_scalar_pinned[5];
     out_e_mel_trial_j = rt.h_scalar_pinned[2];
     return true;
 #else
@@ -3340,11 +6439,27 @@ bool refresh_gpu_mechanics_energies(Context &ctx, std::string &error)
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
     const int n = rt.n_vdofs;
 
-    // E_el = 0.5 * u^T K u (matches CPU compute_elastic_energy; 0.5*theta^T K_rot theta is in E_mel!),
+    // E_el = 0.5 * u^T K u (or exact Total-Lagrangian int Psi(E) dV0 + E_if when Green-Lagrange is active),
     // E_kin = 0.5 * v^T M_L v (Central Difference) or 0.5 * v^T M v (Generalized-alpha),
     // E_mel via DeviceCsrTriple + exact quadrature rotational coupling!
-    if (!runtime_spmv(rt, rt.spmv_K, rt.d_u, rt.d_tmp1, stream, error)) {
-        return false;
+    double gl_e_el = 0.0;
+    if (rt.green_lagrange_active) {
+        double mj = 1.0, me = 0.0;
+        if (!eval_gpu_green_lagrange_residual_and_tangent(
+                ctx, rt, rt.d_u, rt.d_tmp1, false, gl_e_el, mj, me, stream, error)) {
+            return false;
+        }
+        rt.min_deformation_jacobian = std::min(rt.min_deformation_jacobian, mj);
+        rt.max_green_lagrange_strain = std::max(rt.max_green_lagrange_strain, me);
+        cudaMemsetAsync(rt.d_scalar_tmp + 0, 0, sizeof(double), stream);
+    } else {
+        if (!runtime_spmv(rt, rt.spmv_K, rt.d_u, rt.d_tmp1, stream, error)) {
+            return false;
+        }
+        if (!check_cublas(cublasSetStream(rt.cublas_handle, stream), "energy stream", error) ||
+            !check_cublas(cublasDdot(rt.cublas_handle, n, rt.d_u, 1, rt.d_tmp1, 1, rt.d_scalar_tmp + 0), "uKu", error)) {
+            return false;
+        }
     }
     if (rt.mode == kFemMechModeElastodynamics && rt.time_scheme == kFemMechTimeSchemeCentralDifference) {
         launch_elementwise_mul_kernel(n, rt.d_lumped_mass, rt.d_v, rt.d_tmp2, stream);
@@ -3353,8 +6468,7 @@ bool refresh_gpu_mechanics_energies(Context &ctx, std::string &error)
             return false;
         }
     }
-    if (!check_cublas(cublasSetStream(rt.cublas_handle, stream), "energy stream", error) ||
-        !check_cublas(cublasDdot(rt.cublas_handle, n, rt.d_u, 1, rt.d_tmp1, 1, rt.d_scalar_tmp + 0), "uKu", error) ||
+    if (!check_cublas(cublasSetStream(rt.cublas_handle, stream), "energy stream 2", error) ||
         !check_cublas(cublasDdot(rt.cublas_handle, n, rt.d_v, 1, rt.d_tmp2, 1, rt.d_scalar_tmp + 1), "vMv", error)) {
         return false;
     }
@@ -3369,20 +6483,192 @@ bool refresh_gpu_mechanics_energies(Context &ctx, std::string &error)
         cudaMemsetAsync(rt.d_scalar_tmp + 2, 0, sizeof(double), stream);
     }
 
-    if (!check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 3u * sizeof(double),
+    if (rt.use_taylor_hood && rt.n_p_dofs > 0 && rt.spmv_Cpp != nullptr) {
+        if (!runtime_spmv_Cpp(rt, rt.d_p, rt.d_p_tmp1, stream, error) ||
+            !check_cublas(cublasDdot(rt.cublas_handle, rt.n_p_dofs, rt.d_p, 1, rt.d_p_tmp1, 1, rt.d_scalar_tmp + 3),
+                          "pCppp", error)) {
+            return false;
+        }
+    } else {
+        cudaMemsetAsync(rt.d_scalar_tmp + 3, 0, sizeof(double), stream);
+    }
+
+    int max_phi_idx_1based = 0;
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        const int nphi = rt.piezo.n_phi_cond;
+        if (!runtime_spmv_Kpp(rt, rt.piezo.d_phi, rt.piezo.d_phi_tmp1, stream, error) ||
+            !runtime_spmv_Kpu(rt, false, rt.d_u, rt.piezo.d_phi_tmp2, stream, error)) {
+            return false;
+        }
+        // d_scalar_tmp[4] = phi^T K_phi_phi phi  (E_elec = 0.5 * this)
+        // d_scalar_tmp[5] = phi^T K_phi_u u      (u^T K_u_phi phi)
+        if (!check_cublas(cublasDdot(rt.cublas_handle, nphi, rt.piezo.d_phi, 1,
+                                     rt.piezo.d_phi_tmp1, 1, rt.d_scalar_tmp + 4), "phiKppPhi", error) ||
+            !check_cublas(cublasDdot(rt.cublas_handle, nphi, rt.piezo.d_phi, 1,
+                                     rt.piezo.d_phi_tmp2, 1, rt.d_scalar_tmp + 5), "phiKpuU", error)) {
+            return false;
+        }
+        // Free+floating Gauss residual r_g = K_phi_u u - K_phi_phi phi + q_gauss_rhs
+        launch_axpy_combine3_kernel(
+            nphi, 1.0, rt.piezo.d_phi_tmp2, -1.0, rt.piezo.d_phi_tmp1, 1.0, rt.piezo.d_q_gauss_rhs,
+            rt.piezo.d_phi_tmp3, stream);
+        launch_mask_pinned_rhs_kernel(
+            nphi, rt.piezo.d_phi_ess_mask, rt.piezo.d_phi_tmp3, rt.piezo.d_phi_tmp3, stream);
+        if (!check_cublas(cublasDnrm2(rt.cublas_handle, nphi, rt.piezo.d_phi_tmp3, 1, rt.d_scalar_tmp + 6),
+                          "gauss_res_norm", error)) {
+            return false;
+        }
+        // Read max |phi| index via cuBLAS host-mode (outside hot loop), always restoring device pointer mode
+        const cublasStatus_t st_host = cublasSetPointerMode(rt.cublas_handle, CUBLAS_POINTER_MODE_HOST);
+        const cublasStatus_t st_amax = (st_host == CUBLAS_STATUS_SUCCESS)
+            ? cublasIdamax(rt.cublas_handle, nphi, rt.piezo.d_phi, 1, &max_phi_idx_1based)
+            : st_host;
+        const cublasStatus_t st_dev = cublasSetPointerMode(rt.cublas_handle, CUBLAS_POINTER_MODE_DEVICE);
+        if (!check_cublas(st_host, "idamax host mode", error) ||
+            !check_cublas(st_amax, "idamax phi", error) ||
+            !check_cublas(st_dev, "restore dev mode", error)) {
+            return false;
+        }
+        if (max_phi_idx_1based >= 1 && max_phi_idx_1based <= nphi) {
+            if (!check_cuda(cudaMemcpyAsync(rt.d_scalar_tmp + 7,
+                                            rt.piezo.d_phi + (max_phi_idx_1based - 1),
+                                            sizeof(double), cudaMemcpyDeviceToDevice, stream),
+                            "copy max_phi_val", error)) {
+                return false;
+            }
+        } else {
+            cudaMemsetAsync(rt.d_scalar_tmp + 7, 0, sizeof(double), stream);
+        }
+    } else {
+        cudaMemsetAsync(rt.d_scalar_tmp + 4, 0, 4u * sizeof(double), stream);
+    }
+
+    if (rt.spmv_Kif != nullptr) {
+        if (!runtime_spmv(rt, rt.spmv_Kif, rt.d_u, rt.d_tmp1, stream, error) ||
+            !check_cublas(cublasDdot(rt.cublas_handle, n, rt.d_u, 1, rt.d_tmp1, 1, rt.d_scalar_tmp + 8),
+                          "uKifu energy", error)) {
+            return false;
+        }
+    } else {
+        cudaMemsetAsync(rt.d_scalar_tmp + 8, 0, sizeof(double), stream);
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 9u * sizeof(double),
                                     cudaMemcpyDeviceToHost, stream), "read energies", error) ||
         !check_cuda(cudaStreamSynchronize(stream), "sync energies", error)) {
         return false;
     }
-    record_device_control_scalar_to_host(ctx.transfer_audit.audit, 3u * sizeof(double));
-    rt.last_e_el_j = 0.5 * rt.h_scalar_pinned[0];
+    record_device_control_scalar_to_host(ctx.transfer_audit.audit, 9u * sizeof(double));
+    rt.last_e_el_j = rt.green_lagrange_active ? gl_e_el : (0.5 * (rt.h_scalar_pinned[0] + rt.h_scalar_pinned[3]));
     rt.last_e_kin_el_j = (rt.mode == kFemMechModeQuasistatic) ? 0.0 : (0.5 * rt.h_scalar_pinned[1]);
     rt.last_e_mel_j = rt.h_scalar_pinned[2];
+    rt.last_interface_energy_j = 0.5 * rt.h_scalar_pinned[8];
+    if (rt.piezo.active) {
+        rt.last_e_elec_j = 0.5 * rt.h_scalar_pinned[4];
+        rt.last_h_piezo_j = rt.last_e_el_j + rt.h_scalar_pinned[5] - rt.last_e_elec_j;
+        rt.last_gauss_residual_norm = rt.h_scalar_pinned[6];
+        rt.last_max_abs_phi_e_v = std::abs(rt.h_scalar_pinned[7]);
+    } else {
+        rt.last_e_elec_j = 0.0;
+        rt.last_h_piezo_j = 0.0;
+        rt.last_gauss_residual_norm = 0.0;
+        rt.last_max_abs_phi_e_v = 0.0;
+    }
     return true;
 #else
     (void)ctx; (void)error;
     return true;
 #endif
+}
+
+bool query_gpu_mechanics_v21_telemetry(
+    const Context &ctx,
+    fullmag_fem_mechanics_v21_telemetry_v1 &out,
+    std::string &error)
+{
+    error.clear();
+    out = {};
+    out.abi_version = FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION;
+    out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_v21_telemetry_v1));
+    if (!gpu_mechanics_is_active(ctx)) {
+        return true;
+    }
+    const auto &rt = *ctx.gpu_mechanics;
+    out.taylor_hood_active = rt.use_taylor_hood ? 1u : 0u;
+    out.barnett_active = rt.has_barnett ? 1u : 0u;
+    out.shape_rotation_active = rt.has_shape_rotation ? 1u : 0u;
+    out.displacement_dofs = static_cast<uint64_t>(rt.n_vdofs);
+    out.pressure_dofs = rt.use_taylor_hood ? static_cast<uint64_t>(rt.n_p_dofs) : 0ull;
+    double max_p_res = rt.max_pressure_residual_rel;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (rt.use_taylor_hood && rt.d_max_pressure_res_rel != nullptr) {
+        cudaStream_t stream = reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
+        double dev_val = 0.0;
+        if (!check_cuda(cudaMemcpyAsync(&dev_val, rt.d_max_pressure_res_rel, sizeof(double),
+                                        cudaMemcpyDeviceToHost, stream), "read max_p_res", error) ||
+            !check_cuda(cudaStreamSynchronize(stream), "sync max_p_res", error)) {
+            return false;
+        }
+        if (std::isfinite(dev_val) && dev_val > max_p_res) {
+            max_p_res = dev_val;
+        }
+    }
+#endif
+    out.max_pressure_residual_rel = max_p_res;
+    return true;
+}
+
+bool query_gpu_mechanics_v22_telemetry(
+    const Context &ctx,
+    fullmag_fem_mechanics_v22_telemetry_v1 &out,
+    std::string &error)
+{
+    error.clear();
+    out = {};
+    out.abi_version = FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION;
+    out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_v22_telemetry_v1));
+    out.min_deformation_jacobian = 1.0;
+    if (!gpu_mechanics_is_active(ctx)) {
+        return true;
+    }
+    const auto &rt = *ctx.gpu_mechanics;
+    out.green_lagrange_active = rt.green_lagrange_active ? 1u : 0u;
+    out.schoenberg_interface_count = rt.schoenberg_interface_count;
+    out.last_newton_iterations = rt.last_newton_iterations;
+    out.total_newton_iterations = rt.total_newton_iterations;
+    out.split_interface_dof_count = rt.split_interface_dof_count;
+    out.last_newton_rel_residual = rt.last_newton_rel_residual;
+    out.interface_energy_j = rt.last_interface_energy_j;
+    out.min_deformation_jacobian = rt.min_deformation_jacobian;
+    out.max_green_lagrange_strain = rt.max_green_lagrange_strain;
+    return true;
+}
+
+bool query_gpu_mechanics_piezo_telemetry(
+    Context &ctx,
+    fullmag_fem_mechanics_piezo_telemetry_v1 &out,
+    std::string &error)
+{
+    error.clear();
+    out = {};
+    out.abi_version = FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION;
+    out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_piezo_telemetry_v1));
+    if (!gpu_mechanics_is_active(ctx) || !ctx.gpu_mechanics->piezo.active) {
+        return true;
+    }
+    if (!refresh_gpu_mechanics_energies(ctx, error)) {
+        return false;
+    }
+    const auto &rt = *ctx.gpu_mechanics;
+    out.piezo_active = 1u;
+    out.potential_order = rt.piezo.potential_order;
+    out.potential_dofs = static_cast<uint64_t>(std::max(0, rt.piezo.n_phi_cond));
+    out.floating_electrode_dofs = static_cast<uint64_t>(std::max(0, rt.piezo.n_floating_dofs));
+    out.e_elec_j = rt.last_e_elec_j;
+    out.h_piezo_j = rt.last_h_piezo_j;
+    out.gauss_residual_norm = rt.last_gauss_residual_norm;
+    out.max_abs_phi_e_v = rt.last_max_abs_phi_e_v;
+    return true;
 }
 
 bool query_gpu_mechanics_energies(
@@ -3521,10 +6807,35 @@ bool copy_gpu_mechanics_field_f64(
                check_cuda(cudaStreamSynchronize(stream), "sync u/u_dot", error);
     }
 
+    if (field_kind == 9u && rt.use_taylor_hood && rt.d_p != nullptr) {
+        if (out_len < nv) {
+            error = "copy_gpu_mechanics_field_f64 buffer too small for pressure";
+            return false;
+        }
+        const uint64_t n_copy = std::min<uint64_t>(nv, static_cast<uint64_t>(rt.n_p_dofs));
+        if (n_copy < nv) {
+            std::fill(out_buf + n_copy, out_buf + nv, 0.0);
+        }
+        return check_cuda(cudaMemcpyAsync(out_buf, rt.d_p, n_copy * sizeof(double), cudaMemcpyDeviceToHost, stream),
+                          "copy pressure", error) &&
+               check_cuda(cudaStreamSynchronize(stream), "sync pressure", error);
+    }
+
     // Reconstruct derived fields on GPU onto n_mech_vertices!
     const auto &m = ctx.gpu_state.device.magnetization.m;
+    const bool allow_barnett_edh = rt.has_barnett && (rt.mode == kFemMechModeElastodynamics);
+    const double *dm_x = (allow_barnett_edh && rt.d_dm_dt_parent != nullptr) ? rt.d_dm_dt_parent : nullptr;
+    const double *dm_y = (dm_x != nullptr) ? (rt.d_dm_dt_parent + rt.n_parent_nodes) : nullptr;
+    const double *dm_z = (dm_x != nullptr) ? (rt.d_dm_dt_parent + 2 * rt.n_parent_nodes) : nullptr;
     launch_reconstruct_mechanical_fields_kernel(
-        rt.recon, rt.csr_triple, m.x, m.y, m.z, rt.d_u, rt.d_v, stream);
+        rt.recon, rt.csr_triple, m.x, m.y, m.z, rt.d_u, rt.d_v, stream,
+        rt.use_taylor_hood ? rt.d_p : nullptr, dm_x, dm_y, dm_z, allow_barnett_edh);
+    if (rt.piezo.active) {
+        launch_reconstruct_piezo_fields_kernel(
+            rt.piezo.recon_table, rt.d_u, rt.piezo.d_phi,
+            rt.recon.d_out_phi_e, rt.recon.d_out_e_field3, rt.recon.d_out_d_field3,
+            rt.recon.d_out_sigma6, stream);
+    }
 
     const double *src = nullptr;
     uint64_t need = 0;
@@ -3536,6 +6847,15 @@ bool copy_gpu_mechanics_field_f64(
         case 6u: src = rt.recon.d_out_eden_kin; need = nv; break;
         case 7u: src = rt.recon.d_out_omega3; need = nv * 3u; break;
         case 8u: src = rt.recon.d_out_sigma_rot3; need = nv * 3u; break;
+        case 9u: src = rt.recon.d_out_pressure; need = nv; break;
+        case 10u: src = rt.recon.d_out_omega_lat_dot3; need = nv * 3u; break;
+        case 11u: src = rt.recon.d_out_sigma_edh3; need = nv * 3u; break;
+        case FULLMAG_FEM_MECH_FIELD_GL_STRAIN: src = rt.recon.d_out_gl_strain6; need = nv * 6u; break;
+        case FULLMAG_FEM_MECH_FIELD_PK2_STRESS: src = rt.recon.d_out_pk2_stress6; need = nv * 6u; break;
+        case FULLMAG_FEM_MECH_FIELD_PK1_STRESS: src = rt.recon.d_out_pk1_stress9; need = nv * 9u; break;
+        case FULLMAG_FEM_MECH_FIELD_PHI_E: src = rt.recon.d_out_phi_e; need = nv; break;
+        case FULLMAG_FEM_MECH_FIELD_E_FIELD: src = rt.recon.d_out_e_field3; need = nv * 3u; break;
+        case FULLMAG_FEM_MECH_FIELD_D_FIELD: src = rt.recon.d_out_d_field3; need = nv * 3u; break;
         default:
             error = "copy_gpu_mechanics_field_f64 unsupported field_kind=" + std::to_string(field_kind);
             return false;
@@ -6617,6 +9937,160 @@ bool run_fem_gpu_mechanics_probe_json(
     }
     if (case_name == "gpu_kernels_pml_drives_fdt_cfl_defect_corr") {
         return probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(out_json, error);
+    }
+    if (case_name == "v22_rigid_rotation") {
+        // Real CUDA GPU SO(3) rigid-rotation objectivity probe across theta in {30, 60, 90} deg
+        // for both SVK and compressible Neo-Hookean, plus small-strain control & J <= 0 fail-closed check.
+        const double L = 40.0e-9;
+        auto mesh = make_probe_box_mesh(2, 2, 2, L, L, L, mfem::Element::TETRAHEDRON);
+        MechanicalSubMeshSpace ms;
+        if (!build_probe_submesh(*mesh, {1u}, {}, 1, ms, error)) return false;
+
+        auto make_mat = [](uint32_t kin, uint32_t cm) {
+            ElasticRegionMaterial m{};
+            m.element_marker = 1u;
+            m.density_kg_m3 = 5170.0;
+            m.c_lab = make_isotropic_voigt(100.0e9, 0.30);
+            compute_effective_isotropic_params(
+                m.c_lab, m.density_kg_m3, m.lambda_eff_pa, m.mu_eff_pa, m.nu_eff, m.c_l_m_s, m.c_t_m_s);
+            m.kinematics = kin;
+            m.constitutive_model = cm;
+            return m;
+        };
+
+        auto run_gpu_model = [&](uint32_t kin, uint32_t cm,
+                                 const std::vector<double> &u_host,
+                                 double &out_e_el, double &out_min_j, double &out_max_e,
+                                 double &out_max_stress, bool &out_inverted) -> bool {
+            out_inverted = false;
+            FemElasticOperators ops;
+            if (!ops.initialize(ms, {make_mat(kin, cm)}, MechanicalConstraintSet{}, false, false, error) ||
+                !ops.assemble_base_matrices(error)) {
+                return false;
+            }
+            HostUnionCsrData lo, fu;
+            build_union_csr_from_mfem(
+                ops.mass_matrix(), ops.damping_matrix(), ops.stiffness_matrix(),
+                nullptr, nullptr, lo, fu, &ops.u_fespace());
+            MechDeviceCsrTriple triple;
+            DeviceNonlinearTable nlt;
+            DeviceFieldReconData recon;
+            if (!build_device_csr_triple(ops, {}, triple, error) ||
+                !build_device_nonlinear_table(ops, fu, lo, fu, nullptr, nlt, error) ||
+                !build_device_field_recon_data(ms.submesh->GetNV(), recon, error)) {
+                return false;
+            }
+            const int nv = ops.n_vdofs();
+            const int n_verts = ms.submesh->GetNV();
+            double *d_u = nullptr, *d_v = nullptr, *d_m = nullptr;
+            if (!gpu_upload_vector(u_host, &d_u, "probe u", error) ||
+                !gpu_alloc_zero(static_cast<size_t>(nv), &d_v, "probe v", error) ||
+                !gpu_alloc_zero(static_cast<size_t>(ms.n_parent_vertices), &d_m, "probe m", error)) {
+                if (d_u) cudaFree(d_u);
+                if (d_v) cudaFree(d_v);
+                if (d_m) cudaFree(d_m);
+                return false;
+            }
+            cudaMemcpy(nlt.d_diag, nlt.d_diag_init, 4u * sizeof(double), cudaMemcpyDeviceToDevice);
+            cudaMemset(nlt.d_r_int, 0, static_cast<size_t>(nv) * sizeof(double));
+            launch_eval_green_lagrange_residual_and_tangent_kernel(
+                nlt, triple, d_u, nullptr, false, nlt.d_r_int, nlt.d_diag,
+                nullptr, nullptr, nullptr, nullptr, nullptr);
+            double h_diag[4] = {0.0, 1.0, 0.0, 0.0};
+            cudaMemcpy(h_diag, nlt.d_diag, sizeof(h_diag), cudaMemcpyDeviceToHost);
+            cudaDeviceSynchronize();
+            if (h_diag[3] > 0.5 || !std::isfinite(h_diag[1]) || !(h_diag[1] > 0.0)) {
+                out_inverted = true;
+                out_min_j = h_diag[1];
+                cudaFree(d_u); cudaFree(d_v); cudaFree(d_m);
+                return true;
+            }
+            out_e_el = h_diag[0];
+            out_min_j = (h_diag[1] < 1.0e299) ? h_diag[1] : 1.0;
+            out_max_e = h_diag[2];
+
+            launch_reconstruct_mechanical_fields_kernel(recon, triple, d_m, d_m, d_m, d_u, d_v, nullptr);
+            std::vector<double> sig_h(static_cast<size_t>(n_verts) * 6u, 0.0);
+            const double *src_sig = (kin == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE)
+                ? recon.d_out_pk2_stress6
+                : recon.d_out_sigma6;
+            cudaMemcpy(sig_h.data(), src_sig, sig_h.size() * sizeof(double), cudaMemcpyDeviceToHost);
+            cudaDeviceSynchronize();
+            out_max_stress = 0.0;
+            for (double sv : sig_h) out_max_stress = std::max(out_max_stress, std::abs(sv));
+            cudaFree(d_u); cudaFree(d_v); cudaFree(d_m);
+            return true;
+        };
+
+        const int n_verts = ms.submesh->GetNV();
+        double max_gl_strain = 0.0;
+        double max_pk2_stress_pa = 0.0;
+        double max_psi_j = 0.0;
+        double small_max_stress_pa = 0.0;
+        double small_max_psi_j = 0.0;
+        double min_j_all = 1.0;
+        constexpr double kPiGpu = 3.14159265358979323846;
+
+        for (double deg : {30.0, 60.0, 90.0}) {
+            const double th = deg * kPiGpu / 180.0;
+            const double c = std::cos(th);
+            const double s = std::sin(th);
+            std::vector<double> u_rot(static_cast<size_t>(n_verts) * 3u, 0.0);
+            for (int mv = 0; mv < n_verts; ++mv) {
+                const double *x = ms.submesh->GetVertex(mv);
+                u_rot[static_cast<size_t>(3 * mv + 0)] = (c - 1.0) * x[0] - s * x[1];
+                u_rot[static_cast<size_t>(3 * mv + 1)] = s * x[0] + (c - 1.0) * x[1];
+                u_rot[static_cast<size_t>(3 * mv + 2)] = 0.0;
+            }
+            for (uint32_t cm : {FULLMAG_FEM_CONSTITUTIVE_SVK, FULLMAG_FEM_CONSTITUTIVE_NEO_HOOKEAN}) {
+                double e_el = 0.0, mj = 1.0, me = 0.0, msig = 0.0;
+                bool inv = false;
+                if (!run_gpu_model(FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE, cm, u_rot, e_el, mj, me, msig, inv) || inv) {
+                    error = "GPU v22_rigid_rotation unexpectedly failed on rigid rotation";
+                    return false;
+                }
+                max_gl_strain = std::max(max_gl_strain, me);
+                max_pk2_stress_pa = std::max(max_pk2_stress_pa, msig);
+                max_psi_j = std::max(max_psi_j, std::abs(e_el));
+                min_j_all = std::min(min_j_all, mj);
+            }
+            double e_sm = 0.0, mj_sm = 1.0, me_sm = 0.0, msig_sm = 0.0;
+            bool inv_sm = false;
+            if (!run_gpu_model(FULLMAG_FEM_KINEMATICS_SMALL_STRAIN, FULLMAG_FEM_CONSTITUTIVE_SVK,
+                               u_rot, e_sm, mj_sm, me_sm, msig_sm, inv_sm)) {
+                return false;
+            }
+            small_max_psi_j = std::max(small_max_psi_j, e_sm);
+            small_max_stress_pa = std::max(small_max_stress_pa, msig_sm);
+        }
+
+        // GPU element inversion J <= 0 fail-closed check: u_z = -1.2 * z => F_33 = -0.2 => J = -0.2 <= 0
+        std::vector<double> u_inv(static_cast<size_t>(n_verts) * 3u, 0.0);
+        for (int mv = 0; mv < n_verts; ++mv) {
+            const double *x = ms.submesh->GetVertex(mv);
+            u_inv[static_cast<size_t>(3 * mv + 2)] = -1.2 * x[2];
+        }
+        double e_i = 0.0, mj_i = 1.0, me_i = 0.0, msig_i = 0.0;
+        bool inversion_rejected = false;
+        if (!run_gpu_model(FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE, FULLMAG_FEM_CONSTITUTIVE_SVK,
+                           u_inv, e_i, mj_i, me_i, msig_i, inversion_rejected)) {
+            return false;
+        }
+
+        const bool ok = (max_gl_strain < 1.0e-13) && (max_psi_j < 1.0e-20) &&
+                        (std::abs(min_j_all - 1.0) < 1.0e-12) && inversion_rejected;
+        std::ostringstream js;
+        js << std::setprecision(16)
+           << "{\"case\":\"v22_rigid_rotation\",\"ok\":" << (ok ? "true" : "false")
+           << ",\"max_gl_strain\":" << max_gl_strain
+           << ",\"max_pk2_stress_pa\":" << max_pk2_stress_pa
+           << ",\"psi_j\":" << max_psi_j
+           << ",\"small_strain_max_stress_pa\":" << small_max_stress_pa
+           << ",\"small_strain_psi_j\":" << small_max_psi_j
+           << ",\"min_j\":" << min_j_all
+           << ",\"inversion_rejected\":" << (inversion_rejected ? "true" : "false") << "}";
+        out_json = js.str();
+        return ok;
     }
     error = "unknown fem-gpu-mechanics-probe case: " + case_name;
     return false;

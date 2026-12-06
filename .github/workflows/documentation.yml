@@ -4,32 +4,13 @@ name: Public documentation
 on:
   push:
     branches: [master, main]
-    paths:
-      - "public_docs/site/**"
-      - "public_docs/site/python-api/**"
-      - "public_docs/fullmag_profesjonalna_dokumentacja_architektura.md"
-      - "docs/physics/**"
-      - "docs/audits/**"
-      - "packages/fullmag-py/**"
-      - "crates/fullmag-plan/src/magnetization_textures_v2.rs"
-      - "external_solvers/3"
-      - "scripts/public_docs_information_architecture.py"
-      - "scripts/check_public_docs_information_architecture.py"
-      - "scripts/test_public_docs_information_architecture.py"
-      - "scripts/check_public_doc_examples.py"
-      - "scripts/check_public_docs_boundary.py"
-      - "scripts/test_documentation_changelog_tabs.py"
-      - "scripts/test_check_public_doc_examples.py"
-      - ".agents/skills/scientific-documentation-contract/**"
-      - ".github/workflows/documentation.yml"
-      - ".github/workflows/documentation-build.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: public-documentation-${{ github.event_name }}-${{ github.ref }}
+  group: public-documentation-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -64,6 +45,23 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: public_docs/site/_build/html
+
+      - name: Wait for GitHub Pages artifact metadata visibility
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 20); do
+            if gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+              --jq '.artifacts[].name' 2>/dev/null | grep -Fxq "github-pages"; then
+              echo "GitHub Pages artifact metadata visible on attempt ${attempt}."
+              exit 0
+            fi
+            echo "Waiting for github-pages artifact metadata (attempt ${attempt}/20)..."
+            sleep 3
+          done
+          echo "Proceeding after bounded wait for github-pages artifact metadata."
 
       - name: Deploy public documentation
         id: deployment
@@ -105,7 +103,7 @@ jobs:
               && grep --fixed-strings --quiet "fm-changelog-tab-panel--documentation" "$changelog_page" \
               && grep --fixed-strings --quiet "fm-changelog-tab-panel--code" "$changelog_page" \
               && grep --fixed-strings --quiet "Latest documentation change" "$changelog_page" \
-              && grep --fixed-strings --quiet "Latest code change" "$changelog_page" \
+              && grep --fixed-strings --quiet "Latest repository change" "$changelog_page" \
               && test "$(grep --count --fixed-strings "fm-changelog-summary__time" "$changelog_page")" -ge 2 \
               && grep --fixed-strings --quiet "/commit/${GITHUB_SHA}" "$changelog_page"; then
               changelog_ok=true

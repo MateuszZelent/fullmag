@@ -42,8 +42,56 @@ pub(crate) fn is_mechanical_field_name(name: &str) -> bool {
             | "eden_kin_el"
             | "omega_rot"
             | "sigma_rot"
+            | "omega_lat_dot"
+            | "sigma_edh"
+            | "pressure"
+            | "gl_strain"
+            | "pk2_stress"
+            | "pk1_stress"
+            | "phi_e"
+            | "e_field"
+            | "d_field"
             | "H_mel"
     )
+}
+
+/// Build `PiezoelectricExecutionTelemetry` for FDM runs when piezoelectricity is active.
+pub(crate) fn build_fdm_piezo_telemetry(
+    elasto_plan: &FdmElastodynamicsPlanIR,
+    e_elec_j: f64,
+    h_piezo_j: f64,
+    gauss_residual_norm: f64,
+    max_abs_phi_e_v: f64,
+) -> Option<crate::types::PiezoelectricExecutionTelemetry> {
+    if !elasto_plan.has_piezoelectricity {
+        return None;
+    }
+    let piezo_mats: Vec<bool> = elasto_plan
+        .materials_voigt_lab
+        .iter()
+        .map(|m| m.piezoelectric.is_some())
+        .collect();
+    let potential_dofs = elasto_plan
+        .material_id_mask
+        .iter()
+        .filter(|&&mid| {
+            mid > 0
+                && piezo_mats
+                    .get((mid - 1) as usize)
+                    .copied()
+                    .unwrap_or(false)
+        })
+        .count() as u64;
+    Some(crate::types::PiezoelectricExecutionTelemetry {
+        piezo_active: true,
+        potential_order: 1,
+        potential_dofs,
+        floating_electrode_dofs: elasto_plan.floating_electrode_count as u64,
+        e_elec_j,
+        h_piezo_j,
+        gauss_residual_norm,
+        max_abs_phi_e_v,
+    })
 }
 
 /// Build a canonical `FieldSnapshot` for a mechanical observable (on `mech_grid`)
@@ -165,6 +213,114 @@ pub(crate) fn build_mechanical_field_snapshot(
             scope: "mech_grid".to_string(),
             revision: rev,
             values: FieldSnapshot::flatten_vec3(rec.sigma_rot.clone()),
+        },
+        "omega_lat_dot" => FieldSnapshot {
+            name: "omega_lat_dot".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 3,
+            component_order: "xyz".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: FieldSnapshot::flatten_vec3(rec.omega_lat_dot.clone()),
+        },
+        "sigma_edh" => FieldSnapshot {
+            name: "sigma_edh".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 3,
+            component_order: "yz,xz,xy".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: FieldSnapshot::flatten_vec3(rec.sigma_edh.clone()),
+        },
+        "pressure" => FieldSnapshot {
+            name: "pressure".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 1,
+            component_order: "scalar".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: rec.pressure.clone(),
+        },
+        "gl_strain" => FieldSnapshot {
+            name: "gl_strain".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 6,
+            component_order: "xx,yy,zz,2yz,2xz,2xy".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: FieldSnapshot::flatten_vec6(rec.gl_strain_voigt.clone()),
+        },
+        "pk2_stress" => FieldSnapshot {
+            name: "pk2_stress".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 6,
+            component_order: "xx,yy,zz,yz,xz,xy".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: FieldSnapshot::flatten_vec6(rec.pk2_stress_voigt.clone()),
+        },
+        "pk1_stress" => FieldSnapshot {
+            name: "pk1_stress".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 9,
+            component_order: "xx,xy,xz,yx,yy,yz,zx,zy,zz".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: rec.pk1_stress_9.iter().flat_map(|v| v.iter().copied()).collect(),
+        },
+        "phi_e" => FieldSnapshot {
+            name: "phi_e".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 1,
+            component_order: "scalar".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: rec.phi_e.clone(),
+        },
+        "e_field" => FieldSnapshot {
+            name: "e_field".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 3,
+            component_order: "xyz".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: FieldSnapshot::flatten_vec3(rec.e_field.clone()),
+        },
+        "d_field" => FieldSnapshot {
+            name: "d_field".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 3,
+            component_order: "xyz".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: FieldSnapshot::flatten_vec3(rec.d_field.clone()),
         },
         "H_mel" => {
             let values = h_mel_mag.ok_or_else(|| RunError {
@@ -405,6 +561,44 @@ fn compute_llg_rhs_from_heff(
     (rhs, max_rhs)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_coupled_llg_rhs(
+    problem: &ExchangeLlgProblem,
+    mech_engine: &FdmCpuElastodynamicsEngine,
+    mech_state: &StaggeredMechanicalState,
+    mapping: &SingleGridMagneticMapping,
+    is_quasistatic: bool,
+    m: &[Vector3],
+    h_eff: &[Vector3],
+    pure_damping: bool,
+) -> (Vec<Vector3>, f64) {
+    let (mut rhs, mut max_rhs) = compute_llg_rhs_from_heff(problem, m, h_eff, pure_damping);
+    if !is_quasistatic && !pure_damping && mech_engine.has_any_barnett() {
+        mech_engine.add_barnett_direct_torque_mag(
+            mech_state,
+            mapping,
+            m,
+            |i| problem.alpha_at(i),
+            &mut rhs,
+        );
+        max_rhs = 0.0;
+        for i in 0..m.len() {
+            let active = problem
+                .active_mask
+                .as_ref()
+                .is_none_or(|mask| mask.get(i).copied().unwrap_or(false));
+            let frozen = problem.frozen_spins().is_some_and(|fs| fs.is_frozen(i));
+            if !active || frozen {
+                rhs[i] = [0.0; 3];
+                continue;
+            }
+            let dm = rhs[i];
+            max_rhs = max_rhs.max((dm[0] * dm[0] + dm[1] * dm[1] + dm[2] * dm[2]).sqrt());
+        }
+    }
+    (rhs, max_rhs)
+}
+
 fn normalize_active_spins(problem: &ExchangeLlgProblem, m: &mut [Vector3]) {
     for (i, mi) in m.iter_mut().enumerate() {
         let active = problem
@@ -472,10 +666,12 @@ fn build_coupled_step_stats(
     m: &[Vector3],
     obs: &fullmag_engine::EffectiveFieldObservables,
     mech: MechanicalEnergySummary,
+    has_piezo: bool,
     max_dm_dt: f64,
 ) -> StepStats {
     let mean_m = mean_magnetization(problem, m);
-    let e_total = obs.total_energy_joules + mech.e_el + mech.e_mel + mech.e_kin_el;
+    let e_mech_pot = if has_piezo { mech.h_piezo } else { mech.e_el };
+    let e_total = obs.total_energy_joules + e_mech_pot + mech.e_mel + mech.e_kin_el;
     let (e_dmi, e_rotated_dmi) =
         crate::types::split_rotated_only_dmi_energy(has_rotated_only_dmi(problem), obs.dmi_energy_joules);
     StepStats {
@@ -494,8 +690,11 @@ fn build_coupled_step_stats(
         e_mel: mech.e_mel,
         e_el: mech.e_el,
         e_kin_el: mech.e_kin_el,
+        e_elec: mech.e_elec,
+        h_piezo: mech.h_piezo,
         e_total,
         elastic_residual_norm: mech.elastic_residual_norm,
+        gauss_residual_norm: mech.gauss_residual_norm,
         max_dm_dt,
         max_rhs_norm_per_s: max_dm_dt,
         max_rhs_all_norm_per_s: max_dm_dt,
@@ -639,7 +838,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     until_seconds: f64,
     outputs: &[OutputIR],
     mut artifacts: ArtifactRecorder,
-    provenance: ExecutionProvenance,
+    mut provenance: ExecutionProvenance,
 ) -> Result<ExecutedRun, RunError> {
     if plan.precision != ExecutionPrecision::Double {
         return Err(RunError {
@@ -652,6 +851,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             message: format!("initializing FDM CPU elastodynamics engine: {e}"),
         }
     })?;
+    mech_engine.set_barnett_magnetic_params(plan.gyromagnetic_ratio, plan.material.damping);
     let mut mech_state = mech_engine.initial_state();
     let mapping = SingleGridMagneticMapping::from_fdm_plan(
         plan,
@@ -676,6 +876,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     let mut steps: Vec<StepStats> = Vec::new();
     let mut step_count = 0u64;
     let mut last_dt = 0.0_f64;
+    let mut last_piezo_scalars: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0);
 
     // Mandatory initial quasistatic equilibrium solve at t = start_time when mode == Quasistatic!
     if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
@@ -711,7 +912,13 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 })?;
             let (obs, _, mech_e) =
                 eval_coupled_fields_and_energies(&problem, ws_in, eng, mst, &mapping, m_eval, start_time)?;
-            let e_red = obs.total_energy_joules + mech_e.e_el + mech_e.e_mel;
+            let e_red = obs.total_energy_joules
+                + if elasto_plan.has_piezoelectricity {
+                    mech_e.h_piezo
+                } else {
+                    mech_e.e_el
+                }
+                + mech_e.e_mel;
             let h_eff = obs.effective_field.clone();
             Ok((e_red, h_eff, obs, mech_e))
         };
@@ -877,6 +1084,12 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             message: format!("updating relaxed magnetization: {e}"),
         })?;
         let wall_ns = wall_start.elapsed().as_nanos() as u64;
+        last_piezo_scalars = (
+            mech_cur.e_elec,
+            mech_cur.h_piezo,
+            mech_cur.gauss_residual_norm,
+            mech_cur.max_abs_phi_e_v,
+        );
         let final_stats = build_coupled_step_stats(
             step_count,
             state.time_seconds,
@@ -886,6 +1099,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             &m,
             &obs_cur,
             mech_cur,
+            elasto_plan.has_piezoelectricity,
             0.0,
         );
         artifacts.record_scalar(&final_stats)?;
@@ -935,6 +1149,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         let mut dt = timestep_policy.initial_dt();
         let target_end_time = start_time + until_seconds;
 
+        let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
         // Initial observation at step 0
         let (init_obs, _, init_mech) = eval_coupled_fields_and_energies(
             &problem,
@@ -945,8 +1160,22 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             &m,
             state.time_seconds,
         )?;
-        let (_, init_dm_dt) =
-            compute_llg_rhs_from_heff(&problem, &m, &init_obs.effective_field, pure_damping_relax);
+        let (_, init_dm_dt) = compute_coupled_llg_rhs(
+            &problem,
+            &mech_engine,
+            &mech_state,
+            &mapping,
+            is_quasistatic,
+            &m,
+            &init_obs.effective_field,
+            pure_damping_relax,
+        );
+        last_piezo_scalars = (
+            init_mech.e_elec,
+            init_mech.h_piezo,
+            init_mech.gauss_residual_norm,
+            init_mech.max_abs_phi_e_v,
+        );
         let init_stats = build_coupled_step_stats(
             0,
             state.time_seconds,
@@ -956,6 +1185,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             &m,
             &init_obs,
             init_mech,
+            elasto_plan.has_piezoelectricity,
             init_dm_dt,
         );
         artifacts.record_scalar(&init_stats)?;
@@ -990,6 +1220,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         let mut completion_metrics = RelaxationCompletionMetrics::default();
         let mut m_mech_0 = Vec::new();
         let mut m_mech_1 = Vec::new();
+        let mut dm_dt_mech = Vec::new();
         let mut fsal_k1: Option<Vec<Vector3>> = None;
 
         while state.time_seconds + 1.0e-18 < target_end_time {
@@ -1017,8 +1248,15 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                     let (obs0, _, _) = eval_coupled_fields_and_energies(
                         &problem, &mut ws, &mut mech_engine, &mut mech_state, &mapping, &m, t0,
                     )?;
-                    let (k1, _) = compute_llg_rhs_from_heff(
-                        &problem, &m, &obs0.effective_field, pure_damping_relax,
+                    let (k1, _) = compute_coupled_llg_rhs(
+                        &problem,
+                        &mech_engine,
+                        &mech_state,
+                        &mapping,
+                        is_quasistatic,
+                        &m,
+                        &obs0.effective_field,
+                        pure_damping_relax,
                     );
                     let mut m_pred = m.clone();
                     for i in 0..m.len() {
@@ -1031,6 +1269,13 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                     mapping.map_aos_to_mech(&mech_engine.grid, &m, &mut m_mech_0);
                     mapping.map_aos_to_mech(&mech_engine.grid, &m_pred, &mut m_mech_1);
                     let mech_pre = mech_state.clone();
+                    if !is_quasistatic && mech_engine.has_any_barnett() {
+                        mapping.map_aos_to_mech(&mech_engine.grid, &k1, &mut dm_dt_mech);
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(
+                            &mut mech_state,
+                            Some(&dm_dt_mech),
+                        );
+                    }
                     mech_engine
                         .advance_stage_subcycled(
                             &mut mech_state,
@@ -1043,6 +1288,9 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         .map_err(|e| RunError {
                             message: format!("mechanical step failed at step {step_count}: {e}"),
                         })?;
+                    if !is_quasistatic && mech_engine.has_any_barnett() {
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(&mut mech_state, None);
+                    }
 
                     let (obs1, _, _) = eval_coupled_fields_and_energies(
                         &problem,
@@ -1053,8 +1301,15 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m_pred,
                         t0 + dt_step,
                     )?;
-                    let (k2, _) = compute_llg_rhs_from_heff(
-                        &problem, &m_pred, &obs1.effective_field, pure_damping_relax,
+                    let (k2, _) = compute_coupled_llg_rhs(
+                        &problem,
+                        &mech_engine,
+                        &mech_state,
+                        &mapping,
+                        is_quasistatic,
+                        &m_pred,
+                        &obs1.effective_field,
+                        pure_damping_relax,
                     );
                     let mut m_next = m.clone();
                     for i in 0..m.len() {
@@ -1113,6 +1368,13 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                                 .map_err(|e| RunError {
                                     message: format!("Hermite corrector failed: {e}"),
                                 })?;
+                            if mech_engine.has_any_barnett() {
+                                mapping.map_aos_to_mech(&mech_engine.grid, &k2, &mut dm_dt_mech);
+                                FdmCpuElastodynamicsEngine::set_dm_dt_mech(
+                                    &mut mech_state,
+                                    Some(&dm_dt_mech),
+                                );
+                            }
                         }
                     }
                     m = m_next;
@@ -1124,8 +1386,15 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                     let (obs1, _, _) = eval_coupled_fields_and_energies(
                         &problem, &mut ws, &mut mech_engine, &mut mech_work, &mapping, &m, t0,
                     )?;
-                    let (k1, _) = compute_llg_rhs_from_heff(
-                        &problem, &m, &obs1.effective_field, pure_damping_relax,
+                    let (k1, _) = compute_coupled_llg_rhs(
+                        &problem,
+                        &mech_engine,
+                        &mech_work,
+                        &mapping,
+                        is_quasistatic,
+                        &m,
+                        &obs1.effective_field,
+                        pure_damping_relax,
                     );
                     let mut m2 = m.clone();
                     for i in 0..m.len() {
@@ -1136,6 +1405,13 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                     normalize_active_spins(&problem, &mut m2);
                     mapping.map_aos_to_mech(&mech_engine.grid, &m, &mut m_mech_0);
                     mapping.map_aos_to_mech(&mech_engine.grid, &m2, &mut m_mech_1);
+                    if !is_quasistatic && mech_engine.has_any_barnett() {
+                        mapping.map_aos_to_mech(&mech_engine.grid, &k1, &mut dm_dt_mech);
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(
+                            &mut mech_work,
+                            Some(&dm_dt_mech),
+                        );
+                    }
                     mech_engine
                         .advance_stage_subcycled(
                             &mut mech_work,
@@ -1148,6 +1424,9 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         .map_err(|e| RunError {
                             message: format!("mechanical stage 2 failed: {e}"),
                         })?;
+                    if !is_quasistatic && mech_engine.has_any_barnett() {
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(&mut mech_work, None);
+                    }
                     let (obs2, _, _) = eval_coupled_fields_and_energies(
                         &problem,
                         &mut ws,
@@ -1157,8 +1436,15 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m2,
                         t0 + 0.5 * dt_step,
                     )?;
-                    let (k2, _) = compute_llg_rhs_from_heff(
-                        &problem, &m2, &obs2.effective_field, pure_damping_relax,
+                    let (k2, _) = compute_coupled_llg_rhs(
+                        &problem,
+                        &mech_engine,
+                        &mech_work,
+                        &mapping,
+                        is_quasistatic,
+                        &m2,
+                        &obs2.effective_field,
+                        pure_damping_relax,
                     );
                     let mut m3 = m.clone();
                     for i in 0..m.len() {
@@ -1176,8 +1462,15 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m3,
                         t0 + 0.5 * dt_step,
                     )?;
-                    let (k3, _) = compute_llg_rhs_from_heff(
-                        &problem, &m3, &obs3.effective_field, pure_damping_relax,
+                    let (k3, _) = compute_coupled_llg_rhs(
+                        &problem,
+                        &mech_engine,
+                        &mech_work,
+                        &mapping,
+                        is_quasistatic,
+                        &m3,
+                        &obs3.effective_field,
+                        pure_damping_relax,
                     );
                     let mut m4 = m.clone();
                     for i in 0..m.len() {
@@ -1188,6 +1481,13 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                     normalize_active_spins(&problem, &mut m4);
                     mapping.map_aos_to_mech(&mech_engine.grid, &m3, &mut m_mech_0);
                     mapping.map_aos_to_mech(&mech_engine.grid, &m4, &mut m_mech_1);
+                    if !is_quasistatic && mech_engine.has_any_barnett() {
+                        mapping.map_aos_to_mech(&mech_engine.grid, &k3, &mut dm_dt_mech);
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(
+                            &mut mech_work,
+                            Some(&dm_dt_mech),
+                        );
+                    }
                     mech_engine
                         .advance_stage_subcycled(
                             &mut mech_work,
@@ -1200,6 +1500,9 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         .map_err(|e| RunError {
                             message: format!("mechanical stage 4 failed: {e}"),
                         })?;
+                    if !is_quasistatic && mech_engine.has_any_barnett() {
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(&mut mech_work, None);
+                    }
                     let (obs4, _, _) = eval_coupled_fields_and_energies(
                         &problem,
                         &mut ws,
@@ -1209,8 +1512,15 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m4,
                         t0 + dt_step,
                     )?;
-                    let (k4, _) = compute_llg_rhs_from_heff(
-                        &problem, &m4, &obs4.effective_field, pure_damping_relax,
+                    let (k4, _) = compute_coupled_llg_rhs(
+                        &problem,
+                        &mech_engine,
+                        &mech_work,
+                        &mapping,
+                        is_quasistatic,
+                        &m4,
+                        &obs4.effective_field,
+                        pure_damping_relax,
                     );
                     let mut m_next = m.clone();
                     for i in 0..m.len() {
@@ -1249,6 +1559,13 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         .map_err(|e| RunError {
                             message: format!("Hermite corrector failed: {e}"),
                         })?;
+                    if !is_quasistatic && mech_engine.has_any_barnett() {
+                        mapping.map_aos_to_mech(&mech_engine.grid, &k4, &mut dm_dt_mech);
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(
+                            &mut mech_state,
+                            Some(&dm_dt_mech),
+                        );
+                    }
                     m = m_next;
                     step_rhs_evals = 4;
                 }
@@ -1298,8 +1615,12 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                                 &problem, &mut ws, eng, st, &mapping, m_in, t_eval,
                             )
                             .map_err(|e| EngineError::new(e.message))?;
-                            let (rhs_v, _) = compute_llg_rhs_from_heff(
+                            let (rhs_v, _) = compute_coupled_llg_rhs(
                                 &problem,
+                                eng,
+                                st,
+                                &mapping,
+                                is_quasistatic,
                                 m_in,
                                 &obs_s.effective_field,
                                 pure_damping_relax,
@@ -1430,8 +1751,22 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 &m,
                 state.time_seconds,
             )?;
-            let (_, max_dm_dt) =
-                compute_llg_rhs_from_heff(&problem, &m, &obs.effective_field, pure_damping_relax);
+            let (_, max_dm_dt) = compute_coupled_llg_rhs(
+                &problem,
+                &mech_engine,
+                &mech_state,
+                &mapping,
+                is_quasistatic,
+                &m,
+                &obs.effective_field,
+                pure_damping_relax,
+            );
+            last_piezo_scalars = (
+                mech_e.e_elec,
+                mech_e.h_piezo,
+                mech_e.gauss_residual_norm,
+                mech_e.max_abs_phi_e_v,
+            );
             let mut latest_stats = build_coupled_step_stats(
                 step_count,
                 state.time_seconds,
@@ -1441,6 +1776,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 &m,
                 &obs,
                 mech_e,
+                elasto_plan.has_piezoelectricity,
                 max_dm_dt,
             );
             latest_stats.rejected_attempts = step_rejected_attempts;
@@ -1534,6 +1870,19 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         );
     }
 
+    if let Some(piezo_tel) = build_fdm_piezo_telemetry(
+        elasto_plan,
+        last_piezo_scalars.0,
+        last_piezo_scalars.1,
+        last_piezo_scalars.2,
+        last_piezo_scalars.3,
+    ) {
+        provenance.piezoelectric_telemetry = Some(piezo_tel.clone());
+        let mut rec_prov = artifacts.provenance_snapshot();
+        rec_prov.piezoelectric_telemetry = Some(piezo_tel);
+        artifacts.replace_provenance_synchronously(rec_prov)?;
+    }
+
     let (field_snapshots, field_snapshot_count, _rec_prov) = artifacts.finish();
     Ok(ExecutedRun {
         result: RunResult {
@@ -1580,6 +1929,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             message: format!("initializing FDM CPU elastodynamics engine: {e}"),
         }
     })?;
+    mech_engine.set_barnett_magnetic_params(plan.gyromagnetic_ratio, plan.material.damping);
     let mut mech_state = mech_engine.initial_state();
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time_s);
@@ -1611,12 +1961,14 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         Ok(())
     };
 
+    let mut last_piezo_scalars: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0);
     let build_elastic_stats = |step: u64,
                                time: f64,
                                dt: f64,
                                wall_ns: u64,
                                mech_engine: &mut FdmCpuElastodynamicsEngine,
-                               mech_state: &StaggeredMechanicalState|
+                               mech_state: &StaggeredMechanicalState,
+                               last_piezo: &mut (f64, f64, f64, f64)|
      -> Result<StepStats, RunError> {
         let mut clone_state = mech_state.clone();
         let rec = mech_engine
@@ -1626,15 +1978,32 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             })?;
         let e_el = rec.energies.e_el;
         let e_kin_el = rec.energies.e_kin_el;
+        let e_elec = rec.energies.e_elec;
+        let h_piezo = rec.energies.h_piezo;
+        let gauss_residual_norm = rec.energies.gauss_residual_norm;
+        *last_piezo = (
+            e_elec,
+            h_piezo,
+            gauss_residual_norm,
+            rec.energies.max_abs_phi_e_v,
+        );
         let res_norm = mech_state.last_elastic_residual_norm;
+        let e_total = if elasto_plan.has_piezoelectricity {
+            h_piezo + e_kin_el
+        } else {
+            e_el + e_kin_el
+        };
         Ok(StepStats {
             step,
             time,
             dt,
             e_el,
             e_kin_el,
-            e_total: e_el + e_kin_el,
+            e_elec,
+            h_piezo,
+            e_total,
             elastic_residual_norm: res_norm,
+            gauss_residual_norm,
             wall_time_ns: wall_ns,
             ..StepStats::default()
         })
@@ -1654,6 +2023,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             wall_start.elapsed().as_nanos() as u64,
             &mut mech_engine,
             &mech_state,
+            &mut last_piezo_scalars,
         )?;
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
@@ -1686,6 +2056,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             wall_start.elapsed().as_nanos() as u64,
             &mut mech_engine,
             &mech_state,
+            &mut last_piezo_scalars,
         )?;
         artifacts.record_scalar(&stats0)?;
         steps.push(stats0);
@@ -1737,6 +2108,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
                 wall_start.elapsed().as_nanos() as u64,
                 &mut mech_engine,
                 &mech_state,
+                &mut last_piezo_scalars,
             )?;
             artifacts.record_scalar(&stats)?;
             steps.push(stats);
@@ -1782,6 +2154,18 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             last_dt,
             &mut artifacts,
         )?;
+    }
+
+    if let Some(piezo_tel) = build_fdm_piezo_telemetry(
+        elasto_plan,
+        last_piezo_scalars.0,
+        last_piezo_scalars.1,
+        last_piezo_scalars.2,
+        last_piezo_scalars.3,
+    ) {
+        let mut rec_prov = artifacts.provenance_snapshot();
+        rec_prov.piezoelectric_telemetry = Some(piezo_tel);
+        artifacts.replace_provenance_synchronously(rec_prov)?;
     }
 
     let completion = resolve_stage_completion(

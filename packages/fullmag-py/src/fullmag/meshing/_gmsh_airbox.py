@@ -3,6 +3,7 @@ from __future__ import annotations
 from ._stl_shells import ShellTopology
 from ._gmsh_stl_shells import shell_surface_loops, StlTopologyError
 
+from collections.abc import Sequence
 import itertools
 import math
 import warnings
@@ -23,6 +24,7 @@ from ._airbox_grading import (
 from fullmag.model.geometry import (
     ArchWaveguide,
     Box,
+    Cone,
     Cylinder,
     Difference,
     Ellipse,
@@ -1745,6 +1747,17 @@ def _create_occ_geometry(gmsh: Any, geometry: Geometry) -> list[tuple[int, int]]
             direction[0], direction[1], direction[2], geometry.radius
         )
         return [(3, tag)]
+    if isinstance(geometry, Cone):
+        axis = geometry.axis
+        base = tuple(-0.5 * geometry.height * component for component in axis)
+        direction = tuple(geometry.height * component for component in axis)
+        tag = gmsh.model.occ.addCone(
+            base[0], base[1], base[2],
+            direction[0], direction[1], direction[2],
+            geometry.radius_bottom,
+            geometry.radius_top,
+        )
+        return [(3, tag)]
     if isinstance(geometry, Ellipsoid):
         tag = gmsh.model.occ.addSphere(0, 0, 0, 1.0)
         rx, ry, rz = geometry.rx, geometry.ry, geometry.rz
@@ -1903,3 +1916,581 @@ def _extract_airbox_mesh_data(
         quality=quality,
         per_domain_quality=per_domain_quality,
     )
+
+
+def _tie_pair_canonical_map(tie_pairs: Sequence[tuple[int, int]] | None) -> dict[int, int]:
+    """Return union-find minimum-index representative map for coincident tie pairs."""
+    if not tie_pairs:
+        return {}
+    parent: dict[int, int] = {}
+
+    def find_root(node: int) -> int:
+        cur = node
+        while parent[cur] != cur:
+            parent[cur] = parent[parent[cur]]
+            cur = parent[cur]
+        return cur
+
+    for raw_a, raw_b in tie_pairs:
+        a = int(raw_a)
+        b = int(raw_b)
+        parent.setdefault(a, a)
+        parent.setdefault(b, b)
+        ra = find_root(a)
+        rb = find_root(b)
+        if ra != rb:
+            lo, hi = (ra, rb) if ra < rb else (rb, ra)
+            parent[hi] = lo
+    return {node: find_root(node) for node in parent}
+
+
+def _add_conforming_frustum_stack_airbox_gmsh(
+    *,
+    pillar_nodes: np.ndarray,
+    pillar_bottom_cap_tris: np.ndarray,
+    pillar_top_cap_tris: np.ndarray,
+    pillar_lateral_quads: np.ndarray,
+    airbox: AirboxOptions,
+    hmax: float,
+    tetrahedral_algorithm_3d: int = 1,
+    optimizer: str | None = None,
+    optimizer_iterations: int = 0,
+    tie_pairs: Sequence[tuple[int, int]] | None = None,
+) -> dict[str, Any]:
+    """Wrap a swept frustum/cylinder pillar with conforming pyramid5 + tet4 airbox.
+
+    Preserves all ``pillar_nodes`` indices ``0..len(pillar_nodes)-1`` verbatim so
+    magnetic/spacer cells and named interface facet indices never shift.  Each
+    lateral ``quad4`` wall facet is capped by one positively oriented ``pyramid5``
+    cell (``transition_air``, marker 0), producing a watertight ``tri3``-only
+    outer shell that Gmsh meshes into conforming ``tet4`` far-air cells.
+    """
+    require_no_airbox_feature_refinement(airbox, route="conforming swept frustum stack")
+    if str(airbox.shape).strip().lower() != "bbox":
+        raise ValueError("swept frustum stack airbox supports only a bbox airbox")
+    if tetrahedral_algorithm_3d not in (1, 10):
+        raise ValueError("swept frustum stack airbox tetrahedral_algorithm_3d must be 1 or 10")
+    if optimizer is not None and optimizer != "Gmsh":
+        raise ValueError("swept frustum stack airbox optimizer must be None or 'Gmsh'")
+
+    nodes_arr = np.asarray(pillar_nodes, dtype=np.float64)
+    bot_tris = np.asarray(pillar_bottom_cap_tris, dtype=np.int32).reshape((-1, 3))
+    top_tris = np.asarray(pillar_top_cap_tris, dtype=np.int32).reshape((-1, 3))
+    lat_quads = np.asarray(pillar_lateral_quads, dtype=np.int32).reshape((-1, 4))
+    tie_canon = _tie_pair_canonical_map(tie_pairs)
+    if tie_canon:
+        bot_tris = np.asarray(
+            [[tie_canon.get(int(v), int(v)) for v in tri] for tri in bot_tris.tolist()],
+            dtype=np.int32,
+        ).reshape((-1, 3))
+        top_tris = np.asarray(
+            [[tie_canon.get(int(v), int(v)) for v in tri] for tri in top_tris.tolist()],
+            dtype=np.int32,
+        ).reshape((-1, 3))
+        lat_quads = np.asarray(
+            [[tie_canon.get(int(v), int(v)) for v in quad] for quad in lat_quads.tolist()],
+            dtype=np.int32,
+        ).reshape((-1, 4))
+    if len(nodes_arr) == 0 or len(bot_tris) == 0 or len(top_tris) == 0 or len(lat_quads) == 0:
+        raise ValueError("swept frustum stack airbox requires non-empty pillar surface mesh")
+
+    body_min = np.min(nodes_arr, axis=0)
+    body_max = np.max(nodes_arr, axis=0)
+    body_size = body_max - body_min
+    body_center = 0.5 * (body_min + body_max)
+    if airbox.size is None:
+        if not math.isfinite(float(airbox.padding_factor)) or float(airbox.padding_factor) <= 1.0:
+            raise ValueError("swept frustum stack airbox padding_factor must be > 1")
+        outer_size = body_size * float(airbox.padding_factor)
+    else:
+        outer_size = np.asarray(airbox.size, dtype=np.float64)
+    center = (
+        body_center
+        if airbox.center is None
+        else np.asarray(airbox.center, dtype=np.float64)
+    )
+    if (
+        outer_size.shape != (3,)
+        or center.shape != (3,)
+        or not np.all(np.isfinite(outer_size))
+        or not np.all(np.isfinite(center))
+        or np.any(outer_size <= 0.0)
+    ):
+        raise ValueError("swept frustum stack airbox size/center must be finite positive 3-vectors")
+    air_min = center - 0.5 * outer_size
+    air_max = center + 0.5 * outer_size
+    containment_tol = np.finfo(np.float64).eps * max(1.0, float(np.max(outer_size)))
+    if np.any(body_min <= air_min + containment_tol) or np.any(body_max >= air_max - containment_tol):
+        raise ValueError("swept frustum stack airbox must strictly contain the pillar")
+
+    radial_clearance = float(
+        min(
+            body_min[0] - air_min[0],
+            air_max[0] - body_max[0],
+            body_min[1] - air_min[1],
+            air_max[1] - body_max[1],
+        )
+    )
+    if not math.isfinite(radial_clearance) or radial_clearance <= 0.0:
+        raise ValueError("swept frustum stack airbox requires positive lateral clearance")
+
+    # Build a conformal splayed transition collar (1 pyramid5 + 4 tet4 per
+    # lateral slab quad, zero extra Steiner nodes) so thin-film 1-4 nm spacer
+    # quads transition cleanly into ~O(h_inner) tri3 faces with high scaled Jacobian.
+    def _normalize_slab_quad(quad: list[int]) -> tuple[int, int, int, int]:
+        v0, v1, v2, v3 = (int(quad[0]), int(quad[1]), int(quad[2]), int(quad[3]))
+        pts = nodes_arr[[v0, v1, v2, v3]]
+        c_q = np.mean(pts, axis=0)
+        n_q = np.cross(pts[1] - pts[0], pts[3] - pts[0]) + np.cross(pts[2] - pts[1], pts[0] - pts[1])
+        norm_len = float(np.linalg.norm(n_q))
+        if not math.isfinite(norm_len) or norm_len <= 0.0:
+            raise ValueError("degenerate lateral quad on swept frustum stack")
+        rad = np.array([c_q[0] - body_center[0], c_q[1] - body_center[1], 0.0], dtype=np.float64)
+        if float(np.dot(n_q, rad)) < 0.0:
+            v0, v1, v2, v3 = v0, v3, v2, v1
+        cyc = [v0, v1, v2, v3]
+        for rot in range(4):
+            ca, cb, cc, cd = cyc[rot], cyc[(rot + 1) % 4], cyc[(rot + 2) % 4], cyc[(rot + 3) % 4]
+            if (
+                max(nodes_arr[ca, 2], nodes_arr[cb, 2]) + 1.0e-13
+                < min(nodes_arr[cc, 2], nodes_arr[cd, 2])
+            ):
+                # Ensure (ca -> cb) runs CCW radially so (cb-ca) x (cd-ca) points outward.
+                n_check = np.cross(nodes_arr[cb] - nodes_arr[ca], nodes_arr[cd] - nodes_arr[ca])
+                if float(np.dot(n_check, rad)) < 0.0:
+                    return cb, ca, cd, cc
+                return ca, cb, cc, cd
+        raise ValueError("lateral quad is not partitioned into bottom/top z edges")
+
+    def _det3_tet(nlist: list[np.ndarray], tet: tuple[int, int, int, int]) -> float:
+        p0, p1, p2, p3 = nlist[tet[0]], nlist[tet[1]], nlist[tet[2]], nlist[tet[3]]
+        return float(np.linalg.det(np.stack((p1 - p0, p2 - p0, p3 - p0), axis=1)))
+
+    def _det_pyr(nlist: list[np.ndarray], pyr: tuple[int, int, int, int, int]) -> float:
+        # Match _cell_jacobian_determinants_batch orientation at pyramid center:
+        # (p1 - p0) x (p3 - p0) . (apex - base_center) > 0.
+        p0, p1, p2, p3, apex = nlist[pyr[0]], nlist[pyr[1]], nlist[pyr[2]], nlist[pyr[3]], nlist[pyr[4]]
+        base_c = 0.25 * (p0 + p1 + p2 + p3)
+        n_b = np.cross(p1 - p0, p3 - p0) + np.cross(p2 - p1, p0 - p1)
+        return float(np.dot(n_b, apex - base_c))
+
+    slabs_by_z: dict[tuple[float, float], list[tuple[int, int, int, int]]] = {}
+    for q_raw in lat_quads.tolist():
+        cq = _normalize_slab_quad(q_raw)
+        z_lo = round(float(0.5 * (nodes_arr[cq[0], 2] + nodes_arr[cq[1], 2])), 13)
+        z_hi = round(float(0.5 * (nodes_arr[cq[2], 2] + nodes_arr[cq[3], 2])), 13)
+        slabs_by_z.setdefault((z_lo, z_hi), []).append(cq)
+
+    sorted_slab_keys = sorted(slabs_by_z.keys())
+    if not sorted_slab_keys:
+        raise ValueError("swept frustum stack has no lateral quads")
+    n_slabs = len(sorted_slab_keys)
+    n_sectors = len(slabs_by_z[sorted_slab_keys[0]])
+    if n_sectors < 3 or any(len(slabs_by_z[k]) != n_sectors for k in sorted_slab_keys):
+        raise ValueError(
+            "swept frustum stack conforming airbox requires uniform sector count across all slabs"
+        )
+
+    ordered_slabs: list[list[tuple[int, int, int, int]]] = []
+    for s_idx, skey in enumerate(sorted_slab_keys):
+        quads_s = slabs_by_z[skey]
+        by_a = {q[0]: q for q in quads_s}
+        if len(by_a) != n_sectors:
+            raise ValueError(
+                "swept frustum stack conforming airbox requires closed single-ring lateral wall (use body-only for split slits)"
+            )
+        start_a = min(by_a.keys()) if s_idx == 0 else ordered_slabs[s_idx - 1][0][3]
+        if start_a not in by_a:
+            raise ValueError(
+                "swept frustum stack conforming airbox requires conformal slab-to-slab perimeter vertices (use body-only for split slits)"
+            )
+        ring_q: list[tuple[int, int, int, int]] = []
+        cur = start_a
+        for _ in range(n_sectors):
+            q = by_a[cur]
+            ring_q.append(q)
+            cur = q[1]
+        if cur != start_a or len(ring_q) != n_sectors:
+            raise ValueError("swept frustum stack lateral perimeter ring failed closure")
+        if s_idx > 0:
+            prev_q = ordered_slabs[s_idx - 1]
+            for it, (pq, cq) in enumerate(zip(prev_q, ring_q, strict=True)):
+                if cq[0] != pq[3] or cq[1] != pq[2]:
+                    raise ValueError(
+                        f"swept frustum stack lateral perimeter mismatch at slab {s_idx} sector {it}"
+                    )
+        ordered_slabs.append(ring_q)
+
+    inner_rings: list[list[int]] = [[q[0] for q in ordered_slabs[0]]]
+    for ring_q in ordered_slabs:
+        inner_rings.append([q[3] for q in ring_q])
+
+    center_xy = body_center[:2]
+    perim_edge_lengths = [
+        float(np.linalg.norm(nodes_arr[q[1]] - nodes_arr[q[0]]))
+        for ring_q in ordered_slabs
+        for q in ring_q
+    ]
+    mean_w = float(np.mean(perim_edge_lengths))
+    ring_radii = [
+        float(np.mean(np.linalg.norm(nodes_arr[ring, :2] - center_xy[np.newaxis, :], axis=1)))
+        for ring in inner_rings
+    ]
+    ring_z = [float(np.mean(nodes_arr[ring, 2])) for ring in inner_rings]
+    r_pillar_max = max(ring_radii)
+    dr_collar = min(0.75 * mean_w, 0.45 * radial_clearance)
+    r_mid = r_pillar_max + dr_collar
+
+    use_bottom_apex = bool(ring_radii[-1] > ring_radii[0] + 1.0e-15)
+    z_clear_lo = float(body_min[2] - air_min[2])
+    z_clear_hi = float(air_max[2] - body_max[2])
+    pillar_height = float(body_max[2] - body_min[2])
+    desired_dz = 0.65 * mean_w
+    desired_total_h = max(pillar_height, float(n_slabs) * desired_dz)
+    extra_total = max(0.0, desired_total_h - pillar_height)
+    taper_ratio = abs(ring_radii[0] - ring_radii[-1]) / max(pillar_height, 1.0e-18)
+    if ring_radii[0] > ring_radii[-1] + 1.0e-15:
+        lo_frac = 0.15 if taper_ratio > 0.25 else 0.35
+    elif ring_radii[-1] > ring_radii[0] + 1.0e-15:
+        lo_frac = 0.85 if taper_ratio > 0.25 else 0.65
+    else:
+        lo_frac = 0.50
+    hi_frac = 1.0 - lo_frac
+    z_outer_min = float(body_min[2]) - min(lo_frac * extra_total, 0.55 * z_clear_lo)
+    z_outer_max = float(body_max[2]) + min(hi_frac * extra_total, 0.65 * z_clear_hi)
+    z_outer = np.linspace(z_outer_min, z_outer_max, n_slabs + 1, dtype=np.float64)
+
+    for _ in range(3):
+        max_deficit = 0.0
+        for s in range(n_slabs):
+            if not use_bottom_apex:
+                dr_s = ring_radii[s] - ring_radii[s + 1]
+                if dr_s > 0.0:
+                    dz_s = ring_z[s + 1] - ring_z[s]
+                    n_norm = math.hypot(dz_s, dr_s)
+                    req_z = ring_z[s + 1] + (
+                        0.20 * dr_collar * n_norm - (r_mid - ring_radii[s + 1]) * dz_s
+                    ) / dr_s
+                    max_deficit = max(max_deficit, req_z - float(z_outer[s + 1]))
+            else:
+                dr_s = ring_radii[s + 1] - ring_radii[s]
+                if dr_s > 0.0:
+                    dz_s = ring_z[s + 1] - ring_z[s]
+                    n_norm = math.hypot(dz_s, dr_s)
+                    req_z = ring_z[s] - (
+                        0.20 * dr_collar * n_norm - (r_mid - ring_radii[s]) * dz_s
+                    ) / dr_s
+                    max_deficit = max(max_deficit, float(z_outer[s]) - req_z)
+        if max_deficit <= 0.0:
+            break
+        if not use_bottom_apex:
+            z_outer_min = min(float(body_min[2]), z_outer_min + max_deficit)
+            z_outer_max = min(float(body_max[2]) + 0.70 * z_clear_hi, z_outer_max + max_deficit)
+        else:
+            z_outer_max = max(float(body_max[2]), z_outer_max - max_deficit)
+            z_outer_min = max(float(body_min[2]) - 0.70 * z_clear_lo, z_outer_min - max_deficit)
+        z_outer = np.linspace(z_outer_min, z_outer_max, n_slabs + 1, dtype=np.float64)
+
+    # Use the deepest outward radial extent as the transition shell thickness.
+    transition_shell_thickness_m = float(
+        max(dr_collar, float(body_min[2]) - z_outer_min, z_outer_max - float(body_max[2]))
+    )
+
+    extra_collar_nodes: list[np.ndarray] = []
+    n_pillar_nodes = len(nodes_arr)
+    outer_rings: list[list[int]] = []
+    for s in range(n_slabs + 1):
+        ring_ids: list[int] = []
+        for nid in inner_rings[s]:
+            d_xy = nodes_arr[nid, :2] - center_xy
+            d_len = float(np.linalg.norm(d_xy))
+            if d_len <= 1.0e-18:
+                raise ValueError("degenerate perimeter radius in swept frustum collar")
+            p_xy = center_xy + r_mid * (d_xy / d_len)
+            outer_id = n_pillar_nodes + len(extra_collar_nodes)
+            extra_collar_nodes.append(np.array([p_xy[0], p_xy[1], float(z_outer[s])], dtype=np.float64))
+            ring_ids.append(outer_id)
+        outer_rings.append(ring_ids)
+
+    collar_nodes_view: list[np.ndarray] = [nodes_arr[i] for i in range(n_pillar_nodes)] + extra_collar_nodes
+    pyramid_cells_list: list[tuple[int, int, int, int, int]] = []
+    transition_tet_cells_list: list[tuple[int, int, int, int]] = []
+    collar_outer_tris: list[tuple[int, int, int]] = []
+
+    def _append_shell_tri(tri: tuple[int, int, int], interior_ref_id: int) -> None:
+        p_a, p_b, p_c = (
+            collar_nodes_view[tri[0]],
+            collar_nodes_view[tri[1]],
+            collar_nodes_view[tri[2]],
+        )
+        n_f = np.cross(p_b - p_a, p_c - p_a)
+        if float(np.dot(n_f, collar_nodes_view[interior_ref_id] - p_a)) > 0.0:
+            collar_outer_tris.append((tri[0], tri[2], tri[1]))
+        else:
+            collar_outer_tris.append(tri)
+
+    for s in range(n_slabs):
+        for it in range(n_sectors):
+            itn = (it + 1) % n_sectors
+            a, b, c, d = ordered_slabs[s][it]
+            ap = outer_rings[s][it]
+            bp = outer_rings[s][itn]
+            cp = outer_rings[s + 1][itn]
+            dp = outer_rings[s + 1][it]
+
+            if use_bottom_apex:
+                pyr_apex = bp
+                tet_candidates = (
+                    (d, c, cp, bp),
+                    (d, cp, dp, bp),
+                    (d, ap, a, bp),
+                    (d, dp, ap, bp),
+                )
+                outer_shell = (((ap, bp, dp), d), ((bp, cp, dp), d))
+                bottom_shell = (((a, b, bp), d), ((a, bp, ap), d))
+                top_shell = (((d, c, cp), bp), ((d, cp, dp), bp))
+            else:
+                pyr_apex = cp
+                tet_candidates = (
+                    (a, bp, b, cp),
+                    (a, ap, bp, cp),
+                    (a, d, dp, cp),
+                    (a, dp, ap, cp),
+                )
+                outer_shell = (((ap, bp, cp), a), ((ap, cp, dp), a))
+                bottom_shell = (((a, b, bp), cp), ((a, bp, ap), cp))
+                top_shell = (((d, c, cp), a), ((d, cp, dp), a))
+
+            pyr = (a, b, c, d, pyr_apex)
+            if (
+                _det_pyr(collar_nodes_view, pyr) <= 0.0
+                or _det3_tet(collar_nodes_view, (a, b, c, pyr_apex)) <= 0.0
+                or _det3_tet(collar_nodes_view, (a, c, d, pyr_apex)) <= 0.0
+            ):
+                raise RuntimeError("degenerate or inverted transition pyramid5 in frustum collar")
+            pyramid_cells_list.append(pyr)
+
+            for tet in tet_candidates:
+                if _det3_tet(collar_nodes_view, tet) <= 0.0:
+                    raise RuntimeError("degenerate or inverted transition tet4 in frustum collar")
+                transition_tet_cells_list.append(tet)
+
+            for tri, ref_id in outer_shell:
+                _append_shell_tri(tri, ref_id)
+            if s == 0:
+                for tri, ref_id in bottom_shell:
+                    _append_shell_tri(tri, ref_id)
+            if s == n_slabs - 1:
+                for tri, ref_id in top_shell:
+                    _append_shell_tri(tri, ref_id)
+
+    base_nodes = np.vstack([nodes_arr, np.asarray(extra_collar_nodes, dtype=np.float64)])
+    pyramid_cells = np.asarray(pyramid_cells_list, dtype=np.int32)
+    transition_tet_cells = np.asarray(transition_tet_cells_list, dtype=np.int32)
+
+    # Assemble the watertight tri3 inner shell (bottom cap + top cap + collar outer surface).
+    shell_tris_list: list[tuple[int, int, int]] = []
+    for tri in bot_tris.tolist():
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        n_vec = np.cross(base_nodes[b] - base_nodes[a], base_nodes[c] - base_nodes[a])
+        # Outward normal of bottom cap points along -z.
+        shell_tris_list.append((a, b, c) if float(n_vec[2]) < 0.0 else (a, c, b))
+    for tri in top_tris.tolist():
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        n_vec = np.cross(base_nodes[b] - base_nodes[a], base_nodes[c] - base_nodes[a])
+        # Outward normal of top cap points along +z.
+        shell_tris_list.append((a, b, c) if float(n_vec[2]) > 0.0 else (a, c, b))
+    shell_tris_list.extend(collar_outer_tris)
+    shell_tris = np.asarray(shell_tris_list, dtype=np.int32)
+
+    # Verify watertight closed 2-manifold before passing to Gmsh.
+    edge_counts: dict[tuple[int, int], int] = {}
+    for a, b, c in shell_tris_list:
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_counts[key] = edge_counts.get(key, 0) + 1
+    bad_edges = sum(1 for count in edge_counts.values() if count != 2)
+    if bad_edges > 0:
+        raise ValueError(
+            "swept frustum stack conforming airbox requires a watertight closed outer shell "
+            f"(found {bad_edges} non-manifold/open shell edges; use body-only for split slits)"
+        )
+
+    h_outer = (
+        float(airbox.maximum_element_size)
+        if airbox.maximum_element_size is not None
+        else min(
+            float(hmax) * max(float(airbox.grading_ratio) ** 4, 1.0),
+            0.40 * float(np.min(outer_size)),
+        )
+    )
+    h_inner = (
+        float(airbox.minimum_element_size)
+        if airbox.minimum_element_size is not None
+        else float(hmax)
+    )
+    if not math.isfinite(h_outer) or h_outer <= 0.0 or not math.isfinite(h_inner) or h_inner <= 0.0:
+        raise ValueError("swept frustum stack airbox element sizes must be finite and positive")
+
+    scale = 1.0e6
+    gmsh = _import_gmsh()
+    gmsh_version = str(getattr(gmsh, "__version__", "unknown"))
+    if gmsh_version != _MIXED_SHARED_GMSH_VERSION:
+        raise RuntimeError(
+            f"swept frustum stack airbox requires Gmsh {_MIXED_SHARED_GMSH_VERSION}; detected {gmsh_version}"
+        )
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    try:
+        effective_threads = _configure_gmsh_threads(gmsh, requested_threads=1, honor_environment=False)
+        if effective_threads != 1:
+            raise RuntimeError("swept frustum stack airbox requires one effective Gmsh thread")
+        gmsh.model.add("fullmag_swept_frustum_stack_airbox_v3")
+
+        shell_node_ids = np.unique(shell_tris.reshape(-1)).astype(np.int64)
+        node_to_gmsh_tag = {int(nid): idx + 1 for idx, nid in enumerate(shell_node_ids.tolist())}
+        inner_surf = 1000
+        gmsh.model.addDiscreteEntity(2, inner_surf)
+        gmsh.model.mesh.addNodes(
+            2,
+            inner_surf,
+            list(range(1, len(shell_node_ids) + 1)),
+            (base_nodes[shell_node_ids] * scale).ravel().tolist(),
+        )
+        mapped_tris = np.vectorize(node_to_gmsh_tag.__getitem__, otypes=[np.int64])(shell_tris)
+        gmsh.model.mesh.addElementsByType(
+            inner_surf,
+            2,
+            list(range(1, len(shell_tris) + 1)),
+            mapped_tris.ravel().tolist(),
+        )
+
+        outer_surfaces, outer_loop = _add_geo_box_surface_loop(
+            gmsh,
+            bounds_min=air_min * scale,
+            bounds_max=air_max * scale,
+            mesh_size=h_outer * scale,
+        )
+        inner_loop = gmsh.model.geo.addSurfaceLoop([inner_surf])
+        far_air_vol = gmsh.model.geo.addVolume([outer_loop, inner_loop])
+        gmsh.model.geo.synchronize()
+
+        if float(airbox.grading_ratio) > 1.0:
+            grading_field = _add_airbox_grading_field(
+                gmsh,
+                surface_tags=[inner_surf],
+                h_inner=h_inner * scale,
+                h_outer=h_outer * scale,
+                grading_ratio=float(airbox.grading_ratio),
+                grading_mode=str(airbox.grading_mode),
+                dist_max=max(float(np.min(0.5 * (outer_size - body_size))) * scale, h_inner * scale),
+                object_bounds_min=tuple(float(v * scale) for v in body_min),
+                object_bounds_max=tuple(float(v * scale) for v in body_max),
+                airbox_bounds_min=tuple(float(v * scale) for v in air_min),
+                airbox_bounds_max=tuple(float(v * scale) for v in air_max),
+                airbox_shape="bbox",
+                air_volume_tags=[far_air_vol],
+            )
+            if grading_field is not None:
+                gmsh.model.mesh.field.setAsBackgroundMesh(grading_field)
+        gmsh.option.setNumber("Mesh.MeshSizeMax", h_outer * scale)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+        gmsh.option.setNumber("Mesh.Algorithm", 6)
+        gmsh.option.setNumber("Mesh.Algorithm3D", int(tetrahedral_algorithm_3d))
+        gmsh.option.setNumber("Mesh.RandomFactor", 0.0)
+        gmsh.option.setNumber("Mesh.ElementOrder", 1)
+
+        with _GmshProgressLogger(gmsh):
+            gmsh.model.mesh.generate(3)
+        if optimizer == "Gmsh" and optimizer_iterations > 0:
+            gmsh.model.mesh.optimize("Gmsh", niter=int(optimizer_iterations))
+
+        # Gmsh 3D meshing renumbers node tags sequentially, so rebuild the inner-shell
+        # tag map from post-mesh discrete-surface nodes while preserving base_nodes.
+        inner_tags_post, inner_coords_post, _ = gmsh.model.mesh.getNodes(2, inner_surf)
+        if len(inner_tags_post) != len(shell_node_ids):
+            raise RuntimeError(
+                f"swept frustum stack airbox inner shell node count mismatch: expected {len(shell_node_ids)}, got {len(inner_tags_post)}"
+            )
+        post_xyz = np.asarray(inner_coords_post, dtype=np.float64).reshape((-1, 3)) / scale
+        expected_xyz = base_nodes[shell_node_ids]
+        shell_tol = 1.0e-12 * max(float(np.max(outer_size)), 1.0e-12)
+        if np.all(np.linalg.norm(post_xyz - expected_xyz, axis=1) <= shell_tol):
+            post_shell_tag_to_node = {
+                int(tag_raw): int(nid)
+                for tag_raw, nid in zip(inner_tags_post, shell_node_ids.tolist(), strict=True)
+            }
+        else:
+            from scipy.spatial import cKDTree
+
+            dists, idxs = cKDTree(expected_xyz).query(post_xyz, k=1)
+            if float(np.max(dists)) > shell_tol or len(set(idxs.tolist())) != len(shell_node_ids):
+                raise RuntimeError(
+                    "swept frustum stack airbox inner shell nodes shifted or lost bijection after 3D meshing"
+                )
+            post_shell_tag_to_node = {
+                int(tag_raw): int(shell_node_ids[int(idx)])
+                for tag_raw, idx in zip(inner_tags_post, idxs.tolist(), strict=True)
+            }
+
+        # Merge new far-air nodes while preserving base_nodes[0..len(base_nodes)-1] verbatim.
+        all_gmsh_tags, all_gmsh_coords, _ = gmsh.model.mesh.getNodes()
+        coords_3d = np.asarray(all_gmsh_coords, dtype=np.float64).reshape((-1, 3)) / scale
+        merged_nodes_list: list[np.ndarray] = [base_nodes]
+        extra_coords: list[np.ndarray] = []
+        full_tag_map = dict(post_shell_tag_to_node)
+        next_node_id = len(base_nodes)
+        for tag_raw, coord in zip(all_gmsh_tags, coords_3d, strict=True):
+            tag = int(tag_raw)
+            if tag not in full_tag_map:
+                full_tag_map[tag] = next_node_id
+                extra_coords.append(coord)
+                next_node_id += 1
+        if extra_coords:
+            merged_nodes_list.append(np.asarray(extra_coords, dtype=np.float64))
+        merged_nodes = np.vstack(merged_nodes_list)
+
+        tet_tags, tet_node_tags = gmsh.model.mesh.getElementsByType(4, far_air_vol)
+        if len(tet_tags) == 0:
+            raise RuntimeError("swept frustum stack airbox generated zero far-air tetrahedra")
+        raw_tets = np.asarray(tet_node_tags, dtype=np.int64).reshape((-1, 4))
+        far_air_tets = np.vectorize(full_tag_map.__getitem__, otypes=[np.int32])(raw_tets)
+        # Ensure strictly positive tet4 orientation.
+        p0 = merged_nodes[far_air_tets[:, 0]]
+        p1 = merged_nodes[far_air_tets[:, 1]]
+        p2 = merged_nodes[far_air_tets[:, 2]]
+        p3 = merged_nodes[far_air_tets[:, 3]]
+        dets = np.linalg.det(np.stack((p1 - p0, p2 - p0, p3 - p0), axis=2))
+        neg_mask = dets < 0.0
+        if np.any(neg_mask):
+            far_air_tets[neg_mask, 2], far_air_tets[neg_mask, 3] = (
+                far_air_tets[neg_mask, 3].copy(),
+                far_air_tets[neg_mask, 2].copy(),
+            )
+
+        outer_tris_blocks: list[np.ndarray] = []
+        for surf_tag in outer_surfaces:
+            f_tags, f_nodes = gmsh.model.mesh.getElementsByType(2, int(surf_tag))
+            if len(f_tags) == 0:
+                continue
+            raw_f = np.asarray(f_nodes, dtype=np.int64).reshape((-1, 3))
+            outer_tris_blocks.append(np.vectorize(full_tag_map.__getitem__, otypes=[np.int32])(raw_f))
+        if not outer_tris_blocks:
+            raise RuntimeError("swept frustum stack airbox generated zero outer boundary triangles")
+        outer_boundary_tris = np.vstack(outer_tris_blocks)
+
+        return {
+            "nodes": merged_nodes,
+            "pyramid_cells": pyramid_cells,
+            "transition_tet_cells": transition_tet_cells,
+            "far_air_tet_cells": far_air_tets,
+            "outer_boundary_tris": outer_boundary_tris,
+            "airbox_bounds_min_m": tuple(float(v) for v in air_min),
+            "airbox_bounds_max_m": tuple(float(v) for v in air_max),
+            "transition_shell_thickness_m": transition_shell_thickness_m,
+            "transition_shell_interface_tri3_count": int(len(collar_outer_tris)),
+            "gmsh_version": gmsh_version,
+            "effective_gmsh_thread_count": int(effective_threads),
+        }
+    finally:
+        gmsh.finalize()

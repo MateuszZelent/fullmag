@@ -18,11 +18,11 @@
 use std::path::Path;
 
 use fullmag_ir::{
-    AcousticDriveIR, EigenDampingPolicyIR, EigenTargetIR, EquilibriumMechanicalStateIR,
-    ExchangeBoundaryCondition, ExecutionPrecision, FdmEigenPlanIR, FdmElastodynamicsPlanIR,
-    FdmFrequencyResponsePlanIR, FdmMechanicalLayoutIR, FdmPlanIR, KSamplingIR,
-    MagnetostrictionLawIR, MechanicalBoundaryConditionIR, MechanicalDampingIR, PhaseConventionIR,
-    SpinWaveBoundaryKindIR,
+    AcousticDriveIR, EigenDampingPolicyIR, EigenTargetIR, ElectricBoundaryConditionIR,
+    EquilibriumMechanicalStateIR, ExchangeBoundaryCondition, ExecutionPrecision, FdmEigenPlanIR,
+    FdmElastodynamicsPlanIR, FdmFrequencyResponsePlanIR, FdmMechanicalLayoutIR, FdmPlanIR,
+    KSamplingIR, MagnetostrictionLawIR, MechanicalBoundaryConditionIR, MechanicalDampingIR,
+    PhaseConventionIR, SpinWaveBoundaryKindIR,
 };
 
 use crate::types::{
@@ -935,6 +935,12 @@ pub(crate) fn execute_fdm_coupled_eigen(
 
         let mut layers: Vec<ffi::fullmag_fdm_floquet_1d_layer_v1> =
             Vec::with_capacity(nz_m as usize);
+        let mut piezo_layers: Vec<ffi::fullmag_fdm_floquet_1d_piezo_layer_v1> =
+            Vec::with_capacity(if elasto.has_piezoelectricity { nz_m as usize } else { 0 });
+        let mut layer_include_barnett: Vec<u8> = Vec::with_capacity(nz_m as usize);
+        let mut layer_include_shape: Vec<u8> = Vec::with_capacity(nz_m as usize);
+        let mut layer_shape_normal_xyz: Vec<f64> = Vec::with_capacity(3 * nz_m as usize);
+        let mut layer_mat_ids: Vec<u16> = Vec::with_capacity(nz_m as usize);
         let h_ext = plan.fdm_base.external_field.unwrap_or([0.0, 0.0, 0.0]);
         let (cub_c1, cub_c2, cub_c3) = resolve_cubic_axes(
             plan.fdm_base.material.cubic_anisotropy_axis1,
@@ -944,6 +950,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
         for iz in 0..nz_m {
             let c_mech = ((iz * ny_m) * nx_m) as usize;
             let mid = elasto.material_id_mask[c_mech] as usize;
+            layer_mat_ids.push(mid as u16);
             let mat = &elasto.materials_voigt_lab[mid - 1];
 
             /* Reconstruct static 1D-z equilibrium strain [0, 0, duz/dz, duy/dz, dux/dz, 0] */
@@ -1169,6 +1176,34 @@ pub(crate) fn execute_fdm_coupled_eigen(
                     0u32
                 },
             });
+            layer_include_barnett.push(u8::from(
+                is_fm && mag_damp_include && mat.include_barnett_gyromagnetic,
+            ));
+            layer_include_shape.push(u8::from(is_fm && mat.include_shape_rotation));
+            layer_shape_normal_xyz.extend_from_slice(&mat.shape_normal);
+            if elasto.has_piezoelectricity {
+                if let Some(pz) = mat.piezoelectric.as_ref() {
+                    let mut e_flat = [0.0_f64; 18];
+                    for r in 0..3 {
+                        for c in 0..6 {
+                            e_flat[r * 6 + c] = pz.e_voigt_lab_c_per_m2[r][c];
+                        }
+                    }
+                    piezo_layers.push(ffi::fullmag_fdm_floquet_1d_piezo_layer_v1 {
+                        piezo_active: 1u32,
+                        reserved0: 0u32,
+                        e_voigt_lab_c_m2: e_flat,
+                        epsilon_s_lab_upper: pz.epsilon_s_lab_upper_f_per_m,
+                    });
+                } else {
+                    piezo_layers.push(ffi::fullmag_fdm_floquet_1d_piezo_layer_v1 {
+                        piezo_active: 0u32,
+                        reserved0: 0u32,
+                        e_voigt_lab_c_m2: [0.0; 18],
+                        epsilon_s_lab_upper: [0.0; 6],
+                    });
+                }
+            }
         }
 
         let lk_z_minus = if bc_z_minus == 7 {
@@ -1282,14 +1317,165 @@ pub(crate) fn execute_fdm_coupled_eigen(
             out_scaled_scale_ratio: 0.0,
         };
 
+        let mut floquet_ifaces: Vec<ffi::fullmag_fdm_schoenberg_interface_v1> = Vec::new();
+        let mut floquet_z_indices: Vec<u32> = Vec::new();
+        for iface in &elasto.mechanical_interfaces {
+            if iface.fdm_axis != Some(2) {
+                return Err(RunError {
+                    message: format!(
+                        "schoenberg_floquet_1d_requires_z_interface: Schoenberg interface '{}' has \
+                         fdm_axis={:?}; 1D Floquet layered spectral solver requires a z-normal planar \
+                         interface between adjacent z-layers",
+                        iface.id, iface.fdm_axis
+                    ),
+                });
+            }
+            for iz in 0..layer_mat_ids.len().saturating_sub(1) {
+                let m0 = layer_mat_ids[iz];
+                let m1 = layer_mat_ids[iz + 1];
+                if (m0 == iface.material_id_a && m1 == iface.material_id_b)
+                    || (m0 == iface.material_id_b && m1 == iface.material_id_a)
+                {
+                    floquet_ifaces.push(ffi::fullmag_fdm_schoenberg_interface_v1 {
+                        material_id_a: u32::from(iface.material_id_a),
+                        material_id_b: u32::from(iface.material_id_b),
+                        axis: 2,
+                        reserved0: 0,
+                        normal_lab: iface.normal_lab,
+                        tangent1_lab: iface.tangent1_lab,
+                        tangent2_lab: iface.tangent2_lab,
+                        k_principal_pa_per_m: iface.k_principal_pa_per_m,
+                        d_principal_pa_s_per_m: if mech_damp_include {
+                            iface.d_principal_pa_s_per_m
+                        } else {
+                            [0.0; 3]
+                        },
+                        k_lab_upper6_pa_per_m: iface.k_lab_upper6_pa_per_m,
+                        d_lab_upper6_pa_s_per_m: if mech_damp_include {
+                            iface.d_lab_upper6_pa_s_per_m
+                        } else {
+                            [0.0; 6]
+                        },
+                    });
+                    floquet_z_indices.push(iz as u32);
+                }
+            }
+        }
+
         let mut err_buf = vec![0u8; 4096];
-        let rc = unsafe {
-            ffi::fullmag_fdm_solve_floquet_1d_ext_v1(
-                &desc,
-                &mut res,
-                err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
-                err_buf.len() as u64,
-            )
+        let any_floquet_v21 = layer_include_barnett.iter().any(|&v| v != 0)
+            || layer_include_shape.iter().any(|&v| v != 0);
+        let any_floquet_v22 = !floquet_ifaces.is_empty();
+        let rc = if elasto.has_piezoelectricity {
+            if any_floquet_v21 || any_floquet_v22 {
+                return Err(RunError {
+                    message: "UnsupportedCapability(\"fdm_floquet_1d_piezo_v21_v22_combined_unsupported\"): combined piezoelectricity + Barnett/shape-rotation/Schoenberg-interfaces in 1D Floquet eigenmodes is not supported in v1".to_string(),
+                });
+            }
+            let mut elec_bc_z_minus: u32 = ffi::FULLMAG_FDM_ELECTRIC_BC_OPEN_CIRCUIT;
+            let mut elec_bc_z_plus: u32 = ffi::FULLMAG_FDM_ELECTRIC_BC_OPEN_CIRCUIT;
+            for bc_plan in &elasto.electric_bcs {
+                let flags = surface_face_flags(&bc_plan.surface)?;
+                let code = match &bc_plan.bc {
+                    ElectricBoundaryConditionIR::OpenCircuit { .. } => {
+                        ffi::FULLMAG_FDM_ELECTRIC_BC_OPEN_CIRCUIT
+                    }
+                    ElectricBoundaryConditionIR::Grounded { .. }
+                    | ElectricBoundaryConditionIR::DirichletPotential { .. }
+                    | ElectricBoundaryConditionIR::IdtVoltageDrive { .. }
+                    | ElectricBoundaryConditionIR::FloatingElectrode { .. } => {
+                        ffi::FULLMAG_FDM_ELECTRIC_BC_GROUNDED
+                    }
+                };
+                if flags[4] {
+                    elec_bc_z_minus = code;
+                }
+                if flags[5] {
+                    elec_bc_z_plus = code;
+                }
+            }
+            let piezo_desc = ffi::fullmag_fdm_floquet_1d_piezo_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_PIEZOELECTRIC_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_floquet_1d_piezo_desc_v1>()
+                    as u32,
+                layer_count: piezo_layers.len() as u32,
+                electric_bc_z_minus: elec_bc_z_minus,
+                electric_bc_z_plus: elec_bc_z_plus,
+                reserved0: 0u32,
+                layers: piezo_layers.as_ptr(),
+            };
+            unsafe {
+                ffi::fullmag_fdm_solve_floquet_1d_piezo_v1(
+                    &desc,
+                    &piezo_desc,
+                    &mut res,
+                    err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                    err_buf.len() as u64,
+                )
+            }
+        } else if any_floquet_v22 {
+            let v21 = ffi::fullmag_fdm_spectral_v21_physics_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_spectral_v21_physics_desc_v1>()
+                    as u32,
+                entry_count: nz_m,
+                reserved0: 0,
+                include_barnett_gyromagnetic: layer_include_barnett.as_ptr(),
+                include_shape_rotation: layer_include_shape.as_ptr(),
+                shape_normal_xyz: layer_shape_normal_xyz.as_ptr(),
+            };
+            let v22 = ffi::fullmag_fdm_spectral_v22_interfaces_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_spectral_v22_interfaces_desc_v1>()
+                    as u32,
+                interface_count: floquet_ifaces.len() as u32,
+                reserved0: 0,
+                interfaces: floquet_ifaces.as_ptr(),
+                floquet_layer_z_index: floquet_z_indices.as_ptr(),
+            };
+            unsafe {
+                ffi::fullmag_fdm_solve_floquet_1d_v22_v1(
+                    &desc,
+                    if any_floquet_v21 {
+                        &v21
+                    } else {
+                        std::ptr::null()
+                    },
+                    &v22,
+                    &mut res,
+                    err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                    err_buf.len() as u64,
+                )
+            }
+        } else if any_floquet_v21 {
+            let v21 = ffi::fullmag_fdm_spectral_v21_physics_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_spectral_v21_physics_desc_v1>()
+                    as u32,
+                entry_count: nz_m,
+                reserved0: 0,
+                include_barnett_gyromagnetic: layer_include_barnett.as_ptr(),
+                include_shape_rotation: layer_include_shape.as_ptr(),
+                shape_normal_xyz: layer_shape_normal_xyz.as_ptr(),
+            };
+            unsafe {
+                ffi::fullmag_fdm_solve_floquet_1d_v21_v1(
+                    &desc,
+                    &v21,
+                    &mut res,
+                    err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                    err_buf.len() as u64,
+                )
+            }
+        } else {
+            unsafe {
+                ffi::fullmag_fdm_solve_floquet_1d_ext_v1(
+                    &desc,
+                    &mut res,
+                    err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                    err_buf.len() as u64,
+                )
+            }
         };
         if rc != ffi::FULLMAG_FDM_OK {
             let msg = c_error_buf_to_string(&err_buf);
@@ -1548,6 +1734,20 @@ pub(crate) fn execute_fdm_coupled_eigen(
                 resolved_linear_solver: Some(solver_model.to_string()),
                 demag_operator_kind: (plan.operator.include_demag && plan.fdm_base.enable_demag)
                     .then(|| "fdm_floquet_1d_exact_layer_demag".to_string()),
+                piezoelectric_telemetry: elasto.has_piezoelectricity.then(|| {
+                    let max_res_eigen = out_res
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .fold(0.0_f64, f64::max);
+                    crate::fdm::cpu::elastodynamics_driver::build_fdm_piezo_telemetry(
+                        elasto,
+                        0.0,
+                        0.0,
+                        max_res_eigen,
+                        0.0,
+                    )
+                }).flatten(),
                 ..ExecutionProvenance::default()
             },
         })
@@ -1838,6 +2038,18 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         let mut out_strain = write_strain.then(|| vec![0.0_f64; tensor_len]);
         let mut out_stress = write_stress.then(|| vec![0.0_f64; tensor_len]);
         let mut out_u = (write_u || plan.is_elastic_only()).then(|| vec![0.0_f64; field_len]);
+        let has_piezo = elasto_eff.has_piezoelectricity;
+        let phi_stride = mech_cells.checked_mul(2).ok_or_else(|| RunError {
+            message: "FDM complex phi_e field size exceeds the address space".into(),
+        })?;
+        let phi_len = if has_piezo {
+            nf.checked_mul(phi_stride).ok_or_else(|| RunError {
+                message: "FDM frequency sweep phi_e field size exceeds the address space".into(),
+            })?
+        } else {
+            0
+        };
+        let mut out_phi_e = has_piezo.then(|| vec![0.0_f64; phi_len]);
         let mut out_m_re_im = vec![0.0_f64; field_len];
         let mut out_mean_u = vec![0.0_f64; nf * 6];
         let mut out_disp_amp = vec![0.0_f64; nf];
@@ -1922,19 +2134,185 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                         out_n_ghost_dof: 0,
                     };
 
+                    let hb_include_barnett: Vec<u8> = elasto_eff
+                        .materials_voigt_lab
+                        .iter()
+                        .map(|m| {
+                            u8::from(
+                                m.is_ferromagnet
+                                    && mag_damp_include
+                                    && m.include_barnett_gyromagnetic,
+                            )
+                        })
+                        .collect();
+                    let hb_include_shape: Vec<u8> = elasto_eff
+                        .materials_voigt_lab
+                        .iter()
+                        .map(|m| u8::from(m.is_ferromagnet && m.include_shape_rotation))
+                        .collect();
+                    let mut hb_shape_normal_xyz =
+                        Vec::with_capacity(3 * elasto_eff.materials_voigt_lab.len());
+                    for m in &elasto_eff.materials_voigt_lab {
+                        hb_shape_normal_xyz.extend_from_slice(&m.shape_normal);
+                    }
+                    let hb_ifaces: Vec<ffi::fullmag_fdm_schoenberg_interface_v1> = elasto_eff
+                        .mechanical_interfaces
+                        .iter()
+                        .map(|iface| ffi::fullmag_fdm_schoenberg_interface_v1 {
+                            material_id_a: u32::from(iface.material_id_a),
+                            material_id_b: u32::from(iface.material_id_b),
+                            axis: u32::from(iface.fdm_axis.unwrap_or(2)),
+                            reserved0: 0,
+                            normal_lab: iface.normal_lab,
+                            tangent1_lab: iface.tangent1_lab,
+                            tangent2_lab: iface.tangent2_lab,
+                            k_principal_pa_per_m: iface.k_principal_pa_per_m,
+                            d_principal_pa_s_per_m: if mech_damp_include {
+                                iface.d_principal_pa_s_per_m
+                            } else {
+                                [0.0; 3]
+                            },
+                            k_lab_upper6_pa_per_m: iface.k_lab_upper6_pa_per_m,
+                            d_lab_upper6_pa_s_per_m: if mech_damp_include {
+                                iface.d_lab_upper6_pa_s_per_m
+                            } else {
+                                [0.0; 6]
+                            },
+                        })
+                        .collect();
+                    let any_hb_v21 = hb_include_barnett.iter().any(|&v| v != 0)
+                        || hb_include_shape.iter().any(|&v| v != 0);
+                    let any_hb_v22 = !hb_ifaces.is_empty();
+
                     let mut err_buf = vec![0u8; 4096];
-                    let rc = unsafe {
-                        ffi::fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
-                            &extended_desc.base,
-                            &mut hb_res,
-                            out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-                            out_u.as_ref().map_or(0, |v| v.len() as u64),
-                            out_strain.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-                            out_stress.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-                            tensor_len as u64,
-                            err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
-                            err_buf.len() as u64,
-                        )
+                    let rc = if has_piezo {
+                        if any_hb_v21 || any_hb_v22 {
+                            return Err(RunError {
+                                message: "UnsupportedCapability(\"fdm_harmonic_balance_3d_piezo_v21_v22_combined_unsupported\"): combined piezoelectricity + Barnett/shape-rotation/Schoenberg-interfaces in 3D harmonic balance is not supported in v1".to_string(),
+                            });
+                        }
+                        let packed_piezo =
+                            crate::fdm::cpu::native_hpc::pack_piezo_ffi_desc(&elasto_eff)?;
+                        let piezo_desc = packed_piezo.as_ffi();
+                        unsafe {
+                            ffi::fullmag_fdm_solve_harmonic_balance_3d_piezo_v1(
+                                &extended_desc.base,
+                                &piezo_desc,
+                                &mut hb_res,
+                                out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_u.as_ref().map_or(0, |v| v.len() as u64),
+                                out_phi_e
+                                    .as_mut()
+                                    .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_phi_e.as_ref().map_or(0, |v| v.len() as u64),
+                                out_strain.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_stress.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                tensor_len as u64,
+                                err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                                err_buf.len() as u64,
+                            )
+                        }
+                    } else if any_hb_v22 {
+                        let v21 = ffi::fullmag_fdm_spectral_v21_physics_desc_v1 {
+                            abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1,
+                            struct_size: std::mem::size_of::<
+                                ffi::fullmag_fdm_spectral_v21_physics_desc_v1,
+                            >() as u32,
+                            entry_count: elasto_eff.materials_voigt_lab.len() as u32,
+                            reserved0: 0,
+                            include_barnett_gyromagnetic: if hb_include_barnett.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                hb_include_barnett.as_ptr()
+                            },
+                            include_shape_rotation: if hb_include_shape.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                hb_include_shape.as_ptr()
+                            },
+                            shape_normal_xyz: if hb_shape_normal_xyz.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                hb_shape_normal_xyz.as_ptr()
+                            },
+                        };
+                        let v22 = ffi::fullmag_fdm_spectral_v22_interfaces_desc_v1 {
+                            abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1,
+                            struct_size: std::mem::size_of::<
+                                ffi::fullmag_fdm_spectral_v22_interfaces_desc_v1,
+                            >() as u32,
+                            interface_count: hb_ifaces.len() as u32,
+                            reserved0: 0,
+                            interfaces: hb_ifaces.as_ptr(),
+                            floquet_layer_z_index: std::ptr::null(),
+                        };
+                        unsafe {
+                            ffi::fullmag_fdm_solve_harmonic_balance_3d_v22_v1(
+                                &extended_desc.base,
+                                if any_hb_v21 { &v21 } else { std::ptr::null() },
+                                &v22,
+                                &mut hb_res,
+                                out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_u.as_ref().map_or(0, |v| v.len() as u64),
+                                out_strain.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_stress.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                tensor_len as u64,
+                                err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                                err_buf.len() as u64,
+                            )
+                        }
+                    } else if any_hb_v21 {
+                        let v21 = ffi::fullmag_fdm_spectral_v21_physics_desc_v1 {
+                            abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1,
+                            struct_size: std::mem::size_of::<
+                                ffi::fullmag_fdm_spectral_v21_physics_desc_v1,
+                            >() as u32,
+                            entry_count: elasto_eff.materials_voigt_lab.len() as u32,
+                            reserved0: 0,
+                            include_barnett_gyromagnetic: if hb_include_barnett.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                hb_include_barnett.as_ptr()
+                            },
+                            include_shape_rotation: if hb_include_shape.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                hb_include_shape.as_ptr()
+                            },
+                            shape_normal_xyz: if hb_shape_normal_xyz.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                hb_shape_normal_xyz.as_ptr()
+                            },
+                        };
+                        unsafe {
+                            ffi::fullmag_fdm_solve_harmonic_balance_3d_v21_v1(
+                                &extended_desc.base,
+                                &v21,
+                                &mut hb_res,
+                                out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_u.as_ref().map_or(0, |v| v.len() as u64),
+                                out_strain.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_stress.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                tensor_len as u64,
+                                err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                                err_buf.len() as u64,
+                            )
+                        }
+                    } else {
+                        unsafe {
+                            ffi::fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
+                                &extended_desc.base,
+                                &mut hb_res,
+                                out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_u.as_ref().map_or(0, |v| v.len() as u64),
+                                out_strain.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_stress.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                tensor_len as u64,
+                                err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                                err_buf.len() as u64,
+                            )
+                        }
                     };
                     if rc != ffi::FULLMAG_FDM_OK {
                         let msg = c_error_buf_to_string(&err_buf);
@@ -1981,7 +2359,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         let rank0_write = !crate::artifacts::is_non_zero_mpi_rank();
         let response_dir = output_dir.join("response");
         let points_dir = response_dir.join("frequency_points");
-        if (write_u || write_strain || write_stress) && rank0_write {
+        if (write_u || write_strain || write_stress || has_piezo) && rank0_write {
             crate::mtj_sweeps::write_zarr_group(&response_dir.join("field_payloads.zarr"), None)?;
         }
         let pivot_count = (used_gpu_flag && cudss_npivots_total != u64::MAX).then_some(cudss_npivots_total);
@@ -2007,6 +2385,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         let active_volume_m3 = (active_cell_count.max(1) as f64) * cell_vol_m3;
         let mut sweep_points = Vec::with_capacity(nf);
         let mut point_paths = Vec::with_capacity(nf);
+        let mut max_abs_phi_e_global = 0.0_f64;
 
         for (fi, &freq_hz) in freqs.iter().enumerate() {
             let omega = two_pi * freq_hz;
@@ -2143,6 +2522,48 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                     "zarr_array_path": path, "shape": shape, "unit": unit, "location": "mechanical_cell_center",
                 });
             }
+            if let Some(phi_fields) = out_phi_e.as_ref() {
+                let values = &phi_fields[fi * phi_stride..(fi + 1) * phi_stride];
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(RunError {
+                        message: format!(
+                            "Non-finite FDM piezoelectric potential phi_e at frequency index {fi}"
+                        ),
+                    });
+                }
+                let max_abs_phi_e_v = values
+                    .chunks_exact(2)
+                    .map(|p| p[0].hypot(p[1]))
+                    .fold(0.0_f64, f64::max);
+                max_abs_phi_e_global = max_abs_phi_e_global.max(max_abs_phi_e_v);
+                let shape = [nz_m as usize, ny_m as usize, nx_m as usize, 2];
+                let group = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let path = format!("{group}/phi_e_complex");
+                if rank0_write {
+                    let attrs = serde_json::json!({
+                        "quantity_id": "phi_e", "unit": "V", "location": "mechanical_cell_center",
+                        "axes": ["z", "y", "x", "complex"],
+                        "complex_order": ["real", "imag"],
+                        "origin_m": elasto_orig.mech_origin_m, "cell_size_m": elasto_orig.mech_cell_m,
+                        "frequency_hz": freq_hz, "time_convention": "exp_plus_i_omega_t",
+                        "backend_engine_id": engine_id, "solver_model": solver_model,
+                    });
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group), None)?;
+                    crate::mtj_sweeps::write_zarr_f64_nd(
+                        &output_dir.join(&path),
+                        &shape,
+                        values,
+                        Some(&attrs),
+                    )?;
+                }
+                pt_json["phi_e_complex"] = serde_json::json!({
+                    "zarr_array_path": path,
+                    "shape": shape,
+                    "unit": "V",
+                    "location": "mechanical_cell_center",
+                });
+                pt_json["max_abs_phi_e_v"] = serde_json::json!(max_abs_phi_e_v);
+            }
             if rank0_write {
                 std::fs::write(
                     output_dir.join(&rel_point_path),
@@ -2273,6 +2694,20 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 resolved_linear_solver: Some(solver_model.to_string()),
                 demag_operator_kind: (plan.operator.include_demag && plan.fdm_base.enable_demag)
                     .then(|| "fdm_harmonic_balance_3d_newell_demag".to_string()),
+                piezoelectric_telemetry: has_piezo.then(|| {
+                    let max_res_hb = out_max_res
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .fold(0.0_f64, f64::max);
+                    crate::fdm::cpu::elastodynamics_driver::build_fdm_piezo_telemetry(
+                        elasto_orig,
+                        0.0,
+                        0.0,
+                        max_res_hb,
+                        max_abs_phi_e_global,
+                    )
+                }).flatten(),
                 ..ExecutionProvenance::default()
             },
         })

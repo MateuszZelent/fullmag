@@ -100,6 +100,7 @@ from fullmag.model.current_transport import (
     CurrentTransport,
 )
 from fullmag.model.energy import (
+    AirBoxPolicy,
     BulkDMI,
     Constant,
     Demag,
@@ -141,6 +142,7 @@ from fullmag.model.mechanics import (
     CrystalOrientation,
     ElasticMaterial,
     Elasticity,
+    ElectricBoundary,
     EquilibriumMechanicalState,
     HarmonicSurfaceTraction,
     IdtSurfaceTraction,
@@ -151,12 +153,16 @@ from fullmag.model.mechanics import (
     MechanicalBoundaryCondition,
     ObjectElasticityModule,
     ObjectMagnetoelasticModule,
+    ObjectPiezoelectricModule,
     PicosecondLaserStrain,
+    PiezoelectricMaterial,
+    Piezoelectricity,
     RayleighDamping,
+    SchoenbergInterface,
     coupling_to_catalog_properties,
     elasticity_to_catalog_properties,
 )
-from fullmag.model.outputs import SaveEigenDiagnostics, SaveField, SaveScalar, SaveSpectrum, SaveMode, SaveDispersion, SaveResponse, Snapshot, parse_snapshot_quantity
+from fullmag.model.outputs import FourierProjection, SaveEigenDiagnostics, SaveField, SaveScalar, SaveSpectrum, SaveMode, SaveDispersion, SaveResponse, Snapshot, parse_snapshot_quantity
 from fullmag.model.planar_monitor import (
     PlanarMonitor,
     StudyMonitorRegistry,
@@ -201,10 +207,12 @@ from fullmag.model.structure import (
     MaterialParameterField,
     ObjectRegion,
     Region,
+    VoronoiParameterField,
 )
 from fullmag.model.problem import (
     BackendTarget,
     build_geometry_assets_for_request,
+    compute_coaxial_spacer_metadata,
     DeviceTarget,
     DiscretizationHints,
     ExecutionMode,
@@ -749,6 +757,149 @@ class MechanicalBoundaryHandle:
         return bc
 
 
+class ElectricBoundaryHandle:
+    """Object-scoped quasi-electrostatic / piezoelectric boundary authoring facade."""
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: "MagnetHandle | SolidHandle") -> None:
+        self._owner = owner
+
+    def _owner_object_id(self) -> str:
+        oid = getattr(self._owner, "_object_id", None)
+        return oid if oid is not None else self._owner._name
+
+    def _qualify_surface(self, face: str) -> str:
+        cleaned = require_non_empty(str(face), "face").strip()
+        if ":" in cleaned:
+            return cleaned
+        return f"{self._owner_object_id()}:{cleaned}"
+
+    def _normalize_faces(self, faces: Sequence[str] | str) -> tuple[str, ...]:
+        raw = (faces,) if isinstance(faces, str) else tuple(faces)
+        if not raw:
+            raise ValueError("faces must contain at least one boundary surface name")
+        return tuple(self._qualify_surface(face) for face in raw)
+
+    def _append(self, bcs: Sequence[ElectricBoundary]) -> list[ElectricBoundary]:
+        self._owner._assert_active_context()
+        result = list(bcs)
+        _state._electric_bcs.extend(result)
+        return result
+
+    def grounded(self, faces: Sequence[str] | str) -> list[ElectricBoundary]:
+        """Ground one or more faces (short-circuit ``phi_e = 0``)."""
+        return self._append(
+            [ElectricBoundary.grounded(surface) for surface in self._normalize_faces(faces)]
+        )
+
+    def short_circuit(self, faces: Sequence[str] | str) -> list[ElectricBoundary]:
+        """Alias for ``grounded(faces)`` (short-circuit ``phi_e = 0``)."""
+        return self.grounded(faces)
+
+    def open_circuit(self, faces: Sequence[str] | str) -> list[ElectricBoundary]:
+        """Set electrically open-circuit insulating boundary (``D · n = 0``)."""
+        return self._append(
+            [ElectricBoundary.open_circuit(surface) for surface in self._normalize_faces(faces)]
+        )
+
+    def dirichlet(
+        self,
+        faces: Sequence[str] | str,
+        *,
+        voltage_v: float | None = None,
+        voltage: float | None = None,
+        phi_e: float | None = None,
+        voltage_phasor_v: Sequence[float] | None = None,
+        envelope: TimeEnvelope | None = None,
+    ) -> list[ElectricBoundary]:
+        """Apply a prescribed Dirichlet potential ``phi_e = V(t)`` on one or more faces."""
+        return self._append(
+            [
+                ElectricBoundary.dirichlet(
+                    surface,
+                    voltage_v=voltage_v,
+                    voltage=voltage,
+                    phi_e=phi_e,
+                    voltage_phasor_v=voltage_phasor_v,
+                    envelope=envelope,
+                )
+                for surface in self._normalize_faces(faces)
+            ]
+        )
+
+    def voltage(
+        self,
+        faces: Sequence[str] | str,
+        voltage_v: float,
+        *,
+        voltage_phasor_v: Sequence[float] | None = None,
+        envelope: TimeEnvelope | None = None,
+    ) -> list[ElectricBoundary]:
+        """Shorthand for ``dirichlet(faces, voltage_v=...)``."""
+        return self.dirichlet(
+            faces,
+            voltage_v=voltage_v,
+            voltage_phasor_v=voltage_phasor_v,
+            envelope=envelope,
+        )
+
+    def floating_electrode(
+        self,
+        face: str,
+        *,
+        electrode_id: str,
+        total_charge_c: float = 0.0,
+    ) -> ElectricBoundary:
+        """Attach a floating equipotential electrode with prescribed free charge ``Q_0`` [C]."""
+        bc = ElectricBoundary.floating_electrode(
+            self._qualify_surface(face),
+            electrode_id=electrode_id,
+            total_charge_c=total_charge_c,
+        )
+        self._append([bc])
+        return bc
+
+    def idt_voltage(
+        self,
+        *,
+        drive_id: str,
+        surface: str,
+        center_m: Sequence[float],
+        direction: Sequence[float],
+        pitch_m: float,
+        finger_pairs: int,
+        aperture_m: float,
+        voltage_amplitude_v: float,
+        frequency_hz: float,
+        metallization_ratio: float = 0.5,
+        voltage_phasor_v: Sequence[float] | None = None,
+        phase_rad: float = 0.0,
+        bipolar: bool = True,
+        envelope: TimeEnvelope | None = None,
+    ) -> ElectricBoundary:
+        """Attach an alternating-finger IDT electrode voltage drive to this object."""
+        bc = ElectricBoundary.idt_voltage(
+            drive_id=drive_id,
+            object_id=self._owner_object_id(),
+            surface=self._qualify_surface(surface),
+            center_m=center_m,
+            direction=direction,
+            pitch_m=pitch_m,
+            finger_pairs=finger_pairs,
+            metallization_ratio=metallization_ratio,
+            aperture_m=aperture_m,
+            voltage_amplitude_v=voltage_amplitude_v,
+            voltage_phasor_v=voltage_phasor_v,
+            frequency_hz=frequency_hz,
+            phase_rad=phase_rad,
+            bipolar=bipolar,
+            envelope=envelope,
+        )
+        self._append([bc])
+        return bc
+
+
 class SolidHandle:
     """Handle for a non-magnetic elastic solid domain (``Omega_NM``).
 
@@ -756,7 +907,7 @@ class SolidHandle:
     and ``.mesh``, and strictly rejects magnetic and magnetoelastic assignments.
     """
 
-    _PUBLIC_ATTRIBUTES = frozenset({"mesh", "mechanical_bc"})
+    _PUBLIC_ATTRIBUTES = frozenset({"mesh", "mechanical_bc", "electric_bc"})
     _FORBIDDEN_MAGNETIC_ATTRIBUTES = frozenset({
         "magnetoelastic",
         "Ms",
@@ -792,10 +943,12 @@ class SolidHandle:
         object.__setattr__(self, "_geometry_name", geometry_name)
         object.__setattr__(self, "_mesh_owner", mesh_owner)
         object.__setattr__(self, "_elasticity", None)
+        object.__setattr__(self, "_piezoelectricity", None)
         object.__setattr__(self, "_material", None)
         object.__setattr__(self, "_material_version", None)
         object.__setattr__(self, "mesh", mesh_owner.mesh)
         object.__setattr__(self, "mechanical_bc", MechanicalBoundaryHandle(self))
+        object.__setattr__(self, "electric_bc", ElectricBoundaryHandle(self))
 
     def _assert_active_context(self) -> None:
         if _state.current() is not self._owner_state:
@@ -849,19 +1002,41 @@ class SolidHandle:
         object.__setattr__(self, "_elasticity", value)
 
     @property
-    def material(self) -> ElasticMaterial | PublishedMaterialVersion | None:
-        """Return the elastic material or published elastic_solid version assigned to this solid."""
+    def piezoelectricity(self) -> Piezoelectricity | None:
+        """Return the piezoelectric constitutive specification attached to this solid."""
+        self._assert_active_context()
+        return self._piezoelectricity
+
+    @piezoelectricity.setter
+    def piezoelectricity(self, value: Piezoelectricity | None) -> None:
+        self._assert_active_context()
+        if value is not None and not isinstance(value, Piezoelectricity):
+            raise TypeError("solid.piezoelectricity must be a Piezoelectricity instance or None")
+        object.__setattr__(self, "_piezoelectricity", value)
+
+    @property
+    def material(self) -> ElasticMaterial | PiezoelectricMaterial | PublishedMaterialVersion | None:
+        """Return the elastic/piezoelectric material or published elastic_solid version assigned to this solid."""
         self._assert_active_context()
         if self._material_version is not None:
             return self._material_version
         return self._material
 
     @material.setter
-    def material(self, value: ElasticMaterial | PublishedMaterialVersion | None) -> None:
+    def material(
+        self,
+        value: ElasticMaterial | PiezoelectricMaterial | PublishedMaterialVersion | None,
+    ) -> None:
         self._assert_active_context()
         if value is None:
             object.__setattr__(self, "_material", None)
             object.__setattr__(self, "_material_version", None)
+            return
+        if isinstance(value, PiezoelectricMaterial):
+            object.__setattr__(self, "_material", value)
+            object.__setattr__(self, "_material_version", None)
+            object.__setattr__(self, "_elasticity", value.to_elasticity())
+            object.__setattr__(self, "_piezoelectricity", value.to_piezoelectricity())
             return
         if isinstance(value, ElasticMaterial):
             object.__setattr__(self, "_material", value)
@@ -881,10 +1056,10 @@ class SolidHandle:
         if isinstance(value, (Material, MagnetoelasticMaterial)):
             raise TypeError(
                 f"Cannot assign {type(value).__name__} to SolidHandle '{self._name}'; "
-                "only ElasticMaterial or an elastic_solid PublishedMaterialVersion is allowed on a solid"
+                "only ElasticMaterial, PiezoelectricMaterial, or an elastic_solid PublishedMaterialVersion is allowed on a solid"
             )
         raise TypeError(
-            "solid.material must be an ElasticMaterial, an elastic_solid PublishedMaterialVersion, or None"
+            "solid.material must be an ElasticMaterial, PiezoelectricMaterial, an elastic_solid PublishedMaterialVersion, or None"
         )
 
     def __repr__(self) -> str:
@@ -1039,6 +1214,178 @@ class StudyAcousticDriveRegistry:
         return _state._acoustic_drives[index]
 
 
+class StudyMechanicalInterfaceRegistry:
+    """Study-scoped registry for compliant Schoenberg linear-slip acoustic interfaces."""
+
+    def _resolve_object_id(self, target: object, field_name: str, method: str) -> str:
+        if isinstance(target, MagnetHandle):
+            target._assert_active_context()
+            return target._object_id if target._object_id is not None else target._name
+        if isinstance(target, SolidHandle):
+            target._assert_active_context()
+            return target._object_id
+        if isinstance(target, str):
+            resolved = require_non_empty(target, field_name)
+        else:
+            raise TypeError(
+                f"{method}({field_name}=...) expects MagnetHandle, SolidHandle, or object ID string"
+            )
+        known_ids = {
+            *(m._object_id if m._object_id is not None else m._name for m in _state._magnets),
+            *_state._auxiliary_geometry_object_ids.values(),
+        }
+        if known_ids and resolved not in known_ids:
+            raise ValueError(f"{method}() references unknown object_id {resolved!r}")
+        return resolved
+
+    def _register(self, iface: SchoenbergInterface) -> SchoenbergInterface:
+        if not isinstance(iface, SchoenbergInterface):
+            raise TypeError("mechanical interface must be a SchoenbergInterface instance")
+        if any(existing.id == iface.id for existing in _state._mechanical_interfaces):
+            raise ValueError(f"duplicate mechanical interface id {iface.id!r}")
+        pair = (
+            (iface.object_a, iface.object_b)
+            if iface.object_a <= iface.object_b
+            else (iface.object_b, iface.object_a)
+        )
+        for existing in _state._mechanical_interfaces:
+            ep = (
+                (existing.object_a, existing.object_b)
+                if existing.object_a <= existing.object_b
+                else (existing.object_b, existing.object_a)
+            )
+            if ep == pair:
+                raise ValueError(
+                    f"duplicate mechanical interface pair {pair!r} (already registered as {existing.id!r})"
+                )
+        _state._mechanical_interfaces.append(iface)
+        return iface
+
+    def add(self, interface: SchoenbergInterface) -> SchoenbergInterface:
+        """Register a pre-built :class:`SchoenbergInterface`."""
+        return self._register(interface)
+
+    def add_schoenberg(
+        self,
+        id: str,
+        object_a: "MagnetHandle | SolidHandle | str",
+        object_b: "MagnetHandle | SolidHandle | str",
+        *,
+        k_n: float,
+        k_t: float | None = None,
+        k_t1: float | None = None,
+        k_t2: float | None = None,
+        d_n: float = 0.0,
+        d_t: float | None = None,
+        d_t1: float | None = None,
+        d_t2: float | None = None,
+        normal: Sequence[float] | None = None,
+        tangent_axis: Sequence[float] | None = None,
+    ) -> SchoenbergInterface:
+        oid_a = self._resolve_object_id(object_a, "object_a", "add_schoenberg")
+        oid_b = self._resolve_object_id(object_b, "object_b", "add_schoenberg")
+        iface = SchoenbergInterface(
+            id=id,
+            object_a=oid_a,
+            object_b=oid_b,
+            k_n=k_n,
+            k_t=k_t,
+            k_t1=k_t1,
+            k_t2=k_t2,
+            d_n=d_n,
+            d_t=d_t,
+            d_t1=d_t1,
+            d_t2=d_t2,
+            normal=normal,
+            tangent_axis=tangent_axis,
+        )
+        return self._register(iface)
+
+    def add_from_compliance(
+        self,
+        id: str,
+        object_a: "MagnetHandle | SolidHandle | str",
+        object_b: "MagnetHandle | SolidHandle | str",
+        *,
+        z_n: float,
+        z_t: float | None = None,
+        z_t1: float | None = None,
+        z_t2: float | None = None,
+        d_n: float = 0.0,
+        d_t: float | None = None,
+        d_t1: float | None = None,
+        d_t2: float | None = None,
+        normal: Sequence[float] | None = None,
+        tangent_axis: Sequence[float] | None = None,
+    ) -> SchoenbergInterface:
+        oid_a = self._resolve_object_id(object_a, "object_a", "add_from_compliance")
+        oid_b = self._resolve_object_id(object_b, "object_b", "add_from_compliance")
+        iface = SchoenbergInterface.from_compliance(
+            id=id,
+            object_a=oid_a,
+            object_b=oid_b,
+            z_n=z_n,
+            z_t=z_t,
+            z_t1=z_t1,
+            z_t2=z_t2,
+            d_n=d_n,
+            d_t=d_t,
+            d_t1=d_t1,
+            d_t2=d_t2,
+            normal=normal,
+            tangent_axis=tangent_axis,
+        )
+        return self._register(iface)
+
+    def add_from_thin_layer(
+        self,
+        id: str,
+        object_a: "MagnetHandle | SolidHandle | str",
+        object_b: "MagnetHandle | SolidHandle | str",
+        *,
+        thickness_m: float,
+        E: float | None = None,
+        nu: float | None = None,
+        lam: float | None = None,
+        mu: float | None = None,
+        d_n: float = 0.0,
+        d_t: float = 0.0,
+        normal: Sequence[float] | None = None,
+        tangent_axis: Sequence[float] | None = None,
+    ) -> SchoenbergInterface:
+        oid_a = self._resolve_object_id(object_a, "object_a", "add_from_thin_layer")
+        oid_b = self._resolve_object_id(object_b, "object_b", "add_from_thin_layer")
+        iface = SchoenbergInterface.from_thin_layer(
+            id=id,
+            object_a=oid_a,
+            object_b=oid_b,
+            thickness_m=thickness_m,
+            E=E,
+            nu=nu,
+            lam=lam,
+            mu=mu,
+            d_n=d_n,
+            d_t=d_t,
+            normal=normal,
+            tangent_axis=tangent_axis,
+        )
+        return self._register(iface)
+
+    def __len__(self) -> int:
+        return len(_state._mechanical_interfaces)
+
+    def __iter__(self):
+        return iter(_state._mechanical_interfaces)
+
+    def __getitem__(self, index: int) -> SchoenbergInterface:
+        return _state._mechanical_interfaces[index]
+
+
+def add_mechanical_interface(interface: SchoenbergInterface) -> SchoenbergInterface:
+    """Register a compliant Schoenberg linear-slip interface on the active study world."""
+    return StudyMechanicalInterfaceRegistry().add(interface)
+
+
 class MagnetHandle:
     """Per-magnet configuration handle.
 
@@ -1057,7 +1404,7 @@ class MagnetHandle:
         "region_name", "Ms", "Aex", "Ku1", "Ku2", "anisU",
         "Kc1", "Kc2", "Kc3", "anisC1", "anisC2",
         "dmi_interface_normal",
-        "mesh", "regions", "mechanical_bc",
+        "mesh", "regions", "mechanical_bc", "electric_bc",
     })
 
     def __init__(
@@ -1108,10 +1455,13 @@ class MagnetHandle:
         self._allocated_region_ids: list[str] = []
         self._next_region_id_index = 1
         self._material_parameter_assignments: list[MaterialParameterAssignment] = []
+        self._voronoi_fields: list[VoronoiParameterField] = []
         self.regions = RegionRegistry(self)
         self._elasticity: Elasticity | None = None
         self._magnetoelastic: MagnetoelasticCoupling | None = None
+        self._piezoelectricity: Piezoelectricity | None = None
         self.mechanical_bc = MechanicalBoundaryHandle(self)
+        self.electric_bc = ElectricBoundaryHandle(self)
 
     def __setattr__(self, name: str, value: object) -> None:
         """Fence public mutations to the context that created this handle."""
@@ -1143,6 +1493,11 @@ class MagnetHandle:
         return self._object_id
 
     @property
+    def material_fields(self) -> "MagnetMaterialFieldsProxy":
+        self._assert_active_context()
+        return MagnetMaterialFieldsProxy(self)
+
+    @property
     def elasticity(self) -> Elasticity | None:
         self._assert_active_context()
         return self._elasticity
@@ -1167,6 +1522,19 @@ class MagnetHandle:
                 "magnet.magnetoelastic must be a MagnetoelasticCoupling instance or None"
             )
         self._magnetoelastic = value
+
+    @property
+    def piezoelectricity(self) -> Piezoelectricity | None:
+        """Return the piezoelectric constitutive specification attached to this magnet."""
+        self._assert_active_context()
+        return self._piezoelectricity
+
+    @piezoelectricity.setter
+    def piezoelectricity(self, value: Piezoelectricity | None) -> None:
+        self._assert_active_context()
+        if value is not None and not isinstance(value, Piezoelectricity):
+            raise TypeError("magnet.piezoelectricity must be a Piezoelectricity instance or None")
+        self._piezoelectricity = value
 
     @property
     def add_simpleantenna(self) -> "ScopedSimpleAntennaFactory":
@@ -1420,6 +1788,7 @@ class MagnetHandle:
             object_regions=object_regions,
             allocated_region_ids=tuple(self._allocated_region_ids),
             material_parameter_fields=tuple(self._material_parameter_assignments),
+            voronoi_fields=tuple(self._voronoi_fields),
             absorbing_boundary=self._absorbing_boundary,
         )
 
@@ -1783,6 +2152,37 @@ class MagnetHandle:
             format=format,
             dataset=dataset,
         )
+
+
+class MagnetMaterialFieldsProxy:
+    """Authoring proxy for ``magnet.material_fields.add(...)``."""
+
+    def __init__(self, owner: MagnetHandle) -> None:
+        self._owner = owner
+
+    def add(
+        self,
+        field_spec: VoronoiParameterField | MaterialParameterAssignment,
+    ) -> MagnetHandle:
+        self._owner._assert_active_context()
+        if isinstance(field_spec, VoronoiParameterField):
+            if self._owner._voronoi_fields:
+                raise ValueError(
+                    f"Magnet '{self._owner._name}' already has a voronoi_granular field"
+                )
+            self._owner._voronoi_fields.append(field_spec)
+            return self._owner
+        if isinstance(field_spec, MaterialParameterAssignment):
+            self._owner._material_parameter_assignments.append(field_spec)
+            return self._owner
+        raise TypeError(
+            "magnet.material_fields.add(...) expects a VoronoiParameterField "
+            "or MaterialParameterAssignment"
+        )
+
+    def all(self) -> tuple[VoronoiParameterField | MaterialParameterAssignment, ...]:
+        self._owner._assert_active_context()
+        return tuple([*self._owner._voronoi_fields, *self._owner._material_parameter_assignments])
 
 
 class MagnetizationHandle:
@@ -3310,6 +3710,7 @@ class _WorldState:
     _exchange_enabled: bool = True
     _demag_enabled: bool = True
     _demag_realization: str | None = None
+    _air_box_policy: AirBoxPolicy | None = None
     _thermal_noise: ThermalNoise | None = None
     _parameters: ParameterLibrary = field(default_factory=ParameterLibrary)
 
@@ -3323,6 +3724,8 @@ class _WorldState:
     _auxiliary_geometry_object_ids: dict[str, str] = field(default_factory=dict)
     _acoustic_drives: list[AcousticDrive] = field(default_factory=list)
     _mechanical_bcs: list[MechanicalBoundaryCondition] = field(default_factory=list)
+    _mechanical_interfaces: list[SchoenbergInterface] = field(default_factory=list)
+    _electric_bcs: list[ElectricBoundary] = field(default_factory=list)
     _couplings: CouplingRegistry = field(default_factory=CouplingRegistry)
     _exchange_bias_interfaces: list[ExchangeBiasInterface] = field(default_factory=list)
     _interfacial_anisotropies: list[InterfacialAnisotropy] = field(default_factory=list)
@@ -3708,6 +4111,11 @@ class RelaxStageSpec:
     mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
     elastic_rtol: float = 1e-10
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None
+    newton_max_iterations: int | None = None
+    newton_rtol: float | None = None
+    newton_atol: float | None = None
+    load_steps: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3725,6 +4133,11 @@ class RunStageSpec:
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
     elastic_rtol: float = 1e-10
     mechanical_dt: float | None = None
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None
+    newton_max_iterations: int | None = None
+    newton_rtol: float | None = None
+    newton_atol: float | None = None
+    load_steps: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4097,6 +4510,11 @@ def relax_stage(
     mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
     elastic_rtol: float = 1e-10,
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+    newton_max_iterations: int | None = None,
+    newton_rtol: float | None = None,
+    newton_atol: float | None = None,
+    load_steps: int | None = None,
 ) -> RelaxStageSpec:
     (
         resolved_stop,
@@ -4166,6 +4584,11 @@ def relax_stage(
         mechanics=mechanics,
         elastic_rtol=elastic_rtol,
         mechanical_solver=mechanical_solver,
+        kinematics=kinematics,
+        newton_max_iterations=newton_max_iterations,
+        newton_rtol=newton_rtol,
+        newton_atol=newton_atol,
+        load_steps=load_steps,
     )
 
 
@@ -4185,6 +4608,11 @@ def run_stage(
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     elastic_rtol: float = 1e-10,
     mechanical_dt: float | None = None,
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+    newton_max_iterations: int | None = None,
+    newton_rtol: float | None = None,
+    newton_atol: float | None = None,
+    load_steps: int | None = None,
 ) -> RunStageSpec:
     if until <= 0.0:
         raise ValueError("run_stage(until) requires a positive stop time")
@@ -4195,6 +4623,11 @@ def run_stage(
         mechanical_solver=mechanical_solver,
         elastic_rtol=elastic_rtol,
         mechanical_dt=mechanical_dt,
+        kinematics=kinematics,
+        newton_max_iterations=newton_max_iterations,
+        newton_rtol=newton_rtol,
+        newton_atol=newton_atol,
+        load_steps=load_steps,
     )
 
 
@@ -4416,6 +4849,11 @@ def _relax_problem_from_spec(spec: RelaxStageSpec) -> Problem:
         relax_mechanics=spec.mechanics,
         relax_elastic_rtol=spec.elastic_rtol,
         relax_mechanical_solver=spec.mechanical_solver,
+        relax_kinematics=spec.kinematics,
+        relax_newton_max_iterations=spec.newton_max_iterations,
+        relax_newton_rtol=spec.newton_rtol,
+        relax_newton_atol=spec.newton_atol,
+        relax_load_steps=spec.load_steps,
     )
     if spec.algorithm != "llg_overdamped" or spec.relax_alpha is None:
         return problem
@@ -4473,6 +4911,11 @@ def _capture_stage(
             run_mechanical_solver=stage_spec.mechanical_solver,
             run_elastic_rtol=stage_spec.elastic_rtol,
             run_mechanical_dt=stage_spec.mechanical_dt,
+            run_kinematics=stage_spec.kinematics,
+            run_newton_max_iterations=stage_spec.newton_max_iterations,
+            run_newton_rtol=stage_spec.newton_rtol,
+            run_newton_atol=stage_spec.newton_atol,
+            run_load_steps=stage_spec.load_steps,
         )
         if not isinstance(problem.study, TimeEvolution):
             raise TypeError("run stage requires a time-evolution study")
@@ -5083,15 +5526,33 @@ def _attach_stage_autosave(
         raise TypeError("autosave policy must be StageAutosave")
     _validate_stage_autosave_clock(stage_kind, policy)
     if not _state._magnets and any(solid._elasticity is not None for solid in _state._solids):
-        _allowed_fields = {"u", "u_dot", "eps", "sigma", "eden_el", "eden_kin_el", "omega_rot"}
+        _allowed_fields = {
+            "u",
+            "u_dot",
+            "eps",
+            "sigma",
+            "eden_el",
+            "eden_kin_el",
+            "omega_rot",
+            "pressure",
+            "omega_lat_dot",
+            "phi_e",
+            "e_field",
+            "d_field",
+        }
         _allowed_scalars = {
             "E_el",
             "E_kin_el",
+            "E_elec",
+            "H_piezo",
             "E_total",
             "e_el",
             "e_kin_el",
+            "e_elec",
+            "h_piezo",
             "e_total",
             "elastic_residual_norm",
+            "gauss_residual_norm",
             "time",
             "t",
             "step",
@@ -5287,6 +5748,11 @@ class StudyStagesBuilder:
             Literal["auto", "direct", "iterative"],
             ParamMeta(choices_ref="SUPPORTED_MECHANICAL_SOLVERS"),
         ] = "auto",
+        kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+        newton_max_iterations: int | None = None,
+        newton_rtol: float | None = None,
+        newton_atol: float | None = None,
+        load_steps: int | None = None,
     ) -> RelaxStageBuilder:
         resolved_id = self._allocate_stage_id("relax", stage_id)
         is_elastic_only = (
@@ -5332,6 +5798,11 @@ class StudyStagesBuilder:
                 mechanics=resolved_mechanics,
                 elastic_rtol=elastic_rtol,
                 mechanical_solver=mechanical_solver,
+                kinematics=kinematics,
+                newton_max_iterations=newton_max_iterations,
+                newton_rtol=newton_rtol,
+                newton_atol=newton_atol,
+                load_steps=load_steps,
             )
         )
         captured_stage, merged_constraints = self._capture_with_constraints(
@@ -5359,6 +5830,11 @@ class StudyStagesBuilder:
         mechanical_solver = legacy_run_configuration.pop("mechanical_solver", "auto")
         elastic_rtol = legacy_run_configuration.pop("elastic_rtol", 1e-10)
         mechanical_dt = legacy_run_configuration.pop("mechanical_dt", None)
+        kinematics = legacy_run_configuration.pop("kinematics", None)
+        newton_max_iterations = legacy_run_configuration.pop("newton_max_iterations", None)
+        newton_rtol = legacy_run_configuration.pop("newton_rtol", None)
+        newton_atol = legacy_run_configuration.pop("newton_atol", None)
+        load_steps = legacy_run_configuration.pop("load_steps", None)
         stage_spec = run_stage(
             until,
             mechanics=mechanics,  # type: ignore[arg-type]
@@ -5366,6 +5842,11 @@ class StudyStagesBuilder:
             mechanical_solver=mechanical_solver,  # type: ignore[arg-type]
             elastic_rtol=elastic_rtol,  # type: ignore[arg-type]
             mechanical_dt=mechanical_dt,  # type: ignore[arg-type]
+            kinematics=kinematics,  # type: ignore[arg-type]
+            newton_max_iterations=newton_max_iterations,  # type: ignore[arg-type]
+            newton_rtol=newton_rtol,  # type: ignore[arg-type]
+            newton_atol=newton_atol,  # type: ignore[arg-type]
+            load_steps=load_steps,  # type: ignore[arg-type]
         )
         resolved_id = self._allocate_stage_id("run", stage_id)
         merged_constraints = self._merge_constraints(constraints, resolved_id)
@@ -7416,6 +7897,7 @@ class StudyBuilder:
         self.stages = StudyStagesBuilder()
         self.field_drives = StudyFieldDriveRegistry()
         self.acoustic_drives = StudyAcousticDriveRegistry()
+        self.mechanical_interfaces = StudyMechanicalInterfaceRegistry()
         self.add_simpleantenna = StudySimpleAntennaFactory()
         self.terms = StudyEnergyTermRegistry()
         self.monitors = StudyMonitorRegistry(_state._planar_monitors)
@@ -7465,10 +7947,12 @@ class StudyBuilder:
                 raise ValueError(f"duplicate magnetization constraint id {component.id!r}")
             _state._magnetization_constraints.append(component)
             return component
+        if isinstance(component, SchoenbergInterface):
+            return self.mechanical_interfaces.add(component)
         raise TypeError(
             "study.add(...) expects ExchangeBiasInterface, InterfacialAnisotropy, "
             "TunnelBarrierInterface, ExternalCircuit, InterlayerExchangeCoupling, "
-            f"or FrozenSpins, got {type(component).__name__}"
+            f"FrozenSpins, or SchoenbergInterface, got {type(component).__name__}"
         )
 
     def new_vector_mask(
@@ -8079,8 +8563,17 @@ class StudyBuilder:
         model: str | None = None,
         variant: str | None = None,
         realization: str | None = None,
+        robin_beta_mode: str | None = None,
+        robin_beta_factor: float | None = None,
     ) -> "StudyBuilder":
-        demag(enabled=enabled, model=model, variant=variant, realization=realization)
+        demag(
+            enabled=enabled,
+            model=model,
+            variant=variant,
+            realization=realization,
+            robin_beta_mode=robin_beta_mode,
+            robin_beta_factor=robin_beta_factor,
+        )
         return self
 
     def exchange(self, *, enabled: bool = True) -> "StudyBuilder":
@@ -8167,6 +8660,17 @@ class StudyBuilder:
         if not isinstance(bc, MechanicalBoundaryCondition):
             raise TypeError("bc must be a MechanicalBoundaryCondition instance")
         _state._mechanical_bcs.append(bc)
+        return bc
+
+    def add_mechanical_interface(self, interface: SchoenbergInterface) -> SchoenbergInterface:
+        """Append a compliant SchoenbergInterface between two elastic bodies."""
+        return self.mechanical_interfaces.add(interface)
+
+    def add_electric_bc(self, bc: ElectricBoundary) -> ElectricBoundary:
+        """Append a pre-built ElectricBoundary (e.g., electrode, grounded, open_circuit, IDT voltage)."""
+        if not isinstance(bc, ElectricBoundary):
+            raise TypeError("bc must be an ElectricBoundary instance")
+        _state._electric_bcs.append(bc)
         return bc
 
     def to_problem(self, *, stage_index: int | None = None) -> Problem:
@@ -8256,6 +8760,7 @@ class StudyBuilder:
         include_branch_table: bool = True,
         spectrum_quantity: str = "eigenfrequency",
         spectrum_scope: str = "per_sample",
+        fourier_projection: FourierProjection | Mapping[str, object] | None = None,
         include_tracking: bool = True,
         include_residuals: bool = True,
         include_overlaps: bool = True,
@@ -8275,6 +8780,7 @@ class StudyBuilder:
             include_branch_table=include_branch_table,
             spectrum_quantity=spectrum_quantity,
             spectrum_scope=spectrum_scope,
+            fourier_projection=fourier_projection,
             include_tracking=include_tracking,
             include_residuals=include_residuals,
             include_overlaps=include_overlaps,
@@ -8725,22 +9231,38 @@ def demag(
     model: str | None = None,
     variant: str | None = None,
     realization: str | None = None,
+    robin_beta_mode: str | None = None,
+    robin_beta_factor: float | None = None,
 ) -> None:
     """Configure the demag model / realization for the flat API.
 
     New API::
 
         demag(model="airbox")
-        demag(model="airbox", variant="robin")
+        demag(model="airbox", variant="robin", robin_beta_mode="local_dipole")
 
     Legacy API (still works)::
 
-        demag(realization="poisson_robin")
+        demag(realization="poisson_robin", robin_beta_mode="local_dipole")
     """
     # Validate by constructing a Demag instance
     d = Demag(model=model, variant=variant, realization=realization)
+    resolved = d._resolved_realization()
+    if robin_beta_mode is not None or robin_beta_factor is not None:
+        if resolved not in {"auto", "poisson_robin"}:
+            raise ValueError(
+                "robin_beta_mode and robin_beta_factor require a Robin airbox "
+                f"demag realization, got {resolved!r}"
+            )
+        policy = AirBoxPolicy(
+            robin_beta_mode=robin_beta_mode,
+            robin_beta_factor=robin_beta_factor,
+        )
+        _state._air_box_policy = policy
+    elif resolved not in {"auto", "poisson_robin"}:
+        _state._air_box_policy = None
     _state._demag_enabled = bool(enabled)
-    _state._demag_realization = d._resolved_realization()
+    _state._demag_realization = resolved
 
 
 def exchange(*, enabled: bool = True) -> None:
@@ -10382,6 +10904,21 @@ def _build_explicit_mesh_assets(
     if _state._cell is not None:
         discretization_kwargs["fdm"] = FDM(cell=_state._cell)
     emit_progress("Building explicit FEM mesh asset")
+    alias_to_object_id: dict[str, str] = {}
+    for handle in _state._magnets:
+        canonical = handle._name if handle.object_id is None else handle.object_id
+        alias_to_object_id[canonical] = canonical
+        alias_to_object_id[handle._name] = canonical
+        alias_to_object_id[handle._resolved_geometry().geometry_name] = canonical
+    for aux_geom_name, aux_oid in _state._auxiliary_geometry_object_ids.items():
+        alias_to_object_id[aux_geom_name] = aux_oid
+        alias_to_object_id[aux_oid] = aux_oid
+    spacer_kinds_by_pair, vcma_interface_hints = compute_coaxial_spacer_metadata(
+        alias_to_object_id=alias_to_object_id,
+        tunnel_barriers=_state._tunnel_barriers,
+        couplings=_state._couplings.items(),
+        interfacial_anisotropies=_state._interfacial_anisotropies,
+    )
     assets = build_geometry_assets_for_request(
         requested_backend=BackendTarget.FEM,
         geometries=resolved_geometries,
@@ -10405,6 +10942,9 @@ def _build_explicit_mesh_assets(
             for handle in _state._magnets
             if handle.Ms is not None and handle.Aex is not None
         },
+        auxiliary_geometry_roles=dict(_state._auxiliary_geometry_roles),
+        spacer_kinds_by_pair=spacer_kinds_by_pair,
+        vcma_interface_hints=vcma_interface_hints,
         discretization=DiscretizationHints(**discretization_kwargs),
         study_universe=(
             _state._study_universe.to_ir()
@@ -10789,6 +11329,30 @@ def solver(
         Electron ``g``-factor. When provided, Fullmag derives
         ``gamma = mu0 * g * mu_B / hbar``.
     """
+    if all(
+        value is None
+        for value in (
+            fix_dt,
+            dt_initial,
+            dt_max,
+            max_err,
+            adaptive_timestep,
+            dt,
+            max_error,
+            dt_min,
+            integrator,
+            gamma,
+            g,
+            demag_interval_s,
+        )
+    ):
+        _state._fixed_timestep = None
+        _state._adaptive_timestep_policy = None
+        _state._integrator = "auto"
+        _state._demag_interval_s = None
+        _state._gamma = None
+        return
+
     if gamma is not None and g is not None:
         raise ValueError("solver() accepts either gamma=... or g=..., not both")
     if dt is not None and (fix_dt is not None or dt_initial is not None or max_err is not None):
@@ -11143,6 +11707,7 @@ def save(
     include_branch_table: bool = True,
     spectrum_quantity: str = "eigenfrequency",
     spectrum_scope: str = "per_sample",
+    fourier_projection: FourierProjection | Mapping[str, object] | None = None,
     include_tracking: bool = True,
     include_residuals: bool = True,
     include_overlaps: bool = True,
@@ -11168,13 +11733,23 @@ def save(
         combined with indices or branches; does not request extra eigenpairs.
     sample_indices, sample_labels : sequence, optional
         Optional sample selectors for ``"mode"`` output.
+    fourier_projection : FourierProjection or dict, optional
+        Optional FEM-volume-weighted Fourier projection specification for
+        ``"spectrum"`` output (computes ``I(k, f_n)`` without saving full 3D
+        eigenvectors).
     """
     if type(all_modes) is not bool:
         raise ValueError("all_modes must be a boolean")
     if all_modes and quantity != "mode":
         raise ValueError("all_modes applies only to mode output")
+    if fourier_projection is not None and quantity != "spectrum":
+        raise ValueError("fourier_projection applies only to spectrum output")
     if quantity == "spectrum":
-        output = SaveSpectrum(quantity=spectrum_quantity, scope=spectrum_scope)
+        output = SaveSpectrum(
+            quantity=spectrum_quantity,
+            scope=spectrum_scope,
+            fourier_projection=fourier_projection,
+        )
         _state._outputs_explicit = True
         _state._outputs.append(output)
         return
@@ -11536,6 +12111,11 @@ def _build_problem(
     relax_mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
     relax_elastic_rtol: float = 1e-10,
     relax_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+    relax_kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+    relax_newton_max_iterations: int | None = None,
+    relax_newton_rtol: float | None = None,
+    relax_newton_atol: float | None = None,
+    relax_load_steps: int | None = None,
     run_mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
     run_mechanical_scheme: Literal[
         "auto",
@@ -11548,6 +12128,11 @@ def _build_problem(
     run_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     run_elastic_rtol: float = 1e-10,
     run_mechanical_dt: float | None = None,
+    run_kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+    run_newton_max_iterations: int | None = None,
+    run_newton_rtol: float | None = None,
+    run_newton_atol: float | None = None,
+    run_load_steps: int | None = None,
     eigen_count: int = 10,
     eigen_target: str = "lowest",
     eigen_target_frequency: float | None = None,
@@ -11633,7 +12218,12 @@ def _build_problem(
     if s._magnets and s._exchange_enabled:
         energy.append(Exchange())
     if s._magnets and s._demag_enabled:
-        energy.append(Demag(realization=s._demag_realization))
+        energy.append(
+            Demag(
+                realization=s._demag_realization,
+                air_box_policy=s._air_box_policy,
+            )
+        )
     # The legacy study surface lowers uniform material DMI to one explicit
     # global term. Mixed per-object values cannot be represented that way.
     if dind is not None:
@@ -11847,6 +12437,11 @@ def _build_problem(
             mechanics=relax_mechanics,
             elastic_rtol=relax_elastic_rtol,
             mechanical_solver=relax_mechanical_solver,
+            kinematics=relax_kinematics,
+            newton_max_iterations=relax_newton_max_iterations,
+            newton_rtol=relax_newton_rtol,
+            newton_atol=relax_newton_atol,
+            load_steps=relax_load_steps,
             **relax_kwargs,
         )
     elif study_kind == "eigenmodes":
@@ -11952,6 +12547,11 @@ def _build_problem(
             mechanical_solver=run_mechanical_solver,
             elastic_rtol=run_elastic_rtol,
             mechanical_dt=run_mechanical_dt,
+            kinematics=run_kinematics,
+            newton_max_iterations=run_newton_max_iterations,
+            newton_rtol=run_newton_rtol,
+            newton_atol=run_newton_atol,
+            load_steps=run_load_steps,
         )
 
     elasticity_modules: list[ObjectElasticityModule] = []
@@ -11996,6 +12596,28 @@ def _build_problem(
                 )
             )
 
+    piezoelectric_modules: list[ObjectPiezoelectricModule] = []
+    for handle in s._magnets:
+        if handle._piezoelectricity is not None:
+            oid = handle._object_id if handle._object_id is not None else handle._name
+            piezoelectric_modules.append(
+                ObjectPiezoelectricModule(
+                    id=f"{oid}:piezoelectric",
+                    object_id=oid,
+                    piezoelectricity=handle._piezoelectricity,
+                )
+            )
+    for solid_handle in s._solids:
+        if solid_handle._piezoelectricity is not None:
+            oid = solid_handle._object_id
+            piezoelectric_modules.append(
+                ObjectPiezoelectricModule(
+                    id=f"{oid}:piezoelectric",
+                    object_id=oid,
+                    piezoelectricity=solid_handle._piezoelectricity,
+                )
+            )
+
     problem = Problem(
         name=s._name,
         magnets=magnets,
@@ -12029,8 +12651,11 @@ def _build_problem(
         excitation_analysis=s._excitation_analysis,
         geometry_asset_cache=s._geometry_asset_cache,
         mechanical_bcs=tuple(s._mechanical_bcs),
+        mechanical_interfaces=tuple(s._mechanical_interfaces),
         elasticity_modules=tuple(elasticity_modules),
         magnetoelastic_modules=tuple(magnetoelastic_modules),
+        piezoelectric_modules=tuple(piezoelectric_modules),
+        electric_bcs=tuple(s._electric_bcs),
         acoustic_drives=tuple(s._acoustic_drives),
         magnetization_constraints=tuple(s._magnetization_constraints),
         pbc=s._pbc,

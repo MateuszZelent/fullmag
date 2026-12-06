@@ -3,7 +3,17 @@ import type {
   MaterialClass,
   MaterialElasticSymmetry,
   MaterialMagnetoelasticKind,
+  MaterialMechanicalDamping,
 } from "@/kernel/api/apiTypes";
+import type {
+  ElasticKinematicsKind,
+  FiniteStrainConstitutiveModelKind,
+  Matrix3x3,
+} from "@/shared/domain/material/elasticMath";
+import type {
+  PermittivityUpper6,
+  PiezoEVoigt3x6,
+} from "@/shared/domain/physics/piezoelectricPresets";
 
 import type { MaterialAssignmentAfterCreateError } from "../../../panels/ObjectMaterialPanelModel";
 
@@ -46,7 +56,7 @@ export interface UnifiedObjectMaterialDraft {
   dind: number;
   dbulkSet: boolean;
   dbulk: number;
-  // Electrical, mechanical & magnetoelastic
+  // Electrical, mechanical & magnetoelastic (all 7 symmetries + SO(3) + 5 damping models)
   sigma: number;
   density: number;
   elasticityEnabled: boolean;
@@ -59,7 +69,28 @@ export interface UnifiedObjectMaterialDraft {
   c13: number;
   c33: number;
   c14: number;
+  c22: number;
+  c23: number;
+  c55: number;
+  c66: number;
+  voigt21Pa: readonly number[];
+  crystalRotationSo3: Matrix3x3 | null;
+  mechanicalDampingKind: MaterialMechanicalDamping["kind"];
   mechanicalDampingEta: number;
+  kelvinVoigtMode: "fq" | "voigt21";
+  kelvinVoigtFqL: number;
+  kelvinVoigtFqT: number;
+  kelvinVoigtPaS: readonly number[];
+  rayleighAlphaR: number;
+  rayleighBetaR: number;
+  elasticKinematics: ElasticKinematicsKind;
+  finiteStrainConstitutiveModel: FiniteStrainConstitutiveModelKind;
+  // Piezoelectricity (v2.2 ObjectPiezoelectricModuleIR)
+  piezoelectricEnabled: boolean;
+  piezoEVoigtCPerM2: PiezoEVoigt3x6;
+  piezoEpsilonSUpperFPerM: PermittivityUpper6;
+  piezoFreeChargeDensityCPerM3: number;
+  piezoCrystalRotationSo3: Matrix3x3 | null;
   magnetoelasticEnabled: boolean;
   magnetoelasticKind: MaterialMagnetoelasticKind;
   lambdaS: number;
@@ -69,6 +100,9 @@ export interface UnifiedObjectMaterialDraft {
   b4: number;
   anisotropyReference: MaterialAnisotropyReference;
   includeLatticeRotation: boolean;
+  includeBarnettGyromagnetic: boolean;
+  includeShapeRotation: boolean;
+  shapeNormal: readonly [number, number, number];
   // Explicit opt-in physics module activation on Apply (default false, ADR 0086)
   activateRequiredPhysics: boolean;
 }

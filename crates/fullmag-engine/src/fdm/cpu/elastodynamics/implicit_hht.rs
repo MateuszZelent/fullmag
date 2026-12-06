@@ -12,12 +12,65 @@ use super::absorbers_and_drives::{
     ThermalMechanicalBath,
 };
 use super::boundary_closure::{
-    solve_boundary_ghost_closure_with_source, Bdf2SurfaceHistory, GhostClosureConfig,
+    solve_boundary_ghost_closure_v21, Bdf2SurfaceHistory, GhostClosureConfig,
 };
 use super::staggered_grid::{
-    CellMagneticAnisotropy, MechanicalMagneticSource, StaggeredVirieuxGrid,
+    CellMagneticAnisotropy, ElasticStiffnessMode, MechanicalMagneticSource, StaggeredVirieuxGrid,
 };
-use super::verlet_multirate::{evaluate_total_forces_ex, ForceEvalScratch};
+use super::verlet_multirate::{evaluate_total_forces_v21, ForceEvalScratch};
+
+/// Accumulate `scale * F_p(q)` where `F_p(q) = -B^T q` is the exact discrete nodal force
+/// from isotropic cell normal stress `sigma_aa = -q_c` on all active non-Dirichlet faces.
+pub(super) fn add_cell_pressure_force(
+    grid: &StaggeredVirieuxGrid,
+    cell_q: &[f64],
+    scale: f64,
+    fx: &mut [f64],
+    fy: &mut [f64],
+    fz: &mut [f64],
+) {
+    let ax = scale * grid.vc / grid.cell_m[0];
+    let ay = scale * grid.vc / grid.cell_m[1];
+    let az = scale * grid.vc / grid.cell_m[2];
+    let is_ps2d = grid.layout == FdmMechanicalLayoutIR::PlaneStress2D;
+    for iz in 0..grid.nz {
+        for iy in 0..grid.ny {
+            for ix in 0..grid.nx {
+                let c = grid.cell_idx(ix, iy, iz);
+                if grid.material_id_mask[c] == 0 {
+                    continue;
+                }
+                let q = cell_q[c];
+                if q == 0.0 {
+                    continue;
+                }
+                let (fx0, fx1) = grid.cell_normal_faces(0, ix, iy, iz);
+                if grid.faces_x[fx0].active && !grid.faces_x[fx0].is_dirichlet {
+                    fx[fx0] -= ax * q;
+                }
+                if grid.faces_x[fx1].active && !grid.faces_x[fx1].is_dirichlet {
+                    fx[fx1] += ax * q;
+                }
+                let (fy0, fy1) = grid.cell_normal_faces(1, ix, iy, iz);
+                if grid.faces_y[fy0].active && !grid.faces_y[fy0].is_dirichlet {
+                    fy[fy0] -= ay * q;
+                }
+                if grid.faces_y[fy1].active && !grid.faces_y[fy1].is_dirichlet {
+                    fy[fy1] += ay * q;
+                }
+                if !is_ps2d {
+                    let (fz0, fz1) = grid.cell_normal_faces(2, ix, iy, iz);
+                    if grid.faces_z[fz0].active && !grid.faces_z[fz0].is_dirichlet {
+                        fz[fz0] -= az * q;
+                    }
+                    if grid.faces_z[fz1].active && !grid.faces_z[fz1].is_dirichlet {
+                        fz[fz1] += az * q;
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Persistent acceleration buffer `a^n` for `HHT-alpha`.
 #[derive(Debug, Clone, Default)]
@@ -95,19 +148,56 @@ pub fn apply_linear_stiffness_viscous_action_src(
     yy: &mut [f64],
     yz: &mut [f64],
 ) -> Result<(), EngineError> {
+    apply_linear_stiffness_viscous_action_mode(
+        grid,
+        px,
+        py,
+        pz,
+        c_k,
+        c_v,
+        mag_src,
+        ElasticStiffnessMode::Full,
+        scratch,
+        ghost_buf,
+        yx,
+        yy,
+        yz,
+    )
+}
+
+/// v2.1 linear stiffness + Melcher/shape-rotation stiffness + Kelvin–Voigt + Barnett drag operator
+/// with selectable `ElasticStiffnessMode` (`Full`, `Reduced`, `AugmentedLagrangian`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_linear_stiffness_viscous_action_mode(
+    grid: &StaggeredVirieuxGrid,
+    px: &[f64],
+    py: &[f64],
+    pz: &[f64],
+    c_k: f64,
+    c_v: f64,
+    mag_src: MechanicalMagneticSource<'_>,
+    stiffness_mode: ElasticStiffnessMode,
+    scratch: &mut ForceEvalScratch,
+    ghost_buf: &mut Vec<f64>,
+    yx: &mut [f64],
+    yy: &mut [f64],
+    yz: &mut [f64],
+) -> Result<(), EngineError> {
     scratch.ensure_sizes(grid);
     let nc = grid.cell_count();
-    let lin_visc_ratio = if grid.has_any_viscosity && c_v > 0.0 && c_k.abs() > 1.0e-30 {
+    let lin_visc_ratio = if (grid.has_any_viscosity || grid.has_any_barnett)
+        && c_v > 0.0
+        && c_k.abs() > 1.0e-30
+    {
         c_v / c_k
     } else {
         0.0
     };
 
     // Exact linear Schur ghost elimination for homogeneous Dirichlet & zero static loads,
-    // including the exact linearized Melcher rotational stiffness K_rot(m) and linear
-    // viscoelastic ratio c_v / c_k so K_eff = (c_k*(K_FDM + K_rot) + c_v*C_KV)_elim
-    // matches the viscoelastic HHT residual and is strictly symmetric!
-    let _ = solve_boundary_ghost_closure_with_source(
+    // including linearized Melcher + Nanson shape-rotation stiffness and linear viscoelastic
+    // + Barnett drag ratio c_v / c_k so K_eff is strictly symmetric!
+    let _ = solve_boundary_ghost_closure_v21(
         grid,
         px,
         py,
@@ -116,11 +206,13 @@ pub fn apply_linear_stiffness_viscous_action_src(
         None,
         None,
         None,
+        None,
         false,
         true,
         GhostClosureConfig {
             linear_homogeneous_only: true,
             linear_viscous_ratio: lin_visc_ratio,
+            stiffness_mode,
             ..GhostClosureConfig::default()
         },
         ghost_buf,
@@ -145,20 +237,123 @@ pub fn apply_linear_stiffness_viscous_action_src(
         &mut scratch.cell_omega,
     );
 
-    // Build linearized Melcher rotational stress K_rot(m) * omega(p) if active.
+    // Homogeneous piezoelectric Schur action K_{u,phi} K_{phi,phi}^{-1} K_{u,phi}^T p
+    // (including coupled free-surface ghost shear closure when piezo shear is non-zero!).
+    let mut piezo_lin_active = false;
+    if c_k.abs() > 0.0 {
+        if let Some(piezo) = &grid.piezo {
+            piezo_lin_active = true;
+            piezo.solve_for_strain(grid, &scratch.cell_e_voigt, 0.0, true, &mut scratch.piezo_state)?;
+            let ng = grid.ghost_edges.len();
+            let mut has_piezo_shear = false;
+            if ng > 0 {
+                for cd in &piezo.cells {
+                    let sp = scratch.piezo_state.sigma_piezo[cd.cell_idx];
+                    if sp[3] != 0.0 || sp[4] != 0.0 || sp[5] != 0.0 {
+                        has_piezo_shear = true;
+                        break;
+                    }
+                }
+            }
+            if ng > 0 && has_piezo_shear {
+                let mut prev_ghost = vec![0.0_f64; ng];
+                for _iter in 0..64 {
+                    prev_ghost.copy_from_slice(ghost_buf);
+                    let _ = solve_boundary_ghost_closure_v21(
+                        grid,
+                        px,
+                        py,
+                        pz,
+                        mag_src,
+                        None,
+                        Some(scratch.piezo_state.sigma_piezo.as_slice()),
+                        None,
+                        None,
+                        false,
+                        true,
+                        GhostClosureConfig {
+                            linear_homogeneous_only: true,
+                            linear_viscous_ratio: lin_visc_ratio,
+                            stiffness_mode,
+                            ..GhostClosureConfig::default()
+                        },
+                        ghost_buf,
+                    )?;
+                    let mut max_dg = 0.0_f64;
+                    let mut max_g = 0.0_f64;
+                    for g in 0..ng {
+                        max_dg = max_dg.max((ghost_buf[g] - prev_ghost[g]).abs());
+                        max_g = max_g.max(ghost_buf[g].abs());
+                    }
+                    grid.compute_edge_kinematics(
+                        px,
+                        py,
+                        pz,
+                        ghost_buf,
+                        true,
+                        &mut scratch.edge_eps,
+                        &mut scratch.edge_omega,
+                    );
+                    grid.compute_cell_strains_and_rotations(
+                        px,
+                        py,
+                        pz,
+                        &scratch.edge_eps,
+                        &scratch.edge_omega,
+                        &mut scratch.cell_e_voigt,
+                        &mut scratch.cell_omega,
+                    );
+                    piezo.solve_for_strain(
+                        grid,
+                        &scratch.cell_e_voigt,
+                        0.0,
+                        true,
+                        &mut scratch.piezo_state,
+                    )?;
+                    if max_dg <= 1.0e-15 * (max_g + 1.0e-18) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Build linearized Melcher rotational stress K_rot(m) * omega(p) and Nanson shape stiffness K_ss(m) * s(p).
     scratch.cell_mel_sym.fill([0.0; 6]);
     scratch.cell_mel_rot.fill([0.0; 3]);
-    if grid.include_lattice_rotation && mag_src.is_some() {
+    if piezo_lin_active {
+        for c in 0..nc {
+            scratch.cell_mel_sym[c] = scratch.piezo_state.sigma_piezo[c];
+        }
+    }
+    if (grid.include_lattice_rotation || grid.has_any_shape_rotation) && mag_src.is_some() {
         for c in 0..nc {
             let Some(mat) = grid.cell_material(c) else {
                 continue;
             };
-            if mat.is_ferromagnet && mat.include_lattice_rotation {
+            if !mat.is_ferromagnet {
+                continue;
+            }
+            if grid.include_lattice_rotation && mat.include_lattice_rotation {
                 let krot = mag_src.cell_melcher_stiffness_3x3(grid, c);
                 let w = scratch.cell_omega[c];
                 for r in 0..3 {
                     scratch.cell_mel_rot[c][r] =
                         krot[r][0] * w[0] + krot[r][1] * w[1] + krot[r][2] * w[2];
+                }
+            }
+            if grid.has_any_shape_rotation && mat.include_shape_rotation {
+                let (ss, sr) = mag_src.cell_shape_rotation_linear(
+                    grid,
+                    c,
+                    scratch.cell_e_voigt[c],
+                    scratch.cell_omega[c],
+                );
+                for j in 0..6 {
+                    scratch.cell_mel_sym[c][j] += ss[j];
+                }
+                for j in 0..3 {
+                    scratch.cell_mel_rot[c][j] += sr[j];
                 }
             }
         }
@@ -185,11 +380,12 @@ pub fn apply_linear_stiffness_viscous_action_src(
         (None, None)
     };
 
-    // Scale elastic strain & rotational stress by c_k so one pass yields -(c_k K + c_v C_KV) p!
+    // Scale elastic strain & stiffness stresses by c_k so one pass yields -(c_k K + c_v C_KV + c_v D_Barnett) p!
     if (c_k - 1.0).abs() > 1.0e-15 {
         for c in 0..nc {
             for a in 0..6 {
                 scratch.cell_e_voigt[c][a] *= c_k;
+                scratch.cell_mel_sym[c][a] *= c_k;
             }
             for a in 0..3 {
                 scratch.cell_mel_rot[c][a] *= c_k;
@@ -202,7 +398,19 @@ pub fn apply_linear_stiffness_viscous_action_src(
         }
     }
 
-    grid.compute_stresses_from_kinematics(
+    // Add linearized Barnett rotational drag stress c_v * D_Barnett * p (strictly PSD!).
+    if grid.has_any_barnett && c_v > 0.0 && mag_src.is_some() {
+        for c in 0..nc {
+            let w = scratch.cell_omega[c];
+            let omega_lat_p = [-c_v * w[0], c_v * w[1], -c_v * w[2]];
+            let sd = mag_src.cell_barnett_drag_stress(grid, c, omega_lat_p);
+            scratch.cell_mel_rot[c][0] += sd[0];
+            scratch.cell_mel_rot[c][1] += sd[1];
+            scratch.cell_mel_rot[c][2] += sd[2];
+        }
+    }
+
+    grid.compute_stresses_from_kinematics_mode(
         &scratch.cell_e_voigt,
         cell_edot_opt,
         &scratch.edge_eps,
@@ -211,6 +419,8 @@ pub fn apply_linear_stiffness_viscous_action_src(
         &scratch.cell_mel_rot,
         None,
         false,
+        stiffness_mode,
+        None,
         &mut scratch.cell_sigma_norm,
         &mut scratch.edge_sigma_sym,
         &mut scratch.edge_sigma_rot,
@@ -224,7 +434,7 @@ pub fn apply_linear_stiffness_viscous_action_src(
         yy,
         yz,
     );
-    // assemble_forces returns F = -(c_k K + c_v C_KV) p => negate to obtain +(c_k K + c_v C_KV) p!
+    // assemble_forces returns F = -(c_k K + c_v C_KV + c_v D_Barnett) p => negate!
     for v in yx.iter_mut() {
         *v = -*v;
     }
@@ -323,6 +533,74 @@ pub fn step_implicit_hht_src(
     rtol: f64,
     max_iters: usize,
 ) -> Result<(), EngineError> {
+    let mut dummy_p = Vec::new();
+    let mut dummy_p_valid = false;
+    step_implicit_hht_v21(
+        grid,
+        hht_alpha,
+        ux,
+        uy,
+        uz,
+        vx,
+        vy,
+        vz,
+        hht_state,
+        &mut dummy_p,
+        &mut dummy_p_valid,
+        ghost_eps,
+        bdf2_hist,
+        pml_state,
+        scratch,
+        src_start,
+        src_end,
+        None,
+        None,
+        abl,
+        pml,
+        drives,
+        thermal,
+        t_start,
+        dt,
+        step_id,
+        rtol,
+        max_iters,
+    )
+}
+
+/// v2.1 3D implicit `HHT-alpha` step supporting Barnett/EdH coupling, Nanson shape rotation,
+/// and exact finite-`lambda_split` Augmented-Lagrangian Uzawa mixed `u-p` saddle-point solves
+/// when `grid.use_mixed_up_incompressible && !PlaneStress2D`.
+#[allow(clippy::too_many_arguments)]
+pub fn step_implicit_hht_v21(
+    grid: &StaggeredVirieuxGrid,
+    hht_alpha: f64,
+    ux: &mut [f64],
+    uy: &mut [f64],
+    uz: &mut [f64],
+    vx: &mut [f64],
+    vy: &mut [f64],
+    vz: &mut [f64],
+    hht_state: &mut ImplicitHhtState,
+    cell_pressure: &mut Vec<f64>,
+    cell_pressure_valid: &mut bool,
+    ghost_eps: &mut Vec<f64>,
+    bdf2_hist: &mut Bdf2SurfaceHistory,
+    pml_state: &mut AdeCfsPmlState,
+    scratch: &mut ForceEvalScratch,
+    src_start: MechanicalMagneticSource<'_>,
+    src_end: MechanicalMagneticSource<'_>,
+    dm_dt_start: Option<&[[f64; 3]]>,
+    dm_dt_end: Option<&[[f64; 3]]>,
+    abl: &PerObjectAblDamping,
+    pml: &AdeCfsPmlEngine,
+    drives: &AcousticDriveEvaluator,
+    thermal: &ThermalMechanicalBath,
+    t_start: f64,
+    dt: f64,
+    step_id: u64,
+    rtol: f64,
+    max_iters: usize,
+) -> Result<(), EngineError> {
     if dt <= 0.0 {
         return Ok(());
     }
@@ -330,11 +608,44 @@ pub fn step_implicit_hht_src(
     let beta = 0.25 * (1.0 - alpha) * (1.0 - alpha);
     let gamma = 0.5 - alpha;
     let is_ps2d = grid.layout == FdmMechanicalLayoutIR::PlaneStress2D;
+    let use_mixed_up = grid.use_mixed_up_incompressible && !is_ps2d;
+    let barnett_active = grid.has_any_barnett;
+    let nc = grid.cell_count();
     let nfx = grid.n_fx;
     let nfy = grid.n_fy;
     let nfz = grid.n_fz;
     let off_y = nfx as u64;
     let off_z = (nfx + nfy) as u64;
+
+    let mut div_un = Vec::new();
+    if use_mixed_up {
+        if cell_pressure.len() != nc {
+            cell_pressure.resize(nc, 0.0);
+            *cell_pressure_valid = false;
+        }
+        grid.compute_cell_divergence(ux, uy, uz, &mut div_un);
+        if !*cell_pressure_valid {
+            for c in 0..nc {
+                if let Some(mat) = grid.cell_material(c) {
+                    cell_pressure[c] = -mat.lambda_split * div_un[c];
+                } else {
+                    cell_pressure[c] = 0.0;
+                }
+            }
+            *cell_pressure_valid = true;
+        }
+    }
+    let res_mode = if use_mixed_up {
+        ElasticStiffnessMode::Reduced
+    } else {
+        ElasticStiffnessMode::Full
+    };
+    let lhs_mode = if use_mixed_up {
+        ElasticStiffnessMode::AugmentedLagrangian
+    } else {
+        ElasticStiffnessMode::Full
+    };
+    let p_n_opt = use_mixed_up.then_some(cell_pressure.as_slice());
 
     // Exact piecewise-constant FDT Langevin mass-damping thermal force f_th over [t_n, t_{n+1}]:
     // f_th = (M / dt) * (dv_1 + dv_2) has Var(f_th) = 2 * M * eta_M * k_B * T / dt.
@@ -379,7 +690,7 @@ pub fn step_implicit_hht_src(
     let mut fn_x = vec![0.0_f64; nfx];
     let mut fn_y = vec![0.0_f64; nfy];
     let mut fn_z = vec![0.0_f64; nfz];
-    evaluate_total_forces_ex(
+    evaluate_total_forces_v21(
         grid,
         ux,
         uy,
@@ -388,6 +699,10 @@ pub fn step_implicit_hht_src(
         vy,
         vz,
         src_start,
+        dm_dt_start,
+        barnett_active,
+        res_mode,
+        p_n_opt,
         drives,
         pml,
         &deterministic,
@@ -509,7 +824,7 @@ pub fn step_implicit_hht_src(
     let mut fnp1_x = vec![0.0_f64; nfx];
     let mut fnp1_y = vec![0.0_f64; nfy];
     let mut fnp1_z = vec![0.0_f64; nfz];
-    evaluate_total_forces_ex(
+    evaluate_total_forces_v21(
         grid,
         ux,
         uy,
@@ -518,6 +833,10 @@ pub fn step_implicit_hht_src(
         &vt_y,
         &vt_z,
         src_end,
+        dm_dt_end,
+        barnett_active,
+        res_mode,
+        p_n_opt,
         drives,
         pml,
         &deterministic,
@@ -563,10 +882,10 @@ pub fn step_implicit_hht_src(
         }
     }
 
-    // 4. Solve SPD system A_HHT * du = rhs via Jacobi-preconditioned Conjugate Gradient.
+    // 4. Solve SPD system A_HHT * du = rhs (or mixed u-p Augmented-Lagrangian Uzawa when incompressible).
     let c_k = 1.0 + alpha;
     let c_v = gamma * (1.0 + alpha) / (beta * dt);
-    let (kdiag_x, kdiag_y, kdiag_z) = grid.approximate_stiffness_diagonal();
+    let (kdiag_x, kdiag_y, kdiag_z) = grid.approximate_stiffness_diagonal_mode(lhs_mode);
     let mut inv_m_x = vec![0.0_f64; nfx];
     let mut inv_m_y = vec![0.0_f64; nfy];
     let mut inv_m_z = vec![0.0_f64; nfz];
@@ -603,7 +922,299 @@ pub fn step_implicit_hht_src(
     let mut duy = vec![0.0_f64; nfy];
     let mut duz = vec![0.0_f64; nfz];
 
-    if rhs_norm > 1.0e-300 {
+    if use_mixed_up {
+        let mut r_p0 = vec![0.0_f64; nc];
+        let mut rp0_norm2 = 0.0_f64;
+        for c in 0..nc {
+            if let Some(mat) = grid.cell_material(c) {
+                r_p0[c] = -(cell_pressure[c] / mat.lambda_split + div_un[c]);
+                rp0_norm2 += r_p0[c] * r_p0[c];
+            }
+        }
+        let mut dp = vec![0.0_f64; nc];
+        if rhs_norm > 1.0e-300 || rp0_norm2.sqrt() > 1.0e-300 {
+            let mut dp_eff = vec![0.0_f64; nc];
+            let mut q_rhs = vec![0.0_f64; nc];
+            let mut div_du = vec![0.0_f64; nc];
+            let mut bx_sw = vec![0.0_f64; nfx];
+            let mut by_sw = vec![0.0_f64; nfy];
+            let mut bz_sw = vec![0.0_f64; nfz];
+            let mut rx = vec![0.0_f64; nfx];
+            let mut ry = vec![0.0_f64; nfy];
+            let mut rz = vec![0.0_f64; nfz];
+            let mut zx = vec![0.0_f64; nfx];
+            let mut zy = vec![0.0_f64; nfy];
+            let mut zz = vec![0.0_f64; nfz];
+            let mut px = vec![0.0_f64; nfx];
+            let mut py = vec![0.0_f64; nfy];
+            let mut pz = vec![0.0_f64; nfz];
+            let mut apx = vec![0.0_f64; nfx];
+            let mut apy = vec![0.0_f64; nfy];
+            let mut apz = vec![0.0_f64; nfz];
+            let mut ghost_tmp = vec![0.0_f64; grid.ghost_edges.len()];
+
+            let inner_rtol = (rtol * 0.1).clamp(1.0e-14, 1.0e-11);
+            let outer_rtol = rtol.clamp(1.0e-14, 1.0e-5);
+            let max_uzawa = 128usize;
+            let mut total_iters = 0usize;
+            let mut last_rel = 1.0_f64;
+            let max_pcg = max_iters.max(64);
+
+            for sweep in 0..max_uzawa {
+                for c in 0..nc {
+                    if let Some(mat) = grid.cell_material(c) {
+                        dp_eff[c] = (1.0 - mat.gamma_al / mat.lambda_split) * dp[c];
+                        q_rhs[c] = dp_eff[c] + mat.gamma_al * r_p0[c];
+                    } else {
+                        dp_eff[c] = 0.0;
+                        q_rhs[c] = 0.0;
+                    }
+                }
+                bx_sw.copy_from_slice(&rhs_x);
+                by_sw.copy_from_slice(&rhs_y);
+                bz_sw.copy_from_slice(&rhs_z);
+                add_cell_pressure_force(grid, &q_rhs, c_k, &mut bx_sw, &mut by_sw, &mut bz_sw);
+                let sw_norm = (bx_sw.iter().map(|v| v * v).sum::<f64>()
+                    + by_sw.iter().map(|v| v * v).sum::<f64>()
+                    + bz_sw.iter().map(|v| v * v).sum::<f64>())
+                .sqrt();
+
+                if sw_norm > 1.0e-300 {
+                    // Warm-start residual r = b_sw - A_AL * du
+                    if sweep > 0 {
+                        apply_linear_stiffness_viscous_action_mode(
+                            grid,
+                            &dux,
+                            &duy,
+                            &duz,
+                            c_k,
+                            c_v,
+                            src_end,
+                            ElasticStiffnessMode::AugmentedLagrangian,
+                            scratch,
+                            &mut ghost_tmp,
+                            &mut apx,
+                            &mut apy,
+                            &mut apz,
+                        )?;
+                        for (i, info) in grid.faces_x.iter().enumerate() {
+                            if info.active && !info.is_dirichlet {
+                                let g_f = info.rayleigh_damping + abl.face_x[i] + info.impedance_normal / info.mass;
+                                rx[i] = bx_sw[i] - (apx[i] + (inv_b_dt2 + c_v * g_f) * info.mass * dux[i]);
+                            } else {
+                                rx[i] = 0.0;
+                            }
+                        }
+                        for (i, info) in grid.faces_y.iter().enumerate() {
+                            if info.active && !info.is_dirichlet {
+                                let g_f = info.rayleigh_damping + abl.face_y[i] + info.impedance_normal / info.mass;
+                                ry[i] = by_sw[i] - (apy[i] + (inv_b_dt2 + c_v * g_f) * info.mass * duy[i]);
+                            } else {
+                                ry[i] = 0.0;
+                            }
+                        }
+                        for (i, info) in grid.faces_z.iter().enumerate() {
+                            if info.active && !info.is_dirichlet {
+                                let g_f = info.rayleigh_damping + abl.face_z[i] + info.impedance_normal / info.mass;
+                                rz[i] = bz_sw[i] - (apz[i] + (inv_b_dt2 + c_v * g_f) * info.mass * duz[i]);
+                            } else {
+                                rz[i] = 0.0;
+                            }
+                        }
+                    } else {
+                        rx.copy_from_slice(&bx_sw);
+                        ry.copy_from_slice(&by_sw);
+                        rz.copy_from_slice(&bz_sw);
+                    }
+
+                    let r_init = (rx.iter().map(|v| v * v).sum::<f64>()
+                        + ry.iter().map(|v| v * v).sum::<f64>()
+                        + rz.iter().map(|v| v * v).sum::<f64>())
+                    .sqrt();
+                    if r_init > inner_rtol * sw_norm {
+                        let mut rz_dot = 0.0_f64;
+                        for i in 0..nfx {
+                            zx[i] = inv_m_x[i] * rx[i];
+                            px[i] = zx[i];
+                            rz_dot += rx[i] * zx[i];
+                        }
+                        for i in 0..nfy {
+                            zy[i] = inv_m_y[i] * ry[i];
+                            py[i] = zy[i];
+                            rz_dot += ry[i] * zy[i];
+                        }
+                        for i in 0..nfz {
+                            zz[i] = inv_m_z[i] * rz[i];
+                            pz[i] = zz[i];
+                            rz_dot += rz[i] * zz[i];
+                        }
+                        for _it in 1..=max_pcg {
+                            total_iters += 1;
+                            apply_linear_stiffness_viscous_action_mode(
+                                grid,
+                                &px,
+                                &py,
+                                &pz,
+                                c_k,
+                                c_v,
+                                src_end,
+                                ElasticStiffnessMode::AugmentedLagrangian,
+                                scratch,
+                                &mut ghost_tmp,
+                                &mut apx,
+                                &mut apy,
+                                &mut apz,
+                            )?;
+                            for (i, info) in grid.faces_x.iter().enumerate() {
+                                if info.active && !info.is_dirichlet {
+                                    let g_f = info.rayleigh_damping + abl.face_x[i] + info.impedance_normal / info.mass;
+                                    apx[i] += (inv_b_dt2 + c_v * g_f) * info.mass * px[i];
+                                } else {
+                                    apx[i] = 0.0;
+                                }
+                            }
+                            for (i, info) in grid.faces_y.iter().enumerate() {
+                                if info.active && !info.is_dirichlet {
+                                    let g_f = info.rayleigh_damping + abl.face_y[i] + info.impedance_normal / info.mass;
+                                    apy[i] += (inv_b_dt2 + c_v * g_f) * info.mass * py[i];
+                                } else {
+                                    apy[i] = 0.0;
+                                }
+                            }
+                            for (i, info) in grid.faces_z.iter().enumerate() {
+                                if info.active && !info.is_dirichlet {
+                                    let g_f = info.rayleigh_damping + abl.face_z[i] + info.impedance_normal / info.mass;
+                                    apz[i] += (inv_b_dt2 + c_v * g_f) * info.mass * pz[i];
+                                } else {
+                                    apz[i] = 0.0;
+                                }
+                            }
+                            let p_ap: f64 = px.iter().zip(&apx).map(|(a, b)| a * b).sum::<f64>()
+                                + py.iter().zip(&apy).map(|(a, b)| a * b).sum::<f64>()
+                                + pz.iter().zip(&apz).map(|(a, b)| a * b).sum::<f64>();
+                            if p_ap <= 1.0e-300 {
+                                break;
+                            }
+                            let alpha_cg = rz_dot / p_ap;
+                            let mut r_norm2 = 0.0;
+                            for i in 0..nfx {
+                                dux[i] += alpha_cg * px[i];
+                                rx[i] -= alpha_cg * apx[i];
+                                r_norm2 += rx[i] * rx[i];
+                            }
+                            for i in 0..nfy {
+                                duy[i] += alpha_cg * py[i];
+                                ry[i] -= alpha_cg * apy[i];
+                                r_norm2 += ry[i] * ry[i];
+                            }
+                            for i in 0..nfz {
+                                duz[i] += alpha_cg * pz[i];
+                                rz[i] -= alpha_cg * apz[i];
+                                r_norm2 += rz[i] * rz[i];
+                            }
+                            if r_norm2.sqrt() <= inner_rtol * sw_norm {
+                                break;
+                            }
+                            let mut rz_new = 0.0;
+                            for i in 0..nfx {
+                                zx[i] = inv_m_x[i] * rx[i];
+                                rz_new += rx[i] * zx[i];
+                            }
+                            for i in 0..nfy {
+                                zy[i] = inv_m_y[i] * ry[i];
+                                rz_new += ry[i] * zy[i];
+                            }
+                            for i in 0..nfz {
+                                zz[i] = inv_m_z[i] * rz[i];
+                                rz_new += rz[i] * zz[i];
+                            }
+                            let beta_cg = rz_new / rz_dot.max(1.0e-300);
+                            rz_dot = rz_new;
+                            for i in 0..nfx {
+                                px[i] = zx[i] + beta_cg * px[i];
+                            }
+                            for i in 0..nfy {
+                                py[i] = zy[i] + beta_cg * py[i];
+                            }
+                            for i in 0..nfz {
+                                pz[i] = zz[i] + beta_cg * pz[i];
+                            }
+                        }
+                    }
+                }
+
+                // Exact finite-lambda Uzawa pressure update & constraint residual check.
+                grid.compute_cell_divergence(&dux, &duy, &duz, &mut div_du);
+                let mut dp_diff2 = 0.0_f64;
+                let mut dp_norm2 = 0.0_f64;
+                let mut rp_err2 = 0.0_f64;
+                let mut rp_scale2 = 0.0_f64;
+                for c in 0..nc {
+                    if let Some(mat) = grid.cell_material(c) {
+                        let dp_new = dp_eff[c] + mat.gamma_al * (r_p0[c] - div_du[c]);
+                        let ddiff = dp_new - dp[c];
+                        dp_diff2 += ddiff * ddiff;
+                        dp[c] = dp_new;
+                        dp_norm2 += dp_new * dp_new;
+                        let rp = dp_new / mat.lambda_split + div_du[c] - r_p0[c];
+                        rp_err2 += rp * rp;
+                        let s_c = (dp_new / mat.mu_eff).abs().max(div_du[c].abs()).max(r_p0[c].abs());
+                        rp_scale2 += s_c * s_c;
+                    }
+                }
+                let h_min = grid.cell_m[0].min(grid.cell_m[1]).min(grid.cell_m[2]).max(1.0e-30);
+                let du_norm = (dux.iter().map(|&v| v * v).sum::<f64>()
+                    + duy.iter().map(|&v| v * v).sum::<f64>()
+                    + duz.iter().map(|&v| v * v).sum::<f64>())
+                .sqrt();
+                let eps_norm_floor = du_norm / h_min;
+                let p_norm_floor = grid.mu_ref * eps_norm_floor;
+                let dp_scale = dp_norm2.sqrt();
+                let dp_denom = if dp_scale <= 1.0e-6 * p_norm_floor {
+                    p_norm_floor
+                } else {
+                    dp_scale
+                }
+                .max(grid.mu_ref * 1.0e-30);
+                let rp_scale = rp_scale2.sqrt();
+                let rp_denom = if rp_scale <= 1.0e-6 * eps_norm_floor {
+                    eps_norm_floor
+                } else {
+                    rp_scale
+                }
+                .max(1.0e-30);
+                let rel_dp = if dp_diff2 == 0.0 {
+                    0.0
+                } else {
+                    dp_diff2.sqrt() / dp_denom
+                };
+                let rel_rp = if rp_err2 == 0.0 {
+                    0.0
+                } else {
+                    rp_err2.sqrt() / rp_denom
+                };
+                last_rel = rel_dp.max(rel_rp);
+                if last_rel <= outer_rtol {
+                    break;
+                }
+            }
+            for c in 0..nc {
+                if grid.material_id_mask[c] != 0 {
+                    cell_pressure[c] += dp[c];
+                }
+            }
+            hht_state.last_pcg_iters = total_iters;
+            hht_state.last_rel_residual = last_rel;
+            if !last_rel.is_finite() || last_rel > (rtol * 1.0e3).max(1.0e-6) {
+                return Err(EngineError::new(format!(
+                    "ImplicitHht mixed u-p Uzawa failed to converge: rel_res={last_rel:.3e} > {rtol:.3e} after {total_iters} inner PCG iters"
+                )));
+            }
+        } else {
+            hht_state.last_pcg_iters = 0;
+            hht_state.last_rel_residual = 0.0;
+        }
+    } else if rhs_norm > 1.0e-300 {
         let mut rx = rhs_x;
         let mut ry = rhs_y;
         let mut rz = rhs_z;
@@ -635,7 +1246,7 @@ pub fn step_implicit_hht_src(
         let mut rel_res = 1.0_f64;
         for it in 1..=max_iters.max(64) {
             iters = it;
-            apply_linear_stiffness_viscous_action_src(
+            apply_linear_stiffness_viscous_action_mode(
                 grid,
                 &px,
                 &py,
@@ -643,6 +1254,7 @@ pub fn step_implicit_hht_src(
                 c_k,
                 c_v,
                 src_end,
+                ElasticStiffnessMode::Full,
                 scratch,
                 &mut ghost_tmp,
                 &mut apx,
@@ -816,7 +1428,8 @@ pub fn step_implicit_hht_src(
     let mut dummy_fx = vec![0.0; nfx];
     let mut dummy_fy = vec![0.0; nfy];
     let mut dummy_fz = vec![0.0; nfz];
-    evaluate_total_forces_ex(
+    let p_np1_opt = use_mixed_up.then_some(cell_pressure.as_slice());
+    evaluate_total_forces_v21(
         grid,
         ux,
         uy,
@@ -825,6 +1438,10 @@ pub fn step_implicit_hht_src(
         vy,
         vz,
         src_end,
+        dm_dt_end,
+        barnett_active,
+        res_mode,
+        p_np1_opt,
         drives,
         pml,
         &deterministic,

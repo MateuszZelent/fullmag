@@ -599,7 +599,15 @@ bool elasto_imex_z_init(Context &ctx) {
                     const uint16_t mid = ws->h_material_id_mask[c];
                     if (mid == 0u) continue;
                     const auto &m = ws->h_materials[mid];
-                    const double wk = ws->vc * inv_dz2 * m.alpha_z * m.c_voigt[2][2];
+                    double c33_eff = m.c_voigt[2][2];
+                    if (ws->piezo.active && mid < ws->piezo.h_materials.size() &&
+                        ws->piezo.h_materials[mid].active != 0u) {
+                        const auto &pm = ws->piezo.h_materials[mid];
+                        const double e33 = pm.e_voigt[2 * 6 + 2];
+                        const double eps33 = pm.eps_s[2][2];
+                        if (eps33 > 1.0e-30) c33_eff += (e33 * e33) / eps33;
+                    }
+                    const double wk = ws->vc * inv_dz2 * m.alpha_z * c33_eff;
                     const double wc = ws->vc * inv_dz2 * m.alpha_kv_z * m.eta_voigt[2][2];
                     const uint32_t z0 = iz;
                     const uint32_t z1 = per_z ? ((iz + 1u) % nz) : (iz + 1u);
@@ -707,7 +715,13 @@ bool elasto_imex_z_substep_fp64(
     cudaStream_t stream)
 {
     auto *ws = ctx.elasto_ws;
-    if (ws == nullptr || !ws->imex_z.initialized || dt_sub <= 0.0) return true;
+    if (ws == nullptr || dt_sub <= 0.0) return true;
+    if (ws->v22.has_v22) {
+        if (!elasto_v22_verlet_substep_gpu(ctx, d_m_start, d_m_end, t_start, dt_sub, stream)) return false;
+        fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z);
+        return true;
+    }
+    if (!ws->imex_z.initialized) return true;
     auto &im = ws->imex_z;
     const PaddedGridDims dims = make_padded_dims(*ws);
     const uint32_t th = 256u;
@@ -906,7 +920,22 @@ bool elasto_imex_z_substep_fp64(
     /* Refresh boundary ghost shear with post-step magnetization d_m_end & real velocities at t_end
      * and commit L-stable BDF2 history (matching Task 7 imex_z_hevi.rs & Task 9 cpu_hpc_workspace.cpp) */
     const double *d_m_post = (d_m_end != nullptr) ? d_m_end : d_m_start;
-    if (!elasto_solve_boundary_ghost_shear_fp64(ctx, d_m_post, t_start + dt_sub, dt_sub, true, stream)) {
+    const double *d_sigma_edh_post = nullptr;
+    if (ws->has_any_barnett && d_m_post != nullptr &&
+        ws->d_cell_omega_lat != nullptr && ws->d_cell_sigma_edh != nullptr) {
+        const double *dm_dt_post = ws->has_dm_dt_end
+            ? ws->d_cell_dm_dt_end
+            : (ws->has_dm_dt ? ws->d_cell_dm_dt : nullptr);
+        if (!elasto_compute_cell_omega_lat_fp64(
+                ctx, ws->v.x, ws->v.y, ws->v.z, nullptr, ws->d_cell_omega_lat, stream) ||
+            !elasto_compute_cell_sigma_edh_fp64(
+                ctx, d_m_post, dm_dt_post, ws->d_cell_omega_lat, ws->d_cell_sigma_edh, stream)) {
+            return false;
+        }
+        d_sigma_edh_post = ws->d_cell_sigma_edh;
+    }
+    if (!elasto_solve_boundary_ghost_shear_fp64(
+            ctx, d_m_post, t_start + dt_sub, dt_sub, true, stream, kStiffFull, d_sigma_edh_post, nullptr)) {
         return false;
     }
 

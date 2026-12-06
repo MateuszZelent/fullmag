@@ -3,8 +3,18 @@
 import { useState } from "react";
 import { Activity, ShieldAlert, ShieldCheck } from "lucide-react";
 
+import {
+  computeEffectiveVoigtPoissonRatio,
+  ELASTIC_KINEMATICS_LABELS,
+  FINITE_STRAIN_CONSTITUTIVE_MODEL_LABELS,
+  FINITE_STRAIN_SPECTRAL_COMPATIBILITY_NOTE,
+  validateFiniteStrainElasticityCompatibility,
+  type ElasticKinematicsKind,
+  type FiniteStrainConstitutiveModelKind,
+} from "@/shared/domain/material/elasticMath";
 import { Badge } from "@/shared/ui/Badge";
 import { Input } from "@/shared/ui/Input";
+import { IncompressibleMechanicsStatusBadge } from "@/shared/ui/material";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 import { Switch } from "@/shared/ui/Switch";
 
@@ -46,8 +56,12 @@ export interface ElasticityModuleCardValue {
   massProportionalEtaPerS: number;
   kelvinVoigtViscosityPaS: readonly number[];
   thermalBathEnabled: boolean;
+  kinematics?: ElasticKinematicsKind;
+  constitutiveModel?: FiniteStrainConstitutiveModelKind;
   hasCrystalRotation?: boolean;
   hasAbsorbingBoundary?: boolean;
+  displacementOrder?: number | null;
+  useTaylorHoodP2P1?: boolean | null;
 }
 
 export interface ElasticityModuleCardProps {
@@ -394,6 +408,10 @@ export function ElasticityModuleCard({
       : null;
 
   const bornError = validateStiffnessTensorSpd(value);
+  const stiffnessMatrix = bornError === null ? buildVoigt6x6StiffnessMatrix(value) : null;
+  const effectivePoissonRatio = stiffnessMatrix
+    ? computeEffectiveVoigtPoissonRatio(stiffnessMatrix)
+    : null;
   const densityError = !(value.densityKgM3 > 0)
     ? "Mass density ρ must be strictly positive."
     : null;
@@ -405,8 +423,21 @@ export function ElasticityModuleCard({
           value.massProportionalEtaPerS < 0
         ? "Mass-proportional damping η_m must be non-negative."
         : null;
+  const kinematics: ElasticKinematicsKind = value.kinematics ?? "small_strain";
+  const constitutiveModel: FiniteStrainConstitutiveModelKind =
+    value.constitutiveModel ?? "saint_venant_kirchhoff";
+  const finiteStrainError = validateFiniteStrainElasticityCompatibility(
+    kinematics,
+    constitutiveModel,
+    value.symmetry,
+  );
   const stabilityError =
-    activeStiffnessCsvError ?? activeViscosityCsvError ?? densityError ?? bornError ?? dampingError;
+    activeStiffnessCsvError ??
+    activeViscosityCsvError ??
+    densityError ??
+    bornError ??
+    dampingError ??
+    finiteStrainError;
 
   const parseFinite = (raw: string, fallback: number): number => {
     const parsed = Number(raw);
@@ -671,6 +702,69 @@ export function ElasticityModuleCard({
         />
       ) : null}
 
+      <div className="grid grid-cols-2 gap-2 text-xs">
+        <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+          <span>Strain kinematics</span>
+          <Select
+            disabled={readOnly || !onChange}
+            value={kinematics}
+            onValueChange={(next) => {
+              const nextKin = next as ElasticKinematicsKind;
+              onChange?.({
+                kinematics: nextKin,
+                ...(nextKin === "small_strain"
+                  ? { constitutiveModel: "saint_venant_kirchhoff" }
+                  : {}),
+              });
+            }}
+          >
+            <SelectTrigger aria-label="Elastic strain kinematics">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="small_strain">{ELASTIC_KINEMATICS_LABELS.small_strain}</SelectItem>
+              <SelectItem value="green_lagrange">
+                {ELASTIC_KINEMATICS_LABELS.green_lagrange}
+              </SelectItem>
+            </SelectContent>
+          </Select>
+        </label>
+
+        <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+          <span>Hyperelastic constitutive law</span>
+          <Select
+            disabled={readOnly || !onChange || kinematics !== "green_lagrange"}
+            value={constitutiveModel}
+            onValueChange={(next) =>
+              onChange?.({
+                constitutiveModel: next as FiniteStrainConstitutiveModelKind,
+              })
+            }
+          >
+            <SelectTrigger aria-label="Finite-strain constitutive model">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="saint_venant_kirchhoff">
+                {FINITE_STRAIN_CONSTITUTIVE_MODEL_LABELS.saint_venant_kirchhoff}
+              </SelectItem>
+              <SelectItem value="neo_hookean">
+                {FINITE_STRAIN_CONSTITUTIVE_MODEL_LABELS.neo_hookean}
+              </SelectItem>
+            </SelectContent>
+          </Select>
+        </label>
+      </div>
+
+      {kinematics === "green_lagrange" ? (
+        <p
+          className="rounded-[var(--fm-radius-sm)] border border-[var(--fm-border)] bg-[var(--fm-surface-1)] px-2 py-1.5 text-xs text-[var(--fm-text-muted)]"
+          data-testid="finite-strain-spectral-note"
+        >
+          {FINITE_STRAIN_SPECTRAL_COMPATIBILITY_NOTE}
+        </p>
+      ) : null}
+
       <div className="flex items-center justify-between gap-2 text-xs text-[var(--fm-text-muted)]">
         <span>Phonon Langevin FDT thermal bath</span>
         <Switch
@@ -680,6 +774,14 @@ export function ElasticityModuleCard({
           onCheckedChange={(checked) => onChange?.({ thermalBathEnabled: checked })}
         />
       </div>
+
+      {bornError === null && effectivePoissonRatio !== null ? (
+        <IncompressibleMechanicsStatusBadge
+          displacementOrder={value.displacementOrder}
+          nuEff={effectivePoissonRatio}
+          useTaylorHoodP2P1={value.useTaylorHoodP2P1}
+        />
+      ) : null}
 
       {value.hasCrystalRotation || value.hasAbsorbingBoundary ? (
         <div className="flex flex-wrap gap-1.5 text-xs">

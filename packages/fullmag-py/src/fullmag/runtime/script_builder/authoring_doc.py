@@ -1121,6 +1121,9 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
             ),
             "acoustic_drives": _copy_dict_list(scene_map.get("acoustic_drives")),
             "mechanical_bcs": _copy_dict_list(scene_map.get("mechanical_bcs")),
+            "mechanical_interfaces": _copy_dict_list(
+                scene_map.get("mechanical_interfaces")
+            ),
         },
         mesh=mesh,
         stages=_copy_dict_list(study.get("stages")),
@@ -1260,6 +1263,7 @@ def authoring_doc_from_builder_draft(
         "material_assets",
         "visualization_hint",
         "hidden_scene_object_ids",
+        "scene_object_notes",
     ):
         if key in merged and merged[key] is not None:
             metadata[key] = copy.deepcopy(merged[key])
@@ -1304,6 +1308,9 @@ def authoring_doc_from_builder_draft(
             ),
             "acoustic_drives": _copy_dict_list(merged.get("acoustic_drives")),
             "mechanical_bcs": _copy_dict_list(merged.get("mechanical_bcs")),
+            "mechanical_interfaces": _copy_dict_list(
+                merged.get("mechanical_interfaces")
+            ),
         },
         mesh=mesh,
         stages=_copy_dict_list(merged.get("stages")),

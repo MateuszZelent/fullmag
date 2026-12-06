@@ -19,6 +19,15 @@ import {
 } from "@/kernel/resources/geometryLifecycleResources";
 import type { ResourceInvalidationController } from "@/kernel/resources/ResourceInvalidationController";
 import type { ActiveLaneOperationId } from "@/kernel/resources/useActiveLaneCapabilities";
+import type {
+  ElasticKinematicsKind,
+  FiniteStrainConstitutiveModelKind,
+  Matrix3x3,
+} from "@/shared/domain/material/elasticMath";
+import type {
+  PermittivityUpper6,
+  PiezoEVoigt3x6,
+} from "@/shared/domain/physics/piezoelectricPresets";
 import {
   findInteractionSpec,
   type InteractionDiscretization,
@@ -169,17 +178,20 @@ export function findObjectPhysicsStackEntry(
 export function findSceneMechanicsModule(
   scene: SceneResource | null | undefined,
   objectId: string | null | undefined,
-  kind: "elasticity" | "magnetoelastic",
+  kind: "elasticity" | "magnetoelastic" | "piezoelectricity",
 ): Record<string, unknown> | null {
   if (!scene || !objectId) return null;
   const sceneRec = scene as unknown as {
     elasticity_modules?: unknown[];
     magnetoelastic_modules?: unknown[];
+    piezoelectric_modules?: unknown[];
   };
   const list =
     kind === "elasticity"
       ? sceneRec.elasticity_modules
-      : sceneRec.magnetoelastic_modules;
+      : kind === "magnetoelastic"
+        ? sceneRec.magnetoelastic_modules
+        : sceneRec.piezoelectric_modules;
   if (!Array.isArray(list)) return null;
   for (const entry of list) {
     const rec = asJsonRecord(entry);
@@ -535,6 +547,7 @@ export type CanonicalPhysicsModuleKind =
   | "rotated_interfacial_dmi"
   | "elasticity"
   | "magnetoelastic"
+  | "piezoelectricity"
   | "thermal_noise"
   | "periodic_bc";
 
@@ -581,6 +594,9 @@ export interface PhysicsModuleDraft {
   melLawKind: "cubic" | "isotropic" | "hexagonal";
   melLambdaS: number;
   melIncludeLatticeRotation: boolean;
+  melIncludeBarnettGyromagnetic: boolean;
+  melIncludeShapeRotation: boolean;
+  melShapeNormal: readonly [number, number, number];
   melAnisotropyReference: "stress_free" | "clamped";
   rawMagnetoelasticParams: JsonObject | null;
   elasticSymmetry:
@@ -605,7 +621,14 @@ export interface PhysicsModuleDraft {
   elasticMassProportionalEtaPerS: number;
   elasticKelvinVoigtViscosityPaS: readonly number[];
   elasticThermalBathEnabled: boolean;
+  elasticKinematics: ElasticKinematicsKind;
+  elasticConstitutiveModel: FiniteStrainConstitutiveModelKind;
   rawElasticityParams: JsonObject | null;
+  piezoEVoigtCPerM2: PiezoEVoigt3x6;
+  piezoEpsilonSUpperFPerM: PermittivityUpper6;
+  piezoFreeChargeDensityCPerM3: number;
+  piezoCrystalRotationSo3: Matrix3x3 | null;
+  rawPiezoelectricParams: JsonObject | null;
   c11: number;
   c12: number;
   c13: number;
@@ -626,7 +649,7 @@ export interface PhysicsModuleDraft {
   temperatureK: number;
   thermalSeed: string;
   pbcAxes: readonly string[];
-  pbcDemag: "truncated_images" | "open";
+  pbcDemag: "truncated_images" | "periodic_airbox_k0" | "open";
   pbcImagesX: number;
   pbcImagesY: number;
   pbcImagesZ: number;
@@ -650,11 +673,13 @@ export function resolveCanonicalPhysicsModuleKind(
     k === "rotated_interfacial_dmi" ||
     k === "elasticity" ||
     k === "magnetoelastic" ||
+    k === "piezoelectricity" ||
     k === "thermal_noise" ||
     k === "periodic_bc"
   ) {
     return k;
   }
+  if (k === "piezoelectric" || k === "piezo") return "piezoelectricity";
   if (k === "demagnetization") return "demag";
   if (k === "external_field" || k === "zeeman_field") return "zeeman";
   if (k === "thermal" || k === "brown_noise") return "thermal_noise";
@@ -687,6 +712,8 @@ export function moduleTitleForKind(
       return "Continuum Elasticity";
     case "magnetoelastic":
       return "Magnetoelastic Coupling";
+    case "piezoelectricity":
+      return "Coupled Piezoelectricity";
     case "thermal_noise":
       return "Thermal Stochastic Field";
     case "periodic_bc":

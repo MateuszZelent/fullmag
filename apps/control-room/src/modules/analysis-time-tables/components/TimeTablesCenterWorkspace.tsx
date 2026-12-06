@@ -21,8 +21,9 @@ import {
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisContextStore,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
@@ -71,13 +72,15 @@ export interface TimeTablesCenterWorkspaceProps extends AnalyzeModuleWorkspacePr
 }
 
 export function TimeTablesCenterWorkspace({
-  store = analysisContextStore,
+  store: explicitStore,
   viewStore: explicitViewStore,
   client,
   loadDeps,
   initialTable,
   initialTrajectory,
 }: TimeTablesCenterWorkspaceProps) {
+  const store = useAnalysisContextStore(explicitStore);
+  const derivedRegistry = useDerivedDatasetRegistry();
   const kernel = useContext(KernelContext);
   const viewStore = explicitViewStore ?? getTimeTablesViewStore(store);
 
@@ -334,6 +337,7 @@ export function TimeTablesCenterWorkspace({
           showArrows: viz.showArrows,
           quantity: activeSpatialQuantity,
           store,
+          registry: derivedRegistry,
         });
         setFrameDoneKey(requestKey);
       })
@@ -348,6 +352,7 @@ export function TimeTablesCenterWorkspace({
   }, [
     activeSource?.id,
     activeSpatialQuantity,
+    derivedRegistry,
     effectiveLoadDeps,
     frameRequestKey,
     settings.activeFrameIndex,
@@ -482,8 +487,9 @@ export function TimeTablesCenterWorkspace({
       showArrows: settings.showSpatialArrows,
       quantity: demo.spatialQuantities[0] ?? null,
       store,
+      registry: derivedRegistry,
     });
-  }, [settings.showSpatialArrows, settings.spatialComponent, settings.spatialPlane, store, viewStore]);
+  }, [derivedRegistry, settings.showSpatialArrows, settings.spatialComponent, settings.spatialPlane, store, viewStore]);
 
   // Empty state when no source and no demo loaded.
   if (!activeTable && !loading) {

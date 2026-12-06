@@ -184,4 +184,70 @@ describe("Viewport3DTrimPopover", () => {
       dom.restore();
     }
   });
+
+  it("shows Inspect in 2D View button for axis-aligned planes, adapts peel hint for orthographic mode, and follows popover accessibility semantics", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    const root: Root = createRoot(container as unknown as Element);
+    const onInspectIn2D = vi.fn();
+
+    try {
+      await act(async () =>
+        root.render(
+          <Viewport3DTrimPopover
+            hasSelectedObject={true}
+            onInspectIn2D={onInspectIn2D}
+            projection="orthographic"
+          />,
+        ),
+      );
+
+      // No redundant <section> landmarks inside popover; status uses implicit aria-live
+      expect(
+        findElements(container, (el) => el.tagName.toLowerCase() === "section"),
+      ).toHaveLength(0);
+      const statusNode = findElement(
+        container,
+        (el) => el.getAttribute("role") === "status",
+        "status live region",
+      );
+      expect(statusNode.getAttribute("aria-live")).toBeNull();
+      expect(container.textContent).toContain("orthographic view");
+
+      // Apply Half X -> shows Inspect YZ slice in 2D View button (no aria-pressed on action)
+      const halfX = findElement(
+        container,
+        (el) => el.getAttribute("data-testid") === "viewport-trim-preset-half-x",
+        "Half X preset",
+      );
+      await act(async () => click(halfX));
+
+      const inspect2D = findElement(
+        container,
+        (el) => el.getAttribute("data-testid") === "viewport-trim-open-2d",
+        "Inspect in 2D button",
+      );
+      expect(inspect2D.textContent).toContain("Inspect YZ slice in 2D View");
+      expect(inspect2D.getAttribute("aria-pressed")).toBeNull();
+      await act(async () => click(inspect2D));
+      expect(onInspectIn2D).toHaveBeenCalledTimes(1);
+
+      // Switch to Octant cutaway -> 2D single-plane button hides
+      const octant = findElement(
+        container,
+        (el) => el.getAttribute("data-testid") === "viewport-trim-preset-octant",
+        "Octant preset",
+      );
+      await act(async () => click(octant));
+      expect(
+        findElements(
+          container,
+          (el) => el.getAttribute("data-testid") === "viewport-trim-open-2d",
+        ),
+      ).toHaveLength(0);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
 });

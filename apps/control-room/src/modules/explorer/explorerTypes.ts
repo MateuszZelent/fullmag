@@ -136,6 +136,14 @@ export type ExplorerNodeKind =
   | "physics.couplings"
   | "physics.coupling"
   | "physics.field-drives"
+  | "physics.mechanical-bcs"
+  | "physics.mechanical-bc"
+  | "physics.acoustic-drives"
+  | "physics.acoustic-drive"
+  | "physics.electric-bcs"
+  | "physics.electric-bc"
+  | "physics.mechanical-interfaces"
+  | "physics.mechanical-interface"
   | "physics.module"
   | "physics.structured-current-closure"
   | "physics.structured-current-source-cut"
@@ -459,6 +467,10 @@ export interface ExplorerNode {
     | "spectrum";
   observableId?: string;
   couplingId?: string;
+  mechanicalBcIndex?: number;
+  acousticDriveId?: string;
+  electricBcIndex?: number;
+  mechanicalInterfaceId?: string;
   currentTransportId?: string;
   physicsModuleId?: string;
   physicsModuleKind?: string;
@@ -600,6 +612,38 @@ export interface ModelTreeFieldDriveSnapshot {
   targetRegionId?: string;
 }
 
+export interface ModelTreeMechanicalBcSnapshot {
+  index: number;
+  kind: string;
+  label: string;
+  badge: string;
+}
+
+export interface ModelTreeAcousticDriveSnapshot {
+  driveId: string;
+  kind: string;
+  label: string;
+  objectId: string;
+  badge: string;
+}
+
+export interface ModelTreeElectricBcSnapshot {
+  index: number;
+  kind: string;
+  label: string;
+  objectId?: string;
+  badge: string;
+}
+
+export interface ModelTreeMechanicalInterfaceSnapshot {
+  id: string;
+  kind: string;
+  label: string;
+  objectA: string;
+  objectB: string;
+  badge: string;
+}
+
 export interface ModelTreeSnapshot {
   /** DomainMeta remains available when a derived presentation is loading or degraded. */
   domainMeta?: DomainMetaResource | null;
@@ -610,6 +654,10 @@ export interface ModelTreeSnapshot {
   fdmMultilayerLayoutStatus?: ResourceStatus;
   couplings?: readonly ModelTreeCouplingSnapshot[];
   fieldDrives?: readonly ModelTreeFieldDriveSnapshot[];
+  mechanicalBcs?: readonly ModelTreeMechanicalBcSnapshot[];
+  acousticDrives?: readonly ModelTreeAcousticDriveSnapshot[];
+  electricBcs?: readonly ModelTreeElectricBcSnapshot[];
+  mechanicalInterfaces?: readonly ModelTreeMechanicalInterfaceSnapshot[];
   crossSections?: ModelTreeCrossSectionSnapshot | null;
   materials?: readonly ModelTreeMaterialSnapshot[];
   mesh?: ModelTreeMeshSnapshot | null;

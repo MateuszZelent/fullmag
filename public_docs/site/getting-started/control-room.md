@@ -22,6 +22,8 @@ that do not expose a dedicated browser editor. Detailed module references live u
 {doc}`/frontend/control-room/index`, {doc}`/frontend/inspectors/index`, and
 {doc}`/frontend/visualization/index`, and full Python signatures live under {doc}`/python-api/index`.
 
+Follow the {doc}`/tutorials/index` for step-by-step FDM and FEM simulations in Control Room.
+
 ---
 
 ## Start Screen Hub & Multi-Instance Sessions

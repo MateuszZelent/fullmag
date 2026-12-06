@@ -32,8 +32,8 @@ namespace fullmag::fem::relaxation {
 
 namespace {
 
-inline constexpr double kPreconditionerSolveRelativeTolerance = 1.0e-8;
-inline constexpr double kPreconditionerSolveAbsoluteTolerance = 1.0e-24;
+inline constexpr double kPreconditionerSolveRelativeTolerance = 1.0e-11;
+inline constexpr double kPreconditionerSolveAbsoluteTolerance = 1.0e-40;
 inline constexpr int kPreconditionerSolveMaximumIterations = 20000;
 inline constexpr double kMagnetizationUnitNormTolerance = 1.0e-8;
 
@@ -326,6 +326,19 @@ bool solve_scalar_mfem_cg_system(
     mfem::Vector &solution,
     std::string &error)
 {
+    const double rhs_norm = static_cast<double>(rhs.Norml2());
+    if (!std::isfinite(rhs_norm)) {
+        error = "direct FEM relaxation MFEM preconditioner solve received non-finite RHS";
+        return false;
+    }
+    solution.SetSize(rhs.Size());
+    solution = 0.0;
+    if (rhs_norm == 0.0) {
+        return true;
+    }
+    mfem::Vector scaled_rhs(rhs.Size());
+    scaled_rhs.Set(1.0 / rhs_norm, rhs);
+
     mfem::GSSmoother preconditioner(op);
     mfem::CGSolver solver;
     solver.SetRelTol(kPreconditionerSolveRelativeTolerance);
@@ -334,9 +347,7 @@ bool solve_scalar_mfem_cg_system(
     solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
     solver.SetPreconditioner(preconditioner);
     solver.SetOperator(op);
-    solution.SetSize(rhs.Size());
-    solution = 0.0;
-    solver.Mult(rhs, solution);
+    solver.Mult(scaled_rhs, solution);
     if (!std::isfinite(solution.Norml2())) {
         error = "direct FEM relaxation MFEM preconditioner solve produced non-finite values";
         return false;
@@ -358,6 +369,7 @@ bool solve_scalar_mfem_cg_system(
             " limit=" + std::to_string(residual_limit);
         return false;
     }
+    solution *= rhs_norm;
     return true;
 }
 
@@ -618,9 +630,20 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
         return {invalid_metric_value(), invalid_metric_value()};
     }
     const size_t nodes = a.size() / 3u;
-    if (ctx.integration_weights.mfem_lumped_mass.size() != nodes ||
-        (!ctx.mesh.magnetic_node_mask.empty() &&
-         ctx.mesh.magnetic_node_mask.size() != nodes)) {
+    const bool dg0_lumped = ctx.material_fields.runtime &&
+        ctx.material_fields.runtime->has_elementwise_ms() &&
+        !ctx.exchange.mfem.use_consistent_mass;
+    std::vector<double> dg0_w_ms;
+    if (dg0_lumped) {
+        dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        if (dg0_w_ms.size() != nodes) {
+            return {invalid_metric_value(), invalid_metric_value()};
+        }
+    } else if (ctx.integration_weights.mfem_lumped_mass.size() != nodes) {
+        return {invalid_metric_value(), invalid_metric_value()};
+    }
+    if (!ctx.mesh.magnetic_node_mask.empty() &&
+        ctx.mesh.magnetic_node_mask.size() != nodes) {
         return {invalid_metric_value(), invalid_metric_value()};
     }
 
@@ -629,16 +652,25 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
         if (!magnetic_node(ctx, node)) {
             continue;
         }
-        const double mass = ctx.integration_weights.mfem_lumped_mass[node];
-        const double ms = scalar_field_value(
-            ctx.material_fields.Ms_field,
-            node,
-            ctx.material_fields.material.saturation_magnetisation);
-        if (!std::isfinite(mass) || mass <= 0.0 || !std::isfinite(ms) || ms <= 0.0) {
-            return {invalid_metric_value(), invalid_metric_value()};
+        double moment_weight = 0.0;
+        if (dg0_lumped) {
+            moment_weight = dg0_w_ms[node];
+            if (!std::isfinite(moment_weight) || moment_weight <= 0.0) {
+                return {invalid_metric_value(), invalid_metric_value()};
+            }
+        } else {
+            const double mass = ctx.integration_weights.mfem_lumped_mass[node];
+            const double ms = scalar_field_value(
+                ctx.material_fields.Ms_field,
+                node,
+                ctx.material_fields.material.saturation_magnetisation);
+            if (!std::isfinite(mass) || mass <= 0.0 || !std::isfinite(ms) || ms <= 0.0) {
+                return {invalid_metric_value(), invalid_metric_value()};
+            }
+            moment_weight = ms * mass;
         }
         const size_t base = node * 3u;
-        const double energy_weight = kMu0 * ms * mass;
+        const double energy_weight = kMu0 * moment_weight;
         result.value += energy_weight * dot3(a, b, base);
         for (size_t component = 0; component < 3u; ++component) {
             result.absolute_term_sum +=
@@ -1302,7 +1334,9 @@ bool pgbb_accepted_guard_inputs(
         ctx.thermal_brown.temperature > 0.0 || ctx.frozen_spins.enabled() ||
         !ctx.mesh.periodic_node_pairs.empty() || !ctx.mesh.periodic_reduced_node.empty() ||
         ctx.oersted.has_stage_callback || ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
-        ctx.stage_transport.has_stage_callback || ctx.stt.zhang_li_enabled ||
+        ctx.stage_transport.has_stage_callback || ctx.tunnel_transport.enabled ||
+        ctx.tier2_spin_transport.enabled ||
+        ctx.stt.zhang_li_enabled ||
         ctx.stt.slonczewski_enabled || ctx.sot.enabled ||
         (ctx.material_fields.runtime.has_value() &&
          ctx.material_fields.runtime->has_elementwise_ms())) {

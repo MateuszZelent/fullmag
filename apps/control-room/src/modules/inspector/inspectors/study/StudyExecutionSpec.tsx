@@ -3,7 +3,6 @@
 import {
   Cpu,
   Gauge,
-  History,
   Magnet,
   Sliders,
 } from "lucide-react";
@@ -23,9 +22,11 @@ import {
 } from "@/kernel/authoring/geometryLifecycleCommandContributions";
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  usePlatformCapabilitiesResource,
   usePlatformGpuInventoryResource,
   useSessionGpuReservationResource,
 } from "@/kernel/resources/runtimeExplorerResources";
+import { useGpuTelemetryResource } from "@/kernel/resources/studyRuntimeResources";
 import {
   SESSION_STATUS_RESOURCE_KEY,
   useSessionResourceIdentity,
@@ -40,8 +41,6 @@ import { GpuTargetPicker } from "@/shared/compute/GpuTargetPicker";
 
 import type { InspectorPanelProps } from "../../inspectorTypes";
 import type { InspectorFact, InspectorNotice, InspectorSpec } from "../../template";
-import { ProjectBatchesSection } from "../../panels/ProjectBatchesSection";
-import { ProjectRunsSection } from "../../panels/ProjectRunsSection";
 import type {
   StudyExecutionProfileAssignment,
 } from "../../panels/StudyExecutionProfileModel";
@@ -78,6 +77,7 @@ import {
   applyStudyExecutionDraftToGlobal,
   buildHydratedStudyExecutionBaseline,
   buildStudyDefaultSolverSection,
+  buildStudyExecutionRunsBatchesSection,
   createFallbackStudyExecutionBaseline,
 } from "./StudyExecutionModelAndSolver";
 export function StudyExecutionInspectorPanel({
@@ -131,7 +131,7 @@ function ConnectedStudyExecutionInspectorPanel({
     const revision = `gpu-res:${Date.now()}`;
     kernel.resources.invalidate(PLATFORM_GPUS_PATH, revision);
     kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
-    kernel.resources.invalidatePrefix(SESSION_GPU_RESERVATION_PATH, revision);
+    kernel.resources.invalidate(SESSION_GPU_RESERVATION_PATH, revision);
   }, [kernel]);
 
   const handleReserveSessionGpu = useCallback(
@@ -181,10 +181,19 @@ function ConnectedStudyExecutionInspectorPanel({
     }
   }, [invalidateGpuViews, kernel, sessionScopeKey]);
 
+  const gpuTelemetry = useGpuTelemetryResource({
+    enabled: canSubscribeResources,
+  });
+  const platformCapabilities = usePlatformCapabilitiesResource({
+    enabled: canSubscribeResources,
+  });
+
   const hydratedBaseline = useMemo<StudyExecutionDraft>(
     () =>
       buildHydratedStudyExecutionBaseline({
         globalDraft,
+        gpuTelemetry: gpuTelemetry.data,
+        platformCapabilities: platformCapabilities.data,
         requestedDiscretization,
         runtimeStatus,
         sceneData,
@@ -193,6 +202,8 @@ function ConnectedStudyExecutionInspectorPanel({
       }),
     [
       globalDraft,
+      gpuTelemetry.data,
+      platformCapabilities.data,
       requestedDiscretization,
       runtimeStatus,
       sceneData,
@@ -884,27 +895,7 @@ function StudyExecutionInspectorPanelView({
         },
         buildStudyDefaultSolverSection(),
         ...(canSubscribeResources && !testSnapshot
-          ? [
-              {
-                id: "execution-runs-batches",
-                title: "Execution Runs & Parameter Batches",
-                icon: History,
-                modeTabId: "hardware",
-                defaultOpen: false,
-                rows: [
-                  {
-                    type: "custom" as const,
-                    wide: true,
-                    render: () => (
-                      <div className="grid gap-3">
-                        <ProjectRunsSection />
-                        <ProjectBatchesSection />
-                      </div>
-                    ),
-                  },
-                ],
-              },
-            ]
+          ? [buildStudyExecutionRunsBatchesSection()]
           : []),
       ],
       commitBar: {

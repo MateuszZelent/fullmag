@@ -23,10 +23,11 @@ use direct_quadrature::{DirectQuadratureEvidence, EVIDENCE_SCHEMA};
 #[cfg(any(feature = "fem-native", test))]
 use direct_quadrature::DirectOerstedSnapshot;
 use crate::types::{AuxiliaryArtifact, RunError};
+use fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR;
 use fullmag_ir::{
-    AntennaFieldSolveStageIR, AntennaSpectrumRequestIR, AntennaTargetProjectionRefIR, FdmPlanIR,
-    FemPlanIR, FieldTargetIR, ProblemIR, ProblemIRV04, ResolvedSolvedAntennaDriveBasisIR,
-    SolvedAntennaDriveIR,
+    AntennaFieldSolveStageIR, AntennaSpectrumRequestIR, AntennaTargetProjectionRefIR,
+    FdmMultilayerPlanIR, FdmPlanIR, FemPlanIR, FieldTargetIR, ProblemIR, ProblemIRV04,
+    ResolvedSolvedAntennaDriveBasisIR, SolvedAntennaDriveIR,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1423,10 +1424,13 @@ pub fn materialize_fem_solved_antenna_drives(
     })?;
 
     let target_topology_digest = resolved_target_topology_digest(&plan.mesh)?;
+    let mtj_circuit_drive_id =
+        crate::native_fem::mtj_circuit_consumed_antenna_drive_id(plan).map(str::to_owned);
 
-    let materialized = materialize_solved_antenna_drive_parts(
+    let materialized = materialize_solved_antenna_drive_parts_with_required(
         &problem.solved_antenna_drives,
         &plan.time_stage,
+        mtj_circuit_drive_id.as_deref(),
         &problem.antenna_target_projections,
         &problem.antenna_field_solve_stages,
         plan.mesh.nodes.len(),
@@ -1459,10 +1463,13 @@ pub fn materialize_fem_solved_antenna_drives_v03(
     })?;
 
     let target_topology_digest = resolved_target_topology_digest(&plan.mesh)?;
+    let mtj_circuit_drive_id =
+        crate::native_fem::mtj_circuit_consumed_antenna_drive_id(plan).map(str::to_owned);
 
-    let materialized = materialize_solved_antenna_drive_parts(
+    let materialized = materialize_solved_antenna_drive_parts_with_required(
         &problem.solved_antenna_drives,
         &plan.time_stage,
+        mtj_circuit_drive_id.as_deref(),
         &problem.antenna_target_projections,
         &problem.antenna_field_solve_stages,
         plan.mesh.nodes.len(),
@@ -1479,6 +1486,268 @@ pub fn materialize_fem_solved_antenna_drives_v03(
     )?;
     plan.solved_antenna_drive_bases = materialized;
     Ok(())
+}
+
+/// Resolve and project a `0950` `SolvedAntennaDrive` onto every magnetic layer of an
+/// MTJ `FdmMultilayerPlanIR` (`m^-1` per-ampere field-line transfer basis).
+pub fn materialize_fdm_multilayer_solved_antenna_drives(
+    problem: &ProblemIRV04,
+    plan: &mut FdmMultilayerPlanIR,
+    assets: &BTreeMap<String, AntennaFieldSolutionAsset>,
+) -> Result<(), RunError> {
+    problem.validate().map_err(|reasons| RunError {
+        message: format!("invalid antenna composition: {}", reasons.join("; ")),
+    })?;
+    materialize_fdm_multilayer_solved_antenna_drive_parts(
+        &problem.solved_antenna_drives,
+        &problem.antenna_target_projections,
+        &problem.antenna_field_solve_stages,
+        plan,
+        assets,
+    )
+}
+
+/// Resolve the public 0.3 `SolvedAntennaDrive` field-line basis onto an MTJ
+/// `FdmMultilayerPlanIR`.
+pub fn materialize_fdm_multilayer_solved_antenna_drives_v03(
+    problem: &ProblemIR,
+    plan: &mut FdmMultilayerPlanIR,
+    assets: &BTreeMap<String, AntennaFieldSolutionAsset>,
+) -> Result<(), RunError> {
+    problem.validate().map_err(|reasons| RunError {
+        message: format!("invalid antenna composition: {}", reasons.join("; ")),
+    })?;
+    materialize_fdm_multilayer_solved_antenna_drive_parts(
+        &problem.solved_antenna_drives,
+        &problem.antenna_target_projections,
+        &problem.antenna_field_solve_stages,
+        plan,
+        assets,
+    )
+}
+
+fn materialize_fdm_multilayer_solved_antenna_drive_parts(
+    drives: &[SolvedAntennaDriveIR],
+    projections: &[AntennaTargetProjectionRefIR],
+    stages: &[AntennaFieldSolveStageIR],
+    plan: &mut FdmMultilayerPlanIR,
+    assets: &BTreeMap<String, AntennaFieldSolutionAsset>,
+) -> Result<(), RunError> {
+    let Some((drive_id, projection_ref, port_mode_id)) = plan
+        .mtj_transport
+        .as_ref()
+        .and_then(|tr| tr.oersted.field_line_basis.as_ref())
+        .and_then(|basis| match basis {
+            ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+                drive_id,
+                projection_ref,
+                port_mode_id,
+                ..
+            } => Some((drive_id.clone(), projection_ref.clone(), port_mode_id.clone())),
+            _ => None,
+        })
+    else {
+        return Ok(());
+    };
+
+    let drive = drives
+        .iter()
+        .find(|d| d.id == drive_id)
+        .ok_or_else(|| RunError {
+            message: format!(
+                "MTJ multilayer ExternalCircuit references missing solved antenna drive '{drive_id}'"
+            ),
+        })?;
+    if drive.projection_ref != projection_ref || drive.port_mode_id != port_mode_id {
+        return Err(RunError {
+            message: format!(
+                "MTJ multilayer solved antenna drive '{drive_id}' projection/port ({}, {}) differs from plan ({projection_ref}, {port_mode_id})",
+                drive.projection_ref, drive.port_mode_id
+            ),
+        });
+    }
+    let projection = projections
+        .iter()
+        .find(|p| p.id == drive.projection_ref)
+        .ok_or_else(|| RunError {
+            message: format!(
+                "solved antenna drive '{}' references missing projection '{}'",
+                drive.id, drive.projection_ref
+            ),
+        })?;
+    let stage = stages
+        .iter()
+        .find(|s| s.id == projection.solution.stage_id())
+        .ok_or_else(|| RunError {
+            message: format!(
+                "antenna projection '{}' references missing solve stage '{}'",
+                projection.id,
+                projection.solution.stage_id()
+            ),
+        })?;
+    if !stage
+        .port_mode_ids
+        .iter()
+        .any(|id| id == &drive.port_mode_id)
+    {
+        return Err(RunError {
+            message: format!(
+                "solved antenna drive '{}' port mode '{}' was not solved by stage '{}'",
+                drive.id, drive.port_mode_id, stage.id
+            ),
+        });
+    }
+    let reference = projection.solution.published().ok_or_else(|| RunError {
+        message: format!(
+            "antenna projection '{}' has unresolved stage output '{}/{}'",
+            projection.id,
+            projection.solution.stage_id(),
+            projection.solution.output_id()
+        ),
+    })?;
+    let asset = assets.get(&reference.asset_id).ok_or_else(|| RunError {
+        message: format!(
+            "antenna solution asset '{}' is not resolved in the session artifact store",
+            reference.asset_id
+        ),
+    })?;
+
+    let mut positions = Vec::new();
+    let mut layer_ranges = Vec::with_capacity(plan.layers.len());
+    for layer in &plan.layers {
+        let [nx, ny, nz] = layer.native_grid;
+        let expected = usize::try_from(
+            u64::from(nx)
+                .checked_mul(u64::from(ny))
+                .and_then(|v| v.checked_mul(u64::from(nz)))
+                .ok_or_else(|| RunError {
+                    message: "multilayer FDM cell count overflows usize".into(),
+                })?,
+        )
+        .map_err(|_| RunError {
+            message: "multilayer FDM cell count is not addressable".into(),
+        })?;
+        let start = positions.len();
+        positions.reserve(expected);
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    positions.push([
+                        layer.native_origin[0] + (f64::from(x) + 0.5) * layer.native_cell_size[0],
+                        layer.native_origin[1] + (f64::from(y) + 0.5) * layer.native_cell_size[1],
+                        layer.native_origin[2] + (f64::from(z) + 0.5) * layer.native_cell_size[2],
+                    ]);
+                }
+            }
+        }
+        layer_ranges.push(start..positions.len());
+    }
+    if positions.is_empty() {
+        return Err(RunError {
+            message: "multilayer FDM antenna target projection requires non-empty layers".into(),
+        });
+    }
+    let target_mask = fdm_multilayer_antenna_projection_mask(plan, &projection.target)?;
+    let resolved = load_solved_antenna_drive_basis_projected(
+        &asset.manifest_bytes,
+        &asset.payloads,
+        drive.clone(),
+        &reference.output_id,
+        &stage.source_object_id,
+        &reference.content_digest,
+        positions.len(),
+        &positions,
+        target_mask.as_deref(),
+    )?;
+    if resolved
+        .field_xyz_apm_per_a
+        .iter()
+        .flatten()
+        .any(|v| !v.is_finite())
+    {
+        return Err(RunError {
+            message: format!(
+                "solved antenna drive '{}' produced a non-finite projected MTJ field-line basis",
+                drive.id
+            ),
+        });
+    }
+    let per_layer: Vec<Vec<[f64; 3]>> = layer_ranges
+        .into_iter()
+        .map(|range| resolved.field_xyz_apm_per_a[range].to_vec())
+        .collect();
+    let Some(ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+        projected_per_layer_m_inv,
+        ..
+    }) = plan
+        .mtj_transport
+        .as_mut()
+        .and_then(|tr| tr.oersted.field_line_basis.as_mut())
+    else {
+        unreachable!("validated above");
+    };
+    *projected_per_layer_m_inv = Some(per_layer);
+    Ok(())
+}
+
+fn fdm_multilayer_antenna_projection_mask(
+    plan: &FdmMultilayerPlanIR,
+    target: &FieldTargetIR,
+) -> Result<Option<Vec<bool>>, RunError> {
+    let mut mask = Vec::new();
+    for layer in &plan.layers {
+        let [nx, ny, nz] = layer.native_grid;
+        let expected = (nx as usize) * (ny as usize) * (nz as usize);
+        let active = layer
+            .native_active_mask
+            .as_deref()
+            .filter(|m| m.len() == expected);
+        let push_active = |out: &mut Vec<bool>, predicate: &dyn Fn(usize) -> bool| {
+            for idx in 0..expected {
+                let is_active = active.is_none_or(|m| m[idx]);
+                out.push(is_active && predicate(idx));
+            }
+        };
+        match target {
+            FieldTargetIR::Global {} => {
+                push_active(&mut mask, &|_| true);
+            }
+            FieldTargetIR::Object { object_id } => {
+                let matches_layer = layer.object_id == *object_id
+                    || layer.magnet_name == *object_id
+                    || layer.layer_id == *object_id;
+                push_active(&mut mask, &|_| matches_layer);
+            }
+            FieldTargetIR::Region {
+                object_id,
+                region_id,
+            } => {
+                let numeric_id = layer
+                    .native_region_legend
+                    .as_deref()
+                    .and_then(|legend| {
+                        legend
+                            .iter()
+                            .find(|e| e.object_id == *object_id && e.region_id == *region_id)
+                            .map(|e| e.numeric_id)
+                    });
+                let region_mask = layer
+                    .native_region_mask
+                    .as_deref()
+                    .filter(|m| m.len() == expected);
+                match (numeric_id, region_mask) {
+                    (Some(rid), Some(rmask)) => push_active(&mut mask, &|idx| rmask[idx] == rid),
+                    _ => push_active(&mut mask, &|_| false),
+                }
+            }
+        }
+    }
+    if !mask.iter().any(|selected| *selected) {
+        return Err(RunError {
+            message: format!("FDM multilayer antenna target {target:?} selects no active cells"),
+        });
+    }
+    Ok(Some(mask))
 }
 
 /// Resolve an immutable field-solution asset onto the cell-centred FDM grid.
@@ -1556,9 +1825,11 @@ fn materialize_fdm_solved_antenna_drive_parts(
     Ok(())
 }
 
-fn materialize_solved_antenna_drive_parts<F>(
+#[allow(clippy::too_many_arguments)]
+fn materialize_solved_antenna_drive_parts_with_required<F>(
     drives: &[SolvedAntennaDriveIR],
     time_stage: &fullmag_ir::TimeStageContextIR,
+    required_drive_id: Option<&str>,
     projections: &[AntennaTargetProjectionRefIR],
     stages: &[AntennaFieldSolveStageIR],
     expected_sample_count: usize,
@@ -1578,10 +1849,13 @@ where
                 message: format!("duplicate solved antenna drive '{}'", drive.id),
             });
         }
-        if !drive.activation.is_active_for(
-            time_stage.study_kind,
-            time_stage.active_stage_id.as_deref(),
-        ) {
+        let is_mtj_required = required_drive_id == Some(drive.id.as_str());
+        if !is_mtj_required
+            && !drive.activation.is_active_for(
+                time_stage.study_kind,
+                time_stage.active_stage_id.as_deref(),
+            )
+        {
             continue;
         }
         let projection = projections
@@ -1664,6 +1938,35 @@ where
         materialized.push(resolved);
     }
     Ok(materialized)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_solved_antenna_drive_parts<F>(
+    drives: &[SolvedAntennaDriveIR],
+    time_stage: &fullmag_ir::TimeStageContextIR,
+    projections: &[AntennaTargetProjectionRefIR],
+    stages: &[AntennaFieldSolveStageIR],
+    expected_sample_count: usize,
+    target_positions: &[[f64; 3]],
+    target_topology_digest: &str,
+    assets: &BTreeMap<String, AntennaFieldSolutionAsset>,
+    resolve_target_mask: F,
+) -> Result<Vec<ResolvedSolvedAntennaDriveBasisIR>, RunError>
+where
+    F: Fn(&FieldTargetIR) -> Result<Option<Vec<bool>>, RunError>,
+{
+    materialize_solved_antenna_drive_parts_with_required(
+        drives,
+        time_stage,
+        None,
+        projections,
+        stages,
+        expected_sample_count,
+        target_positions,
+        target_topology_digest,
+        assets,
+        resolve_target_mask,
+    )
 }
 
 fn resolved_target_topology_digest(value: &impl Serialize) -> Result<String, RunError> {

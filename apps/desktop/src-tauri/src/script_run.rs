@@ -15,7 +15,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use fullmag_runtime_control::application_attach::ApiConnectionTarget;
 use fullmag_runtime_control::python_runtime::resolve_interpreter_with;
+use fullmag_runtime_control::runtime_service_client::{
+    is_persistent_api_auth_or_identity_error, verify_api_identity_for_target,
+};
+use fullmag_runtime_control::verified_loopback_http::{api_auth_token_from_env, ApiEndpoint};
+use fullmag_runtime_control::window_bridge::{
+    LocalAuthorizedWindowBridge, WindowBridgeSessionBootstrap,
+};
 use fullmag_workspace::{now_rfc3339, ItemKind};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -23,6 +31,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::api_sidecar;
+use crate::commands::LocalWindowBridgeRegistry;
 use crate::script_run_core::*;
 use crate::script_run_process::{self, ProcessTree};
 use crate::workspace_commands::{self, WorkspaceHost};
@@ -524,6 +533,7 @@ impl Launch {
             .stdout(log)
             .stderr(log_err);
         apply_env(&mut command, &self.env_set, &self.env_remove);
+        command.env("FULLMAG_API_INSTANCE_ID", &self.plan.expected_api_instance_id);
         script_run_process::configure(&mut command);
         let child = command
             .spawn()
@@ -744,6 +754,7 @@ pub async fn script_run(
             script: approved.path.clone(),
             sha256: approved.sha256.clone(),
             api_port: port,
+            expected_api_instance_id: uuid::Uuid::new_v4().to_string(),
             receipt: dir.join(RECEIPT_FILE),
             results: request.results,
             results_dir,
@@ -849,6 +860,8 @@ impl Supervisor {
         let progress_path = self.shared.run_dir.join(PROGRESS_FILE);
         let receipt_path = self.shared.run_dir.join(RECEIPT_FILE);
         let mut window_open = false;
+        let mut window_bridge: Option<LocalAuthorizedWindowBridge> = None;
+        let mut probe_blocked = false;
         let mut retried = false;
         let mut killed = false;
         let mut last = ("", false);
@@ -857,14 +870,86 @@ impl Supervisor {
             std::thread::sleep(SUPERVISE_INTERVAL);
             let progress = read_json(&progress_path);
             let state = state_from_progress(progress.as_ref());
-            if !window_open {
+            if !window_open && !probe_blocked {
                 if let Some(port) = ui_endpoint(progress.as_ref()) {
-                    // The API identity pins the window to this run's API instance.
-                    if let Ok(instance) = fullmag_runtime_control::runtime_service_client::verify_api_identity(port) {
-                        match self.open_window(&ui_url(port, &instance)) {
-                            Ok(()) => window_open = true,
-                            Err(error) => {
-                                self.set_error(format!("cannot open the script window: {error}"));
+                    // Verify API identity using the host-generated expected UUID
+                    // and Bearer token (when configured) on the exact keep-alive socket.
+                    let auth_token = api_auth_token_from_env();
+                    let target = ApiConnectionTarget::loopback_http(port)
+                        .with_expected_instance_id(Some(
+                            self.launch.plan.expected_api_instance_id.clone(),
+                        ))
+                        .with_bearer_token(auth_token.clone());
+                    match verify_api_identity_for_target(&target) {
+                        Ok(instance) => {
+                            if let Some(token) = auth_token {
+                                match LocalAuthorizedWindowBridge::start(
+                                    ApiEndpoint {
+                                        scheme: "http".to_string(),
+                                        host: "127.0.0.1".to_string(),
+                                        port,
+                                    },
+                                    instance.clone(),
+                                    token,
+                                ) {
+                                    Ok(bridge) => {
+                                        if !bridge.verify_static_root_ready(Duration::from_secs(20))
+                                        {
+                                            self.set_error(format!(
+                                                "script workspace did not become ready through local authorized window bridge for http://127.0.0.1:{port}"
+                                            ));
+                                            emit_status(&self.app, &self.shared);
+                                            probe_blocked = true;
+                                        } else {
+                                            let url = bridged_ui_url(&bridge.web_url(), &instance);
+                                            let bootstrap = bridge.session_bootstrap();
+                                            match self.open_window(&url, Some(bootstrap)) {
+                                                Ok(()) => {
+                                                    window_bridge = Some(bridge);
+                                                    window_open = true;
+                                                    self.clear_error();
+                                                }
+                                                Err(error) => {
+                                                    self.set_error(format!(
+                                                        "cannot open the script window: {error}"
+                                                    ));
+                                                    emit_status(&self.app, &self.shared);
+                                                    probe_blocked = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        self.set_error(format!(
+                                            "cannot start script window bridge: {error:#}"
+                                        ));
+                                        emit_status(&self.app, &self.shared);
+                                        probe_blocked = true;
+                                    }
+                                }
+                            } else {
+                                match self.open_window(&ui_url(port, &instance), None) {
+                                    Ok(()) => {
+                                        window_open = true;
+                                        self.clear_error();
+                                    }
+                                    Err(error) => {
+                                        self.set_error(format!(
+                                            "cannot open the script window: {error}"
+                                        ));
+                                        emit_status(&self.app, &self.shared);
+                                        probe_blocked = true;
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if is_persistent_api_auth_or_identity_error(&error) {
+                                self.set_error(format!(
+                                    "script API authentication or identity verification failed: {error:#}"
+                                ));
+                                emit_status(&self.app, &self.shared);
+                                probe_blocked = true;
                             }
                         }
                     }
@@ -898,12 +983,17 @@ impl Supervisor {
                         .and_then(|r| r["outcome"]["error"].as_str().map(is_port_conflict))
                         .unwrap_or(false);
                     if early && conflict && !retried && !killed {
-                        // The chosen port was taken in the meantime: one more try.
+                        // The chosen port was taken in the meantime: one more try
+                        // with a freshly generated expected API instance UUID.
                         retried = true;
+                        probe_blocked = false;
+                        drop(window_bridge.take());
                         let _ = std::fs::remove_file(&receipt_path);
                         let _ = std::fs::remove_file(&progress_path);
                         match pick_free_port().and_then(|port| {
                             self.launch.plan.api_port = port;
+                            self.launch.plan.expected_api_instance_id =
+                                uuid::Uuid::new_v4().to_string();
                             self.launch.spawn()
                         }) {
                             Ok((next_child, next_tree)) => {
@@ -925,6 +1015,7 @@ impl Supervisor {
         // Whatever the CLI left behind ends with the job.
         drop(tree);
         self.finish(exit_code, killed);
+        drop(window_bridge);
     }
 
     fn set_error(&self, message: String) {
@@ -935,20 +1026,86 @@ impl Supervisor {
             .error = Some(message);
     }
 
-    fn open_window(&self, url: &str) -> Result<(), String> {
+    fn clear_error(&self) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .error = None;
+    }
+
+    fn open_window(
+        &self,
+        url: &str,
+        bootstrap: Option<WindowBridgeSessionBootstrap>,
+    ) -> Result<(), String> {
         let parsed: url::Url = url.parse().map_err(|error| format!("invalid URL: {error}"))?;
         let label = window_label(&self.shared.run_id);
-        let window = WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
+        let window = if let Some(bootstrap) = bootstrap {
+            bootstrap
+                .validate_for_url(parsed.as_str())
+                .map_err(|error| format!("window bridge bootstrap mismatch: {error:#}"))?;
+            let cookie_str = bootstrap
+                .to_static_set_cookie_string()
+                .map_err(|error| format!("window bridge static cookie invalid: {error:#}"))?;
+            let cookie = tauri::webview::Cookie::parse(cookie_str).map_err(|error| {
+                format!("failed to parse window bridge static cookie: {error}")
+            })?;
+            let blank_url: url::Url = "about:blank"
+                .parse()
+                .map_err(|error| format!("invalid about:blank URL: {error}"))?;
+            self.app
+                .state::<LocalWindowBridgeRegistry>()
+                .register(label.clone(), bootstrap);
+            let build_res = WebviewWindowBuilder::new(
+                &self.app,
+                &label,
+                WebviewUrl::External(blank_url),
+            )
             .title(format!("Fullmag - {}", self.shared.script.name))
             .inner_size(1400.0, 900.0)
             .min_inner_size(800.0, 600.0)
             .center()
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())
+            .and_then(|window| {
+                if let Err(error) = window.set_cookie(cookie) {
+                    let _ = window.destroy();
+                    return Err(error.to_string());
+                }
+                if let Err(error) = window.navigate(parsed) {
+                    let _ = window.destroy();
+                    return Err(error.to_string());
+                }
+                Ok(window)
+            });
+            match build_res {
+                Ok(window) => window,
+                Err(error) => {
+                    self.app
+                        .state::<LocalWindowBridgeRegistry>()
+                        .remove(&label);
+                    return Err(error);
+                }
+            }
+        } else {
+            WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
+                .title(format!("Fullmag - {}", self.shared.script.name))
+                .inner_size(1400.0, 900.0)
+                .min_inner_size(800.0, 600.0)
+                .center()
+                .build()
+                .map_err(|error| error.to_string())?
+        };
         let shared = self.shared.clone();
         let app = self.app.clone();
-        window.on_window_event(move |event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        let label_for_events = label;
+        window.on_window_event(move |event| match event {
+            WindowEvent::Destroyed => {
+                app.state::<LocalWindowBridgeRegistry>()
+                    .remove(&label_for_events);
+            }
+            WindowEvent::CloseRequested { api, .. } => {
                 if !shared.is_active() {
                     return;
                 }
@@ -973,6 +1130,7 @@ impl Supervisor {
                         }
                     });
             }
+            _ => {}
         });
         Ok(())
     }
@@ -1040,10 +1198,9 @@ impl Supervisor {
             state.window_open = false;
         }
         emit_status(&self.app, &self.shared);
-        if let Some(window) = self
-            .app
-            .get_webview_window(&window_label(&self.shared.run_id))
-        {
+        let label = window_label(&self.shared.run_id);
+        self.app.state::<LocalWindowBridgeRegistry>().remove(&label);
+        if let Some(window) = self.app.get_webview_window(&label) {
             // The run is over: nothing is left to ask about.
             let _ = window.destroy();
         }

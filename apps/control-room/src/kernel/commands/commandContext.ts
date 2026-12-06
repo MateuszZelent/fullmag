@@ -12,6 +12,8 @@ export function createCommandContext(
     : patch.sessionScopeKey;
   return {
     api: kernel.api,
+    analysisContext: patch.analysisContext ?? kernel.analysisContext,
+    derivedDatasets: patch.derivedDatasets ?? kernel.derivedDatasets,
     analysisFieldOverlay: kernel.analysisFieldOverlay,
     authoringHistory: kernel.authoringHistory,
     pendingForms: kernel.pendingForms,
@@ -32,6 +34,7 @@ export function createCommandContext(
     isCurrentSessionScope: patch.isCurrentSessionScope ?? (sessionScopeKey
       ? () => kernel.commands?.getSessionScopeKey?.() === sessionScopeKey
       : undefined),
+    signal: patch.signal ?? kernel.commands?.getWorkspaceAbortSignal?.(),
     selection: kernel.selection,
     sourceDetail: patch.sourceDetail,
     visualization: kernel.visualization,

@@ -16,7 +16,15 @@ from typing import Any
 MATERIAL_ASSETS_VERSION = "fullmag.material-assets.v1"
 
 MATERIAL_CLASSES = frozenset({"ferromagnet", "magnetoelastic", "elastic_solid"})
-ELASTIC_SYMMETRIES = frozenset({"isotropic", "cubic", "hexagonal", "trigonal_3m"})
+ELASTIC_SYMMETRIES = frozenset({
+    "isotropic",
+    "cubic",
+    "hexagonal",
+    "trigonal_3m",
+    "tetragonal_4mmm",
+    "orthorhombic",
+    "anisotropic",
+})
 MAGNETOELASTIC_KINDS = frozenset({"isotropic", "cubic", "hexagonal"})
 ANISOTROPY_REFERENCES = frozenset({"clamped", "stress_free"})
 
@@ -33,7 +41,14 @@ _MECHANICAL_PROPERTY_KEYS = (
     "c13_pa",
     "c33_pa",
     "c14_pa",
+    "c22_pa",
+    "c23_pa",
+    "c55_pa",
+    "c66_pa",
+    "voigt_21_pa",
+    "crystal_rotation_so3",
     "mechanical_damping_eta_m_per_s",
+    "mechanical_damping",
 )
 _STIFFNESS_PROPERTY_KEYS = (
     "youngs_modulus_pa",
@@ -44,6 +59,11 @@ _STIFFNESS_PROPERTY_KEYS = (
     "c13_pa",
     "c33_pa",
     "c14_pa",
+    "c22_pa",
+    "c23_pa",
+    "c55_pa",
+    "c66_pa",
+    "voigt_21_pa",
 )
 _MAGNETOELASTIC_PROPERTY_KEYS = (
     "magnetoelastic_kind",
@@ -68,6 +88,13 @@ _ELASTIC_SYMMETRY_ALIASES = {
     "hexagonal": "hexagonal",
     "trigonal_3m": "trigonal_3m",
     "trigonal3m": "trigonal_3m",
+    "tetragonal_4mmm": "tetragonal_4mmm",
+    "tetragonal4mmm": "tetragonal_4mmm",
+    "orthorhombic": "orthorhombic",
+    "anisotropic": "anisotropic",
+    "anisotropic_voigt21": "anisotropic",
+    "anisotropic_voigt_21": "anisotropic",
+    "general_anisotropic": "anisotropic",
 }
 
 
@@ -111,96 +138,16 @@ def _material_class(value: object, context: str) -> str:
 def _normalize_elastic_symmetry(value: object, context: str) -> str:
     if not isinstance(value, str):
         raise ValueError(
-            f"{context}.elastic_symmetry must be one of isotropic, cubic, hexagonal, trigonal_3m"
+            f"{context}.elastic_symmetry must be one of isotropic, cubic, hexagonal, "
+            "trigonal_3m, tetragonal_4mmm, orthorhombic, anisotropic"
         )
     normalized = _ELASTIC_SYMMETRY_ALIASES.get(value.strip().lower())
     if normalized is None:
         raise ValueError(
-            f"{context}.elastic_symmetry must be one of isotropic, cubic, hexagonal, trigonal_3m"
+            f"{context}.elastic_symmetry must be one of isotropic, cubic, hexagonal, "
+            "trigonal_3m, tetragonal_4mmm, orthorhombic, anisotropic"
         )
     return normalized
-
-
-def _validate_born_stability(
-    symmetry: str,
-    raw: Mapping[str, Any],
-    context: str,
-) -> dict[str, Any]:
-    """Validate symmetry-specific stiffness keys and exact Born SPD inequalities."""
-    expected: dict[str, tuple[str, ...]] = {
-        "isotropic": ("youngs_modulus_pa", "poissons_ratio"),
-        "cubic": ("c11_pa", "c12_pa", "c44_pa"),
-        "hexagonal": ("c11_pa", "c12_pa", "c13_pa", "c33_pa", "c44_pa"),
-        "trigonal_3m": ("c11_pa", "c12_pa", "c13_pa", "c14_pa", "c33_pa", "c44_pa"),
-    }
-    required_keys = expected[symmetry]
-    allowed_set = set(required_keys)
-    for key in _STIFFNESS_PROPERTY_KEYS:
-        if key not in allowed_set and raw.get(key) is not None:
-            raise ValueError(
-                f"{context}.{key} is forbidden for elastic_symmetry={symmetry!r}"
-            )
-
-    resolved: dict[str, Any] = {}
-    for key in required_keys:
-        val = raw.get(key)
-        if val is None:
-            raise ValueError(f"{context}.{key} is required for elastic_symmetry={symmetry!r}")
-        resolved[key] = _finite_number(val, f"{context}.{key}")
-
-    if symmetry == "isotropic":
-        e_val = float(resolved["youngs_modulus_pa"])
-        nu_val = float(resolved["poissons_ratio"])
-        if e_val <= 0.0:
-            raise ValueError(f"{context}.youngs_modulus_pa must be positive for Born stability")
-        if not (-1.0 < nu_val < 0.5):
-            raise ValueError(
-                f"{context}.poissons_ratio must satisfy -1 < nu < 0.5 for Born stability"
-            )
-    elif symmetry == "cubic":
-        c11 = float(resolved["c11_pa"])
-        c12 = float(resolved["c12_pa"])
-        c44 = float(resolved["c44_pa"])
-        if not (c11 - c12 > 0.0 and c11 + 2.0 * c12 > 0.0 and c44 > 0.0):
-            raise ValueError(
-                f"{context} cubic stiffness violates Born SPD stability "
-                "(requires C11 - C12 > 0, C11 + 2*C12 > 0, C44 > 0)"
-            )
-    elif symmetry == "hexagonal":
-        c11 = float(resolved["c11_pa"])
-        c12 = float(resolved["c12_pa"])
-        c13 = float(resolved["c13_pa"])
-        c33 = float(resolved["c33_pa"])
-        c44 = float(resolved["c44_pa"])
-        if not (
-            c11 > abs(c12)
-            and (c11 + c12) * c33 > 2.0 * c13 * c13
-            and c33 > 0.0
-            and c44 > 0.0
-        ):
-            raise ValueError(
-                f"{context} hexagonal stiffness violates Born SPD stability "
-                "(requires C11 > |C12|, (C11+C12)*C33 > 2*C13^2, C33 > 0, C44 > 0)"
-            )
-    elif symmetry == "trigonal_3m":
-        c11 = float(resolved["c11_pa"])
-        c12 = float(resolved["c12_pa"])
-        c13 = float(resolved["c13_pa"])
-        c14 = float(resolved["c14_pa"])
-        c33 = float(resolved["c33_pa"])
-        c44 = float(resolved["c44_pa"])
-        if not (
-            c11 > abs(c12)
-            and (c11 + c12) * c33 > 2.0 * c13 * c13
-            and c33 > 0.0
-            and c44 > 0.0
-            and (c11 - c12) * c44 > 2.0 * c14 * c14
-        ):
-            raise ValueError(
-                f"{context} trigonal_3m stiffness violates Born SPD stability "
-                "(requires C11 > |C12|, (C11+C12)*C33 > 2*C13^2, C33 > 0, C44 > 0, (C11-C12)*C44 > 2*C14^2)"
-            )
-    return resolved
 
 
 def validate_material_properties_for_class(
@@ -274,28 +221,21 @@ def validate_material_properties_for_class(
                     raise ValueError(f"{context}.{key} is forbidden for ferromagnet material")
             return result
 
-    # Mechanical properties (required for both elastic_solid and magnetoelastic)
-    density = raw.get("density_kg_m3")
-    if density is None:
-        raise ValueError(f"{context}.density_kg_m3 is required for {resolved_class} material")
-    density_val = _finite_number(density, f"{context}.density_kg_m3")
-    if density_val <= 0:
-        raise ValueError(f"{context}.density_kg_m3 must be positive")
-    if raw.get("elastic_symmetry") is None:
-        raise ValueError(f"{context}.elastic_symmetry is required for {resolved_class} material")
-    elastic_symmetry = _normalize_elastic_symmetry(raw.get("elastic_symmetry"), context)
-    stiffness_vals = _validate_born_stability(elastic_symmetry, raw, context)
+    # Mechanical properties (required for both elastic_solid and magnetoelastic).
+    # Delegate directly to fullmag.model.mechanics for authoritative 7-symmetry
+    # 6x6 Cholesky Born SPD, SO(3) orientation, and cyclic Jacobi PSD damping checks.
+    from fullmag.model.mechanics import (
+        elasticity_from_catalog_properties,
+        elasticity_to_catalog_properties,
+    )
 
-    result["density_kg_m3"] = density_val
-    result["elastic_symmetry"] = elastic_symmetry
-    result.update(stiffness_vals)
+    try:
+        elasticity = elasticity_from_catalog_properties(raw)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{context}: {exc}") from exc
 
-    eta_mech = raw.get("mechanical_damping_eta_m_per_s")
-    if eta_mech is not None:
-        eta_val = _finite_number(eta_mech, f"{context}.mechanical_damping_eta_m_per_s")
-        if eta_val < 0:
-            raise ValueError(f"{context}.mechanical_damping_eta_m_per_s must be nonnegative")
-        result["mechanical_damping_eta_m_per_s"] = eta_val
+    elastic_symmetry = elasticity.symmetry
+    result.update(elasticity_to_catalog_properties(elasticity))
 
     if resolved_class == "elastic_solid":
         return result
@@ -755,15 +695,96 @@ def _overlay_elasticity_module(
         properties["c14_pa"] = float(stiffness["c14_pa"])
         properties["c33_pa"] = float(stiffness["c33_pa"])
         properties["c44_pa"] = float(stiffness["c44_pa"])
+    elif sym == "tetragonal_4mmm":
+        properties["c11_pa"] = float(stiffness["c11_pa"])
+        properties["c12_pa"] = float(stiffness["c12_pa"])
+        properties["c13_pa"] = float(stiffness["c13_pa"])
+        properties["c33_pa"] = float(stiffness["c33_pa"])
+        properties["c44_pa"] = float(stiffness["c44_pa"])
+        properties["c66_pa"] = float(stiffness["c66_pa"])
+    elif sym == "orthorhombic":
+        properties["c11_pa"] = float(stiffness["c11_pa"])
+        properties["c12_pa"] = float(stiffness["c12_pa"])
+        properties["c13_pa"] = float(stiffness["c13_pa"])
+        properties["c22_pa"] = float(stiffness["c22_pa"])
+        properties["c23_pa"] = float(stiffness["c23_pa"])
+        properties["c33_pa"] = float(stiffness["c33_pa"])
+        properties["c44_pa"] = float(stiffness["c44_pa"])
+        properties["c55_pa"] = float(stiffness["c55_pa"])
+        properties["c66_pa"] = float(stiffness["c66_pa"])
+    elif sym == "anisotropic":
+        properties["voigt_21_pa"] = [float(v) for v in stiffness["upper_triangle_pa"]]
+
+    rot = el_module.get("crystal_rotation_so3")
+    if isinstance(rot, Sequence) and not isinstance(rot, (str, bytes)):
+        properties["crystal_rotation_so3"] = [[float(v) for v in row] for row in rot]
 
     damping = el_module.get("damping")
-    if isinstance(damping, Mapping) and str(damping.get("kind") or "").lower() in {
-        "mass_proportional",
-        "combined",
-    }:
-        eta_val = damping.get("eta_m_per_s")
-        if eta_val is not None:
-            properties["mechanical_damping_eta_m_per_s"] = float(eta_val)
+    if isinstance(damping, Mapping):
+        damping_kind = str(damping.get("kind") or "none").strip().lower()
+        if damping_kind == "mass_proportional":
+            eta_val = damping.get("eta_m_per_s")
+            if eta_val is not None:
+                eta_f = float(eta_val)
+                if eta_f > 0.0 or (
+                    eta_f == 0.0
+                    and saved_properties is not None
+                    and saved_properties.get("mechanical_damping_eta_m_per_s") == 0.0
+                ):
+                    properties["mechanical_damping_eta_m_per_s"] = eta_f
+        elif damping_kind == "kelvin_voigt":
+            visc = [float(v) for v in damping["viscosity_voigt_pa_s"]]
+            preserved_fq = False
+            if saved_properties is not None and isinstance(
+                saved_properties.get("mechanical_damping"), Mapping
+            ):
+                saved_md = saved_properties["mechanical_damping"]
+                if (
+                    str(saved_md.get("kind") or "").strip().lower() == "kelvin_voigt"
+                    and saved_md.get("fq_longitudinal_hz") is not None
+                    and saved_md.get("fq_transverse_hz") is not None
+                ):
+                    try:
+                        from fullmag.model.mechanics import (
+                            KelvinVoigtDamping,
+                            elasticity_from_catalog_properties,
+                        )
+
+                        fq_l = float(saved_md["fq_longitudinal_hz"])
+                        fq_t = float(saved_md["fq_transverse_hz"])
+                        stiff_6x6 = elasticity_from_catalog_properties(properties).voigt_matrix_6x6()
+                        resolved_visc = KelvinVoigtDamping.from_fQ(
+                            fQ_longitudinal=fq_l, fQ_transverse=fq_t
+                        ).resolve_viscosity_voigt_pa_s(stiff_6x6)
+                        if len(visc) == 21 and all(
+                            math.isclose(a, b, rel_tol=1.0e-12, abs_tol=1.0e-15)
+                            for a, b in zip(resolved_visc, visc)
+                        ):
+                            properties["mechanical_damping"] = {
+                                "kind": "kelvin_voigt",
+                                "fq_longitudinal_hz": fq_l,
+                                "fq_transverse_hz": fq_t,
+                            }
+                            preserved_fq = True
+                    except (ValueError, TypeError):
+                        preserved_fq = False
+            if not preserved_fq:
+                properties["mechanical_damping"] = {
+                    "kind": "kelvin_voigt",
+                    "viscosity_voigt_pa_s": visc,
+                }
+        elif damping_kind == "rayleigh":
+            properties["mechanical_damping"] = {
+                "kind": "rayleigh",
+                "alpha_r_per_s": float(damping["alpha_r_per_s"]),
+                "beta_r_s": float(damping["beta_r_s"]),
+            }
+        elif damping_kind == "combined":
+            properties["mechanical_damping"] = {
+                "kind": "combined",
+                "eta_m_per_s": float(damping["eta_m_per_s"]),
+                "viscosity_voigt_pa_s": [float(v) for v in damping["viscosity_voigt_pa_s"]],
+            }
 
 
 def _cubic_stiffness_for_lambda(properties: Mapping[str, Any]) -> tuple[float, float, float] | None:
@@ -839,8 +860,18 @@ def _overlay_magnetoelastic_module(
         properties["include_lattice_rotation"] = mel_module["include_lattice_rotation"]
 
 
+def _freeze_for_signature(value: object) -> Any:
+    if isinstance(value, Mapping):
+        return tuple(sorted((str(k), _freeze_for_signature(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_for_signature(item) for item in value)
+    if isinstance(value, float) and not isinstance(value, bool):
+        return 0.0 if value == 0.0 else value
+    return value
+
+
 def _property_signature(material_class: str, properties: Mapping[str, Any]) -> tuple[Any, ...]:
-    return (material_class, *(properties.get(key) for key in _ALL_PROPERTY_KEYS))
+    return (material_class, *(_freeze_for_signature(properties.get(key)) for key in _ALL_PROPERTY_KEYS))
 
 
 def reconcile_material_assets(
@@ -904,11 +935,17 @@ def reconcile_material_assets(
                 raise ValueError(f"material_assets contains duplicate object ID {object_id!r}")
 
             saved_props = by_id[material_id]["properties"] if material_id is not None else None
-            merged: dict[str, Any] = dict(saved_props or {})
+            merged: dict[str, Any] = copy.deepcopy(dict(saved_props)) if saved_props is not None else {}
             if isinstance(raw_solid_mat, Mapping):
+                has_raw_md = raw_solid_mat.get("mechanical_damping") is not None
+                has_raw_eta = raw_solid_mat.get("mechanical_damping_eta_m_per_s") is not None
+                if has_raw_md and not has_raw_eta:
+                    merged.pop("mechanical_damping_eta_m_per_s", None)
+                elif has_raw_eta and not has_raw_md:
+                    merged.pop("mechanical_damping", None)
                 for key, val in raw_solid_mat.items():
                     if key in _MECHANICAL_PROPERTY_KEYS:
-                        merged[key] = val
+                        merged[key] = copy.deepcopy(val)
             if object_id in el_by_oid:
                 _overlay_elasticity_module(merged, el_by_oid[object_id], saved_props)
             properties = _properties(
@@ -1000,7 +1037,7 @@ def reconcile_material_assets(
             saved_props = original["properties"]
             for key in (*_MECHANICAL_PROPERTY_KEYS, *_MAGNETOELASTIC_PROPERTY_KEYS):
                 if key in saved_props:
-                    merged_mag[key] = saved_props[key]
+                    merged_mag[key] = copy.deepcopy(saved_props[key])
             if object_id in el_by_oid:
                 _overlay_elasticity_module(merged_mag, el_by_oid[object_id], saved_props)
             if object_id in mel_by_oid:

@@ -39,8 +39,10 @@ FrequencyWindowPartition partition_frequency_window(
 
     const double window_width =
         request.frequency_max_hz - request.frequency_min_hz;
+    // Keep partitioning continuous at frequency_min_hz == 0 by flooring the
+    // relative-width denominator at 0.05 * window_width.
     const double denominator =
-        request.frequency_min_hz > 0.0 ? request.frequency_min_hz : window_width;
+        std::max(request.frequency_min_hz, 0.05 * window_width);
     const double relative_width =
         denominator > 0.0 ? window_width / denominator : 0.0;
     const double max_width_ratio =

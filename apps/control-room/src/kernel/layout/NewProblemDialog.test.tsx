@@ -18,6 +18,7 @@ import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 import { KernelContext } from "../KernelContext";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
+import { sessionRequestScopeKey } from "../resources/sessionResourceIdentity";
 import type { KernelApi } from "../types";
 import {
   findElement,
@@ -27,8 +28,16 @@ import {
   TestEvent,
 } from "./simulationPreparationTestDom.test-support";
 
-import { cancelDomainSetupNavigation, pendingDomainSetupNavigation } from "./domainSetupNavigation";
+import {
+  cancelDomainSetupNavigation,
+  pendingDomainSetupNavigation,
+  pendingDomainSetupNavigationTarget,
+} from "./domainSetupNavigation";
 import { NewProblemDialog } from "./NewProblemDialog";
+import {
+  clearPendingTabSessionReplacement,
+  consumePendingTabSessionReplacement,
+} from "./tabRoutes";
 
 const DEFAULT_STORAGE_RESOURCE = {
   data: {
@@ -108,6 +117,7 @@ vi.mock("@/shared/ui/Select", () => ({
 
 afterEach(() => {
   vi.restoreAllMocks();
+  clearPendingTabSessionReplacement();
   testMockState.identity = null;
   testMockState.sessions = null;
   testMockState.storageDefaults = null;
@@ -180,32 +190,22 @@ describe("NewProblemDialog", () => {
     }
   });
 
-  it("blocks FEM Single (f32) with an explicit explanation and one-click switch back to Double (f64)", async () => {
+  it("keeps FEM on available double precision and explains why f32 is unavailable", async () => {
     const create = vi.fn(async () => createResponse(3));
     const { body, dispose } = await mountDialog({ create });
 
     try {
-      await act(async () => findRadio(body, "FEM").click());
       await act(async () => findRadio(body, "Single (f32)").click());
+      await act(async () => findRadio(body, "FEM").click());
 
       const createButton = findButton(body, "Create simulation");
-      expect(createButton.disabled).toBe(true);
-      const describedById = createButton.getAttribute("aria-describedby");
-      expect(describedById).toBeTruthy();
-
-      const blockerCopy = findElement(
-        body,
-        (element) => element.getAttribute("id") === describedById,
-        "blocking reason summary",
-      );
-      expect(blockerCopy.textContent).toContain("Cannot create simulation yet");
-      expect(blockerCopy.textContent).toContain("Single precision (f32) is not available for FEM yet.");
-
-      const switchButton = findButton(body, "Switch to Double (f64)");
-      await act(async () => switchButton.click());
-
       expect(findRadio(body, "Double (f64)").getAttribute("aria-checked")).toBe("true");
-      expect(findButton(body, "Create simulation").disabled).toBe(false);
+      expect(findRadio(body, "Single (f32)").getAttribute("aria-disabled")).toBe("true");
+      expect(body.textContent).toContain("Single precision (f32) is not available for FEM yet.");
+      expect(createButton.disabled).toBe(false);
+
+      await act(async () => findRadio(body, "FDM").click());
+      expect(findRadio(body, "Single (f32)").getAttribute("aria-disabled")).not.toBe("true");
     } finally {
       await dispose();
     }
@@ -312,7 +312,7 @@ describe("NewProblemDialog", () => {
     }
   });
 
-  it("records the Universe navigation at ACK only when Configure now is selected", async () => {
+  it("records Universe navigation at ACK when Configure now is selected", async () => {
     // The session connectors apply the request; the dialog itself may be
     // remounted while the workspace shell changes, so it never selects.
     const create = vi.fn(async () => createResponse(3));
@@ -326,6 +326,7 @@ describe("NewProblemDialog", () => {
 
       expect(create).toHaveBeenCalledWith(expect.objectContaining({ backend: "fdm" }));
       expect(pendingDomainSetupNavigation()).toBe("scratch-session");
+      expect(pendingDomainSetupNavigationTarget()).toBe("universe");
       expect(layout.setPanelVisible).not.toHaveBeenCalled();
       expect(selection.set).not.toHaveBeenCalled();
     } finally {
@@ -334,7 +335,7 @@ describe("NewProblemDialog", () => {
     }
   });
 
-  it("does not record the Universe navigation when setup is left for later", async () => {
+  it("records the model workspace navigation when setup is left for later", async () => {
     const create = vi.fn(async () => createResponse(3));
     const { body, dispose } = await mountDialog({ create });
     cancelDomainSetupNavigation();
@@ -344,7 +345,8 @@ describe("NewProblemDialog", () => {
       await settle();
 
       expect(create).toHaveBeenCalled();
-      expect(pendingDomainSetupNavigation()).toBeNull();
+      expect(pendingDomainSetupNavigation()).toBe("scratch-session");
+      expect(pendingDomainSetupNavigationTarget()).toBe("model");
     } finally {
       await dispose();
     }
@@ -360,6 +362,7 @@ describe("NewProblemDialog", () => {
 
       expect(create).toHaveBeenCalledWith({
         backend: "fdm",
+        create_new_slot: true,
         device: "cpu",
         name: expect.stringMatching(/^Simulation /),
         output_storage: expect.objectContaining({
@@ -404,6 +407,7 @@ describe("NewProblemDialog", () => {
 
       expect(create).toHaveBeenCalledWith({
         backend: "fem",
+        create_new_slot: true,
         device: "cpu",
         name: expect.stringMatching(/^Simulation /),
         output_storage: expect.objectContaining({
@@ -438,11 +442,45 @@ describe("NewProblemDialog", () => {
     }
   });
 
-  it("requires explicit shared-checkbox confirmation before replacement and explains why", async () => {
+  it("creates a concurrent session slot by default when another session is active", async () => {
+    testMockState.identity = {
+      requestScopeEpoch: "api-1:4",
+      sessionEpoch: "epoch-a",
+      sessionId: "session-a",
+    };
+    const create = vi.fn(async () => createResponse(1, "session-b"));
+    const { body, dispose } = await mountDialog({ create, hasActiveSession: true });
+
+    try {
+      const createButton = findButton(body, "Create simulation");
+      expect(createButton.disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        create_new_slot: true,
+        replace_current: false,
+      }));
+      expect(create.mock.calls[0]?.[0]).not.toHaveProperty("replace_session_id");
+      expect(create.mock.calls[0]?.[0]).not.toHaveProperty("replace_session_epoch");
+      expect(consumePendingTabSessionReplacement("session-a", "session-b")).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("requires explicit shared-checkbox confirmation and sends target session identity on targeted replacement", async () => {
+    testMockState.identity = {
+      requestScopeEpoch: "api-1:7",
+      sessionEpoch: "epoch-active-7",
+      sessionId: "session-active-b",
+    };
     const create = vi.fn(async () => createResponse(9));
     const { body, dispose } = await mountDialog({ create, hasActiveSession: true });
 
     try {
+      await act(async () => findRadio(body, "Replace current").click());
+
       const createButton = findButton(body, "Create simulation");
       const checkbox = findElements(
         body,
@@ -453,6 +491,15 @@ describe("NewProblemDialog", () => {
       expect(createButton.getAttribute("aria-describedby")).toBeTruthy();
       expect(body.textContent).toContain("Cannot create simulation yet");
       expect(body.textContent).toContain("Confirm replacing the active simulation to continue.");
+      expect(body.textContent).toContain(
+        "Use the “Replace the active simulation and its unsaved project changes” checkbox before creating a new simulation.",
+      );
+      const goToConfirmation = findButton(body, "Go to replacement confirmation");
+      expect(goToConfirmation).toBeTruthy();
+      await act(async () => goToConfirmation.click());
+      expect(body.ownerDocument.activeElement?.getAttribute("id")).toBe(
+        "fm-new-problem-replace",
+      );
 
       Object.assign(checkbox!, { checked: true });
       await act(async () => {
@@ -463,14 +510,24 @@ describe("NewProblemDialog", () => {
       await act(async () => submitDialog(body));
       await settle();
       expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        create_new_slot: false,
         replace_current: true,
+        replace_session_id: "session-active-b",
+        replace_session_epoch: 7,
       }));
+      expect(consumePendingTabSessionReplacement("session-active-b", "scratch-session")).toBe(true);
+      expect(consumePendingTabSessionReplacement("session-active-b", "scratch-session")).toBe(false);
     } finally {
       await dispose();
     }
   });
 
   it("invalidates a replacement by session identity when its state version resets", async () => {
+    testMockState.identity = {
+      requestScopeEpoch: "api-1:2",
+      sessionEpoch: "epoch-prev",
+      sessionId: "session-prev",
+    };
     const create = vi.fn(async () => createResponse(0, "session-fem-replacement"));
     const { body, invalidations, dispose } = await mountDialog({
       create,
@@ -478,6 +535,8 @@ describe("NewProblemDialog", () => {
     });
 
     try {
+      await act(async () => findRadio(body, "Replace current").click());
+
       const checkbox = findElements(
         body,
         (element) => element.tagName === "INPUT",
@@ -501,6 +560,152 @@ describe("NewProblemDialog", () => {
       expect(invalidations.invalidatePrefix).toHaveBeenCalledWith(
         SESSION_CURRENT_PATH,
         "session:session-fem-replacement",
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("invalidates replace-current confirmation when the active session scope changes behind the open dialog", async () => {
+    const scopeA1Identity = {
+      requestScopeEpoch: "api-1:1",
+      sessionEpoch: "epoch-a-1",
+      sessionId: "session-active-a",
+    };
+    const scopeA2Identity = {
+      requestScopeEpoch: "api-1:2",
+      sessionEpoch: "epoch-a-2",
+      sessionId: "session-active-a",
+    };
+    testMockState.identity = scopeA1Identity;
+    const create = vi.fn(async () => createResponse(2, "session-new"));
+    const { body, rerender, dispose } = await mountDialog({ create, hasActiveSession: true });
+
+    try {
+      await act(async () => findRadio(body, "Replace current").click());
+
+      const createButton = findButton(body, "Create simulation");
+      const getCheckbox = () =>
+        findElements(body, (element) => element.tagName === "INPUT").at(-1)!;
+      expect(createButton.disabled).toBe(true);
+
+      // User confirms replacement of A@1.
+      const checkboxBefore = getCheckbox();
+      Object.assign(checkboxBefore, { checked: true });
+      await act(async () => {
+        checkboxBefore.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(createButton.disabled).toBe(false);
+
+      // Active session advances from A@1 to A@2 while dialog stays open.
+      testMockState.identity = scopeA2Identity;
+      await rerender();
+      await settle();
+
+      // Prior consent MUST be invalidated: checkbox unchecked, submit disabled, and form submit blocked.
+      expect((getCheckbox() as TestElement & { checked?: boolean }).checked).toBe(false);
+      expect(createButton.disabled).toBe(true);
+
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).not.toHaveBeenCalled();
+
+      // Re-confirming explicitly binds A@2 and submits exact A@2 scope/epoch.
+      const checkboxAfter = getCheckbox();
+      Object.assign(checkboxAfter, { checked: true });
+      await act(async () => {
+        checkboxAfter.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(createButton.disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create_new_slot: false,
+          replace_current: true,
+          replace_session_id: "session-active-a",
+          replace_session_epoch: 2,
+          replace_session_scope: sessionRequestScopeKey(scopeA2Identity),
+        }),
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("preserves explicit Replace mode during transient null identity and permanently invalidates consent until re-checked", async () => {
+    const scopeA1Identity = {
+      requestScopeEpoch: "api-1:1",
+      sessionEpoch: "epoch-a-1",
+      sessionId: "session-active-a",
+    };
+    testMockState.identity = scopeA1Identity;
+    const create = vi.fn(async () => createResponse(2, "session-new"));
+    const { body, rerender, dispose } = await mountDialog({ create, hasActiveSession: true });
+
+    try {
+      await act(async () => findRadio(body, "Replace current").click());
+
+      const createButton = findButton(body, "Create simulation");
+      const getCheckbox = () =>
+        findElement(
+          body,
+          (element) => element.getAttribute("id") === "fm-new-problem-replace",
+          "replacement confirmation checkbox",
+        );
+
+      // 1. Confirm Replace for A@1.
+      const checkbox1 = getCheckbox();
+      Object.assign(checkbox1, { checked: true });
+      await act(async () => {
+        checkbox1.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(createButton.disabled).toBe(false);
+
+      // 2. Transient identity loss (AND hasActiveSession dropping to false, matching AppMenuBar):
+      //    MUST keep Replace mode, disable Create, and NEVER silently submit create_new_slot=true!
+      testMockState.identity = null;
+      await rerender({ hasActiveSession: false });
+      await settle();
+
+      expect(createButton.disabled).toBe(true);
+      expect((getCheckbox() as TestElement & { checked?: boolean }).checked).toBe(false);
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).not.toHaveBeenCalled();
+
+      // 3. Same A@1 identity returns: prior consent MUST STILL be permanently cleared until re-checked!
+      testMockState.identity = scopeA1Identity;
+      await rerender({ hasActiveSession: true });
+      await settle();
+
+      expect((getCheckbox() as TestElement & { checked?: boolean }).checked).toBe(false);
+      expect(createButton.disabled).toBe(true);
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).not.toHaveBeenCalled();
+
+      // 4. Explicitly re-checking consent for A@1 re-enables Create and submits Replace for A@1.
+      const checkbox2 = getCheckbox();
+      Object.assign(checkbox2, { checked: true });
+      await act(async () => {
+        checkbox2.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(createButton.disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create_new_slot: false,
+          replace_current: true,
+          replace_session_id: "session-active-a",
+          replace_session_epoch: 1,
+          replace_session_scope: sessionRequestScopeKey(scopeA1Identity),
+        }),
       );
     } finally {
       await dispose();
@@ -612,6 +817,345 @@ describe("NewProblemDialog", () => {
       await dispose();
     }
   });
+
+  it("creates a concurrent session slot with explicit GPU selection without targeting active session replacement", async () => {
+    testMockState.identity = {
+      requestScopeEpoch: "api-1:4",
+      sessionEpoch: "epoch-a",
+      sessionId: "session-a",
+    };
+    const create = vi.fn(async () => createResponse(2, "session-concurrent-gpu"));
+    const gpu0Uuid = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+    const gpu1Uuid = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const gpus: PlatformGpuInventoryResource = {
+      schema_version: "fullmag.platform_gpus.v1",
+      status: "available",
+      sample_time_unix_ms: 1_700_000_000_000,
+      compiled_cuda_architectures: ["86-real", "89-real"],
+      devices: [
+        {
+          uuid: gpu0Uuid,
+          host_index: 0,
+          cuda_ordinal: 0,
+          name: "NVIDIA GeForce RTX 3080",
+          pci_bus_id: "0000:09:00.0",
+          compute_capability: "8.6",
+          compute_capability_major: 8,
+          compute_capability_minor: 6,
+          memory_total_bytes: 10 * 1024 ** 3,
+          memory_free_bytes: 9 * 1024 ** 3,
+          memory_used_bytes: 1 * 1024 ** 3,
+          utilization_gpu_percent: 4,
+          utilization_memory_percent: 2,
+          temperature_c: 42,
+          arch_compatible: true,
+          policy_allowed: true,
+          eligibility: "reserved_by_other",
+          eligibility_reason: "Reserved by Session A",
+          score: 0,
+          reservation: {
+            reservation_id: "res-a",
+            gpu_uuid: gpu0Uuid,
+            gpu_name: "NVIDIA GeForce RTX 3080",
+            gpu_ordinal_hint: 0,
+            owner_kind: "session",
+            owner_id: "session-a",
+            owner_label: "Session A",
+            created_at_unix_ms: 1_700_000_000_000,
+            heartbeat_at_unix_ms: 1_700_000_000_000,
+            expires_at_unix_ms: 1_700_000_900_000,
+          },
+        },
+        {
+          uuid: gpu1Uuid,
+          host_index: 1,
+          cuda_ordinal: 1,
+          name: "NVIDIA GeForce RTX 4090",
+          pci_bus_id: "0000:41:00.0",
+          compute_capability: "8.9",
+          compute_capability_major: 8,
+          compute_capability_minor: 9,
+          memory_total_bytes: 24 * 1024 ** 3,
+          memory_free_bytes: 23 * 1024 ** 3,
+          memory_used_bytes: 1 * 1024 ** 3,
+          utilization_gpu_percent: 1,
+          utilization_memory_percent: 1,
+          temperature_c: 35,
+          arch_compatible: true,
+          policy_allowed: true,
+          eligibility: "available",
+          eligibility_reason: "Eligible",
+          score: 96,
+        },
+      ],
+      active_reservations: [
+        {
+          reservation_id: "res-a",
+          gpu_uuid: gpu0Uuid,
+          gpu_name: "NVIDIA GeForce RTX 3080",
+          gpu_ordinal_hint: 0,
+          owner_kind: "session",
+          owner_id: "session-a",
+          owner_label: "Session A",
+          created_at_unix_ms: 1_700_000_000_000,
+          heartbeat_at_unix_ms: 1_700_000_000_000,
+          expires_at_unix_ms: 1_700_000_900_000,
+        },
+      ],
+      recommended_gpu_uuid: gpu1Uuid,
+      recommendation_reason: "Selected GPU 1 (RTX 4090)",
+    };
+
+    const { body, dispose, invalidations } = await mountDialog({
+      create,
+      gpus,
+      hasActiveSession: true,
+    });
+
+    try {
+      await act(async () => findButton(body, "Reserve GPU for session").click());
+      await act(async () => findRadio(body, "Specific GPU").click());
+
+      expect(findButton(body, "Create simulation").disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backend: "fdm",
+          device: "gpu",
+          precision: "double",
+          create_new_slot: true,
+          replace_current: false,
+          gpu_selection: {
+            selector: "required",
+            device_uuids: [gpu1Uuid],
+            selection_policy: "auto",
+            allocation_mode: "session_reserved",
+          },
+        }),
+      );
+      expect(create.mock.calls[0]?.[0]).not.toHaveProperty("replace_session_id");
+      expect(create.mock.calls[0]?.[0]).not.toHaveProperty("replace_session_epoch");
+      expect(consumePendingTabSessionReplacement("session-a", "session-concurrent-gpu")).toBe(
+        false,
+      );
+      expect(invalidations.invalidate).toHaveBeenCalledWith(
+        PLATFORM_GPUS_PATH,
+        "session:session-concurrent-gpu",
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("submits targeted session replacement with GPU selection and allows self-replacing the session's reserved GPU", async () => {
+    testMockState.identity = {
+      requestScopeEpoch: "api-1:7",
+      sessionEpoch: "epoch-active-7",
+      sessionId: "session-active-b",
+    };
+    const create = vi.fn(async () => createResponse(4, "session-replaced-gpu"));
+    const gpu0Uuid = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+    const gpus: PlatformGpuInventoryResource = {
+      schema_version: "fullmag.platform_gpus.v1",
+      status: "available",
+      sample_time_unix_ms: 1_700_000_000_000,
+      compiled_cuda_architectures: ["86-real"],
+      devices: [
+        {
+          uuid: gpu0Uuid,
+          host_index: 0,
+          cuda_ordinal: 0,
+          name: "NVIDIA GeForce RTX 3080",
+          pci_bus_id: "0000:09:00.0",
+          compute_capability: "8.6",
+          compute_capability_major: 8,
+          compute_capability_minor: 6,
+          memory_total_bytes: 10 * 1024 ** 3,
+          memory_free_bytes: 9 * 1024 ** 3,
+          memory_used_bytes: 1 * 1024 ** 3,
+          utilization_gpu_percent: 4,
+          utilization_memory_percent: 2,
+          temperature_c: 42,
+          arch_compatible: true,
+          policy_allowed: true,
+          eligibility: "reserved_by_other",
+          eligibility_reason: "Reserved by Session B",
+          score: 0,
+          reservation: {
+            reservation_id: "res-b",
+            gpu_uuid: gpu0Uuid,
+            gpu_name: "NVIDIA GeForce RTX 3080",
+            gpu_ordinal_hint: 0,
+            owner_kind: "session",
+            owner_id: "session-active-b",
+            owner_label: "Session B",
+            created_at_unix_ms: 1_700_000_000_000,
+            heartbeat_at_unix_ms: 1_700_000_000_000,
+            expires_at_unix_ms: 1_700_000_900_000,
+          },
+        },
+      ],
+      active_reservations: [
+        {
+          reservation_id: "res-b",
+          gpu_uuid: gpu0Uuid,
+          gpu_name: "NVIDIA GeForce RTX 3080",
+          gpu_ordinal_hint: 0,
+          owner_kind: "session",
+          owner_id: "session-active-b",
+          owner_label: "Session B",
+          created_at_unix_ms: 1_700_000_000_000,
+          heartbeat_at_unix_ms: 1_700_000_000_000,
+          expires_at_unix_ms: 1_700_000_900_000,
+        },
+      ],
+      recommended_gpu_uuid: null,
+      recommendation_reason: "All compatible GPUs are currently reserved.",
+    };
+
+    const { body, dispose, invalidations } = await mountDialog({
+      create,
+      gpus,
+      hasActiveSession: true,
+    });
+
+    try {
+      // In concurrent mode, the sole GPU is held by session-active-b so creation is blocked.
+      await act(async () => findButton(body, "Reserve GPU for session").click());
+      expect(findButton(body, "Create simulation").disabled).toBe(true);
+
+      // Switching to targeted replacement hands off session-active-b's GPU reservation.
+      await act(async () => findRadio(body, "Replace current").click());
+      await act(async () => findRadio(body, "Specific GPU").click());
+
+      const replaceCheckbox = findElement(
+        body,
+        (element) => element.getAttribute("id") === "fm-new-problem-replace",
+        "replacement confirmation checkbox",
+      );
+      expect(findButton(body, "Create simulation").disabled).toBe(true);
+
+      Object.assign(replaceCheckbox, { checked: true });
+      await act(async () => {
+        replaceCheckbox.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(findButton(body, "Create simulation").disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backend: "fdm",
+          device: "gpu",
+          precision: "double",
+          create_new_slot: false,
+          replace_current: true,
+          replace_session_id: "session-active-b",
+          replace_session_epoch: 7,
+          replace_session_scope:
+            "session=session-active-b&epoch=epoch-active-7&request_scope_epoch=api-1%3A7",
+          gpu_selection: {
+            selector: "required",
+            device_uuids: [gpu0Uuid],
+            selection_policy: "auto",
+            allocation_mode: "session_reserved",
+          },
+        }),
+      );
+      expect(
+        consumePendingTabSessionReplacement("session-active-b", "session-replaced-gpu"),
+      ).toBe(true);
+      expect(invalidations.invalidate).toHaveBeenCalledWith(
+        PLATFORM_GPUS_PATH,
+        "session:session-replaced-gpu",
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("sends full replace_session_scope over a remote ControlRoomApi (expectedApiInstance: null) during targeted replace", async () => {
+    const instUuid = "11111111-1111-4111-8111-111111111111";
+    testMockState.identity = {
+      requestScopeEpoch: `${instUuid}:1`,
+      sessionEpoch: "epoch-remote-1",
+      sessionId: "session-remote-a",
+    };
+
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { ControlRoomApi } = await import("../api/ControlRoomApi");
+    const remoteApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://remote-hpc.example/backend",
+      expectedApiInstance: null,
+      sessionId: "session-remote-a",
+      fetchImpl: async (url, init) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname.endsWith("/v2/sessions") && init?.method === "POST") {
+          postedBodies.push(
+            (await new Response(init.body ?? null).json()) as Record<string, unknown>,
+          );
+          return new Response(
+            JSON.stringify({
+              ...createResponse(2, "session-remote-new"),
+              replaced_session_scope: `session=session-remote-a&epoch=epoch-remote-1&request_scope_epoch=${encodeURIComponent(`${instUuid}:1`)}`,
+            }),
+            {
+              status: 201,
+              headers: {
+                "content-type": "application/json",
+                "x-api-contract-version": "1.0.0",
+                "x-fullmag-api-instance": instUuid,
+              },
+            },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-api-contract-version": "1.0.0",
+            "x-fullmag-api-instance": instUuid,
+          },
+        });
+      },
+    });
+
+    const { body, dispose } = await mountDialog({
+      create: (input) => remoteApi.sessions.create(input as never) as Promise<CreateResponse>,
+      hasActiveSession: true,
+    });
+    try {
+      await act(async () => findRadio(body, "Replace current").click());
+      const replaceCheckbox = findElement(
+        body,
+        (element) => element.getAttribute("id") === "fm-new-problem-replace",
+        "replacement confirmation checkbox",
+      );
+      Object.assign(replaceCheckbox, { checked: true });
+      await act(async () => {
+        replaceCheckbox.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(postedBodies).toHaveLength(1);
+      expect(postedBodies[0]).toMatchObject({
+        replace_current: true,
+        replace_session_id: "session-remote-a",
+        replace_session_epoch: 1,
+        replace_session_scope: `session=session-remote-a&epoch=epoch-remote-1&request_scope_epoch=${encodeURIComponent(`${instUuid}:1`)}`,
+      });
+    } finally {
+      await dispose();
+    }
+  });
 });
 
 interface CreateResponse {
@@ -700,10 +1244,11 @@ async function mountDialog({
     selection,
   } as unknown as KernelApi;
   const onOpenChange = vi.fn();
+  let currentHasActiveSession = hasActiveSession;
   const renderDialog = () => (
     <KernelContext.Provider value={kernel}>
       <NewProblemDialog
-        hasActiveSession={hasActiveSession}
+        hasActiveSession={currentHasActiveSession}
         open
         onOpenChange={onOpenChange}
       />
@@ -719,7 +1264,10 @@ async function mountDialog({
     layout,
     onOpenChange,
     selection,
-    rerender: async () => {
+    rerender: async (overrides?: { readonly hasActiveSession?: boolean }) => {
+      if (overrides?.hasActiveSession !== undefined) {
+        currentHasActiveSession = overrides.hasActiveSession;
+      }
       await act(async () => root.render(renderDialog()));
     },
     dispose: async () => {

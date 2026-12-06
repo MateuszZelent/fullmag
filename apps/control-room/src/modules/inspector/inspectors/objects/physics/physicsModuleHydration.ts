@@ -15,6 +15,21 @@ import {
   validateInteractionDraftForDiscretization,
   type InteractionDiscretization,
 } from "@/shared/domain/physics/interactions";
+import {
+  DEFAULT_SHAPE_NORMAL,
+  normalizeElasticKinematics,
+  normalizeFiniteStrainConstitutiveModel,
+  validateFiniteStrainElasticityCompatibility,
+  validateShapeNormal,
+} from "@/shared/domain/material/elasticMath";
+import {
+  defaultPermittivityUpper6,
+  defaultPiezoelectricEVoigt,
+  parseCrystalRotationSo3,
+  parsePermittivityUpper6,
+  parsePiezoEVoigt3x6,
+  validatePiezoelectricModuleDraft,
+} from "@/shared/domain/physics/piezoelectricPresets";
 
 import type { SceneObjectItem as SceneObject } from "../../../panels/model-roots/SpecInspectorHost";
 import {
@@ -131,7 +146,9 @@ export function hydratePhysicsModuleBaseline(input: {
     : null;
   const sceneMechanicsFallback =
     scopeKind === "object" &&
-    (moduleKind === "elasticity" || moduleKind === "magnetoelastic")
+    (moduleKind === "elasticity" ||
+      moduleKind === "magnetoelastic" ||
+      moduleKind === "piezoelectricity")
       ? findSceneMechanicsModule(scene, objectId ?? sceneObj?.id, moduleKind)
       : null;
   const fetchedResource =
@@ -371,6 +388,9 @@ export function hydratePhysicsModuleBaseline(input: {
     melLawKind,
     melLambdaS: readFinite(lawRec?.lambda_s ?? params.lambda_s, 20e-6),
     melIncludeLatticeRotation: params.include_lattice_rotation !== false,
+    melIncludeBarnettGyromagnetic: params.include_barnett_gyromagnetic === true,
+    melIncludeShapeRotation: params.include_shape_rotation === true,
+    melShapeNormal: readV3(params.shape_normal, DEFAULT_SHAPE_NORMAL),
     melAnisotropyReference:
       params.anisotropy_reference === "clamped" ? "clamped" : "stress_free",
     rawMagnetoelasticParams:
@@ -388,7 +408,18 @@ export function hydratePhysicsModuleBaseline(input: {
       DEFAULT_VISCOSITY_VOIGT_21_PA_S,
     ),
     elasticThermalBathEnabled: params.thermal_bath_enabled === true,
+    elasticKinematics: normalizeElasticKinematics(params.kinematics),
+    elasticConstitutiveModel: normalizeFiniteStrainConstitutiveModel(
+      params.constitutive_model,
+    ),
     rawElasticityParams: moduleKind === "elasticity" ? clonedRawParams : null,
+    piezoEVoigtCPerM2:
+      parsePiezoEVoigt3x6(params.e_voigt_c_per_m2) ?? defaultPiezoelectricEVoigt(),
+    piezoEpsilonSUpperFPerM:
+      parsePermittivityUpper6(params.epsilon_s_upper_f_per_m) ?? defaultPermittivityUpper6(),
+    piezoFreeChargeDensityCPerM3: readFinite(params.free_charge_density_c_per_m3, 0),
+    piezoCrystalRotationSo3: parseCrystalRotationSo3(params.crystal_rotation_so3) ?? null,
+    rawPiezoelectricParams: moduleKind === "piezoelectricity" ? clonedRawParams : null,
     c11: readFinite(stiffnessRec?.c11_pa ?? params.c11, 269e9),
     c12: readFinite(stiffnessRec?.c12_pa ?? params.c12, 107.7e9),
     c13: readFinite(stiffnessRec?.c13_pa, 107.7e9),
@@ -444,7 +475,12 @@ export function hydratePhysicsModuleBaseline(input: {
           ? String(thermalNoiseRec.seed)
           : "",
     pbcAxes: pbcAxes.length > 0 ? pbcAxes : ["x"],
-    pbcDemag: pbcRec?.demag === "open" ? "open" : "truncated_images",
+    pbcDemag:
+      pbcRec?.demag === "open"
+        ? "open"
+        : pbcRec?.demag === "periodic_airbox_k0"
+          ? "periodic_airbox_k0"
+          : "truncated_images",
     pbcImagesX: pbcImageCounts[0] || 10,
     pbcImagesY: pbcImageCounts[1] || 10,
     pbcImagesZ: pbcImageCounts[2] || 10,
@@ -513,6 +549,24 @@ export function evaluatePhysicsModuleConflictOrLaneError(
     ) {
       return "Mass-proportional damping η_m must be non-negative.";
     }
+    const finiteStrainError = validateFiniteStrainElasticityCompatibility(
+      d.elasticKinematics,
+      d.elasticConstitutiveModel,
+      d.elasticSymmetry,
+    );
+    if (finiteStrainError) return finiteStrainError;
+  }
+  if (d.moduleKind === "piezoelectricity" && d.present && d.enabled) {
+    const piezoError = validatePiezoelectricModuleDraft({
+      eVoigtCPerM2: d.piezoEVoigtCPerM2,
+      epsilonSUpperFPerM: d.piezoEpsilonSUpperFPerM,
+      freeChargeDensityCPerM3: d.piezoFreeChargeDensityCPerM3,
+    });
+    if (piezoError) return piezoError;
+  }
+  if (d.moduleKind === "magnetoelastic" && d.present && d.enabled) {
+    const normalError = validateShapeNormal(d.melShapeNormal, d.melIncludeShapeRotation);
+    if (normalError) return normalError;
   }
   const opId = activeLaneOperationIdForModule(d.moduleKind);
   if (opId && activeLane) {

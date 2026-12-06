@@ -1,8 +1,12 @@
 "use client";
 
 import type { ThreeEvent } from "@react-three/fiber";
-import { useMemo } from "react";
-import { Quaternion, Vector3 } from "three";
+import { useCallback, useMemo } from "react";
+import { type Material, Quaternion, Vector3 } from "three";
+
+import { useViewport3DTrimAndPeelState } from "../viewport3dStore";
+import { isTargetAffectedByViewport3DTrim } from "../viewport3dTrimModel";
+import { applyViewport3DTrimShaderPatch } from "../viewport3dTrimShader";
 
 import {
   buildRegionOverlayModels,
@@ -66,6 +70,7 @@ export function RegionOverlayLayer({
           key={model.regionId}
           model={model}
           onSelectRegion={onSelectRegion}
+          selectedObjectId={selectedObjectId}
         />
       ))}
     </group>
@@ -75,10 +80,33 @@ export function RegionOverlayLayer({
 function RegionOverlayShape({
   model,
   onSelectRegion,
+  selectedObjectId = null,
 }: {
   model: RegionOverlayModel;
   onSelectRegion?: (selection: RegionOverlaySelection) => void;
+  selectedObjectId?: string | null;
 }) {
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
+  const targetTrim = useMemo(
+    () =>
+      isTargetAffectedByViewport3DTrim({
+        objectId: model.objectId,
+        peel,
+        selectedObjectId,
+        trim,
+      }),
+    [model.objectId, peel, selectedObjectId, trim],
+  );
+  const attachMaterial = useCallback(
+    (material: Material | null) => {
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
+    },
+    [targetTrim.peelActive, targetTrim.trimActive],
+  );
   const handlePointerDown = (event: ThreeEvent<PointerEvent>) => {
     event.stopPropagation();
     onSelectRegion?.({ objectId: model.objectId, regionId: model.regionId });
@@ -127,6 +155,7 @@ function RegionOverlayShape({
               depthTest
               depthWrite={false}
               opacity={model.style.wireframeOpacity}
+              ref={attachMaterial}
               transparent
               wireframe
             />

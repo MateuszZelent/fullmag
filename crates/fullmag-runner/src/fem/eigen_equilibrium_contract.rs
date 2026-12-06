@@ -262,8 +262,9 @@ impl FemRelaxationProducerProvenance {
             exact_artifacts.accepted_fields_json.as_slice(),
             &accepted_fields.schema_version,
             &accepted_fields.content_sha256,
-            crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(
+            crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
                 &source_plan.material,
+                source_plan.mtj_interfaces.as_ref(),
             ),
         )?;
         validate_producer_payload_ref(
@@ -272,8 +273,9 @@ impl FemRelaxationProducerProvenance {
             exact_artifacts.certified_fields_json.as_slice(),
             &certified_fields.schema_version,
             &certified_fields.content_sha256,
-            crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+            crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
                 &source_plan.material,
+                source_plan.mtj_interfaces.as_ref(),
             )
             .0,
         )?;
@@ -283,8 +285,9 @@ impl FemRelaxationProducerProvenance {
             exact_artifacts.recomputed_certificate_json.as_slice(),
             &recomputed_certificate.schema_version,
             &recomputed_certificate.content_sha256,
-            crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+            crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
                 &source_plan.material,
+                source_plan.mtj_interfaces.as_ref(),
             )
             .1,
         )?;
@@ -293,6 +296,8 @@ impl FemRelaxationProducerProvenance {
                 != recomputed_certificate.schema_version.ends_with(".v1")
             || accepted_fields.schema_version.ends_with(".v2")
                 != recomputed_certificate.schema_version.ends_with(".v2")
+            || accepted_fields.schema_version.ends_with(".v3")
+                != recomputed_certificate.schema_version.ends_with(".v3")
             || crate::types::certified_equilibrium_fields_sha256(accepted_fields)
                 != accepted_fields.content_sha256
             || crate::types::certified_equilibrium_fields_sha256(certified_fields)
@@ -1209,8 +1214,30 @@ impl AcceptedFemRelaxStageHandoff {
             });
         }
         validate_certified_equilibrium_fields(&certified_fields, source_mesh.nodes.len())?;
-        if certified_fields.h_anisotropy_a_per_m.is_some()
-            != source_plan.material.uniaxial_anisotropy.is_some()
+        let has_uniaxial =
+            crate::types::CertifiedFemEquilibriumFields::material_has_uniaxial_observable(
+                &source_plan.material,
+            );
+        let has_cubic =
+            crate::types::CertifiedFemEquilibriumFields::material_has_cubic_observable(
+                &source_plan.material,
+            );
+        let has_interfacial_dmi =
+            crate::types::CertifiedFemEquilibriumFields::plan_has_interfacial_dmi_observable(
+                source_plan.interfacial_dmi,
+                source_plan.dind_field.as_deref(),
+                &source_plan.material,
+            );
+        let has_bulk_dmi =
+            crate::types::CertifiedFemEquilibriumFields::plan_has_bulk_dmi_observable(
+                source_plan.bulk_dmi,
+                source_plan.dbulk_field.as_deref(),
+                &source_plan.material,
+            );
+        if certified_fields.h_anisotropy_a_per_m.is_some() != has_uniaxial
+            || certified_fields.h_cubic_anisotropy_a_per_m.is_some() != has_cubic
+            || certified_fields.h_dmi_a_per_m.is_some() != has_interfacial_dmi
+            || certified_fields.h_bulk_dmi_a_per_m.is_some() != has_bulk_dmi
         {
             return Err(RunError {
                 message: "relax_stage_handoff_anisotropy_schema_material_mismatch".to_string(),
@@ -1444,11 +1471,40 @@ impl AcceptedFemRelaxStageHandoff {
             });
         }
         validate_certified_equilibrium_fields(&self.certified_fields, self.node_count)?;
-        if self.certified_fields.h_anisotropy_a_per_m.is_some()
-            != plan.material.uniaxial_anisotropy.is_some()
+        let has_uniaxial =
+            crate::types::CertifiedFemEquilibriumFields::material_has_uniaxial_observable(
+                &plan.material,
+            );
+        let has_cubic =
+            crate::types::CertifiedFemEquilibriumFields::material_has_cubic_observable(
+                &plan.material,
+            );
+        let has_interfacial_dmi =
+            crate::types::CertifiedFemEquilibriumFields::plan_has_interfacial_dmi_observable(
+                plan.interfacial_dmi,
+                None,
+                &plan.material,
+            );
+        let has_bulk_dmi =
+            crate::types::CertifiedFemEquilibriumFields::plan_has_bulk_dmi_observable(
+                plan.bulk_dmi,
+                None,
+                &plan.material,
+            );
+        if self.certified_fields.h_anisotropy_a_per_m.is_some() != has_uniaxial
+            || self.certified_fields.h_cubic_anisotropy_a_per_m.is_some() != has_cubic
+            || self.certified_fields.h_dmi_a_per_m.is_some() != has_interfacial_dmi
+            || self.certified_fields.h_bulk_dmi_a_per_m.is_some() != has_bulk_dmi
         {
             return Err(RunError {
                 message: "relax_stage_handoff_anisotropy_schema_material_mismatch".to_string(),
+            });
+        }
+        if self.certified_fields.h_mtj_a_per_m.is_some()
+            != crate::types::plan_has_mtj_surface_terms(plan.mtj_interfaces.as_ref())
+        {
+            return Err(RunError {
+                message: "relax_stage_handoff_mtj_schema_material_mismatch".to_string(),
             });
         }
         let target_signatures =
@@ -1649,7 +1705,9 @@ impl AcceptedFemRelaxStageHandoff {
             "schema_version",
             "linearization_state",
         )?;
-        let (canonical_material, accepted_schema, artifact_material_signature) =
+        let has_mtj_surface =
+            crate::types::plan_has_mtj_surface_terms(plan.mtj_interfaces.as_ref());
+        let (canonical_material, mut accepted_schema, artifact_material_signature) =
             match (equilibrium_artifact_schema.as_str(), linearization_state_schema.as_str()) {
                 ("equilibrium_artifact.v7", "LinearizationState.v6") => (
                     false,
@@ -1676,7 +1734,12 @@ impl AcceptedFemRelaxStageHandoff {
                     })
                 }
             };
-        let expected_recomputed_schema = if canonical_material {
+        if has_mtj_surface {
+            accepted_schema = "CertifiedFemEquilibriumFields.v3";
+        }
+        let expected_recomputed_schema = if has_mtj_surface {
+            "RecomputedFemLinearizationCertificate.v3"
+        } else if canonical_material {
             "RecomputedFemLinearizationCertificate.v2"
         } else {
             "RecomputedFemLinearizationCertificate.v1"
@@ -1809,17 +1872,21 @@ impl AcceptedFemRelaxStageHandoff {
                 message: "linearization_identity_material_signature_mismatch".to_string(),
             });
         }
+        let fields_family = if accepted_schema.ends_with(".v3") {
+            "v3"
+        } else if accepted_schema.ends_with(".v2") {
+            "v2"
+        } else {
+            "v1"
+        };
         let accepted_path = format!(
-            "eigen/metadata/sample_{sample_index:04}/accepted_fem_equilibrium_fields.{}.json",
-            if accepted_schema.ends_with(".v2") { "v2" } else { "v1" }
+            "eigen/metadata/sample_{sample_index:04}/accepted_fem_equilibrium_fields.{fields_family}.json"
         );
         let certified_path = format!(
-            "eigen/metadata/sample_{sample_index:04}/certified_fem_equilibrium_fields.{}.json",
-            if accepted_schema.ends_with(".v2") { "v2" } else { "v1" }
+            "eigen/metadata/sample_{sample_index:04}/certified_fem_equilibrium_fields.{fields_family}.json"
         );
         let recomputed_path = format!(
-            "eigen/metadata/sample_{sample_index:04}/recomputed_fem_linearization_certificate.{}.json",
-            if accepted_schema.ends_with(".v2") { "v2" } else { "v1" }
+            "eigen/metadata/sample_{sample_index:04}/recomputed_fem_linearization_certificate.{fields_family}.json"
         );
         let mut identity = Self::linearization_identity_v2_preimage(
             sample_index,
@@ -2373,10 +2440,31 @@ pub(crate) fn validate_certified_equilibrium_fields(
 ) -> Result<(), RunError> {
     let valid_shape = expected_node_count > 0
         && match fields.schema_version.as_str() {
-            "CertifiedFemEquilibriumFields.v1" => fields.h_anisotropy_a_per_m.is_none(),
-            "CertifiedFemEquilibriumFields.v2" => fields.h_anisotropy_a_per_m.as_ref().is_some_and(|view| view.len() == expected_node_count),
+            "CertifiedFemEquilibriumFields.v1" => {
+                fields.h_anisotropy_a_per_m.is_none() && fields.h_mtj_a_per_m.is_none()
+            }
+            "CertifiedFemEquilibriumFields.v2" => {
+                fields.h_anisotropy_a_per_m.as_ref().is_some_and(|view| view.len() == expected_node_count)
+                    && fields.h_mtj_a_per_m.is_none()
+            }
+            "CertifiedFemEquilibriumFields.v3" => {
+                fields.h_anisotropy_a_per_m.as_ref().is_none_or(|view| view.len() == expected_node_count)
+                    && fields.h_mtj_a_per_m.as_ref().is_some_and(|view| view.len() == expected_node_count)
+            }
             _ => false,
         }
+        && fields
+            .h_cubic_anisotropy_a_per_m
+            .as_ref()
+            .is_none_or(|view| view.len() == expected_node_count)
+        && fields
+            .h_dmi_a_per_m
+            .as_ref()
+            .is_none_or(|view| view.len() == expected_node_count)
+        && fields
+            .h_bulk_dmi_a_per_m
+            .as_ref()
+            .is_none_or(|view| view.len() == expected_node_count)
         && fields.h_ex_a_per_m.len() == expected_node_count
         && fields.h_demag_a_per_m.len() == expected_node_count
         && fields.h_ext_a_per_m.len() == expected_node_count
@@ -2393,7 +2481,21 @@ pub(crate) fn validate_certified_equilibrium_fields(
     .flat_map(|value| value.iter())
     .all(|value| value.is_finite())
         && fields.phi_a.iter().all(|value| value.is_finite())
-        && fields.h_anisotropy_a_per_m.iter().flatten().flatten().all(|value| value.is_finite());
+        && fields.h_anisotropy_a_per_m.iter().flatten().flatten().all(|value| value.is_finite())
+        && fields.h_mtj_a_per_m.iter().flatten().flatten().all(|value| value.is_finite())
+        && fields
+            .h_cubic_anisotropy_a_per_m
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|value| value.is_finite())
+        && fields.h_dmi_a_per_m.iter().flatten().flatten().all(|value| value.is_finite())
+        && fields
+            .h_bulk_dmi_a_per_m
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|value| value.is_finite());
     let digest = crate::types::certified_equilibrium_fields_sha256(fields);
     if !valid_shape || !finite || fields.content_sha256 != digest {
         return Err(RunError {
@@ -2401,6 +2503,9 @@ pub(crate) fn validate_certified_equilibrium_fields(
                 .to_string(),
         });
     }
+    let has_extended_channels = fields.h_cubic_anisotropy_a_per_m.is_some()
+        || fields.h_dmi_a_per_m.is_some()
+        || fields.h_bulk_dmi_a_per_m.is_some();
     let decomposes_exactly = fields
         .h_ex_a_per_m
         .iter()
@@ -2417,7 +2522,51 @@ pub(crate) fn validate_certified_equilibrium_fields(
                     .map_or(exchange_demag, |anisotropy| {
                         exchange_demag + anisotropy[node][component]
                     });
-                h_eff[component] == before_external + h_ext[component]
+                if !has_extended_channels && fields.h_mtj_a_per_m.is_none() {
+                    let cpu_sum = before_external + h_ext[component];
+                    let gpu_sum = fields.h_anisotropy_a_per_m.as_ref().map_or(
+                        exchange_demag + h_ext[component],
+                        |anisotropy| {
+                            (exchange_demag + h_ext[component]) + anisotropy[node][component]
+                        },
+                    );
+                    return h_eff[component] == cpu_sum || h_eff[component] == gpu_sum;
+                }
+                let h_cubic = fields
+                    .h_cubic_anisotropy_a_per_m
+                    .as_ref()
+                    .map_or(0.0, |v| v[node][component]);
+                let h_dmi = fields
+                    .h_dmi_a_per_m
+                    .as_ref()
+                    .map_or(0.0, |v| v[node][component]);
+                let h_bulk_dmi = fields
+                    .h_bulk_dmi_a_per_m
+                    .as_ref()
+                    .map_or(0.0, |v| v[node][component]);
+                let h_mtj = fields
+                    .h_mtj_a_per_m
+                    .as_ref()
+                    .map_or(0.0, |v| v[node][component]);
+                let expected = before_external + h_dmi + h_cubic + h_ext[component] + h_bulk_dmi + h_mtj;
+                let scale = h_ex[component].abs()
+                    + h_demag[component].abs()
+                    + fields
+                        .h_anisotropy_a_per_m
+                        .as_ref()
+                        .map_or(0.0, |v| v[node][component].abs())
+                    + h_cubic.abs()
+                    + h_dmi.abs()
+                    + h_bulk_dmi.abs()
+                    + h_mtj.abs()
+                    + h_ext[component].abs()
+                    + h_eff[component].abs();
+                let tol = if fields.h_mtj_a_per_m.is_some() {
+                    1.0e-12 * scale.max(1.0)
+                } else {
+                    64.0 * f64::EPSILON * scale.max(1.0)
+                };
+                (h_eff[component] - expected).abs() <= tol
             })
         });
     if !decomposes_exactly {
@@ -2878,4 +3027,46 @@ mod producer_provenance_tests {
             .insert("unexpected".to_string(), serde_json::Value::Bool(true));
         assert!(serde_json::from_value::<FemRelaxationProducerProvenance>(value).is_err());
     }
+}
+
+/// Bind an accepted modal plan to the verified equilibrium from its Relax task.
+/// The authored source marker remains intact for the per-sample runner.
+pub fn materialize_accepted_fem_eigen_relax_handoff(
+    target: &fullmag_ir::ExecutionPlanIR,
+    handoff: &AcceptedFemRelaxStageHandoff,
+    source_m0: &[[f64; 3]],
+) -> Result<fullmag_ir::ExecutionPlanIR, RunError> {
+    if handoff.verified_replay().is_none() {
+        return Err(RunError {
+            message: "accepted FEM modal solve requires exact Relax producer evidence".into(),
+        });
+    }
+    if source_m0 != handoff.equilibrium_magnetization.as_slice() {
+        return Err(RunError {
+            message: "accepted modal equilibrium differs from the certified Relax field".into(),
+        });
+    }
+    let mut bound = target.clone();
+    let fullmag_ir::BackendPlanIR::FemEigen(eigen) = &mut bound.backend_plan else {
+        return Err(RunError {
+            message: "accepted Relax handoff requires a FEM modal target".into(),
+        });
+    };
+    if eigen.equilibrium != EquilibriumSourceIR::RelaxedInitialState {
+        return Err(RunError {
+            message: "accepted FEM modal target must request a Relax handoff".into(),
+        });
+    }
+    eigen.equilibrium_magnetization = source_m0.to_vec();
+    if matches!(eigen.k_sampling.as_ref(), Some(KSamplingIR::Path { .. })) {
+        // Validate the certified field for every k on this unchanged static plan.
+        // Native execution revalidates the Provided continuation per sample.
+        eigen.equilibrium = EquilibriumSourceIR::Provided;
+        let validation = handoff.validate_provided_continuation_plan(eigen);
+        eigen.equilibrium = EquilibriumSourceIR::RelaxedInitialState;
+        validation?;
+    } else {
+        handoff.validate_target_plan(eigen)?;
+    }
+    Ok(bound)
 }

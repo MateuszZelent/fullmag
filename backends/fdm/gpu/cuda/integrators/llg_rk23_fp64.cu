@@ -311,6 +311,9 @@ static bool compute_rhs_into(Context &ctx, DeviceVectorField &rhs_out,
             return false;
         }
     }
+    if (!elastodynamics::elasto_add_barnett_torque_fp64(ctx, ctx.m, rhs_out, stream)) {
+        return false;
+    }
     if (allow_host_boundaries && poll_interrupt(ctx)) {
         abort_step_after_interrupt(ctx);
         return false;
@@ -782,6 +785,13 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
                 }
             } else {
                 auto *ws = ctx.elasto_ws;
+                if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr) {
+                    if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_cell_dm_dt, stream)) {
+                        restore_elasto_on_abort();
+                        return;
+                    }
+                    ws->has_dm_dt = true;
+                }
                 if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, stream) ||
                     !elastodynamics::elasto_advance_stage_subcycled(ctx, step_start_time, A21 * dt, ws->d_hermite_m0, ws->d_cell_m_stage_b, stream) ||
                     !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream) ||
@@ -812,6 +822,13 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
                 }
             } else {
                 auto *ws = ctx.elasto_ws;
+                if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr) {
+                    if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k2, ws->d_cell_dm_dt, stream)) {
+                        restore_elasto_on_abort();
+                        return;
+                    }
+                    ws->has_dm_dt = true;
+                }
                 if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_a, stream) ||
                     !elastodynamics::elasto_advance_stage_subcycled(ctx, step_start_time + A21 * dt, (A32 - A21) * dt, ws->d_cell_m_stage_b, ws->d_cell_m_stage_a, stream) ||
                     !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream) ||
@@ -846,6 +863,13 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
                 }
             } else {
                 auto *ws = ctx.elasto_ws;
+                if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr) {
+                    if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k3, ws->d_cell_dm_dt, stream)) {
+                        restore_elasto_on_abort();
+                        return;
+                    }
+                    ws->has_dm_dt = true;
+                }
                 if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, stream) ||
                     !elastodynamics::elasto_advance_stage_subcycled(ctx, step_start_time + A32 * dt, (1.0 - A32) * dt, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, stream) ||
                     !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream) ||

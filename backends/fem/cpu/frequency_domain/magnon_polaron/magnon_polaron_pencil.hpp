@@ -166,40 +166,58 @@ struct CongruenceScales {
     double u_ref_m = 1.0;
     double v_ref_m_s = 1.0;
     double phi_ref_a = 1.0;
+    double p_ref_pa = 1.0;
+    double phi_e_ref_v = 1.0;
     double e_scale_j = 1.0;
     double raw_si_scale_ratio = 1.0;
     double scaled_scale_ratio = 1.0;
 };
 
 /// Complete unscaled + congruently-scaled coupled magnon-polaron pencil in block order:
-///   4-block state: z = [q (N_q), phi (N_phi), u (N_u), v (N_u)]
-///   3-block Schur-reduced state: x = [q (N_q), phi (N_phi), u (N_u)], N_aug = N_q + N_phi + N_u.
+///   4-block state: z = [q (N_q), phi (N_phi = N_phi_demag + N_phi_e), p (N_p), u (N_u), v (N_u)]
+///   3-block Schur-reduced state: x = [q (N_q), phi (N_phi), p (N_p), u (N_u)],
+///     N_alg = N_phi + N_p, N_aug = N_q + N_phi + N_p + N_u.
 struct CoupledMagnonPolaronPencil {
     fullmag::spectral::CartesianMagneticProbes uniform_rf;
-    int n_q = 0;   // 2 * n_fm_reduced
-    int n_phi = 0; // n_phi_reduced (0 when demag disabled)
-    int n_u = 0;   // free mechanical DOFs (essential Dirichlet BCs eliminated)
-    int n_aug() const noexcept { return n_q + n_phi + n_u; }
-    int n_full() const noexcept { return n_q + n_phi + 2 * n_u; }
+    int n_q = 0;         // 2 * n_fm_reduced
+    int n_phi = 0;       // n_phi_demag + n_phi_e (total algebraic potential DOFs)
+    int n_phi_demag = 0; // magnetostatic potential DOFs (0 when demag disabled)
+    int n_phi_e = 0;     // free + condensed floating piezoelectric potential DOFs (0 when piezo disabled)
+    int n_p = 0;         // free P1 pressure DOFs (0 when Taylor-Hood disabled)
+    int n_u = 0;         // free mechanical DOFs (essential Dirichlet BCs eliminated)
+    int u_fe_order = 1;  // 1 (P1) or 2 (P2 Taylor-Hood)
+    bool use_taylor_hood = false;
+    int n_alg() const noexcept { return n_phi + n_p; }
+    int n_aug() const noexcept { return n_q + n_phi + n_p + n_u; }
+    int n_full() const noexcept { return n_q + n_phi + n_p + 2 * n_u; }
 
     bool lossless = true; // true iff alpha == 0 and D_uu == 0
+    bool has_piezo = false;
     bool magnetic_a_qq_included_h_mel0 = false;
     std::array<double, 3> k_rad_per_m{{0.0, 0.0, 0.0}};
     double gamma0_m_a_s = 2.211e5;
 
     // Unscaled physical blocks (energy normalization: q rows in [J], u rows in [N], phi row unscaled [A*m]).
-    ComplexCsrMatrix A_qq;    // [J] Hermitian (exchange + Zeeman + H_parallel + ani + K_qq^{mel,0})
-    ComplexCsrMatrix G_qq;    // [J*s] anti-Hermitian gyrotropic block (G_qq^H = -G_qq)
-    ComplexCsrMatrix D_qq;    // [J*s] Hermitian PSD Gilbert damping block
-    ComplexCsrMatrix M_G_qq;  // [J*s] Hermitian positive definite (mu0*Ms/gamma0) * M_T for M_track
-    ComplexCsrMatrix A_qphi;  // [J/A] = -mu0 * A_phiq^H
-    ComplexCsrMatrix A_phiq;  // [A*m] (unscaled Poisson source block)
-    ComplexCsrMatrix P_phi;   // [m] Hermitian SPD Poisson stiffness
-    ComplexCsrMatrix A_qu;    // [N = J/m] cross-coupling (conjugation strictly on N_i*)
-    ComplexCsrMatrix A_uq;    // [N = J/m] = A_qu^H
-    ComplexCsrMatrix K_uu;    // [N/m] Hermitian (K_el + K_rot)
-    ComplexCsrMatrix D_uu;    // [N*s/m] Hermitian PSD mechanical damping
-    ComplexCsrMatrix M_uu;    // [kg] Hermitian SPD mechanical mass
+    ComplexCsrMatrix A_qq;          // [J] Hermitian (exchange + Zeeman + H_parallel + ani + K_qq^{mel,0})
+    ComplexCsrMatrix G_qq;          // [J*s] anti-Hermitian gyrotropic block (G_qq^H = -G_qq)
+    ComplexCsrMatrix D_qq;          // [J*s] Hermitian PSD Gilbert damping block
+    ComplexCsrMatrix D_qu_barnett;  // [N*s] Barnett rotational Gilbert cross-damping block
+    ComplexCsrMatrix D_uq_barnett;  // [N*s] = D_qu_barnett^H
+    ComplexCsrMatrix M_G_qq;        // [J*s] Hermitian positive definite (mu0*Ms/gamma0) * M_T for M_track
+    ComplexCsrMatrix A_qphi;        // [J/A] = -mu0 * A_phiq^H (n_q x n_phi_demag)
+    ComplexCsrMatrix A_phiq;        // [A*m] (unscaled Poisson source block, n_phi_demag x n_q)
+    ComplexCsrMatrix P_phi;         // [m] Hermitian SPD Poisson stiffness (n_phi_demag x n_phi_demag)
+    ComplexCsrMatrix A_uphi;        // [N/V] = +K_{u,phi_e}(k) (n_u x n_phi, nonzero in piezo cols)
+    ComplexCsrMatrix A_phiu;        // [C/m] = A_uphi^H (n_phi x n_u, nonzero in piezo rows)
+    ComplexCsrMatrix K_phi_e;       // [C/V] Hermitian SPD dielectric stiffness (n_phi_e x n_phi_e)
+    ComplexCsrMatrix A_qu;          // [N = J/m] cross-coupling (conjugation strictly on N_i*)
+    ComplexCsrMatrix A_uq;          // [N = J/m] = A_qu^H
+    ComplexCsrMatrix K_uu;          // [N/m] Hermitian (K_el [or K_red_el] + K_if + K_rot + K_shape)
+    ComplexCsrMatrix D_uu;          // [N*s/m] Hermitian PSD mechanical damping (incl. D_if & D_uu^Barnett)
+    ComplexCsrMatrix M_uu;          // [kg] Hermitian SPD mechanical mass
+    ComplexCsrMatrix B_pu;          // [m^2] Taylor-Hood divergence: -int q_a* (D_k . N_J) dV
+    ComplexCsrMatrix B_up;          // [m^2] = B_pu^H
+    ComplexCsrMatrix C_pp;          // [m^3/Pa] Taylor-Hood pressure mass: +int (1/lambda_split) q_a* q_b dV
 
     // Congruent scaling factors (always computed before solve/factorization).
     CongruenceScales scales{};
@@ -208,19 +226,33 @@ struct CoupledMagnonPolaronPencil {
     //   L_tilde = E_scale^{-1} * S_L^T * L * S  (strictly Hermitian!)
     //   B_tilde = omega_ref * E_scale^{-1} * S_L^T * B * S
     ComplexCsrMatrix A_qq_s;
-    ComplexCsrMatrix B_qq_s;   // omega_ref * E_scale^{-1} * (-G_qq - D_qq)
-    ComplexCsrMatrix A_qphi_s; // E_scale^{-1} * phi_ref * A_qphi
-    ComplexCsrMatrix A_phiq_s; // E_scale^{-1} * (-mu0 * phi_ref) * A_phiq == A_qphi_s^H
-    ComplexCsrMatrix P_phi_s;  // E_scale^{-1} * (-mu0 * phi_ref^2) * P_phi (strictly negative definite!)
+    ComplexCsrMatrix B_qq_s;         // omega_ref * E_scale^{-1} * (-G_qq - D_qq)
+    ComplexCsrMatrix D_qu_barnett_s; // omega_ref * E_scale^{-1} * u_ref * D_qu_barnett
+    ComplexCsrMatrix D_uq_barnett_s; // omega_ref * E_scale^{-1} * u_ref * D_uq_barnett == D_qu_barnett_s^H
+    ComplexCsrMatrix A_qphi_s;       // E_scale^{-1} * phi_ref * A_qphi (padded to n_q x n_phi)
+    ComplexCsrMatrix A_phiq_s;       // E_scale^{-1} * (-mu0 * phi_ref) * A_phiq == A_qphi_s^H (padded to n_phi x n_q)
+    ComplexCsrMatrix P_phi_s;        // diag(-mu0*phi_ref^2/E_scale * P_phi, -phi_e_ref^2/E_scale * K_phi_e) < 0
+    ComplexCsrMatrix A_uphi_s;       // E_scale^{-1} * u_ref * phi_e_ref * A_uphi (n_u x n_phi)
+    ComplexCsrMatrix A_phiu_s;       // E_scale^{-1} * u_ref * phi_e_ref * A_phiu == A_uphi_s^H (n_phi x n_u)
+    ComplexCsrMatrix B_pu_s;         // E_scale^{-1} * p_ref * u_ref * B_pu
+    ComplexCsrMatrix B_up_s;         // E_scale^{-1} * p_ref * u_ref * B_up == B_pu_s^H
+    ComplexCsrMatrix C_pp_s;         // E_scale^{-1} * (-p_ref^2) * C_pp (strictly negative definite!)
     ComplexCsrMatrix A_qu_s;
     ComplexCsrMatrix A_uq_s;
     ComplexCsrMatrix K_uu_s;
-    ComplexCsrMatrix D_uu_s;   // omega_ref * E_scale^{-1} * u_ref^2 * D_uu
-    ComplexCsrMatrix M_uu_s;   // omega_ref^2 * E_scale^{-1} * u_ref^2 * M_uu
+    ComplexCsrMatrix D_uu_s;         // omega_ref * E_scale^{-1} * u_ref^2 * D_uu
+    ComplexCsrMatrix M_uu_s;         // omega_ref^2 * E_scale^{-1} * u_ref^2 * M_uu
 
     // Mapping between reduced/free DOFs and full nodal DOFs for mode export & drive assembly.
     std::vector<int> full_fm_node_to_reduced;  // [n_parent_nodes] -> reduced FM node or -1
     std::vector<int> full_u_dof_to_free;       // [n_mech_vdofs] -> free u index or -1
+    std::vector<int> full_p_dof_to_free;       // [n_p_scalar] -> free p index or -1
+    std::vector<int> u_vertex_to_scalar_dof;   // [n_mech_vertices] -> scalar DOF index in u space (P1/P2 projection)
+    std::vector<int> mech_vertex_to_piezo_free; // [n_mech_vertices] -> free/floating piezo index in [0, n_phi_e) or -1
+    std::vector<Complex> mech_vertex_phi_e_dirichlet; // [n_mech_vertices] harmonic Dirichlet/IDT voltage phasor [V]
+    std::vector<Complex> piezo_dirichlet_lift_f_u;    // [n_u] = -K_{u,phi_e,fD}(k) * phi_D [N]
+    std::vector<Complex> piezo_dirichlet_lift_f_phi_e; // [n_phi_e] = +K_{phi_e,phi_e,fD}(k) * phi_D [C]
+    bool piezo_gauge_pin_applied = false;
     std::vector<std::vector<double>> free_rigid_rotations; // analytic Gamma rotations of an unconstrained elastic body
     Complex displacement_envelope_at(const std::vector<Complex> &reduced, size_t full_dof) const {
         const int index = full_u_dof_to_free[full_dof];
@@ -269,40 +301,45 @@ struct UnscaledModeCertification {
     double e_kin_mech_j = 0.0;
     double eps_q = 0.0;
     double eps_phi = 0.0;
+    double eps_p = 0.0;
     double eps_u = 0.0;
     double max_block_residual = 0.0;
 
-    // Unscaled physical eigenvectors (SI units): q [1], phi [A], u [m], v [m/s]
+    // Unscaled physical eigenvectors (SI units): q [1], phi [A], p [Pa], u [m], v [m/s]
     std::vector<Complex> q;
     std::vector<Complex> phi;
+    std::vector<Complex> p;
     std::vector<Complex> u;
     std::vector<Complex> v;
 };
 
-/// Unscale a dimensionless 4-block eigenvector z_tilde = [q_t, phi_t, u_t, v_t]
-/// (or 3-block [q_t, phi_t, u_t] with v = i*omega*u) strictly via Psi = S * Psi_tilde,
+/// Unscale a dimensionless 4-block eigenvector z_tilde = [q_t, phi_t, p_t, u_t, v_t]
+/// (or 3-block [q_t, phi_t, p_t, u_t] with v = i*omega*u) strictly via Psi = S * Psi_tilde,
 /// then compute physical chi_ph in [0, 1] and original-descriptor block residuals
-/// eps_q, eps_phi, eps_u (04 §3.4.5).
+/// eps_q, eps_phi, eps_p, eps_u (04 §3.4.5).
 UnscaledModeCertification unscale_and_certify_mode(
     const CoupledMagnonPolaronPencil &pencil,
     Complex omega_rad_s,
     const std::vector<Complex> &q_tilde,
     const std::vector<Complex> &phi_tilde,
     const std::vector<Complex> &u_tilde,
-    const std::vector<Complex> *v_tilde_opt = nullptr);
+    const std::vector<Complex> *v_tilde_opt = nullptr,
+    const std::vector<Complex> *p_tilde_opt = nullptr);
 
-/// Unscale a dimensionless 3-block driven response [q_t, phi_t, u_t] at angular frequency omega
+/// Unscale a dimensionless 3-block driven response [q_t, phi_t, p_t, u_t] at angular frequency omega
 /// and evaluate unscaled block residuals and absorbed power P_abs(omega).
 struct UnscaledDrivenResponsePoint {
     double frequency_hz = 0.0;
     double omega_rad_s = 0.0;
     double eps_q = 0.0;
     double eps_phi = 0.0;
+    double eps_p = 0.0;
     double eps_u = 0.0;
     double max_block_residual = 0.0;
     double absorbed_power_w = 0.0;
     std::vector<Complex> q;   // [n_q] unscaled
     std::vector<Complex> phi; // [n_phi] unscaled
+    std::vector<Complex> p;   // [n_p] unscaled (Pa)
     std::vector<Complex> u;   // [n_u] unscaled (free DOFs)
     std::vector<Complex> u_full; // [n_mech_vdofs] unscaled including zero Dirichlet DOFs
 };
@@ -314,19 +351,22 @@ UnscaledDrivenResponsePoint unscale_and_certify_driven_point(
     const std::vector<Complex> &phi_tilde,
     const std::vector<Complex> &u_tilde,
     const std::vector<Complex> &f_q_drive,
-    const std::vector<Complex> &f_u_drive);
+    const std::vector<Complex> &f_u_drive,
+    const std::vector<Complex> *f_phi_drive_opt = nullptr,
+    const std::vector<Complex> *p_tilde_opt = nullptr);
 
 // Columns are contiguous in cuDSS column-major layout. Column zero carries
-// the authored magnetic/acoustic load; columns 1:3 carry unit magnetic fields.
+// the authored magnetic/acoustic/piezo load; columns 1:3 carry unit magnetic fields.
 std::vector<Complex> scaled_driven_rhs_columns(
     const CoupledMagnonPolaronPencil &pencil, const std::vector<Complex> &f_q,
-    const std::vector<Complex> &f_u, bool susceptibility);
+    const std::vector<Complex> &f_u, bool susceptibility,
+    const std::vector<Complex> *f_phi_opt = nullptr);
 
 bool certify_driven_column(
     const CoupledMagnonPolaronPencil &pencil, double omega, const Complex *solution,
     size_t column, const std::vector<Complex> &f_q, const std::vector<Complex> &f_u,
     double residual_tol, double *susceptibility_record, UnscaledDrivenResponsePoint &authored,
-    std::string &error);
+    std::string &error, const std::vector<Complex> *f_phi_opt = nullptr);
 
 /// Dimensionally homogeneous branch-tracking inner product <Psi_a, Psi_b>_{M_track(omega_ref)} [J]
 /// (02 §6.3 L1400 & 04 §3.4.5 L728):
@@ -378,12 +418,16 @@ struct HarmonicElementOperators {
     bool need_stress = false;
     ComplexCsrMatrix strain_u;
     ComplexCsrMatrix magnetic_stress_q;
+    ComplexCsrMatrix pressure_p; // [n_elem x n_p] element volume-mean pressure for Taylor-Hood stress
+    ComplexCsrMatrix piezo_stress_phi_e;     // [6*n_mech_elems x n_phi_e]: (1/V_e) int e^T D_k psi dV
+    std::vector<Complex> piezo_stress_dirichlet; // [6*n_mech_elems]: (1/V_e) int e^T D_k phi_D dV
     std::vector<size_t> material_index;
 };
 
 /// 3D coupled FEM assembly descriptor.
 struct MagnonPolaron3DAssemblyOptions {
     bool assemble_uniform_rf = false;
+    bool use_taylor_hood_p2_p1 = false;
     HarmonicElementOperators *harmonic_elements = nullptr;
     std::array<double, 3> k_rad_per_m{{0.0, 0.0, 0.0}};
     double gamma0_m_a_s = 2.211e5;
@@ -416,6 +460,8 @@ struct MagnonPolaron3DAssemblyOptions {
     std::array<std::vector<double>, 3> nodal_kc; // Optional parent-node Kc1, Kc2, Kc3 in J/m³.
     // Static equilibrium H_demag0 [A/m] (optional, SoA 3*N_nodes)
     std::vector<double> h_demag0_soa;
+    // Optional Track B1 piezoelectricity extension (eigenmodes + harmonic IDT voltage drive)
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo_ext = nullptr;
 };
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -443,7 +489,8 @@ bool assemble_coupled_driven_rhs_3d(
     const std::vector<fullmag_fem_acoustic_drive_desc_v1> &acoustic_drives,
     std::vector<Complex> &out_f_q,
     std::vector<Complex> &out_f_u,
-    std::string &error);
+    std::string &error,
+    std::vector<Complex> *out_f_phi_opt = nullptr);
 
 /// Pre-assembled 2.5D cross-section waveguide template along canonical z (04 §3.4.4):
 ///   K_uu(k_z) = K_uu_0 + i*k_z*(K_uu_1 - K_uu_1^T) + k_z^2 * K_uu_2,
@@ -466,6 +513,8 @@ struct Waveguide2p5DTemplate {
     ComplexCsrMatrix K_rot_2;
     ComplexCsrMatrix A_qu_0;
     ComplexCsrMatrix A_qu_1;
+    ComplexCsrMatrix D_qu_barnett_0;
+    ComplexCsrMatrix D_qu_barnett_1;
     ComplexCsrMatrix M_uu;
     ComplexCsrMatrix D_uu_0;
     ComplexCsrMatrix D_uu_1;

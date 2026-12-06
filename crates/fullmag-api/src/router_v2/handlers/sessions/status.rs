@@ -76,7 +76,7 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Result<Json<LiveS
     let guard = state.current_live_state.read().await;
     let snapshot = guard
         .as_ref()
-        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        .ok_or_else(crate::missing_current_live_workspace_error)?;
     crate::ensure_current_live_request_context(
         snapshot,
         &request_context,
@@ -245,6 +245,7 @@ pub(crate) fn build_live_status(
         workspace_root: workspace_root.display().to_string(),
         script: crate::script::session_script_summary(
             workspace_root,
+            &snapshot.session.session_id,
             &snapshot.session.script_path,
             false,
         ),

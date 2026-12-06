@@ -862,6 +862,12 @@ pub(crate) fn capabilities_for_fdm_engine(
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
+                QuantityId::PhiE,
+                QuantityId::EField,
+                QuantityId::DField,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -891,6 +897,12 @@ pub(crate) fn capabilities_for_fdm_engine(
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
+                QuantityId::PhiE,
+                QuantityId::EField,
+                QuantityId::DField,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
@@ -945,6 +957,12 @@ pub(crate) fn capabilities_for_fdm_engine(
                     QuantityId::EdenKinEl,
                     QuantityId::OmegaRot,
                     QuantityId::SigmaRot,
+                    QuantityId::Pressure,
+                    QuantityId::OmegaLatDot,
+                    QuantityId::SigmaEdh,
+                    QuantityId::PhiE,
+                    QuantityId::EField,
+                    QuantityId::DField,
                     QuantityId::EdenTotal,
                 ]),
                 FdmCapabilityProfile::Multilayer => quantity_names(&[
@@ -971,6 +989,12 @@ pub(crate) fn capabilities_for_fdm_engine(
                     QuantityId::EdenKinEl,
                     QuantityId::OmegaRot,
                     QuantityId::SigmaRot,
+                    QuantityId::Pressure,
+                    QuantityId::OmegaLatDot,
+                    QuantityId::SigmaEdh,
+                    QuantityId::PhiE,
+                    QuantityId::EField,
+                    QuantityId::DField,
                     QuantityId::EdenTotal,
                 ]),
             };
@@ -1043,6 +1067,12 @@ pub(crate) fn capabilities_for_fdm_engine(
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
+                QuantityId::PhiE,
+                QuantityId::EField,
+                QuantityId::DField,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -1071,6 +1101,12 @@ pub(crate) fn capabilities_for_fdm_engine(
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
+                QuantityId::PhiE,
+                QuantityId::EField,
+                QuantityId::DField,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
@@ -1231,6 +1267,12 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
+                QuantityId::PhiE,
+                QuantityId::EField,
+                QuantityId::DField,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -1258,6 +1300,12 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
+                QuantityId::PhiE,
+                QuantityId::EField,
+                QuantityId::DField,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
@@ -1326,6 +1374,12 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
+                QuantityId::PhiE,
+                QuantityId::EField,
+                QuantityId::DField,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -1352,6 +1406,12 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
+                QuantityId::PhiE,
+                QuantityId::EField,
+                QuantityId::DField,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
@@ -2481,5 +2541,14 @@ mod tensor_projection_capability_tests {
                 8
             );
         }
+    }
+
+    #[test]
+    fn scratch_authoring_capabilities_unlocks_fem_gpu_double_lane() {
+        let caps = scratch_authoring_capabilities("fem", "gpu", "double")
+            .expect("fem gpu double must be available for scratch authoring");
+        assert_eq!(caps.engine_id, RuntimeEngineId::FemNativeGpu);
+        assert!(caps.supported_terms.iter().any(|t| t == "exchange"));
+        assert!(scratch_authoring_capabilities("fem", "gpu", "single").is_none());
     }
 }

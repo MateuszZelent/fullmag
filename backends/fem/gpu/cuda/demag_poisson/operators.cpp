@@ -15,9 +15,12 @@
 
 #include "context.hpp"
 #include "core/fem_material_runtime.hpp"
+#include "cpu/mfem/interactions/demag_poisson_tie.hpp"
 #include "fem_common.hpp"
 #include "fem_memory_trace.hpp"
 #include "gpu/cuda/demag_poisson/mixed_operator_assembly.hpp"
+#include <algorithm>
+#include <map>
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +42,8 @@ constexpr std::string_view kMixedP1ResolvedDemagQuadraturePolicy =
     "mixed_p1_state_resolved_potential_demag_operator.v3:int_rules_2p";
 constexpr std::string_view kPeriodicP1DemagQuadraturePolicy =
     "periodic_p1_node_class_demag_operator.v1:int_rules_3";
+constexpr std::string_view kTieP1DemagQuadraturePolicy =
+    "tie_p1_node_class_demag_operator.v1:int_rules_2p";
 
 void fnv1a_byte(uint64_t &hash, uint8_t value)
 {
@@ -346,6 +351,71 @@ bool reduce_sparse_matrix_by_periodic_classes(
     op.nnz = nnz;
     op.col_indices.reserve(static_cast<size_t>(nnz));
     op.values.reserve(static_cast<size_t>(nnz));
+    return true;
+}
+
+bool reduce_sparse_matrix_by_tie_classes_to_device_csr(
+    const mfem::SparseMatrix &matrix,
+    const Context &ctx,
+    DeviceCsrScalar &op,
+    const char *label,
+    std::string &error)
+{
+    const uint64_t full_rows = ctx.mesh.n_nodes;
+    const uint64_t reduced_rows = demag_operator_assembly::tie_scalar_row_count(ctx);
+    if (matrix.Height() != static_cast<int>(full_rows) ||
+        matrix.Width() != static_cast<int>(full_rows)) {
+        error = std::string(label) + " full matrix shape does not match mesh nodes";
+        return false;
+    }
+    if (reduced_rows == 0 || reduced_rows > std::numeric_limits<uint32_t>::max()) {
+        error = std::string(label) + " tie reduced row count is invalid";
+        return false;
+    }
+
+    std::vector<std::map<uint32_t, double>> rows(static_cast<size_t>(reduced_rows));
+    mfem::Array<int> cols;
+    mfem::Vector vals;
+    for (uint64_t row = 0; row < full_rows; ++row) {
+        const uint32_t reduced_row =
+            demag_operator_assembly::tie_scalar_column(ctx, static_cast<uint32_t>(row));
+        if (reduced_row >= reduced_rows) {
+            error = std::string(label) + " tie reduced row index is invalid";
+            return false;
+        }
+        matrix.GetRow(static_cast<int>(row), cols, vals);
+        for (int k = 0; k < cols.Size(); ++k) {
+            if (cols[k] < 0 || static_cast<uint64_t>(cols[k]) >= full_rows) {
+                error = std::string(label) + " full matrix column index is invalid";
+                return false;
+            }
+            const uint32_t col = static_cast<uint32_t>(cols[k]);
+            const uint32_t reduced_col =
+                demag_operator_assembly::tie_scalar_column(ctx, col);
+            if (reduced_col >= reduced_rows) {
+                error = std::string(label) + " tie reduced column index is invalid";
+                return false;
+            }
+            rows[static_cast<size_t>(reduced_row)][reduced_col] += vals[k];
+        }
+    }
+
+    uint64_t nnz = 0;
+    op.rows = reduced_rows;
+    op.row_offsets.assign(static_cast<size_t>(reduced_rows) + 1u, 0u);
+    for (uint64_t row = 0; row < reduced_rows; ++row) {
+        nnz += rows[static_cast<size_t>(row)].size();
+        if (nnz > std::numeric_limits<uint32_t>::max()) {
+            error = std::string(label) + " tie reduced CSR exceeds 32-bit capacity";
+            return false;
+        }
+        op.row_offsets[static_cast<size_t>(row) + 1u] = static_cast<uint32_t>(nnz);
+    }
+    op.nnz = nnz;
+    op.col_indices.clear();
+    op.values.clear();
+    op.col_indices.reserve(static_cast<size_t>(nnz));
+    op.values.reserve(static_cast<size_t>(nnz));
     for (const auto &row_entries : rows) {
         for (const auto &entry : row_entries) {
             op.col_indices.push_back(entry.first);
@@ -549,6 +619,10 @@ bool build_mixed_demag_operator_fingerprint(
     fnv1a_integral_vector(hash, ctx.mesh.periodic_reduced_node);
     fnv1a_integral_vector(hash, ctx.mesh.periodic_representative_nodes);
     fnv1a_u64(hash, ctx.mesh.periodic_reduced_node_count);
+    fnv1a_integral_vector(hash, ctx.mesh.scalar_potential_tie_pairs);
+    fnv1a_integral_vector(hash, ctx.mesh.scalar_potential_tie_reduced_node);
+    fnv1a_integral_vector(hash, ctx.mesh.scalar_potential_tie_representative_nodes);
+    fnv1a_u64(hash, ctx.mesh.scalar_potential_tie_reduced_node_count);
     std::vector<uint32_t> periodic_boundary_markers(
         ctx.mesh.periodic_boundary_marker_set.begin(),
         ctx.mesh.periodic_boundary_marker_set.end());
@@ -572,9 +646,13 @@ bool build_mixed_demag_operator_fingerprint(
     }
     fnv1a_integral_vector(hash, ctx.poisson_demag.ess_tdof_list);
 
+    const bool dg0_ms = ctx.material_fields.runtime &&
+        ctx.material_fields.runtime->has_elementwise_ms();
     fnv1a_string(
         hash,
-        ctx.material_fields.Ms_field.empty() ? "uniform-Ms" : "nodal-P1-Ms");
+        dg0_ms
+            ? (ctx.exchange.mfem.use_consistent_mass ? "element-DG0-consistent-Ms" : "element-DG0-lumped-Ms")
+            : (ctx.material_fields.Ms_field.empty() ? "uniform-Ms" : "nodal-P1-Ms"));
     if (!fnv1a_double(
             hash,
             ctx.material_fields.material.saturation_magnetisation,
@@ -584,14 +662,21 @@ bool build_mixed_demag_operator_fingerprint(
             hash,
             ctx.material_fields.Ms_field,
             "nodal Ms",
+            error) ||
+        !fnv1a_double_vector(
+            hash,
+            ctx.material_fields.Ms_element_field,
+            "element DG0 Ms",
             error)) {
         return false;
     }
+    fnv1a_u64(hash, ctx.exchange.mfem.use_consistent_mass ? 1u : 0u);
 
     const auto *poisson_matrix = static_cast<const mfem::SparseMatrix *>(
         ctx.poisson_demag.periodic_reduced_ready
             ? ctx.poisson_demag.periodic_matrix
-            : ctx.poisson_demag.poisson_bc_op);
+            : (ctx.poisson_demag.tie_reduced_ready ? ctx.poisson_demag.tie_matrix
+                                                   : ctx.poisson_demag.poisson_bc_op));
     if (poisson_matrix == nullptr) {
         error = "mixed GPU demag fingerprint requires the final Poisson operator";
         return false;
@@ -669,6 +754,14 @@ bool build_mixed_demag_operators_impl(
     const bool periodic_node_class_reduction =
         !ctx.mesh.periodic_node_pairs.empty() ||
         ctx.poisson_demag.periodic_reduced_ready;
+    const bool tie_node_class_reduction =
+        demag_scalar_potential_tie_reduction_requested(ctx) ||
+        ctx.poisson_demag.tie_reduced_ready;
+    if (periodic_node_class_reduction && tie_node_class_reduction) {
+        error =
+            "strict FEM GPU demag cannot combine periodic and scalar-potential tie node-class reductions";
+        return false;
+    }
     const int expected_potential_order =
         static_cast<int>(ctx.poisson_demag.potential_order);
     if (expected_potential_order <= 0) {
@@ -686,12 +779,17 @@ bool build_mixed_demag_operators_impl(
         error = "strict FEM GPU demag requires unconstrained serial potential true DOFs";
         return false;
     }
-    if (!ctx.material_fields.Ms_element_field.empty() ||
+    const bool has_dg0_ms = !ctx.material_fields.Ms_element_field.empty() ||
         (ctx.material_fields.runtime &&
-         ctx.material_fields.runtime->has_elementwise_ms())) {
-        error = "strict FEM GPU mixed-P1 demag does not support elementwise-DG0 Ms";
+         ctx.material_fields.runtime->has_elementwise_ms());
+    if (has_dg0_ms &&
+        (!ctx.material_fields.runtime ||
+         !ctx.material_fields.runtime->has_elementwise_ms() ||
+         ctx.exchange.mfem.use_consistent_mass)) {
+        error = "strict FEM GPU mixed-P1 demag requires lumped-moment elementwise-DG0 Ms with initialized material runtime";
         return false;
     }
+    const bool dg0_lumped = has_dg0_ms;
 
     const uint64_t state_rows = static_cast<uint64_t>(state_fes->GetTrueVSize());
     const uint64_t potential_rows = static_cast<uint64_t>(potential_fes->GetTrueVSize());
@@ -716,10 +814,31 @@ bool build_mixed_demag_operators_impl(
                 return false;
             }
         }
+    } else if (tie_node_class_reduction) {
+        if (potential_rows != state_rows) {
+            error = "strict FEM GPU scalar-potential tie demag only supports P1 node-class potential reduction";
+            return false;
+        }
+        if (ctx.mesh.scalar_potential_tie_reduced_node.size() != static_cast<size_t>(state_rows) ||
+            ctx.mesh.scalar_potential_tie_reduced_node_count == 0u) {
+            error = "strict FEM GPU scalar-potential tie demag requires a valid P1 tie reduced-node map";
+            return false;
+        }
+        for (const uint32_t reduced_node : ctx.mesh.scalar_potential_tie_reduced_node) {
+            if (reduced_node >= ctx.mesh.scalar_potential_tie_reduced_node_count) {
+                error = "strict FEM GPU scalar-potential tie demag has an out-of-range P1 reduced-node index";
+                return false;
+            }
+        }
+        if (ctx.poisson_demag.tie_matrix == nullptr || !ctx.poisson_demag.tie_reduced_ready) {
+            error = "strict FEM GPU scalar-potential tie demag requires an initialized tie reduced Poisson operator";
+            return false;
+        }
     }
     const uint64_t rhs_rows = periodic_node_class_reduction
         ? periodic_scalar_row_count(ctx)
-        : potential_rows;
+        : (tie_node_class_reduction ? demag_operator_assembly::tie_scalar_row_count(ctx)
+                                    : potential_rows);
     if (rhs_rows == 0 || rhs_rows > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
         error = "strict FEM GPU demag scalar RHS space is invalid";
         return false;
@@ -730,8 +849,9 @@ bool build_mixed_demag_operators_impl(
         return false;
     }
 
-    // Periodic node-class merging stays on the row-map assembly (P1/P1).
-    const bool use_row_maps = periodic_node_class_reduction || row_map_reference;
+    // Periodic and tie node-class reductions stay on the row-map assembly (P1/P1).
+    const bool use_row_maps =
+        periodic_node_class_reduction || tie_node_class_reduction || row_map_reference;
     fem_memory_trace_stat(
         "gpu_demag:operator_assembly", "row_maps", use_row_maps ? 1u : 0u);
     demag_operator_assembly::MixedDemagAssemblyInput assembly_input;
@@ -740,6 +860,8 @@ bool build_mixed_demag_operators_impl(
     assembly_input.potential_fes = potential_fes;
     assembly_input.state_fes = state_fes;
     assembly_input.periodic_node_class_reduction = periodic_node_class_reduction;
+    assembly_input.tie_node_class_reduction = tie_node_class_reduction;
+    assembly_input.dg0_lumped = dg0_lumped;
     assembly_input.expected_potential_order = expected_potential_order;
     assembly_input.state_rows = state_rows;
     assembly_input.potential_rows = potential_rows;
@@ -778,18 +900,27 @@ bool build_mixed_demag_operators_impl(
             static_cast<mfem::BilinearForm *>(ctx.poisson_demag.robin_boundary_mass);
         const mfem::SparseMatrix &matrix = bdr_mass->SpMat();
         const char *label = "strict FEM GPU demag Robin boundary mass";
-        if (!periodic_node_class_reduction) {
-            if (!copy_sparse_matrix_to_device_csr(
+        if (periodic_node_class_reduction) {
+            if (!reduce_sparse_matrix_by_periodic_classes(
                     matrix,
-                    potential_rows,
+                    ctx,
                     workspace.robin_boundary_mass,
                     label,
                     error)) {
                 return false;
             }
-        } else if (!reduce_sparse_matrix_by_periodic_classes(
+        } else if (tie_node_class_reduction) {
+            if (!reduce_sparse_matrix_by_tie_classes_to_device_csr(
+                    matrix,
+                    ctx,
+                    workspace.robin_boundary_mass,
+                    label,
+                    error)) {
+                return false;
+            }
+        } else if (!copy_sparse_matrix_to_device_csr(
                 matrix,
-                ctx,
+                potential_rows,
                 workspace.robin_boundary_mass,
                 label,
                 error)) {
@@ -804,18 +935,29 @@ bool build_mixed_demag_operators_impl(
             workspace.ess_tdofs.push_back(
                 periodic_node_class_reduction
                     ? periodic_scalar_column(ctx, static_cast<uint32_t>(tdof))
-                    : static_cast<uint32_t>(tdof));
+                    : (tie_node_class_reduction
+                           ? demag_operator_assembly::tie_scalar_column(
+                                 ctx, static_cast<uint32_t>(tdof))
+                           : static_cast<uint32_t>(tdof)));
         } else {
             error = "strict FEM GPU demag has an out-of-range essential potential true DOF";
             return false;
         }
     }
+    if (tie_node_class_reduction) {
+        std::sort(workspace.ess_tdofs.begin(), workspace.ess_tdofs.end());
+        workspace.ess_tdofs.erase(
+            std::unique(workspace.ess_tdofs.begin(), workspace.ess_tdofs.end()),
+            workspace.ess_tdofs.end());
+    }
+    const std::string_view quadrature_policy = periodic_node_class_reduction
+        ? kPeriodicP1DemagQuadraturePolicy
+        : (tie_node_class_reduction ? kTieP1DemagQuadraturePolicy
+                                    : kMixedP1ResolvedDemagQuadraturePolicy);
     if (!build_mixed_demag_operator_fingerprint(
             ctx,
             workspace,
-            periodic_node_class_reduction
-                ? kPeriodicP1DemagQuadraturePolicy
-                : kMixedP1ResolvedDemagQuadraturePolicy,
+            quadrature_policy,
             workspace.operator_fingerprint,
             error)) {
         return false;
@@ -946,7 +1088,11 @@ uint64_t release_demag_poisson_operator_host_arrays(GpuDemagPoissonWorkspace &wo
 
 void destroy_demag_poisson_operators(GpuDemagPoissonWorkspace &workspace)
 {
-    // The cuDSS handle is bound to the HYPRE stream; release it first.
+    // Release solvers bound to the HYPRE stream / hierarchy before freeing them.
+    workspace.pcg_graph_solver.reset();
+    workspace.pcg_graph_stats = GpuDemagHyprePcgGraphStats{};
+    workspace.last_pcg_graph_result = GpuDemagHyprePcgGraphSolveResult{};
+    workspace.last_solve_used_pcg_graph = false;
     workspace.direct_solver.reset();
 #if FULLMAG_HAS_CUDA_RUNTIME
     fullmag_cuda_demag_validation_scratch_destroy(workspace.validation_scratch);

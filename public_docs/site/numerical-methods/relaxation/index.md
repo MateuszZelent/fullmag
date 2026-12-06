@@ -22,13 +22,13 @@ minimizers operate on the constrained energy landscape without a physical-time c
 
 | Algorithm | Numerical role | Time-step controls | Current realization and qualification boundary |
 |---|---|---|---|
-| `llg_overdamped` | precession-disabled damping descent | fixed or adaptive explicit integrator; optional relaxation-time ceiling | FDM CPU/GPU and FEM CPU/GPU lanes implemented; benefits from FEM FSAL/predictor and short-range kernel fusion |
-| `projected_gradient_bb` | tangent projected gradient with alternating BB1/BB2 step selection and Armijo backtracking | no physical or pseudo-time step | FDM CPU/reference, single-layer device-resident CUDA (`native_cuda_pgbb`), bounded multilayer FP64 `three_d` (incl. XY-periodic CUDA), FEM CPU, and FEM GPU with qualified default `bb_exchange_mass` preconditioning |
-| `nonlinear_cg` | Polak–Ribière+ tangent-space conjugate minimization with Armijo backtracking and periodic restart | no physical or pseudo-time step | FDM CPU/reference, single-layer FDM CUDA, and native FEM CPU/GPU implementations exist; multilayer FDM rejects `nonlinear_cg` |
+| `llg_overdamped` | precession-disabled damping descent | fixed or adaptive explicit integrator; optional relaxation-time ceiling | **`FM-RELAX-017 QUALIFIED`** across FDM CPU/GPU (`FP64`/`FP32`) and FEM CPU/GPU (`FP64`); benefits from FEM FSAL/predictor and short-range kernel fusion |
+| `projected_gradient_bb` | tangent projected gradient with alternating BB1/BB2 step selection and Armijo backtracking | no physical or pseudo-time step | **`FM-RELAX-017 QUALIFIED`** across FDM CPU/GPU (`FP64`/`FP32`, `native_cuda_pgbb`), FEM CPU, and FEM GPU (`bb_exchange_mass`); bounded multilayer FP64 `three_d` (incl. XY-periodic CUDA) |
+| `nonlinear_cg` | Polak–Ribière+ tangent-space conjugate minimization with Armijo backtracking and periodic restart | no physical or pseudo-time step | **`FM-RELAX-017 QUALIFIED`** across FDM CPU, single-layer device-resident CUDA (`native_cuda_nonlinear_cg`, `FP64`/`FP32`, zero hot-loop H2D/D2H), and native FEM CPU/GPU (`FP64`); multilayer FDM rejects `nonlinear_cg` |
 
-`tangent_plane_implicit` is also part of the public algorithm vocabulary and has a native FEM
-CPU extended-mode development implementation ({doc}`../time-integration/tangent-plane-methods`); it
-is rejected on FDM, forced GPU lanes, and `mode="strict"`.
+`tangent_plane_implicit` is also part of the public algorithm vocabulary and has a **`FM-RELAX-017 QUALIFIED`** native FEM
+CPU extended-mode implementation ({doc}`../time-integration/tangent-plane-methods`); it
+is rejected fail-closed on FDM, forced GPU lanes, and `mode="strict"` (`4/4` explicit `not_applicable` cells).
 The planner rejects any unsupported solver/device combination fail-closed instead of silently
 replacing the requested algorithm.
 
@@ -170,7 +170,7 @@ part of the public contract.
 |---|---|---|---|---|
 | `llg_overdamped` | reference grid LLG path | CUDA LLG path | native MFEM LLG path | native device LLG path (FSAL/predictor + fused short-range kernels) |
 | `projected_gradient_bb` | reference cell loop (single-layer & bounded FP64 `three_d` multilayer) | device-resident `native_cuda_pgbb` (`single_layer_bb.cu`) & bounded FP64 `three_d` multilayer (incl. XY-periodic) | native MFEM step with direct-energy Armijo proof | native device step with qualified default `bb_exchange_mass` preconditioning & accepted endpoint potential reuse |
-| `nonlinear_cg` | reference single-layer cell loop | single-layer CUDA direct-minimizer loop (rejected on multilayer FDM) | native MFEM step with recovery | native device-resident step |
+| `nonlinear_cg` | reference single-layer cell loop | device-resident `native_cuda_nonlinear_cg` (zero hot-loop H2D/D2H, `FP64`/`FP32`; rejected on multilayer FDM) | native MFEM step with recovery | native device-resident step |
 
 These lane summaries do not override per-feature qualification records ({doc}`../../validation/qualification-status`).
 In particular, the multilayer FDM planner admits `llg_overdamped` and the bounded FP64 `three_d`

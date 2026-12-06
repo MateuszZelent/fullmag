@@ -2,6 +2,10 @@
 #include "cpu/frequency_domain/operators/poisson_airbox_shared_domain.hpp"
 #include "cpu/frequency_domain/floquet_k_classification.hpp"
 #include "core/petsc_slepc_runtime.hpp"
+#include "fem_common.hpp"
+#if FULLMAG_HAS_MFEM_STACK
+#include <mfem.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1291,23 +1295,35 @@ void executes_native_sparse_matshell_above_dense_bound(bool force_inner_failure 
                   result.poisson_iteration_semantics,
                   "preonly_factorization_no_iterative_convergence") == 0,
           "native Floquet result distinguishes Poisson factorization from iteration");
+    const bool uses_augmented_mumps =
+        result.pc_type != nullptr &&
+        std::strcmp(result.pc_type, "shell") == 0 &&
+        result.factorization_package != nullptr &&
+        std::strcmp(result.factorization_package, "mumps") == 0;
+    const bool uses_magnetic_lu =
+        result.pc_type != nullptr &&
+        std::strcmp(result.pc_type, "lu") == 0 &&
+        result.factorization_package != nullptr &&
+        std::strcmp(result.factorization_package, "petsc_default_lu") == 0;
     check(result.ksp_type != nullptr &&
-              std::strcmp(result.ksp_type, "gmres") == 0 &&
-              result.pc_type != nullptr &&
-              std::strcmp(result.pc_type, "lu") == 0 &&
-              result.factorization_package != nullptr &&
-              std::strcmp(result.factorization_package, "petsc_default_lu") == 0,
-          "native Floquet result exposes the shifted GMRES/LU policy");
+              (std::strcmp(result.ksp_type, "gmres") == 0 ||
+               std::strcmp(result.ksp_type, "fgmres") == 0) &&
+              (uses_augmented_mumps || uses_magnetic_lu),
+          "native Floquet result exposes the shifted FGMRES/MUMPS or GMRES/LU policy");
 #if FULLMAG_FEM_WITH_SLEPC
+    const bool uses_gmres =
+        result.ksp_type != nullptr && std::strcmp(result.ksp_type, "gmres") == 0;
     check(result.ksp_restart == 8 &&
-              std::abs(result.ksp_breakdown_tolerance - 2.0) <=
-                  std::numeric_limits<double>::epsilon(),
-          "native Floquet result exposes the bounded GMRES restart and residual replacement policy");
+              (!uses_gmres ||
+               std::abs(result.ksp_breakdown_tolerance - 2.0) <=
+                   std::numeric_limits<double>::epsilon()),
+          "native Floquet result exposes the bounded GMRES/FGMRES restart policy");
     check(result.factorization_shift_policy != nullptr &&
-              std::strstr(result.factorization_shift_policy,
-                          "magnetic_only_") ==
-                  result.factorization_shift_policy,
-          "large native Floquet systems retain the bounded magnetic-only preconditioner");
+              (std::strstr(result.factorization_shift_policy, "magnetic_only_") ==
+                   result.factorization_shift_policy ||
+               std::strstr(result.factorization_shift_policy, "augmented_exact_shift_mumps") ==
+                   result.factorization_shift_policy),
+          "large native Floquet systems use augmented MUMPS or magnetic-only preconditioner");
     check(result.ok, result.unsupported_reason);
     check(result.accepted_mode_count == 1,
           "native Floquet MatShell regression accepts one requested mode");
@@ -2313,6 +2329,515 @@ void captures_near_pole_failure_probe()
 #endif
 }
 
+void run_audit_floquet_physics_verification_suite()
+{
+#if FULLMAG_HAS_MFEM_STACK && FULLMAG_FEM_WITH_SLEPC
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kTwoPi = 2.0 * kPi;
+    constexpr double kMu0 = fullmag::fem::kMu0;
+    constexpr double kGamma0 = 2.2127615e5;
+    constexpr double kMs = 800.0e3;
+    constexpr double kAex = 13.0e-12;
+    constexpr double kH0 = 100.0e3;
+
+    // Build a 3D 2-axis periodic thin ferromagnetic slab with top/bottom airbox:
+    // Lx = Ly = 20 nm, z planes = {-20 nm, 0, 5 nm, 25 nm} (t_mag = 5 nm, t_air = 20 nm).
+    const double Lx = 20.0e-9;
+    const double Ly = 20.0e-9;
+    const double t_mag = 5.0e-9;
+    const double t_air = 20.0e-9;
+    const double z_levels[4] = {-t_air, 0.0, t_mag, t_mag + t_air};
+    mfem::Mesh mesh = mfem::Mesh::MakeCartesian3D(1, 1, 3, mfem::Element::TETRAHEDRON, Lx, Ly, 3.0);
+    for (int v = 0; v < mesh.GetNV(); ++v) {
+        double *coord = mesh.GetVertex(v);
+        const int iz = static_cast<int>(std::llround(coord[2]));
+        check(iz >= 0 && iz <= 3, "slab z index must be in [0, 3]");
+        coord[2] = z_levels[iz];
+    }
+    mesh.FinalizeTopology();
+    mfem::H1_FECollection fec(1, 3);
+    mfem::FiniteElementSpace fespace(&mesh, &fec);
+    const std::uint64_t n_nodes = static_cast<std::uint64_t>(fespace.GetTrueVSize());
+
+    std::vector<std::uint8_t> mag_mask(static_cast<std::size_t>(mesh.GetNE()), 0u);
+    mfem::Vector center(3);
+    for (int e = 0; e < mesh.GetNE(); ++e) {
+        mesh.GetElementCenter(e, center);
+        if (center[2] > 0.0 && center[2] < t_mag) {
+            mag_mask[static_cast<std::size_t>(e)] = 1u;
+        }
+    }
+    // Map each node to its (ix, iy, iz) grid slot: all 4 (ix, iy) corners at a given iz
+    // belong to the SAME periodic equivalence class!
+    std::vector<std::uint32_t> scalar_reduced(static_cast<std::size_t>(n_nodes), 0u);
+    std::vector<std::uint32_t> mag_reduced(
+        static_cast<std::size_t>(n_nodes), std::numeric_limits<std::uint32_t>::max());
+    std::vector<std::uint64_t> rep_by_iz(4u, std::numeric_limits<std::uint64_t>::max());
+    std::vector<std::array<int, 3>> grid_ijk(static_cast<std::size_t>(n_nodes));
+    for (std::uint64_t n = 0u; n < n_nodes; ++n) {
+        const double *c = mesh.GetVertex(static_cast<int>(n));
+        const int ix = (c[0] > 0.5 * Lx) ? 1 : 0;
+        const int iy = (c[1] > 0.5 * Ly) ? 1 : 0;
+        int iz = 0;
+        for (int k = 0; k < 4; ++k) {
+            if (std::abs(c[2] - z_levels[k]) < 1.0e-12) iz = k;
+        }
+        grid_ijk[n] = {ix, iy, iz};
+        scalar_reduced[n] = static_cast<std::uint32_t>(iz);
+        if (iz == 1) mag_reduced[n] = 0u;
+        if (iz == 2) mag_reduced[n] = 1u;
+        if (ix == 0 && iy == 0) rep_by_iz[static_cast<std::size_t>(iz)] = n;
+    }
+    std::vector<fd::FrequencyDomainFloquetPeriodicPair> pairs;
+    std::vector<std::string> pair_ids;
+    for (std::uint64_t n = 0u; n < n_nodes; ++n) {
+        const auto [ix, iy, iz] = grid_ijk[n];
+        if (ix == 0 && iy == 0) continue;
+        pair_ids.push_back("slab_p_" + std::to_string(n));
+    }
+    std::size_t pidx = 0u;
+    for (std::uint64_t n = 0u; n < n_nodes; ++n) {
+        const auto [ix, iy, iz] = grid_ijk[n];
+        if (ix == 0 && iy == 0) continue;
+        fd::FrequencyDomainFloquetPeriodicPair pair{};
+        pair.pair_id = pair_ids[pidx++].c_str();
+        pair.node_a = rep_by_iz[static_cast<std::size_t>(iz)];
+        pair.node_b = n;
+        pair.has_translation = true;
+        pair.translation_m[0] = ix * Lx;
+        pair.translation_m[1] = iy * Ly;
+        pair.translation_m[2] = 0.0;
+        pairs.push_back(pair);
+    }
+    // Mark only top (z = t_mag + t_air) and bottom (z = -t_air) open exterior faces for Robin/DtN.
+    mfem::Array<int> open_z_marker(mesh.bdr_attributes.Max());
+    open_z_marker = 0;
+    for (int be = 0; be < mesh.GetNBE(); ++be) {
+        mfem::Array<int> verts;
+        mesh.GetBdrElementVertices(be, verts);
+        bool all_top = true, all_bot = true;
+        for (int k = 0; k < verts.Size(); ++k) {
+            const double z = mesh.GetVertex(verts[k])[2];
+            if (std::abs(z - z_levels[3]) > 1.0e-12) all_top = false;
+            if (std::abs(z - z_levels[0]) > 1.0e-12) all_bot = false;
+        }
+        if (all_top || all_bot) {
+            const int attr = mesh.GetBdrAttribute(be);
+            if (attr >= 1 && attr <= open_z_marker.Size()) open_z_marker[attr - 1] = 1;
+        }
+    }
+
+    auto solve_slab_floquet = [&](
+        const std::array<double, 3> &m0_dir,
+        const std::array<double, 3> &k_vec,
+        fd::FloquetAirboxBoundaryKind bc_kind,
+        double d_ind,
+        bool include_damping,
+        bool perturbative_damping,
+        double alpha,
+        double target_hz,
+        fd::SLEPcTinyGyrotropicModalEigenResult *out_res) {
+        std::vector<double> m0_xyz(3u * n_nodes, 0.0);
+        std::vector<double> heff_xyz(3u * n_nodes, 0.0);
+        for (std::uint64_t n = 0u; n < n_nodes; ++n) {
+            for (int a = 0; a < 3; ++a) {
+                m0_xyz[3u * n + a] = m0_dir[a];
+                heff_xyz[3u * n + a] = kH0 * m0_dir[a];
+            }
+        }
+        std::vector<fd::TangentFrameNode> frames(static_cast<std::size_t>(n_nodes));
+        fd::TangentFrameDiagnostics fdiag{};
+        check(fd::build_tangent_frame(m0_xyz.data(), n_nodes, frames.data(), &fdiag) ==
+                  fd::FrequencyDomainStatus::ok,
+              fdiag.error_message);
+        std::vector<double> frame_buf(6u * n_nodes, 0.0);
+        for (std::uint64_t n = 0u; n < n_nodes; ++n) {
+            for (int a = 0; a < 3; ++a) {
+                frame_buf[6u * n + a] = frames[n].e1[a];
+                frame_buf[6u * n + 3u + a] = frames[n].e2[a];
+            }
+        }
+        const char *digest =
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        FullmagFemModalLinearizationDescriptor desc{};
+        desc.abi_version = FULLMAG_FEM_MODAL_LINEARIZATION_DESCRIPTOR_V1_ABI_VERSION;
+        desc.struct_size = sizeof(desc);
+        desc.schema_version = FULLMAG_FEM_MODAL_LINEARIZATION_DESCRIPTOR_SCHEMA;
+        desc.linearization_state_digest = digest;
+        desc.equilibrium_digest = digest;
+        desc.operator_input_digest = digest;
+        desc.coordinate_unit = "m";
+        desc.magnetisation_unit = "A/m";
+        desc.time_unit = "s";
+        desc.frequency_unit = "Hz";
+        desc.angular_frequency_unit = "rad/s";
+        desc.term_presence_mask =
+            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE |
+            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD;
+        desc.exchange_term_digest = digest;
+        desc.field_term_digest = digest;
+        desc.node_count = n_nodes;
+        desc.tangent_dof_count = 2u * n_nodes;
+        desc.tangent_frame_xyz = frame_buf.data();
+        desc.tangent_frame_xyz_count = frame_buf.size();
+        desc.equilibrium_m0_xyz = m0_xyz.data();
+        desc.equilibrium_m0_xyz_count = m0_xyz.size();
+        desc.effective_field_h_eff0_xyz = heff_xyz.data();
+        desc.effective_field_h_eff0_xyz_count = heff_xyz.size();
+        desc.uniform_saturation_magnetisation_a_per_m = kMs;
+
+        FullmagFemModalInteractionsExtensionV1 ext{};
+        ext.abi_version = FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION;
+        ext.struct_size = sizeof(ext);
+        ext.schema_version = FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_SCHEMA;
+        std::vector<double> aex_field(n_nodes, kAex);
+        ext.exchange_stiffness_per_node_j_per_m = aex_field.data();
+        ext.exchange_stiffness_per_node_count = aex_field.size();
+        if (d_ind != 0.0) {
+            desc.term_presence_mask |= FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI;
+            desc.dmi_term_digest = digest;
+            ext.uniform_interfacial_dmi_j_per_m2 = d_ind;
+            ext.dmi_interface_normal_xyz[2] = 1.0;
+        }
+        fd::PoissonAirboxSharedDomainCsrMatrix a_qq_full{};
+        char err[256]{};
+        check(fd::assemble_native_magnetic_a_qq(
+                  desc, &fespace, mag_mask.data(), mag_mask.size(), &a_qq_full, err,
+                  nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext) ==
+                  fd::FrequencyDomainStatus::ok,
+              err);
+
+        fd::FloquetAirboxSharedDomainBlockRequest blk_req{};
+        blk_req.scalar_space = &fespace;
+        blk_req.tangent_frames = frames.data();
+        blk_req.tangent_frame_count = frames.size();
+        blk_req.magnetic_element_mask = mag_mask.data();
+        blk_req.magnetic_element_count = mag_mask.size();
+        blk_req.uniform_saturation_magnetization_a_per_m = kMs;
+        blk_req.scalar_reduced_node = scalar_reduced.data();
+        blk_req.scalar_reduced_node_count = 4u;
+        blk_req.magnetic_reduced_node = mag_reduced.data();
+        blk_req.magnetic_reduced_node_count = 2u;
+        blk_req.periodic_pairs = pairs.data();
+        blk_req.periodic_pair_count = pairs.size();
+        blk_req.k_rad_per_m = k_vec;
+        blk_req.boundary_kind = bc_kind;
+        blk_req.robin_boundary_marker =
+            bc_kind == fd::FloquetAirboxBoundaryKind::dtn_robin ? &open_z_marker : nullptr;
+        fd::FloquetAirboxSharedDomainBlockResult blk_res{};
+        check(fd::assemble_floquet_airbox_shared_domain_blocks(blk_req, &blk_res) ==
+                  fd::FrequencyDomainStatus::ok,
+              blk_res.error_message);
+
+        fd::PoissonAirboxSharedDomainAssemblyRequest asm_req{};
+        asm_req.scalar_space = &fespace;
+        asm_req.tangent_frames = frames.data();
+        asm_req.tangent_frame_count = frames.size();
+        asm_req.magnetic_element_mask = mag_mask.data();
+        asm_req.magnetic_element_count = mag_mask.size();
+        asm_req.uniform_saturation_magnetization_a_per_m = kMs;
+        asm_req.include_gilbert_damping = include_damping;
+        asm_req.assemble_separate_damping_matrix = perturbative_damping;
+        asm_req.uniform_alpha = alpha;
+        asm_req.gamma0_m_per_a_s = kGamma0;
+        asm_req.mu0_T_m_A = kMu0;
+        fd::CsrMatrixView a_view = a_qq_full.view();
+        asm_req.magnetic_a_qq_csr = &a_view;
+        asm_req.magnetic_phase_constraint = blk_res.tangent_constraint.get();
+        asm_req.skip_k0_blocks_for_floquet = true;
+        asm_req.scalar_reduced_node = scalar_reduced.data();
+        asm_req.scalar_reduced_node_count = 4u;
+        asm_req.magnetic_reduced_node = mag_reduced.data();
+        asm_req.magnetic_reduced_node_count = 2u;
+        asm_req.equivalence_classes_complete = true;
+        asm_req.boundary_kind = bc_kind == fd::FloquetAirboxBoundaryKind::dtn_robin
+            ? fd::PoissonAirboxBoundaryKind::dtn_robin
+            : fd::PoissonAirboxBoundaryKind::pure_neumann;
+        asm_req.pure_neumann_gauge_policy =
+            fd::PoissonAirboxPureNeumannGaugePolicy::require_invertible;
+        asm_req.robin_beta =
+            bc_kind == fd::FloquetAirboxBoundaryKind::dtn_robin ? std::hypot(k_vec[0], k_vec[1]) : 0.0;
+        asm_req.robin_boundary_marker =
+            bc_kind == fd::FloquetAirboxBoundaryKind::dtn_robin ? &open_z_marker : nullptr;
+
+        fd::PoissonAirboxSharedDomainAssemblyResult asm_res{};
+        check(fd::assemble_poisson_airbox_shared_domain(asm_req, &asm_res) ==
+                  fd::FrequencyDomainStatus::ok,
+              asm_res.error_message);
+
+        // Project scalar P and coupling blocks with C_s(k) and C_q(k):
+        auto mfem_complex_to_csr = [](const mfem::ComplexSparseMatrix &m) {
+            fd::PoissonAirboxSharedDomainComplexCsrMatrix out{};
+            const int nr = m.Height() / 2;
+            const int nc = m.Width() / 2;
+            out.row_count = static_cast<std::uint64_t>(nr);
+            out.column_count = static_cast<std::uint64_t>(nc);
+            out.row_offsets.push_back(0u);
+            const mfem::SparseMatrix *re = m.hasRealPart() ? &m.real() : nullptr;
+            const mfem::SparseMatrix *im = m.hasImagPart() ? &m.imag() : nullptr;
+            for (int r = 0; r < nr; ++r) {
+                std::map<std::uint32_t, std::complex<double>> row_map;
+                if (re != nullptr && re->GetI() != nullptr && re->GetJ() != nullptr && re->GetData() != nullptr) {
+                    for (int k = re->GetI()[r]; k < re->GetI()[r + 1]; ++k) {
+                        row_map[static_cast<std::uint32_t>(re->GetJ()[k])] +=
+                            std::complex<double>(re->GetData()[k], 0.0);
+                    }
+                }
+                if (im != nullptr && im->GetI() != nullptr && im->GetJ() != nullptr && im->GetData() != nullptr) {
+                    for (int k = im->GetI()[r]; k < im->GetI()[r + 1]; ++k) {
+                        row_map[static_cast<std::uint32_t>(im->GetJ()[k])] +=
+                            std::complex<double>(0.0, im->GetData()[k]);
+                    }
+                }
+                for (const auto &[col, val] : row_map) {
+                    if (val != std::complex<double>{}) {
+                        out.column_indices.push_back(col);
+                        out.values.push_back(val);
+                    }
+                }
+                out.row_offsets.push_back(static_cast<std::uint32_t>(out.values.size()));
+            }
+            return out;
+        };
+        auto c_mul = [](const fd::PoissonAirboxSharedDomainComplexCsrMatrix &A,
+                        const fd::PoissonAirboxSharedDomainComplexCsrMatrix &B) {
+            fd::PoissonAirboxSharedDomainComplexCsrMatrix C{};
+            C.row_count = A.row_count;
+            C.column_count = B.column_count;
+            C.row_offsets.push_back(0u);
+            for (std::uint64_t r = 0u; r < A.row_count; ++r) {
+                std::map<std::uint32_t, std::complex<double>> acc;
+                for (std::uint32_t ea = A.row_offsets[r]; ea < A.row_offsets[r + 1u]; ++ea) {
+                    const std::uint32_t mid = A.column_indices[ea];
+                    const std::complex<double> va = A.values[ea];
+                    for (std::uint32_t eb = B.row_offsets[mid]; eb < B.row_offsets[mid + 1u]; ++eb) {
+                        acc[B.column_indices[eb]] += va * B.values[eb];
+                    }
+                }
+                for (const auto &[col, val] : acc) {
+                    if (val != std::complex<double>{}) {
+                        C.column_indices.push_back(col);
+                        C.values.push_back(val);
+                    }
+                }
+                C.row_offsets.push_back(static_cast<std::uint32_t>(C.values.size()));
+            }
+            return C;
+        };
+        auto c_adj = [](const fd::PoissonAirboxSharedDomainComplexCsrMatrix &A, double scale = 1.0) {
+            fd::PoissonAirboxSharedDomainComplexCsrMatrix T{};
+            T.row_count = A.column_count;
+            T.column_count = A.row_count;
+            std::vector<std::map<std::uint32_t, std::complex<double>>> rows(
+                static_cast<std::size_t>(T.row_count));
+            for (std::uint64_t r = 0u; r < A.row_count; ++r) {
+                for (std::uint32_t e = A.row_offsets[r]; e < A.row_offsets[r + 1u]; ++e) {
+                    rows[A.column_indices[e]][static_cast<std::uint32_t>(r)] +=
+                        scale * std::conj(A.values[e]);
+                }
+            }
+            T.row_offsets.push_back(0u);
+            for (const auto &row : rows) {
+                for (const auto &[col, val] : row) {
+                    if (val != std::complex<double>{}) {
+                        T.column_indices.push_back(col);
+                        T.values.push_back(val);
+                    }
+                }
+                T.row_offsets.push_back(static_cast<std::uint32_t>(T.values.size()));
+            }
+            return T;
+        };
+        const auto Cs = mfem_complex_to_csr(*blk_res.scalar_constraint);
+        const auto Cq = mfem_complex_to_csr(*blk_res.tangent_constraint);
+        const auto CsH = c_adj(Cs);
+        const auto P_full = mfem_complex_to_csr(*blk_res.scalar_operator);
+        const auto S_full = mfem_complex_to_csr(*blk_res.tangent_source);
+        const auto P_red = c_mul(CsH, c_mul(P_full, Cs));
+        // Descriptor convention: A_phiq = -S, A_qphi = -mu0 * A_phiq^H
+        const auto S_red = c_mul(CsH, c_mul(S_full, Cq));
+        fd::PoissonAirboxSharedDomainComplexCsrMatrix A_phiq = S_red;
+        for (auto &v : A_phiq.values) v = -v;
+        const auto A_qphi = c_adj(A_phiq, -kMu0);
+
+        // Attach Floquet periodic pairs for R-7 Bloch phase guard check.
+        asm_res.floquet_periodic_pairs.clear();
+        for (const auto &pair : pairs) {
+            fd::FloquetDescriptorPeriodicPair dp{};
+            dp.node_a = pair.node_a;
+            dp.node_b = pair.node_b;
+            dp.translation_m = {pair.translation_m[0], pair.translation_m[1], pair.translation_m[2]};
+            dp.magnetic_active =
+                mag_reduced[pair.node_a] != std::numeric_limits<std::uint32_t>::max();
+            asm_res.floquet_periodic_pairs.push_back(dp);
+        }
+
+        fd::FloquetSharedDomainSparseModalOperator op{};
+        op.a_qq = &asm_res.floquet_a_qq;
+        op.b_qq = &asm_res.floquet_b_qq;
+        op.d_qq = perturbative_damping ? &asm_res.floquet_d_qq : nullptr;
+        op.perturbative_damping = perturbative_damping;
+        op.p = &P_red;
+        op.a_qphi = &A_qphi;
+        op.a_phiq = &A_phiq;
+        op.positive_tangent_mass = &asm_res.floquet_positive_tangent_mass;
+        op.q_complex_dof_count = asm_res.floquet_a_qq.row_count;
+        op.phi_dof_count = P_red.row_count;
+        op.k_rad_per_m = k_vec;
+        op.mu0_T_m_A = kMu0;
+        op.boundary_kind = bc_kind == fd::FloquetAirboxBoundaryKind::dtn_robin
+            ? "poisson_dtn_robin"
+            : "pure_neumann";
+        op.gauge_policy = bc_kind == fd::FloquetAirboxBoundaryKind::dtn_robin
+            ? "none"
+            : "require_invertible";
+        // For trivial-phase guard test, provide full_descriptor_assembly so periodic pairs are inspected.
+        if (bc_kind == fd::FloquetAirboxBoundaryKind::pure_neumann &&
+            std::abs(std::remainder(k_vec[0] * Lx, kTwoPi)) < 1.0e-12 &&
+            std::abs(std::remainder(k_vec[1] * Ly, kTwoPi)) < 1.0e-12) {
+            op.full_descriptor_assembly = &asm_res;
+        }
+
+        fd::SLEPcSparseGyrotropicModalEigenRequest sreq{};
+        sreq.tangent_dof_count = op.q_complex_dof_count;
+        sreq.requested_mode_count = 1;
+        sreq.target_frequency_hz = target_hz;
+        sreq.residual_tolerance = 1.0e-7;
+        sreq.max_outer_iterations = 200;
+        sreq.max_linear_iterations = 200;
+        sreq.phase_convention = fd::FrequencyDomainPhaseConvention::exp_i_omega_t;
+        *out_res = fd::solve_floquet_shared_domain_sparse_modal_spectrum(op, sreq);
+    };
+
+    // 1) R-7: Trivial Bloch phase k.T == 2*pi on pure_neumann + require_invertible must fail closed!
+    {
+        fd::SLEPcTinyGyrotropicModalEigenResult guard_res{};
+        solve_slab_floquet(
+            {1.0, 0.0, 0.0},
+            {kTwoPi / Lx, 0.0, 0.0},
+            fd::FloquetAirboxBoundaryKind::pure_neumann,
+            0.0, false, false, 0.0, 10.0e9, &guard_res);
+        check(!guard_res.ok && guard_res.unsupported_reason != nullptr &&
+                  std::strcmp(guard_res.unsupported_reason,
+                              "floquet_pure_neumann_trivial_bloch_phase_singular") == 0,
+              "R-7: pure_neumann + require_invertible with k.T == 2*pi must fail closed");
+        std::printf("PASS: audit_r7_bloch_phase_trivial_guard_contract\n");
+    }
+
+    // 2) C-1: Kalinikos-Slavin continuity through Gamma (k -> 0+) with DtN Robin + DE > BVMS!
+    {
+        const double f_ks_gamma = (kGamma0 / kTwoPi) * std::sqrt(kH0 * (kH0 + kMs));
+        fd::SLEPcTinyGyrotropicModalEigenResult res_dtn_small{}, res_neu_small{}, res_de{}, res_bvms{};
+        solve_slab_floquet(
+            {1.0, 0.0, 0.0}, {0.0, 1.0e4, 0.0},
+            fd::FloquetAirboxBoundaryKind::dtn_robin,
+            0.0, false, false, 0.0, f_ks_gamma, &res_dtn_small);
+        check(res_dtn_small.ok && !res_dtn_small.accepted_modes.empty(),
+              res_dtn_small.unsupported_reason);
+        const double f_dtn_small = res_dtn_small.accepted_modes.front().frequency_hz;
+        check(std::abs(f_dtn_small - f_ks_gamma) / f_ks_gamma < 0.01,
+              "C-1: DtN Robin at k->0+ must match exact Kalinikos-Slavin Gamma frequency (no t/(t+2d) jump)");
+
+        solve_slab_floquet(
+            {1.0, 0.0, 0.0}, {0.0, 1.0e4, 0.0},
+            fd::FloquetAirboxBoundaryKind::pure_neumann,
+            0.0, false, false, 0.0, f_ks_gamma, &res_neu_small);
+        check(res_neu_small.ok && !res_neu_small.accepted_modes.empty(),
+              res_neu_small.unsupported_reason);
+        const double f_neu_small = res_neu_small.accepted_modes.front().frequency_hz;
+        // Finite airbox Neumann suffers the t/(t+2*t_air)=5/45=1/9 demag drop (~5% error);
+        // DtN Robin must be dramatically closer to exact Kalinikos-Slavin than finite Neumann!
+        check(std::abs(f_dtn_small - f_ks_gamma) < 0.2 * std::abs(f_neu_small - f_ks_gamma),
+              "C-1: DtN Robin must eliminate the finite-airbox pure_neumann t/(t+2d) Gamma jump");
+
+        solve_slab_floquet(
+            {1.0, 0.0, 0.0}, {0.0, 2.0e7, 0.0},
+            fd::FloquetAirboxBoundaryKind::dtn_robin,
+            0.0, false, false, 0.0, f_ks_gamma * 1.1, &res_de);
+        solve_slab_floquet(
+            {1.0, 0.0, 0.0}, {2.0e7, 0.0, 0.0},
+            fd::FloquetAirboxBoundaryKind::dtn_robin,
+            0.0, false, false, 0.0, f_ks_gamma * 0.98, &res_bvms);
+        check(res_de.ok && !res_de.accepted_modes.empty() &&
+                  res_bvms.ok && !res_bvms.accepted_modes.empty(),
+              "C-1: finite-k DE and BVMS solves with DtN Robin must succeed");
+        const double f_de = res_de.accepted_modes.front().frequency_hz;
+        const double f_bvms = res_bvms.accepted_modes.front().frequency_hz;
+        check(f_de > f_ks_gamma && f_bvms < f_de,
+              "C-1: Damon-Eshbach mode must stiffen above Gamma and exceed Backward-Volume mode");
+        std::printf("PASS: audit_c1_kalinikos_slavin_dtn_robin_continuity_and_de_bvms "
+                    "(f_KS=%.4f GHz, f_DtN=%.4f GHz, f_Neu=%.4f GHz, f_DE=%.4f GHz, f_BVMS=%.4f GHz)\n",
+                    f_ks_gamma * 1e-9, f_dtn_small * 1e-9, f_neu_small * 1e-9,
+                    f_de * 1e-9, f_bvms * 1e-9);
+    }
+
+    // 3) C-2: Moon et al. Interfacial DMI nonreciprocity + Exact & Perturbative Floquet Damping!
+    {
+        const double d_ind = 1.5e-3;
+        const double kx = 2.0e7;
+        const double f_ks_gamma = (kGamma0 / kTwoPi) * std::sqrt(kH0 * (kH0 + kMs));
+        const double expected_delta_f =
+            (2.0 * kGamma0 * d_ind / (kPi * kMu0 * kMs)) * kx;
+        fd::SLEPcTinyGyrotropicModalEigenResult res_plus{}, res_minus{}, res_neg_dmi{};
+        solve_slab_floquet(
+            {0.0, 1.0, 0.0}, {+kx, 0.0, 0.0},
+            fd::FloquetAirboxBoundaryKind::dtn_robin,
+            d_ind, false, false, 0.0, f_ks_gamma, &res_plus);
+        solve_slab_floquet(
+            {0.0, 1.0, 0.0}, {-kx, 0.0, 0.0},
+            fd::FloquetAirboxBoundaryKind::dtn_robin,
+            d_ind, false, false, 0.0, f_ks_gamma, &res_minus);
+        solve_slab_floquet(
+            {0.0, 1.0, 0.0}, {+kx, 0.0, 0.0},
+            fd::FloquetAirboxBoundaryKind::dtn_robin,
+            -d_ind, false, false, 0.0, f_ks_gamma, &res_neg_dmi);
+        check(res_plus.ok && !res_plus.accepted_modes.empty() &&
+                  res_minus.ok && !res_minus.accepted_modes.empty() &&
+                  res_neg_dmi.ok && !res_neg_dmi.accepted_modes.empty(),
+              "C-2: Floquet interfacial DMI solves must succeed");
+        const double f_plus = res_plus.accepted_modes.front().frequency_hz;
+        const double f_minus = res_minus.accepted_modes.front().frequency_hz;
+        const double f_neg_dmi = res_neg_dmi.accepted_modes.front().frequency_hz;
+        const double measured_delta_f = std::abs(f_plus - f_minus);
+        check(std::abs(measured_delta_f - expected_delta_f) / expected_delta_f < 0.03,
+              "C-2: Floquet interfacial DMI |f(+k) - f(-k)| must match Moon et al. (2*gamma0*D/(pi*mu0*Ms))*k");
+        check(std::abs(f_neg_dmi - f_minus) / f_minus < 1.0e-5,
+              "C-2: flipping D_ind -> -D_ind must invert +k <-> -k nonreciprocity identically");
+        std::printf("PASS: audit_c2_floquet_moon_interfacial_dmi_nonreciprocity "
+                    "(|df|_FEM=%.4f GHz, |df|_Moon=%.4f GHz)\n",
+                    measured_delta_f * 1e-9, expected_delta_f * 1e-9);
+
+        // Exact & 1st-order perturbative Gilbert damping on 3D Floquet thin slab (with ellipticity!)
+        const double alpha = 0.02;
+        fd::SLEPcTinyGyrotropicModalEigenResult res_exact_damp{}, res_pert_damp{};
+        solve_slab_floquet(
+            {1.0, 0.0, 0.0}, {0.0, 1.0e4, 0.0},
+            fd::FloquetAirboxBoundaryKind::dtn_robin,
+            0.0, true, false, alpha, f_ks_gamma, &res_exact_damp);
+        solve_slab_floquet(
+            {1.0, 0.0, 0.0}, {0.0, 1.0e4, 0.0},
+            fd::FloquetAirboxBoundaryKind::dtn_robin,
+            0.0, false, true, alpha, f_ks_gamma, &res_pert_damp);
+        check(res_exact_damp.ok && !res_exact_damp.accepted_modes.empty() &&
+                  res_pert_damp.ok && !res_pert_damp.accepted_modes.empty(),
+              "C-2: exact and perturbative damped Floquet CPU solves must succeed");
+        const double omega1 = kGamma0 * kH0;
+        const double omega2 = kGamma0 * (kH0 + kMs);
+        const double expected_gamma_pert = alpha * 0.5 * (omega1 + omega2);
+        const double expected_gamma_exact = expected_gamma_pert / (1.0 + alpha * alpha);
+        const double got_exact = -res_exact_damp.accepted_modes.front().lambda_real;
+        const double got_pert = -res_pert_damp.accepted_modes.front().lambda_real;
+        check(got_exact > 0.0 && got_pert > 0.0 &&
+                  std::abs(got_exact - expected_gamma_exact) / expected_gamma_exact < 0.02 &&
+                  std::abs(got_pert - expected_gamma_pert) / expected_gamma_pert < 0.02,
+              "C-2: exact and perturbative Floquet linewidths must match analytical ellipticity-enhanced alpha*(w1+w2)/2");
+        std::printf("PASS: audit_c2_floquet_exact_and_perturbative_damping_linewidth "
+                    "(Gamma_exact=%.4e, Gamma_pert=%.4e, Gamma_analytic=%.4e rad/s)\n",
+                    got_exact, got_pert, expected_gamma_pert);
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -2343,6 +2868,7 @@ int main(int argc, char **argv)
     finalizes_certified_candidates_by_tangent_mass_before_nearest_cap();
     normalizes_si_scale_floquet_pencil();
     refills_native_floquet_nev_before_tangent_mass_cap();
+    run_audit_floquet_physics_verification_suite();
     captures_near_pole_failure_probe();
     std::printf("PASS: fem_floquet_modal_solver_contract\n");
     return 0;

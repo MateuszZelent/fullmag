@@ -102,6 +102,8 @@ bool gpu_rk_rhs_allows_fsal_k0_reuse(const Context &ctx)
     if (ctx.thermal_brown.temperature > 0.0 ||
         ctx.oersted.has_stage_callback ||
         ctx.stage_transport.has_stage_callback ||
+        ctx.tunnel_transport.enabled ||
+        ctx.tier2_spin_transport.enabled ||
         gpu_mechanics_is_active(ctx) ||
         gpu_rk_has_discontinuous_or_host_drive(ctx)) {
         return false;

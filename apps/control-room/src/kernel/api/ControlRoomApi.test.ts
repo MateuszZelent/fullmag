@@ -1,6 +1,11 @@
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import {
+  getBridgedDesktopOrigin,
+  resetBridgedDesktopOriginForTests,
+} from "./apiRuntimeTarget";
+
+import {
   collectFieldVectorIdentityIssues,
   ControlRoomApi,
   ControlRoomApiError,
@@ -4108,6 +4113,371 @@ describe("ControlRoomApi", () => {
     ]);
   });
 
+  it("stops requests using the replaced session scope before they reach HTTP", async () => {
+    const diagnostics = new RequestDiagnosticsController();
+    const previousScope = "session=session-a&epoch=epoch-a&request_scope_epoch=api%3A1";
+    const nextScope = "session=session-b&epoch=epoch-b&request_scope_epoch=api%3A2";
+    let activeScope = previousScope;
+    const requests: Array<{ path: string; scope: string | null }> = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      diagnostics,
+      getDiagnosticSessionScope: () => activeScope,
+      fetchImpl: async (url, init) => {
+        requests.push({
+          path: new URL(String(url)).pathname,
+          scope: new Headers(init?.headers).get("x-fullmag-session-scope"),
+        });
+        if (new URL(String(url)).pathname === SESSIONS_PATH) {
+          return jsonResponse({ session_id: "session-b" }, { status: 201 });
+        }
+        return jsonResponse({});
+      },
+    });
+
+    await api.sessions.create({
+      backend: "fdm",
+      device: "cpu",
+      name: "replacement",
+      precision: "double",
+      replace_current: true,
+    } as never);
+
+    await expect(
+      api.sessions.current.status({ sessionScopeKey: previousScope }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(requests).toEqual([{ path: SESSIONS_PATH, scope: null }]);
+    expect(diagnostics.list().filter(isRequestDiagnosticFailure)).toEqual([]);
+    expect(diagnostics.list()).toContainEqual(
+      expect.objectContaining({
+        detail: "session scope retired after current-session replacement",
+        outcome: "aborted",
+        path: "/v2/sessions/current/status",
+        sessionScopeKey: previousScope,
+        status: null,
+      }),
+    );
+
+    activeScope = nextScope;
+    await api.sessions.current.status({ sessionScopeKey: nextScope });
+    expect(requests.at(-1)).toEqual({
+      path: "/v2/sessions/current/status",
+      scope: nextScope,
+    });
+  });
+
+  it("retires only the explicitly replaced session/epoch while keeping active session C and a recreated session-a at epoch 7 working on /sessions/session-a", async () => {
+    const diagnostics = new RequestDiagnosticsController();
+    const sessionCScope = "session=session-c&epoch=epoch-c&request_scope_epoch=inst-1%3A5";
+    const replacedSessionAEpoch1Scope = "session=session-a&epoch=epoch-a&request_scope_epoch=inst-1%3A1";
+    const recreatedSessionAEpoch7Scope = "session=session-a&epoch=epoch-a7&request_scope_epoch=inst-1%3A7";
+    const requests: Array<{ path: string; scope: string | null }> = [];
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      diagnostics,
+      sessionId: "session-c",
+      getDiagnosticSessionScope: () => sessionCScope,
+      fetchImpl: async (url, init) => {
+        requests.push({
+          path: new URL(String(url)).pathname,
+          scope: new Headers(init?.headers).get("x-fullmag-session-scope"),
+        });
+        if (new URL(String(url)).pathname === SESSIONS_PATH) {
+          return jsonResponse(
+            { session_id: "session-a" },
+            { status: 201, headers: { "x-fullmag-api-instance": "inst-1" } },
+          );
+        }
+        return jsonResponse({}, { headers: { "x-fullmag-api-instance": "inst-1" } });
+      },
+    });
+
+    await api.sessions.create({
+      backend: "fdm",
+      device: "cpu",
+      name: "replacement-for-a",
+      precision: "double",
+      replace_current: true,
+      replace_session_id: "session-a",
+      replace_session_epoch: 1,
+    } as never);
+
+    // Requests carrying the replaced session-a@inst-1:1 scope are aborted before reaching HTTP.
+    await expect(
+      api.sessions.current.status({ sessionScopeKey: replacedSessionAEpoch1Scope }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(requests).toEqual([{ path: SESSIONS_PATH, scope: null }]);
+    expect(diagnostics.list().filter(isRequestDiagnosticFailure)).toEqual([]);
+
+    // Active session C continues working cleanly on /v2/sessions/session-c/status.
+    await api.sessions.current.status({ sessionScopeKey: sessionCScope });
+    expect(requests.at(-1)).toEqual({
+      path: "/v2/sessions/session-c/status",
+      scope: sessionCScope,
+    });
+
+    // Activating recreated session-a at epoch 7 hits /v2/sessions/session-a/status with the new scope header.
+    api.setActiveSessionId("session-a");
+    await api.sessions.current.status({ sessionScopeKey: recreatedSessionAEpoch7Scope });
+    expect(requests.at(-1)).toEqual({
+      path: "/v2/sessions/session-a/status",
+      scope: recreatedSessionAEpoch7Scope,
+    });
+  });
+
+  it("does not block reopened session-a when replace_session_epoch was omitted or when an API restart reuses epoch 1 under a new api instance UUID", async () => {
+    // 1. Omitted replace_session_epoch while session-c is active (response creates session-b)
+    // MUST NOT insert a wildcard `null` retirement that would block a validly reopened session-a.
+    const omittedEpochRequests: Array<{ path: string; scope: string | null }> = [];
+    const omittedEpochApi = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      sessionId: "session-c",
+      getDiagnosticSessionScope: () =>
+        "session=session-c&epoch=epoch-c&request_scope_epoch=inst-1%3A5",
+      fetchImpl: async (url, init) => {
+        omittedEpochRequests.push({
+          path: new URL(String(url)).pathname,
+          scope: new Headers(init?.headers).get("x-fullmag-session-scope"),
+        });
+        if (new URL(String(url)).pathname === SESSIONS_PATH) {
+          return jsonResponse(
+            { session_id: "session-b" },
+            { status: 201, headers: { "x-fullmag-api-instance": "inst-1" } },
+          );
+        }
+        return jsonResponse({}, { headers: { "x-fullmag-api-instance": "inst-1" } });
+      },
+    });
+
+    await omittedEpochApi.sessions.create({
+      backend: "fdm",
+      device: "cpu",
+      name: "replacement-without-epoch",
+      precision: "double",
+      replace_current: true,
+      replace_session_id: "session-a",
+    } as never);
+
+    omittedEpochApi.setActiveSessionId("session-a");
+    const reopenedAScope = "session=session-a&epoch=epoch-a-reopened&request_scope_epoch=inst-1%3A7";
+    await omittedEpochApi.sessions.current.status({ sessionScopeKey: reopenedAScope });
+    expect(omittedEpochRequests.at(-1)).toEqual({
+      path: "/v2/sessions/session-a/status",
+      scope: reopenedAScope,
+    });
+
+    // 2. Retiring session-a at inst-1:1 MUST NOT block reopened session-a at inst-2:1 after an API restart.
+    const restartRequests: Array<{ path: string; scope: string | null }> = [];
+    let currentInstance = "inst-1";
+    const restartApi = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      sessionId: "session-c",
+      getDiagnosticSessionScope: () =>
+        "session=session-c&epoch=epoch-c&request_scope_epoch=inst-1%3A5",
+      fetchImpl: async (url, init) => {
+        restartRequests.push({
+          path: new URL(String(url)).pathname,
+          scope: new Headers(init?.headers).get("x-fullmag-session-scope"),
+        });
+        if (new URL(String(url)).pathname === SESSIONS_PATH) {
+          return jsonResponse(
+            { session_id: "session-b" },
+            { status: 201, headers: { "x-fullmag-api-instance": currentInstance } },
+          );
+        }
+        return jsonResponse({}, { headers: { "x-fullmag-api-instance": currentInstance } });
+      },
+    });
+
+    await restartApi.sessions.create({
+      backend: "fdm",
+      device: "cpu",
+      name: "replace-inst1-epoch1",
+      precision: "double",
+      replace_current: true,
+      replace_session_id: "session-a",
+      replace_session_epoch: 1,
+    } as never);
+
+    // Stale inst-1:1 is locally aborted (0 extra HTTP calls).
+    await expect(
+      restartApi.sessions.current.status({
+        sessionScopeKey: "session=session-a&epoch=epoch-old&request_scope_epoch=inst-1%3A1",
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(restartRequests).toHaveLength(1);
+
+    // API restarts as inst-2 and reopens session-a reusing numeric epoch 1 (inst-2:1).
+    currentInstance = "inst-2";
+    restartApi.setActiveSessionId("session-a");
+    const restartedInst2Scope = "session=session-a&epoch=epoch-inst2&request_scope_epoch=inst-2%3A1";
+    await restartApi.sessions.current.status({ sessionScopeKey: restartedInst2Scope });
+    expect(restartRequests.at(-1)).toEqual({
+      path: "/v2/sessions/session-a/status",
+      scope: restartedInst2Scope,
+    });
+  });
+
+  it("retires only server-confirmed or per-POST response scope even when a concurrent GET from another API instance interleaves during POST body reading", async () => {
+    const inst1 = "11111111-1111-4111-8111-111111111111";
+    const inst2 = "22222222-2222-4222-8222-222222222222";
+    const scopeAInst1 = `session=session-a&epoch=ep-1&request_scope_epoch=${encodeURIComponent(`${inst1}:1`)}`;
+    const scopeAInst2 = `session=session-a&epoch=ep-2&request_scope_epoch=${encodeURIComponent(`${inst2}:1`)}`;
+
+    // Scenario 1: Server omits replaced_session_scope and request omits replace_session_scope,
+    // exercising per-response x-fullmag-api-instance header under interleaved GET from inst2.
+    {
+      let releasePostBody!: () => void;
+      let markPostBodyStarted!: () => void;
+      const postBodyGate = new Promise<void>((resolve) => {
+        releasePostBody = resolve;
+      });
+      const postBodyStarted = new Promise<void>((resolve) => {
+        markPostBodyStarted = resolve;
+      });
+      const observedPostBodies: unknown[] = [];
+      const observedStatusScopes: Array<string | null> = [];
+
+      const api = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        baseUrl: "https://remote.example/api",
+        expectedApiInstance: null,
+        sessionId: "session-a",
+        fetchImpl: async (url, init) => {
+          const parsedUrl = new URL(String(url));
+          if (parsedUrl.pathname.endsWith(SESSIONS_PATH) && init?.method === "POST") {
+            if (typeof init.body === "string") {
+              observedPostBodies.push(JSON.parse(init.body));
+            }
+            const bodyStream = new ReadableStream<Uint8Array>({
+              async start(controller) {
+                markPostBodyStarted();
+                await postBodyGate;
+                controller.enqueue(
+                  new TextEncoder().encode(JSON.stringify({ session_id: "session-b" })),
+                );
+                controller.close();
+              },
+            });
+            return new Response(bodyStream, {
+              status: 201,
+              headers: {
+                ...contractHeaders,
+                "content-type": "application/json",
+                "x-fullmag-api-instance": inst1,
+              },
+            });
+          }
+          if (parsedUrl.pathname.endsWith(SESSIONS_PATH)) {
+            return jsonResponse(
+              { sessions: [] },
+              { headers: { "x-fullmag-api-instance": inst2 } },
+            );
+          }
+          observedStatusScopes.push(new Headers(init?.headers).get("x-fullmag-session-scope"));
+          return jsonResponse({}, { headers: { "x-fullmag-api-instance": inst2 } });
+        },
+      });
+
+      const createPromise = api.sessions.create({
+        backend: "fdm",
+        device: "cpu",
+        name: "replace-race",
+        precision: "double",
+        replace_current: true,
+        replace_session_id: "session-a",
+        replace_session_epoch: 1,
+      } as never);
+
+      // Pause while POST from inst1 is streaming its body, and complete a concurrent GET from inst2!
+      await postBodyStarted;
+      await api.sessions.list();
+
+      // Finish POST body from inst1.
+      releasePostBody();
+      await createPromise;
+
+      // A@inst2:1 MUST SUCCEED (zero local AbortError!), while stale A@inst1:1 IS locally aborted!
+      await api.sessions.current.status({ sessionScopeKey: scopeAInst2 });
+      expect(observedStatusScopes).toEqual([scopeAInst2]);
+      await expect(
+        api.sessions.current.status({ sessionScopeKey: scopeAInst1 }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(observedStatusScopes).toEqual([scopeAInst2]);
+    }
+
+    // Scenario 2: Request carries full replace_session_scope and server returns replaced_session_scope.
+    {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const observedScopes: Array<string | null> = [];
+      const api = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        baseUrl: "https://remote.example/api",
+        expectedApiInstance: null,
+        sessionId: "session-a",
+        fetchImpl: async (url, init) => {
+          const parsedUrl = new URL(String(url));
+          if (parsedUrl.pathname.endsWith(SESSIONS_PATH) && init?.method === "POST") {
+            sentBodies.push(
+              (await new Response(init.body ?? null).json()) as Record<string, unknown>,
+            );
+            return jsonResponse(
+              {
+                session_id: "session-b",
+                replaced_session_scope: scopeAInst1,
+              },
+              { status: 201, headers: { "x-fullmag-api-instance": inst1 } },
+            );
+          }
+          observedScopes.push(new Headers(init?.headers).get("x-fullmag-session-scope"));
+          return jsonResponse({}, { headers: { "x-fullmag-api-instance": inst2 } });
+        },
+      });
+
+      await api.sessions.create({
+        backend: "fdm",
+        device: "cpu",
+        name: "replace-with-scope",
+        precision: "double",
+        replace_current: true,
+        replace_session_id: "session-a",
+        replace_session_epoch: 1,
+        replace_session_scope: scopeAInst1,
+      } as never);
+
+      expect(sentBodies).toHaveLength(1);
+      expect(sentBodies[0]?.replace_session_scope).toBe(scopeAInst1);
+
+      await api.sessions.current.status({ sessionScopeKey: scopeAInst2 });
+      expect(observedScopes).toEqual([scopeAInst2]);
+      await expect(
+        api.sessions.current.status({ sessionScopeKey: scopeAInst1 }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+    }
+  });
+
+  it("keeps the active scope available during ordinary same-session status refresh", async () => {
+    const scope = "session=session-a&epoch=epoch-a&request_scope_epoch=api%3A1";
+    const requests: Array<string | null> = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      getDiagnosticSessionScope: () => scope,
+      fetchImpl: async (_url, init) => {
+        requests.push(new Headers(init?.headers).get("x-fullmag-session-scope"));
+        return jsonResponse({});
+      },
+    });
+
+    await api.sessions.current.status();
+    await api.sessions.current.status({ sessionScopeKey: scope });
+
+    expect(requests).toEqual([null, scope]);
+  });
+
   it("keeps an unexpected HTTP 409 on another resource as an error", async () => {
     const diagnostics = new RequestDiagnosticsController();
     const api = new ControlRoomApi({
@@ -4412,6 +4782,7 @@ describe("ControlRoomApi", () => {
           headers: {
             "content-range": `bytes ${start}-${end}/${topologyBuffer.byteLength}`,
             etag: '"topology-large"',
+            "x-fullmag-mesh-topology-hash": "sha256:published-topology",
             ...contractHeaders,
           },
           status: 206,
@@ -4428,6 +4799,7 @@ describe("ControlRoomApi", () => {
     }
     expect(result.byteLength).toBe(topologyBuffer.byteLength);
     expect(result.data.nodeCount).toBe(700_000);
+    expect(result.data.topologyFingerprint).toBe("sha256:published-topology");
     expect(result.data.indices.length).toBe(4);
     expect(result.data.boundaryFaces.length).toBe(3);
     expect(observedRanges[0]).toBe("bytes=0-63");
@@ -5914,9 +6286,10 @@ describe("ControlRoomApi", () => {
     }]);
   });
 
-  it("sends the local operator capability when publishing an execution profile", async () => {
+  it("sends the local operator capability in x-fullmag-operator-token while preserving API Bearer auth", async () => {
     let observedHeaders = new Headers();
     const api = new ControlRoomApi({
+      authToken: "api-bearer-secret",
       baseUrl: "http://127.0.0.1:8765",
       fetchImpl: async (_url, init) => {
         observedHeaders = new Headers(init?.headers);
@@ -5938,7 +6311,8 @@ describe("ControlRoomApi", () => {
       operatorCapability: "a".repeat(32),
     });
 
-    expect(observedHeaders.get("authorization")).toBe(`Bearer ${"a".repeat(32)}`);
+    expect(observedHeaders.get("x-fullmag-operator-token")).toBe("a".repeat(32));
+    expect(observedHeaders.get("authorization")).toBe("Bearer api-bearer-secret");
   });
 
   it("reads a durable project run without a current-session target", async () => {
@@ -7489,5 +7863,251 @@ describe("imported STL source-surface facade", () => {
     await expect(api.model.sourceSurfaceTopology("body-a", {
       scene_revision: 7, source_sha256: "a".repeat(64),
     })).rejects.toMatchObject({ status: 409 });
+  });
+});
+
+describe("session deletion scope precondition and active session generation tracking", () => {
+  it("forwards x-fullmag-session-scope on DELETE /v2/sessions/{id} when sessionScopeKey is provided", async () => {
+    let observedUrl = "";
+    let observedMethod = "";
+    let observedHeaders = new Headers();
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        observedUrl = input instanceof Request ? input.url : String(input);
+        observedMethod = init?.method ?? (input instanceof Request ? input.method : "GET");
+        observedHeaders = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        return new Response(null, { status: 204, headers: contractHeaders });
+      },
+    });
+
+    const scopeKey = "session=sess-1&epoch=sess-1%407&request_scope_epoch=api%3A7";
+    await api.sessions.delete("sess-1", { sessionScopeKey: scopeKey });
+
+    expect(observedMethod).toBe("DELETE");
+    expect(new URL(observedUrl).pathname).toBe("/v2/sessions/sess-1");
+    expect(observedHeaders.get("x-fullmag-session-scope")).toBe(scopeKey);
+  });
+
+  it("increments activeSessionGeneration on every active-session transition including lobby roundtrips", () => {
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      sessionId: "sess-a",
+    });
+
+    expect(api.getActiveSessionGeneration()).toBe(0);
+    // Idempotent repeat of the current session does not bump generation.
+    api.setActiveSessionId("sess-a");
+    expect(api.getActiveSessionGeneration()).toBe(0);
+
+    // Transition to another session, back to lobby (null), and back to the same session.
+    api.setActiveSessionId("sess-b");
+    expect(api.getActiveSessionGeneration()).toBe(1);
+    api.setActiveSessionId(null);
+    expect(api.getActiveSessionGeneration()).toBe(2);
+    api.setActiveSessionId("sess-b");
+    expect(api.getActiveSessionGeneration()).toBe(3);
+  });
+
+  it("lazily resolves Tauri local_window_bridge_capability once for local bridged clients and never leaks it to remote clients", async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const bridgeToken = "bridge-cap-secret-0123456789abcdef";
+    const tauriInvoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      if (
+        command === "local_window_bridge_capability" &&
+        args?.targetApiBase === "http://127.0.0.1:41234"
+      ) {
+        return bridgeToken;
+      }
+      return null;
+    });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        __TAURI__: { core: { invoke: tauriInvoke } },
+        location: {
+          host: "127.0.0.1:41234",
+          origin: "http://127.0.0.1:41234",
+          protocol: "http:",
+        },
+      },
+    });
+    resetBridgedDesktopOriginForTests();
+
+    const localHeaders: Headers[] = [];
+    const remoteHeaders: Headers[] = [];
+    const localFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      localHeaders.push(new Headers(init?.headers));
+      return jsonResponse({ sessions: [] });
+    });
+    const remoteFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      remoteHeaders.push(new Headers(init?.headers));
+      return jsonResponse({ sessions: [] });
+    });
+
+    try {
+      const localApi = new ControlRoomApi({
+        allowLocalBridgeCapability: true,
+        baseUrl: "http://127.0.0.1:41234",
+        expectedApiInstance: null,
+        fetchImpl: localFetch,
+      });
+      const remoteApi = new ControlRoomApi({
+        allowLocalBridgeCapability: false,
+        baseUrl: "http://localhost:9999",
+        credentialsMode: "include",
+        expectedApiInstance: null,
+        fetchImpl: remoteFetch,
+      });
+
+      expect(localApi.isLocalBridgeCapabilityAllowed()).toBe(true);
+      expect(remoteApi.isLocalBridgeCapabilityAllowed()).toBe(false);
+
+      // Two sequential local REST calls resolve IPC once and cache in memory.
+      await localApi.sessions.list();
+      await localApi.sessions.list();
+      expect(tauriInvoke).toHaveBeenCalledTimes(1);
+      expect(tauriInvoke).toHaveBeenCalledWith("local_window_bridge_capability", {
+        targetApiBase: "http://127.0.0.1:41234",
+      });
+      expect(localHeaders).toHaveLength(2);
+      expect(localHeaders[0]?.get("authorization")).toBe(`Bearer ${bridgeToken}`);
+      expect(localHeaders[1]?.get("authorization")).toBe(`Bearer ${bridgeToken}`);
+      expect(await localApi.resolveAuthToken()).toBe(bridgeToken);
+      expect(getBridgedDesktopOrigin()).toBe("http://127.0.0.1:41234");
+
+      // Remote backend client NEVER invokes Tauri IPC and sends ZERO local bridge token.
+      await remoteApi.sessions.list();
+      expect(tauriInvoke).toHaveBeenCalledTimes(1);
+      expect(remoteHeaders).toHaveLength(1);
+      expect(remoteHeaders[0]?.get("authorization")).toBeNull();
+      expect(await remoteApi.resolveAuthToken()).toBeNull();
+    } finally {
+      resetBridgedDesktopOriginForTests();
+      if (previousWindow) {
+        Object.defineProperty(globalThis, "window", previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    }
+  });
+
+  it("handles unbridged Tauri windows cleanly when local_window_bridge_capability returns null", async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const tauriInvoke = vi.fn(async () => null);
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        __TAURI__: { core: { invoke: tauriInvoke } },
+        location: {
+          host: "127.0.0.1:8081",
+          origin: "http://127.0.0.1:8081",
+          protocol: "http:",
+        },
+      },
+    });
+    resetBridgedDesktopOriginForTests();
+
+    let observedAuth: string | null = "unexpected";
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      observedAuth = new Headers(init?.headers).get("authorization");
+      return jsonResponse({ sessions: [] });
+    });
+
+    try {
+      const api = new ControlRoomApi({
+        allowLocalBridgeCapability: true,
+        baseUrl: "http://127.0.0.1:8081",
+        expectedApiInstance: null,
+        fetchImpl,
+      });
+      await api.sessions.list();
+      expect(tauriInvoke).toHaveBeenCalledTimes(1);
+      expect(observedAuth).toBeNull();
+      expect(getBridgedDesktopOrigin()).toBeNull();
+    } finally {
+      resetBridgedDesktopOriginForTests();
+      if (previousWindow) {
+        Object.defineProperty(globalThis, "window", previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    }
+  });
+
+  it("does not retire any session scope when sessions.create receives contradictory create_new_slot: true and replace_current: true", async () => {
+    const scopeA1 = "session=session-a&epoch=ep-a1&request_scope_epoch=inst-1%3A1";
+    const statusUrls: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+      if (url.endsWith("/v2/sessions") && method === "POST") {
+        // Legacy/contradictory 200 response without replaced_session_scope.
+        return jsonResponse({
+          session_id: "session-new",
+          name: "New Slot",
+          backend: "fdm",
+          device: "cpu",
+          precision: "double",
+          state_version: 1,
+          status: "ready",
+        });
+      }
+      if (url.includes("/status")) {
+        statusUrls.push(url);
+        return jsonResponse({
+          state_version: 1,
+          session: {
+            session_id: "session-a",
+            session_epoch: "ep-a1",
+            request_scope_epoch: "inst-1:1",
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl,
+      sessionId: "session-a",
+    });
+    api.setSessionScopeKey(scopeA1);
+
+    await api.sessions.create({
+      backend: "fdm",
+      create_new_slot: true,
+      replace_current: true,
+      replace_session_id: "session-a",
+      replace_session_epoch: 1,
+      replace_session_scope: scopeA1,
+    });
+
+    // Contradictory create_new_slot: true && replace_current: true MUST NOT retire scopeA1!
+    const status = await api.sessions.current.status({ sessionScopeKey: scopeA1 });
+    expect(status.session.session_id).toBe("session-a");
+    expect(statusUrls).toHaveLength(1);
+
+    // By contrast, a genuine replacement (create_new_slot: false, replace_current: true) DOES retire scopeA1.
+    await api.sessions.create({
+      backend: "fdm",
+      create_new_slot: false,
+      replace_current: true,
+      replace_session_id: "session-a",
+      replace_session_epoch: 1,
+      replace_session_scope: scopeA1,
+    });
+    await expect(
+      api.sessions.current.status({ sessionScopeKey: scopeA1 }),
+    ).rejects.toThrow(/superseded|retired|aborted/i);
   });
 });

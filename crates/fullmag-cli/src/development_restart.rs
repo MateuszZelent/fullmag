@@ -517,18 +517,19 @@ impl NativeRestartPump {
             observer.shutdown_paused(pause)?;
             drop(scratch.take());
         }
-        let binding = fullmag_runtime_control::application_attach::prepare_for_authoring(
-            repo_root,
-            &crate::control_room::runtime_state_root(repo_root),
-            crate::control_room::api_port(),
-        )?;
+        let binding =
+            fullmag_runtime_control::application_attach::prepare_for_authoring_with_target(
+                repo_root,
+                &crate::control_room::runtime_state_root(repo_root),
+                crate::control_room::api_connection_target(),
+            )?;
         if binding.api_instance_id() != restarted.new_api_instance_id {
             self.suspended = true;
             bail!("replacement API identity changed before observer rebind");
         }
         *runtime_attach = binding.start()?;
-        *scratch = Some(crate::scratch_runtime::spawn(
-            crate::control_room::api_port(),
+        *scratch = Some(crate::scratch_runtime::spawn_for_endpoint(
+            crate::control_room::api_endpoint(),
             candidate.bundle_root.join("bin/fullmag.exe"),
             None,
             restarted.new_api_instance_id.clone(),
@@ -550,11 +551,12 @@ impl NativeRestartPump {
         let Some(expected) = self.pending_attach_resume.as_deref() else {
             return Ok(());
         };
-        let binding = fullmag_runtime_control::application_attach::prepare_for_authoring(
-            repo_root,
-            &crate::control_room::runtime_state_root(repo_root),
-            crate::control_room::api_port(),
-        )?;
+        let binding =
+            fullmag_runtime_control::application_attach::prepare_for_authoring_with_target(
+                repo_root,
+                &crate::control_room::runtime_state_root(repo_root),
+                crate::control_room::api_connection_target(),
+            )?;
         if binding.api_instance_id() != expected {
             self.pending_attach_resume = None;
             self.suspended = true;

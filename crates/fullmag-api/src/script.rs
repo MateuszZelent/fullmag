@@ -27,6 +27,11 @@ const BOUNDED_SOURCE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const PYTHON_HELPER_TIMEOUT_CODE: &str = "python_helper_timeout";
 const BOUNDED_PYTHON_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const BOUNDED_PYTHON_HELPER_LOG_LIMIT: u64 = 1024 * 1024;
+// A direct applied-script run config realizes the solver's geometry assets
+// and serializes the shared-domain mesh with the stage inputs. Keep its file
+// output and runtime bounded independently of ordinary authoring helpers.
+const BOUNDED_APPLIED_RUN_CONFIG_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const BOUNDED_APPLIED_RUN_CONFIG_OUTPUT_LIMIT: u64 = 128 * 1024 * 1024;
 const STREAMED_PYTHON_HELPER_LINE_LIMIT: usize = 16 * 1024;
 const STREAMED_PYTHON_HELPER_STDERR_LIMIT: usize = 128 * 1024;
 const STREAMED_PYTHON_HELPER_TRUNCATION_MARKER: &str = "[earlier helper stderr truncated]\n";
@@ -386,10 +391,69 @@ pub(crate) fn script_origin(workspace_root: &Path, script_path: &str) -> &'stati
     }
 }
 
-/// Managed export copy for a user script keyed by full canonical binding identity:
-/// `<workspace_root>/exports/<stem>-<binding_hash8>.canonical.py` so two files
-/// sharing a basename (e.g. `A/model.py` and `B/model.py`) never collide.
-pub(crate) fn managed_export_copy_path(workspace_root: &Path, script_path: &Path) -> PathBuf {
+fn legacy_sanitize_session_folder(session_id: &str) -> String {
+    let sanitized: String = session_id
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "default".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Collision-free per-session folder key combining a readable sanitized prefix
+/// (up to 40 ASCII `[A-Za-z0-9_-]` chars) with a 16-hex-char SHA-256 digest of
+/// the full raw `session_id` so distinct IDs (such as `sample.1` vs `sample_1`)
+/// never collide.
+pub(crate) fn session_folder_key(session_id: &str) -> String {
+    let prefix: String = session_id
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let prefix = if prefix.is_empty() {
+        "default"
+    } else {
+        prefix.as_str()
+    };
+    let digest = sha256_hex(session_id.as_bytes());
+    format!("{prefix}-{}", &digest[..16])
+}
+
+/// Per-session canonical script path for scratch sessions that have no input script.
+/// Isolates concurrent scratch sessions so syncing one never overwrites another.
+pub(crate) fn scratch_scene_script_path(workspace_root: &Path, session_id: &str) -> PathBuf {
+    workspace_root
+        .join("sessions")
+        .join(session_folder_key(session_id))
+        .join("scene_document.py")
+}
+
+/// Managed export copy for a user script scoped per session and keyed by full
+/// canonical binding identity:
+/// `<workspace_root>/sessions/<session_folder_key>/exports/<stem>-<binding_hash8>.canonical.py`
+/// so neither concurrent sessions nor two files sharing a basename ever collide.
+pub(crate) fn managed_export_copy_path(
+    workspace_root: &Path,
+    session_id: &str,
+    script_path: &Path,
+) -> PathBuf {
     let stem = script_path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -398,12 +462,55 @@ pub(crate) fn managed_export_copy_path(workspace_root: &Path, script_path: &Path
     let canonical = comparable_path(script_path);
     let binding_hash = sha256_hex(canonical.to_string_lossy().as_bytes());
     workspace_root
+        .join("sessions")
+        .join(session_folder_key(session_id))
         .join("exports")
         .join(format!("{stem}-{}.canonical.py", &binding_hash[..8]))
 }
 
+pub(crate) fn legacy_managed_export_copy_path(
+    workspace_root: &Path,
+    session_id: &str,
+    script_path: &Path,
+) -> PathBuf {
+    let stem = script_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("script");
+    let canonical = comparable_path(script_path);
+    let binding_hash = sha256_hex(canonical.to_string_lossy().as_bytes());
+    workspace_root
+        .join("sessions")
+        .join(legacy_sanitize_session_folder(session_id))
+        .join("exports")
+        .join(format!("{stem}-{}.canonical.py", &binding_hash[..8]))
+}
+
+/// Verify whether a legacy-path managed export copy belongs to this session by
+/// requiring an exact match on both `last_synced.path` and on-disk SHA-256.
+/// Never blindly reads a legacy lossy folder that could belong to another session.
+pub(crate) fn verified_legacy_managed_export_copy_path(
+    workspace_root: &Path,
+    session_id: &str,
+    script_path: &Path,
+    last_synced: Option<&SyncedCanonicalScript>,
+) -> Option<PathBuf> {
+    let synced = last_synced?;
+    let legacy = legacy_managed_export_copy_path(workspace_root, session_id, script_path);
+    if comparable_path(&synced.path) != comparable_path(&legacy) {
+        return None;
+    }
+    let bytes = fs::read(&legacy).ok()?;
+    if fullmag_session::hex_sha256(&bytes) != synced.script_sha256 {
+        return None;
+    }
+    Some(legacy)
+}
+
 pub(crate) fn session_script_summary(
     workspace_root: &Path,
+    session_id: &str,
     script_path: &str,
     include_hash: bool,
 ) -> Option<SessionScriptSummary> {
@@ -429,7 +536,7 @@ pub(crate) fn session_script_summary(
         path: script_path.to_string(),
         writable: !user_file,
         managed_copy_path: user_file.then(|| {
-            managed_export_copy_path(workspace_root, Path::new(script_path))
+            managed_export_copy_path(workspace_root, session_id, Path::new(script_path))
                 .display()
                 .to_string()
         }),
@@ -437,24 +544,1545 @@ pub(crate) fn session_script_summary(
     })
 }
 
+struct TempFileCleanup(Option<PathBuf>);
+
+impl TempFileCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn overrides_has_key(overrides: &Value, key: &str) -> bool {
+    overrides
+        .as_object()
+        .is_some_and(|map| map.contains_key(key))
+}
+
+const SOLVER_CONVENIENCE_TIMESTEP_KEYS: [&str; 4] = ["dt_initial", "dt_min", "dt_max", "max_err"];
+
+fn solver_value_is_active_scalar(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn merge_json_objects_recursive(
+    existing: &mut serde_json::Map<String, Value>,
+    patch: &serde_json::Map<String, Value>,
+) {
+    for (k, v) in patch {
+        match (existing.get_mut(k), v) {
+            (Some(Value::Object(existing_nested)), Value::Object(patch_nested)) => {
+                merge_json_objects_recursive(existing_nested, patch_nested);
+            }
+            _ => {
+                existing.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+fn merge_solver_overrides(
+    existing_solver: &mut serde_json::Map<String, Value>,
+    patch_solver: &serde_json::Map<String, Value>,
+) {
+    let patch_has_fixed = solver_value_is_active_scalar(patch_solver.get("fixed_timestep"));
+    let patch_has_adaptive_obj = patch_solver
+        .get("adaptive_timestep")
+        .is_some_and(Value::is_object);
+    let patch_has_active_convenience = SOLVER_CONVENIENCE_TIMESTEP_KEYS
+        .iter()
+        .any(|key| solver_value_is_active_scalar(patch_solver.get(*key)));
+
+    // Clear ONLY competing base timestep keys that were not explicitly provided
+    // in `patch_solver` so a valid mode switch (e.g. fixed -> adaptive or
+    // adaptive -> fixed) succeeds while an internally conflicting patch still
+    // reaches validation and fails closed.
+    if patch_has_fixed {
+        if !patch_solver.contains_key("adaptive_timestep") {
+            existing_solver.remove("adaptive_timestep");
+        }
+        for key in SOLVER_CONVENIENCE_TIMESTEP_KEYS {
+            if !patch_solver.contains_key(key) {
+                existing_solver.remove(key);
+            }
+        }
+    }
+    if patch_has_adaptive_obj {
+        if !patch_solver.contains_key("fixed_timestep") {
+            existing_solver.remove("fixed_timestep");
+        }
+        for key in SOLVER_CONVENIENCE_TIMESTEP_KEYS {
+            if !patch_solver.contains_key(key) {
+                existing_solver.remove(key);
+            }
+        }
+    }
+    if patch_has_active_convenience {
+        if !patch_solver.contains_key("fixed_timestep") {
+            existing_solver.remove("fixed_timestep");
+        }
+        if !patch_solver.contains_key("adaptive_timestep") {
+            existing_solver.remove("adaptive_timestep");
+        }
+    }
+
+    for (nested_key, nested_val) in patch_solver {
+        if nested_key == "adaptive_timestep" {
+            match (existing_solver.get_mut("adaptive_timestep"), nested_val) {
+                (Some(Value::Object(existing_adapt)), Value::Object(patch_adapt)) => {
+                    if patch_adapt
+                        .get("tolerance_mode")
+                        .and_then(Value::as_str)
+                        == Some("max_error")
+                    {
+                        for adv_key in [
+                            "rtol",
+                            "safety",
+                            "growth_limit",
+                            "shrink_limit",
+                            "max_spin_rotation",
+                            "norm_tolerance",
+                        ] {
+                            if !patch_adapt.contains_key(adv_key) {
+                                existing_adapt.remove(adv_key);
+                            }
+                        }
+                    }
+                    merge_json_objects_recursive(existing_adapt, patch_adapt);
+                }
+                _ => {
+                    existing_solver.insert(nested_key.clone(), nested_val.clone());
+                }
+            }
+            continue;
+        }
+        match (existing_solver.get_mut(nested_key), nested_val) {
+            (Some(Value::Object(existing_nested)), Value::Object(patch_nested)) => {
+                merge_json_objects_recursive(existing_nested, patch_nested);
+            }
+            _ => {
+                existing_solver.insert(nested_key.clone(), nested_val.clone());
+            }
+        }
+    }
+}
+
+fn validate_explicit_script_overrides(explicit: &Value) -> Result<(), ApiError> {
+    let explicit_map = explicit.as_object().ok_or_else(|| {
+        ApiError::bad_request("explicit script overrides must be a JSON object")
+    })?;
+    if let Some(solver_value) = explicit_map.get("solver") {
+        if !solver_value.is_object() {
+            return Err(ApiError::with_status_and_code(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_script_override",
+                "explicit script override 'solver' must be a JSON object and cannot be null",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn merge_explicit_overrides_onto_scene_overrides(
+    mut base: Value,
+    explicit: &Value,
+) -> Result<Value, ApiError> {
+    validate_explicit_script_overrides(explicit)?;
+    const ATOMIC_OBJECT_OVERRIDE_KEYS: &[&str] = &[
+        "pbc",
+        "thermal_noise",
+        "external_field",
+        "initial_state",
+        "output_storage",
+        "table_autosave",
+        "study_pipeline",
+        "excitation_analysis",
+        "compute_resources",
+        "execution_profile",
+        "shared_domain_mesh_source",
+        "fem_domain_mesh",
+        "universe",
+        "scene_object_notes",
+    ];
+    let explicit_map = explicit.as_object().ok_or_else(|| {
+        ApiError::bad_request("explicit script overrides must be a JSON object")
+    })?;
+    let base_map = base.as_object_mut().ok_or_else(|| {
+        ApiError::internal("scene document rewrite overrides must be a JSON object")
+    })?;
+    let explicit_has_solver = explicit_map.contains_key("solver");
+    let explicit_has_stages = explicit_map.contains_key("stages");
+    let pre_merge_solver = if explicit_has_solver && !explicit_has_stages {
+        base_map.get("solver").cloned()
+    } else {
+        None
+    };
+    for (key, value) in explicit_map {
+        if ATOMIC_OBJECT_OVERRIDE_KEYS.contains(&key.as_str()) {
+            base_map.insert(key.clone(), value.clone());
+            continue;
+        }
+        if key == "solver" {
+            let Some(patch_solver) = value.as_object() else {
+                return Err(ApiError::with_status_and_code(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "invalid_script_override",
+                    "explicit script override 'solver' must be a JSON object and cannot be null",
+                ));
+            };
+            if let Some(Value::Object(existing_solver)) = base_map.get_mut(key) {
+                merge_solver_overrides(existing_solver, patch_solver);
+                continue;
+            }
+            base_map.insert(key.clone(), value.clone());
+            continue;
+        }
+        match (base_map.get_mut(key), value) {
+            (Some(Value::Object(existing_obj)), Value::Object(patch_obj)) => {
+                for (nested_key, nested_val) in patch_obj {
+                    existing_obj.insert(nested_key.clone(), nested_val.clone());
+                }
+            }
+            _ => {
+                base_map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if let (Some(Value::Object(old_solver)), Some(Value::Array(stages))) =
+        (pre_merge_solver.as_ref(), base_map.get_mut("stages"))
+    {
+        for stage in stages.iter_mut() {
+            let Some(stage_obj) = stage.as_object_mut() else {
+                continue;
+            };
+            let is_run = stage_obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("run"));
+            if !is_run {
+                continue;
+            }
+            if override_stage_matches_solver(stage_obj, old_solver) {
+                for key in [
+                    "integrator",
+                    "fixed_timestep",
+                    "adaptive_timestep",
+                    "dt_initial",
+                    "dt_min",
+                    "dt_max",
+                    "max_err",
+                ] {
+                    stage_obj.remove(key);
+                }
+            }
+        }
+    }
+    Ok(base)
+}
+
+fn override_opt_f64(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn override_stage_matches_solver(
+    stage_obj: &serde_json::Map<String, Value>,
+    solver_obj: &serde_json::Map<String, Value>,
+) -> bool {
+    let stage_int = stage_obj
+        .get("integrator")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let solver_int = solver_obj
+        .get("integrator")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !normalize_solver_integrator(stage_int)
+        .eq_ignore_ascii_case(normalize_solver_integrator(solver_int))
+    {
+        return false;
+    }
+    if !approx_opt_f64_eq(
+        override_opt_f64(stage_obj.get("fixed_timestep")),
+        override_opt_f64(solver_obj.get("fixed_timestep")),
+        false,
+    ) {
+        return false;
+    }
+    match (
+        stage_obj.get("adaptive_timestep").and_then(Value::as_object),
+        solver_obj.get("adaptive_timestep").and_then(Value::as_object),
+    ) {
+        (Some(sa), Some(ga)) => {
+            let s_mode = sa
+                .get("tolerance_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("advanced")
+                .trim();
+            let g_mode = ga
+                .get("tolerance_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("advanced")
+                .trim();
+            if s_mode != g_mode {
+                return false;
+            }
+            [
+                "atol",
+                "rtol",
+                "dt_initial",
+                "dt_min",
+                "dt_max",
+                "safety",
+                "growth_limit",
+                "shrink_limit",
+                "max_spin_rotation",
+                "norm_tolerance",
+            ]
+            .iter()
+            .all(|key| {
+                approx_opt_f64_eq(
+                    override_opt_f64(sa.get(*key)),
+                    override_opt_f64(ga.get(*key)),
+                    false,
+                )
+            })
+        }
+        (Some(sa), None) => {
+            let Some(g_max_err) = override_opt_f64(solver_obj.get("max_err")) else {
+                return false;
+            };
+            let s_mode = sa
+                .get("tolerance_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("advanced")
+                .trim();
+            let s_dt_min = override_opt_f64(sa.get("dt_min"));
+            let g_dt_min = override_opt_f64(solver_obj.get("dt_min"));
+            let dt_min_ok = match g_dt_min {
+                None => s_dt_min.is_none() || approx_opt_f64_eq(s_dt_min, Some(1e-15), false),
+                Some(g) => approx_opt_f64_eq(s_dt_min, Some(g), false),
+            };
+            s_mode == "max_error"
+                && approx_opt_f64_eq(override_opt_f64(sa.get("atol")), Some(g_max_err), false)
+                && approx_opt_f64_eq(override_opt_f64(sa.get("rtol")), None, true)
+                && approx_opt_f64_eq(
+                    override_opt_f64(sa.get("dt_initial")),
+                    override_opt_f64(solver_obj.get("dt_initial")),
+                    false,
+                )
+                && dt_min_ok
+                && approx_opt_f64_eq(
+                    override_opt_f64(sa.get("dt_max")),
+                    override_opt_f64(solver_obj.get("dt_max")),
+                    false,
+                )
+        }
+        (None, None) => override_opt_f64(solver_obj.get("max_err")).is_none(),
+        (None, Some(_)) => false,
+    }
+}
+
+fn approx_opt_f64_eq(a: Option<f64>, b: Option<f64>, treat_zero_as_none: bool) -> bool {
+    let normalize = |value: Option<f64>| {
+        if treat_zero_as_none && value.is_some_and(|v| v == 0.0) {
+            None
+        } else {
+            value
+        }
+    };
+    match (normalize(a), normalize(b)) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            if !x.is_finite() || !y.is_finite() {
+                false
+            } else if x == y {
+                true
+            } else {
+                let scale = x.abs().max(y.abs()).max(1e-30);
+                (x - y).abs() <= 1e-9 * scale
+            }
+        }
+        _ => false,
+    }
+}
+
+fn approx_opt_vec3_eq(a: Option<[f64; 3]>, b: Option<[f64; 3]>) -> bool {
+    let normalize = |value: Option<[f64; 3]>| match value {
+        Some([x, y, z]) if x == 0.0 && y == 0.0 && z == 0.0 => None,
+        other => other,
+    };
+    match (normalize(a), normalize(b)) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => lhs
+            .iter()
+            .zip(rhs.iter())
+            .all(|(x, y)| approx_opt_f64_eq(Some(*x), Some(*y), false)),
+        _ => false,
+    }
+}
+
+fn solver_text_value_preserved(before: &str, after: &str) -> bool {
+    let b = before.trim();
+    let a = after.trim();
+    if b == a {
+        return true;
+    }
+    match (b.parse::<f64>(), a.parse::<f64>()) {
+        (Ok(lhs), Ok(rhs)) if lhs.is_finite() && rhs.is_finite() => {
+            if lhs == rhs {
+                true
+            } else {
+                let scale = lhs.abs().max(rhs.abs()).max(1e-30);
+                (lhs - rhs).abs() <= 1e-9 * scale
+            }
+        }
+        _ => false,
+    }
+}
+
+fn stage_f64_text(value: &fullmag_authoring::SceneStageF64) -> Option<String> {
+    match value {
+        fullmag_authoring::SceneStageF64::Number(v) => Some(v.to_string()),
+        fullmag_authoring::SceneStageF64::LegacyText(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+    }
+}
+
+fn json_scalar_as_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn normalize_solver_integrator(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        "auto"
+    } else {
+        trimmed
+    }
+}
+
+fn verify_non_overridden_solver_preserved(
+    before: &fullmag_authoring::ScriptBuilderSolverState,
+    after: &fullmag_authoring::ScriptBuilderSolverState,
+    has_relax_stage: bool,
+    explicit_overrides: &Value,
+) -> Result<(), ApiError> {
+    let explicit_solver_value = explicit_overrides
+        .as_object()
+        .and_then(|map| map.get("solver"));
+    if let Some(val) = explicit_solver_value {
+        if !val.is_object() {
+            return Err(ApiError::with_status_and_code(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_script_override",
+                "explicit script override 'solver' must be a JSON object and cannot be null",
+            ));
+        }
+    }
+    let explicit_solver = explicit_solver_value.and_then(Value::as_object);
+    let solver_key_present = |key: &str| explicit_solver.is_some_and(|map| map.contains_key(key));
+
+    let switched_to_fixed = explicit_solver
+        .is_some_and(|map| solver_value_is_active_scalar(map.get("fixed_timestep")));
+    let switched_to_adaptive = explicit_solver
+        .is_some_and(|map| map.get("adaptive_timestep").is_some_and(Value::is_object));
+    let cleared_adaptive = explicit_solver
+        .is_some_and(|map| map.get("adaptive_timestep").is_some_and(Value::is_null));
+    let switched_to_convenience = explicit_solver.is_some_and(|map| {
+        SOLVER_CONVENIENCE_TIMESTEP_KEYS
+            .iter()
+            .any(|key| solver_value_is_active_scalar(map.get(*key)))
+    });
+
+    if let Some(req_integrator) = explicit_solver
+        .and_then(|map| map.get("integrator"))
+        .and_then(Value::as_str)
+    {
+        if !normalize_solver_integrator(req_integrator)
+            .eq_ignore_ascii_case(normalize_solver_integrator(&after.integrator))
+        {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                format!(
+                    "partial script sync did not apply requested study.solver.integrator ('{req_integrator}' -> '{}')",
+                    after.integrator
+                ),
+            ));
+        }
+    } else if !solver_key_present("integrator")
+        && !normalize_solver_integrator(&before.integrator)
+            .eq_ignore_ascii_case(normalize_solver_integrator(&after.integrator))
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            format!(
+                "partial script sync reverted committed study.solver.integrator ('{}' -> '{}')",
+                before.integrator, after.integrator
+            ),
+        ));
+    }
+
+    if !solver_key_present("demag_interval_s")
+        && !solver_text_value_preserved(&before.demag_interval_s, &after.demag_interval_s)
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            format!(
+                "partial script sync reverted committed study.solver.demag_interval_s ('{}' -> '{}')",
+                before.demag_interval_s, after.demag_interval_s
+            ),
+        ));
+    }
+
+    if !solver_key_present("gamma")
+        && !solver_text_value_preserved(&before.gamma, &after.gamma)
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            format!(
+                "partial script sync reverted committed study.solver.gamma ('{}' -> '{}')",
+                before.gamma, after.gamma
+            ),
+        ));
+    }
+
+    if switched_to_fixed {
+        if let Some(req_dt) = explicit_solver
+            .and_then(|map| map.get("fixed_timestep"))
+            .and_then(json_scalar_as_text)
+        {
+            if !solver_text_value_preserved(&req_dt, &after.fixed_timestep)
+                || after.adaptive_timestep.is_some()
+            {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    format!(
+                        "partial script sync did not apply requested study.solver.fixed_timestep ('{req_dt}' -> '{}')",
+                        after.fixed_timestep
+                    ),
+                ));
+            }
+        }
+    } else if !switched_to_adaptive
+        && !switched_to_convenience
+        && !solver_key_present("fixed_timestep")
+        && !solver_text_value_preserved(&before.fixed_timestep, &after.fixed_timestep)
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            format!(
+                "partial script sync reverted committed study.solver.fixed_timestep ('{}' -> '{}')",
+                before.fixed_timestep, after.fixed_timestep
+            ),
+        ));
+    }
+
+    if !switched_to_fixed && !switched_to_adaptive {
+        let before_was_max_error_obj = before
+            .adaptive_timestep
+            .as_ref()
+            .is_some_and(|adapt| adapt.tolerance_mode.trim() == "max_error");
+        for (field, b_val, a_val) in [
+            ("dt_initial", &before.dt_initial, &after.dt_initial),
+            ("dt_min", &before.dt_min, &after.dt_min),
+            ("dt_max", &before.dt_max, &after.dt_max),
+            ("max_err", &before.max_err, &after.max_err),
+        ] {
+            if let Some(req_val) = explicit_solver
+                .and_then(|map| map.get(field))
+                .and_then(json_scalar_as_text)
+            {
+                if !solver_text_value_preserved(&req_val, a_val) {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync did not apply requested study.solver.{field} ('{req_val}' -> '{a_val}')"
+                        ),
+                    ));
+                }
+            } else if !solver_key_present(field)
+                && !(before_was_max_error_obj && after.adaptive_timestep.is_none())
+                && !solver_text_value_preserved(b_val, a_val)
+            {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    format!(
+                        "partial script sync reverted committed study.solver.{field} ('{b_val}' -> '{a_val}')"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !switched_to_fixed && !switched_to_convenience && !cleared_adaptive {
+        let explicit_adapt = explicit_solver
+            .and_then(|map| map.get("adaptive_timestep"))
+            .and_then(Value::as_object);
+        let adapt_key_present =
+            |key: &str| explicit_adapt.is_some_and(|map| map.contains_key(key));
+        let explicit_requested_max_error = explicit_adapt
+            .and_then(|map| map.get("tolerance_mode"))
+            .and_then(Value::as_str)
+            == Some("max_error");
+        let switched_to_max_error = explicit_requested_max_error
+            || (!adapt_key_present("tolerance_mode")
+                && before
+                    .adaptive_timestep
+                    .as_ref()
+                    .is_some_and(|b| b.tolerance_mode.trim() == "max_error"));
+        match (
+            before.adaptive_timestep.as_ref(),
+            after.adaptive_timestep.as_ref(),
+        ) {
+            (Some(b_adapt), Some(a_adapt)) => {
+                if switched_to_max_error && a_adapt.tolerance_mode.trim() != "max_error" {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync reverted requested study.solver.adaptive_timestep.tolerance_mode ('max_error' -> '{}')",
+                            a_adapt.tolerance_mode
+                        ),
+                    ));
+                }
+                if let Some(req_mode) = explicit_adapt
+                    .and_then(|map| map.get("tolerance_mode"))
+                    .and_then(Value::as_str)
+                {
+                    if a_adapt.tolerance_mode.trim() != req_mode.trim() {
+                        return Err(ApiError::conflict_with_code(
+                            "sync_override_reverted_scene_field",
+                            format!(
+                                "partial script sync did not apply requested study.solver.adaptive_timestep.tolerance_mode ('{req_mode}' -> '{}')",
+                                a_adapt.tolerance_mode
+                            ),
+                        ));
+                    }
+                } else if !adapt_key_present("tolerance_mode")
+                    && b_adapt.tolerance_mode.trim() != a_adapt.tolerance_mode.trim()
+                {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync reverted committed study.solver.adaptive_timestep.tolerance_mode ('{}' -> '{}')",
+                            b_adapt.tolerance_mode, a_adapt.tolerance_mode
+                        ),
+                    ));
+                }
+                let adapt_fields: [(&str, &str, &str, bool); 10] = [
+                    ("atol", &b_adapt.atol, &a_adapt.atol, false),
+                    ("rtol", &b_adapt.rtol, &a_adapt.rtol, true),
+                    ("dt_initial", &b_adapt.dt_initial, &a_adapt.dt_initial, false),
+                    ("dt_min", &b_adapt.dt_min, &a_adapt.dt_min, false),
+                    ("dt_max", &b_adapt.dt_max, &a_adapt.dt_max, false),
+                    ("safety", &b_adapt.safety, &a_adapt.safety, true),
+                    ("growth_limit", &b_adapt.growth_limit, &a_adapt.growth_limit, true),
+                    ("shrink_limit", &b_adapt.shrink_limit, &a_adapt.shrink_limit, true),
+                    (
+                        "max_spin_rotation",
+                        &b_adapt.max_spin_rotation,
+                        &a_adapt.max_spin_rotation,
+                        true,
+                    ),
+                    (
+                        "norm_tolerance",
+                        &b_adapt.norm_tolerance,
+                        &a_adapt.norm_tolerance,
+                        true,
+                    ),
+                ];
+                for (field, b_val, a_val, advanced_only) in adapt_fields {
+                    if switched_to_max_error && advanced_only {
+                        continue;
+                    }
+                    if let Some(req_val) = explicit_adapt
+                        .and_then(|map| map.get(field))
+                        .and_then(json_scalar_as_text)
+                    {
+                        if !solver_text_value_preserved(&req_val, a_val) {
+                            return Err(ApiError::conflict_with_code(
+                                "sync_override_reverted_scene_field",
+                                format!(
+                                    "partial script sync did not apply requested study.solver.adaptive_timestep.{field} ('{req_val}' -> '{a_val}')"
+                                ),
+                            ));
+                        }
+                    } else if !adapt_key_present(field) && !solver_text_value_preserved(b_val, a_val) {
+                        return Err(ApiError::conflict_with_code(
+                            "sync_override_reverted_scene_field",
+                            format!(
+                                "partial script sync reverted committed study.solver.adaptive_timestep.{field} ('{b_val}' -> '{a_val}')"
+                            ),
+                        ));
+                    }
+                }
+            }
+            (Some(b_adapt), None) if switched_to_max_error => {
+                // Canonical `max_error` lowering writes `max_err=<atol>` (and optional
+                // `dt_initial`/`dt_min`/`dt_max`) without an `fm.AdaptiveTimestep(...)`
+                // call, so re-export lowers it to top-level `study.solver.max_err` with
+                // `adaptive_timestep: None`. Verify that the requested `atol` and all
+                // requested/preserved `dt_*` controls were faithfully applied!
+                let expected_max_err = explicit_adapt
+                    .and_then(|map| map.get("atol").or_else(|| map.get("max_err")))
+                    .and_then(json_scalar_as_text)
+                    .unwrap_or_else(|| b_adapt.atol.clone());
+                if !solver_text_value_preserved(&expected_max_err, &after.max_err) {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync max_error lowering did not preserve requested max_err ('{expected_max_err}' -> '{}')",
+                            after.max_err
+                        ),
+                    ));
+                }
+                for (field, b_val, a_val) in [
+                    ("dt_initial", &b_adapt.dt_initial, &after.dt_initial),
+                    ("dt_min", &b_adapt.dt_min, &after.dt_min),
+                    ("dt_max", &b_adapt.dt_max, &after.dt_max),
+                ] {
+                    if let Some(req_val) = explicit_adapt
+                        .and_then(|map| map.get(field))
+                        .and_then(json_scalar_as_text)
+                    {
+                        if !solver_text_value_preserved(&req_val, a_val) {
+                            return Err(ApiError::conflict_with_code(
+                                "sync_override_reverted_scene_field",
+                                format!(
+                                    "partial script sync max_error lowering did not apply requested study.solver.adaptive_timestep.{field} ('{req_val}' -> '{a_val}')"
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    if adapt_key_present(field) {
+                        continue;
+                    }
+                    if field == "dt_min"
+                        && b_val.trim().is_empty()
+                        && solver_text_value_preserved("1e-15", a_val)
+                    {
+                        continue;
+                    }
+                    if !solver_text_value_preserved(b_val, a_val) {
+                        return Err(ApiError::conflict_with_code(
+                            "sync_override_reverted_scene_field",
+                            format!(
+                                "partial script sync max_error lowering reverted committed study.solver.adaptive_timestep.{field} ('{b_val}' -> '{a_val}')"
+                            ),
+                        ));
+                    }
+                }
+            }
+            (Some(_), None) => {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    "partial script sync dropped committed study.solver.adaptive_timestep",
+                ));
+            }
+            (None, None) if switched_to_max_error => {
+                if let Some(expected_max_err) = explicit_adapt
+                    .and_then(|map| map.get("atol").or_else(|| map.get("max_err")))
+                    .and_then(json_scalar_as_text)
+                {
+                    if !solver_text_value_preserved(&expected_max_err, &after.max_err) {
+                        return Err(ApiError::conflict_with_code(
+                            "sync_override_reverted_scene_field",
+                            format!(
+                                "partial script sync max_error lowering did not preserve requested max_err ('{expected_max_err}' -> '{}')",
+                                after.max_err
+                            ),
+                        ));
+                    }
+                }
+            }
+            (None, Some(a_adapt)) if explicit_adapt.is_some() => {
+                if switched_to_max_error && a_adapt.tolerance_mode.trim() != "max_error" {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync reverted requested study.solver.adaptive_timestep.tolerance_mode ('max_error' -> '{}')",
+                            a_adapt.tolerance_mode
+                        ),
+                    ));
+                }
+                for (field, a_val) in [
+                    ("atol", &a_adapt.atol),
+                    ("rtol", &a_adapt.rtol),
+                    ("dt_initial", &a_adapt.dt_initial),
+                    ("dt_min", &a_adapt.dt_min),
+                    ("dt_max", &a_adapt.dt_max),
+                ] {
+                    if let Some(req_val) = explicit_adapt
+                        .and_then(|map| map.get(field))
+                        .and_then(json_scalar_as_text)
+                    {
+                        if !solver_text_value_preserved(&req_val, a_val) {
+                            return Err(ApiError::conflict_with_code(
+                                "sync_override_reverted_scene_field",
+                                format!(
+                                    "partial script sync did not apply requested study.solver.adaptive_timestep.{field} ('{req_val}' -> '{a_val}')"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            (None, Some(_)) if explicit_adapt.is_none() => {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    "partial script sync unexpectedly introduced study.solver.adaptive_timestep",
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if has_relax_stage {
+        let explicit_relax_val = explicit_solver.and_then(|map| {
+            map.get("relax").or_else(|| map.get("relaxation"))
+        });
+        if !matches!(explicit_relax_val, Some(Value::Null)) {
+            let explicit_relax = explicit_relax_val.and_then(Value::as_object);
+            let relax_key_present =
+                |key: &str| explicit_relax.is_some_and(|map| map.contains_key(key));
+            for (field, b_val, a_val) in [
+                ("algorithm", &before.relax_algorithm, &after.relax_algorithm),
+                (
+                    "torque_tolerance",
+                    &before.torque_tolerance,
+                    &after.torque_tolerance,
+                ),
+                (
+                    "energy_tolerance",
+                    &before.energy_tolerance,
+                    &after.energy_tolerance,
+                ),
+                ("max_steps", &before.max_relax_steps, &after.max_relax_steps),
+            ] {
+                if !relax_key_present(field) && !solver_text_value_preserved(b_val, a_val) {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync reverted committed study.solver.relax.{field} ('{b_val}' -> '{a_val}')"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Fail-closed verification that a partial `POST /model/syncs` with explicit
+/// `overrides` did not silently revert committed live scene edits on domains
+/// that were NOT included in `explicit_overrides`.
+fn verify_non_overridden_scene_fields_preserved(
+    existing: &SceneDocument,
+    lowered: &SceneDocument,
+    explicit_overrides: &Value,
+) -> Result<(), ApiError> {
+    if !overrides_has_key(explicit_overrides, "geometries")
+        && !overrides_has_key(explicit_overrides, "materials")
+        && !overrides_has_key(explicit_overrides, "material_assets")
+    {
+        for existing_mat in &existing.materials {
+            let Some(lowered_mat) = lowered.materials.iter().find(|m| m.id == existing_mat.id)
+            else {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    format!(
+                        "partial script sync dropped committed material '{}'",
+                        existing_mat.id
+                    ),
+                ));
+            };
+            let ep = &existing_mat.properties;
+            let lp = &lowered_mat.properties;
+            let checks: [(&str, Option<f64>, Option<f64>, bool); 10] = [
+                ("Ms", ep.ms, lp.ms, false),
+                ("Aex", ep.aex, lp.aex, false),
+                ("alpha", ep.alpha, lp.alpha, false),
+                ("Dind", ep.dind, lp.dind, true),
+                ("Dbulk", ep.dbulk, lp.dbulk, true),
+                ("Ku1", ep.ku1, lp.ku1, true),
+                ("Ku2", ep.ku2, lp.ku2, true),
+                ("Kc1", ep.kc1, lp.kc1, true),
+                ("Kc2", ep.kc2, lp.kc2, true),
+                ("Kc3", ep.kc3, lp.kc3, true),
+            ];
+            for (field, before, after, zero_eq_none) in checks {
+                if !approx_opt_f64_eq(before, after, zero_eq_none) {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync reverted committed material '{}' field '{}' ({:?} -> {:?})",
+                            existing_mat.id, field, before, after
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    if !overrides_has_key(explicit_overrides, "pbc") {
+        let existing_pbc = existing.study.pbc.as_ref().and_then(|v| v.as_ref());
+        let lowered_pbc = lowered.study.pbc.as_ref().and_then(|v| v.as_ref());
+        if existing_pbc != lowered_pbc {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                "partial script sync reverted committed study.pbc",
+            ));
+        }
+    }
+
+    if !overrides_has_key(explicit_overrides, "exchange_enabled")
+        && existing.study.exchange_enabled != lowered.study.exchange_enabled
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            "partial script sync reverted committed study.exchange_enabled",
+        ));
+    }
+
+    if !overrides_has_key(explicit_overrides, "demag_enabled")
+        && existing.study.demag_enabled != lowered.study.demag_enabled
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            "partial script sync reverted committed study.demag_enabled",
+        ));
+    }
+
+    if !overrides_has_key(explicit_overrides, "external_field")
+        && !approx_opt_vec3_eq(existing.study.external_field, lowered.study.external_field)
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            "partial script sync reverted committed study.external_field",
+        ));
+    }
+
+    if !overrides_has_key(explicit_overrides, "thermal_noise") {
+        let existing_thermal = existing.study.thermal_noise.as_ref().and_then(|v| v.as_ref());
+        let lowered_thermal = lowered.study.thermal_noise.as_ref().and_then(|v| v.as_ref());
+        if existing_thermal != lowered_thermal {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                "partial script sync reverted committed study.thermal_noise",
+            ));
+        }
+    }
+
+    if !overrides_has_key(explicit_overrides, "geometries")
+        && !overrides_has_key(explicit_overrides, "objects")
+        && !overrides_has_key(explicit_overrides, "scene_object_notes")
+    {
+        for existing_obj in &existing.objects {
+            if let Some(lowered_obj) = lowered.objects.iter().find(|o| o.id == existing_obj.id) {
+                if lowered_obj.notes != existing_obj.notes {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync reverted committed notes on object '{}'",
+                            existing_obj.id
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let has_relax_stage = existing
+        .study
+        .stages
+        .iter()
+        .any(|stage| stage.kind.eq_ignore_ascii_case("relax"));
+    verify_non_overridden_solver_preserved(
+        &existing.study.solver,
+        &lowered.study.solver,
+        has_relax_stage,
+        explicit_overrides,
+    )?;
+    verify_non_overridden_stages_preserved(existing, lowered, explicit_overrides)?;
+
+    Ok(())
+}
+
+fn stable_stage_key(stage: &fullmag_authoring::SceneStudyStageState) -> Option<&str> {
+    for key in ["id", "stage_id", "name"] {
+        if let Some(val) = stage
+            .extra
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+pub(crate) fn stage_matches_global_solver(
+    stage: &fullmag_authoring::SceneStudyStageState,
+    solver: &fullmag_authoring::ScriptBuilderSolverState,
+) -> bool {
+    if !normalize_solver_integrator(&stage.integrator)
+        .eq_ignore_ascii_case(normalize_solver_integrator(&solver.integrator))
+    {
+        return false;
+    }
+    let stage_dt = stage_f64_text(&stage.fixed_timestep).unwrap_or_default();
+    if !solver_text_value_preserved(&stage_dt, &solver.fixed_timestep) {
+        return false;
+    }
+    match (
+        stage.adaptive_timestep.as_ref(),
+        solver.adaptive_timestep.as_ref(),
+    ) {
+        (Some(sa), Some(ga)) => {
+            sa.tolerance_mode.trim() == ga.tolerance_mode.trim()
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.atol).unwrap_or_default(),
+                    &ga.atol,
+                )
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.rtol).unwrap_or_default(),
+                    &ga.rtol,
+                )
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.dt_initial).unwrap_or_default(),
+                    &ga.dt_initial,
+                )
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.dt_min).unwrap_or_default(),
+                    &ga.dt_min,
+                )
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.dt_max).unwrap_or_default(),
+                    &ga.dt_max,
+                )
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.safety).unwrap_or_default(),
+                    &ga.safety,
+                )
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.growth_limit).unwrap_or_default(),
+                    &ga.growth_limit,
+                )
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.shrink_limit).unwrap_or_default(),
+                    &ga.shrink_limit,
+                )
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.max_spin_rotation).unwrap_or_default(),
+                    &ga.max_spin_rotation,
+                )
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.norm_tolerance).unwrap_or_default(),
+                    &ga.norm_tolerance,
+                )
+        }
+        (Some(sa), None) if !solver.max_err.trim().is_empty() => {
+            let s_rtol = stage_f64_text(&sa.rtol).unwrap_or_default();
+            let s_dt_min = stage_f64_text(&sa.dt_min).unwrap_or_default();
+            let dt_min_ok = if solver.dt_min.trim().is_empty() {
+                s_dt_min.trim().is_empty() || solver_text_value_preserved(&s_dt_min, "1e-15")
+            } else {
+                solver_text_value_preserved(&s_dt_min, &solver.dt_min)
+            };
+            sa.tolerance_mode.trim() == "max_error"
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.atol).unwrap_or_default(),
+                    &solver.max_err,
+                )
+                && (s_rtol.trim().is_empty() || solver_text_value_preserved(&s_rtol, "0"))
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.dt_initial).unwrap_or_default(),
+                    &solver.dt_initial,
+                )
+                && dt_min_ok
+                && solver_text_value_preserved(
+                    &stage_f64_text(&sa.dt_max).unwrap_or_default(),
+                    &solver.dt_max,
+                )
+        }
+        (None, None) => solver.max_err.trim().is_empty(),
+        _ => false,
+    }
+}
+
+pub(crate) fn sync_inheriting_stage_from_global_solver(
+    stage: &mut fullmag_authoring::SceneStudyStageState,
+    solver: &fullmag_authoring::ScriptBuilderSolverState,
+) {
+    let text_to_stage_f64 = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            fullmag_authoring::SceneStageF64::default()
+        } else if let Ok(v) = trimmed.parse::<f64>() {
+            fullmag_authoring::SceneStageF64::Number(v)
+        } else {
+            fullmag_authoring::SceneStageF64::LegacyText(trimmed.to_string())
+        }
+    };
+    stage.integrator = solver.integrator.clone();
+    stage.fixed_timestep = text_to_stage_f64(&solver.fixed_timestep);
+    stage.adaptive_timestep = if let Some(ga) = solver.adaptive_timestep.as_ref() {
+        Some(fullmag_authoring::SceneStageAdaptiveTimestepState {
+            tolerance_mode: ga.tolerance_mode.clone(),
+            atol: text_to_stage_f64(&ga.atol),
+            rtol: text_to_stage_f64(&ga.rtol),
+            dt_initial: text_to_stage_f64(&ga.dt_initial),
+            dt_min: text_to_stage_f64(&ga.dt_min),
+            dt_max: text_to_stage_f64(&ga.dt_max),
+            safety: text_to_stage_f64(&ga.safety),
+            growth_limit: text_to_stage_f64(&ga.growth_limit),
+            shrink_limit: text_to_stage_f64(&ga.shrink_limit),
+            max_spin_rotation: text_to_stage_f64(&ga.max_spin_rotation),
+            norm_tolerance: text_to_stage_f64(&ga.norm_tolerance),
+        })
+    } else if !solver.max_err.trim().is_empty() {
+        Some(fullmag_authoring::SceneStageAdaptiveTimestepState {
+            tolerance_mode: "max_error".to_string(),
+            atol: text_to_stage_f64(&solver.max_err),
+            rtol: fullmag_authoring::SceneStageF64::Number(0.0),
+            dt_initial: text_to_stage_f64(&solver.dt_initial),
+            dt_min: if solver.dt_min.trim().is_empty() {
+                fullmag_authoring::SceneStageF64::Number(1e-15)
+            } else {
+                text_to_stage_f64(&solver.dt_min)
+            },
+            dt_max: text_to_stage_f64(&solver.dt_max),
+            safety: fullmag_authoring::SceneStageF64::Number(0.9),
+            growth_limit: fullmag_authoring::SceneStageF64::Number(2.0),
+            shrink_limit: fullmag_authoring::SceneStageF64::Number(0.2),
+            max_spin_rotation: fullmag_authoring::SceneStageF64::default(),
+            norm_tolerance: fullmag_authoring::SceneStageF64::default(),
+        })
+    } else {
+        None
+    };
+}
+
+fn verify_non_overridden_stages_preserved(
+    existing: &SceneDocument,
+    lowered: &SceneDocument,
+    explicit_overrides: &Value,
+) -> Result<(), ApiError> {
+    if overrides_has_key(explicit_overrides, "stages")
+        || overrides_has_key(explicit_overrides, "study_pipeline")
+        || existing.study.stages.is_empty()
+    {
+        return Ok(());
+    }
+    let explicit_solver = explicit_overrides
+        .as_object()
+        .and_then(|map| map.get("solver"))
+        .and_then(Value::as_object);
+    let is_revision_only_sync = explicit_overrides
+        .as_object()
+        .is_none_or(|map| map.is_empty());
+    let switched_to_fixed = explicit_solver
+        .is_some_and(|map| solver_value_is_active_scalar(map.get("fixed_timestep")));
+
+    for (idx, before_stage) in existing.study.stages.iter().enumerate() {
+        let after_stage = if let Some(stage_key) = stable_stage_key(before_stage) {
+            let mut matches = lowered
+                .study
+                .stages
+                .iter()
+                .filter(|candidate| stable_stage_key(candidate) == Some(stage_key));
+            let first = matches.next();
+            if matches.next().is_none() {
+                first
+            } else {
+                lowered.study.stages.get(idx)
+            }
+        } else {
+            lowered
+                .study
+                .stages
+                .get(idx)
+                .filter(|candidate| candidate.kind.eq_ignore_ascii_case(&before_stage.kind))
+        };
+        let Some(after_stage) = after_stage else {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                format!(
+                    "partial script sync dropped committed study.stages[{idx}] ('{}')",
+                    before_stage.kind
+                ),
+            ));
+        };
+
+        let is_run_stage = before_stage.kind.eq_ignore_ascii_case("run");
+        if explicit_solver.is_some()
+            && is_run_stage
+            && stage_matches_global_solver(before_stage, &existing.study.solver)
+        {
+            // Inheriting `add_run` stage MUST reflect the updated global solver
+            // instead of reverting or staying pinned to the stale pre-sync solver.
+            if !stage_matches_global_solver(after_stage, &lowered.study.solver) {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    format!(
+                        "partial script sync inheriting study.stages[{idx}] did not follow updated global study.solver"
+                    ),
+                ));
+            }
+            continue;
+        }
+        if is_revision_only_sync
+            && is_run_stage
+            && stage_matches_global_solver(before_stage, &existing.study.solver)
+            && stage_matches_global_solver(after_stage, &lowered.study.solver)
+        {
+            // On revision-only Inspector sync (no explicit overrides), an
+            // inheriting `add_run` stage matching the already-verified
+            // `lowered.study.solver` is expected and valid.
+            continue;
+        }
+
+        // Non-inheriting stages (explicit stage-local `add_run` overrides and
+        // `add_relax` stages) and stages under unrelated overrides MUST keep
+        // their committed integrator, fixed_timestep, and adaptive_timestep
+        // verbatim even when global `study.solver` changes.
+        if !before_stage.integrator.trim().is_empty() {
+            let effective_after = if after_stage.integrator.trim().is_empty() {
+                lowered.study.solver.integrator.as_str()
+            } else {
+                after_stage.integrator.as_str()
+            };
+            if !normalize_solver_integrator(&before_stage.integrator)
+                .eq_ignore_ascii_case(normalize_solver_integrator(effective_after))
+            {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    format!(
+                        "partial script sync reverted committed study.stages[{idx}].integrator ('{}' -> '{}')",
+                        before_stage.integrator, effective_after
+                    ),
+                ));
+            }
+        }
+
+        if let Some(before_dt) = stage_f64_text(&before_stage.fixed_timestep) {
+            let effective_after_dt = stage_f64_text(&after_stage.fixed_timestep).or_else(|| {
+                (!lowered.study.solver.fixed_timestep.trim().is_empty())
+                    .then(|| lowered.study.solver.fixed_timestep.clone())
+            });
+            if !effective_after_dt
+                .as_deref()
+                .is_some_and(|after_dt| solver_text_value_preserved(&before_dt, after_dt))
+            {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    format!(
+                        "partial script sync reverted committed study.stages[{idx}].fixed_timestep ('{before_dt}' -> '{}')",
+                        effective_after_dt.as_deref().unwrap_or("")
+                    ),
+                ));
+            }
+        } else if existing.study.solver.fixed_timestep.trim().is_empty() && !switched_to_fixed {
+            if let Some(unexpected_dt) = stage_f64_text(&after_stage.fixed_timestep) {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    format!(
+                        "partial script sync unexpectedly introduced study.stages[{idx}].fixed_timestep ('{unexpected_dt}')"
+                    ),
+                ));
+            }
+        }
+
+        if let Some(before_adapt) = before_stage.adaptive_timestep.as_ref() {
+            let stage_adapt_fields = |a: &fullmag_authoring::SceneStageAdaptiveTimestepState| {
+                [
+                    ("tolerance_mode", a.tolerance_mode.clone()),
+                    ("atol", stage_f64_text(&a.atol).unwrap_or_default()),
+                    ("rtol", stage_f64_text(&a.rtol).unwrap_or_default()),
+                    (
+                        "dt_initial",
+                        stage_f64_text(&a.dt_initial).unwrap_or_default(),
+                    ),
+                    ("dt_min", stage_f64_text(&a.dt_min).unwrap_or_default()),
+                    ("dt_max", stage_f64_text(&a.dt_max).unwrap_or_default()),
+                    ("safety", stage_f64_text(&a.safety).unwrap_or_default()),
+                    (
+                        "growth_limit",
+                        stage_f64_text(&a.growth_limit).unwrap_or_default(),
+                    ),
+                    (
+                        "shrink_limit",
+                        stage_f64_text(&a.shrink_limit).unwrap_or_default(),
+                    ),
+                    (
+                        "max_spin_rotation",
+                        stage_f64_text(&a.max_spin_rotation).unwrap_or_default(),
+                    ),
+                    (
+                        "norm_tolerance",
+                        stage_f64_text(&a.norm_tolerance).unwrap_or_default(),
+                    ),
+                ]
+            };
+            let before_fields = stage_adapt_fields(before_adapt);
+            let after_fields = after_stage
+                .adaptive_timestep
+                .as_ref()
+                .map(stage_adapt_fields)
+                .or_else(|| {
+                    lowered.study.solver.adaptive_timestep.as_ref().map(|a| {
+                        [
+                            ("tolerance_mode", a.tolerance_mode.clone()),
+                            ("atol", a.atol.clone()),
+                            ("rtol", a.rtol.clone()),
+                            ("dt_initial", a.dt_initial.clone()),
+                            ("dt_min", a.dt_min.clone()),
+                            ("dt_max", a.dt_max.clone()),
+                            ("safety", a.safety.clone()),
+                            ("growth_limit", a.growth_limit.clone()),
+                            ("shrink_limit", a.shrink_limit.clone()),
+                            ("max_spin_rotation", a.max_spin_rotation.clone()),
+                            ("norm_tolerance", a.norm_tolerance.clone()),
+                        ]
+                    })
+                });
+            let Some(after_fields) = after_fields else {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    format!(
+                        "partial script sync dropped committed study.stages[{idx}].adaptive_timestep"
+                    ),
+                ));
+            };
+            for ((field, b_val), (_, a_val)) in before_fields.iter().zip(after_fields.iter()) {
+                if !b_val.trim().is_empty() && !solver_text_value_preserved(b_val, a_val) {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync reverted committed study.stages[{idx}].adaptive_timestep.{field} ('{b_val}' -> '{a_val}')"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Preserve non-physics authoring metadata (`scene.id`, `editor`, `analysis`,
+/// un-overridden `compute_resources`, per-object `notes`/`locked`/`tags`) and
+/// unambiguous `material.id` / `magnetization_asset.id` identities from
+/// `existing` onto a freshly lowered `SceneDocument` produced by
+/// `POST /model/syncs` with explicit `overrides`.
+fn preserve_existing_scene_identities_for_sync(
+    existing: &SceneDocument,
+    lowered: &mut SceneDocument,
+    overrides: &Value,
+) {
+    if !existing.scene.id.trim().is_empty() {
+        lowered.scene.id = existing.scene.id.clone();
+    }
+    if lowered.scene.name.trim().is_empty() && !existing.scene.name.trim().is_empty() {
+        lowered.scene.name = existing.scene.name.clone();
+    }
+    lowered.editor = existing.editor.clone();
+    lowered.analysis = existing.analysis.clone();
+    let compute_resources_overridden = overrides_has_key(overrides, "compute_resources");
+    if !compute_resources_overridden && lowered.study.compute_resources.is_none() {
+        lowered.study.compute_resources = existing.study.compute_resources.clone();
+    }
+
+    // Build stable `id` lookup first and unambiguous `name` lookup as fallback.
+    let existing_by_id: std::collections::HashMap<&str, &fullmag_authoring::SceneObject> =
+        existing
+            .objects
+            .iter()
+            .map(|obj| (obj.id.as_str(), obj))
+            .collect();
+    let mut existing_by_name: std::collections::HashMap<&str, Option<&fullmag_authoring::SceneObject>> =
+        std::collections::HashMap::new();
+    for obj in &existing.objects {
+        existing_by_name
+            .entry(obj.name.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(obj));
+    }
+    let mut lowered_name_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for obj in &lowered.objects {
+        *lowered_name_counts.entry(obj.name.clone()).or_insert(0) += 1;
+    }
+
+    let notes_overridden = overrides_has_key(overrides, "scene_object_notes");
+
+    // Collect unambiguous `material.id` / `magnetization_asset.id` renames
+    // (`new_id -> old_id`) and preserve per-object authoring metadata.
+    let mut mat_renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut mag_renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for new_obj in &mut lowered.objects {
+        let old_obj = existing_by_id.get(new_obj.id.as_str()).copied().or_else(|| {
+            if lowered_name_counts.get(new_obj.name.as_str()) == Some(&1) {
+                existing_by_name
+                    .get(new_obj.name.as_str())
+                    .copied()
+                    .flatten()
+            } else {
+                None
+            }
+        });
+        let Some(old_obj) = old_obj else {
+            continue;
+        };
+        if !notes_overridden && new_obj.notes.is_none() && old_obj.notes.is_some() {
+            new_obj.notes = old_obj.notes.clone();
+        }
+        new_obj.locked = old_obj.locked;
+        if new_obj.tags.is_empty() && !old_obj.tags.is_empty() {
+            new_obj.tags = old_obj.tags.clone();
+        }
+        if new_obj.visualization_hint.is_empty() && !old_obj.visualization_hint.is_empty() {
+            new_obj.visualization_hint = old_obj.visualization_hint.clone();
+        }
+        if !old_obj.material_ref.trim().is_empty()
+            && !new_obj.material_ref.trim().is_empty()
+            && old_obj.material_ref != new_obj.material_ref
+            && !lowered
+                .materials
+                .iter()
+                .any(|mat| mat.id == old_obj.material_ref)
+        {
+            mat_renames
+                .entry(new_obj.material_ref.clone())
+                .or_insert_with(|| old_obj.material_ref.clone());
+        }
+        if let (Some(old_mag), Some(new_mag)) = (
+            old_obj.magnetization_ref.as_deref(),
+            new_obj.magnetization_ref.as_deref(),
+        ) {
+            if !old_mag.trim().is_empty()
+                && !new_mag.trim().is_empty()
+                && old_mag != new_mag
+                && !lowered
+                    .magnetization_assets
+                    .iter()
+                    .any(|asset| asset.id == old_mag)
+            {
+                mag_renames
+                    .entry(new_mag.to_string())
+                    .or_insert_with(|| old_mag.to_string());
+            }
+        }
+    }
+
+    // Apply only 1-to-1 non-colliding renames.
+    let mut used_mat_targets = std::collections::HashSet::new();
+    mat_renames.retain(|_, target| used_mat_targets.insert(target.clone()));
+    if !mat_renames.is_empty() {
+        for mat in &mut lowered.materials {
+            if let Some(target) = mat_renames.get(&mat.id) {
+                mat.id = target.clone();
+            }
+        }
+        for obj in &mut lowered.objects {
+            if let Some(target) = mat_renames.get(&obj.material_ref) {
+                obj.material_ref = target.clone();
+            }
+        }
+    }
+
+    let mut used_mag_targets = std::collections::HashSet::new();
+    mag_renames.retain(|_, target| used_mag_targets.insert(target.clone()));
+    if !mag_renames.is_empty() {
+        for asset in &mut lowered.magnetization_assets {
+            if let Some(target) = mag_renames.get(&asset.id) {
+                asset.id = target.clone();
+            }
+        }
+        for obj in &mut lowered.objects {
+            if let Some(ref mut mag_ref) = obj.magnetization_ref {
+                if let Some(target) = mag_renames.get(mag_ref.as_str()) {
+                    *mag_ref = target.clone();
+                }
+            }
+            for region_override in obj.region_overrides.values_mut() {
+                if let Some(ref mut mag_ref) = region_override.magnetization_ref {
+                    if let Some(target) = mag_renames.get(mag_ref.as_str()) {
+                        *mag_ref = target.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn sync_current_live_script_with_request(
     state: &Arc<AppState>,
     req: ScriptSyncRequest,
 ) -> Result<ScriptSyncResponse, ApiError> {
+    sync_current_live_script_with_request_inner(state, req, None).await
+}
+
+pub(crate) async fn sync_current_live_script_with_request_under_transition_lock(
+    state: &Arc<AppState>,
+    req: ScriptSyncRequest,
+    transition: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<ScriptSyncResponse, ApiError> {
+    sync_current_live_script_with_request_inner(state, req, Some(transition)).await
+}
+
+async fn sync_current_live_script_with_request_inner(
+    state: &Arc<AppState>,
+    req: ScriptSyncRequest,
+    existing_transition: Option<&tokio::sync::MutexGuard<'_, ()>>,
+) -> Result<ScriptSyncResponse, ApiError> {
     let workspace_root = state.current_workspace_root.clone();
-    let (script_path, scene_document, has_input_script, origin) = {
+    let request_context = crate::capture_current_live_read_context(state).await?;
+    let (session_id, script_path, scene_document, has_input_script, origin) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
             .as_ref()
             .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        let session_id = snapshot.session.session_id.clone();
         let authored_script_path = snapshot.session.script_path.trim();
         let has_input_script = !authored_script_path.is_empty();
         let script_path = if has_input_script {
             PathBuf::from(authored_script_path)
         } else {
-            workspace_root.join("scene_document.py")
+            scratch_scene_script_path(&workspace_root, &session_id)
         };
         (
+            session_id,
             script_path,
             snapshot.scene_document.clone(),
             has_input_script,
@@ -467,14 +2095,36 @@ pub(crate) async fn sync_current_live_script_with_request(
         script_path.display()
     );
     let scene_revision = scene_document.as_ref().map(|document| document.revision);
+    let expected_scene_sha256 = scene_document
+        .as_ref()
+        .map(canonical_scene_document_sha256)
+        .transpose()?;
     ensure_expected_scene_revision(req.expected_scene_revision, scene_revision)?;
     let user_file = origin == SCRIPT_ORIGIN_USER_FILE;
-    let managed_copy = user_file.then(|| managed_export_copy_path(&workspace_root, &script_path));
+    let managed_copy =
+        user_file.then(|| managed_export_copy_path(&workspace_root, &session_id, &script_path));
     if !has_input_script && req.overrides.is_some() {
         return Err(ApiError::bad_request(
             "explicit script overrides require an existing input script",
         ));
     }
+    let final_target_path = managed_copy
+        .clone()
+        .unwrap_or_else(|| script_path.clone());
+    let target_dir = final_target_path
+        .parent()
+        .ok_or_else(|| ApiError::internal("canonical script target path has no parent directory"))?
+        .to_path_buf();
+    let temp_target_path = target_dir.join(format!(
+        ".{}.fullmag-stage-{}.tmp",
+        final_target_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("script.py"),
+        uuid_v4_hex()
+    ));
+    let mut temp_cleanup = TempFileCleanup::new(temp_target_path.clone());
+
     let render_scene = scene_document.is_some()
         && matches!(origin, SCRIPT_ORIGIN_GENERATED | SCRIPT_ORIGIN_NONE)
         && req.overrides.is_none();
@@ -485,24 +2135,44 @@ pub(crate) async fn sync_current_live_script_with_request(
                 script_path.display()
             )));
         }
-        let overrides = if let Some(overrides) = req.overrides.clone() {
-            Some(overrides)
-        } else if let Some(scene_document) = scene_document.as_ref() {
-            Some(scene_document_overrides(scene_document)?)
-        } else {
-            None
+        if let Some(explicit_overrides) = req.overrides.as_ref() {
+            validate_explicit_script_overrides(explicit_overrides)?;
+        }
+        let overrides = match (req.overrides.as_ref(), scene_document.as_ref()) {
+            (Some(explicit_overrides), Some(existing_scene)) => {
+                // Apply explicit partial overrides ON TOP of the current live
+                // `SceneDocument` projection so committed live edits (e.g. a
+                // prior `PATCH /model/materials/{id}` or object notes edit) are
+                // preserved instead of reverted back to the older on-disk script.
+                let base_overrides = scene_document_overrides(existing_scene)?;
+                Some(merge_explicit_overrides_onto_scene_overrides(
+                    base_overrides,
+                    explicit_overrides,
+                )?)
+            }
+            (Some(explicit_overrides), None) => Some(explicit_overrides.clone()),
+            (None, Some(existing_scene)) => Some(scene_document_overrides(existing_scene)?),
+            (None, None) => None,
         };
         let repo_root = state.repo_root.clone();
         let workspace_root = workspace_root.clone();
         let script_path_for_helper = script_path.clone();
-        let managed_copy_for_helper = managed_copy.clone();
+        let target_dir_for_helper = target_dir.clone();
+        let temp_path_for_helper = temp_target_path.clone();
         run_blocking_script_operation(move || {
+            fs::create_dir_all(&target_dir_for_helper).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to create canonical script directory '{}': {}",
+                    target_dir_for_helper.display(),
+                    error
+                ))
+            })?;
             rewrite_script_via_python_helper_with_policy(
                 &repo_root,
                 &workspace_root,
                 &script_path_for_helper,
                 overrides.as_ref(),
-                managed_copy_for_helper.as_deref(),
+                Some(temp_path_for_helper.as_path()),
                 PythonHelperOutputPolicy::Bounded {
                     workspace_root: &workspace_root,
                 },
@@ -517,99 +2187,345 @@ pub(crate) async fn sync_current_live_script_with_request(
         })?;
         let repo_root = state.repo_root.clone();
         let workspace_root = workspace_root.clone();
-        let script_path_for_helper = script_path.clone();
+        let target_dir_for_helper = target_dir.clone();
+        let temp_path_for_helper = temp_target_path.clone();
         let scene_document = scene_document.clone();
         run_blocking_script_operation(move || {
+            fs::create_dir_all(&target_dir_for_helper).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to create scratch script directory '{}': {}",
+                    target_dir_for_helper.display(),
+                    error
+                ))
+            })?;
             render_scene_document_via_python_helper_bounded(
                 &repo_root,
                 &workspace_root,
-                &script_path_for_helper,
+                &temp_path_for_helper,
                 &scene_document,
             )
         })
         .await?
     };
-    if let Some(copy) = managed_copy.as_ref() {
-        // The helper wrote the canonical copy; the user's script was only read.
-        response.script_path = copy.display().to_string();
-        response.written_to = "export_copy".to_string();
-        response.source_script_modified = false;
-        response.managed_copy_path = Some(copy.display().to_string());
-    } else {
-        response.written_to = "script".to_string();
-        response.source_script_modified = has_input_script;
-    }
-    // Bind the returned source to the scene revision it was rendered from:
-    // a concurrent scene commit during rendering invalidates this export.
-    let revision_after = state
-        .current_live_state
-        .read()
-        .await
-        .as_ref()
-        .and_then(|snapshot| snapshot.scene_document.as_ref().map(|document| document.revision));
-    if revision_after != scene_revision {
-        return Err(ApiError::conflict_with_code(
-            "scene_revision_mismatch",
-            format!(
-                "scene changed while the canonical script was rendered (revision {:?} -> {:?}); export again",
-                scene_revision, revision_after
-            ),
-        ));
-    }
-    let written_path = PathBuf::from(&response.script_path);
-    let source = match response.source.take() {
-        Some(source) => source,
-        None => run_blocking_script_operation(move || {
-            std::fs::read_to_string(&written_path).map_err(|error| {
-                ApiError::internal(format!(
-                    "failed to read canonical script '{}': {}",
-                    written_path.display(),
-                    error
-                ))
-            })
-        })
-        .await?,
-    };
-    let source_for_applied = source.clone();
-    response.source = Some(source);
-    response.scene_revision = scene_revision;
-    // No round-trip comparison runs on this path; never claim one.
-    response.fidelity = SCRIPT_SYNC_FIDELITY_NOT_CHECKED.to_string();
-    let ws_invalidation = if managed_copy.is_none() {
-        let source_sha256 = sha256_hex(source_for_applied.as_bytes());
-        let bindings = crate::router_v2::handlers::model::script_authoring::cached_enriched_dsl_schema()
-            .ok()
-            .map(|cached| {
-                fullmag_script_cst::analyze_script_with_path(
-                    &source_for_applied,
-                    Some(&response.script_path),
-                    None,
-                    &cached.schema,
-                    None,
+
+    let staged_path = temp_target_path.clone();
+    let (staged_bytes, staged_text) = run_blocking_script_operation(move || {
+        let bytes = std::fs::read(&staged_path).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to read staged canonical script '{}': {}",
+                staged_path.display(),
+                error
+            ))
+        })?;
+        let text = String::from_utf8(bytes.clone()).map_err(|error| {
+            ApiError::internal(format!(
+                "staged canonical script '{}' is not valid UTF-8: {}",
+                staged_path.display(),
+                error
+            ))
+        })?;
+        Ok((bytes, text))
+    })
+    .await?;
+    let script_sha256 = fullmag_session::hex_sha256(&staged_bytes);
+    let source = response.source.take().unwrap_or(staged_text);
+    // Lower the rewritten staged script back into a `SceneDocument` BEFORE
+    // publishing or certifying it — for BOTH explicit `overrides` AND Inspector
+    // revision-only sync (`user_file`, `req.overrides == None`). Never stamp
+    // the pre-sync `scene_document`'s SHA-256 onto a rewritten script whose
+    // physics/solver diverged or silently reverted committed edits!
+    let reconciled_scene_to_commit: Option<SceneDocument> = if has_input_script && !render_scene {
+        if let Some(existing_scene) = scene_document.as_ref() {
+            let repo_root = state.repo_root.clone();
+            let ws_for_export = workspace_root.clone();
+            let logical_path = script_path.clone();
+            let staged_bytes_for_export = staged_bytes.clone();
+            let exported = run_blocking_script_operation(move || {
+                export_scene_document_from_source_snapshot(
+                    &repo_root,
+                    &ws_for_export,
+                    &logical_path,
+                    &staged_bytes_for_export,
                 )
-                .bindings
             })
-            .unwrap_or_default();
+            .await?;
+            let empty_overrides = serde_json::json!({});
+            let explicit_overrides = req.overrides.as_ref().unwrap_or(&empty_overrides);
+            let mut lowered_scene = exported.scene_document;
+            preserve_existing_scene_identities_for_sync(
+                existing_scene,
+                &mut lowered_scene,
+                explicit_overrides,
+            );
+            verify_non_overridden_scene_fields_preserved(
+                existing_scene,
+                &lowered_scene,
+                explicit_overrides,
+            )?;
+            if req.overrides.is_some() {
+                let existing_exec =
+                    fullmag_authoring::scene_execution_input_identity(existing_scene).map_err(
+                        |error| {
+                            ApiError::internal(format!(
+                                "failed to hash existing scene execution input: {error}"
+                            ))
+                        },
+                    )?;
+                let lowered_exec =
+                    fullmag_authoring::scene_execution_input_identity(&lowered_scene).map_err(
+                        |error| {
+                            ApiError::internal(format!(
+                                "failed to hash lowered override scene execution input: {error}"
+                            ))
+                        },
+                    )?;
+                let object_metadata_changed =
+                    existing_scene.objects.len() != lowered_scene.objects.len()
+                        || existing_scene
+                            .objects
+                            .iter()
+                            .zip(lowered_scene.objects.iter())
+                            .any(|(before, after)| {
+                                before.id != after.id
+                                    || before.notes != after.notes
+                                    || before.visible != after.visible
+                            });
+                if existing_exec != lowered_exec || object_metadata_changed {
+                    Some(lowered_scene)
+                } else {
+                    None
+                }
+            } else {
+                // On revision-only Inspector sync, reconcile `scene_document`
+                // ONLY if an inheriting `run` stage or canonical solver form
+                // actually changed the execution identity.
+                let existing_exec =
+                    fullmag_authoring::scene_execution_input_identity(existing_scene).map_err(
+                        |error| {
+                            ApiError::internal(format!(
+                                "failed to hash existing scene execution input: {error}"
+                            ))
+                        },
+                    )?;
+                let lowered_exec =
+                    fullmag_authoring::scene_execution_input_identity(&lowered_scene).map_err(
+                        |error| {
+                            ApiError::internal(format!(
+                                "failed to hash lowered sync scene execution input: {error}"
+                            ))
+                        },
+                    )?;
+                if existing_exec != lowered_exec {
+                    Some(lowered_scene)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let final_script_path_display = managed_copy
+        .as_ref()
+        .map(|copy| copy.display().to_string())
+        .unwrap_or_else(|| final_target_path.display().to_string());
+    let prepared_applied = if managed_copy.is_none() {
+        let source_sha256 = sha256_hex(source.as_bytes());
+        let bindings =
+            crate::router_v2::handlers::model::script_authoring::cached_enriched_dsl_schema()
+                .ok()
+                .map(|cached| {
+                    fullmag_script_cst::analyze_script_with_path(
+                        &source,
+                        Some(&final_script_path_display),
+                        None,
+                        &cached.schema,
+                        None,
+                    )
+                    .bindings
+                })
+                .unwrap_or_default();
+        Some((source.clone(), source_sha256, bindings))
+    } else {
+        None
+    };
+
+    // Bind the published canonical file, applied_script snapshot, and returned
+    // source to the exact `(session_id, scene_revision, scene_sha256)` it was
+    // rendered from: hold the session state lock across validation, atomic
+    // rename, and state update so a 409 mismatch never corrupts the file or
+    // diverges from applied_script.
+    let (final_scene_revision, ws_invalidation) = if let Some(reconciled_scene) =
+        reconciled_scene_to_commit
+    {
+        let expected_session_id = session_id.clone();
+        let expected_rev = scene_revision;
+        let expected_sha = expected_scene_sha256.clone();
+        let temp_path_for_rename = temp_target_path.clone();
+        let final_path_for_rename = final_target_path.clone();
+        let final_path_for_snapshot = final_target_path.clone();
+        let workspace_root_for_commit = workspace_root.clone();
+        let (committed_scene, ws_invalidation, _scope_header) =
+            crate::commit_current_live_scene_document_with_sync_publish(
+                state,
+                &request_context,
+                reconciled_scene,
+                Some((final_target_path.clone(), script_sha256)),
+                existing_transition,
+                move |snapshot, _next_scene| {
+                    let session_id_after = snapshot.session.session_id.as_str();
+                    let revision_after = snapshot
+                        .scene_document
+                        .as_ref()
+                        .map(|document| document.revision);
+                    let scene_sha256_after = snapshot
+                        .scene_document
+                        .as_ref()
+                        .map(canonical_scene_document_sha256)
+                        .transpose()?;
+                    if session_id_after != expected_session_id
+                        || revision_after != expected_rev
+                        || scene_sha256_after != expected_sha
+                    {
+                        return Err(ApiError::conflict_with_code(
+                            "scene_revision_mismatch",
+                            format!(
+                                "scene changed while the canonical script was rendered (session {} -> {}, revision {:?} -> {:?}); export again",
+                                expected_session_id, session_id_after, expected_rev, revision_after
+                            ),
+                        ));
+                    }
+                    Ok(())
+                },
+                move |_snapshot, _committed_scene| {
+                    fs::rename(&temp_path_for_rename, &final_path_for_rename).map_err(|error| {
+                        ApiError::internal(format!(
+                            "failed to publish canonical script '{}': {}",
+                            final_path_for_rename.display(),
+                            error
+                        ))
+                    })
+                },
+                move |snapshot, committed_scene| {
+                    if !has_input_script && snapshot.session.script_path.trim().is_empty() {
+                        snapshot.session.script_path =
+                            final_path_for_snapshot.display().to_string();
+                    }
+                    let (script_binding_id, binding_revision) =
+                        snapshot.ensure_script_binding_identity(&workspace_root_for_commit);
+                    if let Some((source_for_applied, source_sha256, bindings)) = prepared_applied {
+                        let should_refresh_applied = snapshot
+                            .applied_script
+                            .as_ref()
+                            .is_none_or(|applied| {
+                                applied.generated_canonical || applied.unpatched_scene_drift
+                            });
+                        if should_refresh_applied {
+                            snapshot.script_revision =
+                                snapshot.script_revision.saturating_add(1).max(1);
+                            let next_script_rev = snapshot.script_revision;
+                            let s_rev = committed_scene.revision;
+                            let committed_scene_sha =
+                                canonical_scene_document_sha256(committed_scene).ok();
+                            let applied = AppliedScriptSnapshot {
+                                source: source_for_applied,
+                                source_sha256: source_sha256.clone(),
+                                disk_sha256_at_apply: Some(source_sha256),
+                                scene_revision: s_rev,
+                                bindings,
+                                runtime_trace: Vec::new(),
+                                unpatched_scene_drift: false,
+                                dependency_fingerprints: std::collections::BTreeMap::new(),
+                                generated_canonical: true,
+                                generated_scene_sha256: committed_scene_sha,
+                            };
+                            snapshot.applied_script = Some(applied.clone());
+                            snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
+                                scene_revision: s_rev,
+                                script_revision: next_script_rev,
+                                scene_document: committed_scene.clone(),
+                                applied_script: applied,
+                                script_binding_id,
+                                binding_revision,
+                            });
+                            return Some((
+                                snapshot.session.session_id.clone(),
+                                snapshot.run.as_ref().map(|run| run.run_id.clone()),
+                                next_script_rev,
+                            ));
+                        }
+                    }
+                    None
+                },
+            )
+            .await?;
+        temp_cleanup.disarm();
+        (Some(committed_scene.revision), ws_invalidation)
+    } else {
         let mut current = state.current_live_state.write().await;
-        if let Some(snapshot) = current.as_mut() {
-            let current_rev = snapshot
-                .scene_document
-                .as_ref()
-                .map(|document| document.revision);
-            if current_rev != scene_revision {
-                return Err(ApiError::conflict_with_code(
-                    "scene_revision_mismatch",
-                    format!(
-                        "scene changed while the canonical script was rendered (revision {:?} -> {:?}); export again",
-                        scene_revision, current_rev
-                    ),
-                ));
-            }
-            if !has_input_script && snapshot.session.script_path.trim().is_empty() {
-                snapshot.session.script_path = response.script_path.clone();
-            }
-            let (script_binding_id, binding_revision) =
-                snapshot.ensure_script_binding_identity(&workspace_root);
+        let snapshot = current.as_mut().ok_or_else(|| {
+            ApiError::conflict_with_code(
+                "scene_revision_mismatch",
+                "live session disappeared while the canonical script was rendered; export again",
+            )
+        })?;
+        let session_id_after = snapshot.session.session_id.as_str();
+        let revision_after = snapshot
+            .scene_document
+            .as_ref()
+            .map(|document| document.revision);
+        let scene_sha256_after = snapshot
+            .scene_document
+            .as_ref()
+            .map(canonical_scene_document_sha256)
+            .transpose()?;
+        if session_id_after != session_id
+            || revision_after != scene_revision
+            || scene_sha256_after != expected_scene_sha256
+        {
+            return Err(ApiError::conflict_with_code(
+                "scene_revision_mismatch",
+                format!(
+                    "scene changed while the canonical script was rendered (session {} -> {}, revision {:?} -> {:?}); export again",
+                    session_id, session_id_after, scene_revision, revision_after
+                ),
+            ));
+        }
+        fs::rename(&temp_target_path, &final_target_path).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to publish canonical script '{}': {}",
+                final_target_path.display(),
+                error
+            ))
+        })?;
+        temp_cleanup.disarm();
+        if !has_input_script && snapshot.session.script_path.trim().is_empty() {
+            snapshot.session.script_path = final_target_path.display().to_string();
+        }
+        let (script_binding_id, binding_revision) =
+            snapshot.ensure_script_binding_identity(&workspace_root);
+        // Track the synced canonical script's `(path, scene_revision, scene_sha256,
+        // script_sha256)` for BOTH plain Sync AND Sync with verified equivalent
+        // `overrides` so exports at the synced revision preserve the synced bytes
+        // while any later API scene edit is detected by both `GET /model/script`
+        // and `.fms` export.
+        if let (Some(doc), Some(scene_sha256)) =
+            (snapshot.scene_document.as_ref(), scene_sha256_after.as_ref())
+        {
+            *state.last_synced_canonical_script.write().await = Some(SyncedCanonicalScript {
+                path: final_target_path.clone(),
+                scene_revision: doc.revision,
+                scene_sha256: scene_sha256.clone(),
+                script_sha256,
+            });
+        } else {
+            *state.last_synced_canonical_script.write().await = None;
+        }
+        let ws_invalidation = if let Some((source_for_applied, source_sha256, bindings)) =
+            prepared_applied
+        {
             let should_refresh_applied = snapshot
                 .applied_script
                 .as_ref()
@@ -617,7 +2533,7 @@ pub(crate) async fn sync_current_live_script_with_request(
             if should_refresh_applied {
                 snapshot.script_revision = snapshot.script_revision.saturating_add(1).max(1);
                 let next_script_rev = snapshot.script_revision;
-                let s_rev = current_rev.unwrap_or(0);
+                let s_rev = revision_after.unwrap_or(0);
                 let applied = AppliedScriptSnapshot {
                     source: source_for_applied,
                     source_sha256: source_sha256.clone(),
@@ -628,6 +2544,7 @@ pub(crate) async fn sync_current_live_script_with_request(
                     unpatched_scene_drift: false,
                     dependency_fingerprints: std::collections::BTreeMap::new(),
                     generated_canonical: true,
+                    generated_scene_sha256: scene_sha256_after.clone(),
                 };
                 snapshot.applied_script = Some(applied.clone());
                 if let Some(hist_scene) = snapshot.scene_document.clone() {
@@ -651,19 +2568,26 @@ pub(crate) async fn sync_current_live_script_with_request(
             }
         } else {
             None
-        }
-    } else if !has_input_script {
-        let mut current = state.current_live_state.write().await;
-        if let Some(snapshot) = current.as_mut() {
-            if snapshot.session.script_path.trim().is_empty() {
-                snapshot.session.script_path = response.script_path.clone();
-                snapshot.ensure_script_binding_identity(&workspace_root);
-            }
-        }
-        None
-    } else {
-        None
+        };
+        (scene_revision, ws_invalidation)
     };
+
+    if let Some(copy) = managed_copy.as_ref() {
+        // The helper rendered the staged canonical copy and we atomically published it;
+        // the user's script was only read.
+        response.script_path = copy.display().to_string();
+        response.written_to = "export_copy".to_string();
+        response.source_script_modified = false;
+        response.managed_copy_path = Some(copy.display().to_string());
+    } else {
+        response.script_path = final_target_path.display().to_string();
+        response.written_to = "script".to_string();
+        response.source_script_modified = has_input_script;
+    }
+    response.source = Some(source);
+    response.scene_revision = final_scene_revision;
+    // No round-trip comparison runs on this path; never claim one.
+    response.fidelity = SCRIPT_SYNC_FIDELITY_NOT_CHECKED.to_string();
     if let Some((session_id, run_id, next_script_rev)) = ws_invalidation {
         let _ = crate::publish_current_live_script_invalidation(
             state,
@@ -678,6 +2602,17 @@ pub(crate) async fn sync_current_live_script_with_request(
         response.script_path
     );
     Ok(response)
+}
+
+pub(crate) fn canonical_scene_document_sha256(
+    doc: &SceneDocument,
+) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(doc).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to serialize scene document for canonical digest: {error}"
+        ))
+    })?;
+    Ok(fullmag_session::hex_sha256(&bytes))
 }
 
 fn ensure_expected_scene_revision(
@@ -698,6 +2633,69 @@ fn ensure_expected_scene_revision(
     }
 }
 
+/// Resolve the canonical script path for a session using the same rule as
+/// `GET /model/script`: for `user_file` sessions, prefer the per-session
+/// collision-free managed export copy when present; only fall back to a legacy
+/// folder copy when verified by matching `last_synced` path and digest;
+/// otherwise fall back to `script_path`.
+pub(crate) fn resolve_canonical_script_path_with_verified_sync(
+    workspace_root: &Path,
+    session_id: &str,
+    script_path: &Path,
+    last_synced: Option<&SyncedCanonicalScript>,
+) -> (PathBuf, &'static str, Option<PathBuf>, bool) {
+    let origin = script_origin(workspace_root, &script_path.to_string_lossy());
+    if origin == SCRIPT_ORIGIN_USER_FILE {
+        let copy = managed_export_copy_path(workspace_root, session_id, script_path);
+        if copy.is_file() {
+            return (copy.clone(), origin, Some(copy), true);
+        }
+        if let Some(legacy) = verified_legacy_managed_export_copy_path(
+            workspace_root,
+            session_id,
+            script_path,
+            last_synced,
+        ) {
+            return (legacy.clone(), origin, Some(legacy), true);
+        }
+        return (script_path.to_path_buf(), origin, None, false);
+    }
+    (script_path.to_path_buf(), origin, None, true)
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_canonical_script_path(
+    workspace_root: &Path,
+    session_id: &str,
+    script_path: &Path,
+) -> (PathBuf, &'static str, Option<PathBuf>, bool) {
+    resolve_canonical_script_path_with_verified_sync(workspace_root, session_id, script_path, None)
+}
+
+async fn render_canonical_scene_source_text(
+    repo_root: PathBuf,
+    workspace_root: PathBuf,
+    doc: SceneDocument,
+) -> Result<String, ApiError> {
+    run_blocking_script_operation(move || {
+        let generated = render_accepted_scene_source_bounded(&repo_root, &workspace_root, &doc)?;
+        let text = std::fs::read_to_string(&generated.path).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to read rendered canonical scene script '{}': {error}",
+                generated.path.display()
+            ))
+        })?;
+        if text.trim().is_empty() {
+            return Err(ApiError::unprocessable_with_code(
+                "accepted_ui_source_missing",
+                "canonical UI export did not produce executable source",
+            ));
+        }
+        Ok(text)
+    })
+    .await
+}
+
 pub(crate) async fn get_current_live_script_source(
     state: &Arc<AppState>,
 ) -> Result<ScriptSourceResponse, ApiError> {
@@ -716,10 +2714,12 @@ fn get_current_live_script_source_inner(
     // Inspect active session snapshot (and ensure binding identity is initialized).
     enum LoadPlan {
         Applied {
+            session_id: String,
             applied: AppliedScriptSnapshot,
             script_path: PathBuf,
             script_revision: u64,
             scene_revision: Option<u64>,
+            scene_document: Option<SceneDocument>,
             script_binding_id: String,
             binding_revision: u64,
             origin: &'static str,
@@ -731,9 +2731,11 @@ fn get_current_live_script_source_inner(
             starter_fallback: String,
         },
         DiskFile {
+            session_id: String,
             script_path: PathBuf,
             script_revision: u64,
             scene_revision: Option<u64>,
+            scene_document: Option<SceneDocument>,
             script_binding_id: String,
             binding_revision: u64,
             origin: &'static str,
@@ -758,10 +2760,12 @@ fn get_current_live_script_source_inner(
                 None
             };
             LoadPlan::Applied {
+                session_id: snapshot.session.session_id.clone(),
                 applied,
                 script_path: PathBuf::from(&trimmed_path),
                 script_revision: snapshot.script_revision,
                 scene_revision,
+                scene_document: snapshot.scene_document.clone(),
                 script_binding_id,
                 binding_revision,
                 origin,
@@ -777,9 +2781,11 @@ fn get_current_live_script_source_inner(
             let (script_binding_id, binding_revision) =
                 snapshot.ensure_script_binding_identity(&workspace_root);
             LoadPlan::DiskFile {
+                session_id: snapshot.session.session_id.clone(),
                 script_path: PathBuf::from(&trimmed_path),
                 script_revision: snapshot.script_revision,
                 scene_revision: snapshot.scene_document.as_ref().map(|scene| scene.revision),
+                scene_document: snapshot.scene_document.clone(),
                 script_binding_id,
                 binding_revision,
                 origin,
@@ -792,17 +2798,30 @@ fn get_current_live_script_source_inner(
 
     match plan {
         LoadPlan::Applied {
+            session_id,
             applied,
             script_path,
             script_revision,
             scene_revision,
+            scene_document,
             script_binding_id,
             binding_revision,
             origin,
         } => {
+            let last_synced = state.last_synced_canonical_script.read().await.clone();
             let managed_copy_path = if origin == SCRIPT_ORIGIN_USER_FILE {
-                let copy = managed_export_copy_path(&workspace_root, &script_path);
-                copy.is_file().then(|| copy.display().to_string())
+                let copy = managed_export_copy_path(&workspace_root, &session_id, &script_path);
+                if copy.is_file() {
+                    Some(copy.display().to_string())
+                } else {
+                    verified_legacy_managed_export_copy_path(
+                        &workspace_root,
+                        &session_id,
+                        &script_path,
+                        last_synced.as_ref(),
+                    )
+                    .map(|legacy| legacy.display().to_string())
+                }
             } else {
                 None
             };
@@ -915,30 +2934,220 @@ fn get_current_live_script_source_inner(
                 })
                 .await?;
 
+            let mut effective_source = applied.source;
+            let mut effective_source_sha256 = applied.source_sha256;
+            let mut effective_bindings = applied.bindings;
+            let mut effective_canonical = origin != SCRIPT_ORIGIN_USER_FILE;
+            let mut effective_scene_revision = scene_revision;
+            let mut effective_unpatched_scene_drift = applied.unpatched_scene_drift;
+            let mut effective_script_revision = script_revision;
+            let mut effective_script_binding_id = script_binding_id;
+            let mut effective_binding_revision = binding_revision;
+            let mut refreshed_ws_notify: Option<(String, Option<String>, u64)> = None;
+
+            // For Fullmag-generated canonical snapshots (`generated_canonical == true`)
+            // backed by a synced canonical script (e.g. imported `.fms` after
+            // `POST /model/syncs` or a synced generated scratch script), refresh
+            // `snapshot.applied_script` atomically when the scene advances past
+            // `applied` so `GET /model/script`, subsequent `/model/script/patch`
+            // commits, and `.fms` export all agree on the same revision & hash.
+            // Manually authored user-applied scripts (`generated_canonical == false`),
+            // `user_file` scripts, and unsynced `LazyScratch` starter scripts
+            // (`last_synced == None`, where the Code Editor relies on
+            // `applied.scene_revision` to detect `SCENE_AHEAD` drift) are preserved
+            // strictly untouched.
+            if applied.generated_canonical && origin == SCRIPT_ORIGIN_GENERATED {
+                if let (Some(doc), Some(synced)) = (scene_document.as_ref(), last_synced.as_ref()) {
+                    let current_scene_sha256 = canonical_scene_document_sha256(doc)?;
+                    let synced_matches_scene = (script_path.as_os_str().is_empty()
+                        || comparable_path(&synced.path) == comparable_path(&script_path))
+                        && synced.scene_revision == doc.revision
+                        && synced.scene_sha256 == current_scene_sha256
+                        && synced.script_sha256 == effective_source_sha256;
+                    let applied_matches_scene = applied.scene_revision == doc.revision
+                        && !applied.unpatched_scene_drift
+                        && match applied.generated_scene_sha256.as_deref() {
+                            Some(sha) => sha == current_scene_sha256.as_str(),
+                            None => synced_matches_scene,
+                        };
+                    if !applied_matches_scene {
+                        let expected_script_revision = script_revision;
+                        let prev_applied_sha = effective_source_sha256.clone();
+                        let prev_disk_sha_at_apply = applied.disk_sha256_at_apply.clone();
+                        match render_canonical_scene_source_text(
+                            state.repo_root.clone(),
+                            workspace_root.clone(),
+                            doc.clone(),
+                        )
+                        .await
+                        {
+                            Ok(rendered_source) => {
+                                let script_display = script_path.display().to_string();
+                                let analysis = fullmag_script_cst::analyze_script_with_path(
+                                    &rendered_source,
+                                    Some(&script_display),
+                                    None,
+                                    &cached_schema.schema,
+                                    None,
+                                );
+                                let rendered_sha = sha256_hex(rendered_source.as_bytes());
+                                let rendered_bindings = analysis.bindings;
+
+                                #[cfg(test)]
+                                {
+                                    let hook = state
+                                        .before_generated_script_refresh_commit_hook
+                                        .lock()
+                                        .await
+                                        .take();
+                                    if let Some(hook) = hook {
+                                        hook.entered.notify_one();
+                                        hook.resume.notified().await;
+                                    }
+                                }
+
+                                // Commit refreshed `S2_applied` atomically ONLY if the
+                                // session, scene revision/hash, script_revision, and
+                                // prior generated `applied_script` (including
+                                // `disk_sha256_at_apply`) still match — never clobbering
+                                // a concurrent manual `/apply`, `/save`, or scene edit.
+                                let commit_outcome = {
+                                    let mut current = state.current_live_state.write().await;
+                                    let Some(snapshot) = current.as_mut() else {
+                                        return Err(ApiError::not_found(
+                                            "no active local live workspace",
+                                        ));
+                                    };
+                                    let current_scene_matches =
+                                        snapshot.session.session_id == session_id
+                                            && snapshot.scene_document.as_ref().is_some_and(
+                                                |live_doc| {
+                                                    live_doc.revision == doc.revision
+                                                        && canonical_scene_document_sha256(live_doc)
+                                                            .is_ok_and(|sha| {
+                                                                sha == current_scene_sha256
+                                                            })
+                                                },
+                                            );
+                                    let current_applied_matches =
+                                        snapshot.script_revision == expected_script_revision
+                                            && snapshot.applied_script.as_ref().is_some_and(
+                                                |curr| {
+                                                    curr.generated_canonical
+                                                        && curr.source_sha256 == prev_applied_sha
+                                                        && curr.disk_sha256_at_apply
+                                                            == prev_disk_sha_at_apply
+                                                },
+                                            );
+                                    if current_scene_matches && current_applied_matches {
+                                        snapshot.script_revision =
+                                            snapshot.script_revision.saturating_add(1).max(1);
+                                        let next_script_rev = snapshot.script_revision;
+                                        let (cur_binding_id, cur_binding_rev) = snapshot
+                                            .ensure_script_binding_identity(&workspace_root);
+                                        let refreshed_applied = AppliedScriptSnapshot {
+                                            source: rendered_source.clone(),
+                                            source_sha256: rendered_sha.clone(),
+                                            disk_sha256_at_apply: prev_disk_sha_at_apply,
+                                            scene_revision: doc.revision,
+                                            bindings: rendered_bindings.clone(),
+                                            runtime_trace: Vec::new(),
+                                            unpatched_scene_drift: false,
+                                            dependency_fingerprints:
+                                                std::collections::BTreeMap::new(),
+                                            generated_canonical: true,
+                                            generated_scene_sha256: Some(
+                                                current_scene_sha256.clone(),
+                                            ),
+                                        };
+                                        snapshot.applied_script = Some(refreshed_applied.clone());
+                                        snapshot.record_scene_history(doc.clone());
+                                        snapshot.record_script_restore_snapshot(
+                                            PairedScriptRestoreSnapshot {
+                                                scene_revision: doc.revision,
+                                                script_revision: next_script_rev,
+                                                scene_document: doc.clone(),
+                                                applied_script: refreshed_applied,
+                                                script_binding_id: cur_binding_id.clone(),
+                                                binding_revision: cur_binding_rev,
+                                            },
+                                        );
+                                        snapshot.state_version =
+                                            snapshot.state_version.wrapping_add(1);
+                                        Some((
+                                            next_script_rev,
+                                            cur_binding_id,
+                                            cur_binding_rev,
+                                            snapshot.run.as_ref().map(|r| r.run_id.clone()),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                };
+
+                                if let Some((
+                                    next_script_rev,
+                                    cur_binding_id,
+                                    cur_binding_rev,
+                                    run_id,
+                                )) = commit_outcome
+                                {
+                                    effective_source_sha256 = rendered_sha;
+                                    effective_source = rendered_source;
+                                    effective_bindings = rendered_bindings;
+                                    effective_canonical = true;
+                                    effective_scene_revision = Some(doc.revision);
+                                    effective_unpatched_scene_drift = false;
+                                    effective_script_revision = next_script_rev;
+                                    effective_script_binding_id = cur_binding_id;
+                                    effective_binding_revision = cur_binding_rev;
+                                    refreshed_ws_notify =
+                                        Some((session_id.clone(), run_id, next_script_rev));
+                                } else if allow_scene_retry {
+                                    return get_current_live_script_source_inner(state, false).await;
+                                } else {
+                                    return Err(ApiError::conflict(
+                                        "scene or script changed while refreshing canonical script",
+                                    ));
+                                }
+                            }
+                            Err(_) => {
+                                effective_canonical = false;
+                                effective_scene_revision = Some(applied.scene_revision);
+                                effective_unpatched_scene_drift = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((sid, rid, rev)) = refreshed_ws_notify {
+                let _ = crate::publish_current_live_script_invalidation(state, sid, rid, rev).await;
+            }
+
             let disk_write_policy = resolve_disk_write_policy(&workspace_root, &script_path, origin);
-            let applied_normalized_sha = normalized_lf_sha256_hex(applied.source.as_bytes());
-            let unsaved_to_disk = disk_sha256.as_deref() != Some(applied.source_sha256.as_str())
-                && disk_normalized_sha256.as_deref() != Some(applied_normalized_sha.as_str());
+            let effective_normalized_sha = normalized_lf_sha256_hex(effective_source.as_bytes());
+            let unsaved_to_disk = disk_sha256.as_deref() != Some(effective_source_sha256.as_str())
+                && disk_normalized_sha256.as_deref() != Some(effective_normalized_sha.as_str());
 
             Ok(ScriptSourceResponse {
                 script_path: script_path.display().to_string(),
-                bytes: applied.source.len(),
-                source: applied.source,
+                bytes: effective_source.len(),
+                source: effective_source,
                 origin: origin.to_string(),
                 managed_copy_path,
-                canonical: origin != SCRIPT_ORIGIN_USER_FILE,
-                script_revision,
-                scene_revision,
-                script_binding_id,
-                binding_revision,
-                source_sha256: applied.source_sha256,
+                canonical: effective_canonical,
+                script_revision: effective_script_revision,
+                scene_revision: effective_scene_revision,
+                script_binding_id: effective_script_binding_id,
+                binding_revision: effective_binding_revision,
+                source_sha256: effective_source_sha256,
                 disk_sha256,
                 disk_source,
                 disk_write_policy,
                 unsaved_to_disk,
                 disk_drift,
-                bindings: applied.bindings,
-                unpatched_scene_drift: applied.unpatched_scene_drift,
+                bindings: effective_bindings,
+                unpatched_scene_drift: effective_unpatched_scene_drift,
             })
         }
         LoadPlan::LazyScratch {
@@ -1055,6 +3264,7 @@ fn get_current_live_script_source_inner(
                         unpatched_scene_drift: false,
                         dependency_fingerprints: std::collections::BTreeMap::new(),
                         generated_canonical: true,
+                        generated_scene_sha256: None,
                     };
                     snapshot.applied_script = Some(applied.clone());
                     let hist_scene = snapshot
@@ -1118,22 +3328,32 @@ fn get_current_live_script_source_inner(
             })
         }
         LoadPlan::DiskFile {
+            session_id,
             script_path,
             script_revision,
             scene_revision,
+            scene_document,
             script_binding_id,
             binding_revision,
             origin,
         } => {
+            let last_synced = state.last_synced_canonical_script.read().await.clone();
             let original_script_path = script_path.clone();
             let mut managed_copy_path = None;
             // Bind initial read of a `user_file` strictly to the user's original
             // script bytes (ADR 0091), never silently swapping to a managed export
             // copy that could lose user comments/loops or collide across basenames.
             let (read_path, canonical) = if origin == SCRIPT_ORIGIN_USER_FILE {
-                let copy = managed_export_copy_path(&workspace_root, &script_path);
+                let copy = managed_export_copy_path(&workspace_root, &session_id, &script_path);
                 if copy.is_file() {
                     managed_copy_path = Some(copy.display().to_string());
+                } else if let Some(legacy) = verified_legacy_managed_export_copy_path(
+                    &workspace_root,
+                    &session_id,
+                    &script_path,
+                    last_synced.as_ref(),
+                ) {
+                    managed_copy_path = Some(legacy.display().to_string());
                 }
                 (script_path, false)
             } else {
@@ -1150,7 +3370,7 @@ fn get_current_live_script_source_inner(
             let script_display = read_path.display().to_string();
             let source_path = read_path.clone();
             let disk_path = original_script_path.clone();
-            let (source, disk_sha256, disk_normalized_sha256) =
+            let (disk_file_source, disk_sha256, disk_normalized_sha256) =
                 run_blocking_script_operation(move || {
                     let source = std::fs::read_to_string(&source_path).map_err(|error| {
                         ApiError::internal(format!(
@@ -1176,6 +3396,47 @@ fn get_current_live_script_source_inner(
                 })
                 .await?;
 
+            let mut source = disk_file_source;
+            let mut effective_canonical = canonical;
+            let mut effective_scene_revision = scene_revision;
+            let mut effective_unpatched_scene_drift = false;
+
+            if origin == SCRIPT_ORIGIN_GENERATED {
+                if let (Some(doc), Some(synced)) = (scene_document.as_ref(), last_synced.as_ref()) {
+                    let current_scene_sha256 = canonical_scene_document_sha256(doc)?;
+                    let synced_matches_scene =
+                        comparable_path(&synced.path) == comparable_path(&read_path)
+                            && synced.scene_revision == doc.revision
+                            && synced.scene_sha256 == current_scene_sha256
+                            && disk_sha256.as_deref() == Some(synced.script_sha256.as_str());
+                    if !synced_matches_scene {
+                        let rendered = render_canonical_scene_source_text(
+                            state.repo_root.clone(),
+                            workspace_root.clone(),
+                            doc.clone(),
+                        )
+                        .await;
+                        match rendered {
+                            Ok(rendered_source) => {
+                                source = rendered_source;
+                                effective_canonical = true;
+                                effective_scene_revision = Some(doc.revision);
+                                effective_unpatched_scene_drift = false;
+                            }
+                            Err(_) => {
+                                // Rendering failed (e.g. incomplete physics): fall back
+                                // honestly to the disk file with its synced revision and
+                                // explicit drift instead of claiming stale Python matches
+                                // the edited scene revision.
+                                effective_canonical = false;
+                                effective_scene_revision = Some(synced.scene_revision);
+                                effective_unpatched_scene_drift = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             let source_sha256 = sha256_hex(source.as_bytes());
             let source_normalized_sha256 = normalized_lf_sha256_hex(source.as_bytes());
             let analysis = fullmag_script_cst::analyze_script_with_path(
@@ -1196,9 +3457,9 @@ fn get_current_live_script_source_inner(
                 source,
                 origin: origin.to_string(),
                 managed_copy_path,
-                canonical,
+                canonical: effective_canonical,
                 script_revision,
-                scene_revision,
+                scene_revision: effective_scene_revision,
                 script_binding_id,
                 binding_revision,
                 source_sha256,
@@ -1208,7 +3469,7 @@ fn get_current_live_script_source_inner(
                 unsaved_to_disk,
                 disk_drift: false,
                 bindings: analysis.bindings,
-                unpatched_scene_drift: false,
+                unpatched_scene_drift: effective_unpatched_scene_drift,
             })
         }
     }
@@ -1235,8 +3496,11 @@ pub(crate) fn scene_is_genuinely_empty(scene: &SceneDocument) -> bool {
         && scene.antenna_spectrum_requests.is_empty()
         && scene.elasticity_modules.is_empty()
         && scene.magnetoelastic_modules.is_empty()
+        && scene.piezoelectric_modules.is_empty()
+        && scene.electric_bcs.is_empty()
         && scene.acoustic_drives.is_empty()
         && scene.mechanical_bcs.is_empty()
+        && scene.mechanical_interfaces.is_empty()
         && scene.field_drives.drives.is_empty()
         && scene.field_drives.mask_drives.is_empty()
         && scene.monitors.planar.is_empty()
@@ -2111,7 +4375,7 @@ pub(crate) fn applied_script_source_to_study_execution_inputs(
         .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
     let policy = match progress_sender {
         Some(sender) => PythonHelperOutputPolicy::Progress { sender },
-        None => PythonHelperOutputPolicy::Bounded {
+        None => PythonHelperOutputPolicy::BoundedAppliedRunConfig {
             workspace_root: &private_dir,
         },
     };
@@ -2840,9 +5104,32 @@ pub(crate) fn scene_document_builder_projection(
 }
 
 pub(crate) fn scene_document_overrides(scene_document: &SceneDocument) -> Result<Value, ApiError> {
-    Ok(scene_document_problem_projection(scene_document)
+    let mut overrides = scene_document_problem_projection(scene_document)
         .map_err(|error| ApiError::bad_request(error.message))?
-        .rewrite_overrides)
+        .rewrite_overrides;
+    if let Some(map) = overrides.as_object_mut() {
+        let mut hidden_ids: Vec<String> = scene_document
+            .objects
+            .iter()
+            .filter(|obj| !obj.visible)
+            .map(|obj| obj.id.clone())
+            .collect();
+        hidden_ids.sort();
+        map.entry("hidden_scene_object_ids".to_string())
+            .or_insert_with(|| serde_json::json!(hidden_ids));
+
+        let mut notes_map = serde_json::Map::new();
+        let mut sorted_objects: Vec<&fullmag_authoring::SceneObject> =
+            scene_document.objects.iter().collect();
+        sorted_objects.sort_by(|a, b| a.id.cmp(&b.id));
+        for obj in sorted_objects {
+            if let Some(note) = obj.notes.as_ref().filter(|n| !n.is_empty()) {
+                notes_map.insert(obj.id.clone(), Value::String(note.clone()));
+            }
+        }
+        map.insert("scene_object_notes".to_string(), Value::Object(notes_map));
+    }
+    Ok(overrides)
 }
 
 /// Resolve the one Fullmag Python interpreter for `repo_root` (see
@@ -2888,7 +5175,12 @@ pub(crate) fn python_workspace_root(root: &Path) -> PathBuf {
 #[derive(Clone, Copy)]
 enum PythonHelperOutputPolicy<'a> {
     Capture,
-    Bounded { workspace_root: &'a Path },
+    Bounded {
+        workspace_root: &'a Path,
+    },
+    BoundedAppliedRunConfig {
+        workspace_root: &'a Path,
+    },
     Progress {
         sender: &'a tokio::sync::mpsc::Sender<PythonHelperProgress>,
     },
@@ -3027,8 +5319,15 @@ fn run_python_helper_with_policy_and_extra_pythonpath(
                     interpreter.path.display()
                 ))
             }),
-            PythonHelperOutputPolicy::Bounded { workspace_root } => {
-                match run_bounded_python_helper(command, workspace_root) {
+            PythonHelperOutputPolicy::Bounded { workspace_root }
+            | PythonHelperOutputPolicy::BoundedAppliedRunConfig { workspace_root } => {
+                let (maximum, deadline) = bounded_output_budget(policy);
+                match run_bounded_python_helper_with_budget(
+                    command,
+                    workspace_root,
+                    maximum,
+                    deadline,
+                ) {
                     Ok(output) => Ok(output),
                     Err(BoundedHelperError::Spawn(error)) => Err(ApiError::internal(format!(
                         "failed to spawn python helper ({}): {error}",
@@ -3247,21 +5546,28 @@ struct BoundedHelperLogGuard {
     stderr_path: PathBuf,
 }
 
+fn bounded_output_budget(policy: PythonHelperOutputPolicy<'_>) -> (u64, Duration) {
+    if matches!(
+        policy,
+        PythonHelperOutputPolicy::BoundedAppliedRunConfig { .. }
+    ) {
+        (
+            BOUNDED_APPLIED_RUN_CONFIG_OUTPUT_LIMIT,
+            BOUNDED_APPLIED_RUN_CONFIG_TIMEOUT,
+        )
+    } else {
+        (
+            BOUNDED_PYTHON_HELPER_LOG_LIMIT,
+            BOUNDED_PYTHON_HELPER_TIMEOUT,
+        )
+    }
+}
+
 impl Drop for BoundedHelperLogGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.stdout_path);
         let _ = fs::remove_file(&self.stderr_path);
     }
-}
-
-fn run_bounded_python_helper(command: ProcessCommand, workspace_root: &Path) -> Result<Output, BoundedHelperError> {
-    run_bounded_python_helper_with_limit(command, workspace_root, BOUNDED_PYTHON_HELPER_LOG_LIMIT)
-}
-
-fn run_bounded_python_helper_with_limit(
-    command: ProcessCommand, workspace_root: &Path, maximum: u64,
-) -> Result<Output, BoundedHelperError> {
-    run_bounded_python_helper_with_budget(command, workspace_root, maximum, BOUNDED_PYTHON_HELPER_TIMEOUT)
 }
 
 fn run_bounded_python_helper_with_budget(
@@ -4673,11 +6979,38 @@ pub(crate) fn capture_startup_script_scene_with_options(
 
 #[cfg(test)]
 mod python_command_env_tests {
-    use super::{python_command, repo_root};
-    use crate::compute_operator_env::{
-        LOCAL_COMPUTE_OPERATOR_TOKEN_ENV, SCRIPT_AUTHORING_PIN_ENV,
+    use super::{
+        PythonHelperOutputPolicy, bounded_helper_log_size_with_limit, bounded_output_budget,
+        python_command, repo_root,
     };
+    use crate::compute_operator_env::{LOCAL_COMPUTE_OPERATOR_TOKEN_ENV, SCRIPT_AUTHORING_PIN_ENV};
     use std::ffi::OsStr;
+
+    #[test]
+    fn applied_run_config_budget_admits_mesh_payload_without_loosening_authoring() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let (authoring_bytes, authoring_deadline) =
+            bounded_output_budget(PythonHelperOutputPolicy::Bounded {
+                workspace_root: root,
+            });
+        let (run_bytes, run_deadline) =
+            bounded_output_budget(PythonHelperOutputPolicy::BoundedAppliedRunConfig {
+                workspace_root: root,
+            });
+        let stdout = root.join("mesh-run-config.json");
+        let stderr = root.join("diagnostics.log");
+        let file = std::fs::File::create(&stdout).unwrap();
+        let mesh_payload_bytes = 24 * 1024 * 1024;
+        file.set_len(mesh_payload_bytes).unwrap();
+        std::fs::write(&stderr, b"mesh export ready").unwrap();
+        assert_eq!(authoring_deadline.as_secs(), 30);
+        assert_eq!(run_deadline.as_secs(), 900);
+        assert!(bounded_helper_log_size_with_limit(&stdout, &stderr, authoring_bytes).is_err());
+        assert!(bounded_helper_log_size_with_limit(&stdout, &stderr, run_bytes).is_ok());
+        file.set_len(run_bytes).unwrap();
+        assert!(bounded_helper_log_size_with_limit(&stdout, &stderr, run_bytes).is_err());
+    }
 
     #[test]
     fn python_command_scrubs_operator_token_and_script_authoring_pin() {
@@ -4688,5 +7021,248 @@ mod python_command_env_tests {
         assert!(command.get_envs().any(|(key, value)| {
             key == OsStr::new(SCRIPT_AUTHORING_PIN_ENV) && value.is_none()
         }));
+    }
+
+    #[test]
+    fn solver_partial_override_merge_preserves_siblings_handles_mode_switch_and_guard_rejects_revert() {
+        let base = serde_json::json!({
+            "solver": {
+                "integrator": "rk45",
+                "adaptive_timestep": {
+                    "atol": 1e-6,
+                    "rtol": 1e-5,
+                    "dt_min": 2e-15,
+                    "safety": 0.9,
+                    "growth_limit": 5.0,
+                    "shrink_limit": 0.1
+                },
+                "relax": {
+                    "algorithm": "llg_overdamped",
+                    "torque_tolerance": 1e-4,
+                    "energy_tolerance": 1e-8,
+                    "max_steps": 5000
+                }
+            }
+        });
+
+        // Partial nested adaptive_timestep patch preserves rtol, dt_min, safety, relax!
+        let merged = super::merge_explicit_overrides_onto_scene_overrides(
+            base.clone(),
+            &serde_json::json!({
+                "solver": {
+                    "adaptive_timestep": { "atol": 3e-7 }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(merged["solver"]["adaptive_timestep"]["atol"], 3e-7);
+        assert_eq!(merged["solver"]["adaptive_timestep"]["rtol"], 1e-5);
+        assert_eq!(merged["solver"]["adaptive_timestep"]["dt_min"], 2e-15);
+        assert_eq!(merged["solver"]["adaptive_timestep"]["safety"], 0.9);
+        assert_eq!(merged["solver"]["relax"]["torque_tolerance"], 1e-4);
+
+        // Switching to fixed_timestep clears adaptive_timestep cleanly!
+        let switched_fixed = super::merge_explicit_overrides_onto_scene_overrides(
+            base.clone(),
+            &serde_json::json!({
+                "solver": {
+                    "fixed_timestep": 5e-14
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(switched_fixed["solver"]["fixed_timestep"], 5e-14);
+        assert!(switched_fixed["solver"].get("adaptive_timestep").is_none());
+
+        // Guard rejects silent revert of non-overridden rtol when only atol was sent!
+        let mut before = fullmag_authoring::ScriptBuilderSolverState::default();
+        before.fixed_timestep.clear();
+        before.adaptive_timestep = Some(fullmag_authoring::ScriptBuilderAdaptiveTimestepState {
+            tolerance_mode: "advanced".to_string(),
+            atol: "1e-6".to_string(),
+            rtol: "1e-5".to_string(),
+            dt_initial: String::new(),
+            dt_min: "2e-15".to_string(),
+            dt_max: String::new(),
+            safety: "0.9".to_string(),
+            growth_limit: "5.0".to_string(),
+            shrink_limit: "0.1".to_string(),
+            max_spin_rotation: String::new(),
+            norm_tolerance: String::new(),
+        });
+        let mut after_ok = before.clone();
+        after_ok.adaptive_timestep.as_mut().unwrap().atol = "3e-07".to_string();
+        let explicit = serde_json::json!({ "solver": { "adaptive_timestep": { "atol": 3e-7 } } });
+        assert!(
+            super::verify_non_overridden_solver_preserved(&before, &after_ok, false, &explicit)
+                .is_ok()
+        );
+
+        let mut after_reverted = after_ok.clone();
+        after_reverted.adaptive_timestep.as_mut().unwrap().rtol = "1e-4".to_string();
+        let err = super::verify_non_overridden_solver_preserved(
+            &before,
+            &after_reverted,
+            false,
+            &explicit,
+        )
+        .expect_err("reverted non-overridden rtol must fail closed");
+        assert_eq!(
+            err.code.as_deref(),
+            Some("sync_override_reverted_scene_field")
+        );
+
+        // Micro-scale f64 comparisons must distinguish fs/ps timesteps and Aex (~1e-12).
+        assert!(!super::approx_opt_f64_eq(Some(2e-15), Some(8e-15), false));
+        assert!(!super::approx_opt_f64_eq(Some(13e-12), Some(12e-12), false));
+        assert!(super::approx_opt_f64_eq(
+            Some(2e-15),
+            Some(2e-15 * (1.0 + 1e-12)),
+            false
+        ));
+
+        // Distinct stage-local fixed_timestep (8e-15 vs global 2e-15) must NOT be stripped
+        // when global fixed_timestep changes to 3e-15, while an inheriting stage (2e-15) IS stripped.
+        let fixed_base = serde_json::json!({
+            "solver": {
+                "integrator": "rk45",
+                "fixed_timestep": 2e-15
+            },
+            "stages": [
+                {
+                    "kind": "run",
+                    "stage_id": "stage_local",
+                    "integrator": "rk45",
+                    "fixed_timestep": 8e-15
+                },
+                {
+                    "kind": "run",
+                    "stage_id": "stage_inheriting",
+                    "integrator": "rk45",
+                    "fixed_timestep": 2e-15
+                }
+            ]
+        });
+        let merged_fixed = super::merge_explicit_overrides_onto_scene_overrides(
+            fixed_base,
+            &serde_json::json!({ "solver": { "fixed_timestep": 3e-15 } }),
+        )
+        .unwrap();
+        assert_eq!(merged_fixed["solver"]["fixed_timestep"], 3e-15);
+        assert_eq!(
+            merged_fixed["stages"][0]["fixed_timestep"], 8e-15,
+            "distinct stage-local fs timestep must NOT be stripped on global solver override"
+        );
+        assert!(
+            merged_fixed["stages"][1].get("fixed_timestep").is_none(),
+            "inheriting run stage matching global 2e-15 must strip stale fixed_timestep"
+        );
+
+        // Stage with custom advanced safety/growth_limit or distinct max_error dt_min must NOT match global.
+        let custom_adapt_base = serde_json::json!({
+            "solver": {
+                "integrator": "rk45",
+                "adaptive_timestep": {
+                    "tolerance_mode": "advanced",
+                    "atol": 1e-6,
+                    "rtol": 1e-4,
+                    "dt_min": 1e-15,
+                    "safety": 0.9,
+                    "growth_limit": 2.0,
+                    "shrink_limit": 0.2
+                }
+            },
+            "stages": [
+                {
+                    "kind": "run",
+                    "stage_id": "custom_safety",
+                    "integrator": "rk45",
+                    "adaptive_timestep": {
+                        "tolerance_mode": "advanced",
+                        "atol": 1e-6,
+                        "rtol": 1e-4,
+                        "dt_min": 1e-15,
+                        "safety": 0.75,
+                        "growth_limit": 2.0,
+                        "shrink_limit": 0.2
+                    }
+                }
+            ]
+        });
+        let merged_adapt = super::merge_explicit_overrides_onto_scene_overrides(
+            custom_adapt_base,
+            &serde_json::json!({ "solver": { "adaptive_timestep": { "atol": 5e-7 } } }),
+        )
+        .unwrap();
+        assert_eq!(
+            merged_adapt["stages"][0]["adaptive_timestep"]["safety"], 0.75,
+            "stage with custom safety must NOT be misclassified as inheriting global"
+        );
+
+        let max_err_solver = serde_json::json!({
+            "integrator": "rk45",
+            "max_err": 5e-7,
+            "dt_min": 1e-16
+        });
+        let stage_diff_dt_min = serde_json::json!({
+            "kind": "run",
+            "integrator": "rk45",
+            "adaptive_timestep": {
+                "tolerance_mode": "max_error",
+                "atol": 5e-7,
+                "rtol": 0.0,
+                "dt_min": 2e-15
+            }
+        });
+        assert!(
+            !super::override_stage_matches_solver(
+                stage_diff_dt_min.as_object().unwrap(),
+                max_err_solver.as_object().unwrap()
+            ),
+            "max_error stage with distinct dt_min must NOT match global"
+        );
+
+        // verify_non_overridden_stages_preserved must catch stage-local 8e-15 reverting
+        // to global 3e-15 during a global solver override AND during an unrelated {pbc} override.
+        let mut scene_before = fullmag_authoring::SceneDocument::default();
+        scene_before.study.solver.integrator = "rk45".to_string();
+        scene_before.study.solver.fixed_timestep = "2e-15".to_string();
+        let mut local_stage = fullmag_authoring::SceneStudyStageState::default();
+        local_stage.kind = "run".to_string();
+        local_stage
+            .extra
+            .insert("stage_id".to_string(), serde_json::json!("stage_local"));
+        local_stage.integrator = "rk45".to_string();
+        local_stage.fixed_timestep = fullmag_authoring::SceneStageF64::Number(8e-15);
+        scene_before.study.stages.push(local_stage);
+
+        let mut scene_corrupted_on_solver = scene_before.clone();
+        scene_corrupted_on_solver.study.solver.fixed_timestep = "3e-15".to_string();
+        scene_corrupted_on_solver.study.stages[0].fixed_timestep =
+            fullmag_authoring::SceneStageF64::Number(3e-15);
+        let solver_err = super::verify_non_overridden_stages_preserved(
+            &scene_before,
+            &scene_corrupted_on_solver,
+            &serde_json::json!({ "solver": { "fixed_timestep": 3e-15 } }),
+        )
+        .expect_err("non-inheriting stage reverted on global solver override must fail closed");
+        assert_eq!(
+            solver_err.code.as_deref(),
+            Some("sync_override_reverted_scene_field")
+        );
+
+        let mut scene_corrupted_on_pbc = scene_before.clone();
+        scene_corrupted_on_pbc.study.stages[0].fixed_timestep =
+            fullmag_authoring::SceneStageF64::Number(2e-15);
+        let pbc_err = super::verify_non_overridden_stages_preserved(
+            &scene_before,
+            &scene_corrupted_on_pbc,
+            &serde_json::json!({ "pbc": { "x": true, "y": false, "z": false } }),
+        )
+        .expect_err("stage-local add_run reverted to global on unrelated override must fail closed");
+        assert_eq!(
+            pbc_err.code.as_deref(),
+            Some("sync_override_reverted_scene_field")
+        );
     }
 }

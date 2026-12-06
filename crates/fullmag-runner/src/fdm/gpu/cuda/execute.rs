@@ -1246,6 +1246,11 @@ fn execute_pure_elastic_fdm_gpu(
         });
     }
     super::elastodynamics_binding::ensure_cuda_elastodynamics_supported(Some(elasto))?;
+    if elasto.has_piezoelectricity && plan.precision != fullmag_ir::ExecutionPrecision::Double {
+        return Err(RunError {
+            message: "piezoelectric_requires_fp64_double: CUDA FDM piezoelectricity strictly requires double (FP64) precision".to_string(),
+        });
+    }
     if plan.precision == fullmag_ir::ExecutionPrecision::Single
         && elasto.mode != fullmag_ir::FdmMechanicalModeIR::VerletSubcycled
     {
@@ -1316,14 +1321,28 @@ fn execute_pure_elastic_fdm_gpu(
                                    wall_ns: u64|
      -> Result<StepStats, RunError> {
         let (e_el, e_kin_el, _e_mel, res_norm, _max_u, _max_eps) = backend.get_mech_scalars()?;
+        let (e_elec, h_piezo, gauss_residual_norm, e_total) = if elasto.has_piezoelectricity {
+            let pz = backend.get_piezo_scalars()?;
+            (
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.h_piezo_j + e_kin_el,
+            )
+        } else {
+            (0.0, 0.0, 0.0, e_el + e_kin_el)
+        };
         Ok(StepStats {
             step,
             time,
             dt,
             e_el,
             e_kin_el,
-            e_total: e_el + e_kin_el,
+            e_elec,
+            h_piezo,
+            e_total,
             elastic_residual_norm: res_norm,
+            gauss_residual_norm,
             wall_time_ns: wall_ns,
             ..StepStats::default()
         })
@@ -1451,6 +1470,17 @@ fn execute_pure_elastic_fdm_gpu(
         )?;
     }
 
+    if elasto.has_piezoelectricity {
+        let pz = backend.get_piezo_scalars()?;
+        provenance.piezoelectric_telemetry =
+            crate::fdm::cpu::elastodynamics_driver::build_fdm_piezo_telemetry(
+                elasto,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.max_abs_phi_e_v,
+            );
+    }
     receipt_lifecycle.finalize_after_outcome(
         &backend,
         &mut provenance,
@@ -1571,6 +1601,7 @@ impl CudaFdmSessionKey {
 pub(crate) struct PersistentCudaFdmSession {
     backend: Option<NativeFdmBackend>,
     key: Option<CudaFdmSessionKey>,
+    configured_vortex_key: Option<[u64; 4]>,
     resident_magnetization: Option<Vec<[f64; 3]>>,
     stats: PersistentCudaFdmSessionStats,
 }
@@ -1581,6 +1612,7 @@ impl PersistentCudaFdmSession {
         Self {
             backend: None,
             key: None,
+            configured_vortex_key: None,
             resident_magnetization: None,
             stats: PersistentCudaFdmSessionStats::default(),
         }
@@ -1589,6 +1621,7 @@ impl PersistentCudaFdmSession {
     pub(crate) fn clear(&mut self) {
         self.backend = None;
         self.key = None;
+        self.configured_vortex_key = None;
         self.resident_magnetization = None;
     }
 
@@ -1620,6 +1653,35 @@ impl PersistentCudaFdmSession {
             artifact_writer,
             terminal,
             Some(self),
+            None,
+        )
+    }
+
+    pub(crate) fn execute_cuda_fdm_with_terminal_vortex(
+        &mut self,
+        requested_backend: fullmag_ir::BackendTarget,
+        requested_device: &str,
+        execution_mode: fullmag_ir::ExecutionMode,
+        plan: &FdmPlanIR,
+        until_seconds: f64,
+        outputs: &[OutputIR],
+        live: Option<LiveStepConsumer<'_>>,
+        artifact_writer: Option<ArtifactPipelineSender>,
+        terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+        terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
+    ) -> Result<ExecutedRun, RunError> {
+        execute_cuda_fdm_impl(
+            requested_backend,
+            requested_device,
+            execution_mode,
+            plan,
+            until_seconds,
+            outputs,
+            live,
+            artifact_writer,
+            terminal,
+            Some(self),
+            terminal_vortex,
         )
     }
 }
@@ -1647,10 +1709,40 @@ pub(crate) fn execute_cuda_fdm(
         artifact_writer,
         terminal,
         None,
+        None,
     )
 }
 
 #[cfg(feature = "cuda")]
+pub(crate) fn execute_cuda_fdm_with_terminal_vortex(
+    requested_backend: fullmag_ir::BackendTarget,
+    requested_device: &str,
+    execution_mode: fullmag_ir::ExecutionMode,
+    plan: &FdmPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    live: Option<LiveStepConsumer<'_>>,
+    artifact_writer: Option<ArtifactPipelineSender>,
+    terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+    terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
+) -> Result<ExecutedRun, RunError> {
+    execute_cuda_fdm_impl(
+        requested_backend,
+        requested_device,
+        execution_mode,
+        plan,
+        until_seconds,
+        outputs,
+        live,
+        artifact_writer,
+        terminal,
+        None,
+        terminal_vortex,
+    )
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
 fn execute_cuda_fdm_impl(
     requested_backend: fullmag_ir::BackendTarget,
     requested_device: &str,
@@ -1662,6 +1754,7 @@ fn execute_cuda_fdm_impl(
     artifact_writer: Option<ArtifactPipelineSender>,
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
     mut persistent_session: Option<&mut PersistentCudaFdmSession>,
+    terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
 ) -> Result<ExecutedRun, RunError> {
     if plan.is_elastic_only() {
         let _ = requested_backend;
@@ -1815,10 +1908,12 @@ fn execute_cuda_fdm_impl(
         )
     });
     let mut reused_without_upload = false;
+    let mut configured_vortex_key = None;
     let mut backend = if let (Some(session), Some(key)) =
         (persistent_session.as_deref_mut(), persistent_key.as_ref())
     {
         let existing_backend = if session.key.as_ref() == Some(key) {
+            configured_vortex_key = session.configured_vortex_key;
             session.backend.take()
         } else {
             session.clear();
@@ -1827,6 +1922,7 @@ fn execute_cuda_fdm_impl(
         if let Some(mut backend) = existing_backend {
             let resident = session.resident_magnetization.take();
             session.key = None;
+            session.configured_vortex_key = None;
             backend.reconfigure_hysteresis_stage(plan, observation_policy.native)?;
             let needs_upload = resident.as_deref() != Some(plan.initial_magnetization.as_slice());
             if needs_upload {
@@ -1840,6 +1936,7 @@ fn execute_cuda_fdm_impl(
             backend
         } else {
             session.clear();
+            configured_vortex_key = None;
             let backend = if use_adaptive_batch {
                 NativeFdmBackend::create_for_adaptive_batch_with_policy(
                     plan,
@@ -1865,6 +1962,32 @@ fn execute_cuda_fdm_impl(
             NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
         }
     };
+    let track_vortex_during_run = crate::fdm::multilayer::outputs_request_vortex_core(outputs)
+        || artifact_writer
+            .as_ref()
+            .is_some_and(ArtifactPipelineSender::requests_vortex_core);
+    let track_vortex_any = track_vortex_during_run || terminal_vortex.is_some();
+    if track_vortex_any {
+        let resolved_vortex_config = terminal_vortex
+            .cloned()
+            .or_else(|| {
+                artifact_writer
+                    .as_ref()
+                    .and_then(ArtifactPipelineSender::vortex_tracker_params)
+                    .map(|p| p.config.clone())
+            })
+            .unwrap_or_default();
+        let cfg_key = [
+            resolved_vortex_config.min_abs_mz.to_bits(),
+            resolved_vortex_config.weight_power.to_bits(),
+            resolved_vortex_config.chirality_r_in_m.to_bits(),
+            resolved_vortex_config.local_energy_aperture_m.to_bits(),
+        ];
+        if configured_vortex_key != Some(cfg_key) {
+            backend.configure_single_grid_vortex_observables_v1(plan, &resolved_vortex_config)?;
+            configured_vortex_key = Some(cfg_key);
+        }
+    }
     if plan
         .elastodynamics
         .as_ref()
@@ -1977,6 +2100,9 @@ fn execute_cuda_fdm_impl(
         provenance.energy_minimizer_realization =
             cuda_fdm_direct_minimizer_realization(direct_minimizer.control.algorithm)
                 .map(str::to_string);
+    } else if plan.relaxation.is_some() {
+        provenance.energy_minimizer_realization =
+            Some(crate::relaxation::NATIVE_LLG_TIME_INTEGRATOR_REALIZATION.to_string());
     }
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)
@@ -2038,6 +2164,11 @@ fn execute_cuda_fdm_impl(
     if has_active_regional_drive_energy {
         apply_regional_drive_energy(plan, &mut initial_scalar_stats, &initial_magnetization);
     }
+    if track_vortex_during_run {
+        let vc = backend.snapshot_mtj_observables_v1(false, true)?.1;
+        current_stats.vortex_core = vc.clone();
+        initial_scalar_stats.vortex_core = vc;
+    }
     record_cuda_initial_scalar(
         plan,
         &initial_scalar_stats,
@@ -2082,6 +2213,7 @@ fn execute_cuda_fdm_impl(
             &mut energy_plateau,
             last_preview_revision,
             live_observations.as_mut(),
+            track_vortex_during_run,
         )?;
         latest_stats = outcome.latest_stats;
         if let Some(stats) = latest_stats.clone() {
@@ -2163,6 +2295,7 @@ fn execute_cuda_fdm_impl(
                     &mut field_capture_ledger,
                     &mut artifacts,
                     gpu_transport.as_mut(),
+                    track_vortex_during_run,
                 )?;
                 continue;
             }
@@ -2623,6 +2756,7 @@ fn execute_cuda_fdm_impl(
                 &mut field_capture_ledger,
                 &mut artifacts,
                 gpu_transport.as_mut(),
+                track_vortex_during_run,
             )?;
             let energy_plateau_range = if native_relaxation_control && !due_scalar_row {
                 energy_plateau.range()
@@ -2729,6 +2863,7 @@ fn execute_cuda_fdm_impl(
         &mut field_capture_ledger,
         &mut artifacts,
         gpu_transport.as_mut(),
+        track_vortex_any,
     )?;
 
     let terminal_capture = latest_stats
@@ -2966,6 +3101,17 @@ fn execute_cuda_fdm_impl(
             .last_step_effective_field_evaluation_count,
         last_step_energy_reduction_count: endpoint.last_step_energy_reduction_count,
     });
+    if let Some(elasto) = plan.elastodynamics.as_ref().filter(|e| e.has_piezoelectricity) {
+        let pz = backend.get_piezo_scalars()?;
+        provenance.piezoelectric_telemetry =
+            crate::fdm::cpu::elastodynamics_driver::build_fdm_piezo_telemetry(
+                elasto,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.max_abs_phi_e_v,
+            );
+    }
     receipt_lifecycle.finalize_after_outcome(
         &backend,
         &mut provenance,
@@ -3043,6 +3189,7 @@ fn execute_cuda_fdm_impl(
     if let (Some(session), Some(key)) = (persistent_session, persistent_key) {
         session.backend = Some(backend);
         session.key = Some(key);
+        session.configured_vortex_key = configured_vortex_key;
         session.resident_magnetization = Some(final_magnetization.clone());
     }
 
@@ -3072,6 +3219,26 @@ pub(crate) fn execute_cuda_fdm(
     _live: Option<LiveStepConsumer<'_>>,
     _artifact_writer: Option<ArtifactPipelineSender>,
     _terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+) -> Result<ExecutedRun, RunError> {
+    Err(RunError {
+        message:
+            "CUDA FDM backend requested but fullmag-runner was built without the 'cuda' feature"
+                .to_string(),
+    })
+}
+
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn execute_cuda_fdm_with_terminal_vortex(
+    _requested_backend: fullmag_ir::BackendTarget,
+    _requested_device: &str,
+    _execution_mode: fullmag_ir::ExecutionMode,
+    _plan: &FdmPlanIR,
+    _until_seconds: f64,
+    _outputs: &[OutputIR],
+    _live: Option<LiveStepConsumer<'_>>,
+    _artifact_writer: Option<ArtifactPipelineSender>,
+    _terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+    _terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
 ) -> Result<ExecutedRun, RunError> {
     Err(RunError {
         message:

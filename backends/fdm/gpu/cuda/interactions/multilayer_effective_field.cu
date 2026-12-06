@@ -43,6 +43,7 @@ __global__ void multilayer_effective_field_kernel(
     const Scalar *__restrict__ h_ani_z,
     DevicePrescribedMagneticEnergy prescribed, const Scalar *mx, const Scalar *my, const Scalar *mz,
     double ms,
+    const double *__restrict__ ms_field,
     const Scalar *__restrict__ h_mel_x,
     const Scalar *__restrict__ h_mel_y,
     const Scalar *__restrict__ h_mel_z,
@@ -97,8 +98,11 @@ __global__ void multilayer_effective_field_kernel(
                 (h_mtj_z != nullptr ? h_mtj_z[idx] : static_cast<Scalar>(0)) +
                 (h_oe_z != nullptr ? h_oe_z[idx] : static_cast<Scalar>(0));
 
-    if (prescribed.coefficients)
-        add_prescribed_mel_field(prescribed, idx, mx[idx], my[idx], mz[idx], ms, hx, hy, hz);
+    if (prescribed.coefficients) {
+        const double ms_i =
+            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr) ? ms_field[idx] : ms;
+        add_prescribed_mel_field(prescribed, idx, mx[idx], my[idx], mz[idx], ms_i, hx, hy, hz);
+    }
     if (has_external_field) {
         hx += h_ext_x;
         hy += h_ext_y;
@@ -184,6 +188,7 @@ bool launch_multilayer_effective_field_impl(Context &ctx, const char *operation)
             layer.prescribed_mel, static_cast<const Scalar *>(layer.m.x),
             static_cast<const Scalar *>(layer.m.y), static_cast<const Scalar *>(layer.m.z),
             layer.material.saturation_magnetisation,
+            sizeof(Scalar) == sizeof(double) ? layer.ms_field : nullptr,
             h_mel_x,
             h_mel_y,
             h_mel_z,

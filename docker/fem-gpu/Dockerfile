@@ -123,7 +123,7 @@ RUN ceed_cuda_args=(); \
     make -C /tmp/build/libCEED CUDA_DIR=${CUDA_HOME} "${ceed_cuda_args[@]}" -j"$(nproc)" && \
     make -C /tmp/build/libCEED CUDA_DIR=${CUDA_HOME} "${ceed_cuda_args[@]}" install prefix=${INSTALL_PREFIX}
 
-# S10: Build hypre (serial + CUDA) Ä‚ËĂ˘â€šÂ¬Ă˘â‚¬ĹĄ required for CG+AMG Poisson solver
+# S10: Build hypre (serial + CUDA) -- required for CG+AMG Poisson solver
 ENV UMPIRE_REF=v2024.07.0
 ARG FULLMAG_HYPRE_MEMORY_VARIANT="baseline"
 ENV FULLMAG_HYPRE_MEMORY_VARIANT=${FULLMAG_HYPRE_MEMORY_VARIANT}
@@ -190,7 +190,7 @@ RUN git clone --depth 1 --branch ${HYPRE_REF} https://github.com/hypre-space/hyp
     HYPRE_MEMORY_VARIANT="${FULLMAG_HYPRE_MEMORY_VARIANT}" \
     HYPRE_GPU_ARCHITECTURES="${FULLMAG_HYPRE_GPU_ARCHITECTURES}" \
     HYPRE_CONFIGURE_FLAGS="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${configure_flags[@]}")" \
-    python3 -c 'import hashlib,json,os,re; from pathlib import Path; p=Path(os.environ["INSTALL_PREFIX"])/"include/HYPRE_config.h"; s=p.read_text(); names=("HYPRE_USING_UMPIRE","HYPRE_USING_UMPIRE_DEVICE","HYPRE_USING_DEVICE_MALLOC_ASYNC","HYPRE_USING_THRUST_ASYNC"); macros={n: bool(re.search(r"^#define\s+"+re.escape(n)+r"\s+1(?:\s|$)",s,re.M)) for n in names}; out={"hypre_gpu_architectures":os.environ["HYPRE_GPU_ARCHITECTURES"],"hypre_memory_variant":os.environ["HYPRE_MEMORY_VARIANT"],"hypre_configure_flags":json.loads(os.environ["HYPRE_CONFIGURE_FLAGS"]),"hypre_config_macros":macros,"hypre_config_header_sha256":hashlib.sha256(p.read_bytes()).hexdigest()}; q=Path(os.environ["INSTALL_PREFIX"])/"share/fullmag/hypre-build-metadata.json"; q.write_text(json.dumps(out,indent=2,sort_keys=True)+chr(10))'
+    python3 -c 'import hashlib,json,os,re,sys; from pathlib import Path; p=Path(os.environ["INSTALL_PREFIX"])/"include/HYPRE_config.h"; s=p.read_text(); names=("HYPRE_USING_UMPIRE","HYPRE_USING_UMPIRE_DEVICE","HYPRE_USING_DEVICE_MALLOC_ASYNC","HYPRE_USING_THRUST_ASYNC"); macros={n: bool(re.search(r"^#define\s+"+re.escape(n)+r"\s+1(?:\s|$)",s,re.M)) for n in names}; v=os.environ["HYPRE_MEMORY_VARIANT"]; expected={"baseline":{"HYPRE_USING_UMPIRE":False,"HYPRE_USING_UMPIRE_DEVICE":False,"HYPRE_USING_DEVICE_MALLOC_ASYNC":False,"HYPRE_USING_THRUST_ASYNC":False},"umpire":{"HYPRE_USING_UMPIRE":True,"HYPRE_USING_UMPIRE_DEVICE":True,"HYPRE_USING_DEVICE_MALLOC_ASYNC":False,"HYPRE_USING_THRUST_ASYNC":False},"cuda_async":{"HYPRE_USING_UMPIRE":False,"HYPRE_USING_UMPIRE_DEVICE":False,"HYPRE_USING_DEVICE_MALLOC_ASYNC":True,"HYPRE_USING_THRUST_ASYNC":False},"thrust_async":{"HYPRE_USING_UMPIRE":False,"HYPRE_USING_UMPIRE_DEVICE":False,"HYPRE_USING_DEVICE_MALLOC_ASYNC":False,"HYPRE_USING_THRUST_ASYNC":True}}[v]; (macros==expected) or sys.exit(f"hypre memory variant macro mismatch for {v}: expected={expected} observed={macros}"); out={"hypre_gpu_architectures":os.environ["HYPRE_GPU_ARCHITECTURES"],"hypre_memory_variant":v,"hypre_configure_flags":json.loads(os.environ["HYPRE_CONFIGURE_FLAGS"]),"hypre_config_macros":macros,"hypre_config_header_sha256":hashlib.sha256(p.read_bytes()).hexdigest()}; q=Path(os.environ["INSTALL_PREFIX"])/"share/fullmag/hypre-build-metadata.json"; q.write_text(json.dumps(out,indent=2,sort_keys=True)+chr(10))'
 
 # Build METIS 5 and ParMETIS into a neutral, CUDA-free prefix (/opt/fullmag-metis)
 # before both MFEM prefixes and both PETSc builds so /opt/fullmag-mfem-cpu stays
@@ -455,10 +455,6 @@ ENV FULLMAG_FEM_REQUIRE_GPU=1
 ENV FULLMAG_FEM_REQUIRE_CEED=1
 
 RUN apt-get update && \
-    slepc_dev_package=libslepc-real-dev && \
-    if ! apt-cache show "${slepc_dev_package}" >/dev/null 2>&1; then \
-      slepc_dev_package=libslepc-real3.12-dev; \
-    fi && \
     apt-get install -y --no-install-recommends \
     bash \
     build-essential \
@@ -476,11 +472,8 @@ RUN apt-get update && \
     liblapack3 \
     liblzma-dev \
     libopenmpi-dev \
-    libpetsc-real-dev \
     libreadline-dev \
     libsqlite3-dev \
-    "${slepc_dev_package}" \
-    libopenmpi-dev \
     libsm6 \
     libssl-dev \
     libx11-6 \

@@ -23,7 +23,13 @@ import type {
   Viewport3DScaleUnitMode,
 } from "./viewport3dStore";
 import type { Viewport3DAppearanceSection } from "./viewport3dAppearancePreferences";
-import type { Viewport3DTrimPreset } from "./viewport3dTrimModel";
+import {
+  applyViewport3DTrimPreset,
+  resolveViewport3DTrimAxisAlignedPlanarSlice,
+  sameViewport3DTrimState,
+  type Viewport3DTrimAxis,
+  type Viewport3DTrimPreset,
+} from "./viewport3dTrimModel";
 import type { Viewport3DVisualProfileId } from "./viewport3dVisualProfile";
 
 function isSavedMaterializedDatasetSelection(context: CommandContext): boolean {
@@ -433,11 +439,199 @@ export const viewport3dManifest: ModuleManifest = {
         group: "viewport-3d",
         category: "Viewport",
         scope: "viewport" as const,
+        isActive: () => {
+          const current = viewport3dStore.getSnapshot().widgets.trim;
+          if (current.mode === "off") return false;
+          return sameViewport3DTrimState(
+            current,
+            applyViewport3DTrimPreset(current, command.preset),
+          );
+        },
         run: () => {
           viewport3dStore.applyTrimPreset(command.preset);
           return { status: "completed" as const };
         },
       })),
+      {
+        id: "viewport-3d.trim-toggle-axis",
+        title: "Toggle 3D Trim Box Axis",
+        group: "viewport-3d",
+        category: "Viewport",
+        scope: "viewport",
+        requiresInput: true,
+        isActive: (context) => {
+          const input =
+            context.input && typeof context.input === "object"
+              ? (context.input as { axis?: unknown })
+              : null;
+          const axis = input?.axis;
+          const idx: 0 | 1 | 2 | null =
+            axis === "x" ? 0 : axis === "y" ? 1 : axis === "z" ? 2 : null;
+          if (idx === null) return false;
+          const trim = viewport3dStore.getSnapshot().widgets.trim;
+          if (trim.mode !== "box") return false;
+          return trim.boxMin[idx] > 1e-4 || trim.boxMax[idx] < 1 - 1e-4;
+        },
+        run: (context) => {
+          const input =
+            context.input && typeof context.input === "object"
+              ? (context.input as { axis?: unknown })
+              : null;
+          const axis = input?.axis as Viewport3DTrimAxis | undefined;
+          const idx: 0 | 1 | 2 | null =
+            axis === "x" ? 0 : axis === "y" ? 1 : axis === "z" ? 2 : null;
+          if (idx === null) {
+            return { message: "Trim axis must be x, y, or z.", status: "failed" };
+          }
+          const trim = viewport3dStore.getSnapshot().widgets.trim;
+          const nextMin: [number, number, number] = [...trim.boxMin];
+          const nextMax: [number, number, number] = [...trim.boxMax];
+          const axisCurrentlyTrimmed =
+            trim.mode === "box" &&
+            (nextMin[idx] > 1e-4 || nextMax[idx] < 1 - 1e-4);
+          if (axisCurrentlyTrimmed) {
+            nextMin[idx] = 0;
+            nextMax[idx] = 1;
+          } else {
+            nextMin[idx] = 0;
+            nextMax[idx] = 0.5;
+          }
+          viewport3dStore.setTrim({
+            boxMax: nextMax,
+            boxMin: nextMin,
+            mode: "box",
+          });
+          return { status: "completed" };
+        },
+      },
+      {
+        id: "viewport-3d.trim-set-box-bound",
+        title: "Set 3D Trim Box Bound",
+        group: "viewport-3d",
+        category: "Viewport",
+        scope: "viewport",
+        requiresInput: true,
+        run: (context) => {
+          const input =
+            context.input && typeof context.input === "object"
+              ? (context.input as {
+                  axis?: unknown;
+                  bound?: unknown;
+                  percent?: unknown;
+                })
+              : null;
+          if (!input) {
+            return {
+              message: "Invalid 3D trim box bound parameters.",
+              status: "failed",
+            };
+          }
+          const axis = input.axis;
+          const bound = input.bound;
+          const rawPercent = input.percent;
+          const idx: 0 | 1 | 2 | null =
+            axis === "x" ? 0 : axis === "y" ? 1 : axis === "z" ? 2 : null;
+          if (
+            idx === null ||
+            (bound !== "min" && bound !== "max") ||
+            typeof rawPercent !== "number" ||
+            !Number.isFinite(rawPercent)
+          ) {
+            return {
+              message: "Invalid 3D trim box bound parameters.",
+              status: "failed",
+            };
+          }
+          const trim = viewport3dStore.getSnapshot().widgets.trim;
+          const nextMin: [number, number, number] = [...trim.boxMin];
+          const nextMax: [number, number, number] = [...trim.boxMax];
+          const frac = Math.min(1, Math.max(0, rawPercent / 100));
+          if (bound === "min") {
+            nextMin[idx] = Math.min(frac, Math.max(0, nextMax[idx] - 0.02));
+          } else {
+            nextMax[idx] = Math.max(frac, Math.min(1, nextMin[idx] + 0.02));
+          }
+          viewport3dStore.setTrim({
+            boxMax: nextMax,
+            boxMin: nextMin,
+            mode: "box",
+          });
+          return { status: "completed" };
+        },
+      },
+      {
+        id: "viewport-3d.trim-reset-axis",
+        title: "Reset 3D Trim Box Axis",
+        group: "viewport-3d",
+        category: "Viewport",
+        scope: "viewport",
+        requiresInput: true,
+        run: (context) => {
+          const input =
+            context.input && typeof context.input === "object"
+              ? (context.input as { axis?: unknown })
+              : null;
+          const axis = input?.axis;
+          const idx: 0 | 1 | 2 | null =
+            axis === "x" ? 0 : axis === "y" ? 1 : axis === "z" ? 2 : null;
+          if (idx === null) {
+            return { message: "Trim axis must be x, y, or z.", status: "failed" };
+          }
+          const trim = viewport3dStore.getSnapshot().widgets.trim;
+          const nextMin: [number, number, number] = [...trim.boxMin];
+          const nextMax: [number, number, number] = [...trim.boxMax];
+          nextMin[idx] = 0;
+          nextMax[idx] = 1;
+          viewport3dStore.setTrim({ boxMax: nextMax, boxMin: nextMin });
+          return { status: "completed" };
+        },
+      },
+      {
+        id: "viewport-3d.trim-open-in-2d",
+        title: "Inspect Active 3D Trim Slice in 2D View",
+        group: "viewport-3d",
+        category: "Viewport",
+        scope: "viewport",
+        isEnabled: () =>
+          resolveViewport3DTrimAxisAlignedPlanarSlice(
+            viewport3dStore.getSnapshot().widgets.trim,
+          ) !== null,
+        disabledReason: () =>
+          resolveViewport3DTrimAxisAlignedPlanarSlice(
+            viewport3dStore.getSnapshot().widgets.trim,
+          )
+            ? null
+            : "Enable an axis-aligned 3D trim plane to inspect it in 2D View.",
+        run: (context) => {
+          const slice = resolveViewport3DTrimAxisAlignedPlanarSlice(
+            viewport3dStore.getSnapshot().widgets.trim,
+          );
+          if (!slice) {
+            return {
+              message:
+                "Enable an axis-aligned 3D trim plane to inspect it in 2D View.",
+              status: "failed",
+            };
+          }
+          if (context.visualizationSync) {
+            context.visualizationSync.queuePatch({
+              planar: {
+                crop: null,
+                default_slice: {
+                  operator: { kind: "plane_sample" },
+                  plane: slice.plane,
+                  position_fraction: slice.positionFraction,
+                },
+                source: { kind: "default" },
+              },
+            });
+            void context.visualizationSync.flushNow?.();
+          }
+          context.layout?.setActiveViewportMainModule("field-map");
+          context.layout?.setFocusedSlot("viewport-main");
+          return { status: "completed" };
+        },
+      },
       {
         id: "viewport-3d.dynamic-camera-peel-toggle",
         title: "Toggle Dynamic Camera Proximity Peel",

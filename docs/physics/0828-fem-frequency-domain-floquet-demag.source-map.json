@@ -263,6 +263,37 @@
         "source-native-sparse-floquet-modal",
         "source-floquet-descriptor-certification"
       ]
+    },
+    {
+      "id": "eq-0828-floquet-uniform-ku1",
+      "symbols": [
+        "uniaxial_constant",
+        "uniaxial_axis",
+        "magnetization",
+        "tangent_variations",
+        "uniaxial_hessian",
+        "domains",
+        "volume_measure",
+        "complex_operators"
+      ],
+      "sources": [
+        "source-cpu-floquet-uniaxial",
+        "source-cpu-floquet-uniaxial-contract"
+      ]
+    },
+    {
+      "id": "eq-0828-floquet-uniform-ku1-gamma",
+      "symbols": [
+        "gamma_frequency",
+        "tesla_gyromagnetic_ratio",
+        "bias_induction",
+        "Ms",
+        "mu0",
+        "uniaxial_constant"
+      ],
+      "sources": [
+        "source-cpu-floquet-uniaxial-contract"
+      ]
     }
   ],
   "symbols": [
@@ -583,6 +614,48 @@
       "latex": "$\\eta_0$, $\\eta_\\parallel$",
       "meaning": "względne kwadraty norm",
       "si_unit": "$1$"
+    },
+    {
+      "id": "uniaxial_constant",
+      "latex": "$K_{u1}$",
+      "meaning": "Jednorodna pierwsza stała anizotropii jednoosiowej",
+      "si_unit": "$\\mathrm{J\\,m^{-3}}$"
+    },
+    {
+      "id": "uniaxial_axis",
+      "latex": "$\\hat{\\mathbf u}$",
+      "meaning": "Jednostkowa oś anizotropii",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "tangent_variations",
+      "latex": "$\\mathbf a$, $\\mathbf b$",
+      "meaning": "Zespolone styczne wariacje magnetyzacji",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "uniaxial_hessian",
+      "latex": "$\\mathcal H_u[\\mathbf a,\\mathbf b]$",
+      "meaning": "Anizotropowy człon drugiej wariacji energii na sferze jednostkowej",
+      "si_unit": "$\\mathrm{J}$"
+    },
+    {
+      "id": "bias_induction",
+      "latex": "$B_0$",
+      "meaning": "Indukcja statycznego pola w płaszczyźnie filmu",
+      "si_unit": "$\\mathrm{T}$"
+    },
+    {
+      "id": "tesla_gyromagnetic_ratio",
+      "latex": "$\\gamma_T$",
+      "meaning": "Współczynnik żyromagnetyczny dla pola w teslach",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}\\,T^{-1}}$"
+    },
+    {
+      "id": "gamma_frequency",
+      "latex": "$f_{k=0}$",
+      "meaning": "Częstotliwość jednorodnego modu przy zerowym wektorze falowym",
+      "si_unit": "$\\mathrm{Hz}$"
     }
   ],
   "sources": [
@@ -890,6 +963,25 @@
       "symbol": "native_gpu_modal_window_has_floquet_dynamic_demag_path",
       "responsibility": "Require the matching Floquet mesh, phase and GPU capability.",
       "evidence_status": "source_visible_runtime_not_verified"
+    },
+    {
+      "id": "source-cpu-floquet-uniaxial",
+      "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp",
+      "symbol": "assemble_poisson_airbox_shared_domain_payload",
+      "responsibility": "Assemble the magnetic and scalar-potential blocks before Floquet phase reduction."
+    },
+    {
+      "id": "source-cpu-floquet-uniaxial-contract",
+      "path": "docs/physics/0828-fem-frequency-domain-floquet-demag.md",
+      "symbol": "DOC-ANCHOR:floquet-cpu-uniform-ku1",
+      "responsibility": "Define the tangent anisotropy term, passive uniform-film check, and qualification boundary.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "source-cpu-floquet-eigen-ui",
+      "path": "crates/fullmag-application/src/script_stage_materialization.rs",
+      "symbol": "materialize_pipeline_eigenmodes",
+      "responsibility": "Preserve the authored operator and magnetostatic boundary when preparing a live modal study."
     }
   ],
   "public_api": {

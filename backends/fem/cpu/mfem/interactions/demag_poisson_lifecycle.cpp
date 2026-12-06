@@ -12,6 +12,7 @@
 #include "cpu/mfem/interactions/demag_poisson_boundary.hpp"
 #include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 #include "cpu/mfem/interactions/demag_poisson_periodic.hpp"
+#include "cpu/mfem/interactions/demag_poisson_tie.hpp"
 #include "cpu/mfem/interactions/demag_poisson_recovery.hpp"
 #include "cpu/mfem/interactions/demag_poisson_rhs.hpp"
 #include "cpu/mfem/runtime/mfem_device.hpp"
@@ -101,6 +102,8 @@ bool poisson_resources_present(const Context &ctx)
         poisson.solution_vec != nullptr ||
         poisson.recovery_workspace != nullptr ||
         poisson.periodic_workspace != nullptr ||
+        poisson.tie_matrix != nullptr ||
+        poisson.tie_workspace != nullptr ||
         poisson.hypre_workspace != nullptr ||
         poisson.gpu_workspace != nullptr;
 }
@@ -155,8 +158,10 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
         }
         const bool periodic_reduction =
             demag_periodic_poisson_reduction_requested(ctx);
+        const bool tie_reduction =
+            demag_scalar_potential_tie_reduction_requested(ctx);
         const int potential_order =
-            periodic_reduction || has_pyramid ? 1 : 2;
+            periodic_reduction || tie_reduction || has_pyramid ? 1 : 2;
         auto *potential_fec = new mfem::H1_FECollection(
             potential_order,
             mesh->Dimension());
@@ -206,6 +211,10 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
         release_stiffness_on_device_hypre_lane(ctx);
 
         if (!initialize_demag_periodic_poisson_reduction(ctx, error)) {
+            rollback_setup();
+            return false;
+        }
+        if (!initialize_demag_tie_poisson_reduction(ctx, error)) {
             rollback_setup();
             return false;
         }
@@ -265,6 +274,7 @@ void context_destroy_poisson(Context &ctx)
     delete static_cast<mfem::BilinearForm *>(ctx.poisson_demag.robin_boundary_mass);
     ctx.poisson_demag.robin_boundary_mass = nullptr;
     destroy_demag_periodic_poisson_reduction(ctx);
+    destroy_demag_tie_poisson_reduction(ctx);
     destroy_demag_poisson_rhs_workspace(ctx);
     delete static_cast<mfem::Vector *>(ctx.poisson_demag.solution_vec);
     ctx.poisson_demag.solution_vec = nullptr;

@@ -116,6 +116,12 @@ bool context_build_workspace_dependency_identity_v1(
         for (double value : ctx.anisU) append_double(material, value);
         append_optional_double_field(material, plan.ku1_field, ctx.cell_count);
         append_optional_double_field(material, plan.ku2_field, ctx.cell_count);
+        if (!ctx.anisotropy_axis_host.empty()) {
+            append_double_array(
+                material,
+                ctx.anisotropy_axis_host.data(),
+                static_cast<uint64_t>(ctx.anisotropy_axis_host.size()));
+        }
         append_u32(material, ctx.has_cubic_anisotropy ? 1U : 0U);
         append_double(material, ctx.Kc1);
         append_double(material, ctx.Kc2);

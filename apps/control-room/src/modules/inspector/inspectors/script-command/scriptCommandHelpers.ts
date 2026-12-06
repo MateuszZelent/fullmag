@@ -4,6 +4,8 @@ import type {
 } from "@/kernel/selection/selectionTypes";
 import {
   utf8ByteOffsetToUtf16Offset,
+  type AttributeSpec,
+  type ByteRange,
   type CellSection,
   type CommandSpec,
   type ConstDefinition,
@@ -12,10 +14,23 @@ import {
   type ParamSpec,
   type ParsedCallArg,
   type ParsedCommand,
+  type QuantitySchemaEntry,
   type ScriptEditorState,
 } from "@/modules/script-editor/public";
 
-import type { InspectorDomain, InspectorTone, UnitOption } from "../../shared";
+import type {
+  InspectorDomain,
+  InspectorTone,
+  SymbolInfo,
+  UnitOption,
+} from "../../shared";
+
+export {
+  buildDomainSelectionForScriptContext,
+  buildMaterialLibraryScriptPatch,
+  isMaterialScriptContext,
+  type MaterialScriptPatchResult,
+} from "./scriptMaterialPatchHelpers";
 
 export type ScriptInspectorDraft = Record<string, unknown>;
 
@@ -56,14 +71,129 @@ export const UNIT_CATALOG_BY_SI: Readonly<
   s: [
     { unit: "ns", toSiFactor: 1e-9 },
     { unit: "ps", toSiFactor: 1e-12 },
+    { unit: "fs", toSiFactor: 1e-15 },
     { unit: "\u00b5s", toSiFactor: 1e-6 },
     { unit: "s", toSiFactor: 1 },
   ],
   Hz: [
     { unit: "GHz", toSiFactor: 1e9 },
     { unit: "MHz", toSiFactor: 1e6 },
+    { unit: "kHz", toSiFactor: 1e3 },
     { unit: "Hz", toSiFactor: 1 },
   ],
+  Pa: [
+    { unit: "GPa", toSiFactor: 1e9 },
+    { unit: "MPa", toSiFactor: 1e6 },
+    { unit: "kPa", toSiFactor: 1e3 },
+    { unit: "Pa", toSiFactor: 1 },
+  ],
+  "kg/m^3": [
+    { unit: "kg/m\u00b3", toSiFactor: 1 },
+    { unit: "g/cm\u00b3", toSiFactor: 1e3 },
+  ],
+  "S/m": [
+    { unit: "MS/m", toSiFactor: 1e6 },
+    { unit: "kS/m", toSiFactor: 1e3 },
+    { unit: "S/m", toSiFactor: 1 },
+  ],
+  "Ohm*m": [
+    { unit: "\u00b5\u03a9\u00b7m", toSiFactor: 1e-6 },
+    { unit: "n\u03a9\u00b7m", toSiFactor: 1e-9 },
+    { unit: "\u03a9\u00b7m", toSiFactor: 1 },
+  ],
+  "rad/m": [
+    { unit: "rad/\u00b5m", toSiFactor: 1e6 },
+    { unit: "rad/nm", toSiFactor: 1e9 },
+    { unit: "rad/m", toSiFactor: 1 },
+  ],
+  "rad/s": [
+    { unit: "Grad/s", toSiFactor: 1e9 },
+    { unit: "Mrad/s", toSiFactor: 1e6 },
+    { unit: "rad/s", toSiFactor: 1 },
+  ],
+  K: [{ unit: "K", toSiFactor: 1 }],
+  "A/m^2": [
+    { unit: "GA/m\u00b2", toSiFactor: 1e9 },
+    { unit: "MA/m\u00b2", toSiFactor: 1e6 },
+    { unit: "A/m\u00b2", toSiFactor: 1 },
+  ],
+  A: [
+    { unit: "mA", toSiFactor: 1e-3 },
+    { unit: "\u00b5A", toSiFactor: 1e-6 },
+    { unit: "A", toSiFactor: 1 },
+  ],
+  V: [
+    { unit: "mV", toSiFactor: 1e-3 },
+    { unit: "\u00b5V", toSiFactor: 1e-6 },
+    { unit: "V", toSiFactor: 1 },
+  ],
+  deg: [
+    { unit: "deg", toSiFactor: 1 },
+    { unit: "rad", toSiFactor: 180 / Math.PI },
+  ],
+  rad: [
+    { unit: "rad", toSiFactor: 1 },
+    { unit: "deg", toSiFactor: Math.PI / 180 },
+  ],
+  "m/s": [
+    { unit: "m/s", toSiFactor: 1 },
+    { unit: "km/s", toSiFactor: 1e3 },
+  ],
+  "1/s": [
+    { unit: "1/s", toSiFactor: 1 },
+    { unit: "1/ns", toSiFactor: 1e9 },
+  ],
+  "W/(m*K)": [{ unit: "W/(m\u00b7K)", toSiFactor: 1 }],
+  J: [
+    { unit: "aJ", toSiFactor: 1e-18 },
+    { unit: "fJ", toSiFactor: 1e-15 },
+    { unit: "pJ", toSiFactor: 1e-12 },
+    { unit: "J", toSiFactor: 1 },
+  ],
+};
+
+export interface ResolvedScriptCommandSpec {
+  readonly spec: CommandSpec;
+  readonly isAttribute: boolean;
+}
+
+export interface EnumChoiceOption {
+  readonly value: string;
+  readonly label: string;
+}
+
+const BUILTIN_UNIT_FACTORS: Readonly<Record<string, number>> = {
+  NM: 1e-9,
+  nm: 1e-9,
+  UM: 1e-6,
+  um: 1e-6,
+  MM: 1e-3,
+  mm: 1e-3,
+  NS: 1e-9,
+  ns: 1e-9,
+  PS: 1e-12,
+  ps: 1e-12,
+  FS: 1e-15,
+  fs: 1e-15,
+  US: 1e-6,
+  us: 1e-6,
+  MT: 1e-3,
+  mT: 1e-3,
+  UT: 1e-6,
+  uT: 1e-6,
+  GHZ: 1e9,
+  GHz: 1e9,
+  MHZ: 1e6,
+  MHz: 1e6,
+  KHZ: 1e3,
+  kHz: 1e3,
+  GPA: 1e9,
+  GPa: 1e9,
+  MPA: 1e6,
+  MPa: 1e6,
+  KA_M: 1e3,
+  MA_M: 1e6,
+  PJ_M: 1e-12,
 };
 
 export function mapScriptDomainToInspectorDomain(
@@ -138,6 +268,101 @@ export function lineNumberForByteOffset(
   }
 }
 
+export function findQuantityEntry(
+  schema: DslSchema | null | undefined,
+  quantityId: string | null | undefined,
+): QuantitySchemaEntry | undefined {
+  if (!schema || !quantityId) return undefined;
+  return schema.quantities.find((q) => q.id === quantityId);
+}
+
+export function resolveParamUnit(
+  param: ParamSpec | undefined,
+  schema: DslSchema | null | undefined,
+): string | null {
+  if (param?.unit) return param.unit;
+  const qty = findQuantityEntry(schema, param?.quantity_id);
+  return qty?.unit ?? null;
+}
+
+export function resolveParamSymbolInfo(
+  param: ParamSpec | undefined,
+  schema: DslSchema | null | undefined,
+): SymbolInfo | undefined {
+  if (!param) return undefined;
+  const qty = findQuantityEntry(schema, param.quantity_id);
+  const unit = param.unit ?? qty?.unit ?? "dimensionless";
+  const definition = param.meaning || qty?.description || "";
+  if (!definition && !qty) return undefined;
+  const details = [definition, param.validation].filter(Boolean).join(" ");
+  return {
+    name: qty?.label ?? param.name,
+    definition: details || `Parameter ${param.name}`,
+    siUnit: unit || "dimensionless",
+  };
+}
+
+export function resolveEnumOptions(
+  param: ParamSpec | undefined,
+  schema: DslSchema | null | undefined,
+): readonly EnumChoiceOption[] {
+  if (!param) return [];
+  const enumSpec = param.choices_ref
+    ? schema?.enums[param.choices_ref]
+    : undefined;
+  const rawValues =
+    param.choices && param.choices.length > 0
+      ? param.choices
+      : (enumSpec?.values ?? []);
+  return rawValues.map((val) => {
+    const value = String(val);
+    const label = enumSpec?.labels?.[value] ?? value;
+    return { value, label };
+  });
+}
+
+function parseSingleScalarToken(
+  token: string,
+  editability?: EditabilityClass,
+): number | null {
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  const plain = Number(trimmed.replace(/_/g, ""));
+  if (Number.isFinite(plain)) return plain;
+
+  const multRight = /^([+-]?(?:\d+(?:_\d+)*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*\*\s*([A-Za-z_][\w.]*)$/.exec(
+    trimmed,
+  );
+  if (multRight?.[1] && multRight[2]) {
+    const base = Number(multRight[1].replace(/_/g, ""));
+    const sym = multRight[2];
+    const tail = sym.includes(".") ? sym.slice(sym.lastIndexOf(".") + 1) : sym;
+    const scale =
+      editability?.kind === "unit_scaled_literal" &&
+      (editability.factor_symbol === sym || editability.factor_symbol === tail)
+        ? editability.scale_si
+        : BUILTIN_UNIT_FACTORS[tail];
+    if (Number.isFinite(base) && scale !== undefined) return base * scale;
+  }
+
+  const multLeft = /^([A-Za-z_][\w.]*)\s*\*\s*([+-]?(?:\d+(?:_\d+)*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/.exec(
+    trimmed,
+  );
+  if (multLeft?.[1] && multLeft[2]) {
+    const sym = multLeft[1];
+    const base = Number(multLeft[2].replace(/_/g, ""));
+    const tail = sym.includes(".") ? sym.slice(sym.lastIndexOf(".") + 1) : sym;
+    const scale =
+      editability?.kind === "unit_scaled_literal" &&
+      (editability.factor_symbol === sym || editability.factor_symbol === tail)
+        ? editability.scale_si
+        : BUILTIN_UNIT_FACTORS[tail];
+    if (Number.isFinite(base) && scale !== undefined) return base * scale;
+  }
+
+  return null;
+}
+
 export function parseNumericLiteral(
   valueText: string,
   editability: EditabilityClass,
@@ -154,18 +379,147 @@ export function parseNumericLiteral(
       if (Number.isFinite(base)) return base * editability.scale_si;
     }
   }
-  const plain = Number(trimmed.replace(/_/g, ""));
-  return Number.isFinite(plain) ? plain : null;
+  return parseSingleScalarToken(trimmed, editability);
+}
+
+function splitPythonSequenceItems(valueText: string): string[] | null {
+  const trimmed = valueText.trim();
+  if (
+    !(
+      (trimmed.startsWith("(") && trimmed.endsWith(")")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    )
+  ) {
+    return null;
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  if (inner.length === 0) return [];
+  const items: string[] = [];
+  let quote: string | null = null;
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (quote) {
+      if (ch === "\\" && i + 1 < inner.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === "," && depth === 0) {
+      const part = inner.slice(start, i).trim();
+      if (part.length > 0) items.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail.length > 0) items.push(tail);
+  return items;
+}
+
+export function parseVec3Literal(
+  arg: ParsedCallArg,
+): readonly [number, number, number] | null {
+  if (
+    Array.isArray(arg.evaluated_value) &&
+    arg.evaluated_value.length === 3 &&
+    arg.evaluated_value.every((v) => typeof v === "number" && Number.isFinite(v))
+  ) {
+    return [
+      arg.evaluated_value[0] as number,
+      arg.evaluated_value[1] as number,
+      arg.evaluated_value[2] as number,
+    ];
+  }
+  const parts = splitPythonSequenceItems(arg.value_text);
+  if (!parts || parts.length !== 3) return null;
+  const nums = parts.map((p) => parseSingleScalarToken(p, arg.editability));
+  if (nums.some((n) => n === null)) return null;
+  return [nums[0]!, nums[1]!, nums[2]!];
+}
+
+export function parseVec2Literal(
+  arg: ParsedCallArg,
+): readonly [number, number] | null {
+  if (
+    Array.isArray(arg.evaluated_value) &&
+    arg.evaluated_value.length === 2 &&
+    arg.evaluated_value.every((v) => typeof v === "number" && Number.isFinite(v))
+  ) {
+    return [arg.evaluated_value[0] as number, arg.evaluated_value[1] as number];
+  }
+  const parts = splitPythonSequenceItems(arg.value_text);
+  if (!parts || parts.length !== 2) return null;
+  const nums = parts.map((p) => parseSingleScalarToken(p, arg.editability));
+  if (nums.some((n) => n === null)) return null;
+  return [nums[0]!, nums[1]!];
+}
+
+export function parseStringListLiteral(arg: ParsedCallArg): string[] | null {
+  if (
+    Array.isArray(arg.evaluated_value) &&
+    arg.evaluated_value.every((v) => typeof v === "string")
+  ) {
+    return [...(arg.evaluated_value as string[])];
+  }
+  const parts = splitPythonSequenceItems(arg.value_text);
+  if (!parts) return null;
+  const result: string[] = [];
+  for (const part of parts) {
+    if (
+      (part.startsWith('"') && part.endsWith('"')) ||
+      (part.startsWith("'") && part.endsWith("'"))
+    ) {
+      result.push(part.slice(1, -1));
+    } else {
+      return null;
+    }
+  }
+  return result;
 }
 
 export function parseLiteralDraftValue(
   arg: ParsedCallArg,
   param?: ParamSpec,
 ): unknown {
+  const control = param?.control?.trim().toLowerCase() ?? "";
+
+  if (control === "vec3" || control === "vector3") {
+    const vec3 = parseVec3Literal(arg);
+    if (vec3) return vec3;
+  }
+  if (control === "vec2" || control === "vector2") {
+    const vec2 = parseVec2Literal(arg);
+    if (vec2) return vec2;
+  }
+  if (control === "string_list") {
+    const list = parseStringListLiteral(arg);
+    if (list) return list;
+  }
+
   if (arg.evaluated_value !== undefined && arg.evaluated_value !== null) {
-    // Preserve tuple/list literal syntax (e.g. `(100e-9, 50e-9, 10e-9)`) for
-    // expression text controls instead of flattening JS arrays into `1e-7,5e-8`.
     if (Array.isArray(arg.evaluated_value)) {
+      if (
+        arg.evaluated_value.length === 3 &&
+        arg.evaluated_value.every((v) => typeof v === "number" && Number.isFinite(v))
+      ) {
+        return [
+          arg.evaluated_value[0] as number,
+          arg.evaluated_value[1] as number,
+          arg.evaluated_value[2] as number,
+        ] as readonly [number, number, number];
+      }
+      if (arg.evaluated_value.every((v) => typeof v === "string")) {
+        return [...(arg.evaluated_value as string[])];
+      }
       return arg.value_text.trim() || `(${arg.evaluated_value.join(", ")})`;
     }
     return arg.evaluated_value;
@@ -178,6 +532,12 @@ export function parseLiteralDraftValue(
     (trimmed.startsWith("'") && trimmed.endsWith("'"))
   ) {
     return trimmed.slice(1, -1);
+  }
+  const maybeVec3 = parseVec3Literal(arg);
+  if (maybeVec3) return maybeVec3;
+  const maybeStringList = parseStringListLiteral(arg);
+  if (maybeStringList && (trimmed.startsWith("(") || trimmed.startsWith("["))) {
+    return maybeStringList;
   }
   const num = parseNumericLiteral(trimmed, arg.editability, arg.evaluated_value);
   if (num !== null) return num;
@@ -203,30 +563,115 @@ export function syncStateTone(state: ScriptEditorState["syncState"]): {
   }
 }
 
+function attributeToSyntheticCommandSpec(attr: AttributeSpec): CommandSpec {
+  return {
+    id: attr.id,
+    name: attr.name,
+    owner: attr.owner,
+    domain: attr.domain,
+    summary: attr.summary,
+    params: [
+      {
+        name: attr.name,
+        kind: "attribute",
+        annotation: attr.annotation,
+        required: true,
+        unit: attr.unit,
+        quantity_id: attr.quantity_id,
+        min: attr.min,
+        max: attr.max,
+        exclusive_min: attr.exclusive_min,
+        control: attr.control,
+        scene_field: attr.scene_field,
+        meaning: attr.summary,
+      },
+    ],
+  };
+}
+
+function resolveAttributeSpecFromSchema(
+  schema: DslSchema,
+  commandId: string | null | undefined,
+  callee: string | null | undefined,
+  attributeName: string | null | undefined,
+): AttributeSpec | null {
+  if (commandId && schema.attributes[commandId]) {
+    return schema.attributes[commandId] ?? null;
+  }
+  if (callee && schema.attributes[callee]) {
+    return schema.attributes[callee] ?? null;
+  }
+  const attrName =
+    attributeName ??
+    (callee && callee.includes(".")
+      ? callee.slice(callee.lastIndexOf(".") + 1)
+      : null);
+  if (!attrName) return null;
+
+  for (const owner of [
+    "MagnetHandle",
+    "SolidHandle",
+    "ObjectRegion",
+    "ObjectRegionMaterialProxy",
+  ]) {
+    const key = `${owner}.${attrName}`;
+    if (schema.attributes[key]) {
+      return schema.attributes[key] ?? null;
+    }
+  }
+  for (const attr of Object.values(schema.attributes)) {
+    if (attr.name === attrName) {
+      return attr;
+    }
+  }
+  return null;
+}
+
 /**
- * Resolves a `dsl_schema.v1` `CommandSpec` from an authoritative `command_id`
- * or raw callee, normalizing receiver aliases (e.g. `s.stages.add_relax` with
- * `study_var === "s"` -> `study.stages.add_relax`) and falling back cleanly to
- * the trailing method name segment when pre-`/analyze` heuristics run.
+ * Resolves either a `CommandSpec` or an `AttributeSpec` (adapted into a single-param
+ * synthetic `CommandSpec`) from `dsl_schema.v1`.
  */
-export function findCommandSpecForCursor(
+export function findCommandOrAttributeSpecForCursor(
   schema: DslSchema | null,
   commandId: string | null | undefined,
   callee: string | null | undefined,
   studyVar?: string | null,
-): CommandSpec | null {
+  attributeName?: string | null,
+): ResolvedScriptCommandSpec | null {
   if (!schema) return null;
+
   if (commandId && schema.commands[commandId]) {
-    return schema.commands[commandId] ?? null;
+    return { spec: schema.commands[commandId]!, isAttribute: false };
+  }
+  if (commandId && schema.attributes[commandId]) {
+    return {
+      spec: attributeToSyntheticCommandSpec(schema.attributes[commandId]!),
+      isAttribute: true,
+    };
+  }
+  if (attributeName) {
+    const attr = resolveAttributeSpecFromSchema(
+      schema,
+      commandId,
+      callee,
+      attributeName,
+    );
+    if (attr) {
+      return { spec: attributeToSyntheticCommandSpec(attr), isAttribute: true };
+    }
   }
   if (!callee) return null;
 
-  if (schema.commands[callee]) return schema.commands[callee] ?? null;
+  if (schema.commands[callee]) {
+    return { spec: schema.commands[callee]!, isAttribute: false };
+  }
 
   const trimmedStudyVar = studyVar?.trim();
   if (trimmedStudyVar && callee.startsWith(`${trimmedStudyVar}.`)) {
     const normalized = `study.${callee.slice(trimmedStudyVar.length + 1)}`;
-    if (schema.commands[normalized]) return schema.commands[normalized] ?? null;
+    if (schema.commands[normalized]) {
+      return { spec: schema.commands[normalized]!, isAttribute: false };
+    }
   }
 
   const parts = callee.split(".");
@@ -235,22 +680,57 @@ export function findCommandSpecForCursor(
 
   for (const spec of Object.values(schema.commands)) {
     if (spec.name === callee || spec.aliases?.includes(callee)) {
-      return spec;
+      return { spec, isAttribute: false };
     }
   }
   if (suffix) {
     for (const spec of Object.values(schema.commands)) {
       if (spec.id.endsWith(suffix)) {
-        return spec;
+        return { spec, isAttribute: false };
       }
     }
   }
   for (const spec of Object.values(schema.commands)) {
     if (spec.name === trailing || spec.aliases?.includes(trailing)) {
-      return spec;
+      return { spec, isAttribute: false };
     }
   }
+
+  const fallbackAttr = resolveAttributeSpecFromSchema(
+    schema,
+    commandId,
+    callee,
+    attributeName,
+  );
+  if (fallbackAttr) {
+    return {
+      spec: attributeToSyntheticCommandSpec(fallbackAttr),
+      isAttribute: true,
+    };
+  }
   return null;
+}
+
+/**
+ * Resolves a `dsl_schema.v1` `CommandSpec` (or adapted `AttributeSpec`) from an
+ * authoritative `command_id` or raw callee.
+ */
+export function findCommandSpecForCursor(
+  schema: DslSchema | null,
+  commandId: string | null | undefined,
+  callee: string | null | undefined,
+  studyVar?: string | null,
+  attributeName?: string | null,
+): CommandSpec | null {
+  return (
+    findCommandOrAttributeSpecForCursor(
+      schema,
+      commandId,
+      callee,
+      studyVar,
+      attributeName,
+    )?.spec ?? null
+  );
 }
 
 export function findActiveCommand(
@@ -267,6 +747,26 @@ export function findActiveCommand(
     commands.find((cmd) => cmd.start.line <= ref.line && cmd.end.line >= ref.line) ??
     null
   );
+}
+
+export function findNestedCommandInSpan(
+  commands: readonly ParsedCommand[],
+  valueSpan: ByteRange,
+  parentSpan: ByteRange,
+): ParsedCommand | null {
+  const candidates = commands.filter(
+    (cmd) =>
+      cmd.span.start >= valueSpan.start &&
+      cmd.span.end <= valueSpan.end &&
+      !(cmd.span.start === parentSpan.start && cmd.span.end === parentSpan.end),
+  );
+  if (candidates.length === 0) return null;
+  candidates.sort(
+    (a, b) =>
+      b.span.end - b.span.start - (a.span.end - a.span.start) ||
+      a.span.start - b.span.start,
+  );
+  return candidates[0] ?? null;
 }
 
 export function findActiveConstant(
@@ -301,16 +801,39 @@ export function findActiveCell(
   return null;
 }
 
-export function defaultSnippetForParam(param: ParamSpec): string {
+export function defaultSnippetForParam(
+  param: ParamSpec,
+  schema?: DslSchema | null,
+): string {
   if (param.default_repr && param.default_repr !== "None") {
     return param.default_repr;
   }
-  if (param.choices && param.choices.length > 0) {
-    const first = param.choices[0];
-    return typeof first === "string" ? `"${first}"` : String(first);
+  const control = param.control?.trim().toLowerCase() ?? "";
+  if (control === "quantity_or_auto" || control === "number_or_auto") {
+    return '"auto"';
   }
-  if (param.annotation?.includes("bool")) return "True";
-  if (param.annotation?.includes("str")) return '""';
+  const enumOpts = resolveEnumOptions(param, schema);
+  if (control === "string_list") {
+    if (enumOpts.length > 0) {
+      return `("${enumOpts[0]!.value}",)`;
+    }
+    return '("m",)';
+  }
+  if (enumOpts.length > 0) {
+    const first = enumOpts[0]!.value;
+    return Number.isFinite(Number(first)) && first !== "" ? first : `"${first}"`;
+  }
+  if (control === "vec3" || control === "vector3") return "(0.0, 0.0, 0.0)";
+  if (control === "vec2" || control === "vector2") return "(0.0, 0.0)";
+  if (control === "switch" || param.annotation?.includes("bool")) return "True";
+  if (control === "integer" || param.annotation === "int") return "1";
+  if (
+    control === "text" ||
+    control === "file_path" ||
+    param.annotation?.includes("str")
+  ) {
+    return '""';
+  }
   if (param.annotation?.includes("tuple")) return "(0.0, 0.0, 0.0)";
   return "0.0";
 }

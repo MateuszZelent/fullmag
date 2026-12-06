@@ -8,6 +8,9 @@ import vm from "node:vm";
 const paths = {
   adapter: "src/modules/explorer/builders/sceneModelTreeAdapter.ts",
   "@/kernel/selection/selectionTypes": "src/kernel/selection/selectionTypes.ts",
+  "@/shared/domain/physics/electricBcAuthoring": "src/shared/domain/physics/electricBcAuthoring.ts",
+  "@/shared/domain/physics/mechanicalInterfaceAuthoring": "src/shared/domain/physics/mechanicalInterfaceAuthoring.ts",
+  "@/shared/domain/physics/mechanicsAuthoring": "src/shared/domain/physics/mechanicsAuthoring.ts",
   "@/shared/domain/physics/objectMagneticModel": "src/shared/domain/physics/objectMagneticModel.ts",
   "@/shared/domain/physics/torqueUnits": "src/shared/domain/physics/torqueUnits.ts",
   "@/shared/domain/study/stageExecutionIdentity": "src/shared/domain/study/stageExecutionIdentity.ts",
@@ -147,5 +150,52 @@ const duplicateIds = inspect({ objects: [
 assert.equal(duplicateIds.objects.length, 2);
 assert.equal(kind(duplicateIds.physicsInteractions, "interfacial_dmi").objectCount, 2);
 assert.equal(kind(duplicateIds.physicsInteractions, "interfacial_dmi").enabledCount, 1);
+
+const mechanicsAndAcoustics = inspect({
+  objects: [magnet("yig"), magnet("linbo3", { role: "solid" })],
+  mechanical_bcs: [
+    { kind: "clamped", surface: "yig:z-" },
+    { kind: "periodic", pair_id: "x_pair" },
+  ],
+  acoustic_drives: [
+    {
+      kind: "picosecond_laser_strain",
+      drive_id: "laser_top",
+      object_id: "yig",
+      surface: "z+",
+      sigma_peak_pa: 1e8,
+      absorption_depth_m: 20e-9,
+      t0_s: 10e-12,
+      tau_rise_s: 1e-12,
+      tau_cool_s: 50e-12,
+    },
+  ],
+  electric_bcs: [
+    { kind: "grounded", surface: "linbo3:z-" },
+    { kind: "floating_electrode", electrode_id: "rx_pad", surface: "linbo3:z+", total_charge_c: 0 },
+  ],
+  mechanical_interfaces: [
+    {
+      kind: "schoenberg_linear_slip",
+      id: "yig_linbo3_slip",
+      object_a: "yig",
+      object_b: "linbo3",
+      k_n_pa_per_m: 1e18,
+      k_t1_pa_per_m: 5e17,
+      k_t2_pa_per_m: 5e17,
+      d_n_pa_s_per_m: 0,
+      d_t1_pa_s_per_m: 0,
+      d_t2_pa_s_per_m: 0,
+    },
+  ],
+});
+assert.equal(mechanicsAndAcoustics.mechanicalBcs.length, 2);
+assert.equal(mechanicsAndAcoustics.mechanicalBcs[0].kind, "clamped");
+assert.equal(mechanicsAndAcoustics.acousticDrives.length, 1);
+assert.equal(mechanicsAndAcoustics.acousticDrives[0].driveId, "laser_top");
+assert.equal(mechanicsAndAcoustics.electricBcs.length, 2);
+assert.equal(mechanicsAndAcoustics.electricBcs[1].label, "rx_pad");
+assert.equal(mechanicsAndAcoustics.mechanicalInterfaces.length, 1);
+assert.equal(mechanicsAndAcoustics.mechanicalInterfaces[0].id, "yig_linbo3_slip");
 
 console.log(JSON.stringify({ check: "explorer-physics-reporting", cases, passed: true, emitted_code: false, solver_execution: false }));

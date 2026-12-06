@@ -37,6 +37,7 @@ pub struct AcceptedStudySnapshot {
 enum NativeFemPreparationKind {
     TimeDomain,
     FrequencyResponse,
+    FemEigen,
     AntennaExternalLeadInspection,
 }
 
@@ -148,6 +149,23 @@ impl AcceptedStudySnapshot {
         )
     }
 
+    /// Materialize a native FEM preparation receipt for the supported
+    /// accepted CPU Floquet eigenmode step. The eigen worker independently
+    /// validates the equilibrium handoff before solver entry.
+    pub fn materialize_fem_eigen_preparation_receipt(
+        &self,
+        preparation_id: impl Into<String>,
+        step_id: &str,
+        native: &fullmag_plan::NativeFemMeshSpaceEvidence,
+    ) -> Result<PreparationReceipt> {
+        self.materialize_native_fem_preparation_receipt(
+            preparation_id,
+            step_id,
+            native,
+            NativeFemPreparationKind::FemEigen,
+        )
+    }
+
     /// Prepare the combined conductor/lead H1 P1 mesh of a pinned inspection
     /// step. This does not certify current, Oersted fields, or LLG coupling.
     pub fn materialize_antenna_external_lead_inspection_preparation_receipt(
@@ -230,6 +248,16 @@ impl AcceptedStudySnapshot {
                 )?,
             NativeFemPreparationKind::FrequencyResponse =>
                 PreparationMaterialization::from_fem_frequency_response_execution_plan_for_accepted_run(
+                    problem_fingerprint,
+                    source,
+                    problem.backend_policy.requested_backend,
+                    execution_plan,
+                    geometry_fingerprint,
+                    display_fingerprint,
+                    native,
+                )?,
+            NativeFemPreparationKind::FemEigen =>
+                PreparationMaterialization::from_fem_eigen_execution_plan_for_accepted_run(
                     problem_fingerprint,
                     source,
                     problem.backend_policy.requested_backend,

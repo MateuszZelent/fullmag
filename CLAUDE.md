@@ -16,11 +16,8 @@ Points that trip new sessions most often:
 
 - Write reports, plans and audits in Polish; code, identifiers, comments and commit
   messages in English.
-- Implementation happens in a worktree (`<project-root>/worktrees/<task-id>`, branch
-  `codex/<task-id>`), finished by the full cycle: tests → commit → PR to `master` → merge →
-  fast-forward the main checkout → stop and remove the task's Docker group → `git worktree remove`
-  → registry entry in `storage/index`. Preserve other agents' uncommitted changes in the main
-  checkout.
+- **1 thread (Antigravity / Codex / Claude) = 1 isolated worktree** (`<project-root>/worktrees/<task-id>`, branch `codex/<task-id>` or `antigravity/<task-id>`, registered via `fullmag_storage.py register`, with its own Docker Compose group `fullmag-worktree-<worktree_id>` and loopback port). Never mix edits in the main checkout; if the main checkout is dirty from another session, leave it untouched and branch from `origin/master`.
+- **Mandatory zero-leak closeout** (after PR merge OR when a task is cancelled/discarded): tests → commit → PR to `master` → green CI → merge → **`just worktree-close <task_id> <owner> <purpose>`** (stops & removes all `fullmag-worktree-<id>` containers including `Exited`, retires private Docker volumes or uses `no-docker-state` fast-path without creating a control volume, prunes unused per-worktree `fullmag/fullmag-worktree-<id>-*` image tags, and cleans host `storage/builds|runtimes|runs|tmp/<id>` + `.next*`) → `git worktree remove` (without `--force`) → delete merged local & remote branch → report free disk headroom (warn if `< 20 GiB` free or `>= 90%` used). For orphaned worktrees or BuildKit/image bloat, use `just worktree-gc` and `just docker-cache-trim` (both dry-run by default). Never touch `storage/user-data`, `storage/results`, `fullmag-shared-*`, or unrelated host containers.
 - **Do not compile unit tests** (`cargo test`, `just test`) until the user revokes that ban.
   Application code is compiled inside the Docker `backend` service; never on the host.
 - Physics/numerics changes need the scientific note in `docs/physics/` first.

@@ -3,6 +3,7 @@
 #include "frequency_domain/modal_eigen_request.hpp"
 #include "frequency_domain/mesh_symmetry_certificate.hpp"
 #include "frequency_domain/tangent_frame.hpp"
+#include "fullmag_fem_mtj_eigen.h"
 
 #include <cstdint>
 #include <array>
@@ -21,6 +22,7 @@
 
 namespace fullmag::fem {
 struct FemMeshRuntimeState;
+struct FemMarkerMaps;
 }
 
 namespace fullmag::fem::frequency_domain {
@@ -64,6 +66,8 @@ struct PoissonAirboxSharedDomainComplexCsrMatrix {
 
 enum class PoissonAirboxBoundaryKind : std::uint32_t {
     robin,
+    dtn_robin,
+    robin_local,
     dirichlet,
     pure_neumann,
 };
@@ -126,6 +130,9 @@ struct PoissonAirboxSharedDomainAssemblyRequest {
     // Private opt-in for the energy-Hessian Gilbert mass.  Descriptor alpha
     // is carried through this request without activating damping by default.
     bool include_gilbert_damping = false;
+    // Assemble D_qq separately while keeping B_qq lossless skew-symmetric
+    // (used for 1st-order perturbative damping on CPU LDL^T and GPU cuDSS).
+    bool assemble_separate_damping_matrix = false;
     const double *alpha_per_node = nullptr;
     std::uint64_t alpha_per_node_count = 0;
     double uniform_alpha = 0.0;
@@ -137,6 +144,10 @@ struct PoissonAirboxSharedDomainAssemblyRequest {
        magnetic A_qq and B_qq blocks are projected as C^H A C and C^H B C;
        the real k=0 reduction remains the default when it is null. */
     const mfem::ComplexSparseMatrix *magnetic_phase_constraint = nullptr;
+    /* C-6: Skip redundant k=0 real P/A_qq/A_phiq/A_qphi block assembly when
+       building production sparse Floquet operators (kept false for diagnostic
+       dense Floquet oracle paths that inspect k=0 blocks alongside k!=0). */
+    bool skip_k0_blocks_for_floquet = false;
 
     const std::uint32_t *scalar_reduced_node = nullptr;
     std::uint64_t scalar_reduced_node_count = 0;
@@ -148,7 +159,18 @@ struct PoissonAirboxSharedDomainAssemblyRequest {
     PoissonAirboxPureNeumannGaugePolicy pure_neumann_gauge_policy =
         PoissonAirboxPureNeumannGaugePolicy::mean_zero_augmented;
     double robin_beta = 0.0;
+    double robin_local_scale = 2.0;
+    bool has_robin_origin = false;
+    std::array<double, 3> robin_origin_xyz{};
     mfem::Array<int> *robin_boundary_marker = nullptr;
+
+    // Optional per-element DG0 saturation magnetization [A/m] and MTJ extension
+    // metadata for discontinuous multilayer / tapered stack assemblies.
+    const double *dg0_ms_per_element_a_per_m = nullptr;
+    std::uint64_t dg0_element_count = 0;
+    const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr;
+    std::uint32_t mtj_term_presence_mask = 0;
+    bool include_lumped_mass = false;
 };
 
 struct PoissonAirboxSharedDomainAssemblyResult {
@@ -165,8 +187,10 @@ struct PoissonAirboxSharedDomainAssemblyResult {
     PoissonAirboxSharedDomainCsrMatrix a_phiq{};
     PoissonAirboxSharedDomainCsrMatrix p{};
     PoissonAirboxSharedDomainCsrMatrix b_qq{};
+    PoissonAirboxSharedDomainCsrMatrix d_qq{};
     PoissonAirboxSharedDomainComplexCsrMatrix floquet_a_qq{};
     PoissonAirboxSharedDomainComplexCsrMatrix floquet_b_qq{};
+    PoissonAirboxSharedDomainComplexCsrMatrix floquet_d_qq{};
     PoissonAirboxSharedDomainComplexCsrMatrix floquet_p{};
     PoissonAirboxSharedDomainComplexCsrMatrix floquet_a_qphi{};
     PoissonAirboxSharedDomainComplexCsrMatrix floquet_a_phiq{};
@@ -196,11 +220,20 @@ struct PoissonAirboxSharedDomainAssemblyResult {
     char gauge_policy[32]{};
     char assembly_kind[64]{};
     char operator_digest[65]{};
+    char damping_mode[32]{};
+    double static_demag_p1_max_transverse_torque_a_per_m = 0.0;
+    bool static_demag_p1_computed = false;
+    bool static_demag_p1_cache_hit = false;
     // Human-readable provenance emitted from the same magnetic-element
     // quadrature traversal that contributes the immutable operator digest.
     // This is backend-owned C++ state and is intentionally outside every
     // public C ABI structure.
     std::string quadrature_provenance_json{};
+
+    bool non_hermitian = false;
+    bool include_dl_stt = false;
+    bool include_gilbert_damping = false;
+    std::uint32_t mtj_term_presence_mask = 0u;
 };
 
 /* Shared descriptor contract used by the public ABI boundary and the native
@@ -208,7 +241,8 @@ struct PoissonAirboxSharedDomainAssemblyResult {
 FrequencyDomainStatus validate_linearization_descriptor_contract(
     const FullmagFemModalLinearizationDescriptor &descriptor,
     std::uint64_t expected_node_count,
-    char error_message[256]) noexcept;
+    char error_message[256],
+    bool has_interactions_extension = false) noexcept;
 
 /* Complete native shared-domain handoff validation.  This is the single
  * backend-owned gate used by both the public C ABI and the direct C++
@@ -287,7 +321,14 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
     const FullmagFemModalExchangeMaterialView *exchange_material_view = nullptr,
     const TangentFrameNode *accepted_tangent_frames = nullptr,
     std::uint64_t accepted_tangent_frame_count = 0,
-    double accepted_max_transverse_field_a_per_m = -1.0) noexcept;
+    double accepted_max_transverse_field_a_per_m = -1.0,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr,
+    const FullmagFemModalInteractionsExtensionV1 *interactions_extension = nullptr,
+    const fullmag::fem::FemMarkerMaps *marker_maps = nullptr,
+    const std::uint32_t *periodic_boundary_markers = nullptr,
+    std::uint64_t periodic_boundary_marker_count = 0,
+    const std::uint32_t *magnetic_reduced_node = nullptr,
+    std::uint64_t magnetic_reduced_node_count = 0) noexcept;
 
 /* Import and assemble the versioned public shared-domain modal payload.  The
  * returned CSR buffers own their storage and remain valid until the result is
@@ -305,7 +346,11 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
     std::uint64_t floquet_periodic_pair_count = 0,
     const std::array<double, 3> *floquet_k_rad_per_m = nullptr,
     FloquetAirboxDynamicDemagKResult *out_floquet_dynamic_demag_k = nullptr,
-    bool materialize_dense_floquet = true) noexcept;
+    bool materialize_dense_floquet = true,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr,
+    bool include_gilbert_damping = false,
+    bool assemble_separate_damping_matrix = false,
+    double request_uniform_alpha = 0.0) noexcept;
 
 FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
     const PoissonAirboxSharedDomainAssemblyRequest &request,

@@ -102,6 +102,7 @@ __global__ void restrict_curvature(const RigidBodyBlock *blocks, const RigidBody
         if (krot && !essential[row]) {
             for (int p = offsets[row]; p < offsets[row+1]; ++p) {
                 const int col = local_dof[columns[p]];
+                if (col < 0) continue;
                 double largest = 0.0;
                 for (int k = 0; k < d; ++k) {
                     const double v = basis[size_t(k)*n+col];
@@ -432,7 +433,7 @@ bool RigidBodyProjector::initialize(const HostUnionCsrData &csr, const HostRigid
     }
     if (!csr.Krot_val.empty()) {
         n_dofs_ = n;
-        std::vector<int> local(n);
+        std::vector<int> local(n, -1);
         std::vector<RigidBodyMetric> metrics(blocks.size());
         for (size_t c=0; c<blocks.size(); ++c) {
             const auto &b=blocks[c];

@@ -88,6 +88,9 @@ pub(crate) fn validate_region_owned_planning(
                 fullmag_ir::MaterialParameterNameIR::Ms
                     | fullmag_ir::MaterialParameterNameIR::Aex
                     | fullmag_ir::MaterialParameterNameIR::Alpha
+                    | fullmag_ir::MaterialParameterNameIR::Ku1
+                    | fullmag_ir::MaterialParameterNameIR::Ku2
+                    | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
             )
     });
     if has_unsupported_fields {
@@ -127,6 +130,9 @@ pub(crate) fn validate_region_owned_planning(
                     fullmag_ir::MaterialParameterNameIR::Ms
                         | fullmag_ir::MaterialParameterNameIR::Aex
                         | fullmag_ir::MaterialParameterNameIR::Alpha
+                        | fullmag_ir::MaterialParameterNameIR::Ku1
+                        | fullmag_ir::MaterialParameterNameIR::Ku2
+                        | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
                 )
             })
     });
@@ -152,6 +158,9 @@ pub(crate) fn validate_region_owned_planning(
                     fullmag_ir::MaterialParameterNameIR::Ms
                         | fullmag_ir::MaterialParameterNameIR::Aex
                         | fullmag_ir::MaterialParameterNameIR::Alpha
+                        | fullmag_ir::MaterialParameterNameIR::Ku1
+                        | fullmag_ir::MaterialParameterNameIR::Ku2
+                        | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
                 )
         }) || problem.object_regions.iter().any(|region| {
             region.enabled
@@ -161,11 +170,17 @@ pub(crate) fn validate_region_owned_planning(
                         fullmag_ir::MaterialParameterNameIR::Ms
                             | fullmag_ir::MaterialParameterNameIR::Aex
                             | fullmag_ir::MaterialParameterNameIR::Alpha
+                            | fullmag_ir::MaterialParameterNameIR::Ku1
+                            | fullmag_ir::MaterialParameterNameIR::Ku2
+                            | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
                     )
                 })
         });
         if has_cuda_region_fields {
-            if crate::routes_to_fdm_multilayer(problem) {
+            if crate::routes_to_fdm_multilayer(problem)
+                && problem.backend_policy.execution_precision
+                    == fullmag_ir::ExecutionPrecision::Single
+            {
                 for assignment in problem
                     .material_parameter_fields
                     .iter()
@@ -182,6 +197,11 @@ pub(crate) fn validate_region_owned_planning(
                         fullmag_ir::MaterialParameterNameIR::Ms => Some("ms_field"),
                         fullmag_ir::MaterialParameterNameIR::Aex => Some("a_field"),
                         fullmag_ir::MaterialParameterNameIR::Alpha => Some("alpha_field"),
+                        fullmag_ir::MaterialParameterNameIR::Ku1 => Some("ku1_field"),
+                        fullmag_ir::MaterialParameterNameIR::Ku2 => Some("ku2_field"),
+                        fullmag_ir::MaterialParameterNameIR::AnisotropyAxis => {
+                            Some("anisotropy_axis_field")
+                        }
                         _ => None,
                     };
                     if let Some(field) = field {
@@ -201,6 +221,11 @@ pub(crate) fn validate_region_owned_planning(
                             fullmag_ir::MaterialParameterNameIR::Ms => Some("ms_field"),
                             fullmag_ir::MaterialParameterNameIR::Aex => Some("a_field"),
                             fullmag_ir::MaterialParameterNameIR::Alpha => Some("alpha_field"),
+                            fullmag_ir::MaterialParameterNameIR::Ku1 => Some("ku1_field"),
+                            fullmag_ir::MaterialParameterNameIR::Ku2 => Some("ku2_field"),
+                            fullmag_ir::MaterialParameterNameIR::AnisotropyAxis => {
+                                Some("anisotropy_axis_field")
+                            }
                             _ => None,
                         };
                         if let Some(field) = field {
@@ -331,16 +356,18 @@ fn region_coupling_is_executable_for_backend(
     resolved_backend: BackendTarget,
     has_multiple_magnets: bool,
 ) -> bool {
-    // FDM CPU and CUDA both resolve region rules through the shared
-    // per-connection exchange operator (note 0104), and multilayer FDM
-    // materializes MTJ interlayer exchange between distinct layer objects.
-    if resolved_backend != BackendTarget::Fdm
-        || coupling.capability_policy != CouplingCapabilityPolicyIR::RequireRuntime
-    {
+    // FDM CPU and CUDA resolve region exchange rules through the shared
+    // per-connection exchange operator (note 0104), and both multilayer FDM
+    // and Milestone 2.1 FEM (with mixed_layer_topology_certificate.v3)
+    // materialize MTJ interlayer exchange between distinct layer objects.
+    if coupling.capability_policy != CouplingCapabilityPolicyIR::RequireRuntime {
         return false;
     }
     match coupling.kind {
         CouplingKindIR::Exchange => {
+            if resolved_backend != BackendTarget::Fdm {
+                return false;
+            }
             if !matches!(coupling.source, CouplingEndpointIR::Region { .. })
                 || !matches!(coupling.target, CouplingEndpointIR::Region { .. })
             {
@@ -365,6 +392,9 @@ fn region_coupling_is_executable_for_backend(
             }
         }
         CouplingKindIR::InterlayerExchange => {
+            if !matches!(resolved_backend, BackendTarget::Fdm | BackendTarget::Fem) {
+                return false;
+            }
             if !has_multiple_magnets {
                 return false;
             }
@@ -708,12 +738,17 @@ pub(crate) enum MechanicalOutputMode {
     None,
     PrescribedFdm,
     Bidirectional,
+    BidirectionalPiezoelectric,
 }
 
 impl MechanicalOutputMode {
     pub(crate) fn for_problem(problem: &ProblemIR, backend: BackendTarget) -> Self {
         if crate::mechanics::problem_has_bidirectional_mechanics(problem) {
-            Self::Bidirectional
+            if !problem.piezoelectric_modules.is_empty() {
+                Self::BidirectionalPiezoelectric
+            } else {
+                Self::Bidirectional
+            }
         } else if backend == BackendTarget::Fdm
             && !problem.magnetoelastic_modules.is_empty()
             && matches!(problem.study.mechanics(), Some(fullmag_ir::MechanicsIR::PrescribedStrain))
@@ -724,8 +759,15 @@ impl MechanicalOutputMode {
         }
     }
 
+    pub(crate) fn is_bidirectional(self) -> bool {
+        matches!(self, Self::Bidirectional | Self::BidirectionalPiezoelectric)
+    }
+
     fn accepts_field(self, name: &str) -> bool {
-        self == Self::Bidirectional || (self == Self::PrescribedFdm && name == "eden_mel")
+        if matches!(name, "phi_e" | "e_field" | "d_field") {
+            return self == Self::BidirectionalPiezoelectric;
+        }
+        self.is_bidirectional() || (self == Self::PrescribedFdm && name == "eden_mel")
     }
 }
 
@@ -844,6 +886,12 @@ pub(crate) fn validate_executable_outputs_with_mtj(
         "sigma",
         "omega_rot",
         "sigma_rot",
+        "pressure",
+        "omega_lat_dot",
+        "sigma_edh",
+        "phi_e",
+        "e_field",
+        "d_field",
         "eden_el",
         "eden_mel",
         "eden_kin_el",
@@ -861,6 +909,13 @@ pub(crate) fn validate_executable_outputs_with_mtj(
         "max_u",
         "max_sigma_vm",
         "elastic_residual_norm",
+    ];
+    let piezoelectric_scalars = [
+        "E_elec",
+        "H_piezo",
+        "e_elec",
+        "h_piezo",
+        "gauss_residual_norm",
     ];
     let mtj_electrical_scalars = [
         "mtj_resistance",
@@ -964,6 +1019,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
             | OutputIR::ScalarResolvedAuto { name, .. } => {
                 if !allowed_scalars.contains(&name.as_str())
                     && !mechanical_scalars.contains(&name.as_str())
+                    && !piezoelectric_scalars.contains(&name.as_str())
                     && !mtj_electrical_scalars.contains(&name.as_str())
                     && !spin_diode_scalars.contains(&name.as_str())
                     && !vortex_scalars.contains(&name.as_str())
@@ -985,7 +1041,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                     ));
                 } else if vortex_scalars.contains(&name.as_str()) && !enable_vortex_core {
                     errors.push(format!(
-                        "scalar output '{name}' requires a magnetic multilayer FDM lane"
+                        "scalar output '{name}' requires at least one magnetic body"
                     ));
                 } else if name == "E_ex" && !enable_exchange {
                     errors.push("scalar output 'E_ex' requires Exchange()".to_string());
@@ -1006,10 +1062,16 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                 } else if name == "E_mel" && !enable_magnetoelastic {
                     errors.push("scalar output 'E_mel' requires Magnetoelastic(...)".to_string());
                 } else if mechanical_scalars.contains(&name.as_str())
-                    && mechanical_outputs != MechanicalOutputMode::Bidirectional
+                    && !mechanical_outputs.is_bidirectional()
                 {
                     errors.push(format!(
                         "scalar output '{name}' requires the quasistatic/elastodynamic mechanics solver in this execution mode"
+                    ));
+                } else if piezoelectric_scalars.contains(&name.as_str())
+                    && mechanical_outputs != MechanicalOutputMode::BidirectionalPiezoelectric
+                {
+                    errors.push(format!(
+                        "scalar output '{name}' requires active piezoelectricity (ObjectPiezoelectricModuleIR) in this execution mode"
                     ));
                 }
                 if !seen.insert(format!("scalar:{name}")) {
@@ -1148,13 +1210,22 @@ pub(crate) fn validate_eigen_outputs(
         matches!(k_sampling, Some(KSamplingIR::Path { .. })) || gamma_bias_field_sweep;
     for output in outputs {
         match output {
-            OutputIR::EigenSpectrum { quantity, scope } => {
+            OutputIR::EigenSpectrum {
+                quantity,
+                scope,
+                fourier_projection,
+            } => {
                 if !fullmag_ir::is_supported_eigen_spectrum_quantity(quantity) {
                     errors.push(format!(
                         "eigen_spectrum quantity '{quantity}' is unsupported; supported quantity is '{}'",
                         fullmag_ir::CANONICAL_EIGEN_SPECTRUM_QUANTITY
                     ));
                     continue;
+                }
+                if let Some(projection) = fourier_projection {
+                    errors.extend(
+                        projection.validation_errors("eigen_spectrum.fourier_projection"),
+                    );
                 }
                 let key = format!("eigen_spectrum:{}:{:?}", quantity.trim(), scope.unwrap_or_default());
                 if !seen.insert(key) {

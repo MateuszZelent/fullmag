@@ -16,6 +16,7 @@
 #include "gpu/cuda/demag_fem_bem/fem_bem_dispatch.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 #include "gpu/cuda/transfer/transfer_audit.hpp"
+#include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
 
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
@@ -42,7 +43,8 @@ bool strict_gpu_demag_upload_path(const Context &ctx)
         (ctx.poisson_demag.gpu_demag_mode ==
              FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
          ctx.poisson_demag.gpu_demag_mode ==
-             FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM);
+             FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM ||
+         (ctx.tunnel_transport.enabled && ctx.tunnel_transport.gpu != nullptr));
 }
 #endif
 
@@ -278,6 +280,20 @@ int copy_gpu_poisson_demag_phi_f64(
             const uint32_t reduced = mesh.periodic_reduced_node[static_cast<size_t>(node)];
             if (reduced >= rows) {
                 error = "GPU Poisson demag periodic scalar-potential lift map is invalid";
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+            out[node] = true_dofs[reduced];
+        }
+        return FULLMAG_FEM_OK;
+    }
+    if (mesh.scalar_potential_tie_reduced_node.size() == static_cast<size_t>(out_len) &&
+        mesh.scalar_potential_tie_reduced_node_count == rows) {
+        // Split-interface tie lane: node-class-reduced P1 potential, lifted to mesh nodes.
+        for (uint64_t node = 0; node < out_len; ++node) {
+            const uint32_t reduced =
+                mesh.scalar_potential_tie_reduced_node[static_cast<size_t>(node)];
+            if (reduced >= rows) {
+                error = "GPU Poisson demag scalar-potential tie lift map is invalid";
                 return FULLMAG_FEM_ERR_INVALID;
             }
             out[node] = true_dofs[reduced];
@@ -684,13 +700,28 @@ int context_copy_linearization_field_f64(
             gpu_field = &ctx.gpu_state.device.fields.h_ani;
             label = "linearization_H_anisotropy";
             break;
+        case FULLMAG_FEM_OBSERVABLE_H_ANI_CUBIC:
+            source = &ctx.anisotropy.h_cubic_xyz;
+            gpu_field = &ctx.gpu_state.device.fields.h_cubic_ani;
+            label = "linearization_H_cubic_anisotropy";
+            break;
+        case FULLMAG_FEM_OBSERVABLE_H_DMI:
+            source = &ctx.dmi.h_interfacial_xyz;
+            gpu_field = &ctx.gpu_state.device.fields.h_dmi;
+            label = "linearization_H_dmi";
+            break;
+        case FULLMAG_FEM_OBSERVABLE_H_DMI_BULK:
+            source = &ctx.dmi.h_bulk_xyz;
+            gpu_field = &ctx.gpu_state.device.fields.h_bulk_dmi;
+            label = "linearization_H_bulk_dmi";
+            break;
         case FULLMAG_FEM_OBSERVABLE_H_EFF:
             source = &ctx.effective_field.h_xyz;
             gpu_field = &ctx.gpu_state.device.fields.h_eff;
             label = "linearization_H_eff";
             break;
         default:
-            error = "linearization field copy supports only H_ex, H_demag, H_ext, H_ani, and H_eff";
+            error = "linearization field copy supports only H_ex, H_demag, H_ext, H_ani, H_ani_cubic, H_dmi, H_dmi_bulk, and H_eff";
             return FULLMAG_FEM_ERR_INVALID;
     }
 
@@ -792,6 +823,13 @@ int context_upload_magnetization_f64(
     ctx.adaptive_dt.has_prev_error_norm = false;
     ctx.demag.cache_valid = false;
     ctx.demag.last_refresh_time = -1.0;
+    ctx.gpu_state.device.rk.fsal_valid = false;
+    ctx.tunnel_transport.has_valid_solution = false;
+    ctx.tunnel_transport.unit_potential_valid = false;
+    if (ctx.tunnel_transport.gpu != nullptr &&
+        !gpu_tunnel_transport_invalidate_solution(ctx, error)) {
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
     gpu_demag_fem_bem_predictor_invalidate(ctx);
 
 #if FULLMAG_HAS_MFEM_STACK

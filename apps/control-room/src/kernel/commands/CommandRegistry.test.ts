@@ -307,4 +307,25 @@ describe("CommandRegistry", () => {
     expect(result.status).toBe("failed");
     expect(result.message).toBe("kaboom");
   });
+
+  it("injects attached workspaceAbortSignal at execution time even when context was built earlier without signal", async () => {
+    const { registry } = setupWithBus();
+    const renderTimeContext = { source: "inspector" as const };
+    const controller = new AbortController();
+    // Simulate KernelProvider attaching workspaceAbortSignal inside useEffect after render.
+    registry.attachWorkspaceAbortSignal(controller.signal);
+    let observedSignal: AbortSignal | undefined;
+    registry.register(
+      command("workspace-abort-check", {
+        run: (ctx) => {
+          observedSignal = ctx.signal;
+          return { status: "completed" as const };
+        },
+      }),
+    );
+
+    const result = await registry.execute("workspace-abort-check", renderTimeContext);
+    expect(result.status).toBe("completed");
+    expect(observedSignal).toBe(controller.signal);
+  });
 });

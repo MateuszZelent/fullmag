@@ -4,6 +4,7 @@ import { Waves } from "lucide-react";
 
 import { Badge } from "@/shared/ui/Badge";
 import { Input } from "@/shared/ui/Input";
+import { ShapeNormalVectorEditor } from "@/shared/ui/material";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 import { Switch } from "@/shared/ui/Switch";
 
@@ -18,8 +19,10 @@ export interface MagnetoelasticModuleCardValue {
   b4Pa: number;
   lambdaS: number;
   includeLatticeRotation: boolean;
+  includeBarnettGyromagnetic: boolean;
+  includeShapeRotation: boolean;
+  shapeNormal: readonly [number, number, number];
   anisotropyReference: AnisotropyReferenceOption;
-  hasPreservedV21Flags?: boolean;
 }
 
 export interface MagnetoelasticModuleCardProps {
@@ -166,20 +169,61 @@ export function MagnetoelasticModuleCard({
         )}
       </div>
 
-      <div className="flex items-center justify-between gap-2 text-xs text-[var(--fm-text-muted)]">
-        <span>Include lattice rotation (Melcher ω_rot torque)</span>
-        <Switch
-          aria-label="Include lattice rotation Melcher torque"
-          checked={value.includeLatticeRotation}
-          disabled={readOnly || !onChange}
-          onCheckedChange={(checked) => onChange?.({ includeLatticeRotation: checked })}
-        />
+      <div className="flex flex-col gap-2 text-xs text-[var(--fm-text-muted)]">
+        <div className="flex items-center justify-between gap-2">
+          <span>Include lattice rotation (Melcher ω_rot torque)</span>
+          <Switch
+            aria-label="Include lattice rotation Melcher torque"
+            checked={value.includeLatticeRotation}
+            disabled={readOnly || !onChange}
+            onCheckedChange={(checked) => onChange?.({ includeLatticeRotation: checked })}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-col">
+            <span className="text-[var(--fm-text)]">
+              Barnett gyromagnetic &amp; Einstein-de Haas
+            </span>
+            <span className="text-xs">
+              H_Barnett = −Ω_lat / γ and reciprocal antisymmetric stress σ_EdH
+            </span>
+          </div>
+          <Switch
+            aria-label="Include Barnett gyromagnetic and Einstein-de Haas coupling"
+            checked={value.includeBarnettGyromagnetic}
+            disabled={readOnly || !onChange}
+            onCheckedChange={(checked) =>
+              onChange?.({ includeBarnettGyromagnetic: checked })
+            }
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-col">
+            <span className="text-[var(--fm-text)]">
+              Nanson surface-tilt shape anisotropy
+            </span>
+            <span className="text-xs">
+              Surface normal tilt δn = −(∇u)ᵀ n₀ for chiral SAW coupling
+            </span>
+          </div>
+          <Switch
+            aria-label="Include Nanson surface-tilt shape anisotropy"
+            checked={value.includeShapeRotation}
+            disabled={readOnly || !onChange}
+            onCheckedChange={(checked) => onChange?.({ includeShapeRotation: checked })}
+          />
+        </div>
       </div>
 
-      {value.hasPreservedV21Flags ? (
-        <div className="flex flex-wrap gap-1.5 text-xs">
-          <Badge variant="secondary">Deferred v2.1 flags preserved verbatim</Badge>
-        </div>
+      {value.includeShapeRotation ? (
+        <ShapeNormalVectorEditor
+          active={value.includeShapeRotation}
+          disabled={readOnly || !onChange}
+          value={value.shapeNormal}
+          onChange={(shapeNormal) => onChange?.({ shapeNormal })}
+        />
       ) : null}
     </div>
   );

@@ -3066,13 +3066,15 @@ fn accepted_relax_handoff_from_completed_stage_with_exact_artifacts(
         return Ok(None);
     }
     let accepted_path = artifact_dir.join(
-        fullmag_runner::CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(
+        fullmag_runner::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
             &source_plan.material,
+            source_plan.mtj_interfaces.as_ref(),
         ),
     );
     let (certified_relative_path, recomputed_relative_path) =
-        fullmag_runner::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+        fullmag_runner::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
             &source_plan.material,
+            source_plan.mtj_interfaces.as_ref(),
         );
     let certified_path = artifact_dir.join(certified_relative_path);
     let recomputed_path = artifact_dir.join(recomputed_relative_path);
@@ -4167,6 +4169,30 @@ fn current_antenna_solution_expectation(
         ))
 }
 
+fn mtj_circuit_consumed_antenna_drive_id_from_backend(
+    backend_plan: &BackendPlanIR,
+) -> Option<&str> {
+    let basis = match backend_plan {
+        BackendPlanIR::Fem(plan) => plan
+            .mtj_interfaces
+            .as_ref()
+            .and_then(|mtj| mtj.tunnel_transport.as_ref())
+            .and_then(|tr| tr.oersted.field_line_basis.as_ref()),
+        BackendPlanIR::FdmMultilayer(plan) => plan
+            .mtj_transport
+            .as_ref()
+            .and_then(|tr| tr.oersted.field_line_basis.as_ref()),
+        _ => None,
+    };
+    match basis {
+        Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+            drive_id,
+            ..
+        }) => Some(drive_id.as_str()),
+        _ => None,
+    }
+}
+
 /// Validate activation before resolving any asset storage. Clear obsolete
 /// bases when this exact problem has no active antenna consumer.
 pub(super) fn prepare_solved_antenna_drive_activation(
@@ -4178,6 +4204,9 @@ pub(super) fn prepare_solved_antenna_drive_activation(
         .runtime_metadata
         .get("active_stage_id")
         .and_then(serde_json::Value::as_str);
+    let mtj_consumed_drive_id =
+        mtj_circuit_consumed_antenna_drive_id_from_backend(&execution_plan.backend_plan)
+            .map(str::to_owned);
     if !problem.solved_antenna_drives.is_empty() {
         let time_stage = match &execution_plan.backend_plan {
             BackendPlanIR::Fem(plan) => Some(&plan.time_stage),
@@ -4191,11 +4220,13 @@ pub(super) fn prepare_solved_antenna_drive_activation(
             bail!("solved antenna drive activation context differs between ProblemIR and execution plan");
         }
     }
-    if !problem.solved_antenna_drives.iter().any(|drive| {
-        drive
-            .activation
-            .is_active_for(problem.study.kind(), active_stage_id)
-    }) {
+    let has_active_drive = problem.solved_antenna_drives.iter().any(|drive| {
+        Some(drive.id.as_str()) == mtj_consumed_drive_id.as_deref()
+            || drive
+                .activation
+                .is_active_for(problem.study.kind(), active_stage_id)
+    });
+    if !has_active_drive {
         match &mut execution_plan.backend_plan {
             BackendPlanIR::Fem(plan) => plan.solved_antenna_drive_bases.clear(),
             BackendPlanIR::Fdm(plan) => plan.solved_antenna_drive_bases.clear(),
@@ -4206,7 +4237,15 @@ pub(super) fn prepare_solved_antenna_drive_activation(
     match &execution_plan.backend_plan {
         BackendPlanIR::Fem(_) | BackendPlanIR::Fdm(_) => {}
         BackendPlanIR::FdmMultilayer(_) => {
-            bail!("solved antenna drives are not supported by the FDM multilayer lane")
+            let has_non_mtj_active = problem.solved_antenna_drives.iter().any(|drive| {
+                Some(drive.id.as_str()) != mtj_consumed_drive_id.as_deref()
+                    && drive
+                        .activation
+                        .is_active_for(problem.study.kind(), active_stage_id)
+            });
+            if mtj_consumed_drive_id.is_none() || has_non_mtj_active {
+                bail!("solved antenna drives are not supported by the FDM multilayer lane");
+            }
         }
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => {
             bail!("retained-current H-only inspection is not a qualified solved LLG drive basis")
@@ -4239,19 +4278,26 @@ pub(super) fn attach_solved_antenna_drive_bases(
         return Ok(());
     }
 
-    let time_stage = match &execution_plan.backend_plan {
-        BackendPlanIR::Fem(plan) => &plan.time_stage,
-        BackendPlanIR::Fdm(plan) => &plan.time_stage,
+    let mtj_consumed_drive_id =
+        mtj_circuit_consumed_antenna_drive_id_from_backend(&execution_plan.backend_plan)
+            .map(str::to_owned);
+    let active_stage_id = problem
+        .problem_meta
+        .runtime_metadata
+        .get("active_stage_id")
+        .and_then(serde_json::Value::as_str);
+    let (study_kind, time_stage_id) = match &execution_plan.backend_plan {
+        BackendPlanIR::Fem(plan) => (plan.time_stage.study_kind, plan.time_stage.active_stage_id.as_deref()),
+        BackendPlanIR::Fdm(plan) => (plan.time_stage.study_kind, plan.time_stage.active_stage_id.as_deref()),
+        BackendPlanIR::FdmMultilayer(_) => (problem.study.kind(), active_stage_id),
         _ => unreachable!("backend lane was validated before antenna activation"),
     };
     let active_drives = problem
         .solved_antenna_drives
         .iter()
         .filter(|drive| {
-            drive.activation.is_active_for(
-                time_stage.study_kind,
-                time_stage.active_stage_id.as_deref(),
-            )
+            Some(drive.id.as_str()) == mtj_consumed_drive_id.as_deref()
+                || drive.activation.is_active_for(study_kind, time_stage_id)
         })
         .collect::<Vec<_>>();
 
@@ -4319,10 +4365,20 @@ pub(super) fn attach_solved_antenna_drive_bases(
             fullmag_runner::materialize_fdm_solved_antenna_drives_v03(problem, plan, &assets)
                 .map_err(|error| anyhow!("materialize solved antenna drives: {}", error.message))
         }
+        BackendPlanIR::FdmMultilayer(plan) => {
+            fullmag_runner::materialize_fdm_multilayer_solved_antenna_drives_v03(
+                problem, plan, &assets,
+            )
+            .map_err(|error| {
+                anyhow!(
+                    "materialize multilayer MTJ solved antenna drives: {}",
+                    error.message
+                )
+            })
+        }
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
         | BackendPlanIR::AntennaFieldOnly(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
-        | BackendPlanIR::FdmMultilayer(_)
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)
@@ -9630,9 +9686,16 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         current_live_publisher.clone(),
     );
     let display_selection_handle = if let Some(command_id) = grid_refresh_command_id.as_ref() {
-        CurrentLiveDisplaySelectionHandle::spawn_for_grid_refresh(session_id.clone(), command_id.clone())
+        CurrentLiveDisplaySelectionHandle::spawn_for_grid_refresh_with_scope(
+            session_id.clone(),
+            command_id.clone(),
+            current_live_publisher.publisher_scope(),
+        )
     } else {
-        CurrentLiveDisplaySelectionHandle::spawn_for_session(Some(session_id.clone()))
+        CurrentLiveDisplaySelectionHandle::spawn_for_session_with_scope(
+            Some(session_id.clone()),
+            current_live_publisher.publisher_scope(),
+        )
     };
     live_workspace.push_log(
         "system",
@@ -9758,7 +9821,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     eprintln!("fullmag materializing script");
 
     if !args.headless && !control_room_bootstrap_disabled() {
-        let (web_port, child, frontend_child) = own_preparation_boundary_failure(
+        let (web_port, child, frontend_child, window_bridge) = own_preparation_boundary_failure(
             &live_workspace,
             "control_room_bootstrap_failed",
             "Control Room bootstrap failed",
@@ -9780,6 +9843,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         crate::script_launch::note_ui_ready();
         live_workspace.push_log("system", "Control room bootstrap verified");
         _control_room_guard = ControlRoomGuard::active(web_port, child, frontend_child);
+        if let Some(window_bridge) = window_bridge {
+            _control_room_guard.attach_window_bridge(window_bridge);
+        }
         let failed_workspace = live_workspace.clone();
         let failure_control = display_selection_handle.clone();
         _control_room_guard.retain_terminal_failure_until_close(move || {
@@ -9796,14 +9862,14 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         std::env::current_exe()
             .ok()
             .map(|executable| {
-                fullmag_runtime_control::application_attach::prepare_for_authoring(
+                fullmag_runtime_control::application_attach::prepare_for_authoring_with_target(
                     &crate::control_room::repo_root(),
                     &crate::control_room::runtime_state_root(&crate::control_room::repo_root()),
-                    api_port(),
+                    crate::control_room::api_connection_target(),
                 )
                 .map(|binding| {
-                    crate::scratch_runtime::spawn(
-                        api_port(),
+                    crate::scratch_runtime::spawn_for_endpoint(
+                        crate::control_room::api_endpoint(),
                         executable,
                         Some(session_id.clone()),
                         binding.api_instance_id().to_owned(),
@@ -12832,16 +12898,18 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let next_continuation_completion = stage_result.completion.clone();
         let native_equilibrium_artifact_paths = match &execution_plan.backend_plan {
             BackendPlanIR::Fem(plan) => Some(
-                fullmag_runner::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+                fullmag_runner::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
                     &plan.material,
+                    plan.mtj_interfaces.as_ref(),
                 ),
             ),
             _ => None,
         };
         let native_accepted_equilibrium_artifact_path = match &execution_plan.backend_plan {
             BackendPlanIR::Fem(plan) => Some(
-                fullmag_runner::CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(
+                fullmag_runner::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
                     &plan.material,
+                    plan.mtj_interfaces.as_ref(),
                 ),
             ),
             _ => None,
@@ -19682,6 +19750,8 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         })
     }
 
@@ -19828,6 +19898,8 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         })
     }
 
@@ -19941,6 +20013,7 @@ mod tests {
             elastic_bodies: Vec::new(),
             magnetostriction_laws: Vec::new(),
             mechanical_bcs: Vec::new(),
+            mechanical_interfaces: Vec::new(),
             mechanical_loads: Vec::new(),
             air_box_policy: None,
             pbc: None,
@@ -19951,10 +20024,14 @@ mod tests {
             interfacial_anisotropies: Vec::new(),
             tunnel_barriers: Vec::new(),
             external_circuits: Vec::new(),
+            voronoi_fields: Vec::new(),
+            material_field_assets: Vec::new(),
             material_parameter_fields: Vec::new(),
             object_regions: Vec::new(),
             elasticity_modules: Vec::new(),
             magnetoelastic_modules: Vec::new(),
+            piezoelectric_modules: Vec::new(),
+            electric_bcs: Vec::new(),
             acoustic_drives: Vec::new(),
             equilibrium_mechanical_state: None,
             physics_objects: Vec::new(),
@@ -20059,6 +20136,7 @@ mod tests {
             max_h_demag_difference_a_per_m: 0.0,
             max_h_ext_difference_a_per_m: 0.0,
             max_h_anisotropy_difference_a_per_m: None,
+            max_h_mtj_difference_a_per_m: None,
             max_h_eff_difference_a_per_m: 0.0,
             max_phi_difference_a: 0.0,
             field_absolute_tolerance_a_per_m: 1.0e-6,
@@ -20987,6 +21065,7 @@ mod tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
             include_mechanics: false,
             mechanical_plan: None,
             equilibrium_mechanics: None,

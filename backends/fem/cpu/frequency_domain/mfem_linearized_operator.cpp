@@ -2,6 +2,7 @@
 #include "frequency_domain/canonical_digest.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 
@@ -12,6 +13,436 @@ void add_doubles(CanonicalDigestBuilder *digest, const char *name, const double 
     digest->add_u64(std::string(name) + ".count", count);
     for (std::uint64_t i = 0; i < count; ++i) digest->add_double(std::string(name) + "[" + std::to_string(i) + "]", values == nullptr ? 0.0 : values[i]);
 }
+
+void copy_mtj_error(char out[256], const char *message) noexcept
+{
+    if (out == nullptr) {
+        return;
+    }
+    std::strncpy(out, message != nullptr ? message : "", 255u);
+    out[255] = '\0';
+}
+
+bool valid_mtj_sha256_digest(const char *value) noexcept
+{
+    if (value == nullptr || std::strlen(value) != 71u ||
+        std::strncmp(value, "sha256:", 7u) != 0) {
+        return false;
+    }
+    for (std::size_t i = 7u; i < 71u; ++i) {
+        if (!std::isxdigit(static_cast<unsigned char>(value[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool valid_mtj_unit_vector(const double vec[3]) noexcept
+{
+    if (!std::isfinite(vec[0]) || !std::isfinite(vec[1]) || !std::isfinite(vec[2])) {
+        return false;
+    }
+    const double norm = std::sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]);
+    return std::isfinite(norm) && std::abs(norm - 1.0) <= 1.0e-4;
+}
+
+bool valid_mtj_tri3_nodes(const std::uint32_t nodes[3], std::uint64_t node_count) noexcept
+{
+    return nodes[0] < node_count && nodes[1] < node_count && nodes[2] < node_count &&
+        nodes[0] != nodes[1] && nodes[0] != nodes[2] && nodes[1] != nodes[2];
+}
+}
+
+FrequencyDomainStatus validate_modal_mtj_extension_v1(
+    const FullmagFemModalMtjExtensionV1 &extension,
+    std::uint32_t term_presence_mask,
+    std::uint64_t node_count,
+    std::uint64_t element_count,
+    char error_message[256]) noexcept
+{
+    copy_mtj_error(error_message, "");
+    constexpr std::uint32_t kKnownMtjFlags =
+        FULLMAG_FEM_MODAL_MTJ_FLAG_H_EFF0_EXCLUDES_SURFACE |
+        FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_DL_STT |
+        FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_FL_STT |
+        FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_GILBERT_DAMPING |
+        FULLMAG_FEM_MODAL_MTJ_FLAG_NON_HERMITIAN |
+        FULLMAG_FEM_MODAL_MTJ_FLAG_REQUIRE_CUDSS_GENERAL |
+        FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS;
+    if (extension.prefix.abi_version != FULLMAG_MTJ_ABI_V1 ||
+        extension.prefix.struct_version != FULLMAG_MTJ_STRUCT_VERSION_V1 ||
+        extension.prefix.struct_size < FULLMAG_FEM_MODAL_MTJ_EXTENSION_V1_MIN_SIZE ||
+        extension.prefix.reserved_flags != 0u ||
+        extension.prefix.reserved0 != 0u ||
+        (extension.prefix.required_features & ~FULLMAG_MTJ_KNOWN_FEATURES_V1) != 0u ||
+        extension.reserved0 != 0u ||
+        (extension.mtj_flags & ~kKnownMtjFlags) != 0u ||
+        extension.schema_version == nullptr ||
+        std::strcmp(extension.schema_version, FULLMAG_FEM_MODAL_MTJ_EXTENSION_V1_SCHEMA) != 0) {
+        copy_mtj_error(error_message, "mtj_modal_extension_v1 header, ABI, or flags are invalid");
+        return FrequencyDomainStatus::validation_error;
+    }
+    if (!valid_mtj_sha256_digest(extension.mtj_extension_digest)) {
+        copy_mtj_error(error_message, "mtj_modal_extension_v1 requires a valid sha256 extension digest");
+        return FrequencyDomainStatus::validation_error;
+    }
+    if ((term_presence_mask & ~FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_KNOWN_TERMS) != 0u) {
+        copy_mtj_error(error_message, "mtj_modal_extension_v1 term_presence_mask contains unknown bits");
+        return FrequencyDomainStatus::validation_error;
+    }
+    if (extension.dg0_materials != nullptr) {
+        const auto &dg0 = *extension.dg0_materials;
+        if (dg0.prefix.abi_version != FULLMAG_MTJ_ABI_V1 ||
+            dg0.prefix.struct_version != FULLMAG_MTJ_STRUCT_VERSION_V1 ||
+            dg0.prefix.struct_size < FULLMAG_FEM_MODAL_DG0_MATERIAL_FIELD_V1_MIN_SIZE ||
+            dg0.prefix.reserved_flags != 0u ||
+            dg0.prefix.reserved0 != 0u ||
+            (dg0.prefix.required_features & ~FULLMAG_MTJ_KNOWN_FEATURES_V1) != 0u ||
+            dg0.element_count == 0u ||
+            (element_count != 0u && dg0.element_count != element_count) ||
+            (dg0.ms_per_element_a_per_m == nullptr && dg0.a_ex_per_element_j_per_m == nullptr)) {
+            copy_mtj_error(error_message, "mtj_modal_extension_v1 DG0 material descriptor is invalid");
+            return FrequencyDomainStatus::validation_error;
+        }
+        if (dg0.ms_per_element_a_per_m != nullptr) {
+            for (std::uint64_t elem = 0u; elem < dg0.element_count; ++elem) {
+                const double val = dg0.ms_per_element_a_per_m[elem];
+                if (!std::isfinite(val) || val < 0.0) {
+                    copy_mtj_error(error_message, "mtj_modal_extension_v1 DG0 Ms field contains invalid entries");
+                    return FrequencyDomainStatus::validation_error;
+                }
+            }
+        }
+        if (dg0.a_ex_per_element_j_per_m != nullptr) {
+            for (std::uint64_t elem = 0u; elem < dg0.element_count; ++elem) {
+                const double val = dg0.a_ex_per_element_j_per_m[elem];
+                if (!std::isfinite(val) || val < 0.0) {
+                    copy_mtj_error(error_message, "mtj_modal_extension_v1 DG0 A_ex field contains invalid entries");
+                    return FrequencyDomainStatus::validation_error;
+                }
+            }
+        }
+    }
+    if (extension.volume_only_h_eff0_xyz != nullptr) {
+        if (extension.volume_only_h_eff0_xyz_count != 3u * node_count) {
+            copy_mtj_error(error_message, "mtj_modal_extension_v1 volume_only_h_eff0_xyz count mismatch");
+            return FrequencyDomainStatus::validation_error;
+        }
+        for (std::uint64_t i = 0u; i < extension.volume_only_h_eff0_xyz_count; ++i) {
+            if (!std::isfinite(extension.volume_only_h_eff0_xyz[i])) {
+                copy_mtj_error(error_message, "mtj_modal_extension_v1 volume_only_h_eff0_xyz contains non-finite value");
+                return FrequencyDomainStatus::validation_error;
+            }
+        }
+    } else if (extension.volume_only_h_eff0_xyz_count != 0u) {
+        copy_mtj_error(error_message, "mtj_modal_extension_v1 volume_only_h_eff0_xyz_count nonzero with null pointer");
+        return FrequencyDomainStatus::validation_error;
+    }
+
+    const bool has_surface_terms =
+        (term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS) != 0u;
+    const bool excludes_surface =
+        (extension.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_H_EFF0_EXCLUDES_SURFACE) != 0u;
+    if (has_surface_terms && extension.volume_only_h_eff0_xyz == nullptr && !excludes_surface) {
+        copy_mtj_error(
+            error_message,
+            "mtj_surface_double_counting_risk: surface MTJ terms require volume_only_h_eff0_xyz or H_EFF0_EXCLUDES_SURFACE");
+        return FrequencyDomainStatus::validation_error;
+    }
+    const bool use_lumped_mass =
+        (extension.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS) != 0u;
+    if (has_surface_terms && !use_lumped_mass) {
+        copy_mtj_error(
+            error_message,
+            "mtj_consistent_mass_surface_unsupported: MTJ surface terms require FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS");
+        return FrequencyDomainStatus::validation_error;
+    }
+
+    const bool has_iec =
+        (term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE) != 0u;
+    if (has_iec) {
+        if (extension.rkky_facet_pairs == nullptr || extension.rkky_facet_pair_count == 0u) {
+            copy_mtj_error(error_message, "mtj_modal_extension_v1 RKKY term flag requires rkky_facet_pairs");
+            return FrequencyDomainStatus::validation_error;
+        }
+        for (std::uint64_t i = 0u; i < extension.rkky_facet_pair_count; ++i) {
+            const auto &pair = extension.rkky_facet_pairs[i];
+            if (!valid_mtj_tri3_nodes(pair.minus_nodes, node_count) ||
+                !valid_mtj_tri3_nodes(pair.plus_nodes, node_count) ||
+                !std::isfinite(pair.area_m2) || pair.area_m2 < 0.0 ||
+                !std::isfinite(pair.j1_j_per_m2) || !std::isfinite(pair.j2_j_per_m2)) {
+                copy_mtj_error(error_message, "mtj_modal_extension_v1 RKKY facet pair contains invalid node or parameter");
+                return FrequencyDomainStatus::validation_error;
+            }
+        }
+    } else if (extension.rkky_facet_pairs != nullptr || extension.rkky_facet_pair_count != 0u) {
+        copy_mtj_error(error_message, "mtj_modal_extension_v1 carries unadvertised rkky_facet_pairs");
+        return FrequencyDomainStatus::validation_error;
+    }
+
+    const bool has_eb =
+        (term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE_BIAS) != 0u;
+    if (has_eb) {
+        if (extension.exchange_bias_facets == nullptr || extension.exchange_bias_facet_count == 0u) {
+            copy_mtj_error(error_message, "mtj_modal_extension_v1 ExchangeBias term flag requires exchange_bias_facets");
+            return FrequencyDomainStatus::validation_error;
+        }
+        for (std::uint64_t i = 0u; i < extension.exchange_bias_facet_count; ++i) {
+            const auto &facet = extension.exchange_bias_facets[i];
+            if (facet.reserved0 != 0u ||
+                !valid_mtj_tri3_nodes(facet.nodes, node_count) ||
+                !std::isfinite(facet.area_m2) || facet.area_m2 < 0.0 ||
+                !std::isfinite(facet.j_eb_j_per_m2) || !std::isfinite(facet.k_rot_j_per_m2) ||
+                !valid_mtj_unit_vector(facet.u_eb_xyz)) {
+                copy_mtj_error(error_message, "mtj_modal_extension_v1 ExchangeBias facet contains invalid node or parameter");
+                return FrequencyDomainStatus::validation_error;
+            }
+        }
+    } else if (extension.exchange_bias_facets != nullptr || extension.exchange_bias_facet_count != 0u) {
+        copy_mtj_error(error_message, "mtj_modal_extension_v1 carries unadvertised exchange_bias_facets");
+        return FrequencyDomainStatus::validation_error;
+    }
+
+    const bool has_ipma =
+        (term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERFACIAL_ANISOTROPY) != 0u;
+    if (has_ipma) {
+        if (extension.ipma_vcma_facets == nullptr || extension.ipma_vcma_facet_count == 0u) {
+            copy_mtj_error(error_message, "mtj_modal_extension_v1 iPMA/VCMA term flag requires ipma_vcma_facets");
+            return FrequencyDomainStatus::validation_error;
+        }
+        for (std::uint64_t i = 0u; i < extension.ipma_vcma_facet_count; ++i) {
+            const auto &facet = extension.ipma_vcma_facets[i];
+            const bool uses_vcma = (facet.xi_vcma_j_per_v_m != 0.0 && facet.delta_phi0_v != 0.0);
+            if (facet.reserved0 != 0u ||
+                !valid_mtj_tri3_nodes(facet.nodes, node_count) ||
+                !std::isfinite(facet.area_m2) || facet.area_m2 < 0.0 ||
+                !std::isfinite(facet.ks0_j_per_m2) ||
+                !std::isfinite(facet.xi_vcma_j_per_v_m) ||
+                !std::isfinite(facet.delta_phi0_v) ||
+                !std::isfinite(facet.t_barrier_m) ||
+                (uses_vcma && !(facet.t_barrier_m > 0.0)) ||
+                (!uses_vcma && facet.t_barrier_m < 0.0) ||
+                !valid_mtj_unit_vector(facet.n_hat_xyz)) {
+                copy_mtj_error(error_message, "mtj_modal_extension_v1 iPMA/VCMA facet contains invalid node or parameter");
+                return FrequencyDomainStatus::validation_error;
+            }
+        }
+    } else if (extension.ipma_vcma_facets != nullptr || extension.ipma_vcma_facet_count != 0u) {
+        copy_mtj_error(error_message, "mtj_modal_extension_v1 carries unadvertised ipma_vcma_facets");
+        return FrequencyDomainStatus::validation_error;
+    }
+
+    const bool has_stt =
+        (term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_LINEARIZED_STT) != 0u;
+    const bool dl_flag = (extension.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_DL_STT) != 0u;
+    const bool fl_flag = (extension.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_FL_STT) != 0u;
+    const bool non_hermitian_flag = (extension.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_NON_HERMITIAN) != 0u;
+    if (has_stt) {
+        if (extension.stt_facet_pairs == nullptr || extension.stt_facet_pair_count == 0u) {
+            copy_mtj_error(error_message, "mtj_modal_extension_v1 STT term flag requires stt_facet_pairs");
+            return FrequencyDomainStatus::validation_error;
+        }
+        bool saw_nonzero_dl = false;
+        bool saw_asymmetric_fl = false;
+        for (std::uint64_t i = 0u; i < extension.stt_facet_pair_count; ++i) {
+            const auto &facet = extension.stt_facet_pairs[i];
+            const bool any_torque_coeff =
+                facet.tau_fl_j_per_m2 != 0.0 ||
+                facet.dtau_fl_dc0_j_per_m2 != 0.0 ||
+                facet.tau_dl_j_per_m2 != 0.0 ||
+                facet.dtau_dl_dc0_j_per_m2 != 0.0;
+            if ((facet.fl_active > 1u) || (facet.rl_active > 1u) ||
+                (facet.fl_receives_torque > 1u) || (facet.rl_receives_torque > 1u) ||
+                (facet.fl_active == 0u && facet.rl_active == 0u) ||
+                (facet.fl_receives_torque != 0u && facet.fl_active == 0u) ||
+                (facet.rl_receives_torque != 0u && facet.rl_active == 0u) ||
+                (any_torque_coeff &&
+                 facet.fl_receives_torque == 0u && facet.rl_receives_torque == 0u) ||
+                (facet.fl_active != 0u && !valid_mtj_tri3_nodes(facet.fl_nodes, node_count)) ||
+                (facet.rl_active != 0u && !valid_mtj_tri3_nodes(facet.rl_nodes, node_count)) ||
+                (facet.fl_active == 0u && !valid_mtj_unit_vector(facet.fl_equilibrium_m0_xyz)) ||
+                (facet.rl_active == 0u && !valid_mtj_unit_vector(facet.rl_equilibrium_m0_xyz)) ||
+                !std::isfinite(facet.area_m2) || facet.area_m2 < 0.0 ||
+                !std::isfinite(facet.tau_fl_j_per_m2) ||
+                !std::isfinite(facet.tau_dl_j_per_m2) ||
+                !std::isfinite(facet.dtau_fl_dc0_j_per_m2) ||
+                !std::isfinite(facet.dtau_dl_dc0_j_per_m2)) {
+                copy_mtj_error(error_message, "mtj_modal_extension_v1 STT facet contains invalid node or parameter");
+                return FrequencyDomainStatus::validation_error;
+            }
+            if (facet.tau_dl_j_per_m2 != 0.0 || facet.dtau_dl_dc0_j_per_m2 != 0.0) {
+                saw_nonzero_dl = true;
+            }
+            if (facet.fl_active != 0u && facet.rl_active != 0u &&
+                facet.fl_receives_torque != facet.rl_receives_torque &&
+                (facet.tau_fl_j_per_m2 != 0.0 || facet.dtau_fl_dc0_j_per_m2 != 0.0)) {
+                saw_asymmetric_fl = true;
+            }
+        }
+        if (saw_asymmetric_fl && !non_hermitian_flag) {
+            copy_mtj_error(
+                error_message,
+                "mtj_modal_extension_v1 one-sided dual-layer FL-STT requires NON_HERMITIAN flag");
+            return FrequencyDomainStatus::validation_error;
+        }
+        if (saw_nonzero_dl && (!dl_flag || !non_hermitian_flag)) {
+            copy_mtj_error(
+                error_message,
+                "mtj_modal_extension_v1 nonzero DL-STT requires INCLUDE_DL_STT and NON_HERMITIAN flags");
+            return FrequencyDomainStatus::validation_error;
+        }
+        if (dl_flag && !non_hermitian_flag) {
+            copy_mtj_error(error_message, "mtj_modal_extension_v1 INCLUDE_DL_STT requires NON_HERMITIAN flag");
+            return FrequencyDomainStatus::validation_error;
+        }
+        if (!fl_flag && !dl_flag) {
+            copy_mtj_error(
+                error_message,
+                "mtj_modal_extension_v1 LINEARIZED_STT requires INCLUDE_FL_STT or INCLUDE_DL_STT flag");
+            return FrequencyDomainStatus::validation_error;
+        }
+    } else if (extension.stt_facet_pairs != nullptr || extension.stt_facet_pair_count != 0u ||
+               dl_flag || fl_flag) {
+        copy_mtj_error(error_message, "mtj_modal_extension_v1 carries unadvertised STT facet pairs or flags");
+        return FrequencyDomainStatus::validation_error;
+    }
+
+    return FrequencyDomainStatus::ok;
+}
+
+void add_modal_mtj_extension_to_digest(
+    CanonicalDigestBuilder &digest,
+    const FullmagFemModalMtjExtensionV1 *extension,
+    std::uint32_t term_presence_mask)
+{
+    digest.add_u64("mtj_term_presence_mask", term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS);
+    if (extension == nullptr) {
+        digest.add_u64("mtj_extension.present", 0u);
+        return;
+    }
+    digest.add_u64("mtj_extension.present", 1u);
+    digest.add_u64("mtj_extension.abi_version", extension->prefix.abi_version);
+    digest.add_u64("mtj_extension.struct_version", extension->prefix.struct_version);
+    digest.add_u64("mtj_extension.required_features", extension->prefix.required_features);
+    digest.add_u64("mtj_extension.mtj_flags", extension->mtj_flags);
+    digest.add_string(
+        "mtj_extension.digest",
+        extension->mtj_extension_digest != nullptr ? extension->mtj_extension_digest : "");
+    if (extension->dg0_materials != nullptr) {
+        const auto &dg0 = *extension->dg0_materials;
+        digest.add_u64("mtj_dg0.present", 1u);
+        digest.add_u64("mtj_dg0.element_count", dg0.element_count);
+        add_doubles(
+            &digest,
+            "mtj_dg0.ms",
+            dg0.ms_per_element_a_per_m,
+            dg0.ms_per_element_a_per_m != nullptr ? dg0.element_count : 0u);
+        add_doubles(
+            &digest,
+            "mtj_dg0.a_ex",
+            dg0.a_ex_per_element_j_per_m,
+            dg0.a_ex_per_element_j_per_m != nullptr ? dg0.element_count : 0u);
+    } else {
+        digest.add_u64("mtj_dg0.present", 0u);
+    }
+    add_doubles(
+        &digest,
+        "mtj_volume_only_h_eff0",
+        extension->volume_only_h_eff0_xyz,
+        extension->volume_only_h_eff0_xyz_count);
+    digest.add_u64("mtj_rkky.count", extension->rkky_facet_pair_count);
+    for (std::uint64_t i = 0u; i < extension->rkky_facet_pair_count; ++i) {
+        const auto &p = extension->rkky_facet_pairs[i];
+        const std::string key = "mtj_rkky[" + std::to_string(i) + "]";
+        for (int a = 0; a < 3; ++a) {
+            digest.add_u64(key + ".m[" + std::to_string(a) + "]", p.minus_nodes[a]);
+            digest.add_u64(key + ".p[" + std::to_string(a) + "]", p.plus_nodes[a]);
+        }
+        digest.add_double(key + ".area", p.area_m2);
+        digest.add_double(key + ".j1", p.j1_j_per_m2);
+        digest.add_double(key + ".j2", p.j2_j_per_m2);
+    }
+    digest.add_u64("mtj_eb.count", extension->exchange_bias_facet_count);
+    for (std::uint64_t i = 0u; i < extension->exchange_bias_facet_count; ++i) {
+        const auto &f = extension->exchange_bias_facets[i];
+        const std::string key = "mtj_eb[" + std::to_string(i) + "]";
+        for (int a = 0; a < 3; ++a) {
+            digest.add_u64(key + ".n[" + std::to_string(a) + "]", f.nodes[a]);
+            digest.add_double(key + ".u[" + std::to_string(a) + "]", f.u_eb_xyz[a]);
+        }
+        digest.add_double(key + ".area", f.area_m2);
+        digest.add_double(key + ".jeb", f.j_eb_j_per_m2);
+        digest.add_double(key + ".krot", f.k_rot_j_per_m2);
+    }
+    digest.add_u64("mtj_ipma.count", extension->ipma_vcma_facet_count);
+    for (std::uint64_t i = 0u; i < extension->ipma_vcma_facet_count; ++i) {
+        const auto &f = extension->ipma_vcma_facets[i];
+        const std::string key = "mtj_ipma[" + std::to_string(i) + "]";
+        for (int a = 0; a < 3; ++a) {
+            digest.add_u64(key + ".n[" + std::to_string(a) + "]", f.nodes[a]);
+            digest.add_double(key + ".nhat[" + std::to_string(a) + "]", f.n_hat_xyz[a]);
+        }
+        digest.add_double(key + ".area", f.area_m2);
+        digest.add_double(key + ".ks0", f.ks0_j_per_m2);
+        digest.add_double(key + ".xi", f.xi_vcma_j_per_v_m);
+        digest.add_double(key + ".dphi0", f.delta_phi0_v);
+        digest.add_double(key + ".t", f.t_barrier_m);
+    }
+    digest.add_u64("mtj_stt.count", extension->stt_facet_pair_count);
+    for (std::uint64_t i = 0u; i < extension->stt_facet_pair_count; ++i) {
+        const auto &f = extension->stt_facet_pairs[i];
+        const std::string key = "mtj_stt[" + std::to_string(i) + "]";
+        digest.add_u64(key + ".fl_active", f.fl_active);
+        digest.add_u64(key + ".rl_active", f.rl_active);
+        digest.add_u64(key + ".fl_receives_torque", f.fl_receives_torque);
+        digest.add_u64(key + ".rl_receives_torque", f.rl_receives_torque);
+        for (int a = 0; a < 3; ++a) {
+            digest.add_u64(key + ".fl[" + std::to_string(a) + "]", f.fl_nodes[a]);
+            digest.add_u64(key + ".rl[" + std::to_string(a) + "]", f.rl_nodes[a]);
+            digest.add_double(key + ".flm0[" + std::to_string(a) + "]", f.fl_equilibrium_m0_xyz[a]);
+            digest.add_double(key + ".rlm0[" + std::to_string(a) + "]", f.rl_equilibrium_m0_xyz[a]);
+        }
+        digest.add_double(key + ".area", f.area_m2);
+        digest.add_double(key + ".tau_fl", f.tau_fl_j_per_m2);
+        digest.add_double(key + ".tau_dl", f.tau_dl_j_per_m2);
+        digest.add_double(key + ".dtau_fl", f.dtau_fl_dc0_j_per_m2);
+        digest.add_double(key + ".dtau_dl", f.dtau_dl_dc0_j_per_m2);
+    }
+}
+
+bool modal_mtj_extension_is_non_hermitian(
+    const FullmagFemModalMtjExtensionV1 *extension,
+    std::uint32_t term_presence_mask,
+    bool include_gilbert_damping) noexcept
+{
+    if (include_gilbert_damping) {
+        return true;
+    }
+    if (extension == nullptr) {
+        return false;
+    }
+    if ((extension->mtj_flags &
+         (FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_DL_STT |
+          FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_GILBERT_DAMPING |
+          FULLMAG_FEM_MODAL_MTJ_FLAG_NON_HERMITIAN |
+          FULLMAG_FEM_MODAL_MTJ_FLAG_REQUIRE_CUDSS_GENERAL)) != 0u) {
+        return true;
+    }
+    if ((term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_LINEARIZED_STT) != 0u &&
+        extension->stt_facet_pairs != nullptr) {
+        for (std::uint64_t i = 0u; i < extension->stt_facet_pair_count; ++i) {
+            const auto &f = extension->stt_facet_pairs[i];
+            if (f.tau_dl_j_per_m2 != 0.0 || f.dtau_dl_dc0_j_per_m2 != 0.0) {
+                return true;
+            }
+            if (f.fl_active != 0u && f.rl_active != 0u &&
+                f.fl_receives_torque != f.rl_receives_torque &&
+                (f.tau_fl_j_per_m2 != 0.0 || f.dtau_fl_dc0_j_per_m2 != 0.0)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::string mfem_linearized_pencil_dependency_digest(
@@ -35,6 +466,10 @@ std::string mfem_linearized_pencil_dependency_digest(
     for (std::uint64_t i = 0; i < dependency.dmi_element_count; ++i) { const auto &e = dependency.dmi_elements[i]; const std::string p = "dmi[" + std::to_string(i) + "]"; digest.add_u64(p + ".kind", static_cast<std::uint64_t>(e.kind)); for (int j = 0; j < 4; ++j) { digest.add_u64(p + ".node[" + std::to_string(j) + "]", e.node_indices[j]); digest.add_double(p + ".shape[" + std::to_string(j) + "]", e.shape[j]); for (int k = 0; k < 3; ++k) digest.add_double(p + ".grad[" + std::to_string(j) + "][" + std::to_string(k) + "]", e.grad_shape[j][k]); } digest.add_double(p + ".weight", e.weight); digest.add_double(p + ".d", e.d); for (int j = 0; j < 3; ++j) digest.add_double(p + ".normal[" + std::to_string(j) + "]", e.normal[j]); }
     add_doubles(&digest, "dmi_lumped_mass", dependency.dmi_lumped_mass, dependency.dmi_lumped_mass_value_count); add_doubles(&digest, "dmi_ms_field", dependency.dmi_ms_field, dependency.dmi_ms_field_value_count); digest.add_double("dmi_uniform_ms", dependency.dmi_uniform_ms); add_doubles(&digest, "demag_tangent_matrix", dependency.demag_tangent_matrix_row_major, dependency.demag_tangent_matrix_value_count); digest.add_string("demag_provider_signature", dependency.demag_provider_signature == nullptr ? "" : dependency.demag_provider_signature);
     digest.add_u64("static_periodic_node_pair_count", dependency.static_periodic_node_pair_count); for (std::uint64_t i = 0; i < dependency.static_periodic_node_pair_count * 2; ++i) digest.add_u64("static_periodic_node_pairs[" + std::to_string(i) + "]", dependency.static_periodic_node_pairs[i]); digest.add_u64("periodic_airbox", dependency.periodic_airbox);
+    add_modal_mtj_extension_to_digest(
+        digest,
+        dependency.mtj_extension,
+        dependency.mtj_term_presence_mask);
     return digest.sha256_hex();
 }
 

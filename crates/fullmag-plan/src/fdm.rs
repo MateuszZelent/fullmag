@@ -2656,7 +2656,11 @@ fn plan_fdm_elastic_only(
         false,
         false,
         false,
-        crate::validate::MechanicalOutputMode::Bidirectional,
+        if !problem.piezoelectric_modules.is_empty() {
+            crate::validate::MechanicalOutputMode::BidirectionalPiezoelectric
+        } else {
+            crate::validate::MechanicalOutputMode::Bidirectional
+        },
         false,
         false,
         false,
@@ -2757,6 +2761,12 @@ fn plan_fdm_elastic_only(
             ms_field: None,
             a_field: None,
             alpha_field: None,
+            ku1_field: None,
+            ku2_field: None,
+            anisotropy_axis_field: None,
+            exchange_face_x_plus: None,
+            exchange_face_y_plus: None,
+            exchange_face_z_plus: None,
             uniaxial_anisotropy_ku1: None,
             uniaxial_anisotropy_ku2: None,
             anisotropy_axis: None,
@@ -2836,6 +2846,7 @@ fn plan_fdm_elastic_only(
         mel_b2: None,
         mel_uniform_strain: None,
         elastodynamics: Some(elasto),
+        voronoi_realizations: Vec::new(),
         sot_current_density: None,
         sot_xi_dl: None,
         sot_xi_fl: None,
@@ -3194,7 +3205,7 @@ pub(crate) fn plan_fdm(
         }
     };
 
-    validate_executable_outputs(
+    validate_executable_outputs_with_mtj(
         &problem.study.sampling().outputs,
         enable_exchange,
         enable_demag,
@@ -3218,6 +3229,9 @@ pub(crate) fn plan_fdm(
         // (for example during zero-current relaxation), so validation must
         // still accept the declarations for later active stages.
         !problem.spin_transport_modules.is_empty(),
+        false,
+        false,
+        !problem.magnets.is_empty(),
         &mut errors,
     );
     if problem.study.sampling().outputs.iter().any(|output| {
@@ -3680,7 +3694,7 @@ pub(crate) fn plan_fdm(
         material_sampling,
         top_level_translation,
     );
-    let ms_field_opt = match ms_field_resolved {
+    let mut ms_field_opt = match ms_field_resolved {
         Ok(v) => {
             let is_uniform = v
                 .iter()
@@ -3768,6 +3782,166 @@ pub(crate) fn plan_fdm(
             return Err(PlanError { reasons: errors });
         }
     };
+
+    let has_param_override = |param: fullmag_ir::MaterialParameterNameIR| {
+        problem.object_regions.iter().any(|r| {
+            r.enabled
+                && owner_names.contains(&r.owner_object.as_str())
+                && r.material_overrides.iter().any(|o| o.parameter == param)
+        }) || problem.material_parameter_fields.iter().any(|f| {
+            owner_names.contains(&f.owner_object.as_str())
+                && f.parameter == param
+                && f.region_id.as_deref().is_none_or(|rid| {
+                    problem.object_regions.iter().any(|r| r.enabled && r.region_id == rid)
+                })
+        })
+    };
+    if let Some(direct) = material.ku_field.as_ref() {
+        if direct.len() != n_cells || direct.iter().any(|v| !v.is_finite()) {
+            errors.push(format!(
+                "material '{}' ku_field length/values invalid for {}x{}x{} grid ({} cells)",
+                material.name, grid_cells[0], grid_cells[1], grid_cells[2], n_cells
+            ));
+            return Err(PlanError { reasons: errors });
+        }
+    }
+    if let Some(direct) = material.ku2_field.as_ref() {
+        if direct.len() != n_cells || direct.iter().any(|v| !v.is_finite()) {
+            errors.push(format!(
+                "material '{}' ku2_field length/values invalid for {}x{}x{} grid ({} cells)",
+                material.name, grid_cells[0], grid_cells[1], grid_cells[2], n_cells
+            ));
+            return Err(PlanError { reasons: errors });
+        }
+    }
+    let mut ku1_field_opt = if has_param_override(fullmag_ir::MaterialParameterNameIR::Ku1) {
+        let base_ku1 = material.uniaxial_anisotropy.unwrap_or(0.0);
+        let v = crate::material::resolve_spatial_parameter_for_owners(
+            problem,
+            magnet.name.as_str(),
+            &owner_names,
+            fullmag_ir::MaterialParameterNameIR::Ku1,
+            base_ku1,
+            &point_coords,
+            material_sampling,
+            top_level_translation,
+        )
+        .map_err(|e| PlanError { reasons: vec![e] })?;
+        let is_uniform = v.iter().all(|value| {
+            let scale = value.abs().max(base_ku1.abs()).max(f64::MIN_POSITIVE);
+            (*value - base_ku1).abs() <= 64.0 * f64::EPSILON * scale
+        });
+        if is_uniform { None } else { Some(v) }
+    } else {
+        material.ku_field.clone()
+    };
+    let ku2_field_opt = if has_param_override(fullmag_ir::MaterialParameterNameIR::Ku2) {
+        let base_ku2 = material.uniaxial_anisotropy_k2.unwrap_or(0.0);
+        let v = crate::material::resolve_spatial_parameter_for_owners(
+            problem,
+            magnet.name.as_str(),
+            &owner_names,
+            fullmag_ir::MaterialParameterNameIR::Ku2,
+            base_ku2,
+            &point_coords,
+            material_sampling,
+            top_level_translation,
+        )
+        .map_err(|e| PlanError { reasons: vec![e] })?;
+        let is_uniform = v.iter().all(|value| {
+            let scale = value.abs().max(base_ku2.abs()).max(f64::MIN_POSITIVE);
+            (*value - base_ku2).abs() <= 64.0 * f64::EPSILON * scale
+        });
+        if is_uniform { None } else { Some(v) }
+    } else {
+        material.ku2_field.clone()
+    };
+    let base_axis = match material.anisotropy_axis {
+        Some(axis) => {
+            let norm_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+            if !axis.iter().all(|c| c.is_finite()) || norm_sq <= 1e-30 {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "material '{}' anisotropy_axis must be finite and non-zero",
+                        material.name
+                    )],
+                });
+            }
+            let inv = norm_sq.sqrt().recip();
+            [axis[0] * inv, axis[1] * inv, axis[2] * inv]
+        }
+        None => [0.0, 0.0, 1.0],
+    };
+    let mut axis_resolved = crate::material::resolve_spatial_vector_parameter_for_owners(
+        problem,
+        &owner_names,
+        base_axis,
+        &point_coords,
+        material_sampling,
+        top_level_translation,
+        &std::collections::BTreeSet::new(),
+    )
+    .map_err(|e| PlanError { reasons: vec![e] })?;
+
+    let mut voronoi_realizations = Vec::new();
+    let mut exchange_faces_opt: Option<(Vec<f64>, Vec<f64>, Vec<f64>)> = None;
+    if let Some(spec) = problem
+        .voronoi_fields
+        .iter()
+        .find(|v| owner_names.contains(&v.object_id.as_str()))
+    {
+        let base_ms = ms_field_opt
+            .as_deref()
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| vec![material.saturation_magnetisation; n_cells]);
+        let syn = crate::voronoi::synthesize_voronoi_points(
+            spec,
+            &point_coords,
+            active_mask.as_deref(),
+            &base_ms,
+            &axis_resolved,
+        )
+        .map_err(|e| PlanError { reasons: vec![e] })?;
+        ms_field_opt = Some(syn.ms_values);
+        ku1_field_opt = Some(syn.ku1_values);
+        axis_resolved = syn.axis_values;
+        if (spec.gb_exchange_scale - 1.0).abs() > 1e-12 {
+            let base_a = aex_field_opt
+                .as_deref()
+                .map(|v| v.to_vec())
+                .unwrap_or_else(|| vec![material.exchange_stiffness; n_cells]);
+            let periodic_flags = [
+                problem.pbc.as_ref().is_some_and(|p| p.is_periodic(0)),
+                problem.pbc.as_ref().is_some_and(|p| p.is_periodic(1)),
+                problem.pbc.as_ref().is_some_and(|p| p.is_periodic(2)),
+            ];
+            exchange_faces_opt = Some(crate::voronoi::build_fdm_exchange_faces(
+                grid_cells,
+                &base_a,
+                &syn.grain_ids,
+                active_mask.as_deref(),
+                periodic_flags,
+                spec.gb_exchange_scale,
+            ));
+        }
+        voronoi_realizations.push(syn.provenance);
+    }
+    let anisotropy_axis_differs = axis_resolved.iter().enumerate().any(|(idx, a)| {
+        active_mask.as_deref().is_none_or(|mask| mask[idx])
+            && ((a[0] - base_axis[0]).abs() > 1e-12
+                || (a[1] - base_axis[1]).abs() > 1e-12
+                || (a[2] - base_axis[2]).abs() > 1e-12)
+    });
+    let anisotropy_axis_field_opt = anisotropy_axis_differs.then_some(axis_resolved);
+    let (exchange_face_x_plus, exchange_face_y_plus, exchange_face_z_plus) = match exchange_faces_opt
+    {
+        Some((fx, fy, fz)) => (Some(fx), Some(fy), Some(fz)),
+        None => (None, None, None),
+    };
+    let resolved_anisotropy_axis = material.anisotropy_axis.or_else(|| {
+        (ku1_field_opt.is_some() || ku2_field_opt.is_some() || anisotropy_axis_field_opt.is_some())
+            .then_some(base_axis)
+    });
 
     let material_field_plans = crate::material::build_material_field_plans_for_owners(
         problem,
@@ -3882,9 +4056,13 @@ pub(crate) fn plan_fdm(
         grid_cells[1] as f64 * cell_size[1],
         grid_cells[2] as f64 * cell_size[2],
     ];
-    let grid_legend = build_fdm_region_legend(problem, &owner_names, &region_index_by_id);
+    let mut grid_legend = build_fdm_region_legend(problem, &owner_names, &region_index_by_id);
     let grid_object_ids = if transport_object_masks.is_empty() {
-        owner_names.iter().map(|name| (*name).to_string()).collect()
+        let object_id = magnet.object_id.as_deref().unwrap_or(&magnet.name);
+        for entry in &mut grid_legend {
+            entry.object_id = object_id.to_string();
+        }
+        vec![object_id.to_string()]
     } else {
         transport_object_masks.keys().cloned().collect()
     };
@@ -4070,9 +4248,15 @@ pub(crate) fn plan_fdm(
             ms_field: ms_field_opt,
             a_field: aex_field_opt,
             alpha_field: alpha_field_opt,
+            ku1_field: ku1_field_opt,
+            ku2_field: ku2_field_opt,
+            anisotropy_axis_field: anisotropy_axis_field_opt,
+            exchange_face_x_plus,
+            exchange_face_y_plus,
+            exchange_face_z_plus,
             uniaxial_anisotropy_ku1: material.uniaxial_anisotropy,
             uniaxial_anisotropy_ku2: material.uniaxial_anisotropy_k2,
-            anisotropy_axis: material.anisotropy_axis,
+            anisotropy_axis: resolved_anisotropy_axis,
             cubic_anisotropy_kc1: resolved_cubic_kc1,
             cubic_anisotropy_kc2: material.cubic_anisotropy_kc2,
             cubic_anisotropy_kc3: material.cubic_anisotropy_kc3,
@@ -4164,6 +4348,7 @@ pub(crate) fn plan_fdm(
         mel_b2: mechanics_lowering.legacy_mel_b2,
         mel_uniform_strain: mechanics_lowering.legacy_mel_uniform_strain,
         elastodynamics: mechanics_lowering.elastodynamics,
+        voronoi_realizations,
         sot_current_density: sot.current_density,
         sot_xi_dl: sot.xi_dl,
         sot_xi_fl: sot.xi_fl,
@@ -4639,12 +4824,6 @@ fn reject_fdm_spatial_material_fields(problem: &ProblemIR, lane: &str, errors: &
 
 fn fdm_spatial_material_field_names(material: &fullmag_ir::MaterialIR) -> Vec<&'static str> {
     let mut fields = Vec::new();
-    if material.ku_field.is_some() {
-        fields.push("ku_field");
-    }
-    if material.ku2_field.is_some() {
-        fields.push("ku2_field");
-    }
     if material.kc1_field.is_some() {
         fields.push("kc1_field");
     }
@@ -4685,23 +4864,58 @@ pub const FDM_CUDA_MULTILAYER_XY_OFFSET_UNQUALIFIED: &str =
 pub const FDM_CUDA_MULTILAYER_MATERIAL_FIELD_UNQUALIFIED: &str =
     "fdm_cuda_multilayer_material_field_unqualified";
 
-/// Return fail-closed diagnostics for cellwise material payloads that the
-/// current CUDA multilayer realizations would otherwise reduce to scalars.
-pub fn fdm_multilayer_cuda_material_field_errors(layers: &[FdmLayerPlanIR]) -> Vec<String> {
+/// Present cellwise material field names on one multilayer layer plan.
+pub fn fdm_layer_spatial_material_field_names(layer: &FdmLayerPlanIR) -> Vec<&'static str> {
+    [
+        ("ms_field", layer.material.ms_field.is_some()),
+        ("a_field", layer.material.a_field.is_some()),
+        ("alpha_field", layer.material.alpha_field.is_some()),
+        ("ku1_field", layer.material.ku1_field.is_some()),
+        ("ku2_field", layer.material.ku2_field.is_some()),
+        (
+            "anisotropy_axis_field",
+            layer.material.anisotropy_axis_field.is_some(),
+        ),
+        (
+            "exchange_face_x_plus",
+            layer.material.exchange_face_x_plus.is_some(),
+        ),
+        (
+            "exchange_face_y_plus",
+            layer.material.exchange_face_y_plus.is_some(),
+        ),
+        (
+            "exchange_face_z_plus",
+            layer.material.exchange_face_z_plus.is_some(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(field, present)| present.then_some(field))
+    .collect()
+}
+
+/// Whether a multilayer layer plan carries any cellwise material field.
+pub fn fdm_layer_has_spatial_material_fields(layer: &FdmLayerPlanIR) -> bool {
+    !fdm_layer_spatial_material_field_names(layer).is_empty()
+}
+
+/// Return fail-closed diagnostics for cellwise material payloads on FP32
+/// multilayer CUDA runs. FP64 (`ExecutionPrecision::Double`) realizes these
+/// spatial fields natively in M3.2b and returns no error.
+pub fn fdm_multilayer_cuda_material_field_errors(
+    precision: ExecutionPrecision,
+    layers: &[FdmLayerPlanIR],
+) -> Vec<String> {
+    if precision == ExecutionPrecision::Double {
+        return Vec::new();
+    }
     layers
         .iter()
         .filter_map(|layer| {
-            let fields = [
-                ("ms_field", layer.material.ms_field.is_some()),
-                ("a_field", layer.material.a_field.is_some()),
-                ("alpha_field", layer.material.alpha_field.is_some()),
-            ]
-            .into_iter()
-            .filter_map(|(field, present)| present.then_some(field))
-            .collect::<Vec<_>>();
+            let fields = fdm_layer_spatial_material_field_names(layer);
             (!fields.is_empty()).then(|| {
                 format!(
-                    "{FDM_CUDA_MULTILAYER_MATERIAL_FIELD_UNQUALIFIED}: forced CUDA multilayer execution cannot consume cellwise material field(s) [{}] for layer '{}' object '{}'; use device='cpu'",
+                    "{FDM_CUDA_MULTILAYER_MATERIAL_FIELD_UNQUALIFIED}: forced CUDA multilayer execution cannot consume cellwise material field(s) [{}] in single precision for layer '{}' object '{}'; use double precision or device='cpu'",
                     fields.join(", "),
                     layer.layer_id,
                     layer.object_id
@@ -4776,6 +4990,17 @@ fn fdm_multilayer_projected_bb_geometry_error(plan: &FdmMultilayerPlanIR) -> Opt
         values.len() == layer.initial_magnetization.len() && values.iter().enumerate().all(|(index, value)|
             layer.native_active_mask.as_ref().is_some_and(|mask| mask.get(index).copied() == Some(false))
                 || *value == layer.material.saturation_magnetisation)));
+    if plan
+        .tier2_spin_transport
+        .as_ref()
+        .and_then(|t| t.fdm_multilayer_tier2.as_ref())
+        .is_some_and(|t| t.apply_torque_in_rk)
+    {
+        return Some(
+            "mtj_relaxation_nonconservative_stt_forbidden: projected_gradient_bb relaxation forbids non-conservative Tier-2 spin-transport torque"
+                .to_string(),
+        );
+    }
     if !algorithm_ok || !plan.enable_demag || plan.mode != "three_d"
         || plan.planner_summary.resolved_mode != "three_d"
         || plan.precision != fullmag_ir::ExecutionPrecision::Double
@@ -4926,8 +5151,10 @@ pub fn fdm_multilayer_cuda_native_single_grid_eligible_with_body_local_dmi(
     let reference_material = &first_layer.material;
     let reference_cell_size = first_layer.native_cell_size;
     if layers.iter().any(|layer| {
-        layer.material != *reference_material || layer.native_cell_size != reference_cell_size
+        layer.material != *reference_material
+            || layer.native_cell_size != reference_cell_size
             || layer.rotated_interfacial_dmi != first_layer.rotated_interfacial_dmi
+            || fdm_layer_has_spatial_material_fields(layer)
     }) {
         return false;
     }
@@ -5079,10 +5306,25 @@ pub(crate) fn plan_fdm_multilayer(
         );
     }
     reject_fdm_spatial_material_fields(problem, "multilayer FDM", &mut errors);
-    let mtj_transport_active = crate::mtj::has_mtj_m1_2_fdm_transport(problem);
+    let tier2_spin_transport_active =
+        crate::spin_transport::is_fdm_multilayer_tier2_request(problem);
+    let tier2_drift_diffusion_torque_only = tier2_spin_transport_active
+        && active_transport_graph.has_active_torque_modules
+        && crate::spin_transport::has_only_tier2_drift_diffusion_torque_modules(
+            problem,
+            &active_transport_graph,
+        );
+    let mtj_transport_active =
+        crate::mtj::has_mtj_m1_2_fdm_transport(problem) && !tier2_spin_transport_active;
     let mtj_interface_cpp_only = mtj_transport_active
         && active_transport_graph.has_active_torque_modules
         && crate::spin_torque::has_only_mtj_interface_cpp_spin_torque_modules(problem)?;
+    if !active_transport_graph.spin_module_ids.is_empty() && !tier2_spin_transport_active {
+        errors.push(
+            "multilayer FDM requires Tier-2 operator_version='fdm_charge_spin_multilayer_fv.v1'; legacy single-grid spin transport modules cannot execute across layers"
+                .to_string(),
+        );
+    }
     if problem.current_density.is_some()
         || problem.stt_degree.is_some()
         || problem.stt_beta.is_some()
@@ -5091,7 +5333,9 @@ pub(crate) fn plan_fdm_multilayer(
         || problem.stt_epsilon_prime.is_some()
         || problem.stt_thickness.is_some()
         || problem.stt_fixed_layer_position.is_some()
-        || (active_transport_graph.has_active_torque_modules && !mtj_interface_cpp_only)
+        || (active_transport_graph.has_active_torque_modules
+            && !mtj_interface_cpp_only
+            && !tier2_drift_diffusion_torque_only)
     {
         errors.push(
             "spin_torque is not executable in the current public multilayer FDM path; staged CPU/GPU multilayer RHS coverage is not implemented yet"
@@ -5265,7 +5509,8 @@ pub(crate) fn plan_fdm_multilayer(
         || has_any_mechanics
         || has_referenced_material_anisotropy(problem)
         || crate::mtj::has_mtj_m1_fdm_interfaces(problem)
-        || mtj_transport_active)
+        || mtj_transport_active
+        || tier2_spin_transport_active)
     {
         errors.push(
             "the current executable multilayer FDM path requires Exchange, Demag, Zeeman, RotatedInterfacialDmi, or nonzero anisotropy in a referenced material"
@@ -5366,6 +5611,7 @@ pub(crate) fn plan_fdm_multilayer(
 
     let mut lowered_bodies = Vec::with_capacity(problem.magnets.len());
     let mut material_field_plans = Vec::new();
+    let mut voronoi_realizations = Vec::new();
     for magnet in &problem.magnets {
         let Some(geometry_name) = region_to_geometry.get(magnet.region.as_str()).copied() else {
             errors.push(format!(
@@ -5531,7 +5777,7 @@ pub(crate) fn plan_fdm_multilayer(
             });
             Ok(if is_uniform { None } else { Some(values) })
         };
-        let ms_field = match resolve_material_field(
+        let mut ms_field = match resolve_material_field(
             fullmag_ir::MaterialParameterNameIR::Ms,
             material.saturation_magnetisation,
             "Ms",
@@ -5577,6 +5823,157 @@ pub(crate) fn plan_fdm_multilayer(
                 None
             }
         };
+        let has_param_override = |param: fullmag_ir::MaterialParameterNameIR| {
+            problem.object_regions.iter().any(|r| {
+                r.enabled
+                    && owner_names.contains(&r.owner_object.as_str())
+                    && r.material_overrides.iter().any(|o| o.parameter == param)
+            }) || problem.material_parameter_fields.iter().any(|f| {
+                owner_names.contains(&f.owner_object.as_str())
+                    && f.parameter == param
+                    && f.region_id.as_deref().is_none_or(|rid| {
+                        problem.object_regions.iter().any(|r| r.enabled && r.region_id == rid)
+                    })
+            })
+        };
+        if let Some(direct) = material.ku_field.as_ref() {
+            if direct.len() != n_cells || direct.iter().any(|v| !v.is_finite()) {
+                errors.push(format!(
+                    "multilayer FDM material '{}' ku_field length/values invalid for {}x{}x{} grid ({} cells)",
+                    material.name, grid_cells[0], grid_cells[1], grid_cells[2], n_cells
+                ));
+            }
+        }
+        if let Some(direct) = material.ku2_field.as_ref() {
+            if direct.len() != n_cells || direct.iter().any(|v| !v.is_finite()) {
+                errors.push(format!(
+                    "multilayer FDM material '{}' ku2_field length/values invalid for {}x{}x{} grid ({} cells)",
+                    material.name, grid_cells[0], grid_cells[1], grid_cells[2], n_cells
+                ));
+            }
+        }
+        let mut ku1_field = if has_param_override(fullmag_ir::MaterialParameterNameIR::Ku1) {
+            match resolve_material_field(
+                fullmag_ir::MaterialParameterNameIR::Ku1,
+                material.uniaxial_anisotropy.unwrap_or(0.0),
+                "Ku1",
+            ) {
+                Ok(values) => values,
+                Err(reason) => {
+                    errors.push(reason);
+                    None
+                }
+            }
+        } else {
+            material.ku_field.clone()
+        };
+        let ku2_field = if has_param_override(fullmag_ir::MaterialParameterNameIR::Ku2) {
+            match resolve_material_field(
+                fullmag_ir::MaterialParameterNameIR::Ku2,
+                material.uniaxial_anisotropy_k2.unwrap_or(0.0),
+                "Ku2",
+            ) {
+                Ok(values) => values,
+                Err(reason) => {
+                    errors.push(reason);
+                    None
+                }
+            }
+        } else {
+            material.ku2_field.clone()
+        };
+        let base_axis = match material.anisotropy_axis {
+            Some(axis) => {
+                let norm_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+                if !axis.iter().all(|c| c.is_finite()) || norm_sq <= 1e-30 {
+                    errors.push(format!(
+                        "multilayer FDM material '{}' anisotropy_axis must be finite and non-zero",
+                        material.name
+                    ));
+                    [0.0, 0.0, 1.0]
+                } else {
+                    let inv = norm_sq.sqrt().recip();
+                    [axis[0] * inv, axis[1] * inv, axis[2] * inv]
+                }
+            }
+            None => [0.0, 0.0, 1.0],
+        };
+        let mut axis_resolved = match crate::material::resolve_spatial_vector_parameter_for_owners(
+            problem,
+            &owner_names,
+            base_axis,
+            &point_coords,
+            material_sampling,
+            placed.translation,
+            &std::collections::BTreeSet::new(),
+        ) {
+            Ok(values) => values,
+            Err(reason) => {
+                errors.push(reason);
+                vec![base_axis; n_cells]
+            }
+        };
+        let mut exchange_faces_opt: Option<(Vec<f64>, Vec<f64>, Vec<f64>)> = None;
+        if let Some(spec) = problem
+            .voronoi_fields
+            .iter()
+            .find(|v| owner_names.contains(&v.object_id.as_str()))
+        {
+            let base_ms = ms_field
+                .as_deref()
+                .map(|v| v.to_vec())
+                .unwrap_or_else(|| vec![material.saturation_magnetisation; n_cells]);
+            match crate::voronoi::synthesize_voronoi_points(
+                spec,
+                &point_coords,
+                active_mask.as_deref(),
+                &base_ms,
+                &axis_resolved,
+            ) {
+                Ok(syn) => {
+                    ms_field = Some(syn.ms_values);
+                    ku1_field = Some(syn.ku1_values);
+                    axis_resolved = syn.axis_values;
+                    if (spec.gb_exchange_scale - 1.0).abs() > 1e-12 {
+                        let base_a = a_field
+                            .as_deref()
+                            .map(|v| v.to_vec())
+                            .unwrap_or_else(|| vec![material.exchange_stiffness; n_cells]);
+                        let periodic_flags = [
+                            problem.pbc.as_ref().is_some_and(|p| p.is_periodic(0)),
+                            problem.pbc.as_ref().is_some_and(|p| p.is_periodic(1)),
+                            false,
+                        ];
+                        exchange_faces_opt = Some(crate::voronoi::build_fdm_exchange_faces(
+                            grid_cells,
+                            &base_a,
+                            &syn.grain_ids,
+                            active_mask.as_deref(),
+                            periodic_flags,
+                            spec.gb_exchange_scale,
+                        ));
+                    }
+                    voronoi_realizations.push(syn.provenance);
+                }
+                Err(reason) => errors.push(reason),
+            }
+        }
+        let anisotropy_axis_differs = axis_resolved.iter().enumerate().any(|(idx, a)| {
+            active_mask.as_deref().is_none_or(|mask| mask[idx])
+                && ((a[0] - base_axis[0]).abs() > 1e-12
+                    || (a[1] - base_axis[1]).abs() > 1e-12
+                    || (a[2] - base_axis[2]).abs() > 1e-12)
+        });
+        let anisotropy_axis_field = anisotropy_axis_differs.then_some(axis_resolved);
+        let (exchange_face_x_plus, exchange_face_y_plus, exchange_face_z_plus) =
+            match exchange_faces_opt {
+                Some((fx, fy, fz)) => (Some(fx), Some(fy), Some(fz)),
+                None => (None, None, None),
+            };
+        let resolved_anisotropy_axis = material.anisotropy_axis.or_else(|| {
+            (ku1_field.is_some() || ku2_field.is_some() || anisotropy_axis_field.is_some())
+                .then_some(base_axis)
+        });
         let mut initial_magnetization = match &magnet.initial_magnetization {
             Some(InitialMagnetizationIR::Uniform { value }) => {
                 if let Some(ref mask) = active_mask {
@@ -5719,9 +6116,15 @@ pub(crate) fn plan_fdm_multilayer(
                 ms_field,
                 a_field,
                 alpha_field,
+                ku1_field,
+                ku2_field,
+                anisotropy_axis_field,
+                exchange_face_x_plus,
+                exchange_face_y_plus,
+                exchange_face_z_plus,
                 uniaxial_anisotropy_ku1: material.uniaxial_anisotropy,
                 uniaxial_anisotropy_ku2: material.uniaxial_anisotropy_k2,
-                anisotropy_axis: material.anisotropy_axis,
+                anisotropy_axis: resolved_anisotropy_axis,
                 cubic_anisotropy_kc1: material.cubic_anisotropy_kc1,
                 cubic_anisotropy_kc2: material.cubic_anisotropy_kc2,
                 cubic_anisotropy_kc3: material.cubic_anisotropy_kc3,
@@ -6084,8 +6487,9 @@ pub(crate) fn plan_fdm_multilayer(
             }
         })
         .collect::<Vec<_>>();
-    let has_mtj_interfaces =
-        crate::mtj::has_mtj_m1_fdm_interfaces(problem) || mtj_transport_active;
+    let has_mtj_interfaces = crate::mtj::has_mtj_m1_fdm_interfaces(problem)
+        || mtj_transport_active
+        || tier2_spin_transport_active;
     let native_cuda_single_grid = runtime_requests_cuda(problem)
         && !projected_bb
         && !has_mtj_interfaces
@@ -6147,7 +6551,10 @@ pub(crate) fn plan_fdm_multilayer(
     let multilayer_topology_tokens =
         fullmag_ir::fdm_multilayer_topology_tokens(&selected_mode, &layers);
     if runtime_requests_cuda(problem) {
-        errors.extend(fdm_multilayer_cuda_material_field_errors(&layers));
+        errors.extend(fdm_multilayer_cuda_material_field_errors(
+            problem.backend_policy.execution_precision,
+            &layers,
+        ));
         errors.extend(
             fdm_multilayer_cuda_containment_reason_codes(enable_demag, &selected_mode, &layers)
                 .into_iter()
@@ -6178,7 +6585,8 @@ pub(crate) fn plan_fdm_multilayer(
     }
     let staged_cpu_abm3 = !runtime_requests_cuda(problem)
         && integrator == Some(IntegratorChoice::Abm3)
-        && !mtj_transport_active;
+        && !mtj_transport_active
+        && !tier2_spin_transport_active;
     if !projected_bb && !native_cuda_lane
         && !staged_cpu_abm3
         && !matches!(
@@ -6205,6 +6613,12 @@ pub(crate) fn plan_fdm_multilayer(
         return Err(PlanError { reasons: errors });
     }
     let resolved_mtj = crate::mtj::resolve_fdm_multilayer_mtj_interfaces(problem, &layers)?;
+    let tier2_spin_transport = crate::spin_transport::resolve_fdm_multilayer_tier2_spin_transport(
+        problem,
+        &layers,
+        gyromagnetic_ratio,
+        &active_transport_graph,
+    )?;
 
     let grid_certificate = FdmGridCertificateIR::new_with_topology_tokens(
         common_origin,
@@ -6299,6 +6713,8 @@ pub(crate) fn plan_fdm_multilayer(
         interfacial_anisotropies: resolved_mtj.interfacial_anisotropies,
         mtj_transport: resolved_mtj.mtj_transport,
         mtj_circuit: resolved_mtj.mtj_circuit,
+        tier2_spin_transport,
+        voronoi_realizations,
         planner_summary: FdmMultilayerSummaryIR {
             requested_strategy: requested_strategy.to_string(),
             selected_strategy: "multilayer_convolution".to_string(),
@@ -6471,7 +6887,10 @@ fn build_base_fdm_for_coupled_spectral(
     if !is_elastic_only {
         proxy.elasticity_modules.clear();
         proxy.magnetoelastic_modules.clear();
+        proxy.piezoelectric_modules.clear();
+        proxy.electric_bcs.clear();
         proxy.acoustic_drives.clear();
+        proxy.mechanical_interfaces.clear();
     }
     proxy.physics_graph = None;
 
@@ -6570,6 +6989,14 @@ pub(crate) fn plan_fdm_eigen(
     };
 
     crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+    if crate::mechanics::problem_uses_green_lagrange(problem) {
+        return Err(PlanError {
+            reasons: vec![
+                "green_lagrange_spectral_unsupported_without_equilibrium_tangent: finite-strain green_lagrange kinematics is unsupported in linear spectral Eigenmodes without a certified equilibrium tangent linearization"
+                    .to_string(),
+            ],
+        });
+    }
     let eq_required = !problem.is_elastic_only() || !problem.mechanical_loads.is_empty();
     let certified_eq = crate::mechanics::validate_certified_equilibrium_mechanical_state(
         equilibrium_mechanics.as_ref(),
@@ -6659,6 +7086,14 @@ pub(crate) fn plan_fdm_frequency_response(
     };
 
     crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+    if crate::mechanics::problem_uses_green_lagrange(problem) {
+        return Err(PlanError {
+            reasons: vec![
+                "green_lagrange_spectral_unsupported_without_equilibrium_tangent: finite-strain green_lagrange kinematics is unsupported in linear spectral FrequencyResponse without a certified equilibrium tangent linearization"
+                    .to_string(),
+            ],
+        });
+    }
     let certified_eq = crate::mechanics::validate_certified_equilibrium_mechanical_state(
         equilibrium_mechanics.as_ref(),
         problem.equilibrium_mechanical_state.as_ref(),

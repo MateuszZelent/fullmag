@@ -2093,6 +2093,8 @@ mod tests {
             mfem_device_string: None,
             dmi_interface_normal: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 
@@ -2494,6 +2496,8 @@ mod tests {
             mfem_device_string: None,
             dmi_interface_normal: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 
@@ -2701,6 +2705,8 @@ mod tests {
             mfem_device_string: None,
             dmi_interface_normal: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
+            voronoi_realizations: Vec::new(),
         }
     }
 

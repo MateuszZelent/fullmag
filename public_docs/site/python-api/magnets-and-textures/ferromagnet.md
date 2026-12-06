@@ -50,6 +50,7 @@ validation owns mesh, region, material-field, and constraint realization.
 | `Ferromagnet.object_regions` | `tuple[ObjectRegion, ...]` | `()` | $1$ | unique object-owned identities | authored subregions | planner-dependent | `object_regions` |
 | `Ferromagnet.allocated_region_ids` | `tuple[str, ...]` | `()` | $1$ | unique reserved IDs | builder/round-trip region ownership | authoring metadata | region identity registry |
 | `Ferromagnet.material_parameter_fields` | `tuple[MaterialParameterAssignment, ...]` | `()` | parameter-dependent | typed, finite, cardinality checked later | spatial material fields | planner-dependent | `material_parameter_fields` |
+| `Ferromagnet.voronoi_fields` | `tuple[VoronoiParameterField, ...]` | `()` | $1$ | at most one typed `VoronoiParameterField` per magnet | deterministic 2D columnar Voronoi granular material fields | planner-dependent | `voronoi_fields` |
 | `Ferromagnet.absorbing_boundary` | `AbsorbingBoundaryLayer \| AbsorbingBoundaryLayers \| None` | `None` | mixed | valid geometry, widths, taper and region references | object-scoped damping layers | capability-gated | `magnets[].absorbing_boundary` |
 | `Ferromagnet._magnetization_constraints` | `list[object]` | empty list factory | $1$ | populated by typed helpers such as `freeze_spins`; direct mutation is not public workflow | object-scoped constraint accumulator | collected by problem/study lowering | canonical magnetization constraints |
 

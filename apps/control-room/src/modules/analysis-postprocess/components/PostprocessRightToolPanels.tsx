@@ -14,8 +14,8 @@ import {
 import { useState, type JSX } from "react";
 
 import {
-  analysisContextStore,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
   type ActiveResultFieldPlane,
   type AnalyzeModulePanelProps,
   type AnalyzeRightToolPanelDescriptor,
@@ -49,7 +49,7 @@ import {
 import {
   formatFrequencyGHz,
   formatRoiBoxSummary,
-  postprocessWorkspaceController,
+  usePostprocessWorkspaceController,
   usePostprocessWorkspaceSelector,
 } from "../postprocessWorkspaceStore";
 
@@ -59,7 +59,7 @@ import {
  * zero-padding, absorber crop, and explicit `roi_box` `[x0, x1, y0, y1]`.
  */
 export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
-  const controller = postprocessWorkspaceController;
+  const controller = usePostprocessWorkspaceController();
   const spec = usePostprocessWorkspaceSelector((s) => s.spec, controller);
   const inspectMeta = usePostprocessWorkspaceSelector((s) => s.inspectMeta, controller);
 
@@ -222,7 +222,7 @@ export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.El
  * aggregation mode, concurrency, and quick Run/Cancel controls.
  */
 export function TransformBatchToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
-  const controller = postprocessWorkspaceController;
+  const controller = usePostprocessWorkspaceController();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const spec = usePostprocessWorkspaceSelector((s) => s.spec, controller);
   const aggregationMode = usePostprocessWorkspaceSelector(
@@ -398,7 +398,8 @@ export function TransformBatchToolPanel(_props: AnalyzeModulePanelProps): JSX.El
  * nodal lines, arrows, slice plane/fraction, split layout, and FFT peak mode slice picker).
  */
 export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
-  const controller = postprocessWorkspaceController;
+  const controller = usePostprocessWorkspaceController();
+  const analysisContext = useAnalysisContextStore();
   const activeField = useAnalysisContextSelector((s) => s.activeResultFieldRef);
   const splitMode = useAnalysisContextSelector((s) => s.splitMode);
   const lastResult = usePostprocessWorkspaceSelector(
@@ -413,13 +414,13 @@ export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
   const spatialViz = useAnalysisContextSelector((s) => s.spatialVisualization);
   const patchField = (patch: Partial<NonNullable<typeof activeField>>) => {
     if (!activeField) return;
-    analysisContextStore.patchSpatialVisualization({
+    analysisContext.patchSpatialVisualization({
       ...(patch.plane !== undefined ? { plane: patch.plane } : {}),
       ...(patch.sliceFraction !== undefined ? { sliceFraction: patch.sliceFraction } : {}),
       ...(patch.showNodes !== undefined ? { showContours: patch.showNodes } : {}),
       ...(patch.showArrows !== undefined ? { showArrows: patch.showArrows } : {}),
     });
-    analysisContextStore.setActiveResultFieldRef({
+    analysisContext.setActiveResultFieldRef({
       ...activeField,
       ...patch,
     });
@@ -449,7 +450,7 @@ export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
             { value: "compare-ab", label: "A/B" },
           ]}
           value={splitMode}
-          onValueChange={(mode) => analysisContextStore.setSplitMode(mode)}
+          onValueChange={(mode) => analysisContext.setSplitMode(mode)}
         />
       </div>
 
@@ -572,7 +573,7 @@ export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
  * and `AnalysisPersistenceAdapter` recipe save.
  */
 export function ExportPythonToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
-  const controller = postprocessWorkspaceController;
+  const controller = usePostprocessWorkspaceController();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const spec = usePostprocessWorkspaceSelector((s) => s.spec, controller);
   const inspectMeta = usePostprocessWorkspaceSelector((s) => s.inspectMeta, controller);

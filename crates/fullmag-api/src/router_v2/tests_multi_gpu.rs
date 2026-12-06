@@ -50,7 +50,7 @@ async fn platform_gpus_and_recommend_endpoints_return_valid_schema() {
 #[tokio::test]
 async fn create_session_supports_fem_gpu_double_and_auto_device_and_rejects_cpu_with_gpu_selection() {
     let state = test_app_state();
-    let app = crate::router_v2::build_v2_router().with_state(state.clone());
+    let app = crate::router_v2::build_v2_app(state.clone());
 
     // Reject gpu_selection paired with device="cpu"
     let bad = app
@@ -186,7 +186,8 @@ async fn create_session_supports_fem_gpu_double_and_auto_device_and_rejects_cpu_
         .await
         .unwrap();
     assert_eq!(auto_res.status(), StatusCode::CREATED);
-    let current = state.current_live_state.read().await;
+    let current_ctx = state.current_live_session();
+    let current = current_ctx.current_live_state.read().await;
     assert_eq!(
         current.as_ref().unwrap().session.requested_device,
         "auto"

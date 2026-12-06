@@ -643,10 +643,19 @@ pub struct SceneResource {
     pub magnetoelastic_modules: Vec<fullmag_ir::ObjectMagnetoelasticModuleIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub piezoelectric_modules: Vec<fullmag_ir::ObjectPiezoelectricModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub electric_bcs: Vec<fullmag_ir::ElectricBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
     pub acoustic_drives: Vec<fullmag_ir::AcousticDriveIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<BTreeMap<String, Value>>)]
     pub mechanical_bcs: Vec<fullmag_ir::MechanicalBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub mechanical_interfaces: Vec<fullmag_ir::MechanicalInterfaceIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(additional_properties, nullable)]
     pub study: Option<BTreeMap<String, Value>>,
@@ -1536,7 +1545,8 @@ pub struct ObjectRegionReorderRequest {
 
 pub use fullmag_workspace::material_catalog::{
     MaterialAnisotropyReference, MaterialClass, MaterialElasticSymmetry,
-    MaterialMagnetoelasticKind, MaterialPropertiesResource, MaterialReferenceResource,
+    MaterialMagnetoelasticKind, MaterialMechanicalDamping, MaterialPropertiesResource,
+    MaterialReferenceResource,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1671,7 +1681,49 @@ pub struct MaterialPropertiesPatchRequest {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_nullable_f64_patch_field"
     )]
+    pub c22_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c23_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c55_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c66_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_option_patch_field"
+    )]
+    pub voigt_21_pa: Option<Option<[f64; 21]>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_option_patch_field"
+    )]
+    pub crystal_rotation_so3: Option<Option<[[f64; 3]; 3]>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
     pub mechanical_damping_eta_m_per_s: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_option_patch_field"
+    )]
+    pub mechanical_damping: Option<Option<MaterialMechanicalDamping>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

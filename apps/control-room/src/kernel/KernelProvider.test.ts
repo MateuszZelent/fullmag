@@ -10,7 +10,7 @@ const kernelProviderSource = readFileSync(
 describe("KernelProvider performance contracts", () => {
   it("preserves the kernel across Fast Refresh through lazy state ownership", () => {
     expect(kernelProviderSource).toContain(
-      "const [kernel] = useState(() => createKernel());",
+      "const [kernel] = useState(() => createKernel(connection));",
     );
     expect(kernelProviderSource).not.toContain(
       "DevelopmentKernelHost",

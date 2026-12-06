@@ -16,6 +16,8 @@ MIXED_CERTIFICATE_SCHEMA = "fullmag.mixed-layer-topology-certificate.v1"
 MIXED_CERTIFIER_ALGORITHM = "fullmag.mixed-certificate.rust-rayon.v1"
 MIXED_CERTIFICATE_SCHEMA_V2 = "mixed_layer_topology_certificate.v2"
 MIXED_CERTIFIER_ALGORITHM_V2 = "fullmag.mixed-certificate-v2.rust-rayon.v1"
+MIXED_CERTIFICATE_SCHEMA_V3 = "mixed_layer_topology_certificate.v3"
+MIXED_CERTIFIER_ALGORITHM_V3 = "fullmag.mixed-certificate-v3.rust-rayon.v1"
 MIXED_REPAIR_ALGORITHM = "fullmag.mixed-tet-repair.v1"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -92,6 +94,7 @@ class CertificateBindingV1:
         supported = {
             MIXED_CERTIFICATE_SCHEMA: MIXED_CERTIFIER_ALGORITHM,
             MIXED_CERTIFICATE_SCHEMA_V2: MIXED_CERTIFIER_ALGORITHM_V2,
+            MIXED_CERTIFICATE_SCHEMA_V3: MIXED_CERTIFIER_ALGORITHM_V3,
         }
         if self.schema not in supported:
             raise ValueError("certificate schema is unsupported")
@@ -109,6 +112,7 @@ class CertificateBindingV1:
         supported = {
             MIXED_CERTIFICATE_SCHEMA: MIXED_CERTIFIER_ALGORITHM,
             MIXED_CERTIFICATE_SCHEMA_V2: MIXED_CERTIFIER_ALGORITHM_V2,
+            MIXED_CERTIFICATE_SCHEMA_V3: MIXED_CERTIFIER_ALGORITHM_V3,
         }
         if value["schema"] not in supported:
             raise ValueError("certificate schema is unsupported")
@@ -322,6 +326,7 @@ class CertificationReceiptBindingsV1:
         if self.certifier_algorithm_id not in {
             MIXED_CERTIFIER_ALGORITHM,
             MIXED_CERTIFIER_ALGORITHM_V2,
+            MIXED_CERTIFIER_ALGORITHM_V3,
         }:
             raise ValueError("certifier_algorithm_id is unsupported")
 
@@ -448,9 +453,13 @@ def _receipt_common_from_components(
         "certificate": CertificateBindingV1.from_dict(
             {
                 "schema": (
-                    MIXED_CERTIFICATE_SCHEMA_V2
-                    if bindings.certifier_algorithm_id == MIXED_CERTIFIER_ALGORITHM_V2
-                    else MIXED_CERTIFICATE_SCHEMA
+                    MIXED_CERTIFICATE_SCHEMA_V3
+                    if bindings.certifier_algorithm_id == MIXED_CERTIFIER_ALGORITHM_V3
+                    else (
+                        MIXED_CERTIFICATE_SCHEMA_V2
+                        if bindings.certifier_algorithm_id == MIXED_CERTIFIER_ALGORITHM_V2
+                        else MIXED_CERTIFICATE_SCHEMA
+                    )
                 ),
                 "payload_sha256": certificate_payload_sha256.removeprefix("sha256:"),
                 "algorithm_id": bindings.certifier_algorithm_id,

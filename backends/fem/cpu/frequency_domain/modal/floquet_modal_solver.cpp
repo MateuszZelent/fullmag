@@ -619,6 +619,35 @@ const char *floquet_shared_operator_invalid_reason(
     if (!complex_sparse_view_is_hermitian(operator_view->positive_tangent_mass)) {
         return "floquet_shared_domain_positive_tangent_mass_not_hermitian";
     }
+#if FULLMAG_HAS_MFEM_STACK
+    // R-7: Guard against pure-Neumann P(k) singularity when k.T == 0 (mod 2*pi)
+    // on every periodic translation pair (e.g., k perpendicular to 2D slab or
+    // reciprocal lattice vector).
+    if (operator_view->boundary_kind != nullptr &&
+        std::strcmp(operator_view->boundary_kind, "pure_neumann") == 0 &&
+        operator_view->gauge_policy != nullptr &&
+        std::strcmp(operator_view->gauge_policy, "require_invertible") == 0 &&
+        operator_view->full_descriptor_assembly != nullptr &&
+        !operator_view->full_descriptor_assembly->floquet_periodic_pairs.empty()) {
+        constexpr double kTwoPi = 6.283185307179586476925286766559;
+        bool has_nontrivial_bloch_phase = false;
+        for (const auto &pair :
+             operator_view->full_descriptor_assembly->floquet_periodic_pairs) {
+            const double phase =
+                operator_view->k_rad_per_m[0] * pair.translation_m[0] +
+                operator_view->k_rad_per_m[1] * pair.translation_m[1] +
+                operator_view->k_rad_per_m[2] * pair.translation_m[2];
+            const double wrapped = phase - kTwoPi * std::round(phase / kTwoPi);
+            if (std::abs(wrapped) > 1.0e-8) {
+                has_nontrivial_bloch_phase = true;
+                break;
+            }
+        }
+        if (!has_nontrivial_bloch_phase) {
+            return "floquet_pure_neumann_trivial_bloch_phase_singular";
+        }
+    }
+#endif
     return nullptr;
 }
 
@@ -1025,6 +1054,8 @@ FloquetFullDescriptorDiagnostics certify_floquet_full_descriptor(
         ((std::strcmp(operator_view.boundary_kind, "pure_neumann") == 0 &&
           std::strcmp(operator_view.gauge_policy, "require_invertible") == 0) ||
          ((std::strcmp(operator_view.boundary_kind, "poisson_robin") == 0 ||
+           std::strcmp(operator_view.boundary_kind, "poisson_robin_local") == 0 ||
+           std::strcmp(operator_view.boundary_kind, "poisson_dtn_robin") == 0 ||
            std::strcmp(operator_view.boundary_kind, "poisson_dirichlet") == 0) &&
           std::strcmp(operator_view.gauge_policy, "none") == 0));
     if (assembly == nullptr || !assembly->floquet_sparse_operator_ready ||
@@ -1804,12 +1835,16 @@ bool create_real_split_matrix(
 
 // Build the shifted right preconditioner without replacing the matrix-free
 // eigensolver operator. Small validation systems materialize the exact Schur
-// action; larger systems retain the sparse magnetic-only approximation.
+// action (cached across NEV-refill retries at the same scale); larger systems
+// retain the sparse magnetic-only approximation.
 bool create_native_floquet_shifted_preconditioner(
     Mat schur_shell,
     Mat rotated_a_qq,
     Mat gyrotropic,
     PetscScalar shift,
+    Mat *cached_exact_schur,
+    double current_normalization_scale,
+    double *cached_exact_schur_scale,
     Mat *out_matrix,
     double *normalization_scale,
     bool *exact_schur_materialized)
@@ -1829,7 +1864,21 @@ bool create_native_floquet_shifted_preconditioner(
         return false;
     }
     if (row_count <= kFloquetExactSchurPreconditionerMaxDimension) {
-        if (MatComputeOperator(schur_shell, MATAIJ, out_matrix) != 0) {
+        if (cached_exact_schur != nullptr && cached_exact_schur_scale != nullptr) {
+            if (*cached_exact_schur == nullptr ||
+                *cached_exact_schur_scale != current_normalization_scale) {
+                if (*cached_exact_schur != nullptr) {
+                    MatDestroy(cached_exact_schur);
+                }
+                if (MatComputeOperator(schur_shell, MATAIJ, cached_exact_schur) != 0) {
+                    return false;
+                }
+                *cached_exact_schur_scale = current_normalization_scale;
+            }
+            if (MatDuplicate(*cached_exact_schur, MAT_COPY_VALUES, out_matrix) != 0) {
+                return false;
+            }
+        } else if (MatComputeOperator(schur_shell, MATAIJ, out_matrix) != 0) {
             return false;
         }
         *exact_schur_materialized = true;
@@ -1893,18 +1942,20 @@ bool create_native_floquet_shifted_preconditioner(
 
 // Exact augmented shift-invert factorization for the Floquet Schur pencil
 // (note 0830, eq-poisson-airbox-augmented-shift):
-//   K = [[R A_qq - tau G, R A_qphi], [A_phiq, P]],
-// where R is the shell's phase rotation (rotate_native_floquet_vector_in_place)
-// and every block carries the same normalization as the matrix-free shell, so
-// the q-block of K^{-1} [r; 0] is (R S - tau G)^{-1} r.  The new solver is
-// appended to `owners`; nullptr means "keep the magnetic-only preconditioner".
+// Left-multiplying the top block row of [[R A_qq - tau G, R A_qphi], [A_phiq, P]]
+// by R^T (R^T R = I) yields the real-symmetric system:
+//   K_sym = [[A_qq - tau R^T G, A_qphi], [-scale*mu0 A_phiq, -scale*mu0 P]]
+// with RHS [R^T b; 0], unlocking MUMPS symmetric indefinite LDL^T with
+// diagonal congruence equilibration (O-1/R-7).
 AugmentedShiftSolver *create_native_floquet_augmented_shift_solver(
     const NativeFloquetMatShellContext &context,
     Mat gyrotropic,
     PetscScalar shift,
+    double normalization_scale,
+    double mu0_t_m_a,
     std::vector<std::unique_ptr<AugmentedShiftSolver, AugmentedShiftSolverDeleter>> *owners)
 {
-    if (owners == nullptr || gyrotropic == nullptr || context.rotated_a_qq == nullptr ||
+    if (owners == nullptr || gyrotropic == nullptr || context.a_qq == nullptr ||
         context.a_qphi == nullptr || context.a_phiq == nullptr || context.p == nullptr ||
         context.q_complex_count <= 0 ||
         context.q_split_count != 2 * context.q_complex_count ||
@@ -1913,41 +1964,52 @@ AugmentedShiftSolver *create_native_floquet_augmented_shift_solver(
     }
     const PetscInt complex_count = context.q_complex_count;
     const PetscScalar sign = static_cast<PetscScalar>(context.phase_sign);
-    Mat rotation = nullptr;
-    Mat rotated_a_qphi = nullptr;
+    Mat rotation_t = nullptr;
+    Mat rotated_gyrotropic = nullptr;
     Mat shifted_block = nullptr;
+    // (R^T y)_re = -s * y_im and (R^T y)_im = +s * y_re.
     bool built = MatCreateSeqAIJ(
         PETSC_COMM_SELF, context.q_split_count, context.q_split_count,
-        1, nullptr, &rotation) == 0;
+        1, nullptr, &rotation_t) == 0;
     for (PetscInt index = 0; built && index < complex_count; ++index) {
-        // (R y)_re = s * y_im and (R y)_im = -s * y_re.
-        built = MatSetValue(rotation, index, complex_count + index, sign,
+        built = MatSetValue(rotation_t, index, complex_count + index, -sign,
                             INSERT_VALUES) == 0 &&
-            MatSetValue(rotation, complex_count + index, index, -sign,
+            MatSetValue(rotation_t, complex_count + index, index, sign,
                         INSERT_VALUES) == 0;
     }
     built = built &&
-        MatAssemblyBegin(rotation, MAT_FINAL_ASSEMBLY) == 0 &&
-        MatAssemblyEnd(rotation, MAT_FINAL_ASSEMBLY) == 0 &&
-        MatMatMult(rotation, context.a_qphi, MAT_INITIAL_MATRIX, PETSC_DEFAULT,
-                   &rotated_a_qphi) == 0 &&
-        MatDuplicate(context.rotated_a_qq, MAT_COPY_VALUES, &shifted_block) == 0 &&
-        MatAXPY(shifted_block, -shift, gyrotropic, DIFFERENT_NONZERO_PATTERN) == 0;
+        MatAssemblyBegin(rotation_t, MAT_FINAL_ASSEMBLY) == 0 &&
+        MatAssemblyEnd(rotation_t, MAT_FINAL_ASSEMBLY) == 0 &&
+        MatMatMult(rotation_t, gyrotropic, MAT_INITIAL_MATRIX, PETSC_DEFAULT,
+                   &rotated_gyrotropic) == 0 &&
+        MatDuplicate(context.a_qq, MAT_COPY_VALUES, &shifted_block) == 0 &&
+        MatAXPY(shifted_block, -shift, rotated_gyrotropic, DIFFERENT_NONZERO_PATTERN) == 0;
+    const double pot_row_scale =
+        (std::isfinite(normalization_scale) && normalization_scale > 0.0 &&
+         std::isfinite(mu0_t_m_a) && mu0_t_m_a > 0.0)
+            ? (-normalization_scale * mu0_t_m_a)
+            : 0.0;
     std::unique_ptr<AugmentedShiftSolver, AugmentedShiftSolverDeleter> solver;
     if (built) {
         solver.reset(new (std::nothrow) AugmentedShiftSolver{});
         built = solver != nullptr &&
             create_augmented_shift_solver_from_blocks(
-                shifted_block, rotated_a_qphi, context.a_phiq, context.p, solver.get());
+                shifted_block,
+                context.a_qphi,
+                context.a_phiq,
+                context.p,
+                solver.get(),
+                pot_row_scale,
+                context.phase_sign);
     }
     if (shifted_block != nullptr) {
         MatDestroy(&shifted_block);
     }
-    if (rotated_a_qphi != nullptr) {
-        MatDestroy(&rotated_a_qphi);
+    if (rotated_gyrotropic != nullptr) {
+        MatDestroy(&rotated_gyrotropic);
     }
-    if (rotation != nullptr) {
-        MatDestroy(&rotation);
+    if (rotation_t != nullptr) {
+        MatDestroy(&rotation_t);
     }
     if (!built) {
         std::fprintf(
@@ -1960,23 +2022,29 @@ AugmentedShiftSolver *create_native_floquet_augmented_shift_solver(
     return owners->back().get();
 }
 
+// R-7: Rescale freshly from unscaled raw matrices when available so repeated
+// window shifts in ReusableFloquetWindowState never accumulate in-place
+// floating-point drift.
 bool normalize_native_floquet_pencil(
     NativeFloquetMatShellContext *context,
     Mat gyrotropic,
+    Mat raw_a_qq,
+    Mat raw_rotated_a_qq,
+    Mat raw_a_qphi,
+    Mat raw_gyrotropic,
     PetscReal target_shift,
-    double previous_normalization_scale,
     double *normalization_scale)
 {
     if (context == nullptr || gyrotropic == nullptr || normalization_scale == nullptr ||
-        !std::isfinite(static_cast<double>(target_shift)) ||
-        !std::isfinite(previous_normalization_scale) ||
-        previous_normalization_scale <= 0.0) {
+        raw_a_qq == nullptr || raw_rotated_a_qq == nullptr ||
+        raw_a_qphi == nullptr || raw_gyrotropic == nullptr ||
+        !std::isfinite(static_cast<double>(target_shift))) {
         return false;
     }
     PetscReal magnetic_norm = 0.0;
     PetscReal gyrotropic_norm = 0.0;
-    if (MatNorm(context->a_qq, NORM_INFINITY, &magnetic_norm) != 0 ||
-        MatNorm(gyrotropic, NORM_INFINITY, &gyrotropic_norm) != 0) {
+    if (MatNorm(raw_a_qq, NORM_INFINITY, &magnetic_norm) != 0 ||
+        MatNorm(raw_gyrotropic, NORM_INFINITY, &gyrotropic_norm) != 0) {
         return false;
     }
     const double scale_reference = std::max({
@@ -1987,21 +2055,18 @@ bool normalize_native_floquet_pencil(
     if (!std::isfinite(scale_reference) || scale_reference <= 0.0) {
         return false;
     }
-    // MatNorm observes the matrices after the previous target's scaling.  If
-    // their current absolute scale is p, the desired absolute scale is
-    // p/reference_scaled; therefore the multiplicative update is simply
-    // 1/reference_scaled.  Keeping these two values separate prevents a
-    // second target from applying the absolute scale twice.
-    const double scale_ratio = 1.0 / scale_reference;
-    const double scale = previous_normalization_scale * scale_ratio;
-    if (!std::isfinite(scale_ratio) || scale_ratio <= 0.0) {
+    const double scale = 1.0 / scale_reference;
+    if (!std::isfinite(scale) || scale <= 0.0) {
         return false;
     }
-    if (!std::isfinite(scale) ||
-        MatScale(context->a_qq, static_cast<PetscScalar>(scale_ratio)) != 0 ||
-        MatScale(context->rotated_a_qq, static_cast<PetscScalar>(scale_ratio)) != 0 ||
-        MatScale(context->a_qphi, static_cast<PetscScalar>(scale_ratio)) != 0 ||
-        MatScale(gyrotropic, static_cast<PetscScalar>(scale_ratio)) != 0) {
+    if (MatCopy(raw_a_qq, context->a_qq, SAME_NONZERO_PATTERN) != 0 ||
+        MatCopy(raw_rotated_a_qq, context->rotated_a_qq, SAME_NONZERO_PATTERN) != 0 ||
+        MatCopy(raw_a_qphi, context->a_qphi, SAME_NONZERO_PATTERN) != 0 ||
+        MatCopy(raw_gyrotropic, gyrotropic, SAME_NONZERO_PATTERN) != 0 ||
+        MatScale(context->a_qq, static_cast<PetscScalar>(scale)) != 0 ||
+        MatScale(context->rotated_a_qq, static_cast<PetscScalar>(scale)) != 0 ||
+        MatScale(context->a_qphi, static_cast<PetscScalar>(scale)) != 0 ||
+        MatScale(gyrotropic, static_cast<PetscScalar>(scale)) != 0) {
         return false;
     }
     // The Schur action is A_qq - A_qphi P^-1 A_phiq. Scaling A_qq and
@@ -6037,6 +6102,12 @@ struct ReusableFloquetWindowState {
     NativeFloquetMatShellContext context{};
     Mat shell = nullptr;
     Mat gyrotropic = nullptr;
+    Mat raw_a_qq = nullptr;
+    Mat raw_rotated_a_qq = nullptr;
+    Mat raw_a_qphi = nullptr;
+    Mat raw_gyrotropic = nullptr;
+    Mat cached_exact_schur = nullptr;
+    double cached_exact_schur_scale = 0.0;
     const FloquetSharedDomainSparseModalOperator *operator_identity = nullptr;
     const char *boundary_kind = nullptr;
     const char *gauge_policy = nullptr;
@@ -6101,6 +6172,20 @@ bool destroy_reusable_floquet_window_state_locked(
         mark_reusable_floquet_state_unsafe_locked(state);
         return false;
     }
+    Mat *extra_mats[] = {
+        &state->raw_a_qq,
+        &state->raw_rotated_a_qq,
+        &state->raw_a_qphi,
+        &state->raw_gyrotropic,
+        &state->cached_exact_schur};
+    for (Mat *mat_ptr : extra_mats) {
+        if (*mat_ptr != nullptr &&
+            (MatDestroy(mat_ptr) != PETSC_SUCCESS || *mat_ptr != nullptr)) {
+            mark_reusable_floquet_state_unsafe_locked(state);
+            return false;
+        }
+    }
+    state->cached_exact_schur_scale = 0.0;
     if (!destroy_native_floquet_context_locked(&state->context)) {
         mark_reusable_floquet_state_unsafe_locked(state);
         return false;
@@ -8016,7 +8101,11 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
             !create_real_split_matrix(*operator_view.a_qphi, &context.a_qphi) ||
             !create_real_split_matrix(*operator_view.a_phiq, &context.a_phiq) ||
             !create_real_split_matrix(*operator_view.p, &context.p) ||
-            !create_real_split_matrix(*operator_view.b_qq, &gyrotropic)) {
+            !create_real_split_matrix(*operator_view.b_qq, &gyrotropic) ||
+            MatDuplicate(context.a_qq, MAT_COPY_VALUES, &state->raw_a_qq) != 0 ||
+            MatDuplicate(context.rotated_a_qq, MAT_COPY_VALUES, &state->raw_rotated_a_qq) != 0 ||
+            MatDuplicate(context.a_qphi, MAT_COPY_VALUES, &state->raw_a_qphi) != 0 ||
+            MatDuplicate(gyrotropic, MAT_COPY_VALUES, &state->raw_gyrotropic) != 0) {
             result.status = "solve_error";
             result.unsupported_reason =
                 "petsc_floquet_sparse_matrix_creation_failed";
@@ -8146,8 +8235,11 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
     if (!normalize_native_floquet_pencil(
             &context,
             gyrotropic,
+            state->raw_a_qq,
+            state->raw_rotated_a_qq,
+            state->raw_a_qphi,
+            state->raw_gyrotropic,
             target_shift,
-            state->applied_normalization_scale,
             &result.operator_normalization_scale)) {
         result.status = "solve_error";
         result.unsupported_reason = "floquet_operator_normalization_failed";
@@ -8218,7 +8310,7 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
         static_cast<PetscReal>(kFloquetEpsTrueResidualSafetyFactor) *
             eigen_tolerance);
     const PetscReal default_shifted_ksp_tolerance = std::max(
-        static_cast<PetscReal>(1.0e-13),
+        static_cast<PetscReal>(1.0e-11),
         std::min(static_cast<PetscReal>(1.0e-8),
                  static_cast<PetscReal>(1.0e-3 * eigen_tolerance)));
     const ModalKrylovTuning default_tuning{
@@ -8238,15 +8330,19 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
         static_cast<PetscReal>(resolved_tuning.eps_prefilter_abs);
     const PetscReal shifted_ksp_tolerance =
         static_cast<PetscReal>(resolved_tuning.shifted_ksp_rtol);
-    const char *requested_shifted_ksp_type = resolved_tuning.shifted_ksp_type;
+    const bool shifted_ksp_type_override_requested =
+        std::getenv("FULLMAG_MODAL_SHIFTED_KSP_TYPE") != nullptr ||
+        std::getenv("FULLMAG_FLOQUET_SHIFTED_KSP_TYPE") != nullptr;
+    const char *base_shifted_ksp_type = resolved_tuning.shifted_ksp_type;
     const PetscInt requested_gmres_restart =
         static_cast<PetscInt>(resolved_tuning.gmres_restart);
-    result.ksp_type = requested_shifted_ksp_type;
-    if (std::strcmp(requested_shifted_ksp_type, KSPFGMRES) == 0) {
-        // FGMRES does not use the GMRES residual-gap breakdown control.
-        result.ksp_breakdown_tolerance =
-            std::numeric_limits<double>::quiet_NaN();
-    }
+    const auto set_ksp_type_diagnostics = [&](const char *ksp_type) {
+        result.ksp_type = ksp_type;
+        result.ksp_breakdown_tolerance = std::strcmp(ksp_type, KSPGMRES) == 0
+            ? static_cast<double>(kFloquetShiftedGmresBreakdownTolerance)
+            : std::numeric_limits<double>::quiet_NaN();
+    };
+    set_ksp_type_diagnostics(base_shifted_ksp_type);
     result.eps_normalized_absolute_tolerance =
         static_cast<double>(eps_absolute_tolerance);
     const PetscInt configured_max_outer = spectral_request.max_outer_iterations > 0
@@ -8255,6 +8351,12 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
     // Recreate EPS/ST/KSP on each attempt while retaining the normalized
     // operator and Poisson context; every retry keeps the initial NCV/MPD.
     for (;;) {
+        // A refill attempt may follow one that activated the augmented owner.
+        // Reset diagnostics before any early return, then select the actual
+        // KSP once the current attempt's owner is resolved below.
+        set_ksp_type_diagnostics(base_shifted_ksp_type);
+        result.pc_type = "lu";
+        result.factorization_package = "petsc_default_lu";
         if (cancellation_context_owner->cancel_requested != nullptr &&
             cancellation_context_owner->cancel_requested(
                 cancellation_context_owner->user_data) != 0) {
@@ -8355,6 +8457,9 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
                 context.rotated_a_qq,
                 gyrotropic,
                 static_cast<PetscScalar>(target_shift),
+                &state->cached_exact_schur,
+                result.operator_normalization_scale,
+                &state->cached_exact_schur_scale,
                 &shifted_preconditioner,
                 &result.preconditioner_normalization_scale,
                 &exact_schur_preconditioner_materialized)) {
@@ -8411,16 +8516,30 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
             augmented_shift = augmented_shift_owners.back().get();
         } else {
             augmented_shift = create_native_floquet_augmented_shift_solver(
-                context, gyrotropic, static_cast<PetscScalar>(target_shift),
+                context,
+                gyrotropic,
+                static_cast<PetscScalar>(target_shift),
+                result.operator_normalization_scale,
+                operator_view.mu0_T_m_A,
                 &augmented_shift_owners);
             if (augmented_shift != nullptr) {
                 augmented_shift_target = target_shift;
             }
         }
     }
+    const char *requested_shifted_ksp_type =
+        select_shifted_ksp_type_for_augmented_shift(
+            base_shifted_ksp_type,
+            shifted_ksp_type_override_requested,
+            augmented_shift != nullptr);
+    set_ksp_type_diagnostics(requested_shifted_ksp_type);
     if (augmented_shift != nullptr) {
-        result.factorization_shift_policy = "augmented_exact_shift_mumps";
+        result.factorization_shift_policy = augmented_shift->symmetric_ldlt
+            ? "augmented_exact_shift_mumps_ldlt"
+            : "augmented_exact_shift_mumps";
         result.factorization_shift_amount = 0.0;
+        result.pc_type = "shell";
+        result.factorization_package = "mumps";
     }
     // The explicit magnetic shifted pencil remains a preconditioner only; the
     // shell is the eigensolver operator. A Jacobi diagonal is invalid here
@@ -9244,6 +9363,27 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
         spectral_request.frequency_min_hz && spectral_request.frequency_max_hz > 0.0;
     const double target_omega = omega_rad_s_from_frequency_hz(
         std::max(0.0, spectral_request.target_frequency_hz));
+    const bool b_is_damped = [&]() {
+        if (operator_view.b_qq == nullptr || operator_view.b_qq->row_count == 0u ||
+            operator_view.b_qq->row_count != operator_view.b_qq->column_count) {
+            return false;
+        }
+        const auto &b = *operator_view.b_qq;
+        double max_abs = 0.0;
+        double max_diag_re = 0.0;
+        for (std::uint64_t r = 0u; r < b.row_count; ++r) {
+            for (std::uint32_t e = b.row_offsets[r]; e < b.row_offsets[r + 1u]; ++e) {
+                const double mag = std::abs(b.values[e]);
+                if (mag > max_abs) {
+                    max_abs = mag;
+                }
+                if (static_cast<std::uint64_t>(b.column_indices[e]) == r) {
+                    max_diag_re = std::max(max_diag_re, std::abs(b.values[e].real()));
+                }
+            }
+        }
+        return max_abs > 0.0 && max_diag_re > 1.0e-10 * max_abs;
+    }();
     for (PetscInt index = 0; index < converged_eigenpair_count; ++index) {
         PetscScalar kr = 0.0;
         PetscScalar ki = 0.0;
@@ -9256,18 +9396,24 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
         }
         const double rotated_omega = static_cast<double>(PetscRealPart(kr));
         const double rotated_imaginary = static_cast<double>(PetscRealPart(ki));
+        const double rotated_imag_tol =
+            std::max(1.0e-8, 10.0 * static_cast<double>(eigen_tolerance)) *
+            std::max(1.0, std::abs(rotated_omega));
+        const bool imag_rejected = b_is_damped
+            ? (static_cast<double>(context.phase_sign) * rotated_imaginary < -rotated_imag_tol)
+            : (std::abs(rotated_imaginary) > rotated_imag_tol);
         if (!std::isfinite(rotated_omega) || !std::isfinite(rotated_imaginary) ||
-            std::abs(rotated_imaginary) >
-                std::max(1.0e-8, 10.0 * static_cast<double>(eigen_tolerance)) *
-                    std::max(1.0, std::abs(rotated_omega))) {
+            imag_rejected) {
             ++result.non_real_rotated_eigenvalue_count;
             continue;
         }
         // The native operator is rotated to the real-frequency pencil
-        // (-i*phase_sign*A)q = omega*Bq.  Convert the real EPS value back to
-        // the canonical descriptor eigenvalue lambda=i*phase_sign*omega
+        // (-i*phase_sign*A)q = omega*Bq.  Convert the EPS value back to
+        // the canonical descriptor eigenvalue lambda=i*phase_sign*(omega + i*ki)
         // before applying the original residual and frequency map.
-        const double lambda_real = 0.0;
+        const double lambda_real = b_is_damped
+            ? (-static_cast<double>(context.phase_sign) * rotated_imaginary)
+            : 0.0;
         const double lambda_imag =
             static_cast<double>(context.phase_sign) * rotated_omega;
         const ModeKinematics kinematics = map_eigenvalue(
@@ -9311,7 +9457,10 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
         const double split_norm = complex_vector_norm(split_eigenvector);
         if (q.size() != static_cast<std::size_t>(operator_view.q_complex_dof_count) ||
             !std::isfinite(q_norm) ||
-            !(q_norm > std::numeric_limits<double>::epsilon())) {
+            !(q_norm > std::numeric_limits<double>::epsilon()) ||
+            (b_is_damped &&
+             q_norm / std::max(split_norm, std::numeric_limits<double>::min()) <=
+                 std::sqrt(std::numeric_limits<double>::epsilon()))) {
             saw_mode_vector_failure = true;
             ++result.mode_vector_failure_count;
             continue;
@@ -9474,7 +9623,33 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
             full_descriptor.equilibrium_pair_relative_residual;
         candidate.mode.floquet_potential_real_split = std::move(phi);
         candidate.mode.eigenpair_index = static_cast<int>(index);
-        candidate.mode.lambda_real = lambda_real;
+        double published_lambda_real = lambda_real;
+        if (operator_view.perturbative_damping &&
+            operator_view.d_qq != nullptr &&
+            operator_view.b_qq != nullptr &&
+            operator_view.d_qq->row_count == operator_view.q_complex_dof_count &&
+            operator_view.b_qq->row_count == operator_view.q_complex_dof_count) {
+            const std::vector<Complex> d_q =
+                complex_csr_matvec(*operator_view.d_qq, q);
+            const std::vector<Complex> b_q =
+                complex_csr_matvec(*operator_view.b_qq, q);
+            Complex d_quad(0.0, 0.0);
+            Complex b_quad(0.0, 0.0);
+            for (std::size_t i = 0; i < q.size(); ++i) {
+                d_quad += std::conj(q[i]) * d_q[i];
+                b_quad += std::conj(q[i]) * b_q[i];
+            }
+            const double b_imag = std::abs(b_quad.imag());
+            if (std::isfinite(d_quad.real()) && std::isfinite(b_imag) &&
+                b_imag > 1.0e-300 && kinematics.omega_rad_s > 0.0) {
+                const double gamma_rate =
+                    kinematics.omega_rad_s * std::max(0.0, d_quad.real()) / b_imag;
+                if (std::isfinite(gamma_rate)) {
+                    published_lambda_real = -gamma_rate;
+                }
+            }
+        }
+        candidate.mode.lambda_real = published_lambda_real;
         candidate.mode.lambda_imag = lambda_imag;
         candidate.mode.frequency_hz = kinematics.frequency_hz;
         candidate.mode.relative_residual = residual;
@@ -9665,6 +9840,10 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
                 : saw_mode_vector_failure
                     ? "floquet_slepc_mode_vector_failed"
                     : "floquet_slepc_eigenpair_evaluation_failed";
+    } else if (result.accepted_modes.empty() && saw_residual_rejection) {
+        // R-7: Never mask total residual certification failure as "partial".
+        result.status = "solve_error";
+        result.unsupported_reason = "floquet_original_descriptor_residual_not_met";
     } else {
         result.status = "partial";
         result.unsupported_reason =

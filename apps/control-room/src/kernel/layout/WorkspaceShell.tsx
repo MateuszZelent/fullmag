@@ -4,15 +4,20 @@ import {
   lazy,
   Suspense,
   useContext,
+  useEffect,
   useSyncExternalStore,
   type CSSProperties,
 } from "react";
 
+import { ConnectRemoteBackendDialog } from "./ConnectRemoteBackendDialog";
 import { KernelContext } from "../KernelContext";
+import { useSetLocalActivitySuspended } from "../KernelProvider";
+import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
 import { useHomeViewOpen } from "./homeView";
 import { InstanceTabFrames } from "./InstanceTabFrames";
 import { InstanceTabStrip } from "./InstanceTabStrip";
 import { useEmbeddedInstanceTab, useInstanceTabs } from "./instanceTabs";
+import { RemoteBackendWorkspaceHost } from "./RemoteBackendWorkspaceHost";
 import { ScriptImportBanner } from "./ScriptImportBanner";
 import { useSessionPreviewSelection } from "./sessionPreviewSelection";
 import { TabRouteSync } from "./TabRouteSync";
@@ -38,20 +43,33 @@ export function WorkspaceShell() {
   // Inside another instance's tab the host page owns Home and the tab strip.
   const embedded = useEmbeddedInstanceTab();
   const { activePort } = useInstanceTabs();
+  const remoteState = useRemoteBackends();
   const homeOpen = useHomeViewOpen();
   const workspaceFullscreen = useWorkspaceFullscreen();
-  const instanceInFront = !embedded && activePort !== null;
+  const activeRemote = !embedded && remoteState.activeRemoteId !== null
+    ? (remoteState.connections.find((conn) => conn.id === remoteState.activeRemoteId) ?? null)
+    : null;
+  const remoteInFront = activeRemote !== null;
+  const setLocalActivitySuspended = useSetLocalActivitySuspended();
+  useEffect(() => {
+    if (!setLocalActivitySuspended) return;
+    setLocalActivitySuspended(remoteInFront);
+    return () => {
+      setLocalActivitySuspended(false);
+    };
+  }, [remoteInFront, setLocalActivitySuspended]);
+  const instanceInFront = !embedded && !remoteInFront && activePort !== null;
   const previewId = useSessionPreviewSelection();
-  const visiblePreview = instanceInFront ? null : previewId;
+  const visiblePreview = instanceInFront || remoteInFront ? null : previewId;
   const fullscreenActive =
     workspaceFullscreen &&
     !homeOpen &&
     !instanceInFront &&
+    !remoteInFront &&
     visiblePreview === null;
   const surfaceStyle = {
     "--fm-workspace-surface": workspaceSurface,
   } as CSSProperties;
-
   return (
     <div
       className="fm-workspace-frame"
@@ -63,20 +81,25 @@ export function WorkspaceShell() {
       {embedded ? null : <InstanceTabStrip />}
       <ScriptImportBanner />
       <div className="fm-instance-stage">
-        {/* The workspace stays mounted and laid out under another instance's
-            tab, but cannot take focus or input while it is covered. */}
-        <main
-          className={
-            visiblePreview
-              ? "fm-workspace-shell invisible"
-              : "fm-workspace-shell"
-          }
-          data-workspace-surface={workspaceSurface}
-          inert={instanceInFront || visiblePreview !== null || undefined}
-          style={surfaceStyle}
-        >
-          <WorkspaceShellClient />
-        </main>
+        {remoteInFront ? (
+          <RemoteBackendWorkspaceHost key={activeRemote.id} connection={activeRemote} />
+        ) : (
+          /* The workspace stays mounted and laid out under another instance's
+             tab, but cannot take focus or input while it is covered. Unmounting
+             when a remote tab is active guarantees zero background WebGL/WS burn. */
+          <main
+            className={
+              visiblePreview
+                ? "fm-workspace-shell invisible"
+                : "fm-workspace-shell"
+            }
+            data-workspace-surface={workspaceSurface}
+            inert={instanceInFront || visiblePreview !== null || undefined}
+            style={surfaceStyle}
+          >
+            <WorkspaceShellClient />
+          </main>
+        )}
         {visiblePreview && (
           <div className="absolute inset-0 z-[var(--fm-z-panel)] bg-fm-app">
             <Suspense
@@ -98,8 +121,14 @@ export function WorkspaceShell() {
             <WorkspaceFullscreenButton variant="floating" />
           </div>
         ) : null}
-        {embedded ? null : <InstanceTabFrames />}
+        {embedded || remoteInFront ? null : <InstanceTabFrames />}
       </div>
+      {embedded ? null : (
+        <ConnectRemoteBackendDialog
+          open={remoteState.dialogOpen}
+          onOpenChange={remoteBackends.setDialogOpen}
+        />
+      )}
     </div>
   );
 }

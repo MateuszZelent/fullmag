@@ -761,11 +761,8 @@ __global__ void restart_bicgstab_after_happy_breakdown_kernel(
     GpuComplex *rhat,
     GpuComplex *p,
     GpuComplex *v,
-    GpuComplex *rho_old,
-    GpuComplex *alpha,
-    GpuComplex *omega,
     bool include_happy_breakdown,
-    int *status)
+    const int *status)
 {
     const int current_status = *status;
     const bool restart =
@@ -784,12 +781,37 @@ __global__ void restart_bicgstab_after_happy_breakdown_kernel(
         p[index] = make_complex(0.0, 0.0);
         v[index] = make_complex(0.0, 0.0);
     }
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        *rho_old = make_complex(1.0, 0.0);
-        *alpha = make_complex(1.0, 0.0);
-        *omega = make_complex(1.0, 0.0);
-        *status = 0;
+}
+
+__global__ void finalize_bicgstab_restart_scalars_kernel(
+    GpuComplex *rho_old,
+    GpuComplex *alpha,
+    GpuComplex *omega,
+    bool include_happy_breakdown,
+    int *status)
+{
+    const int current_status = *status;
+    const bool restart =
+        ((current_status & kModalStatusBreakdown) != 0 ||
+         (include_happy_breakdown &&
+          (current_status & kModalStatusHappyBreakdown) != 0)) &&
+        (current_status & (kModalStatusConverged | kModalStatusLinearLimit |
+                           kModalStatusNonFinite)) == 0;
+    if (!restart) {
+        return;
     }
+    *rho_old = make_complex(1.0, 0.0);
+    *alpha = make_complex(1.0, 0.0);
+    *omega = make_complex(1.0, 0.0);
+    *status = 0;
+}
+
+__global__ void store_arnoldi_subdiagonal_kernel(
+    const double *norm_squared,
+    GpuComplex *slot)
+{
+    const double value = *norm_squared;
+    *slot = make_complex(value > 0.0 ? sqrt(value) : 0.0, 0.0);
 }
 
 __global__ void scale_vector_by_q_norm_kernel(
@@ -1634,7 +1656,10 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_device_krylov(
     if (out_result == nullptr) {
         return FrequencyDomainStatus::validation_error;
     }
-    *out_result = PoissonAirboxModalEigenResult{};
+    // Construct in place so callers on 2 MiB worker threads never materialize
+    // an ~800 KiB temporary PoissonAirboxModalEigenResult on the stack.
+    out_result->~PoissonAirboxModalEigenResult();
+    ::new (static_cast<void *>(out_result)) PoissonAirboxModalEigenResult();
     char runtime_error[256]{};
     if (!cuda_device_available(runtime_error, sizeof(runtime_error))) {
         out_result->status = FrequencyDomainStatus::unavailable;
@@ -2053,6 +2078,9 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_device_krylov(
                     d_rhat,
                     d_p,
                     d_v,
+                    false,
+                    d_status);
+                finalize_bicgstab_restart_scalars_kernel<<<1, 1>>>(
                     d_rho_old,
                     d_alpha,
                     d_omega,
@@ -2077,6 +2105,9 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_device_krylov(
                     d_rhat,
                     d_p,
                     d_v,
+                    true,
+                    d_status);
+                finalize_bicgstab_restart_scalars_kernel<<<1, 1>>>(
                     d_rho_old,
                     d_alpha,
                     d_omega,
@@ -2133,7 +2164,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_device_krylov(
         };
 
         const std::uint64_t hessenberg_stride =
-            static_cast<std::uint64_t>(arnoldi_dimension) + 1u;
+            static_cast<std::uint64_t>(arnoldi_dimension);
         const std::uint32_t max_cycles = std::max<std::uint32_t>(
             1u,
             (outer_iterations + arnoldi_dimension - 1u) / arnoldi_dimension);
@@ -2263,6 +2294,10 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_device_krylov(
                     basis_count = column + 1u;
                     break;
                 }
+                store_arnoldi_subdiagonal_kernel<<<1, 1>>>(
+                    d_norm_squared,
+                    d_arnoldi_hessenberg +
+                        static_cast<std::uint64_t>(column + 1u) * hessenberg_stride + column);
                 scale_vector_by_q_norm_kernel<<<blocks, kBlockSize>>>(
                     total,
                     d_norm_squared,
@@ -2279,7 +2314,8 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_device_krylov(
             const std::size_t hessenberg_entries =
                 static_cast<std::size_t>(basis_count) * basis_count;
             std::vector<GpuComplex> hessenberg_device(
-                static_cast<std::size_t>(basis_count + 1u) * basis_count);
+                static_cast<std::size_t>(basis_count + 1u) *
+                static_cast<std::size_t>(hessenberg_stride));
             if (!cuda_ok(
                     cudaMemcpy(
                         hessenberg_device.data(),
@@ -2710,6 +2746,9 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_device_krylov(
                         d_rhat,
                         d_p,
                         d_v,
+                        false,
+                        d_status);
+                    finalize_bicgstab_restart_scalars_kernel<<<1, 1>>>(
                         d_rho_old,
                         d_alpha,
                         d_omega,
@@ -2734,6 +2773,9 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_device_krylov(
                         d_rhat,
                         d_p,
                         d_v,
+                        true,
+                        d_status);
+                    finalize_bicgstab_restart_scalars_kernel<<<1, 1>>>(
                         d_rho_old,
                         d_alpha,
                         d_omega,

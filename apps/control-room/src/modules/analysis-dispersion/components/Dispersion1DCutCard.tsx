@@ -3,7 +3,7 @@
 import { useCallback, type JSX } from "react";
 import type { EChartsOption } from "echarts";
 
-import { analysisContextStore } from "@/kernel/analysis";
+import { useAnalysisContextStore } from "@/kernel/analysis";
 import {
   ScientificEChart,
   type ResolvedChartThemePalette,
@@ -37,6 +37,7 @@ const PATH_OPTIONS: readonly { label: string; value: DispersionPathKind }[] = [
  * and guarantees smooth one-sided DE |v_g(k)| across k = 0 (no downward cusp dip).
  */
 export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
   const showPssw = useDispersionSelector((s) => s.showPssw);
@@ -216,10 +217,10 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
       const kz = path.kzRadPerUm[idx];
       const ky = path.kyRadPerUm[idx];
       if (kz === undefined || ky === undefined) return;
-      const picked = handleDispersionPointPick(kz, ky, bundle, analysisContextStore);
+      const picked = handleDispersionPointPick(kz, ky, bundle, analysisContext);
       dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
     },
-    [bundle, path],
+    [analysisContext, bundle, path],
   );
 
   // Compute peak |v_g| and L_dec via indexed loop (zero Math.max spread!)

@@ -56,7 +56,7 @@ impl ExchangeLlgProblem {
             total += self.full_field_energy_from_soa(magnetization, scratch);
         }
         total += self.magnetoelastic_energy_soa(magnetization);
-        if self.terms.uniaxial_anisotropy.is_some() || self.terms.cubic_anisotropy.is_some() {
+        if self.has_uniaxial_anisotropy() || self.terms.cubic_anisotropy.is_some() {
             total += self.anisotropy_energy_from_soa(magnetization);
         }
         total += self.dmi_energy_from_soa(magnetization);
@@ -88,7 +88,7 @@ impl ExchangeLlgProblem {
             total += self.external_energy_from_fields(magnetization, &h_drive);
         }
         total += self.magnetoelastic_energy(magnetization);
-        if self.terms.uniaxial_anisotropy.is_some() || self.terms.cubic_anisotropy.is_some() {
+        if self.has_uniaxial_anisotropy() || self.terms.cubic_anisotropy.is_some() {
             total += self.anisotropy_energy(magnetization);
         }
         total += self.dmi_energy_from_vectors(magnetization);
@@ -501,10 +501,7 @@ impl ExchangeLlgProblem {
     }
 
     pub fn anisotropy_energy_density_from_vectors(&self, magnetization: &[Vector3]) -> Vec<f64> {
-        let uni_data = self.terms.uniaxial_anisotropy.as_ref().map(|uni| {
-            let n = norm(uni.axis).max(1e-30);
-            (scale(uni.axis, 1.0 / n), uni.ku1, uni.ku2)
-        });
+        let uni_prepared = self.prepare_uniaxial_anisotropy();
         let cub_data = self.terms.cubic_anisotropy.as_ref().map(|cub| {
             let n1 = norm(cub.axis1).max(1e-30);
             let n2 = norm(cub.axis2).max(1e-30);
@@ -518,7 +515,10 @@ impl ExchangeLlgProblem {
             .enumerate()
             .map(|(i, &m)| {
                 self.is_active(i)
-                    .then(|| anisotropy_energy_density_for_magnetization(m, uni_data, cub_data))
+                    .then(|| {
+                        let uni_data = uni_prepared.as_ref().map(|uni| uni.params_at(i));
+                        anisotropy_energy_density_for_magnetization(m, uni_data, cub_data)
+                    })
                     .unwrap_or(0.0)
             })
             .collect()

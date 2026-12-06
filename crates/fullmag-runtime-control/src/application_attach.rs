@@ -6,6 +6,9 @@
 //! owner and is never killed or drained by this module.
 
 use anyhow::{bail, Context, Result};
+pub use crate::runtime_service_client::{
+    ApiConnectionTarget, ApiHttpResponse, ApiHttpsTransport,
+};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -41,7 +44,7 @@ impl ApplicationAttachBlockReason {
 /// Read-only startup input for authoring clients.
 pub struct PreparedApplicationAttach {
     api_instance_id: String,
-    api_port: u16,
+    api_target: ApiConnectionTarget,
     config_path: Option<OsString>,
     expected_store: Option<PathBuf>,
     blocked_reason: Option<ApplicationAttachBlockReason>,
@@ -51,6 +54,11 @@ impl PreparedApplicationAttach {
     /// The UUID of the API instance observed during preparation.
     pub fn api_instance_id(&self) -> &str {
         &self.api_instance_id
+    }
+
+    /// The verified API endpoint/transport target pinned during preparation.
+    pub fn api_target(&self) -> &ApiConnectionTarget {
+        &self.api_target
     }
 
     /// Start the optional attach task without waiting for service readiness.
@@ -69,10 +77,10 @@ impl PreparedApplicationAttach {
             .config_path
             .context("configured application attach has no captured config path")?;
         let api_instance_id = self.api_instance_id;
-        let api_port = self.api_port;
+        let api_target = self.api_target;
         spawn_owned_thread("fullmag-application-attach", move |cancel| {
             run_application_attach(
-                api_port,
+                api_target,
                 &api_instance_id,
                 &expected_store,
                 config_path,
@@ -99,22 +107,65 @@ pub fn prepare_for_authoring(
     state_root: &Path,
     api_port: u16,
 ) -> Result<PreparedApplicationAttach> {
-    let config_path = std::env::var_os("FULLMAG_RUNTIME_SERVICE_CONFIG");
-    let expected_store = config_path
-        .as_ref()
-        .and_then(|_| crate::accepted_store::configured_submit_store_root(repo_root, state_root));
-    let verify_api = |port: u16, expected_store: Option<&Path>| match expected_store {
-        Some(store) => crate::runtime_service_client::verify_api_store(port, store),
-        None => crate::runtime_service_client::verify_api_identity(port),
-    };
-    prepare_for_authoring_with(api_port, config_path, expected_store, &verify_api)
+    prepare_for_authoring_with_target(
+        repo_root,
+        state_root,
+        ApiConnectionTarget::loopback_http(api_port),
+    )
 }
 
+/// Prepare authoring startup using a verified API endpoint, transport,
+/// expected instance ID, and optional bearer token.
+pub fn prepare_for_authoring_with_target(
+    repo_root: &Path,
+    state_root: &Path,
+    target: ApiConnectionTarget,
+) -> Result<PreparedApplicationAttach> {
+    let config_path = std::env::var_os("FULLMAG_RUNTIME_SERVICE_CONFIG");
+    let remote_or_https = target.is_https() || !target.is_loopback();
+    let expected_store = if remote_or_https {
+        None
+    } else {
+        config_path
+            .as_ref()
+            .and_then(|_| crate::accepted_store::configured_submit_store_root(repo_root, state_root))
+    };
+    let verify_api = |target: &ApiConnectionTarget, expected_store: Option<&Path>| match expected_store {
+        Some(store) => crate::runtime_service_client::verify_api_store_for_target(target, store),
+        None => crate::runtime_service_client::verify_api_identity_for_authoring_target(target),
+    };
+    let mut prepared = prepare_for_authoring_with_target_fn(
+        target,
+        config_path,
+        expected_store,
+        &verify_api,
+    )?;
+    if remote_or_https {
+        prepared.disable_automatic_attach(ApplicationAttachBlockReason::ApiNotOwned);
+    }
+    Ok(prepared)
+}
+
+#[cfg(test)]
 fn prepare_for_authoring_with(
     api_port: u16,
     config_path: Option<OsString>,
     expected_store: Option<PathBuf>,
     verify_api: &dyn Fn(u16, Option<&Path>) -> Result<String>,
+) -> Result<PreparedApplicationAttach> {
+    prepare_for_authoring_with_target_fn(
+        ApiConnectionTarget::loopback_http(api_port),
+        config_path,
+        expected_store,
+        &|target, store| verify_api(target.port, store),
+    )
+}
+
+fn prepare_for_authoring_with_target_fn(
+    mut target: ApiConnectionTarget,
+    config_path: Option<OsString>,
+    expected_store: Option<PathBuf>,
+    verify_api: &dyn Fn(&ApiConnectionTarget, Option<&Path>) -> Result<String>,
 ) -> Result<PreparedApplicationAttach> {
     let blocked_reason = match (&config_path, &expected_store) {
         (None, None) => None,
@@ -122,10 +173,13 @@ fn prepare_for_authoring_with(
         (Some(_), Some(_)) => None,
         (None, Some(_)) => bail!("application store was prepared without explicit config"),
     };
-    let api_instance_id = verify_api(api_port, expected_store.as_deref())?;
+    let api_instance_id = verify_api(&target, expected_store.as_deref())?;
+    if target.expected_instance_id.is_none() {
+        target.expected_instance_id = Some(api_instance_id.clone());
+    }
     Ok(PreparedApplicationAttach {
         api_instance_id,
-        api_port,
+        api_target: target,
         config_path,
         expected_store,
         blocked_reason,
@@ -133,7 +187,7 @@ fn prepare_for_authoring_with(
 }
 
 fn run_application_attach(
-    api_port: u16,
+    api_target: ApiConnectionTarget,
     expected_api_instance_id: &str,
     expected_store: &Path,
     config_path: OsString,
@@ -146,7 +200,7 @@ fn run_application_attach(
     // This check is before prepare_application_config, which may publish the
     // persisted APPLICATION.json configuration.
     let before_config_write =
-        crate::runtime_service_client::verify_api_store(api_port, expected_store)?;
+        crate::runtime_service_client::verify_api_store_for_target(&api_target, expected_store)?;
     require_same_api_instance(
         expected_api_instance_id,
         &before_config_write,
@@ -164,7 +218,10 @@ fn run_application_attach(
         if cancel.load(Ordering::Acquire) {
             bail!("application attach cancelled before native service launch");
         }
-        let observed = crate::runtime_service_client::verify_api_store(api_port, expected_store)?;
+        let observed = crate::runtime_service_client::verify_api_store_for_target(
+            &api_target,
+            expected_store,
+        )?;
         require_same_api_instance(
             expected_api_instance_id,
             &observed,
@@ -181,7 +238,8 @@ fn run_application_attach(
         bail!("application attach observation cancelled after ensure; service retained");
     }
 
-    let after_attach = crate::runtime_service_client::verify_api_store(api_port, expected_store)?;
+    let after_attach =
+        crate::runtime_service_client::verify_api_store_for_target(&api_target, expected_store)?;
     require_same_api_instance(
         expected_api_instance_id,
         &after_attach,
@@ -425,5 +483,115 @@ mod tests {
         };
         assert!(error.to_string().contains("API instance unavailable"));
         assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn prepare_for_authoring_with_target_handles_protected_loopback_and_remote_https() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let local = fullmag_build_info::identity();
+        let expected_loopback_instance = "33333333-4444-4555-8666-777777777777";
+        let openapi_body = serde_json::json!({
+            "paths": {"/v2/sessions/current/model/scene": {}},
+            "x-fullmag-build-identity": {
+                "git_commit": local.git_commit,
+                "source_snapshot_sha256": local.source_snapshot_sha256,
+            }
+        })
+        .to_string();
+
+        // 1. Protected loopback HTTP server returning 401 without Bearer.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let openapi_srv = openapi_body.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            loop {
+                let mut buf = [0u8; 4096];
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /healthz ") {
+                    let body = r#"{"status":"ok","service":"fullmag-api"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {expected_loopback_instance}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if req.starts_with("GET /v2/platform/openapi.json ") {
+                    if !req
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer attach-loopback-secret")
+                    {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                        break;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {expected_loopback_instance}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        openapi_srv.len(),
+                        openapi_srv
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                } else {
+                    break;
+                }
+            }
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let loopback_target = ApiConnectionTarget::loopback_http(port)
+            .with_expected_instance_id(Some(expected_loopback_instance.to_string()))
+            .with_bearer_token(Some("attach-loopback-secret".to_string()));
+        let prepared_loopback =
+            prepare_for_authoring_with_target(directory.path(), directory.path(), loopback_target)
+                .expect("protected loopback prepare_for_authoring_with_target must succeed");
+        server.join().unwrap();
+        assert_eq!(prepared_loopback.api_instance_id(), expected_loopback_instance);
+        assert_eq!(prepared_loopback.api_target().port, port);
+
+        // 2. Remote HTTPS target routes exclusively via TLS transport and never attaches local store.
+        struct StaticHttpsTransport {
+            instance: String,
+            body: Vec<u8>,
+        }
+        impl ApiHttpsTransport for StaticHttpsTransport {
+            fn get_openapi(&self, target: &ApiConnectionTarget) -> Result<ApiHttpResponse> {
+                assert_eq!(target.scheme, "https");
+                assert_eq!(target.host, "remote.example");
+                assert_eq!(target.port, 8443);
+                assert_eq!(target.bearer_token.as_deref(), Some("attach-https-secret"));
+                Ok(ApiHttpResponse {
+                    status_code: 200,
+                    headers: vec![
+                        ("x-api-contract-version".to_string(), "1.0.0".to_string()),
+                        ("x-fullmag-api-instance".to_string(), self.instance.clone()),
+                    ],
+                    body: self.body.clone(),
+                })
+            }
+        }
+
+        let expected_https_instance = "44444444-5555-4666-8777-888888888888";
+        let https_target = ApiConnectionTarget::new("https", "remote.example", 8443)
+            .with_expected_instance_id(Some(expected_https_instance.to_string()))
+            .with_bearer_token(Some("attach-https-secret".to_string()))
+            .with_https_transport(Arc::new(StaticHttpsTransport {
+                instance: expected_https_instance.to_string(),
+                body: openapi_body.into_bytes(),
+            }));
+        let prepared_https =
+            prepare_for_authoring_with_target(directory.path(), directory.path(), https_target)
+                .expect("remote HTTPS prepare_for_authoring_with_target must succeed");
+        assert_eq!(prepared_https.api_instance_id(), expected_https_instance);
+        assert_eq!(prepared_https.api_target().base_url(), "https://remote.example:8443");
+        assert!(prepared_https.start().expect("remote HTTPS start is a no-op").is_none());
     }
 }

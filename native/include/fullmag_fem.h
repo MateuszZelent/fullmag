@@ -799,6 +799,7 @@ typedef struct {
  */
 #define FULLMAG_FEM_MIXED_BODY_CERTIFICATE_V2_ABI_VERSION 2u
 #define FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED 1u
+#define FULLMAG_FEM_MIXED_BODY_CONTACT_TOUCHING_SPLIT_INTERFACE 2u
 typedef struct {
     uint32_t abi_version;
     uint32_t struct_size;
@@ -2700,6 +2701,103 @@ typedef struct {
 #define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY (1u << 2)
 #define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI (1u << 3)
 #define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DEMAG (1u << 4)
+/* Bits 5..8 are reserved by native/include/fullmag_fem_mtj_eigen.h
+ * (FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS). */
+#define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY (1u << 9)
+#define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_IEC (1u << 10)
+#define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DAMPING (1u << 11)
+
+#define FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION 1u
+#define FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_SCHEMA \
+    "modal_interactions_extension.v1"
+
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LOCAL_ROBIN (1u << 0)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_HAS_ROBIN_ORIGIN (1u << 1)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DAMPING_PERTURBATIVE_FIRST_ORDER (1u << 2)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE (1u << 3)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE (1u << 4)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN (1u << 5)
+
+typedef struct {
+    uint32_t node_a;
+    uint32_t node_b;
+    double area_m2;
+    double j1_j_per_m2;
+    double j2_j_per_m2;
+} FullmagFemModalIecPair;
+
+/*
+ * Optional append-only physical interactions & boundary extension carried by
+ * FullmagFemModalSharedDomainPayload.interactions_extension.  All fields are
+ * naturally aligned with zero implicit padding.
+ */
+typedef struct {
+    uint32_t abi_version;
+    uint32_t flags;
+    uint64_t struct_size;
+    const char *schema_version;
+
+    /* Spatial exchange stiffness A_ex(r) [J/m]; overrides scalar exchange_material_view when non-null. */
+    const double *exchange_stiffness_per_node_j_per_m;
+    uint64_t exchange_stiffness_per_node_count;
+
+    /* Full uniaxial anisotropy: e_u = -Ku1*(m.u)^2 - Ku2*(m.u)^4 [J/m^3].
+       When active, takes precedence over legacy descriptor.uniaxial_anisotropy_field_a_per_m. */
+    double uniform_ku1_j_per_m3;
+    double uniform_ku2_j_per_m3;
+    const double *ku1_per_node_j_per_m3;
+    uint64_t ku1_per_node_count;
+    const double *ku2_per_node_j_per_m3;
+    uint64_t ku2_per_node_count;
+    double uniform_uniaxial_axis_xyz[3];
+    const double *uniaxial_axis_per_node_xyz;
+    uint64_t uniaxial_axis_per_node_xyz_count;
+
+    /* Full cubic anisotropy: e_c = Kc1*sigma + Kc2*m1^2*m2^2*m3^2 + Kc3*sigma^2 [J/m^3]. */
+    double uniform_kc1_j_per_m3;
+    double uniform_kc2_j_per_m3;
+    double uniform_kc3_j_per_m3;
+    const double *kc1_per_node_j_per_m3;
+    uint64_t kc1_per_node_count;
+    const double *kc2_per_node_j_per_m3;
+    uint64_t kc2_per_node_count;
+    const double *kc3_per_node_j_per_m3;
+    uint64_t kc3_per_node_count;
+    double cubic_axis1_xyz[3];
+    double cubic_axis2_xyz[3];
+
+    /* Bulk, interfacial, and rotated-interfacial DMI [J/m^2].
+       Assembled as real symmetric full-domain weak form so Bloch projection
+       C_q(k)^H A_qq^DMI C_q(k) stays strictly Hermitian for CPU LDLT and GPU cuDSS. */
+    double uniform_interfacial_dmi_j_per_m2;
+    double uniform_bulk_dmi_j_per_m2;
+    double uniform_rotated_interfacial_dmi_j_per_m2;
+    double dmi_interface_normal_xyz[3];
+    const double *interfacial_dmi_per_node_j_per_m2;
+    uint64_t interfacial_dmi_per_node_count;
+    const double *bulk_dmi_per_node_j_per_m2;
+    uint64_t bulk_dmi_per_node_count;
+
+    /* Surface anisotropy Ks [J/m^2]: E_s = -int_{Gamma_FM} Ks*(m.u_s)^2 dS.
+       Zero axis vector selects local outward FM boundary face normal;
+       marker == 0 applies to all non-periodic FM-to-air / FM exterior faces. */
+    double surface_anisotropy_ks_j_per_m2;
+    double surface_anisotropy_axis_xyz[3];
+    uint32_t surface_anisotropy_boundary_marker;
+    uint32_t reserved0;
+
+    /* Optional IEC / RKKY bilinear+biquadratic interface pairs. */
+    const FullmagFemModalIecPair *iec_pairs;
+    uint64_t iec_pair_count;
+
+    /* Optional local dipole Robin origin [m] (when FLAG_HAS_ROBIN_ORIGIN set). */
+    double robin_origin_xyz[3];
+
+    /* Optional static demag P1 transverse torque check threshold [A/m].
+       When <= 0.0 and FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE is set, defaults
+       to payload.acceptance_threshold. */
+    double static_demag_p1_transverse_torque_tolerance_a_per_m;
+} FullmagFemModalInteractionsExtensionV1;
 
 typedef struct {
     uint32_t abi_version;
@@ -2857,6 +2955,9 @@ typedef struct {
     double acceptance_metric_value;
     double acceptance_threshold;
     const char *acceptance_certificate_sha256;
+    /* Append-only optional full-interactions & boundary extension.  May only be
+       dereferenced when struct_size covers this field and the pointer is non-null. */
+    const FullmagFemModalInteractionsExtensionV1 *interactions_extension;
 } FullmagFemModalSharedDomainPayload;
 
 typedef struct {
@@ -3444,6 +3545,57 @@ typedef enum {
     X(reserved1) \
     X(exchange_stiffness_j_per_m)
 
+#define FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_LIST(X) \
+    X(node_a) \
+    X(node_b) \
+    X(area_m2) \
+    X(j1_j_per_m2) \
+    X(j2_j_per_m2)
+
+#define FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_LIST(X) \
+    X(abi_version) \
+    X(flags) \
+    X(struct_size) \
+    X(schema_version) \
+    X(exchange_stiffness_per_node_j_per_m) \
+    X(exchange_stiffness_per_node_count) \
+    X(uniform_ku1_j_per_m3) \
+    X(uniform_ku2_j_per_m3) \
+    X(ku1_per_node_j_per_m3) \
+    X(ku1_per_node_count) \
+    X(ku2_per_node_j_per_m3) \
+    X(ku2_per_node_count) \
+    X(uniform_uniaxial_axis_xyz) \
+    X(uniaxial_axis_per_node_xyz) \
+    X(uniaxial_axis_per_node_xyz_count) \
+    X(uniform_kc1_j_per_m3) \
+    X(uniform_kc2_j_per_m3) \
+    X(uniform_kc3_j_per_m3) \
+    X(kc1_per_node_j_per_m3) \
+    X(kc1_per_node_count) \
+    X(kc2_per_node_j_per_m3) \
+    X(kc2_per_node_count) \
+    X(kc3_per_node_j_per_m3) \
+    X(kc3_per_node_count) \
+    X(cubic_axis1_xyz) \
+    X(cubic_axis2_xyz) \
+    X(uniform_interfacial_dmi_j_per_m2) \
+    X(uniform_bulk_dmi_j_per_m2) \
+    X(uniform_rotated_interfacial_dmi_j_per_m2) \
+    X(dmi_interface_normal_xyz) \
+    X(interfacial_dmi_per_node_j_per_m2) \
+    X(interfacial_dmi_per_node_count) \
+    X(bulk_dmi_per_node_j_per_m2) \
+    X(bulk_dmi_per_node_count) \
+    X(surface_anisotropy_ks_j_per_m2) \
+    X(surface_anisotropy_axis_xyz) \
+    X(surface_anisotropy_boundary_marker) \
+    X(reserved0) \
+    X(iec_pairs) \
+    X(iec_pair_count) \
+    X(robin_origin_xyz) \
+    X(static_demag_p1_transverse_torque_tolerance_a_per_m)
+
 #define FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER(name) + 1
 enum {
     FULLMAG_FEM_MODAL_LINEARIZED_OPERATOR_REQUEST_FIELD_COUNT =
@@ -3470,6 +3622,10 @@ enum {
         0 FULLMAG_FEM_MODAL_LINEARIZATION_DESCRIPTOR_FIELD_LIST(FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER),
     FULLMAG_FEM_MODAL_EXCHANGE_MATERIAL_VIEW_FIELD_COUNT =
         0 FULLMAG_FEM_MODAL_EXCHANGE_MATERIAL_VIEW_FIELD_LIST(FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER),
+    FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_COUNT =
+        0 FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_LIST(FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER),
+    FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_COUNT =
+        0 FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_LIST(FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER),
 };
 #undef FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER
 
@@ -3656,6 +3812,22 @@ typedef struct {
     uint64_t modal_gpu_attestation_v1_field_offsets[128];
 } fullmag_fem_frequency_domain_modal_abi_layout_v5;
 
+#define FULLMAG_FEM_FREQUENCY_DOMAIN_MODAL_ABI_LAYOUT_V6 6u
+typedef struct {
+    /* v5 remains the frozen request/shared-payload v19 + GPU attestation v1 manifest. */
+    fullmag_fem_frequency_domain_modal_abi_layout_v5 v5;
+    uint64_t modal_shared_domain_payload_full_size;
+    uint64_t modal_shared_domain_payload_interactions_extension_offset;
+    uint64_t modal_iec_pair_size;
+    uint64_t modal_iec_pair_align;
+    uint64_t modal_iec_pair_field_count;
+    uint64_t modal_iec_pair_field_offsets[8];
+    uint64_t modal_interactions_extension_v1_size;
+    uint64_t modal_interactions_extension_v1_align;
+    uint64_t modal_interactions_extension_v1_field_count;
+    uint64_t modal_interactions_extension_v1_field_offsets[64];
+} fullmag_fem_frequency_domain_modal_abi_layout_v6;
+
 typedef struct {
     uint64_t h2d_bytes;
     uint64_t d2h_bytes;
@@ -3763,6 +3935,7 @@ typedef enum {
 #define FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE (UINT64_C(1) << 14)
 #define FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG (UINT64_C(1) << 15)
 #define FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG (UINT64_C(1) << 16)
+#define FULLMAG_FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE (UINT64_C(1) << 17)
 
 typedef struct {
     uint32_t abi_version;
@@ -4011,6 +4184,9 @@ FULLMAG_FEM_API int fullmag_fem_get_frequency_domain_modal_abi_layout_v4(
 );
 FULLMAG_FEM_API int fullmag_fem_get_frequency_domain_modal_abi_layout_v5(
     fullmag_fem_frequency_domain_modal_abi_layout_v5 *out_layout
+);
+FULLMAG_FEM_API int fullmag_fem_get_frequency_domain_modal_abi_layout_v6(
+    fullmag_fem_frequency_domain_modal_abi_layout_v6 *out_layout
 );
 FULLMAG_FEM_API int fullmag_fem_get_mesh_abi_layout(fullmag_fem_mesh_abi_layout *out_layout);
 FULLMAG_FEM_API int fullmag_fem_prepare_mesh_space_v1(
@@ -5159,6 +5335,15 @@ FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v6_with_nm_marke
     uint64_t non_magnetic_solid_marker_count
 );
 
+FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v6_with_mtj_ties_v1(
+    const fullmag_fem_plan_desc_v5 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count,
+    const uint32_t *scalar_potential_tie_pairs,
+    uint64_t scalar_potential_tie_pair_count
+);
+
 /*
  * Persistent steady-transport session ABI (v1).
  *
@@ -5254,8 +5439,385 @@ FULLMAG_FEM_API void fullmag_fem_steady_transport_session_invalidate_v1(
 FULLMAG_FEM_API void fullmag_fem_steady_transport_session_destroy_v1(
     fullmag_fem_steady_transport_session_v1 *session);
 
+/* ── Append-only PR 2 (v2.1) FEM Mechanics Extensions (Barnett/EdH,
+ *    Nanson Shape Rotation, Mixed u-p Taylor-Hood P2/P1) ── */
+#define FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION 1u
+#define FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION 1u
+/* Append-only field_kind IDs for fullmag_fem_backend_copy_mechanics_field_f64_v1:
+ *   9=pressure(1) [Pa], 10=omega_lat_dot(3) [rad/s], 11=sigma_edh(3) [Pa]. */
+
+typedef struct fullmag_fem_region_v21_physics_v1 {
+    uint32_t cell_marker;
+    uint32_t include_barnett_gyromagnetic;     /* 0 or 1 */
+    uint32_t include_shape_rotation;           /* 0 or 1 */
+    uint32_t reserved0;
+    double   shape_normal_lab[3];              /* unit vector, default {0,0,1} */
+} fullmag_fem_region_v21_physics_v1;
+
+typedef struct fullmag_fem_mechanics_v21_ext_v1 {
+    uint32_t abi_version;                      /* FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION */
+    uint32_t struct_size;                      /* sizeof(fullmag_fem_mechanics_v21_ext_v1) */
+    uint32_t use_taylor_hood_p2_p1;            /* 0 or 1: [H1(P2)]^3 x H1(P1^cont) */
+    uint32_t reserved0;
+    const fullmag_fem_region_v21_physics_v1 *region_physics;
+    uint64_t region_physics_count;
+} fullmag_fem_mechanics_v21_ext_v1;
+
+typedef struct fullmag_fem_mechanics_v21_telemetry_v1 {
+    uint32_t abi_version;                      /* FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION */
+    uint32_t struct_size;
+    uint32_t taylor_hood_active;
+    uint32_t barnett_active;
+    uint32_t shape_rotation_active;
+    uint32_t reserved0;
+    uint64_t displacement_dofs;
+    uint64_t pressure_dofs;
+    double   max_pressure_residual_rel;
+} fullmag_fem_mechanics_v21_telemetry_v1;
+
+FULLMAG_FEM_API int fullmag_fem_backend_configure_mechanics_v21_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21);
+
+FULLMAG_FEM_API int fullmag_fem_backend_get_mechanics_v21_telemetry_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_v21_telemetry_v1 *out_telemetry);
+
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_v21_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids, uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity);
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_region_v21_physics_v1) == 40,
+              "fullmag_fem_region_v21_physics_v1 size mismatch");
+static_assert(alignof(fullmag_fem_region_v21_physics_v1) == 8,
+              "fullmag_fem_region_v21_physics_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_region_v21_physics_v1, shape_normal_lab) == 16,
+              "shape_normal_lab offset mismatch");
+static_assert(sizeof(fullmag_fem_mechanics_v21_ext_v1) == 32,
+              "fullmag_fem_mechanics_v21_ext_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_v21_ext_v1) == 8,
+              "fullmag_fem_mechanics_v21_ext_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v21_ext_v1, region_physics) == 16,
+              "region_physics offset mismatch");
+static_assert(sizeof(fullmag_fem_mechanics_v21_telemetry_v1) == 48,
+              "fullmag_fem_mechanics_v21_telemetry_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_v21_telemetry_v1) == 8,
+              "fullmag_fem_mechanics_v21_telemetry_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v21_telemetry_v1, displacement_dofs) == 24,
+              "displacement_dofs offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v21_telemetry_v1, max_pressure_residual_rel) == 40,
+              "max_pressure_residual_rel offset mismatch");
+#endif
+
+/* ── Append-only Track B2 (v2.2) FEM Mechanics Extensions
+ *    (Taylor-Hood P2/P1 Coupled Spectral, Compliant Schoenberg Interfaces,
+ *     Finite-Strain Green-Lagrange Total-Lagrangian Nonlinear Elasticity) ── */
+#define FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION       1u
+#define FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION 1u
+#define FULLMAG_FEM_KINEMATICS_SMALL_STRAIN             0u
+#define FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE           1u
+#define FULLMAG_FEM_CONSTITUTIVE_SVK                    0u
+#define FULLMAG_FEM_CONSTITUTIVE_NEO_HOOKEAN            1u
+/* Append-only field_kind IDs for fullmag_fem_backend_copy_mechanics_field_f64_v1:
+ *   12 = green_lagrange_strain E (6 Voigt doubles/node),
+ *   13 = pk2_stress S (6 Voigt doubles/node) [Pa],
+ *   14 = pk1_stress P (9 row-major doubles/node) [Pa]. */
+#define FULLMAG_FEM_MECH_FIELD_GL_STRAIN                12u
+#define FULLMAG_FEM_MECH_FIELD_PK2_STRESS               13u
+#define FULLMAG_FEM_MECH_FIELD_PK1_STRESS               14u
+
+typedef struct fullmag_fem_region_v22_kinematics_v1 {
+    uint32_t cell_marker;               /* canonical region marker in Omega_mech (> 0) */
+    uint32_t kinematics;                /* 0=SmallStrain, 1=GreenLagrange */
+    uint32_t constitutive_model;        /* 0=SVK, 1=NeoHookean */
+    uint32_t reserved0;
+} fullmag_fem_region_v22_kinematics_v1;
+
+typedef struct fullmag_fem_schoenberg_interface_v1 {
+    uint32_t cell_marker_a;             /* canonical region marker on side A (> 0) */
+    uint32_t cell_marker_b;             /* canonical region marker on side B (> 0) */
+    uint32_t interface_facet_marker;    /* optional mesh facet marker (0 = infer from A/B shared faces) */
+    uint32_t reserved0;
+    double   normal_lab[3];             /* unit normal pointing A -> B */
+    double   tangent1_lab[3];           /* orthonormal tangent t1 */
+    double   tangent2_lab[3];           /* orthonormal tangent t2 = n x t1 */
+    double   k_principal_pa_per_m[3];   /* [K_n, K_t1, K_t2] > 0 [N/m^3] */
+    double   d_principal_pa_s_per_m[3]; /* [D_n, D_t1, D_t2] >= 0 [Pa*s/m] */
+    double   k_lab_upper6_pa_per_m[6];  /* SPD K_if upper6 [Kxx,Kxy,Kxz,Kyy,Kyz,Kzz] */
+    double   d_lab_upper6_pa_s_per_m[6];/* PSD D_if upper6 [Dxx,Dxy,Dxz,Dyy,Dyz,Dzz] */
+} fullmag_fem_schoenberg_interface_v1;
+
+typedef struct fullmag_fem_mechanics_v22_ext_v1 {
+    uint32_t abi_version;               /* FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION */
+    uint32_t struct_size;               /* sizeof(fullmag_fem_mechanics_v22_ext_v1) */
+    uint32_t kinematics;                /* 0=SmallStrain, 1=GreenLagrange */
+    uint32_t newton_max_iterations;     /* default 25 */
+    uint32_t load_steps;                /* default 1 */
+    uint32_t enable_taylor_hood_spectral;/* 0 or 1: mixed u-p spectral saddle-point */
+    double   newton_rtol;               /* default 1e-10 */
+    double   newton_atol;               /* default 1e-12 */
+    const fullmag_fem_region_v22_kinematics_v1 *region_kinematics;
+    uint64_t region_kinematics_count;
+    const fullmag_fem_schoenberg_interface_v1 *interfaces;
+    uint64_t interface_count;
+} fullmag_fem_mechanics_v22_ext_v1;
+
+typedef struct fullmag_fem_mechanics_v22_telemetry_v1 {
+    uint32_t abi_version;               /* FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION */
+    uint32_t struct_size;               /* sizeof(fullmag_fem_mechanics_v22_telemetry_v1) */
+    uint32_t green_lagrange_active;
+    uint32_t schoenberg_interface_count;
+    uint32_t last_newton_iterations;
+    uint32_t total_newton_iterations;
+    uint64_t split_interface_dof_count;
+    double   last_newton_rel_residual;
+    double   interface_energy_j;
+    double   min_deformation_jacobian;
+    double   max_green_lagrange_strain;
+} fullmag_fem_mechanics_v22_telemetry_v1;
+
+FULLMAG_FEM_API int fullmag_fem_backend_configure_mechanics_v22_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22);
+
+FULLMAG_FEM_API int fullmag_fem_backend_get_mechanics_v22_telemetry_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_v22_telemetry_v1 *out_telemetry);
+
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_v22_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids, uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity);
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_region_v22_kinematics_v1) == 16,
+              "fullmag_fem_region_v22_kinematics_v1 size mismatch");
+static_assert(alignof(fullmag_fem_region_v22_kinematics_v1) == 4,
+              "fullmag_fem_region_v22_kinematics_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_region_v22_kinematics_v1, constitutive_model) == 8,
+              "fullmag_fem_region_v22_kinematics_v1.constitutive_model offset mismatch");
+
+static_assert(sizeof(fullmag_fem_schoenberg_interface_v1) == 232,
+              "fullmag_fem_schoenberg_interface_v1 size mismatch");
+static_assert(alignof(fullmag_fem_schoenberg_interface_v1) == 8,
+              "fullmag_fem_schoenberg_interface_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_schoenberg_interface_v1, normal_lab) == 16,
+              "fullmag_fem_schoenberg_interface_v1.normal_lab offset mismatch");
+static_assert(offsetof(fullmag_fem_schoenberg_interface_v1, k_principal_pa_per_m) == 88,
+              "fullmag_fem_schoenberg_interface_v1.k_principal_pa_per_m offset mismatch");
+static_assert(offsetof(fullmag_fem_schoenberg_interface_v1, k_lab_upper6_pa_per_m) == 136,
+              "fullmag_fem_schoenberg_interface_v1.k_lab_upper6_pa_per_m offset mismatch");
+static_assert(offsetof(fullmag_fem_schoenberg_interface_v1, d_lab_upper6_pa_s_per_m) == 184,
+              "fullmag_fem_schoenberg_interface_v1.d_lab_upper6_pa_s_per_m offset mismatch");
+
+static_assert(sizeof(fullmag_fem_mechanics_v22_ext_v1) == 72,
+              "fullmag_fem_mechanics_v22_ext_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_v22_ext_v1) == 8,
+              "fullmag_fem_mechanics_v22_ext_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_ext_v1, newton_rtol) == 24,
+              "fullmag_fem_mechanics_v22_ext_v1.newton_rtol offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_ext_v1, region_kinematics) == 40,
+              "fullmag_fem_mechanics_v22_ext_v1.region_kinematics offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_ext_v1, interfaces) == 56,
+              "fullmag_fem_mechanics_v22_ext_v1.interfaces offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_ext_v1, interface_count) == 64,
+              "fullmag_fem_mechanics_v22_ext_v1.interface_count offset mismatch");
+
+static_assert(sizeof(fullmag_fem_mechanics_v22_telemetry_v1) == 64,
+              "fullmag_fem_mechanics_v22_telemetry_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_v22_telemetry_v1) == 8,
+              "fullmag_fem_mechanics_v22_telemetry_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_telemetry_v1, split_interface_dof_count) == 24,
+              "fullmag_fem_mechanics_v22_telemetry_v1.split_interface_dof_count offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_telemetry_v1, last_newton_rel_residual) == 32,
+              "fullmag_fem_mechanics_v22_telemetry_v1.last_newton_rel_residual offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_telemetry_v1, max_green_lagrange_strain) == 56,
+              "fullmag_fem_mechanics_v22_telemetry_v1.max_green_lagrange_strain offset mismatch");
+#endif
+
+/* ── Append-only Track B1 Coupled 2D/3D Piezoelectricity & IDT Electrodes ABI (v1) ── */
+#define FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION 1u
+#define FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION 1u
+/* Append-only field_kind IDs for fullmag_fem_backend_copy_mechanics_field_f64_v1
+ * (12..14 reserved for Track B2 v2.2 finite-strain tensors):
+ *   15=phi_e(1) [V], 16=e_field(3) [V/m], 17=d_field(3) [C/m^2]. */
+#define FULLMAG_FEM_MECH_FIELD_PHI_E   15u
+#define FULLMAG_FEM_MECH_FIELD_E_FIELD 16u
+#define FULLMAG_FEM_MECH_FIELD_D_FIELD 17u
+
+#define FULLMAG_FEM_ELECTRIC_BC_OPEN_CIRCUIT        0u
+#define FULLMAG_FEM_ELECTRIC_BC_GROUNDED            1u
+#define FULLMAG_FEM_ELECTRIC_BC_DIRICHLET_POTENTIAL 2u
+#define FULLMAG_FEM_ELECTRIC_BC_FLOATING_ELECTRODE  3u
+#define FULLMAG_FEM_ELECTRIC_BC_IDT_VOLTAGE         4u
+
+#define FULLMAG_FEM_PIEZO_GAUSS_SOLVER_AUTO   0u
+#define FULLMAG_FEM_PIEZO_GAUSS_SOLVER_DIRECT 1u
+#define FULLMAG_FEM_PIEZO_GAUSS_SOLVER_PCG    2u
+
+typedef struct fullmag_fem_region_piezo_v1 {
+    uint32_t cell_marker;              /* canonical region marker in Omega_mech (> 0) */
+    uint32_t piezo_active;             /* 0 = non-piezoelectric, 1 = active piezoelectric */
+    double   e_voigt_lab_c_m2[18];     /* row-major 3x6 lab-frame e_{kI} [C/m^2], Voigt [11,22,33,23,13,12] */
+    double   epsilon_s_lab_upper[6];   /* lab-frame SPD clamped permittivity row-major upper triangle [xx,xy,xz,yy,yz,zz] [F/m] */
+    double   free_charge_density_c_m3; /* prescribed rho_free [C/m^3] */
+} fullmag_fem_region_piezo_v1;
+
+typedef struct fullmag_fem_electric_bc_desc_v1 {
+    uint32_t facet_marker;             /* 0 = select via face_mask / geometry on region_marker, > 0 = boundary attribute */
+    uint32_t kind;                     /* FULLMAG_FEM_ELECTRIC_BC_* */
+    uint32_t face_mask;                /* low 6 bits: x-,x+,y-,y+,z-,z+ */
+    uint32_t region_marker;            /* 0 = all piezo regions, else specific cell_marker */
+    uint32_t electrode_index;          /* 0-based floating electrode index, or UINT32_MAX */
+    uint32_t finger_pairs;             /* for IDT_VOLTAGE */
+    uint32_t bipolar;                  /* 1 = alternating +/-V/2, 0 = unipolar 0/+V */
+    uint32_t env_kind;                 /* 0=None, 1=Constant, 2=Sinusoidal, 3=Pulse, 4=PiecewiseLinear, 5=Sinc, 6=Tabulated */
+    uint32_t env_table_offset;
+    uint32_t env_table_count;
+    uint32_t env_interp_extrap;        /* low 16 bits = interp_mode, high 16 bits = extrap_mode */
+    uint32_t reserved0;
+    double   voltage_v;                /* DC / real amplitude [V] */
+    double   voltage_phasor_re_im[2];  /* harmonic complex phasor [Re(V), Im(V)] [V] */
+    double   total_charge_c;           /* prescribed Q_0 = -int D.n_out dS [C] */
+    double   center_m[3];              /* IDT center [x, y, z] [m] */
+    double   direction_unit[3];        /* IDT wavevector unit direction [dx, dy, dz] */
+    double   pitch_m;                  /* IDT spatial period Lambda [m] */
+    double   metallization_ratio;      /* finger width / half-pitch ratio a/p in (0, 1) */
+    double   aperture_m;               /* IDT transverse aperture W [m] (<= 0 => full width) */
+    double   frequency_hz;             /* carrier frequency f_0 [Hz] */
+    double   phase_rad;                /* carrier phase [rad] */
+    double   env_params[4];            /* envelope parameters [p0, p1, p2, p3] */
+} fullmag_fem_electric_bc_desc_v1;
+
+typedef struct fullmag_fem_mechanics_piezo_ext_v1 {
+    uint32_t abi_version;              /* FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION */
+    uint32_t struct_size;              /* sizeof(fullmag_fem_mechanics_piezo_ext_v1) */
+    uint32_t potential_order;          /* p_phi in {1, 2} */
+    uint32_t floating_electrode_count;
+    uint32_t gauss_solver_policy;      /* FULLMAG_FEM_PIEZO_GAUSS_SOLVER_* */
+    uint32_t reserved0;
+    double   gauss_rel_tol;
+    double   gauss_abs_tol;
+    const fullmag_fem_region_piezo_v1 *region_piezo;
+    uint64_t region_piezo_count;
+    const fullmag_fem_electric_bc_desc_v1 *electric_bcs;
+    uint64_t electric_bc_count;
+    const double *env_times_s;
+    const double *env_values;
+    uint64_t env_table_len;
+} fullmag_fem_mechanics_piezo_ext_v1;
+
+typedef struct fullmag_fem_mechanics_piezo_telemetry_v1 {
+    uint32_t abi_version;              /* FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION */
+    uint32_t struct_size;              /* sizeof(fullmag_fem_mechanics_piezo_telemetry_v1) */
+    uint32_t piezo_active;
+    uint32_t potential_order;
+    uint64_t potential_dofs;
+    uint64_t floating_electrode_dofs;
+    double   e_elec_j;
+    double   h_piezo_j;
+    double   gauss_residual_norm;
+    double   max_abs_phi_e_v;
+} fullmag_fem_mechanics_piezo_telemetry_v1;
+
+FULLMAG_FEM_API int fullmag_fem_backend_configure_mechanics_piezo_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo);
+
+FULLMAG_FEM_API int fullmag_fem_backend_get_mechanics_piezo_telemetry_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_piezo_telemetry_v1 *out_telemetry);
+
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_piezo_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids,
+    uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_phi_e_re_im,
+    uint64_t phi_e_capacity,
+    double *out_strain,
+    double *out_stress,
+    uint64_t tensor_capacity);
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_region_piezo_v1) == 208,
+              "fullmag_fem_region_piezo_v1 size mismatch");
+static_assert(alignof(fullmag_fem_region_piezo_v1) == 8,
+              "fullmag_fem_region_piezo_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_region_piezo_v1, e_voigt_lab_c_m2) == 8,
+              "fem e_voigt_lab_c_m2 offset mismatch");
+static_assert(offsetof(fullmag_fem_region_piezo_v1, epsilon_s_lab_upper) == 152,
+              "fem epsilon_s_lab_upper offset mismatch");
+static_assert(offsetof(fullmag_fem_region_piezo_v1, free_charge_density_c_m3) == 200,
+              "fem free_charge_density_c_m3 offset mismatch");
+
+static_assert(sizeof(fullmag_fem_electric_bc_desc_v1) == 200,
+              "fullmag_fem_electric_bc_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fem_electric_bc_desc_v1) == 8,
+              "fullmag_fem_electric_bc_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_electric_bc_desc_v1, voltage_v) == 48,
+              "fem voltage_v offset mismatch");
+static_assert(offsetof(fullmag_fem_electric_bc_desc_v1, total_charge_c) == 72,
+              "fem total_charge_c offset mismatch");
+static_assert(offsetof(fullmag_fem_electric_bc_desc_v1, pitch_m) == 128,
+              "fem pitch_m offset mismatch");
+static_assert(offsetof(fullmag_fem_electric_bc_desc_v1, env_params) == 168,
+              "fem env_params offset mismatch");
+
+static_assert(sizeof(fullmag_fem_mechanics_piezo_ext_v1) == 96,
+              "fullmag_fem_mechanics_piezo_ext_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_piezo_ext_v1) == 8,
+              "fullmag_fem_mechanics_piezo_ext_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_piezo_ext_v1, gauss_rel_tol) == 24,
+              "fem gauss_rel_tol offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_piezo_ext_v1, region_piezo) == 40,
+              "fem region_piezo offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_piezo_ext_v1, electric_bcs) == 56,
+              "fem electric_bcs offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_piezo_ext_v1, env_table_len) == 88,
+              "fem env_table_len offset mismatch");
+
+static_assert(sizeof(fullmag_fem_mechanics_piezo_telemetry_v1) == 64,
+              "fullmag_fem_mechanics_piezo_telemetry_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_piezo_telemetry_v1) == 8,
+              "fullmag_fem_mechanics_piezo_telemetry_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_piezo_telemetry_v1, potential_dofs) == 16,
+              "fem potential_dofs offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_piezo_telemetry_v1, e_elec_j) == 32,
+              "fem e_elec_j offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_piezo_telemetry_v1, max_abs_phi_e_v) == 56,
+              "fem max_abs_phi_e_v offset mismatch");
+#endif
+
 #ifdef __cplusplus
 }
 #endif
+
+#include "fullmag_fem_mtj_interfaces.h"
+#include "fullmag_fem_mtj_eigen.h"
 
 #endif

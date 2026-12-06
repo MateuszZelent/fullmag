@@ -49,6 +49,11 @@ pub(crate) fn ensure_cuda_elastodynamics_supported(
             message: "UnsupportedCapability(\"fdm_gpu_elastodynamics_unavailable\"): native CUDA FDM library does not advertise FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1".to_string(),
         });
     }
+    if plan.has_piezoelectricity && (caps & ffi::FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1) == 0 {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_gpu_piezoelectric_unavailable\"): native CUDA FDM library does not advertise FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1".to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -156,6 +161,16 @@ pub(crate) fn bind_elastodynamics_to_handle(
     let mut mat_c3 = Vec::with_capacity(3 * n_mats);
     let mut mat_has_uniaxial = Vec::with_capacity(n_mats);
     let mut mat_has_cubic = Vec::with_capacity(n_mats);
+    let mut mat_include_barnett = Vec::with_capacity(n_mats);
+    let mut mat_include_shape = Vec::with_capacity(n_mats);
+    let mut mat_shape_normal_xyz = Vec::with_capacity(3 * n_mats);
+    let mut mat_gamma0 = Vec::with_capacity(n_mats);
+    let mut mat_alpha = Vec::with_capacity(n_mats);
+    let plan_gamma0 = single_plan
+        .map(|sp| sp.gyromagnetic_ratio)
+        .or_else(|| ml_plan.map(|mp| mp.gyromagnetic_ratio))
+        .unwrap_or(2.2127615e5);
+    let single_alpha_default = single_plan.map_or(0.0, |sp| sp.material.damping);
 
     for (idx, row) in elasto.materials_voigt_lab.iter().enumerate() {
         let ed = &engine.grid.materials[idx];
@@ -204,8 +219,8 @@ pub(crate) fn bind_elastodynamics_to_handle(
             reserved0: 0,
         });
 
-        // Resolve magnetic Ms and anisotropy for this material
-        let (ms_val, ani_val) = if let Some(mp) = ml_plan {
+        // Resolve magnetic Ms, damping alpha, and anisotropy for this material
+        let (ms_val, alpha_val, ani_val) = if let Some(mp) = ml_plan {
             let matched = mp.layers.iter().find(|layer| {
                 layer.object_id == row.object_id || layer.magnet_name == row.geometry_name
             });
@@ -219,6 +234,7 @@ pub(crate) fn bind_elastodynamics_to_handle(
                 };
                 (
                     layer.material.saturation_magnetisation,
+                    layer.material.damping,
                     CellMagneticAnisotropy {
                         ms: layer.material.saturation_magnetisation,
                         ku1: layer.material.uniaxial_anisotropy_ku1.unwrap_or(0.0),
@@ -228,12 +244,12 @@ pub(crate) fn bind_elastodynamics_to_handle(
                     },
                 )
             } else {
-                (0.0, CellMagneticAnisotropy::default())
+                (0.0, 0.0, CellMagneticAnisotropy::default())
             }
         } else if row.is_ferromagnet {
-            (single_ms_default, single_ani_default)
+            (single_ms_default, single_alpha_default, single_ani_default)
         } else {
-            (0.0, CellMagneticAnisotropy::default())
+            (0.0, 0.0, CellMagneticAnisotropy::default())
         };
 
         mat_ms.push(ms_val);
@@ -286,6 +302,11 @@ pub(crate) fn bind_elastodynamics_to_handle(
         ]);
         mat_has_uniaxial.push(if ani_val.ku1.abs() > 0.0 { 1 } else { 0 });
         mat_has_cubic.push(if ani_val.kc1.abs() > 0.0 { 1 } else { 0 });
+        mat_include_barnett.push(u8::from(row.include_barnett_gyromagnetic));
+        mat_include_shape.push(u8::from(row.include_shape_rotation));
+        mat_shape_normal_xyz.extend_from_slice(&row.shape_normal);
+        mat_gamma0.push(if row.is_ferromagnet { plan_gamma0 } else { 0.0 });
+        mat_alpha.push(alpha_val);
     }
 
     // Domain mask & u8 material id mask (plus full u16 override in ext)
@@ -766,7 +787,14 @@ pub(crate) fn bind_elastodynamics_to_handle(
             ffi::fullmag_fdm_mech_layout::FULLMAG_FDM_MECH_LAYOUT_PLANE_STRESS_2D
         }
     };
-    let solver_choice = match elasto.requested_linear_solver {
+    let effective_solver_kind = if elasto.use_mixed_up_incompressible
+        && elasto.requested_linear_solver == FdmMechanicalSolverKindIR::Auto
+    {
+        elasto.resolved_linear_solver
+    } else {
+        elasto.requested_linear_solver
+    };
+    let solver_choice = match effective_solver_kind {
         FdmMechanicalSolverKindIR::DirectCudssMkl => {
             ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL
         }
@@ -1042,6 +1070,172 @@ pub(crate) fn bind_elastodynamics_to_handle(
         };
         return Err(RunError { message: msg });
     }
+    let any_v21 = elasto.use_mixed_up_incompressible
+        || mat_include_barnett.iter().any(|&v| v != 0)
+        || mat_include_shape.iter().any(|&v| v != 0);
+    if any_v21 {
+        let v21_desc = ffi::fullmag_fdm_elastodynamics_v21_physics_desc_v1 {
+            abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_elastodynamics_v21_physics_desc_v1>()
+                as u32,
+            material_count: n_mats as u32,
+            use_mixed_up_incompressible: u32::from(elasto.use_mixed_up_incompressible),
+            mat_include_barnett_gyromagnetic: if mat_include_barnett.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_include_barnett.as_ptr()
+            },
+            mat_include_shape_rotation: if mat_include_shape.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_include_shape.as_ptr()
+            },
+            mat_shape_normal_xyz: if mat_shape_normal_xyz.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_shape_normal_xyz.as_ptr()
+            },
+            mat_gamma0_m_a_s: if mat_gamma0.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_gamma0.as_ptr()
+            },
+            mat_alpha_llg: if mat_alpha.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_alpha.as_ptr()
+            },
+        };
+        let rc_v21 = unsafe {
+            ffi::fullmag_fdm_context_set_elastodynamics_v21_physics_v1(handle, &v21_desc)
+        };
+        if rc_v21 != ffi::FULLMAG_FDM_OK {
+            let msg = unsafe {
+                let err = ffi::fullmag_fdm_backend_last_error(handle);
+                if err.is_null() {
+                    format!("fullmag_fdm_context_set_elastodynamics_v21_physics_v1 failed (rc={rc_v21})")
+                } else {
+                    CStr::from_ptr(err).to_string_lossy().into_owned()
+                }
+            };
+            return Err(RunError { message: msg });
+        }
+    }
+    let any_v22 = elasto.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange
+        || !elasto.mechanical_interfaces.is_empty();
+    if any_v22 {
+        let mat_kinematics: Vec<u32> = elasto
+            .materials_voigt_lab
+            .iter()
+            .map(|row| match row.kinematics {
+                fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                    ffi::FULLMAG_FDM_KINEMATICS_SMALL_STRAIN
+                }
+                fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                    ffi::FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE
+                }
+            })
+            .collect();
+        let mat_constitutive: Vec<u32> = elasto
+            .materials_voigt_lab
+            .iter()
+            .map(|row| match row.constitutive_model {
+                fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff => {
+                    ffi::FULLMAG_FDM_CONSTITUTIVE_SVK
+                }
+                fullmag_ir::FiniteStrainConstitutiveModelIR::NeoHookean => {
+                    ffi::FULLMAG_FDM_CONSTITUTIVE_NEO_HOOKEAN
+                }
+            })
+            .collect();
+        let iface_descs: Vec<ffi::fullmag_fdm_schoenberg_interface_v1> = elasto
+            .mechanical_interfaces
+            .iter()
+            .map(|iface| ffi::fullmag_fdm_schoenberg_interface_v1 {
+                material_id_a: u32::from(iface.material_id_a),
+                material_id_b: u32::from(iface.material_id_b),
+                axis: u32::from(iface.fdm_axis.unwrap_or(2)),
+                reserved0: 0,
+                normal_lab: iface.normal_lab,
+                tangent1_lab: iface.tangent1_lab,
+                tangent2_lab: iface.tangent2_lab,
+                k_principal_pa_per_m: iface.k_principal_pa_per_m,
+                d_principal_pa_s_per_m: iface.d_principal_pa_s_per_m,
+                k_lab_upper6_pa_per_m: iface.k_lab_upper6_pa_per_m,
+                d_lab_upper6_pa_s_per_m: iface.d_lab_upper6_pa_s_per_m,
+            })
+            .collect();
+        let nl = elasto.nonlinear_solver.clone().unwrap_or_default();
+        let v22_desc = ffi::fullmag_fdm_elastodynamics_v22_desc_v1 {
+            abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_elastodynamics_v22_desc_v1>() as u32,
+            kinematics: match elasto.kinematics {
+                fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                    ffi::FULLMAG_FDM_KINEMATICS_SMALL_STRAIN
+                }
+                fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                    ffi::FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE
+                }
+            },
+            newton_max_iterations: nl.newton_max_iterations,
+            load_steps: nl.load_steps,
+            material_count: n_mats as u32,
+            newton_rtol: nl.newton_rtol,
+            newton_atol: nl.newton_atol,
+            mat_kinematics: if mat_kinematics.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_kinematics.as_ptr()
+            },
+            mat_constitutive_model: if mat_constitutive.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_constitutive.as_ptr()
+            },
+            interfaces: if iface_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                iface_descs.as_ptr()
+            },
+            interface_count: iface_descs.len() as u64,
+        };
+        let rc_v22 =
+            unsafe { ffi::fullmag_fdm_context_set_elastodynamics_v22_v1(handle, &v22_desc) };
+        if rc_v22 != ffi::FULLMAG_FDM_OK {
+            let msg = unsafe {
+                let err = ffi::fullmag_fdm_backend_last_error(handle);
+                if err.is_null() {
+                    format!("fullmag_fdm_context_set_elastodynamics_v22_v1 failed (rc={rc_v22})")
+                } else {
+                    CStr::from_ptr(err).to_string_lossy().into_owned()
+                }
+            };
+            return Err(RunError { message: msg });
+        }
+    }
+    if elasto.has_piezoelectricity {
+        if single_plan.is_some_and(|p| p.precision != fullmag_ir::ExecutionPrecision::Double)
+            || ml_plan.is_some_and(|p| p.precision != fullmag_ir::ExecutionPrecision::Double)
+        {
+            return Err(RunError {
+                message: "piezoelectric_requires_fp64_double: CUDA FDM piezoelectricity strictly requires double (FP64) precision".to_string(),
+            });
+        }
+        let packed = crate::fdm::cpu::native_hpc::pack_piezo_ffi_desc(elasto)?;
+        let piezo_desc = packed.as_ffi();
+        let rc_pz = unsafe { ffi::fullmag_fdm_context_set_piezo_v1(handle, &piezo_desc) };
+        if rc_pz != ffi::FULLMAG_FDM_OK {
+            let msg = unsafe {
+                let err = ffi::fullmag_fdm_backend_last_error(handle);
+                if err.is_null() {
+                    format!("fullmag_fdm_context_set_piezo_v1 failed (rc={rc_pz})")
+                } else {
+                    CStr::from_ptr(err).to_string_lossy().into_owned()
+                }
+            };
+            return Err(RunError { message: msg });
+        }
+    }
     Ok(())
 }
 
@@ -1130,6 +1324,78 @@ pub(crate) fn copy_cuda_mechanical_field_snapshot(
             ffi::FULLMAG_FDM_MECH_FIELD_SIGMA_ROT,
             3usize,
             "yz,xz,xy",
+            "cell",
+            "mech_grid",
+            3 * mech_cells,
+        ),
+        "omega_lat_dot" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT,
+            3usize,
+            "xyz",
+            "cell",
+            "mech_grid",
+            3 * mech_cells,
+        ),
+        "sigma_edh" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_SIGMA_EDH,
+            3usize,
+            "yz,xz,xy",
+            "cell",
+            "mech_grid",
+            3 * mech_cells,
+        ),
+        "pressure" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_PRESSURE,
+            1usize,
+            "scalar",
+            "cell",
+            "mech_grid",
+            mech_cells,
+        ),
+        "gl_strain" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_GL_STRAIN,
+            6usize,
+            "xx,yy,zz,2yz,2xz,2xy",
+            "cell",
+            "mech_grid",
+            6 * mech_cells,
+        ),
+        "pk2_stress" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_PK2_STRESS,
+            6usize,
+            "xx,yy,zz,yz,xz,xy",
+            "cell",
+            "mech_grid",
+            6 * mech_cells,
+        ),
+        "pk1_stress" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_PK1_STRESS,
+            9usize,
+            "xx,xy,xz,yx,yy,yz,zx,zy,zz",
+            "cell",
+            "mech_grid",
+            9 * mech_cells,
+        ),
+        "phi_e" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_PHI_E,
+            1usize,
+            "scalar",
+            "cell",
+            "mech_grid",
+            mech_cells,
+        ),
+        "e_field" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_E_FIELD,
+            3usize,
+            "xyz",
+            "cell",
+            "mech_grid",
+            3 * mech_cells,
+        ),
+        "d_field" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_D_FIELD,
+            3usize,
+            "xyz",
             "cell",
             "mech_grid",
             3 * mech_cells,

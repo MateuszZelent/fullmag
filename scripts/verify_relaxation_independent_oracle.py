@@ -85,10 +85,105 @@ def finite_mapping(value: object) -> bool:
     )
 
 
-def state_vectors(path: Path) -> list[list[float]]:
+def _fem_lumped_nodal_weights(
+    final_state_path: Path,
+    *,
+    expected_nodes: int,
+    active_mask: Sequence[bool] | None,
+) -> list[float]:
+    metadata_path = final_state_path.parent / "metadata.json"
+    require(metadata_path.is_file(), "FEM final state is missing sibling metadata.json for volume weighting")
+    metadata = load_json(metadata_path, "FEM sibling metadata")
+    execution_plan = metadata.get("execution_plan")
+    require(isinstance(execution_plan, Mapping), "FEM metadata execution_plan is missing")
+    backend_plan = execution_plan.get("backend_plan")
+    require(isinstance(backend_plan, Mapping), "FEM metadata backend_plan is missing")
+    mesh = backend_plan.get("mesh")
+    object_segments = backend_plan.get("object_segments")
+    require(isinstance(mesh, Mapping), "FEM metadata mesh is missing")
+    require(isinstance(object_segments, list) and object_segments, "FEM metadata object_segments are missing")
+
+    nodes = mesh.get("nodes")
+    cells = mesh.get("cells")
+    require(isinstance(nodes, list) and len(nodes) == expected_nodes, "FEM metadata node count mismatch")
+    require(isinstance(cells, Mapping), "FEM metadata cells are missing")
+    offsets = cells.get("offsets")
+    cell_nodes = cells.get("nodes")
+    require(isinstance(offsets, list) and len(offsets) >= 2, "FEM metadata cell offsets are invalid")
+    require(isinstance(cell_nodes, list) and cell_nodes, "FEM metadata cell nodes are invalid")
+
+    weights = [0.0] * expected_nodes
+    num_elements = len(offsets) - 1
+    for segment in object_segments:
+        require(isinstance(segment, Mapping), "FEM metadata object segment is invalid")
+        if segment.get("object_id") == "__air__":
+            continue
+        start = segment.get("element_start")
+        count = segment.get("element_count")
+        require(
+            isinstance(start, int)
+            and not isinstance(start, bool)
+            and isinstance(count, int)
+            and not isinstance(count, bool)
+            and start >= 0
+            and count >= 0
+            and start + count <= num_elements,
+            "FEM metadata object segment element range is invalid",
+        )
+        for element in range(start, start + count):
+            lo = offsets[element]
+            hi = offsets[element + 1]
+            require(
+                isinstance(lo, int) and isinstance(hi, int) and 0 <= lo < hi <= len(cell_nodes),
+                f"FEM metadata element {element} offset is invalid",
+            )
+            idx = cell_nodes[lo:hi]
+            require(len(idx) == 4, f"FEM metadata element {element} is not a tetrahedron")
+            p0, p1, p2, p3 = (nodes[i] for i in idx)
+            ax, ay, az = float(p1[0]) - float(p0[0]), float(p1[1]) - float(p0[1]), float(p1[2]) - float(p0[2])
+            bx, by, bz = float(p2[0]) - float(p0[0]), float(p2[1]) - float(p0[1]), float(p2[2]) - float(p0[2])
+            cx, cy, cz = float(p3[0]) - float(p0[0]), float(p3[1]) - float(p0[1]), float(p3[2]) - float(p0[2])
+            det = ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)
+            volume = abs(det) / 6.0
+            require(math.isfinite(volume) and volume >= 0.0, f"FEM metadata element {element} has invalid volume")
+            nodal_weight = volume * 0.25
+            for node_index in idx:
+                weights[node_index] += nodal_weight
+
+    total_weight = sum(weights)
+    require(math.isfinite(total_weight) and total_weight > 0.0, "FEM magnetic domain volume must be positive")
+    if active_mask is not None:
+        require(
+            [weight > 0.0 for weight in weights] == list(active_mask),
+            "FEM active_node_mask does not match magnetic tetrahedral support",
+        )
+    return weights
+
+
+def state_vectors(path: Path) -> tuple[list[list[float]], list[float] | None]:
     document = load_json(path, "final state")
     values = document.get("values")
     require(isinstance(values, list) and values, "final state values are missing")
+
+    layout = document.get("layout")
+    active_mask: list[bool] | None = None
+    backend: str | None = None
+    if isinstance(layout, Mapping):
+        raw_backend = layout.get("backend")
+        if isinstance(raw_backend, str):
+            backend = raw_backend
+        field_semantics = layout.get("field_semantics")
+        if isinstance(field_semantics, Mapping) and "active_node_mask" in field_semantics:
+            raw_mask = field_semantics.get("active_node_mask")
+            require(
+                isinstance(raw_mask, list)
+                and len(raw_mask) == len(values)
+                and all(isinstance(flag, bool) for flag in raw_mask),
+                "final state active_node_mask is invalid",
+            )
+            require(any(raw_mask), "final state has no active magnetic nodes")
+            active_mask = raw_mask
+
     vectors: list[list[float]] = []
     for index, value in enumerate(values):
         require(
@@ -99,12 +194,37 @@ def state_vectors(path: Path) -> list[list[float]]:
         )
         vector = [float(component) for component in value]
         norm = math.sqrt(sum(component * component for component in vector))
-        require(abs(norm - 1.0) <= 5e-3, f"final state vector {index} is not unit length")
+        if active_mask is not None and not active_mask[index]:
+            require(norm <= 1e-12, f"final state inactive node {index} is non-zero")
+        else:
+            require(abs(norm - 1.0) <= 5e-3, f"final state vector {index} is not unit length")
         vectors.append(vector)
-    return vectors
+
+    if backend == "fem":
+        weights = _fem_lumped_nodal_weights(
+            path,
+            expected_nodes=len(vectors),
+            active_mask=active_mask,
+        )
+        return vectors, weights
+    if active_mask is not None:
+        return [vector for vector, active in zip(vectors, active_mask) if active], None
+    return vectors, None
 
 
-def mean_vector(vectors: Sequence[Sequence[float]]) -> dict[str, float]:
+def mean_vector(
+    vectors: Sequence[Sequence[float]],
+    weights: Sequence[float] | None = None,
+) -> dict[str, float]:
+    if weights is not None:
+        require(len(weights) == len(vectors), "state weights length mismatch")
+        total_weight = sum(weights)
+        require(math.isfinite(total_weight) and total_weight > 0.0, "state weights must be positive")
+        return {
+            "mx": sum(weight * vector[0] for vector, weight in zip(vectors, weights)) / total_weight,
+            "my": sum(weight * vector[1] for vector, weight in zip(vectors, weights)) / total_weight,
+            "mz": sum(weight * vector[2] for vector, weight in zip(vectors, weights)) / total_weight,
+        }
     count = float(len(vectors))
     return {
         "mx": sum(vector[0] for vector in vectors) / count,
@@ -154,8 +274,8 @@ def run(input_path: Path, output_path: Path, artifact_root: Path) -> None:
         metrics = result.get("metrics")
         require(finite_mapping(metrics), f"measurement {index} metrics are invalid")
         assert isinstance(metrics, Mapping)
-        vectors = state_vectors(final_state_path)
-        observed_state = mean_vector(vectors)
+        vectors, weights = state_vectors(final_state_path)
+        observed_state = mean_vector(vectors, weights)
         state_tolerance = 1e-4 if precision == "fp32" else 1e-8
         for component in ("mx", "my", "mz"):
             require(component in metrics and finite(metrics[component]), f"measurement {index} scalar {component} is missing")
