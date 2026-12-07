@@ -1235,9 +1235,9 @@ pub(crate) fn resolve_m1_fem_spin_transport_with_cert(
         }) && problem.current_modules.iter().any(|current| {
             matches!(
                 current,
-                CurrentModuleIR::OhmicPoisson {
+                fullmag_ir::CurrentModuleIR::OhmicPoisson {
                     name,
-                    coupling: TransportCouplingIR::OneWay,
+                    coupling: fullmag_ir::TransportCouplingIR::OneWay,
                     ..
                 } if name == &module.current_source_id
             )

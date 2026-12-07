@@ -580,7 +580,7 @@ bool configure_oersted_scaled_field(
                 nullptr,
                 nullptr,
                 basis_h_len,
-                ctx.gpu_state.transfer_audit,
+                ctx.transfer_audit.audit,
                 error)) {
             return false;
         }
