@@ -1603,9 +1603,16 @@ impl KernelMemoryAccounting {
             })?;
         let mut cuda_shape = [0_usize; 3];
         for axis in 0..3 {
-            cuda_shape[axis] = common_cells[axis].checked_mul(2).ok_or_else(|| {
-                DescriptorError::Invalid("CUDA ABI-v2 doubled grid overflow".to_string())
-            })?;
+            cuda_shape[axis] = if axis == 2
+                && layout.mode == ConvolutionMode::TwoDStack
+                && common_cells[2] == 1
+            {
+                1
+            } else {
+                common_cells[axis].checked_mul(2).ok_or_else(|| {
+                    DescriptorError::Invalid("CUDA ABI-v2 doubled grid overflow".to_string())
+                })?
+            };
         }
         let cuda_samples = checked_product(cuda_shape, "CUDA ABI-v2 kernel")?;
         let cuda_bytes = pair_count

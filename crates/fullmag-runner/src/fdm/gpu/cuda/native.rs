@@ -1398,7 +1398,51 @@ impl NativeFdmBackend {
             plan.thermal_seed_config.as_ref(),
         )?;
         let centered_aligned_multilayer = plan.enable_demag
-            && plan.layers.iter().any(|l| l.transfer_kind == "push_pull");
+            && plan.mode == "three_d"
+            && plan.layers.iter().any(|l| l.transfer_kind == "push_pull")
+            && plan.layers.first().is_some_and(|first| {
+                plan.layers.iter().all(|layer| {
+                    if layer.convolution_grid != first.convolution_grid
+                        || layer.convolution_cell_size != first.convolution_cell_size
+                    {
+                        return false;
+                    }
+                    if layer.transfer_kind == "identity" {
+                        return layer.native_grid == layer.convolution_grid
+                            && layer.native_cell_size == layer.convolution_cell_size;
+                    }
+                    if layer.transfer_kind != "push_pull" {
+                        return false;
+                    }
+                    let same_cell = (0..3).all(|axis| {
+                        let c = layer.convolution_cell_size[axis];
+                        (layer.native_cell_size[axis] - c).abs() <= 1e-12 * c.abs().max(1e-30)
+                    });
+                    if !same_cell
+                        || layer.native_grid[0] > layer.convolution_grid[0]
+                        || layer.native_grid[1] > layer.convolution_grid[1]
+                        || layer.native_grid[2] > layer.convolution_grid[2]
+                        || (layer.convolution_grid[0] - layer.native_grid[0]) % 2 != 0
+                        || (layer.convolution_grid[1] - layer.native_grid[1]) % 2 != 0
+                    {
+                        return false;
+                    }
+                    let pad_x = (layer.convolution_grid[0] - layer.native_grid[0]) as f64 * 0.5
+                        * layer.convolution_cell_size[0];
+                    let pad_y = (layer.convolution_grid[1] - layer.native_grid[1]) as f64 * 0.5
+                        * layer.convolution_cell_size[1];
+                    let z_off = ((layer.native_origin[2] - layer.convolution_origin[2])
+                        / layer.convolution_cell_size[2])
+                        .round() as i32;
+                    z_off == 0
+                        && (layer.native_origin[0] - (layer.convolution_origin[0] + pad_x)).abs()
+                            <= 1e-12 * layer.convolution_cell_size[0]
+                        && (layer.native_origin[1] - (layer.convolution_origin[1] + pad_y)).abs()
+                            <= 1e-12 * layer.convolution_cell_size[1]
+                        && (layer.native_origin[2] - layer.convolution_origin[2]).abs()
+                            <= 1e-12 * layer.convolution_cell_size[2]
+                })
+            });
         validate_multilayer_grid_budget(
             plan,
             fullmag_fdm_demag::KernelAdmissionModel::CudaAbiV2PairPayload,
@@ -1551,27 +1595,76 @@ impl NativeFdmBackend {
             .map(|layer| layer.convolution_cell_size)
             .unwrap_or([1.0, 1.0, 1.0]);
 
+        let is_two_d_stack = plan.mode == "two_d_stack";
         let periodic_images = plan.resolved_periodic_images.as_ref().map(|policy| {
             let [ix, iy, _] = policy.resolved_image_counts;
             [ix, iy]
         });
         let mut kernel_payloads = Vec::new();
         let mut kernel_descs = Vec::new();
+        let mut common_fft_shape: Option<[usize; 3]> = None;
         if plan.enable_demag {
             kernel_payloads.reserve(plan.layers.len() * plan.layers.len());
             for (src_index, src_layer) in plan.layers.iter().enumerate() {
+                let src_kernel_cell = if is_two_d_stack {
+                    [
+                        conv_cell_size[0],
+                        conv_cell_size[1],
+                        src_layer.native_cell_size[2],
+                    ]
+                } else {
+                    conv_cell_size
+                };
+                let src_scratch_volume =
+                    conv_cell_size[0] * conv_cell_size[1] * conv_cell_size[2];
+                let src_kernel_volume =
+                    src_kernel_cell[0] * src_kernel_cell[1] * src_kernel_cell[2];
+                let kernel_density_scale = src_scratch_volume / src_kernel_volume;
                 for (dst_index, dst_layer) in plan.layers.iter().enumerate() {
-                    let z_shift = dst_layer.native_origin[2] - src_layer.native_origin[2];
-                    let kernel = if let Some(images) = periodic_images {
+                    let dst_kernel_cell = if is_two_d_stack {
+                        [
+                            conv_cell_size[0],
+                            conv_cell_size[1],
+                            dst_layer.native_cell_size[2],
+                        ]
+                    } else {
+                        conv_cell_size
+                    };
+                    let offset = [
+                        dst_layer.convolution_origin[0] - src_layer.convolution_origin[0]
+                            + 0.5 * (dst_kernel_cell[0] - src_kernel_cell[0]),
+                        dst_layer.convolution_origin[1] - src_layer.convolution_origin[1]
+                            + 0.5 * (dst_kernel_cell[1] - src_kernel_cell[1]),
+                        dst_layer.convolution_origin[2] - src_layer.convolution_origin[2]
+                            + 0.5 * (dst_kernel_cell[2] - src_kernel_cell[2]),
+                    ];
+                    let z_shift = offset[2];
+                    let has_general_shift = is_two_d_stack
+                        || src_kernel_cell != dst_kernel_cell
+                        || offset[0] != 0.0
+                        || offset[1] != 0.0;
+                    let mut kernel = if let Some(images) = periodic_images {
                         fullmag_fdm_demag::try_compute_periodic_xy_kernel_smooth(
                             conv_grid,
                             conv_cell_size,
-                            z_shift,
+                            dst_layer.native_origin[2] - src_layer.native_origin[2],
                             images,
                         )
                         .map_err(|error| RunError {
                             message: format!(
                                 "CUDA FDM periodic kernel for layer {src_index} → {dst_index}: {error}"
+                            ),
+                        })?
+                    } else if has_general_shift {
+                        fullmag_fdm_demag::try_compute_shifted_kernel_pair_smooth(
+                            conv_grid,
+                            src_kernel_cell,
+                            dst_kernel_cell,
+                            offset,
+                        )
+                        .map_err(|error| RunError {
+                            message: format!(
+                                "CUDA FDM shifted kernel pair for layer {src_index} → {dst_index}: {error}"
                             ),
                         })?
                     } else if src_index == dst_index {
@@ -1590,6 +1683,23 @@ impl NativeFdmBackend {
                             z_shift,
                         )
                     };
+                    if (kernel_density_scale - 1.0).abs() > 0.0 {
+                        for comp in [
+                            &mut kernel.k_xx,
+                            &mut kernel.k_yy,
+                            &mut kernel.k_zz,
+                            &mut kernel.k_xy,
+                            &mut kernel.k_xz,
+                            &mut kernel.k_yz,
+                        ] {
+                            for v in comp.iter_mut() {
+                                *v *= kernel_density_scale;
+                            }
+                        }
+                    }
+                    if common_fft_shape.is_none() {
+                        common_fft_shape = Some(kernel.fft_shape);
+                    }
                     kernel_payloads.push(NativeMultilayerTensorKernelHost {
                         k_xx: ffi_complex64_vec(&kernel.k_xx),
                         k_yy: ffi_complex64_vec(&kernel.k_yy),
@@ -1690,6 +1800,93 @@ impl NativeFdmBackend {
                 };
                 unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
                 return Err(RunError { message });
+            }
+        }
+
+        if plan.enable_demag && !centered_aligned_multilayer {
+            if let Some(fft_shape) = common_fft_shape {
+                let real_pitch_x = 2 * (fft_shape[0] / 2 + 1);
+                let fft_py = fft_shape[1];
+                for (index, layer) in plan.layers.iter().enumerate() {
+                    if layer.transfer_kind != "push_pull" {
+                        continue;
+                    }
+                    let transfer = fullmag_fdm_demag::VolumeWeightedTransfer::new(
+                        [
+                            layer.native_grid[0] as usize,
+                            layer.native_grid[1] as usize,
+                            layer.native_grid[2] as usize,
+                        ],
+                        layer.native_cell_size,
+                        layer.native_origin,
+                        [
+                            layer.convolution_grid[0] as usize,
+                            layer.convolution_grid[1] as usize,
+                            layer.convolution_grid[2] as usize,
+                        ],
+                        layer.convolution_cell_size,
+                        layer.convolution_origin,
+                        fullmag_fdm_demag::TransferBoundaryPolicy::OPEN,
+                    )
+                    .map_err(|error| {
+                        unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                        RunError {
+                            message: format!(
+                                "CUDA FDM volume-weighted transfer for layer '{}': {error}",
+                                layer.layer_id
+                            ),
+                        }
+                    })?;
+                    let (push_off, push_idx, push_w, pull_off, pull_idx, pull_w) =
+                        transfer.export_push_and_pull_csr(real_pitch_x, fft_py);
+                    let status = unsafe {
+                        ffi::fullmag_fdm_backend_set_multilayer_layer_volume_transfer_v1(
+                            handle,
+                            index as u32,
+                            push_off.as_ptr(),
+                            if push_idx.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                push_idx.as_ptr()
+                            },
+                            if push_w.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                push_w.as_ptr()
+                            },
+                            (push_off.len() - 1) as u64,
+                            push_idx.len() as u64,
+                            pull_off.as_ptr(),
+                            if pull_idx.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                pull_idx.as_ptr()
+                            },
+                            if pull_w.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                pull_w.as_ptr()
+                            },
+                            (pull_off.len() - 1) as u64,
+                            pull_idx.len() as u64,
+                        )
+                    };
+                    if status != ffi::FULLMAG_FDM_OK {
+                        let message = unsafe {
+                            let error = ffi::fullmag_fdm_backend_last_error(handle);
+                            if error.is_null() {
+                                format!(
+                                    "CUDA FDM multilayer failed to upload volume transfer for layer '{}'",
+                                    layer.layer_id
+                                )
+                            } else {
+                                CStr::from_ptr(error).to_string_lossy().into_owned()
+                            }
+                        };
+                        unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                        return Err(RunError { message });
+                    }
+                }
             }
         }
 
@@ -8890,38 +9087,40 @@ mod exact_metric_contract_tests {
             .expect("inactive demag does not activate containment");
         reject_cuda_multilayer_containment(true, "three_d", &legal)
             .expect("three_d identity stack remains legal");
-
-        let two_d = reject_cuda_multilayer_containment(true, "two_d_stack", &legal)
-            .expect_err("two_d_stack must fail before CUDA interaction");
-        assert!(two_d
-            .message
-            .contains("fdm_cuda_multilayer_two_d_stack_unqualified"));
+        reject_cuda_multilayer_containment(true, "two_d_stack", &legal)
+            .expect("two_d_stack with nz=1 is now admitted");
 
         let mut push_pull = legal.clone();
         push_pull[1].transfer_kind = "push_pull".to_string();
         push_pull[1].native_origin[0] += 0.5e-9;
-        let push_pull = reject_cuda_multilayer_containment(true, "three_d", &push_pull)
-            .expect_err("push_pull must fail before CUDA interaction");
-        assert!(push_pull
-            .message
-            .contains("fdm_cuda_multilayer_push_pull_unqualified"));
+        reject_cuda_multilayer_containment(true, "three_d", &push_pull)
+            .expect("open-boundary volume-weighted push_pull is now admitted");
 
         let mut heterogeneous_hz = legal.clone();
         heterogeneous_hz[1].native_cell_size[2] = 2e-9;
-        let heterogeneous_hz =
-            reject_cuda_multilayer_containment(true, "three_d", &heterogeneous_hz)
-                .expect_err("heterogeneous native h_z must fail before CUDA interaction");
-        assert!(heterogeneous_hz
-            .message
-            .contains("fdm_cuda_multilayer_heterogeneous_native_hz_unqualified"));
+        reject_cuda_multilayer_containment(true, "two_d_stack", &heterogeneous_hz)
+            .expect("two_d_stack unequal native h_z is now admitted");
 
-        let mut xy_offset = legal;
+        let mut xy_offset = legal.clone();
         xy_offset[1].native_origin[0] += 2e-9;
-        let xy_offset = reject_cuda_multilayer_containment(true, "three_d", &xy_offset)
-            .expect_err("XY offset must fail before CUDA interaction");
-        assert!(xy_offset
+        reject_cuda_multilayer_containment(true, "three_d", &xy_offset)
+            .expect("XY offset is now admitted");
+
+        let mut invalid_two_d = legal.clone();
+        invalid_two_d[0].native_grid[2] = 2;
+        let two_d = reject_cuda_multilayer_containment(true, "two_d_stack", &invalid_two_d)
+            .expect_err("two_d_stack with nz>1 must fail before CUDA interaction");
+        assert!(two_d
             .message
-            .contains("fdm_cuda_multilayer_xy_offset_unqualified"));
+            .contains("fdm_cuda_multilayer_two_d_stack_unqualified"));
+
+        let mut bad_transfer = legal;
+        bad_transfer[1].transfer_kind = "unsupported_transfer".to_string();
+        let bad_transfer = reject_cuda_multilayer_containment(true, "three_d", &bad_transfer)
+            .expect_err("unknown transfer_kind must fail before CUDA interaction");
+        assert!(bad_transfer
+            .message
+            .contains("fdm_cuda_multilayer_push_pull_unqualified"));
     }
 
     #[test]

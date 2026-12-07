@@ -167,6 +167,63 @@ impl VolumeWeightedTransfer {
         self.boundary_policy
     }
 
+    /// Export exact volume-weighted push CSR (`P`, normalized by `scratch_volume`)
+    /// and volume-adjoint pull CSR (`P*`, normalized by `native_volume`, indexing
+    /// directly into the real-pitched FFT inverse output buffer `(z * fft_py + y) * fft_real_pitch_x + x`).
+    ///
+    /// Guarantees exact energy adjointness `<H_c, P m>_{V_s} == <P* H_c, m>_{V_n}`.
+    pub fn export_push_and_pull_csr(
+        &self,
+        fft_real_pitch_x: usize,
+        fft_py: usize,
+    ) -> (Vec<u64>, Vec<u64>, Vec<f64>, Vec<u64>, Vec<u64>, Vec<f64>) {
+        let scratch_count = self.overlaps.len();
+        let native_count = self.native_cells[0] * self.native_cells[1] * self.native_cells[2];
+        let total_entries: usize = self.overlaps.iter().map(Vec::len).sum();
+
+        let mut push_offsets = Vec::with_capacity(scratch_count + 1);
+        let mut push_indices = Vec::with_capacity(total_entries);
+        let mut push_weights = Vec::with_capacity(total_entries);
+        push_offsets.push(0_u64);
+
+        let mut pull_rows: Vec<Vec<(u64, f64)>> = vec![Vec::new(); native_count];
+        let [sx_dim, sy_dim, _sz_dim] = self.scratch_cells;
+        for (scratch_idx, entries) in self.overlaps.iter().enumerate() {
+            let sz = scratch_idx / (sx_dim * sy_dim);
+            let rem = scratch_idx % (sx_dim * sy_dim);
+            let sy = rem / sx_dim;
+            let sx = rem % sx_dim;
+            let fft_real_idx = ((sz * fft_py + sy) * fft_real_pitch_x + sx) as u64;
+            for &(native_idx, overlap) in entries {
+                push_indices.push(native_idx as u64);
+                push_weights.push(overlap / self.scratch_volume);
+                pull_rows[native_idx].push((fft_real_idx, overlap / self.native_volume));
+            }
+            push_offsets.push(push_indices.len() as u64);
+        }
+
+        let mut pull_offsets = Vec::with_capacity(native_count + 1);
+        let mut pull_indices = Vec::with_capacity(total_entries);
+        let mut pull_weights = Vec::with_capacity(total_entries);
+        pull_offsets.push(0_u64);
+        for row in pull_rows {
+            for (fft_real_idx, weight) in row {
+                pull_indices.push(fft_real_idx);
+                pull_weights.push(weight);
+            }
+            pull_offsets.push(pull_indices.len() as u64);
+        }
+
+        (
+            push_offsets,
+            push_indices,
+            push_weights,
+            pull_offsets,
+            pull_indices,
+            pull_weights,
+        )
+    }
+
     /// Push native magnetization as moment density over each full scratch cell.
     pub fn push_m(
         &self,
@@ -1181,5 +1238,114 @@ mod tests {
         )
         .expect_err("periodic transfer must fail closed");
         assert!(error.contains("periodic"));
+    }
+
+    #[test]
+    fn volume_weighted_transfer_csr_export_matches_cpu_push_and_adjoint_pull() {
+        let native_cells = [3, 2, 1];
+        let native_size = [1.5e-9, 2.0e-9, 3.0e-9];
+        let native_origin = [0.75e-9, 0.5e-9, 0.0];
+        let conv_cells = [4, 3, 1];
+        let conv_size = [2.0e-9, 2.0e-9, 2.0e-9];
+        let conv_origin = [0.0, 0.0, 0.0];
+        let transfer = VolumeWeightedTransfer::new(
+            native_cells,
+            native_size,
+            native_origin,
+            conv_cells,
+            conv_size,
+            conv_origin,
+            TransferBoundaryPolicy::OPEN,
+        )
+        .expect("shifted non-conforming transfer");
+
+        let fft_px = 8usize;
+        let fft_py = 6usize;
+        let real_pitch_x = 2 * (fft_px / 2 + 1);
+        let (
+            push_offsets,
+            push_indices,
+            push_weights,
+            pull_offsets,
+            pull_fft_indices,
+            pull_weights,
+        ) = transfer.export_push_and_pull_csr(real_pitch_x, fft_py);
+
+        let native_count = native_cells.iter().product::<usize>();
+        let conv_count = conv_cells.iter().product::<usize>();
+        let native_m: Vec<[f64; 3]> = (0..native_count)
+            .map(|i| [1.0 + 0.3 * i as f64, -0.5 + 0.2 * i as f64, 0.7 - 0.1 * i as f64])
+            .collect();
+        let mask = vec![true, false, true, true, true, true];
+
+        let cpu_push = transfer.push_m(&native_m, Some(&mask)).expect("cpu push");
+        assert_eq!(push_offsets.len(), conv_count + 1);
+        for q in 0..conv_count {
+            let mut acc = [0.0; 3];
+            for k in push_offsets[q] as usize..push_offsets[q + 1] as usize {
+                let n = push_indices[k] as usize;
+                if mask[n] {
+                    let w = push_weights[k];
+                    for c in 0..3 {
+                        acc[c] += w * native_m[n][c];
+                    }
+                }
+            }
+            for c in 0..3 {
+                assert!((acc[c] - cpu_push[q][c]).abs() < 1e-14);
+            }
+        }
+
+        let conv_h: Vec<[f64; 3]> = (0..conv_count)
+            .map(|q| [0.2 * q as f64 - 0.4, 0.1 * q as f64 + 0.3, -0.15 * q as f64])
+            .collect();
+        let mut fft_buf = vec![[0.0; 3]; real_pitch_x * fft_py];
+        for z in 0..conv_cells[2] {
+            for y in 0..conv_cells[1] {
+                for x in 0..conv_cells[0] {
+                    let q = (z * conv_cells[1] + y) * conv_cells[0] + x;
+                    let fft_idx = (z * fft_py + y) * real_pitch_x + x;
+                    fft_buf[fft_idx] = conv_h[q];
+                }
+            }
+        }
+        let cpu_pull = transfer
+            .pull_h_adjoint(&conv_h, Some(&mask))
+            .expect("cpu pull");
+        assert_eq!(pull_offsets.len(), native_count + 1);
+        let mut gpu_pull = vec![[0.0; 3]; native_count];
+        for n in 0..native_count {
+            if !mask[n] {
+                continue;
+            }
+            let mut acc = [0.0; 3];
+            for k in pull_offsets[n] as usize..pull_offsets[n + 1] as usize {
+                let idx = pull_fft_indices[k] as usize;
+                let w = pull_weights[k];
+                for c in 0..3 {
+                    acc[c] += w * fft_buf[idx][c];
+                }
+            }
+            gpu_pull[n] = acc;
+            for c in 0..3 {
+                assert!((acc[c] - cpu_pull[n][c]).abs() < 1e-14);
+            }
+        }
+
+        let v_scratch = conv_size.iter().product::<f64>();
+        let v_native = native_size.iter().product::<f64>();
+        let lhs: f64 = cpu_push
+            .iter()
+            .zip(conv_h.iter())
+            .map(|(m, h)| v_scratch * (m[0] * h[0] + m[1] * h[1] + m[2] * h[2]))
+            .sum();
+        let rhs: f64 = native_m
+            .iter()
+            .zip(gpu_pull.iter())
+            .zip(mask.iter())
+            .filter(|(_, a)| **a)
+            .map(|((m, h), _)| v_native * (m[0] * h[0] + m[1] * h[1] + m[2] * h[2]))
+            .sum();
+        assert!((lhs - rhs).abs() < 1e-30, "lhs={lhs} rhs={rhs}");
     }
 }
