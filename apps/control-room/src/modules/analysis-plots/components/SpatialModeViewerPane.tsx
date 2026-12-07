@@ -839,6 +839,8 @@ export function SpatialModeViewerPane({
   const compareDiffIncompatibility = useMemo<string | null>(() => {
     if (mode !== "compare-ab" || !primarySlice || !secondarySlice) return null;
     const m0Dir = primaryResolved.data?.m0Dir ?? [0, 0, 1];
+    const alignGlobalPhase =
+      primaryRef?.sourceKind === "eigen-mode" && secondaryRef?.sourceKind === "eigen-mode";
     const diff = computeModeSliceDifference(
       primarySlice,
       secondarySlice,
@@ -851,6 +853,7 @@ export function SpatialModeViewerPane({
         m0DirB: secondaryResolved.data?.m0Dir ?? m0Dir,
         phasorConventionB:
           secondaryRef?.phasorConvention ?? primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+        alignGlobalPhase,
       },
     );
     return diff.compatible
@@ -862,9 +865,11 @@ export function SpatialModeViewerPane({
     mode,
     phaseSliderRad,
     primaryRef?.phasorConvention,
+    primaryRef?.sourceKind,
     primaryResolved.data?.m0Dir,
     primarySlice,
     secondaryRef?.phasorConvention,
+    secondaryRef?.sourceKind,
     secondaryResolved.data?.m0Dir,
     secondarySlice,
   ]);
@@ -1106,6 +1111,8 @@ export function SpatialModeViewerPane({
             ? prepareHiDpiCanvas(diffCanvas, compareDiffHostRef.current, 220, 200)
             : null;
           if (prepDiff) {
+            const alignGlobalPhase =
+              primaryRef?.sourceKind === "eigen-mode" && secondaryRef?.sourceKind === "eigen-mode";
             const diff = computeModeSliceDifference(
               primarySlice,
               secondarySlice,
@@ -1118,6 +1125,7 @@ export function SpatialModeViewerPane({
                 m0DirB: secondaryResolved.data?.m0Dir ?? m0Dir,
                 phasorConventionB:
                   secondaryRef?.phasorConvention ?? primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+                alignGlobalPhase,
               },
             );
             renderModeDifferenceToCanvas(prepDiff.ctx, diff, {
@@ -1142,10 +1150,12 @@ export function SpatialModeViewerPane({
       isSquareNanodisk,
       mode,
       primaryRef?.phasorConvention,
+      primaryRef?.sourceKind,
       primaryResolved.data?.m0Dir,
       primarySlice,
       secondaryRef?.component,
       secondaryRef?.phasorConvention,
+      secondaryRef?.sourceKind,
       secondaryResolved.data?.m0Dir,
       secondarySlice,
       showNodes,

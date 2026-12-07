@@ -319,6 +319,8 @@ export interface ModeSliceDifferenceResult {
   readonly compatible: boolean;
   readonly overlapCellCount: number;
   readonly incompatibilityReason: string | null;
+  /** Optimal U(1) global phase-gauge rotation (rad) applied to slice B when `alignGlobalPhase` is enabled. */
+  readonly appliedGlobalPhaseGaugeRad?: number | null;
 }
 
 const UNICODE_MINUS = "\u2212";
@@ -1888,6 +1890,12 @@ export function computeModeSliceDifference(
     readonly phasorConvention?: PhasorConvention;
     readonly m0DirB?: readonly [number, number, number];
     readonly phasorConventionB?: PhasorConvention;
+    /**
+     * When true (complex eigenmode comparisons), aligns Mode B's arbitrary global U(1)
+     * eigenvector phase to Mode A by maximizing Re<A, e^{i theta} B> over overlapping cells.
+     * Keep false for static real magnetization states (e.g. hysteresis) where -m is physical.
+     */
+    readonly alignGlobalPhase?: boolean;
   } = {},
 ): ModeSliceDifferenceResult {
   const nu = sliceA.nu;
@@ -1953,12 +1961,89 @@ export function computeModeSliceDifference(
     };
   }
 
+  const duA = sliceA.uMax - sliceA.uMin;
+  const dvA = sliceA.vMax - sliceA.vMin;
+  const duB = sliceB.uMax - sliceB.uMin;
+  const dvB = sliceB.vMax - sliceB.vMin;
+
+  // Optional U(1) global phase-gauge alignment for complex eigenmodes: find theta* = arg(<A, B>)
+  // over overlapping occupied cells and rotate B -> e^{+i theta*} B before evaluating scalars.
+  let effectiveVectorB = sliceB.vector;
+  let appliedGlobalPhaseGaugeRad: number | null = null;
+  if (options.alignGlobalPhase === true) {
+    let innerRe = 0;
+    let innerIm = 0;
+    const vA = sliceA.vector;
+    const vB = sliceB.vector;
+    for (let iv = 0; iv < nv; iv++) {
+      const vCoord =
+        nv > 1 ? sliceA.vMin + (iv / (nv - 1)) * dvA : 0.5 * (sliceA.vMin + sliceA.vMax);
+      if (vCoord < sliceB.vMin - epsBounds || vCoord > sliceB.vMax + epsBounds) continue;
+      const vNormB = dvB > 1e-15 ? (vCoord - sliceB.vMin) / dvB : 0.5;
+      const ivB = Math.max(0, Math.min(sliceB.nv - 1, Math.round(vNormB * Math.max(0, sliceB.nv - 1))));
+      for (let iu = 0; iu < nu; iu++) {
+        const uCoord =
+          nu > 1 ? sliceA.uMin + (iu / (nu - 1)) * duA : 0.5 * (sliceA.uMin + sliceA.uMax);
+        if (uCoord < sliceB.uMin - epsBounds || uCoord > sliceB.uMax + epsBounds) continue;
+        const uNormB = duB > 1e-15 ? (uCoord - sliceB.uMin) / duB : 0.5;
+        const iuB = Math.max(0, Math.min(sliceB.nu - 1, Math.round(uNormB * Math.max(0, sliceB.nu - 1))));
+        const idxA = iv * nu + iu;
+        const idxB = ivB * sliceB.nu + iuB;
+        if (sliceA.occupancyMask[idxA] === 0 || sliceB.occupancyMask[idxB] === 0) continue;
+        const aRx = vA.reX[idxA] ?? 0;
+        const aIx = vA.imX[idxA] ?? 0;
+        const aRy = vA.reY[idxA] ?? 0;
+        const aIy = vA.imY[idxA] ?? 0;
+        const aRz = vA.reZ[idxA] ?? 0;
+        const aIz = vA.imZ[idxA] ?? 0;
+        const bRx = vB.reX[idxB] ?? 0;
+        const bIx = vB.imX[idxB] ?? 0;
+        const bRy = vB.reY[idxB] ?? 0;
+        const bIy = vB.imY[idxB] ?? 0;
+        const bRz = vB.reZ[idxB] ?? 0;
+        const bIz = vB.imZ[idxB] ?? 0;
+        // C = sum A_c * conj(B_c)
+        innerRe += aRx * bRx + aIx * bIx + aRy * bRy + aIy * bIy + aRz * bRz + aIz * bIz;
+        innerIm += aIx * bRx - aRx * bIx + aIy * bRy - aRy * bIy + aIz * bRz - aRz * bIz;
+      }
+    }
+    const normC = Math.hypot(innerRe, innerIm);
+    if (normC > 1e-15) {
+      const theta = Math.atan2(innerIm, innerRe);
+      appliedGlobalPhaseGaugeRad = theta;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+      const lenB = vB.reX.length;
+      const rReX = new Float64Array(lenB);
+      const rImX = new Float64Array(lenB);
+      const rReY = new Float64Array(lenB);
+      const rImY = new Float64Array(lenB);
+      const rReZ = new Float64Array(lenB);
+      const rImZ = new Float64Array(lenB);
+      for (let i = 0; i < lenB; i += 1) {
+        const bxr = vB.reX[i] ?? 0;
+        const bxi = vB.imX[i] ?? 0;
+        const byr = vB.reY[i] ?? 0;
+        const byi = vB.imY[i] ?? 0;
+        const bzr = vB.reZ[i] ?? 0;
+        const bzi = vB.imZ[i] ?? 0;
+        rReX[i] = bxr * cosT - bxi * sinT;
+        rImX[i] = bxr * sinT + bxi * cosT;
+        rReY[i] = byr * cosT - byi * sinT;
+        rImY[i] = byr * sinT + byi * cosT;
+        rReZ[i] = bzr * cosT - bzi * sinT;
+        rImZ[i] = bzr * sinT + bzi * cosT;
+      }
+      effectiveVectorB = { reX: rReX, imX: rImX, reY: rReY, imY: rImY, reZ: rReZ, imZ: rImZ };
+    }
+  }
+
   const fA = computeModeScalarField(sliceA.vector, repr, phaseRad, m0Dir, {
     component: options.component ?? "transverse_1",
     phasorConvention: options.phasorConvention ?? "exp_minus_i_omega_t",
   });
   const fB = computeModeScalarField(
-    sliceB.vector,
+    effectiveVectorB,
     repr,
     phaseRad,
     options.m0DirB ?? m0Dir,
@@ -1968,11 +2053,6 @@ export function computeModeSliceDifference(
         options.phasorConventionB ?? options.phasorConvention ?? "exp_minus_i_omega_t",
     },
   );
-
-  const duA = sliceA.uMax - sliceA.uMin;
-  const dvA = sliceA.vMax - sliceA.vMin;
-  const duB = sliceB.uMax - sliceB.uMin;
-  const dvB = sliceB.vMax - sliceB.vMin;
 
   let maxAbsDiff = 0;
   let sumSq = 0;
@@ -2037,6 +2117,7 @@ export function computeModeSliceDifference(
     compatible: true,
     overlapCellCount: validCount,
     incompatibilityReason: null,
+    appliedGlobalPhaseGaugeRad,
   };
 }
 

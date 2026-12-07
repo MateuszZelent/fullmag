@@ -96,6 +96,7 @@ function FmrFitsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         options={[
           { label: "Lorentzian", value: "lorentzian" },
           { label: "Dyson", value: "dyson" },
+          { label: "Fano", value: "fano" },
         ]}
         value={fitModel}
         onValueChange={(next) => resonanceModuleStore.patchState({ fitModel: next })}

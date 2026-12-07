@@ -110,6 +110,10 @@ export interface EigenModeEntry {
   readonly runId?: string;
   readonly folderPath?: string;
   readonly stageId?: string;
+  readonly sampleIndex?: number;
+  readonly sampleId?: string;
+  readonly branchId?: string;
+  readonly kVectorRadPerM?: readonly [number, number, number];
   readonly quantityId?: string;
   readonly snapshotId?: string;
   readonly discretization: "fdm" | "fem" | "trajectory";
@@ -475,14 +479,31 @@ function parseSingleNativeModeRecord(
       ? (raw.field_ref as Record<string, unknown>)
       : null;
 
-  const id =
-    typeof raw.id === "string" && raw.id.length > 0
-      ? raw.id
-      : typeof raw.mode_id === "string" && raw.mode_id.length > 0
-        ? raw.mode_id
-        : typeof raw.item_id === "string" && raw.item_id.length > 0
-          ? raw.item_id
-          : `mode-${idx}`;
+  const sampleIndex =
+    typeof raw.sample_index === "number" && Number.isFinite(raw.sample_index)
+      ? Math.trunc(raw.sample_index)
+      : typeof raw.sampleIndex === "number" && Number.isFinite(raw.sampleIndex)
+        ? Math.trunc(raw.sampleIndex)
+        : undefined;
+  const sampleId =
+    typeof raw.sample_id === "string" && raw.sample_id.trim().length > 0
+      ? raw.sample_id.trim()
+      : typeof raw.sampleId === "string" && raw.sampleId.trim().length > 0
+        ? raw.sampleId.trim()
+        : undefined;
+  const branchId =
+    typeof raw.branch_id === "string" && raw.branch_id.trim().length > 0
+      ? raw.branch_id.trim()
+      : typeof raw.branchId === "string" && raw.branchId.trim().length > 0
+        ? raw.branchId.trim()
+        : undefined;
+  const rawKVec = raw.k_rad_per_m ?? raw.k_vector_rad_per_m ?? raw.wavevector_rad_per_m ?? raw.kVectorRadPerM;
+  const kVectorRadPerM: readonly [number, number, number] | undefined =
+    Array.isArray(rawKVec) &&
+    rawKVec.length >= 3 &&
+    rawKVec.slice(0, 3).every((v) => typeof v === "number" && Number.isFinite(v))
+      ? [Number(rawKVec[0]), Number(rawKVec[1]), Number(rawKVec[2])]
+      : undefined;
 
   const modeIndex =
     typeof raw.modeIndex === "number"
@@ -492,6 +513,17 @@ function parseSingleNativeModeRecord(
         : typeof raw.display_index === "number"
           ? raw.display_index
           : idx;
+
+  const id =
+    typeof raw.id === "string" && raw.id.length > 0
+      ? raw.id
+      : typeof raw.mode_id === "string" && raw.mode_id.length > 0
+        ? raw.mode_id
+        : typeof raw.item_id === "string" && raw.item_id.length > 0
+          ? raw.item_id
+          : sampleIndex != null
+            ? `sample-${sampleIndex}:mode-${modeIndex}`
+            : `mode-${idx}`;
 
   const label =
     typeof raw.label === "string" && raw.label.length > 0
@@ -617,6 +649,10 @@ function parseSingleNativeModeRecord(
     ...(runId ? { runId } : {}),
     ...(folderPath ? { folderPath } : {}),
     ...(stageId ? { stageId } : {}),
+    ...(sampleIndex != null ? { sampleIndex } : {}),
+    ...(sampleId ? { sampleId } : {}),
+    ...(branchId ? { branchId } : {}),
+    ...(kVectorRadPerM ? { kVectorRadPerM } : {}),
     ...(quantityId ? { quantityId } : {}),
     ...(snapshotId ? { snapshotId } : {}),
     discretization,
@@ -651,12 +687,32 @@ export function parseNativeEigenModesPayload(
       rawList.push(it);
     }
   } else if (Array.isArray(rec.samples)) {
-    for (const sample of rec.samples) {
+    for (let sampleIdx = 0; sampleIdx < rec.samples.length; sampleIdx += 1) {
+      const sample = rec.samples[sampleIdx];
       if (!sample || typeof sample !== "object") continue;
-      const sampleModes = (sample as Record<string, unknown>).modes;
+      const sampleRec = sample as Record<string, unknown>;
+      const sampleModes = sampleRec.modes;
+      const resolvedSampleIndex =
+        typeof sampleRec.sample_index === "number" && Number.isFinite(sampleRec.sample_index)
+          ? Math.trunc(sampleRec.sample_index)
+          : sampleIdx;
+      const sampleEnvelope: Record<string, unknown> = {
+        sample_index: resolvedSampleIndex,
+        ...(typeof sampleRec.sample_id === "string" ? { sample_id: sampleRec.sample_id } : {}),
+        ...(typeof sampleRec.branch_id === "string" ? { branch_id: sampleRec.branch_id } : {}),
+        ...(sampleRec.k_rad_per_m !== undefined
+          ? { k_rad_per_m: sampleRec.k_rad_per_m }
+          : sampleRec.k_vector_rad_per_m !== undefined
+            ? { k_vector_rad_per_m: sampleRec.k_vector_rad_per_m }
+            : sampleRec.wavevector_rad_per_m !== undefined
+              ? { wavevector_rad_per_m: sampleRec.wavevector_rad_per_m }
+              : {}),
+      };
       if (Array.isArray(sampleModes)) {
         for (const item of sampleModes) {
-          if (item && typeof item === "object") rawList.push(item as Record<string, unknown>);
+          if (item && typeof item === "object") {
+            rawList.push({ ...sampleEnvelope, ...(item as Record<string, unknown>) });
+          }
         }
       }
     }
@@ -673,6 +729,8 @@ export function parseNativeEigenModesPayload(
 export interface NativeEigenModeLoaderDeps {
   readonly client?: TrajectoryPostprocessingClient;
   readonly clientOptions?: TrajectoryPostprocessingClientOptions;
+  readonly preferredDatasetId?: string | null;
+  readonly preferredStageId?: string | null;
   readonly fetchDatasets?: (
     runId: string,
     query?: RunScopedDatasetsQuery,
@@ -770,10 +828,17 @@ export async function loadNativeEigenModesForSource(
 
   const catalog = await listDatasets(runId, query, signal);
   const datasets = Array.isArray(catalog?.items) ? catalog.items : [];
+  const eigenDatasets = datasets.filter(
+    (ds) =>
+      mapProductKindToDatasetKind(ds.product_kind, ds.title ?? "") === "eigen_spectrum" ||
+      ds.product_kind === "modal_eigen",
+  );
+  const preferredDsId = deps.preferredDatasetId?.trim() || null;
+  const preferredStageId = deps.preferredStageId?.trim() || null;
   const eigenDataset =
-    datasets.find(
-      (ds) => mapProductKindToDatasetKind(ds.product_kind, ds.title ?? "") === "eigen_spectrum",
-    ) ?? datasets.find((ds) => ds.product_kind === "modal_eigen");
+    (preferredDsId ? eigenDatasets.find((ds) => ds.dataset_id === preferredDsId) : undefined) ??
+    (preferredStageId ? eigenDatasets.find((ds) => ds.stage_id === preferredStageId) : undefined) ??
+    eigenDatasets[0];
 
   if (!eigenDataset) {
     return { datasetId: null, modes: [] };

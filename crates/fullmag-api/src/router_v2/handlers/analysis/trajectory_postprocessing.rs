@@ -7629,11 +7629,25 @@ fn generate_python_script(
     };
 
     let baseline_expr = match spec.baseline {
-        TrajectoryBaseline::Initial => "sig = sig - sig[0:1]",
-        TrajectoryBaseline::Mean => "sig = sig - sig.mean(axis=0, keepdims=True)",
-        TrajectoryBaseline::InitialAndMean => "sig = sig - sig[0:1]; sig = sig - sig.mean(axis=0, keepdims=True)",
-        TrajectoryBaseline::ReferenceM0 => "# baseline: subtract external reference_m0 snapshot (fallback: t=0)\nsig = sig - sig[0:1]",
-        TrajectoryBaseline::Raw => "# baseline: raw (no subtraction)",
+        TrajectoryBaseline::Initial => "sig = sig - sig[0:1]".to_string(),
+        TrajectoryBaseline::Mean => "sig = sig - sig.mean(axis=0, keepdims=True)".to_string(),
+        TrajectoryBaseline::InitialAndMean => "sig = sig - sig[0:1]; sig = sig - sig.mean(axis=0, keepdims=True)".to_string(),
+        TrajectoryBaseline::ReferenceM0 => {
+            if let Some(ref_path) = spec
+                .reference_m0_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let escaped_ref = ref_path.replace('\\', "\\\\").replace('"', "\\\"");
+                format!(
+                    "# baseline: subtract external reference_m0 snapshot\nREF_M0_PATH = \"{escaped_ref}\"\nref_root = zarr.open(REF_M0_PATH, mode=\"r\") if not REF_M0_PATH.endswith((\".h5\", \".hdf5\")) else None\nif ref_root is not None:\n    ref_arr = np.asarray(ref_root[\"{array_name}\"], dtype=np.float64) if \"{array_name}\" in ref_root else np.asarray(next(iter(ref_root.arrays()))[1], dtype=np.float64)\nelse:\n    import h5py as _h5\n    with _h5.File(REF_M0_PATH, \"r\") as _rf:\n        ref_arr = np.asarray(_rf[\"{array_name}\"], dtype=np.float64) if \"{array_name}\" in _rf else np.asarray(next(iter(_rf.values())), dtype=np.float64)\nref_m0 = ref_arr[-1] if ref_arr.ndim == roi.ndim else ref_arr\nsig = sig - ref_m0[None, ...][..., :sig.shape[-1]]"
+                )
+            } else {
+                "# baseline: reference_m0 requested without reference_m0_path (fallback: t=0)\nsig = sig - sig[0:1]".to_string()
+            }
+        }
+        TrajectoryBaseline::Raw => "# baseline: raw (no subtraction)".to_string(),
     };
 
     let detrend_expr = match spec.detrend {
@@ -7739,7 +7753,10 @@ fn generate_python_script(
             )
         }
         TrajectoryOperation::CoreTracking => {
-            "# Berg-Luscher topological charge Q(t) and core orbit (x_c, y_c)\ndef berg_luscher_q(m2d):\n    s00, s10, s11, s01 = m2d[:-1, :-1], m2d[1:, :-1], m2d[1:, 1:], m2d[:-1, 1:]\n    def tri(a, b, c):\n        num = np.einsum(\"ijk,ijk->ij\", a, np.cross(b, c))\n        den = 1.0 + np.einsum(\"ijk,ijk->ij\", a, b) + np.einsum(\"ijk,ijk->ij\", b, c) + np.einsum(\"ijk,ijk->ij\", c, a)\n        return np.arctan2(num, den) / (2.0 * np.pi)\n    return tri(s00, s10, s11) + tri(s00, s11, s01)\nqs = np.array([berg_luscher_q(frame).sum() for frame in roi])".to_string()
+            format!(
+                "# Berg-Luscher topological charge Q(t), charge-weighted centroid (x_c, y_c), and orbit FFT\ndef berg_luscher_plaq(m2d):\n    s00, s10, s11, s01 = m2d[:-1, :-1], m2d[1:, :-1], m2d[1:, 1:], m2d[:-1, 1:]\n    def tri(a, b, c):\n        num = np.einsum(\"ijk,ijk->ij\", a, np.cross(b, c))\n        den = 1.0 + np.einsum(\"ijk,ijk->ij\", a, b) + np.einsum(\"ijk,ijk->ij\", b, c) + np.einsum(\"ijk,ijk->ij\", c, a)\n        return np.arctan2(num, den) / (2.0 * np.pi)\n    return tri(s00, s10, s11) + tri(s00, s11, s01)\nqs, x_c, y_c = [], [], []\nfor frame in roi:\n    m2d = frame.mean(axis=2) if frame.ndim == 4 else frame\n    norms = np.linalg.norm(m2d, axis=-1, keepdims=True)\n    m2d = np.where(norms > 1e-12, m2d / np.maximum(norms, 1e-12), 0.0)\n    qp = berg_luscher_plaq(m2d)\n    qs.append(float(qp.sum()))\n    w = np.abs(qp)\n    w_sum = float(w.sum())\n    if w_sum > 1e-4:\n        ix = (np.arange(qp.shape[0])[:, None] + 0.5) * cell_size_eff[0]\n        iy = (np.arange(qp.shape[1])[None, :] + 0.5) * cell_size_eff[1]\n        x_c.append(float((w * ix).sum() / w_sum))\n        y_c.append(float((w * iy).sum() / w_sum))\n    else:\n        mz4 = m2d[..., 2] ** 4\n        m_sum = float(mz4.sum())\n        ix = np.arange(m2d.shape[0])[:, None] * cell_size_eff[0]\n        iy = np.arange(m2d.shape[1])[None, :] * cell_size_eff[1]\n        x_c.append(float((mz4 * ix).sum() / m_sum) if m_sum > 1e-12 else 0.5 * m2d.shape[0] * cell_size_eff[0])\n        y_c.append(float((mz4 * iy).sum() / m_sum) if m_sum > 1e-12 else 0.5 * m2d.shape[1] * cell_size_eff[1])\nqs, x_c, y_c = np.asarray(qs), np.asarray(x_c), np.asarray(y_c)\nn_fft = len(x_c) * {pad}\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nfreq_hz = np.fft.rfftfreq(n_fft, d=dt_eff)\nsx = np.fft.rfft((x_c - x_c.mean()) * win, n=n_fft)\nsy = np.fft.rfft((y_c - y_c.mean()) * win, n=n_fft)\norbit_psd = 2.0 * dt_eff * (np.abs(sx) ** 2 + np.abs(sy) ** 2) / w_sq\ngyrotropic_frequency_hz = float(freq_hz[1 + np.argmax(orbit_psd[1:])]) if len(freq_hz) > 1 else None",
+                pad = spec.zero_pad_factor,
+            )
         }
     };
     let _ = is_transverse;

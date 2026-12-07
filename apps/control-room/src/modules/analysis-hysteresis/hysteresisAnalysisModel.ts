@@ -1610,10 +1610,36 @@ export function buildCompareMetricsDeltas(
   });
 }
 
+export interface HysteresisCsvExportMetadata {
+  readonly runId?: string;
+  readonly stageId?: string;
+  readonly revision?: number | null;
+  readonly yAxisKey?: string;
+  readonly metrics?: HysteresisMetricsSchema | null;
+}
+
 export function exportHysteresisPointsCsv(
   points: readonly HysteresisPointSchema[],
   unit: HysteresisFieldUnit,
+  meta?: HysteresisCsvExportMetadata,
 ): string {
+  const metaLines: string[] = [];
+  if (meta) {
+    metaLines.push(
+      `# fullmag_hysteresis_csv field_unit=${unit} magnetization_normalization=unit_normalized_m_over_Ms`,
+    );
+    if (meta.runId || meta.stageId || meta.revision != null) {
+      metaLines.push(
+        `# run_id=${meta.runId ?? ""} stage_id=${meta.stageId ?? ""} revision=${meta.revision ?? ""} y_axis=${meta.yAxisKey ?? "m_parallel"}`,
+      );
+    }
+    if (meta.metrics) {
+      const m = meta.metrics;
+      metaLines.push(
+        `# metrics_mT H_c_plus=${m.H_c_plus ?? ""} H_c_minus=${m.H_c_minus ?? ""} M_r_plus=${m.M_r_plus ?? ""} M_r_minus=${m.M_r_minus ?? ""} loop_area=${m.loop_area ?? ""}`,
+      );
+    }
+  }
   const header = [
     "point_id",
     unit === "mT" ? "H_mT" : "H_kA_per_m",
@@ -1642,7 +1668,7 @@ export function exportHysteresisPointsCsv(
     ].join(","),
   );
 
-  return [header, ...rows].join("\n");
+  return [...metaLines, header, ...rows].join("\n");
 }
 
 export function generateHysteresisPythonScript(

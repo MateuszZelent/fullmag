@@ -3254,13 +3254,20 @@ export function generateTrajectoryPythonScript(
         : [];
 
   const baseLines = [
-    spec.baseline === "initial" || spec.baseline === "reference_m0"
-      ? `dm = sig - sig[0:1]`
-      : spec.baseline === "initial_and_mean"
-        ? `dm = sig - sig[0:1]\ndm = dm - np.mean(dm, axis=0, keepdims=True)`
-        : spec.baseline === "mean"
-          ? `dm = sig - np.mean(sig, axis=0, keepdims=True)`
-          : `dm = sig`,
+    spec.baseline === "reference_m0" && spec.reference_m0_path?.trim()
+      ? [
+          `REF_M0_PATH = ${JSON.stringify(spec.reference_m0_path.trim())}`,
+          `ref_arr = np.asarray(h5py.File(REF_M0_PATH, "r")[${JSON.stringify(arrayName)}], dtype=np.float64) if REF_M0_PATH.endswith((".h5", ".hdf5")) else np.asarray(zarr.open(REF_M0_PATH, mode="r")[${JSON.stringify(arrayName)}], dtype=np.float64)`,
+          `ref_m0 = ref_arr[-1] if ref_arr.ndim == sig.ndim else ref_arr`,
+          `dm = sig - ref_m0[None, ...][..., :sig.shape[-1]]`,
+        ].join("\n")
+      : spec.baseline === "initial" || spec.baseline === "reference_m0"
+        ? `dm = sig - sig[0:1]`
+        : spec.baseline === "initial_and_mean"
+          ? `dm = sig - sig[0:1]\ndm = dm - np.mean(dm, axis=0, keepdims=True)`
+          : spec.baseline === "mean"
+            ? `dm = sig - np.mean(sig, axis=0, keepdims=True)`
+            : `dm = sig`,
     ...detrendLines,
   ].join("\n");
 
@@ -3450,15 +3457,30 @@ export function generateTrajectoryPythonScript(
     );
   } else {
     opBlock.push(
-      `# Berg-Luscher discrete topological charge Q(t) on mid-plane z-slice`,
+      `# Berg-Luscher discrete topological charge Q(t), centroid (x_c, y_c), and orbit FFT`,
       `m_plane = slab[:, :, :, slab.shape[3] // 2, :] if slab.ndim == 5 else slab`,
-      `def berg_luscher_q(m):`,
+      `def berg_luscher_plaq(m):`,
       `    def tri(a, b, c):`,
       `        num = np.einsum("...i,...i->...", a, np.cross(b, c))`,
       `        den = 1.0 + np.einsum("...i,...i->...", a, b) + np.einsum("...i,...i->...", b, c) + np.einsum("...i,...i->...", c, a)`,
       `        return 2.0 * np.arctan2(num, den) / (4.0 * np.pi)`,
-      `    return (tri(m[:-1, :-1], m[1:, :-1], m[1:, 1:]) + tri(m[:-1, :-1], m[1:, 1:], m[:-1, 1:])).sum()`,
-      `q_t = np.array([berg_luscher_q(frame) for frame in m_plane])`,
+      `    return tri(m[:-1, :-1], m[1:, :-1], m[1:, 1:]) + tri(m[:-1, :-1], m[1:, 1:], m[:-1, 1:])`,
+      `q_t, x_c, y_c = [], [], []`,
+      `for frame in m_plane:`,
+      `    qp = berg_luscher_plaq(frame)`,
+      `    q_t.append(float(qp.sum()))`,
+      `    w_q = np.abs(qp); w_q_sum = float(w_q.sum())`,
+      `    if w_q_sum > 1e-4:`,
+      `        ix = (np.arange(qp.shape[0])[:, None] + 0.5) * dx_m`,
+      `        iy = (np.arange(qp.shape[1])[None, :] + 0.5) * dy_m`,
+      `        x_c.append(float((w_q * ix).sum() / w_q_sum)); y_c.append(float((w_q * iy).sum() / w_q_sum))`,
+      `    else:`,
+      `        x_c.append(0.5 * frame.shape[0] * dx_m); y_c.append(0.5 * frame.shape[1] * dy_m)`,
+      `q_t, x_c, y_c = np.asarray(q_t), np.asarray(x_c), np.asarray(y_c)`,
+      `n_fft = nt * ${spec.zero_pad_factor}`,
+      `freqs_hz = np.fft.rfftfreq(n_fft, d=dt_s)`,
+      `sx = np.fft.rfft((x_c - x_c.mean()) * w, n=n_fft); sy = np.fft.rfft((y_c - y_c.mean()) * w, n=n_fft)`,
+      `orbit_psd = 2.0 * dt_s * (np.abs(sx) ** 2 + np.abs(sy) ** 2) / max(float(np.sum(w ** 2)), 1e-30)`,
     );
   }
 

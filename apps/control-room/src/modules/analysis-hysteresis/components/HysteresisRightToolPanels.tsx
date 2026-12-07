@@ -40,6 +40,7 @@ import { Switch } from "@/shared/ui/Switch";
 
 import {
   buildCompareMetricsDeltas,
+  computeExtendedHysteresisPhysics,
   exportHysteresisPointsCsv,
   formatFieldWithUnit,
   formatMomentValue,
@@ -524,7 +525,13 @@ function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
 
   const downloadCsv = useCallback(() => {
     if (!stageData || typeof document === "undefined" || typeof URL === "undefined") return;
-    const csv = exportHysteresisPointsCsv(stageData.points, settings.fieldUnit);
+    const csv = exportHysteresisPointsCsv(stageData.points, settings.fieldUnit, {
+      runId: stageData.runId,
+      stageId: stageData.stageId,
+      revision: stageData.revision,
+      yAxisKey: settings.yAxisKey,
+      metrics: stageData.metrics,
+    });
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -532,7 +539,7 @@ function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
     anchor.download = `${stageData.runId}-${stageData.stageId}-hysteresis.csv`;
     anchor.click();
     URL.revokeObjectURL(url);
-  }, [settings.fieldUnit, stageData]);
+  }, [settings.fieldUnit, settings.yAxisKey, stageData]);
 
   return (
     <section
@@ -554,7 +561,13 @@ function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
           onClick={() => {
             if (!stageData) return;
             void copyText(
-              exportHysteresisPointsCsv(stageData.points, settings.fieldUnit),
+              exportHysteresisPointsCsv(stageData.points, settings.fieldUnit, {
+                runId: stageData.runId,
+                stageId: stageData.stageId,
+                revision: stageData.revision,
+                yAxisKey: settings.yAxisKey,
+                metrics: stageData.metrics,
+              }),
               "csv",
             );
           }}
@@ -578,12 +591,28 @@ function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
       </div>
 
       <Button
-        disabled={!stageData?.metrics}
+        disabled={!stageData}
         size="sm"
         variant="secondary"
         onClick={() => {
-          if (!stageData?.metrics) return;
-          void copyText(JSON.stringify(stageData.metrics, null, 2), "json");
+          if (!stageData) return;
+          const extended = computeExtendedHysteresisPhysics(
+            stageData.metrics,
+            stageData.points,
+          );
+          const payload = {
+            provenance: {
+              run_id: stageData.runId,
+              stage_id: stageData.stageId,
+              revision: stageData.revision,
+              field_unit: settings.fieldUnit,
+              y_axis_key: settings.yAxisKey,
+              magnetization_normalization: "unit_normalized_m_over_Ms",
+            },
+            server_metrics: stageData.metrics,
+            extended_physics: extended,
+          };
+          void copyText(JSON.stringify(payload, null, 2), "json");
         }}
       >
         {copied === "json" ? (

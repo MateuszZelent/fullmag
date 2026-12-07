@@ -313,8 +313,10 @@ export const resonanceAnalysisPlugin: AnalyzeModulePlugin = {
       scope: "workspace",
       run: () => {
         const cur = resonanceModuleStore.get().fitModel;
+        const next =
+          cur === "lorentzian" ? "dyson" : cur === "dyson" ? "fano" : "lorentzian";
         resonanceModuleStore.patchState({
-          fitModel: cur === "lorentzian" ? "dyson" : "lorentzian",
+          fitModel: next,
         });
         return { status: "completed" };
       },

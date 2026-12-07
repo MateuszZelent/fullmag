@@ -3,7 +3,12 @@
 import { useCallback, useContext, type JSX } from "react";
 import type { EChartsOption } from "echarts";
 
-import { openAnalyzeForSource, useAnalysisContextStore } from "@/kernel/analysis";
+import {
+  openAnalyzeForSource,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
+  type ActiveResultFieldRef,
+} from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   minMaxFinite,
@@ -40,6 +45,7 @@ const ANTENNA_OPTIONS: readonly { label: string; value: VirtualAntennaPreset }[]
 const FIT_MODEL_OPTIONS: readonly { label: string; value: ResonanceFitModel }[] = [
   { label: "Lorentzian", value: "lorentzian" },
   { label: "Dyson", value: "dyson" },
+  { label: "Fano", value: "fano" },
 ];
 
 /**
@@ -49,6 +55,7 @@ const FIT_MODEL_OPTIONS: readonly { label: string; value: ResonanceFitModel }[] 
  */
 export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
+  const derivedRegistry = useDerivedDatasetRegistry();
   const kernel = useContext(KernelContext);
   const antennaPreset = useResonanceSelector((s) => s.antennaPreset);
   const fitModel = useResonanceSelector((s) => s.fitModel);
@@ -76,7 +83,13 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
 
       const series: NonNullable<EChartsOption["series"]> = [];
       const isCalibrated = spec.isCalibratedSusceptibility !== false;
-      const hasPhysicalPowerAxis = showPowerAbs && spec.powerAbsKind === "physical_w_per_m3";
+      const hasPowerAxis = showPowerAbs;
+      const powerAxisLabel =
+        spec.powerAbsKind === "physical_w_per_m3"
+          ? `P_abs (${spec.powerAbsUnit ?? "W/m³"})`
+          : spec.powerAbsKind === "drive_projected_proxy"
+            ? "P_abs proxy (arb.)"
+            : "ωχ″ (rel. proxy)";
 
       if (showChiImag) {
         series.push({
@@ -116,7 +129,7 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
                 ? "P_abs proxy (arb.)"
                 : "ωχ″(f) (rel. proxy)",
           type: "line",
-          yAxisIndex: hasPhysicalPowerAxis ? 2 : 0,
+          yAxisIndex: 2,
           showSymbol: false,
           data: spec.freqsGHz.map((f, i) => [f, spec.powerAbs[i] ?? 0]),
           lineStyle: { color: peachTone, width: 1.5 },
@@ -137,8 +150,10 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
       }
 
       if (showFitOverlay && fit.curve.length === spec.freqsGHz.length) {
+        const fitLabel =
+          fit.model === "dyson" ? "Dyson" : fit.model === "fano" ? "Fano" : "Lorentz";
         series.push({
-          name: `${fit.model === "dyson" ? "Dyson" : "Lorentz"} Fit`,
+          name: `${fitLabel} Fit`,
           type: "line",
           yAxisIndex: 0,
           showSymbol: false,
@@ -175,11 +190,18 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
         });
       }
 
-      const rightAxesCount = (showPhase ? 1 : 0) + (hasPhysicalPowerAxis ? 1 : 0);
+      const rightAxesCount = (showPhase ? 1 : 0) + (hasPowerAxis ? 1 : 0);
 
       return {
         animation: false,
         backgroundColor: "transparent",
+        dataZoom: [
+          {
+            type: "inside",
+            xAxisIndex: 0,
+            filterMode: "none",
+          },
+        ],
         tooltip: {
           trigger: "axis",
           backgroundColor: palette.tooltipBackground,
@@ -230,10 +252,10 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
           },
           {
             type: "value",
-            show: hasPhysicalPowerAxis,
+            show: hasPowerAxis,
             position: "right",
             offset: showPhase ? 52 : 0,
-            name: `P_abs (${spec.powerAbsUnit ?? "W/m³"})`,
+            name: powerAxisLabel,
             nameTextStyle: { color: peachTone, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
             axisLabel: { color: peachTone, fontFamily: palette.fontFamily, fontSize: 11 },
             splitLine: { show: false },
@@ -258,12 +280,108 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
 
   const handleFocusModeAtPeak = useCallback(() => {
     if (!Number.isFinite(fit.fResHz) || fit.fResHz <= 0) return;
+    const fResGHzTarget = fit.fResHz * 1e-9;
     analysisContext.patchFocus({ frequencyHz: fit.fResHz });
-    resonanceModuleStore.patchState({ selectedFreqGHz: fit.fResHz * 1e-9 });
-    if (analysisContext.get().splitMode === "solo") {
+    resonanceModuleStore.patchState({ selectedFreqGHz: fResGHzTarget });
+
+    const ctx = analysisContext.get();
+    const activeSource = ctx.activeSource;
+
+    // 1. Prefer a derived trajectory mode slice/volume if present on the active dataset.
+    const activeDerived = bundle.activeDerivedDataset;
+    if (activeDerived?.hasSpatialModeSlice && activeDerived.payloadLeaseId) {
+      const payload = derivedRegistry.getPayload(activeDerived.payloadLeaseId);
+      if (payload) {
+        const ref: ActiveResultFieldRef = {
+          id: `fmr-peak-derived:${activeDerived.id}:${Math.round(fResGHzTarget * 1000)}`,
+          sourceId: activeSource?.id ?? activeDerived.parentSourceId,
+          sourceKind: "trajectory-mode-slice",
+          discretization: "fdm",
+          label: `FMR Peak @ ${formatResonanceNumber(fResGHzTarget, 3, "GHz")}`,
+          datasetId: activeDerived.id,
+          payloadLeaseId: activeDerived.payloadLeaseId,
+          frequencyHz: fit.fResHz,
+          representation: "amplitude",
+          showNodes: true,
+          showArrows: false,
+          plane: "xy",
+          sliceFraction: 0.5,
+        };
+        analysisContext.setAnalyticOnlyNotice(false, null);
+        analysisContext.setActiveResultFieldRef(ref);
+        if (ctx.splitMode === "solo") {
+          analysisContext.setSplitMode("split-2d");
+        }
+        return;
+      }
+    }
+
+    // 2. Otherwise match the nearest simulated native eigenmode on the active run.
+    const nativeState = resonanceModuleStore.get().nativeEigenModes;
+    const nativeModes =
+      activeSource && nativeState.sourceId === activeSource.id ? nativeState.modes : [];
+    const toleranceGHz = Math.max(0.25, 2 * Math.max(0.05, fit.fwhmHz * 1e-9));
+    let bestModeIdx = -1;
+    let bestDeltaGHz = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < nativeModes.length; i += 1) {
+      const mode = nativeModes[i]!;
+      const delta = Math.abs(mode.frequencyGHz - fResGHzTarget);
+      if (delta < bestDeltaGHz) {
+        bestDeltaGHz = delta;
+        bestModeIdx = i;
+      }
+    }
+
+    if (
+      bestModeIdx >= 0 &&
+      bestDeltaGHz <= toleranceGHz &&
+      activeSource &&
+      (activeSource.kind === "saved-run" || activeSource.kind === "active-study")
+    ) {
+      const matched = nativeModes[bestModeIdx]!;
+      const modeIdxNum =
+        typeof matched.id === "number" && Number.isFinite(matched.id)
+          ? Math.trunc(matched.id)
+          : (() => {
+              const m = /(\d+)$/.exec(String(matched.id ?? ""));
+              return m ? Number(m[1]) : bestModeIdx;
+            })();
+      const paddedMode = String(Math.max(0, modeIdxNum)).padStart(4, "0");
+      const ref: ActiveResultFieldRef = {
+        id: `fmr-peak-eigen:${activeSource.id}:mode-${paddedMode}`,
+        sourceId: activeSource.id,
+        sourceKind: "eigen-mode",
+        discretization: activeSource.discretization ?? "fem",
+        label: matched.label ?? `Mode ${modeIdxNum} (${formatResonanceNumber(matched.frequencyGHz, 3, "GHz")})`,
+        runId: activeSource.runId,
+        ...(activeSource.kind === "saved-run" && activeSource.projectId
+          ? { projectId: activeSource.projectId }
+          : {}),
+        ...(activeSource.kind === "saved-run" && activeSource.folderPath
+          ? { folderPath: activeSource.folderPath }
+          : {}),
+        quantityId: `analysis:eigen:sample-0000:mode-${paddedMode}`,
+        frequencyHz: matched.frequencyGHz * 1e9,
+        representation: "amplitude",
+        showNodes: true,
+        showArrows: false,
+        plane: "xy",
+        sliceFraction: 0.5,
+      };
+      analysisContext.setAnalyticOnlyNotice(false, null);
+      analysisContext.setActiveResultFieldRef(ref);
+    } else {
+      analysisContext.setActiveResultFieldRef(null);
+      analysisContext.setAnalyticOnlyNotice(
+        true,
+        `No saved spatial mode field matches f_r = ${formatResonanceNumber(fResGHzTarget, 3, "GHz")}. Open Postprocess to extract a mode slice at this frequency or run an eigenmode solve.`,
+      );
+    }
+
+    if (ctx.splitMode === "solo") {
       analysisContext.setSplitMode("split-2d");
     }
-  }, [analysisContext, fit.fResHz]);
+  }, [analysisContext, bundle.activeDerivedDataset, derivedRegistry, fit.fResHz, fit.fwhmHz]);
 
   const handleOpenPostprocessAtPeak = useCallback(() => {
     if (!Number.isFinite(fit.fResHz) || fit.fResHz <= 0) return;
@@ -389,6 +507,14 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
             <span>
               <em style={{ fontFamily: "var(--fm-font-symbol)" }}>φ</em> ={" "}
               {formatResonanceNumber((fit.phaseRad * 180) / Math.PI, 1, "°")}
+            </span>
+          )}
+          {fit.model === "fano" && (
+            <span>
+              <em style={{ fontFamily: "var(--fm-font-symbol)" }}>q</em> ={" "}
+              {fit.fanoQ != null && Number.isFinite(fit.fanoQ)
+                ? formatResonanceNumber(fit.fanoQ, 2)
+                : "∞"}
             </span>
           )}
           <span>

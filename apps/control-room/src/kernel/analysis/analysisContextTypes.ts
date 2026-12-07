@@ -198,13 +198,17 @@ export interface ActiveResultFieldRef {
 export interface AnalysisFocus {
   readonly stageId?: string;
   readonly datasetId?: string;
+  readonly datasetRevision?: string;
   readonly branchId?: string;
   readonly modeId?: string;
+  readonly sampleIndex?: number;
   readonly frequencyHz?: number;
   readonly fieldValueT?: number;
   readonly pointIndex?: number;
   readonly kRadPerM?: readonly [number, number];
   readonly roiBox?: readonly [number, number, number, number] | null;
+  readonly timeWindowS?: readonly [number, number] | null;
+  readonly timeWindowSeriesId?: string;
 }
 
 export type AnalyzeSpatialSurfaceStyle3D = "surface" | "surface+edges" | "wireframe";
