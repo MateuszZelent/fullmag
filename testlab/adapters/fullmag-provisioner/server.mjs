@@ -13,7 +13,9 @@
  *   zero restart of Fullmag containers!) so Playwright accesses `http://<frontend-container>:8080` directly.
  */
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const PORTAL_URL = (
@@ -26,6 +28,10 @@ const TOKEN = (
   process.env.TESTLAB_PROVISIONER_TOKEN ||
   "testlab-local-provisioner-token-v1"
 ).trim();
+const NODE_ID = (process.env.FULLMAGVALID_NODE_ID || os.hostname()).trim();
+const NODE_DISPLAY_NAME = (process.env.FULLMAGVALID_NODE_DISPLAY_NAME || NODE_ID).trim();
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const SAFE_DOCKER_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]+$/;
 const RUNNER_UI_CONTAINER =
   process.env.FULLMAGVALID_RUNNER_UI_CONTAINER ||
   process.env.TESTLAB_RUNNER_UI_CONTAINER ||
@@ -96,6 +102,129 @@ function listDockerContainers() {
   }
 }
 
+function detectHostGpu() {
+  try {
+    const out = execFileSync("nvidia-smi", ["--query-gpu=name", "--format=csv,noheader"], {
+      encoding: "utf8",
+      timeout: 4000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (out) {
+      return { gpu_available: true, gpu_label: out.split(/\r?\n/)[0].trim() };
+    }
+  } catch {
+    // No NVIDIA GPU available on host
+  }
+  return { gpu_available: false, gpu_label: null };
+}
+
+function inspectCheckoutGitState(wtPath, headSha) {
+  let commitDate = null;
+  let dirty = false;
+  let snapshotSha = null;
+  try {
+    commitDate = execFileSync("git", ["-C", wtPath, "show", "-s", "--format=%cI", "HEAD"], {
+      encoding: "utf8",
+      timeout: 5000,
+    }).trim() || null;
+  } catch {
+    // Ignore
+  }
+  try {
+    const statusOut = execFileSync("git", ["-C", wtPath, "status", "--porcelain"], {
+      encoding: "utf8",
+      timeout: 6000,
+    });
+    dirty = statusOut.trim().length > 0;
+    if (dirty) {
+      const diffOut = execFileSync("git", ["-C", wtPath, "diff", "HEAD"], {
+        encoding: "utf8",
+        timeout: 8000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      snapshotSha = createHash("sha256")
+        .update(`${headSha}\0${statusOut}\0${diffOut}`, "utf8")
+        .digest("hex");
+    } else if (headSha) {
+      snapshotSha = createHash("sha256").update(`clean:${headSha}`, "utf8").digest("hex");
+    }
+  } catch {
+    // Best-effort snapshot
+  }
+  return { commit_date: commitDate, dirty, source_snapshot_sha256: snapshotSha };
+}
+
+function parseRepoSuiteCases(output, fallbackSuite) {
+  const cases = [];
+  const seen = new Set();
+  const pyRe = /^([^\s]+)\s+\(([^)]+)\)\s+\.\.\.\s+(ok|FAIL|ERROR|skipped)(?:\s+(.*))?$/;
+  const tapRe = /^\s*(ok|not ok)\s+\d+\s+-\s+(.+?)\s*$/;
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const mPy = line.match(pyRe);
+    if (mPy) {
+      const statusMap = { ok: "passed", FAIL: "failed", ERROR: "error", skipped: "skipped" };
+      const key = `${mPy[2]}::${mPy[1]}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        cases.push({
+          name: mPy[1],
+          suite_name: mPy[2],
+          status: statusMap[mPy[3]] || "error",
+          duration_ms: null,
+          message: mPy[4] ? mPy[4].trim() : null,
+        });
+      }
+      continue;
+    }
+    const mTap = rawLine.match(tapRe);
+    if (mTap) {
+      const key = `${fallbackSuite}::${mTap[2]}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        cases.push({
+          name: mTap[2].trim(),
+          suite_name: fallbackSuite,
+          status: mTap[1] === "ok" ? "passed" : "failed",
+          duration_ms: null,
+          message: null,
+        });
+      }
+    }
+  }
+  return cases;
+}
+
+function ensureDetachedWorktreeForSha(targetSha, pushLog) {
+  if (!COMMIT_SHA_RE.test(targetSha)) {
+    throw new Error(`Nieprawidłowy target_commit SHA: '${targetSha}'`);
+  }
+  const shortSha = targetSha.slice(0, 10);
+  const worktreesDir = path.resolve(MAIN_REPO, "..", "worktrees");
+  const evalDir = path.join(worktreesDir, `_valid-${shortSha}`);
+  if (!existsSync(evalDir)) {
+    try {
+      execFileSync("git", ["-C", MAIN_REPO, "cat-file", "-e", `${targetSha}^{commit}`], {
+        stdio: "ignore",
+        timeout: 5000,
+      });
+    } catch {
+      pushLog(`[PROVISIONER] Pobieranie commita ${shortSha} z origin (git fetch)...`, "build");
+      execFileSync("git", ["-C", MAIN_REPO, "fetch", "origin"], {
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+    }
+    pushLog(`[PROVISIONER] Tworzenie czystego worktree ewaluacyjnego ${evalDir} @ ${shortSha}...`, "build");
+    execFileSync("git", ["-C", MAIN_REPO, "worktree", "add", "--detach", evalDir, targetSha], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+  }
+  return evalDir;
+}
+
 function discoverRegisteredCheckouts() {
   const containers = listDockerContainers();
   let raw = "";
@@ -149,20 +278,25 @@ function discoverRegisteredCheckouts() {
           c.name.startsWith(`${expectedPrefix}-`)),
     );
 
+    const gitState = inspectCheckoutGitState(wtPath, headSha);
     checkouts.push({
       checkout_id: checkoutId,
       label: isMain ? `master (${branch})` : `${checkoutId} (${branch})`,
       path: wtPath,
       branch,
       commit_sha: headSha,
+      commit_date: gitState.commit_date,
+      dirty: gitState.dirty,
+      source_snapshot_sha256: gitState.source_snapshot_sha256,
+      node_id: NODE_ID,
       compose_project: matchedFrontend?.project || matchedBackend?.project || expectedPrefix,
       is_main: isMain,
-      running: Boolean(matchedFrontend?.running),
-      healthy: Boolean(matchedFrontend?.healthy && (!matchedBackend || matchedBackend.healthy)),
+      running: Boolean(matchedFrontend?.running || matchedBackend?.running),
+      healthy: Boolean((matchedFrontend ? matchedFrontend.healthy : true) && (!matchedBackend || matchedBackend.healthy)),
       frontend_port: matchedFrontend?.frontendPort ?? null,
       frontend_container: matchedFrontend?.name ?? null,
       backend_container: matchedBackend?.name ?? null,
-      frontend_network: matchedFrontend?.networks?.[0] ?? null,
+      frontend_network: matchedFrontend?.networks?.[0] ?? matchedBackend?.networks?.[0] ?? null,
     });
   }
   return checkouts;
@@ -370,8 +504,91 @@ async function executeProvisionJob(job) {
       return;
     }
 
+    if (job.mode === "repo_suite") {
+      const cmd = Array.isArray(job.repo_suite_command) ? job.repo_suite_command.map(String) : [];
+      const image = String(job.repo_suite_image || "python:3.12-slim").trim();
+      if (cmd.length === 0 || !SAFE_DOCKER_IMAGE_RE.test(image)) {
+        throw new Error(`Nieprawidłowa konfiguracja repo_suite (image='${image}', cmd_len=${cmd.length}).`);
+      }
+      const checkouts = discoverRegisteredCheckouts();
+      let target = checkouts.find((c) => c.checkout_id === job.checkout_id);
+      if (job.target_commit && (!target || target.commit_sha.toLowerCase() !== job.target_commit.toLowerCase())) {
+        const evalPath = ensureDetachedWorktreeForSha(job.target_commit, pushLog);
+        const refreshed = discoverRegisteredCheckouts();
+        target = refreshed.find((c) => path.resolve(c.path) === path.resolve(evalPath)) || {
+          checkout_id: path.basename(evalPath),
+          path: evalPath,
+          branch: "detached",
+          commit_sha: job.target_commit,
+          ...inspectCheckoutGitState(evalPath, job.target_commit),
+        };
+      }
+      if (!target) {
+        throw new Error(`Checkout '${job.checkout_id}' nie jest zarejestrowanym checkoutem Git.`);
+      }
+      pushLog(
+        `[REPO-SUITE] Uruchamianie '${job.repo_suite_key}' w kontenerze izolowanym (${image}, --network none, RO ${target.path}) @ ${target.commit_sha.slice(0, 10)}`,
+        "system",
+        "execution",
+      );
+      await flushLogs();
+      const t0 = Date.now();
+      const dockerArgs = [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "-v",
+        `${target.path}:/workspace:ro`,
+        "-w",
+        "/workspace",
+        image,
+        ...cmd,
+      ];
+      let combinedOutput = "";
+      const exitCode = await new Promise((resolve) => {
+        const child = spawn("docker", dockerArgs, { stdio: ["ignore", "pipe", "pipe"] });
+        const pump = (text, stream) => {
+          combinedOutput += text;
+          for (const line of text.split(/\r?\n/)) {
+            if (line.length > 0) pushLog(line, stream, "execution");
+          }
+        };
+        child.stdout.on("data", (c) => pump(c.toString("utf8"), "stdout"));
+        child.stderr.on("data", (c) => pump(c.toString("utf8"), "stderr"));
+        child.on("close", (code) => resolve(code ?? 1));
+        child.on("error", (err) => {
+          pushLog(`Docker spawn error: ${err.message}`, "stderr", "execution");
+          resolve(1);
+        });
+      });
+      const durationMs = Math.max(1, Date.now() - t0);
+      const cases = parseRepoSuiteCases(combinedOutput, job.repo_suite_key || "repo_suite");
+      await flushLogs();
+      await portalFetch(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        status: "ready",
+        result: {
+          checkout_id: target.checkout_id,
+          branch: target.branch,
+          commit_sha: target.commit_sha,
+          commit_date: target.commit_date ?? null,
+          dirty: Boolean(target.dirty),
+          source_snapshot_sha256: target.source_snapshot_sha256 ?? null,
+          exit_code: exitCode,
+          duration_ms: durationMs,
+          cases,
+        },
+      });
+      return;
+    }
+
     const checkouts = discoverRegisteredCheckouts();
-    const target = checkouts.find((c) => c.checkout_id === job.checkout_id);
+    let target = checkouts.find((c) => c.checkout_id === job.checkout_id);
+    if (job.target_commit && (!target || target.commit_sha.toLowerCase() !== job.target_commit.toLowerCase())) {
+      const evalPath = ensureDetachedWorktreeForSha(job.target_commit, pushLog);
+      const refreshed = discoverRegisteredCheckouts();
+      target = refreshed.find((c) => path.resolve(c.path) === path.resolve(evalPath)) || target;
+    }
     if (!target) {
       throw new Error(
         `Checkout '${job.checkout_id}' nie jest zarejestrowanym checkoutem Git. Dostępne: ${checkouts.map((c) => c.checkout_id).join(", ")}`,
@@ -393,12 +610,15 @@ async function executeProvisionJob(job) {
     let backendContainer = target.backend_container;
     let frontendNetwork = target.frontend_network;
 
-    if (job.mode === "reuse_or_build" && target.running && frontendPort && frontendContainer) {
-      pushLog(
-        `[PROVISIONER] Weryfikacja działającej grupy ${target.compose_project} (kontener ${frontendContainer}, port 127.0.0.1:${frontendPort})...`,
-        "system",
-      );
-      if (await checkLocalFullmagReady(frontendPort)) {
+    const needsFrontend = job.needs_frontend !== false;
+    if (job.mode === "reuse_or_build" && target.running && (!needsFrontend ? Boolean(backendContainer) : Boolean(frontendPort && frontendContainer))) {
+      if (!needsFrontend && backendContainer) {
+        reused = true;
+        pushLog(
+          `[PROVISIONER] Tryb headless — ponowne użycie aktywnego backendu ${backendContainer} w grupie ${target.compose_project}.`,
+          "build",
+        );
+      } else if (frontendPort && (await checkLocalFullmagReady(frontendPort))) {
         reused = true;
         pushLog(
           `[PROVISIONER] Grupa ${target.compose_project} jest zdrowa i gotowa — ponowne użycie bez zbędnej przebudowy.`,
@@ -415,6 +635,7 @@ async function executeProvisionJob(job) {
         "--repo-root",
         MAIN_REPO,
         "up",
+        ...(needsFrontend ? [] : ["--headless"]),
         "--source-root",
         target.path,
         "--gpu-access",
@@ -460,16 +681,21 @@ async function executeProvisionJob(job) {
         throw new Error(`Launcher Fullmag docker_dev.py zakończył się kodem ${exitCode}.`);
       }
 
-      const refreshed = discoverRegisteredCheckouts().find((c) => c.checkout_id === job.checkout_id);
+      const refreshed = discoverRegisteredCheckouts().find((c) => c.checkout_id === target.checkout_id);
       frontendPort = refreshed?.frontend_port ?? frontendPort;
       frontendContainer = refreshed?.frontend_container ?? frontendContainer;
       backendContainer = refreshed?.backend_container ?? backendContainer;
       frontendNetwork = refreshed?.frontend_network ?? frontendNetwork;
     }
 
-    if (!frontendContainer || !frontendNetwork) {
+    if (needsFrontend && (!frontendContainer || !frontendNetwork)) {
       throw new Error(
         `Nie znaleziono kontenera frontendu lub sieci Docker dla grupy ${target.compose_project}.`,
+      );
+    }
+    if (!needsFrontend && (!backendContainer || !frontendNetwork)) {
+      throw new Error(
+        `Nie znaleziono kontenera backendu lub sieci Docker dla grupy ${target.compose_project}.`,
       );
     }
 
@@ -484,8 +710,10 @@ async function executeProvisionJob(job) {
     }
 
     const runnerContainer = resolveRunnerContainerForWorker(job.worker_id);
-    const containerIp = resolveContainerNetworkIp(frontendContainer, frontendNetwork);
-    const targetHost = containerIp || frontendContainer;
+    const containerIp = frontendContainer
+      ? resolveContainerNetworkIp(frontendContainer, frontendNetwork)
+      : null;
+    const targetHost = containerIp || frontendContainer || backendContainer;
     const backendIp = backendContainer
       ? resolveContainerNetworkIp(backendContainer, frontendNetwork)
       : null;
@@ -493,12 +721,12 @@ async function executeProvisionJob(job) {
       ? `http://${backendIp || backendContainer}:8081`
       : `http://${targetHost}:8080`;
     pushLog(
-      `[PROVISIONER] Podłączanie ${runnerContainer} do sieci ${frontendNetwork} (cel: http://${targetHost}:8080 · kontener ${frontendContainer})...`,
+      `[PROVISIONER] Podłączanie ${runnerContainer} do sieci ${frontendNetwork} (API: ${backendApiUrl})...`,
       "system",
     );
     attachRunnerToNetwork(frontendNetwork, runnerContainer);
 
-    const targetUrl = `http://${targetHost}:8080`;
+    const targetUrl = frontendContainer ? `http://${targetHost}:8080` : backendApiUrl;
     pushLog(
       `[PROVISIONER] Środowisko Fullmag gotowe → ${targetUrl} (API: ${backendApiUrl}, host: http://127.0.0.1:${frontendPort ?? "—"})`,
       "system",
@@ -511,6 +739,9 @@ async function executeProvisionJob(job) {
         checkout_id: target.checkout_id,
         branch: target.branch,
         commit_sha: target.commit_sha,
+        commit_date: target.commit_date ?? null,
+        dirty: Boolean(target.dirty),
+        source_snapshot_sha256: target.source_snapshot_sha256 ?? null,
         compose_project: target.compose_project,
         host_url: frontendPort ? `http://127.0.0.1:${frontendPort}` : null,
         target_url: targetUrl,
@@ -537,18 +768,85 @@ async function executeProvisionJob(job) {
   }
 }
 
+async function publishLocalRemoteSnapshot() {
+  try {
+    const lsRaw = execFileSync("git", ["-C", MAIN_REPO, "ls-remote", "--heads", "origin"], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    const refs = [];
+    for (const line of lsRaw.split(/\r?\n/)) {
+      const m = line.trim().match(/^([0-9a-f]{40})\s+refs\/heads\/(.+)$/i);
+      if (m) {
+        refs.push({ ref_name: m[2], ref_kind: "branch", commit_sha: m[1].toLowerCase() });
+      }
+    }
+    if (refs.length === 0) return;
+    const res = await portalFetch("/api/provisioner/remote-snapshot", { refs });
+    const missing = Array.isArray(res.data?.missing_diffs) ? res.data.missing_diffs.slice(0, 10) : [];
+    if (missing.length === 0) return;
+    const diffs = [];
+    for (const pair of missing) {
+      try {
+        const counts = execFileSync(
+          "git",
+          ["-C", MAIN_REPO, "rev-list", "--left-right", "--count", `${pair.base_sha}...${pair.head_sha}`],
+          { encoding: "utf8", timeout: 8000 },
+        ).trim();
+        const [behindRaw, aheadRaw] = counts.split(/\s+/);
+        const behindBy = Number(behindRaw || 0);
+        const aheadBy = Number(aheadRaw || 0);
+        const filesRaw = execFileSync(
+          "git",
+          ["-C", MAIN_REPO, "diff", "--name-only", `${pair.base_sha}...${pair.head_sha}`],
+          { encoding: "utf8", timeout: 8000 },
+        );
+        const changedFiles = filesRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const status =
+          aheadBy === 0 && behindBy === 0
+            ? "identical"
+            : aheadBy > 0 && behindBy === 0
+              ? "ahead"
+              : behindBy > 0 && aheadBy === 0
+                ? "behind"
+                : "diverged";
+        diffs.push({
+          base_sha: pair.base_sha,
+          head_sha: pair.head_sha,
+          status,
+          ahead_by: aheadBy,
+          behind_by: behindBy,
+          changed_files: changedFiles,
+        });
+      } catch {
+        // Commits not fetched locally yet
+      }
+    }
+    if (diffs.length > 0) {
+      await portalFetch("/api/provisioner/remote-snapshot", { diffs });
+    }
+  } catch {
+    // Non-fatal offline git fallback
+  }
+}
+
 async function mainLoop() {
+  const gpuInfo = detectHostGpu();
   console.log(
     JSON.stringify({
       event: "testlab.fullmag_provisioner.started",
+      node_id: NODE_ID,
       portal_url: PORTAL_URL,
       main_repo: MAIN_REPO,
       runner_ui_container: RUNNER_UI_CONTAINER,
+      gpu_available: gpuInfo.gpu_available,
+      gpu_label: gpuInfo.gpu_label,
       checkouts_found: discoverRegisteredCheckouts().length,
     }),
   );
 
   let lastHeartbeat = 0;
+  let lastRemoteSync = 0;
   while (true) {
     try {
       const now = Date.now();
@@ -557,13 +855,29 @@ async function mainLoop() {
           ({ frontend_container: _fc, backend_container: _bc, frontend_network: _fn, ...pub }) => pub,
         );
         await portalFetch("/api/provisioner/heartbeat", {
+          node_id: NODE_ID,
+          hostname: os.hostname(),
+          display_name: NODE_DISPLAY_NAME,
           main_repo: MAIN_REPO,
+          capabilities: [
+            "fullmag-checkout-provision",
+            "repo-suite",
+            "docker-isolated",
+            ...(gpuInfo.gpu_available ? ["gpu", "nvidia-telemetry"] : []),
+          ],
+          gpu_available: gpuInfo.gpu_available,
+          gpu_label: gpuInfo.gpu_label,
           checkouts,
         });
         lastHeartbeat = now;
       }
 
-      const claimed = await portalFetch("/api/provisioner/claim", {});
+      if (now - lastRemoteSync >= 60_000) {
+        await publishLocalRemoteSnapshot();
+        lastRemoteSync = now;
+      }
+
+      const claimed = await portalFetch("/api/provisioner/claim", { node_id: NODE_ID });
       if (claimed.status === 200 && claimed.data?.job) {
         await executeProvisionJob(claimed.data.job);
         lastHeartbeat = 0; // Immediately refresh checkout statuses after provision finishes

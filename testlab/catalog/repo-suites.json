@@ -1,0 +1,322 @@
+{
+  "schema_version": "fullmagvalid/catalog-v1",
+  "description": "Trusted declarative catalog of Fullmag repository suites, CI gates, UI smokes, and physics validation benchmarks loaded by FullMagValid Hub.",
+  "scenarios": [
+    {
+      "scenario_id": "contract-guard-storage",
+      "title": "Storage, Worktree & Docker Group Contract Guards",
+      "goal": "Verify storage resolver roots, Windows preflight guards, worktree lifecycle cleanup, and in-tree Cargo target guard.",
+      "mode": "solver_headless",
+      "target": "fullmag-repo-unit",
+      "profile": "repo-unit-isolated",
+      "timeout_s": 180,
+      "test_level": "unit",
+      "purposes": ["smoke", "pr_gate", "regression"],
+      "product_area": "storage_build",
+      "evidence_tier": "source_unit",
+      "execution_adapter": "repo_command",
+      "repo_suite_key": "contract-guard-storage",
+      "docker_image": "python:3.12-slim",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts",
+        "-p",
+        "test_fullmag_storage.py",
+        "-v"
+      ],
+      "watch_paths": [
+        "scripts/fullmag_storage.py",
+        "scripts/test_fullmag_storage.py",
+        "scripts/test_windows_storage_preflight.py",
+        "scripts/worktree_lifecycle.py",
+        "scripts/test_worktree_lifecycle.py",
+        "scripts/docker_*.py",
+        "scripts/test_docker_*.py",
+        "scripts/clean-control-room-next.mjs",
+        "scripts/ci/fullmagvalid_report.py",
+        ".github/workflows/contract-guard.yml"
+      ],
+      "steps": [
+        { "step_id": "run", "action": "Execute isolated Python storage & preflight contract tests inside --network none container." }
+      ],
+      "assertions": [
+        { "assertion_id": "suite_ok", "step_id": "run", "kind": "solver.completed", "description": "All storage contract unit test cases pass." }
+      ]
+    },
+    {
+      "scenario_id": "ci-required-gate-logic",
+      "title": "CI Required Path-Gating Unit Tests",
+      "goal": "Verify path-based CI gate selection rules against .github/ci-required-paths.json.",
+      "mode": "solver_headless",
+      "target": "fullmag-repo-unit",
+      "profile": "repo-unit-isolated",
+      "timeout_s": 120,
+      "test_level": "unit",
+      "purposes": ["smoke", "pr_gate"],
+      "product_area": "storage_build",
+      "evidence_tier": "source_unit",
+      "execution_adapter": "repo_command",
+      "repo_suite_key": "ci-required-gate-logic",
+      "docker_image": "python:3.12-slim",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts",
+        "-p",
+        "test_ci_required.py",
+        "-v"
+      ],
+      "watch_paths": [
+        "scripts/ci/**",
+        "scripts/test_ci_required.py",
+        ".github/ci-required-paths.json",
+        ".github/workflows/ci-required.yml"
+      ],
+      "steps": [
+        { "step_id": "run", "action": "Execute scripts/test_ci_required.py inside isolated container." }
+      ],
+      "assertions": [
+        { "assertion_id": "suite_ok", "step_id": "run", "kind": "solver.completed", "description": "All CI path-gating unit test cases pass." }
+      ]
+    },
+    {
+      "scenario_id": "contract-guard-canonical",
+      "title": "Canonicalization & Scientific Documentation Source-Map Guards",
+      "goal": "Verify repository contract guard rules and scientific documentation source-map alignment on GitHub Actions.",
+      "mode": "solver_headless",
+      "target": "github-actions",
+      "profile": "github-ubuntu-latest",
+      "timeout_s": 300,
+      "test_level": "contract",
+      "purposes": ["pr_gate", "regression"],
+      "product_area": "docs_contracts",
+      "evidence_tier": "source_unit",
+      "execution_adapter": "external_ci",
+      "watch_paths": [
+        "docs/physics/**",
+        "public_docs/**",
+        "scripts/ci/contract_guard.sh",
+        ".agents/skills/scientific-documentation-contract/**",
+        ".github/workflows/contract-guard.yml"
+      ],
+      "steps": [
+        { "step_id": "ci", "action": "Executed in GitHub Actions contract-guard / canonicalization-guards and imported into FullMagValid." }
+      ],
+      "assertions": [
+        { "assertion_id": "ci_ok", "step_id": "ci", "kind": "solver.completed", "description": "Canonicalization and source-map checks pass." }
+      ]
+    },
+    {
+      "scenario_id": "fullmag-py-dsl-unit",
+      "title": "Fullmag Python DSL & ProblemIR Unit Suite",
+      "goal": "Verify Python DSL authoring, SI unit validation, and ProblemIR serialization without native solver build.",
+      "mode": "solver_headless",
+      "target": "fullmag-repo-unit",
+      "profile": "repo-unit-isolated",
+      "timeout_s": 180,
+      "test_level": "unit",
+      "purposes": ["smoke", "pr_gate", "regression"],
+      "product_area": "python_dsl",
+      "evidence_tier": "source_unit",
+      "execution_adapter": "repo_command",
+      "repo_suite_key": "fullmag-py-dsl-unit",
+      "docker_image": "python:3.12-slim",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "packages/fullmag-py/tests",
+        "-p",
+        "test_*.py",
+        "-v"
+      ],
+      "watch_paths": [
+        "packages/fullmag-py/**",
+        "crates/fullmag-ir/**",
+        "crates/fullmag-plan/**"
+      ],
+      "steps": [
+        { "step_id": "run", "action": "Run packages/fullmag-py unittest suite inside isolated container." }
+      ],
+      "assertions": [
+        { "assertion_id": "suite_ok", "step_id": "run", "kind": "solver.completed", "description": "Python DSL unit test cases pass." }
+      ]
+    },
+    {
+      "scenario_id": "mumag-sp4-fdm-cpu",
+      "title": "muMAG Standard Problem #4 — FDM CPU",
+      "goal": "Validate switching trajectory and demag/exchange energy on Fullmag FDM CPU lane against muMAG SP4 reference.",
+      "mode": "solver_headless",
+      "target": "fullmag-solver",
+      "profile": "fullmag-solver-cpu",
+      "timeout_s": 600,
+      "test_level": "physics_validation",
+      "purposes": ["regression", "scientific_qualification"],
+      "product_area": "fdm",
+      "evidence_tier": "runtime_solver",
+      "execution_adapter": "fullmag_solver",
+      "requested_lane": "fdm_cpu",
+      "watch_paths": [
+        "crates/fullmag-fdm-*/**",
+        "crates/fullmag-engine/**",
+        "crates/fullmag-plan/**",
+        "crates/fullmag-ir/**",
+        "crates/fullmag-runner/**",
+        "backends/fdm/**",
+        "packages/fullmag-py/**",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "steps": [
+        { "step_id": "solve", "action": "Submit SP4 FDM CPU job to Fullmag API and collect fullmag_execution.json + result_summary.json." }
+      ],
+      "assertions": [
+        { "assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "expected_profile": "fullmag-solver-cpu" },
+        {
+          "assertion_id": "mx_final",
+          "step_id": "solve",
+          "kind": "numeric.close",
+          "actual": { "artifact": "result_summary.json", "field": "mx_final" },
+          "reference": { "field": "mx_final", "source": "mumag-sp4-ref" },
+          "unit": "1",
+          "atol": 0.01,
+          "rtol": 0.02
+        }
+      ]
+    },
+    {
+      "scenario_id": "mumag-sp4-fdm-gpu",
+      "title": "muMAG Standard Problem #4 — FDM GPU (CUDA)",
+      "goal": "Validate switching trajectory on Fullmag FDM GPU CUDA lane with strict no-CPU-fallback enforcement.",
+      "mode": "solver_headless",
+      "target": "fullmag-solver",
+      "profile": "fullmag-solver-gpu",
+      "timeout_s": 600,
+      "test_level": "physics_validation",
+      "purposes": ["regression", "scientific_qualification", "release_gate"],
+      "product_area": "fdm",
+      "evidence_tier": "runtime_solver",
+      "execution_adapter": "fullmag_solver",
+      "requested_lane": "fdm_gpu",
+      "watch_paths": [
+        "crates/fullmag-fdm-*/**",
+        "crates/fullmag-engine/**",
+        "crates/fullmag-plan/**",
+        "crates/fullmag-ir/**",
+        "crates/fullmag-runner/**",
+        "backends/fdm/**",
+        "packages/fullmag-py/**",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "steps": [
+        { "step_id": "solve", "action": "Submit SP4 FDM GPU job to Fullmag API and confirm resolved_lane=fdm_gpu." }
+      ],
+      "assertions": [
+        { "assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "expected_profile": "fullmag-solver-gpu" },
+        {
+          "assertion_id": "mx_final",
+          "step_id": "solve",
+          "kind": "numeric.close",
+          "actual": { "artifact": "result_summary.json", "field": "mx_final" },
+          "reference": { "field": "mx_final", "source": "mumag-sp4-ref" },
+          "unit": "1",
+          "atol": 0.01,
+          "rtol": 0.02
+        }
+      ]
+    },
+    {
+      "scenario_id": "mumag-sp4-fem-cpu",
+      "title": "muMAG Standard Problem #4 — FEM CPU (MFEM)",
+      "goal": "Validate finite-element micromagnetic time evolution on Fullmag FEM CPU lane.",
+      "mode": "solver_headless",
+      "target": "fullmag-solver",
+      "profile": "fullmag-solver-cpu",
+      "timeout_s": 900,
+      "test_level": "physics_validation",
+      "purposes": ["regression", "scientific_qualification"],
+      "product_area": "fem",
+      "evidence_tier": "runtime_solver",
+      "execution_adapter": "fullmag_solver",
+      "requested_lane": "fem_cpu",
+      "watch_paths": [
+        "crates/fullmag-fem-*/**",
+        "crates/fullmag-mesh*/**",
+        "crates/fullmag-engine/**",
+        "crates/fullmag-plan/**",
+        "crates/fullmag-ir/**",
+        "crates/fullmag-runner/**",
+        "backends/fem/**",
+        "packages/fullmag-py/**",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "steps": [
+        { "step_id": "solve", "action": "Submit SP4 FEM CPU job to Fullmag API and confirm resolved_lane=fem_cpu." }
+      ],
+      "assertions": [
+        { "assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "expected_profile": "fullmag-solver-cpu" },
+        {
+          "assertion_id": "mx_final",
+          "step_id": "solve",
+          "kind": "numeric.close",
+          "actual": { "artifact": "result_summary.json", "field": "mx_final" },
+          "reference": { "field": "mx_final", "source": "mumag-sp4-ref" },
+          "unit": "1",
+          "atol": 0.02,
+          "rtol": 0.03
+        }
+      ]
+    },
+    {
+      "scenario_id": "control-room-workspace-smoke",
+      "title": "Control Room Workspace & Viewport Smoke",
+      "goal": "Verify Control Room UI loads cleanly, exposes healthy WebGL canvas, and confirms live x-fullmag-build-identity.",
+      "mode": "ui",
+      "ui_scope": "interface_only",
+      "target": "fullmag-control-room",
+      "profile": "fullmag-chromium",
+      "timeout_s": 180,
+      "test_level": "ui_e2e",
+      "purposes": ["smoke", "pr_gate", "regression"],
+      "product_area": "control_room",
+      "evidence_tier": "runtime_api",
+      "execution_adapter": "playwright_ui",
+      "watch_paths": [
+        "apps/control-room/**",
+        "crates/fullmag-api/**",
+        "crates/fullmag-cli/**",
+        "crates/fullmag-session/**",
+        "crates/fullmag-build-info/**",
+        "pnpm-lock.yaml",
+        "package.json"
+      ],
+      "steps": [
+        { "step_id": "open", "action": "Open Fullmag Control Room workspace and verify primary shell + WebGL viewport." }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "main_visible",
+          "step_id": "open",
+          "kind": "ui.visible",
+          "locator": { "role": "main" },
+          "expected": true,
+          "description": "Primary Control Room workspace shell is visible."
+        }
+      ]
+    }
+  ]
+}

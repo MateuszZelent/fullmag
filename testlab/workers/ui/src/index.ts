@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import type {
   AttemptEvidenceRecord,
   AttemptTelemetrySummary,
+  BuildIdentitySnapshot,
   TelemetrySampleRow,
   WorkerClaimAssignment,
 } from "@testlab/contracts";
@@ -419,6 +420,8 @@ export class PlaywrightUiExecutor {
       "http://target-app.internal:8080"
     ).replace(/\/+$/, "");
     let resolvedCommitSha: string | null = null;
+    let resolvedCommitDate: string | null = null;
+    let detectedBuildIdentity: BuildIdentitySnapshot | null = null;
     let provisionedLabel: string | null = null;
     let provisionedCheckoutId: string | null = null;
     let ephemeralBackendContainer: string | null = null;
@@ -471,11 +474,15 @@ export class PlaywrightUiExecutor {
       try {
         const provisioned = await ctx.provisionFullmagCheckout({
           checkoutId,
+          targetCommit: assignment.requested_commit_sha ?? null,
+          nodeId: assignment.requested_node_id ?? null,
+          needsFrontend: true,
           mode: provMode,
           stageKey: "checkout_build",
         });
         targetUrl = provisioned.targetUrl.replace(/\/+$/, "");
         resolvedCommitSha = provisioned.commitSha || null;
+        resolvedCommitDate = provisioned.commitDate;
         provisionedCheckoutId = provisioned.checkoutId;
         ephemeralBackendContainer = provisioned.backendContainer;
         ephemeralDir = provisioned.ephemeralDir;
@@ -559,6 +566,12 @@ export class PlaywrightUiExecutor {
         verifyArtifacts: true,
         message: `Cel UI pod adresem ${targetUrl} jest nieosiągalny.`,
       };
+    }
+
+    // Fetch live runtime build identity (`x-fullmag-build-identity` from /v2/platform/openapi.json)
+    detectedBuildIdentity = await ctx.fetchFullmagBuildIdentity(targetUrl);
+    if (detectedBuildIdentity?.git_commit && !resolvedCommitSha) {
+      resolvedCommitSha = detectedBuildIdentity.git_commit;
     }
 
     ctx.appendLog(
@@ -1045,6 +1058,9 @@ export default {
       solverCompleted,
       resolvedProfile,
       targetSoftwareVersion: effectiveSoftwareVersion ?? undefined,
+      executedCommitSha: detectedBuildIdentity?.git_commit ?? resolvedCommitSha,
+      executedCommitDate: resolvedCommitDate,
+      buildIdentity: detectedBuildIdentity,
       targetExecutionId,
       solverDurationMs,
       evidence,

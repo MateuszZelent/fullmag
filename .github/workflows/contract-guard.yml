@@ -18,35 +18,41 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.11"
-      - name: Check storage paths, links and concurrent writers
-        run: python -B scripts/test_fullmag_storage.py
-      - name: Check Windows launcher refusal before writes
-        run: python -B scripts/test_windows_storage_preflight.py
-      - name: Check private group storage and source-only build identity
-        env:
-          PYTHONPATH: scripts
+      - name: Run storage contract guards and emit FullMagValid report
         run: >-
-          python -B -m unittest
-          test_docker_group_storage test_docker_group_backend_cache
-          test_docker_group_ledger test_docker_cache_retirement
-          test_docker_worktree_finish test_worktree_lifecycle
-          test_cargo_target_guard
-          test_docker_compose_identity.SourceOnlyComposeIdentityTests
-          test_backend_group_cache_cleanup test_docker_group_frontend_seed
-          test_docker_dev_defaults test_bootstrap_docker_toolchain
-          test_docker_volume_post_build_integration
-      - name: Check frontend cleanup boundaries
-        run: node --test scripts/clean-control-room-next.test.mjs
+          python -B scripts/ci/fullmagvalid_report.py
+          --scenario-id contract-guard-storage
+          --job-name storage-guards
+          --commit-sha "${{ github.event.pull_request.head.sha || github.sha }}"
+          --output fullmagvalid-reports/contract-guard-storage.json
+          --env PYTHONPATH=scripts
+          --cmd "python -B -m unittest -v test_fullmag_storage"
+          --cmd "python -B -m unittest -v test_windows_storage_preflight"
+          --cmd "python -B -m unittest -v test_fullmagvalid_report"
+          --cmd "python -B -m unittest -v test_docker_group_storage test_docker_group_backend_cache test_docker_group_ledger test_docker_cache_retirement test_docker_worktree_finish test_worktree_lifecycle test_cargo_target_guard test_docker_compose_identity.SourceOnlyComposeIdentityTests test_backend_group_cache_cleanup test_docker_group_frontend_seed test_docker_dev_defaults test_bootstrap_docker_toolchain test_docker_volume_post_build_integration"
+          --cmd "node --test scripts/clean-control-room-next.test.mjs"
+      - name: Upload FullMagValid CI report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fullmagvalid-report-storage-guards-${{ matrix.os }}
+          path: fullmagvalid-reports/contract-guard-storage.json
+          retention-days: 14
+          if-no-files-found: ignore
 
   canonicalization-guards:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Install ripgrep
         run: |
