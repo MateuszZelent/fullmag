@@ -51,7 +51,6 @@ const STAGE_KINDS_WITH_ANALYSIS_RESULTS = new Set<string>([
 
 const TIME_DOMAIN_STAGE_KINDS = new Set<string>([
   "run",
-  "relax",
   "autosave",
   "table_autosave",
   "time_domain",
@@ -61,8 +60,25 @@ export function analyzeModuleDisplayLabel(moduleId: AnalyzeModuleId): string {
   return MODULE_DISPLAY_LABELS[moduleId] ?? moduleId.replace(/^analysis\./, "");
 }
 
-export function isTrajectoryArtifactPath(path: string | null | undefined): boolean {
+/**
+ * Returns true for internal frequency-domain/eigenmode field stores (e.g.
+ * `eigen/mode_fields.zarr`) that use `.zarr` storage but are NOT time-domain
+ * trajectories.
+ */
+export function isModalFieldStorePath(path: string | null | undefined): boolean {
   if (!path) return false;
+  const normalized = path.trim().replace(/\\/g, "/").toLowerCase();
+  return (
+    normalized.endsWith("/mode_fields.zarr") ||
+    normalized === "mode_fields.zarr" ||
+    normalized.includes("/mode_fields.zarr/") ||
+    normalized.includes("/frequency_domain/") ||
+    normalized.includes("/eigen/")
+  );
+}
+
+export function isTrajectoryArtifactPath(path: string | null | undefined): boolean {
+  if (!path || isModalFieldStorePath(path)) return false;
   const lower = path.trim().toLowerCase();
   return (
     lower.endsWith(".zarr") ||
@@ -321,21 +337,6 @@ function isAnalysisCapabilitiesInput(
   );
 }
 
-function hasMaterialParamsForAnalytic(
-  snapshot: ModelTreeSnapshot | null,
-  capabilities: AnalysisSourceCapabilities | null,
-): boolean {
-  if (capabilities?.hasMaterialParamsForAnalytic) return true;
-  const materials = snapshot?.materials ?? [];
-  for (const material of materials) {
-    const keys = new Set(material.propertyKeys.map((key) => key.toLowerCase()));
-    const hasMs = keys.has("ms") || keys.has("m_s") || keys.has("msat");
-    const hasAex = keys.has("aex") || keys.has("a_ex");
-    if (hasMs && hasAex) return true;
-  }
-  return false;
-}
-
 function manifestStudyProduct(resources?: ModelTreeResources): {
   readonly product: string | null;
   readonly isDispersion: boolean;
@@ -373,7 +374,7 @@ function hasDatasetKind(
 function resolveShortcutStatus(
   moduleId: AnalyzeModuleId,
   stageLinks: readonly StageResultLink[],
-  snapshot: ModelTreeSnapshot | null,
+  _snapshot: ModelTreeSnapshot | null,
   resources: ModelTreeResources | undefined,
   capabilities: AnalysisSourceCapabilities | null,
 ): ShortcutAvailability | null {
@@ -382,7 +383,6 @@ function resolveShortcutStatus(
   const partialLink = matchingLinks.find((link) => link.status === "partial");
   const manifestInfo = manifestStudyProduct(resources);
   const catalogDatasets = resources?.analysisDatasets ?? [];
-  const analyticReady = hasMaterialParamsForAnalytic(snapshot, capabilities);
 
   if (moduleId === "analysis.eigensolve") {
     if (readyLink) {
@@ -416,9 +416,6 @@ function resolveShortcutStatus(
     if (partialLink) {
       return { status: "partial", stageId: partialLink.stageId, badge: partialLink.badgeLabel };
     }
-    if (analyticReady) {
-      return { status: "analytic", badge: "ANALYTIC MODEL" };
-    }
     return null;
   }
 
@@ -447,9 +444,6 @@ function resolveShortcutStatus(
         badge: partialLink.badgeLabel,
       };
     }
-    if (analyticReady) {
-      return { status: "analytic", badge: "ANALYTIC MODEL" };
-    }
     return null;
   }
 
@@ -470,14 +464,22 @@ function resolveShortcutStatus(
   }
 
   if (moduleId === "analysis.postprocess") {
-    if (readyLink) {
-      return { status: "ready", stageId: readyLink.stageId, badge: readyLink.badgeLabel };
+    // Only dynamic time-domain stages or explicit trajectory archives (.zarr/.h5,
+    // excluding internal modal field stores like eigen/mode_fields.zarr) populate
+    // the "Time-Domain .zarr / .h5" shortcut. Static equilibrium `relax` keeps
+    // its own `[Field ↗]` badge on the Study stage node without fabricating a
+    // time-domain trajectory entry under Results.
+    const dynamicLinks = matchingLinks.filter((link) => link.stageKind !== "relax");
+    const readyDynamic = dynamicLinks.find((link) => link.status === "ready");
+    const partialDynamic = dynamicLinks.find((link) => link.status === "partial");
+    if (readyDynamic) {
+      return { status: "ready", stageId: readyDynamic.stageId, badge: readyDynamic.badgeLabel };
     }
     if (hasResourcesTrajectoryOutputs(resources)) {
       return { status: "ready", badge: ".zarr / .h5 ↗" };
     }
-    if (partialLink) {
-      return { status: "partial", stageId: partialLink.stageId, badge: partialLink.badgeLabel };
+    if (partialDynamic) {
+      return { status: "partial", stageId: partialDynamic.stageId, badge: partialDynamic.badgeLabel };
     }
     return null;
   }

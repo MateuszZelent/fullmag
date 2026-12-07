@@ -98,13 +98,14 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
 
     const shortcutsNode = buildModelResultsShortcutsNode(snapshot);
     const labels = (shortcutsNode.children ?? []).map((child) => child.label);
+    // Only actually computed/running physics results appear under Results — static Relax does NOT
+    // populate Time-Domain .zarr/.h5, and queued/absent Dispersion or Hysteresis are omitted.
     expect(labels).toEqual([
       "Eigenmodes",
       "FMR / χ(f)",
-      "Time-Domain .zarr / .h5",
       "All Runs & Folders…",
     ]);
-    // Queued hysteresis and absent dispersion are NOT shown as empty placeholders.
+    expect(labels).not.toContain("Time-Domain .zarr / .h5");
     expect(labels).not.toContain("Hysteresis M(H)");
     expect(labels).not.toContain("Dispersion f(k)");
 
@@ -125,9 +126,9 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
     expect(openInput.source.kind).toBe("active-study");
   });
 
-  it("exposes explicitly badged ANALYTIC MODEL shortcuts when material parameters are known before running", () => {
+  it("omits uncomputed ANALYTIC MODEL placeholders and internal eigenmode mode_fields.zarr stores from Results", () => {
     const caps: AnalysisSourceCapabilities = {
-      discretization: "fdm",
+      discretization: "fem",
       availableDatasets: [],
       supportedModules: ["analysis.runs"],
       supportsSpatial2D: false,
@@ -139,15 +140,42 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
 
     const shortcutsNode = buildModelResultsShortcutsNode(null, caps);
     const children = shortcutsNode.children ?? [];
-    expect(children.map((c) => c.label)).toEqual([
-      "Dispersion f(k)",
-      "FMR / χ(f)",
+    expect(children.map((c) => c.label)).toEqual(["All Runs & Folders…"]);
+    expect(shortcutsNode.badge).toBe("Analyze");
+
+    // Relax + k=0 Eigenmodes with an internal eigen/mode_fields.zarr store must show ONLY Eigenmodes
+    const eigenOnlySnapshot: ModelTreeSnapshot = {
+      domainDiscretization: "fem",
+      materials: [{ id: "py", label: "Permalloy", propertyKeys: ["Ms", "Aex"] }],
+      study: {
+        stages: [
+          { index: 0, kind: "relax", stageId: "relax_1", status: "completed" },
+          {
+            index: 1,
+            kind: "eigenmodes",
+            stageId: "eigen_1",
+            calculationMode: "free_modes",
+            status: "completed",
+            resultOutputCount: 28,
+          },
+        ],
+      },
+    };
+    const eigenResults = buildModelResultsShortcutsNode(eigenOnlySnapshot, {
+      artifacts: {
+        data: [
+          {
+            id: "a1",
+            path: "/runs/epoch-1/analysis/frequency_domain/generations/abc/eigen/mode_fields.zarr",
+          },
+        ],
+      },
+    } as never);
+    expect(eigenResults.badge).toBe("1 ready");
+    expect((eigenResults.children ?? []).map((c) => c.label)).toEqual([
+      "Eigenmodes",
       "All Runs & Folders…",
     ]);
-    expect(children[0]?.badge).toBe("ANALYTIC MODEL");
-    expect(children[0]?.stageResultLink?.status).toBe("analytic");
-    expect(children[1]?.badge).toBe("ANALYTIC MODEL");
-    expect(children[1]?.stageResultLink?.status).toBe("analytic");
   });
 
   it("attaches StageResultLink metadata & context menu across all physics stages (ready and running/partial)", () => {

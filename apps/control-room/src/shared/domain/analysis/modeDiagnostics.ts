@@ -53,6 +53,8 @@ export interface ModeScalarFieldResult {
   min: number;
   max: number;
   maxAmplitude: number;
+  /** Phase-invariant maximum amplitude of the selected scalar component over phi in [0, 2pi). */
+  componentMaxAmplitude: number;
   recommendedColormap: "inferno" | "twilight" | "rdbu";
 }
 
@@ -377,6 +379,7 @@ export function computeModeScalarField(
       min: 0,
       max: 0,
       maxAmplitude: 0,
+      componentMaxAmplitude: 0,
       recommendedColormap:
         repr === "amplitude" ? "inferno" : repr === "phase" ? "twilight" : "rdbu",
     };
@@ -409,6 +412,7 @@ export function computeModeScalarField(
 
   let minVal = Number.POSITIVE_INFINITY;
   let maxVal = Number.NEGATIVE_INFINITY;
+  let componentMaxAmplitude = 0;
 
   for (let i = 0; i < n; i++) {
     const rx = vec.reX[i]!;
@@ -460,6 +464,9 @@ export function computeModeScalarField(
       compIm = iz;
     }
 
+    const compAmp = Math.hypot(compRe, compIm);
+    if (compAmp > componentMaxAmplitude) componentMaxAmplitude = compAmp;
+
     // Rotate phasor by exp(i * phaseSign * phaseRad):
     // (compRe + i*compIm) * (cosP + i*sinP) = (compRe*cosP - compIm*sinP) + i*(compRe*sinP + compIm*cosP)
     const rotRe = compRe * cosP - compIm * sinP;
@@ -495,6 +502,7 @@ export function computeModeScalarField(
     min: Number.isFinite(minVal) ? minVal : 0,
     max: Number.isFinite(maxVal) ? maxVal : 0,
     maxAmplitude,
+    componentMaxAmplitude,
     recommendedColormap:
       repr === "amplitude" ? "inferno" : repr === "phase" ? "twilight" : "rdbu",
   };

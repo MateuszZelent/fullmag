@@ -692,6 +692,11 @@ function FemShaderFieldLayer({
     return out;
   }, [geometry.alphaValues, geometry.scalarValues]);
 
+  const hasVectorValues = Boolean(geometry.vectorValues);
+
+  // Build topology BufferGeometry once per mesh/scale change; dynamic scalar,
+  // alpha-weight, and vector attributes update in place below so harmonic phase
+  // animation never reallocates GPU buffers or recomputes vertex normals.
   const bufferGeometry = useMemo(() => {
     const geom = new BufferGeometry();
     const pos = new Float32Array(geometry.positions.length);
@@ -705,40 +710,80 @@ function FemShaderFieldLayer({
         : Uint32Array.from(geometry.triangles);
     geom.setIndex(new BufferAttribute(idx, 1));
     geom.computeVertexNormals();
+    const vertexCount = Math.floor(geometry.positions.length / 3);
     geom.setAttribute(
       VIEWPORT_3D_SCALAR_VALUE_ATTRIBUTE,
-      new BufferAttribute(normalizedScalars, 1),
+      new BufferAttribute(new Float32Array(vertexCount), 1),
     );
+    const initialAlpha = new Float32Array(vertexCount);
+    initialAlpha.fill(1);
     geom.setAttribute(
       VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE,
-      new BufferAttribute(alphaWeights, 1),
+      new BufferAttribute(initialAlpha, 1),
     );
-    if (geometry.vectorValues) {
+    if (hasVectorValues) {
       geom.setAttribute(
         VIEWPORT_3D_VECTOR_VALUE_ATTRIBUTE,
-        new BufferAttribute(geometry.vectorValues, 3),
+        new BufferAttribute(new Float32Array(vertexCount * 3), 3),
       );
     }
     return tracker.track("geometry", geom);
-  }, [
-    alphaWeights,
-    coordScale,
-    geometry.positions,
-    geometry.triangles,
-    geometry.vectorValues,
-    normalizedScalars,
-    tracker,
-  ]);
+  }, [coordScale, geometry.positions, geometry.triangles, hasVectorValues, tracker]);
   useEffect(() => () => tracker.release("geometry", bufferGeometry), [bufferGeometry, tracker]);
 
+  useEffect(() => {
+    const scalarAttr = bufferGeometry.getAttribute(VIEWPORT_3D_SCALAR_VALUE_ATTRIBUTE) as
+      | BufferAttribute
+      | undefined;
+    if (scalarAttr && scalarAttr.array.length === normalizedScalars.length) {
+      (scalarAttr.array as Float32Array).set(normalizedScalars);
+      scalarAttr.needsUpdate = true;
+    } else {
+      bufferGeometry.setAttribute(
+        VIEWPORT_3D_SCALAR_VALUE_ATTRIBUTE,
+        new BufferAttribute(new Float32Array(normalizedScalars), 1),
+      );
+    }
+
+    const alphaAttr = bufferGeometry.getAttribute(VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE) as
+      | BufferAttribute
+      | undefined;
+    if (alphaAttr && alphaAttr.array.length === alphaWeights.length) {
+      (alphaAttr.array as Float32Array).set(alphaWeights);
+      alphaAttr.needsUpdate = true;
+    } else {
+      bufferGeometry.setAttribute(
+        VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE,
+        new BufferAttribute(new Float32Array(alphaWeights), 1),
+      );
+    }
+
+    if (geometry.vectorValues) {
+      const vecAttr = bufferGeometry.getAttribute(VIEWPORT_3D_VECTOR_VALUE_ATTRIBUTE) as
+        | BufferAttribute
+        | undefined;
+      if (vecAttr && vecAttr.array.length === geometry.vectorValues.length) {
+        (vecAttr.array as Float32Array).set(geometry.vectorValues);
+        vecAttr.needsUpdate = true;
+      } else {
+        bufferGeometry.setAttribute(
+          VIEWPORT_3D_VECTOR_VALUE_ATTRIBUTE,
+          new BufferAttribute(new Float32Array(geometry.vectorValues), 3),
+        );
+      }
+    }
+    invalidate();
+  }, [alphaWeights, bufferGeometry, geometry.vectorValues, invalidate, normalizedScalars]);
+
+  // Keep ShaderMaterial / Viewport3DFieldPresentationMaterial stable across
+  // phase animation frames; dynamic range uniforms update in place below.
   const shaderMaterial = useMemo(() => {
     const scalarBuffer: ScalarColorBuffer = {
       colors: new Float32Array(0),
-      colorMode: useDirectionColor && geometry.vectorValues ? "orientation" : "scalar",
+      colorMode: useDirectionColor && hasVectorValues ? "orientation" : "scalar",
       colorPalette: colormap,
-      range: { min: range.min, max: range.max },
-      scalarValues: normalizedScalars,
-      vectorValues: geometry.vectorValues ?? undefined,
+      range: { min: 0, max: 1 },
+      scalarValues: new Float32Array(0),
     };
     const isTransparent = amplitudeAlpha || rasterOpacity < 0.999;
     const mat = createScalarSurfaceShaderMaterial(scalarBuffer, {
@@ -759,11 +804,8 @@ function FemShaderFieldLayer({
   }, [
     amplitudeAlpha,
     colormap,
-    geometry.vectorValues,
+    hasVectorValues,
     metalness,
-    normalizedScalars,
-    range.max,
-    range.min,
     rasterOpacity,
     renderMode,
     roughness,
@@ -772,6 +814,16 @@ function FemShaderFieldLayer({
     useDirectionColor,
   ]);
   useEffect(() => () => tracker.release("material", shaderMaterial), [shaderMaterial, tracker]);
+
+  useEffect(() => {
+    if (shaderMaterial.uniforms.fmScalarMin) {
+      shaderMaterial.uniforms.fmScalarMin.value = range.min;
+    }
+    if (shaderMaterial.uniforms.fmScalarMax) {
+      shaderMaterial.uniforms.fmScalarMax.value = range.max;
+    }
+    invalidate();
+  }, [invalidate, range.max, range.min, shaderMaterial]);
 
   const wireMaterial = useMemo(
     () =>

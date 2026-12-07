@@ -721,6 +721,7 @@ export function SpatialModeViewerPane({
       scalar,
       mask: planarMask,
       worldVectors,
+      phasorEnvelopeMax: scalarField.componentMaxAmplitude,
       sampleIdentity: `${primaryRef?.id ?? "field"}:${plane}:${sliceFraction.toFixed(3)}:${effectiveRepresentation}:${effectiveComponent ?? "auto"}:${Math.round(phaseSliderRad * 100)}`,
     };
   }, [
@@ -738,7 +739,10 @@ export function SpatialModeViewerPane({
   ]);
 
   // Live 3D engine inputs (`StandaloneFieldViewport3D`)
-  const geometry3D = useMemo<StandaloneField3DGeometry | null>(() => {
+  const geometry3DBundle = useMemo<{
+    readonly geometry: StandaloneField3DGeometry;
+    readonly phasorEnvelopeMax: number;
+  } | null>(() => {
     if (mode !== "3d" || !primaryResolved.data) return null;
     const field = primaryResolved.data;
     const m0Dir = field.m0Dir ?? [0, 0, 1];
@@ -785,8 +789,12 @@ export function SpatialModeViewerPane({
         alphaValues[i] = a;
         if (Number.isFinite(a) && a > maxAbs) maxAbs = a;
       }
-      if (maxAbs > 1e-30) {
-        const inv = 1 / maxAbs;
+      const alphaScaleDenom =
+        effectiveRepresentation === "phasor" && scalarField.componentMaxAmplitude > 1e-30
+          ? scalarField.componentMaxAmplitude
+          : maxAbs;
+      if (alphaScaleDenom > 1e-30) {
+        const inv = 1 / alphaScaleDenom;
         for (let i = 0; i < pointCount; i += 1) alphaValues[i] = Math.min(1, alphaValues[i]! * inv);
       } else {
         alphaValues.fill(1);
@@ -805,24 +813,30 @@ export function SpatialModeViewerPane({
       const bounds: readonly [number, number, number, number, number, number] =
         field.bounds ?? [0, field.nx * 5e-9, 0, field.ny * 5e-9, 0, field.nz * 5e-9];
       return {
-        kind: "fdm-grid",
-        nx: field.nx,
-        ny: field.ny,
-        nz: field.nz,
-        bounds,
-        scalarValues,
-        alphaValues,
-        vectorValues,
+        geometry: {
+          kind: "fdm-grid",
+          nx: field.nx,
+          ny: field.ny,
+          nz: field.nz,
+          bounds,
+          scalarValues,
+          alphaValues,
+          vectorValues,
+        },
+        phasorEnvelopeMax: scalarField.componentMaxAmplitude,
       };
     }
 
     return {
-      kind: "fem-surface",
-      positions: field.positions,
-      triangles: field.triangles,
-      scalarValues,
-      alphaValues,
-      vectorValues,
+      geometry: {
+        kind: "fem-surface",
+        positions: field.positions,
+        triangles: field.triangles,
+        scalarValues,
+        alphaValues,
+        vectorValues,
+      },
+      phasorEnvelopeMax: scalarField.componentMaxAmplitude,
     };
   }, [
     effectiveComponent,
@@ -832,6 +846,49 @@ export function SpatialModeViewerPane({
     phaseSliderRad,
     primaryRef?.phasorConvention,
     primaryResolved.data,
+  ]);
+  const geometry3D = geometry3DBundle?.geometry ?? null;
+
+  // Lock a phase-invariant symmetric envelope [-M, +M] in Phasor mode (and [-pi, +pi] in Phase mode)
+  // when rangeMode is not manual so standing waves breathe smoothly through zero instead of rescaling
+  // every animation frame.
+  const viewerRangeProps = useMemo<{
+    readonly rangeMode: "auto" | "symmetric" | "manual";
+    readonly rangeMin: number | null;
+    readonly rangeMax: number | null;
+  }>(() => {
+    if (spatialViz.rangeMode === "manual") {
+      return {
+        rangeMode: "manual",
+        rangeMin: spatialViz.rangeMin,
+        rangeMax: spatialViz.rangeMax,
+      };
+    }
+    if (effectiveRepresentation === "phase") {
+      return { rangeMode: "manual", rangeMin: -Math.PI, rangeMax: Math.PI };
+    }
+    if (effectiveRepresentation === "phasor") {
+      const envelope =
+        mode === "3d"
+          ? (geometry3DBundle?.phasorEnvelopeMax ?? 0)
+          : (planar2DInputs?.phasorEnvelopeMax ?? 0);
+      if (Number.isFinite(envelope) && envelope > 1e-30) {
+        return { rangeMode: "manual", rangeMin: -envelope, rangeMax: envelope };
+      }
+    }
+    return {
+      rangeMode: spatialViz.rangeMode,
+      rangeMin: spatialViz.rangeMin,
+      rangeMax: spatialViz.rangeMax,
+    };
+  }, [
+    effectiveRepresentation,
+    geometry3DBundle?.phasorEnvelopeMax,
+    mode,
+    planar2DInputs?.phasorEnvelopeMax,
+    spatialViz.rangeMax,
+    spatialViz.rangeMin,
+    spatialViz.rangeMode,
   ]);
 
   const [chordZeroCrossings, setChordZeroCrossings] = useState<number>(0);
@@ -876,23 +933,7 @@ export function SpatialModeViewerPane({
 
   // Draw docked 1D chord cut (in 2D mode) and Mode A vs B comparison canvases
   const themeRevision = useThemeRevision();
-  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches,
-  );
   const [canvasResizeRevision, setCanvasResizeRevision] = useState(0);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mql = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const onChange = () => {
-      setPrefersReducedMotion(mql.matches);
-      if (mql.matches) setIsPlaying(false);
-    };
-    mql.addEventListener?.("change", onChange);
-    return () => mql.removeEventListener?.("change", onChange);
-  }, []);
 
   useEffect(() => {
     if (!roiBrushArmed) return;
@@ -1181,14 +1222,11 @@ export function SpatialModeViewerPane({
     });
   }, [drawAuxiliaryCanvases, phaseClock]);
 
+  // Harmonic phase playback never auto-starts (`isPlaying` defaults to `false`),
+  // so an explicit user click on the Play button runs even when OS Reduced Motion
+  // is enabled.
   useEffect(() => {
     if (!isPlaying) return;
-    if (
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
-    ) {
-      return;
-    }
 
     let rafId = 0;
     let lastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -1214,9 +1252,48 @@ export function SpatialModeViewerPane({
     };
   }, [isPlaying, phaseClock]);
 
+  // Amplitude |m̃| and Stokes chirality s_3 are strictly phase-invariant, so
+  // clicking Play or scrubbing φ automatically switches to the harmonic Phasor
+  // representation (and a signed axis component) so the standing/traveling wave
+  // visibly oscillates.
+  const ensurePhaseAnimatedRepresentation = useCallback(() => {
+    if (primaryRef?.sourceKind === "saved-field") return;
+    if (effectiveRepresentation === "amplitude" || effectiveRepresentation === "chirality") {
+      setRepresentation("phasor");
+      if (primaryRef) {
+        store.setActiveResultFieldRef({
+          ...primaryRef,
+          representation: "phasor",
+        });
+      }
+      if (spatialViz.component === "magnitude" || spatialViz.component === "direction") {
+        store.patchSpatialVisualization({
+          component: resolveDominantVectorComponent(primaryResolved.data),
+        });
+      }
+    }
+  }, [
+    effectiveRepresentation,
+    primaryRef,
+    primaryResolved.data,
+    spatialViz.component,
+    store,
+  ]);
+
+  const handleTogglePhasePlayback = useCallback(() => {
+    setIsPlaying((prev) => {
+      const next = !prev;
+      if (next) {
+        ensurePhaseAnimatedRepresentation();
+      }
+      return next;
+    });
+  }, [ensurePhaseAnimatedRepresentation]);
+
   const handlePhaseSliderChange = useCallback(
     (nextPhase: number) => {
       setIsPlaying(false);
+      ensurePhaseAnimatedRepresentation();
       phaseRadRef.current = nextPhase;
       setPhaseSliderRad(nextPhase);
       if (phaseClock) {
@@ -1225,7 +1302,7 @@ export function SpatialModeViewerPane({
         drawAuxiliaryCanvases(nextPhase);
       }
     },
-    [drawAuxiliaryCanvases, phaseClock],
+    [drawAuxiliaryCanvases, ensurePhaseAnimatedRepresentation, phaseClock],
   );
 
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
@@ -1921,9 +1998,9 @@ export function SpatialModeViewerPane({
                 mask={planar2DInputs.mask}
                 plane={plane}
                 quantityId={quantityId}
-                rangeMax={spatialViz.rangeMax}
-                rangeMin={spatialViz.rangeMin}
-                rangeMode={spatialViz.rangeMode}
+                rangeMax={viewerRangeProps.rangeMax}
+                rangeMin={viewerRangeProps.rangeMin}
+                rangeMode={viewerRangeProps.rangeMode}
                 rasterOpacity={spatialViz.rasterOpacity}
                 resolution={planar2DInputs.resolution}
                 sampleIdentity={planar2DInputs.sampleIdentity}
@@ -2113,9 +2190,9 @@ export function SpatialModeViewerPane({
                   geometry={geometry3D}
                   qualityProfile={spatialViz.qualityProfile3D}
                   quantityId={quantityId}
-                  rangeMax={spatialViz.rangeMax}
-                  rangeMin={spatialViz.rangeMin}
-                  rangeMode={spatialViz.rangeMode}
+                  rangeMax={viewerRangeProps.rangeMax}
+                  rangeMin={viewerRangeProps.rangeMin}
+                  rangeMode={viewerRangeProps.rangeMode}
                   rasterOpacity={spatialViz.rasterOpacity}
                   renderMode={spatialViz.renderMode3D}
                   showArrows={showArrows}
@@ -2169,24 +2246,15 @@ export function SpatialModeViewerPane({
         {!isSavedRealField ? (
           <div className="fm-spatial-viewer__slider-row">
             <button
-              aria-label={
-                prefersReducedMotion
-                  ? "Phase animation disabled (prefers-reduced-motion active); use the phase slider"
-                  : isPlaying
-                    ? "Pause phase animation"
-                    : "Play phase animation"
-              }
-              aria-pressed={!prefersReducedMotion && isPlaying}
+              aria-label={isPlaying ? "Pause phase animation" : "Play phase animation"}
+              aria-pressed={isPlaying}
               className="fm-spatial-viewer__seg-btn"
-              disabled={prefersReducedMotion}
-              onClick={() => {
-                if (!prefersReducedMotion) setIsPlaying((v) => !v);
-              }}
+              onClick={handleTogglePhasePlayback}
               title={
-                prefersReducedMotion
-                  ? "Disabled by OS Reduced Motion setting — scrub the φ slider instead"
-                  : isPlaying
-                    ? "Pause harmonic phase animation"
+                isPlaying
+                  ? "Pause harmonic phase animation"
+                  : effectiveRepresentation === "amplitude" || effectiveRepresentation === "chirality"
+                    ? "Switch to Phasor and animate harmonic phase φ"
                     : "Play harmonic phase animation"
               }
               type="button"
