@@ -19,6 +19,7 @@ Build models and run micromagnetic studies in Control Room, from static relaxati
 ## Spin-wave dynamics and spectral analysis
 
 - {doc}`control-room-spin-wave-dispersion` walks step-by-step through a GPU FDM Damon–Eshbach spin-wave dispersion study in a Permalloy waveguide—including absorbing boundary layers, a broadband `sinc` antenna, continuous HDF5 streaming, GPU `cuFFT` postprocessing, interactive 2D/3D dispersion plots, and analytical Kalinikos–Slavin waveguide validation.
+- {doc}`control-room-magnonic-crystal-fmr` benchmarks ferromagnetic resonance (FMR) modes and spatial mode profiles in a 1 µm × 1 µm × 20 nm Permalloy antidot magnonic crystal across three solvers—**FDM Time-Domain FFT**, **FEM Time-Domain FFT**, and **FEM $k = 0$ Eigensolve** from the relaxed equilibrium state—with step-by-step Control Room workflows and an interactive cross-solver benchmark comparison.
 
 ## Geometry, textures, and meshing
 
@@ -34,6 +35,7 @@ Build models and run micromagnetic studies in Control Room, from static relaxati
 control-room-fdm-relaxation
 control-room-fem-relaxation
 control-room-spin-wave-dispersion
+control-room-magnonic-crystal-fmr
 control-room-perforated-film
 control-room-3d-transforms
 control-room-magnetic-textures
