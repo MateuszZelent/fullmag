@@ -2548,6 +2548,48 @@ fullmag_fdm_backend *fullmag_fdm_backend_create_v2(
 #endif
 }
 
+int fullmag_fdm_backend_set_multilayer_layer_volume_transfer_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t layer_index,
+    const uint64_t *push_offsets,
+    const uint64_t *push_indices,
+    const double *push_weights,
+    uint64_t push_cell_count,
+    uint64_t push_entry_count,
+    const uint64_t *pull_offsets,
+    const uint64_t *pull_indices,
+    const double *pull_weights,
+    uint64_t pull_cell_count,
+    uint64_t pull_entry_count)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto &ctx = *reinterpret_cast<Context *>(handle);
+    if (!context_set_multilayer_layer_volume_transfer_v1(
+            ctx,
+            layer_index,
+            push_offsets,
+            push_indices,
+            push_weights,
+            push_cell_count,
+            push_entry_count,
+            pull_offsets,
+            pull_indices,
+            pull_weights,
+            pull_cell_count,
+            pull_entry_count))
+    {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle; (void)layer_index; (void)push_offsets; (void)push_indices; (void)push_weights;
+    (void)push_cell_count; (void)push_entry_count; (void)pull_offsets; (void)pull_indices;
+    (void)pull_weights; (void)pull_cell_count; (void)pull_entry_count;
+    return FULLMAG_FDM_ERR_UNAVAILABLE;
+#endif
+}
+
 int fullmag_fdm_backend_set_multilayer_xy_periodic_v1(
     fullmag_fdm_backend *handle)
 {

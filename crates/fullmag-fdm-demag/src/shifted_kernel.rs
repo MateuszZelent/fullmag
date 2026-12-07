@@ -128,6 +128,30 @@ pub fn try_compute_shifted_kernel_pair(
     Ok(kernel)
 }
 
+/// 2/3/5-smooth variant of [`try_compute_shifted_kernel_pair`] with `pz = 1`
+/// when `conv_cells[2] == 1`.
+pub fn try_compute_shifted_kernel_pair_smooth(
+    conv_cells: [usize; 3],
+    source_cell_size: [f64; 3],
+    destination_cell_size: [f64; 3],
+    offset: [f64; 3],
+) -> Result<TensorDemagKernel, KernelBuildError> {
+    let nk = newell::try_compute_newell_kernels_shifted_pair_smooth(
+        conv_cells[0],
+        conv_cells[1],
+        conv_cells[2],
+        source_cell_size,
+        destination_cell_size,
+        offset,
+    )?;
+    let px = nk.px;
+    let py = nk.py;
+    let pz = nk.pz;
+    let kernel = fft_newell_to_kernel(nk, px, py, pz);
+    ensure_kernel_finite(&kernel)?;
+    Ok(kernel)
+}
+
 /// Build a shifted or self kernel for truncated periodic images in X and Y.
 ///
 /// `z_shift` is the destination-minus-source displacement in metres. Pass
