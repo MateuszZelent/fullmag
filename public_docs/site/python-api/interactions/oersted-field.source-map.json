@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/interactions/oersted-field.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "71f759b0598294c768caa9a013f05b6120bf22ba"
   },
   "backend_matrix": [
     {
@@ -113,6 +113,16 @@
         "meaning": "stable interaction identifier",
         "backend_support": "FEM/FDM CPU/GPU: IR; resolver-specific",
         "problem_ir": "id"
+      },
+      {
+        "python": "realization",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`None`, `\"direct_tetra_quadrature\"`, or `\"fem_vector_potential\"` (case-insensitive)",
+        "meaning": "explicit FEM Oersted solver realization (`OE-F1` vs `OE-F2`)",
+        "backend_support": "FEM CPU: normal-runtime explicit `OE-F1`/`OE-F2` dispatch (`PR #688`); FEM GPU: `OE-F1` hybrid; FDM: unsupported/fail-closed",
+        "problem_ir": "realization"
       },
       {
         "python": "fm.OerstedCylinder.current",

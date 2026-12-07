@@ -147,21 +147,28 @@ $4\,096$ cells), FullMag FDM S-state relaxation agrees closely with MuMax3 3.12:
 
 ### Current SP4 status
 
-Clean-tree RTX 4080 SUPER (`sm_89`) **FEM GPU (`FP64`, `coarse` $3.0\;\mathrm{nm}$ / `baseline` airbox, `mumax3_sp4_v1`)** receipts were collected on **2026-12-06** (`1b6503b28abd`, `source_snapshot_id = 2522003809ec...`, `device_hypre_poisson`, `lossy_fallback_used = false`, `provenance_errors = []` across relaxations, dynamics, and bracketing zero-crossing replays; $11/11$ NIST reference manifest files verified):
+RTX 4080 SUPER (`sm_89`) **FEM (`FP64`, `all_tet` $P_2$ `mumax3_sp4_v1`, `device_hypre_poisson` / `cuDSS`, `lossy_fallback_used = false`, `provenance_errors = []`)** receipts were collected across `coarse` ($3.0\;\mathrm{nm}$, `193 298` $P_2$ DOFs, `0.75 GB` VRAM, including `11/11` verified NIST manifest files & zero-crossing replays on **2026-12-06**) and extended to **`medium` ($2.0\;\mathrm{nm}$, `48 864` nodes / `360 450` $P_2$ DOFs, `1.29 GB` `cuDSS` VRAM)** plus **`coarse` CPU↔GPU relaxation parity** on **2026-12-07** (`71f759b059`):
 
-| SP4 GPU `coarse/baseline` phase | Measured clean-tree result | NIST reference / gate | Phase check |
+| SP4 FEM `all_tet` ($P_2$, `baseline`) phase | Measured RTX 4080 SUPER result | NIST reference / gate | Phase check |
 |---|---|---|---|
-| S-state relaxation (`projected_gradient_bb`) | $E_{\mathrm{total}} = 6.230721 \times 10^{-19}\;\mathrm{J}$, $87$ samples, $\tau_{\max} = 9.80 \times 10^{-6}\;\mathrm{T}$, norm defect $2.22 \times 10^{-16}$, midplane corr. **`0.999918`** (RMSE `[0.0074, 0.0105, 5.2e-5]`) | OOMMF `stdprob4-start.omf` ($\ge 0.90$, RMSE $\le 0.15$) | **PASS** |
-| S-state relaxation (`nonlinear_cg`) | $E_{\mathrm{total}} = 6.230721 \times 10^{-19}\;\mathrm{J}$, $572$ samples, $\tau_{\max} = 9.93 \times 10^{-6}\;\mathrm{T}$, norm defect $2.22 \times 10^{-16}$, midplane corr. **`0.999918`** (RMSE `[0.0074, 0.0105, 5.2e-5]`) | OOMMF `stdprob4-start.omf` ($\ge 0.90$, RMSE $\le 0.15$) | **PASS** |
-| Field 1 (`case-a`, $1.0\;\mathrm{ns}$, $25\,547$ rows + replays) | Crossing **`138.185 ps`**; envelope `norm_rms = [0.349, 0.532, 0.300]`, `norm_p99 = [0.837, 1.417, 0.626]`; zero-crossing map corr. **`0.999855`**, RMSE `[0.0122, 0.0111, 0.0044]` | Crossing `[137.969, 139.897] ps`, `norm_rms <= 1.0`, `norm_p99 <= 3.0`, map corr. $\ge 0.90$ | **PASS** ($1\;\mathrm{ns}$ NIST envelope & map; $5\;\mathrm{ns}$ equilibrium open) |
-| Field 2 (`case-b`, $1.0\;\mathrm{ns}$, $25\,487$ rows + replays) | Crossing **`136.095 ps`** (`0.125 ps` / `0.09%` ahead of NIST lower bound); `norm_rms = [1.483, 1.636, 0.932]`, `norm_p99 = [5.030, 5.442, 2.699]`; zero-crossing map corr. **`0.998315`**, RMSE `[0.0391, 0.0423, 0.0073]` | Crossing `[136.220, 138.239] ps`, `norm_rms <= 1.0`, `norm_p99 <= 3.0`, map corr. $\ge 0.90$ | **Spatial map PASS; `coarse` $h=3\;\mathrm{nm}$ timing/envelope open** |
+| `coarse` ($3\;\mathrm{nm}$) S-state relax (`pgbb` GPU & CPU, `ncg` GPU) | GPU `pgbb` (`46 s`, `85` steps) $E_{\mathrm{total}} = 6.230721 \times 10^{-19}\;\mathrm{J}$, CPU `pgbb` (`132 s`, `85` steps) rel. diff **`1.24e-9`**; `ncg` matches to 7 digits; norm defect $2.22 \times 10^{-16}$; midplane corr. **`0.999918`** (RMSE `[0.0074, 0.0105, 5.2e-5]`) | OOMMF `stdprob4-start.omf` ($\ge 0.90$, RMSE $\le 0.15$) | **PASS** (GPU + CPU parity) |
+| **`medium` ($2\;\mathrm{nm}$) S-state relax (`pgbb` GPU)** | `95 s`, `76` steps, $E_{\mathrm{ex}} = 8.2648 \times 10^{-20}\;\mathrm{J}$, $E_{\mathrm{demag}} = 5.4178 \times 10^{-19}\;\mathrm{J}$, $E_{\mathrm{total}} = 6.244324 \times 10^{-19}\;\mathrm{J}$ (`+0.22%` toward FDM), midplane corr. **`0.999941`** (RMSE `[0.0065, 0.0088, 6.8e-5]`) | OOMMF `stdprob4-start.omf` ($\ge 0.90$, RMSE $\le 0.15$) | **PASS** |
+| `coarse` ($3\;\mathrm{nm}$) Field 1 (`case-a`, $1.0\;\mathrm{ns}$, `593 s`) | Crossing **`138.185 ps`**; envelope `norm_rms = [0.349, 0.533, 0.300]`, `norm_p99 = [0.834, 1.415, 0.626]`; zero-crossing map corr. **`0.999855`**, RMSE `[0.0122, 0.0111, 0.0044]` | Crossing `[137.969, 139.897] ps`, `norm_rms <= 1.0`, `norm_p99 <= 3.0`, map corr. $\ge 0.90$ | **PASS** ($1\;\mathrm{ns}$ envelope & map) |
+| **`medium` ($2\;\mathrm{nm}$) Field 1 (`case-a`, $1.0\;\mathrm{ns}$, `1 405 s`, `38 401` steps)** | Crossing **`138.099 ps`**; envelope improves to `norm_rms = [0.281, 0.420, 0.242]`, `norm_p99 = [0.665, 1.109, 0.507]`; `coarse → medium` RMSE `[0.0018, 0.0051, 0.0012]`, $\Delta t_{\mathrm{cross}} = 0.086\;\mathrm{ps}$, $E_{\mathrm{total}}(1\;\mathrm{ns})$ diff **`0.009%`** | Crossing `[137.969, 139.897] ps`, `norm_rms <= 1.0`, `norm_p99 <= 3.0` | **PASS** ($1\;\mathrm{ns}$ NIST envelope; $5\;\mathrm{ns}$ & map replay open) |
+| `coarse` ($3\;\mathrm{nm}$) Field 2 (`case-b`, $1.0\;\mathrm{ns}$, `577 s`) | Crossing **`136.095 ps`** (`-0.125 ps` ahead of NIST lower bound); `norm_rms = [1.483, 1.652, 0.934]`, `norm_p99 = [5.031, 5.588, 2.702]`; zero-crossing map corr. **`0.998315`**, RMSE `[0.0391, 0.0423, 0.0073]` | Crossing `[136.220, 138.239] ps`, `norm_rms <= 1.0`, `norm_p99 <= 3.0`, map corr. $\ge 0.90$ | **Spatial map PASS; timing/envelope open** |
+| **`medium` ($2\;\mathrm{nm}$) Field 2 (`case-b`, $1.0\;\mathrm{ns}$, `1 398 s`, `38 235` steps)** | Crossing **`136.021 ps`** (`-0.198 ps` ahead of NIST lower bound on `baseline` airbox); envelope improves `-17%` to `norm_rms = [1.261, 1.370, 0.796]`, `norm_p99 = [4.526, 4.790, 2.324]`, `endpoint_err = 0.0623`; `coarse → medium` RMSE `[0.0079, 0.0131, 0.0034]`, $\Delta t_{\mathrm{cross}} = 0.073\;\mathrm{ps}$ | Crossing `[136.220, 138.239] ps`, `norm_rms <= 1.0`, `norm_p99 <= 3.0` | **Envelope improved; `baseline` airbox phase lead open** |
 
-FDM S-state relaxation matches MuMax3 to $0.03\%$ in total energy. However, full FEM time-domain SP4
+A companion **14-run `mixed_p1` ($P_1$ scalar potential, `L = 1`, `native`)** 2-mesh (`coarse`/`medium`) × 2-airbox (`baseline`/`expanded`) × 2-solver (`cuDSS` vs `hypre_krylov`) diagnostic campaign on the same RTX 4080 SUPER build quantified two key solver and discretization facts:
+
+- **Linear-solver parity & speedup (`cuDSS` vs `hypre_krylov`, `coarse/baseline`):** Relaxation agrees to `7.8e-10` in $E_{\mathrm{total}}$ (`70 s` vs `64 s`); dynamic `case-a` ($1.0\;\mathrm{ns}$, `5 701` vs `5 732` RK45 steps) runs **`6.40×` faster end-to-end** (`111 s` vs `710 s`; `6 ms/step` vs `108 ms/step` = **`18×`** per step) with **`1.2e-14`** relative terminal energy agreement, `crossing_delta = 1.73e-24 s`, `trajectory_rmse <= 4.85e-7`, and `endpoint_delta <= 2.91e-13`.
+- **Why $P_2$ is required for thin-film SP4 accuracy (`P1` vs `P2`):** Across both meshes and airboxes, `mixed_p1` ($P_1$) exhibits a persistent ~15% thin-film demagnetization energy deficit ($E_{\mathrm{total}} = 5.33\text{–}5.40 \times 10^{-19}\;\mathrm{J}$ vs $6.23\text{–}6.24 \times 10^{-19}\;\mathrm{J}$ for `all_tet` $P_2$ and $6.298 \times 10^{-19}\;\mathrm{J}$ for FDM/MuMax3; expanding the airbox shifts $E_{\mathrm{total}}$ by `-1.76%` to `-1.83%` and crossings by `-0.38` to `-0.67 ps`), causing `3.15–4.42 ps` early switching (`134.8–134.0 ps` `case-a`, `132.3–131.8 ps` `case-b`) and `max_norm_rms = 4.66–7.93`. Additionally, `coarse` `mixed_p1` CPU (`cpu_poisson_hypre/cg`) fails closed because FullMag's independent Euclidean residual certifier measures `3.536e-12 > rtol = 1e-12`, whereas `coarse` `all_tet` $P_2$ CPU passes `rtol = 1e-12` cleanly.
+
+FDM S-state relaxation matches MuMax3 to $0.03\%$ in total energy. Full FEM time-domain SP4
 qualification (`just verify-fem-standard-problem-4 --qualifying`) truthfully remains
-**`unvalidated` / `partial`**: the `coarse` ($3.0\;\mathrm{nm}$) GPU Field 2 (`case-b`) reversal
-exhibits a `0.125 ps` phase lead relative to the NIST reference interval, and closing the full
-16-run `5 ns` matrix across all three meshes (`coarse`/`medium`/`fine`), both airboxes
-(`baseline`/`expanded`), and strict CPU↔GPU parity (`coarse` GPU $1\;\mathrm{ns} \approx 13.3\;\mathrm{min}$,
+**`unvalidated` / `partial`**: Field 2 (`case-b`) on the `baseline` airbox retains a `0.13–0.20 ps`
+phase lead relative to NIST across `coarse` and `medium`, and closing the full 16-run `5 ns` matrix
+across `fine` ($1.5\;\mathrm{nm}$), $P_2$ `expanded` airbox, `5.0 ns` equilibrium tail, zero-crossing
+replays on `medium`/`fine`, and strict CPU↔GPU dynamic parity (`medium` GPU $1\;\mathrm{ns} \approx 23.4\;\mathrm{min}$,
 so full `fine` CPU $5\;\mathrm{ns}$ requires a multi-day batch campaign) remains open.
 
 ## µMAG Standard Problem 5 (SP5) — bounded FDM qualification
@@ -201,26 +208,36 @@ Using the explicit MuMax3 `DemagAccuracy = 24` full-field reference (`converged_
   (`time_integrator.abm3.fixed.v1`) is `reference_executable` with source-level third-order and
   bitwise-checkpoint coverage, but has no managed SP5 qualification receipt. Adaptive RK45, `FP32`,
   general grids, and the canonical `zhang_li.fullmag.v1` family remain unvalidated.
-- **FEM SP5 counterpart:** [`examples/mumax_standard_problem_5_fem.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/examples/mumax_standard_problem_5_fem.py)
-  uses the separate `zhang_li.fullmag.v1` / `zl_central_reference_v1` operator. On **2026-12-06**
-  (clean-tree `1b6503b28abd`, RTX 4080 SUPER `sm_89`, `FP64`, `lossy_fallback_used = false`),
-  a full **$1.0\;\mathrm{ns}$ FEM GPU diagnostic trajectory** (`fem_native_gpu`, `projected_gradient_bb`
-  relax `tolT = 1e-6`, $h_{\max} = 8\;\mathrm{nm}$, $761\,825$ steps, $751\,825$ scalar rows)
-  completed to $t = 1.0\;\mathrm{ns}$ with $\bar{\mathbf{m}} = (0.01858, -0.13434, 0.01892)$,
-  $E_{\mathrm{ex}} = 2.7105 \times 10^{-18}\;\mathrm{J}$, and $E_{\mathrm{demag}} = 8.6630 \times 10^{-19}\;\mathrm{J}$
-  ($E_{\mathrm{total}} = 3.5768 \times 10^{-18}\;\mathrm{J}$). On the same clean build, fixed-step
-  `heun` ($\Delta t = 10^{-13}\;\mathrm{s}$) FDM GPU vs FDM CPU SP5 matched to
-  $\|\Delta\bar{\mathbf{m}}\|_2 = 3.56 \times 10^{-14}$ and $|\Delta E_{\mathrm{total}}| = 5.32 \times 10^{-32}\;\mathrm{J}$
-  ($\bar{\mathbf{m}} = (-0.23466, -0.09451, 0.02294)$, $E_{\mathrm{ex}} = 2.7333 \times 10^{-18}\;\mathrm{J}$,
-  $E_{\mathrm{demag}} = 1.1940 \times 10^{-18}\;\mathrm{J}$). Comparing the coarse $h_{\max} = 8\;\mathrm{nm}$
-  FEM GPU endpoint against FDM (`scripts/compare_sp5_scalar_runs.py`, `status = "diagnostic"`,
-  `equivalence_established = false`) shows $E_{\mathrm{ex}}$ within $0.83\%$ but a $-27.4\%$
-  demagnetization energy deficit and $\|\Delta\bar{\mathbf{m}}\|_2 = 0.2564$ because $h_{\max} = 8\;\mathrm{nm}$
-  is coarser than the Permalloy exchange length $\ell_{\mathrm{ex}} \approx 5.7\;\mathrm{nm}$ at the
-  vortex core. Exact affine-$P_1$ volume restriction
-  ([`build_tet4_cartesian_restriction`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/analysis/fem_cartesian_restriction.py#L603))
-  is implemented, while three-level FEM $h$-refinement ($h_{\max} \le 6\;\mathrm{nm}$), controlled
-  $\Delta t$ sweeps, and FEM SP5 qualification remain open.
+- **FEM SP5 counterpart & Zhang–Li skew-tetra convergence (PR #689):**
+  [`examples/mumax_standard_problem_5_fem.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/examples/mumax_standard_problem_5_fem.py)
+  uses the canonical `zhang_li.fullmag.v1` / `zl_central_reference_v1` operator. In **PR #689 (`71f759b059`)**,
+  replacing unconstrained OCC 3D meshing (which fell back to Frontal and introduced two `452 pm`
+  slivers, collapsing `rk45` to `1.31 fs` / `761 825` steps) with sliver-free
+  `plate.mesh.thin_film(..., layers=max(2, round(10nm/hmax)), topology="tetrahedral", order=1)`
+  (`min_char_size = 3.06 nm` at `8 nm`, **50× faster** stepping) enabled a 3-level RTX 4080 SUPER
+  `FP64` `projected_gradient_bb` + $1.0\;\mathrm{ns}$ GPU $h$-refinement campaign (`8`, `6`, `4 nm`)
+  compared against FDM SP5 (`32×32×4`, fixed-step `heun` CPU↔GPU `avg_m_l2_difference = 3.56e-14`):
+
+  | Discretization ($t = 1.0\;\mathrm{ns}$, RTX 4080 SUPER `FP64`) | Relax `E_total` [$\mathrm{aJ}$] (eq. $\lVert \bar{\mathbf{m}} \rVert_2$) | Dynamic `E_ex` [$\mathrm{aJ}$] | Dynamic `E_demag` [$\mathrm{aJ}$] | Dynamic `E_total` [$\mathrm{aJ}$] | Dynamic $\bar{\mathbf{m}}(1.0\;\mathrm{ns})$ | RHS evals |
+  |---|---:|---:|---:|---:|---|---:|
+  | **FDM SP5** (`32×32×4`, `zhang_li.mumax3.v1`) | `3.7164` (`m_z = 0.02674`) | `2.7333` | `1.1940` | `3.9273` | `(-0.23466, -0.09451, +0.02294)` | fixed `heun` |
+  | **FEM `thin_film`** $h_{\max} = 8\;\mathrm{nm}$ | `3.4597` (`0.04597`) | `2.7240` | `0.8041` | `3.5282` | `(+0.01585, -0.20718, +0.00028)` | `22 843` |
+  | **FEM `thin_film`** $h_{\max} = 6\;\mathrm{nm}$ | `3.6677` (`0.01981`) | `2.7287` | `1.0472` | `3.7759` | `(+0.21863, +0.07540, +0.01836)` | `40 125` |
+  | **FEM `thin_film`** $h_{\max} = 4\;\mathrm{nm}$ | `3.6772` (`0.001382`, `m_z = 0.02573`) | **`2.7340`** (`+0.024%`) | `1.1471` | **`3.8811`** (`-1.18%`) | `(+0.23191, +0.09256, +0.02189)` | `55 149` |
+
+  At $h_{\max} = 4\;\mathrm{nm} < \ell_{\mathrm{ex}}$, FEM converges cleanly toward FDM: exchange
+  energy agrees to `+0.024%`, total energy to `-1.18%`, and `(-mx, -my, mz)` matches FDM to
+  **`0.0035` L2**, exposing an exact opposite in-plane `(mx, my)` sign convention between canonical
+  `zhang_li.fullmag.v1` (`zl_central_reference_v1`) and MuMax3 `zhang_li.mumax3.v1`
+  (`zl_mumax3_central_v1`). On the same PR,
+  [`examples/fem_zhang_li_skew_tetra_runtime.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/examples/fem_zhang_li_skew_tetra_runtime.py)
+  was migrated to canonical `fm.study(...)` and passed its full 10-run CPU+GPU skew-tetra matrix
+  (`cpu_gpu_max_abs_diff = 1.5543e-15`, `reversal_dot_product = -1.5862e-8 < 0`,
+  `observed_dt_order = 2.000170` across `32/64/128` Heun steps, `observed_mesh_order = 1.806593`
+  across `1/8/64` skew tetrahedra). Exact affine-$P_1$ volume restriction
+  ([`build_tet4_cartesian_restriction`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/packages/fullmag-py/src/fullmag/analysis/fem_cartesian_restriction.py#L603))
+  is implemented, while finer $h_{\max} \le 2\;\mathrm{nm}$ refinement, controlled $\Delta t$ sweeps,
+  sign-convention alignment, and formal FEM SP5 qualification remain open.
 
 ## COMSOL-aligned nonzero-$k$ spin-wave dispersion harness
 
@@ -243,11 +260,28 @@ antidot lattice:
   - `a1` — square antidot lattice along $\Gamma \to X \to M \to \Gamma$ ($61$ $k$-samples, $20$
     intervals per segment, targeting $8$ positive physical bands inside $[1\;\mathrm{MHz}, 30\;\mathrm{GHz}]$
     with external comparison target $\varepsilon_{\max} = 0.005$).
-- **Gate status (`proposed_not_executed` / `NOT VERIFIED`):** Authoring, `ProblemIR` lowering,
-  Bloch phase convention ($\exp(-i\mathbf{k}\cdot\Delta\mathbf{r})$), mesh-contract, and parameter
-  consistency tests pass (**14/14 PASS**, updated 2026-12-06 for `runtime_selection.parallel_execution`) in
-  [`test_contract.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/tests/standard_problems/mumag/comsol_nonzero_k_dispersion/test_contract.py),
-  while full managed runtime execution and external COMSOL 8-band frequency validation remain open.
+- **Gate status (`partial` — controls executed in PR #688; full 61-$k$ `a1` external COMSOL comparison open):**
+  Authoring, `ProblemIR` lowering, Bloch phase convention ($\exp(-i\mathbf{k}\cdot\Delta\mathbf{r})$),
+  mesh-contract, and parameter consistency tests pass (**14/14 PASS** in
+  [`test_contract.py`](https://github.com/MateuszZelent/fullmag/blob/37bc41e131d625094a9f51ffebc1901f71b74b49/tests/standard_problems/mumag/comsol_nonzero_k_dispersion/test_contract.py)).
+  In **PR #688 (`37bc41e131`)**, fixing orphan 0D Gmsh `Circle` center nodes (`_gmsh_extraction.py`),
+  scale-relative degenerate-tet filtering (`asset_pipeline.py`), and three stacked SLEPc OOM/$\mathcal{O}(N^2)$
+  defects enabled live runtime verification across the controls:
+  - **`c0` (CPU SLEPc):** `2m 20s`, `10.5 GB` peak RAM (down from `98.9 GB` OOM),
+    **`2.8002642129151025 GHz`** vs `2.8002642129151100 GHz` oracle (`2.7e-15` rel. err,
+    `residual_norm = 2.234e-16`, `eps_full = 2.590e-14`, `full_descriptor_certified = true`).
+  - **`c1` $\Gamma$ (CPU SLEPc):** `24/24` modes in `225 s`, **`9.299249697 GHz`** vs `9.299250 GHz`
+    finite-airbox Kittel oracle (sub-ppm, `residual = 3.300e-12`).
+  - **`c1` BV (CPU SLEPc & GPU RTX 4080 SUPER):** `dynamic_demag_operator_probe` PASS
+    (`hermitian_relative_defect = 1.353e-18`), CPU BV **`9.260167 GHz`** vs Kalinikos–Slavin
+    `9.263655 GHz` (`-3.76e-4`); on GPU, `gpu_modal_device_krylov` solved `24` modes (`14 848` DOFs)
+    in **`12.4 s`** (`kernel_duration = 5.10 s`, `alloc = 0, h2d = 0, d2h = 0, host_sync = 0`,
+    `43 803` CUPTI records) before failing closed on unmanaged dev-binary runtime attestation; native
+    `fem_gpu_k0_modal_petsc_slepc_contract` passed on RTX 4080 SUPER (`cuDSS` Floquet, DtN Robin,
+    KPath symbolic reuse).
+  - **`a1` (perforated square antidot):** compacted `28 568` nodes (`0` orphan nodes, `159 936` tets)
+    verified entering native MFEM CPU Poisson demag cleanly; full 61-$k$ runtime execution and
+    external COMSOL 8-band frequency validation remain open.
 
 ## Code references
 

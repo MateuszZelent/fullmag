@@ -114,7 +114,7 @@ precision (`FP64`). See {ref}`numerical-methods-performance-fem-gpu-demag`,
   original-block residual verification, guarded Hermitian inertia window certificates
   (`poisson_airbox_augmented_inertia_window_certificate.v1`), and CUPTI iteration tracing with zero
   compute transfers or allocations in the iteration loop. Forced GPU never falls back to CPU.
-- **Guarded `cuDSS` memory admission and single-$k$ Floquet contract (PR #558):** Adds a shared
+- **Guarded `cuDSS` memory admission and single-$k$ Floquet contract (PR #558 & PR #688):** Adds a shared
   post-analysis device memory budget check
   ([`check_device_memory_budget`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/modal_cudss_shift.cpp#L171),
   reserve $M_{\mathrm{reserve}} = \max(512\;\mathrm{MiB}, 0.05 M_{\mathrm{device}})$, fail-closed
@@ -123,10 +123,23 @@ precision (`FP64`). See {ref}`numerical-methods-performance-fem-gpu-demag`,
   ([`solve_gpu_floquet_shared_domain`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2168)
   and
   [`solve_floquet_airbox_augmented_ritz`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/modal_augmented_ritz.cu#L830),
-  attestation `augmented_floquet_cudss_cuda`). **Qualification boundary:** Native contract tests
-  and fail-closed memory admission are implemented in source, whereas end-to-end managed workflow
-  qualification, multi-$k$ path sweeps (`KSamplingIR::Path`), and full CPU/GPU dispersion parity
-  remain open; public GPU Floquet workflows remain fail-closed until closed.
+  attestation `augmented_floquet_cudss_cuda`), verified on RTX 4080 SUPER via
+  `fem_gpu_k0_modal_petsc_slepc_contract` (`alloc=0, h2d=0, sync=0`, complex dense-oracle & DtN/KPath
+  symbolic reuse) and live `c1` `gpu_modal_device_krylov` (`24` modes / `14 848` DOFs in `12.4 s`,
+  `43 803` CUPTI records, `0` host transfers/allocations) in **PR #688**. **Qualification boundary:**
+  end-to-end managed workflow attestation, multi-$k$ path sweeps (`KSamplingIR::Path`), and full
+  CPU/GPU dispersion parity remain open; public GPU Floquet workflows remain fail-closed until closed.
+
+## December 2026 RTX 4080 SUPER parity extensions (PR #683, #686–#689)
+
+| Workload (FP64, RTX 4080 SUPER `sm_89`) | Scope | Verified parity & residency | Speedup / status |
+|---|---|---|---|
+| **SP4 FEM `cuDSS` vs `hypre_krylov`** (`coarse/baseline`, `mixed_p1`, `case-a`, $1.0\;\mathrm{ns}$) | `5 701` vs `5 732` RK45 steps | Rel. $\Delta E_{\mathrm{total}}(1.0\;\mathrm{ns}) = 1.2 \times 10^{-14}$, $\Delta t_{\mathrm{cross}} = 1.73 \times 10^{-24}\;\mathrm{s}$, `trajectory_rmse <= 4.85e-7`, `endpoint_delta <= 2.91e-13`; relax rel. diff `7.8e-10`; `0` fallback | **`6.40×`** wall (`111 s` vs `710 s`; `6` vs `108 ms/step` = **`18×`** per step) |
+| **SP4 FEM `all_tet` ($P_2$) CPU↔GPU relax** (`coarse/baseline`, `mumax3_sp4_v1`) | `26 170` nodes / `193 298` $P_2$ DOFs | Exact `85`-step PG-BB match, rel. $\Delta E_{\mathrm{total}} = 1.24 \times 10^{-9}$, identical NIST OOMMF midplane correlation `0.999918` | **`2.87×`** wall (`46 s` GPU vs `132 s` CPU) |
+| **FEM Zhang–Li skew-tetra CPU↔GPU** (`PR #689`, `examples/fem_zhang_li_skew_tetra_runtime.py`) | 10-run matrix (`r0/r1/r2`, 3 $\Delta t$, reversed & zero current) | `cpu_gpu_max_abs_diff = 1.5543e-15`, `dt` order `2.000170`, mesh order `1.806593`, reversal dot `< 0` | **PASS** (canonical `fm.study(...)`) |
+| **D-07 Phase E FDM multilayer `cuda-fp64`** (`cuda_native_multilayer_demag_v2`) | Aligned `three_d` `identity` stacks `L = 1, 2, 3, 4, 8` + `scenario_l3_cuda_v2_small` | `max_abs = 1.02e-10` (`L=1`) to `1.04e-4 A/m` (`L=8`, all `< 2.85e-3 A/m` gates); `warm_step_h2d = 0`, `d2h = 0`, `L^2` pairs; shifted XY-offset, `two_d_stack`, and `cuda-fp32` fail closed | **`qualified`** (`L = 1, 2, 3, 4, 8`) |
+| **MTJ M2.2e & M3.3 thermal sLLG** (`PR #683` + `PR #687`) | `--release` GPU suites (`FULLMAG_REQUIRE_CUDA_TESTS=1`) | `mtj_m2_2e_fem_gpu_parity` `6/6`, `mtj_m3_3b_multilayer_fdm_thermal` `3/3`, `mtj_m3_3c_four_lane_thermal_fdt_b5` `3/3` | **12/12 PASS** (`FP64`) |
+| **`frozen_spins.v1` P15/P16** (`PR #686`) | `60/60` `FS-P*` cases across FDM/FEM CPU/GPU + live Control Room WebGL | Single-grid `fdm-cuda` `1.110e-16`, `fem-gpu` `0` hot-loop transfers, `cross-discretization` `0.0` | **`QUALIFIED` (`60/60`)** |
 
 ## What counts as evidence
 
