@@ -266,22 +266,22 @@ export function AppHeader(props: AppHeaderProps) {
     <section
       className="fm-slot"
       data-slot-id="app-menu"
-      aria-label="Nagłówek aplikacji TestLab"
+      aria-label="Nagłówek aplikacji FullMagValid"
     >
       <header className="fm-header">
         <div className="fm-header__brand">
           <div className="fm-header__logo tl-header-logo-mark" aria-hidden="true">
-            TL
+            FV
           </div>
           <div className="fm-header__brand-copy">
-            <span className="fm-header__title">TestLab</span>
+            <span className="fm-header__title">FullMagValid</span>
             <span className="fm-header__subtitle" title={selectedEnv?.name ?? "Brak środowiska"}>
-              {selectedEnv ? selectedEnv.name : "Portal testowy"}
+              {selectedEnv ? selectedEnv.name : "Platforma walidacji Fullmag"}
             </span>
           </div>
         </div>
 
-        <nav className="fm-header__nav" aria-label="Menu główne TestLab" ref={menubarRef}>
+        <nav className="fm-header__nav" aria-label="Menu główne FullMagValid" ref={menubarRef}>
           <div className="fm-header__menubar" role="menubar">
             {menuGroups.map((group) => (
               <div key={group.id} className="tl-header-menu-wrap">
@@ -310,7 +310,7 @@ export function AppHeader(props: AppHeaderProps) {
             type="button"
             className="fm-header__nav-item"
             data-testid="header-compact-menu-trigger"
-            aria-label="Menu główne TestLab"
+            aria-label="Menu główne FullMagValid"
             aria-expanded={openMenu === "compact"}
             aria-haspopup="menu"
             onClick={() => setOpenMenu((m) => (m === "compact" ? null : "compact"))}
@@ -322,7 +322,7 @@ export function AppHeader(props: AppHeaderProps) {
             <div
               className="tl-menu-popover tl-compact-menu-popover"
               role="menu"
-              aria-label="Menu główne TestLab"
+              aria-label="Menu główne FullMagValid"
               data-testid="header-compact-menu-popover"
             >
               {menuGroups.map((group, groupIdx) => (
@@ -418,7 +418,7 @@ export function AppHeader(props: AppHeaderProps) {
 
           <div
             className="fm-header__session-indicator"
-            title={props.connected ? "Portal TestLab API połączony" : "Brak połączenia z API"}
+            title={props.connected ? "Portal FullMagValid API połączony" : "Brak połączenia z API"}
           >
             <span
               className="fm-header__session-dot"

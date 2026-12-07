@@ -446,7 +446,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
       const updated = await testlabApi.reconcileAttempt(attemptId, {
         confirmed_target_state: state,
         actor: "operator",
-        note: "Potwierdzone z widoku pipeline w portalu TestLab.",
+        note: "Potwierdzone z widoku pipeline w portalu FullMagValid.",
       });
       setLiveRun(updated);
       props.onRunUpdated(updated);

@@ -1021,7 +1021,7 @@ export function App() {
   return (
     <div className="fm-workspace-frame" data-workspace-surface="live">
       <a className="fm-skip-link" href="#fm-main-content">
-        Przejdź do obszaru pracy TestLab
+        Przejdź do obszaru pracy FullMagValid
       </a>
 
       <main className="fm-workspace-shell" data-workspace-surface="live">
@@ -1136,7 +1136,7 @@ export function App() {
                           <section
                             className="fm-slot"
                             data-slot-id="panel-left"
-                            aria-label="Panel nawigacji TestLab"
+                            aria-label="Panel nawigacji FullMagValid"
                           >
                             <LeftNavigationPanel
                               activeSection={leftSection}
@@ -1186,7 +1186,7 @@ export function App() {
                       <section
                         className="fm-slot"
                         data-slot-id="viewport-main"
-                        aria-label="Obszar pracy TestLab"
+                        aria-label="Obszar pracy FullMagValid"
                         style={{ height: "100%" }}
                       >
                         <div className="tl-center-shell">
@@ -1431,7 +1431,7 @@ export function App() {
                                 <div className="tl-surface-card__header">
                                   <div>
                                     <h2 className="tl-surface-card__title">
-                                      TestLab — wybierz tryb i utwórz szkic scenariusza
+                                      FullMagValid — wybierz tryb i utwórz szkic scenariusza
                                     </h2>
                                     <p className="tl-surface-card__subtitle">
                                       Oba główne tryby korzystają ze wspólnej powłoki Control Room,
@@ -1550,7 +1550,7 @@ export function App() {
                           <section
                             className="fm-slot"
                             data-slot-id="panel-right"
-                            aria-label="Prawy panel szczegółów TestLab"
+                            aria-label="Prawy panel szczegółów FullMagValid"
                             style={{ height: "100%" }}
                           >
                             <RightInspectorPanel

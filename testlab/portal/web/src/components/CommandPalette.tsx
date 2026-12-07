@@ -83,7 +83,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       className="tl-palette-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Paleta poleceń TestLab"
+      aria-label="Paleta poleceń FullMagValid"
       onClick={props.onClose}
     >
       <div
@@ -94,7 +94,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         <input
           ref={inputRef}
           className="tl-palette-input"
-          placeholder="Wpisz nazwę scenariusza albo polecenie TestLab…"
+          placeholder="Wpisz nazwę scenariusza albo polecenie FullMagValid…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />

@@ -53,14 +53,14 @@ export function CommandRibbon(props: CommandRibbonProps) {
     <section
       className="fm-slot"
       data-slot-id="ribbon"
-      aria-label="Pasek poleceń TestLab"
+      aria-label="Pasek poleceń FullMagValid"
     >
       <div
         className="fm-ribbon"
         data-expanded={props.expanded ? "true" : "false"}
       >
         <div className="fm-ribbon__tabbar">
-          <div className="fm-ribbon__tabs" role="tablist" aria-label="Konteksty TestLab">
+          <div className="fm-ribbon__tabs" role="tablist" aria-label="Konteksty FullMagValid">
             {RIBBON_TABS.map((tab) => (
               <button
                 key={tab.id}
