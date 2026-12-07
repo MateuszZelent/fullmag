@@ -196,11 +196,40 @@ def available_cases() -> tuple[BenchmarkCase, ...]:
     return tuple(_CASES[key] for key in ("c0", "c1", "a1"))
 
 
+def device_from_environment() -> Literal["cpu", "gpu"]:
+    """Resolve FULLMAG_COMSOL_DISPERSION_DEVICE with a strict CPU default."""
+
+    raw = os.environ.get("FULLMAG_COMSOL_DISPERSION_DEVICE", "cpu").strip().lower()
+    if raw not in {"cpu", "gpu"}:
+        raise ValueError(
+            "FULLMAG_COMSOL_DISPERSION_DEVICE must be 'cpu' or 'gpu'; "
+            f"got {raw!r}"
+        )
+    return "gpu" if raw == "gpu" else "cpu"
+
+
 def build_k_sampling(case: BenchmarkCase) -> fm.KPoint | fm.KPath:
     """Return the exact guide sampling for a control case."""
 
     if not case.use_path:
         return fm.KPoint("Gamma", (0.0, 0.0, 0.0))
+    control = os.environ.get("FULLMAG_COMSOL_DISPERSION_K_CONTROL", "").strip().lower()
+    if control == "gamma":
+        return fm.KPoint("Gamma", (0.0, 0.0, 0.0))
+    if control == "bv_de":
+        return fm.KPath(
+            points=[
+                fm.KPoint("Gamma", (0.0, 0.0, 0.0)),
+                fm.KPoint("BV", ANALYTIC_CONTROL_BV_K_VECTOR),
+                fm.KPoint("DE", ANALYTIC_CONTROL_DE_K_VECTOR),
+            ],
+            samples_per_segment=(1, 1),
+        )
+    if control:
+        raise ValueError(
+            "FULLMAG_COMSOL_DISPERSION_K_CONTROL must be unset, 'gamma', or 'bv_de'; "
+            f"got {control!r}"
+        )
     k_gamma = (0.0, 0.0, 0.0)
     k_x = (K_SIGN * math.pi / A_LAT_M, 0.0, 0.0)
     k_m = (K_SIGN * math.pi / A_LAT_M, K_SIGN * math.pi / A_LAT_M, 0.0)
@@ -227,6 +256,9 @@ def mode_field_selection(case: BenchmarkCase) -> tuple[tuple[int, ...], tuple[in
     all_fields = raw in {"1", "true", "yes"}
     if all_fields:
         return (), ()
+    control = os.environ.get("FULLMAG_COMSOL_DISPERSION_K_CONTROL", "").strip().lower()
+    if case.use_path and control == "bv_de":
+        return tuple(range(TARGET_BANDS)), (0, 1, 2)
     return (tuple(range(TARGET_BANDS)) if case.use_path else (0,)), (
         MODE_FIELD_SAMPLE_INDICES if case.use_path else (0,)
     )

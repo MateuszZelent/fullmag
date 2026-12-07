@@ -389,6 +389,12 @@ high-order FEM
 general FEM GPU parity
 ```
 
+The thermal finite-`k` spectrum is source-visible for native FEM CPU double
+time evolution on an open P1 tetrahedral mesh with a Brown bath. It reuses the
+thermal LLG realization with no driven source and publishes the FFT of
+cross-section magnetization probes. Statistical and managed-runtime
+qualification remain open. See [thermal-noise physics](../physics/0406-thermal-noise.md#finite-fem-thermal-spectrum).
+
 ### Spin torque, transport, SHE, and dynamic Oersted M0–M3 overlay
 
 The normative physics sources are 0960–0980 and the runtime target is

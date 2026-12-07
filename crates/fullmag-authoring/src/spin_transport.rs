@@ -546,6 +546,8 @@ pub enum PrescribedSotFormulaVersion {
 pub enum ZhangLiFormulaVersion {
     #[serde(rename = "zhang_li.fullmag.v1")]
     FullmagV1,
+    #[serde(rename = "zhang_li.fullmag.v2")]
+    FullmagV2,
     #[serde(rename = "zhang_li.mumax3.v1")]
     Mumax3V1,
     #[default]
@@ -805,6 +807,13 @@ pub enum OerstedFieldModel {
     FromCurrentSolution,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneOerstedRealization {
+    FemVectorPotential,
+    DirectTetraQuadrature,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KnownSceneOerstedField {
@@ -823,6 +832,8 @@ pub enum KnownSceneOerstedField {
         id: String,
         source: String,
         model: OerstedFieldModel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        realization: Option<SceneOerstedRealization>,
     },
 }
 

@@ -2,11 +2,11 @@
 
 - Status: active normative physics note; bounded FEM CPU/GPU stage-time implementation evidence
 - Owners: Fullmag core
-- Last updated: 2026-11-19
+- Last updated: 2026-12-07
 - Related ADRs: `docs/adr/0019-spin-transport-and-prescribed-sot-semantics.md`
 - Related specs: `docs/specs/spin-transport-runtime-contract-v1.md`
-- Formula versions: `zhang_li.fullmag.v1`, `slonczewski.fullmag.v2`,
-  `prescribed_sot.fullmag.v1`, `transport_absorption.fullmag.v1`
+- Formula versions: `zhang_li.fullmag.v2`, `zhang_li.fullmag.v1` (historical sign),
+  `slonczewski.fullmag.v2`, `prescribed_sot.fullmag.v1`, `transport_absorption.fullmag.v1`
 
 Formula, operator, realization, and engine identifiers are classified by the
 normative registry in section 8.1 of the runtime contract; this note never uses
@@ -68,28 +68,41 @@ by an absolute value or norm. Reversing the normal reverses `J_n` at fixed
 
 ### 2.2 Zhang–Li STT
 
-Define the signed spin-drift velocity
+Define the conventional-current-aligned drift vector magnitude
 
 ```text
-u = (g mu_B P)/(2 e M_s) J_c                 [m/s],
+u_c = (g mu_B P)/(2 e M_s) J_c               [m/s],
+u_e = -u_c = -(g mu_B P)/(2 e M_s) J_c       [m/s],
 0 <= P <= 1.
 ```
 
-The canonical Gilbert source is
+Because electron drift is opposite to conventional charge-current density `J_c`
+(§2.1), the physical Zhang–Li / Thiaville / MuMag SP5 spin-drift velocity is
+`u_e = -u_c`. In canonical **`zhang_li.fullmag.v2`**, the Gilbert source is
 
 ```text
-v       = (u dot grad)m,
-T_ZL,G  = -v + beta m x v.                   [1/s]
+v_e     = (u_e dot grad)m = -(u_c dot grad)m,
+T_ZL,G  = -v_e + beta m x v_e                [1/s]
+        = +(u_c dot grad)m - beta m x (u_c dot grad)m,
 ```
 
-There is no undocumented `1/(1+beta^2)`. An electron-flow adapter performs
-exactly one sign conversion and records it. With the tangential projection
-`v_perp=v-m(m dot v)`, the explicit contribution is
+so a magnetic texture advects along electron flow (`u_e`, opposite to `J_c`),
+matching Zhang–Li (2004), Thiaville (2005), Najafi SP5 (2009), and
+`zhang_li.mumax3.v1` at `g = 2` (with exact SI `e = 1.602176634e-19 C` and
+`mu_B = 9.2740100783e-24 J/T`). With tangential projection
+`v_perp = v_e - m(m dot v_e)`, the explicit contribution is
 
 ```text
 T_ZL,explicit = [-(1+alpha beta)v_perp
                   +(beta-alpha)m x v_perp]/(1+alpha^2).
 ```
+
+Historical **`zhang_li.fullmag.v1`** omitted the minus sign between `u_e` and
+`u_c` (`u_v1 = +u_c`, giving `T_ZL,G^(v1) = -T_ZL,G^(v2)`). Per ADR 0019,
+`zhang_li.fullmag.v1` is preserved explicitly so existing scenes are never
+silently mutated; new FEM Zhang–Li workloads should use `zhang_li.fullmag.v2`.
+There is no undocumented `1/(1+beta^2)`. An electron-flow adapter performs
+exactly one sign conversion and records it.
 
 Required identities are `grad(m)=0 => T=0`, `P=0 => T=0`, and
 `J_c -> -J_c => T -> -T`. The legacy Fullmag/MuMax-like prefactor is preserved
@@ -809,7 +822,7 @@ hidden change to `alpha`.
 | `packages/fullmag-py/src/fullmag/model/spin_torque.py` | `class SignedScalarDrive` | Signed scalar current, polarization axis, and optional envelope authoring |
 | `packages/fullmag-py/src/fullmag/model/spin_torque.py` | `class VectorCurrentDrive` | Vector current-source binding with explicit drive and interface axes |
 | `packages/fullmag-py/src/fullmag/runtime/scene_document.py` | `_decode_prescribed_sot` | SceneDocument/ProblemIR decode with fail-closed canonical SOT drive validation |
-| `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_prescribed_sot_entry` | Canonical Python export of all tagged-drive SOT fields |
+| `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/transport_spin.py` | `_render_prescribed_sot_entry` | Canonical Python export of all tagged-drive SOT fields |
 | `backends/fem/tests/cuda_slonczewski_contract.cpp` | `main` | Managed one-step CPU↔GPU numeric contract |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `native_fdm_canonical_slonczewski_matches_cpu_reference_for_fixed_trajectory_when_cuda_is_available` | Managed eight-step FP64 FDM CUDA trajectory parity against CPU reference prefixes |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `native_fdm_canonical_slonczewski_has_bounded_current_scaling_when_cuda_is_available` | Managed isolated 0.5×/1×/2× signed-current increment-scaling contract |

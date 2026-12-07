@@ -185,7 +185,14 @@ fn execute_native_fem_charge_transport(
         Some(fullmag_ir::OerstedRealization::FemVectorPotential) => {
             NativeFemSteadyTransportOerstedMethod::FemVectorPotential
         }
-        _ => NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
+        Some(fullmag_ir::OerstedRealization::DirectTetraQuadrature)
+        | Some(fullmag_ir::OerstedRealization::BiotSavartMidpoint)
+        | None => NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
+        Some(fullmag_ir::OerstedRealization::InfiniteCylinder) => {
+            return Err(RunError {
+                message: "FEM charge transport Oersted does not support infinite_cylinder realization".into(),
+            });
+        }
     };
     if method == NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature {
         let oersted_evaluation_count = prepared

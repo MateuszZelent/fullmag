@@ -510,6 +510,7 @@ class SincPulse:
 TimeDependence = Constant | Sinusoidal | Pulse | PiecewiseLinear | SincPulse
 
 OERSTED_FIELD_MODELS = frozenset({"from_current_solution"})
+OERSTED_FIELD_REALIZATIONS = frozenset({"fem_vector_potential", "direct_tetra_quadrature"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,6 +588,7 @@ class OerstedField:
     source: str
     model: str = "from_current_solution"
     id: str | None = None
+    realization: str | None = None
 
     def __post_init__(self) -> None:
         if self.model not in OERSTED_FIELD_MODELS:
@@ -596,14 +598,24 @@ class OerstedField:
         source = require_non_empty(self.source, "source")
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "id", require_non_empty(self.id or f"oersted:{source}", "id"))
+        if self.realization is not None:
+            realization = require_non_empty(self.realization, "realization").lower()
+            if realization not in OERSTED_FIELD_REALIZATIONS:
+                raise ValueError(
+                    f"OerstedField realization must be one of {sorted(OERSTED_FIELD_REALIZATIONS)!r}, got {self.realization!r}"
+                )
+            object.__setattr__(self, "realization", realization)
 
     def to_ir(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "kind": "oersted_field",
             "id": self.id,
             "model": self.model,
             "source": self.source,
         }
+        if self.realization is not None:
+            payload["realization"] = self.realization
+        return payload
 
 
 @dataclass(frozen=True, slots=True)

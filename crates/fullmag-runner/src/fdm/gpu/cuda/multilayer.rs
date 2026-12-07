@@ -768,26 +768,36 @@ fn validate_device_resident_cuda_multilayer_lane(
         if !plan.enable_demag {
             return Ok(());
         }
-        if plan.mode != "three_d" || plan.planner_summary.resolved_mode != "three_d" {
+        if !matches!(plan.mode.as_str(), "three_d" | "two_d_stack")
+            || plan.planner_summary.resolved_mode != plan.mode
+        {
             return Err(RunError {
-                message: "fdm_cuda_device_resident_multilayer_mode_not_qualified: bounded D-07 lane requires resolved three_d mode".to_string(),
+                message: "fdm_cuda_device_resident_multilayer_mode_not_qualified: bounded D-07 lane requires resolved three_d or two_d_stack mode".to_string(),
             });
         }
         if let Some(message) = fullmag_plan::fdm_multilayer_cuda_aligned_embedding_error(plan) {
             return Err(RunError { message });
         }
-        let aligned = fullmag_plan::fdm_multilayer_cuda_aligned_embedding_eligible(&plan.layers);
         let common_cell_size = first_layer.convolution_cell_size;
+        let is_two_d_stack = plan.mode == "two_d_stack";
         for layer in &plan.layers {
-            if (!aligned && (layer.transfer_kind != "identity"
-                || layer.native_grid != layer.convolution_grid))
-                || layer.native_cell_size != layer.convolution_cell_size
+            let identity_cell_ok = layer.native_cell_size == layer.convolution_cell_size
+                || (is_two_d_stack
+                    && layer.native_grid[2] == 1
+                    && layer.convolution_grid[2] == 1
+                    && layer.native_cell_size[0] == layer.convolution_cell_size[0]
+                    && layer.native_cell_size[1] == layer.convolution_cell_size[1]);
+            let transfer_ok = (layer.transfer_kind == "identity"
+                && layer.native_grid == layer.convolution_grid
+                && identity_cell_ok)
+                || layer.transfer_kind == "push_pull";
+            if !transfer_ok
                 || layer.convolution_grid != plan.common_cells
                 || layer.convolution_cell_size != common_cell_size
             {
                 return Err(RunError {
                     message: format!(
-                        "fdm_cuda_device_resident_multilayer_identity_common_grid_required: layer '{}' must use identity or a qualified centered insertion/crop descriptor on the common grid",
+                        "fdm_cuda_device_resident_multilayer_identity_common_grid_required: layer '{}' must use identity or volume-weighted push_pull on the common convolution grid",
                         layer.layer_id
                     ),
                 });
@@ -800,9 +810,11 @@ fn validate_device_resident_cuda_multilayer_lane(
             message: "fdm_cuda_device_resident_multilayer_requires_demag: bounded D-07 lane requires enable_demag=true".to_string(),
         });
     }
-    if plan.precision != ExecutionPrecision::Double {
+    if (plan_has_spatial_material_fields(plan) || plan_has_thermal_noise(plan))
+        && plan.precision != ExecutionPrecision::Double
+    {
         return Err(RunError {
-            message: "fdm_cuda_device_resident_multilayer_fp32_not_qualified: bounded D-07 lane currently requires precision='double'".to_string(),
+            message: "fdm_cuda_device_resident_multilayer_fp32_not_qualified: spatial-material and thermal D-07 lanes require precision='double'".to_string(),
         });
     }
     if plan.integrator != IntegratorChoice::Heun || plan.fixed_timestep.is_none() {
@@ -810,9 +822,11 @@ fn validate_device_resident_cuda_multilayer_lane(
             message: "fdm_cuda_device_resident_multilayer_integrator_not_qualified: bounded D-07 lane currently requires fixed-step Heun".to_string(),
         });
     }
-    if plan.mode != "three_d" || plan.planner_summary.resolved_mode != "three_d" {
+    if !matches!(plan.mode.as_str(), "three_d" | "two_d_stack")
+        || plan.planner_summary.resolved_mode != plan.mode
+    {
         return Err(RunError {
-            message: "fdm_cuda_device_resident_multilayer_mode_not_qualified: bounded D-07 lane requires resolved three_d mode".to_string(),
+            message: "fdm_cuda_device_resident_multilayer_mode_not_qualified: bounded D-07 lane requires resolved three_d or two_d_stack mode".to_string(),
         });
     }
     let Some(first_layer) = plan.layers.first() else {
@@ -824,18 +838,26 @@ fn validate_device_resident_cuda_multilayer_lane(
     if let Some(message) = fullmag_plan::fdm_multilayer_cuda_aligned_embedding_error(plan) {
         return Err(RunError { message });
     }
-    let aligned = fullmag_plan::fdm_multilayer_cuda_aligned_embedding_eligible(&plan.layers);
     let common_cell_size = first_layer.convolution_cell_size;
+    let is_two_d_stack = plan.mode == "two_d_stack";
     for layer in &plan.layers {
-        if (!aligned && (layer.transfer_kind != "identity"
-            || layer.native_grid != layer.convolution_grid))
-            || layer.native_cell_size != layer.convolution_cell_size
+        let identity_cell_ok = layer.native_cell_size == layer.convolution_cell_size
+            || (is_two_d_stack
+                && layer.native_grid[2] == 1
+                && layer.convolution_grid[2] == 1
+                && layer.native_cell_size[0] == layer.convolution_cell_size[0]
+                && layer.native_cell_size[1] == layer.convolution_cell_size[1]);
+        let transfer_ok = (layer.transfer_kind == "identity"
+            && layer.native_grid == layer.convolution_grid
+            && identity_cell_ok)
+            || layer.transfer_kind == "push_pull";
+        if !transfer_ok
             || layer.convolution_grid != plan.common_cells
             || layer.convolution_cell_size != common_cell_size
         {
             return Err(RunError {
                 message: format!(
-                    "fdm_cuda_device_resident_multilayer_identity_common_grid_required: layer '{}' must use identity or a qualified centered insertion/crop descriptor on the common grid",
+                    "fdm_cuda_device_resident_multilayer_identity_common_grid_required: layer '{}' must use identity or volume-weighted push_pull on the common convolution grid",
                     layer.layer_id
                 ),
             });
@@ -939,11 +961,12 @@ fn validate_cuda_multilayer_execution_contract(plan: &FdmMultilayerPlanIR) -> Re
         return Err(RunError { message });
     }
     if plan.enable_demag
-        && (plan.mode != "three_d" || plan.planner_summary.resolved_mode != "three_d")
+        && (!matches!(plan.mode.as_str(), "three_d" | "two_d_stack")
+            || plan.planner_summary.resolved_mode != plan.mode)
     {
         return Err(RunError {
             message: format!(
-                "unsupported_gpu_multilayer_mode: native CUDA multilayer currently requires resolved_mode='three_d', got plan.mode='{}' resolved_mode='{}'",
+                "unsupported_gpu_multilayer_mode: native CUDA multilayer requires resolved_mode in {{'three_d', 'two_d_stack'}}, got plan.mode='{}' resolved_mode='{}'",
                 plan.mode, plan.planner_summary.resolved_mode
             ),
         });
@@ -3190,9 +3213,13 @@ pub(crate) fn snapshot_accepted_multilayer_observables(
                 });
             }
             backend.refresh_multilayer_demag()?;
+            let scalar_bytes = match plan.precision {
+                ExecutionPrecision::Single => std::mem::size_of::<f32>(),
+                ExecutionPrecision::Double => std::mem::size_of::<f64>(),
+            };
             let mut transfer_counters = DeviceResidentMultilayerTransferCounters::new(
                 plan.layers.len(),
-                std::mem::size_of::<f64>(),
+                scalar_bytes,
             );
             snapshot_native_multilayer_observables(
                 plan,
@@ -7670,7 +7697,7 @@ mod tests {
     }
 
     #[test]
-    fn device_resident_cuda_multilayer_lane_accepts_only_bounded_fp64_heun_identity_grid() {
+    fn device_resident_cuda_multilayer_lane_accepts_bounded_fp64_fp32_two_d_and_push_pull() {
         validate_device_resident_cuda_multilayer_lane(&make_bounded_device_resident_plan())
             .expect("bounded FP64 Heun identity/common-grid plan must be eligible");
 
@@ -7683,7 +7710,13 @@ mod tests {
 
         let mut fp32 = make_bounded_device_resident_plan();
         fp32.precision = ExecutionPrecision::Single;
-        assert!(validate_device_resident_cuda_multilayer_lane(&fp32)
+        fp32.precision_policy = fullmag_ir::FdmPrecisionPolicyIR::resolve(ExecutionPrecision::Single);
+        validate_device_resident_cuda_multilayer_lane(&fp32)
+            .expect("bounded uniform non-thermal non-MTJ FP32 Heun plan must be eligible");
+
+        let mut fp32_thermal = fp32.clone();
+        fp32_thermal.temperature = Some(300.0);
+        assert!(validate_device_resident_cuda_multilayer_lane(&fp32_thermal)
             .unwrap_err()
             .message
             .contains("fp32_not_qualified"));
@@ -7707,10 +7740,9 @@ mod tests {
         let mut push_pull = make_bounded_device_resident_plan();
         push_pull.layers[0].transfer_kind = "push_pull".to_string();
         push_pull.layers[0].native_origin[0] += 0.5e-9;
-        assert!(validate_device_resident_cuda_multilayer_lane(&push_pull)
-            .unwrap_err()
-            .message
-            .contains("aligned_embedding_contract"));
+        certify_plan(&mut push_pull);
+        validate_device_resident_cuda_multilayer_lane(&push_pull)
+            .expect("open-boundary shifted volume-weighted push_pull plan must be eligible");
 
         let mut non_common = make_bounded_device_resident_plan();
         non_common.layers[0].convolution_grid[0] -= 1;
@@ -7721,8 +7753,17 @@ mod tests {
 
         let mut two_d = make_bounded_device_resident_plan();
         two_d.mode = "two_d_stack".to_string();
+        two_d.planner_summary.requested_mode = "two_d_stack".to_string();
         two_d.planner_summary.resolved_mode = "two_d_stack".to_string();
-        assert!(validate_device_resident_cuda_multilayer_lane(&two_d)
+        two_d.layers[1].native_cell_size[2] = 2e-9;
+        certify_plan(&mut two_d);
+        validate_device_resident_cuda_multilayer_lane(&two_d)
+            .expect("two_d_stack with nz=1 and unequal native h_z must be eligible");
+
+        let mut bad_mode = make_bounded_device_resident_plan();
+        bad_mode.mode = "unsupported_mode".to_string();
+        bad_mode.planner_summary.resolved_mode = "unsupported_mode".to_string();
+        assert!(validate_device_resident_cuda_multilayer_lane(&bad_mode)
             .unwrap_err()
             .message
             .contains("mode_not_qualified"));
@@ -7997,28 +8038,13 @@ mod tests {
                 plan.mode = "two_d_stack".to_string();
                 plan.planner_summary.requested_mode = "two_d_stack".to_string();
                 plan.planner_summary.resolved_mode = "two_d_stack".to_string();
+                plan.layers[0].native_grid[2] = 2;
                 (plan, "fdm_cuda_multilayer_two_d_stack_unqualified")
             },
             {
                 let mut plan = make_plan(true, ExecutionPrecision::Double);
-                plan.layers[0].transfer_kind = "push_pull".to_string();
-                plan.layers[0].native_origin[0] += 0.5e-9;
+                plan.layers[0].transfer_kind = "unsupported_transfer".to_string();
                 (plan, "fdm_cuda_multilayer_push_pull_unqualified")
-            },
-            {
-                let mut plan = make_plan(true, ExecutionPrecision::Double);
-                plan.layers[1].native_cell_size[2] = 2e-9;
-                plan.layers[1].convolution_cell_size[2] = 2e-9;
-                (
-                    plan,
-                    "fdm_cuda_multilayer_heterogeneous_native_hz_unqualified",
-                )
-            },
-            {
-                let mut plan = make_plan(true, ExecutionPrecision::Double);
-                plan.layers[1].native_origin[0] += 2e-9;
-                plan.layers[1].convolution_origin[0] += 2e-9;
-                (plan, "fdm_cuda_multilayer_xy_offset_unqualified")
             },
         ];
 
@@ -8170,14 +8196,23 @@ mod tests {
     }
 
     #[test]
-    fn cuda_multilayer_two_d_mode_fails_closed_before_d07_or_probe() {
-        let mut plan = make_plan(true, ExecutionPrecision::Double);
-        plan.mode = "two_d_stack".to_string();
-        plan.planner_summary.requested_mode = "two_d_stack".to_string();
-        plan.planner_summary.resolved_mode = "two_d_stack".to_string();
+    fn cuda_multilayer_two_d_mode_admits_single_z_and_rejects_multi_z_before_probe() {
+        let mut valid_two_d = make_bounded_device_resident_plan();
+        valid_two_d.mode = "two_d_stack".to_string();
+        valid_two_d.planner_summary.requested_mode = "two_d_stack".to_string();
+        valid_two_d.planner_summary.resolved_mode = "two_d_stack".to_string();
+        certify_plan(&mut valid_two_d);
+        validate_cuda_multilayer_execution_contract(&valid_two_d)
+            .expect("2-D stack with nz=1 must pass execution contract");
 
-        let error = validate_cuda_multilayer_execution_contract(&plan)
-            .expect_err("2-D stack must fail before D-07 or CUDA probing");
+        let mut invalid_two_d = make_plan(true, ExecutionPrecision::Double);
+        invalid_two_d.mode = "two_d_stack".to_string();
+        invalid_two_d.planner_summary.requested_mode = "two_d_stack".to_string();
+        invalid_two_d.planner_summary.resolved_mode = "two_d_stack".to_string();
+        invalid_two_d.layers[0].native_grid[2] = 2;
+
+        let error = validate_cuda_multilayer_execution_contract(&invalid_two_d)
+            .expect_err("2-D stack with nz>1 must fail before D-07 or CUDA probing");
         assert!(error
             .message
             .contains("fdm_cuda_multilayer_two_d_stack_unqualified"));
@@ -8225,17 +8260,21 @@ mod tests {
     }
 
     #[test]
-    fn native_cuda_push_pull_fails_containment_before_assisted_execution() {
+    fn native_cuda_push_pull_bypasses_identity_fast_path_and_admits_volume_transfer() {
         let mut plan = make_plan(true, ExecutionPrecision::Double);
         plan.layers[0].transfer_kind = "push_pull".to_string();
         plan.layers[0].native_origin[0] += 0.5e-9;
         assert_eq!(
             native_cuda_identity_descriptor_eligible(&plan)
-                .expect("push_pull is a known non-native descriptor"),
+                .expect("push_pull is a known non-identity descriptor"),
             false
         );
+        reject_cuda_multilayer_containment(plan.enable_demag, &plan.mode, &plan.layers)
+            .expect("open-boundary volume-weighted push_pull is admitted by containment");
+
+        plan.layers[0].transfer_kind = "unsupported_transfer".to_string();
         let error = reject_cuda_multilayer_containment(plan.enable_demag, &plan.mode, &plan.layers)
-            .expect_err("push_pull must not enter CUDA-assisted execution");
+            .expect_err("unknown transfer_kind must still fail closed");
         assert!(error
             .message
             .contains("fdm_cuda_multilayer_push_pull_unqualified"));

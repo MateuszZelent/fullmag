@@ -2520,6 +2520,21 @@ extern "C" {
         handle: *mut fullmag_fdm_backend,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_set_multilayer_layer_volume_transfer_v1(
+        handle: *mut fullmag_fdm_backend,
+        layer_index: u32,
+        push_offsets: *const u64,
+        push_indices: *const u64,
+        push_weights: *const f64,
+        push_cell_count: u64,
+        push_entry_count: u64,
+        pull_offsets: *const u64,
+        pull_indices: *const u64,
+        pull_weights: *const f64,
+        pull_cell_count: u64,
+        pull_entry_count: u64,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_set_rotated_interfacial_dmi_v1(
         handle: *mut fullmag_fdm_backend,
         descriptor: *const fullmag_fdm_rotated_interfacial_dmi_desc_v1,

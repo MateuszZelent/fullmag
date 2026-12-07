@@ -3582,13 +3582,17 @@ mod tests {
                     ScriptBuilderMagneticInteractionEntry {
                         kind: ScriptBuilderMagneticInteractionKind::InterfacialDmi,
                         enabled: true,
-                        params: Some(serde_json::json!({ "dind": 2.5e-3 })),
+                        params: Some(serde_json::json!({
+                            "dind": 2.5e-3,
+                            "interface_normal": [0.0, 0.0, 1.0],
+                        })),
                     },
                     ScriptBuilderMagneticInteractionEntry {
                         kind: ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy,
                         enabled: true,
                         params: Some(serde_json::json!({
                             "ku1": 4.2e4,
+                            "ku2": 0.0,
                             "axis": [0.0, 0.0, 1.0],
                         })),
                     },

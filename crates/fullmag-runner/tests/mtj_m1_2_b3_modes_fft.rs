@@ -399,6 +399,7 @@ fn b3_vortex_stack_base(
             id: Some("mtj_oersted".to_string()),
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "mtj_charge".to_string(),
+            realization: None,
         });
     }
     ir.mtj_schema_version = Some("1.0.0".to_string());

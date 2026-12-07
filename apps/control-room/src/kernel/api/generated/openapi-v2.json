@@ -22340,6 +22340,16 @@
               "model": {
                 "$ref": "#/components/schemas/OerstedFieldModel"
               },
+              "realization": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SceneOerstedRealization"
+                  }
+                ]
+              },
               "source": {
                 "type": "string"
               }
@@ -42835,6 +42845,13 @@
           }
         ]
       },
+      "SceneOerstedRealization": {
+        "enum": [
+          "fem_vector_potential",
+          "direct_tetra_quadrature"
+        ],
+        "type": "string"
+      },
       "SceneOerstedTimeDependence": {
         "oneOf": [
           {
@@ -57306,6 +57323,7 @@
       "ZhangLiFormulaVersion": {
         "enum": [
           "zhang_li.fullmag.v1",
+          "zhang_li.fullmag.v2",
           "zhang_li.mumax3.v1",
           "zhang_li.legacy_fullmag.v0"
         ],

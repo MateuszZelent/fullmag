@@ -223,6 +223,7 @@ fn mtj_m12_three_layer_problem(
             id: Some("mtj_oersted".to_string()),
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "mtj_charge".to_string(),
+            realization: None,
         });
     }
 

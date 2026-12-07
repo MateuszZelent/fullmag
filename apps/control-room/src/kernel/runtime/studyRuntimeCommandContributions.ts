@@ -2733,6 +2733,12 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           status: "failed",
         };
       }
+      if (outcome.kind === "runtime-initialized") {
+        return {
+          message: `Live runtime is already initialized and ready for Compute (${outcome.preparationId}).`,
+          status: "completed",
+        };
+      }
       const planFingerprint =
         outcome.kind === "materialized"
           ? outcome.resource.plan_fingerprint

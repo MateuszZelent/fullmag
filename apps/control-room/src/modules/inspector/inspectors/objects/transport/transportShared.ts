@@ -386,6 +386,7 @@ export function hydrateTorquePanelDraft(
 
   const defaultSchema =
     formulaVersion === "zhang_li.fullmag.v1" ||
+    formulaVersion === "zhang_li.fullmag.v2" ||
     formulaVersion === "zhang_li.mumax3.v1"
       ? "zhang_li_torque.v1"
       : formulaVersion === "slonczewski.fullmag.v2"
@@ -402,14 +403,18 @@ export function hydrateTorquePanelDraft(
   const operatorVersion =
     typeof rec.operator_version === "string"
       ? rec.operator_version
-      : formulaVersion === "zhang_li.fullmag.v1" && !record
+      : (formulaVersion === "zhang_li.fullmag.v1" ||
+            formulaVersion === "zhang_li.fullmag.v2") &&
+          !record
         ? "zl_central_reference_v1"
         : "";
 
   const landeGText =
     typeof rec.lande_g === "number" && Number.isFinite(rec.lande_g)
       ? String(rec.lande_g)
-      : formulaVersion === "zhang_li.fullmag.v1" && !record
+      : (formulaVersion === "zhang_li.fullmag.v1" ||
+            formulaVersion === "zhang_li.fullmag.v2") &&
+          !record
         ? "2"
         : "";
 
@@ -612,7 +617,7 @@ export function computeTorqueCoupledChange<
   }
   if (key === "formulaVersion") {
     const nextVer = String(value);
-    if (nextVer === "zhang_li.fullmag.v1") {
+    if (nextVer === "zhang_li.fullmag.v1" || nextVer === "zhang_li.fullmag.v2") {
       return {
         formulaVersion: nextVer,
         schemaVersion: "zhang_li_torque.v1",

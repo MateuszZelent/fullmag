@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 use crate::types::{AuxiliaryArtifact, RunError};
-use fullmag_ir::{BackendPlanIR, ExecutionPlanIR, ProblemIR};
+use fullmag_ir::{BackendPlanIR, ExecutionPlanIR, FemPlanIR, ProblemIR};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct P1CrossSectionProbeRow {
@@ -128,13 +128,12 @@ pub fn build_p1_x_cross_section_operator(
     }
     if nodal_ms
         .iter()
-        .any(|value| !value.is_finite() || *value <= 0.0)
-        || x_positions_m
-            .windows(2)
-            .any(|pair| !pair[0].is_finite() || pair[1] <= pair[0])
+        .any(|value| !value.is_finite() || *value < 0.0)
+        || x_positions_m.iter().any(|x| !x.is_finite())
+        || x_positions_m.windows(2).any(|pair| pair[1] <= pair[0])
     {
         return Err(
-            "Ms must be finite and positive and probe x positions strictly increasing".into(),
+            "Ms must be finite and nonnegative and probe x positions strictly increasing".into(),
         );
     }
     let domain_scale = nodes
@@ -145,13 +144,28 @@ pub fn build_p1_x_cross_section_operator(
         .max(1e-30);
     let epsilon = 64.0 * f64::EPSILON * domain_scale;
     let face_owners = tetra_face_owners(elements, element_markers);
+    let mut section_elements = vec![Vec::new(); x_positions_m.len()];
+    for (index, element) in elements.iter().enumerate() {
+        if !element_markers.is_empty() && element_markers[index] == 0 {
+            continue;
+        }
+        let x = element.map(|node| nodes[node as usize][0]);
+        let (min_x, max_x) = x
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
+                (lo.min(x), hi.max(x))
+            });
+        let begin = x_positions_m.partition_point(|&x| x < min_x - epsilon);
+        let end = x_positions_m.partition_point(|&x| x <= max_x + epsilon);
+        for section in &mut section_elements[begin..end] {
+            section.push(index);
+        }
+    }
     let mut rows = Vec::with_capacity(x_positions_m.len());
-    for &x_m in x_positions_m {
+    for (&x_m, elements_in_section) in x_positions_m.iter().zip(section_elements) {
         let mut accumulated = std::collections::BTreeMap::<usize, f64>::new();
-        for (element_index, element) in elements.iter().enumerate() {
-            if !element_markers.is_empty() && element_markers[element_index] == 0 {
-                continue;
-            }
+        for element_index in elements_in_section {
+            let element = &elements[element_index];
             let tetra = element.map(|node| nodes[node as usize]);
             if let Some(face) = coincident_x_face(element, &tetra, x_m, epsilon) {
                 if face_owners.get(&face).copied() != Some(element_index) {
@@ -458,6 +472,24 @@ pub fn dynamic_structure_factor_1d_with_axes(
     mesh_probe_signature: &str,
     component: &str,
 ) -> Result<DynamicStructureFactorArtifact, String> {
+    finite_k_periodogram(
+        samples_time_major,
+        time_s,
+        x_m,
+        mesh_probe_signature,
+        component,
+        false,
+    )
+}
+
+fn finite_k_periodogram(
+    samples_time_major: &[Vec<f64>],
+    time_s: &[f64],
+    x_m: &[f64],
+    mesh_probe_signature: &str,
+    component: &str,
+    subtract_time_mean: bool,
+) -> Result<DynamicStructureFactorArtifact, String> {
     let time_count = samples_time_major.len();
     let space_count = samples_time_major.first().map_or(0, Vec::len);
     if time_s.len() != time_count || x_m.len() != space_count {
@@ -492,6 +524,17 @@ pub fn dynamic_structure_factor_1d_with_axes(
         );
     }
 
+    let baseline = if subtract_time_mean {
+        let mut mean = vec![0.0; space_count];
+        for row in samples_time_major {
+            for (sum, &value) in mean.iter_mut().zip(row) {
+                *sum += value / time_count as f64;
+            }
+        }
+        mean
+    } else {
+        samples_time_major[0].clone()
+    };
     let spatial_window = hann_window(space_count);
     let temporal_window = hann_window(time_count);
     let spatial_window_power_sum = spatial_window
@@ -511,10 +554,7 @@ pub fn dynamic_structure_factor_1d_with_axes(
             .iter()
             .enumerate()
             .map(|(index, value)| {
-                Complex64::new(
-                    (value - samples_time_major[0][index]) * spatial_window[index],
-                    0.0,
-                )
+                Complex64::new((value - baseline[index]) * spatial_window[index], 0.0)
             })
             .collect::<Vec<_>>();
         fft_space.process(&mut buffer);
@@ -613,41 +653,18 @@ fn one_sided_factor(index: usize, length: usize) -> f64 {
     }
 }
 
-pub(crate) fn requested_finite_k_artifacts(
-    problem: &ProblemIR,
-    plan: &ExecutionPlanIR,
-    output_dir: &Path,
-) -> Result<Vec<AuxiliaryArtifact>, RunError> {
-    let Some(request) = problem
-        .problem_meta
-        .runtime_metadata
-        .get("spin_wave_response")
-    else {
-        return Ok(vec![]);
-    };
-    if request.get("analysis").and_then(serde_json::Value::as_str) != Some("finite_k") {
-        return Ok(vec![]);
-    }
-    let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
-        return Err(run_error(
-            "finite-k time-domain analysis currently requires a FEM plan",
-        ));
-    };
-    // Accepted antenna bases are packed into the same native H_drive observable.
-    // Require the real m/H_drive snapshots below; never synthesize response data.
-    let has_active_drive = fem
-        .field_drives
-        .iter()
-        .any(|drive| crate::time_events::resolved_field_drive_is_active(drive, &fem.time_stage))
-        || fem.solved_antenna_drive_bases.iter().any(|basis| {
-            basis.drive.peak_current_a.is_finite()
-                && basis.drive.peak_current_a != 0.0
-                && crate::time_events::resolved_solved_antenna_drive_is_active(basis, &fem.time_stage)
-        });
-    if !has_active_drive {
-        return Ok(vec![]);
-    }
-    let component = match request
+struct ResolvedFiniteKProbe {
+    component_index: usize,
+    component_name: &'static str,
+    x_m: Vec<f64>,
+    operator: P1CrossSectionProbeOperator,
+}
+
+fn resolved_finite_k_probe(
+    fem: &FemPlanIR,
+    request: &serde_json::Value,
+) -> Result<ResolvedFiniteKProbe, RunError> {
+    let (component_index, component_name) = match request
         .get("response_component")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("my")
@@ -726,8 +743,285 @@ pub(crate) fn requested_finite_k_artifacts(
             "finite-k probe range contains a cross-section without positive magnetic mass",
         ));
     }
+    Ok(ResolvedFiniteKProbe {
+        component_index, component_name, x_m, operator,
+    })
+}
+
+#[cfg(any(feature = "fem-native", test))]
+fn thermal_periodogram(
+    samples: &[Vec<f64>],
+    time_s: &[f64],
+    x_m: &[f64],
+    mesh_probe_signature: &str,
+    component: &str,
+) -> Result<DynamicStructureFactorArtifact, String> {
+    let mut artifact =
+        finite_k_periodogram(samples, time_s, x_m, mesh_probe_signature, component, true)?;
+    artifact.spectrum_real.clear();
+    artifact.spectrum_imag.clear();
+    artifact.source_observable = "brown_thermal_equilibrium".into();
+    artifact.normalization.push_str("_time_mean_removed");
+    Ok(artifact)
+}
+
+#[cfg(feature = "fem-native")]
+pub(crate) struct ThermalSpectrumCapture {
+    probe: ResolvedFiniteKProbe,
+    times: Vec<f64>,
+    samples: Vec<Vec<f64>>,
+}
+
+#[cfg(feature = "fem-native")]
+impl ThermalSpectrumCapture {
+    pub(crate) fn prepare(
+        request: Option<&serde_json::Value>,
+        plan: &FemPlanIR,
+        engine: crate::dispatch::FemEngine,
+        duration_s: f64,
+        events: &mut Option<crate::time_events::TimeEventSchedule>,
+    ) -> Result<Option<Self>, RunError> {
+        let Some(request) = request else {
+            return Ok(None);
+        };
+        if engine != crate::dispatch::FemEngine::CpuNative
+            || plan.precision != fullmag_ir::ExecutionPrecision::Double
+            || plan.relaxation.is_some()
+            || !plan.mesh.periodic_boundary_pairs.is_empty()
+            || !plan.mesh.periodic_node_pairs.is_empty()
+            || plan.fe_order != 1
+            || !plan.temperature.is_some_and(|t| t.is_finite() && t > 0.0)
+            || !plan.material.alpha_field.as_ref().map_or(
+                plan.material.damping.is_finite() && plan.material.damping > 0.0,
+                |alpha| alpha.iter().any(|a| a.is_finite() && *a > 0.0),
+            )
+        {
+            return Err(run_error("thermal finite-k requires open P1 FEM CPU double time evolution, positive Brown temperature and damping"));
+        }
+        if plan.current_density.is_some_and(|j| j.iter().any(|&component| component != 0.0))
+            || !plan.spin_transport_plans.is_empty()
+            || plan.spin_torque_contract.is_some()
+            || plan.field_drives.iter().any(|drive| drive.enabled && drive.amplitude_b_t > 0.0
+                && !matches!(drive.waveform, fullmag_ir::TimeDependenceIR::Constant))
+            || plan.solved_antenna_drive_bases.iter().any(|basis| basis.drive.peak_current_a != 0.0)
+            || plan.mask_field_term_bases.iter().any(|basis| basis.time_dependent)
+            || plan.oersted_time_dep_kind != 0
+        {
+            return Err(run_error("thermal finite-k requires unforced magnetic dynamics"));
+        }
+        let period = request
+            .get("thermal_sample_period_s")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(f64::NAN);
+        let warmup = request
+            .get("thermal_warmup_s")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let origin = plan.time_stage.start_time_s;
+        let end = origin + duration_s;
+        let first = origin + warmup;
+        if !period.is_finite()
+            || period <= 0.0
+            || !warmup.is_finite()
+            || warmup < 0.0
+            || !end.is_finite()
+            || !first.is_finite()
+            || first + period <= first
+        {
+            return Err(run_error("invalid thermal finite-k sample clock"));
+        }
+        let count = ((duration_s - warmup) / period + 1e-10).floor() + 1.0;
+        if !count.is_finite() || count < 4.0 {
+            return Err(run_error(
+                "thermal finite-k requires at least four samples after warmup",
+            ));
+        }
+        let requested_probes = request
+            .get("probe_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(128);
+        if !(4..=2048).contains(&requested_probes) {
+            return Err(run_error("thermal finite-k probe_count must be in 4..=2048"));
+        }
+        // Cap the reduced FFT working set. Its dominant term is multiple complex arrays
+        // over time samples times probes, independent of the number of mesh nodes.
+        if count * requested_probes as f64 > 4_194_304.0 {
+            return Err(run_error("thermal finite-k exceeds 4194304 samples times probes; increase the sampling period or reduce the probe count"));
+        }
+        let mut times = (0..count as usize)
+            .map(|index| first + index as f64 * period)
+            .collect::<Vec<_>>();
+        let last = times.last_mut().expect("checked sample count");
+        if *last > end && crate::time_events::same_physical_time(*last, end) {
+            *last = end;
+        }
+        if *last > end {
+            times.pop();
+        }
+        if times.len() < 4
+            || times
+                .windows(2)
+                .any(|pair| crate::time_events::same_physical_time(pair[0], pair[1]))
+        {
+            return Err(run_error(
+                "thermal finite-k sample times are outside the stage or not resolvable",
+            ));
+        }
+        let probe = resolved_finite_k_probe(plan, request)?;
+        let schedule = events
+            .as_mut()
+            .ok_or_else(|| run_error("thermal finite-k requires physical time events"))?;
+        schedule.times_s.extend_from_slice(&times);
+        schedule.times_s.sort_by(f64::total_cmp);
+        schedule.times_s.dedup_by(|a, b| crate::time_events::same_physical_time(*a, *b));
+        Ok(Some(Self {
+            probe,
+            times,
+            samples: Vec::new(),
+        }))
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        backend: &crate::native_fem::NativeFemBackend,
+        stats: &crate::types::StepStats,
+    ) -> Result<(), RunError> {
+        let Some(&due) = self.times.get(self.samples.len()) else {
+            return Ok(());
+        };
+        if !crate::time_events::same_physical_time(stats.time, due) {
+            return if stats.time < due {
+                Ok(())
+            } else {
+                Err(run_error(format!(
+                    "thermal finite-k skipped sample at {due:e} s (accepted time {:e} s)",
+                    stats.time
+                )))
+            };
+        }
+        let mut snapshot = backend.begin_field_snapshot("m", stats.step, stats.time, stats.dt)?;
+        let (xyz, info) = snapshot.flat_values()?;
+        if info.component_count != 3 {
+            return Err(run_error(
+                "thermal finite-k requires a three-component magnetization snapshot",
+            ));
+        }
+        let row: Result<Vec<f64>, _> = self
+            .probe
+            .operator
+            .rows
+            .iter()
+            .map(|probe| {
+                probe
+                    .node_indices
+                    .iter()
+                    .zip(&probe.normalized_weights)
+                    .try_fold(0.0, |acc, (&node, &weight)| {
+                        xyz.get(node * 3 + self.probe.component_index)
+                            .map(|&m| acc + weight * m)
+                            .ok_or_else(|| {
+                                run_error("thermal finite-k snapshot does not match the probe mesh")
+                            })
+                    })
+            })
+            .collect();
+        self.samples.push(row?);
+        Ok(())
+    }
+
+    pub(crate) fn artifact(self) -> Result<AuxiliaryArtifact, RunError> {
+        if self.samples.len() != self.times.len() {
+            return Err(run_error(
+                "thermal finite-k completed with missing time samples",
+            ));
+        }
+        let artifact = thermal_periodogram(
+            &self.samples,
+            &self.times,
+            &self.probe.x_m,
+            &self.probe.operator.mesh_probe_signature,
+            self.probe.component_name,
+        )
+        .map_err(run_error)?;
+        json_artifact(&artifact.artifact_ref, &artifact)
+    }
+}
+
+pub(crate) fn requested_thermal_spectrum(problem: &ProblemIR) -> Option<&serde_json::Value> {
+    problem
+        .problem_meta
+        .runtime_metadata
+        .get("spin_wave_response")
+        .filter(|request| {
+            request.get("analysis").and_then(serde_json::Value::as_str) == Some("finite_k")
+                && request.get("thermal_sample_period_s").is_some()
+        })
+}
+
+pub(crate) fn append_requested_finite_k_artifacts(
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+    output_dir: &Path,
+    executed: &mut crate::types::ExecutedRun,
+) -> Result<(), RunError> {
+    if requested_thermal_spectrum(problem).is_some() {
+        if executed.result.status == crate::types::RunStatus::Completed
+            && !executed.auxiliary_artifacts.iter().any(|artifact| {
+                artifact.relative_path == "analysis/dynamic_structure_factor.1d.v1.json"
+            })
+        {
+            return Err(run_error(
+                "thermal finite-k reached an execution lane without native FEM probe capture",
+            ));
+        }
+        return Ok(());
+    }
+    executed
+        .auxiliary_artifacts
+        .extend(requested_finite_k_artifacts(problem, plan, output_dir)?);
+    Ok(())
+}
+
+fn requested_finite_k_artifacts(
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+    output_dir: &Path,
+) -> Result<Vec<AuxiliaryArtifact>, RunError> {
+    let Some(request) = problem
+        .problem_meta
+        .runtime_metadata
+        .get("spin_wave_response")
+    else {
+        return Ok(vec![]);
+    };
+    if request.get("analysis").and_then(serde_json::Value::as_str) != Some("finite_k") {
+        return Ok(vec![]);
+    }
+    let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
+        return Err(run_error(
+            "finite-k time-domain analysis currently requires a FEM plan",
+        ));
+    };
+    // Accepted antenna bases are packed into the same native H_drive observable.
+    // Require the real m/H_drive snapshots below; never synthesize response data.
+    let has_active_drive =
+        fem.field_drives.iter().any(|drive| {
+            crate::time_events::resolved_field_drive_is_active(drive, &fem.time_stage)
+        }) || fem.solved_antenna_drive_bases.iter().any(|basis| {
+            basis.drive.peak_current_a.is_finite()
+                && basis.drive.peak_current_a != 0.0
+                && crate::time_events::resolved_solved_antenna_drive_is_active(
+                    basis,
+                    &fem.time_stage,
+                )
+        });
+    if !has_active_drive {
+        return Ok(vec![]);
+    }
+    let ResolvedFiniteKProbe { component_index, component_name, x_m, operator } =
+        resolved_finite_k_probe(fem, request)?;
     let (time_s, snapshots) =
-        read_native_fem_zarr_component(output_dir, "m", fem.mesh.nodes.len(), component.0)?;
+        read_native_fem_zarr_component(output_dir, "m", fem.mesh.nodes.len(), component_index)?;
     if snapshots.len() < 4 {
         return Err(run_error(
             "finite-k analysis requires at least four saved m snapshots",
@@ -748,11 +1042,11 @@ pub(crate) fn requested_finite_k_artifacts(
         &time_s,
         &x_m,
         &operator.mesh_probe_signature,
-        component.1,
+        component_name,
     )
     .map_err(run_error)?;
     let (source_time_s, source_snapshots) =
-        read_native_fem_zarr_component(output_dir, "H_drive", fem.mesh.nodes.len(), component.0)?;
+        read_native_fem_zarr_component(output_dir, "H_drive", fem.mesh.nodes.len(), component_index)?;
     if source_time_s.len() != time_s.len()
         || source_time_s
             .iter()
@@ -886,6 +1180,43 @@ fn run_error(message: impl Into<String>) -> RunError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thermal_periodogram_discards_static_texture_and_source_channels() {
+        let nx = 16;
+        let nt = 32;
+        let x = (0..nx).map(|i| i as f64 * 2e-9).collect::<Vec<_>>();
+        let times = (0..nt).map(|i| i as f64 * 20e-12).collect::<Vec<_>>();
+        let rows = |texture: bool| {
+            (0..nt)
+                .map(|t| {
+                    (0..nx)
+                        .map(|i| {
+                            let phase = std::f64::consts::TAU
+                                * (3.0 * i as f64 / nx as f64 - 4.0 * t as f64 / nt as f64);
+                            phase.cos() + if texture { i as f64 * 0.13 } else { 0.0 }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let signal = thermal_periodogram(&rows(false), &times, &x, "probe", "mz").unwrap();
+        let with_texture = thermal_periodogram(&rows(true), &times, &x, "probe", "mz").unwrap();
+        for (clean, offset) in signal.power.iter().zip(&with_texture.power) {
+            assert!((clean - offset).abs() < 1e-14);
+        }
+        let (index, _) = signal
+            .power
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert_eq!((index / nx, index % nx), (4, nx / 2 + 3));
+        assert_eq!(signal.source_observable, "brown_thermal_equilibrium");
+        assert!(signal.source_power.is_empty());
+        assert!(signal.spectrum_real.is_empty());
+        assert!(signal.spectrum_imag.is_empty());
+    }
 
     #[test]
     fn p1_probe_reproduces_a_linear_vector_field() {

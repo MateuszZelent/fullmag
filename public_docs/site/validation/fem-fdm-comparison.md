@@ -73,6 +73,11 @@ Key physical conclusions:
 
 ## Four-lane µMAG Standard Problem 4 relaxation comparison
 
+> **Full dynamic & spatial SP4 comparison:** For the complete Field 1 & Field 2 time-domain
+> reversal, midplane 2D texture maps, and $P_1 \to P_2$ airbox/mesh convergence study comparing
+> FullMag FDM GPU and FEM GPU against NIST OOMMF and Albuquerque, see
+> {doc}`mumag-sp4-fem-fdm-study`.
+
 The November 2026 four-lane audit compared zero-field SP4 ($500 \times 125 \times 3\;\mathrm{nm}$
 Permalloy) S-state relaxation across FEM GPU (`R2`, $26\,149$ nodes / $138\,199$ elements), FDM CPU
 ($128 \times 32 \times 1$), FDM GPU `nativecuda` ($128 \times 32 \times 1$), and MuMax3 3.12:

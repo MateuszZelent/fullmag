@@ -3519,7 +3519,8 @@ fn validate_spin_torque(
             unit_interval_open(*degree, &format!("spin_torques[{index}].degree"))?;
             nonnegative(*beta, &format!("spin_torques[{index}].beta"))?;
             match formula_version {
-                crate::ZhangLiFormulaVersion::FullmagV1 => {
+                crate::ZhangLiFormulaVersion::FullmagV1
+                | crate::ZhangLiFormulaVersion::FullmagV2 => {
                     if schema_version.as_deref() != Some("zhang_li_torque.v1")
                         || !matches!(
                             operator_version,

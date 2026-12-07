@@ -4160,7 +4160,7 @@ fn execute_native_fem(
             }
         }
     }
-    let time_events = crate::time_events::build_native_fem_stage_event_schedule(
+    let mut time_events = crate::time_events::build_native_fem_stage_event_schedule(
         &plan.field_drives,
         &plan.solved_antenna_drive_bases,
         &plan.time_stage,
@@ -4168,6 +4168,10 @@ fn execute_native_fem(
         outputs,
         native_relaxation_step.is_none(),
     );
+    let mut thermal_spectrum = crate::spin_wave_sampling::ThermalSpectrumCapture::prepare(
+        artifact_writer.as_ref().and_then(|writer| writer.thermal_spectrum_request.as_ref()),
+        plan, engine, until_seconds, &mut time_events,
+    )?;
     let mut field_schedules = collect_field_schedules(outputs)?;
     for schedule in &mut field_schedules {
         schedule.next_time = plan.time_stage.start_time_s;
@@ -4551,6 +4555,7 @@ fn execute_native_fem(
             &mut field_schedules,
             last_preview_revision,
             vortex_during_run.as_ref(),
+            thermal_spectrum.as_mut(),
         )?;
         latest_stats = outcome.latest_stats;
         terminal_stats = None;
@@ -4560,7 +4565,7 @@ fn execute_native_fem(
         preview_handoff = outcome.preview_handoff;
     }
 
-    crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
+    let mut executed = crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
         &mut backend,
         engine,
         plan,
@@ -4590,7 +4595,11 @@ fn execute_native_fem(
         },
         vortex_terminal.as_ref(),
         requests_vortex_during_run,
-    )
+    )?;
+    if let Some(capture) = thermal_spectrum.filter(|_| executed.result.status == crate::types::RunStatus::Completed) {
+        executed.auxiliary_artifacts.push(capture.artifact()?);
+    }
+    Ok(executed)
 }
 
 /// Records the GPU demag linear-solver strategy, resolved realization, and
@@ -5702,8 +5711,11 @@ mod tests {
         plan.stt_degree = Some(0.4);
         plan.spin_torque_contract = Some(fullmag_ir::FemSpinTorquePlanIR {
             formula_version: formula_version.to_string(),
-            operator_version: (formula_version == "zhang_li.fullmag.v1")
-                .then(|| "zl_central_reference_v1".to_string()),
+            operator_version: matches!(
+                formula_version,
+                "zhang_li.fullmag.v1" | "zhang_li.fullmag.v2"
+            )
+            .then(|| "zl_central_reference_v1".to_string()),
             realization_version: (formula_version == "slonczewski.fullmag.v2")
                 .then(|| "slonczewski_thin_layer_homogenized.v1".to_string()),
             target: Some(fullmag_ir::RegionRefIR {
@@ -5711,7 +5723,11 @@ mod tests {
                 region_id: None,
             }),
             stack_normal: (formula_version == "slonczewski.fullmag.v2").then_some([0.0, 0.0, 1.0]),
-            lande_g: (formula_version == "zhang_li.fullmag.v1").then_some(2.0),
+            lande_g: matches!(
+                formula_version,
+                "zhang_li.fullmag.v1" | "zhang_li.fullmag.v2"
+            )
+            .then_some(2.0),
             active_node_mask: Some(vec![true; 4]),
             active_element_mask: Some(vec![true]),
             sot_current_density: None,
@@ -10105,19 +10121,21 @@ mod tests {
 
     #[test]
     fn auto_fem_canonical_zhang_li_remains_gpu_eligible() {
-        let resolution = apply_fem_gpu_plan_constraints(
-            &canonical_stt_fem_plan("zhang_li.fullmag.v1"),
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("auto FEM must keep canonical Zhang-Li on the native GPU lane");
+        for formula_version in ["zhang_li.fullmag.v1", "zhang_li.fullmag.v2"] {
+            let resolution = apply_fem_gpu_plan_constraints(
+                &canonical_stt_fem_plan(formula_version),
+                EngineResolution {
+                    engine: FemEngine::NativeGpu,
+                    fallback: None,
+                },
+                false,
+                None,
+            )
+            .expect("auto FEM must keep canonical Zhang-Li on the native GPU lane");
 
-        assert_eq!(resolution.engine, FemEngine::NativeGpu);
-        assert!(resolution.fallback.is_none());
+            assert_eq!(resolution.engine, FemEngine::NativeGpu);
+            assert!(resolution.fallback.is_none());
+        }
     }
 
     #[test]

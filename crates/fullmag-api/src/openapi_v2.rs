@@ -1057,6 +1057,7 @@ use utoipa::OpenApi;
         fullmag_authoring::SceneSpinTorque,
         fullmag_authoring::SceneOerstedTimeDependence,
         fullmag_authoring::OerstedFieldModel,
+        fullmag_authoring::SceneOerstedRealization,
         fullmag_authoring::SceneOerstedField,
         crate::schemas::authoring::AuthoringTransactionRequest,
         crate::schemas::authoring::AuthoringTransactionResponse,

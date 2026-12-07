@@ -12,24 +12,35 @@ if TYPE_CHECKING:
 
 
 DIAGRAMS_PREFIX = "_static/diagrams/"
+THEMED_ASSET_RULES: tuple[tuple[str, str], ...] = (
+    ("_static/diagrams/", ".svg"),
+    ("_static/images/", ".png"),
+)
 LIGHT_CLASS = "fm-diagram-light"
 DARK_CLASS = "fm-diagram-dark"
 THEMED_FIGURE_CLASS = "fm-themed-figure"
 COLOR_SCHEME_META = '<meta name="color-scheme" content="light dark" />'
 
 
-def _normalize_diagram_uri(uri: str) -> tuple[str, bool] | None:
-    """Return ``(srcdir_relative_uri, had_leading_slash)`` for a light SVG under ``_static/diagrams/``."""
+def _normalize_diagram_uri(uri: str) -> tuple[str, bool, str] | None:
+    """Return ``(srcdir_relative_uri, had_leading_slash, ext)`` for a themed asset candidate."""
     stripped = uri.strip()
     if not stripped or "://" in stripped or stripped.startswith("data:"):
         return None
     had_leading_slash = stripped.startswith("/")
     rel = stripped.lstrip("/")
-    if not rel.startswith(DIAGRAMS_PREFIX):
-        return None
-    if not rel.lower().endswith(".svg") or rel.lower().endswith("-dark.svg"):
-        return None
-    return rel, had_leading_slash
+    lowered = rel.lower()
+    for prefix, ext in THEMED_ASSET_RULES:
+        if rel.startswith(prefix) and lowered.endswith(ext) and not lowered.endswith(f"-dark{ext}"):
+            return rel, had_leading_slash, ext
+    return None
+
+
+def _with_dark_suffix(uri: str, ext: str) -> str:
+    lowered = uri.lower()
+    if lowered.endswith(ext) and not lowered.endswith(f"-dark{ext}"):
+        return f"{uri[:-len(ext)]}-dark{ext}"
+    return uri
 
 
 def _find_enclosing_figure(node: nodes.Node) -> nodes.figure | None:
@@ -60,8 +71,8 @@ def _inject_themed_diagrams(app: Sphinx, doctree: nodes.document, docname: str) 
         normalized = _normalize_diagram_uri(str(image.get("uri", "")))
         if normalized is None:
             continue
-        rel_uri, had_leading_slash = normalized
-        dark_rel_uri = f"{rel_uri[:-4]}-dark.svg"
+        rel_uri, had_leading_slash, ext = normalized
+        dark_rel_uri = _with_dark_suffix(rel_uri, ext)
         if not (srcdir / dark_rel_uri).is_file():
             continue
 
@@ -80,9 +91,7 @@ def _inject_themed_diagrams(app: Sphinx, doctree: nodes.document, docname: str) 
         dark_image["uri"] = dark_uri
         dark_image["candidates"] = {"*": dark_rel_uri}
         if "original_uri" in dark_image:
-            orig = str(dark_image["original_uri"])
-            if orig.lower().endswith(".svg") and not orig.lower().endswith("-dark.svg"):
-                dark_image["original_uri"] = f"{orig[:-4]}-dark.svg"
+            dark_image["original_uri"] = _with_dark_suffix(str(dark_image["original_uri"]), ext)
 
         # Register the dark sibling in Sphinx's image map & dependency tracker so
         # StandaloneHTMLBuilder copies it into ``_images/`` and rewrites its URI.
@@ -109,9 +118,7 @@ def _inject_themed_diagrams(app: Sphinx, doctree: nodes.document, docname: str) 
             dark_ref["names"] = []
             dark_ref.clear()
             dark_ref += dark_image
-            refuri = str(dark_ref.get("refuri", ""))
-            if refuri.lower().endswith(".svg") and not refuri.lower().endswith("-dark.svg"):
-                dark_ref["refuri"] = f"{refuri[:-4]}-dark.svg"
+            dark_ref["refuri"] = _with_dark_suffix(str(dark_ref.get("refuri", "")), ext)
             grandparent = parent.parent
             insert_idx = grandparent.index(parent) + 1
             grandparent.insert(insert_idx, dark_ref)
