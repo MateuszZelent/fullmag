@@ -28,6 +28,18 @@ use crate::{
 };
 
 const CONNECTIVITY_DEGRADED_AFTER_MS: u64 = 15_000;
+const CANONICAL_MESH_BUILD_PHASES: &[&str] = &[
+    "queued",
+    "scene_snapshot",
+    "geometry_realization",
+    "policy_resolution",
+    "size_field_planning",
+    "gmsh_meshing",
+    "mesh_extraction",
+    "quality_analysis",
+    "resource_publish",
+    "viewport_delivery",
+];
 const LIVE_MESH_BUILD_PHASES: &[&str] = &[
     "queued",
     "materializing",
@@ -840,7 +852,18 @@ fn validate_mesh_workspace(mesh_workspace: Option<&Value>) -> Result<(), ApiErro
         stage_statuses.push(status);
     }
 
-    if stage_ids
+    if stage_ids.len() == CANONICAL_MESH_BUILD_PHASES.len()
+        && CANONICAL_MESH_BUILD_PHASES
+            .iter()
+            .all(|phase| stage_ids.contains(phase))
+    {
+        validate_canonical_mesh_build_pipeline(
+            &stage_ids,
+            &stage_statuses,
+            workspace,
+            has_terminal_failure,
+        )?;
+    } else if stage_ids
         .iter()
         .any(|id| LIVE_MESH_BUILD_PHASES.contains(id))
     {
@@ -864,6 +887,91 @@ fn validate_mesh_workspace(mesh_workspace: Option<&Value>) -> Result<(), ApiErro
         ));
     }
     Ok(())
+}
+
+fn validate_canonical_mesh_build_pipeline(
+    stage_ids: &[&str],
+    stage_statuses: &[&str],
+    workspace: &serde_json::Map<String, Value>,
+    has_terminal_failure: bool,
+) -> Result<(), ApiError> {
+    let status_for = |phase: &str| {
+        stage_ids
+            .iter()
+            .position(|id| *id == phase)
+            .and_then(|index| stage_statuses.get(index).copied())
+    };
+    if CANONICAL_MESH_BUILD_PHASES
+        .iter()
+        .all(|phase| status_for(phase) == Some("completed"))
+    {
+        if workspace.get("last_build_error").is_none_or(Value::is_null)
+            && workspace
+                .get("last_build_summary")
+                .is_some_and(terminal_mesh_success_summary)
+        {
+            return Ok(());
+        }
+        return Err(not_restartable(
+            "completed mesh pipeline is not backed by a successful terminal summary",
+        ));
+    }
+
+    if has_terminal_failure {
+        let Some(failed_index) = CANONICAL_MESH_BUILD_PHASES
+            .iter()
+            .position(|phase| status_for(phase) == Some("failed"))
+        else {
+            return Err(not_restartable(
+                "terminal mesh failure has no failed phase marker",
+            ));
+        };
+        for (index, phase) in CANONICAL_MESH_BUILD_PHASES.iter().enumerate() {
+            let expected = if index < failed_index {
+                "completed"
+            } else if index == failed_index {
+                "failed"
+            } else {
+                "pending"
+            };
+            if status_for(phase) != Some(expected) {
+                return Err(not_restartable(
+                    "terminal mesh failure has inconsistent phase statuses",
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    if terminal_mesh_cancellation(workspace) {
+        let Some(cancelled_index) = CANONICAL_MESH_BUILD_PHASES
+            .iter()
+            .position(|phase| status_for(phase) == Some("cancelled"))
+        else {
+            return Err(not_restartable(
+                "terminal mesh cancellation has no cancelled phase marker",
+            ));
+        };
+        for (index, phase) in CANONICAL_MESH_BUILD_PHASES.iter().enumerate() {
+            let expected = if index < cancelled_index {
+                "completed"
+            } else if index == cancelled_index {
+                "cancelled"
+            } else {
+                "pending"
+            };
+            if status_for(phase) != Some(expected) {
+                return Err(not_restartable(
+                    "terminal mesh cancellation has inconsistent phase statuses",
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    Err(not_restartable(
+        "canonical mesh pipeline has no confirmed terminal success, failure, or cancellation",
+    ))
 }
 
 fn validate_live_mesh_build_pipeline(
@@ -1020,10 +1128,12 @@ fn terminal_mesh_success_summary(summary: &Value) -> bool {
     }
     let direct_counts = summary
         .get("n_nodes")
+        .or_else(|| summary.get("node_count"))
         .and_then(Value::as_u64)
         .is_some_and(|count| count > 0)
         && summary
             .get("n_elements")
+            .or_else(|| summary.get("element_count"))
             .and_then(Value::as_u64)
             .is_some_and(|count| count > 0);
     let nested_mesh = summary.get("mesh_summary").and_then(Value::as_object);
@@ -1073,6 +1183,20 @@ fn terminal_mesh_failure(workspace: &serde_json::Map<String, Value>, error: Opti
                 && attempt.get("error").and_then(Value::as_str) == Some(error)
         });
     summary_matches || attempt_matches
+}
+
+fn terminal_mesh_cancellation(workspace: &serde_json::Map<String, Value>) -> bool {
+    workspace
+        .get("last_build_attempt")
+        .and_then(Value::as_object)
+        .is_some_and(|attempt| {
+            attempt.get("kind").and_then(Value::as_str) == Some("mesh_build_cancelled")
+                && attempt.get("status").and_then(Value::as_str) == Some("cancelled")
+                && attempt
+                    .get("completed_at_unix_ms")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|timestamp| timestamp > 0)
+        })
 }
 
 fn validate_command_ledger<'a>(
@@ -2119,5 +2243,109 @@ mod tests {
         );
         missing_timestamp.completed_at_unix_ms = Some(0);
         assert!(validate_command_ledger(&[missing_timestamp]).is_err());
+    }
+
+    #[test]
+    fn canonical_ten_phase_mesh_pipeline_validates_terminal_and_rejects_in_flight() {
+        let canonical_completed = serde_json::json!({
+            "status": "completed",
+            "active_build": null,
+            "last_build_error": null,
+            "last_build_summary": {
+                "kind": "mesh_build_summary",
+                "status": "completed",
+                "node_count": 128,
+                "element_count": 64
+            },
+            "mesh_pipeline_status": [
+                {"id": "queued", "status": "completed"},
+                {"id": "scene_snapshot", "status": "completed"},
+                {"id": "geometry_realization", "status": "completed"},
+                {"id": "policy_resolution", "status": "completed"},
+                {"id": "size_field_planning", "status": "completed"},
+                {"id": "gmsh_meshing", "status": "completed"},
+                {"id": "mesh_extraction", "status": "completed"},
+                {"id": "quality_analysis", "status": "completed"},
+                {"id": "resource_publish", "status": "completed"},
+                {"id": "viewport_delivery", "status": "completed"}
+            ]
+        });
+        assert!(
+            validate_mesh_workspace(Some(&canonical_completed)).is_ok(),
+            "completed 10-phase canonical pipeline must be restartable"
+        );
+
+        let mut in_flight = canonical_completed.clone();
+        in_flight["mesh_pipeline_status"][2]["status"] = serde_json::json!("running");
+        for idx in 3..10 {
+            in_flight["mesh_pipeline_status"][idx]["status"] = serde_json::json!("pending");
+        }
+        assert!(
+            validate_mesh_workspace(Some(&in_flight)).is_err(),
+            "in-flight 10-phase canonical pipeline must not be restartable"
+        );
+
+        let canonical_failed = serde_json::json!({
+            "status": "failed",
+            "active_build": null,
+            "last_build_error": "gmsh failed",
+            "last_build_attempt": {
+                "kind": "mesh_build_failed",
+                "status": "failed",
+                "error": "gmsh failed",
+                "completed_at_unix_ms": 1_700_000_000_000_u64
+            },
+            "mesh_pipeline_status": [
+                {"id": "queued", "status": "completed"},
+                {"id": "scene_snapshot", "status": "completed"},
+                {"id": "geometry_realization", "status": "completed"},
+                {"id": "policy_resolution", "status": "completed"},
+                {"id": "size_field_planning", "status": "completed"},
+                {"id": "gmsh_meshing", "status": "failed"},
+                {"id": "mesh_extraction", "status": "pending"},
+                {"id": "quality_analysis", "status": "pending"},
+                {"id": "resource_publish", "status": "pending"},
+                {"id": "viewport_delivery", "status": "pending"}
+            ]
+        });
+        assert!(
+            validate_mesh_workspace(Some(&canonical_failed)).is_ok(),
+            "confirmed failed 10-phase canonical pipeline must be restartable"
+        );
+
+        let mut unconfirmed_failed = canonical_failed.clone();
+        unconfirmed_failed["last_build_attempt"] = serde_json::Value::Null;
+        assert!(validate_mesh_workspace(Some(&unconfirmed_failed)).is_err());
+
+        let canonical_cancelled = serde_json::json!({
+            "status": "cancelled",
+            "active_build": null,
+            "last_build_error": null,
+            "last_build_attempt": {
+                "kind": "mesh_build_cancelled",
+                "status": "cancelled",
+                "completed_at_unix_ms": 1_700_000_000_000_u64
+            },
+            "mesh_pipeline_status": [
+                {"id": "queued", "status": "completed"},
+                {"id": "scene_snapshot", "status": "completed"},
+                {"id": "geometry_realization", "status": "completed"},
+                {"id": "policy_resolution", "status": "completed"},
+                {"id": "size_field_planning", "status": "completed"},
+                {"id": "gmsh_meshing", "status": "cancelled"},
+                {"id": "mesh_extraction", "status": "pending"},
+                {"id": "quality_analysis", "status": "pending"},
+                {"id": "resource_publish", "status": "pending"},
+                {"id": "viewport_delivery", "status": "pending"}
+            ]
+        });
+        assert!(
+            validate_mesh_workspace(Some(&canonical_cancelled)).is_ok(),
+            "confirmed cancelled 10-phase canonical pipeline must be restartable"
+        );
+
+        let mut unconfirmed_cancelled = canonical_cancelled.clone();
+        unconfirmed_cancelled["last_build_attempt"] = serde_json::Value::Null;
+        assert!(validate_mesh_workspace(Some(&unconfirmed_cancelled)).is_err());
     }
 }

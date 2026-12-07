@@ -58,6 +58,7 @@ import {
 import {
   fdmGridExtentMismatch,
   fdmGridPreflightState,
+  fdmPhysicsBlockReason,
   femMeshAirboxBlockReason,
   meshBuildDialogUnavailableMessage,
   resolveFdmCellSpacingFromShape,
@@ -417,6 +418,9 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
   const fdmGridSizingMismatch = isFdmGridBuildRequest
     ? fdmGridExtentMismatch(geometryBounds, gridSpacing)
     : null;
+  const fdmPhysicsBlock = isFdmGridBuildRequest && scene.status === "ready"
+    ? fdmPhysicsBlockReason(scene.data)
+    : null;
   const airboxPreflightReady = !explicitFemLane ||
     (scene.status === "ready" && universePolicy.status === "ready");
   const airboxBlockReason = explicitFemLane && airboxPreflightReady
@@ -430,7 +434,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     sceneRevisionMismatch ||
     (isFdmGridBuildRequest && fdmPreflight === "stale");
   const isReady = snapshotCurrent && activeBuildOperation.enabled &&
-    airboxPreflightReady && !airboxBlockReason && !fdmGridSizingMismatch;
+    airboxPreflightReady && !airboxBlockReason && !fdmGridSizingMismatch && !fdmPhysicsBlock;
   const isRebuild = isFdmGridBuildRequest
     ? (fdmMembership.data?.region_membership_revision ?? 0) > 0
     : Boolean(currentSnapshot?.stats.manifest);
@@ -450,7 +454,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
             ? { label: "Paused", variant: "warning" }
             : isStale
               ? { label: "Preflight stale", variant: "warning" }
-              : !activeBuildOperation.enabled || airboxBlockReason || fdmGridSizingMismatch
+              : !activeBuildOperation.enabled || airboxBlockReason || fdmGridSizingMismatch || fdmPhysicsBlock
                 ? { label: "Preflight blocked", variant: "danger" }
                 : !isReady
                   ? { label: "Preparing…", variant: "secondary" }
@@ -494,6 +498,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
       !airboxPreflightReady ||
       airboxBlockReason ||
       fdmGridSizingMismatch ||
+      fdmPhysicsBlock ||
       state.phase !== "pre-build"
     ) return;
     dispatch({ type: "submitting" });
@@ -641,8 +646,19 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
                 closeDialog();
                 openMeshBuildDiagnostics(kernel);
               }}
-              ready={snapshotCurrent && fdmGridBuildOperation.enabled && !fdmGridSizingMismatch}
+              ready={snapshotCurrent && fdmGridBuildOperation.enabled && !fdmGridSizingMismatch && !fdmPhysicsBlock}
               gridExtentMismatch={fdmGridSizingMismatch}
+              physicsBlockReason={fdmPhysicsBlock}
+              onConfigurePhysics={() => {
+                closeDialog();
+                kernel.selection.set({
+                  kind: "physics.scope.global",
+                  label: "Global Physics",
+                  nodeId: "model:physics:global",
+                  objectId: null,
+                  ref: null,
+                }, "inspector");
+              }}
               onEditGridSizing={() => {
                 closeDialog();
                 kernel.selection.set({
@@ -713,7 +729,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
           ) : isFdmGridBuildRequest ? (
             <FdmGridBuildConfirmFooter
               mode={state.phase}
-              ready={snapshotCurrent && fdmGridBuildOperation.enabled && !fdmGridSizingMismatch}
+              ready={snapshotCurrent && fdmGridBuildOperation.enabled && !fdmGridSizingMismatch && !fdmPhysicsBlock}
               onApplyBuild={() => {
                 void confirmBuild();
               }}

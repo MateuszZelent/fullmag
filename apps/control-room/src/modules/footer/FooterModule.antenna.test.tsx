@@ -45,6 +45,15 @@ vi.mock("./FooterTelemetry", async (importOriginal) => {
 vi.mock("@/shared/analysis-charts/QuickChartResourceView", () => ({
   QuickChartResourceView: () => <div>Quick chart</div>,
 }));
+vi.mock("./useProblemsProjection", () => ({
+  useProblemsProjection: () => ({
+    errorCount: 0,
+    gaps: [],
+    infoCount: 0,
+    rows: [],
+    warningCount: 0,
+  }),
+}));
 vi.mock("@/shared/ui/Tabs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/shared/ui/Tabs")>();
   const Context = createContext({ value: "", onValueChange: (_value: string) => {} });

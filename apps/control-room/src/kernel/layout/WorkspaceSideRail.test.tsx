@@ -36,6 +36,11 @@ import {
   installSimulationPreparationTestDom,
 } from "./simulationPreparationTestDom.test-support";
 import { WorkspaceSideRail } from "./WorkspaceSideRail";
+import { MESHING_BUILDS_CURRENT_PATH, SESSIONS_PATH } from "../api/apiPaths";
+import { resourceRuntimeKeyForClientScope } from "../resources/resourceClientScope";
+import { sharedResourceRuntimeStore } from "../resources/ResourceRuntimeStore";
+import { sessionScopedResourceKey } from "../resources/sessionResourceIdentity";
+import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
 
 function makeKernel(): KernelApi {
   const bus = new EventBus<KernelEventMap>();
@@ -202,6 +207,106 @@ describe("WorkspaceSideRail (left)", () => {
         helperButton.click();
       });
       expect(helperButton.getAttribute("data-active")).toBe("true");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("ignores stale errors from another session and folds live Problems errors for the active session", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const kernel = makeKernel();
+    const clientScope = kernel.api.resourceCacheScope;
+    const sessionIdentity = {
+      requestScopeEpoch: "r1",
+      sessionEpoch: "e1",
+      sessionId: "session-b",
+    };
+
+    // Seed active session-b in shared runtime store with 0 problems initially.
+    sharedResourceRuntimeStore.updateData(
+      resourceRuntimeKeyForClientScope(SESSIONS_PATH, clientScope),
+      {
+        schema_version: "2.0",
+        sessions: [
+          {
+            current: true,
+            name: "Session B",
+            session_id: "session-b",
+            status: "awaiting_command",
+          },
+        ],
+      },
+      "sessions-b",
+    );
+    sharedResourceRuntimeStore.updateData(
+      resourceRuntimeKeyForClientScope(SESSION_STATUS_RESOURCE_KEY, clientScope),
+      {
+        domain: { discretization: "fem" },
+        resources: { mesh_revision: 1, scene_revision: 1 },
+        session: {
+          name: "Session B",
+          request_scope_epoch: "r1",
+          session_epoch: "e1",
+          session_id: "session-b",
+        },
+        solver: { state: "idle" },
+      },
+      1,
+    );
+
+    // Record a stale error scoped to a DIFFERENT session (session-a).
+    sessionErrorStore.setSessionScope("session-a", "local::session=session-a&epoch=e1&request_scope_epoch=r1");
+    sessionErrorStore.record({
+      category: "backend",
+      code: "STALE_ERROR",
+      message: "Old session failure",
+      source: "backend:mesh_build",
+      title: "Old failure",
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <WorkspaceSideRail side="left" />
+          </KernelContext.Provider>,
+        );
+      });
+
+      const errorsButton = findElement(
+        container,
+        (element) => element.getAttribute("data-rail-item") === "errors",
+        "errors rail item",
+      );
+      // Stale session-a error MUST NOT show on session-b.
+      expect(errorsButton.getAttribute("data-error-count")).toBeNull();
+      expect(errorsButton.getAttribute("aria-label")).toBe("Errors");
+
+      // Publish a live mesh failure in session-b -> left rail badge reflects 1 error.
+      const meshKey = resourceRuntimeKeyForClientScope(
+        sessionScopedResourceKey(sessionIdentity, MESHING_BUILDS_CURRENT_PATH),
+        clientScope,
+      );
+      await act(async () => {
+        sharedResourceRuntimeStore.updateData(
+          meshKey,
+          {
+            active_build: null,
+            last_build_error: "Gmsh tetrahedralization failed",
+            revision: 2,
+          },
+          2,
+        );
+      });
+
+      expect(errorsButton.getAttribute("data-error-count")).toBe("1");
+      expect(errorsButton.getAttribute("aria-label")).toBe(
+        "Errors (1 error recorded)",
+      );
     } finally {
       await act(async () => root.unmount());
       dom.restore();

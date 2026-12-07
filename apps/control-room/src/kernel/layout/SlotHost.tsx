@@ -24,9 +24,50 @@ interface SlotHostProps {
   loadingFallback?: ReactNode;
 }
 
+const CHUNK_LOAD_ERROR_PATTERN = /Loading chunk .* failed|ChunkLoadError/i;
+const CHUNK_RETRY_DELAYS_MS = [250, 600] as const;
+
+export function isChunkLoadError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { name?: unknown; message?: unknown };
+  if (candidate.name === "ChunkLoadError") return true;
+  return (
+    typeof candidate.message === "string" &&
+    CHUNK_LOAD_ERROR_PATTERN.test(candidate.message)
+  );
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function createLazyComponent(
+  manifest: ModuleManifest,
+): ComponentType<ModuleProps> {
+  return lazy(async () => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= CHUNK_RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        return await (
+          manifest.component as () => Promise<{ default: ComponentType<ModuleProps> }>
+        )();
+      } catch (error) {
+        lastError = error;
+        if (!isChunkLoadError(error) || attempt >= CHUNK_RETRY_DELAYS_MS.length) {
+          throw error;
+        }
+        await waitMs(CHUNK_RETRY_DELAYS_MS[attempt]!);
+      }
+    }
+    throw lastError;
+  });
+}
+
 /**
  * Module-level cache for lazy-wrapped components.
- * Keyed by manifest.id so each module is wrapped exactly once.
+ * Keyed by manifest.id so each module is wrapped once until evicted on retry.
  */
 const lazyCache = new Map<string, ComponentType<ModuleProps>>();
 
@@ -34,6 +75,7 @@ interface ModuleErrorBoundaryProps {
   children: ReactNode;
   manifest: ModuleManifest;
   loadingFallback?: ReactNode;
+  onRetry?: () => void;
 }
 
 interface ModuleErrorBoundaryState {
@@ -57,14 +99,22 @@ class ModuleErrorBoundary extends Component<
   }
 
   private retry = () => {
+    this.props.onRetry?.();
     this.setState(({ retryKey }) => ({
       error: null,
       retryKey: retryKey + 1,
     }));
   };
 
+  private reloadPage = () => {
+    if (typeof window !== "undefined") {
+      window.location.reload();
+    }
+  };
+
   render() {
     if (this.state.error) {
+      const chunkError = isChunkLoadError(this.state.error);
       return (
         <div className="fm-slot__error" role="alert">
           <strong>{this.props.manifest.title} failed to mount</strong>
@@ -72,6 +122,11 @@ class ModuleErrorBoundary extends Component<
           <button type="button" onClick={this.retry}>
             Retry
           </button>
+          {chunkError ? (
+            <button type="button" onClick={this.reloadPage}>
+              Reload page
+            </button>
+          ) : null}
         </div>
       );
     }
@@ -89,12 +144,7 @@ class ModuleErrorBoundary extends Component<
 
 function ensureLazyCached(manifest: ModuleManifest): void {
   if (!lazyCache.has(manifest.id)) {
-    lazyCache.set(
-      manifest.id,
-      lazy(
-        manifest.component as () => Promise<{ default: ComponentType<ModuleProps> }>,
-      ),
-    );
+    lazyCache.set(manifest.id, createLazyComponent(manifest));
   }
 }
 
@@ -113,23 +163,31 @@ export function MountedModule({
   slotId: SlotId;
   loadingFallback?: ReactNode;
 }) {
-  ensureLazyCached(manifest);
+  const [retryAttempt, setRetryAttempt] = useState(0);
   const [config, setConfigState] = useState<ModuleConfig>({});
   const setConfig = useCallback(
     (patch: Partial<ModuleConfig>) =>
       setConfigState((prev) => ({ ...prev, ...patch })),
     [],
   );
+  const handleRetry = useCallback(() => {
+    lazyCache.delete(manifest.id);
+    setRetryAttempt((prev) => prev + 1);
+  }, [manifest.id]);
+
+  ensureLazyCached(manifest);
 
   return (
     <ModuleErrorBoundary
       key={`${slotId}:${manifest.id}`}
       loadingFallback={loadingFallback}
       manifest={manifest}
+      onRetry={handleRetry}
     >
       {createElement(lazyCache.get(manifest.id)!, {
         config,
         kernel,
+        key: retryAttempt,
         moduleId: manifest.id,
         setConfig,
         slotId,

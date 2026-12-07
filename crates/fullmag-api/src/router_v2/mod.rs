@@ -655,6 +655,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::meshing::get_mesh_active_build),
         )
         .route(
+            "/v2/sessions/current/meshing/builds/current/cancel",
+            post(handlers::meshing::cancel_mesh_active_build),
+        )
+        .route(
             "/v2/sessions/current/meshing/builds/latest-successful",
             get(handlers::meshing::get_mesh_last_successful_build),
         )

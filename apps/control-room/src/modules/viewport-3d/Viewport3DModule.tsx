@@ -1736,6 +1736,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
       lastRevision: lastRenderedMeshRevision,
       meshRevision: sceneProps.renderedMeshRevision,
       rendererId: slotId,
+      sessionId: sessionIdentity?.sessionId ?? null,
     });
   });
   useEffect(() => {

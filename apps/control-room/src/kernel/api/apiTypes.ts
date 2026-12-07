@@ -370,7 +370,12 @@ export type SessionGpuReservationResource =
   components["schemas"]["SessionGpuReservationResource"];
 export type SessionGpuReservationSummary =
   components["schemas"]["SessionGpuReservationSummary"];
-export type LiveStatusResource = components["schemas"]["LiveStatus"];
+export type DomainSummary = components["schemas"]["DomainSummary"] & {
+  source_scene_revision?: number | null;
+};
+export type LiveStatusResource = Omit<components["schemas"]["LiveStatus"], "domain"> & {
+  domain: DomainSummary;
+};
 export type PlatformCapabilitiesResource =
   components["schemas"]["RuntimeCapabilityMatrix"];
 export type MagneticResponseSweepResource = JsonObject & {

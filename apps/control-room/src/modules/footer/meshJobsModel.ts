@@ -32,9 +32,17 @@ interface MeshJobsViewportConfirmation {
   rendererId: string;
 }
 
+export interface MeshJobsActiveCommand {
+  command_id?: string | null;
+  kind?: string | null;
+  status?: string | null;
+  target?: unknown;
+}
+
 export interface MeshJobsModel {
   activeTitle: string;
   historyRows: MeshJobsHistoryRow[];
+  isActiveBuild?: boolean;
   /**
    * Published `last_build_error` of the mesh resource. Unstructured text: no
    * object/region attribution is inferred from it.
@@ -49,6 +57,7 @@ export interface MeshJobsModel {
 
 export interface MeshJobsModelInput {
   activeBuild?: Record<string, unknown> | null;
+  activeCommand?: MeshJobsActiveCommand | null;
   engineLog?: Pick<EngineLogResource, "entries" | "total"> | null;
   history?: { history?: Record<string, unknown>[] | null } | null;
   latestSuccessfulBuild?: Record<string, unknown> | null;
@@ -210,14 +219,31 @@ function viewportRows(
   ];
 }
 
+const ACTIVE_COMMAND_STATUSES = new Set(["accepted", "queued", "running"]);
+
+function activeQueueCommandStatus(
+  command: MeshJobsActiveCommand | null | undefined,
+): string | null {
+  if (!command) return null;
+  const kind = text(command.kind, "").toLowerCase();
+  if (kind !== "mesh_build" && kind !== "remesh") return null;
+  const status = text(command.status, "").toLowerCase();
+  return ACTIVE_COMMAND_STATUSES.has(status) ? status : null;
+}
+
 export function buildMeshJobsModel(input: MeshJobsModelInput): MeshJobsModel {
   // The mesh resource has no top-level `status`; the running build reports it
-  // inside `active_build`.
+  // inside `active_build`, and the command queue tracks in-flight submissions.
+  const queueCommandStatus = activeQueueCommandStatus(input.activeCommand);
   const activeStatus = text(
-    input.activeBuild?.status ?? asRecord(input.activeBuild?.active_build)?.status,
+    input.activeBuild?.status ??
+      asRecord(input.activeBuild?.active_build)?.status ??
+      queueCommandStatus,
     "idle",
   );
-  const activeTarget = targetKind(input.activeBuild);
+  const activeTarget = targetKind(
+    input.activeBuild ?? (input.activeCommand ? { target: input.activeCommand.target } : null),
+  );
   const published = asRecord(input.activeBuild?.published_resources);
   const activeTitle =
     activeStatus === "idle"
@@ -244,20 +270,37 @@ export function buildMeshJobsModel(input: MeshJobsModelInput): MeshJobsModel {
           time: formatTime(entry.timestamp_unix_ms),
         };
       }) ?? [];
+  const hasRunningPhase = phaseRows.some((phase) => {
+    const token = phase.status.trim().toLowerCase();
+    return token === "running" || token === "active" || token === "in_progress";
+  });
+  const isActiveBuild =
+    activeStatus !== "idle" &&
+    !["completed", "done", "failed", "error", "cancelled", "canceled", "ready"].includes(
+      activeStatus.toLowerCase(),
+    )
+      ? true
+      : hasRunningPhase;
 
   return {
     activeTitle,
     historyRows: historyRows(input.history),
+    isActiveBuild,
     lastBuildError,
     latestRows: [
       {
         label: "Scene revision",
-        value: text(input.latestSuccessfulBuild?.source_scene_revision),
+        value: text(
+          input.latestSuccessfulBuild?.source_scene_revision ??
+            nested(input.latestSuccessfulBuild, ["last_success", "source_scene_revision"]),
+        ),
       },
       {
         label: "Elements",
         value: text(
-          nested(input.latestSuccessfulBuild, ["build_report", "element_count"]) ??
+          nested(input.latestSuccessfulBuild, ["last_success", "element_count"]) ??
+            nested(input.latestSuccessfulBuild, ["last_success", "build_report", "element_count"]) ??
+            nested(input.latestSuccessfulBuild, ["build_report", "element_count"]) ??
             input.latestSuccessfulBuild?.element_count,
         ),
       },
@@ -289,7 +332,14 @@ export function meshBuildSummaryTone(
   if (model.lastBuildError) return "danger";
   const normalized = activeStatus.trim().toLowerCase();
   if (normalized === "error" || normalized === "failed") return "danger";
-  if (meshBuildHasActivePhase(model) || normalized === "loading" || normalized === "running") {
+  if (
+    model.isActiveBuild ||
+    meshBuildHasActivePhase(model) ||
+    normalized === "loading" ||
+    normalized === "running" ||
+    normalized === "accepted" ||
+    normalized === "queued"
+  ) {
     return "accent";
   }
   if (normalized === "stale" || normalized === "degraded") return "warning";

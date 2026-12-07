@@ -1606,12 +1606,95 @@ export function mergeErrorLists(primary: readonly SessionErrorEntry[], secondary
   return Array.from(entries.values()).sort((a, b) => b.lastSeenMs - a.lastSeenMs).slice(0, MAX_ENTRIES);
 }
 
+export interface LiveProblemSummaryLike {
+  readonly id: string;
+  readonly source: string;
+  readonly code: string;
+  readonly message: string;
+  readonly detail?: string;
+  readonly revision?: string;
+  readonly severity: "error" | "warning" | "info";
+}
+
+export function liveProblemsToSessionErrorEntries(
+  rows: readonly LiveProblemSummaryLike[],
+  sessionId: string | null,
+): SessionErrorEntry[] {
+  return rows
+    .filter((row) => row.severity === "error" || row.severity === "warning")
+    .map((row) => {
+      const category: SessionErrorCategory =
+        row.source.toLowerCase().includes("geometry") ||
+        row.source.toLowerCase().includes("model")
+          ? "model"
+          : "backend";
+      const title = `${row.source}: ${row.code || row.severity}`;
+      const message = row.message || row.detail || "Backend diagnostic reported.";
+      const detail =
+        row.detail && row.detail !== row.message
+          ? `${row.detail}${row.revision ? ` (rev ${row.revision})` : ""}`
+          : row.revision
+            ? `Revision: ${row.revision}`
+            : null;
+      return {
+        category,
+        code: row.code || null,
+        count: 1,
+        detail,
+        fingerprint: buildSessionErrorFingerprint({
+          category,
+          code: row.code || null,
+          message,
+          path: row.id,
+          source: `backend:${row.source}`,
+          title,
+        }),
+        firstSeenMs: 0,
+        id: `problem:${row.id}`,
+        lastSeenMs: 0,
+        message,
+        path: row.id,
+        requestId: null,
+        sessionId,
+        severity: row.severity === "warning" ? "warning" : "error",
+        source: `backend:${row.source}`,
+        title,
+      };
+    });
+}
+
+export function countScopedSessionErrors(
+  snapshot: SessionErrorSnapshot,
+  activeSessionId?: string | null,
+  liveProblems: readonly LiveProblemSummaryLike[] = [],
+): number {
+  const matchesSession =
+    activeSessionId === undefined || snapshot.sessionId === activeSessionId;
+  const recordedEntries = matchesSession ? snapshot.entries : [];
+  const liveEntries =
+    liveProblems.length > 0
+      ? liveProblemsToSessionErrorEntries(
+          liveProblems,
+          activeSessionId ?? snapshot.sessionId,
+        )
+      : [];
+  const merged =
+    liveEntries.length > 0
+      ? mergeErrorLists(recordedEntries, liveEntries)
+      : recordedEntries;
+  return merged.filter((entry) => entry.severity === "error").length;
+}
+
 export function useSessionErrors(): SessionErrorSnapshot {
   return useSyncExternalStore(sessionErrorStore.subscribe, sessionErrorStore.getSnapshot, sessionErrorStore.getSnapshot);
 }
 
-export function useSessionErrorCount(): number {
-  return useSessionErrors().entries.filter((entry) => entry.severity === "error").length;
+export function useSessionErrorCount(
+  activeSessionId?: string | null,
+  liveProblems: readonly LiveProblemSummaryLike[] = [],
+): number {
+  const snapshot = useSessionErrors();
+  return countScopedSessionErrors(snapshot, activeSessionId, liveProblems);
 }
 
 const CATEGORY_LABELS: Record<SessionErrorCategory, string> = {

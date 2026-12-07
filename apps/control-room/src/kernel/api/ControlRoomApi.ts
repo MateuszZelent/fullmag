@@ -137,6 +137,7 @@ import {
   MESHING_CAPABILITIES_PATH,
   MESHING_BUILDS_PATH,
   MESHING_BUILDS_CURRENT_PATH,
+  MESH_BUILD_CURRENT_CANCEL_PATH,
   MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
   MESHING_HISTOGRAM_BIN_ELEMENTS_PATH,
   MESHING_PERIODIC_PAIRS_PATH,
@@ -1309,9 +1310,13 @@ export interface ScriptApplyOptions extends RequestOptions {
   readonly operatorCapability?: string | null;
 }
 
+export type ControlRoomMutationPath =
+  | OpenApiV2Path
+  | typeof MESH_BUILD_CURRENT_CANCEL_PATH;
+
 export interface BeforeModelMutationContext {
   readonly method: "POST" | "PATCH" | "PUT" | "DELETE";
-  readonly path: OpenApiV2Path;
+  readonly path: ControlRoomMutationPath;
   readonly body?: unknown;
   readonly params?: Record<string, unknown>;
 }
@@ -1325,7 +1330,7 @@ export type BeforeModelMutationGuard = (
 export class ModelMutationCancelledError extends Error {
   readonly code = "model_mutation_cancelled" as const;
   readonly method: BeforeModelMutationContext["method"];
-  readonly path: OpenApiV2Path;
+  readonly path: ControlRoomMutationPath;
 
   constructor(context: BeforeModelMutationContext, message?: string) {
     super(
@@ -3065,6 +3070,12 @@ export class ControlRoomApi {
       current: (options?: RequestOptions) =>
         this.requestJson<MeshActiveBuildResource>(
           MESHING_BUILDS_CURRENT_PATH,
+          options,
+        ),
+      cancelCurrent: (options?: RequestOptions) =>
+        this.postJson<JsonObject, Record<string, never>>(
+          MESH_BUILD_CURRENT_CANCEL_PATH,
+          {},
           options,
         ),
       latestSuccessful: (options?: RequestOptions) =>
@@ -5171,7 +5182,7 @@ export class ControlRoomApi {
   }
 
   private async postJsonWithResponseMeta<TResponse, TBody>(
-    path: OpenApiV2Path,
+    path: OpenApiV2Path | typeof MESH_BUILD_CURRENT_CANCEL_PATH,
     body: TBody,
     options: RequestOptions = {},
     params?: Record<string, unknown>,
@@ -5200,7 +5211,7 @@ export class ControlRoomApi {
   }
 
   private async postJson<TResponse, TBody>(
-    path: OpenApiV2Path,
+    path: OpenApiV2Path | typeof MESH_BUILD_CURRENT_CANCEL_PATH,
     body: TBody,
     options: RequestOptions = {},
     params?: Record<string, unknown>,

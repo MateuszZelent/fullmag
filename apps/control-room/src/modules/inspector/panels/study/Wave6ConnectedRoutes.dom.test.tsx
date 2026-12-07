@@ -1084,4 +1084,94 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
     );
     expect(stagesMount.host.textContent).toContain("Stages");
   });
+
+  it("uses singular grammar for 1 stage and renders stage cards with dedicated 2-row action bar classes (Bug #10a)", () => {
+    const { kernel } = createMockKernel();
+    resourceMocks.scene = {
+      revision: 12,
+      objects: [],
+      study: {
+        name: "Single Stage Grammar Check",
+        stages: [{ id: "relax_1", kind: "relax", enabled: true }],
+      },
+    };
+
+    const rootMount = mountWithKernel(
+      <StudyRootInspectorPanel
+        selection={{
+          kind: "study.root",
+          label: "Study",
+          moduleSource: "explorer",
+          nodeId: "model:study",
+          objectId: null,
+          ref: { kind: "study.root", nodeId: "model:study", type: "study" },
+        }}
+      />,
+      kernel,
+    );
+    expect(rootMount.host.textContent).toContain("1 stage");
+    expect(rootMount.host.textContent).not.toContain("1 stages");
+
+    activeCleanup?.();
+    activeCleanup = null;
+
+    const stagesMount = mountWithKernel(
+      <StudyStagesInspectorPanel
+        selection={{
+          kind: "study.stages",
+          label: "Stages",
+          moduleSource: "explorer",
+          nodeId: "model:study:stages",
+          objectId: null,
+          ref: { kind: "study.stages", nodeId: "model:study:stages", type: "study" },
+        }}
+      />,
+      kernel,
+    );
+    expect(stagesMount.host.textContent).toContain("1 stage");
+    expect(stagesMount.host.textContent).not.toContain("1 stages");
+    expect(stagesMount.host.textContent).toContain("1 ordered stage");
+    expect(stagesMount.host.textContent).not.toContain("1 ordered stages");
+
+    const stageCard = findElement(
+      stagesMount.host,
+      (el) => el.className.includes("fm-study-stage-card"),
+    );
+    expect(stageCard).not.toBeNull();
+    const actionsBar = findElement(
+      stageCard,
+      (el) => el.className.includes("fm-stage-card-actions"),
+    );
+    expect(actionsBar).not.toBeNull();
+
+    // Two stages stay plural.
+    activeCleanup?.();
+    activeCleanup = null;
+    resourceMocks.scene = {
+      revision: 13,
+      objects: [],
+      study: {
+        name: "Two Stage Grammar Check",
+        stages: [
+          { id: "relax_1", kind: "relax", enabled: true },
+          { id: "run_1", kind: "run", duration_s: 1e-9, enabled: true },
+        ],
+      },
+    };
+    const twoStagesMount = mountWithKernel(
+      <StudyStagesInspectorPanel
+        selection={{
+          kind: "study.stages",
+          label: "Stages",
+          moduleSource: "explorer",
+          nodeId: "model:study:stages",
+          objectId: null,
+          ref: { kind: "study.stages", nodeId: "model:study:stages", type: "study" },
+        }}
+      />,
+      kernel,
+    );
+    expect(twoStagesMount.host.textContent).toContain("2 stages");
+    expect(twoStagesMount.host.textContent).toContain("2 ordered stages");
+  });
 });

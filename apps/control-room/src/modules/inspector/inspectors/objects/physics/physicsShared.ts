@@ -17,6 +17,7 @@ import {
   publishCommittedSceneResource,
   resolveObjectInteractionResourceKey,
 } from "@/kernel/resources/geometryLifecycleResources";
+import { PHYSICS_GRAPH_RESOURCE_KEY } from "@/kernel/resources/physicsGraphResources";
 import type { ResourceInvalidationController } from "@/kernel/resources/ResourceInvalidationController";
 import type { ActiveLaneOperationId } from "@/kernel/resources/useActiveLaneCapabilities";
 import type {
@@ -393,10 +394,12 @@ export async function commitObjectExchangeMutation(input: {
     );
     invalidateAuthoringMutationDependents(resources, "interaction", txRev);
     resources.invalidate(MODEL_PHYSICS_GRAPH_PATH, txRev);
+    resources.invalidate(PHYSICS_GRAPH_RESOURCE_KEY, txRev);
     return tx;
   }
 
   resources.invalidate(MODEL_PHYSICS_GRAPH_PATH, committedRev);
+  resources.invalidate(PHYSICS_GRAPH_RESOURCE_KEY, committedRev);
   return committedRev;
 }
 

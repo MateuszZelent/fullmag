@@ -10,8 +10,9 @@ import {
   Eye,
   Layers,
   LoaderCircle,
+  Square,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { restoreMeshBuildObservation } from "@/kernel/authoring/geometryLifecycleCommandContributions";
@@ -22,7 +23,13 @@ import {
   useMeshBuildLatestSuccessful,
   useMeshSharedDomainManifestResource,
 } from "@/kernel/resources/geometryLifecycleResources";
-import { useEngineLogResource } from "@/kernel/resources/studyRuntimeResources";
+import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
+import {
+  useCommandQueueResource,
+  useEngineLogResource,
+} from "@/kernel/resources/studyRuntimeResources";
+import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
+import { getLatestMeshTopologyRenderedConfirmation } from "@/shared/domain/mesh/meshViewportDeliveryConfirmation";
 import { copyTextToClipboard } from "@/shared/browser/copyTextToClipboard";
 import { Button } from "@/shared/ui/Button";
 
@@ -41,30 +48,59 @@ export function MeshJobsPanel({
   onOpenProblems?: () => void;
 } = {}) {
   const kernel = useKernel();
-  const [viewportConfirmation, setViewportConfirmation] = useState<{
-    meshRevision: number | string;
-    rendererId: string;
+  const sessionIdentity = useSessionResourceIdentity();
+  const sessionId = sessionIdentity?.sessionId ?? null;
+  const sessionScopeKey = sessionRequestScopeKey(sessionIdentity) ?? undefined;
+  const [busViewportConfirmation, setBusViewportConfirmation] = useState<{
+    confirmation: {
+      meshRevision: number | string;
+      rendererId: string;
+    };
+    sessionId: string | null;
   } | null>(null);
+  const viewportConfirmation =
+    busViewportConfirmation && busViewportConfirmation.sessionId === sessionId
+      ? busViewportConfirmation.confirmation
+      : getLatestMeshTopologyRenderedConfirmation(sessionId);
   const activeBuild = useMeshBuildCurrent();
   const latestBuild = useMeshBuildLatestSuccessful();
   const history = useMeshBuildHistoryResource();
   const sharedDomainManifest = useMeshSharedDomainManifestResource();
   const engineLog = useEngineLogResource();
+  const commandQueue = useCommandQueueResource();
 
   useEffect(() => {
     const unsubscribe = kernel.bus.on("mesh:topology-rendered", (event) => {
-      setViewportConfirmation({
-        meshRevision: event.meshRevision,
-        rendererId: event.rendererId,
+      setBusViewportConfirmation({
+        confirmation: {
+          meshRevision: event.meshRevision,
+          rendererId: event.rendererId,
+        },
+        sessionId,
       });
     });
     return () => {
       unsubscribe();
     };
-  }, [kernel.bus]);
+  }, [kernel.bus, sessionId]);
+
+  const activeMeshCommand = useMemo(() => {
+    const commands = commandQueue.data?.commands ?? [];
+    return (
+      commands.find((command) => {
+        const kind = command.kind.trim().toLowerCase();
+        const status = command.status.trim().toLowerCase();
+        return (
+          (kind === "mesh_build" || kind === "remesh") &&
+          (status === "accepted" || status === "running" || status === "queued")
+        );
+      }) ?? null
+    );
+  }, [commandQueue.data?.commands]);
 
   const model = buildMeshJobsModel({
     activeBuild: activeBuild.data as Record<string, unknown> | null,
+    activeCommand: activeMeshCommand,
     engineLog: engineLog.data,
     history: history.data as { history?: Record<string, unknown>[] } | null,
     latestSuccessfulBuild: latestBuild.data as Record<string, unknown> | null,
@@ -84,9 +120,28 @@ export function MeshJobsPanel({
       });
     });
 
+  const effectiveActiveStatus =
+    activeMeshCommand && activeBuild.status === "ready"
+      ? activeMeshCommand.status
+      : activeBuild.status;
+
+  const handleCancelBuild =
+    model.isActiveBuild || activeMeshCommand !== null
+      ? () => {
+          void kernel.commands.execute(
+            "mesh.cancel-build",
+            createCommandContext("inspector", kernel, {
+              sessionScopeKey: sessionScopeKey ?? null,
+              sourceDetail: "operations.mesh-builds",
+            }),
+          );
+        }
+      : undefined;
+
   return (
     <MeshJobsPanelView
-      activeStatus={activeBuild.status}
+      activeStatus={effectiveActiveStatus}
+      onCancelBuild={handleCancelBuild}
       onObserve={
         activeBuild.data?.provenance?.command_id
           ? () => {
@@ -130,12 +185,14 @@ function phaseTone(status: string): MeshJobsSummaryTone {
 
 export function MeshJobsPanelView({
   activeStatus,
+  onCancelBuild,
   onObserve,
   onOpenProblems,
   historyCount,
   model,
 }: {
   activeStatus: string;
+  onCancelBuild?: () => void;
   onObserve?: () => void;
   onOpenProblems?: () => void;
   historyCount: number;
@@ -194,6 +251,12 @@ export function MeshJobsPanelView({
                 <span>{activeStatus}</span>
               </span>
               <div className="fm-mesh-jobs__card-actions">
+                {onCancelBuild ? (
+                  <Button size="sm" type="button" variant="danger" onClick={onCancelBuild}>
+                    <Square size={12} aria-hidden="true" />
+                    <span>Cancel build</span>
+                  </Button>
+                ) : null}
                 {onObserve ? (
                   <Button size="sm" type="button" variant="secondary" onClick={onObserve}>
                     <Eye size={12} aria-hidden="true" />

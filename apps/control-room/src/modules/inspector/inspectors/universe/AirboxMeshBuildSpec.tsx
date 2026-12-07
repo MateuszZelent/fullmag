@@ -27,7 +27,11 @@ import {
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import { shouldLoadRuntimeMeshBuild, shouldLoadRuntimeMeshSummary } from "@/kernel/resources/studyRuntimeResources";
 import { SESSION_STATUS_RESOURCE_KEY, useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
-import { normalizeMeshBuildPhases, type NormalizedMeshBuildPhase } from "@/shared/domain/mesh/meshBuildPhases";
+import {
+  meshBuildPhaseStatusIsActive,
+  normalizeMeshBuildPhases,
+  type NormalizedMeshBuildPhase,
+} from "@/shared/domain/mesh/meshBuildPhases";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import type { InspectorPanelProps } from "../../inspectorTypes";
@@ -47,6 +51,7 @@ import {
   formatLengthSmart,
   resolveFdmRoleEvidence,
   sanitizeStatusText,
+  useSafeCommandQueueResource,
   useSafeFdmRegionMembershipResource,
   useSafeMeshBuildCurrent,
   useSafeMeshBuildLatestSuccessful,
@@ -57,16 +62,14 @@ import { formatEffectiveValue, readTargetMetric } from "./universeShared";
 // 3.6 airbox.mesh.build — AirboxMeshBuildInspectorSpecPanel
 // ============================================================================
 
-function isPhaseActive(phase: NormalizedMeshBuildPhase): boolean {
+function isPhaseActive(
+  phase: NormalizedMeshBuildPhase,
+  index: number,
+  phases: readonly NormalizedMeshBuildPhase[],
+): boolean {
   const st = phase.status.trim().toLowerCase();
-  return (
-    st === "running" ||
-    st === "active" ||
-    st === "building" ||
-    st === "queued" ||
-    st === "pending" ||
-    st === "generating"
-  );
+  if (st === "pending") return false;
+  return meshBuildPhaseStatusIsActive(phase, index, phases);
 }
 
 export function AirboxMeshBuildInspectorSpecPanel({
@@ -83,6 +86,7 @@ export function AirboxMeshBuildInspectorSpecPanel({
 
   const currentRes = useSafeMeshBuildCurrent({ enabled: buildEnabled });
   const latestRes = useSafeMeshBuildLatestSuccessful({ enabled: buildEnabled });
+  const commandQueueRes = useSafeCommandQueueResource({ enabled: buildEnabled });
   const reportRes = useMeshUniverseReportResource({
     enabled: femEnabled && shouldLoadRuntimeMeshSummary(true, runtimeStatus),
   });
@@ -133,13 +137,32 @@ export function AirboxMeshBuildInspectorSpecPanel({
   );
 
   const activeBuildRecord = asRecord(currentRes.data?.active_build);
+  const activeMeshCommand = useMemo(() => {
+    const commands = commandQueueRes.data?.commands ?? [];
+    return (
+      commands.find((command) => {
+        const kind = command.kind.trim().toLowerCase();
+        const status = command.status.trim().toLowerCase();
+        return (
+          (kind === "mesh_build" || kind === "remesh") &&
+          (status === "accepted" || status === "running" || status === "queued")
+        );
+      }) ?? null
+    );
+  }, [commandQueueRes.data?.commands]);
   const isBuilding =
-    activeBuildRecord !== null || normalizedPhases.some(isPhaseActive);
+    activeBuildRecord !== null ||
+    activeMeshCommand !== null ||
+    normalizedPhases.some((phase, index, phases) =>
+      isPhaseActive(phase, index, phases),
+    );
 
   const progressPercent = useMemo(() => {
     const directPct = asNumber(activeBuildRecord?.progress_percent);
     if (directPct !== null) return Math.max(0, Math.min(100, Math.round(directPct)));
-    const activePhase = normalizedPhases.find(isPhaseActive);
+    const activePhase = normalizedPhases.find((phase, index, phases) =>
+      isPhaseActive(phase, index, phases),
+    );
     if (activePhase?.progressPercent != null) return activePhase.progressPercent;
     if (normalizedPhases.length > 0) {
       const done = normalizedPhases.filter((p) =>
@@ -151,7 +174,9 @@ export function AirboxMeshBuildInspectorSpecPanel({
   }, [activeBuildRecord?.progress_percent, isBuilding, normalizedPhases]);
 
   const progressLabel = useMemo(() => {
-    const activePhase = normalizedPhases.find(isPhaseActive);
+    const activePhase = normalizedPhases.find((phase, index, phases) =>
+      isPhaseActive(phase, index, phases),
+    );
     return (
       asString(activeBuildRecord?.progress_label) ??
       activePhase?.progressLabel ??
@@ -187,7 +212,7 @@ export function AirboxMeshBuildInspectorSpecPanel({
       await kernel.commands.execute("study.cancel-build-and-run", ctx);
       return;
     }
-    await kernel.commands.execute("study.stop", ctx);
+    await kernel.commands.execute("mesh.cancel-build", ctx);
   }, [kernel, runtimeStatus, sessionScopeKey]);
 
   const runMeshOrGridBuild = useCallback(async () => {

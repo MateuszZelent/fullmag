@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   findElement,
   findElements,
+  TestElement,
+  TestEvent,
 } from "@/kernel/layout/simulationPreparationTestDom.test-support";
 import { buildFdmMeshPolicyNode } from "@/modules/explorer/builders/meshExplorerNodes";
 import { InspectorEditSessionProvider } from "@/modules/inspector/InspectorEditSession";
@@ -323,7 +325,8 @@ vi.mock(
           growth_rate: 1.2,
           hmax: 3.5e-9,
           hmin: 1.5e-9,
-          narrow_region_resolution: 3,
+          narrow_regions: 2,
+          narrow_region_resolution: 0.5,
           optimize: "Netgen",
         },
         revision: 2,
@@ -596,9 +599,12 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
       growth_rate: "1.2",
       hmax: "3.5e-9",
       hmin: "1.5e-9",
-      narrow_region_resolution: "3",
+      narrow_regions: 2,
+      narrow_region_resolution: "0.5",
       optimize: "Netgen",
     });
+    expect(sentPayload.config).not.toHaveProperty("anisotropy_limit");
+    expect(sentPayload.config).not.toHaveProperty("elements_across_thickness");
   });
 
   it("sends PUT .../meshing/policies/objects/{id} with config: null when returning object.mesh to Inherit (zero DELETE)", async () => {
@@ -1037,5 +1043,128 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
           ),
       ),
     ).toHaveLength(0);
+  });
+
+  it("displays and edits object.mesh FEM lengths in nm with unit selector and persists SI meters (allowEmpty clears optional overrides)", async () => {
+    mocks.discretization = "fem";
+    mocks.replaceObjectPolicy.mockClear();
+
+    await act(async () => {
+      harness.root.render(
+        createElement(
+          InspectorEditSessionProvider,
+          null,
+          createElement(ObjectMeshInspectorSpecPanel, {
+            selection: {
+              kind: "object.mesh",
+              label: "Mesh",
+              moduleSource: "explorer",
+              nodeId: "model:object:wg-1:mesh",
+              objectId: "wg-1",
+              ref: { objectId: "wg-1" },
+            },
+          }),
+        ),
+      );
+    });
+
+    // No raw "(m)" labels on length fields — should use unit-aware nm quantity controls.
+    expect(harness.container.textContent).not.toContain("Maximum element size (m)");
+    expect(harness.container.textContent).not.toContain("Minimum element size (m)");
+
+    const hmaxInput = findElement(
+      harness.container,
+      (el) =>
+        el.tagName === "INPUT" &&
+        el.getAttribute("id") === "object.mesh-maximumElementSize",
+    );
+    const hminInput = findElement(
+      harness.container,
+      (el) =>
+        el.tagName === "INPUT" &&
+        el.getAttribute("id") === "object.mesh-minimumElementSize",
+    );
+    expect(hmaxInput).not.toBeNull();
+    expect(hminInput).not.toBeNull();
+
+    // Seeded policy is 4e-9 m and 2e-9 m -> displayed in nm as "4" and "2".
+    expect(hmaxInput!.value).toBe("4");
+    expect(hminInput!.value).toBe("2");
+
+    // Unit trigger button for Maximum element size defaults to "nm".
+    const hmaxUnitBtn = findElement(
+      harness.container,
+      (el) => el.getAttribute("aria-label") === "Maximum element size unit",
+    );
+    expect(hmaxUnitBtn).not.toBeNull();
+    expect(hmaxUnitBtn!.textContent).toContain("nm");
+
+    type CompatInput = TestElement & {
+      _valueTracker?: { setValue: (v: string) => void };
+      _onPropertyChange?: (e: { propertyName: string; target: TestElement; srcElement: TestElement }) => void;
+      attachEvent?: (
+        name: string,
+        fn: (e: { propertyName: string; target: TestElement; srcElement: TestElement }) => void,
+      ) => void;
+      detachEvent?: (
+        name: string,
+        fn: (e: { propertyName: string; target: TestElement; srcElement: TestElement }) => void,
+      ) => void;
+    };
+    const ensureCompat = (input: TestElement): CompatInput => {
+      const compat = input as CompatInput;
+      compat.attachEvent ??= (_name, fn) => {
+        compat._onPropertyChange = fn;
+      };
+      compat.detachEvent ??= () => {
+        compat._onPropertyChange = undefined;
+      };
+      return compat;
+    };
+    const setInput = (input: TestElement, next: string) => {
+      const compat = ensureCompat(input);
+      const prev = input.value;
+      input.value = next;
+      compat._valueTracker?.setValue(prev);
+      if (compat._onPropertyChange) {
+        compat._onPropertyChange({ propertyName: "value", target: input, srcElement: input });
+      } else {
+        input.dispatchEvent(new TestEvent("input", { bubbles: true }));
+      }
+    };
+
+    // Edit hmax to 5 nm and clear hmin to empty (inherit).
+    await act(async () => {
+      ensureCompat(hmaxInput!);
+      hmaxInput!.focus();
+      hmaxInput!.dispatchEvent(new TestEvent("focusin", { bubbles: true }));
+      setInput(hmaxInput!, "5");
+      hmaxInput!.dispatchEvent(new TestEvent("focusout", { bubbles: true }));
+    });
+    await act(async () => {
+      ensureCompat(hminInput!);
+      hminInput!.focus();
+      hminInput!.dispatchEvent(new TestEvent("focusin", { bubbles: true }));
+      setInput(hminInput!, "");
+      hminInput!.dispatchEvent(new TestEvent("focusout", { bubbles: true }));
+    });
+
+    const applyBtn = findElement(
+      harness.container,
+      (el) =>
+        el.tagName === "BUTTON" &&
+        Boolean(el.textContent?.includes("Apply")) &&
+        !el.disabled,
+    );
+    expect(applyBtn).not.toBeNull();
+    await act(async () => {
+      applyBtn!.click();
+    });
+
+    expect(mocks.replaceObjectPolicy).toHaveBeenCalledTimes(1);
+    const [calledObjectId, sentReq] = mocks.replaceObjectPolicy.mock.calls[0] ?? [];
+    expect(calledObjectId).toBe("wg-1");
+    expect(sentReq.config.maximum_element_size).toBeCloseTo(5e-9, 15);
+    expect(sentReq.config).not.toHaveProperty("minimum_element_size");
   });
 });

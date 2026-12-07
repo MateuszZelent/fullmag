@@ -238,7 +238,6 @@ describe("MeshRootSpec W5 regressions", () => {
 
   it("omits PUT /meshing/policies/universe when airbox_hmax is unset, and sends it when airbox_hmax is positive", async () => {
     const baseDraft: MeshRootDraft = {
-      anisotropyLimit: 10,
       cellSizeM: [4e-9, 4e-9, 4e-9],
       curvatureFactor: 0.2,
       elementsAcrossThickness: 2,
@@ -279,9 +278,13 @@ describe("MeshRootSpec W5 regressions", () => {
     expect(mocks.replaceSharedDomainPolicy).toHaveBeenCalledTimes(1);
     expect(mocks.replaceUniversePolicy).not.toHaveBeenCalled();
 
-    // With explicit positive airbox_hmax -> allowed to update universe policy
+    // With explicit positive airbox_hmax and changed narrowRegionResolution -> rebases expected_revision and invalidates universe policy
+    mocks.replaceSharedDomainPolicy.mockResolvedValueOnce({
+      config: { hmax: "5e-9" },
+      revision: 6,
+    });
     await applyMeshRootFemPolicy({
-      draft: baseDraft,
+      draft: { ...baseDraft, narrowRegionResolution: 0.75 },
       kernel,
       sessionScopeKey: "scope-1",
       sharedPolicyData: mocks.sharedPolicy as never,
@@ -292,6 +295,138 @@ describe("MeshRootSpec W5 regressions", () => {
       } as never,
     });
     expect(mocks.replaceUniversePolicy).toHaveBeenCalledTimes(1);
+    expect(mocks.replaceUniversePolicy.mock.calls[0]?.[0]).toMatchObject({
+      expected_revision: 6,
+    });
+    expect(mocks.invalidate).toHaveBeenCalledWith(
+      "mesh:universe-policy",
+      expect.anything(),
+    );
+
+    // When narrowRegionResolution did NOT change relative to universe policy -> MUST NOT call PUT /meshing/policies/universe
+    mocks.replaceUniversePolicy.mockClear();
+    await applyMeshRootFemPolicy({
+      draft: { ...baseDraft, narrowRegionResolution: 0.75 },
+      kernel,
+      sessionScopeKey: "scope-1",
+      sharedPolicyData: mocks.sharedPolicy as never,
+      universePolicyData: {
+        config: { airbox_hmax: 20e-9, airbox_narrow_region_resolution: 0.75 },
+        effective_config: { airbox_hmax: 20e-9, airbox_narrow_region_resolution: 0.75 },
+        revision: 6,
+      } as never,
+    });
+    expect(mocks.replaceUniversePolicy).not.toHaveBeenCalled();
+  });
+
+  it("writes canonical narrow_regions / narrow_region_resolution without phantom keys and omits Anisotropy limit UI", async () => {
+    const kernel = {
+      api: {
+        meshing: {
+          replaceUniversePolicy: mocks.replaceUniversePolicy,
+          sharedDomain: { replacePolicy: mocks.replaceSharedDomainPolicy },
+        },
+        resourceCacheScope: "test-scope",
+      },
+      resources: { invalidate: mocks.invalidate },
+    } as never;
+
+    // Enabled narrow-region refinement -> canonical narrow_regions + narrow_region_resolution, zero phantom keys
+    await applyMeshRootFemPolicy({
+      draft: {
+        cellSizeM: [4e-9, 4e-9, 4e-9],
+        curvatureFactor: 0.25,
+        elementsAcrossThickness: 3,
+        enableNarrowRegionRefinement: true,
+        fftSmoothSnap: true,
+        gridCountX: 25,
+        gridCountY: 25,
+        gridCountZ: 5,
+        growthRate: 1.3,
+        hmaxM: 5e-9,
+        hminM: 1e-9,
+        lane: "fem",
+        narrowRegionResolution: 0.8,
+        optimizeMethod: "Netgen",
+        optimizeQuality: true,
+        sizingMode: "cell_size",
+        zStackMode: "single_3d",
+      },
+      kernel,
+      sessionScopeKey: "scope-1",
+      sharedPolicyData: mocks.sharedPolicy as never,
+      universePolicyData: { config: {}, effective_config: {}, revision: 1 } as never,
+    });
+    const enabledCfg = mocks.replaceSharedDomainPolicy.mock.calls[0]?.[0]?.config;
+    expect(enabledCfg).toMatchObject({
+      narrow_regions: 3,
+      narrow_region_resolution: "0.8",
+    });
+    expect(enabledCfg).not.toHaveProperty("elements_across_thickness");
+    expect(enabledCfg).not.toHaveProperty("anisotropy_limit");
+    expect(enabledCfg).not.toHaveProperty("enable_narrow_region_refinement");
+
+    // Disabled narrow-region refinement -> narrow_regions: 0 and no narrow_region_resolution
+    mocks.replaceSharedDomainPolicy.mockClear();
+    await applyMeshRootFemPolicy({
+      draft: {
+        cellSizeM: [4e-9, 4e-9, 4e-9],
+        curvatureFactor: 0.25,
+        elementsAcrossThickness: 3,
+        enableNarrowRegionRefinement: false,
+        fftSmoothSnap: true,
+        gridCountX: 25,
+        gridCountY: 25,
+        gridCountZ: 5,
+        growthRate: 1.3,
+        hmaxM: 5e-9,
+        hminM: 1e-9,
+        lane: "fem",
+        narrowRegionResolution: 0.5,
+        optimizeMethod: "Netgen",
+        optimizeQuality: true,
+        sizingMode: "cell_size",
+        zStackMode: "single_3d",
+      },
+      kernel,
+      sessionScopeKey: "scope-1",
+      sharedPolicyData: mocks.sharedPolicy as never,
+      universePolicyData: { config: {}, effective_config: {}, revision: 1 } as never,
+    });
+    const disabledCfg = mocks.replaceSharedDomainPolicy.mock.calls[0]?.[0]?.config;
+    expect(disabledCfg.narrow_regions).toBe(0);
+    expect(disabledCfg.narrow_region_resolution ?? "").toBe("");
+    expect(disabledCfg).not.toHaveProperty("elements_across_thickness");
+    expect(disabledCfg).not.toHaveProperty("anisotropy_limit");
+    expect(disabledCfg).not.toHaveProperty("enable_narrow_region_refinement");
+
+    // UI must NOT render non-functional Anisotropy limit control
+    mocks.discretization = "fem";
+    mocks.sharedPolicy = {
+      config: { hmax: "5e-9", hmin: "1e-9", narrow_regions: 2, narrow_region_resolution: "0.5" },
+      effective_config: {},
+      revision: 2,
+    };
+    await act(async () => {
+      harness.root.render(
+        createElement(
+          InspectorEditSessionProvider,
+          null,
+          createElement(MeshRootInspectorSpecPanel, {
+            selection: {
+              kind: "mesh.root",
+              label: "Mesh",
+              moduleSource: "explorer",
+              nodeId: "model:mesh",
+              objectId: null,
+              ref: null,
+            },
+          }),
+        ),
+      );
+    });
+    expect(harness.container.textContent).toContain("Elements across thickness");
+    expect(harness.container.textContent).not.toContain("Anisotropy limit");
   });
 
   it("always populates explicit numeric hmaxM in buildEffectiveFemDefaultsPatch and enables Apply on Load Effective Defaults", async () => {

@@ -158,6 +158,23 @@ export function AirboxMeshParametersInspectorSpecPanel({
         parsedEffective,
         asRecord(resource.effective_config),
       );
+      const hasPositivePadding = seeded.paddingM.some(
+        (value) => typeof value === "number" && Number.isFinite(value) && value > 0,
+      );
+      let nextPaddingM = seeded.paddingM;
+      if (effectiveLane === "fem" && !hasPositivePadding) {
+        const envelope = computeSceneObjectsEnvelope(
+          scene.data?.objects,
+          domainMeta.data?.bounds ?? null,
+        );
+        nextPaddingM = envelope
+          ? [
+              Math.max(envelope.span[0] * 0.25, 1e-9),
+              Math.max(envelope.span[1] * 0.25, 1e-9),
+              Math.max(envelope.span[2] * 0.25, 8e-8),
+            ]
+          : [8e-8, 8e-8, 1.2e-7];
+      }
       patchDraft({
         ...seeded,
         gradingChoice:
@@ -167,12 +184,13 @@ export function AirboxMeshParametersInspectorSpecPanel({
           asNumber(parsedEffective?.airbox_hmax) !== null,
         hasGrowthRate: true,
         hasPadding: true,
+        paddingM: nextPaddingM,
       });
       setRestoredBanner(
         "Backend-effective defaults loaded into draft. Click Apply to save.",
       );
     },
-    [policyRes.data],
+    [domainMeta.data?.bounds, effectiveLane, policyRes.data, scene.data?.objects],
   );
 
   const outsideUniverseDiagnostics = useMemo(

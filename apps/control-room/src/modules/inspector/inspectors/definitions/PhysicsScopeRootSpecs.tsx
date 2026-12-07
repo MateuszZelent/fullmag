@@ -19,12 +19,16 @@ import { runAuthoringMutationWithHistory } from "@/kernel/authoring/authoringHis
 import { useKernel } from "@/kernel/KernelContext";
 import { useFieldDrivesResource } from "@/kernel/resources/fieldDriveResources";
 import { publishCommittedSceneResource, useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
-import { usePhysicsGraphResource } from "@/kernel/resources/physicsGraphResources";
+import {
+  PHYSICS_GRAPH_RESOURCE_KEY,
+  usePhysicsGraphResource,
+} from "@/kernel/resources/physicsGraphResources";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import { Button } from "@/shared/ui/Button";
 import { Switch } from "@/shared/ui/Switch";
 import type { InspectorPanelProps } from "../../inspectorTypes";
 import type { InspectorFact, InspectorSpec } from "../../template";
+import { resolveCanonicalPhysicsModuleKind } from "../objects/physics/physicsShared";
 import {
   buildRootSelection,
   InspectorShortcutCards,
@@ -66,8 +70,17 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
   }, [physicsGraph.data]);
 
   const terms = useMemo<readonly GlobalTermRow[]>(() => {
-    const findMod = (kind: string) =>
-      graphModules.find((m) => m.kind === kind || m.id === kind);
+    const findMod = (kind: string) => {
+      const canonical = resolveCanonicalPhysicsModuleKind(kind);
+      return graphModules.find((m) => {
+        if (m.kind === kind || m.id === kind) return true;
+        return (
+          canonical !== null &&
+          typeof m.kind === "string" &&
+          resolveCanonicalPhysicsModuleKind(m.kind) === canonical
+        );
+      });
+    };
     const isModActive = (kind: string, fallback: boolean) => {
       const mod = findMod(kind);
       if (mod && typeof mod.activation === "string") {
@@ -249,6 +262,7 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
       kernel.resources.invalidate(MODEL_STUDY_PATH, tx.scene_revision);
       kernel.resources.invalidate(MODEL_SCENE_PATH, tx.scene_revision);
       kernel.resources.invalidate(MODEL_PHYSICS_GRAPH_PATH, tx.scene_revision);
+      kernel.resources.invalidate(PHYSICS_GRAPH_RESOURCE_KEY, tx.scene_revision);
     },
     [kernel, scene.data, scene.sessionScopeKey, studyRec],
   );

@@ -1156,6 +1156,39 @@ describe("NewProblemDialog", () => {
       await dispose();
     }
   });
+
+  it("allows creating a concurrent session without replacement confirmation even when the active session project is unsaved", async () => {
+    testMockState.identity = {
+      requestScopeEpoch: "api-1:4",
+      sessionEpoch: "epoch-a",
+      sessionId: "session-a",
+    };
+    const create = vi.fn(async () => createResponse(2, "session-concurrent-b"));
+    const { body, dispose } = await mountDialog({
+      create,
+      dirtyProject: true,
+      hasActiveSession: true,
+    });
+
+    try {
+      expect(
+        findElements(body, (element) => element.getAttribute("id") === "fm-new-problem-replace").length,
+      ).toBe(0);
+      expect(findButton(body, "Create simulation").disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create_new_slot: true,
+          replace_current: false,
+        }),
+      );
+    } finally {
+      await dispose();
+    }
+  });
 });
 
 interface CreateResponse {
@@ -1201,11 +1234,13 @@ function createResponse(
 async function mountDialog({
   capabilities,
   create,
+  dirtyProject = false,
   gpus,
   hasActiveSession = false,
 }: {
   capabilities?: PlatformCapabilitiesResource;
   create: (input: unknown) => Promise<CreateResponse>;
+  dirtyProject?: boolean;
   gpus?: PlatformGpuInventoryResource;
   hasActiveSession?: boolean;
 }) {
@@ -1234,12 +1269,27 @@ async function mountDialog({
   if (gpus) {
     platformApi.gpus = vi.fn(async () => gpus);
   }
+  const dirtySnapshot = {
+    error: null,
+    resource: { dirty: true, name: "Unsaved Tab 1", project_id: "proj-1" },
+    state: "ready" as const,
+  };
+  const projectDocument = dirtyProject
+    ? {
+        bindAuthoringSession: vi.fn(),
+        create: vi.fn(async (name: string) => ({ project_id: `proj:${name}` })),
+        getSnapshot: () => dirtySnapshot,
+        subscribe: () => () => {},
+        synchronizeAuthoring: vi.fn(async () => {}),
+      }
+    : undefined;
   const kernel = {
     api: { sessions: { create }, platform: platformApi },
     bus,
     layout,
     // Creation goes through the pending-form guard, which needs the real registry.
     pendingForms: new PendingFormRegistry(),
+    ...(projectDocument ? { projectDocument } : {}),
     resources: invalidations,
     selection,
   } as unknown as KernelApi;

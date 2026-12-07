@@ -70,6 +70,7 @@ mod tests {
             generation_id: GENERATION.to_string(),
             discretization: "fem".to_owned(),
             cell_count: 1,
+            source_scene_revision: None,
         })
         .expect("status domain should serialize");
         let catalog = serde_json::to_value(FieldCatalog {

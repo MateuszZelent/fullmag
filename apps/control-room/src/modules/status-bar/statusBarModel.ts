@@ -308,9 +308,16 @@ export function buildStatusBarCompactExecutionModel(
   }
 
   if (engine.state === "active" || engine.state === "resolved") {
+    const compactLabel = compactPrecisionTokens(engine.label);
+    const labelWithMethod =
+      method.method && !/\b(?:FEM|FDM)\b/i.test(compactLabel)
+        ? /^Runtime\b/i.test(compactLabel)
+          ? compactLabel.replace(/^Runtime\b/i, method.label)
+          : `${method.label} ${compactLabel}`
+        : compactLabel;
     return {
       detail: null,
-      label: compactPrecisionTokens(engine.label),
+      label: labelWithMethod,
       state: engine.state,
       title: combinedTitle,
       tone: "neutral",

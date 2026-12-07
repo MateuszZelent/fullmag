@@ -343,6 +343,9 @@ pub(crate) fn build_live_status(
         generation_id: domain_generation_id.clone(),
         discretization: if is_fem { "fem" } else { "fdm" }.into(),
         cell_count,
+        source_scene_revision: crate::router_v2::handlers::meshing::mesh::mesh_source_scene_revision(
+            snapshot,
+        ),
     };
 
     let field_catalog_revision = field_catalog_revision(snapshot);
@@ -1809,13 +1812,17 @@ fn compat_end_to_end_steps_per_second(
 #[cfg(test)]
 mod tests {
     use super::{
-        compat_end_to_end_steps_per_second, connectivity_from_liveness_at, lifecycle_contract,
-        relaxation_algorithms_available, select_current_accepted_scalar_row, session_epoch,
-        solver_completion_record, CONNECTIVITY_DEGRADED_AFTER_MS,
+        build_live_status, compat_end_to_end_steps_per_second, connectivity_from_liveness_at,
+        lifecycle_contract, relaxation_algorithms_available, select_current_accepted_scalar_row,
+        session_epoch, solver_completion_record, CONNECTIVITY_DEGRADED_AFTER_MS,
         CONNECTIVITY_DISCONNECTED_AFTER_MS,
     };
     use crate::schemas::status::{
         SessionCommandability, SessionConnectivity, SessionResourceLifecycle,
+    };
+    use crate::types::{
+        CurrentDisplaySelection, CurrentWorkspaceLayout, CurrentWorkspaceRibbon,
+        CurrentWorkspaceSelection, DisplayPresentationState, SessionStateResponse,
     };
 
     fn scalar_row(step: u64, time: f64) -> crate::types::ScalarRow {
@@ -2118,5 +2125,105 @@ mod tests {
         assert_eq!(compat_end_to_end_steps_per_second(&profile), Some(2.0));
         profile.rates.end_to_end_steps_per_second = None;
         assert_eq!(compat_end_to_end_steps_per_second(&profile), None);
+    }
+
+    #[test]
+    fn status_domain_exposes_source_scene_revision_for_fdm_and_fem_builds() {
+        let request = serde_json::from_value(serde_json::json!({
+            "session_id": "domain-provenance-session"
+        }))
+        .expect("default request should deserialize");
+        let build_status_json = |snapshot: &SessionStateResponse| {
+            let status = build_live_status(
+                std::path::Path::new("/tmp/workspace"),
+                snapshot,
+                &CurrentDisplaySelection::default(),
+                &DisplayPresentationState::default(),
+                &CurrentWorkspaceSelection::default(),
+                &CurrentWorkspaceRibbon::default(),
+                &CurrentWorkspaceLayout::default(),
+                "api:1",
+                0,
+                0,
+                SessionConnectivity::Connected,
+            );
+            serde_json::to_value(status).expect("status should serialize")
+        };
+
+        // 1. Before any mesh/grid build, source_scene_revision is absent from JSON.
+        let empty_snapshot = crate::session::default_current_live_state(&request);
+        let empty_json = build_status_json(&empty_snapshot);
+        assert!(
+            empty_json["domain"].get("source_scene_revision").is_none(),
+            "empty session should omit source_scene_revision: {empty_json}"
+        );
+
+        // 2. FDM grid refresh carrying top-level mesh_workspace.source_scene_revision (without last_build_summary).
+        let mut fdm_top_level = crate::session::default_current_live_state(&request);
+        fdm_top_level.session.requested_backend = "fdm".into();
+        fdm_top_level.session.resolved_backend = Some("fdm".into());
+        fdm_top_level.mesh_workspace = Some(
+            serde_json::json!({
+                "status": "completed",
+                "source_scene_revision": 11,
+                "mesh_pipeline_status": [{"id": "fdm_grid_refresh", "status": "completed"}]
+            })
+            .into(),
+        );
+        let fdm_top_json = build_status_json(&fdm_top_level);
+        assert_eq!(fdm_top_json["domain"]["discretization"], "fdm");
+        assert_eq!(fdm_top_json["domain"]["source_scene_revision"], 11);
+
+        // 3. FDM grid refresh with last_build_summary.source_scene_revision.
+        let mut fdm_with_summary = fdm_top_level.clone();
+        fdm_with_summary.mesh_workspace = Some(
+            serde_json::json!({
+                "status": "completed",
+                "source_scene_revision": 12,
+                "last_build_summary": {
+                    "kind": "mesh_build_summary",
+                    "mesh_reason": "fdm_grid_refresh",
+                    "source_scene_revision": 12
+                },
+                "mesh_pipeline_status": [{"id": "fdm_grid_refresh", "status": "completed"}]
+            })
+            .into(),
+        );
+        let fdm_summary_json = build_status_json(&fdm_with_summary);
+        assert_eq!(fdm_summary_json["domain"]["discretization"], "fdm");
+        assert_eq!(fdm_summary_json["domain"]["source_scene_revision"], 12);
+
+        // 4. FEM shared-domain mesh build with last_build_summary.source_scene_revision.
+        let mut fem_snapshot = crate::session::default_current_live_state(&request);
+        fem_snapshot.session.requested_backend = "fem".into();
+        fem_snapshot.session.resolved_backend = Some("fem".into());
+        let mut mesh = fullmag_ir::MeshIR::default();
+        mesh.mesh_name = "study_domain".into();
+        mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1e-9, 0.0, 0.0],
+            [0.0, 1e-9, 0.0],
+            [0.0, 0.0, 1e-9],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        mesh.element_markers = vec![1];
+        fem_snapshot.fem_mesh = Some(
+            fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(&mesh, &[], &[], None)
+                .into(),
+        );
+        fem_snapshot.mesh_workspace = Some(
+            serde_json::json!({
+                "status": "completed",
+                "source_scene_revision": 19,
+                "last_build_summary": {
+                    "kind": "mesh_build_summary",
+                    "source_scene_revision": 19
+                }
+            })
+            .into(),
+        );
+        let fem_json = build_status_json(&fem_snapshot);
+        assert_eq!(fem_json["domain"]["discretization"], "fem");
+        assert_eq!(fem_json["domain"]["source_scene_revision"], 19);
     }
 }
