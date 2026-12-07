@@ -123,15 +123,13 @@ plate.Ms = MSAT
 plate.Aex = AEX
 plate.alpha = ALPHA
 plate.m = fm.texture.vortex(circulation=1, core_polarity=1)
-plate.mesh(
+THIN_FILM_LAYERS = max(2, int(round(BODY_SIZE[2] / BODY_HMAX)))
+plate.mesh.thin_film(
     minimum_element_size=BODY_HMIN,
     maximum_element_size=BODY_HMAX,
+    layers=THIN_FILM_LAYERS,
+    topology="tetrahedral",
     order=1,
-    algorithm_2d=6,
-    algorithm_3d=1,
-    size_from_curvature=8,
-    smoothing_steps=1,
-    optimize_iterations=1,
 )
 
 study.demag(realization="poisson_robin")
