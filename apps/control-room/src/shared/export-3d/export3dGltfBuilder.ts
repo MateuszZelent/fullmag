@@ -73,6 +73,7 @@ import {
   computeFdmCellCentersM,
   extractVoxelExteriorShell,
 } from "./export3dVoxelShell";
+import { buildExport3DPlotAnnotationsGroup } from "./export3dPlotAnnotations";
 
 const DEFAULT_WIREFRAME_SRGB: Export3DRgbTuple = [0.15, 0.18, 0.24];
 const DEFAULT_MONOCHROME_SRGB: Export3DRgbTuple = [0.75, 0.78, 0.85];
@@ -1810,6 +1811,25 @@ export async function buildExport3DGltf(
           }
         }
       }
+    }
+
+    if (options.plotAnnotations) {
+      const builtAnnotations = buildExport3DPlotAnnotationsGroup({
+        annotations: options.plotAnnotations,
+        coordinateTransform,
+        materialStyle,
+        usedNodeNames,
+      });
+      for (const disp of builtAnnotations.disposables) {
+        disposables.add(disp);
+      }
+      for (const mat of builtAnnotations.materials) {
+        usedMaterialSet.add(mat);
+      }
+      rootGroup.add(builtAnnotations.group);
+      totalMeshCount += builtAnnotations.meshCount;
+      totalVertexCount += builtAnnotations.vertexCount;
+      totalTriangleCount += builtAnnotations.triangleCount;
     }
 
     if (totalMeshCount === 0) {

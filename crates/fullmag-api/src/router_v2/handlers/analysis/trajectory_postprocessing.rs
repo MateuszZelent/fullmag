@@ -12,10 +12,11 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use axum::{extract::State, http::StatusCode, Json};
 use flate2::read::{GzDecoder, ZlibDecoder};
+use rayon::prelude::*;
 use rustfft::{num_complex::Complex, FftPlanner};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -26,25 +27,34 @@ use crate::router_v2::handlers::analysis::results::dir_has_saved_result_artifact
 use crate::router_v2::handlers::analysis::sessionless_data::{
     canonicalize_validated_host_entry, canonicalize_validated_host_path,
 };
+use crate::router_v2::handlers::analysis::trajectory_postprocessing_native::{
+    baseline_to_ffi, component_channel_names, component_mask_to_ffi, detrend_to_ffi,
+    cached_postprocess_device_info, device_policy_label, execute_als_baseline,
+    execute_fem_dispersion, query_postprocess_device_info,
+    try_native_dispersion, try_native_temporal_fft, window_to_ffi, NativeDispersionParams,
+    NativeTemporalFftParams,
+};
 use crate::schemas::trajectory_postprocessing::{
-    DetectedSweepParameter, FolderScanMember, FolderScanMemberKind, TrajectoryArrayInfo,
-    TrajectoryBaseline, TrajectoryComponent, TrajectoryCoreTrajectory, TrajectoryFileSummary,
-    TrajectoryFolderScanRequest, TrajectoryFolderScanResponse, TrajectoryFormat,
-    TrajectoryFrameRequest, TrajectoryFrameResponse, TrajectoryHeatmap2D, TrajectoryInspectRequest,
-    TrajectoryInspectResponse, TrajectoryListResponse, TrajectoryModeSlice2D, TrajectoryOperation,
-    TrajectoryPipelineSpec, TrajectoryPostprocessResult, TrajectorySpectralPeak,
-    TrajectorySurface3D, TrajectoryWindow,
+    AlsBaselineRequest, AlsBaselineResponse, DetectedSweepParameter, FemDispersionRequest,
+    FemDispersionResponse, FolderScanMember, FolderScanMemberKind, PostprocessComputeTelemetry,
+    PostprocessDeviceInfo, TrajectoryArrayInfo, TrajectoryBaseline, TrajectoryComponent,
+    TrajectoryComputeDevice, TrajectoryCoreTrajectory, TrajectoryDetrend, TrajectoryFftMethod,
+    TrajectoryFileSummary, TrajectoryFolderScanRequest, TrajectoryFolderScanResponse,
+    TrajectoryFoldAgg, TrajectoryFormat, TrajectoryFrameRequest, TrajectoryFrameResponse,
+    TrajectoryHeatmap2D, TrajectoryInspectRequest, TrajectoryInspectResponse,
+    TrajectoryListResponse, TrajectoryModeSlice2D, TrajectoryModeVolume3D, TrajectoryOperation,
+    TrajectoryOrthAvgMode, TrajectoryPipelineSpec, TrajectoryPostprocessResult,
+    TrajectorySpectralPeak, TrajectorySurface3D, TrajectoryWindow,
 };
 use crate::types::AppState;
 
-const MAX_SCAN_DEPTH: usize = 5;
+const MAX_SCAN_DEPTH: usize = 6;
 const MAX_SCAN_ENTRIES: usize = 4096;
 const MAX_PREVIEW_FRAMES: usize = 64;
 const SMALL_TRAJECTORY_ELEMENTS: usize = 512_000;
 const DEFAULT_MAX_FRAME_CELLS: usize = 262_144;
 const MAX_CACHE_ENTRIES: usize = 32;
 const MAX_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_DISPERSION_3D_K_SIDE: usize = 64;
 const DEFAULT_DT_S: f64 = 1.0e-12;
 const DEFAULT_CELL_SIZE_M: [f64; 3] = [5.0e-9, 5.0e-9, 5.0e-9];
 const KAISER_BETA: f64 = 6.0;
@@ -207,6 +217,59 @@ pub async fn get_postprocessing_trajectory_frame(
     })
     .await
     .map_err(|error| ApiError::internal(format!("trajectory frame task failed: {error}")))??;
+    Ok(Json(response))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/postprocessing/device-info",
+    responses(
+        (status = 200, description = "Postprocessing GPU/CPU hardware capabilities and free VRAM", body = PostprocessDeviceInfo)
+    ),
+    tag = "analysis"
+)]
+pub async fn get_postprocessing_device_info() -> Result<Json<PostprocessDeviceInfo>, ApiError> {
+    let info = tokio::task::spawn_blocking(query_postprocess_device_info)
+        .await
+        .map_err(|error| ApiError::internal(format!("device info task failed: {error}")))?;
+    Ok(Json(info))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/analysis/postprocessing/fem-dispersion",
+    request_body = FemDispersionRequest,
+    responses(
+        (status = 200, description = "FEM unstructured-mesh spin-wave dispersion S(f, k)", body = FemDispersionResponse),
+        (status = 400, description = "Invalid FEM dispersion inputs")
+    ),
+    tag = "analysis"
+)]
+pub async fn run_postprocessing_fem_dispersion(
+    Json(request): Json<FemDispersionRequest>,
+) -> Result<Json<FemDispersionResponse>, ApiError> {
+    let response = tokio::task::spawn_blocking(move || execute_fem_dispersion(&request))
+        .await
+        .map_err(|error| ApiError::internal(format!("fem dispersion task failed: {error}")))??;
+    Ok(Json(response))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/analysis/postprocessing/als-baseline",
+    request_body = AlsBaselineRequest,
+    responses(
+        (status = 200, description = "1D/2D Asymmetric Least Squares baseline removal", body = AlsBaselineResponse),
+        (status = 400, description = "Invalid ALS baseline inputs")
+    ),
+    tag = "analysis"
+)]
+pub async fn run_postprocessing_als_baseline(
+    Json(request): Json<AlsBaselineRequest>,
+) -> Result<Json<AlsBaselineResponse>, ApiError> {
+    let response = tokio::task::spawn_blocking(move || execute_als_baseline(&request))
+        .await
+        .map_err(|error| ApiError::internal(format!("als baseline task failed: {error}")))??;
     Ok(Json(response))
 }
 
@@ -986,6 +1049,30 @@ async fn collect_scan_roots(state: &Arc<AppState>) -> Vec<(String, PathBuf)> {
         }
     }
 
+    if let Some(project_storage) = std::env::var_os("FULLMAG_PROJECT_STORAGE_ROOT")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        for (label, candidate) in [
+            ("project_output", project_storage.join("runs").join("projects")),
+            ("project_output", project_storage.join("projects")),
+            ("project_output", project_storage.join("runs")),
+        ] {
+            if candidate.is_dir() {
+                push_root(label, candidate);
+            }
+        }
+    }
+
+    if let Some(runs_root) = std::env::var_os("FULLMAG_RUNS_ROOT")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        if runs_root.is_dir() {
+            push_root("project_output", runs_root);
+        }
+    }
+
     roots
 }
 
@@ -1285,6 +1372,7 @@ enum ZarrCompressor {
     None,
     Gzip,
     Zlib,
+    Blosc,
 }
 
 impl ZarrCompressor {
@@ -1307,7 +1395,243 @@ impl ZarrCompressor {
                 })?;
                 Ok(out)
             }
+            Self::Blosc => decompress_blosc1(raw),
         }
+    }
+}
+
+/// Pure-Rust Blosc1 chunk decompressor supporting memcpy, LZ4/LZ4HC, and Zlib blocks
+/// with optional byte-shuffle and bit-shuffle (enabling direct MuMax3/Pyzfn/mmpp `.zarr` reads).
+fn decompress_blosc1(raw: &[u8]) -> Result<Vec<u8>, ApiError> {
+    if raw.len() < 16 {
+        return Err(ApiError::bad_request(
+            "truncated Blosc1 Zarr chunk header (< 16 bytes)",
+        ));
+    }
+    let flags = raw[2];
+    let typesize = raw[3] as usize;
+    let nbytes = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    let blocksize = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    let cbytes = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+    if cbytes > raw.len() {
+        return Err(ApiError::bad_request(format!(
+            "truncated Blosc1 chunk: header cbytes={cbytes} > buffer len={}",
+            raw.len()
+        )));
+    }
+    if nbytes == 0 {
+        return Ok(Vec::new());
+    }
+    let byte_shuffle = (flags & 0x01) != 0;
+    let pure_memcpy = (flags & 0x02) != 0;
+    let bit_shuffle = (flags & 0x04) != 0;
+    let split_blocks = (flags & 0x10) != 0;
+    let comp_code = flags >> 5;
+
+    if pure_memcpy {
+        if raw.len() < 16 + nbytes {
+            return Err(ApiError::bad_request("truncated Blosc1 memcpy chunk"));
+        }
+        return Ok(raw[16..16 + nbytes].to_vec());
+    }
+    if blocksize == 0 || typesize == 0 {
+        return Err(ApiError::bad_request("invalid Blosc1 blocksize or typesize"));
+    }
+
+    let nblocks = nbytes.div_ceil(blocksize);
+    let bstarts_end = 16 + nblocks * 4;
+    if bstarts_end > raw.len() {
+        return Err(ApiError::bad_request("truncated Blosc1 block offset table"));
+    }
+    let mut out = vec![0u8; nbytes];
+    for blk in 0..nblocks {
+        let off = 16 + blk * 4;
+        let bstart = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as usize;
+        let dst_start = blk * blocksize;
+        let blk_uncomp = (nbytes - dst_start).min(blocksize);
+        let mut blk_buf = vec![0u8; blk_uncomp];
+
+        if split_blocks {
+            let nsplits = typesize;
+            let mut pos = bstart;
+            let mut written = 0usize;
+            for sp in 0..nsplits {
+                let sp_len = blk_uncomp / nsplits + usize::from(sp < blk_uncomp % nsplits);
+                if pos + 4 > raw.len() {
+                    return Err(ApiError::bad_request("truncated Blosc1 split block header"));
+                }
+                let csz = i32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+                pos += 4;
+                let part = decompress_blosc_stream(raw, &mut pos, csz, sp_len, comp_code)?;
+                blk_buf[written..written + sp_len].copy_from_slice(&part[..sp_len]);
+                written += sp_len;
+            }
+        } else {
+            let mut pos = bstart;
+            if pos + 4 > raw.len() {
+                return Err(ApiError::bad_request("truncated Blosc1 block length"));
+            }
+            let csz = i32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+            pos += 4;
+            let part = decompress_blosc_stream(raw, &mut pos, csz, blk_uncomp, comp_code)?;
+            blk_buf[..blk_uncomp].copy_from_slice(&part[..blk_uncomp]);
+        }
+
+        let dst_slice = &mut out[dst_start..dst_start + blk_uncomp];
+        if byte_shuffle && typesize > 1 {
+            blosc_byte_unshuffle(&blk_buf, dst_slice, typesize);
+        } else if bit_shuffle && typesize > 1 {
+            blosc_bit_unshuffle(&blk_buf, dst_slice, typesize);
+        } else {
+            dst_slice.copy_from_slice(&blk_buf);
+        }
+    }
+    Ok(out)
+}
+
+fn decompress_blosc_stream(
+    raw: &[u8],
+    pos: &mut usize,
+    csz: i32,
+    expected_len: usize,
+    comp_code: u8,
+) -> Result<Vec<u8>, ApiError> {
+    if csz < 0 {
+        // Negative compressed size in Blosc means run-length repeated single byte (or uncompressed)
+        let rle_len = (-csz) as usize;
+        if *pos + 1 > raw.len() {
+            return Err(ApiError::bad_request("truncated Blosc1 RLE stream"));
+        }
+        let val = raw[*pos];
+        *pos += 1;
+        return Ok(vec![val; expected_len.max(rle_len)]);
+    }
+    let clen = csz as usize;
+    if *pos + clen > raw.len() {
+        return Err(ApiError::bad_request("truncated Blosc1 compressed stream"));
+    }
+    let slice = &raw[*pos..*pos + clen];
+    *pos += clen;
+    if clen == expected_len {
+        return Ok(slice.to_vec());
+    }
+    match comp_code {
+        1 => lz4_decompress_block(slice, expected_len), // LZ4 / LZ4HC
+        4 => {
+            let mut dec = ZlibDecoder::new(slice);
+            let mut buf = Vec::with_capacity(expected_len);
+            dec.read_to_end(&mut buf).map_err(|error| {
+                ApiError::bad_request(format!("failed to inflate Blosc1 zlib block: {error}"))
+            })?;
+            if buf.len() != expected_len {
+                return Err(ApiError::bad_request("Blosc1 zlib block size mismatch"));
+            }
+            Ok(buf)
+        }
+        other => Err(ApiError::bad_request(format!(
+            "unsupported Blosc1 sub-codec id {other} (supported: LZ4/LZ4HC=1, Zlib=4, memcpy); re-save with gzip/zlib/lz4"
+        ))),
+    }
+}
+
+fn lz4_decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, ApiError> {
+    let mut dst = Vec::with_capacity(expected_len);
+    let mut ip = 0usize;
+    while ip < src.len() {
+        let token = src[ip];
+        ip += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                if ip >= src.len() {
+                    return Err(ApiError::bad_request("truncated LZ4 literal length"));
+                }
+                let b = src[ip] as usize;
+                ip += 1;
+                lit_len += b;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if ip + lit_len > src.len() {
+            return Err(ApiError::bad_request("truncated LZ4 literal bytes"));
+        }
+        dst.extend_from_slice(&src[ip..ip + lit_len]);
+        ip += lit_len;
+        if ip >= src.len() {
+            break;
+        }
+        if ip + 2 > src.len() {
+            return Err(ApiError::bad_request("truncated LZ4 match offset"));
+        }
+        let offset = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
+        ip += 2;
+        if offset == 0 || offset > dst.len() {
+            return Err(ApiError::bad_request("invalid LZ4 match offset"));
+        }
+        let mut match_len = ((token & 0x0F) as usize) + 4;
+        if (token & 0x0F) == 15 {
+            loop {
+                if ip >= src.len() {
+                    return Err(ApiError::bad_request("truncated LZ4 match length"));
+                }
+                let b = src[ip] as usize;
+                ip += 1;
+                match_len += b;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let mut match_pos = dst.len() - offset;
+        for _ in 0..match_len {
+            let b = dst[match_pos];
+            dst.push(b);
+            match_pos += 1;
+        }
+    }
+    if dst.len() != expected_len {
+        return Err(ApiError::bad_request(format!(
+            "LZ4 block size mismatch: decoded {} bytes, expected {expected_len}",
+            dst.len()
+        )));
+    }
+    Ok(dst)
+}
+
+fn blosc_byte_unshuffle(src: &[u8], dst: &mut [u8], typesize: usize) {
+    let nelems = src.len() / typesize;
+    let rem_start = nelems * typesize;
+    for i in 0..nelems {
+        for j in 0..typesize {
+            dst[i * typesize + j] = src[j * nelems + i];
+        }
+    }
+    if rem_start < src.len() {
+        dst[rem_start..].copy_from_slice(&src[rem_start..]);
+    }
+}
+
+fn blosc_bit_unshuffle(src: &[u8], dst: &mut [u8], typesize: usize) {
+    let nelems_aligned = (src.len() / (8 * typesize)) * 8;
+    let aligned_bytes = nelems_aligned * typesize;
+    dst[..aligned_bytes].fill(0);
+    let total_bits = typesize * 8;
+    let bytes_per_bit = nelems_aligned / 8;
+    for bit_idx in 0..total_bits {
+        let byte_in_elem = bit_idx / 8;
+        let bit_in_byte = bit_idx % 8;
+        let src_bit_base = bit_idx * bytes_per_bit;
+        for elem in 0..nelems_aligned {
+            let sb = src[src_bit_base + (elem / 8)];
+            if ((sb >> (elem % 8)) & 1) != 0 {
+                dst[elem * typesize + byte_in_elem] |= 1u8 << bit_in_byte;
+            }
+        }
+    }
+    if aligned_bytes < src.len() {
+        dst[aligned_bytes..].copy_from_slice(&src[aligned_bytes..]);
     }
 }
 
@@ -1751,9 +2075,10 @@ fn parse_zarr_v2_array(
         Some(Value::Object(obj)) => match obj.get("id").and_then(Value::as_str) {
             Some("gzip") => ZarrCompressor::Gzip,
             Some("zlib") => ZarrCompressor::Zlib,
+            Some("blosc") => ZarrCompressor::Blosc,
             Some(other) => {
                 return Err(ApiError::bad_request(format!(
-                    "unsupported Zarr v2 compressor '{other}'; supported codecs are uncompressed, gzip, and zlib"
+                    "unsupported Zarr v2 compressor '{other}'; supported codecs are uncompressed, gzip, zlib, and blosc"
                 )));
             }
             None => ZarrCompressor::None,
@@ -1835,6 +2160,7 @@ fn parse_zarr_v3_array(rel_prefix: &str, doc: &Value) -> Result<ZarrArrayMeta, A
                 }
                 "gzip" => compressor = ZarrCompressor::Gzip,
                 "zlib" => compressor = ZarrCompressor::Zlib,
+                "blosc" => compressor = ZarrCompressor::Blosc,
                 "transpose" => {
                     if let Some(order) = codec
                         .pointer("/configuration/order")
@@ -2126,6 +2452,18 @@ fn reorder_fortran_to_c(data: &[f64], shape: &[usize]) -> Vec<f64> {
 // Spatial Layout & Attribute Resolution
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpatialAxisOrder {
+    /// Legacy Fullmag / test layout: `[Nt, Nx, Ny, Nz, Nc]` or `[Nt, Nx, Ny, Nc]` (`((ix * ny + iy) * nz + iz) * nc`).
+    LegacyTXYZC,
+    /// MuMax3 / Pyzfn / mmpp layout: `[Nt, Nz, Ny, Nx, Nc]` (`((iz * ny + iy) * nx + ix) * nc`).
+    MmppTZYXC,
+    /// Fullmag `ZarrFieldSeriesWriter` SoA layout: `[Nt, Nc, Ncell]` with z-major cell `(iz * ny + iy) * nx + ix`.
+    FullmagSoaTCCell,
+    /// Flattened cell-major layout: `[Nt, Ncell, Nc]` or `[Nt, Ncell * Nc]` (e.g. `ZarrAutosaveWriter` / `Hdf5AutosaveWriter`), z-major cell.
+    FlatTCellC,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SpatialLayout {
     nt: usize,
@@ -2133,46 +2471,191 @@ struct SpatialLayout {
     ny: usize,
     nz: usize,
     nc: usize,
+    axis_order: SpatialAxisOrder,
 }
 
 impl SpatialLayout {
+    fn axis_order_label(self) -> &'static str {
+        match self.axis_order {
+            SpatialAxisOrder::LegacyTXYZC => "t_x_y_z_c",
+            SpatialAxisOrder::MmppTZYXC => "t_z_y_x_c",
+            SpatialAxisOrder::FullmagSoaTCCell => "soa_t_c_cell",
+            SpatialAxisOrder::FlatTCellC => "flat_t_cell_c",
+        }
+    }
+
+    /// Read canonical `[mx, my, mz]` (or `[0, 0, scalar]` when `nc == 1`) at logical grid coordinate `(ix, iy, iz)`.
+    #[inline]
+    fn cell_vector(self, frame: &[f64], ix: usize, iy: usize, iz: usize) -> [f64; 3] {
+        let n_cells = self.nx.saturating_mul(self.ny).saturating_mul(self.nz);
+        match self.axis_order {
+            SpatialAxisOrder::FullmagSoaTCCell => {
+                let cell = (iz * self.ny + iy) * self.nx + ix;
+                if self.nc >= 3 && 2 * n_cells + cell < frame.len() {
+                    [frame[cell], frame[n_cells + cell], frame[2 * n_cells + cell]]
+                } else if self.nc == 2 && n_cells + cell < frame.len() {
+                    [frame[cell], frame[n_cells + cell], 0.0]
+                } else if cell < frame.len() {
+                    [0.0, 0.0, frame[cell]]
+                } else {
+                    [0.0; 3]
+                }
+            }
+            SpatialAxisOrder::MmppTZYXC | SpatialAxisOrder::FlatTCellC => {
+                let cell = (iz * self.ny + iy) * self.nx + ix;
+                let base = cell * self.nc;
+                if self.nc >= 3 && base + 2 < frame.len() {
+                    [frame[base], frame[base + 1], frame[base + 2]]
+                } else if self.nc == 2 && base + 1 < frame.len() {
+                    [frame[base], frame[base + 1], 0.0]
+                } else if base < frame.len() {
+                    [0.0, 0.0, frame[base]]
+                } else {
+                    [0.0; 3]
+                }
+            }
+            SpatialAxisOrder::LegacyTXYZC => {
+                let cell = (ix * self.ny + iy) * self.nz + iz;
+                let base = cell * self.nc;
+                if self.nc >= 3 && base + 2 < frame.len() {
+                    [frame[base], frame[base + 1], frame[base + 2]]
+                } else if self.nc == 2 && base + 1 < frame.len() {
+                    [frame[base], frame[base + 1], 0.0]
+                } else if base < frame.len() {
+                    [0.0, 0.0, frame[base]]
+                } else {
+                    [0.0; 3]
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     fn from_shape_and_attrs(shape: &[usize], attrs: &Map<String, Value>) -> Result<Self, ApiError> {
+        Self::from_shape_attrs_and_hint(shape, attrs, None)
+    }
+
+    fn from_shape_attrs_and_hint(
+        shape: &[usize],
+        attrs: &Map<String, Value>,
+        external_grid_hint: Option<[usize; 3]>,
+    ) -> Result<Self, ApiError> {
         if shape.is_empty() || shape[0] == 0 {
             return Err(ApiError::bad_request(
                 "trajectory array must have at least 1 time sample along axis 0",
             ));
         }
         let nt = shape[0];
-        let grid_hint = attrs
-            .get("grid_shape")
-            .or_else(|| attrs.get("spatial_shape"))
+        let parse_u3 = |val: Option<&Value>| -> Option<[usize; 3]> {
+            let arr = val?.as_array()?;
+            if arr.len() >= 3 {
+                Some([
+                    arr[0].as_u64()? as usize,
+                    arr[1].as_u64()? as usize,
+                    arr[2].as_u64()? as usize,
+                ])
+            } else {
+                None
+            }
+        };
+        let grid_hint = parse_u3(attrs.get("grid_shape"))
+            .or_else(|| parse_u3(attrs.get("spatial_shape")))
+            .or_else(|| parse_u3(attrs.get("grid_cells")))
+            .or_else(|| parse_u3(attrs.get("layout").and_then(|l| l.get("grid_cells"))))
+            .or_else(|| parse_u3(attrs.get("layout").and_then(|l| l.get("common_cells"))))
+            .or(external_grid_hint);
+
+        let axes_vec: Vec<String> = attrs
+            .get("axes")
+            .or_else(|| attrs.get("axis_order"))
             .and_then(Value::as_array)
-            .and_then(|arr| {
-                if arr.len() == 3 {
-                    Some([
-                        arr[0].as_u64()? as usize,
-                        arr[1].as_u64()? as usize,
-                        arr[2].as_u64()? as usize,
-                    ])
-                } else {
-                    None
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let storage_layout = attrs
+            .get("storage_layout")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        // 1. Explicit Fullmag `ZarrFieldSeriesWriter` 3D SoA: [sample, component, cell]
+        if shape.len() == 3
+            && (storage_layout.eq_ignore_ascii_case("soa_component_major")
+                || (axes_vec.len() == 3 && axes_vec[1] == "component" && axes_vec[2] == "cell"))
+        {
+            let nc = shape[1].max(1);
+            let n_cell = shape[2].max(1);
+            if let Some([gx, gy, gz]) = grid_hint {
+                if gx.saturating_mul(gy).saturating_mul(gz) == n_cell {
+                    return Ok(Self {
+                        nt,
+                        nx: gx.max(1),
+                        ny: gy.max(1),
+                        nz: gz.max(1),
+                        nc,
+                        axis_order: SpatialAxisOrder::FullmagSoaTCCell,
+                    });
                 }
+            }
+            return Ok(Self {
+                nt,
+                nx: n_cell,
+                ny: 1,
+                nz: 1,
+                nc,
+                axis_order: SpatialAxisOrder::FullmagSoaTCCell,
             });
+        }
 
         match shape.len() {
-            5 => Ok(Self {
-                nt,
-                nx: shape[1].max(1),
-                ny: shape[2].max(1),
-                nz: shape[3].max(1),
-                nc: shape[4].max(1),
-            }),
+            5 => {
+                // Detect MuMax3 / Pyzfn / mmpp `[Nt, Nz, Ny, Nx, Nc]` vs legacy `[Nt, Nx, Ny, Nz, Nc]`.
+                let explicit_tzyxc = axes_vec.len() >= 4
+                    && axes_vec[1] == "z"
+                    && axes_vec[2] == "y"
+                    && axes_vec[3] == "x";
+                let explicit_txyzc = axes_vec.len() >= 4
+                    && axes_vec[1] == "x"
+                    && axes_vec[2] == "y"
+                    && axes_vec[3] == "z";
+                let has_mumax_attrs = attrs.contains_key("Tx")
+                    || attrs.contains_key("Dx")
+                    || attrs.contains_key("t_sampl")
+                    || attrs.contains_key("t_sample")
+                    || attrs.contains_key("pyzfn_version");
+                let heuristic_tzyxc = !explicit_txyzc
+                    && (explicit_tzyxc
+                        || has_mumax_attrs
+                        || (shape[1] == 1 && shape[3] > 1 && shape[2] > 1));
+                if heuristic_tzyxc {
+                    Ok(Self {
+                        nt,
+                        nz: shape[1].max(1),
+                        ny: shape[2].max(1),
+                        nx: shape[3].max(1),
+                        nc: shape[4].max(1),
+                        axis_order: SpatialAxisOrder::MmppTZYXC,
+                    })
+                } else {
+                    Ok(Self {
+                        nt,
+                        nx: shape[1].max(1),
+                        ny: shape[2].max(1),
+                        nz: shape[3].max(1),
+                        nc: shape[4].max(1),
+                        axis_order: SpatialAxisOrder::LegacyTXYZC,
+                    })
+                }
+            }
             4 => Ok(Self {
                 nt,
                 nx: shape[1].max(1),
                 ny: shape[2].max(1),
                 nz: 1,
                 nc: shape[3].max(1),
+                axis_order: SpatialAxisOrder::LegacyTXYZC,
             }),
             3 => {
                 let n_sp = shape[1].max(1);
@@ -2181,10 +2664,11 @@ impl SpatialLayout {
                     if gx.saturating_mul(gy).saturating_mul(gz) == n_sp {
                         return Ok(Self {
                             nt,
-                            nx: gx,
-                            ny: gy,
-                            nz: gz,
+                            nx: gx.max(1),
+                            ny: gy.max(1),
+                            nz: gz.max(1),
                             nc,
+                            axis_order: SpatialAxisOrder::FlatTCellC,
                         });
                     }
                 }
@@ -2194,6 +2678,7 @@ impl SpatialLayout {
                     ny: 1,
                     nz: 1,
                     nc,
+                    axis_order: SpatialAxisOrder::LegacyTXYZC,
                 })
             }
             2 => {
@@ -2205,16 +2690,33 @@ impl SpatialLayout {
                         ny: 1,
                         nz: 1,
                         nc: 3,
+                        axis_order: SpatialAxisOrder::FlatTCellC,
                     });
                 }
                 if let Some([gx, gy, gz]) = grid_hint {
+                    let axis_order = if storage_layout.eq_ignore_ascii_case("soa_component_major") {
+                        SpatialAxisOrder::FullmagSoaTCCell
+                    } else {
+                        SpatialAxisOrder::FlatTCellC
+                    };
                     if gx.saturating_mul(gy).saturating_mul(gz).saturating_mul(3) == width {
                         return Ok(Self {
                             nt,
-                            nx: gx,
-                            ny: gy,
-                            nz: gz,
+                            nx: gx.max(1),
+                            ny: gy.max(1),
+                            nz: gz.max(1),
                             nc: 3,
+                            axis_order,
+                        });
+                    }
+                    if gx.saturating_mul(gy).saturating_mul(gz) == width {
+                        return Ok(Self {
+                            nt,
+                            nx: gx.max(1),
+                            ny: gy.max(1),
+                            nz: gz.max(1),
+                            nc: 1,
+                            axis_order,
                         });
                     }
                 }
@@ -2225,6 +2727,7 @@ impl SpatialLayout {
                         ny: 1,
                         nz: 1,
                         nc: 3,
+                        axis_order: SpatialAxisOrder::FlatTCellC,
                     })
                 } else {
                     Ok(Self {
@@ -2233,6 +2736,7 @@ impl SpatialLayout {
                         ny: 1,
                         nz: 1,
                         nc: 1,
+                        axis_order: SpatialAxisOrder::FlatTCellC,
                     })
                 }
             }
@@ -2242,6 +2746,7 @@ impl SpatialLayout {
                 ny: 1,
                 nz: 1,
                 nc: 1,
+                axis_order: SpatialAxisOrder::LegacyTXYZC,
             }),
             other => Err(ApiError::bad_request(format!(
                 "unsupported trajectory tensor rank {other}; expected 1D..5D"
@@ -2331,6 +2836,63 @@ fn lookup_attr_value<'a>(
     None
 }
 
+fn resolve_grid_hint_from_zarr(
+    array: &ZarrArrayMeta,
+    index: &ZarrStoreIndex,
+    source: &mut ZarrSource,
+) -> Option<[usize; 3]> {
+    let parse_u3 = |val: Option<&Value>| -> Option<[usize; 3]> {
+        let arr = val?.as_array()?;
+        if arr.len() >= 3 {
+            Some([
+                arr[0].as_u64()? as usize,
+                arr[1].as_u64()? as usize,
+                arr[2].as_u64()? as usize,
+            ])
+        } else {
+            None
+        }
+    };
+    if let Some(g) = parse_u3(lookup_attr_value(
+        array,
+        index,
+        &["grid_shape", "spatial_shape", "grid_cells"],
+    )) {
+        return Some(g);
+    }
+    if let Some(layout_val) = lookup_attr_value(array, index, &["layout"]) {
+        if let Some(g) =
+            parse_u3(layout_val.get("grid_cells")).or_else(|| parse_u3(layout_val.get("common_cells")))
+        {
+            return Some(g);
+        }
+    }
+    // Check sibling `manifest.json` or `stage.json` inside Fullmag ZarrAutosaveWriter stores.
+    let mut prefix = array.rel_prefix.as_str();
+    loop {
+        for cand in ["manifest.json", "stage.json"] {
+            let rel = if prefix.is_empty() {
+                cand.to_string()
+            } else {
+                format!("{prefix}/{cand}")
+            };
+            if let Ok(Some(doc)) = source.read_json_optional(&rel) {
+                if let Some(g) = parse_u3(doc.pointer("/layout/grid_cells"))
+                    .or_else(|| parse_u3(doc.pointer("/provenance/layout/grid_cells")))
+                    .or_else(|| parse_u3(doc.get("grid_cells")))
+                {
+                    return Some(g);
+                }
+            }
+        }
+        match prefix.rsplit_once('/') {
+            Some((parent, _)) => prefix = parent,
+            None => break,
+        }
+    }
+    None
+}
+
 fn resolve_cell_size_m(array: &ZarrArrayMeta, index: &ZarrStoreIndex) -> [f64; 3] {
     if let Some(arr) = lookup_attr_value(
         array,
@@ -2347,15 +2909,28 @@ fn resolve_cell_size_m(array: &ZarrArrayMeta, index: &ZarrStoreIndex) -> [f64; 3
             }
         }
     }
-    let dx = lookup_attr_value(array, index, &["dx_m", "dx"])
+    if let Some(layout_val) = lookup_attr_value(array, index, &["layout"]) {
+        if let Some(arr) = layout_val.get("cell_size").and_then(Value::as_array) {
+            if arr.len() >= 3 {
+                if let (Some(dx), Some(dy), Some(dz)) =
+                    (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+                {
+                    if dx > 0.0 && dy > 0.0 && dz > 0.0 {
+                        return [dx, dy, dz];
+                    }
+                }
+            }
+        }
+    }
+    let dx = lookup_attr_value(array, index, &["dx_m", "dx", "Dx"])
         .and_then(Value::as_f64)
         .filter(|&v| v > 0.0)
         .unwrap_or(DEFAULT_CELL_SIZE_M[0]);
-    let dy = lookup_attr_value(array, index, &["dy_m", "dy"])
+    let dy = lookup_attr_value(array, index, &["dy_m", "dy", "Dy"])
         .and_then(Value::as_f64)
         .filter(|&v| v > 0.0)
         .unwrap_or(DEFAULT_CELL_SIZE_M[1]);
-    let dz = lookup_attr_value(array, index, &["dz_m", "dz"])
+    let dz = lookup_attr_value(array, index, &["dz_m", "dz", "Dz"])
         .and_then(Value::as_f64)
         .filter(|&v| v > 0.0)
         .unwrap_or(DEFAULT_CELL_SIZE_M[2]);
@@ -2366,10 +2941,26 @@ fn resolve_dt_attr(array: &ZarrArrayMeta, index: &ZarrStoreIndex) -> Option<f64>
     lookup_attr_value(
         array,
         index,
-        &["dt_s", "dt", "time_step_s", "sampling_dt_s", "delta_t_s"],
+        &[
+            "dt_s",
+            "dt",
+            "time_step_s",
+            "sampling_dt_s",
+            "delta_t_s",
+            "t_sampl",
+            "t_sample",
+        ],
     )
     .and_then(Value::as_f64)
     .filter(|&v| v.is_finite() && v > 0.0)
+}
+
+fn merged_zarr_attrs(primary: &ZarrArrayMeta, index: &ZarrStoreIndex) -> Map<String, Value> {
+    let mut merged = index.root_attrs.clone();
+    for (k, v) in &primary.attrs {
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
 }
 
 fn resolve_absorber_cells_attr(array: &ZarrArrayMeta, index: &ZarrStoreIndex) -> Option<usize> {
@@ -2380,6 +2971,60 @@ fn resolve_absorber_cells_attr(array: &ZarrArrayMeta, index: &ZarrStoreIndex) ->
     )
     .and_then(Value::as_u64)
     .map(|v| v as usize)
+}
+
+fn parse_samples_csv_times(bytes: &[u8], expected_nt: usize) -> Option<Vec<f64>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header = lines.next()?;
+    let cols: Vec<&str> = header.split(',').map(str::trim).collect();
+    let time_col = cols
+        .iter()
+        .position(|&c| matches!(c, "time" | "time_s" | "t" | "t_s"))?;
+    let mut times = Vec::with_capacity(expected_nt);
+    for line in lines {
+        let parts: Vec<&str> = line.split(',').collect();
+        if let Some(raw) = parts.get(time_col) {
+            if let Ok(v) = raw.trim().parse::<f64>() {
+                if v.is_finite() {
+                    times.push(v);
+                }
+            }
+        }
+    }
+    if times.len() == expected_nt {
+        Some(times)
+    } else {
+        None
+    }
+}
+
+fn parse_continuous_index_jsonl_times(bytes: &[u8], expected_nt: usize) -> Option<Vec<f64>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut times = Vec::with_capacity(expected_nt);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(t) = val
+                .get("time")
+                .or_else(|| val.get("time_s"))
+                .or_else(|| val.get("t"))
+                .and_then(Value::as_f64)
+            {
+                if t.is_finite() {
+                    times.push(t);
+                }
+            }
+        }
+    }
+    if times.len() == expected_nt {
+        Some(times)
+    } else {
+        None
+    }
 }
 
 fn read_time_axis(
@@ -2412,6 +3057,74 @@ fn read_time_axis(
         let times = reader.read_all_1d()?;
         let (dt_s, uniform) = analyze_time_axis(&times, resolve_dt_attr(primary, index));
         return Ok((times, dt_s, uniform));
+    }
+
+    // Check Fullmag `ZarrFieldSeriesWriter` sibling `samples.csv` (inside array dir, parent dir,
+    // or ancestor stage directory on disk when opening e.g. `stage_0/fields/m.zarr` directly).
+    let sample_csv_name = primary
+        .attrs
+        .get("sample_index_file")
+        .and_then(Value::as_str)
+        .unwrap_or("samples.csv");
+    for rel in [
+        if primary.rel_prefix.is_empty() {
+            sample_csv_name.to_string()
+        } else {
+            format!("{}/{sample_csv_name}", primary.rel_prefix)
+        },
+        if parent_prefix.is_empty() {
+            sample_csv_name.to_string()
+        } else {
+            format!("{parent_prefix}/{sample_csv_name}")
+        },
+    ] {
+        if let Ok(Some(bytes)) = source.read_optional_bytes(&rel) {
+            if let Some(times) = parse_samples_csv_times(&bytes, nt) {
+                let (dt_s, uniform) = analyze_time_axis(&times, resolve_dt_attr(primary, index));
+                return Ok((times, dt_s, uniform));
+            }
+        }
+    }
+    if let ZarrSource::Dir(root) = source {
+        let mut ancestor: Option<&Path> = root.parent();
+        for _ in 0..2 {
+            let Some(dir) = ancestor else { break };
+            let csv_path = dir.join(sample_csv_name);
+            if let Ok(bytes) = fs::read(&csv_path) {
+                if let Some(times) = parse_samples_csv_times(&bytes, nt) {
+                    let (dt_s, uniform) = analyze_time_axis(&times, resolve_dt_attr(primary, index));
+                    return Ok((times, dt_s, uniform));
+                }
+            }
+            let jsonl_path = dir.join("continuous").join("index.jsonl");
+            if let Ok(bytes) = fs::read(&jsonl_path) {
+                if let Some(times) = parse_continuous_index_jsonl_times(&bytes, nt) {
+                    let (dt_s, uniform) = analyze_time_axis(&times, resolve_dt_attr(primary, index));
+                    return Ok((times, dt_s, uniform));
+                }
+            }
+            ancestor = dir.parent();
+        }
+    }
+
+    // Check Fullmag `ZarrAutosaveWriter` stage `continuous/index.jsonl`.
+    let mut walk = parent_prefix;
+    loop {
+        let rel = if walk.is_empty() {
+            "continuous/index.jsonl".to_string()
+        } else {
+            format!("{walk}/continuous/index.jsonl")
+        };
+        if let Ok(Some(bytes)) = source.read_optional_bytes(&rel) {
+            if let Some(times) = parse_continuous_index_jsonl_times(&bytes, nt) {
+                let (dt_s, uniform) = analyze_time_axis(&times, resolve_dt_attr(primary, index));
+                return Ok((times, dt_s, uniform));
+            }
+        }
+        match walk.rsplit_once('/') {
+            Some((p, _)) => walk = p,
+            None => break,
+        }
     }
 
     let dt_s = resolve_dt_attr(primary, index).unwrap_or(DEFAULT_DT_S);
@@ -2470,21 +3183,18 @@ fn frame_mean_vector(frame: &[f64], layout: SpatialLayout) -> [f64; 3] {
         return [0.0; 3];
     }
     let mut sum = [0.0f64; 3];
-    if layout.nc >= 3 {
-        let count = cells.min(frame.len() / layout.nc);
-        for i in 0..count {
-            let base = i * layout.nc;
-            sum[0] += frame[base];
-            sum[1] += frame[base + 1];
-            sum[2] += frame[base + 2];
+    for iz in 0..layout.nz {
+        for iy in 0..layout.ny {
+            for ix in 0..layout.nx {
+                let v = layout.cell_vector(frame, ix, iy, iz);
+                sum[0] += v[0];
+                sum[1] += v[1];
+                sum[2] += v[2];
+            }
         }
-        let inv = 1.0 / (count.max(1) as f64);
-        [sum[0] * inv, sum[1] * inv, sum[2] * inv]
-    } else {
-        let count = cells.min(frame.len());
-        let mean = frame.iter().take(count).sum::<f64>() / (count.max(1) as f64);
-        [0.0, 0.0, mean]
     }
+    let inv = 1.0 / (cells.max(1) as f64);
+    [sum[0] * inv, sum[1] * inv, sum[2] * inv]
 }
 
 // ============================================================================
@@ -2506,7 +3216,13 @@ pub(crate) fn inspect_trajectory_on_disk(
             };
             let index = index_zarr_store(&mut source, format)?;
             let primary = select_primary_array(&index.arrays, array_name)?.clone();
-            let layout = SpatialLayout::from_shape_and_attrs(&primary.shape, &primary.attrs)?;
+            let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
+            let attrs = merged_zarr_attrs(&primary, &index);
+            let layout = SpatialLayout::from_shape_attrs_and_hint(
+                &primary.shape,
+                &attrs,
+                grid_hint,
+            )?;
             let cell_size_m = resolve_cell_size_m(&primary, &index);
             let (times, dt_s, uniform_sampling) = read_time_axis(&mut source, &index, &primary)?;
             let nyquist_hz = if dt_s > 0.0 { 0.5 / dt_s } else { 0.0 };
@@ -2514,6 +3230,7 @@ pub(crate) fn inspect_trajectory_on_disk(
 
             // Build bounded time & mean_m preview (zero full-tensor load!).
             let total_elems: usize = primary.shape.iter().product();
+            let estimated_full_bytes = (total_elems as u64).saturating_mul(8);
             let stride = if total_elems <= SMALL_TRAJECTORY_ELEMENTS && layout.nt <= 256 {
                 1usize
             } else {
@@ -2562,6 +3279,11 @@ pub(crate) fn inspect_trajectory_on_disk(
                 cell_size_m,
                 time_s_preview,
                 mean_m_preview: [mean_x, mean_y, mean_z],
+                grid_shape: [layout.nx, layout.ny, layout.nz],
+                total_frames: layout.nt,
+                axis_order: layout.axis_order_label().to_string(),
+                estimated_full_bytes,
+                device_info: cached_postprocess_device_info(),
             })
         }
     }
@@ -2608,19 +3330,11 @@ fn pack_frame_vectors_zyx(
             let iy = (oy * stride[1]).min(layout.ny.saturating_sub(1));
             for ox in 0..out_nx {
                 let ix = (ox * stride[0]).min(layout.nx.saturating_sub(1));
-                let src_cell = (ix * layout.ny + iy) * layout.nz + iz;
-                let src_base = src_cell * layout.nc;
+                let v = layout.cell_vector(frame, ix, iy, iz);
                 let dst_base = ((oz * out_ny + oy) * out_nx + ox) * 3;
-                if layout.nc >= 3 && src_base + 2 < frame.len() {
-                    vectors[dst_base] = frame[src_base] as f32;
-                    vectors[dst_base + 1] = frame[src_base + 1] as f32;
-                    vectors[dst_base + 2] = frame[src_base + 2] as f32;
-                } else if layout.nc == 2 && src_base + 1 < frame.len() {
-                    vectors[dst_base] = frame[src_base] as f32;
-                    vectors[dst_base + 1] = frame[src_base + 1] as f32;
-                } else if src_base < frame.len() {
-                    vectors[dst_base + 2] = frame[src_base] as f32;
-                }
+                vectors[dst_base] = v[0] as f32;
+                vectors[dst_base + 1] = v[1] as f32;
+                vectors[dst_base + 2] = v[2] as f32;
             }
         }
     }
@@ -2650,7 +3364,13 @@ pub(crate) fn read_trajectory_frame_on_disk(
             };
             let index = index_zarr_store(&mut source, format)?;
             let primary = select_primary_array(&index.arrays, array_name)?.clone();
-            let layout = SpatialLayout::from_shape_and_attrs(&primary.shape, &primary.attrs)?;
+            let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
+            let attrs = merged_zarr_attrs(&primary, &index);
+            let layout = SpatialLayout::from_shape_attrs_and_hint(
+                &primary.shape,
+                &attrs,
+                grid_hint,
+            )?;
             if frame_index >= layout.nt {
                 return Err(ApiError::bad_request(format!(
                     "frame_index {frame_index} out of bounds for trajectory with {} frames",
@@ -2697,6 +3417,370 @@ fn read_hdf5_frame_on_disk(
 }
 
 #[cfg(feature = "stage-autosave-hdf5")]
+fn select_hdf5_dataset(
+    arrays: &[TrajectoryArrayInfo],
+    array_name: Option<&str>,
+) -> Result<TrajectoryArrayInfo, ApiError> {
+    if let Some(req) = array_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return arrays
+            .iter()
+            .find(|a| a.name == req || a.name.ends_with(&format!("/{req}")))
+            .ok_or_else(|| ApiError::not_found(format!("HDF5 dataset '{req}' not found")))
+            .cloned();
+    }
+    arrays
+        .iter()
+        .filter(|a| matches!(a.name.rsplit('/').next(), Some("m_t" | "m" | "magnetization")))
+        .max_by_key(|a| (a.shape.first().copied().unwrap_or(0), a.size_bytes))
+        .or_else(|| arrays.iter().max_by_key(|a| a.size_bytes))
+        .cloned()
+        .ok_or_else(|| ApiError::bad_request("HDF5 file contains no numeric datasets"))
+}
+
+#[cfg(feature = "stage-autosave-hdf5")]
+fn read_hdf5_json_dataset(file: &hdf5::File, path: &str) -> Option<Value> {
+    let ds = file.dataset(path).ok()?;
+    let bytes = ds.read_raw::<u8>().ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(any(feature = "stage-autosave-hdf5", test))]
+fn extract_grid_and_cell_from_json(doc: &Value) -> (Option<[usize; 3]>, Option<[f64; 3]>) {
+    let parse_u3 = |val: Option<&Value>| -> Option<[usize; 3]> {
+        let arr = val?.as_array()?;
+        if arr.len() >= 3 {
+            let a = arr[0].as_u64()? as usize;
+            let b = arr[1].as_u64()? as usize;
+            let c = arr[2].as_u64()? as usize;
+            if a > 0 && b > 0 && c > 0 {
+                return Some([a, b, c]);
+            }
+        }
+        None
+    };
+    let parse_f3 = |val: Option<&Value>| -> Option<[f64; 3]> {
+        let arr = val?.as_array()?;
+        if arr.len() >= 3 {
+            let a = arr[0].as_f64()?;
+            let b = arr[1].as_f64()?;
+            let c = arr[2].as_f64()?;
+            if a > 0.0 && b > 0.0 && c > 0.0 && a.is_finite() && b.is_finite() && c.is_finite() {
+                return Some([a, b, c]);
+            }
+        }
+        None
+    };
+    let grid = parse_u3(doc.pointer("/layout/grid_cells"))
+        .or_else(|| parse_u3(doc.pointer("/layout/common_cells")))
+        .or_else(|| parse_u3(doc.pointer("/provenance/layout/grid_cells")))
+        .or_else(|| parse_u3(doc.pointer("/provenance/grid_cells")))
+        .or_else(|| parse_u3(doc.pointer("/certificate/counts")))
+        .or_else(|| parse_u3(doc.pointer("/grid/cells")))
+        .or_else(|| parse_u3(doc.pointer("/mesh/grid_cells")))
+        .or_else(|| parse_u3(doc.pointer("/study/grid/cells")))
+        .or_else(|| parse_u3(doc.get("grid_cells_xyz")))
+        .or_else(|| parse_u3(doc.get("grid_cells")))
+        .or_else(|| parse_u3(doc.get("grid_shape")))
+        .or_else(|| parse_u3(doc.get("counts")))
+        .or_else(|| parse_u3(doc.get("cells")));
+    let cell = parse_f3(doc.pointer("/layout/cell_size"))
+        .or_else(|| parse_f3(doc.pointer("/layout/cell_size_m")))
+        .or_else(|| parse_f3(doc.pointer("/provenance/layout/cell_size")))
+        .or_else(|| parse_f3(doc.pointer("/provenance/cell_size_m")))
+        .or_else(|| parse_f3(doc.pointer("/certificate/cell_m")))
+        .or_else(|| parse_f3(doc.pointer("/grid/cell_size")))
+        .or_else(|| parse_f3(doc.pointer("/grid/cell_size_m")))
+        .or_else(|| parse_f3(doc.pointer("/mesh/cell_size_m")))
+        .or_else(|| parse_f3(doc.get("cell_size_m")))
+        .or_else(|| parse_f3(doc.get("cell_size")))
+        .or_else(|| parse_f3(doc.get("cell_m")))
+        .or_else(|| parse_f3(doc.get("cell_size_xyz")));
+    (grid, cell)
+}
+
+#[cfg(feature = "stage-autosave-hdf5")]
+struct ResolvedHdf5Context {
+    layout: SpatialLayout,
+    cell_size_m: [f64; 3],
+    times: Vec<f64>,
+    dt_s: f64,
+    uniform_sampling: bool,
+}
+
+#[cfg(feature = "stage-autosave-hdf5")]
+fn resolve_hdf5_dataset_context(
+    file: &hdf5::File,
+    path: &Path,
+    selected_name: &str,
+    ds: &hdf5::Dataset,
+) -> Result<ResolvedHdf5Context, ApiError> {
+    let shape = ds.shape();
+    let nt = shape.first().copied().unwrap_or(0);
+    let mut attrs = Map::new();
+    let mut grid_hint: Option<[usize; 3]> = None;
+    let mut cell_hint: Option<[f64; 3]> = None;
+
+    // 1. Check direct HDF5 attributes on dataset / file.
+    for key in ["grid_cells", "grid_shape", "spatial_shape"] {
+        if let Ok(attr) = ds.attr(key).or_else(|_| file.attr(key)) {
+            if let Ok(vals) = attr.read_raw::<u64>() {
+                if vals.len() >= 3 && vals[0] > 0 && vals[1] > 0 && vals[2] > 0 {
+                    grid_hint = Some([vals[0] as usize, vals[1] as usize, vals[2] as usize]);
+                    break;
+                }
+            }
+        }
+    }
+    for key in ["cell_size_m", "cell_size", "dx_dy_dz_m"] {
+        if let Ok(attr) = ds.attr(key).or_else(|_| file.attr(key)) {
+            if let Ok(vals) = attr.read_raw::<f64>() {
+                if vals.len() >= 3 && vals[0] > 0.0 && vals[1] > 0.0 && vals[2] > 0.0 {
+                    cell_hint = Some([vals[0], vals[1], vals[2]]);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Detect Fullmag Hdf5AutosaveWriter layout (`stages/stage_XXXX_<id>/fields/<qty>`).
+    let trimmed_name = selected_name.trim_start_matches('/');
+    let mut fullmag_times: Option<Vec<f64>> = None;
+    if let Some((stage_group, qty_tail)) = trimmed_name.split_once("/fields/") {
+        if shape.len() == 2 {
+            attrs.insert(
+                "storage_layout".to_string(),
+                Value::String("soa_component_major".to_string()),
+            );
+        }
+        let mut manifest_padded_counts: Option<[usize; 3]> = None;
+        if let Some(manifest_doc) = read_hdf5_json_dataset(file, &format!("{stage_group}/manifest_json")) {
+            let (g, c) = extract_grid_and_cell_from_json(&manifest_doc);
+            if grid_hint.is_none() {
+                grid_hint = g;
+            }
+            if cell_hint.is_none() {
+                cell_hint = c;
+            }
+            if let Some(arr) = manifest_doc
+                .pointer("/provenance/fdm_fft_execution/padded_counts")
+                .and_then(Value::as_array)
+            {
+                if arr.len() >= 3 {
+                    if let (Some(px), Some(py), Some(pz)) = (
+                        arr[0].as_u64().filter(|&v| v > 0),
+                        arr[1].as_u64().filter(|&v| v > 0),
+                        arr[2].as_u64().filter(|&v| v > 0),
+                    ) {
+                        manifest_padded_counts = Some([px as usize, py as usize, pz as usize]);
+                    }
+                }
+            }
+        }
+        // Check sibling `run.json` (`attempt_receipt_directory`) for certified FDM grid metadata.
+        if (grid_hint.is_none() || cell_hint.is_none())
+            && path.parent().is_some_and(|dir| dir.join("run.json").is_file())
+        {
+            if let Some(dir) = path.parent() {
+                if let Ok(bytes) = fs::read(dir.join("run.json")) {
+                    if let Ok(run_doc) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(receipt_dir) = run_doc
+                            .get("attempt_receipt_directory")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from)
+                        {
+                            for cert_rel in [
+                                "mesh/fdm_grid_certificate.json",
+                                "fdm_grid_certificate.json",
+                            ] {
+                                let cert_path = receipt_dir.join(cert_rel);
+                                if let Ok(cert_bytes) = fs::read(&cert_path) {
+                                    if let Ok(cert_doc) = serde_json::from_slice::<Value>(&cert_bytes) {
+                                        let (g, c) = extract_grid_and_cell_from_json(&cert_doc);
+                                        if grid_hint.is_none() {
+                                            grid_hint = g;
+                                        }
+                                        if cell_hint.is_none() {
+                                            cell_hint = c;
+                                        }
+                                        if grid_hint.is_some() && cell_hint.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback for standalone Fullmag HDF5 files without sibling receipts:
+        // recover open-boundary Newell FFT demag counts when 2x unpadding matches `n_cells`.
+        if grid_hint.is_none() && shape.len() == 2 && shape[1] > 0 && shape[1] % 3 == 0 {
+            if let Some([px, py, pz]) = manifest_padded_counts {
+                let n_cells = shape[1] / 3;
+                let unpad = |p: usize| if p > 1 && p % 2 == 0 { p / 2 } else { p };
+                let cand = [unpad(px), unpad(py), unpad(pz)];
+                if cand[0]
+                    .saturating_mul(cand[1])
+                    .saturating_mul(cand[2])
+                    == n_cells
+                {
+                    grid_hint = Some(cand);
+                }
+            }
+        }
+        if let Some(stage_leaf) = stage_group.rsplit('/').next() {
+            // stage_leaf has form `stage_0001_run_1` -> prefix `stage_0001`
+            let mut parts = stage_leaf.splitn(3, '_');
+            if let (Some(p0), Some(p1)) = (parts.next(), parts.next()) {
+                let idx_candidates = [
+                    format!("{stage_group}/index_json"),
+                    format!("continuous/{p0}_{p1}_index_json"),
+                ];
+                for idx_path in &idx_candidates {
+                    if fullmag_times.is_some() {
+                        break;
+                    }
+                    if let Some(Value::Array(entries)) = read_hdf5_json_dataset(file, idx_path) {
+                        let qty_prefix = format!("fields/{qty_tail}");
+                        let mut field_times = Vec::new();
+                        for entry in entries {
+                            let is_field = entry.get("sample_kind").and_then(Value::as_str) == Some("field");
+                            if !is_field {
+                                continue;
+                            }
+                            let payload_ref = entry
+                                .get("payload_ref")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !payload_ref.is_empty()
+                                && !payload_ref.contains(&qty_prefix)
+                                && payload_ref != qty_tail
+                            {
+                                continue;
+                            }
+                            if let Some(t_s) = entry
+                                .pointer("/coordinate/time_s")
+                                .and_then(Value::as_f64)
+                                .filter(|v| v.is_finite())
+                            {
+                                field_times.push(t_s);
+                            }
+                        }
+                        if field_times.len() == nt && nt > 0 {
+                            fullmag_times = Some(field_times);
+                        }
+                    }
+                }
+                if fullmag_times.is_none() && nt > 0 {
+                    let tq_path = format!("{stage_group}/table_quantities_json");
+                    let tbl_path = format!("{stage_group}/table");
+                    if let (Some(Value::Array(cols)), Ok(tbl_ds)) = (
+                        read_hdf5_json_dataset(file, &tq_path),
+                        file.dataset(&tbl_path),
+                    ) {
+                        if let Some(t_col) = cols.iter().position(|c| {
+                            matches!(c.as_str(), Some("t") | Some("time") | Some("time_s"))
+                        }) {
+                            let tbl_shape = tbl_ds.shape();
+                            if tbl_shape.len() == 2 && tbl_shape[0] == nt && t_col < tbl_shape[1] {
+                                if let Ok(raw) = tbl_ds.read_raw::<f64>() {
+                                    let ncols = tbl_shape[1];
+                                    let t_vals: Vec<f64> = (0..nt)
+                                        .map(|r| raw[r * ncols + t_col])
+                                        .collect();
+                                    if t_vals.iter().all(|v| v.is_finite()) {
+                                        fullmag_times = Some(t_vals);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Walk up to 3 parent directories for sibling Fullmag run metadata
+    //    (e.g. `fields/m/.zattrs`, `playback.json`, `run_manifest.json`, `problem.json`).
+    if grid_hint.is_none() || cell_hint.is_none() || fullmag_times.is_none() {
+        let qty = trimmed_name.rsplit('/').next().unwrap_or("m");
+        let mut dir_opt = path.parent();
+        for _ in 0..4 {
+            let Some(dir) = dir_opt else { break };
+            let candidates = [
+                dir.join("fields").join(qty).join(".zattrs"),
+                dir.join("fields").join(qty).join("zarr.json"),
+                dir.join("mesh").join("fdm_grid_certificate.json"),
+                dir.join("fdm_grid_certificate.json"),
+                dir.join("playback.json"),
+                dir.join("run_manifest.json"),
+                dir.join("manifest.json"),
+                dir.join("artifact_manifest.json"),
+                dir.join("problem.json"),
+            ];
+            for cand in &candidates {
+                if grid_hint.is_some() && cell_hint.is_some() {
+                    break;
+                }
+                if let Ok(bytes) = fs::read(cand) {
+                    if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
+                        let target_doc = doc.get("attributes").unwrap_or(&doc);
+                        let (g, c) = extract_grid_and_cell_from_json(target_doc);
+                        if grid_hint.is_none() {
+                            grid_hint = g;
+                        }
+                        if cell_hint.is_none() {
+                            cell_hint = c;
+                        }
+                    }
+                }
+            }
+            if fullmag_times.is_none() {
+                let samples_csv = dir.join("fields").join(qty).join("samples.csv");
+                if let Ok(bytes) = fs::read(&samples_csv) {
+                    if let Some(parsed) = parse_samples_csv_times(&bytes, nt) {
+                        fullmag_times = Some(parsed);
+                    }
+                }
+            }
+            if grid_hint.is_some() && cell_hint.is_some() && fullmag_times.is_some() {
+                break;
+            }
+            dir_opt = dir.parent();
+        }
+    }
+
+    let layout = SpatialLayout::from_shape_attrs_and_hint(&shape, &attrs, grid_hint)?;
+    let cell_size_m = cell_hint.unwrap_or_else(|| hdf5_cell_size_m(file, ds));
+    let dt_attr = hdf5_attr_f64(file, ds, &["dt_s", "dt", "time_step_s"]);
+    let (times, dt_s, uniform_sampling) = if let Some(t_vals) = fullmag_times {
+        let (dt, uni) = analyze_time_axis(&t_vals, dt_attr);
+        (t_vals, dt, uni)
+    } else if let Ok(t_ds) = file.dataset("time_s") {
+        let t_vals = t_ds.read_raw::<f64>().unwrap_or_default();
+        if t_vals.len() == layout.nt {
+            let (dt, uni) = analyze_time_axis(&t_vals, dt_attr);
+            (t_vals, dt, uni)
+        } else {
+            let dt = dt_attr.unwrap_or(DEFAULT_DT_S);
+            ((0..layout.nt).map(|i| i as f64 * dt).collect(), dt, true)
+        }
+    } else {
+        let dt = dt_attr.unwrap_or(DEFAULT_DT_S);
+        ((0..layout.nt).map(|i| i as f64 * dt).collect(), dt, true)
+    };
+
+    Ok(ResolvedHdf5Context {
+        layout,
+        cell_size_m,
+        times,
+        dt_s,
+        uniform_sampling,
+    })
+}
+
+#[cfg(feature = "stage-autosave-hdf5")]
 fn read_hdf5_frame_on_disk(
     path: &Path,
     array_name: Option<&str>,
@@ -2713,60 +3797,30 @@ fn read_hdf5_frame_on_disk(
             "HDF5 file contains no numeric datasets",
         ));
     }
-    let selected = if let Some(req) = array_name.map(str::trim).filter(|s| !s.is_empty()) {
-        arrays
-            .iter()
-            .find(|a| a.name == req || a.name.ends_with(&format!("/{req}")))
-            .ok_or_else(|| ApiError::not_found(format!("HDF5 dataset '{req}' not found")))?
-            .clone()
-    } else {
-        arrays
-            .iter()
-            .find(|a| matches!(a.name.rsplit('/').next(), Some("m_t" | "m" | "magnetization")))
-            .or_else(|| arrays.iter().max_by_key(|a| a.size_bytes))
-            .cloned()
-            .ok_or_else(|| ApiError::bad_request("HDF5 file contains no datasets"))?
-    };
+    let selected = select_hdf5_dataset(&arrays, array_name)?;
 
     let ds = file.dataset(&selected.name).map_err(|error| {
         ApiError::bad_request(format!("failed to open dataset '{}': {error}", selected.name))
     })?;
-    let layout = SpatialLayout::from_shape_and_attrs(&selected.shape, &Map::new())?;
+    let ctx = resolve_hdf5_dataset_context(&file, path, &selected.name, &ds)?;
+    let layout = ctx.layout;
     if frame_index >= layout.nt {
         return Err(ApiError::bad_request(format!(
             "frame_index {frame_index} out of bounds for trajectory with {} frames",
             layout.nt
         )));
     }
-    let cell_size_m = hdf5_cell_size_m(&file, &ds);
-    let dt_attr = hdf5_attr_f64(&file, &ds, &["dt_s", "dt", "time_step_s"]);
-    let (times, dt_s) = if let Ok(t_ds) = file.dataset("time_s") {
-        let t_vals = t_ds.read_raw::<f64>().unwrap_or_default();
-        if t_vals.len() == layout.nt {
-            let (dt, _) = analyze_time_axis(&t_vals, dt_attr);
-            (t_vals, dt)
-        } else {
-            let dt = dt_attr.unwrap_or(DEFAULT_DT_S);
-            ((0..layout.nt).map(|i| i as f64 * dt).collect(), dt)
-        }
-    } else {
-        let dt = dt_attr.unwrap_or(DEFAULT_DT_S);
-        ((0..layout.nt).map(|i| i as f64 * dt).collect(), dt)
-    };
-    let time_s = times
+    let cell_size_m = ctx.cell_size_m;
+    let dt_s = ctx.dt_s;
+    let time_s = ctx
+        .times
         .get(frame_index)
         .copied()
         .unwrap_or_else(|| frame_index as f64 * dt_s);
-    let raw_all = ds
-        .read_raw::<f64>()
-        .map_err(|error| ApiError::bad_request(format!("failed to read HDF5 dataset: {error}")))?;
-    let frame_len = layout.nx * layout.ny * layout.nz * layout.nc;
-    let start = frame_index * frame_len;
-    let end = (start + frame_len).min(raw_all.len());
-    let frame = &raw_all[start..end];
-    let mean_m = frame_mean_vector(frame, layout);
+    let frame = read_hdf5_frame_slice(&ds, frame_index)?;
+    let mean_m = frame_mean_vector(&frame, layout);
     let (grid_shape, scaled_cell_size_m, vectors) =
-        pack_frame_vectors_zyx(frame, layout, cell_size_m, max_cells);
+        pack_frame_vectors_zyx(&frame, layout, cell_size_m, max_cells);
     Ok(TrajectoryFrameResponse {
         format: TrajectoryFormat::Hdf5,
         path: path.to_string_lossy().into_owned(),
@@ -2820,6 +3874,10 @@ fn collect_hdf5_datasets(
             format!("{prefix}/{name}")
         };
         if let Ok(ds) = group.dataset(&name) {
+            // Skip Fullmag JSON metadata byte datasets (`manifest_json`, `*_index_json`, etc.).
+            if name.ends_with("_json") {
+                continue;
+            }
             let shape = ds.shape();
             let chunks = ds.chunk().unwrap_or_else(|| shape.clone());
             let dtype = ds
@@ -2884,6 +3942,99 @@ fn hdf5_cell_size_m(file: &hdf5::File, ds: &hdf5::Dataset) -> [f64; 3] {
 }
 
 #[cfg(feature = "stage-autosave-hdf5")]
+fn read_hdf5_frame_slice(ds: &hdf5::Dataset, frame_index: usize) -> Result<Vec<f64>, ApiError> {
+    let shape = ds.shape();
+    if shape.is_empty() || frame_index >= shape[0] {
+        return Err(ApiError::bad_request(format!(
+            "HDF5 frame_index {frame_index} out of bounds for shape {:?}",
+            shape
+        )));
+    }
+    let full_dim = |end: usize| hdf5::SliceOrIndex::SliceTo {
+        start: 0,
+        step: 1,
+        end,
+        block: 1,
+    };
+    let map_err = |error: hdf5::Error| {
+        ApiError::bad_request(format!(
+            "failed to stream HDF5 frame {frame_index}: {error}"
+        ))
+    };
+    match shape.len() {
+        1 => {
+            let selection = hdf5::Selection::Hyperslab(hdf5::Hyperslab::from(vec![
+                hdf5::SliceOrIndex::SliceCount {
+                    start: frame_index,
+                    step: 1,
+                    count: 1,
+                    block: 1,
+                },
+            ]));
+            let arr = ds.read_slice_1d::<f64, _>(selection).map_err(map_err)?;
+            Ok(arr.iter().copied().collect())
+        }
+        2 => {
+            let selection = hdf5::Selection::Hyperslab(hdf5::Hyperslab::from(vec![
+                hdf5::SliceOrIndex::Index(frame_index),
+                full_dim(shape[1]),
+            ]));
+            let arr = ds.read_slice_1d::<f64, _>(selection).map_err(map_err)?;
+            Ok(arr.iter().copied().collect())
+        }
+        3 => {
+            let selection = hdf5::Selection::Hyperslab(hdf5::Hyperslab::from(vec![
+                hdf5::SliceOrIndex::Index(frame_index),
+                full_dim(shape[1]),
+                full_dim(shape[2]),
+            ]));
+            let arr = ds.read_slice_2d::<f64, _>(selection).map_err(map_err)?;
+            Ok(arr.iter().copied().collect())
+        }
+        4 => {
+            let frame_elems: usize = shape[1..].iter().product();
+            let mut out = Vec::with_capacity(frame_elems);
+            for i1 in 0..shape[1] {
+                let selection = hdf5::Selection::Hyperslab(hdf5::Hyperslab::from(vec![
+                    hdf5::SliceOrIndex::Index(frame_index),
+                    hdf5::SliceOrIndex::Index(i1),
+                    full_dim(shape[2]),
+                    full_dim(shape[3]),
+                ]));
+                let arr = ds.read_slice_2d::<f64, _>(selection).map_err(map_err)?;
+                out.extend(arr.iter().copied());
+            }
+            Ok(out)
+        }
+        5 => {
+            let frame_elems: usize = shape[1..].iter().product();
+            let mut out = Vec::with_capacity(frame_elems);
+            for i1 in 0..shape[1] {
+                for i2 in 0..shape[2] {
+                    let selection = hdf5::Selection::Hyperslab(hdf5::Hyperslab::from(vec![
+                        hdf5::SliceOrIndex::Index(frame_index),
+                        hdf5::SliceOrIndex::Index(i1),
+                        hdf5::SliceOrIndex::Index(i2),
+                        full_dim(shape[3]),
+                        full_dim(shape[4]),
+                    ]));
+                    let arr = ds.read_slice_2d::<f64, _>(selection).map_err(map_err)?;
+                    out.extend(arr.iter().copied());
+                }
+            }
+            Ok(out)
+        }
+        _ => {
+            let raw = ds.read_raw::<f64>().map_err(map_err)?;
+            let frame_elems: usize = shape[1..].iter().product();
+            let start = frame_index.saturating_mul(frame_elems);
+            let end = start.saturating_add(frame_elems).min(raw.len());
+            Ok(raw[start..end].to_vec())
+        }
+    }
+}
+
+#[cfg(feature = "stage-autosave-hdf5")]
 fn inspect_hdf5_on_disk(
     path: &Path,
     array_name: Option<&str>,
@@ -2898,45 +4049,20 @@ fn inspect_hdf5_on_disk(
             "HDF5 file contains no numeric datasets",
         ));
     }
-    let selected = if let Some(req) = array_name.map(str::trim).filter(|s| !s.is_empty()) {
-        arrays
-            .iter()
-            .find(|a| a.name == req || a.name.ends_with(&format!("/{req}")))
-            .ok_or_else(|| ApiError::not_found(format!("HDF5 dataset '{req}' not found")))?
-            .clone()
-    } else {
-        arrays
-            .iter()
-            .find(|a| matches!(a.name.rsplit('/').next(), Some("m_t" | "m" | "magnetization")))
-            .or_else(|| arrays.iter().max_by_key(|a| a.size_bytes))
-            .cloned()
-            .ok_or_else(|| ApiError::bad_request("HDF5 file contains no datasets"))?
-    };
+    let selected = select_hdf5_dataset(&arrays, array_name)?;
 
     let ds = file.dataset(&selected.name).map_err(|error| {
         ApiError::bad_request(format!("failed to open dataset '{}': {error}", selected.name))
     })?;
-    let layout = SpatialLayout::from_shape_and_attrs(&selected.shape, &Map::new())?;
-    let cell_size_m = hdf5_cell_size_m(&file, &ds);
-    let dt_attr = hdf5_attr_f64(&file, &ds, &["dt_s", "dt", "time_step_s"]);
-    let (times, dt_s, uniform_sampling) = if let Ok(t_ds) = file.dataset("time_s") {
-        let t_vals = t_ds.read_raw::<f64>().unwrap_or_default();
-        if t_vals.len() == layout.nt {
-            let (dt, uni) = analyze_time_axis(&t_vals, dt_attr);
-            (t_vals, dt, uni)
-        } else {
-            let dt = dt_attr.unwrap_or(DEFAULT_DT_S);
-            ((0..layout.nt).map(|i| i as f64 * dt).collect(), dt, true)
-        }
-    } else {
-        let dt = dt_attr.unwrap_or(DEFAULT_DT_S);
-        ((0..layout.nt).map(|i| i as f64 * dt).collect(), dt, true)
-    };
+    let ctx = resolve_hdf5_dataset_context(&file, path, &selected.name, &ds)?;
+    let layout = ctx.layout;
+    let cell_size_m = ctx.cell_size_m;
+    let times = ctx.times;
+    let dt_s = ctx.dt_s;
+    let uniform_sampling = ctx.uniform_sampling;
 
-    let raw_all = ds
-        .read_raw::<f64>()
-        .map_err(|error| ApiError::bad_request(format!("failed to read HDF5 dataset: {error}")))?;
-    let frame_len = layout.nx * layout.ny * layout.nz * layout.nc;
+    let total_elems: usize = selected.shape.iter().product();
+    let estimated_full_bytes = (total_elems as u64).saturating_mul(8);
     let stride = layout.nt.div_ceil(MAX_PREVIEW_FRAMES).max(1);
     let preview_indices: Vec<usize> = (0..layout.nt).step_by(stride).collect();
     let time_s_preview = preview_indices.iter().map(|&i| times[i]).collect();
@@ -2944,9 +4070,8 @@ fn inspect_hdf5_on_disk(
     let mut my = Vec::with_capacity(preview_indices.len());
     let mut mz = Vec::with_capacity(preview_indices.len());
     for &ti in &preview_indices {
-        let start = ti * frame_len;
-        let end = (start + frame_len).min(raw_all.len());
-        let mean = frame_mean_vector(&raw_all[start..end], layout);
+        let frame = read_hdf5_frame_slice(&ds, ti)?;
+        let mean = frame_mean_vector(&frame, layout);
         mx.push(mean[0]);
         my.push(mean[1]);
         mz.push(mean[2]);
@@ -2964,6 +4089,11 @@ fn inspect_hdf5_on_disk(
         cell_size_m,
         time_s_preview,
         mean_m_preview: [mx, my, mz],
+        grid_shape: [layout.nx, layout.ny, layout.nz],
+        total_frames: layout.nt,
+        axis_order: layout.axis_order_label().to_string(),
+        estimated_full_bytes,
+        device_info: cached_postprocess_device_info(),
     })
 }
 
@@ -2986,17 +4116,14 @@ impl FrameProvider for ZarrFrameProvider<'_> {
 }
 
 #[cfg(feature = "stage-autosave-hdf5")]
-struct InMemoryFrameProvider {
-    raw: Vec<f64>,
-    frame_len: usize,
+struct Hdf5StreamingFrameProvider {
+    ds: hdf5::Dataset,
 }
 
 #[cfg(feature = "stage-autosave-hdf5")]
-impl FrameProvider for InMemoryFrameProvider {
+impl FrameProvider for Hdf5StreamingFrameProvider {
     fn read_frame(&mut self, t: usize) -> Result<Vec<f64>, ApiError> {
-        let start = t * self.frame_len;
-        let end = (start + self.frame_len).min(self.raw.len());
-        Ok(self.raw[start..end].to_vec())
+        read_hdf5_frame_slice(&self.ds, t)
     }
 }
 
@@ -3027,7 +4154,22 @@ fn compute_spatial_roi(
     roi_crop_absorber: bool,
     margin_override: Option<usize>,
     roi_box: Option<[usize; 4]>,
+    z_range: Option<[usize; 2]>,
 ) -> Result<SpatialRoi, ApiError> {
+    let (z0, z1) = if let Some([rz0, rz1]) = z_range {
+        let lo = rz0.min(layout.nz);
+        let hi = rz1.min(layout.nz);
+        if lo >= hi {
+            return Err(ApiError::bad_request(format!(
+                "z_range [{rz0}, {rz1}] does not overlap trajectory depth (nz={})",
+                layout.nz
+            )));
+        }
+        (lo, hi)
+    } else {
+        (0, layout.nz)
+    };
+
     if let Some([bx0, bx1, by0, by1]) = roi_box {
         let x0 = bx0.min(layout.nx);
         let x1 = bx1.min(layout.nx);
@@ -3044,8 +4186,8 @@ fn compute_spatial_roi(
             x1,
             y0,
             y1,
-            z0: 0,
-            z1: layout.nz,
+            z0,
+            z1,
         });
     }
 
@@ -3055,8 +4197,8 @@ fn compute_spatial_roi(
             x1: layout.nx,
             y0: 0,
             y1: layout.ny,
-            z0: 0,
-            z1: layout.nz,
+            z0,
+            z1,
         });
     }
     let crop_axis = |n: usize| -> (usize, usize) {
@@ -3074,16 +4216,22 @@ fn compute_spatial_roi(
         x1,
         y0,
         y1,
-        z0: 0,
-        z1: layout.nz,
+        z0,
+        z1,
     })
 }
 
 fn validate_pipeline_spec(spec: &TrajectoryPipelineSpec) -> Result<(), ApiError> {
-    if !matches!(spec.zero_pad_factor, 1 | 2 | 4) {
+    if !matches!(spec.zero_pad_factor, 1 | 2 | 4 | 8) {
         return Err(ApiError::bad_request(format!(
-            "zero_pad_factor must be 1, 2, or 4 (got {})",
+            "zero_pad_factor must be 1, 2, 4, or 8 (got {})",
             spec.zero_pad_factor
+        )));
+    }
+    if !matches!(spec.k_zero_pad_factor, 1 | 2 | 4) {
+        return Err(ApiError::bad_request(format!(
+            "k_zero_pad_factor must be 1, 2, or 4 (got {})",
+            spec.k_zero_pad_factor
         )));
     }
     if let (Some(t0), Some(t1)) = (spec.t_start_s, spec.t_end_s) {
@@ -3093,11 +4241,88 @@ fn validate_pipeline_spec(spec: &TrajectoryPipelineSpec) -> Result<(), ApiError>
             ));
         }
     }
+    if let (Some(f0), Some(f1)) = (spec.frame_start, spec.frame_end) {
+        if f1 <= f0 {
+            return Err(ApiError::bad_request(
+                "frame_end must be strictly greater than frame_start",
+            ));
+        }
+    }
     if let Some([x0, x1, y0, y1]) = spec.roi_box {
         if x0 >= x1 || y0 >= y1 {
             return Err(ApiError::bad_request(format!(
                 "roi_box [{x0}, {x1}, {y0}, {y1}] must satisfy x0 < x1 and y0 < y1"
             )));
+        }
+    }
+    if let Some([z0, z1]) = spec.z_range {
+        if z0 >= z1 {
+            return Err(ApiError::bad_request(format!(
+                "z_range [{z0}, {z1}] must satisfy z0 < z1"
+            )));
+        }
+    }
+    if let Some(st) = spec.strides {
+        if st.iter().any(|&s| s == 0) {
+            return Err(ApiError::bad_request(
+                "strides [st, sz, sy, sx] must all be >= 1",
+            ));
+        }
+    }
+    if let Some(ds) = spec.downsample_shape {
+        if ds.iter().any(|&d| d == 0) {
+            return Err(ApiError::bad_request(
+                "downsample_shape [tz, ty, tx] entries must all be >= 1",
+            ));
+        }
+    }
+    if let (Some(lo), Some(hi)) = (spec.f_min_hz, spec.f_max_hz) {
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(ApiError::bad_request(
+                "f_max_hz must be finite and strictly greater than f_min_hz",
+            ));
+        }
+    }
+    if let Some(period) = spec.fold_period_m {
+        if !period.is_finite() || period <= 0.0 {
+            return Err(ApiError::bad_request(
+                "fold_period_m must be finite and > 0",
+            ));
+        }
+    }
+    if let Some(wp) = spec.window_param {
+        if !wp.is_finite() {
+            return Err(ApiError::bad_request("window_param must be finite"));
+        }
+    }
+    if let Some(swp) = spec.space_window_param {
+        if !swp.is_finite() {
+            return Err(ApiError::bad_request("space_window_param must be finite"));
+        }
+    }
+    if let Some(ang) = spec.axis_angle_deg {
+        if !ang.is_finite() {
+            return Err(ApiError::bad_request("axis_angle_deg must be finite"));
+        }
+    }
+    if let Some(lam) = spec.als_lambda {
+        if !lam.is_finite() || lam <= 0.0 {
+            return Err(ApiError::bad_request("als_lambda must be finite and > 0"));
+        }
+    }
+    if let Some(p) = spec.als_p {
+        if !p.is_finite() || p <= 0.0 || p >= 1.0 {
+            return Err(ApiError::bad_request("als_p must be finite and in (0, 1)"));
+        }
+    }
+    if let Some(win) = spec.stft_window_samples {
+        if win < 2 {
+            return Err(ApiError::bad_request("stft_window_samples must be >= 2"));
+        }
+    }
+    if let Some(hop) = spec.stft_hop_samples {
+        if hop == 0 {
+            return Err(ApiError::bad_request("stft_hop_samples must be >= 1"));
         }
     }
     Ok(())
@@ -3111,6 +4336,24 @@ fn compute_cache_key(path: &Path, spec: &TrajectoryPipelineSpec) -> String {
         hasher.update(meta.len().to_le_bytes());
         if let Some(ms) = modified_unix_ms(&meta) {
             hasher.update(ms.to_le_bytes());
+        }
+    }
+    // Also hash external reference_m0_path file metadata so modified snapshots bust cache cleanly.
+    if let Some(ref_str) = spec.reference_m0_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let raw_ref = PathBuf::from(ref_str);
+        let candidate = if raw_ref.is_absolute() {
+            raw_ref
+        } else if let Some(parent) = path.parent() {
+            parent.join(raw_ref)
+        } else {
+            raw_ref
+        };
+        hasher.update(b"|ref:");
+        if let Ok(meta) = fs::metadata(&candidate) {
+            hasher.update(meta.len().to_le_bytes());
+            if let Some(ms) = modified_unix_ms(&meta) {
+                hasher.update(ms.to_le_bytes());
+            }
         }
     }
     // Include normalized spec fields (excluding persist_to_results so cache hits cleanly).
@@ -3175,7 +4418,13 @@ pub(crate) fn run_trajectory_pipeline_on_disk(
             };
             let index = index_zarr_store(&mut source, format)?;
             let primary = select_primary_array(&index.arrays, spec.array_name.as_deref())?.clone();
-            let layout = SpatialLayout::from_shape_and_attrs(&primary.shape, &primary.attrs)?;
+            let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
+            let attrs = merged_zarr_attrs(&primary, &index);
+            let layout = SpatialLayout::from_shape_attrs_and_hint(
+                &primary.shape,
+                &attrs,
+                grid_hint,
+            )?;
             let cell_size_m = resolve_cell_size_m(&primary, &index);
             let absorber_hint = resolve_absorber_cells_attr(&primary, &index);
             let (times, dt_s, _) = read_time_axis(&mut source, &index, &primary)?;
@@ -3235,35 +4484,17 @@ fn run_hdf5_pipeline(
             inspect.selected_array
         ))
     })?;
-    let shape = ds.shape();
-    let layout = SpatialLayout::from_shape_and_attrs(&shape, &Map::new())?;
-    let (times, dt_s): (Vec<f64>, f64) = if let Ok(t_ds) = file.dataset("time_s") {
-        let vals = t_ds.read_raw::<f64>().unwrap_or_default();
-        if vals.len() == layout.nt {
-            let (measured_dt, _) = analyze_time_axis(&vals, Some(inspect.dt_s));
-            (vals, measured_dt)
-        } else {
-            ((0..layout.nt).map(|i| i as f64 * inspect.dt_s).collect(), inspect.dt_s)
-        }
-    } else {
-        ((0..layout.nt).map(|i| i as f64 * inspect.dt_s).collect(), inspect.dt_s)
-    };
-    let raw = ds
-        .read_raw::<f64>()
-        .map_err(|error| ApiError::bad_request(format!("failed to read HDF5 dataset: {error}")))?;
-    let mut provider = InMemoryFrameProvider {
-        raw,
-        frame_len: layout.nx * layout.ny * layout.nz * layout.nc,
-    };
+    let ctx = resolve_hdf5_dataset_context(&file, path, &inspect.selected_array, &ds)?;
+    let mut provider = Hdf5StreamingFrameProvider { ds };
     execute_transform_pipeline(
         &mut provider,
         path,
         TrajectoryFormat::Hdf5,
         &inspect.selected_array,
-        layout,
-        &times,
-        dt_s,
-        inspect.cell_size_m,
+        ctx.layout,
+        &ctx.times,
+        ctx.dt_s,
+        ctx.cell_size_m,
         None,
         spec,
         cache_key,
@@ -3319,11 +4550,25 @@ fn execute_transform_pipeline(
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
-    let (t_idx_start, t_idx_end) = resolve_time_window_indices(times, spec.t_start_s, spec.t_end_s)?;
+    let (t_idx_start, t_idx_end) = if spec.frame_start.is_some() || spec.frame_end.is_some() {
+        let s = spec.frame_start.unwrap_or(0).min(times.len());
+        let e = spec.frame_end.unwrap_or(times.len()).min(times.len());
+        if s >= e {
+            return Err(ApiError::bad_request(format!(
+                "frame range [{s}, {e}) does not overlap trajectory length {}",
+                times.len()
+            )));
+        }
+        (s, e)
+    } else {
+        resolve_time_window_indices(times, spec.t_start_s, spec.t_end_s)?
+    };
     let n_t = t_idx_end - t_idx_start;
-    if n_t < 2 {
+    let [stride_t, stride_z, stride_y, stride_x] = spec.strides.unwrap_or([1, 1, 1, 1]);
+    let n_t_strided = n_t.div_ceil(stride_t);
+    if n_t_strided < 2 {
         return Err(ApiError::bad_request(
-            "selected time window [t_start_s, t_end_s] must contain at least 2 frames",
+            "selected time window after temporal striding must contain at least 2 frames",
         ));
     }
 
@@ -3357,12 +4602,35 @@ fn execute_transform_pipeline(
         spec.roi_crop_absorber,
         spec.absorber_margin_cells.or(absorber_hint),
         spec.roi_box,
+        spec.z_range,
     )?;
     let nx = roi.nx();
     let ny = roi.ny();
     let n_xy = nx * ny;
     let first_frame = provider.read_frame(t_idx_start)?;
     let basis = compute_transverse_basis(&first_frame, layout, roi);
+
+    // Optional external relaxation / equilibrium reference m0 snapshot [nz_roi * ny_roi * nx_roi * 3]
+    let reference_m0_roi = if spec.baseline == TrajectoryBaseline::ReferenceM0 {
+        if let Some(ref_path_str) = spec
+            .reference_m0_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(load_reference_m0_roi_zyxc(
+                path,
+                ref_path_str,
+                spec.array_name.as_deref(),
+                roi,
+            )?)
+        } else {
+            // Fall back cleanly to first frame of current trajectory if reference_m0_path was omitted
+            Some(pack_single_frame_roi_zyxc(&first_frame, layout, roi))
+        }
+    } else {
+        None
+    };
 
     let python_script = generate_python_script(
         path,
@@ -3375,7 +4643,7 @@ fn execute_transform_pipeline(
         times[t_idx_end - 1],
     );
 
-    match spec.operation {
+    let mut result = match spec.operation {
         TrajectoryOperation::TemporalFft => run_temporal_fft(
             provider,
             layout,
@@ -3385,10 +4653,13 @@ fn execute_transform_pipeline(
             t_idx_start,
             n_t,
             eff_dt_s,
+            cell_size_m,
+            [stride_t, stride_z, stride_y, stride_x],
+            reference_m0_roi.as_deref(),
             spec,
             cache_key,
             python_script,
-        ),
+        )?,
         TrajectoryOperation::Dispersion1d => run_dispersion_1d(
             provider,
             layout,
@@ -3399,10 +4670,12 @@ fn execute_transform_pipeline(
             n_t,
             eff_dt_s,
             cell_size_m,
+            [stride_t, stride_z, stride_y, stride_x],
+            reference_m0_roi.as_deref(),
             spec,
             cache_key,
             python_script,
-        ),
+        )?,
         TrajectoryOperation::Dispersion3d => run_dispersion_3d(
             provider,
             layout,
@@ -3413,10 +4686,12 @@ fn execute_transform_pipeline(
             n_t,
             eff_dt_s,
             cell_size_m,
+            [stride_t, stride_z, stride_y, stride_x],
+            reference_m0_roi.as_deref(),
             spec,
             cache_key,
             python_script,
-        ),
+        )?,
         TrajectoryOperation::Stft => run_stft(
             provider,
             layout,
@@ -3426,11 +4701,12 @@ fn execute_transform_pipeline(
             times,
             t_idx_start,
             n_t,
+            stride_t,
             eff_dt_s,
             spec,
             cache_key,
             python_script,
-        ),
+        )?,
         TrajectoryOperation::CoreTracking => {
             if n_xy < 4 {
                 return Err(ApiError::bad_request(
@@ -3445,14 +4721,386 @@ fn execute_transform_pipeline(
                 times,
                 t_idx_start,
                 n_t,
+                stride_t,
                 eff_dt_s,
                 cell_size_m,
                 spec,
                 cache_key,
                 python_script,
-            )
+            )?
+        }
+    };
+
+    // Optional ALS (Asymmetric Least Squares / Tikhonov) background removal on output PSD.
+    if spec.apply_als_baseline && result.psd.len() >= 3 {
+        let als_req = AlsBaselineRequest {
+            rows: 1,
+            cols: result.psd.len(),
+            values: result.psd.clone(),
+            lambda: spec.als_lambda.unwrap_or(1.0e4),
+            p_asymmetry: spec.als_p.unwrap_or(0.01),
+            n_iterations: 10,
+            compute_device: spec.compute_device,
+            vram_budget_mb: spec.vram_budget_mb,
+        };
+        if let Ok(als_res) = execute_als_baseline(&als_req) {
+            result.psd = als_res.corrected.iter().map(|&v| v.max(0.0)).collect();
+            if result.power_spectrum.is_some() {
+                let df_hz = if result.frequencies_hz.len() >= 2 {
+                    (result.frequencies_hz[1] - result.frequencies_hz[0]).abs()
+                } else if let (Some(dt), Some(n_fft)) = (result.dt_s_effective, result.n_fft) {
+                    if dt > 0.0 && n_fft > 0 { 1.0 / (dt * n_fft as f64) } else { 0.0 }
+                } else {
+                    0.0
+                };
+                if df_hz > 0.0 {
+                    result.power_spectrum = Some(result.psd.iter().map(|&p| p * df_hz).collect());
+                }
+            }
+            result.als_baseline = Some(als_res.baseline);
+            result.peaks = detect_spectral_peaks(&result.frequencies_hz, &result.psd);
         }
     }
+
+    Ok(result)
+}
+
+fn pack_single_frame_roi_zyxc(frame: &[f64], layout: SpatialLayout, roi: SpatialRoi) -> Vec<f64> {
+    let nz = roi.nz();
+    let ny = roi.ny();
+    let nx = roi.nx();
+    let mut out = vec![0.0f64; nz * ny * nx * 3];
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let v = layout.cell_vector(frame, roi.x0 + ix, roi.y0 + iy, roi.z0 + iz);
+                let dst = ((iz * ny + iy) * nx + ix) * 3;
+                out[dst] = v[0];
+                out[dst + 1] = v[1];
+                out[dst + 2] = v[2];
+            }
+        }
+    }
+    out
+}
+
+fn load_reference_m0_roi_zyxc(
+    trajectory_path: &Path,
+    ref_path_str: &str,
+    array_name: Option<&str>,
+    roi: SpatialRoi,
+) -> Result<Vec<f64>, ApiError> {
+    let raw_p = PathBuf::from(ref_path_str);
+    let candidate = if raw_p.is_absolute() {
+        raw_p
+    } else if let Some(parent) = trajectory_path.parent() {
+        parent.join(&raw_p)
+    } else {
+        raw_p
+    };
+    let resolved = canonicalize_validated_host_entry(&candidate.to_string_lossy())?;
+    let fmt = detect_trajectory_format(&resolved)?;
+    match fmt {
+        TrajectoryFormat::Hdf5 => {
+            let last_idx = inspect_trajectory_on_disk(&resolved, array_name)?
+                .total_frames
+                .saturating_sub(1);
+            let frame_resp = read_trajectory_frame_on_disk(
+                &resolved,
+                array_name,
+                last_idx,
+                Some(usize::MAX / 4),
+            )?;
+            let [gx, gy, gz] = frame_resp.grid_shape;
+            if roi.x1 > gx || roi.y1 > gy || roi.z1 > gz {
+                return Err(ApiError::bad_request(format!(
+                    "reference_m0 grid ({gx}x{gy}x{gz}) is smaller than ROI"
+                )));
+            }
+            let mut out = vec![0.0f64; roi.nz() * roi.ny() * roi.nx() * 3];
+            for iz in 0..roi.nz() {
+                for iy in 0..roi.ny() {
+                    for ix in 0..roi.nx() {
+                        let src = (((roi.z0 + iz) * gy + (roi.y0 + iy)) * gx + (roi.x0 + ix)) * 3;
+                        let dst = ((iz * roi.ny() + iy) * roi.nx() + ix) * 3;
+                        out[dst] = frame_resp.vectors[src] as f64;
+                        out[dst + 1] = frame_resp.vectors[src + 1] as f64;
+                        out[dst + 2] = frame_resp.vectors[src + 2] as f64;
+                    }
+                }
+            }
+            Ok(out)
+        }
+        TrajectoryFormat::ZarrV2 | TrajectoryFormat::ZarrV3 | TrajectoryFormat::ZarrZip => {
+            let mut source = if fmt == TrajectoryFormat::ZarrZip {
+                ZarrSource::open_zip(&resolved)?
+            } else {
+                ZarrSource::open_dir(&resolved)
+            };
+            let index = index_zarr_store(&mut source, fmt)?;
+            let primary = select_primary_array(&index.arrays, array_name)?.clone();
+            let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
+            let attrs = merged_zarr_attrs(&primary, &index);
+            let ref_layout = SpatialLayout::from_shape_attrs_and_hint(
+                &primary.shape,
+                &attrs,
+                grid_hint,
+            )?;
+            if roi.x1 > ref_layout.nx || roi.y1 > ref_layout.ny || roi.z1 > ref_layout.nz {
+                return Err(ApiError::bad_request(format!(
+                    "reference_m0 grid ({}x{}x{}) is smaller than ROI",
+                    ref_layout.nx, ref_layout.ny, ref_layout.nz
+                )));
+            }
+            let last_t = ref_layout.nt.saturating_sub(1);
+            let mut reader = ZarrChunkReader::new(&mut source, &primary);
+            let frame = reader.read_time_frame(last_t)?;
+            Ok(pack_single_frame_roi_zyxc(&frame, ref_layout, roi))
+        }
+    }
+}
+
+/// Read strided frames `[t_idx_start .. t_idx_start + n_t]` step `stride_t` directly into
+/// canonical `[nt_s, nz_roi, ny_roi, nx_roi, 3]` f64 row-major layout (skipped frames are never read!).
+#[allow(clippy::too_many_arguments)]
+fn pack_roi_tzyxc_f64(
+    provider: &mut dyn FrameProvider,
+    layout: SpatialLayout,
+    roi: SpatialRoi,
+    first_frame: &[f64],
+    t_idx_start: usize,
+    n_t: usize,
+    stride_t: usize,
+) -> Result<(Vec<f64>, usize), ApiError> {
+    let nz = roi.nz();
+    let ny = roi.ny();
+    let nx = roi.nx();
+    let st = stride_t.max(1);
+    let nt_s = n_t.div_ceil(st);
+    let frame_stride = nz * ny * nx * 3;
+    let mut out = vec![0.0f64; nt_s * frame_stride];
+
+    for (ti, step) in (0..n_t).step_by(st).enumerate() {
+        let frame_owned;
+        let frame_ref = if step == 0 {
+            first_frame
+        } else {
+            frame_owned = provider.read_frame(t_idx_start + step)?;
+            &frame_owned
+        };
+        let t_base = ti * frame_stride;
+        for iz in 0..nz {
+            let gz = roi.z0 + iz;
+            for iy in 0..ny {
+                let gy = roi.y0 + iy;
+                for ix in 0..nx {
+                    let v = layout.cell_vector(frame_ref, roi.x0 + ix, gy, gz);
+                    let dst = t_base + ((iz * ny + iy) * nx + ix) * 3;
+                    out[dst] = v[0];
+                    out[dst + 1] = v[1];
+                    out[dst + 2] = v[2];
+                }
+            }
+        }
+    }
+    Ok((out, nt_s))
+}
+
+#[derive(Debug, Clone)]
+struct ResampledGrid {
+    nt: usize,
+    nz: usize,
+    ny: usize,
+    nx: usize,
+    dt_eff: f64,
+    cell_size_eff: [f64; 3],
+    /// `[nt * nz * ny * nx * 3]` canonical `[t, z, y, x, c]` f64
+    data: Vec<f64>,
+    /// Optional `[nz * ny * nx * 3]` resampled reference m0
+    ref_m0: Option<Vec<f64>>,
+}
+
+/// Apply spatial striding `[sz, sy, sx]` and optional block-mean downsampling `[tz, ty, tx]`
+/// with exact parity to `backends/postprocess/cpu/postprocess_cpu.cpp`.
+#[allow(clippy::too_many_arguments)]
+fn resample_tzyxc_grid(
+    raw: &[f64],
+    raw_ref_m0: Option<&[f64]>,
+    nt: usize,
+    nz: usize,
+    ny: usize,
+    nx: usize,
+    dt_eff: f64,
+    cell_size_m: [f64; 3],
+    spatial_strides: [usize; 3],
+    downsample_shape: Option<[usize; 3]>,
+) -> ResampledGrid {
+    let [sz, sy, sx] = [
+        spatial_strides[0].max(1),
+        spatial_strides[1].max(1),
+        spatial_strides[2].max(1),
+    ];
+    let nz_s = nz.div_ceil(sz).max(1);
+    let ny_s = ny.div_ceil(sy).max(1);
+    let nx_s = nx.div_ceil(sx).max(1);
+
+    let (nz_e, ny_e, nx_e, dz_e, dy_e, dx_e) = if let Some([tz, ty, tx]) = downsample_shape {
+        let ze = tz.clamp(1, nz_s);
+        let ye = ty.clamp(1, ny_s);
+        let xe = tx.clamp(1, nx_s);
+        (
+            ze,
+            ye,
+            xe,
+            cell_size_m[2] * (sz as f64) * (nz_s as f64) / (ze as f64),
+            cell_size_m[1] * (sy as f64) * (ny_s as f64) / (ye as f64),
+            cell_size_m[0] * (sx as f64) * (nx_s as f64) / (xe as f64),
+        )
+    } else {
+        (
+            nz_s,
+            ny_s,
+            nx_s,
+            cell_size_m[2] * (sz as f64),
+            cell_size_m[1] * (sy as f64),
+            cell_size_m[0] * (sx as f64),
+        )
+    };
+
+    if sz == 1 && sy == 1 && sx == 1 && (nz_e == nz && ny_e == ny && nx_e == nx) {
+        return ResampledGrid {
+            nt,
+            nz,
+            ny,
+            nx,
+            dt_eff,
+            cell_size_eff: cell_size_m,
+            data: raw.to_vec(),
+            ref_m0: raw_ref_m0.map(|r| r.to_vec()),
+        };
+    }
+
+    let use_block = downsample_shape.is_some();
+    let frame_in = nz * ny * nx * 3;
+    let frame_out = nz_e * ny_e * nx_e * 3;
+    let mut data = vec![0.0f64; nt * frame_out];
+    let mut ref_out = raw_ref_m0.map(|_| vec![0.0f64; frame_out]);
+
+    let sample_frame = |src_frame: &[f64], dst_frame: &mut [f64]| {
+        for oz in 0..nz_e {
+            let (z_lo, z_hi) = if use_block {
+                let b0 = (oz * nz_s) / nz_e;
+                let b1 = (((oz + 1) * nz_s) / nz_e).max(b0 + 1).min(nz_s);
+                (b0, b1)
+            } else {
+                (oz, oz + 1)
+            };
+            for oy in 0..ny_e {
+                let (y_lo, y_hi) = if use_block {
+                    let b0 = (oy * ny_s) / ny_e;
+                    let b1 = (((oy + 1) * ny_s) / ny_e).max(b0 + 1).min(ny_s);
+                    (b0, b1)
+                } else {
+                    (oy, oy + 1)
+                };
+                for ox in 0..nx_e {
+                    let (x_lo, x_hi) = if use_block {
+                        let b0 = (ox * nx_s) / nx_e;
+                        let b1 = (((ox + 1) * nx_s) / nx_e).max(b0 + 1).min(nx_s);
+                        (b0, b1)
+                    } else {
+                        (ox, ox + 1)
+                    };
+                    let mut sum = [0.0f64; 3];
+                    let mut cnt = 0usize;
+                    for bz in z_lo..z_hi {
+                        let gz = (bz * sz).min(nz - 1);
+                        for by in y_lo..y_hi {
+                            let gy = (by * sy).min(ny - 1);
+                            for bx in x_lo..x_hi {
+                                let gx = (bx * sx).min(nx - 1);
+                                let sidx = ((gz * ny + gy) * nx + gx) * 3;
+                                sum[0] += src_frame[sidx];
+                                sum[1] += src_frame[sidx + 1];
+                                sum[2] += src_frame[sidx + 2];
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    let inv = 1.0 / (cnt.max(1) as f64);
+                    let didx = ((oz * ny_e + oy) * nx_e + ox) * 3;
+                    dst_frame[didx] = sum[0] * inv;
+                    dst_frame[didx + 1] = sum[1] * inv;
+                    dst_frame[didx + 2] = sum[2] * inv;
+                }
+            }
+        }
+    };
+
+    data.par_chunks_mut(frame_out)
+        .enumerate()
+        .for_each(|(t, dst_f)| {
+            sample_frame(&raw[t * frame_in..(t + 1) * frame_in], dst_f);
+        });
+    if let (Some(src_r), Some(dst_r)) = (raw_ref_m0, ref_out.as_mut()) {
+        sample_frame(src_r, dst_r);
+    }
+
+    ResampledGrid {
+        nt,
+        nz: nz_e,
+        ny: ny_e,
+        nx: nx_e,
+        dt_eff,
+        cell_size_eff: [dx_e, dy_e, dz_e],
+        data,
+        ref_m0: ref_out,
+    }
+}
+
+fn fold_1d_dispersion_rust(
+    heat_fk: &[f64],
+    k_axis: &[f64],
+    n_freq: usize,
+    period_m: f64,
+    agg: TrajectoryFoldAgg,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let nk = k_axis.len();
+    if nk < 2 || !period_m.is_finite() || period_m <= 0.0 {
+        return None;
+    }
+    let g_bz = 2.0 * PI / period_m;
+    let k_half = 0.5 * g_bz;
+    let dk = (k_axis[1] - k_axis[0]).abs();
+    if dk <= 0.0 {
+        return None;
+    }
+    let folded_nk = ((g_bz / dk).round() as usize).clamp(2, nk.max(2));
+    let fk: Vec<f64> = (0..folded_nk)
+        .map(|i| -k_half + g_bz * (i as f64 + 0.5) / (folded_nk as f64))
+        .collect();
+    let mut fh = vec![0.0f64; n_freq * folded_nk];
+    for (ik, &kv) in k_axis.iter().enumerate() {
+        let mut kf = (kv + k_half).rem_euclid(g_bz) - k_half;
+        if kf >= k_half {
+            kf -= g_bz;
+        }
+        let frac = ((kf + k_half) / g_bz).clamp(0.0, 1.0 - 1.0e-12);
+        let dst = ((frac * (folded_nk as f64)).floor() as usize).min(folded_nk - 1);
+        for f in 0..n_freq {
+            let v = heat_fk[f * nk + ik];
+            let slot = &mut fh[f * folded_nk + dst];
+            match agg {
+                TrajectoryFoldAgg::Max => {
+                    if v > *slot {
+                        *slot = v;
+                    }
+                }
+                TrajectoryFoldAgg::Sum => *slot += v,
+            }
+        }
+    }
+    Some((fk, fh))
 }
 
 fn resolve_time_window_indices(
@@ -3485,6 +5133,7 @@ fn resolve_time_window_indices(
 
 #[derive(Debug, Clone, Copy)]
 struct TransverseBasis {
+    m0: [f64; 3],
     e1: [f64; 3],
     e2: [f64; 3],
 }
@@ -3496,13 +5145,11 @@ fn compute_transverse_basis(frame: &[f64], layout: SpatialLayout, roi: SpatialRo
         for ix in roi.x0..roi.x1 {
             for iy in roi.y0..roi.y1 {
                 for iz in roi.z0..roi.z1 {
-                    let base = ((ix * layout.ny + iy) * layout.nz + iz) * layout.nc;
-                    if base + 2 < frame.len() {
-                        sum[0] += frame[base];
-                        sum[1] += frame[base + 1];
-                        sum[2] += frame[base + 2];
-                        count += 1;
-                    }
+                    let v = layout.cell_vector(frame, ix, iy, iz);
+                    sum[0] += v[0];
+                    sum[1] += v[1];
+                    sum[2] += v[2];
+                    count += 1;
                 }
             }
         }
@@ -3524,7 +5171,31 @@ fn compute_transverse_basis(frame: &[f64], layout: SpatialLayout, roi: SpatialRo
     };
     let e1 = normalize3(cross3(ref_vec, m0));
     let e2 = normalize3(cross3(m0, e1));
-    TransverseBasis { e1, e2 }
+    TransverseBasis { m0, e1, e2 }
+}
+
+fn select_chi_channel(channels: &[usize], e1: [f64; 3], e2: [f64; 3]) -> usize {
+    if channels.len() <= 1 {
+        return 0;
+    }
+    let e1_n2 = dot3(e1, e1);
+    let e2_n2 = dot3(e2, e2);
+    if e1_n2 < 1.0e-12 || e2_n2 < 1.0e-12 {
+        return 0;
+    }
+    let mut best_idx = 0usize;
+    let mut best_score = -1.0f64;
+    for (i, &ax) in channels.iter().enumerate() {
+        if ax >= 3 {
+            continue;
+        }
+        let score = (e1[ax] * e1[ax] + e2[ax] * e2[ax]) + 1.0e-6 * (e1[ax] * e1[ax]);
+        if score > best_score + 1.0e-12 {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+    best_idx
 }
 
 /// Extract thickness-averaged 2D spatial grid `[y * nx + x]` (row-major in `y`, col `x`)
@@ -3551,20 +5222,18 @@ fn extract_roi_2d_scalar(
             let mut acc1 = 0.0f64;
             let mut acc2 = 0.0f64;
             for iz in roi.z0..roi.z1 {
-                let base = ((gx * layout.ny + gy) * layout.nz + iz) * layout.nc;
-                if layout.nc >= 3 && base + 2 < frame.len() {
-                    let v = [frame[base], frame[base + 1], frame[base + 2]];
-                    match component {
-                        TrajectoryComponent::Mx => acc1 += v[0],
-                        TrajectoryComponent::My => acc1 += v[1],
-                        TrajectoryComponent::Mz => acc1 += v[2],
-                        TrajectoryComponent::Transverse => {
-                            acc1 += dot3(v, basis.e1);
-                            acc2 += dot3(v, basis.e2);
-                        }
+                let v = layout.cell_vector(frame, gx, gy, iz);
+                match component {
+                    TrajectoryComponent::Mx => acc1 += v[0],
+                    TrajectoryComponent::My => acc1 += v[1],
+                    TrajectoryComponent::Mz | TrajectoryComponent::All => acc1 += v[2],
+                    TrajectoryComponent::MxMy => acc1 += 0.5 * (v[0] + v[1]),
+                    TrajectoryComponent::MxMz => acc1 += 0.5 * (v[0] + v[2]),
+                    TrajectoryComponent::MyMz => acc1 += 0.5 * (v[1] + v[2]),
+                    TrajectoryComponent::Transverse => {
+                        acc1 += dot3(v, basis.e1);
+                        acc2 += dot3(v, basis.e2);
                     }
-                } else if base < frame.len() {
-                    acc1 += frame[base];
                 }
             }
             let idx = iy * nx + ix;
@@ -3577,7 +5246,7 @@ fn extract_roi_2d_scalar(
     (primary, secondary)
 }
 
-fn build_window(kind: TrajectoryWindow, n: usize) -> Vec<f64> {
+fn build_window_with_param(kind: TrajectoryWindow, n: usize, param: Option<f64>) -> Vec<f64> {
     if n <= 1 {
         return vec![1.0; n];
     }
@@ -3587,6 +5256,9 @@ fn build_window(kind: TrajectoryWindow, n: usize) -> Vec<f64> {
         TrajectoryWindow::Hann => (0..n)
             .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / denom).cos()))
             .collect(),
+        TrajectoryWindow::Hamming => (0..n)
+            .map(|i| 0.54 - 0.46 * (2.0 * PI * i as f64 / denom).cos())
+            .collect(),
         TrajectoryWindow::BlackmanHarris => (0..n)
             .map(|i| {
                 let a = 2.0 * PI * i as f64 / denom;
@@ -3594,15 +5266,47 @@ fn build_window(kind: TrajectoryWindow, n: usize) -> Vec<f64> {
             })
             .collect(),
         TrajectoryWindow::Kaiser => {
-            let denom_i0 = bessel_i0(KAISER_BETA);
+            let beta = param.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(KAISER_BETA);
+            let denom_i0 = bessel_i0(beta);
             (0..n)
                 .map(|i| {
                     let r = 2.0 * (i as f64) / denom - 1.0;
-                    let arg = KAISER_BETA * (1.0 - r * r).max(0.0).sqrt();
+                    let arg = beta * (1.0 - r * r).max(0.0).sqrt();
                     bessel_i0(arg) / denom_i0
                 })
                 .collect()
         }
+        TrajectoryWindow::Tukey => {
+            let alpha = param.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                return vec![1.0; n];
+            }
+            if alpha >= 1.0 {
+                return build_window_with_param(TrajectoryWindow::Hann, n, None);
+            }
+            (0..n)
+                .map(|i| {
+                    let x = (i as f64) / denom;
+                    if x < 0.5 * alpha {
+                        0.5 * (1.0 + (PI * (2.0 * x / alpha - 1.0)).cos())
+                    } else if x <= 1.0 - 0.5 * alpha {
+                        1.0
+                    } else {
+                        0.5 * (1.0 + (PI * (2.0 * x / alpha - 2.0 / alpha + 1.0)).cos())
+                    }
+                })
+                .collect()
+        }
+        TrajectoryWindow::Flattop => (0..n)
+            .map(|i| {
+                let a = 2.0 * PI * i as f64 / denom;
+                0.21557895
+                    - 0.41663158 * a.cos()
+                    + 0.277263158 * (2.0 * a).cos()
+                    - 0.083578947 * (3.0 * a).cos()
+                    + 0.006947368 * (4.0 * a).cos()
+            })
+            .collect(),
     }
 }
 
@@ -3722,7 +5426,12 @@ fn fft_1d_complex_forward_padded(
     buf
 }
 
-fn apply_baseline_1d(trace: &mut [f64], baseline: TrajectoryBaseline) {
+fn apply_baseline_and_detrend_1d(
+    trace: &mut [f64],
+    baseline: TrajectoryBaseline,
+    detrend: TrajectoryDetrend,
+    ref_m0: f64,
+) {
     if trace.is_empty() {
         return;
     }
@@ -3740,11 +5449,253 @@ fn apply_baseline_1d(trace: &mut [f64], baseline: TrajectoryBaseline) {
                 *v -= mean;
             }
         }
+        TrajectoryBaseline::InitialAndMean => {
+            let v0 = trace[0];
+            let mut sum = 0.0f64;
+            for v in trace.iter_mut() {
+                *v -= v0;
+                sum += *v;
+            }
+            let mean = sum / trace.len() as f64;
+            for v in trace.iter_mut() {
+                *v -= mean;
+            }
+        }
+        TrajectoryBaseline::ReferenceM0 => {
+            for v in trace.iter_mut() {
+                *v -= ref_m0;
+            }
+        }
+    }
+    match detrend {
+        TrajectoryDetrend::None => {}
+        TrajectoryDetrend::Mean => {
+            let mean = trace.iter().sum::<f64>() / trace.len() as f64;
+            for v in trace.iter_mut() {
+                *v -= mean;
+            }
+        }
+        TrajectoryDetrend::Linear if trace.len() >= 2 => {
+            let n = trace.len() as f64;
+            let t_bar = 0.5 * (n - 1.0);
+            let y_bar = trace.iter().sum::<f64>() / n;
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (i, &y) in trace.iter().enumerate() {
+                let d = i as f64 - t_bar;
+                num += d * (y - y_bar);
+                den += d * d;
+            }
+            let slope = if den > 1.0e-30 { num / den } else { 0.0 };
+            for (i, y) in trace.iter_mut().enumerate() {
+                *y -= y_bar + slope * (i as f64 - t_bar);
+            }
+        }
+        TrajectoryDetrend::Linear => {}
     }
 }
 
+fn apply_baseline_1d(trace: &mut [f64], baseline: TrajectoryBaseline) {
+    apply_baseline_and_detrend_1d(trace, baseline, TrajectoryDetrend::None, 0.0);
+}
+
+fn resolve_component_indices(component: TrajectoryComponent, nc: usize) -> (Vec<usize>, bool) {
+    if nc <= 1 {
+        return (vec![0], false);
+    }
+    match component {
+        TrajectoryComponent::Mx => (vec![0], false),
+        TrajectoryComponent::My => (vec![1.min(nc - 1)], false),
+        TrajectoryComponent::Mz => (vec![2.min(nc - 1)], false),
+        TrajectoryComponent::Transverse => (vec![0, 1], true),
+        TrajectoryComponent::All => ((0..nc.min(3)).collect(), false),
+        TrajectoryComponent::MxMy => (vec![0, 1.min(nc - 1)], false),
+        TrajectoryComponent::MxMz => (vec![0, 2.min(nc - 1)], false),
+        TrajectoryComponent::MyMz => (vec![1.min(nc - 1), 2.min(nc - 1)], false),
+    }
+}
+
+fn component_name_str(component: TrajectoryComponent) -> &'static str {
+    match component {
+        TrajectoryComponent::Mx => "mx",
+        TrajectoryComponent::My => "my",
+        TrajectoryComponent::Mz => "mz",
+        TrajectoryComponent::Transverse => "transverse",
+        TrajectoryComponent::All => "all",
+        TrajectoryComponent::MxMy => "mx_my",
+        TrajectoryComponent::MxMz => "mx_mz",
+        TrajectoryComponent::MyMz => "my_mz",
+    }
+}
+
+fn build_ffi_grid_and_pre(
+    nt_packed: usize,
+    roi: SpatialRoi,
+    dt_packed: f64,
+    cell_size_m: [f64; 3],
+    spatial_strides: [usize; 3],
+    basis: TransverseBasis,
+    spec: &TrajectoryPipelineSpec,
+) -> (
+    fullmag_postprocess_sys::fullmag_pp_slice_grid_v1,
+    fullmag_postprocess_sys::fullmag_pp_preprocess_v1,
+) {
+    let [ds_z, ds_y, ds_x] = spec.downsample_shape.unwrap_or([0, 0, 0]);
+    let grid = fullmag_postprocess_sys::fullmag_pp_slice_grid_v1 {
+        nt: nt_packed as u64,
+        nz: roi.nz() as u64,
+        ny: roi.ny() as u64,
+        nx: roi.nx() as u64,
+        nc: 3,
+        dt_s: dt_packed,
+        dx_m: cell_size_m[0],
+        dy_m: cell_size_m[1],
+        dz_m: cell_size_m[2],
+        // Temporal stride was already applied while streaming frames from disk!
+        stride_t: 1,
+        stride_z: spatial_strides[0].max(1) as u64,
+        stride_y: spatial_strides[1].max(1) as u64,
+        stride_x: spatial_strides[2].max(1) as u64,
+        downsample_z: ds_z as u64,
+        downsample_y: ds_y as u64,
+        downsample_x: ds_x as u64,
+    };
+    let pre = fullmag_postprocess_sys::fullmag_pp_preprocess_v1 {
+        component_mask: component_mask_to_ffi(spec.component),
+        baseline_mode: baseline_to_ffi(spec.baseline),
+        detrend_mode: detrend_to_ffi(spec.detrend),
+        window_kind: window_to_ffi(spec.window),
+        window_param: spec.window_param.unwrap_or(-1.0),
+        remove_dc_bin: u32::from(spec.remove_dc_bin),
+        zero_pad_factor: spec.zero_pad_factor as u32,
+        explicit_n_fft: 0,
+        f_min_hz: spec.f_min_hz.unwrap_or(0.0),
+        f_max_hz: spec.f_max_hz.unwrap_or(0.0),
+        e1: basis.e1,
+        e2: basis.e2,
+    };
+    (grid, pre)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mode_outputs_from_packed(
+    focus_freqs: &[f64],
+    modes_re: &[f64],
+    modes_im: &[f64],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    n_ch: usize,
+    cell_size_eff: [f64; 3],
+    basis: TransverseBasis,
+    component: TrajectoryComponent,
+    extract_mode_3d: bool,
+) -> (Option<TrajectoryModeSlice2D>, Option<Vec<TrajectoryModeVolume3D>>) {
+    if focus_freqs.is_empty() || modes_re.is_empty() || nx == 0 || ny == 0 || nz == 0 || n_ch == 0 {
+        return (None, None);
+    }
+    let n_cells = nz * ny * nx;
+    let n_xy = ny * nx;
+    let inv_nz = 1.0 / (nz as f64);
+    let comp_names = component_channel_names(component, 3);
+
+    // Choose the dominant dynamic channel in focus_freqs[0] so multi-component runs
+    // (`all`, `transverse`, pairs) never display a silent longitudinal axis.
+    let mut best_ch = 0usize;
+    if n_ch > 1 {
+        let mut best_energy = -1.0f64;
+        for ch in 0..n_ch {
+            let mut energy = 0.0f64;
+            for cell in 0..n_cells {
+                let idx = cell * n_ch + ch;
+                if idx < modes_re.len() && idx < modes_im.len() {
+                    let re = modes_re[idx];
+                    let im = modes_im[idx];
+                    energy += re * re + im * im;
+                }
+            }
+            if energy > best_energy {
+                best_energy = energy;
+                best_ch = ch;
+            }
+        }
+    }
+
+    // Build primary 2D slice (thickness-averaged complex mode of focus_freqs[0], dominant channel).
+    let mut amplitude = Vec::with_capacity(n_xy);
+    let mut phase = Vec::with_capacity(n_xy);
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let mut sum_re = 0.0f64;
+            let mut sum_im = 0.0f64;
+            for iz in 0..nz {
+                let cell = (iz * ny + iy) * nx + ix;
+                let idx = cell * n_ch + best_ch;
+                sum_re += modes_re[idx];
+                sum_im += modes_im[idx];
+            }
+            let re = sum_re * inv_nz;
+            let im = sum_im * inv_nz;
+            amplitude.push((re * re + im * im).sqrt());
+            phase.push(im.atan2(re));
+        }
+    }
+    let slice_comp_label = if n_ch == 1 {
+        component_name_str(component).to_string()
+    } else if matches!(component, TrajectoryComponent::Transverse) {
+        if best_ch == 0 {
+            "transverse_1".to_string()
+        } else {
+            "transverse_2".to_string()
+        }
+    } else {
+        comp_names
+            .get(best_ch)
+            .cloned()
+            .unwrap_or_else(|| component_name_str(component).to_string())
+    };
+    let slice_2d = TrajectoryModeSlice2D {
+        amplitude,
+        phase,
+        nx,
+        ny,
+        focus_frequency_hz: focus_freqs[0],
+        cell_size_m: Some(cell_size_eff),
+        component: Some(slice_comp_label),
+        m0_dir: Some(basis.m0),
+    };
+
+    let volumes_3d = if extract_mode_3d || focus_freqs.len() > 1 {
+        let stride = n_cells * n_ch;
+        let vols = focus_freqs
+            .iter()
+            .enumerate()
+            .map(|(fi, &f_hz)| {
+                let start = fi * stride;
+                let end = (start + stride).min(modes_re.len());
+                TrajectoryModeVolume3D {
+                    focus_frequency_hz: f_hz,
+                    nx,
+                    ny,
+                    nz,
+                    cell_size_m: cell_size_eff,
+                    components: comp_names.clone(),
+                    re: modes_re[start..end].to_vec(),
+                    im: modes_im[start..end].to_vec(),
+                    m0_dir: Some(basis.m0),
+                }
+            })
+            .collect();
+        Some(vols)
+    } else {
+        None
+    };
+
+    (Some(slice_2d), volumes_3d)
+}
+
 // ----------------------------------------------------------------------------
-// Operation 1: Temporal FFT (PSD + chi'/chi'' + Peaks + 2D Spatial Mode Slice)
+// Operation 1: Temporal FFT (Method 1 & 2 + GPU/CPU VRAM-guarded + 2D/3D Modes)
 // ----------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -3757,151 +5708,442 @@ fn run_temporal_fft(
     t_idx_start: usize,
     n_t: usize,
     dt_s: f64,
+    cell_size_m: [f64; 3],
+    strides: [usize; 4],
+    reference_m0_roi: Option<&[f64]>,
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
-    let nx = roi.nx();
-    let ny = roi.ny();
-    let n_xy = nx * ny;
-    let inv_xy = 1.0 / (n_xy.max(1) as f64);
+    let t_start_wall = Instant::now();
+    let [stride_t, stride_z, stride_y, stride_x] = strides;
+    let dt_packed = dt_s * (stride_t.max(1) as f64);
 
-    // Pass 1: spatially-averaged trace over ROI (O(Nt) RAM).
-    let mut trace1 = Vec::with_capacity(n_t);
-    let mut trace2 = matches!(spec.component, TrajectoryComponent::Transverse)
-        .then(|| Vec::with_capacity(n_t));
+    // Stream strided frames once into canonical [nt_s, nz_roi, ny_roi, nx_roi, 3] f64.
+    let (packed_raw, nt_packed) = pack_roi_tzyxc_f64(
+        provider,
+        layout,
+        roi,
+        first_frame,
+        t_idx_start,
+        n_t,
+        stride_t,
+    )?;
 
-    for step in 0..n_t {
-        let frame_owned;
-        let frame_ref = if step == 0 {
-            first_frame
+    let explicit_focus: Vec<f64> = if !spec.focus_frequencies_hz.is_empty() {
+        spec.focus_frequencies_hz
+            .iter()
+            .copied()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .collect()
+    } else if let Some(f) = spec.focus_frequency_hz.filter(|f| f.is_finite() && *f >= 0.0) {
+        vec![f]
+    } else {
+        Vec::new()
+    };
+
+    let (ffi_grid, ffi_pre) = build_ffi_grid_and_pre(
+        nt_packed,
+        roi,
+        dt_packed,
+        cell_size_m,
+        [stride_z, stride_y, stride_x],
+        basis,
+        spec,
+    );
+    let native_params = NativeTemporalFftParams {
+        grid: ffi_grid,
+        pre: ffi_pre,
+        fft_method: spec.fft_method,
+        compute_device: spec.compute_device,
+        vram_budget_override_bytes: spec
+            .vram_budget_mb
+            .map_or(0, |mb| mb.saturating_mul(1024 * 1024)),
+    };
+
+    // Fast path: Native C++/CUDA cuFFT engine (automatically GPU full -> GPU tiled -> CPU OpenMP/MKL).
+    if let Some(mut native) = try_native_temporal_fft(
+        &native_params,
+        &packed_raw,
+        reference_m0_roi,
+        &explicit_focus,
+    )? {
+        let peaks = detect_spectral_peaks(&native.frequencies_hz, &native.psd);
+        let (focus_used, modes_re, modes_im) = if !explicit_focus.is_empty() {
+            (explicit_focus, native.modes_re, native.modes_im)
         } else {
-            frame_owned = provider.read_frame(t_idx_start + step)?;
-            &frame_owned
+            let auto_focus = peaks.first().map(|p| p.frequency_hz).unwrap_or(0.0);
+            let focus_list = vec![auto_focus];
+            if let Some(mode_pass) = try_native_temporal_fft(
+                &native_params,
+                &packed_raw,
+                reference_m0_roi,
+                &focus_list,
+            )? {
+                native.telemetry.elapsed_ms += mode_pass.telemetry.elapsed_ms;
+                (focus_list, mode_pass.modes_re, mode_pass.modes_im)
+            } else {
+                (focus_list, Vec::new(), Vec::new())
+            }
         };
-        let (p1, p2) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
-        trace1.push(p1.iter().sum::<f64>() * inv_xy);
-        if let (Some(t2), Some(s2)) = (trace2.as_mut(), p2) {
-            t2.push(s2.iter().sum::<f64>() * inv_xy);
-        }
+
+        let (mode_slice_2d, mode_volumes_3d) = build_mode_outputs_from_packed(
+            &focus_used,
+            &modes_re,
+            &modes_im,
+            native.nx_eff,
+            native.ny_eff,
+            native.nz_eff,
+            native.n_out_components,
+            native.cell_size_eff_m,
+            basis,
+            spec.component,
+            spec.extract_mode_3d,
+        );
+
+        return Ok(TrajectoryPostprocessResult {
+            cache_key: cache_key.to_string(),
+            cached: false,
+            operation: TrajectoryOperation::TemporalFft,
+            frequencies_hz: native.frequencies_hz,
+            psd: native.psd,
+            chi_real: native.chi_real,
+            chi_imag: native.chi_imag,
+            peaks,
+            k_axis_rad_per_m: Vec::new(),
+            k2_axis_rad_per_m: Vec::new(),
+            heatmap_2d: None,
+            surface_3d_freq_hz: None,
+            mode_slice_2d,
+            mode_volumes_3d,
+            folded_k_axis_rad_per_m: None,
+            folded_heatmap_2d: None,
+            stft_times_s: Vec::new(),
+            core_trajectory: None,
+            python_script,
+            persisted_artifact_path: None,
+            dt_s_effective: Some(native.dt_eff_s),
+            n_fft: Some(native.n_fft),
+            psd_unit: Some("1/Hz".to_string()),
+            amplitude_spectrum: Some(native.amplitude_spectrum),
+            power_spectrum: Some(native.power_spectrum),
+            spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
+            time_sampling_method: Some("uniform_measured".to_string()),
+            effective_grid_shape: Some([native.nx_eff, native.ny_eff, native.nz_eff]),
+            effective_cell_size_m: Some(native.cell_size_eff_m),
+            effective_nt: Some(native.nt_eff),
+            als_baseline: None,
+            compute_telemetry: Some(native.telemetry),
+        });
     }
 
-    apply_baseline_1d(&mut trace1, spec.baseline);
-    if let Some(t2) = trace2.as_mut() {
-        apply_baseline_1d(t2, spec.baseline);
-    }
+    // Rayon multi-threaded Rust fallback (100% mathematical parity with C++/CUDA engine).
+    let rs = resample_tzyxc_grid(
+        &packed_raw,
+        reference_m0_roi,
+        nt_packed,
+        roi.nz(),
+        roi.ny(),
+        roi.nx(),
+        dt_packed,
+        cell_size_m,
+        [stride_z, stride_y, stride_x],
+        spec.downsample_shape,
+    );
+    let nt = rs.nt;
+    let nz = rs.nz;
+    let ny = rs.ny;
+    let nx = rs.nx;
+    let n_cells = nz * ny * nx;
+    let (channels, is_transverse) = resolve_component_indices(spec.component, 3);
+    let n_ch = channels.len();
+    let chi_ch = select_chi_channel(&channels, basis.e1, basis.e2);
 
-    let window = build_window(spec.window, n_t);
+    // Extract per-cell traces [n_cells * n_ch * nt] and apply baseline + detrend in parallel.
+    let mut cell_traces = vec![0.0f64; n_cells * n_ch * nt];
+    let frame_stride = n_cells * 3;
+    cell_traces
+        .par_chunks_mut(n_ch * nt)
+        .enumerate()
+        .for_each(|(cell, dst)| {
+            for ch_i in 0..n_ch {
+                let tr = &mut dst[ch_i * nt..(ch_i + 1) * nt];
+                for t in 0..nt {
+                    let base = t * frame_stride + cell * 3;
+                    let v = [rs.data[base], rs.data[base + 1], rs.data[base + 2]];
+                    tr[t] = if is_transverse {
+                        if ch_i == 0 {
+                            dot3(v, basis.e1)
+                        } else {
+                            dot3(v, basis.e2)
+                        }
+                    } else {
+                        v[channels[ch_i]]
+                    };
+                }
+                let r0 = if let Some(ref_v) = rs.ref_m0.as_ref() {
+                    let rb = cell * 3;
+                    let rv = [ref_v[rb], ref_v[rb + 1], ref_v[rb + 2]];
+                    if is_transverse {
+                        if ch_i == 0 {
+                            dot3(rv, basis.e1)
+                        } else {
+                            dot3(rv, basis.e2)
+                        }
+                    } else {
+                        rv[channels[ch_i]]
+                    }
+                } else {
+                    0.0
+                };
+                apply_baseline_and_detrend_1d(tr, spec.baseline, spec.detrend, r0);
+            }
+        });
+
+    let window = build_window_with_param(spec.window, nt, spec.window_param);
     let w_power = window.iter().map(|w| w * w).sum::<f64>().max(1.0e-30);
     let w_sum = window.iter().sum::<f64>().max(1.0e-30);
-    let n_fft = n_t * spec.zero_pad_factor as usize;
-    let df_hz = 1.0 / (n_fft as f64 * dt_s);
+    let n_fft = nt * (spec.zero_pad_factor as usize);
+    let df_hz = 1.0 / (n_fft as f64 * rs.dt_eff);
     let n_freq = n_fft / 2 + 1;
     let has_nyquist = n_fft % 2 == 0;
+    let inv_cells = 1.0 / (n_cells.max(1) as f64);
 
-    let mut frequencies_hz = Vec::with_capacity(n_freq);
-    let mut psd = Vec::with_capacity(n_freq);
-    let mut power_spectrum = Vec::with_capacity(n_freq);
-    let mut amplitude_spectrum = Vec::with_capacity(n_freq);
-    let mut chi_real = Vec::with_capacity(n_freq);
-    let mut chi_imag = Vec::with_capacity(n_freq);
+    let frequencies_hz: Vec<f64> = (0..n_freq).map(|k| k as f64 * df_hz).collect();
+    let mut psd = vec![0.0f64; n_freq];
+    let mut power_spectrum = vec![0.0f64; n_freq];
+    let mut amplitude_spectrum = vec![0.0f64; n_freq];
+    let mut chi_real = vec![0.0f64; n_freq];
+    let mut chi_imag = vec![0.0f64; n_freq];
 
-    if let Some(t2) = trace2.as_ref() {
-        // Right-handed complex transverse signal z(t) = (dm·e1) + i*(dm·e2) perpendicular to m0.
-        let spec_z = fft_1d_complex_forward_padded(&trace1, t2, &window, n_fft);
-        for k in 0..n_freq {
-            frequencies_hz.push(k as f64 * df_hz);
-            let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
-            let one_sided = if is_edge { 1.0 } else { 2.0 };
-            let neg_idx = (n_fft - k) % n_fft;
-            let p_sq = if is_edge {
-                spec_z[k].norm_sqr()
-            } else {
-                spec_z[k].norm_sqr() + spec_z[neg_idx].norm_sqr()
-            };
-            // Exact one-sided total transverse PSD [1/Hz] = dt * (|Z[k]|^2 + |Z[N-k]|^2) / sum(w^2)
-            let p_hz = dt_s * p_sq / w_power;
-            psd.push(p_hz);
-            power_spectrum.push(p_hz * df_hz);
-            amplitude_spectrum.push(p_sq.sqrt() / w_sum);
-            // Primary tangent uncalibrated Fourier magnetization m_tilde(f) under exp(+i*omega*t):
-            let x1 = (spec_z[k] + spec_z[neg_idx].conj()) * 0.5;
-            chi_real.push(x1.re * (one_sided / w_sum));
-            chi_imag.push(-x1.im * (one_sided / w_sum));
+    if spec.fft_method == TrajectoryFftMethod::CoherentMean {
+        let mut mean_tr = vec![vec![0.0f64; nt]; n_ch];
+        for cell in 0..n_cells {
+            for ch_i in 0..n_ch {
+                let tr = &cell_traces[(cell * n_ch + ch_i) * nt..(cell * n_ch + ch_i + 1) * nt];
+                for t in 0..nt {
+                    mean_tr[ch_i][t] += tr[t] * inv_cells;
+                }
+            }
+        }
+        if is_transverse {
+            let spec_z = fft_1d_complex_forward_padded(&mean_tr[0], &mean_tr[1], &window, n_fft);
+            for k in 0..n_freq {
+                let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
+                let one_sided = if is_edge { 1.0 } else { 2.0 };
+                let neg_idx = (n_fft - k) % n_fft;
+                let p_sq = if is_edge {
+                    spec_z[k].norm_sqr()
+                } else {
+                    spec_z[k].norm_sqr() + spec_z[neg_idx].norm_sqr()
+                };
+                psd[k] = rs.dt_eff * p_sq / w_power;
+                power_spectrum[k] = psd[k] * df_hz;
+                amplitude_spectrum[k] = p_sq.sqrt() / w_sum;
+                let x1 = (spec_z[k] + spec_z[neg_idx].conj()) * 0.5;
+                chi_real[k] = x1.re * (one_sided / w_sum);
+                chi_imag[k] = -x1.im * (one_sided / w_sum);
+            }
+        } else {
+            let mut amp_sq = vec![0.0f64; n_freq];
+            for ch_i in 0..n_ch {
+                let sp = fft_1d_forward_padded(&mean_tr[ch_i], &window, n_fft);
+                for k in 0..n_freq {
+                    let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
+                    let one_sided = if is_edge { 1.0 } else { 2.0 };
+                    let p_sq = sp[k].norm_sqr();
+                    psd[k] += one_sided * rs.dt_eff * p_sq / w_power;
+                    amp_sq[k] += (one_sided * one_sided) * p_sq / (w_sum * w_sum);
+                    if ch_i == chi_ch {
+                        chi_real[k] = sp[k].re * (one_sided / w_sum);
+                        chi_imag[k] = -sp[k].im * (one_sided / w_sum);
+                    }
+                }
+            }
+            for k in 0..n_freq {
+                power_spectrum[k] = psd[k] * df_hz;
+                amplitude_spectrum[k] = amp_sq[k].max(0.0).sqrt();
+            }
         }
     } else {
-        let spec1 = fft_1d_forward_padded(&trace1, &window, n_fft);
+        // Method 2: Incoherent power <|FFT(m(r, t))|^2>_r using Rayon across spatial cells!
+        let mut planner = FftPlanner::<f64>::new();
+        let fft = planner.plan_fft_forward(n_fft);
+        let (acc_psd, acc_amp2, acc_cr, acc_ci) = (0..n_cells)
+            .into_par_iter()
+            .fold(
+                || {
+                    (
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                        vec![Complex::new(0.0, 0.0); n_fft],
+                    )
+                },
+                |(mut lp, mut la, mut lcr, mut lci, mut buf), cell| {
+                    if is_transverse {
+                        let tr0 = &cell_traces[(cell * n_ch) * nt..(cell * n_ch + 1) * nt];
+                        let tr1 = &cell_traces[(cell * n_ch + 1) * nt..(cell * n_ch + 2) * nt];
+                        buf.fill(Complex::new(0.0, 0.0));
+                        for t in 0..nt {
+                            buf[t] = Complex::new(tr0[t] * window[t], tr1[t] * window[t]);
+                        }
+                        fft.process(&mut buf);
+                        for k in 0..n_freq {
+                            let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
+                            let one_sided = if is_edge { 1.0 } else { 2.0 };
+                            let neg_idx = (n_fft - k) % n_fft;
+                            let p_sq = if is_edge {
+                                buf[k].norm_sqr()
+                            } else {
+                                buf[k].norm_sqr() + buf[neg_idx].norm_sqr()
+                            };
+                            lp[k] += (rs.dt_eff * p_sq / w_power) * inv_cells;
+                            la[k] += (p_sq / (w_sum * w_sum)) * inv_cells;
+                            let x1 = (buf[k] + buf[neg_idx].conj()) * 0.5;
+                            lcr[k] += x1.re * (one_sided / w_sum) * inv_cells;
+                            lci[k] += -x1.im * (one_sided / w_sum) * inv_cells;
+                        }
+                    } else {
+                        for ch_i in 0..n_ch {
+                            let tr = &cell_traces[(cell * n_ch + ch_i) * nt..(cell * n_ch + ch_i + 1) * nt];
+                            buf.fill(Complex::new(0.0, 0.0));
+                            for t in 0..nt {
+                                buf[t] = Complex::new(tr[t] * window[t], 0.0);
+                            }
+                            fft.process(&mut buf);
+                            for k in 0..n_freq {
+                                let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
+                                let one_sided = if is_edge { 1.0 } else { 2.0 };
+                                let p_sq = buf[k].norm_sqr();
+                                lp[k] += (one_sided * rs.dt_eff * p_sq / w_power) * inv_cells;
+                                la[k] += ((one_sided * one_sided) * p_sq / (w_sum * w_sum)) * inv_cells;
+                                if ch_i == chi_ch {
+                                    lcr[k] += buf[k].re * (one_sided / w_sum) * inv_cells;
+                                    lci[k] += -buf[k].im * (one_sided / w_sum) * inv_cells;
+                                }
+                            }
+                        }
+                    }
+                    (lp, la, lcr, lci, buf)
+                },
+            )
+            .map(|(p, a, cr, ci, _)| (p, a, cr, ci))
+            .reduce(
+                || {
+                    (
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                    )
+                },
+                |(mut ap, mut aa, mut acr, mut aci), (bp, ba, bcr, bci)| {
+                    for k in 0..n_freq {
+                        ap[k] += bp[k];
+                        aa[k] += ba[k];
+                        acr[k] += bcr[k];
+                        aci[k] += bci[k];
+                    }
+                    (ap, aa, acr, aci)
+                },
+            );
         for k in 0..n_freq {
-            frequencies_hz.push(k as f64 * df_hz);
-            let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
-            let one_sided = if is_edge { 1.0 } else { 2.0 };
-            let p_sq = spec1[k].norm_sqr();
-            // Exact one-sided PSD [1/Hz] = s_k * dt * |X_k|^2 / sum(w^2)
-            let p_hz = one_sided * dt_s * p_sq / w_power;
-            psd.push(p_hz);
-            power_spectrum.push(p_hz * df_hz);
-            amplitude_spectrum.push(one_sided * p_sq.sqrt() / w_sum);
-            // Uncalibrated Fourier magnetization spectrum m_tilde(f) under exp(+i*omega*t):
-            chi_real.push(spec1[k].re * (one_sided / w_sum));
-            chi_imag.push(-spec1[k].im * (one_sided / w_sum));
+            psd[k] = acc_psd[k];
+            power_spectrum[k] = acc_psd[k] * df_hz;
+            amplitude_spectrum[k] = acc_amp2[k].max(0.0).sqrt();
+            chi_real[k] = acc_cr[k];
+            chi_imag[k] = acc_ci[k];
+        }
+    }
+
+    // Apply optional DC bin suppression & frequency band cutoffs
+    for k in 0..n_freq {
+        let f_hz = frequencies_hz[k];
+        let suppress = (spec.remove_dc_bin && k == 0)
+            || spec.f_min_hz.is_some_and(|lo| f_hz < lo)
+            || spec.f_max_hz.is_some_and(|hi| f_hz > hi);
+        if suppress {
+            psd[k] = 0.0;
+            power_spectrum[k] = 0.0;
+            amplitude_spectrum[k] = 0.0;
+            chi_real[k] = 0.0;
+            chi_imag[k] = 0.0;
         }
     }
 
     let peaks = detect_spectral_peaks(&frequencies_hz, &psd);
-    let focus_freq_hz = spec
-        .focus_frequency_hz
-        .filter(|&f| f.is_finite() && f >= 0.0)
-        .unwrap_or_else(|| peaks.first().map(|p| p.frequency_hz).unwrap_or(0.0));
+    let focus_used: Vec<f64> = if !explicit_focus.is_empty() {
+        explicit_focus
+    } else {
+        vec![peaks.first().map(|p| p.frequency_hz).unwrap_or(0.0)]
+    };
 
-    // Pass 2 (streaming O(Nx * Ny) memory!): exact windowed DFT at focus_freq_hz
-    // to extract 2D spatial mode amplitude & phase without ever holding [Nt, Nx, Ny] in RAM.
-    let (base_p0, _) = extract_roi_2d_scalar(first_frame, layout, roi, spec.component, basis);
-    let mut dft_accum = vec![Complex::new(0.0f64, 0.0f64); n_xy];
-    let mut mean_accum = vec![0.0f64; n_xy];
-    let mut window_dft = Complex::new(0.0f64, 0.0f64);
+    // Extract simultaneous 3D complex vector modes at every focus frequency using Rayon!
+    let f_nyq = 0.5 / rs.dt_eff;
+    let n_focus = focus_used.len();
+    let amp_scales: Vec<f64> = focus_used
+        .iter()
+        .map(|&f0| {
+            let is_edge =
+                f0.abs() <= 0.5 * df_hz || (has_nyquist && (f0 - f_nyq).abs() <= 0.5 * df_hz);
+            (if is_edge { 1.0 } else { 2.0 }) / w_sum
+        })
+        .collect();
+    let phase_tables: Vec<Vec<Complex<f64>>> = focus_used
+        .iter()
+        .map(|&f0| {
+            (0..nt)
+                .map(|t| {
+                    let ang = -2.0 * PI * f0 * (t as f64) * rs.dt_eff;
+                    Complex::new(ang.cos(), ang.sin()) * window[t]
+                })
+                .collect()
+        })
+        .collect();
 
-    for step in 0..n_t {
-        let frame_owned;
-        let frame_ref = if step == 0 {
-            first_frame
-        } else {
-            frame_owned = provider.read_frame(t_idx_start + step)?;
-            &frame_owned
-        };
-        let (p1, _) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
-        let angle = -2.0 * PI * focus_freq_hz * (step as f64 * dt_s);
-        let phase_factor = Complex::new(angle.cos(), angle.sin()) * window[step];
-        window_dft += phase_factor;
-
-        for idx in 0..n_xy {
-            let val = match spec.baseline {
-                TrajectoryBaseline::Initial => p1[idx] - base_p0[idx],
-                TrajectoryBaseline::Mean => {
-                    mean_accum[idx] += p1[idx];
-                    p1[idx]
+    let mut modes_re = vec![0.0f64; n_focus * n_cells * n_ch];
+    let mut modes_im = vec![0.0f64; n_focus * n_cells * n_ch];
+    for fi in 0..n_focus {
+        let ph = &phase_tables[fi];
+        let sc = amp_scales[fi];
+        let base_f = fi * n_cells * n_ch;
+        let out_slice_re = &mut modes_re[base_f..base_f + n_cells * n_ch];
+        let out_slice_im = &mut modes_im[base_f..base_f + n_cells * n_ch];
+        out_slice_re
+            .par_chunks_mut(n_ch)
+            .zip(out_slice_im.par_chunks_mut(n_ch))
+            .enumerate()
+            .for_each(|(cell, (re_c, im_c))| {
+                for ch_i in 0..n_ch {
+                    let tr = &cell_traces[(cell * n_ch + ch_i) * nt..(cell * n_ch + ch_i + 1) * nt];
+                    let mut acc = Complex::new(0.0f64, 0.0f64);
+                    for t in 0..nt {
+                        acc += ph[t] * tr[t];
+                    }
+                    let scaled = acc * sc;
+                    re_c[ch_i] = scaled.re;
+                    im_c[ch_i] = scaled.im;
                 }
-                TrajectoryBaseline::Raw => p1[idx],
-            };
-            dft_accum[idx] += phase_factor * val;
-        }
+            });
     }
 
-    if spec.baseline == TrajectoryBaseline::Mean {
-        let inv_nt = 1.0 / (n_t as f64);
-        for idx in 0..n_xy {
-            dft_accum[idx] -= window_dft * (mean_accum[idx] * inv_nt);
-        }
-    }
+    let (mode_slice_2d, mode_volumes_3d) = build_mode_outputs_from_packed(
+        &focus_used,
+        &modes_re,
+        &modes_im,
+        nx,
+        ny,
+        nz,
+        n_ch,
+        rs.cell_size_eff,
+        basis,
+        spec.component,
+        spec.extract_mode_3d,
+    );
 
-    let amp_scale = 2.0 / w_sum;
-    let mut amplitude = Vec::with_capacity(n_xy);
-    let mut phase = Vec::with_capacity(n_xy);
-    for c in dft_accum {
-        let scaled = c * amp_scale;
-        amplitude.push(scaled.norm());
-        phase.push(scaled.im.atan2(scaled.re));
-    }
-
+    let elapsed_ms = t_start_wall.elapsed().as_secs_f64() * 1000.0;
     Ok(TrajectoryPostprocessResult {
         cache_key: cache_key.to_string(),
         cached: false,
@@ -3915,24 +6157,37 @@ fn run_temporal_fft(
         k2_axis_rad_per_m: Vec::new(),
         heatmap_2d: None,
         surface_3d_freq_hz: None,
-        mode_slice_2d: Some(TrajectoryModeSlice2D {
-            amplitude,
-            phase,
-            nx,
-            ny,
-            focus_frequency_hz: focus_freq_hz,
-        }),
+        mode_slice_2d,
+        mode_volumes_3d,
+        folded_k_axis_rad_per_m: None,
+        folded_heatmap_2d: None,
         stft_times_s: Vec::new(),
         core_trajectory: None,
         python_script,
         persisted_artifact_path: None,
-        dt_s_effective: Some(dt_s),
+        dt_s_effective: Some(rs.dt_eff),
         n_fft: Some(n_fft),
         psd_unit: Some("1/Hz".to_string()),
         amplitude_spectrum: Some(amplitude_spectrum),
         power_spectrum: Some(power_spectrum),
         spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
         time_sampling_method: Some("uniform_measured".to_string()),
+        effective_grid_shape: Some([nx, ny, nz]),
+        effective_cell_size_m: Some(rs.cell_size_eff),
+        effective_nt: Some(nt),
+        als_baseline: None,
+        compute_telemetry: Some(PostprocessComputeTelemetry {
+            requested_device: device_policy_label(spec.compute_device).to_string(),
+            executed_mode: "cpu".to_string(),
+            backend_label: "rust_rayon_rustfft".to_string(),
+            fallback_reason: (spec.compute_device == TrajectoryComputeDevice::Auto)
+                .then(|| "native_postprocess_unlinked".to_string()),
+            estimated_vram_bytes: 0,
+            free_vram_bytes: 0,
+            usable_vram_bytes: 0,
+            tile_count: 1,
+            elapsed_ms,
+        }),
     })
 }
 
@@ -3967,54 +6222,6 @@ fn fftshift_1d_slice(src: &[Complex<f64>]) -> Vec<Complex<f64>> {
         .collect()
 }
 
-fn fft2d_forward_shifted(
-    grid_yx: &[f64],
-    nx: usize,
-    ny: usize,
-    planner: &mut FftPlanner<f64>,
-) -> Vec<Complex<f64>> {
-    // Input is row-major [iy * nx + ix].
-    let fft_x = planner.plan_fft_forward(nx);
-    let fft_y = planner.plan_fft_forward(ny);
-    let mut data: Vec<Complex<f64>> = grid_yx.iter().map(|&v| Complex::new(v, 0.0)).collect();
-
-    // FFT along x for every row y.
-    if nx > 1 {
-        for iy in 0..ny {
-            let row = &mut data[iy * nx..(iy + 1) * nx];
-            fft_x.process(row);
-        }
-    }
-    // FFT along y for every col x.
-    if ny > 1 {
-        let mut col = vec![Complex::new(0.0, 0.0); ny];
-        for ix in 0..nx {
-            for iy in 0..ny {
-                col[iy] = data[iy * nx + ix];
-            }
-            fft_y.process(&mut col);
-            for iy in 0..ny {
-                data[iy * nx + ix] = col[iy];
-            }
-        }
-    }
-
-    // Return fftshifted in [ikx * ny + iky] order (k1 = kx, k2 = ky).
-    let half_x = (nx / 2) as isize;
-    let half_y = (ny / 2) as isize;
-    let mut shifted = vec![Complex::new(0.0, 0.0); nx * ny];
-    for ikx in 0..nx {
-        let sx = ikx as isize - half_x;
-        let bx = if sx >= 0 { sx as usize } else { (sx + nx as isize) as usize };
-        for iky in 0..ny {
-            let sy = iky as isize - half_y;
-            let by = if sy >= 0 { sy as usize } else { (sy + ny as isize) as usize };
-            shifted[ikx * ny + iky] = data[by * nx + bx];
-        }
-    }
-    shifted
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_dispersion_1d(
     provider: &mut dyn FrameProvider,
@@ -4026,205 +6233,423 @@ fn run_dispersion_1d(
     n_t: usize,
     dt_s: f64,
     cell_size_m: [f64; 3],
+    strides: [usize; 4],
+    reference_m0_roi: Option<&[f64]>,
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
-    let nx = roi.nx();
-    let ny = roi.ny();
+    let t_start_wall = Instant::now();
+    let [stride_t, stride_z, stride_y, stride_x] = strides;
+    let dt_packed = dt_s * (stride_t.max(1) as f64);
     let angle_deg = spec.axis_angle_deg.unwrap_or(0.0);
+    let k_zp = spec.k_zero_pad_factor.max(1) as usize;
+
+    let (packed_raw, nt_packed) = pack_roi_tzyxc_f64(
+        provider,
+        layout,
+        roi,
+        first_frame,
+        t_idx_start,
+        n_t,
+        stride_t,
+    )?;
+
+    let (ffi_grid, ffi_pre) = build_ffi_grid_and_pre(
+        nt_packed,
+        roi,
+        dt_packed,
+        cell_size_m,
+        [stride_z, stride_y, stride_x],
+        basis,
+        spec,
+    );
+    let native_params = NativeDispersionParams {
+        grid: ffi_grid,
+        pre: ffi_pre,
+        dim_mode: 1,
+        axis_angle_deg: angle_deg,
+        space_window: spec.space_window,
+        space_window_param: spec.space_window_param.unwrap_or(-1.0),
+        k_zero_pad_factor: k_zp as u32,
+        orth_avg_mode: spec.orth_avg_mode,
+        fold_period_m: spec.fold_period_m.unwrap_or(0.0),
+        fold_agg: spec.fold_agg,
+        focus_freq_hz: spec.focus_frequency_hz.unwrap_or(0.0),
+        compute_device: spec.compute_device,
+        vram_budget_override_bytes: spec
+            .vram_budget_mb
+            .map_or(0, |mb| mb.saturating_mul(1024 * 1024)),
+    };
+
+    if let Some(native) = try_native_dispersion(&native_params, &packed_raw, reference_m0_roi)? {
+        let n_freq = native.frequencies_hz.len();
+        let peaks = detect_spectral_peaks(&native.frequencies_hz, &native.psd);
+        let folded_heatmap_2d = native.folded_k_axis.as_ref().zip(native.folded_heatmap.as_ref()).map(
+            |(fk, fh)| TrajectoryHeatmap2D {
+                values: fh.clone(),
+                shape: [n_freq, fk.len()],
+            },
+        );
+        return Ok(TrajectoryPostprocessResult {
+            cache_key: cache_key.to_string(),
+            cached: false,
+            operation: TrajectoryOperation::Dispersion1d,
+            frequencies_hz: native.frequencies_hz,
+            psd: native.psd,
+            chi_real: Vec::new(),
+            chi_imag: Vec::new(),
+            peaks,
+            k_axis_rad_per_m: native.k1_axis,
+            k2_axis_rad_per_m: Vec::new(),
+            heatmap_2d: Some(TrajectoryHeatmap2D {
+                values: native.heatmap_2d,
+                shape: [n_freq, native.nk1],
+            }),
+            surface_3d_freq_hz: None,
+            mode_slice_2d: None,
+            mode_volumes_3d: None,
+            folded_k_axis_rad_per_m: native.folded_k_axis,
+            folded_heatmap_2d,
+            stft_times_s: Vec::new(),
+            core_trajectory: None,
+            python_script,
+            persisted_artifact_path: None,
+            dt_s_effective: Some(native.dt_eff_s),
+            n_fft: Some(native.n_fft),
+            psd_unit: Some("1/Hz".to_string()),
+            amplitude_spectrum: None,
+            power_spectrum: None,
+            spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
+            time_sampling_method: Some("uniform_measured".to_string()),
+            effective_grid_shape: Some([native.nx_eff, native.ny_eff, native.nz_eff]),
+            effective_cell_size_m: Some(native.cell_size_eff_m),
+            effective_nt: Some(native.nt_eff),
+            als_baseline: None,
+            compute_telemetry: Some(native.telemetry),
+        });
+    }
+
+    // Rayon multi-threaded Rust fallback (matches C++/CUDA engine conventions).
+    let rs = resample_tzyxc_grid(
+        &packed_raw,
+        reference_m0_roi,
+        nt_packed,
+        roi.nz(),
+        roi.ny(),
+        roi.nx(),
+        dt_packed,
+        cell_size_m,
+        [stride_z, stride_y, stride_x],
+        spec.downsample_shape,
+    );
+    let nt = rs.nt;
+    let nz = rs.nz;
+    let ny = rs.ny;
+    let nx = rs.nx;
+    let n_cells = nz * ny * nx;
+    let (channels, is_transverse) = resolve_component_indices(spec.component, 3);
+    let n_ch = channels.len();
+    let frame_stride = n_cells * 3;
+
+    // Preprocess every cell along time in parallel.
+    let mut cell_traces = vec![0.0f64; n_cells * n_ch * nt];
+    cell_traces
+        .par_chunks_mut(n_ch * nt)
+        .enumerate()
+        .for_each(|(cell, dst)| {
+            for ch_i in 0..n_ch {
+                let tr = &mut dst[ch_i * nt..(ch_i + 1) * nt];
+                for t in 0..nt {
+                    let b = t * frame_stride + cell * 3;
+                    let v = [rs.data[b], rs.data[b + 1], rs.data[b + 2]];
+                    tr[t] = if is_transverse {
+                        if ch_i == 0 { dot3(v, basis.e1) } else { dot3(v, basis.e2) }
+                    } else {
+                        v[channels[ch_i]]
+                    };
+                }
+                let r0 = rs.ref_m0.as_ref().map_or(0.0, |rv| {
+                    let rb = cell * 3;
+                    let v = [rv[rb], rv[rb + 1], rv[rb + 2]];
+                    if is_transverse {
+                        if ch_i == 0 { dot3(v, basis.e1) } else { dot3(v, basis.e2) }
+                    } else {
+                        v[channels[ch_i]]
+                    }
+                });
+                apply_baseline_and_detrend_1d(tr, spec.baseline, spec.detrend, r0);
+            }
+        });
+
+    // Treat transverse as two real orthogonal channels (e1, e2) whose one-sided powers sum,
+    // preserving right-handed LLG precession branches at (+k, +omega) instead of mapping them to -omega!
+    let read_cell_t = |iz: usize, iy: usize, ix: usize, ch_i: usize, t: usize| -> Complex<f64> {
+        let cell = (iz * ny + iy) * nx + ix;
+        Complex::new(cell_traces[(cell * n_ch + ch_i) * nt + t], 0.0)
+    };
+
+    let n_eff_ch = n_ch;
+    let window = build_window_with_param(spec.window, nt, spec.window_param);
+    let w_power = window.iter().map(|w| w * w).sum::<f64>().max(1.0e-30);
+    let n_fft = nt * (spec.zero_pad_factor as usize);
+    let df_hz = 1.0 / (n_fft as f64 * rs.dt_eff);
+    let n_freq = n_fft / 2 + 1;
+    let has_nyquist = n_fft % 2 == 0;
+    let frequencies_hz: Vec<f64> = (0..n_freq).map(|i| i as f64 * df_hz).collect();
+
     let theta = angle_deg.to_radians();
     let cos_t = theta.cos();
     let sin_t = theta.sin();
-
-    // Determine propagation mode: pure X (0 deg), pure Y (90 deg), or arbitrary ray in 2D k-space.
     let use_pure_x = ny == 1 || sin_t.abs() < 1.0e-5;
     let use_pure_y = !use_pure_x && nx > 1 && ny > 1 && cos_t.abs() < 1.0e-5;
 
-    let (base_p0, _) = extract_roi_2d_scalar(first_frame, layout, roi, spec.component, basis);
+    let mut planner = FftPlanner::<f64>::new();
+    let ifft_t = planner.plan_fft_inverse(n_fft);
 
-    let (k_axis_rad_per_m, mut k_time_series): (Vec<f64>, Vec<Vec<Complex<f64>>>) = if use_pure_x {
-        let n_k = nx;
-        let k_axis = fftshift_k_axis(n_k, cell_size_m[0]);
-        let mut planner = FftPlanner::<f64>::new();
-        let fft_x = planner.plan_fft_forward(n_k);
-        let mut series = vec![vec![Complex::new(0.0, 0.0); n_t]; n_k];
-        let mut buf = vec![Complex::new(0.0, 0.0); n_k];
-        let inv_ny = 1.0 / (ny as f64);
+    let (k_axis_rad_per_m, mut heatmap) = if use_pure_x || use_pure_y {
+        let n_prop = if use_pure_x { nx } else { ny };
+        let n_orth_xy = if use_pure_x { ny } else { nx };
+        let d_prop = if use_pure_x { rs.cell_size_eff[0] } else { rs.cell_size_eff[1] };
+        let nk = n_prop * k_zp;
+        let k_axis = fftshift_k_axis(nk, d_prop);
+        let sw = build_window_with_param(spec.space_window, n_prop, spec.space_window_param);
+        let sw_power = sw.iter().map(|v| v * v).sum::<f64>().max(1.0e-30);
+        let norm_base = rs.dt_eff / (sw_power * (n_prop as f64) * w_power);
+        let fft_k = planner.plan_fft_forward(nk);
+        let incoherent_orth = spec.orth_avg_mode == TrajectoryOrthAvgMode::IncoherentPower;
+        let n_lines = if incoherent_orth { nz * n_orth_xy } else { 1 };
+        let inv_lines = 1.0 / (n_lines.max(1) as f64);
+        let mut heat = vec![0.0f64; n_freq * nk];
 
-        for step in 0..n_t {
-            let frame_owned;
-            let frame_ref = if step == 0 {
-                first_frame
-            } else {
-                frame_owned = provider.read_frame(t_idx_start + step)?;
-                &frame_owned
-            };
-            let (p1, _) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
-            for ix in 0..nx {
-                let mut sum = 0.0f64;
-                for iy in 0..ny {
-                    let idx = iy * nx + ix;
-                    let v = if spec.baseline == TrajectoryBaseline::Initial {
-                        p1[idx] - base_p0[idx]
-                    } else {
-                        p1[idx]
-                    };
-                    sum += v;
+        for ch_i in 0..n_eff_ch {
+            for line in 0..n_lines {
+                let iz_sel = if incoherent_orth { line / n_orth_xy } else { 0 };
+                let io_sel = if incoherent_orth { line % n_orth_xy } else { 0 };
+                let k_rows: Vec<Vec<Complex<f64>>> = (0..nt)
+                    .into_par_iter()
+                    .map(|t| {
+                        let mut buf = vec![Complex::new(0.0, 0.0); nk];
+                        for ip in 0..n_prop {
+                            let v = if incoherent_orth {
+                                let (ix, iy) = if use_pure_x { (ip, io_sel) } else { (io_sel, ip) };
+                                read_cell_t(iz_sel, iy, ix, ch_i, t)
+                            } else {
+                                let mut s = Complex::new(0.0, 0.0);
+                                for iz in 0..nz {
+                                    for io in 0..n_orth_xy {
+                                        let (ix, iy) = if use_pure_x { (ip, io) } else { (io, ip) };
+                                        s += read_cell_t(iz, iy, ix, ch_i, t);
+                                    }
+                                }
+                                s / ((nz * n_orth_xy).max(1) as f64)
+                            };
+                            buf[ip] = v * sw[ip];
+                        }
+                        if nk > 1 {
+                            fft_k.process(&mut buf);
+                        }
+                        fftshift_1d_slice(&buf)
+                    })
+                    .collect();
+
+                let cols_p: Vec<Vec<f64>> = (0..nk)
+                    .into_par_iter()
+                    .map(|ik| {
+                        let mut tbuf = vec![Complex::new(0.0, 0.0); n_fft];
+                        for t in 0..nt {
+                            tbuf[t] = k_rows[t][ik] * window[t];
+                        }
+                        ifft_t.process(&mut tbuf);
+                        (0..n_freq)
+                            .map(|f| {
+                                let one_sided = if f == 0 || (has_nyquist && f == n_freq - 1) {
+                                    1.0
+                                } else {
+                                    2.0
+                                };
+                                one_sided * tbuf[f].norm_sqr() * norm_base * inv_lines
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                for ik in 0..nk {
+                    for f in 0..n_freq {
+                        heat[f * nk + ik] += cols_p[ik][f];
+                    }
                 }
-                buf[ix] = Complex::new(sum * inv_ny, 0.0);
-            }
-            if n_k > 1 {
-                fft_x.process(&mut buf);
-            }
-            let shifted = fftshift_1d_slice(&buf);
-            for ik in 0..n_k {
-                series[ik][step] = shifted[ik];
             }
         }
-        (k_axis, series)
-    } else if use_pure_y {
-        let n_k = ny;
-        let k_axis = fftshift_k_axis(n_k, cell_size_m[1]);
-        let mut planner = FftPlanner::<f64>::new();
-        let fft_y = planner.plan_fft_forward(n_k);
-        let mut series = vec![vec![Complex::new(0.0, 0.0); n_t]; n_k];
-        let mut buf = vec![Complex::new(0.0, 0.0); n_k];
-        let inv_nx = 1.0 / (nx as f64);
-
-        for step in 0..n_t {
-            let frame_owned;
-            let frame_ref = if step == 0 {
-                first_frame
-            } else {
-                frame_owned = provider.read_frame(t_idx_start + step)?;
-                &frame_owned
-            };
-            let (p1, _) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
-            for iy in 0..ny {
-                let mut sum = 0.0f64;
-                for ix in 0..nx {
-                    let idx = iy * nx + ix;
-                    let v = if spec.baseline == TrajectoryBaseline::Initial {
-                        p1[idx] - base_p0[idx]
-                    } else {
-                        p1[idx]
-                    };
-                    sum += v;
-                }
-                buf[iy] = Complex::new(sum * inv_nx, 0.0);
-            }
-            if n_k > 1 {
-                fft_y.process(&mut buf);
-            }
-            let shifted = fftshift_1d_slice(&buf);
-            for ik in 0..n_k {
-                series[ik][step] = shifted[ik];
-            }
-        }
-        (k_axis, series)
+        (k_axis, heat)
     } else {
-        // Arbitrary propagation angle theta_k: sample along ray k*(cos(theta), sin(theta)) in 2D k-space.
-        let kx_axis = fftshift_k_axis(nx, cell_size_m[0]);
-        let ky_axis = fftshift_k_axis(ny, cell_size_m[1]);
-        let kx_max = PI / cell_size_m[0];
-        let ky_max = PI / cell_size_m[1];
+        // Arbitrary angle ray in 2D k-space
+        let nkx = nx * k_zp;
+        let nky = ny * k_zp;
+        let kx_axis = fftshift_k_axis(nkx, rs.cell_size_eff[0]);
+        let ky_axis = fftshift_k_axis(nky, rs.cell_size_eff[1]);
+        let kx_max = PI / rs.cell_size_eff[0];
+        let ky_max = PI / rs.cell_size_eff[1];
         let k_ray_max = (kx_max / cos_t.abs().max(1.0e-6)).min(ky_max / sin_t.abs().max(1.0e-6));
-        let n_k = nx.max(ny);
-        let k_axis: Vec<f64> = (0..n_k)
+        let nk = nkx.max(nky);
+        let k_axis: Vec<f64> = (0..nk)
             .map(|i| {
-                if n_k <= 1 {
+                if nk <= 1 {
                     0.0
                 } else {
-                    -k_ray_max + 2.0 * k_ray_max * (i as f64) / ((n_k - 1) as f64)
+                    -k_ray_max + 2.0 * k_ray_max * (i as f64) / ((nk - 1) as f64)
                 }
             })
             .collect();
-        let mut planner = FftPlanner::<f64>::new();
-        let mut series = vec![vec![Complex::new(0.0, 0.0); n_t]; n_k];
-        let mut grid_buf = vec![0.0f64; nx * ny];
-        let dkx = if nx > 1 { kx_axis[1] - kx_axis[0] } else { 1.0 };
-        let dky = if ny > 1 { ky_axis[1] - ky_axis[0] } else { 1.0 };
-
-        for step in 0..n_t {
-            let frame_owned;
-            let frame_ref = if step == 0 {
-                first_frame
-            } else {
-                frame_owned = provider.read_frame(t_idx_start + step)?;
-                &frame_owned
-            };
-            let (p1, _) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
-            for idx in 0..(nx * ny) {
-                grid_buf[idx] = if spec.baseline == TrajectoryBaseline::Initial {
-                    p1[idx] - base_p0[idx]
-                } else {
-                    p1[idx]
-                };
-            }
-            let k2d = fft2d_forward_shifted(&grid_buf, nx, ny, &mut planner);
-            for (ik, &k_val) in k_axis.iter().enumerate() {
-                let kx = k_val * cos_t;
-                let ky = k_val * sin_t;
-                let ix = (((kx - kx_axis[0]) / dkx).round() as isize)
-                    .clamp(0, (nx - 1) as isize) as usize;
-                let iy = (((ky - ky_axis[0]) / dky).round() as isize)
-                    .clamp(0, (ny - 1) as isize) as usize;
-                series[ik][step] = k2d[ix * ny + iy];
+        let dkx = if nkx > 1 { kx_axis[1] - kx_axis[0] } else { 1.0 };
+        let dky = if nky > 1 { ky_axis[1] - ky_axis[0] } else { 1.0 };
+        let swx = build_window_with_param(spec.space_window, nx, spec.space_window_param);
+        let swy = build_window_with_param(spec.space_window, ny, spec.space_window_param);
+        let mut swp = 0.0f64;
+        for &vy in &swy {
+            for &vx in &swx {
+                swp += (vx * vy) * (vx * vy);
             }
         }
-        (k_axis, series)
+        let incoherent_z = spec.orth_avg_mode == TrajectoryOrthAvgMode::IncoherentPower && nz > 1;
+        let z_passes = if incoherent_z { nz } else { 1 };
+        let norm_base =
+            rs.dt_eff / (swp.max(1.0e-30) * ((nx * ny) as f64) * w_power * (z_passes as f64));
+        let fft_x = planner.plan_fft_forward(nkx);
+        let fft_y = planner.plan_fft_forward(nky);
+        let hx = (nkx / 2) as isize;
+        let hy = (nky / 2) as isize;
+        let mut heat = vec![0.0f64; n_freq * nk];
+
+        for ch_i in 0..n_eff_ch {
+            for zp in 0..z_passes {
+                let k_rows: Vec<Vec<Complex<f64>>> = (0..nt)
+                    .into_par_iter()
+                    .map(|t| {
+                        let mut plane = vec![Complex::new(0.0, 0.0); nky * nkx];
+                        for iy in 0..ny {
+                            for ix in 0..nx {
+                                let val = if incoherent_z {
+                                    read_cell_t(zp, iy, ix, ch_i, t)
+                                } else {
+                                    let mut s = Complex::new(0.0, 0.0);
+                                    for iz in 0..nz {
+                                        s += read_cell_t(iz, iy, ix, ch_i, t);
+                                    }
+                                    s / (nz.max(1) as f64)
+                                };
+                                plane[iy * nkx + ix] = val * (swx[ix] * swy[iy]);
+                            }
+                        }
+                        if nkx > 1 {
+                            for iy in 0..ny {
+                                fft_x.process(&mut plane[iy * nkx..(iy + 1) * nkx]);
+                            }
+                        }
+                        if nky > 1 {
+                            let mut col = vec![Complex::new(0.0, 0.0); nky];
+                            for ix in 0..nkx {
+                                for iy in 0..nky {
+                                    col[iy] = plane[iy * nkx + ix];
+                                }
+                                fft_y.process(&mut col);
+                                for iy in 0..nky {
+                                    plane[iy * nkx + ix] = col[iy];
+                                }
+                            }
+                        }
+                        k_axis
+                            .iter()
+                            .map(|&kv| {
+                                let ix_s = (((kv * cos_t - kx_axis[0]) / dkx).round() as isize)
+                                    .clamp(0, (nkx - 1) as isize);
+                                let iy_s = (((kv * sin_t - ky_axis[0]) / dky).round() as isize)
+                                    .clamp(0, (nky - 1) as isize);
+                                let sbx = ix_s - hx;
+                                let sby = iy_s - hy;
+                                let bx = if sbx >= 0 { sbx as usize } else { (sbx + nkx as isize) as usize };
+                                let by = if sby >= 0 { sby as usize } else { (sby + nky as isize) as usize };
+                                plane[by * nkx + bx]
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                let cols_p: Vec<Vec<f64>> = (0..nk)
+                    .into_par_iter()
+                    .map(|ik| {
+                        let mut tbuf = vec![Complex::new(0.0, 0.0); n_fft];
+                        for t in 0..nt {
+                            tbuf[t] = k_rows[t][ik] * window[t];
+                        }
+                        ifft_t.process(&mut tbuf);
+                        (0..n_freq)
+                            .map(|f| {
+                                let one_sided = if f == 0 || (has_nyquist && f == n_freq - 1) {
+                                    1.0
+                                } else {
+                                    2.0
+                                };
+                                one_sided * tbuf[f].norm_sqr() * norm_base
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                for ik in 0..nk {
+                    for f in 0..n_freq {
+                        heat[f * nk + ik] += cols_p[ik][f];
+                    }
+                }
+            }
+        }
+        (k_axis, heat)
     };
 
-    // Apply temporal mean baseline in k-space (linear!) if requested.
-    if spec.baseline == TrajectoryBaseline::Mean {
-        let inv_nt = 1.0 / (n_t as f64);
-        for col in &mut k_time_series {
-            let mean = col.iter().copied().fold(Complex::new(0.0, 0.0), |a, b| a + b) * inv_nt;
-            for v in col.iter_mut() {
-                *v -= mean;
-            }
-        }
-    }
-
-    // Temporal inverse FFT (exp(+i*omega*t)) so right-propagating cos(k0*x - w0*t) peaks at (+k0, +f0)!
     let n_k = k_axis_rad_per_m.len();
-    let window = build_window(spec.window, n_t);
-    let w_power = window.iter().map(|w| w * w).sum::<f64>().max(1.0e-30);
-    let n_fft = n_t * spec.zero_pad_factor as usize;
-    let df_hz = 1.0 / (n_fft as f64 * dt_s);
-    let n_freq = n_fft / 2 + 1;
-    let frequencies_hz: Vec<f64> = (0..n_freq).map(|i| i as f64 * df_hz).collect();
-
-    let mut planner = FftPlanner::<f64>::new();
-    let ifft_t = planner.plan_fft_inverse(n_fft);
-    let mut heatmap = vec![0.0f64; n_freq * n_k];
+    let parseval_scale = if use_pure_x || use_pure_y {
+        let n_prop = if use_pure_x { nx } else { ny };
+        (n_prop as f64) / (n_k.max(1) as f64)
+    } else {
+        1.0 / (n_k.max(1) as f64)
+    };
     let mut psd = vec![0.0f64; n_freq];
-    let norm_base = dt_s / (((n_k * n_k) as f64) * w_power).max(1.0e-30);
-    let has_nyquist = n_fft % 2 == 0;
-
-    let mut t_buf = vec![Complex::new(0.0, 0.0); n_fft];
-    for ik in 0..n_k {
-        for v in &mut t_buf {
-            *v = Complex::new(0.0, 0.0);
+    for f in 0..n_freq {
+        let f_hz = frequencies_hz[f];
+        let suppress = (spec.remove_dc_bin && f == 0)
+            || spec.f_min_hz.is_some_and(|lo| f_hz < lo)
+            || spec.f_max_hz.is_some_and(|hi| f_hz > hi);
+        let mut rsum = 0.0f64;
+        for ik in 0..n_k {
+            if suppress {
+                heatmap[f * n_k + ik] = 0.0;
+            }
+            rsum += heatmap[f * n_k + ik];
         }
-        for step in 0..n_t {
-            t_buf[step] = k_time_series[ik][step] * window[step];
-        }
-        ifft_t.process(&mut t_buf);
-        for f_idx in 0..n_freq {
-            let one_sided = if f_idx == 0 || (has_nyquist && f_idx == n_freq - 1) {
-                1.0
-            } else {
-                2.0
-            };
-            let p = one_sided * t_buf[f_idx].norm_sqr() * norm_base;
-            heatmap[f_idx * n_k + ik] = p;
-            psd[f_idx] += p / (n_k.max(1) as f64);
-        }
+        psd[f] = rsum * parseval_scale;
     }
+
+    let (folded_k_axis_rad_per_m, folded_heatmap_2d) = if let Some(period_m) = spec.fold_period_m {
+        if let Some((fk, fh)) =
+            fold_1d_dispersion_rust(&heatmap, &k_axis_rad_per_m, n_freq, period_m, spec.fold_agg)
+        {
+            let fnk = fk.len();
+            (
+                Some(fk),
+                Some(TrajectoryHeatmap2D {
+                    values: fh,
+                    shape: [n_freq, fnk],
+                }),
+            )
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
 
     let peaks = detect_spectral_peaks(&frequencies_hz, &psd);
+    let elapsed_ms = t_start_wall.elapsed().as_secs_f64() * 1000.0;
     Ok(TrajectoryPostprocessResult {
         cache_key: cache_key.to_string(),
         cached: false,
@@ -4242,22 +6667,41 @@ fn run_dispersion_1d(
         }),
         surface_3d_freq_hz: None,
         mode_slice_2d: None,
+        mode_volumes_3d: None,
+        folded_k_axis_rad_per_m,
+        folded_heatmap_2d,
         stft_times_s: Vec::new(),
         core_trajectory: None,
         python_script,
         persisted_artifact_path: None,
-        dt_s_effective: Some(dt_s),
+        dt_s_effective: Some(rs.dt_eff),
         n_fft: Some(n_fft),
         psd_unit: Some("1/Hz".to_string()),
         amplitude_spectrum: None,
         power_spectrum: None,
         spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
         time_sampling_method: Some("uniform_measured".to_string()),
+        effective_grid_shape: Some([nx, ny, nz]),
+        effective_cell_size_m: Some(rs.cell_size_eff),
+        effective_nt: Some(nt),
+        als_baseline: None,
+        compute_telemetry: Some(PostprocessComputeTelemetry {
+            requested_device: device_policy_label(spec.compute_device).to_string(),
+            executed_mode: "cpu".to_string(),
+            backend_label: "rust_rayon_rustfft".to_string(),
+            fallback_reason: (spec.compute_device == TrajectoryComputeDevice::Auto)
+                .then(|| "native_postprocess_unlinked".to_string()),
+            estimated_vram_bytes: 0,
+            free_vram_bytes: 0,
+            usable_vram_bytes: 0,
+            tile_count: 1,
+            elapsed_ms,
+        }),
     })
 }
 
 // ----------------------------------------------------------------------------
-// Operation 3: 3D Space-Time FFT -> S(kx, ky, f), Ridge Surface f(kx, ky) & IFC
+// Operation 3: Full 2D k-space Space-Time FFT -> S(kx, ky, f), Ridge & IFC
 // ----------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -4271,118 +6715,316 @@ fn run_dispersion_3d(
     n_t: usize,
     dt_s: f64,
     cell_size_m: [f64; 3],
+    strides: [usize; 4],
+    reference_m0_roi: Option<&[f64]>,
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
-    let nx = roi.nx();
-    let ny = roi.ny();
-    let full_kx = fftshift_k_axis(nx, cell_size_m[0]);
-    let full_ky = fftshift_k_axis(ny, cell_size_m[1]);
+    let t_start_wall = Instant::now();
+    let [stride_t, stride_z, stride_y, stride_x] = strides;
+    let dt_packed = dt_s * (stride_t.max(1) as f64);
+    let k_zp = spec.k_zero_pad_factor.max(1) as usize;
 
-    // Keep centered k-window bounded to <= 64x64 for crisp JSON & fast temporal FFTs.
-    let (kx_start, nkx) = centered_subrange(nx, MAX_DISPERSION_3D_K_SIDE);
-    let (ky_start, nky) = centered_subrange(ny, MAX_DISPERSION_3D_K_SIDE);
-    let k_axis_rad_per_m = full_kx[kx_start..kx_start + nkx].to_vec();
-    let k2_axis_rad_per_m = full_ky[ky_start..ky_start + nky].to_vec();
+    let (packed_raw, nt_packed) = pack_roi_tzyxc_f64(
+        provider,
+        layout,
+        roi,
+        first_frame,
+        t_idx_start,
+        n_t,
+        stride_t,
+    )?;
 
-    let (base_p0, _) = extract_roi_2d_scalar(first_frame, layout, roi, spec.component, basis);
-    let mut k_vol = vec![vec![Complex::new(0.0, 0.0); n_t]; nkx * nky];
-    let mut grid_buf = vec![0.0f64; nx * ny];
-    let mut planner = FftPlanner::<f64>::new();
+    let (ffi_grid, ffi_pre) = build_ffi_grid_and_pre(
+        nt_packed,
+        roi,
+        dt_packed,
+        cell_size_m,
+        [stride_z, stride_y, stride_x],
+        basis,
+        spec,
+    );
+    let native_params = NativeDispersionParams {
+        grid: ffi_grid,
+        pre: ffi_pre,
+        dim_mode: 2,
+        axis_angle_deg: 0.0,
+        space_window: spec.space_window,
+        space_window_param: spec.space_window_param.unwrap_or(-1.0),
+        k_zero_pad_factor: k_zp as u32,
+        orth_avg_mode: spec.orth_avg_mode,
+        fold_period_m: 0.0,
+        fold_agg: spec.fold_agg,
+        focus_freq_hz: spec.focus_frequency_hz.unwrap_or(0.0),
+        compute_device: spec.compute_device,
+        vram_budget_override_bytes: spec
+            .vram_budget_mb
+            .map_or(0, |mb| mb.saturating_mul(1024 * 1024)),
+    };
 
-    for step in 0..n_t {
-        let frame_owned;
-        let frame_ref = if step == 0 {
-            first_frame
-        } else {
-            frame_owned = provider.read_frame(t_idx_start + step)?;
-            &frame_owned
-        };
-        let (p1, _) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
-        for idx in 0..(nx * ny) {
-            grid_buf[idx] = if spec.baseline == TrajectoryBaseline::Initial {
-                p1[idx] - base_p0[idx]
-            } else {
-                p1[idx]
-            };
-        }
-        let k2d = fft2d_forward_shifted(&grid_buf, nx, ny, &mut planner);
-        for ix in 0..nkx {
-            let src_x = kx_start + ix;
-            for iy in 0..nky {
-                let src_y = ky_start + iy;
-                k_vol[ix * nky + iy][step] = k2d[src_x * ny + src_y];
-            }
-        }
+    if let Some(native) = try_native_dispersion(&native_params, &packed_raw, reference_m0_roi)? {
+        let peaks = detect_spectral_peaks(&native.frequencies_hz, &native.psd);
+        let focus_freq_hz = spec
+            .focus_frequency_hz
+            .filter(|&f| f.is_finite() && f >= 0.0)
+            .unwrap_or_else(|| peaks.first().map(|p| p.frequency_hz).unwrap_or(0.0));
+        return Ok(TrajectoryPostprocessResult {
+            cache_key: cache_key.to_string(),
+            cached: false,
+            operation: TrajectoryOperation::Dispersion3d,
+            frequencies_hz: native.frequencies_hz,
+            psd: native.psd,
+            chi_real: Vec::new(),
+            chi_imag: Vec::new(),
+            peaks,
+            k_axis_rad_per_m: native.k1_axis,
+            k2_axis_rad_per_m: native.k2_axis,
+            heatmap_2d: Some(TrajectoryHeatmap2D {
+                values: native.heatmap_2d.clone(),
+                shape: [native.nk1, native.nk2],
+            }),
+            surface_3d_freq_hz: Some(TrajectorySurface3D {
+                values: native.ridge_freq_hz,
+                shape: [native.nk1, native.nk2],
+                ifc_slice_values: native.heatmap_2d,
+                focus_frequency_hz: focus_freq_hz,
+            }),
+            mode_slice_2d: None,
+            mode_volumes_3d: None,
+            folded_k_axis_rad_per_m: None,
+            folded_heatmap_2d: None,
+            stft_times_s: Vec::new(),
+            core_trajectory: None,
+            python_script,
+            persisted_artifact_path: None,
+            dt_s_effective: Some(native.dt_eff_s),
+            n_fft: Some(native.n_fft),
+            psd_unit: Some("1/Hz".to_string()),
+            amplitude_spectrum: None,
+            power_spectrum: None,
+            spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
+            time_sampling_method: Some("uniform_measured".to_string()),
+            effective_grid_shape: Some([native.nx_eff, native.ny_eff, native.nz_eff]),
+            effective_cell_size_m: Some(native.cell_size_eff_m),
+            effective_nt: Some(native.nt_eff),
+            als_baseline: None,
+            compute_telemetry: Some(native.telemetry),
+        });
     }
 
-    if spec.baseline == TrajectoryBaseline::Mean {
-        let inv_nt = 1.0 / (n_t as f64);
-        for col in &mut k_vol {
-            let mean = col.iter().copied().fold(Complex::new(0.0, 0.0), |a, b| a + b) * inv_nt;
-            for v in col.iter_mut() {
-                *v -= mean;
+    // Rayon multi-threaded Rust fallback (NO 64x64 k-space truncation!).
+    let rs = resample_tzyxc_grid(
+        &packed_raw,
+        reference_m0_roi,
+        nt_packed,
+        roi.nz(),
+        roi.ny(),
+        roi.nx(),
+        dt_packed,
+        cell_size_m,
+        [stride_z, stride_y, stride_x],
+        spec.downsample_shape,
+    );
+    let nt = rs.nt;
+    let nz = rs.nz;
+    let ny = rs.ny;
+    let nx = rs.nx;
+    let n_cells = nz * ny * nx;
+    let nkx = nx * k_zp;
+    let nky = ny * k_zp;
+    let n_kcells = nkx * nky;
+    let k_axis_rad_per_m = fftshift_k_axis(nkx, rs.cell_size_eff[0]);
+    let k2_axis_rad_per_m = fftshift_k_axis(nky, rs.cell_size_eff[1]);
+
+    let (channels, is_transverse) = resolve_component_indices(spec.component, 3);
+    let n_ch = channels.len();
+    let frame_stride = n_cells * 3;
+    let mut cell_traces = vec![0.0f64; n_cells * n_ch * nt];
+    cell_traces
+        .par_chunks_mut(n_ch * nt)
+        .enumerate()
+        .for_each(|(cell, dst)| {
+            for ch_i in 0..n_ch {
+                let tr = &mut dst[ch_i * nt..(ch_i + 1) * nt];
+                for t in 0..nt {
+                    let b = t * frame_stride + cell * 3;
+                    let v = [rs.data[b], rs.data[b + 1], rs.data[b + 2]];
+                    tr[t] = if is_transverse {
+                        if ch_i == 0 { dot3(v, basis.e1) } else { dot3(v, basis.e2) }
+                    } else {
+                        v[channels[ch_i]]
+                    };
+                }
+                let r0 = rs.ref_m0.as_ref().map_or(0.0, |rv| {
+                    let rb = cell * 3;
+                    let v = [rv[rb], rv[rb + 1], rv[rb + 2]];
+                    if is_transverse {
+                        if ch_i == 0 { dot3(v, basis.e1) } else { dot3(v, basis.e2) }
+                    } else {
+                        v[channels[ch_i]]
+                    }
+                });
+                apply_baseline_and_detrend_1d(tr, spec.baseline, spec.detrend, r0);
             }
+        });
+
+    // Treat transverse as two real orthogonal channels (e1, e2) whose one-sided powers sum,
+    // preserving right-handed LLG precession branches at (+k, +omega) instead of mapping them to -omega!
+    let read_cell_t = |iz: usize, iy: usize, ix: usize, ch_i: usize, t: usize| -> Complex<f64> {
+        let cell = (iz * ny + iy) * nx + ix;
+        Complex::new(cell_traces[(cell * n_ch + ch_i) * nt + t], 0.0)
+    };
+
+    let n_eff_ch = n_ch;
+    let swx = build_window_with_param(spec.space_window, nx, spec.space_window_param);
+    let swy = build_window_with_param(spec.space_window, ny, spec.space_window_param);
+    let mut swp = 0.0f64;
+    for &vy in &swy {
+        for &vx in &swx {
+            swp += (vx * vy) * (vx * vy);
         }
     }
-
-    let window = build_window(spec.window, n_t);
+    let window = build_window_with_param(spec.window, nt, spec.window_param);
     let w_power = window.iter().map(|w| w * w).sum::<f64>().max(1.0e-30);
-    let n_fft = n_t * spec.zero_pad_factor as usize;
-    let df_hz = 1.0 / (n_fft as f64 * dt_s);
+    let n_fft = nt * (spec.zero_pad_factor as usize);
+    let df_hz = 1.0 / (n_fft as f64 * rs.dt_eff);
     let n_freq = n_fft / 2 + 1;
+    let has_nyquist = n_fft % 2 == 0;
     let frequencies_hz: Vec<f64> = (0..n_freq).map(|i| i as f64 * df_hz).collect();
 
+    let incoherent_z = spec.orth_avg_mode == TrajectoryOrthAvgMode::IncoherentPower && nz > 1;
+    let z_passes = if incoherent_z { nz } else { 1 };
+    let norm_base =
+        rs.dt_eff / (swp.max(1.0e-30) * ((nx * ny) as f64) * w_power * (z_passes as f64));
+
+    let mut planner = FftPlanner::<f64>::new();
+    let fft_x = planner.plan_fft_forward(nkx);
+    let fft_y = planner.plan_fft_forward(nky);
     let ifft_t = planner.plan_fft_inverse(n_fft);
+    let hx = (nkx / 2) as isize;
+    let hy = (nky / 2) as isize;
+
+    let mut cube = vec![0.0f64; n_kcells * n_freq];
+    for ch_i in 0..n_eff_ch {
+        for zp in 0..z_passes {
+            let k_planes: Vec<Vec<Complex<f64>>> = (0..nt)
+                .into_par_iter()
+                .map(|t| {
+                    let mut plane = vec![Complex::new(0.0, 0.0); nky * nkx];
+                    for iy in 0..ny {
+                        for ix in 0..nx {
+                            let val = if incoherent_z {
+                                read_cell_t(zp, iy, ix, ch_i, t)
+                            } else {
+                                let mut s = Complex::new(0.0, 0.0);
+                                for iz in 0..nz {
+                                    s += read_cell_t(iz, iy, ix, ch_i, t);
+                                }
+                                s / (nz.max(1) as f64)
+                            };
+                            plane[iy * nkx + ix] = val * (swx[ix] * swy[iy]);
+                        }
+                    }
+                    if nkx > 1 {
+                        for iy in 0..ny {
+                            fft_x.process(&mut plane[iy * nkx..(iy + 1) * nkx]);
+                        }
+                    }
+                    if nky > 1 {
+                        let mut col = vec![Complex::new(0.0, 0.0); nky];
+                        for ix in 0..nkx {
+                            for iy in 0..nky {
+                                col[iy] = plane[iy * nkx + ix];
+                            }
+                            fft_y.process(&mut col);
+                            for iy in 0..nky {
+                                plane[iy * nkx + ix] = col[iy];
+                            }
+                        }
+                    }
+                    let mut shifted = vec![Complex::new(0.0, 0.0); n_kcells];
+                    for ikx in 0..nkx {
+                        let sbx = ikx as isize - hx;
+                        let bx = if sbx >= 0 { sbx as usize } else { (sbx + nkx as isize) as usize };
+                        for iky in 0..nky {
+                            let sby = iky as isize - hy;
+                            let by = if sby >= 0 { sby as usize } else { (sby + nky as isize) as usize };
+                            shifted[ikx * nky + iky] = plane[by * nkx + bx];
+                        }
+                    }
+                    shifted
+                })
+                .collect();
+
+            cube.par_chunks_mut(n_freq)
+                .enumerate()
+                .for_each(|(kc, dst_f)| {
+                    let mut tbuf = vec![Complex::new(0.0, 0.0); n_fft];
+                    for t in 0..nt {
+                        tbuf[t] = k_planes[t][kc] * window[t];
+                    }
+                    ifft_t.process(&mut tbuf);
+                    for f in 0..n_freq {
+                        let one_sided = if f == 0 || (has_nyquist && f == n_freq - 1) {
+                            1.0
+                        } else {
+                            2.0
+                        };
+                        dst_f[f] += one_sided * tbuf[f].norm_sqr() * norm_base;
+                    }
+                });
+        }
+    }
+
     let mut psd = vec![0.0f64; n_freq];
-    let mut ridge_freq_hz = vec![0.0f64; nkx * nky];
-    let mut spectra_power = vec![vec![0.0f64; n_freq]; nkx * nky];
-    let norm_base = dt_s / (((nx * ny) as f64).powi(2) * w_power).max(1.0e-30);
-    let has_nyquist = n_fft % 2 == 0;
-
-    let mut t_buf = vec![Complex::new(0.0, 0.0); n_fft];
-    for cell in 0..(nkx * nky) {
-        for v in &mut t_buf {
-            *v = Complex::new(0.0, 0.0);
-        }
-        for step in 0..n_t {
-            t_buf[step] = k_vol[cell][step] * window[step];
-        }
-        ifft_t.process(&mut t_buf);
-
-        let mut best_f_idx = if n_freq > 1 { 1 } else { 0 };
-        let mut best_p = -1.0f64;
-        for f_idx in 0..n_freq {
-            let one_sided = if f_idx == 0 || (has_nyquist && f_idx == n_freq - 1) {
-                1.0
-            } else {
-                2.0
-            };
-            let p = one_sided * t_buf[f_idx].norm_sqr() * norm_base;
-            spectra_power[cell][f_idx] = p;
-            psd[f_idx] += p / ((nkx * nky).max(1) as f64);
-            if (f_idx > 0 || n_freq == 1) && p > best_p {
-                best_p = p;
-                best_f_idx = f_idx;
+    let parseval_k2 = ((nx * ny) as f64) / (n_kcells.max(1) as f64);
+    let mut global_max_p = 0.0f64;
+    for kc in 0..n_kcells {
+        for f in 0..n_freq {
+            let f_hz = frequencies_hz[f];
+            let suppress = (spec.remove_dc_bin && f == 0)
+                || spec.f_min_hz.is_some_and(|lo| f_hz < lo)
+                || spec.f_max_hz.is_some_and(|hi| f_hz > hi);
+            if suppress {
+                cube[kc * n_freq + f] = 0.0;
+            }
+            let p = cube[kc * n_freq + f];
+            psd[f] += p * parseval_k2;
+            if f > 0 || n_freq == 1 {
+                global_max_p = global_max_p.max(p);
             }
         }
-        // Parabolic sub-bin ridge refinement.
-        let refined_freq = if best_f_idx > 0 && best_f_idx + 1 < n_freq {
-            let yl = spectra_power[cell][best_f_idx - 1];
-            let yc = spectra_power[cell][best_f_idx];
-            let yr = spectra_power[cell][best_f_idx + 1];
-            let denom = yl - 2.0 * yc + yr;
-            let delta = if denom.abs() > 1.0e-30 {
-                (0.5 * (yl - yr) / denom).clamp(-0.5, 0.5)
-            } else {
-                0.0
-            };
-            (frequencies_hz[best_f_idx] + delta * df_hz).max(0.0)
-        } else {
-            frequencies_hz[best_f_idx]
-        };
-        ridge_freq_hz[cell] = refined_freq;
+    }
+    let ridge_floor = global_max_p * 1.0e-12;
+    let mut ridge_freq_hz = vec![0.0f64; n_kcells];
+    for kc in 0..n_kcells {
+        let mut best_f = if n_freq > 1 { 1 } else { 0 };
+        let mut best_p = -1.0f64;
+        for f in 0..n_freq {
+            let p = cube[kc * n_freq + f];
+            if (f > 0 || n_freq == 1) && p > best_p {
+                best_p = p;
+                best_f = f;
+            }
+        }
+        if best_p > ridge_floor {
+            let mut refined = frequencies_hz[best_f];
+            if best_f > 0 && best_f + 1 < n_freq {
+                let yl = cube[kc * n_freq + best_f - 1];
+                let yc = cube[kc * n_freq + best_f];
+                let yr = cube[kc * n_freq + best_f + 1];
+                let denom = yl - 2.0 * yc + yr;
+                let denom_tol = (yc.abs() * 1.0e-12).max(1.0e-300);
+                let delta = if denom.abs() > denom_tol {
+                    (0.5 * (yl - yr) / denom).clamp(-0.5, 0.5)
+                } else {
+                    0.0
+                };
+                refined = (refined + delta * df_hz).max(0.0);
+            }
+            ridge_freq_hz[kc] = refined;
+        }
     }
 
     let peaks = detect_spectral_peaks(&frequencies_hz, &psd);
@@ -4390,9 +7032,13 @@ fn run_dispersion_3d(
         .focus_frequency_hz
         .filter(|&f| f.is_finite() && f >= 0.0)
         .unwrap_or_else(|| peaks.first().map(|p| p.frequency_hz).unwrap_or(0.0));
-    let focus_bin = ((focus_freq_hz / df_hz).round() as isize).clamp(0, (n_freq - 1) as isize) as usize;
-    let ifc_slice: Vec<f64> = spectra_power.iter().map(|s| s[focus_bin]).collect();
+    let focus_bin =
+        ((focus_freq_hz / df_hz).round() as isize).clamp(0, (n_freq - 1) as isize) as usize;
+    let ifc_slice: Vec<f64> = (0..n_kcells)
+        .map(|kc| cube[kc * n_freq + focus_bin])
+        .collect();
 
+    let elapsed_ms = t_start_wall.elapsed().as_secs_f64() * 1000.0;
     Ok(TrajectoryPostprocessResult {
         cache_key: cache_key.to_string(),
         cached: false,
@@ -4415,27 +7061,37 @@ fn run_dispersion_3d(
             focus_frequency_hz: focus_freq_hz,
         }),
         mode_slice_2d: None,
+        mode_volumes_3d: None,
+        folded_k_axis_rad_per_m: None,
+        folded_heatmap_2d: None,
         stft_times_s: Vec::new(),
         core_trajectory: None,
         python_script,
         persisted_artifact_path: None,
-        dt_s_effective: Some(dt_s),
+        dt_s_effective: Some(rs.dt_eff),
         n_fft: Some(n_fft),
         psd_unit: Some("1/Hz".to_string()),
         amplitude_spectrum: None,
         power_spectrum: None,
         spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
         time_sampling_method: Some("uniform_measured".to_string()),
+        effective_grid_shape: Some([nx, ny, nz]),
+        effective_cell_size_m: Some(rs.cell_size_eff),
+        effective_nt: Some(nt),
+        als_baseline: None,
+        compute_telemetry: Some(PostprocessComputeTelemetry {
+            requested_device: device_policy_label(spec.compute_device).to_string(),
+            executed_mode: "cpu".to_string(),
+            backend_label: "rust_rayon_rustfft".to_string(),
+            fallback_reason: (spec.compute_device == TrajectoryComputeDevice::Auto)
+                .then(|| "native_postprocess_unlinked".to_string()),
+            estimated_vram_bytes: 0,
+            free_vram_bytes: 0,
+            usable_vram_bytes: 0,
+            tile_count: 1,
+            elapsed_ms,
+        }),
     })
-}
-
-fn centered_subrange(total: usize, max_len: usize) -> (usize, usize) {
-    if total <= max_len {
-        (0, total)
-    } else {
-        let start = (total - max_len) / 2;
-        (start, max_len)
-    }
 }
 
 // ----------------------------------------------------------------------------
@@ -4452,17 +7108,21 @@ fn run_stft(
     times: &[f64],
     t_idx_start: usize,
     n_t: usize,
+    stride_t: usize,
     dt_s: f64,
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
+    let t_wall = Instant::now();
+    let st = stride_t.max(1);
+    let dt_eff = dt_s * (st as f64);
     let n_xy = roi.nx() * roi.ny();
     let inv_xy = 1.0 / (n_xy.max(1) as f64);
-    let mut trace = Vec::with_capacity(n_t);
-    let mut trace2 = matches!(spec.component, TrajectoryComponent::Transverse)
-        .then(|| Vec::with_capacity(n_t));
-    for step in 0..n_t {
+    let mut trace = Vec::new();
+    let mut trace2 = matches!(spec.component, TrajectoryComponent::Transverse).then(Vec::new);
+    let mut sampled_times = Vec::new();
+    for step in (0..n_t).step_by(st) {
         let frame_owned;
         let frame_ref = if step == 0 {
             first_frame
@@ -4470,36 +7130,38 @@ fn run_stft(
             frame_owned = provider.read_frame(t_idx_start + step)?;
             &frame_owned
         };
+        sampled_times.push(times[t_idx_start + step]);
         let (p1, p2) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
         trace.push(p1.iter().sum::<f64>() * inv_xy);
         if let (Some(t2), Some(s2)) = (trace2.as_mut(), p2) {
             t2.push(s2.iter().sum::<f64>() * inv_xy);
         }
     }
-    apply_baseline_1d(&mut trace, spec.baseline);
+    let n_t_eff = trace.len();
+    apply_baseline_and_detrend_1d(&mut trace, spec.baseline, spec.detrend, 0.0);
     if let Some(t2) = trace2.as_mut() {
-        apply_baseline_1d(t2, spec.baseline);
+        apply_baseline_and_detrend_1d(t2, spec.baseline, spec.detrend, 0.0);
     }
 
     let seg_len = spec
         .stft_window_samples
-        .unwrap_or_else(|| (n_t / 4).clamp(8, 128))
-        .clamp(4, n_t);
+        .unwrap_or_else(|| (n_t_eff / 4).clamp(8, 128))
+        .clamp(4, n_t_eff);
     let hop = spec
         .stft_hop_samples
         .unwrap_or_else(|| (seg_len / 4).max(1))
         .max(1);
-    let window = build_window(spec.window, seg_len);
+    let window = build_window_with_param(spec.window, seg_len, spec.window_param);
     let w_power = window.iter().map(|w| w * w).sum::<f64>().max(1.0e-30);
     let seg_fft = seg_len * spec.zero_pad_factor as usize;
-    let df_hz = 1.0 / (seg_fft as f64 * dt_s);
+    let df_hz = 1.0 / (seg_fft as f64 * dt_eff);
     let n_freq = seg_fft / 2 + 1;
     let has_nyquist = seg_fft % 2 == 0;
     let frequencies_hz: Vec<f64> = (0..n_freq).map(|i| i as f64 * df_hz).collect();
 
     let mut starts = Vec::new();
     let mut pos = 0usize;
-    while pos + seg_len <= n_t {
+    while pos + seg_len <= n_t_eff {
         starts.push(pos);
         pos += hop;
     }
@@ -4512,7 +7174,7 @@ fn run_stft(
     let mut psd = vec![0.0f64; n_freq];
 
     for (w_idx, &start) in starts.iter().enumerate() {
-        let center_t = times[t_idx_start + start] + 0.5 * (seg_len as f64) * dt_s;
+        let center_t = sampled_times[start] + 0.5 * (seg_len as f64) * dt_eff;
         stft_times_s.push(center_t);
         let seg = &trace[start..start + seg_len];
         if let Some(t2) = trace2.as_ref() {
@@ -4526,7 +7188,10 @@ fn run_stft(
                 } else {
                     spec_z[f_idx].norm_sqr() + spec_z[neg_idx].norm_sqr()
                 };
-                let p = dt_s * p_sq / w_power;
+                let suppress = (spec.remove_dc_bin && f_idx == 0)
+                    || spec.f_min_hz.is_some_and(|lo| frequencies_hz[f_idx] < lo)
+                    || spec.f_max_hz.is_some_and(|hi| frequencies_hz[f_idx] > hi);
+                let p = if suppress { 0.0 } else { dt_eff * p_sq / w_power };
                 heatmap[f_idx * n_windows + w_idx] = p;
                 psd[f_idx] += p / (n_windows as f64);
             }
@@ -4538,7 +7203,14 @@ fn run_stft(
                 } else {
                     2.0
                 };
-                let p = one_sided * dt_s * spectrum[f_idx].norm_sqr() / w_power;
+                let suppress = (spec.remove_dc_bin && f_idx == 0)
+                    || spec.f_min_hz.is_some_and(|lo| frequencies_hz[f_idx] < lo)
+                    || spec.f_max_hz.is_some_and(|hi| frequencies_hz[f_idx] > hi);
+                let p = if suppress {
+                    0.0
+                } else {
+                    one_sided * dt_eff * spectrum[f_idx].norm_sqr() / w_power
+                };
                 heatmap[f_idx * n_windows + w_idx] = p;
                 psd[f_idx] += p / (n_windows as f64);
             }
@@ -4563,17 +7235,35 @@ fn run_stft(
         }),
         surface_3d_freq_hz: None,
         mode_slice_2d: None,
+        mode_volumes_3d: None,
+        folded_k_axis_rad_per_m: None,
+        folded_heatmap_2d: None,
         stft_times_s,
         core_trajectory: None,
         python_script,
         persisted_artifact_path: None,
-        dt_s_effective: Some(dt_s),
+        dt_s_effective: Some(dt_eff),
         n_fft: Some(seg_fft),
         psd_unit: Some("1/Hz".to_string()),
         amplitude_spectrum: None,
         power_spectrum: None,
         spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
         time_sampling_method: Some("uniform_measured".to_string()),
+        effective_grid_shape: Some([roi.nx(), roi.ny(), roi.nz()]),
+        effective_cell_size_m: None,
+        effective_nt: Some(n_t_eff),
+        als_baseline: None,
+        compute_telemetry: Some(PostprocessComputeTelemetry {
+            requested_device: device_policy_label(spec.compute_device).to_string(),
+            executed_mode: "cpu".to_string(),
+            backend_label: "rust_stft".to_string(),
+            fallback_reason: None,
+            estimated_vram_bytes: 0,
+            free_vram_bytes: 0,
+            usable_vram_bytes: 0,
+            tile_count: 1,
+            elapsed_ms: t_wall.elapsed().as_secs_f64() * 1000.0,
+        }),
     })
 }
 
@@ -4590,29 +7280,33 @@ fn run_core_tracking(
     times: &[f64],
     t_idx_start: usize,
     n_t: usize,
+    stride_t: usize,
     dt_s: f64,
     cell_size_m: [f64; 3],
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
+    let t_wall = Instant::now();
     if layout.nc < 3 {
         return Err(ApiError::bad_request(
             "core_tracking requires a 3-component vector magnetization trajectory",
         ));
     }
+    let st = stride_t.max(1);
+    let dt_eff = dt_s * (st as f64);
     let nx = roi.nx();
     let ny = roi.ny();
     let nz = roi.nz().max(1);
     let inv_nz = 1.0 / (nz as f64);
 
-    let mut t_s = Vec::with_capacity(n_t);
-    let mut x_m = Vec::with_capacity(n_t);
-    let mut y_m = Vec::with_capacity(n_t);
-    let mut topological_charge = Vec::with_capacity(n_t);
+    let mut t_s = Vec::new();
+    let mut x_m = Vec::new();
+    let mut y_m = Vec::new();
+    let mut topological_charge = Vec::new();
     let mut spins = vec![[0.0f64; 3]; nx * ny];
 
-    for step in 0..n_t {
+    for step in (0..n_t).step_by(st) {
         let frame_owned;
         let frame_ref = if step == 0 {
             first_frame
@@ -4628,12 +7322,10 @@ fn run_core_tracking(
                 let gx = roi.x0 + ix;
                 let mut acc = [0.0f64; 3];
                 for iz in roi.z0..roi.z1 {
-                    let base = ((gx * layout.ny + gy) * layout.nz + iz) * layout.nc;
-                    if base + 2 < frame_ref.len() {
-                        acc[0] += frame_ref[base];
-                        acc[1] += frame_ref[base + 1];
-                        acc[2] += frame_ref[base + 2];
-                    }
+                    let v = layout.cell_vector(frame_ref, gx, gy, iz);
+                    acc[0] += v[0];
+                    acc[1] += v[1];
+                    acc[2] += v[2];
                 }
                 acc[0] *= inv_nz;
                 acc[1] *= inv_nz;
@@ -4705,14 +7397,15 @@ fn run_core_tracking(
     }
 
     // Gyrotropic orbit FFT on (x(t) - <x>, y(t) - <y>).
+    let n_t_eff = x_m.len();
     let mut dx_trace = x_m.clone();
     let mut dy_trace = y_m.clone();
     apply_baseline_1d(&mut dx_trace, TrajectoryBaseline::Mean);
     apply_baseline_1d(&mut dy_trace, TrajectoryBaseline::Mean);
-    let window = build_window(spec.window, n_t);
+    let window = build_window_with_param(spec.window, n_t_eff, spec.window_param);
     let w_power = window.iter().map(|w| w * w).sum::<f64>().max(1.0e-30);
-    let n_fft = n_t * spec.zero_pad_factor as usize;
-    let df_hz = 1.0 / (n_fft as f64 * dt_s);
+    let n_fft = n_t_eff * spec.zero_pad_factor as usize;
+    let df_hz = 1.0 / (n_fft as f64 * dt_eff);
     let n_freq = n_fft / 2 + 1;
     let sx = fft_1d_forward_padded(&dx_trace, &window, n_fft);
     let sy = fft_1d_forward_padded(&dy_trace, &window, n_fft);
@@ -4726,7 +7419,7 @@ fn run_core_tracking(
         } else {
             2.0
         };
-        psd.push(one_sided * dt_s * (sx[k].norm_sqr() + sy[k].norm_sqr()) / w_power);
+        psd.push(one_sided * dt_eff * (sx[k].norm_sqr() + sy[k].norm_sqr()) / w_power);
     }
     let peaks = detect_spectral_peaks(&frequencies_hz, &psd);
     let gyrotropic_frequency_hz = peaks.first().map(|p| p.frequency_hz);
@@ -4745,6 +7438,9 @@ fn run_core_tracking(
         heatmap_2d: None,
         surface_3d_freq_hz: None,
         mode_slice_2d: None,
+        mode_volumes_3d: None,
+        folded_k_axis_rad_per_m: None,
+        folded_heatmap_2d: None,
         stft_times_s: Vec::new(),
         core_trajectory: Some(TrajectoryCoreTrajectory {
             t_s,
@@ -4755,13 +7451,28 @@ fn run_core_tracking(
         }),
         python_script,
         persisted_artifact_path: None,
-        dt_s_effective: Some(dt_s),
+        dt_s_effective: Some(dt_eff),
         n_fft: Some(n_fft),
         psd_unit: Some("m^2/Hz".to_string()),
         amplitude_spectrum: None,
         power_spectrum: None,
         spectrum_quantity: Some("core_orbit_psd".to_string()),
         time_sampling_method: Some("uniform_measured".to_string()),
+        effective_grid_shape: Some([nx, ny, nz]),
+        effective_cell_size_m: Some(cell_size_m),
+        effective_nt: Some(n_t_eff),
+        als_baseline: None,
+        compute_telemetry: Some(PostprocessComputeTelemetry {
+            requested_device: device_policy_label(spec.compute_device).to_string(),
+            executed_mode: "cpu".to_string(),
+            backend_label: "rust_core_tracking".to_string(),
+            fallback_reason: None,
+            estimated_vram_bytes: 0,
+            free_vram_bytes: 0,
+            usable_vram_bytes: 0,
+            tile_count: 1,
+            elapsed_ms: t_wall.elapsed().as_secs_f64() * 1000.0,
+        }),
     })
 }
 
@@ -4830,57 +7541,111 @@ fn generate_python_script(
         ),
     };
 
+    let is_transverse = matches!(spec.component, TrajectoryComponent::Transverse);
     let comp_expr = match spec.component {
-        TrajectoryComponent::Mx => "sig = roi[..., 0]",
-        TrajectoryComponent::My => "sig = roi[..., 1]",
-        TrajectoryComponent::Mz => "sig = roi[..., 2]",
+        TrajectoryComponent::Mx => "sig = roi[..., 0:1]",
+        TrajectoryComponent::My => "sig = roi[..., 1:2]",
+        TrajectoryComponent::Mz => "sig = roi[..., 2:3]",
+        TrajectoryComponent::All => "sig = roi[..., :3]",
+        TrajectoryComponent::MxMy => "sig = roi[..., [0, 1]]",
+        TrajectoryComponent::MxMz => "sig = roi[..., [0, 2]]",
+        TrajectoryComponent::MyMz => "sig = roi[..., [1, 2]]",
         TrajectoryComponent::Transverse => {
-            "m0 = roi[0].mean(axis=tuple(range(roi[0].ndim - 1)))\nm0_norm = float(np.linalg.norm(m0))\nm0 = m0 / m0_norm if m0_norm > 1e-12 else np.array([0.0, 0.0, 1.0])\nref = np.array([0.0, 0.0, 1.0]) if abs(m0[2]) < 0.9 else np.array([1.0, 0.0, 0.0])\ne1 = np.cross(ref, m0); e1 /= max(float(np.linalg.norm(e1)), 1e-15)\ne2 = np.cross(m0, e1); e2 /= max(float(np.linalg.norm(e2)), 1e-15)\nsig = np.tensordot(roi, e1, axes=([-1], [0])) + 1j * np.tensordot(roi, e2, axes=([-1], [0]))"
+            "m0 = roi[0].mean(axis=tuple(range(roi[0].ndim - 1)))\nm0_norm = float(np.linalg.norm(m0))\nm0 = m0 / m0_norm if m0_norm > 1e-12 else np.array([0.0, 0.0, 1.0])\nref = np.array([0.0, 0.0, 1.0]) if abs(m0[2]) < 0.9 else np.array([1.0, 0.0, 0.0])\ne1 = np.cross(ref, m0); e1 /= max(float(np.linalg.norm(e1)), 1e-15)\ne2 = np.cross(m0, e1); e2 /= max(float(np.linalg.norm(e2)), 1e-15)\nsig = np.stack([np.tensordot(roi, e1, axes=([-1], [0])), np.tensordot(roi, e2, axes=([-1], [0]))], axis=-1)"
         }
     };
 
     let baseline_expr = match spec.baseline {
         TrajectoryBaseline::Initial => "sig = sig - sig[0:1]",
         TrajectoryBaseline::Mean => "sig = sig - sig.mean(axis=0, keepdims=True)",
+        TrajectoryBaseline::InitialAndMean => "sig = sig - sig[0:1]; sig = sig - sig.mean(axis=0, keepdims=True)",
+        TrajectoryBaseline::ReferenceM0 => "# baseline: subtract external reference_m0 snapshot (fallback: t=0)\nsig = sig - sig[0:1]",
         TrajectoryBaseline::Raw => "# baseline: raw (no subtraction)",
     };
 
-    let win_expr = match spec.window {
-        TrajectoryWindow::Hann => "win = signal.windows.hann(n_t, sym=True)",
-        TrajectoryWindow::BlackmanHarris => "win = signal.windows.blackmanharris(n_t, sym=True)",
-        TrajectoryWindow::Kaiser => "win = signal.windows.kaiser(n_t, beta=6.0, sym=True)",
-        TrajectoryWindow::Rect => "win = np.ones(n_t, dtype=np.float64)",
+    let detrend_expr = match spec.detrend {
+        TrajectoryDetrend::None => "",
+        TrajectoryDetrend::Mean => "\nsig = sig - sig.mean(axis=0, keepdims=True)",
+        TrajectoryDetrend::Linear => "\nsig = signal.detrend(sig, axis=0, type=\"linear\")",
     };
 
-    let is_complex = matches!(spec.component, TrajectoryComponent::Transverse);
+    let kaiser_beta = spec.window_param.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(6.0);
+    let tukey_alpha = spec.window_param.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+    let win_expr = match spec.window {
+        TrajectoryWindow::Hann => "win = signal.windows.hann(n_t, sym=True)".to_string(),
+        TrajectoryWindow::Hamming => "win = signal.windows.hamming(n_t, sym=True)".to_string(),
+        TrajectoryWindow::BlackmanHarris => "win = signal.windows.blackmanharris(n_t, sym=True)".to_string(),
+        TrajectoryWindow::Kaiser => format!("win = signal.windows.kaiser(n_t, beta={kaiser_beta}, sym=True)"),
+        TrajectoryWindow::Tukey => format!("win = signal.windows.tukey(n_t, alpha={tukey_alpha}, sym=True)"),
+        TrajectoryWindow::Flattop => "win = signal.windows.flattop(n_t, sym=True)".to_string(),
+        TrajectoryWindow::Rect => "win = np.ones(n_t, dtype=np.float64)".to_string(),
+    };
+
+    let band_mask_expr = {
+        let mut conds: Vec<String> = Vec::new();
+        if spec.remove_dc_bin {
+            conds.push("(np.arange(len(freq_hz)) == 0)".to_string());
+        }
+        if let Some(lo) = spec.f_min_hz.filter(|v| v.is_finite()) {
+            conds.push(format!("(freq_hz < {lo:.6e})"));
+        }
+        if let Some(hi) = spec.f_max_hz.filter(|v| v.is_finite()) {
+            conds.push(format!("(freq_hz > {hi:.6e})"));
+        }
+        if conds.is_empty() {
+            String::new()
+        } else {
+            format!("suppress_mask = {}", conds.join(" | "))
+        }
+    };
+
     let op_block = match spec.operation {
         TrajectoryOperation::TemporalFft => {
-            if is_complex {
-                format!(
-                    "trace = sig.mean(axis=tuple(range(1, sig.ndim)))\nn_fft = n_t * {pad}\ndf_hz = 1.0 / (n_fft * dt_eff)\nw_sum = max(float(np.sum(win)), 1e-30)\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nspec_c = np.fft.fft(trace * win, n=n_fft)\nn_freq = n_fft // 2 + 1\nfreq_hz = np.arange(n_freq, dtype=np.float64) * df_hz\np_sq = np.abs(spec_c[:n_freq]) ** 2\ninterior_end = n_freq - 1 if (n_fft % 2 == 0) else n_freq\np_sq[1:interior_end] += np.abs(spec_c[n_fft - np.arange(1, interior_end)]) ** 2\npsd = dt_eff * p_sq / w_sq  # [1/Hz]\npower = psd * df_hz         # [m^2]\namplitude = np.sqrt(p_sq) / w_sum",
-                    pad = spec.zero_pad_factor
-                )
+            let dc_tail = if band_mask_expr.is_empty() {
+                String::new()
             } else {
                 format!(
-                    "trace = sig.mean(axis=tuple(range(1, sig.ndim)))\nn_fft = n_t * {pad}\ndf_hz = 1.0 / (n_fft * dt_eff)\nw_sum = max(float(np.sum(win)), 1e-30)\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nfreq_hz = np.fft.rfftfreq(n_fft, d=dt_eff)\nspec_c = np.fft.rfft(trace * win, n=n_fft)\none_sided = np.full(len(freq_hz), 2.0, dtype=np.float64)\none_sided[0] = 1.0\nif n_fft % 2 == 0:\n    one_sided[-1] = 1.0\npsd = one_sided * dt_eff * (np.abs(spec_c) ** 2) / w_sq  # [1/Hz]\npower = psd * df_hz                                      # [m^2]\namplitude = one_sided * np.abs(spec_c) / w_sum\nm_tilde_real = np.real(spec_c) * (one_sided / w_sum)\nm_tilde_imag = -np.imag(spec_c) * (one_sided / w_sum)",
-                    pad = spec.zero_pad_factor
+                    "\n{band_mask_expr}\npsd[suppress_mask] = 0.0\npower[suppress_mask] = 0.0\namplitude[suppress_mask] = 0.0"
                 )
-            }
+            };
+            format!(
+                "n_fft = n_t * {pad}\ndf_hz = 1.0 / (n_fft * dt_eff)\nw_sum = max(float(np.sum(win)), 1e-30)\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nfreq_hz = np.fft.rfftfreq(n_fft, d=dt_eff)\none_sided = np.full(len(freq_hz), 2.0, dtype=np.float64)\none_sided[0] = 1.0\nif n_fft % 2 == 0:\n    one_sided[-1] = 1.0\nspatial_axes = tuple(range(1, sig.ndim - 1))\nif FFT_METHOD == \"incoherent_power\" and len(spatial_axes) > 0:\n    cells = sig.reshape(n_t, -1, sig.shape[-1])\n    spec_c = np.fft.rfft(cells * win[:, None, None], n=n_fft, axis=0)\n    p_sq = np.mean(np.sum(np.abs(spec_c) ** 2, axis=-1), axis=1)\n    psd = one_sided * dt_eff * p_sq / w_sq\n    amplitude = one_sided * np.sqrt(p_sq) / w_sum\nelse:\n    trace = sig.mean(axis=spatial_axes) if len(spatial_axes) > 0 else sig\n    spec_c = np.fft.rfft(trace * win[:, None], n=n_fft, axis=0)\n    p_sq = np.sum(np.abs(spec_c) ** 2, axis=-1)\n    psd = one_sided * dt_eff * p_sq / w_sq  # [1/Hz]\n    amplitude = one_sided * np.sqrt(p_sq) / w_sum\npower = psd * df_hz  # [m^2]{dc_tail}",
+                pad = spec.zero_pad_factor
+            )
         }
-        TrajectoryOperation::Dispersion1d => format!(
-            "prof = sig.mean(axis=2) if sig.ndim >= 3 else sig\nn_fft = n_t * {pad}\nn_k = prof.shape[1]\nn_freq = n_fft // 2 + 1\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nfreq_hz = np.arange(n_freq, dtype=np.float64) / (n_fft * dt_eff)\nk_rad_m = np.fft.fftshift(2.0 * np.pi * np.fft.fftfreq(n_k, d=CELL_SIZE_M[0]))\nk_t = np.fft.fftshift(np.fft.fft(prof, axis=1), axes=1)\nspec_kf = np.fft.ifft(k_t * win[:, None], n=n_fft, axis=0) * n_fft\none_sided = np.full((n_freq, 1), 2.0, dtype=np.float64)\none_sided[0, 0] = 1.0\nif n_fft % 2 == 0:\n    one_sided[-1, 0] = 1.0\ns_kf = one_sided * dt_eff * (np.abs(spec_kf[:n_freq]) ** 2) / max((n_k * n_k) * w_sq, 1e-30)",
-            pad = spec.zero_pad_factor
-        ),
-        TrajectoryOperation::Dispersion3d => format!(
-            "n_fft = n_t * {pad}\nnkx, nky = sig.shape[1], sig.shape[2]\nn_freq = n_fft // 2 + 1\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nfreq_hz = np.arange(n_freq, dtype=np.float64) / (n_fft * dt_eff)\nk2_t = np.fft.fftshift(np.fft.fft2(sig, axes=(1, 2)), axes=(1, 2))\nspec_kkf = np.fft.ifft(k2_t * win[:, None, None], n=n_fft, axis=0) * n_fft\none_sided = np.full((n_freq, 1, 1), 2.0, dtype=np.float64)\none_sided[0, 0, 0] = 1.0\nif n_fft % 2 == 0:\n    one_sided[-1, 0, 0] = 1.0\ns_kkf = one_sided * dt_eff * (np.abs(spec_kkf[:n_freq]) ** 2) / max(((nkx * nky) ** 2) * w_sq, 1e-30)\nridge_ghz = freq_hz[1 + np.argmax(s_kkf[1:], axis=0)] * 1e-9",
-            pad = spec.zero_pad_factor
-        ),
+        TrajectoryOperation::Dispersion1d => {
+            let dc_tail = if band_mask_expr.is_empty() {
+                String::new()
+            } else {
+                format!("\n{band_mask_expr}\ns_kf[suppress_mask, :] = 0.0\npsd[suppress_mask] = 0.0")
+            };
+            format!(
+                "# Sum one-sided power over orthogonal real channels (preserves right-handed LLG +k/+omega branch)\nprof = sig.mean(axis=2) if sig.ndim >= 4 else sig  # (nt, nx, n_ch)\nn_fft = n_t * {pad}\nn_prop = prof.shape[1]\nn_k = n_prop * {k_zp}\nn_freq = n_fft // 2 + 1\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nfreq_hz = np.arange(n_freq, dtype=np.float64) / (n_fft * dt_eff)\nk_rad_m = np.fft.fftshift(2.0 * np.pi * np.fft.fftfreq(n_k, d=cell_size_eff[0]))\nk_t = np.fft.fftshift(np.fft.fft(prof, n=n_k, axis=1), axes=1)\nspec_kf = np.fft.ifft(k_t * win[:, None, None], n=n_fft, axis=0) * n_fft\none_sided = np.full((n_freq, 1), 2.0, dtype=np.float64)\none_sided[0, 0] = 1.0\nif n_fft % 2 == 0:\n    one_sided[-1, 0] = 1.0\ns_kf = one_sided * dt_eff * np.sum(np.abs(spec_kf[:n_freq]) ** 2, axis=-1) / max((n_prop * n_prop) * w_sq, 1e-30)\npsd = np.sum(s_kf, axis=1) * (n_prop / max(1, n_k)){dc_tail}",
+                pad = spec.zero_pad_factor,
+                k_zp = spec.k_zero_pad_factor.max(1)
+            )
+        }
+        TrajectoryOperation::Dispersion3d => {
+            let dc_tail = if band_mask_expr.is_empty() {
+                String::new()
+            } else {
+                format!("\n{band_mask_expr}\ns_kkf[suppress_mask, :, :] = 0.0\npsd[suppress_mask] = 0.0")
+            };
+            format!(
+                "n_fft = n_t * {pad}\nnx, ny = sig.shape[1], sig.shape[2]\nnkx, nky = nx * {k_zp}, ny * {k_zp}\nn_freq = n_fft // 2 + 1\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nfreq_hz = np.arange(n_freq, dtype=np.float64) / (n_fft * dt_eff)\nkx_rad_m = np.fft.fftshift(2.0 * np.pi * np.fft.fftfreq(nkx, d=cell_size_eff[0]))\nky_rad_m = np.fft.fftshift(2.0 * np.pi * np.fft.fftfreq(nky, d=cell_size_eff[1]))\nk2_t = np.fft.fftshift(np.fft.fft2(sig, s=(nkx, nky), axes=(1, 2)), axes=(1, 2))\nspec_kkf = np.fft.ifft(k2_t * win[:, None, None, None], n=n_fft, axis=0) * n_fft\none_sided = np.full((n_freq, 1, 1), 2.0, dtype=np.float64)\none_sided[0, 0, 0] = 1.0\nif n_fft % 2 == 0:\n    one_sided[-1, 0, 0] = 1.0\ns_kkf = one_sided * dt_eff * np.sum(np.abs(spec_kkf[:n_freq]) ** 2, axis=-1) / max(((nx * ny) ** 2) * w_sq, 1e-30)\npsd = np.sum(s_kkf, axis=(1, 2)) * ((nx * ny) / max(1, nkx * nky)){dc_tail}\nridge_ghz = freq_hz[1 + np.argmax(s_kkf[1:], axis=0)] * 1e-9",
+                pad = spec.zero_pad_factor,
+                k_zp = spec.k_zero_pad_factor.max(1)
+            )
+        }
         TrajectoryOperation::Stft => {
             let win_arg = match spec.window {
-                TrajectoryWindow::Rect => "\"boxcar\"",
-                TrajectoryWindow::BlackmanHarris => "\"blackmanharris\"",
-                TrajectoryWindow::Kaiser => "(\"kaiser\", 6.0)",
-                TrajectoryWindow::Hann => "\"hann\"",
+                TrajectoryWindow::Rect => "\"boxcar\"".to_string(),
+                TrajectoryWindow::Hamming => "\"hamming\"".to_string(),
+                TrajectoryWindow::BlackmanHarris => "\"blackmanharris\"".to_string(),
+                TrajectoryWindow::Kaiser => format!("(\"kaiser\", {kaiser_beta})"),
+                TrajectoryWindow::Tukey => format!("(\"tukey\", {tukey_alpha})"),
+                TrajectoryWindow::Flattop => "\"flattop\"".to_string(),
+                TrajectoryWindow::Hann => "\"hann\"".to_string(),
             };
             let nperseg_expr = match spec.stft_window_samples {
                 Some(v) => format!("min({v}, n_t)"),
@@ -4890,16 +7655,33 @@ fn generate_python_script(
                 Some(v) => format!("max(1, {v})"),
                 None => "max(1, seg_len // 4)".to_string(),
             };
+            let dc_tail = if band_mask_expr.is_empty() {
+                String::new()
+            } else {
+                format!("\n{band_mask_expr}\nstft_psd[suppress_mask, :] = 0.0")
+            };
             format!(
-                "trace = sig.mean(axis=tuple(range(1, sig.ndim)))\nseg_len = {nperseg_expr}\nseg_hop = {hop_expr}\nseg_fft = seg_len * {pad}\nf_stft, t_stft, zxx = signal.stft(trace, fs=1.0 / dt_eff, window={win_arg}, nperseg=seg_len, noverlap=max(0, seg_len - seg_hop), nfft=seg_fft, detrend=False, boundary=None, padded=False, scaling=\"psd\", return_onesided={onesided})\none_sided = np.full((len(f_stft), 1), 2.0, dtype=np.float64)\none_sided[0, 0] = 1.0\nif seg_fft % 2 == 0:\n    one_sided[-1, 0] = 1.0\nstft_psd = (np.abs(zxx) ** 2) if {is_c} else one_sided * (np.abs(zxx) ** 2)",
+                "spatial_axes = tuple(range(1, sig.ndim - 1))\ntrace = sig.mean(axis=spatial_axes) if len(spatial_axes) > 0 else sig\nseg_len = {nperseg_expr}\nseg_hop = {hop_expr}\nseg_fft = seg_len * {pad}\nfreq_hz, t_stft, zxx = signal.stft(trace, fs=1.0 / dt_eff, window={win_arg}, nperseg=seg_len, noverlap=max(0, seg_len - seg_hop), nfft=seg_fft, detrend=False, boundary=None, padded=False, scaling=\"psd\", return_onesided=True, axis=0)\none_sided = np.full((len(freq_hz), 1), 2.0, dtype=np.float64)\none_sided[0, 0] = 1.0\nif seg_fft % 2 == 0:\n    one_sided[-1, 0] = 1.0\nstft_psd = one_sided * np.sum(np.abs(zxx) ** 2, axis=1){dc_tail}",
                 pad = spec.zero_pad_factor,
-                onesided = if is_complex { "False" } else { "True" },
-                is_c = if is_complex { "True" } else { "False" },
             )
         }
         TrajectoryOperation::CoreTracking => {
             "# Berg-Luscher topological charge Q(t) and core orbit (x_c, y_c)\ndef berg_luscher_q(m2d):\n    s00, s10, s11, s01 = m2d[:-1, :-1], m2d[1:, :-1], m2d[1:, 1:], m2d[:-1, 1:]\n    def tri(a, b, c):\n        num = np.einsum(\"ijk,ijk->ij\", a, np.cross(b, c))\n        den = 1.0 + np.einsum(\"ijk,ijk->ij\", a, b) + np.einsum(\"ijk,ijk->ij\", b, c) + np.einsum(\"ijk,ijk->ij\", c, a)\n        return np.arctan2(num, den) / (2.0 * np.pi)\n    return tri(s00, s10, s11) + tri(s00, s11, s01)\nqs = np.array([berg_luscher_q(frame).sum() for frame in roi])".to_string()
         }
+    };
+    let _ = is_transverse;
+
+    let strides_py = match spec.strides {
+        Some([st, sz, sy, sx]) => format!("({st}, {sz}, {sy}, {sx})"),
+        None => "(1, 1, 1, 1)".to_string(),
+    };
+    let downsample_py = match spec.downsample_shape {
+        Some([tz, ty, tx]) => format!("({tz}, {ty}, {tx})"),
+        None => "None".to_string(),
+    };
+    let fft_method_py = match spec.fft_method {
+        TrajectoryFftMethod::CoherentMean => "coherent_mean",
+        TrajectoryFftMethod::IncoherentPower => "incoherent_power",
     };
 
     let roi_box_py = match spec.roi_box {
@@ -4920,32 +7702,76 @@ T_START_S = {t_start_s:.6e}
 T_END_S = {t_end_s:.6e}
 ROI_CROP_ABSORBER = {roi_crop}
 ROI_BOX = {roi_box_py}
+STRIDES_TZYX = {strides_py}
+DOWNSAMPLE_ZYX = {downsample_py}
+FFT_METHOD = "{fft_method_py}"
 
 {loader_block}
 
 mask = (time_s >= T_START_S - 1e-18) & (time_s <= T_END_S + 1e-18)
-t_win = time_s[mask]
+t_win = time_s[mask][::STRIDES_TZYX[0]]
 if len(t_win) >= 2:
     _dts = np.diff(t_win)
     if not np.all(np.isfinite(_dts)) or np.any(_dts <= 0.0):
         raise ValueError("trajectory time_s axis must be strictly increasing and finite")
     dt_eff = float(np.mean(_dts))
 else:
-    dt_eff = DT_S
-roi = data[mask]
-if roi.ndim == 5:
-    roi = roi.mean(axis=3)  # average over thickness Nz
+    dt_eff = DT_S * STRIDES_TZYX[0]
+
+roi = data[mask][::STRIDES_TZYX[0]]
+# 1) Apply ROI crop BEFORE spatial striding/downsampling (matches Fullmag backend)
 if ROI_BOX is not None and roi.ndim >= 4:
     x0, x1, y0, y1 = ROI_BOX
-    roi = roi[:, x0:x1, y0:y1, :]
+    roi = roi[:, x0:x1, y0:y1, ...]
 elif ROI_CROP_ABSORBER and roi.ndim >= 4:
     mx = max(1, roi.shape[1] // 8) if roi.shape[1] >= 8 else 0
     my = max(1, roi.shape[2] // 8) if roi.shape[2] >= 8 else 0
-    roi = roi[:, mx:roi.shape[1]-mx, my:roi.shape[2]-my, :]
+    roi = roi[:, mx:roi.shape[1]-mx, my:roi.shape[2]-my, ...]
+
+# 2) Apply spatial decimation strides & track effective cell spacing
+dx_eff = CELL_SIZE_M[0] * STRIDES_TZYX[3]
+dy_eff = CELL_SIZE_M[1] * STRIDES_TZYX[2]
+dz_eff = CELL_SIZE_M[2] * STRIDES_TZYX[1]
+if roi.ndim == 5:
+    roi = roi[:, ::STRIDES_TZYX[3], ::STRIDES_TZYX[2], ::STRIDES_TZYX[1], :]
+elif roi.ndim == 4:
+    roi = roi[:, ::STRIDES_TZYX[3], ::STRIDES_TZYX[2], :]
+
+# 3) Optional block-mean spatial downsampling [tz, ty, tx]
+if DOWNSAMPLE_ZYX is not None and roi.ndim >= 4:
+    tz, ty, tx = DOWNSAMPLE_ZYX
+    nx_s, ny_s = roi.shape[1], roi.shape[2]
+    tx = max(1, min(tx, nx_s))
+    ty = max(1, min(ty, ny_s))
+    dx_eff *= nx_s / tx
+    dy_eff *= ny_s / ty
+    x_bins = [(i * nx_s // tx, max(i * nx_s // tx + 1, (i + 1) * nx_s // tx)) for i in range(tx)]
+    y_bins = [(j * ny_s // ty, max(j * ny_s // ty + 1, (j + 1) * ny_s // ty)) for j in range(ty)]
+    if roi.ndim == 5:
+        nz_s = roi.shape[3]
+        tz = max(1, min(tz, nz_s))
+        dz_eff *= nz_s / tz
+        z_bins = [(k * nz_s // tz, max(k * nz_s // tz + 1, (k + 1) * nz_s // tz)) for k in range(tz)]
+        ds = np.empty((roi.shape[0], tx, ty, tz, roi.shape[4]), dtype=np.float64)
+        for i, (xa, xb) in enumerate(x_bins):
+            for j, (ya, yb) in enumerate(y_bins):
+                for k, (za, zb) in enumerate(z_bins):
+                    ds[:, i, j, k, :] = roi[:, xa:xb, ya:yb, za:zb, :].mean(axis=(1, 2, 3))
+        roi = ds
+    else:
+        ds = np.empty((roi.shape[0], tx, ty, roi.shape[3]), dtype=np.float64)
+        for i, (xa, xb) in enumerate(x_bins):
+            for j, (ya, yb) in enumerate(y_bins):
+                ds[:, i, j, :] = roi[:, xa:xb, ya:yb, :].mean(axis=(1, 2))
+        roi = ds
+
+if roi.ndim == 5:
+    roi = roi.mean(axis=3)
+cell_size_eff = (dx_eff, dy_eff, dz_eff)
 
 n_t = roi.shape[0]
 {comp_expr}
-{baseline_expr}
+{baseline_expr}{detrend_expr}
 {win_expr}
 
 {op_block}
@@ -5064,15 +7890,40 @@ mod tests {
             array_name: Some("m_t".to_string()),
             t_start_s: None,
             t_end_s: None,
+            frame_start: None,
+            frame_end: None,
             baseline: TrajectoryBaseline::Mean,
+            reference_m0_path: None,
+            detrend: TrajectoryDetrend::None,
             roi_crop_absorber: false,
             roi_box: None,
+            z_range: None,
+            strides: None,
+            downsample_shape: None,
             window: TrajectoryWindow::Hann,
+            window_param: None,
+            remove_dc_bin: false,
+            f_min_hz: None,
+            f_max_hz: None,
             zero_pad_factor: 2,
             component: TrajectoryComponent::Mz,
+            fft_method: TrajectoryFftMethod::CoherentMean,
             operation,
             axis_angle_deg: Some(0.0),
             focus_frequency_hz: None,
+            focus_frequencies_hz: Vec::new(),
+            extract_mode_3d: false,
+            space_window: TrajectoryWindow::Rect,
+            space_window_param: None,
+            k_zero_pad_factor: 1,
+            orth_avg_mode: TrajectoryOrthAvgMode::CoherentMagnetization,
+            fold_period_m: None,
+            fold_agg: TrajectoryFoldAgg::Sum,
+            apply_als_baseline: false,
+            als_lambda: None,
+            als_p: None,
+            compute_device: TrajectoryComputeDevice::Auto,
+            vram_budget_mb: None,
             persist_to_results: false,
             stft_window_samples: None,
             stft_hop_samples: None,
@@ -5852,5 +8703,534 @@ mod tests {
                 "bin {k}: transverse PSD mismatch across m0=x,y,z: {px} vs {py} vs {pz}"
             );
         }
+    }
+
+    #[test]
+    fn fullmag_3d_soa_zarr_with_samples_csv_inspects_and_runs_fft() {
+        let tmp = TempDir::new().unwrap();
+        let stage_dir = tmp.path().join("stage_0");
+        let fields_dir = stage_dir.join("fields");
+        let zarr_dir = fields_dir.join("m.zarr");
+        fs::create_dir_all(&zarr_dir).unwrap();
+
+        let nt = 64usize;
+        let nx = 8usize;
+        let ny = 4usize;
+        let nz = 2usize;
+        let n_cells = nx * ny * nz;
+        let dt_s = 2.0e-12;
+        let f_hz = 62.5e9; // exact bin 8 (df = 1 / (64 * 2e-12) = 7.8125 GHz)
+
+        // Write sibling samples.csv (Fullmag FieldSeries format)
+        let mut csv = String::from("sample,time_s\n");
+        for t in 0..nt {
+            csv.push_str(&format!("{t},{:.15e}\n", t as f64 * dt_s));
+        }
+        fs::write(stage_dir.join("samples.csv"), csv).unwrap();
+
+        // Write 3D SoA [sample, component, cell] Zarr v2 array at root of m.zarr
+        fs::write(
+            zarr_dir.join(".zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [nt, 3, n_cells],
+                "chunks": [nt, 3, n_cells],
+                "dtype": "<f4",
+                "compressor": null,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            zarr_dir.join(".zattrs"),
+            serde_json::to_vec(&json!({
+                "storage_layout": "soa_component_major",
+                "axes": ["sample", "component", "cell"],
+                "layout": {
+                    "grid_cells": [nx, ny, nz],
+                    "cell_size": [4.0e-9, 5.0e-9, 6.0e-9]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut buf = Vec::with_capacity(nt * 3 * n_cells * 4);
+        for t in 0..nt {
+            let phase = 2.0 * PI * f_hz * (t as f64 * dt_s);
+            let mz_val = (0.25 * phase.cos()) as f32;
+            // SoA: component 0 (mx), component 1 (my), component 2 (mz)
+            for _cell in 0..n_cells {
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            for _cell in 0..n_cells {
+                buf.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            for _cell in 0..n_cells {
+                buf.extend_from_slice(&mz_val.to_le_bytes());
+            }
+        }
+        fs::write(zarr_dir.join("0.0.0"), &buf).unwrap();
+
+        let inspected = inspect_trajectory_on_disk(&zarr_dir, None).unwrap();
+        assert_eq!(inspected.grid_shape, [nx, ny, nz]);
+        assert_eq!(inspected.total_frames, nt);
+        assert_eq!(inspected.axis_order.as_str(), "soa_t_c_cell");
+        assert!((inspected.dt_s - dt_s).abs() < 1.0e-18);
+        assert!((inspected.cell_size_m[0] - 4.0e-9).abs() < 1.0e-15);
+
+        let mut spec = base_spec(&zarr_dir, TrajectoryOperation::TemporalFft);
+        spec.array_name = None;
+        spec.window = TrajectoryWindow::Rect;
+        spec.zero_pad_factor = 1;
+        spec.extract_mode_3d = true;
+        let res = run_trajectory_pipeline_on_disk(&zarr_dir, &spec, None).unwrap();
+        assert!(!res.peaks.is_empty());
+        assert!((res.peaks[0].frequency_hz - f_hz).abs() < 1.0e7);
+        assert_eq!(res.effective_grid_shape, Some([nx, ny, nz]));
+        let vols = res.mode_volumes_3d.as_ref().expect("mode_volumes_3d");
+        assert_eq!(vols.len(), 1);
+        assert_eq!((vols[0].nx, vols[0].ny, vols[0].nz), (nx, ny, nz));
+        assert_eq!(vols[0].re.len(), n_cells * vols[0].components.len());
+    }
+
+    #[test]
+    fn mumax3_tzyxc_blosc_lz4_decodes_and_runs_fft() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("mumax_mmpp.zarr");
+        fs::create_dir_all(store.join("m")).unwrap();
+        fs::write(store.join(".zgroup"), br#"{"zarr_format":2}"#).unwrap();
+
+        let nt = 64usize;
+        let nz = 2usize;
+        let ny = 4usize;
+        let nx = 8usize;
+        let dt_s = 2.0e-12;
+        let f_hz = 46.875e9; // exact bin 6
+
+        // MuMax3 / Pyzfn / mmpp convention: [T, Nz, Ny, Nx, 3] with Dx/Dy/Dz/t_sampl
+        fs::write(
+            store.join(".zattrs"),
+            serde_json::to_vec(&json!({
+                "Dx": 5.0e-9,
+                "Dy": 5.0e-9,
+                "Dz": 10.0e-9,
+                "t_sampl": dt_s
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            store.join("m/.zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [nt, nz, ny, nx, 3],
+                "chunks": [nt, nz, ny, nx, 3],
+                "dtype": "<f4",
+                "compressor": {
+                    "id": "blosc",
+                    "cname": "lz4",
+                    "clevel": 5,
+                    "shuffle": 1,
+                    "blocksize": 0
+                },
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            store.join("m/.zattrs"),
+            serde_json::to_vec(&json!({
+                "t": (0..nt).map(|i| i as f64 * dt_s).collect::<Vec<f64>>()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Build raw payload in [T, Nz, Ny, Nx, 3] order
+        let mut raw = Vec::with_capacity(nt * nz * ny * nx * 3 * 4);
+        for t in 0..nt {
+            let mz = (0.3 * (2.0 * PI * f_hz * (t as f64 * dt_s)).sin()) as f32;
+            for _z in 0..nz {
+                for _y in 0..ny {
+                    for _x in 0..nx {
+                        raw.extend_from_slice(&1.0f32.to_le_bytes());
+                        raw.extend_from_slice(&0.0f32.to_le_bytes());
+                        raw.extend_from_slice(&mz.to_le_bytes());
+                    }
+                }
+            }
+        }
+        // Encode minimal single-block Blosc1 (LZ4 + byte-shuffle) frame
+        let typesize = 4usize;
+        let nbytes = raw.len();
+        let n_elems = nbytes / typesize;
+        let mut shuffled = vec![0u8; nbytes];
+        for i in 0..n_elems {
+            for b in 0..typesize {
+                shuffled[b * n_elems + i] = raw[i * typesize + b];
+            }
+        }
+        // Encode a valid LZ4 block (literal sequence token + extended length + payload)
+        let mut lz4_block = Vec::with_capacity(shuffled.len() + 64);
+        if shuffled.len() < 15 {
+            lz4_block.push((shuffled.len() as u8) << 4);
+        } else {
+            lz4_block.push(0xF0);
+            let mut rem = shuffled.len() - 15;
+            while rem >= 255 {
+                lz4_block.push(255);
+                rem -= 255;
+            }
+            lz4_block.push(rem as u8);
+        }
+        lz4_block.extend_from_slice(&shuffled);
+
+        let blocksize = nbytes as u32;
+        let mut blosc = Vec::with_capacity(16 + 4 + 4 + lz4_block.len());
+        let flags: u8 = 0x01 | (1u8 << 5); // byte-shuffle (bit 0) + LZ4 codec id=1 in bits 5..7
+        blosc.extend_from_slice(&[2u8, 1u8, flags, typesize as u8]);
+        blosc.extend_from_slice(&(nbytes as u32).to_le_bytes());
+        blosc.extend_from_slice(&blocksize.to_le_bytes());
+        let cbytes_offset = blosc.len();
+        blosc.extend_from_slice(&0u32.to_le_bytes()); // placeholder cbytes
+        // 1 block offset table entry pointing immediately after offset table (byte 20)
+        blosc.extend_from_slice(&20u32.to_le_bytes());
+        // Single block prefixed by compressed size (i32)
+        blosc.extend_from_slice(&(lz4_block.len() as i32).to_le_bytes());
+        blosc.extend_from_slice(&lz4_block);
+        let total_cbytes = blosc.len() as u32;
+        blosc[cbytes_offset..cbytes_offset + 4].copy_from_slice(&total_cbytes.to_le_bytes());
+        fs::write(store.join("m/0.0.0.0.0"), &blosc).unwrap();
+
+        let inspected = inspect_trajectory_on_disk(&store, Some("m")).unwrap();
+        assert_eq!(inspected.grid_shape, [nx, ny, nz]);
+        assert_eq!(inspected.axis_order.as_str(), "t_z_y_x_c");
+        assert!((inspected.dt_s - dt_s).abs() < 1.0e-18);
+
+        let mut spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+        spec.array_name = Some("m".to_string());
+        spec.window = TrajectoryWindow::Hann;
+        spec.zero_pad_factor = 1;
+        let res = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+        assert!(!res.peaks.is_empty());
+        assert!(
+            (res.peaks[0].frequency_hz - f_hz).abs() < 1.5e9,
+            "expected ~46.875 GHz, got {}",
+            res.peaks[0].frequency_hz
+        );
+    }
+
+    #[test]
+    fn striding_and_block_mean_downsampling_scale_cell_size_and_preserve_frequency() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("downsample_test.zarr");
+        let nt = 128usize;
+        let nx = 32usize;
+        let ny = 32usize;
+        let dt_s = 1.0e-12;
+        let f_hz = 31.25e9; // exact bin 4 at dt=1ps, N=128; also exact bin 4 at stride_t=2 (dt=2ps, N=64)
+
+        write_zarr_v2_store(
+            &store,
+            [nt, nx, ny, 1, 3],
+            [64, nx, ny, 1, 3],
+            dt_s,
+            [5.0e-9, 5.0e-9, 5.0e-9],
+            false,
+            |it, _ix, _iy, _iz| {
+                let mz = (0.2 * (2.0 * PI * f_hz * (it as f64 * dt_s)).cos()) as f32;
+                [1.0, 0.0, mz]
+            },
+        );
+
+        let mut spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+        spec.strides = Some([2, 1, 1, 1]); // [::2, ::1, ::1, ::1]
+        spec.downsample_shape = Some([1, 8, 8]); // [tz, ty, tx]: 32x32x1 -> 8x8x1 (4x block-mean)
+        spec.window = TrajectoryWindow::Rect;
+        spec.zero_pad_factor = 1;
+        spec.remove_dc_bin = true;
+
+        let res = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+        assert_eq!(res.effective_nt, Some(64));
+        assert_eq!(res.effective_grid_shape, Some([8, 8, 1]));
+        assert!((res.dt_s_effective.unwrap() - 2.0e-12).abs() < 1.0e-18);
+        assert_eq!(res.psd[0], 0.0, "DC bin must be zeroed when remove_dc_bin=true");
+        assert!((res.peaks[0].frequency_hz - f_hz).abs() < 1.0e7);
+        let slice = res.mode_slice_2d.expect("downsampled mode slice");
+        assert_eq!((slice.nx, slice.ny), (8, 8));
+        let cell_m = slice.cell_size_m.expect("effective cell_size_m");
+        assert!((cell_m[0] - 20.0e-9).abs() < 1.0e-15);
+        assert!((cell_m[1] - 20.0e-9).abs() < 1.0e-15);
+        assert!(res.compute_telemetry.is_some());
+    }
+
+    #[test]
+    fn method2_incoherent_power_recovers_antisymmetric_mode_and_3d_volume() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("antisym_mode.zarr");
+        let nt = 64usize;
+        let nx = 8usize;
+        let ny = 4usize;
+        let nz = 2usize;
+        let dt_s = 2.0e-12;
+        let f_hz = 62.5e9; // exact bin 8
+
+        // Antisymmetric spatial profile across x: left half +cos, right half -cos -> spatial mean = 0!
+        write_zarr_v2_store(
+            &store,
+            [nt, nx, ny, nz, 3],
+            [nt, nx, ny, nz, 3],
+            dt_s,
+            [5.0e-9, 5.0e-9, 5.0e-9],
+            false,
+            |it, ix, _iy, _iz| {
+                let sign = if ix < nx / 2 { 1.0 } else { -1.0 };
+                let mz = (sign * 0.4 * (2.0 * PI * f_hz * (it as f64 * dt_s)).cos()) as f32;
+                [1.0, 0.0, mz]
+            },
+        );
+
+        let mut spec1 = base_spec(&store, TrajectoryOperation::TemporalFft);
+        spec1.window = TrajectoryWindow::Rect;
+        spec1.zero_pad_factor = 1;
+        spec1.fft_method = TrajectoryFftMethod::CoherentMean;
+        let res1 = run_trajectory_pipeline_on_disk(&store, &spec1, None).unwrap();
+
+        let mut spec2 = spec1.clone();
+        spec2.fft_method = TrajectoryFftMethod::IncoherentPower;
+        spec2.extract_mode_3d = true;
+        let res2 = run_trajectory_pipeline_on_disk(&store, &spec2, None).unwrap();
+
+        assert!(
+            res1.psd[8] < 1.0e-18,
+            "Method 1 coherent mean must cancel antisymmetric mode, got {}",
+            res1.psd[8]
+        );
+        assert!(
+            res2.psd[8] > 1.0e-14,
+            "Method 2 incoherent <|FFT|^2> must detect antisymmetric mode, got {}",
+            res2.psd[8]
+        );
+        assert!((res2.peaks[0].frequency_hz - f_hz).abs() < 1.0e7);
+        let vols2 = res2.mode_volumes_3d.as_ref().expect("mode_volumes_3d");
+        assert_eq!(vols2.len(), 1);
+        assert_eq!((vols2[0].nx, vols2[0].ny, vols2[0].nz), (nx, ny, nz));
+    }
+
+    #[test]
+    fn dispersion_1d_spatial_window_and_bz_folding_work() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("disp1d_bz.zarr");
+        let nt = 64usize;
+        let nx = 32usize;
+        let ny = 4usize;
+        let dt_s = 2.0e-12;
+        let dx_m = 5.0e-9;
+        let k_target = 2.0 * PI / (8.0 * dx_m); // lambda = 8 cells = 40 nm
+        let f_target = 62.5e9;
+
+        write_zarr_v2_store(
+            &store,
+            [nt, nx, ny, 1, 3],
+            [nt, nx, ny, 1, 3],
+            dt_s,
+            [dx_m, dx_m, dx_m],
+            false,
+            |it, ix, _iy, _iz| {
+                let x = ix as f64 * dx_m;
+                let t = it as f64 * dt_s;
+                let mz = (0.3 * (k_target * x - 2.0 * PI * f_target * t).cos()) as f32;
+                [1.0, 0.0, mz]
+            },
+        );
+
+        let mut spec = base_spec(&store, TrajectoryOperation::Dispersion1d);
+        spec.window = TrajectoryWindow::Hann;
+        spec.space_window = TrajectoryWindow::Hann;
+        spec.k_zero_pad_factor = 2;
+        spec.orth_avg_mode = TrajectoryOrthAvgMode::IncoherentPower;
+        spec.fold_period_m = Some(4.0 * dx_m); // magnonic crystal period a = 20 nm
+        spec.fold_agg = TrajectoryFoldAgg::Sum;
+
+        let res = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+        assert_eq!(res.k_axis_rad_per_m.len(), nx * 2);
+        assert!(res.heatmap_2d.is_some());
+        assert!(
+            res.folded_heatmap_2d.is_some(),
+            "folded_heatmap_2d must be populated when fold_period_m is set"
+        );
+        let folded_k = res.folded_k_axis_rad_per_m.as_ref().expect("folded_k_axis");
+        assert!(!folded_k.is_empty());
+        let k_bz_max = PI / (4.0 * dx_m);
+        for &kf in folded_k {
+            assert!(kf.abs() <= k_bz_max * 1.01);
+        }
+    }
+
+    #[tokio::test]
+    async fn router_v2_device_info_fem_dispersion_and_als_baseline_endpoints_work() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let state = crate::router_v2::tests::test_app_state();
+        let app = crate::router_v2::build_v2_router().with_state(state);
+
+        // 1) GET .../postprocessing/device-info
+        let dev_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v2/analysis/postprocessing/device-info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dev_resp.status(), StatusCode::OK);
+        let dev_body = to_bytes(dev_resp.into_body(), 1024 * 1024).await.unwrap();
+        let dev_info: PostprocessDeviceInfo = serde_json::from_slice(&dev_body).unwrap();
+        assert!(dev_info.cpu_threads >= 1);
+
+        // 2) POST .../postprocessing/als-baseline (1D)
+        let signal: Vec<f64> = (0..64)
+            .map(|i| {
+                let x = i as f64 / 64.0;
+                let bg = 0.4 + 0.3 * x;
+                let peak = if i == 32 { 2.0 } else { 0.0 };
+                bg + peak
+            })
+            .collect();
+        let als_req = serde_json::to_vec(&json!({
+            "rows": 1,
+            "cols": 64,
+            "values": signal,
+            "lambda": 1.0e4,
+            "p_asymmetry": 0.01,
+            "n_iterations": 12
+        }))
+        .unwrap();
+        let als_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v2/analysis/postprocessing/als-baseline")
+                    .header("content-type", "application/json")
+                    .body(Body::from(als_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(als_resp.status(), StatusCode::OK);
+        let als_body = to_bytes(als_resp.into_body(), 1024 * 1024).await.unwrap();
+        let als_out: AlsBaselineResponse = serde_json::from_slice(&als_body).unwrap();
+        assert_eq!(als_out.baseline.len(), 64);
+        assert_eq!(als_out.corrected.len(), 64);
+        assert!(
+            als_out.corrected[32] > 1.5,
+            "ALS must preserve positive spectral peak, got {}",
+            als_out.corrected[32]
+        );
+
+        // 3) POST .../postprocessing/fem-dispersion (n_nodes=16, n_freq=4, n_k=3)
+        let n_nodes = 16usize;
+        let n_freq = 4usize;
+        let dx = 5.0e-9;
+        let k_target = 2.0 * PI / (8.0 * dx);
+        let mut positions_m = Vec::with_capacity(n_nodes * 3);
+        let weights = vec![1.0 / (n_nodes as f64); n_nodes];
+        let mut spectra_re = vec![0.0f64; n_nodes * n_freq];
+        let mut spectra_im = vec![0.0f64; n_nodes * n_freq];
+        for i in 0..n_nodes {
+            let x = i as f64 * dx;
+            positions_m.extend_from_slice(&[x, 0.0, 0.0]);
+            // Plane wave e^{+i k_target x} at frequency bin 2
+            let ph = k_target * x;
+            spectra_re[i * n_freq + 2] = ph.cos();
+            spectra_im[i * n_freq + 2] = ph.sin();
+        }
+        let k_vectors: Vec<f64> = vec![
+            0.0, 0.0, 0.0,
+            k_target, 0.0, 0.0,
+            -k_target, 0.0, 0.0,
+        ];
+        let fem_req = serde_json::to_vec(&json!({
+            "n_nodes": n_nodes,
+            "n_freq": n_freq,
+            "n_components": 1,
+            "positions_m": positions_m,
+            "weights": weights,
+            "k_vectors_rad_per_m": k_vectors,
+            "spectra_re": spectra_re,
+            "spectra_im": spectra_im
+        }))
+        .unwrap();
+        let fem_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v2/analysis/postprocessing/fem-dispersion")
+                    .header("content-type", "application/json")
+                    .body(Body::from(fem_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fem_resp.status(), StatusCode::OK);
+        let fem_body = to_bytes(fem_resp.into_body(), 1024 * 1024).await.unwrap();
+        let fem_out: FemDispersionResponse = serde_json::from_slice(&fem_body).unwrap();
+        assert_eq!(fem_out.shape, [n_freq, 3]);
+        // At f_bin=2, k=+k_target (ik=1) should strongly dominate k=0 (ik=0) and k=-k_target (ik=2)
+        let p_pos = fem_out.power_fk[2 * 3 + 1];
+        let p_neg = fem_out.power_fk[2 * 3 + 2];
+        assert!(
+            p_pos > p_neg * 10.0,
+            "FEM dispersion must resolve +k ({p_pos}) over -k ({p_neg})"
+        );
+    }
+
+    #[test]
+    fn trajectory_operation_serde_accepts_snake_case_and_legacy_aliases() {
+        let op_1d: TrajectoryOperation = serde_json::from_str("\"dispersion_1d\"").unwrap();
+        assert_eq!(op_1d, TrajectoryOperation::Dispersion1d);
+        assert_eq!(
+            serde_json::from_str::<TrajectoryOperation>("\"dispersion1d\"").unwrap(),
+            TrajectoryOperation::Dispersion1d
+        );
+        assert_eq!(serde_json::to_string(&op_1d).unwrap(), "\"dispersion_1d\"");
+
+        let op_3d: TrajectoryOperation = serde_json::from_str("\"dispersion_3d\"").unwrap();
+        assert_eq!(op_3d, TrajectoryOperation::Dispersion3d);
+        assert_eq!(
+            serde_json::from_str::<TrajectoryOperation>("\"dispersion3d\"").unwrap(),
+            TrajectoryOperation::Dispersion3d
+        );
+        assert_eq!(serde_json::to_string(&op_3d).unwrap(), "\"dispersion_3d\"");
+    }
+
+    #[test]
+    fn extract_grid_and_cell_reads_fdm_grid_certificate() {
+        let cert = json!({
+            "schema_version": "fdm_grid_certificate.v1",
+            "certificate": {
+                "counts": [400, 40, 1],
+                "cell_m": [5e-9, 5e-9, 5e-9],
+                "active_cells": 16000
+            }
+        });
+        let (grid, cell) = extract_grid_and_cell_from_json(&cert);
+        assert_eq!(grid, Some([400, 40, 1]));
+        assert_eq!(cell, Some([5e-9, 5e-9, 5e-9]));
     }
 }

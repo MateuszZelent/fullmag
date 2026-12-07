@@ -1,0 +1,1346 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
+
+import type {
+  ActorRole,
+  AuthoringClientId,
+  PortalStreamMessage,
+  ReconcileAttemptInput,
+  ReferenceArtifactInput,
+  ScenarioDraftInput,
+  ScheduleInput,
+  TestPipelineInput,
+  TestSuiteInput,
+  WorkerArtifactUploadRequest,
+  WorkerClaimRequest,
+  WorkerCompleteAttemptRequest,
+  WorkerCredentialBinding,
+  WorkerEventBatchRequest,
+  WorkerHeartbeatRequest,
+  WorkerLiveFrameRequest,
+  WorkerLogBatchRequest,
+  WorkerRegisterInput,
+  WorkerStageUpdateRequest,
+} from "@testlab/contracts";
+import {
+  ForbiddenError,
+  TestLabError,
+  TestLabStore,
+  ValidationError,
+  type EnqueueRunInput,
+} from "@testlab/orchestration";
+
+export interface PortalServerOptions {
+  readonly store: TestLabStore;
+  readonly webDistDir?: string | null;
+  readonly workerCredentials?: readonly WorkerCredentialBinding[];
+  readonly serverStartedAt?: string;
+  readonly provisionerUrl?: string | null;
+  readonly provisionerToken?: string | null;
+}
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_ARTIFACT_BODY_BYTES = 128 * 1024 * 1024;
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".ttf": "font/ttf",
+  ".txt": "text/plain; charset=utf-8",
+  ".yaml": "application/yaml; charset=utf-8",
+};
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(payload),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(payload);
+}
+
+function sendNoContent(res: ServerResponse): void {
+  res.writeHead(204, {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end();
+}
+
+async function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<T> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > maxBytes) {
+      throw new TestLabError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        `Rozmiar żądania przekracza limit ${Math.round(maxBytes / (1024 * 1024))} MiB.`,
+      );
+    }
+    chunks.push(buf);
+  }
+
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) {
+    return {} as T;
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new ValidationError("Treść żądania musi być obiektem JSON.", [
+        { field: "body", code: "INVALID_JSON_OBJECT", message: "Oczekiwano obiektu JSON." },
+      ]);
+    }
+    return parsed as T;
+  } catch (err) {
+    if (err instanceof TestLabError) throw err;
+    throw new ValidationError("Nieprawidłowy JSON w treści żądania.");
+  }
+}
+
+function readHeaderString(req: IncomingMessage, name: string): string | null {
+  const value = req.headers[name.toLowerCase()];
+  if (typeof value === "string" && value.trim().length > 0) {
+    return value.trim();
+  }
+  return null;
+}
+
+function serveStaticFile(
+  res: ServerResponse,
+  webRoot: string,
+  pathname: string,
+): boolean {
+  const resolvedRoot = path.resolve(webRoot);
+  if (!existsSync(resolvedRoot)) {
+    return false;
+  }
+
+  const normalized = pathname === "/" ? "/index.html" : pathname;
+  let candidate = path.resolve(resolvedRoot, `.${normalized}`);
+
+  if (candidate !== resolvedRoot && !candidate.startsWith(`${resolvedRoot}${path.sep}`)) {
+    return false;
+  }
+
+  if (!existsSync(candidate) || statSync(candidate).isDirectory()) {
+    // SPA fallback for client-side routes without file extension.
+    if (!path.extname(normalized)) {
+      candidate = path.join(resolvedRoot, "index.html");
+    } else {
+      return false;
+    }
+  }
+
+  if (!existsSync(candidate)) {
+    return false;
+  }
+
+  const ext = path.extname(candidate).toLowerCase();
+  const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+  const content = readFileSync(candidate);
+  const cacheControl =
+    normalized.startsWith("/assets/") || normalized.startsWith("/fonts/")
+      ? "public, max-age=31536000, immutable"
+      : "no-cache";
+
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Content-Length": content.length,
+    "Cache-Control": cacheControl,
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "SAMEORIGIN",
+    "Referrer-Policy": "same-origin",
+  });
+  res.end(content);
+  return true;
+}
+
+export function createPortalServer(options: PortalServerOptions): http.Server {
+  const { store, webDistDir = null } = options;
+  const serverStartedAt = options.serverStartedAt ?? new Date().toISOString();
+  const provisionerToken =
+    options.provisionerToken?.trim() || "testlab-local-provisioner-token-v1";
+
+  // Outbound-pull host Provisioner hub (zero inbound firewall or docker.sock needed inside containers!)
+  interface ProvisionJob {
+    job_id: string;
+    attempt_id: string;
+    worker_id: string;
+    checkout_id: string;
+    mode: "reuse_or_build" | "rebuild" | "cleanup";
+    gpu_access: "auto" | "disabled" | "required";
+    ephemeral_dir: string | null;
+    backend_container: string | null;
+    attached_network: string | null;
+    attached_container: string | null;
+    status: "pending" | "running" | "ready" | "failed";
+    result: Record<string, unknown> | null;
+    error: string | null;
+    created_at: string;
+    updated_at: string;
+  }
+  let provisionerState: {
+    main_repo: string | null;
+    checkouts: unknown[];
+    last_heartbeat_ms: number;
+  } = { main_repo: null, checkouts: [], last_heartbeat_ms: 0 };
+  const provisionJobs = new Map<string, ProvisionJob>();
+  let provisionSeq = 0;
+
+  const authenticateProvisioner = (req: IncomingMessage): void => {
+    const auth = readHeaderString(req, "authorization");
+    if (!auth || auth !== `Bearer ${provisionerToken}`) {
+      throw new TestLabError(
+        401,
+        "PROVISIONER_UNAUTHORIZED",
+        "Wymagane poświadczenie hostowego provisionera Fullmaga.",
+      );
+    }
+  };
+
+  const openSseStream = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    filterRunId: string | null,
+  ): void => {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+
+    const writeEvent = (eventName: string, data: unknown) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    // Initial snapshot so the UI never misses state that changed before EventSource connected.
+    if (filterRunId) {
+      const run = store.getRun(filterRunId);
+      const latestAttempt = run?.attempts[run.attempts.length - 1] ?? null;
+      const logs = latestAttempt ? store.listAttemptLogs(latestAttempt.attempt_id, { limit: 1500 }) : [];
+      const liveFrame = latestAttempt ? store.getLiveFrame(latestAttempt.attempt_id)?.meta ?? null : null;
+      writeEvent("snapshot", {
+        type: "snapshot",
+        lab_run_id: filterRunId,
+        payload: { run, logs, live_frame: liveFrame },
+        emitted_at: new Date().toISOString(),
+      });
+    } else {
+      writeEvent("snapshot", {
+        type: "snapshot",
+        payload: {
+          status: store.getStatusSnapshot(serverStartedAt),
+          runs: store.listRuns(),
+          workers: store.listWorkers(),
+        },
+        emitted_at: new Date().toISOString(),
+      });
+    }
+
+    const unsubscribe = store.subscribe((msg: PortalStreamMessage) => {
+      if (filterRunId && msg.lab_run_id !== filterRunId) return;
+      writeEvent(msg.type, msg);
+    });
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(": ping\n\n");
+    }, 15_000);
+    heartbeat.unref();
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    };
+    req.once("close", cleanup);
+    res.once("close", cleanup);
+  };
+
+  // Map every configured bearer token to its portal-bound worker identity, type, and allowed environments.
+  const credentialByToken = new Map<string, WorkerCredentialBinding>();
+  for (const cred of options.workerCredentials ?? []) {
+    const token = typeof cred.token === "string" ? cred.token.trim() : "";
+    if (!token) continue;
+    credentialByToken.set(token, cred);
+  }
+
+  const authenticateWorker = (req: IncomingMessage): WorkerCredentialBinding => {
+    const auth = readHeaderString(req, "authorization");
+    if (!auth || !auth.startsWith("Bearer ")) {
+      throw new TestLabError(
+        401,
+        "WORKER_UNAUTHORIZED",
+        "Wymagane poświadczenie wykonawcy (Authorization: Bearer <token>).",
+      );
+    }
+    const token = auth.slice("Bearer ".length).trim();
+    const binding = credentialByToken.get(token);
+    if (!binding) {
+      throw new TestLabError(
+        401,
+        "WORKER_UNAUTHORIZED",
+        "Nieprawidłowe lub nieznane poświadczenie wykonawcy.",
+      );
+    }
+    return binding;
+  };
+
+  const assertBoundWorkerIdentity = (
+    binding: WorkerCredentialBinding,
+    bodyWorkerId: unknown,
+    bodyWorkerType?: unknown,
+    bodyEnvironmentIds?: readonly string[],
+  ): { environment_ids: readonly string[] | undefined } => {
+    if (typeof bodyWorkerId !== "string" || bodyWorkerId.trim() !== binding.worker_id) {
+      throw new ForbiddenError(
+        `Poświadczenie należy do wykonawcy '${binding.worker_id}', nie '${String(bodyWorkerId ?? "")}'.`,
+      );
+    }
+    if (bodyWorkerType !== undefined && bodyWorkerType !== binding.worker_type) {
+      throw new ForbiddenError(
+        `Poświadczenie '${binding.worker_id}' jest powiązane wyłącznie z typem '${binding.worker_type}'.`,
+      );
+    }
+    const allowedEnvs = binding.allowed_environment_ids ?? [];
+    if (allowedEnvs.length > 0) {
+      if (Array.isArray(bodyEnvironmentIds) && bodyEnvironmentIds.length > 0) {
+        const forbiddenEnv = bodyEnvironmentIds.find((envId) => !allowedEnvs.includes(envId));
+        if (forbiddenEnv) {
+          throw new ForbiddenError(
+            `Wykonawca '${binding.worker_id}' nie ma uprawnień do środowiska '${forbiddenEnv}'.`,
+          );
+        }
+        return { environment_ids: bodyEnvironmentIds };
+      }
+      return { environment_ids: allowedEnvs };
+    }
+    return { environment_ids: bodyEnvironmentIds };
+  };
+
+  return http.createServer((req, res) => {
+    void (async () => {
+      try {
+        const method = (req.method ?? "GET").toUpperCase();
+        const url = new URL(req.url ?? "/", "http://localhost");
+        const pathname = decodeURIComponent(url.pathname);
+
+        // API routes
+        if (pathname.startsWith("/api/")) {
+          if (method === "GET" && pathname === "/api/health") {
+            sendJson(res, 200, {
+              status: "ok",
+              service: "testlab-portal",
+              schema_version: "testlab/v1",
+              started_at: serverStartedAt,
+            });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/status") {
+            sendJson(res, 200, store.getStatusSnapshot(serverStartedAt));
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/stream") {
+            openSseStream(req, res, null);
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/provisioner/checkouts") {
+            const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
+            if (!fresh) {
+              sendJson(res, 200, {
+                available: false,
+                reason:
+                  "Hostowy agent provisionera Fullmaga nie zgłosił się w ostatnich 30s. Uruchom: node testlab/adapters/fullmag-provisioner/server.mjs",
+                checkouts: [],
+              });
+              return;
+            }
+            sendJson(res, 200, {
+              available: true,
+              main_repo: provisionerState.main_repo,
+              checkouts: provisionerState.checkouts,
+            });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/heartbeat") {
+            authenticateProvisioner(req);
+            const body = await readJsonBody<{ main_repo?: string; checkouts?: unknown[] }>(req);
+            provisionerState = {
+              main_repo: typeof body.main_repo === "string" ? body.main_repo : null,
+              checkouts: Array.isArray(body.checkouts) ? body.checkouts : [],
+              last_heartbeat_ms: Date.now(),
+            };
+            sendJson(res, 200, { ok: true, checkouts_count: provisionerState.checkouts.length });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/claim") {
+            authenticateProvisioner(req);
+            provisionerState.last_heartbeat_ms = Date.now();
+            const pending = Array.from(provisionJobs.values()).find((j) => j.status === "pending");
+            if (!pending) {
+              sendNoContent(res);
+              return;
+            }
+            pending.status = "running";
+            pending.updated_at = new Date().toISOString();
+            sendJson(res, 200, { job: pending });
+            return;
+          }
+
+          const provJobLogsMatch = pathname.match(/^\/api\/provisioner\/jobs\/([^/]+)\/logs$/);
+          if (method === "POST" && provJobLogsMatch) {
+            authenticateProvisioner(req);
+            const job = provisionJobs.get(provJobLogsMatch[1]!);
+            if (!job) {
+              sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
+              return;
+            }
+            const body = await readJsonBody<{
+              lines: Array<{ stage_key?: string; stream?: "build" | "system" | "stderr" | "stdout"; line: string }>;
+            }>(req);
+            const entries = store.appendProvisionerLogs(job.attempt_id, body.lines ?? []);
+            sendJson(res, 200, { count: entries.length });
+            return;
+          }
+
+          const provJobCompleteMatch = pathname.match(/^\/api\/provisioner\/jobs\/([^/]+)\/complete$/);
+          if (method === "POST" && provJobCompleteMatch) {
+            authenticateProvisioner(req);
+            const job = provisionJobs.get(provJobCompleteMatch[1]!);
+            if (!job) {
+              sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
+              return;
+            }
+            const body = await readJsonBody<{
+              status: "ready" | "failed";
+              result?: Record<string, unknown>;
+              error?: string;
+            }>(req);
+            job.status = body.status === "ready" ? "ready" : "failed";
+            job.result = body.result ?? null;
+            job.error = body.error ?? null;
+            job.updated_at = new Date().toISOString();
+            sendJson(res, 200, { job });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/environments") {
+            sendJson(res, 200, { environments: store.listEnvironments() });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/events") {
+            const limitParam = Number(url.searchParams.get("limit") ?? "50");
+            const limit = Number.isFinite(limitParam) ? limitParam : 50;
+            sendJson(res, 200, { events: store.listRecentEvents(limit) });
+            return;
+          }
+
+          // Scenarios & drafts
+          if (method === "GET" && pathname === "/api/scenarios") {
+            const scenarios = store.listScenarios({
+              mode: url.searchParams.get("mode"),
+              status: url.searchParams.get("status"),
+              q: url.searchParams.get("q"),
+            });
+            sendJson(res, 200, { scenarios });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/scenarios") {
+            const body = await readJsonBody<ScenarioDraftInput>(req);
+            const idemKey = readHeaderString(req, "idempotency-key");
+            const scenario = store.createScenarioDraft(body, idemKey);
+            const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(scenario.latest_version_id)}`;
+            sendJson(res, 201, { scenario, card_url });
+            return;
+          }
+
+          const scenarioMatch = pathname.match(/^\/api\/scenarios\/([^/]+)$/);
+          if (method === "GET" && scenarioMatch) {
+            const scenario = store.getScenario(scenarioMatch[1]!);
+            if (!scenario) {
+              sendJson(res, 404, { error: "Nie znaleziono scenariusza.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { scenario });
+            return;
+          }
+
+          if (method === "DELETE" && scenarioMatch) {
+            const deleted = store.deleteScenario(scenarioMatch[1]!);
+            sendJson(res, 200, deleted);
+            return;
+          }
+
+          const scenarioVersionsMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/versions$/);
+          if (method === "POST" && scenarioVersionsMatch) {
+            const body = await readJsonBody<Omit<ScenarioDraftInput, "scenario_id">>(req);
+            const idemKey = readHeaderString(req, "idempotency-key");
+            const { scenario, version, reused } = store.createScenarioVersion(
+              scenarioVersionsMatch[1]!,
+              body,
+              idemKey,
+            );
+            const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(version.version_id)}`;
+            sendJson(res, reused ? 200 : 201, { scenario, version, reused, card_url });
+            return;
+          }
+
+          const scenarioRollbackMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/rollback$/);
+          if (method === "POST" && scenarioRollbackMatch) {
+            const body = await readJsonBody<{
+              target_version_id?: string | null;
+              expected_previous_version_id?: string | null;
+              actor?: string;
+              actor_role?: ActorRole;
+              reason?: string | null;
+            }>(req);
+            const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const { scenario, activation } = store.rollbackScenarioVersion(
+              scenarioRollbackMatch[1]!,
+              {
+                ...body,
+                actor_role: body.actor_role ?? headerRole ?? "activator",
+              },
+            );
+            sendJson(res, 200, { scenario, activation });
+            return;
+          }
+
+          const scenarioActivationsMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/activations$/);
+          if (method === "GET" && scenarioActivationsMatch) {
+            sendJson(res, 200, {
+              activations: store.listVersionActivations(scenarioActivationsMatch[1]!),
+            });
+            return;
+          }
+
+          // Authoring / demonstration sessions
+          if (method === "GET" && pathname === "/api/authoring-sessions") {
+            const sessions = store.listAuthoringSessions(url.searchParams.get("scenario_id"));
+            sendJson(res, 200, { sessions });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/authoring-sessions") {
+            const body = await readJsonBody<{
+              scenario_id: string;
+              environment_id?: string | null;
+              client_id?: AuthoringClientId;
+              author?: string;
+              max_actions?: number;
+              timeout_s?: number;
+            }>(req);
+            const session = store.startAuthoringSession(body);
+            sendJson(res, 201, { session });
+            return;
+          }
+
+          const sessionMatch = pathname.match(/^\/api\/authoring-sessions\/([^/]+)$/);
+          if (method === "GET" && sessionMatch) {
+            const session = store.getAuthoringSession(sessionMatch[1]!);
+            if (!session) {
+              sendJson(res, 404, { error: "Nie znaleziono sesji demonstracji.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { session });
+            return;
+          }
+
+          const sessionActionsMatch = pathname.match(/^\/api\/authoring-sessions\/([^/]+)\/actions$/);
+          if (method === "POST" && sessionActionsMatch) {
+            const body = await readJsonBody<{
+              action_type: string;
+              selector_or_command?: string | null;
+              observed_effect: string;
+              payload?: Record<string, unknown>;
+            }>(req);
+            const session = store.recordAuthoringSessionAction(sessionActionsMatch[1]!, body);
+            sendJson(res, 200, { session });
+            return;
+          }
+
+          const sessionFinishMatch = pathname.match(/^\/api\/authoring-sessions\/([^/]+)\/finish$/);
+          if (method === "POST" && sessionFinishMatch) {
+            const session = store.finishAuthoringSession(sessionFinishMatch[1]!);
+            sendJson(res, 200, { session, evidence_ids: session.evidence_ids });
+            return;
+          }
+
+          const versionMatch = pathname.match(/^\/api\/versions\/([^/]+)$/);
+          if (method === "GET" && versionMatch) {
+            const version = store.getVersion(versionMatch[1]!);
+            if (!version) {
+              sendJson(res, 404, { error: "Nie znaleziono wersji scenariusza.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { version });
+            return;
+          }
+
+          const versionPkgMatch = pathname.match(/^\/api\/versions\/([^/]+)\/package$/);
+          if (method === "GET" && versionPkgMatch) {
+            const version = store.getVersion(versionPkgMatch[1]!);
+            if (!version) {
+              sendJson(res, 404, { error: "Nie znaleziono wersji scenariusza.", code: "NOT_FOUND" });
+              return;
+            }
+            const pkg = store.readPackageBundle(version.package_sha256);
+            if (!pkg) {
+              sendJson(res, 404, { error: "Nie znaleziono pakietu wersji.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { package: pkg });
+            return;
+          }
+
+          const versionDiffMatch = pathname.match(/^\/api\/versions\/([^/]+)\/diff$/);
+          if (method === "GET" && versionDiffMatch) {
+            const diff = store.diffScenarioVersions(
+              versionDiffMatch[1]!,
+              url.searchParams.get("against"),
+            );
+            sendJson(res, 200, { diff });
+            return;
+          }
+
+          const versionVerifyMatch = pathname.match(/^\/api\/versions\/([^/]+)\/verify$/);
+          if (method === "POST" && versionVerifyMatch) {
+            const body = await readJsonBody<{
+              environment_id?: string | null;
+              requested_profile?: string | null;
+              required_passes?: number;
+              requested_by?: string;
+            }>(req);
+            const qualification = store.startVersionQualification(versionVerifyMatch[1]!, body);
+            sendJson(res, 202, { qualification });
+            return;
+          }
+
+          const versionQualsMatch = pathname.match(/^\/api\/versions\/([^/]+)\/qualifications$/);
+          if (method === "GET" && versionQualsMatch) {
+            sendJson(res, 200, {
+              qualifications: store.listVersionQualifications(versionQualsMatch[1]!),
+            });
+            return;
+          }
+
+          const versionActivateMatch = pathname.match(/^\/api\/versions\/([^/]+)\/activate$/);
+          if (method === "POST" && versionActivateMatch) {
+            const body = await readJsonBody<{
+              actor?: string;
+              actor_role?: ActorRole;
+              expected_previous_version_id?: string | null;
+              criteria_review_approved?: boolean;
+              reason?: string | null;
+            }>(req);
+            const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const { scenario, activation } = store.activateScenarioVersion(
+              versionActivateMatch[1]!,
+              {
+                ...body,
+                actor_role: body.actor_role ?? headerRole ?? "activator",
+              },
+            );
+            sendJson(res, 200, { scenario, activation });
+            return;
+          }
+
+          // Reference artifacts
+          if (method === "GET" && pathname === "/api/references") {
+            sendJson(res, 200, { references: store.listReferenceArtifacts() });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/references") {
+            const body = await readJsonBody<ReferenceArtifactInput>(req);
+            const reference = store.registerReferenceArtifact(body);
+            sendJson(res, 201, { reference });
+            return;
+          }
+
+          const refMatch = pathname.match(/^\/api\/references\/([^/]+)$/);
+          if (method === "GET" && refMatch) {
+            const reference = store.getReferenceArtifact(refMatch[1]!);
+            if (!reference) {
+              sendJson(res, 404, { error: "Nie znaleziono wzorca referencyjnego.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { reference });
+            return;
+          }
+
+          // Attempt artifacts & certified result.json
+          const attemptResultMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/result$/);
+          if (method === "GET" && attemptResultMatch) {
+            const result = store.getAttemptResult(attemptResultMatch[1]!);
+            if (!result) {
+              sendJson(res, 404, { error: "Brak zatwierdzonego wyniku dla próby.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { result });
+            return;
+          }
+
+          const attemptReconcileMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/reconcile$/);
+          if (method === "POST" && attemptReconcileMatch) {
+            const body = await readJsonBody<ReconcileAttemptInput>(req);
+            const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const run = store.reconcileAttempt(attemptReconcileMatch[1]!, {
+              ...body,
+              actor_role: body.actor_role ?? headerRole ?? "operator",
+            });
+            sendJson(res, 200, { run });
+            return;
+          }
+
+          const attemptStagesMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/stages$/);
+          if (method === "GET" && attemptStagesMatch) {
+            sendJson(res, 200, { stages: store.listAttemptStages(attemptStagesMatch[1]!) });
+            return;
+          }
+
+          const attemptLogsMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/logs$/);
+          if (method === "GET" && attemptLogsMatch) {
+            const stageKey = url.searchParams.get("stage");
+            const afterRaw = Number(url.searchParams.get("after_id") ?? "0");
+            const limitRaw = Number(url.searchParams.get("limit") ?? "1000");
+            sendJson(res, 200, {
+              logs: store.listAttemptLogs(attemptLogsMatch[1]!, {
+                stageKey,
+                afterLogId: Number.isFinite(afterRaw) ? afterRaw : 0,
+                limit: Number.isFinite(limitRaw) ? limitRaw : 1000,
+              }),
+            });
+            return;
+          }
+
+          const attemptLiveFrameMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/live-frame$/);
+          if (method === "GET" && attemptLiveFrameMatch) {
+            const frame = store.getLiveFrame(attemptLiveFrameMatch[1]!);
+            if (!frame) {
+              sendNoContent(res);
+              return;
+            }
+            if (url.searchParams.get("format") === "meta") {
+              sendJson(res, 200, { frame: frame.meta });
+              return;
+            }
+            res.writeHead(200, {
+              "Content-Type": frame.meta.mime_type,
+              "Content-Length": frame.buffer.length,
+              "Cache-Control": "no-store",
+              "X-TestLab-Frame-Seq": String(frame.meta.seq),
+              "X-TestLab-Frame-Captured-At": frame.meta.captured_at,
+            });
+            res.end(frame.buffer);
+            return;
+          }
+
+          const attemptArtifactsListMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/artifacts$/);
+          if (method === "GET" && attemptArtifactsListMatch) {
+            sendJson(res, 200, {
+              artifacts: store.listAttemptArtifacts(attemptArtifactsListMatch[1]!),
+            });
+            return;
+          }
+
+          const attemptArtifactFileMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/artifacts\/(.+)$/);
+          if (method === "GET" && attemptArtifactFileMatch) {
+            const file = store.readAttemptArtifactFile(
+              attemptArtifactFileMatch[1]!,
+              attemptArtifactFileMatch[2]!,
+            );
+            if (!file) {
+              sendJson(res, 404, { error: "Nie znaleziono artefaktu próby.", code: "NOT_FOUND" });
+              return;
+            }
+            res.writeHead(200, {
+              "Content-Type": file.record.content_type,
+              "Content-Length": file.content.length,
+              "Cache-Control": "no-store",
+              "X-Content-Type-Options": "nosniff",
+              ETag: `"${file.record.sha256}"`,
+            });
+            res.end(file.content);
+            return;
+          }
+
+          // Queue & runs
+          if (method === "GET" && pathname === "/api/runs") {
+            const runs = store.listRuns({
+              mode: url.searchParams.get("mode"),
+              status: url.searchParams.get("status"),
+            });
+            sendJson(res, 200, { runs });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/runs") {
+            const body = await readJsonBody<EnqueueRunInput>(req);
+            const idemKey = readHeaderString(req, "idempotency-key") ?? body.idempotency_key ?? null;
+            const { run, reused } = store.enqueueRun({
+              ...body,
+              idempotency_key: idemKey,
+            });
+            sendJson(res, reused ? 200 : 202, {
+              lab_run_id: run.lab_run_id,
+              attempt_id: run.attempts[0]?.attempt_id ?? null,
+              reused,
+              run,
+            });
+            return;
+          }
+
+          const runMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
+          if (method === "GET" && runMatch) {
+            const run = store.getRun(runMatch[1]!);
+            if (!run) {
+              sendJson(res, 404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { run });
+            return;
+          }
+
+          const runEventsMatch = pathname.match(/^\/api\/runs\/([^/]+)\/events$/);
+          if (method === "GET" && runEventsMatch) {
+            const run = store.getRun(runEventsMatch[1]!);
+            if (!run) {
+              sendJson(res, 404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { events: store.getRunEvents(runEventsMatch[1]!) });
+            return;
+          }
+
+          const runStreamMatch = pathname.match(/^\/api\/runs\/([^/]+)\/stream$/);
+          if (method === "GET" && runStreamMatch) {
+            const run = store.getRun(runStreamMatch[1]!);
+            if (!run) {
+              sendJson(res, 404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
+              return;
+            }
+            openSseStream(req, res, runStreamMatch[1]!);
+            return;
+          }
+
+          // Stage 4: Suites, Pipelines, Schedules & CI API
+          if (method === "GET" && pathname === "/api/suites") {
+            sendJson(res, 200, { suites: store.listSuites() });
+            return;
+          }
+          if (method === "POST" && pathname === "/api/suites") {
+            const body = await readJsonBody<TestSuiteInput>(req);
+            const suite = store.createSuite(body);
+            sendJson(res, 201, { suite });
+            return;
+          }
+          const suiteMatch = pathname.match(/^\/api\/suites\/([^/]+)$/);
+          if (method === "PATCH" && suiteMatch) {
+            const body = await readJsonBody<Partial<TestSuiteInput>>(req);
+            const suite = store.updateSuite(suiteMatch[1]!, body);
+            sendJson(res, 200, { suite });
+            return;
+          }
+          const suiteRunMatch = pathname.match(/^\/api\/suites\/([^/]+)\/run$/);
+          if (method === "POST" && suiteRunMatch) {
+            const body = await readJsonBody<{
+              environment_id?: string | null;
+              target_checkout?: string | null;
+              provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+              trigger_source?: "portal" | "ci" | "schedule";
+              requested_by?: string;
+            }>(req);
+            const idemKey = readHeaderString(req, "idempotency-key");
+            const out = store.runSuite(suiteRunMatch[1]!, {
+              ...body,
+              idempotency_key: idemKey,
+            });
+            sendJson(res, 202, out);
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/pipelines") {
+            sendJson(res, 200, { pipelines: store.listPipelines() });
+            return;
+          }
+          if (method === "POST" && pathname === "/api/pipelines") {
+            const body = await readJsonBody<TestPipelineInput>(req);
+            const pipeline = store.createPipeline(body);
+            sendJson(res, 201, { pipeline });
+            return;
+          }
+          const pipelineMatch = pathname.match(/^\/api\/pipelines\/([^/]+)$/);
+          if (method === "PATCH" && pipelineMatch) {
+            const body = await readJsonBody<Partial<TestPipelineInput>>(req);
+            const pipeline = store.updatePipeline(pipelineMatch[1]!, body);
+            sendJson(res, 200, { pipeline });
+            return;
+          }
+          const pipelineRunCreateMatch = pathname.match(/^\/api\/pipelines\/([^/]+)\/run$/);
+          if (method === "POST" && pipelineRunCreateMatch) {
+            const body = await readJsonBody<{
+              environment_id?: string | null;
+              target_checkout?: string | null;
+              provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+              trigger_source?: "portal" | "ci" | "schedule";
+              requested_by?: string;
+            }>(req);
+            const idemKey = readHeaderString(req, "idempotency-key");
+            const out = store.startPipelineRun(pipelineRunCreateMatch[1]!, {
+              ...body,
+              idempotency_key: idemKey,
+            });
+            sendJson(res, out.reused ? 200 : 202, out);
+            return;
+          }
+          if (method === "GET" && pathname === "/api/pipeline-runs") {
+            sendJson(res, 200, { pipeline_runs: store.listPipelineRuns() });
+            return;
+          }
+          const pipelineRunGetMatch = pathname.match(/^\/api\/pipeline-runs\/([^/]+)$/);
+          if (method === "GET" && pipelineRunGetMatch) {
+            const prun = store.getPipelineRun(pipelineRunGetMatch[1]!);
+            if (!prun) {
+              sendJson(res, 404, { error: "Nie znaleziono wykonania pipeline'u.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { pipeline_run: prun });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/schedules") {
+            sendJson(res, 200, { schedules: store.listSchedules() });
+            return;
+          }
+          if (method === "POST" && pathname === "/api/schedules") {
+            const body = await readJsonBody<ScheduleInput>(req);
+            const schedule = store.createSchedule(body);
+            sendJson(res, 201, { schedule });
+            return;
+          }
+          const scheduleMatch = pathname.match(/^\/api\/schedules\/([^/]+)$/);
+          if (method === "PATCH" && scheduleMatch) {
+            const body = await readJsonBody<Partial<ScheduleInput>>(req);
+            const schedule = store.updateSchedule(scheduleMatch[1]!, body);
+            sendJson(res, 200, { schedule });
+            return;
+          }
+          const scheduleOccMatch = pathname.match(/^\/api\/schedules\/([^/]+)\/occurrences$/);
+          if (method === "GET" && scheduleOccMatch) {
+            sendJson(res, 200, { occurrences: store.listScheduleOccurrences(scheduleOccMatch[1]!) });
+            return;
+          }
+          if (method === "POST" && pathname === "/api/schedules/tick") {
+            const body = await readJsonBody<{ now_iso?: string }>(req);
+            const occurrences = store.tickSchedules(body.now_iso);
+            sendJson(res, 200, { occurrences });
+            return;
+          }
+
+          // CI API (machine-readable trigger & status summary for PR / commit gating)
+          if (method === "POST" && pathname === "/api/ci/runs") {
+            const body = await readJsonBody<{
+              scenario_id?: string;
+              suite_id?: string;
+              pipeline_id?: string;
+              version_id?: string;
+              environment_id?: string;
+              target_checkout?: string;
+              provision_mode?: "reuse_or_build" | "rebuild" | "none";
+              requested_by?: string;
+            }>(req);
+            const idemKey = readHeaderString(req, "idempotency-key");
+            if (body.pipeline_id) {
+              const out = store.startPipelineRun(body.pipeline_id, {
+                environment_id: body.environment_id,
+                target_checkout: body.target_checkout,
+                provision_mode: body.provision_mode,
+                trigger_source: "ci",
+                requested_by: body.requested_by ?? "ci",
+                idempotency_key: idemKey,
+              });
+              sendJson(res, out.reused ? 200 : 202, {
+                kind: "pipeline",
+                ...out,
+              });
+              return;
+            }
+            if (body.suite_id) {
+              const out = store.runSuite(body.suite_id, {
+                environment_id: body.environment_id,
+                target_checkout: body.target_checkout,
+                provision_mode: body.provision_mode,
+                trigger_source: "ci",
+                requested_by: body.requested_by ?? "ci",
+                idempotency_key: idemKey,
+              });
+              sendJson(res, 202, { kind: "suite", ...out });
+              return;
+            }
+            if (body.scenario_id) {
+              const out = store.enqueueRun({
+                scenario_id: body.scenario_id,
+                version_id: body.version_id,
+                environment_id: body.environment_id,
+                target_checkout: body.target_checkout,
+                provision_mode: body.provision_mode,
+                trigger_source: "ci",
+                requested_by: body.requested_by ?? "ci",
+                idempotency_key: idemKey,
+              });
+              sendJson(res, out.reused ? 200 : 202, { kind: "scenario", ...out });
+              return;
+            }
+            throw new ValidationError("Podaj scenario_id, suite_id albo pipeline_id.");
+          }
+
+          const ciRunMatch = pathname.match(/^\/api\/ci\/runs\/([^/]+)$/);
+          if (method === "GET" && ciRunMatch) {
+            const id = ciRunMatch[1]!;
+            const prun = store.getPipelineRun(id);
+            if (prun) {
+              const childRuns = prun.run_ids
+                .map((rid) => store.getRun(rid))
+                .filter((r): r is NonNullable<typeof r> => r !== null);
+              sendJson(res, 200, {
+                kind: "pipeline",
+                status: prun.status,
+                verdict: prun.verdict,
+                exit_code: prun.status !== "completed" ? null : prun.verdict === "passed" ? 0 : 1,
+                pipeline_run: prun,
+                runs: childRuns,
+              });
+              return;
+            }
+            const run = store.getRun(id);
+            if (!run) {
+              sendJson(res, 404, { error: "Nie znaleziono wykonania CI.", code: "NOT_FOUND" });
+              return;
+            }
+            const latest = run.attempts[run.attempts.length - 1] ?? null;
+            sendJson(res, 200, {
+              kind: "scenario",
+              status: run.status,
+              verdict: run.verdict,
+              exit_code: run.status !== "completed" ? null : run.verdict === "passed" ? 0 : 1,
+              target_checkout: run.target_checkout,
+              target_commit: run.target_commit,
+              target_software_version: latest?.target_software_version ?? null,
+              version_id: run.version_id,
+              attempt_id: latest?.attempt_id ?? null,
+              result: latest?.result ?? null,
+            });
+            return;
+          }
+
+          const runCancelMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cancel$/);
+          if (method === "POST" && runCancelMatch) {
+            const body = await readJsonBody<{ requested_by?: string }>(req);
+            const run = store.cancelRun(runCancelMatch[1]!, body.requested_by);
+            sendJson(res, 200, { run });
+            return;
+          }
+
+          // Shared worker dispatch protocol
+          if (method === "GET" && pathname === "/api/workers") {
+            sendJson(res, 200, { workers: store.listWorkers() });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/workers/register") {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerRegisterInput>(req);
+            const { environment_ids } = assertBoundWorkerIdentity(
+              binding,
+              body.worker_id,
+              body.worker_type,
+              body.environment_ids,
+            );
+            const worker = store.registerWorker({
+              ...body,
+              worker_id: binding.worker_id,
+              worker_type: binding.worker_type,
+              environment_ids,
+            });
+            sendJson(res, 200, { worker });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/workers/claim") {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerClaimRequest>(req);
+            const { environment_ids } = assertBoundWorkerIdentity(
+              binding,
+              body.worker_id,
+              body.worker_type,
+              body.environment_ids,
+            );
+            const assignment = store.claimNextAttempt({
+              ...body,
+              worker_id: binding.worker_id,
+              worker_type: binding.worker_type,
+              environment_ids,
+            });
+            if (!assignment) {
+              sendNoContent(res);
+              return;
+            }
+            sendJson(res, 200, { assignment });
+            return;
+          }
+
+          const heartbeatMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/heartbeat$/);
+          if (method === "POST" && heartbeatMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerHeartbeatRequest>(req);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const attempt = store.heartbeatAttempt(heartbeatMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
+            sendJson(res, 200, {
+              attempt,
+              cancel_requested: attempt.cancel_requested,
+              cancel_requested_at: attempt.cancel_requested_at,
+            });
+            return;
+          }
+
+          const workerEventsMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/events$/);
+          if (method === "POST" && workerEventsMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerEventBatchRequest>(req);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const events = store.appendAttemptEvents(workerEventsMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
+            sendJson(res, 200, { events });
+            return;
+          }
+
+          const workerStageMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/stage$/);
+          if (method === "POST" && workerStageMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerStageUpdateRequest>(req);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const stage = store.updateAttemptStage(workerStageMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
+            sendJson(res, 200, { stage });
+            return;
+          }
+
+          const workerLogsMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/logs$/);
+          if (method === "POST" && workerLogsMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerLogBatchRequest>(req);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const logs = store.appendAttemptLogs(workerLogsMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
+            sendJson(res, 200, { logs });
+            return;
+          }
+
+          const workerLiveFrameMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/live-frame$/);
+          if (method === "POST" && workerLiveFrameMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerLiveFrameRequest>(req, 4 * 1024 * 1024);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const frame = store.setLiveFrame(workerLiveFrameMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
+            sendJson(res, 200, { frame });
+            return;
+          }
+
+          const workerProvisionCreateMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/provision$/);
+          if (method === "POST" && workerProvisionCreateMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<{
+              worker_id: string;
+              checkout_id: string;
+              mode?: "reuse_or_build" | "rebuild" | "cleanup";
+              gpu_access?: "auto" | "disabled" | "required";
+              ephemeral_dir?: string | null;
+              backend_container?: string | null;
+              attached_network?: string | null;
+              attached_container?: string | null;
+            }>(req);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
+            if (!fresh) {
+              throw new TestLabError(
+                503,
+                "PROVISIONER_OFFLINE",
+                "Hostowy agent provisionera Fullmaga nie jest aktywny. Uruchom na hoście: node testlab/adapters/fullmag-provisioner/server.mjs",
+              );
+            }
+            const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
+            const now = new Date().toISOString();
+            const job: ProvisionJob = {
+              job_id: jobId,
+              attempt_id: workerProvisionCreateMatch[1]!,
+              worker_id: binding.worker_id,
+              checkout_id: String(body.checkout_id || "master").trim(),
+              mode:
+                body.mode === "rebuild" || body.mode === "cleanup" ? body.mode : "reuse_or_build",
+              gpu_access:
+                body.gpu_access === "disabled" || body.gpu_access === "required"
+                  ? body.gpu_access
+                  : "auto",
+              ephemeral_dir:
+                typeof body.ephemeral_dir === "string" && body.ephemeral_dir.trim()
+                  ? body.ephemeral_dir.trim()
+                  : null,
+              backend_container:
+                typeof body.backend_container === "string" && body.backend_container.trim()
+                  ? body.backend_container.trim()
+                  : null,
+              attached_network:
+                typeof body.attached_network === "string" && body.attached_network.trim()
+                  ? body.attached_network.trim()
+                  : null,
+              attached_container:
+                typeof body.attached_container === "string" && body.attached_container.trim()
+                  ? body.attached_container.trim()
+                  : null,
+              status: "pending",
+              result: null,
+              error: null,
+              created_at: now,
+              updated_at: now,
+            };
+            provisionJobs.set(jobId, job);
+            sendJson(res, 202, { job });
+            return;
+          }
+
+          const workerProvisionGetMatch = pathname.match(
+            /^\/api\/workers\/attempts\/([^/]+)\/provision\/([^/]+)$/,
+          );
+          if (method === "GET" && workerProvisionGetMatch) {
+            authenticateWorker(req);
+            const job = provisionJobs.get(workerProvisionGetMatch[2]!);
+            if (!job || job.attempt_id !== workerProvisionGetMatch[1]) {
+              sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { job });
+            return;
+          }
+
+          const workerPackageMatch = pathname.match(/^\/api\/workers\/packages\/([a-f0-9]{64})$/);
+          if (method === "GET" && workerPackageMatch) {
+            authenticateWorker(req);
+            const pkg = store.readPackageBundle(workerPackageMatch[1]!);
+            if (!pkg) {
+              sendJson(res, 404, { error: "Nie znaleziono pakietu testowego.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { package: pkg });
+            return;
+          }
+
+          const workerArtifactsMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts$/);
+          if (method === "POST" && workerArtifactsMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerArtifactUploadRequest>(
+              req,
+              MAX_ARTIFACT_BODY_BYTES,
+            );
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const artifact = store.uploadAttemptArtifact(workerArtifactsMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
+            sendJson(res, 201, { artifact });
+            return;
+          }
+
+          const completeMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/complete$/);
+          if (method === "POST" && completeMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerCompleteAttemptRequest>(req);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const run = store.completeAttempt(completeMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
+            sendJson(res, 200, { run });
+            return;
+          }
+
+          sendJson(res, 404, {
+            error: `Nieznany zasób API: ${method} ${pathname}`,
+            code: "ENDPOINT_NOT_FOUND",
+          });
+          return;
+        }
+
+        // Static web frontend under the same portal URL
+        if ((method === "GET" || method === "HEAD") && webDistDir) {
+          if (serveStaticFile(res, webDistDir, pathname)) {
+            return;
+          }
+        }
+
+        sendJson(res, 404, {
+          error: `Nie znaleziono zasobu: ${pathname}`,
+          code: "NOT_FOUND",
+        });
+      } catch (error) {
+        if (error instanceof TestLabError) {
+          sendJson(res, error.statusCode, {
+            error: error.message,
+            code: error.code,
+            issues: error.issues,
+          });
+          return;
+        }
+
+        // Keep internal exception details in server logs; never leak stack/messages in HTTP 500 responses.
+        console.error(
+          JSON.stringify({
+            event: "testlab.portal.internal_error",
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        sendJson(res, 500, {
+          error: "Wewnętrzny błąd portalu TestLab.",
+          code: "INTERNAL_ERROR",
+        });
+      }
+    })();
+  });
+}

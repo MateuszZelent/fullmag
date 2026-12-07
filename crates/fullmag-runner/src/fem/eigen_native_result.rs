@@ -164,11 +164,25 @@ fn native_modal_typed_modes<'a>(
             ),
         });
     }
+    let execution_lane = result
+        .get("execution_lane")
+        .and_then(serde_json::Value::as_str);
     if !typed.mode_cluster_ids.is_empty() {
-        return Err(RunError {
-            message: "native CPU typed modal result must leave backend cluster IDs unavailable"
-                .to_string(),
-        });
+        if execution_lane != Some("production_gpu") {
+            return Err(RunError {
+                message: "native CPU typed modal result must leave backend cluster IDs unavailable"
+                    .to_string(),
+            });
+        }
+        if typed.mode_cluster_ids.len() != mode_count {
+            return Err(RunError {
+                message: format!(
+                    "native GPU typed modal mode_cluster_ids count disagrees with modes[]: modes={}, cluster_ids={}",
+                    mode_count,
+                    typed.mode_cluster_ids.len()
+                ),
+            });
+        }
     }
 
     let mut typed_modes = Vec::with_capacity(mode_count);
@@ -3353,5 +3367,28 @@ mod tests {
             "unexpected error: {}",
             ignored.message
         );
+    }
+
+    #[test]
+    fn gpu_typed_modal_result_accepts_matching_cluster_ids_while_cpu_forbids_them() {
+        let (mut metadata, mut buffers) = shared_poisson_typed_fixture();
+        buffers.mode_cluster_ids = vec![0, 1];
+
+        metadata["execution_lane"] = serde_json::json!("production_cpu");
+        assert!(native_modal_typed_modes(&metadata, &buffers)
+            .unwrap_err()
+            .message
+            .contains("backend cluster IDs unavailable"));
+
+        metadata["execution_lane"] = serde_json::json!("production_gpu");
+        let modes = native_modal_typed_modes(&metadata, &buffers)
+            .expect("production_gpu typed modal result should accept matching cluster IDs");
+        assert_eq!(modes.len(), 2);
+
+        buffers.mode_cluster_ids = vec![0];
+        assert!(native_modal_typed_modes(&metadata, &buffers)
+            .unwrap_err()
+            .message
+            .contains("mode_cluster_ids count disagrees"));
     }
 }

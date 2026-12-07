@@ -76,7 +76,7 @@ export function buildAnisotropyAndZeemanRows(): InspectorRowSpec<PhysicsModuleDr
     },
     {
       type: "readonly",
-      label: "Anisotropy field (Bk = 2·Ku1/Ms)",
+      label: "Anisotropy field (Bk = 2·(Ku1 + 2·Ku2)/Ms)",
       symbol: (
         <>
           B<sub>k</sub>
@@ -91,7 +91,7 @@ export function buildAnisotropyAndZeemanRows(): InspectorRowSpec<PhysicsModuleDr
         typeof d.materialMs === "number" &&
         Number.isFinite(d.materialMs) &&
         d.materialMs > 0
-          ? `${((2 * d.ku1) / d.materialMs).toPrecision(4)} T`
+          ? `${((2 * (d.ku1 + 2 * (Number.isFinite(d.ku2) ? d.ku2 : 0))) / d.materialMs).toPrecision(4)} T`
           : "Requires active Ku1 and assigned Ms > 0",
     },
     /* Cubic Anisotropy */

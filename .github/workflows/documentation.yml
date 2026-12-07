@@ -52,12 +52,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          consecutive=0
           for attempt in $(seq 1 20); do
             if gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
               --jq '.artifacts[].name' 2>/dev/null | grep -Fxq "github-pages"; then
-              echo "GitHub Pages artifact metadata visible on attempt ${attempt}."
-              exit 0
+              consecutive=$((consecutive + 1))
+              echo "GitHub Pages artifact metadata visible (check ${consecutive}/3 on attempt ${attempt})."
+              if [[ "$consecutive" -ge 3 ]]; then
+                exit 0
+              fi
+              sleep 4
+              continue
             fi
+            consecutive=0
             echo "Waiting for github-pages artifact metadata (attempt ${attempt}/20)..."
             sleep 3
           done

@@ -13,16 +13,19 @@ import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Switch } from "@/shared/ui/Switch";
 import {
+  buildFourierDispersionHeatmap,
   formatScientificNumber,
   regimeDisplayLabel,
   resolveDispersionBundle,
   type DispersionUiRegime,
 } from "../dispersionModel";
 import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore";
+import { useDispersionSessionSync } from "../useDispersionSessionSync";
 
 const REGIMES: readonly DispersionUiRegime[] = ["dipolar_de_bv", "exchange_wide", "oop_fvmsw"];
 
 export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  useDispersionSessionSync();
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
   const analysisContext = useAnalysisContextStore();
@@ -51,6 +54,10 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const f0GHz = useDispersionSelector((s) => s.f0GHz);
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
+  const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
+  const nativeFourierGrid = nativeFourierSpectrum
+    ? buildFourierDispersionHeatmap(nativeFourierSpectrum)
+    : null;
 
   const bundle = resolveDispersionBundle({
     activeSource,
@@ -65,6 +72,9 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     angleDeg,
     surfaceGridSize: 20,
     ifcGridSize: 24,
+    nativeFourierHeatmap: nativeFourierGrid?.heatmap1D ?? null,
+    nativeFourierPoints: nativeFourierGrid?.simulated1DPoints,
+    nativeFourierModeCount: nativeFourierSpectrum?.modes.length ?? null,
     api: kernelApi,
     sessionScopeKey: activeSessionScopeKey,
   });
@@ -85,7 +95,13 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         <strong style={{ fontSize: "var(--fm-font-size-sm)", color: "var(--fm-text-primary)" }}>
           Dispersion Sources
         </strong>
-        <Badge variant={bundle.isAnalyticModel ? "warning" : "accent"}>
+        <Badge
+          variant={
+            bundle.hasSimulated2DGrid || bundle.hasSimulatedFourierSpectrum
+              ? "accent"
+              : "warning"
+          }
+        >
           {bundle.provenanceBadge}
         </Badge>
       </div>
@@ -119,19 +135,43 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
           Derived &amp; Simulated Datasets
         </span>
-        {bundle.availableDerivedDatasets.length === 0 ? (
+        {nativeFourierSpectrum ? (
           <div
             style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 2,
               padding: "var(--fm-space-2)",
-              border: "1px solid var(--fm-border-subtle)",
+              border: "1px solid var(--fm-accent)",
               borderRadius: "var(--fm-radius-md)",
+              background: "var(--fm-bg-surface)",
               fontSize: "var(--fm-font-size-xs)",
-              color: "var(--fm-text-muted)",
             }}
           >
-            No 2D/1D dispersion datasets registered yet — displaying{" "}
-            <strong>{bundle.modelMeta.shortName}</strong> <strong>ANALYTIC MODEL</strong>.
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-1)" }}>
+              <strong style={{ color: "var(--fm-text-primary)" }}>FEM Fourier I(k, f)</strong>
+              <Badge variant="accent">{nativeFourierSpectrum.modes.length} modes</Badge>
+            </div>
+            <span style={{ color: "var(--fm-text-muted)" }}>
+              Simulated eigenmodes · {nativeFourierSpectrum.weighting} · {nativeFourierSpectrum.kVectorsRadPerM.length} k-pts
+            </span>
           </div>
+        ) : null}
+        {bundle.availableDerivedDatasets.length === 0 ? (
+          nativeFourierSpectrum ? null : (
+            <div
+              style={{
+                padding: "var(--fm-space-2)",
+                border: "1px solid var(--fm-border-subtle)",
+                borderRadius: "var(--fm-radius-md)",
+                fontSize: "var(--fm-font-size-xs)",
+                color: "var(--fm-text-muted)",
+              }}
+            >
+              No 2D/1D dispersion datasets registered yet — displaying{" "}
+              <strong>{bundle.modelMeta.shortName}</strong> <strong>ANALYTIC MODEL</strong>.
+            </div>
+          )
         ) : (
           bundle.availableDerivedDatasets.map((ds) => {
             const selected = bundle.activeDerivedDataset?.id === ds.id;

@@ -3,7 +3,7 @@
 import { Waves } from "lucide-react";
 
 import { Badge } from "@/shared/ui/Badge";
-import { Input } from "@/shared/ui/Input";
+import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { ShapeNormalVectorEditor } from "@/shared/ui/material";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 import { Switch } from "@/shared/ui/Switch";
@@ -36,17 +36,12 @@ export function MagnetoelasticModuleCard({
   onChange,
   readOnly = false,
 }: MagnetoelasticModuleCardProps) {
-  const parseFinite = (raw: string, fallback: number): number => {
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) ? parsed : fallback;
-  };
-
   return (
     <div
       className="flex flex-col gap-3 rounded-[var(--fm-radius-md)] border border-[var(--fm-border)] bg-[var(--fm-surface-2)] p-3"
       data-testid="magnetoelastic-module-card"
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fm-text)]">
           <Waves aria-hidden="true" className="h-3.5 w-3.5 text-[var(--fm-accent)]" />
           <span>Bidirectional Magnetoelastic Coupling</span>
@@ -97,70 +92,76 @@ export function MagnetoelasticModuleCard({
         {value.lawKind === "isotropic" ? (
           <label className="col-span-2 flex flex-col gap-1 text-[var(--fm-text-muted)]">
             <span>Saturation magnetostriction λ_s [1]</span>
-            <Input
+            <NumericDraftInput
               aria-label="Saturation magnetostriction lambda_s"
+              commitOnChange
               disabled={readOnly || !onChange}
-              type="number"
-              value={String(value.lambdaS)}
-              onChange={(e) =>
-                onChange?.({ lambdaS: parseFinite(e.target.value, value.lambdaS) })
-              }
+              value={Number.isFinite(value.lambdaS) ? value.lambdaS : null}
+              onCommit={(next) => {
+                if (next !== null && Number.isFinite(next)) {
+                  onChange?.({ lambdaS: next });
+                }
+              }}
             />
           </label>
         ) : (
           <>
             <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
               <span>B1 [MJ/m³]</span>
-              <Input
+              <NumericDraftInput
                 aria-label="Magnetoelastic constant B1 MJ/m^3"
+                commitOnChange
                 disabled={readOnly || !onChange}
-                type="number"
-                value={String(Number(value.b1 / 1e6))}
-                onChange={(e) =>
-                  onChange?.({ b1: parseFinite(e.target.value, value.b1 / 1e6) * 1e6 })
-                }
+                value={Number.isFinite(value.b1) ? value.b1 / 1e6 : null}
+                onCommit={(next) => {
+                  if (next !== null && Number.isFinite(next)) {
+                    onChange?.({ b1: next * 1e6 });
+                  }
+                }}
               />
             </label>
             <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
               <span>B2 [MJ/m³]</span>
-              <Input
+              <NumericDraftInput
                 aria-label="Magnetoelastic constant B2 MJ/m^3"
+                commitOnChange
                 disabled={readOnly || !onChange}
-                type="number"
-                value={String(Number(value.b2 / 1e6))}
-                onChange={(e) =>
-                  onChange?.({ b2: parseFinite(e.target.value, value.b2 / 1e6) * 1e6 })
-                }
+                value={Number.isFinite(value.b2) ? value.b2 / 1e6 : null}
+                onCommit={(next) => {
+                  if (next !== null && Number.isFinite(next)) {
+                    onChange?.({ b2: next * 1e6 });
+                  }
+                }}
               />
             </label>
             {value.lawKind === "hexagonal" ? (
               <>
                 <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
                   <span>B3 [MJ/m³]</span>
-                  <Input
+                  <NumericDraftInput
                     aria-label="Magnetoelastic constant B3 MJ/m^3"
+                    commitOnChange
                     disabled={readOnly || !onChange}
-                    type="number"
-                    value={String(Number(value.b3Pa / 1e6))}
-                    onChange={(e) =>
-                      onChange?.({
-                        b3Pa: parseFinite(e.target.value, value.b3Pa / 1e6) * 1e6,
-                      })
-                    }
+                    value={Number.isFinite(value.b3Pa) ? value.b3Pa / 1e6 : null}
+                    onCommit={(next) => {
+                      if (next !== null && Number.isFinite(next)) {
+                        onChange?.({ b3Pa: next * 1e6 });
+                      }
+                    }}
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
                   <span>B4 [MJ/m³]</span>
-                  <Input
+                  <NumericDraftInput
                     aria-label="Magnetoelastic constant B4 MJ/m^3"
+                    commitOnChange
                     disabled={readOnly || !onChange}
-                    type="number"
-                    value={String(Number(value.b4Pa / 1e6))}
-                    onChange={(e) =>
-                      onChange?.({
-                        b4Pa: parseFinite(e.target.value, value.b4Pa / 1e6) * 1e6,
-                      })
-                    }
+                    value={Number.isFinite(value.b4Pa) ? value.b4Pa / 1e6 : null}
+                    onCommit={(next) => {
+                      if (next !== null && Number.isFinite(next)) {
+                        onChange?.({ b4Pa: next * 1e6 });
+                      }
+                    }}
                   />
                 </label>
               </>

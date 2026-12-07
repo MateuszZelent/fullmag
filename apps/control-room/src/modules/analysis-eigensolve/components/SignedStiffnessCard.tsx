@@ -130,21 +130,42 @@ export function SignedStiffnessCard({
           </div>
         ) : stiffness.status === "shape_diagnostics" && stiffness.shapeDiagnostics ? (
           <>
-            {stiffness.message && (
-              <div
-                role="status"
-                data-stiffness-status="shape_diagnostics"
+            <div
+              role="status"
+              data-stiffness-status="shape_diagnostics"
+              style={{
+                display: "grid",
+                gap: "var(--fm-space-2)",
+                padding: "var(--fm-space-2)",
+                border: "1px solid var(--fm-border-default)",
+                borderRadius: "var(--fm-radius-md)",
+                fontSize: "var(--fm-font-size-xs)",
+                color: "var(--fm-text-secondary)",
+              }}
+            >
+              {stiffness.message && (
+                <div>
+                  <strong>Dimensionless Shape Diagnostics:</strong> {stiffness.message}
+                </div>
+              )}
+              <label
                 style={{
-                  padding: "var(--fm-space-2)",
-                  border: "1px solid var(--fm-border-default)",
-                  borderRadius: "var(--fm-radius-md)",
-                  fontSize: "var(--fm-font-size-xs)",
-                  color: "var(--fm-text-secondary)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "var(--fm-space-2)",
+                  cursor: "pointer",
                 }}
               >
-                <strong>Dimensionless Shape Diagnostics:</strong> {stiffness.message}
-              </div>
-            )}
+                <Switch
+                  checked={allowClientEstimate}
+                  onCheckedChange={(checked) =>
+                    eigensolveModuleStore.patchState({ allowClientStiffnessEstimate: checked })
+                  }
+                  aria-label="Show dimensionless client shape diagnostics from loaded mode vector"
+                />
+                <span>Show dimensionless shape diagnostics from loaded mode vector</span>
+              </label>
+            </div>
             <div
               style={{
                 display: "grid",

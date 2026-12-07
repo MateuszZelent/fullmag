@@ -18,9 +18,14 @@ import { Dispersion1DCutCard } from "./components/Dispersion1DCutCard";
 import { Dispersion3DCanvas } from "./components/Dispersion3DCanvas";
 import { DispersionLeftPanel } from "./components/DispersionLeftPanel";
 import { DISPERSION_RIGHT_TOOL_PANELS } from "./components/DispersionRightToolPanels";
+import { FourierDispersionSpectrumCard } from "./components/FourierDispersionSpectrumCard";
 import { Ifc2DCanvas } from "./components/Ifc2DCanvas";
-import { resolveDispersionBundle } from "./dispersionModel";
+import {
+  buildFourierDispersionHeatmap,
+  resolveDispersionBundle,
+} from "./dispersionModel";
 import { dispersionModuleStore, useDispersionSelector } from "./dispersionStore";
+import { useDispersionSessionSync } from "./useDispersionSessionSync";
 
 function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
   const kernel = useContext(KernelContext);
@@ -44,6 +49,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     useCallback(() => null, []),
   );
   const [registryRev, setRegistryRev] = useState(0);
+  const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
 
   useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
 
@@ -53,12 +59,21 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     dispersionModuleStore.clearTransientSelection();
   }, [activeSourceId]);
 
+  useDispersionSessionSync();
+
   const uiRegime = useDispersionSelector((s) => s.uiRegime);
   const material = useDispersionSelector((s) => s.material);
   const showPssw = useDispersionSelector((s) => s.showPssw);
   const f0GHz = useDispersionSelector((s) => s.f0GHz);
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
+  const ridgeSnrThresholdDb = useDispersionSelector((s) => s.ridgeSnrThresholdDb);
+  const suppressRidgeCutoffArtifacts = useDispersionSelector((s) => s.suppressRidgeCutoffArtifacts);
+
+  const nativeFourierGrid = useMemo(
+    () => (nativeFourierSpectrum ? buildFourierDispersionHeatmap(nativeFourierSpectrum) : null),
+    [nativeFourierSpectrum],
+  );
 
   const bundle = useMemo(
     () => {
@@ -74,8 +89,13 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         f0GHz,
         pathKind,
         angleDeg,
+        nativeFourierHeatmap: nativeFourierGrid?.heatmap1D ?? null,
+        nativeFourierPoints: nativeFourierGrid?.simulated1DPoints,
+        nativeFourierModeCount: nativeFourierSpectrum?.modes.length ?? null,
         api: kernelApi,
         sessionScopeKey: activeSessionScopeKey,
+        ridgeSnrThresholdDb,
+        suppressRidgeCutoffArtifacts,
       });
     },
     [
@@ -88,9 +108,13 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       f0GHz,
       kernelApi,
       material,
+      nativeFourierGrid,
+      nativeFourierSpectrum,
       pathKind,
       registryRev,
+      ridgeSnrThresholdDb,
       showPssw,
+      suppressRidgeCutoffArtifacts,
       uiRegime,
     ],
   );
@@ -137,10 +161,18 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         </div>
       )}
 
+      {nativeFourierSpectrum && (
+        <FourierDispersionSpectrumCard
+          payload={nativeFourierSpectrum}
+          material={material}
+          physicsRegime={bundle.physicsRegime}
+        />
+      )}
+
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
           gap: "var(--fm-space-3)",
           minInlineSize: 0,
         }}

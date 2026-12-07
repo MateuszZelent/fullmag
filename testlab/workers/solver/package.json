@@ -1,0 +1,21 @@
+{
+  "name": "@testlab/worker-solver",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "dependencies": {
+    "@testlab/contracts": "0.1.0",
+    "@testlab/worker-common": "0.1.0"
+  },
+  "devDependencies": {
+    "@testlab/api": "0.1.0",
+    "@testlab/orchestration": "0.1.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.ts"
+  }
+}

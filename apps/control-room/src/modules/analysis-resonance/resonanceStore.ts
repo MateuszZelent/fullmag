@@ -3,6 +3,7 @@
 import { useCallback, useRef, useSyncExternalStore } from "react";
 
 import type {
+  AntennaCouplingModeInput,
   ResonanceFitModel,
   VirtualAntennaConfig,
   VirtualAntennaPreset,
@@ -33,6 +34,10 @@ export interface ResonanceModuleState {
   readonly selectedFieldT: number | null;
   readonly selectedParamDisplay: number | null;
   readonly selectedFreqGHz: number | null;
+  readonly nativeEigenModes: {
+    readonly sourceId: string | null;
+    readonly modes: readonly AntennaCouplingModeInput[];
+  };
 }
 
 export const DEFAULT_RESONANCE_MODULE_STATE: ResonanceModuleState = {
@@ -60,6 +65,7 @@ export const DEFAULT_RESONANCE_MODULE_STATE: ResonanceModuleState = {
   selectedFieldT: null,
   selectedParamDisplay: null,
   selectedFreqGHz: null,
+  nativeEigenModes: { sourceId: null, modes: [] },
 };
 
 type Listener = () => void;

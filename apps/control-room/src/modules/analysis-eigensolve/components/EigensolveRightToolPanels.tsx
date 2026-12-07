@@ -16,7 +16,7 @@ import {
 import type { ModeScalarRepresentation } from "@/shared/domain/analysis/modeDiagnostics";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
-import { Input } from "@/shared/ui/Input";
+import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Switch } from "@/shared/ui/Switch";
 import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "../bulkModeLoader";
@@ -32,8 +32,10 @@ import {
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "../eigensolveStore";
+import { useEigensolveSessionSync } from "../useEigensolveSessionSync";
 
 function ModeStiffnessToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  useEigensolveSessionSync({ syncMaterial: true });
   const stiffnessUnit = useEigensolveSelector((s) => s.stiffnessUnit);
   const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
   const material = useEigensolveSelector((s) => s.material);
@@ -60,59 +62,37 @@ function ModeStiffnessToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
       <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
         <span>Show dimensionless shape diagnostics</span>
         <Switch
+          aria-label="Show dimensionless shape diagnostics"
           checked={allowClientStiffnessEstimate}
           onCheckedChange={(v) => eigensolveModuleStore.patchState({ allowClientStiffnessEstimate: v })}
         />
       </label>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
-        <label style={{ display: "grid", gap: 4 }}>
-          <span>M_s (kA/m)</span>
-          <Input
-            type="number"
-            value={Math.round(material.Ms / 1e3)}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (Number.isFinite(v) && v > 0) eigensolveModuleStore.patchMaterial({ Ms: v * 1e3 });
-            }}
-          />
-        </label>
-        <label style={{ display: "grid", gap: 4 }}>
-          <span>μ₀H₀ (mT)</span>
-          <Input
-            type="number"
-            value={material.H0_mT}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (Number.isFinite(v) && v >= 0) eigensolveModuleStore.patchMaterial({ H0_mT: v });
-            }}
-          />
-        </label>
-        <label style={{ display: "grid", gap: 4 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>Gilbert α</span>
-          <Input
-            type="number"
-            step="0.001"
+          <NumericDraftInput
+            min={1e-6}
             value={material.alpha}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (Number.isFinite(v) && v > 0) eigensolveModuleStore.patchMaterial({ alpha: v });
+            onCommit={(v) => {
+              if (v !== null && v > 0) eigensolveModuleStore.patchMaterial({ alpha: v });
             }}
           />
         </label>
-        <label style={{ display: "grid", gap: 4 }}>
-          <span>D_int (mJ/m²)</span>
-          <Input
-            type="number"
-            step="0.1"
-            value={material.D_int_mJpm2}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (Number.isFinite(v)) eigensolveModuleStore.patchMaterial({ D_int_mJpm2: v });
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
+          <span>γ/2π (GHz/T)</span>
+          <NumericDraftInput
+            min={1}
+            value={material.gamma ?? 28.02495}
+            onCommit={(v) => {
+              if (v !== null && v > 0) eigensolveModuleStore.patchMaterial({ gamma: v });
             }}
           />
         </label>
       </div>
+      <p style={{ margin: 0, fontSize: "var(--fm-font-size-2xs)", color: "var(--fm-text-muted)" }}>
+        α drives Verba–Körber effective damping α_eff &amp; lifetime τ_ν; γ/2π converts stiffness bars between GHz and mT. Eigenfrequencies come directly from the loaded run.
+      </p>
     </div>
   );
 }
@@ -150,33 +130,31 @@ function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
     <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
       <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Mode Overlap &amp; A/B Cache</strong>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
-        <label style={{ display: "grid", gap: 4 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>Max Modes Cap</span>
-          <Input
-            type="number"
+          <NumericDraftInput
+            integer
             min={2}
             max={128}
             value={maxModesCap}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (Number.isFinite(v) && v >= 2) {
+            onCommit={(v) => {
+              if (v !== null && v >= 2) {
                 eigensolveModuleStore.patchState({ maxModesCap: Math.floor(v) });
                 eigensolveBulkModeLoader.configureCaps({ maxModes: Math.floor(v) });
               }
             }}
           />
         </label>
-        <label style={{ display: "grid", gap: 4 }}>
-          <span>Max Memory (MB)</span>
-          <Input
-            type="number"
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
+          <span>Max Memory (MiB)</span>
+          <NumericDraftInput
+            integer
             min={4}
             max={2048}
             value={Math.round(maxBytesCap / (1024 * 1024))}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (Number.isFinite(v) && v >= 4) {
+            onCommit={(v) => {
+              if (v !== null && v >= 4) {
                 const bytes = Math.floor(v) * 1024 * 1024;
                 eigensolveModuleStore.patchState({ maxBytesCap: bytes });
                 eigensolveBulkModeLoader.configureCaps({ maxBytes: bytes });
@@ -188,7 +166,7 @@ function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 
       <div style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontVariantNumeric: "tabular-nums" }}>
         Cached vectors: {stats.entryCount} / {stats.maxModes} (
-        {formatEigenNumber(stats.usedBytes / (1024 * 1024), 2, "MB")})
+        {formatEigenNumber(stats.usedBytes / (1024 * 1024), 2, "MiB")})
       </div>
 
       {comparePairIds && (
@@ -266,6 +244,7 @@ function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span>Nodal lines</span>
             <Switch
+              aria-label="Show nodal lines"
               checked={spatialViz.showContours}
               onCheckedChange={(showNodes) => {
                 analysisContext.patchSpatialVisualization({ showContours: showNodes });
@@ -276,6 +255,7 @@ function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span>Precession arrows</span>
             <Switch
+              aria-label="Show precession arrows"
               checked={spatialViz.showArrows}
               onCheckedChange={(showArrows) => {
                 analysisContext.patchSpatialVisualization({ showArrows });
@@ -309,7 +289,10 @@ function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
   const maxBytesCap = useEigensolveSelector((s) => s.maxBytesCap);
   const nativeModes = useEigensolveSelector((s) => s.nativeModes);
-  const [copied, setCopied] = useState(false);
+  const [, setRegistryRev] = useState(0);
+  const [copyMessage, setCopyMessage] = useState<string | null>(null);
+
+  useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
 
   const scopedSourceKey = activeSource
     ? buildModeVectorCacheKey(activeSource.id, {
@@ -351,22 +334,34 @@ function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
     maxBytesCap,
   );
 
-  const handleCopy = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(snippet);
+  const handleCopy = async () => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(snippet);
+        setCopyMessage("Copied Python eigensolve script to clipboard.");
+        setTimeout(() => setCopyMessage(null), 1800);
+        return;
+      }
+    } catch {
+      // Clipboard unavailable
     }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    setCopyMessage("Clipboard unavailable in this browser context.");
+    setTimeout(() => setCopyMessage(null), 2200);
   };
 
   return (
     <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Export &amp; Python</strong>
-        <Button size="sm" variant="secondary" onClick={handleCopy}>
-          {copied ? "Copied" : "Copy Python"}
+        <Button size="sm" variant="secondary" onClick={() => void handleCopy()}>
+          {copyMessage ? "Copied" : "Copy Python"}
         </Button>
       </div>
+      {copyMessage ? (
+        <div role="status" aria-live="polite" style={{ fontSize: "var(--fm-font-size-2xs)", color: "var(--fm-text-secondary)" }}>
+          {copyMessage}
+        </div>
+      ) : null}
       <pre
         style={{
           margin: 0,

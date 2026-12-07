@@ -119,8 +119,8 @@ const char *first_unsupported_elementwise_ms_owner(const Context &ctx, bool gpu)
 {
     // Keep this order aligned with the planner. Both CPU and GPU support
     // lumped-moment DG0 Ms across exchange, Poisson demag, Zeeman, relaxation,
-    // MTJ interfaces, and observable reductions; consistent-mass DG0 Ms remains
-    // CPU-only.
+    // thermal Brown, MTJ interfaces, and observable reductions; consistent-mass
+    // DG0 Ms remains CPU-only.
     if (!ctx.exchange.enabled) {
         return "exchange-disabled plan";
     }
@@ -150,9 +150,6 @@ const char *first_unsupported_elementwise_ms_owner(const Context &ctx, bool gpu)
     }
     if (ctx.dmi.bulk_enabled) {
         return "bulk DMI";
-    }
-    if (ctx.thermal_brown.temperature > 0.0) {
-        return "thermal Brown interaction";
     }
     if (ctx.stt.zhang_li_enabled) {
         return "Zhang-Li STT";

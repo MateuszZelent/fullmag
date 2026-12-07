@@ -16389,6 +16389,109 @@
           }
         ]
       },
+      "FrequencyDomainFourierSpectrumArtifactPayload": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/FrequencyDomainArtifactExtras"
+          },
+          {
+            "properties": {
+              "components": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "k_vectors_rad_per_m": {
+                "items": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "modes": {
+                "items": {
+                  "$ref": "#/components/schemas/FrequencyDomainFourierSpectrumModePayload"
+                },
+                "type": "array"
+              },
+              "schema_version": {
+                "type": "string"
+              },
+              "weighting": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "schema_version",
+              "weighting",
+              "components",
+              "k_vectors_rad_per_m",
+              "modes"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "FrequencyDomainFourierSpectrumModePayload": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/FrequencyDomainArtifactExtras"
+          },
+          {
+            "properties": {
+              "frequency_hz": {
+                "format": "double",
+                "type": "number"
+              },
+              "frequency_imag_hz": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "intensity_by_component": {
+                "additionalProperties": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "propertyNames": {
+                  "type": "string"
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "intensity_total": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "mode_index": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "mode_index",
+              "frequency_hz",
+              "intensity_total"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "FrequencyDomainJsonArtifactPayload": {
         "description": "Typed control-plane payloads published by the frequency-domain artifact\nfamily.  The enum is intentionally untagged so the JSON body remains\nbackward compatible with the existing artifact files: the artifact's\n`schema_version` remains the discriminator on the wire.",
         "oneOf": [
@@ -16400,6 +16503,9 @@
           },
           {
             "$ref": "#/components/schemas/FrequencyDomainSpectrumArtifactPayload"
+          },
+          {
+            "$ref": "#/components/schemas/FrequencyDomainFourierSpectrumArtifactPayload"
           },
           {
             "$ref": "#/components/schemas/FrequencyDomainBranchesArtifactPayload"
@@ -63576,6 +63682,50 @@
         ]
       }
     },
+    "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v1",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrequencyDomainJsonArtifactResource"
+                }
+              }
+            },
+            "description": "Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/sessions/current/analysis/frequency-domain/eigen/mode-field/{sample_index}/{mode_index}/meta": {
       "get": {
         "operationId": "analysis_get_sessions_current_analysis_frequency_domain_eigen_mode_field_sample_index_mode_index_meta",
@@ -91742,6 +91892,59 @@
               }
             },
             "description": "Frequency-domain eigen field sweep resource"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v1",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrequencyDomainJsonArtifactResource"
+                }
+              }
+            },
+            "description": "Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f)"
           },
           "401": {
             "content": {

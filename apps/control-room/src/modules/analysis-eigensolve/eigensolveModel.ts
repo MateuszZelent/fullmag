@@ -198,8 +198,8 @@ export function buildModeFieldRef(
     ...(mode.runId ? { runId: mode.runId } : {}),
     ...(mode.folderPath ? { folderPath: mode.folderPath } : {}),
     ...(mode.stageId ? { stageId: mode.stageId } : {}),
-    ...(mode.quantityId ? { quantityId: mode.quantityId } : {}),
-    ...(mode.snapshotId ? { snapshotId: mode.snapshotId } : {}),
+    ...(mode.hasSpatialVector && mode.quantityId ? { quantityId: mode.quantityId } : {}),
+    ...(mode.hasSpatialVector && mode.snapshotId ? { snapshotId: mode.snapshotId } : {}),
     modeIndex: mode.modeIndex,
     modeId: mode.id,
     frequencyHz: mode.frequencyGHz * 1e9,
@@ -500,21 +500,45 @@ function parseSingleNativeModeRecord(
         ? `Mode ${modeIndex} (${raw.dominant_polarization})`
         : `Mode ${modeIndex + 1}`;
 
+  const rawModeFieldId =
+    typeof raw.mode_field_id === "string" && raw.mode_field_id.length > 0
+      ? raw.mode_field_id
+      : null;
+  const fieldRefFieldId =
+    typeof fieldRef?.field_id === "string" && fieldRef.field_id.length > 0
+      ? fieldRef.field_id
+      : null;
+  const isAnalysisModeFieldId = (value: string | null): value is string =>
+    Boolean(
+      value &&
+        (value.startsWith("analysis:eigen:") || value.startsWith("analysis:frequency-response:")),
+    );
+  const directAnalysisFieldId = isAnalysisModeFieldId(rawModeFieldId)
+    ? rawModeFieldId
+    : isAnalysisModeFieldId(fieldRefFieldId)
+      ? fieldRefFieldId
+      : null;
+
+  // For analysis eigenmode/frequency-response fields (`analysis:eigen:...`), the
+  // run-scoped field endpoint routes directly on `:quantity_id = field_id` (NOT
+  // `quantity_id=m&snapshot_id=analysis:eigen:...`, which is reserved for hysteresis snapshots).
   const quantityId =
-    typeof raw.quantityId === "string"
+    typeof raw.quantityId === "string" && raw.quantityId.length > 0
       ? raw.quantityId
-      : typeof raw.mode_field_id === "string" && raw.mode_field_id.length > 0
-        ? raw.mode_field_id
-        : typeof fieldRef?.quantity_id === "string"
-          ? fieldRef.quantity_id
-          : undefined;
+      : directAnalysisFieldId
+        ? directAnalysisFieldId
+        : rawModeFieldId
+          ? rawModeFieldId
+          : typeof fieldRef?.quantity_id === "string" && fieldRef.quantity_id.length > 0
+            ? fieldRef.quantity_id
+            : undefined;
 
   const snapshotId =
-    typeof raw.snapshotId === "string"
+    typeof raw.snapshotId === "string" && raw.snapshotId.length > 0
       ? raw.snapshotId
-      : typeof fieldRef?.field_id === "string" && fieldRef.field_id.length > 0
-        ? fieldRef.field_id
-        : undefined;
+      : directAnalysisFieldId
+        ? undefined
+        : fieldRefFieldId ?? undefined;
 
   const meshRef =
     fieldRef?.mesh_ref && typeof fieldRef.mesh_ref === "object"
@@ -536,7 +560,7 @@ function parseSingleNativeModeRecord(
       ? raw.hasSpatialVector
       : typeof raw.mode_field_available === "boolean"
         ? raw.mode_field_available
-        : Boolean(raw.inlineVector || quantityId || fieldRef);
+        : Boolean(raw.inlineVector || directAnalysisFieldId || fieldRef || rawModeFieldId || raw.quantityId);
 
   const serverStiffness =
     raw.serverStiffness && typeof raw.serverStiffness === "object"
@@ -686,22 +710,60 @@ export async function loadNativeEigenModesForSource(
         }
       : undefined;
 
+  interface LiveEigenResultsApiLike {
+    readonly analysis?: {
+      readonly results?: {
+        readonly datasets?: (
+          runId: string,
+          query?: Record<string, unknown>,
+          options?: { sessionScopeKey?: string; signal?: AbortSignal },
+        ) => Promise<AnalysisResultDatasetCatalogResource>;
+        readonly items?: (
+          runId: string,
+          datasetId: string,
+          query?: { limit?: number },
+          options?: { sessionScopeKey?: string; signal?: AbortSignal },
+        ) => Promise<AnalysisResultItemPageResource>;
+      };
+    };
+  }
+  const maybeLiveApi = deps.clientOptions?.api as LiveEigenResultsApiLike | undefined;
+  const liveDatasetsFn = maybeLiveApi?.analysis?.results?.datasets;
+  const liveItemsFn = maybeLiveApi?.analysis?.results?.items;
+  const useLiveApi =
+    source.kind === "active-study" &&
+    !folderPath &&
+    !projectId &&
+    typeof liveDatasetsFn === "function" &&
+    typeof liveItemsFn === "function" &&
+    (runId === "current" || Boolean(deps.clientOptions?.sessionScopeKey));
+  const sessionScopeKey = deps.clientOptions?.sessionScopeKey ?? undefined;
+
   const listDatasets =
     deps.fetchDatasets ??
     ((rid: string, q?: RunScopedDatasetsQuery, sig?: AbortSignal) =>
-      fetchRunScopedDatasets(rid, q, deps.client ?? { sessionless: true, ...deps.clientOptions }, {
-        signal: sig,
-      }));
+      useLiveApi && liveDatasetsFn
+        ? liveDatasetsFn(rid, {}, { sessionScopeKey, signal: sig })
+        : fetchRunScopedDatasets(rid, q, deps.client ?? { sessionless: true, ...deps.clientOptions }, {
+            signal: sig,
+          }));
   const loadItems =
     deps.fetchDatasetItems ??
     ((rid: string, did: string, q?: RunScopedDatasetsQuery, sig?: AbortSignal) =>
-      fetchRunScopedDatasetItems(
-        rid,
-        did,
-        q,
-        deps.client ?? { sessionless: true, ...deps.clientOptions },
-        { signal: sig },
-      ));
+      useLiveApi && liveItemsFn
+        ? liveItemsFn(
+            rid,
+            did,
+            { limit: q?.limit ?? 200 },
+            { sessionScopeKey, signal: sig },
+          )
+        : fetchRunScopedDatasetItems(
+            rid,
+            did,
+            q,
+            deps.client ?? { sessionless: true, ...deps.clientOptions },
+            { signal: sig },
+          ));
 
   const catalog = await listDatasets(runId, query, signal);
   const datasets = Array.isArray(catalog?.items) ? catalog.items : [];
@@ -1077,17 +1139,19 @@ export function generateEigensolvePythonSnippet(
   maxBytes: number,
 ): string {
   const maxMb = Math.round(maxBytes / (1024 * 1024));
+  const pyFloat = (v: number | undefined, decimals: number, fallback: string): string =>
+    v !== undefined && Number.isFinite(v) ? v.toFixed(decimals) : fallback;
   return [
     "# Fullmag Analyze Studio — Eigenmode Diagnostics & Hermitian Overlap",
     "import numpy as np",
     "",
-    `selected_mode = "${selectedMode?.label ?? "None"}"`,
-    `frequency_GHz = ${selectedMode ? selectedMode.frequencyGHz.toFixed(4) : "0.0"}`,
-    `ellipticity_E = ${selectedMode ? selectedMode.ellipticityFactor.toFixed(4) : "1.0"}`,
-    `veff_ratio = ${selectedMode ? selectedMode.veffRatio.toFixed(4) : "1.0"}`,
-    `alpha_eff = ${selectedMode ? selectedMode.alphaEff.toFixed(6) : String(DEFAULT_PERMALLOY_PARAMS.alpha)}`,
+    `selected_mode = ${JSON.stringify(selectedMode?.label ?? "None")}`,
+    `frequency_GHz = ${pyFloat(selectedMode?.frequencyGHz, 4, "0.0")}`,
+    `ellipticity_E = ${pyFloat(selectedMode?.ellipticityFactor, 4, "1.0")}`,
+    `veff_ratio = ${pyFloat(selectedMode?.veffRatio, 4, "1.0")}`,
+    `alpha_eff = ${pyFloat(selectedMode?.alphaEff, 6, String(DEFAULT_PERMALLOY_PARAMS.alpha))}`,
     `lru_cap_modes = ${maxModes}`,
-    `lru_cap_mb = ${maxMb}`,
+    `lru_cap_mib = ${maxMb}`,
     "",
     "def hermitian_overlap(m_i, m_j, weights=None):",
     "    w = 1.0 if weights is None else weights[:, None]",

@@ -16,6 +16,7 @@ apps/desktop/src-tauri/gen/
 !/readme.md
 !.agents/**/*.md
 !.github/**/*.md
+!testlab/**/*.md
 *.zip
 *.patch
 !patches/**/*.patch
@@ -130,6 +131,7 @@ target_agent/*
 target_tmp/debug/*
 target_host/*
 targets/
+!testlab/targets/
 apps/control-room/.next-audit/*
 
 # === Agent worktrees ===

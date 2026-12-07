@@ -17,17 +17,14 @@ import { EIGENSOLVE_RIGHT_TOOL_PANELS } from "./components/EigensolveRightToolPa
 import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
 import { OverlapMatrixCard } from "./components/OverlapMatrixCard";
 import { SignedStiffnessCard } from "./components/SignedStiffnessCard";
-import {
-  loadNativeEigenModesForSource,
-  resolveEigensolveBundle,
-} from "./eigensolveModel";
+import { resolveEigensolveBundle } from "./eigensolveModel";
 import {
   eigensolveModuleStore,
-  INITIAL_NATIVE_EIGEN_MODES_STATE,
   resolveEigensolveSelectionForOwner,
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "./eigensolveStore";
+import { useEigensolveSessionSync } from "./useEigensolveSessionSync";
 
 function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
   const kernel = useContext(KernelContext);
@@ -58,73 +55,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     eigensolveModuleStore.bindSelectionOwner(scopedSourceKey);
   }, [scopedSourceKey]);
 
-  // Load native eigen_spectrum manifest/items whenever a saved-run or active-study is active
-  // so opening a persisted eigensolve run works even when derivedDatasetRegistry is empty.
-  useEffect(() => {
-    if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
-      eigensolveModuleStore.patchState({ nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE });
-      return;
-    }
-    const pinnedSourceId =
-      scopedSourceKey ??
-      buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
-        sessionId: activeSessionId,
-        sessionScopeKey: activeSessionScopeKey,
-      });
-    const controller = new AbortController();
-    let alive = true;
-
-    eigensolveModuleStore.patchState({
-      nativeModes: {
-        sourceId: pinnedSourceId,
-        status: "loading",
-        modes: [],
-        error: null,
-      },
-    });
-
-    void loadNativeEigenModesForSource(
-      activeSource,
-      {
-        clientOptions: {
-          ...(kernelApi ? { api: kernelApi } : {}),
-          ...(activeSessionScopeKey ? { sessionScopeKey: activeSessionScopeKey } : {}),
-          sessionless: true,
-        },
-      },
-      controller.signal,
-    )
-      .then((loaded) => {
-        if (!alive || controller.signal.aborted) return;
-        eigensolveModuleStore.patchState({
-          nativeModes: {
-            sourceId: pinnedSourceId,
-            status: "ready",
-            modes: loaded.modes,
-            error: null,
-          },
-        });
-      })
-      .catch((err) => {
-        if (!alive || controller.signal.aborted) return;
-        const message =
-          err instanceof Error ? err.message : "Failed to load eigenmode spectrum manifest.";
-        eigensolveModuleStore.patchState({
-          nativeModes: {
-            sourceId: pinnedSourceId,
-            status: "error",
-            modes: [],
-            error: message,
-          },
-        });
-      });
-
-    return () => {
-      alive = false;
-      controller.abort();
-    };
-  }, [activeSessionId, activeSessionScopeKey, activeSource, kernelApi, scopedSourceKey]);
+  useEigensolveSessionSync();
 
   const sortBy = useEigensolveSelector((s) => s.sortBy);
   const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
@@ -234,7 +165,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
           gap: "var(--fm-space-3)",
           minInlineSize: 0,
         }}

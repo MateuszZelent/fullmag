@@ -80,6 +80,7 @@ void reset_metadata(FemGpuState &state)
     state.host_download_scratch.clear();
     state.materials.node_count = 0;
     state.mesh_metrics.uploaded = false;
+    state.mesh_metrics.ms_weighted_node_volumes_uploaded = false;
     state.mesh_metrics.node_count = 0;
     state.mesh_metrics.device_bytes = 0;
     state.mesh_regions.node_count = 0;
@@ -99,6 +100,7 @@ void reset_metadata(FemGpuState &state)
     state.fields.h_therm_cached_gamma = 0.0;
     state.fields.h_therm_cached_damping = 0.0;
     state.fields.h_therm_cached_use_alpha_field = false;
+    state.fields.h_therm_cached_use_ms_weighted_moment = false;
     state.fields.h_therm_cached_node_count = 0;
     state.fields.h_therm_kernel_launches = 0;
     state.magnetoelastic.strain_voigt_len = 0;
@@ -627,6 +629,42 @@ bool gpu_state_upload_runtime_coefficients(
 #endif
     }
     return uploaded;
+}
+
+bool gpu_state_upload_ms_weighted_node_volumes(
+    FemGpuState &state,
+    const double *ms_weighted_node_volumes,
+    uint64_t ms_weighted_node_volumes_len,
+    TransferAudit &audit,
+    std::string &error)
+{
+    if (!state.lifecycle.allocated ||
+        ms_weighted_node_volumes == nullptr ||
+        ms_weighted_node_volumes_len == 0) {
+        state.mesh_metrics.ms_weighted_node_volumes_uploaded = false;
+        state.fields.h_therm_cache_valid = false;
+        return true;
+    }
+    if (ms_weighted_node_volumes_len != state.lifecycle.node_count) {
+        error = "FEM GPU Ms-weighted nodal volume length must match FEM node count";
+        return false;
+    }
+    if (state.mesh_metrics.ms_weighted_node_volumes == nullptr) {
+        error = "FEM GPU Ms-weighted nodal volume buffer is not allocated";
+        return false;
+    }
+    if (!gpu_mtj_runtime_coefficients_upload(
+            ms_weighted_node_volumes,
+            state.lifecycle.node_count,
+            state.mesh_metrics.ms_weighted_node_volumes,
+            audit,
+            error)) {
+        state.mesh_metrics.ms_weighted_node_volumes_uploaded = false;
+        return false;
+    }
+    state.mesh_metrics.ms_weighted_node_volumes_uploaded = true;
+    state.fields.h_therm_cache_valid = false;
+    return true;
 }
 
 bool gpu_state_upload_stt_target_mask(

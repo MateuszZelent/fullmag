@@ -23,9 +23,6 @@ import {
   type InspectorNotice,
   type InspectorSpec,
 } from "../../../template";
-import {
-  regionalFieldDriveSamplingContext,
-} from "../../../panels/RegionalFieldDrivePanelModel";
 import type { StudyStageModel } from "../../../panels/StudyInspectorPanelModel";
 import {
   createDefaultStudyStageDraft,
@@ -39,13 +36,10 @@ import {
   formatFrequencyCompact,
   formatTimeCompact,
   PipelineStrip,
-  SamplingPlanCard,
   TIME_UNITS_SI,
   type PipelineStripStep,
 } from "../../../panels/study/ConnectedInspectorSpec";
 import { useKernelStudyAuthoring } from "../../../panels/study/useConnectedStudyAuthoring";
-import { SamplingDiagnostics } from "../../../panels/stages/SamplingDiagnostics";
-import { formatEngineering } from "../../../panels/stages/samplingPresentation";
 import {
   openStageResultInAnalyze,
   serializeStageEnabled,
@@ -57,10 +51,10 @@ import {
   StudyStageTelemetryBridge,
 } from "../../../panels/stages/StageSharedControls";
 import {
-  resolveStudyWorkflowStateBefore,
-  validateStudyWorkflow,
-  type EffectiveStudyWorkflowState,
-} from "../../../panels/stages/studyWorkflowState";
+  resolveRunWorkflowDisplayInfo,
+  resolveSceneActiveNodeCount,
+  RunStageSamplingSection,
+} from "./RunStageSamplingSection";
 import {
   type StageValidationContext,
   stageBreadcrumbs,
@@ -78,10 +72,13 @@ export function RunStageInspectorPanel({ selection }: InspectorPanelProps) {
 }
 
 function ConnectedRunStageInspectorPanel({ selection }: InspectorPanelProps) {
+  const kernel = useContext(KernelContext);
   const {
     commitSelectedStageDraft,
+    commitStageDraftList,
     executeSelectedStage,
     globalDraft,
+    isCanonicalPipeline,
     lastAuthoringError,
     pipelineStripSteps,
     runtimeStatus,
@@ -110,79 +107,16 @@ function ConnectedRunStageInspectorPanel({ selection }: InspectorPanelProps) {
     };
   }, [selectedStageDraft, selectedStageIndex, selection.ref]);
 
-  const workflowInfo = useMemo<RunWorkflowDisplayInfo>(() => {
-    const wf: EffectiveStudyWorkflowState = resolveStudyWorkflowStateBefore(
-      stageDrafts,
-      selectedStageIndex,
-    );
-    const stageId = hydratedBaseline.stageId;
-    const precedingDrives = stageDrafts
-      .slice(0, Math.max(0, selectedStageIndex))
-      .filter(
-        (c) =>
-          c.kind === "add_field_drive" &&
-          c.fieldDrive.enabled &&
-          (c.fieldDrive.activation.kind === "all_time_evolution" ||
-            c.fieldDrive.activation.stage_ids.includes(stageId)),
-      );
-    const firstSinc = precedingDrives.find(
-      (c) => c.fieldDrive.waveform.kind === "sinc_pulse",
-    );
-    const sincCutoffHz =
-      firstSinc?.fieldDrive.waveform.kind === "sinc_pulse"
-        ? firstSinc.fieldDrive.waveform.cutoff_hz
-        : null;
-    const solverDtS = regionalFieldDriveSamplingContext(sceneData, null).solverDtS;
-    const effectiveSampling =
-      wf.fftResponse?.analysis === "unsupported"
-        ? null
-        : wf.fftResponse?.analysis === "finite_k"
-          ? (wf.outputs.find(
-              (o) => o.quantity === "m" && o.outputKind === "field",
-            ) ?? null)
-          : wf.tableAutosave;
-    const wfIssues = validateStudyWorkflow(stageDrafts)
-      .filter((issue) => issue.index === selectedStageIndex)
-      .map((issue) => issue.message);
-
-    return {
-      activeDriveSummary:
-        precedingDrives.length > 0
-          ? precedingDrives
-              .map((c) => c.fieldDrive.name || c.stageId)
-              .join(", ")
-          : "No active preceding drive",
-      activeFftSummary: wf.fftResponse
-        ? wf.fftResponse.readOnly
-          ? `Read-only imported ${wf.fftResponse.analysis} (${wf.fftResponse.sourceStageId})`
-          : `ON: ${wf.fftResponse.analysis}, ${wf.fftResponse.responseComponent}, ${wf.fftResponse.window} (${wf.fftResponse.sourceStageId})`
-        : "OFF",
-      activeOutputsSummary:
-        wf.outputs.length > 0
-          ? wf.outputs
-              .map(
-                (output) =>
-                  `${output.quantity} ${
-                    output.everySeconds
-                      ? `every ${formatEngineering(output.everySeconds, "s")}`
-                      : "(auto cadence)"
-                  } (${output.sourceStageId})`,
-              )
-              .join("; ")
-          : "None — scalar table only unless Stage Autosave is enabled",
-      effectiveSampling,
-      fieldEveryS: wf.outputs[0]?.everySeconds ?? null,
-      sincCutoffHz,
-      solverDtLabel: solverDtS
-        ? `${formatEngineering(solverDtS, "s")} — configured in Study › Execution`
-        : "Configured globally in Study › Execution",
-      tableColumnCount: (wf.tableAutosave?.quantities.length ?? 4) + 2,
-      tablePeriodS: wf.tableAutosave?.samplePeriodS ?? null,
-      tableQuantitiesSummary: wf.tableAutosave?.quantities.join(", ") || "None",
-      tableSourceStageId: wf.tableAutosave?.sourceStageId ?? null,
-      workflowWarnings: wfIssues,
-    };
-  }, [hydratedBaseline.stageId, sceneData, selectedStageIndex, stageDrafts]);
+  const workflowInfo = useMemo<RunWorkflowDisplayInfo>(
+    () =>
+      resolveRunWorkflowDisplayInfo(
+        stageDrafts,
+        selectedStageIndex,
+        hydratedBaseline.stageId,
+        sceneData,
+      ),
+    [hydratedBaseline.stageId, sceneData, selectedStageIndex, stageDrafts],
+  );
 
   const validationContext = useMemo<StageValidationContext>(
     () => ({
@@ -205,12 +139,101 @@ function ConnectedRunStageInspectorPanel({ selection }: InspectorPanelProps) {
     ],
   );
 
+  const handleEditTableClock = () => {
+    const tableStep = workflowInfo.tableSourceStageId
+      ? pipelineStripSteps.find((s) => s.id === workflowInfo.tableSourceStageId)
+      : undefined;
+    if (tableStep?.selection && kernel) {
+      kernel.selection.set(tableStep.selection, "inspector");
+      return;
+    }
+    if (!isCanonicalPipeline) {
+      const insertAt = Math.max(0, Math.min(selectedStageIndex, stageDrafts.length));
+      const newTable = createDefaultStudyStageDraft("table_autosave", insertAt);
+      const next = [...stageDrafts];
+      next.splice(insertAt, 0, newTable);
+      void commitStageDraftList(next).then((ok) => {
+        if (ok && kernel) {
+          kernel.selection.set(
+            {
+              kind: "study.stage.table_autosave",
+              label: `table autosave ${insertAt + 1}`,
+              nodeId: `model:study:stages:stage:${newTable.stageId}`,
+              objectId: null,
+              ref: {
+                kind: "study.stage.action",
+                nodeId: `model:study:stages:stage:${newTable.stageId}`,
+                stageId: newTable.stageId,
+                stageIndex: insertAt,
+                type: "study-stage",
+              },
+            },
+            "inspector",
+          );
+        }
+      });
+      return;
+    }
+    kernel?.selection.set(
+      {
+        kind: "study.stages",
+        label: "Stages",
+        nodeId: "model:study:stages",
+        objectId: null,
+        ref: { kind: "study.stages", nodeId: "model:study:stages", type: "study" },
+      },
+      "inspector",
+    );
+  };
+
+  const handleAddFieldAutosave = () => {
+    if (!isCanonicalPipeline) {
+      const insertAt = Math.max(0, Math.min(selectedStageIndex, stageDrafts.length));
+      const newAutosave = createDefaultStudyStageDraft("autosave", insertAt);
+      const next = [...stageDrafts];
+      next.splice(insertAt, 0, newAutosave);
+      void commitStageDraftList(next).then((ok) => {
+        if (ok && kernel) {
+          kernel.selection.set(
+            {
+              kind: "study.stage.autosave",
+              label: `autosave ${insertAt + 1}`,
+              nodeId: `model:study:stages:stage:${newAutosave.stageId}`,
+              objectId: null,
+              ref: {
+                kind: "study.stage.action",
+                nodeId: `model:study:stages:stage:${newAutosave.stageId}`,
+                stageId: newAutosave.stageId,
+                stageIndex: insertAt,
+                type: "study-stage",
+              },
+            },
+            "inspector",
+          );
+        }
+      });
+      return;
+    }
+    kernel?.selection.set(
+      {
+        kind: "study.stages",
+        label: "Stages",
+        nodeId: "model:study:stages",
+        objectId: null,
+        ref: { kind: "study.stages", nodeId: "model:study:stages", type: "study" },
+      },
+      "inspector",
+    );
+  };
+
   return (
     <StudyStageTelemetryBridge selection={selection}>
       {(selectedStageModel) => (
         <RunStageInspectorPanelView
           hydratedBaseline={hydratedBaseline}
           lastAuthoringError={lastAuthoringError}
+          onAddFieldAutosave={handleAddFieldAutosave}
+          onEditTableClock={handleEditTableClock}
           pipelineNodeId={selectedStageDraft?.pipelineNodeId}
           pipelineStripSteps={pipelineStripSteps}
           sceneData={sceneData}
@@ -246,7 +269,9 @@ function ConnectedRunStageInspectorPanel({ selection }: InspectorPanelProps) {
 function RunStageInspectorPanelView({
   hydratedBaseline,
   lastAuthoringError = null,
+  onAddFieldAutosave,
   onCommitStage,
+  onEditTableClock,
   onRunStage,
   pipelineNodeId,
   pipelineStripSteps,
@@ -259,7 +284,9 @@ function RunStageInspectorPanelView({
 }: InspectorPanelProps & {
   hydratedBaseline?: RunStageDraft;
   lastAuthoringError?: string | null;
+  onAddFieldAutosave?: () => void;
   onCommitStage?: (draft: RunStageDraft) => Promise<boolean>;
+  onEditTableClock?: () => void;
   onRunStage?: (stageId: string, initialChoice?: StageInitialStateChoice) => Promise<void>;
   pipelineNodeId?: string;
   pipelineStripSteps?: readonly PipelineStripStep[];
@@ -295,6 +322,8 @@ function RunStageInspectorPanelView({
       activeDriveSummary: "No active preceding drive",
       activeFftSummary: "OFF",
       activeOutputsSummary: "None — scalar table only unless Stage Autosave is enabled",
+      coupledClockLabel: "Table clock (tbl_clock)",
+      coupledPeriodS: 500e-15,
       effectiveSampling: {
         autoSampling: null,
         quantities: ["t", "step", "mx", "my", "mz"],
@@ -306,15 +335,20 @@ function RunStageInspectorPanelView({
       fieldEveryS: null,
       sincCutoffHz: null,
       solverDtLabel: "Configured globally in Study › Execution",
-      tableColumnCount: 6,
+      tableColumnCount: 5,
       tablePeriodS: 500e-15,
       tableQuantitiesSummary: "t, step, mx, my, mz",
       tableSourceStageId: "tbl_clock",
-      workflowWarnings: [],
+      workflowIssues: [],
     }),
     [],
   );
   const resolvedWorkflow = workflowInfo ?? fallbackWorkflowInfo;
+  const activeNodeCount = useMemo(() => resolveSceneActiveNodeCount(sceneData), [sceneData]);
+  const effectiveSamplePeriodS =
+    resolvedWorkflow.coupledPeriodS && resolvedWorkflow.coupledPeriodS > 0
+      ? resolvedWorkflow.coupledPeriodS
+      : null;
 
   const resolvedSteps = useMemo<readonly PipelineStripStep[]>(
     () =>
@@ -368,6 +402,8 @@ function RunStageInspectorPanelView({
           tablePeriodS: resolvedWorkflow.tablePeriodS,
           tableColumnCount: resolvedWorkflow.tableColumnCount,
           fieldEveryS: resolvedWorkflow.fieldEveryS,
+          nyquistPeriodS: effectiveSamplePeriodS,
+          activeNodeCount,
         });
         return [
           { id: "dur", label: "Duration", value: formatTimeCompact(d.untilSeconds) },
@@ -413,15 +449,21 @@ function RunStageInspectorPanelView({
           tablePeriodS: resolvedWorkflow.tablePeriodS,
           tableColumnCount: resolvedWorkflow.tableColumnCount,
           fieldEveryS: resolvedWorkflow.fieldEveryS,
+          nyquistPeriodS: effectiveSamplePeriodS,
+          activeNodeCount,
         });
+        const hasWorkflowNyquistIssue = resolvedWorkflow.workflowIssues.some(
+          (issue) => issue.message.toLowerCase().includes("nyquist"),
+        );
         if (
+          !hasWorkflowNyquistIssue &&
           metrics.nyquistHz !== null &&
           resolvedWorkflow.sincCutoffHz !== null &&
           resolvedWorkflow.sincCutoffHz > metrics.nyquistHz
         ) {
           list.push({
             id: "aliasing-risk",
-            tone: "warn",
+            tone: "err",
             text: `Aliasing risk: sinc cutoff ${formatFrequencyCompact(resolvedWorkflow.sincCutoffHz)} exceeds Nyquist frequency ${formatFrequencyCompact(metrics.nyquistHz)}.`,
           });
         }
@@ -432,13 +474,13 @@ function RunStageInspectorPanelView({
             text: `Estimated Zarr output (${formatBytesBinary(metrics.totalZarrBytes)}) exceeds 4 GiB.`,
           });
         }
-        for (let i = 0; i < resolvedWorkflow.workflowWarnings.length; i += 1) {
-          const msg = resolvedWorkflow.workflowWarnings[i]!;
-          if (!list.some((existing) => existing.text === msg)) {
+        for (let i = 0; i < resolvedWorkflow.workflowIssues.length; i += 1) {
+          const issue = resolvedWorkflow.workflowIssues[i]!;
+          if (!list.some((existing) => existing.text === issue.message)) {
             list.push({
               id: `workflow-issue-${i}`,
-              tone: "warn",
-              text: msg,
+              tone: issue.severity === "error" ? "err" : "warn",
+              text: issue.message,
             });
           }
         }
@@ -594,20 +636,17 @@ function RunStageInspectorPanelView({
               type: "custom",
               wide: true,
               render: (ctx) => (
-                <div className="grid gap-2">
-                  <SamplingPlanCard
-                    durationS={ctx.draft.untilSeconds}
-                    fieldEveryS={resolvedWorkflow.fieldEveryS}
-                    sincCutoffHz={resolvedWorkflow.sincCutoffHz}
-                    tableColumnCount={resolvedWorkflow.tableColumnCount}
-                    tablePeriodS={resolvedWorkflow.tablePeriodS}
-                    tableSourceStageId={resolvedWorkflow.tableSourceStageId}
-                  />
-                  <SamplingDiagnostics
-                    durationS={ctx.draft.untilSeconds}
-                    sampling={resolvedWorkflow.effectiveSampling}
-                  />
-                </div>
+                <RunStageSamplingSection
+                  activeNodeCount={activeNodeCount}
+                  effectiveSamplePeriodS={effectiveSamplePeriodS}
+                  onAddFieldAutosave={onAddFieldAutosave}
+                  onEditTableClock={onEditTableClock}
+                  onUntilSecondsChange={(untilSeconds) =>
+                    ctx.setField("untilSeconds", untilSeconds)
+                  }
+                  resolvedWorkflow={resolvedWorkflow}
+                  untilSeconds={ctx.draft.untilSeconds}
+                />
               ),
             },
           ],
@@ -742,11 +781,15 @@ function RunStageInspectorPanelView({
       },
     }),
     [
+      activeNodeCount,
+      effectiveSamplePeriodS,
       index,
       initialChoice,
       kernel,
       lastAuthoringError,
+      onAddFieldAutosave,
       onCommitStage,
+      onEditTableClock,
       onRunStage,
       pipelineNodeId,
       resolvedSteps,

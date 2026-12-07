@@ -941,6 +941,10 @@ void launch_multilayer_rk4_step_impl(
         ctx.last_error = std::string(operation) + " requires dt_seconds > 0";
         return;
     }
+    if (ctx.temperature > 0.0) {
+        ctx.last_error = "multilayer CUDA thermal noise requires fixed-step FP64 Heun";
+        return;
+    }
 
     ctx.last_error.clear();
     const double t_n = ctx.current_time;
@@ -1057,6 +1061,10 @@ void launch_multilayer_rk23_step_impl(
     }
     if (dt <= 0.0) {
         ctx.last_error = std::string(operation) + " requires dt_seconds > 0";
+        return;
+    }
+    if (ctx.temperature > 0.0) {
+        ctx.last_error = "multilayer CUDA thermal noise requires fixed-step FP64 Heun";
         return;
     }
 

@@ -25,6 +25,7 @@ import {
   DEFAULT_GAMMA_GHZ_PER_T,
   DEFAULT_PERMALLOY_PARAMS,
   DEFAULT_SAF_PARAMS,
+  MU0,
   detectCaustics,
   evalDispersionFreqGHz,
   evalGridGradAndVg,
@@ -56,7 +57,8 @@ import type {
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 export type DispersionUiRegime = "dipolar_de_bv" | "exchange_wide" | "oop_fvmsw";
-export type DispersionMaterialPresetId = "permalloy" | "yig" | "cofeb" | "saf_cofeb_ru";
+export type DispersionMaterialPresetId = "permalloy" | "yig" | "cofeb" | "cofeb_sp4" | "saf_cofeb_ru";
+export type WaveguideHintMode = "auto_demag" | "custom";
 
 export interface DispersionMaterialConfig extends MagnonicsMaterialParams {
   model: DispersionModelId;
@@ -69,6 +71,12 @@ export interface DispersionMaterialConfig extends MagnonicsMaterialParams {
   Ks_surf_mJpm2: number;
   subbandIndex: number;
   matrixModeCount: number;
+  /** Optional finite lateral waveguide width w in nm (null / <= 0 = infinite film). */
+  waveguideWidthNm: number | null;
+  /** Internal static field source for confined waveguides ("auto_demag" or user "custom" mT). */
+  waveguideHintMode: WaveguideHintMode;
+  /** Explicit internal static field mu_0 H_int in mT when waveguideHintMode === "custom". */
+  waveguideHint_mT: number | null;
   saf: SafBilayerParams;
 }
 
@@ -84,6 +92,10 @@ export const DEFAULT_DISPERSION_MATERIAL: Readonly<DispersionMaterialConfig> = O
   Ks_surf_mJpm2: 0,
   subbandIndex: 0,
   matrixModeCount: 4,
+  waveguideWidthNm: null,
+  waveguideHintMode: "auto_demag",
+  waveguideHint_mT: null,
+  fdmCellSizeNm: undefined,
   saf: { ...DEFAULT_SAF_PARAMS },
 });
 
@@ -147,6 +159,25 @@ export const DISPERSION_MATERIAL_PRESETS: readonly DispersionMaterialPreset[] = 
     },
   },
   {
+    id: "cofeb_sp4",
+    label: "CoFeB 1.7 nm (SP4, 25 mT, PMA)",
+    description: "Finite thin film benchmark: M_s=521 kA/m, A_ex=15 pJ/m, K_u1=161.95 kJ/m³, B=25 mT",
+    patch: {
+      model: "ks_diagonal",
+      Ms: 521e3,
+      Aex: 15e-12,
+      gamma: 28.0033,
+      H0_mT: 25,
+      theta_H_deg: 0,
+      d_nm: 1.7,
+      D_int_mJpm2: 0,
+      D_bulk_mJpm2: 0,
+      Hk_inplane_mT: 0,
+      Ku_perp_kJpm3: 161.95,
+      alpha: 0.004,
+    },
+  },
+  {
     id: "saf_cofeb_ru",
     label: "CoFeB(15 nm)/Ru(1 nm)/CoFeB(15 nm) SAF",
     description: "Gallardo (2019) antiferromagnetic bilayer: J₁=−1.5 mJ/m², giant dipolar nonreciprocity",
@@ -184,6 +215,7 @@ export interface Dispersion1DHeatmapData {
   readonly nK: number;
   readonly nF: number;
   readonly label: string;
+  readonly axisAngleDeg?: number;
 }
 
 export interface DispersionSelectedPoint {
@@ -197,6 +229,7 @@ export interface DispersionSelectedPoint {
 export interface ResolvedDispersionBundle {
   readonly uiRegime: DispersionUiRegime;
   readonly physicsRegime: DispersionRegime;
+  readonly material: DispersionMaterialConfig;
   readonly modelMeta: DispersionModelMetadata;
   readonly equilibrium: SmitBeljersEquilibrium;
   readonly safEquilibrium: SafEquilibriumState | null;
@@ -205,14 +238,22 @@ export interface ResolvedDispersionBundle {
   readonly ifcGrid: DispersionGrid2D;
   readonly isAnalyticModel: boolean;
   readonly analyticVisible: boolean;
-  readonly provenanceBadge: "ANALYTIC MODEL" | "SIMULATED 2D" | "ANALYTIC MODEL + 1D SIM";
+  readonly provenanceBadge:
+    | "ANALYTIC MODEL"
+    | "SIMULATED 2D"
+    | "ANALYTIC MODEL + 1D SIM"
+    | "SIMULATED FEM + KS";
   readonly provenanceSummary: string;
   readonly activeDerivedDataset: DerivedDataset | null;
   readonly availableDerivedDatasets: readonly DerivedDataset[];
   readonly simulated1DPoints: readonly Dispersion1DSimulatedPoint[];
   readonly simulated1DHeatmap: Dispersion1DHeatmapData | null;
+  readonly simulated1DFoldedHeatmap: Dispersion1DHeatmapData | null;
+  readonly simulatedIfcSliceValues: Float64Array | null;
   readonly simulatedModeSlice2D: TrajectoryModeSlice2D | null;
   readonly hasSimulated2DGrid: boolean;
+  readonly hasSimulatedFourierSpectrum: boolean;
+  readonly simulatedFourierModeCount: number;
   readonly hasSimulatedSpatialMode: boolean;
   readonly fMinGHz: number;
   readonly fMaxGHz: number;
@@ -278,6 +319,799 @@ export function scientificSurfaceHsl(t: number, alpha = 0.92, theme: "dark" | "l
 }
 
 /**
+ * Fast RGB conversion matching `scientificSurfaceHsl` for offscreen Canvas2D ImageData rasterization.
+ */
+export function scientificSurfaceRgb(
+  t: number,
+  theme: "dark" | "light" = "dark",
+): [number, number, number] {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+  const h = ((258 - clamped * 216 + 360) % 360) / 360;
+  const s = (theme === "light" ? 68 + clamped * 16 : 64 + clamped * 20) / 100;
+  const l = (theme === "light" ? 36 + clamped * 28 : 28 + clamped * 40) / 100;
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const hue2rgb = (tt: number): number => {
+    let x = tt;
+    if (x < 0) x += 1;
+    if (x > 1) x -= 1;
+    if (x < 1 / 6) return p + (q - p) * 6 * x;
+    if (x < 1 / 2) return q;
+    if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6;
+    return p;
+  };
+  return [
+    Math.round(hue2rgb(h + 1 / 3) * 255),
+    Math.round(hue2rgb(h) * 255),
+    Math.round(hue2rgb(h - 1 / 3) * 255),
+  ];
+}
+
+export interface SkfHeatmapViewRange {
+  readonly kMin: number;
+  readonly kMax: number;
+  readonly fMin: number;
+  readonly fMax: number;
+}
+
+export function fullSkfHeatmapRange(heatmap: Dispersion1DHeatmapData): SkfHeatmapViewRange {
+  const kMin = heatmap.kAxisRadPerUm[0] ?? -1;
+  const kMax = heatmap.kAxisRadPerUm[heatmap.nK - 1] ?? 1;
+  const fMin = heatmap.freqAxisGHz[0] ?? 0;
+  const fMax = heatmap.freqAxisGHz[heatmap.nF - 1] ?? 1;
+  return {
+    kMin: Math.min(kMin, kMax),
+    kMax: Math.max(kMin, kMax),
+    fMin: Math.min(fMin, fMax),
+    fMax: Math.max(fMin, fMax),
+  };
+}
+
+export function isSkfRangeZoomed(
+  view: SkfHeatmapViewRange,
+  full: SkfHeatmapViewRange,
+): boolean {
+  const kFull = Math.max(1e-9, full.kMax - full.kMin);
+  const fFull = Math.max(1e-9, full.fMax - full.fMin);
+  return (
+    view.kMax - view.kMin < kFull * 0.995 ||
+    view.fMax - view.fMin < fFull * 0.995 ||
+    Math.abs(view.kMin - full.kMin) > kFull * 0.002 ||
+    Math.abs(view.fMin - full.fMin) > fFull * 0.002
+  );
+}
+
+/**
+ * Computes a tight view window around active S(k, f) dispersion signal (above `minNormalizedPower`,
+ * default 0.005 ≈ −23 dB relative to peak), padded comfortably and clamped inside the full extent.
+ */
+export function computeSkfSignalFitRange(
+  heatmap: Dispersion1DHeatmapData,
+  minNormalizedPower = 0.005,
+  padFraction = 0.22,
+): SkfHeatmapViewRange {
+  const full = fullSkfHeatmapRange(heatmap);
+  const { nK, nF, values, kAxisRadPerUm, freqAxisGHz } = heatmap;
+  if (nK < 2 || nF < 2) return full;
+
+  let kLo = Infinity;
+  let kHi = -Infinity;
+  let fLo = Infinity;
+  let fHi = -Infinity;
+  let found = 0;
+
+  for (let ik = 0; ik < nK; ik++) {
+    const kVal = kAxisRadPerUm[ik]!;
+    for (let jf = 0; jf < nF; jf++) {
+      const v = values[ik * nF + jf] ?? 0;
+      if (v >= minNormalizedPower) {
+        const fVal = freqAxisGHz[jf]!;
+        if (kVal < kLo) kLo = kVal;
+        if (kVal > kHi) kHi = kVal;
+        if (fVal < fLo) fLo = fVal;
+        if (fVal > fHi) fHi = fVal;
+        found++;
+      }
+    }
+  }
+
+  if (found < 4 || !Number.isFinite(kLo) || !Number.isFinite(fLo)) {
+    return full;
+  }
+
+  // Keep symmetric ±k framing when signal spans both negative and positive wavevectors
+  if (kLo < 0 && kHi > 0) {
+    const absMax = Math.max(Math.abs(kLo), Math.abs(kHi));
+    const paddedAbs = absMax * (1 + padFraction);
+    kLo = -paddedAbs;
+    kHi = paddedAbs;
+  } else {
+    const kSpan = Math.max(1e-3, kHi - kLo);
+    kLo -= kSpan * padFraction;
+    kHi += kSpan * padFraction;
+  }
+
+  const fSpan = Math.max(0.5, fHi - fLo);
+  // Show down to 0 GHz if signal starts close to DC, otherwise pad nicely below fLo
+  const paddedFLo = fLo <= fSpan * 0.45 ? full.fMin : fLo - fSpan * (padFraction * 0.9);
+  const paddedFHi = fHi + fSpan * (padFraction * 0.75);
+
+  const clampedKMin = Math.max(full.kMin, kLo);
+  const clampedKMax = Math.min(full.kMax, kHi);
+  const clampedFMin = Math.max(full.fMin, paddedFLo);
+  const clampedFMax = Math.min(full.fMax, paddedFHi);
+
+  const fullKSpan = Math.max(1e-9, full.kMax - full.kMin);
+  const fullFSpan = Math.max(1e-9, full.fMax - full.fMin);
+
+  if (clampedKMax - clampedKMin < fullKSpan * 0.02 || clampedFMax - clampedFMin < fullFSpan * 0.02) {
+    return full;
+  }
+
+  return {
+    kMin: clampedKMin,
+    kMax: clampedKMax,
+    fMin: clampedFMin,
+    fMax: clampedFMax,
+  };
+}
+
+export function zoomSkfViewRange(
+  view: SkfHeatmapViewRange,
+  full: SkfHeatmapViewRange,
+  anchorK: number,
+  anchorF: number,
+  factorK: number,
+  factorF: number,
+): SkfHeatmapViewRange {
+  const fullK = Math.max(1e-9, full.kMax - full.kMin);
+  const fullF = Math.max(1e-9, full.fMax - full.fMin);
+  const curK = Math.max(1e-9, view.kMax - view.kMin);
+  const curF = Math.max(1e-9, view.fMax - view.fMin);
+
+  const nextK = Math.max(fullK * 0.015, Math.min(fullK, curK * factorK));
+  const nextF = Math.max(fullF * 0.015, Math.min(fullF, curF * factorF));
+
+  const uAnchor = Math.max(0, Math.min(1, (anchorK - view.kMin) / curK));
+  const vAnchor = Math.max(0, Math.min(1, (anchorF - view.fMin) / curF));
+
+  let kMin = anchorK - uAnchor * nextK;
+  let kMax = kMin + nextK;
+  if (kMin < full.kMin) {
+    kMin = full.kMin;
+    kMax = Math.min(full.kMax, kMin + nextK);
+  } else if (kMax > full.kMax) {
+    kMax = full.kMax;
+    kMin = Math.max(full.kMin, kMax - nextK);
+  }
+
+  let fMin = anchorF - vAnchor * nextF;
+  let fMax = fMin + nextF;
+  if (fMin < full.fMin) {
+    fMin = full.fMin;
+    fMax = Math.min(full.fMax, fMin + nextF);
+  } else if (fMax > full.fMax) {
+    fMax = full.fMax;
+    fMin = Math.max(full.fMin, fMax - nextF);
+  }
+
+  return { kMin, kMax, fMin, fMax };
+}
+
+export function panSkfViewRange(
+  view: SkfHeatmapViewRange,
+  full: SkfHeatmapViewRange,
+  deltaK: number,
+  deltaF: number,
+): SkfHeatmapViewRange {
+  const spanK = view.kMax - view.kMin;
+  const spanF = view.fMax - view.fMin;
+
+  let kMin = view.kMin + deltaK;
+  let kMax = kMin + spanK;
+  if (kMin < full.kMin) {
+    kMin = full.kMin;
+    kMax = Math.min(full.kMax, kMin + spanK);
+  } else if (kMax > full.kMax) {
+    kMax = full.kMax;
+    kMin = Math.max(full.kMin, kMax - spanK);
+  }
+
+  let fMin = view.fMin + deltaF;
+  let fMax = fMin + spanF;
+  if (fMin < full.fMin) {
+    fMin = full.fMin;
+    fMax = Math.min(full.fMax, fMin + spanF);
+  } else if (fMax > full.fMax) {
+    fMax = full.fMax;
+    fMin = Math.max(full.fMin, fMax - spanF);
+  }
+
+  return { kMin, kMax, fMin, fMax };
+}
+
+export function computeNiceTicks(min: number, max: number, targetCount = 5): number[] {
+  if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) {
+    return [min];
+  }
+  const range = max - min;
+  const roughStep = range / Math.max(2, targetCount - 1);
+  const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+  const norm = roughStep / mag;
+  const niceNorm = norm <= 1.5 ? 1 : norm <= 3 ? 2 : norm <= 7 ? 5 : 10;
+  const step = niceNorm * mag;
+  const first = Math.ceil((min - step * 1e-6) / step) * step;
+  const ticks: number[] = [];
+  for (let val = first; val <= max + step * 1e-6 && ticks.length < 16; val += step) {
+    const cleaned = Math.abs(val) < step * 1e-6 ? 0 : val;
+    ticks.push(cleaned);
+  }
+  return ticks.length >= 2 ? ticks : [min, 0.5 * (min + max), max];
+}
+
+export interface SkfAnalyticCurvePoint {
+  readonly kRadPerUm: number;
+  readonly freqGHz: number;
+}
+
+export interface SkfAnalyticSubbandCurve {
+  readonly modeNy: number;
+  readonly kPerpRadPerUm: number;
+  readonly label: string;
+  readonly points: readonly SkfAnalyticCurvePoint[];
+}
+
+export interface WaveguideConfinementInfo {
+  readonly active: boolean;
+  readonly widthNm: number | null;
+  readonly effectiveWidthNm: number | null;
+  /** Static strip-center demagnetizing field mu_0 H_demag (mT, <= 0 for transversely magnetized DE strip). */
+  readonly demagField_mT: number;
+  /** Effective internal static field mu_0 H_int (mT) used by the analytical dispersion model. */
+  readonly internalField_mT: number;
+  /** Fundamental transverse quantized wavevector k_perp,0 = pi / w_eff (rad/um), or 0 for infinite film. */
+  readonly kPerpFundamentalRadPerUm: number;
+  readonly effectiveMaterial: DispersionMaterialConfig;
+}
+
+/**
+ * Resolves 2D rectangular waveguide confinement parameters (Guslienko dipolar pinning effective
+ * width w_eff, transverse strip-center static demagnetizing field mu_0 H_demag = -(2/pi) mu_0 M_s
+ * arctan(d/w) for DE geometry, and effective internal bias field mu_0 H_int).
+ */
+export function resolveWaveguideConfinement(
+  material: DispersionMaterialConfig,
+  pathKind: DispersionPathKind,
+): WaveguideConfinementInfo {
+  const rawW = material.waveguideWidthNm;
+  if (rawW == null || !Number.isFinite(rawW) || rawW <= 0) {
+    return {
+      active: false,
+      widthNm: null,
+      effectiveWidthNm: null,
+      demagField_mT: 0,
+      internalField_mT: material.H0_mT,
+      kPerpFundamentalRadPerUm: 0,
+      effectiveMaterial: material,
+    };
+  }
+
+  const widthNm = Math.max(5, rawW);
+  const dNm = Math.max(0.5, material.d_nm);
+  const isLongitudinalBv = pathKind === "bv";
+
+  let effectiveWidthNm = widthNm;
+  let demagField_mT = 0;
+
+  if (!isLongitudinalBv) {
+    const p = dNm / widthNm;
+    // Exact center static demagnetizing field of a thin rectangular strip magnetized along width w:
+    // mu_0 H_demag(y=0) = -(2 / pi) * mu_0 * M_s * atan(d / w)
+    demagField_mT = -(2 / Math.PI) * (MU0 * Math.max(0, material.Ms) * 1e3) * Math.atan(p);
+    // Guslienko et al. (PRB 66, 132402, 2002) dipolar pinning effective width for thin strips (p < 0.4)
+    if (p > 1e-4 && p < 0.4) {
+      const denom = p * (1 - 2 * Math.log(p));
+      if (denom > 1e-6) {
+        const dPin = (2 * Math.PI) / denom;
+        effectiveWidthNm = widthNm * (1 + 2 / dPin);
+      }
+    }
+  }
+
+  const internalField_mT =
+    material.waveguideHintMode === "custom" &&
+    material.waveguideHint_mT != null &&
+    Number.isFinite(material.waveguideHint_mT)
+      ? Math.max(0, material.waveguideHint_mT)
+      : Math.max(0, material.H0_mT + demagField_mT);
+
+  const kPerpFundamentalRadPerUm = Math.PI / (effectiveWidthNm * 1e-3);
+  const effectiveMaterial: DispersionMaterialConfig = {
+    ...material,
+    H0_mT: internalField_mT,
+  };
+
+  return {
+    active: true,
+    widthNm,
+    effectiveWidthNm,
+    demagField_mT,
+    internalField_mT,
+    kPerpFundamentalRadPerUm,
+    effectiveMaterial,
+  };
+}
+
+export interface SkfAnalyticOverlayCurves {
+  readonly primaryLabel: string;
+  readonly primaryPoints: readonly SkfAnalyticCurvePoint[];
+  readonly primaryVgSignedKmPerS: readonly number[];
+  readonly secondaryLabel: string | null;
+  readonly secondaryPoints: readonly SkfAnalyticCurvePoint[];
+  readonly transverseSubbands: readonly SkfAnalyticSubbandCurve[];
+  readonly comparisonLabel: string | null;
+  readonly comparisonPoints: readonly SkfAnalyticCurvePoint[];
+  readonly waveguide: WaveguideConfinementInfo;
+  readonly fKittelGHz: number;
+  readonly fWaveguideCutoffGHz: number | null;
+}
+
+/**
+ * Evaluates analytical spin-wave dispersion curves (primary model along the selected cut with
+ * optional 2D rectangular waveguide confinement w & B_int, transverse waveguide subbands n_y = 2, 4,
+ * optional PSSW / hybridized / SAF companion branch, optional orthogonal BV/DE reference,
+ * and exact k=0 Kittel FMR frequency) directly across the visible heatmap k-window.
+ */
+export function evaluateAnalyticOverlayCurvesForSkf(options: {
+  readonly kMin: number;
+  readonly kMax: number;
+  readonly material: DispersionMaterialConfig;
+  readonly physicsRegime: DispersionRegime;
+  readonly pathKind: DispersionPathKind;
+  readonly angleDeg: number;
+  readonly modelShortName: string;
+  readonly secondaryBranchLabel: string;
+  readonly includeSecondary: boolean;
+  readonly includeOrthogonalComparison: boolean;
+  readonly showTransverseSubbands?: boolean;
+  readonly sampleCount?: number;
+}): SkfAnalyticOverlayCurves {
+  const {
+    kMin,
+    kMax,
+    material,
+    physicsRegime,
+    pathKind,
+    angleDeg,
+    modelShortName,
+    secondaryBranchLabel,
+    includeSecondary,
+    includeOrthogonalComparison,
+  } = options;
+  const count = Math.max(32, Math.min(320, options.sampleCount ?? 180));
+  const baseN = Math.max(0, Math.round(material.subbandIndex ?? 0));
+  const span = Math.max(1e-6, kMax - kMin);
+  const angleRad = (angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(angleRad);
+  const sinA = Math.sin(angleRad);
+
+  const primaryMode: "de" | "bv" | "angle" =
+    pathKind === "bv" ? "bv" : pathKind === "angle" ? "angle" : "de";
+  const comparisonMode: "de" | "bv" = primaryMode === "bv" ? "de" : "bv";
+
+  const waveguide = resolveWaveguideConfinement(material, pathKind);
+  const activeMat = waveguide.effectiveMaterial;
+  const kPerp0 = waveguide.kPerpFundamentalRadPerUm;
+  const showTransverseSubbands = waveguide.active && (options.showTransverseSubbands ?? true);
+
+  const evalAlong = (
+    k: number,
+    mode: "de" | "bv" | "angle",
+    subband: number,
+    mat: DispersionMaterialConfig,
+    kPerp: number,
+  ): number => {
+    if (mode === "bv") {
+      // Propagation along kz || H_0, lateral confinement along ky perp H_0
+      return evalDispersionFreqGHz(k, kPerp, mat, subband, physicsRegime);
+    }
+    if (mode === "angle") {
+      return evalDispersionFreqGHz(
+        k * cosA - kPerp * sinA,
+        k * sinA + kPerp * cosA,
+        mat,
+        subband,
+        physicsRegime,
+      );
+    }
+    // DE (k perp H_0): propagation along ky, lateral confinement along kz || H_0
+    return evalDispersionFreqGHz(kPerp, k, mat, subband, physicsRegime);
+  };
+
+  const primaryModeTag =
+    primaryMode === "de"
+      ? "DE ⊥ H"
+      : primaryMode === "bv"
+        ? "BV ∥ H"
+        : `θ=${Math.round(angleDeg)}°`;
+
+  const companionMaterial: DispersionMaterialConfig =
+    activeMat.model === "saf_bilayer"
+      ? {
+          ...activeMat,
+          saf: {
+            ...activeMat.saf,
+            branch: activeMat.saf.branch === "optical" ? "acoustic" : "optical",
+          },
+        }
+      : activeMat;
+
+  const primaryPoints: SkfAnalyticCurvePoint[] = [];
+  const secondaryPoints: SkfAnalyticCurvePoint[] = [];
+  const comparisonPoints: SkfAnalyticCurvePoint[] = [];
+  const subbandOrders = showTransverseSubbands ? [2, 4] : [];
+  const subbandBuffers: SkfAnalyticCurvePoint[][] = subbandOrders.map(() => []);
+
+  for (let i = 0; i < count; i++) {
+    const k = kMin + (i / (count - 1)) * span;
+    const fPrimary = evalAlong(k, primaryMode, baseN, activeMat, kPerp0);
+    if (Number.isFinite(fPrimary)) {
+      primaryPoints.push({ kRadPerUm: k, freqGHz: fPrimary });
+    }
+    if (includeSecondary) {
+      const fSec =
+        activeMat.model === "saf_bilayer"
+          ? evalAlong(k, primaryMode, 0, companionMaterial, kPerp0)
+          : evalAlong(k, primaryMode, baseN + 1, activeMat, kPerp0);
+      if (Number.isFinite(fSec)) {
+        secondaryPoints.push({ kRadPerUm: k, freqGHz: fSec });
+      }
+    }
+    for (let s = 0; s < subbandOrders.length; s++) {
+      const ny = subbandOrders[s]!;
+      const kPerpM = (ny + 1) * kPerp0;
+      const fSub = evalAlong(k, primaryMode, baseN, activeMat, kPerpM);
+      if (Number.isFinite(fSub)) {
+        subbandBuffers[s]!.push({ kRadPerUm: k, freqGHz: fSub });
+      }
+    }
+    if (includeOrthogonalComparison) {
+      const fComp = evalAlong(k, comparisonMode, baseN, material, 0);
+      if (Number.isFinite(fComp)) {
+        comparisonPoints.push({ kRadPerUm: k, freqGHz: fComp });
+      }
+    }
+  }
+
+  // Signed group velocity v_g = 2*pi * df/dk (km/s) directly from the primary curve
+  const primaryVgSignedKmPerS: number[] = new Array(primaryPoints.length).fill(0);
+  for (let i = 0; i < primaryPoints.length; i++) {
+    const prev = primaryPoints[Math.max(0, i - 1)]!;
+    const next = primaryPoints[Math.min(primaryPoints.length - 1, i + 1)]!;
+    const dk = next.kRadPerUm - prev.kRadPerUm;
+    primaryVgSignedKmPerS[i] =
+      Math.abs(dk) > 1e-9 ? (2 * Math.PI * (next.freqGHz - prev.freqGHz)) / dk : 0;
+  }
+
+  const transverseSubbands: SkfAnalyticSubbandCurve[] = subbandOrders.map((ny, s) => ({
+    modeNy: ny,
+    kPerpRadPerUm: (ny + 1) * kPerp0,
+    label: `Waveguide n_y=${ny} (m=${ny + 1})`,
+    points: subbandBuffers[s]!,
+  }));
+
+  const fKittelGHz = evalDispersionFreqGHz(0, 0, material, 0, physicsRegime);
+  const fWaveguideCutoffGHz = waveguide.active
+    ? evalAlong(0, primaryMode, baseN, activeMat, kPerp0)
+    : null;
+
+  const wgSuffix = waveguide.active
+    ? `, w=${Math.round(waveguide.widthNm!)} nm`
+    : "";
+
+  return {
+    primaryLabel: `${modelShortName} (${primaryModeTag}${wgSuffix})`,
+    primaryPoints,
+    primaryVgSignedKmPerS,
+    secondaryLabel: includeSecondary ? secondaryBranchLabel : null,
+    secondaryPoints,
+    transverseSubbands,
+    comparisonLabel: includeOrthogonalComparison
+      ? `${modelShortName} (${comparisonMode === "bv" ? "BV ∥ H" : "DE ⊥ H"}, ∞ film)`
+      : null,
+    comparisonPoints,
+    waveguide,
+    fKittelGHz,
+    fWaveguideCutoffGHz,
+  };
+}
+
+export interface FilteredSkfRidgeResult {
+  readonly points: readonly Dispersion1DSimulatedPoint[];
+  readonly totalColumns: number;
+  readonly rejectedCount: number;
+  readonly artifactFreqsGHz: readonly number[];
+}
+
+/**
+ * Extracts simulated 1D spin-wave ridge points from a normalized `S(k, f)` heatmap while
+ * rejecting low-SNR noise columns and narrow constant-frequency excitation-cutoff / DC Gibbs lines.
+ */
+export function extractFilteredSkfRidgePoints(options: {
+  readonly kAxisRadPerUm: readonly number[];
+  readonly freqAxisGHz: readonly number[];
+  /** Row-major `[nK, nF]` normalized spectral power in `[0, 1]`. */
+  readonly normValues: Float64Array;
+  readonly maxRawPower?: number;
+  readonly axisAngleDeg?: number;
+  /** Minimum normalized peak power in dB relative to global max (default -30 dB; null = unfiltered). */
+  readonly snrThresholdDb?: number | null;
+  /** Mask narrow constant-frequency artifact bins detected across empty noise columns (default true). */
+  readonly suppressCutoffArtifacts?: boolean;
+}): FilteredSkfRidgeResult {
+  const {
+    kAxisRadPerUm,
+    freqAxisGHz,
+    normValues,
+    maxRawPower = 1,
+    axisAngleDeg = 0,
+    snrThresholdDb = -30,
+    suppressCutoffArtifacts = true,
+  } = options;
+  const nK = kAxisRadPerUm.length;
+  const nF = freqAxisGHz.length;
+  if (nK < 1 || nF < 1 || normValues.length < nK * nF) {
+    return { points: [], totalColumns: nK, rejectedCount: nK, artifactFreqsGHz: [] };
+  }
+
+  const angleRad = (axisAngleDeg * Math.PI) / 180;
+  const cosA = Math.cos(angleRad);
+  const sinA = Math.sin(angleRad);
+
+  // 1. Detect narrow constant-frequency artifact lines (e.g. sinc_pulse cutoff Gibbs ringing or DC)
+  //    from empty noise columns (colMax < -40 dB relative to global max).
+  const artifactBins = new Uint8Array(nF);
+  const artifactFreqsGHz: number[] = [];
+  if (suppressCutoffArtifacts && nK >= 32 && nF >= 32) {
+    const noiseWinnerCounts = new Int32Array(nF);
+    let noiseColCount = 0;
+    for (let ik = 0; ik < nK; ik++) {
+      const rowOffset = ik * nF;
+      let bestF = -1;
+      let bestV = -1;
+      for (let jf = 0; jf < nF; jf++) {
+        const v = normValues[rowOffset + jf] ?? 0;
+        if (v > bestV) {
+          bestV = v;
+          bestF = jf;
+        }
+      }
+      if (bestF >= 0 && bestV < 1e-4) {
+        noiseColCount++;
+        noiseWinnerCounts[bestF] = (noiseWinnerCounts[bestF] ?? 0) + 1;
+      }
+    }
+    if (noiseColCount >= 16) {
+      const minHits = Math.ceil(noiseColCount * 0.25);
+      // Center k-region around k ≈ 0: never mask a genuine FMR/k=0 physical mode!
+      let kZeroIdx = 0;
+      let bestAbsK = Infinity;
+      for (let ik = 0; ik < nK; ik++) {
+        const ak = Math.abs(kAxisRadPerUm[ik] ?? 0);
+        if (ak < bestAbsK) {
+          bestAbsK = ak;
+          kZeroIdx = ik;
+        }
+      }
+      const centerHalf = Math.max(2, Math.floor(nK * 0.06));
+      for (let jf = 0; jf < nF; jf++) {
+        if ((noiseWinnerCounts[jf] ?? 0) >= minHits) {
+          let maxCenterPower = 0;
+          for (
+            let ik = Math.max(0, kZeroIdx - centerHalf);
+            ik <= Math.min(nK - 1, kZeroIdx + centerHalf);
+            ik++
+          ) {
+            const cv = normValues[ik * nF + jf] ?? 0;
+            if (cv > maxCenterPower) maxCenterPower = cv;
+          }
+          if (maxCenterPower >= 0.08) continue;
+          artifactFreqsGHz.push(freqAxisGHz[jf]!);
+          const lo = Math.max(0, jf - 3);
+          const hi = Math.min(nF - 1, jf + 3);
+          for (let j = lo; j <= hi; j++) {
+            artifactBins[j] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  const minRelPower =
+    snrThresholdDb !== null && Number.isFinite(snrThresholdDb)
+      ? Math.pow(10, snrThresholdDb / 10)
+      : 0;
+  const colScratch = new Float64Array(nF);
+  const points: Dispersion1DSimulatedPoint[] = [];
+
+  for (let ik = 0; ik < nK; ik++) {
+    const rowOffset = ik * nF;
+    let bestFIdx = -1;
+    let bestVal = -1;
+    for (let jf = 0; jf < nF; jf++) {
+      const v = normValues[rowOffset + jf] ?? 0;
+      colScratch[jf] = v;
+      if (artifactBins[jf]) continue;
+      if (Number.isFinite(v) && v > bestVal) {
+        bestVal = v;
+        bestFIdx = jf;
+      }
+    }
+    if (bestFIdx < 0 || bestVal <= 0) continue;
+
+    if (snrThresholdDb !== null) {
+      if (bestVal < minRelPower) continue;
+      colScratch.sort();
+      const colMedian = colScratch[Math.floor(nF * 0.5)] ?? 0;
+      // Require at least +6 dB (4x power) local prominence over column median floor
+      if (bestVal < Math.max(colMedian * 4.0, 1e-12)) continue;
+    }
+
+    const kCoord = kAxisRadPerUm[ik]!;
+    points.push({
+      kCoordRadPerUm: kCoord,
+      kzRadPerUm: kCoord * cosA,
+      kyRadPerUm: kCoord * sinA,
+      freqGHz: freqAxisGHz[bestFIdx]!,
+      intensity: bestVal * maxRawPower,
+    });
+  }
+
+  return {
+    points,
+    totalColumns: nK,
+    rejectedCount: Math.max(0, nK - points.length),
+    artifactFreqsGHz,
+  };
+}
+
+export interface ExtractedStudyDispersionParams {
+  readonly patch: Partial<DispersionMaterialConfig>;
+  readonly summary: string;
+}
+
+/**
+ * Extracts physical thin-film material, bias field, and thickness parameters from an active
+ * `SceneResource` so the analytical Kalinikos–Slavin & Kittel FMR overlays match the simulated study.
+ */
+export function extractDispersionMaterialFromScene(
+  scene: unknown,
+): ExtractedStudyDispersionParams | null {
+  if (!scene || typeof scene !== "object") return null;
+  const doc = scene as Record<string, unknown>;
+  const patch: Partial<DispersionMaterialConfig> = {};
+  const parts: string[] = [];
+
+  // 1. Primary magnetic material
+  const materials = Array.isArray(doc.materials) ? doc.materials : [];
+  let chosenMatName: string | null = null;
+  for (const item of materials) {
+    if (!item || typeof item !== "object") continue;
+    const mat = item as Record<string, unknown>;
+    const props = (mat.properties && typeof mat.properties === "object"
+      ? mat.properties
+      : mat) as Record<string, unknown>;
+    const ms = typeof props.Ms === "number" && Number.isFinite(props.Ms) && props.Ms > 0 ? props.Ms : null;
+    if (ms === null) continue;
+    patch.Ms = ms;
+    chosenMatName = typeof mat.name === "string" && mat.name.trim() ? mat.name.trim() : null;
+    if (typeof props.Aex === "number" && Number.isFinite(props.Aex) && props.Aex >= 0) {
+      patch.Aex = props.Aex;
+    }
+    if (typeof props.alpha === "number" && Number.isFinite(props.alpha) && props.alpha > 0) {
+      patch.alpha = props.alpha;
+    }
+    if (typeof props.Dind === "number" && Number.isFinite(props.Dind)) {
+      patch.D_int_mJpm2 = props.Dind * 1e3;
+    }
+    if (typeof props.Dbulk === "number" && Number.isFinite(props.Dbulk)) {
+      patch.D_bulk_mJpm2 = props.Dbulk * 1e3;
+    }
+    if (typeof props.Ku1 === "number" && Number.isFinite(props.Ku1)) {
+      patch.Ku_perp_kJpm3 = props.Ku1 * 1e-3;
+    }
+    break;
+  }
+
+  // 2. Static Zeeman bias field (T -> mT and polar tilt angle from film plane)
+  const study = doc.study && typeof doc.study === "object" ? (doc.study as Record<string, unknown>) : null;
+  const extField = study?.external_field;
+  if (Array.isArray(extField) && extField.length >= 3) {
+    const bx = Number(extField[0]);
+    const by = Number(extField[1]);
+    const bz = Number(extField[2]);
+    if (Number.isFinite(bx) && Number.isFinite(by) && Number.isFinite(bz)) {
+      const bMagT = Math.hypot(bx, by, bz);
+      patch.H0_mT = Number((bMagT * 1e3).toFixed(3));
+      const inPlane = Math.hypot(bx, by);
+      patch.theta_H_deg =
+        bMagT > 1e-12
+          ? Number(((Math.atan2(Math.abs(bz), inPlane) * 180) / Math.PI).toFixed(2))
+          : 0;
+    }
+  }
+
+  // 3. Film thickness from the first magnetic Box geometry (`size` in meters)
+  const objects = Array.isArray(doc.objects) ? doc.objects : [];
+  for (const obj of objects) {
+    if (!obj || typeof obj !== "object") continue;
+    const rec = obj as Record<string, unknown>;
+    const geom =
+      rec.geometry && typeof rec.geometry === "object"
+        ? (rec.geometry as Record<string, unknown>)
+        : null;
+    if (!geom) continue;
+    const params =
+      geom.params && typeof geom.params === "object"
+        ? (geom.params as Record<string, unknown>)
+        : geom;
+    const size = Array.isArray(params.size)
+      ? params.size
+      : Array.isArray(params.size_m)
+        ? params.size_m
+        : null;
+    if (size && size.length >= 3) {
+      const sx = Number(size[0]);
+      const sy = Number(size[1]);
+      const sz = Number(size[2]);
+      if (sx > 0 && sy > 0 && sz > 0 && Number.isFinite(sx) && Number.isFinite(sy) && Number.isFinite(sz)) {
+        // Film thickness is the z-extent (or smallest dimension if thinner than z)
+        const thicknessM = Math.min(sz, Math.min(sx, sy));
+        patch.d_nm = Number((thicknessM * 1e9).toFixed(3));
+        // Detect finite-width strip/waveguide geometry (in-plane aspect ratio >= 2.5 and width <= 2 um)
+        const dims = [sx, sy, sz].sort((a, b) => a - b);
+        const wShort = dims[1]!;
+        const wLong = dims[2]!;
+        if (wShort > thicknessM * 1.5 && wLong / wShort >= 2.5 && wShort <= 2.5e-6) {
+          patch.waveguideWidthNm = Number((wShort * 1e9).toFixed(3));
+          patch.waveguideHintMode = "auto_demag";
+        }
+        break;
+      }
+    }
+  }
+
+  // 4. Optional FDM mesh cell size (meters -> nm) for discrete exchange dispersion correction
+  const mesh = doc.mesh && typeof doc.mesh === "object" ? (doc.mesh as Record<string, unknown>) : null;
+  const fdmMesh =
+    mesh?.fdm && typeof mesh.fdm === "object" ? (mesh.fdm as Record<string, unknown>) : mesh;
+  const cellSize = Array.isArray(fdmMesh?.cell_size)
+    ? fdmMesh.cell_size
+    : Array.isArray(fdmMesh?.cell_size_m)
+      ? fdmMesh.cell_size_m
+      : null;
+  if (cellSize && cellSize.length >= 1) {
+    const dx = Number(cellSize[0]);
+    if (Number.isFinite(dx) && dx > 0 && dx <= 1e-6) {
+      patch.fdmCellSizeNm = Number((dx * 1e9).toFixed(3));
+    }
+  }
+
+  if (Object.keys(patch).length === 0) return null;
+  if (chosenMatName) parts.push(chosenMatName);
+  if (patch.Ms != null) parts.push(`${Math.round(patch.Ms / 1e3)} kA/m`);
+  if (patch.Aex != null) parts.push(`${Number((patch.Aex * 1e12).toFixed(2))} pJ/m`);
+  if (patch.H0_mT != null) parts.push(`${Number(patch.H0_mT.toFixed(1))} mT`);
+  if (patch.d_nm != null) parts.push(`d=${Number(patch.d_nm.toFixed(1))} nm`);
+  if (patch.waveguideWidthNm != null) parts.push(`w=${Number(patch.waveguideWidthNm.toFixed(0))} nm`);
+
+  return {
+    patch,
+    summary: parts.join(" · "),
+  };
+}
+
+/**
  * Extracts simulated 2D dispersion grid (`dsf_3d` / `dispersion_2d_ifc`) and/or
  * simulated 1D points & S(k, f) heatmap (`dsf_1d` / `dispersion_1d`) from a
  * `DerivedDataset` payload stored in `DerivedDatasetRegistry`.
@@ -287,14 +1121,25 @@ function parseDerivedDispersionPayload(
   payload: unknown,
   material: DispersionMaterialConfig,
   physicsRegime: DispersionRegime,
+  ridgeSnrThresholdDb: number | null = -30,
+  suppressCutoffArtifacts = true,
 ): {
   grid2D: DispersionGrid2D | null;
   points1D: Dispersion1DSimulatedPoint[];
   heatmap1D: Dispersion1DHeatmapData | null;
+  foldedHeatmap1D: Dispersion1DHeatmapData | null;
+  ifcSliceValues: Float64Array | null;
   modeSlice2D: TrajectoryModeSlice2D | null;
 } {
   if (!dataset || !payload || typeof payload !== "object") {
-    return { grid2D: null, points1D: [], heatmap1D: null, modeSlice2D: null };
+    return {
+      grid2D: null,
+      points1D: [],
+      heatmap1D: null,
+      foldedHeatmap1D: null,
+      ifcSliceValues: null,
+      modeSlice2D: null,
+    };
   }
 
   const raw = payload as Partial<TrajectoryPostprocessResult> & {
@@ -325,6 +1170,8 @@ function parseDerivedDispersionPayload(
       grid2D,
       points1D: raw.points1D ? [...raw.points1D] : [],
       heatmap1D: null,
+      foldedHeatmap1D: null,
+      ifcSliceValues: null,
       modeSlice2D,
     };
   }
@@ -354,6 +1201,21 @@ function parseDerivedDispersionPayload(
         freqGHz[j * nKz + i] = Number.isFinite(valHz) ? valHz * 1e-9 : 0;
       }
     }
+    let ifcSliceValues: Float64Array | null = null;
+    const rawIfc = raw.surface_3d_freq_hz.ifc_slice_values;
+    if (Array.isArray(rawIfc) && rawIfc.length >= nKz * nKy) {
+      const extrema = minMaxFinite(rawIfc);
+      const maxIfc = extrema && extrema.max > 0 ? extrema.max : 1;
+      ifcSliceValues = new Float64Array(nKz * nKy);
+      for (let j = 0; j < nKy; j++) {
+        for (let i = 0; i < nKz; i++) {
+          const srcIdx =
+            shape0 === nKz && shape1 === nKy ? i * nKy + j : j * nKz + i;
+          const v = rawIfc[srcIdx] ?? 0;
+          ifcSliceValues[j * nKz + i] = Number.isFinite(v) ? Math.max(0, v / maxIfc) : 0;
+        }
+      }
+    }
     const grid2D = createDispersionGrid2DFromData(
       kzAxis,
       kyAxis,
@@ -361,7 +1223,14 @@ function parseDerivedDispersionPayload(
       material,
       physicsRegime,
     );
-    return { grid2D, points1D: [], heatmap1D: null, modeSlice2D };
+    return {
+      grid2D,
+      points1D: [],
+      heatmap1D: null,
+      foldedHeatmap1D: null,
+      ifcSliceValues,
+      modeSlice2D,
+    };
   }
 
   // Case C: `TrajectoryPostprocessResult` from `dispersion_1d` (`heatmap_2d`: S(k, f))
@@ -378,48 +1247,71 @@ function parseDerivedDispersionPayload(
     const vals = Float64Array.from(raw.heatmap_2d.values);
     const nK = kAxisRadPerUm.length;
     const nF = freqAxisGHz.length;
-    const axisAngleDeg = dataset.recipe.spec.axis_angle_deg ?? 90;
-    const angleRad = (axisAngleDeg * Math.PI) / 180;
-    const cosA = Math.cos(angleRad);
-    const sinA = Math.sin(angleRad);
+    const axisAngleDeg = dataset.recipe.spec.axis_angle_deg ?? 0;
 
-    // Extract ridge maxima per k bin as 1D simulated dispersion points to project onto ANALYTIC MODEL
-    const points1D: Dispersion1DSimulatedPoint[] = [];
     const kMatchesRows = rows === nK && cols === nF;
     const kMatchesCols = cols === nK && rows === nF;
+
+    // Normalize heatmap into [nK, nF] row-major for 1D S(k, f) rendering & SNR-filtered ridge extraction
+    const normValues = new Float64Array(nK * nF);
+    const extrema = minMaxFinite(vals);
+    const maxV = extrema && extrema.max > 0 ? extrema.max : 1;
     if (kMatchesRows || kMatchesCols) {
       for (let ik = 0; ik < nK; ik++) {
-        let bestFIdx = -1;
-        let bestVal = -1;
         for (let jf = 0; jf < nF; jf++) {
-          const idx = kMatchesRows ? ik * nF + jf : jf * nK + ik;
-          const v = vals[idx] ?? 0;
-          if (Number.isFinite(v) && v > bestVal) {
-            bestVal = v;
-            bestFIdx = jf;
-          }
-        }
-        if (bestFIdx >= 0 && bestVal > 0) {
-          const kCoord = kAxisRadPerUm[ik]!;
-          points1D.push({
-            kCoordRadPerUm: kCoord,
-            kzRadPerUm: kCoord * cosA,
-            kyRadPerUm: kCoord * sinA,
-            freqGHz: freqAxisGHz[bestFIdx]!,
-            intensity: bestVal,
-          });
+          const srcIdx = kMatchesRows ? ik * nF + jf : jf * nK + ik;
+          normValues[ik * nF + jf] = Math.max(0, (vals[srcIdx] ?? 0) / maxV);
         }
       }
     }
 
-    // Normalize heatmap into [nK, nF] row-major for 1D S(k, f) rendering
-    const normValues = new Float64Array(nK * nF);
-    const extrema = minMaxFinite(vals);
-    const maxV = extrema && extrema.max > 0 ? extrema.max : 1;
-    for (let ik = 0; ik < nK; ik++) {
-      for (let jf = 0; jf < nF; jf++) {
-        const srcIdx = kMatchesRows ? ik * nF + jf : jf * nK + ik;
-        normValues[ik * nF + jf] = Math.max(0, (vals[srcIdx] ?? 0) / maxV);
+    // Extract SNR-filtered & cutoff-artifact-resistant ridge maxima per k bin
+    const points1D: Dispersion1DSimulatedPoint[] =
+      kMatchesRows || kMatchesCols
+        ? [
+            ...extractFilteredSkfRidgePoints({
+              kAxisRadPerUm,
+              freqAxisGHz,
+              normValues,
+              maxRawPower: maxV,
+              axisAngleDeg,
+              snrThresholdDb: ridgeSnrThresholdDb,
+              suppressCutoffArtifacts,
+            }).points,
+          ]
+        : [];
+
+    let foldedHeatmap1D: Dispersion1DHeatmapData | null = null;
+    if (
+      raw.folded_heatmap_2d &&
+      Array.isArray(raw.folded_k_axis_rad_per_m) &&
+      raw.folded_k_axis_rad_per_m.length >= 2
+    ) {
+      const fKAxis = raw.folded_k_axis_rad_per_m.map((v) => v * 1e-6);
+      const fnK = fKAxis.length;
+      const [fRows, fCols] = raw.folded_heatmap_2d.shape;
+      const fVals = Float64Array.from(raw.folded_heatmap_2d.values);
+      const fkMatchesRows = fRows === fnK && fCols === nF;
+      const fkMatchesCols = fCols === fnK && fRows === nF;
+      if (fkMatchesRows || fkMatchesCols) {
+        const fExt = minMaxFinite(fVals);
+        const fMaxV = fExt && fExt.max > 0 ? fExt.max : 1;
+        const fNorm = new Float64Array(fnK * nF);
+        for (let ik = 0; ik < fnK; ik++) {
+          for (let jf = 0; jf < nF; jf++) {
+            const srcIdx = fkMatchesRows ? ik * nF + jf : jf * fnK + ik;
+            fNorm[ik * nF + jf] = Math.max(0, (fVals[srcIdx] ?? 0) / fMaxV);
+          }
+        }
+        foldedHeatmap1D = {
+          kAxisRadPerUm: fKAxis,
+          freqAxisGHz,
+          values: fNorm,
+          nK: fnK,
+          nF,
+          label: `${dataset.label} (1st BZ)`,
+          axisAngleDeg,
+        };
       }
     }
 
@@ -433,7 +1325,10 @@ function parseDerivedDispersionPayload(
         nK,
         nF,
         label: dataset.label,
+        axisAngleDeg,
       },
+      foldedHeatmap1D,
+      ifcSliceValues: null,
       modeSlice2D,
     };
   }
@@ -444,11 +1339,20 @@ function parseDerivedDispersionPayload(
       grid2D: null,
       points1D: [...raw.points1D],
       heatmap1D: null,
+      foldedHeatmap1D: null,
+      ifcSliceValues: null,
       modeSlice2D,
     };
   }
 
-  return { grid2D: null, points1D: [], heatmap1D: null, modeSlice2D };
+  return {
+    grid2D: null,
+    points1D: [],
+    heatmap1D: null,
+    foldedHeatmap1D: null,
+    ifcSliceValues: null,
+    modeSlice2D,
+  };
 }
 
 export interface ResolveDispersionBundleInput {
@@ -462,8 +1366,13 @@ export interface ResolveDispersionBundleInput {
   readonly f0GHz: number | null;
   readonly pathKind: DispersionPathKind;
   readonly angleDeg: number;
+  readonly ridgeSnrThresholdDb?: number | null;
+  readonly suppressRidgeCutoffArtifacts?: boolean;
   readonly surfaceGridSize?: number;
   readonly ifcGridSize?: number;
+  readonly nativeFourierHeatmap?: Dispersion1DHeatmapData | null;
+  readonly nativeFourierPoints?: readonly Dispersion1DSimulatedPoint[];
+  readonly nativeFourierModeCount?: number | null;
   readonly api?: ControlRoomApiTargetLike | null;
   readonly sessionScopeKey?: string | null;
   readonly ownerKey?: string | null;
@@ -534,6 +1443,8 @@ export function resolveDispersionBundle(
     derivedPayload,
     input.material,
     physicsRegime,
+    input.ridgeSnrThresholdDb === undefined ? -30 : input.ridgeSnrThresholdDb,
+    input.suppressRidgeCutoffArtifacts ?? true,
   );
 
   const surfaceN = input.surfaceGridSize ?? 36;
@@ -627,21 +1538,40 @@ export function resolveDispersionBundle(
     96,
   );
 
+  const effectivePoints1D =
+    parsed.points1D.length > 0
+      ? parsed.points1D
+      : input.nativeFourierPoints
+        ? [...input.nativeFourierPoints]
+        : [];
+  const effectiveHeatmap1D = parsed.heatmap1D ?? input.nativeFourierHeatmap ?? null;
+  const simulatedFourierModeCount =
+    typeof input.nativeFourierModeCount === "number" && input.nativeFourierModeCount > 0
+      ? input.nativeFourierModeCount
+      : 0;
+  const hasSimulatedFourierSpectrum =
+    !hasSimulated2DGrid && simulatedFourierModeCount > 0 && effectiveHeatmap1D !== null;
+
   const provenanceBadge = hasSimulated2DGrid
     ? "SIMULATED 2D"
-    : parsed.points1D.length > 0
-      ? "ANALYTIC MODEL + 1D SIM"
-      : "ANALYTIC MODEL";
+    : hasSimulatedFourierSpectrum
+      ? "SIMULATED FEM + KS"
+      : effectivePoints1D.length > 0
+        ? "ANALYTIC MODEL + 1D SIM"
+        : "ANALYTIC MODEL";
 
   const provenanceSummary = hasSimulated2DGrid
     ? `2D simulated dispersion grid (${activeDerivedDataset?.label ?? "derived"})`
-    : parsed.points1D.length > 0
-      ? `${modelMeta.name} analytic surface with ${parsed.points1D.length} projected 1D simulated points`
-      : `${modelMeta.name} analytic dispersion model`;
+    : hasSimulatedFourierSpectrum
+      ? `Simulated FEM Fourier spectrum (${simulatedFourierModeCount} modes) with ${modelMeta.name} analytic overlay`
+      : effectivePoints1D.length > 0
+        ? `${modelMeta.name} analytic surface with ${effectivePoints1D.length} simulated dispersion modes`
+        : `${modelMeta.name} analytic dispersion model`;
 
   return {
     uiRegime: input.uiRegime,
     physicsRegime,
+    material: input.material,
     modelMeta,
     equilibrium,
     safEquilibrium,
@@ -654,10 +1584,14 @@ export function resolveDispersionBundle(
     provenanceSummary,
     activeDerivedDataset,
     availableDerivedDatasets: allDispersionDerived,
-    simulated1DPoints: parsed.points1D,
-    simulated1DHeatmap: parsed.heatmap1D,
+    simulated1DPoints: effectivePoints1D,
+    simulated1DHeatmap: effectiveHeatmap1D,
+    simulated1DFoldedHeatmap: parsed.foldedHeatmap1D,
+    simulatedIfcSliceValues: parsed.ifcSliceValues,
     simulatedModeSlice2D: parsed.modeSlice2D,
     hasSimulated2DGrid,
+    hasSimulatedFourierSpectrum,
+    simulatedFourierModeCount,
     hasSimulatedSpatialMode: parsed.modeSlice2D !== null,
     fMinGHz: surfaceGrid.fMinGHz,
     fMaxGHz: surfaceGrid.fMaxGHz,
@@ -771,6 +1705,21 @@ export interface Dispersion3DCamera {
   readonly zoom: number;
 }
 
+export interface ProjectedAxisTick3D {
+  readonly value: number;
+  readonly label: string;
+  readonly anchor: Projected2DPoint;
+  readonly tickEnd: Projected2DPoint;
+  readonly labelPos: Projected2DPoint;
+}
+
+export interface ProjectedAxis3D {
+  readonly start: Projected2DPoint;
+  readonly end: Projected2DPoint;
+  readonly titlePos: Projected2DPoint;
+  readonly ticks: readonly ProjectedAxisTick3D[];
+}
+
 export interface ProjectedDispersion3DScene {
   readonly quads: readonly ProjectedSurfaceQuad[];
   readonly baseIfcSegments: readonly {
@@ -788,12 +1737,21 @@ export interface ProjectedDispersion3DScene {
     readonly pt: Projected2DPoint;
     readonly source: Dispersion1DSimulatedPoint;
   }[];
+  readonly clipped1DPointCount: number;
   readonly selectedMarker: Projected2DPoint | null;
   readonly axes: {
     readonly origin: Projected2DPoint;
     readonly kzEnd: Projected2DPoint;
     readonly kyEnd: Projected2DPoint;
     readonly fEnd: Projected2DPoint;
+  };
+  readonly cage: {
+    readonly backEdges: readonly { readonly a: Projected2DPoint; readonly b: Projected2DPoint }[];
+    readonly frontBaseEdges: readonly { readonly a: Projected2DPoint; readonly b: Projected2DPoint }[];
+    readonly backGridSegments: readonly { readonly a: Projected2DPoint; readonly b: Projected2DPoint }[];
+    readonly kzAxis: ProjectedAxis3D;
+    readonly kyAxis: ProjectedAxis3D;
+    readonly fAxis: ProjectedAxis3D;
   };
 }
 
@@ -820,10 +1778,10 @@ export function projectNormalized3D(
   const depth = y1 * cosEl - nz * sinEl;
 
   const persp = 3.6 / Math.max(1.2, 3.6 - depth * 0.55);
-  const scale = Math.min(width, height) * 0.34 * Math.max(0.5, Math.min(2.4, camera.zoom));
+  const scale = Math.min(width, height) * 0.305 * Math.max(0.5, Math.min(2.4, camera.zoom));
   return {
-    x: width * 0.5 + x1 * scale * persp,
-    y: height * 0.54 - z2 * scale * persp,
+    x: width * 0.52 + x1 * scale * persp,
+    y: height * 0.52 - z2 * scale * persp,
     depth,
   };
 }
@@ -993,10 +1951,45 @@ export function buildDispersion3DScene(
     projectNormalized3D(-1, 1, f0NormZ, width, height, camera),
   ];
 
-  const overlaid1DPoints = bundle.simulated1DPoints.map((source) => ({
-    pt: projectVertex(source.kzRadPerUm, source.kyRadPerUm, normF(source.freqGHz)),
-    source,
-  }));
+  // Project only 1D simulated points that fall inside the active 3D surface box so out-of-range
+  // high-k cuts (e.g. ±130 rad/um viewed in ±4.5 rad/um dipolar regime) never explode off-canvas.
+  const map1DPointOnSurface = (
+    source: Dispersion1DSimulatedPoint,
+  ): { kz: number; ky: number } => {
+    // If a 1D cut along mesh x (axis_angle_deg = 0 -> ky === 0) is viewed on an analytic DE cut,
+    // align it along the DE (ky) axis so it overlays the Damon-Eshbach valley rather than BV.
+    if (
+      bundle.isAnalyticModel &&
+      bundle.path1D.pathKind === "de" &&
+      Math.abs(source.kyRadPerUm) < 1e-9 &&
+      Math.abs(source.kCoordRadPerUm) > 1e-9
+    ) {
+      return { kz: 0, ky: source.kCoordRadPerUm };
+    }
+    return { kz: source.kzRadPerUm, ky: source.kyRadPerUm };
+  };
+
+  const overlaid1DPoints: { pt: Projected2DPoint; source: Dispersion1DSimulatedPoint }[] = [];
+  let clipped1DPointCount = 0;
+  const fPad = fSpan * 0.18;
+  for (const source of bundle.simulated1DPoints) {
+    const { kz, ky } = map1DPointOnSurface(source);
+    if (
+      kz < grid.kzMinRadPerUm - 1e-6 ||
+      kz > grid.kzMaxRadPerUm + 1e-6 ||
+      ky < grid.kyMinRadPerUm - 1e-6 ||
+      ky > grid.kyMaxRadPerUm + 1e-6 ||
+      source.freqGHz < fMin - fPad ||
+      source.freqGHz > grid.fMaxGHz + fPad
+    ) {
+      clipped1DPointCount += 1;
+      continue;
+    }
+    overlaid1DPoints.push({
+      pt: projectVertex(kz, ky, normF(source.freqGHz)),
+      source,
+    });
+  }
 
   const selectedMarker = options.selectedPoint
     ? projectVertex(
@@ -1006,6 +1999,127 @@ export function buildDispersion3DScene(
       )
     : null;
 
+  // Camera-adaptive 3D bounding cage, back-wall grids, and numeric tick marks
+  const topZ = 0.94;
+  const projN = (nx: number, ny: number, nz: number) =>
+    projectNormalized3D(nx, ny, nz, width, height, camera);
+
+  // Identify the farthest back corner (largest y1 / highest screen-up depth in projectNormalized3D)
+  // so back walls stay behind the surface and labeled axes sit on the front-bottom edges.
+  const baseCornerCoords: readonly [number, number][] = [
+    [-1, -1],
+    [1, -1],
+    [1, 1],
+    [-1, 1],
+  ];
+  let backX = -1;
+  let backY = 1;
+  let maxDepth = -Infinity;
+  for (const [cx, cy] of baseCornerCoords) {
+    const p = projN(cx, cy, baseZ);
+    if (p.depth > maxDepth) {
+      maxDepth = p.depth;
+      backX = cx;
+      backY = cy;
+    }
+  }
+  const frontX = -backX;
+  const frontY = -backY;
+
+  // Pick the leftmost side corner for the vertical f (GHz) axis so numeric tick labels stay uncluttered
+  const candA: readonly [number, number] = [frontX, backY];
+  const candB: readonly [number, number] = [backX, frontY];
+  const pCandA = projN(candA[0], candA[1], baseZ);
+  const pCandB = projN(candB[0], candB[1], baseZ);
+  const [fCornerX, fCornerY] = pCandA.x <= pCandB.x ? candA : candB;
+
+  const backEdges: { a: Projected2DPoint; b: Projected2DPoint }[] = [
+    // Back corner vertical pillar & two side vertical pillars
+    { a: projN(backX, backY, baseZ), b: projN(backX, backY, topZ) },
+    { a: projN(frontX, backY, baseZ), b: projN(frontX, backY, topZ) },
+    { a: projN(backX, frontY, baseZ), b: projN(backX, frontY, topZ) },
+    // Back-wall top edges
+    { a: projN(backX, backY, topZ), b: projN(frontX, backY, topZ) },
+    { a: projN(backX, backY, topZ), b: projN(backX, frontY, topZ) },
+    // Back-wall bottom edges
+    { a: projN(backX, backY, baseZ), b: projN(frontX, backY, baseZ) },
+    { a: projN(backX, backY, baseZ), b: projN(backX, frontY, baseZ) },
+  ];
+
+  const frontBaseEdges: { a: Projected2DPoint; b: Projected2DPoint }[] = [
+    { a: projN(-1, frontY, baseZ), b: projN(1, frontY, baseZ) },
+    { a: projN(frontX, -1, baseZ), b: projN(frontX, 1, baseZ) },
+  ];
+
+  const kzTickVals = computeNiceTicks(grid.kzMinRadPerUm, grid.kzMaxRadPerUm, 5);
+  const kyTickVals = computeNiceTicks(grid.kyMinRadPerUm, grid.kyMaxRadPerUm, 5);
+  const fTickVals = computeNiceTicks(grid.fMinGHz, grid.fMaxGHz, 5);
+
+  const backGridSegments: { a: Projected2DPoint; b: Projected2DPoint }[] = [];
+  for (const kv of kzTickVals) {
+    const nx = normKz(kv);
+    if (nx <= -0.99 || nx >= 0.99) continue;
+    backGridSegments.push(
+      { a: projN(nx, -1, baseZ), b: projN(nx, 1, baseZ) },
+      { a: projN(nx, backY, baseZ), b: projN(nx, backY, topZ) },
+    );
+  }
+  for (const kv of kyTickVals) {
+    const ny = normKy(kv);
+    if (ny <= -0.99 || ny >= 0.99) continue;
+    backGridSegments.push(
+      { a: projN(-1, ny, baseZ), b: projN(1, ny, baseZ) },
+      { a: projN(backX, ny, baseZ), b: projN(backX, ny, topZ) },
+    );
+  }
+  for (const fv of fTickVals) {
+    const nz = normF(fv);
+    if (nz < baseZ || nz > topZ) continue;
+    backGridSegments.push(
+      { a: projN(backX, backY, nz), b: projN(frontX, backY, nz) },
+      { a: projN(backX, backY, nz), b: projN(backX, frontY, nz) },
+    );
+  }
+
+  const kzDec = kzSpan < 10 ? 1 : 0;
+  const kyDec = kySpan < 10 ? 1 : 0;
+  const fDec = fSpan < 3 ? 2 : 1;
+
+  const kzTicks: ProjectedAxisTick3D[] = kzTickVals.map((v) => {
+    const nx = normKz(v);
+    return {
+      value: v,
+      label: formatScientificNumber(v, kzDec),
+      anchor: projN(nx, frontY, baseZ),
+      tickEnd: projN(nx, frontY * 1.07, baseZ),
+      labelPos: projN(nx, frontY * 1.18, baseZ),
+    };
+  });
+  const kyTicks: ProjectedAxisTick3D[] = kyTickVals.map((v) => {
+    const ny = normKy(v);
+    return {
+      value: v,
+      label: formatScientificNumber(v, kyDec),
+      anchor: projN(frontX, ny, baseZ),
+      tickEnd: projN(frontX * 1.07, ny, baseZ),
+      labelPos: projN(frontX * 1.18, ny, baseZ),
+    };
+  });
+  const fOutX = fCornerX * 0.08;
+  const fOutY = fCornerY * 0.08;
+  const fTicks: ProjectedAxisTick3D[] = fTickVals
+    .filter((v) => normF(v) >= baseZ - 0.05 && normF(v) <= topZ + 0.05)
+    .map((v) => {
+      const nz = normF(v);
+      return {
+        value: v,
+        label: formatScientificNumber(v, fDec),
+        anchor: projN(fCornerX, fCornerY, nz),
+        tickEnd: projN(fCornerX + fOutX, fCornerY + fOutY, nz),
+        labelPos: projN(fCornerX + fOutX * 2.2, fCornerY + fOutY * 2.2, nz),
+      };
+    });
+
   return {
     quads,
     baseIfcSegments,
@@ -1013,12 +2127,36 @@ export function buildDispersion3DScene(
     f0PlaneCorners,
     f0SurfaceContour,
     overlaid1DPoints,
+    clipped1DPointCount,
     selectedMarker,
     axes: {
-      origin: projectNormalized3D(-1, -1, baseZ, width, height, camera),
-      kzEnd: projectNormalized3D(1.08, -1, baseZ, width, height, camera),
-      kyEnd: projectNormalized3D(-1, 1.08, baseZ, width, height, camera),
-      fEnd: projectNormalized3D(-1, -1, 0.98, width, height, camera),
+      origin: projN(-1, -1, baseZ),
+      kzEnd: projN(1.08, -1, baseZ),
+      kyEnd: projN(-1, 1.08, baseZ),
+      fEnd: projN(-1, -1, 0.98),
+    },
+    cage: {
+      backEdges,
+      frontBaseEdges,
+      backGridSegments,
+      kzAxis: {
+        start: projN(-1, frontY, baseZ),
+        end: projN(1.08, frontY, baseZ),
+        titlePos: projN(0, frontY * 1.34, baseZ),
+        ticks: kzTicks,
+      },
+      kyAxis: {
+        start: projN(frontX, -1, baseZ),
+        end: projN(frontX, 1.08, baseZ),
+        titlePos: projN(frontX * 1.34, 0, baseZ),
+        ticks: kyTicks,
+      },
+      fAxis: {
+        start: projN(fCornerX, fCornerY, baseZ),
+        end: projN(fCornerX, fCornerY, topZ + 0.1),
+        titlePos: projN(fCornerX, fCornerY, topZ + 0.18),
+        ticks: fTicks,
+      },
     },
   };
 }
@@ -1388,4 +2526,311 @@ export function generateDispersionPythonSnippet(
     "f_GHz = np.vectorize(eval_ks_diagonal_point)(KZ, KY)",
     'print(f"KS-Diagonal f(0) = {f_GHz[20, 20]:.4f} GHz, max = {f_GHz.max():.4f} GHz")',
   ].join("\n");
+}
+
+// ============================================================================
+// Finite-Sample FEM Volume-Weighted Fourier Dispersion Spectrum I(k, f)
+// ============================================================================
+
+export interface NativeEigenFourierSpectrumMode {
+  readonly modeIndex: number;
+  readonly frequencyGHz: number;
+  readonly frequencyImagGHz: number | null;
+  readonly intensityTotal: readonly number[];
+  readonly intensityByComponent: Readonly<Record<string, readonly number[]>>;
+}
+
+export interface NativeEigenFourierSpectrumPayload {
+  readonly schemaVersion: string;
+  readonly weighting: string;
+  readonly components: readonly string[];
+  readonly kVectorsRadPerM: readonly (readonly [number, number, number])[];
+  readonly modes: readonly NativeEigenFourierSpectrumMode[];
+}
+
+export interface FourierDispersionModePeak {
+  readonly modeIndex: number;
+  readonly frequencyGHz: number;
+  readonly kCoordRadPerUm: number;
+  readonly peakIntensity: number;
+  readonly totalPower: number;
+}
+
+export interface FourierDispersionSpectrumGrid {
+  readonly kAxisRadPerUm: readonly number[];
+  readonly axisLabel: string;
+  readonly freqAxisGHz: readonly number[];
+  /** Row-major `[nK, nF]` linear intensity normalized to `[0, 1]`. */
+  readonly linearValues: Float64Array;
+  /** Row-major `[nK, nF]` log10 intensity normalized to `[0, 1]` across `dynamicRangeDb`. */
+  readonly logValues: Float64Array;
+  readonly nK: number;
+  readonly nF: number;
+  readonly fMinGHz: number;
+  readonly fMaxGHz: number;
+  readonly kMinRadPerUm: number;
+  readonly kMaxRadPerUm: number;
+  readonly maxRawIntensity: number;
+  readonly dynamicRangeDb: number;
+  readonly modePeaks: readonly FourierDispersionModePeak[];
+  readonly heatmap1D: Dispersion1DHeatmapData;
+  readonly simulated1DPoints: readonly Dispersion1DSimulatedPoint[];
+}
+
+export function parseNativeFourierSpectrumPayload(
+  raw: unknown,
+): NativeEigenFourierSpectrumPayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.schema_version !== "eigen_fourier_spectrum.v1") return null;
+  const rawK = obj.k_vectors_rad_per_m;
+  const rawModes = obj.modes;
+  if (!Array.isArray(rawK) || rawK.length < 2 || !Array.isArray(rawModes) || rawModes.length === 0) {
+    return null;
+  }
+
+  const kVectors: [number, number, number][] = [];
+  for (let i = 0; i < rawK.length; i++) {
+    const entry = rawK[i];
+    if (!Array.isArray(entry) || entry.length < 3) return null;
+    const kx = Number(entry[0]);
+    const ky = Number(entry[1]);
+    const kz = Number(entry[2]);
+    if (!Number.isFinite(kx) || !Number.isFinite(ky) || !Number.isFinite(kz)) return null;
+    kVectors.push([kx, ky, kz]);
+  }
+
+  const components = Array.isArray(obj.components)
+    ? obj.components.filter((c): c is string => typeof c === "string")
+    : [];
+
+  const modes: NativeEigenFourierSpectrumMode[] = [];
+  for (let i = 0; i < rawModes.length; i++) {
+    const item = rawModes[i];
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const freqHz = Number(rec.frequency_hz);
+    const total = rec.intensity_total;
+    if (!Number.isFinite(freqHz) || !Array.isArray(total) || total.length !== kVectors.length) {
+      continue;
+    }
+    const intensityTotal: number[] = new Array(kVectors.length);
+    for (let j = 0; j < kVectors.length; j++) {
+      const v = Number(total[j]);
+      intensityTotal[j] = Number.isFinite(v) && v > 0 ? v : 0;
+    }
+    const byComp: Record<string, readonly number[]> = {};
+    if (rec.intensity_by_component && typeof rec.intensity_by_component === "object") {
+      for (const [key, arr] of Object.entries(rec.intensity_by_component as Record<string, unknown>)) {
+        if (Array.isArray(arr) && arr.length === kVectors.length) {
+          const parsedArr: number[] = new Array(kVectors.length);
+          for (let j = 0; j < kVectors.length; j++) {
+            const v = Number(arr[j]);
+            parsedArr[j] = Number.isFinite(v) && v > 0 ? v : 0;
+          }
+          byComp[key] = parsedArr;
+        }
+      }
+    }
+    const imagHz = rec.frequency_imag_hz != null ? Number(rec.frequency_imag_hz) : Number.NaN;
+    modes.push({
+      modeIndex: Number.isFinite(Number(rec.mode_index)) ? Number(rec.mode_index) : i,
+      frequencyGHz: freqHz * 1e-9,
+      frequencyImagGHz: Number.isFinite(imagHz) ? imagHz * 1e-9 : null,
+      intensityTotal,
+      intensityByComponent: byComp,
+    });
+  }
+
+  if (modes.length === 0) return null;
+  return {
+    schemaVersion: "eigen_fourier_spectrum.v1",
+    weighting: typeof obj.weighting === "string" ? obj.weighting : "fem_volume",
+    components,
+    kVectorsRadPerM: kVectors,
+    modes,
+  };
+}
+
+/**
+ * Synthesizes a 2D Lorentzian-broadened finite-sample FEM dispersion spectrum `I(k, f)`
+ * directly from `eigen/fourier_spectrum.v1.json`.
+ */
+export function buildFourierDispersionHeatmap(
+  payload: NativeEigenFourierSpectrumPayload,
+  options: {
+    readonly component?: string;
+    readonly broadeningGHz?: number;
+    readonly nFreqBins?: number;
+    readonly dynamicRangeDb?: number;
+  } = {},
+): FourierDispersionSpectrumGrid {
+  const nK = payload.kVectorsRadPerM.length;
+  const firstK = payload.kVectorsRadPerM[0]!;
+  const lastK = payload.kVectorsRadPerM[nK - 1]!;
+  const dx = lastK[0] - firstK[0];
+  const dy = lastK[1] - firstK[1];
+  const dz = lastK[2] - firstK[2];
+  const span = Math.hypot(dx, dy, dz);
+  const ux = span > 1e-12 ? dx / span : 1;
+  const uy = span > 1e-12 ? dy / span : 0;
+  const uz = span > 1e-12 ? dz / span : 0;
+
+  let axisLabel = "k (rad/μm)";
+  if (Math.abs(ux) >= 0.98) axisLabel = "k_x (rad/μm)";
+  else if (Math.abs(uy) >= 0.98) axisLabel = "k_y (rad/μm)";
+  else if (Math.abs(uz) >= 0.98) axisLabel = "k_z (rad/μm)";
+
+  const kAxisRadPerUm: number[] = new Array(nK);
+  let kMin = Number.POSITIVE_INFINITY;
+  let kMax = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < nK; i++) {
+    const kv = payload.kVectorsRadPerM[i]!;
+    const projRadPerUm = (kv[0] * ux + kv[1] * uy + kv[2] * uz) * 1e-6;
+    kAxisRadPerUm[i] = projRadPerUm;
+    if (projRadPerUm < kMin) kMin = projRadPerUm;
+    if (projRadPerUm > kMax) kMax = projRadPerUm;
+  }
+
+  let rawFMin = Number.POSITIVE_INFINITY;
+  let rawFMax = Number.NEGATIVE_INFINITY;
+  for (let m = 0; m < payload.modes.length; m++) {
+    const f = payload.modes[m]!.frequencyGHz;
+    if (f < rawFMin) rawFMin = f;
+    if (f > rawFMax) rawFMax = f;
+  }
+  const fSpan = Math.max(0.5, rawFMax - rawFMin);
+  const fMinGHz = Math.max(0, Math.floor((rawFMin - 0.12 * fSpan) * 4) / 4);
+  const fMaxGHz = Math.ceil((rawFMax + 0.14 * fSpan) * 4) / 4;
+
+  const nF = Math.max(48, Math.min(320, options.nFreqBins ?? 180));
+  const gamma = Math.max(0.02, Math.min(1.0, options.broadeningGHz ?? 0.12));
+  const gammaSq = gamma * gamma;
+  const dynamicRangeDb = Math.max(10, Math.min(60, options.dynamicRangeDb ?? 35));
+  const selectedComp = options.component && options.component !== "total" ? options.component : null;
+
+  const freqAxisGHz: number[] = new Array(nF);
+  for (let jf = 0; jf < nF; jf++) {
+    freqAxisGHz[jf] = fMinGHz + ((fMaxGHz - fMinGHz) * jf) / (nF - 1);
+  }
+
+  const rawGrid = new Float64Array(nK * nF);
+  const modePeaks: FourierDispersionModePeak[] = [];
+  const simulated1DPoints: Dispersion1DSimulatedPoint[] = [];
+
+  for (let m = 0; m < payload.modes.length; m++) {
+    const mode = payload.modes[m]!;
+    const weights =
+      selectedComp && mode.intensityByComponent[selectedComp]
+        ? mode.intensityByComponent[selectedComp]!
+        : mode.intensityTotal;
+    const f0 = mode.frequencyGHz;
+
+    let bestIdx = 0;
+    let bestVal = -1;
+    let totalPower = 0;
+    for (let ik = 0; ik < nK; ik++) {
+      const w = weights[ik] ?? 0;
+      totalPower += w;
+      if (w > bestVal) {
+        bestVal = w;
+        bestIdx = ik;
+      }
+    }
+    const peakK = kAxisRadPerUm[bestIdx] ?? 0;
+    modePeaks.push({
+      modeIndex: mode.modeIndex,
+      frequencyGHz: f0,
+      kCoordRadPerUm: peakK,
+      peakIntensity: Math.max(0, bestVal),
+      totalPower,
+    });
+    if (bestVal > 0) {
+      simulated1DPoints.push({
+        kCoordRadPerUm: peakK,
+        kzRadPerUm: 0,
+        kyRadPerUm: peakK,
+        freqGHz: f0,
+        intensity: bestVal,
+      });
+      if (Math.abs(peakK) > 0.25) {
+        // Also record symmetric peak if opposite sign has >= 60% of peak power (standing wave)
+        const mirrorIdx = nK - 1 - bestIdx;
+        const mirrorVal = weights[mirrorIdx] ?? 0;
+        if (mirrorVal >= 0.6 * bestVal && mirrorIdx !== bestIdx) {
+          const mirrorK = kAxisRadPerUm[mirrorIdx] ?? -peakK;
+          simulated1DPoints.push({
+            kCoordRadPerUm: mirrorK,
+            kzRadPerUm: 0,
+            kyRadPerUm: mirrorK,
+            freqGHz: f0,
+            intensity: mirrorVal,
+          });
+        }
+      }
+    }
+
+    // Precompute Lorentzian frequency profile for this mode
+    const lorentz = new Float64Array(nF);
+    for (let jf = 0; jf < nF; jf++) {
+      const df = freqAxisGHz[jf]! - f0;
+      lorentz[jf] = gammaSq / (df * df + gammaSq);
+    }
+    for (let ik = 0; ik < nK; ik++) {
+      const w = weights[ik] ?? 0;
+      if (w <= 0) continue;
+      const rowOffset = ik * nF;
+      for (let jf = 0; jf < nF; jf++) {
+        rawGrid[rowOffset + jf] = rawGrid[rowOffset + jf]! + w * lorentz[jf]!;
+      }
+    }
+  }
+
+  let maxRawIntensity = 0;
+  for (let i = 0; i < rawGrid.length; i++) {
+    const v = rawGrid[i]!;
+    if (v > maxRawIntensity) maxRawIntensity = v;
+  }
+
+  const linearValues = new Float64Array(nK * nF);
+  const logValues = new Float64Array(nK * nF);
+  const invMax = maxRawIntensity > 0 ? 1 / maxRawIntensity : 0;
+  const floorLin = Math.pow(10, -dynamicRangeDb / 10);
+
+  for (let i = 0; i < rawGrid.length; i++) {
+    const norm = Math.max(0, Math.min(1, rawGrid[i]! * invMax));
+    linearValues[i] = norm;
+    if (norm <= floorLin) {
+      logValues[i] = 0;
+    } else {
+      const db = 10 * Math.log10(norm);
+      logValues[i] = Math.max(0, Math.min(1, (db + dynamicRangeDb) / dynamicRangeDb));
+    }
+  }
+
+  return {
+    kAxisRadPerUm,
+    axisLabel,
+    freqAxisGHz,
+    linearValues,
+    logValues,
+    nK,
+    nF,
+    fMinGHz,
+    fMaxGHz,
+    kMinRadPerUm: kMin,
+    kMaxRadPerUm: kMax,
+    maxRawIntensity,
+    dynamicRangeDb,
+    modePeaks,
+    heatmap1D: {
+      kAxisRadPerUm,
+      freqAxisGHz,
+      values: logValues,
+      nK,
+      nF,
+      label: `FEM Fourier (${payload.modes.length} modes)`,
+    },
+    simulated1DPoints,
+  };
 }

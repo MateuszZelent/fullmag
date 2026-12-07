@@ -8,6 +8,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 import { useKernel } from "../KernelContext";
 import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
 import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
+import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
 import { useActiveSessionId, useSessionCollection } from "../resources/useSessionCollection";
 import {
   analyzeSessionTabs,
@@ -72,6 +73,8 @@ function closeRemoteTab(remoteId: string, element: HTMLElement): void {
 export function InstanceTabStrip() {
   const kernel = useKernel();
   const sessions = useSessionCollection();
+  const project = useProjectDocumentSnapshot();
+  const projectDirty = project.state === "ready" && project.resource.dirty;
   const activeSessionId = useActiveSessionId();
   const tabs = useInstanceTabs();
   const remote = useRemoteBackends();
@@ -178,25 +181,36 @@ export function InstanceTabStrip() {
             <House aria-hidden="true" size={13} />
             Home
           </TabsTrigger>
-          {liveSessions.map((entry) => (
-            <TabsTrigger
-              className="fm-instance-tabs__tab"
-              data-session-id={entry.session_id}
-              data-tab-kind="session"
-              key={entry.session_id}
-              title={`${entry.name || "Untitled simulation"} — ${entry.status}`}
-              value={`${SESSION_TAB_PREFIX}${entry.session_id}`}
-            >
-              <span
-                aria-hidden="true"
-                className="fm-instance-tabs__dot"
-                data-tone={sessionTone(entry.status)}
-              />
-              <span className="fm-instance-tabs__name">
-                {entry.name || "Untitled simulation"}
-              </span>
-            </TabsTrigger>
-          ))}
+          {liveSessions.map((entry) => {
+            const entryDirty =
+              projectDirty && activeLocalSession?.session_id === entry.session_id;
+            return (
+              <TabsTrigger
+                className="fm-instance-tabs__tab"
+                data-session-id={entry.session_id}
+                data-tab-kind="session"
+                key={entry.session_id}
+                title={`${entry.name || "Untitled simulation"} — ${entry.status}${entryDirty ? " · unsaved project changes" : ""}`}
+                value={`${SESSION_TAB_PREFIX}${entry.session_id}`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="fm-instance-tabs__dot"
+                  data-tone={sessionTone(entry.status)}
+                />
+                <span className="fm-instance-tabs__name">
+                  {entry.name || "Untitled simulation"}
+                </span>
+                {entryDirty ? (
+                  <span
+                    aria-label="Unsaved changes"
+                    className="fm-instance-tabs__dirty"
+                    title="Unsaved project changes"
+                  />
+                ) : null}
+              </TabsTrigger>
+            );
+          })}
           {analyzeTabs.tabs.map((tab) => (
             <div className="fm-instance-tabs__item" key={tab.id}>
               <TabsTrigger

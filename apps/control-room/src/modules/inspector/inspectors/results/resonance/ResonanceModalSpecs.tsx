@@ -49,7 +49,8 @@ import {
   makeSimplePhysicsResultSpec,
   buildRefProvenanceRows,
   DEFAULT_SPECTRAL_RESULT_DRAFT,
-  copyCsvText,
+  downloadTextFile,
+  hasOverlayDisplayOverrides,
   OpenInAnalyzeSummaryCard,
   type ReadOnlySpectralResultDraft,
 } from "./resonanceShared";
@@ -184,7 +185,7 @@ function ResonanceModalSpectrumResultView({
         pt.modeFieldId ?? "",
       ].join(","),
     );
-    copyCsvText([header, ...rows].join("\n"));
+    downloadTextFile("eigen_spectrum.csv", [header, ...rows].join("\n"));
   }, [model.points]);
 
   const spec = useMemo(
@@ -281,6 +282,7 @@ export function ResonanceModeShapesResultInspector({ selection }: InspectorPanel
         title: selection.label || "Spatial Mode Shapes",
         kindLabel: "Complex eigenvector catalog",
         commitMode: "liveViewport",
+        hasOverrides: () => hasOverlayDisplayOverrides(kernel),
         onResetDisplay: () => {
           if (!kernel) return;
           void kernel.commands.execute(
@@ -584,7 +586,8 @@ function ModalModeResultInspectorView({
       ],
       commitBar: {
         mode: "liveViewport",
-        hasOverrides: () => false,
+        hasOverrides: () =>
+          Math.abs(phaseDeg) > 1e-6 || hasOverlayDisplayOverrides(kernel),
         onResetDisplay: () => {
           setPhaseDeg(0);
           onPhaseChangeDeg?.(0);

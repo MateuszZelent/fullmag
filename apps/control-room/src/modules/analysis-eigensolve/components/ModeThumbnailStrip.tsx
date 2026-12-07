@@ -5,6 +5,7 @@ import { useContext, useEffect, useRef, type JSX } from "react";
 import { KernelContext } from "@/kernel/KernelContext";
 import { analysisContextStore } from "@/kernel/analysis";
 import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
+import { useThemeRevision } from "@/shared/charts/useThemeRevision";
 import { Badge } from "@/shared/ui/Badge";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import {
@@ -31,6 +32,7 @@ const SORT_OPTIONS: readonly { label: string; value: EigenModeSortKey }[] = [
 
 function ModeMiniCanvas({ mode }: { readonly mode: EigenModeEntry }): JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const themeRevision = useThemeRevision();
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -38,9 +40,20 @@ function ModeMiniCanvas({ mode }: { readonly mode: EigenModeEntry }): JSX.Elemen
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    const cssW = 72;
+    const cssH = 54;
+    const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+    const backingW = Math.round(cssW * dpr);
+    const backingH = Math.round(cssH * dpr);
+    if (canvas.width !== backingW || canvas.height !== backingH) {
+      canvas.width = backingW;
+      canvas.height = backingH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
     const palette = resolveScientificChartPalette(canvas);
     ctx.fillStyle = palette.background;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillRect(0, 0, cssW, cssH);
 
     if (mode.thumbnailGrid && typeof document !== "undefined") {
       const pixels = buildModeThumbnailPixels(mode.thumbnailGrid);
@@ -53,7 +66,7 @@ function ModeMiniCanvas({ mode }: { readonly mode: EigenModeEntry }): JSX.Elemen
         img.data.set(pixels.rgba);
         octx.putImageData(img, 0, 0);
         ctx.imageSmoothingEnabled = true;
-        ctx.drawImage(offscreen, 0, 0, canvas.width, canvas.height);
+        ctx.drawImage(offscreen, 0, 0, cssW, cssH);
       }
       return;
     }
@@ -61,12 +74,12 @@ function ModeMiniCanvas({ mode }: { readonly mode: EigenModeEntry }): JSX.Elemen
     // Crisp schematic badge indicator when spatial vector has not yet been streamed
     ctx.strokeStyle = palette.borderControl;
     ctx.lineWidth = 1;
-    ctx.strokeRect(4, 4, canvas.width - 8, canvas.height - 8);
+    ctx.strokeRect(4, 4, cssW - 8, cssH - 8);
     ctx.fillStyle = palette.textMuted;
     ctx.font = `10px ${palette.monoFontFamily}`;
     ctx.textAlign = "center";
-    ctx.fillText(`ν=${mode.modeIndex}`, canvas.width * 0.5, canvas.height * 0.5 + 3);
-  }, [mode.modeIndex, mode.thumbnailGrid]);
+    ctx.fillText(`ν=${mode.modeIndex}`, cssW * 0.5, cssH * 0.5 + 3);
+  }, [mode.modeIndex, mode.thumbnailGrid, themeRevision]);
 
   return (
     <canvas
@@ -189,7 +202,11 @@ export function ModeThumbnailStrip({
                   {formatEigenNumber(mode.frequencyGHz, 2, "GHz")}
                 </span>
                 <span style={{ fontSize: 10, color: "var(--fm-text-muted)" }}>
-                  η={formatEigenNumber(mode.eta, 2)} · V={formatEigenNumber(mode.veffRatio, 2)}
+                  {Number.isFinite(mode.eta) || Number.isFinite(mode.veffRatio)
+                    ? `η=${formatEigenNumber(mode.eta, 2)} · V=${formatEigenNumber(mode.veffRatio, 2)}`
+                    : mode.hasSpatialVector
+                      ? "2D/3D ready"
+                      : "spectrum only"}
                 </span>
               </button>
             );

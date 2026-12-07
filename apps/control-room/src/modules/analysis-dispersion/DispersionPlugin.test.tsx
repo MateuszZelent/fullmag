@@ -19,11 +19,24 @@ import {
 import type { TrajectoryPostprocessResult } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   buildDispersion3DScene,
+  buildFourierDispersionHeatmap,
+  computeNiceTicks,
+  computeSkfSignalFitRange,
   DEFAULT_DISPERSION_MATERIAL,
+  DISPERSION_MATERIAL_PRESETS,
+  evaluateAnalyticOverlayCurvesForSkf,
+  extractDispersionMaterialFromScene,
+  extractFilteredSkfRidgePoints,
   formatScientificNumber,
+  fullSkfHeatmapRange,
   generateDispersionPythonSnippet,
   handleDispersionPointPick,
+  isSkfRangeZoomed,
+  panSkfViewRange,
+  parseNativeFourierSpectrumPayload,
   resolveDispersionBundle,
+  resolveWaveguideConfinement,
+  zoomSkfViewRange,
 } from "./dispersionModel";
 import { createDispersionModuleStore } from "./dispersionStore";
 
@@ -384,6 +397,89 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     expect(commandIds).toContain("analysis.dispersion.export-3d");
   });
 
+  it("parses eigen_fourier_spectrum.v1, synthesizes I(k, f) heatmap, and matches CoFeB SP4 Kittel f(0)=1.067 GHz", () => {
+    const cofebSp4 = DISPERSION_MATERIAL_PRESETS.find((p) => p.id === "cofeb_sp4");
+    expect(cofebSp4).toBeDefined();
+    const f0 = evalKalinikosSlavinFreqGHz(
+      0,
+      0,
+      { ...DEFAULT_DISPERSION_MATERIAL, ...cofebSp4!.patch },
+      0,
+      "dipolar_saddle",
+    );
+    expect(f0).toBeCloseTo(1.0665, 2);
+
+    const parsed = parseNativeFourierSpectrumPayload({
+      schema_version: "eigen_fourier_spectrum.v1",
+      weighting: "fem_volume",
+      components: ["x", "y", "z"],
+      k_vectors_rad_per_m: [
+        [-20e6, 0, 0],
+        [-10e6, 0, 0],
+        [0, 0, 0],
+        [10e6, 0, 0],
+        [20e6, 0, 0],
+      ],
+      modes: [
+        {
+          mode_index: 0,
+          frequency_hz: 1.07e9,
+          intensity_total: [0.05, 0.2, 1.0, 0.2, 0.05],
+          intensity_by_component: {
+            x: [0.01, 0.05, 0.6, 0.05, 0.01],
+            y: [0.0, 0.0, 0.0, 0.0, 0.0],
+            z: [0.04, 0.15, 0.4, 0.15, 0.04],
+          },
+        },
+        {
+          mode_index: 1,
+          frequency_hz: 1.8e9,
+          intensity_total: [1.0, 0.15, 0.02, 0.15, 1.0],
+          intensity_by_component: {
+            x: [0.6, 0.1, 0.01, 0.1, 0.6],
+            y: [0.0, 0.0, 0.0, 0.0, 0.0],
+            z: [0.4, 0.05, 0.01, 0.05, 0.4],
+          },
+        },
+      ],
+    });
+    expect(parsed).not.toBeNull();
+    const grid = buildFourierDispersionHeatmap(parsed!, {
+      component: "total",
+      broadeningGHz: 0.1,
+      nFreqBins: 80,
+    });
+    expect(grid.axisLabel).toBe("k_x (rad/μm)");
+    expect(grid.nK).toBe(5);
+    expect(grid.nF).toBe(80);
+    expect(grid.modePeaks).toHaveLength(2);
+    expect(grid.modePeaks[0]!.kCoordRadPerUm).toBeCloseTo(0, 6);
+    expect(Math.abs(grid.modePeaks[1]!.kCoordRadPerUm)).toBeCloseTo(20, 6);
+    expect(grid.simulated1DPoints.length).toBeGreaterThanOrEqual(2);
+
+    // Bundle provenance uses true eigenmode count (2), not symmetric ±k marker count (3).
+    const emptyReg = createDerivedDatasetRegistry();
+    const fourierBundle = resolveDispersionBundle({
+      activeSource: null,
+      activeDerivedDatasetId: null,
+      registry: emptyReg,
+      material: { ...DEFAULT_DISPERSION_MATERIAL, ...cofebSp4!.patch },
+      uiRegime: "dipolar_de_bv",
+      analyticOverlayEnabled: true,
+      showPssw: false,
+      f0GHz: null,
+      pathKind: "de_bv_angle",
+      angleDeg: 0,
+      nativeFourierHeatmap: grid.heatmap1D,
+      nativeFourierPoints: grid.simulated1DPoints,
+      nativeFourierModeCount: parsed!.modes.length,
+    });
+    expect(fourierBundle.hasSimulatedFourierSpectrum).toBe(true);
+    expect(fourierBundle.simulatedFourierModeCount).toBe(2);
+    expect(fourierBundle.provenanceBadge).toBe("SIMULATED FEM + KS");
+    expect(fourierBundle.provenanceSummary).toContain("2 modes");
+  });
+
   it("does not auto-select or load a prior session epoch's dispersion_1d derived dataset after session reopen", () => {
     const scopeA1 = "session=sess-a&epoch=ep-a1&request_scope_epoch=inst-1%3A1";
     const scopeA2 = "session=sess-a&epoch=ep-a2&request_scope_epoch=inst-1%3A2";
@@ -512,5 +608,271 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     });
     expect(bundleA2ExplicitStaleId.isAnalyticModel).toBe(true);
     expect(bundleA2ExplicitStaleId.activeDerivedDataset).toBeNull();
+  });
+
+  it("supports S(k, f) heatmap fit-signal, cursor-anchored zoom, pan, and Kalinikos-Slavin + Kittel FMR overlays", () => {
+    const nK = 101;
+    const nF = 81;
+    const kAxisRadPerUm = Array.from({ length: nK }, (_, i) => -600 + (i / (nK - 1)) * 1200);
+    const freqAxisGHz = Array.from({ length: nF }, (_, j) => (j / (nF - 1)) * 40);
+    const values = new Float64Array(nK * nF);
+    // Inject synthetic DE V-branch signal inside |k| <= 140 rad/um, f in [9.5, 30] GHz
+    for (let ik = 0; ik < nK; ik++) {
+      const k = kAxisRadPerUm[ik]!;
+      if (Math.abs(k) > 140) continue;
+      const fBranch = 9.5 + (Math.abs(k) / 140) * 20.5;
+      const jf = Math.round((fBranch / 40) * (nF - 1));
+      if (jf >= 0 && jf < nF) {
+        values[ik * nF + jf] = 1.0;
+      }
+    }
+    const heatmap = {
+      kAxisRadPerUm,
+      freqAxisGHz,
+      values,
+      nK,
+      nF,
+      label: "py_sw_de.h5",
+      axisAngleDeg: 0,
+    };
+
+    const full = fullSkfHeatmapRange(heatmap);
+    expect(full).toEqual({ kMin: -600, kMax: 600, fMin: 0, fMax: 40 });
+    expect(isSkfRangeZoomed(full, full)).toBe(false);
+
+    const fitted = computeSkfSignalFitRange(heatmap);
+    expect(isSkfRangeZoomed(fitted, full)).toBe(true);
+    expect(fitted.kMin).toBeLessThan(-140);
+    expect(fitted.kMax).toBeGreaterThan(140);
+    expect(fitted.kMax).toBeLessThan(250);
+    expect(fitted.fMax).toBeGreaterThan(30);
+    expect(fitted.fMax).toBeLessThanOrEqual(40);
+
+    // Cursor-anchored zoom preserves the anchor point's relative position
+    const zoomed = zoomSkfViewRange(fitted, full, 50, 15, 0.5, 0.5);
+    expect(zoomed.kMax - zoomed.kMin).toBeCloseTo(0.5 * (fitted.kMax - fitted.kMin), 5);
+    expect((50 - zoomed.kMin) / (zoomed.kMax - zoomed.kMin)).toBeCloseTo(
+      (50 - fitted.kMin) / (fitted.kMax - fitted.kMin),
+      5,
+    );
+
+    // 2D pan translates while preserving span and staying clamped within full extent
+    const panned = panSkfViewRange(zoomed, full, 25, -3);
+    expect(panned.kMax - panned.kMin).toBeCloseTo(zoomed.kMax - zoomed.kMin, 6);
+    expect(panned.kMin).toBeGreaterThanOrEqual(full.kMin);
+    expect(panned.kMax).toBeLessThanOrEqual(full.kMax);
+    expect(panned.fMin).toBeGreaterThanOrEqual(full.fMin);
+    expect(panned.fMax).toBeLessThanOrEqual(full.fMax);
+
+    const ticks = computeNiceTicks(-160, 160, 5);
+    expect(ticks).toContain(0);
+    expect(ticks.length).toBeGreaterThanOrEqual(3);
+
+    // Analytical Kalinikos-Slavin + Kittel FMR overlay for Py 5 nm @ 0.1 T
+    const pyMaterial = {
+      ...DEFAULT_DISPERSION_MATERIAL,
+      Ms: 800e3,
+      Aex: 13e-12,
+      H0_mT: 100,
+      d_nm: 5,
+      theta_H_deg: 0,
+      D_int_mJpm2: 0,
+      alpha: 0.008,
+    };
+    const overlays = evaluateAnalyticOverlayCurvesForSkf({
+      kMin: -150,
+      kMax: 150,
+      material: pyMaterial,
+      physicsRegime: "dipolar_saddle",
+      pathKind: "de",
+      angleDeg: 0,
+      modelShortName: "Kalinikos–Slavin",
+      secondaryBranchLabel: "PSSW n=1",
+      includeSecondary: true,
+      includeOrthogonalComparison: true,
+      sampleCount: 121,
+    });
+    // Kittel f0 = 28.025 * sqrt(0.1 * (0.1 + 1.0053)) ≈ 9.317 GHz
+    expect(overlays.fKittelGHz).toBeCloseTo(9.32, 1);
+    expect(overlays.primaryPoints).toHaveLength(121);
+    expect(overlays.secondaryPoints).toHaveLength(121);
+    expect(overlays.comparisonPoints).toHaveLength(121);
+    const fAtZero = overlays.primaryPoints[60]!.freqGHz;
+    const fAtHighK = overlays.primaryPoints[120]!.freqGHz;
+    expect(fAtZero).toBeCloseTo(overlays.fKittelGHz, 2);
+    expect(fAtHighK).toBeGreaterThan(22);
+    // BV branch at moderate k sits below DE branch
+    expect(overlays.comparisonPoints[75]!.freqGHz).toBeLessThan(overlays.primaryPoints[75]!.freqGHz);
+  });
+
+  it("extracts active study material, Zeeman field, and thickness and syncs without clobbering manual edits", () => {
+    const extracted = extractDispersionMaterialFromScene({
+      materials: [
+        {
+          id: "py",
+          name: "Permalloy (Ni80Fe20)",
+          properties: { Ms: 800000, Aex: 1.3e-11, alpha: 0.008 },
+        },
+      ],
+      objects: [
+        {
+          id: "py-film",
+          name: "Py_film",
+          geometry: { kind: "box", size: [2e-6, 2e-7, 5e-9] },
+        },
+      ],
+      study: {
+        external_field: [0, 0.1, 0],
+      },
+    });
+    expect(extracted).not.toBeNull();
+    expect(extracted!.patch.Ms).toBe(800000);
+    expect(extracted!.patch.Aex).toBe(1.3e-11);
+    expect(extracted!.patch.H0_mT).toBe(100);
+    expect(extracted!.patch.theta_H_deg).toBe(0);
+    expect(extracted!.patch.d_nm).toBe(5);
+
+    const store = createDispersionModuleStore();
+    expect(store.syncMaterialFromStudy(extracted!.patch, extracted!.summary, false)).toBe(true);
+    expect(store.get().material.H0_mT).toBe(100);
+    expect(store.get().material.d_nm).toBe(5);
+    expect(store.get().syncedStudySummary).toContain("100 mT");
+
+    // Manual edit locks out automatic sync unless forced
+    store.patchMaterial({ H0_mT: 250 });
+    expect(store.get().userEditedMaterial).toBe(true);
+    expect(store.syncMaterialFromStudy(extracted!.patch, extracted!.summary, false)).toBe(false);
+    expect(store.get().material.H0_mT).toBe(250);
+    expect(store.syncMaterialFromStudy(extracted!.patch, extracted!.summary, true)).toBe(true);
+    expect(store.get().material.H0_mT).toBe(100);
+    expect(extracted!.patch.waveguideWidthNm).toBe(200);
+  });
+
+  it("models 2D rectangular waveguide confinement (auto demag, Guslienko w_eff, n_y=2,4 subbands, FDM Δx) and filters Sim Ridge SNR/cutoff artifacts", () => {
+    const pyWg = {
+      ...DEFAULT_DISPERSION_MATERIAL,
+      Ms: 800e3,
+      Aex: 13e-12,
+      H0_mT: 100,
+      d_nm: 5,
+      theta_H_deg: 0,
+      D_int_mJpm2: 0,
+      alpha: 0.008,
+      waveguideWidthNm: 200,
+      waveguideHintMode: "auto_demag" as const,
+      waveguideHint_mT: null,
+      fdmCellSizeNm: 5,
+    };
+
+    const wgDe = resolveWaveguideConfinement(pyWg, "de");
+    expect(wgDe.active).toBe(true);
+    expect(wgDe.demagField_mT).toBeCloseTo(-16.0, 1);
+    expect(wgDe.internalField_mT).toBeCloseTo(84.0, 1);
+    expect(wgDe.effectiveWidthNm).toBeCloseTo(213.3, 0);
+    expect(wgDe.kPerpFundamentalRadPerUm).toBeCloseTo(14.73, 1);
+
+    const wgBv = resolveWaveguideConfinement(pyWg, "bv");
+    expect(wgBv.demagField_mT).toBe(0);
+    expect(wgBv.internalField_mT).toBe(100);
+
+    const wgCustom = resolveWaveguideConfinement(
+      { ...pyWg, waveguideHintMode: "custom", waveguideHint_mT: 80.6 },
+      "de",
+    );
+    expect(wgCustom.internalField_mT).toBeCloseTo(80.6, 3);
+
+    const overlaysWg = evaluateAnalyticOverlayCurvesForSkf({
+      kMin: -120,
+      kMax: 120,
+      material: pyWg,
+      physicsRegime: "dipolar_saddle",
+      pathKind: "de",
+      angleDeg: 0,
+      modelShortName: "Kalinikos–Slavin",
+      secondaryBranchLabel: "PSSW n=1",
+      includeSecondary: false,
+      includeOrthogonalComparison: false,
+      showTransverseSubbands: true,
+      sampleCount: 121,
+    });
+
+    // Waveguide cutoff f_c(k=0, n_y=0) drops below infinite-film Kittel f0 (9.32 GHz -> ~8.71 GHz)
+    expect(overlaysWg.fKittelGHz).toBeCloseTo(9.32, 1);
+    expect(overlaysWg.fWaveguideCutoffGHz).not.toBeNull();
+    expect(overlaysWg.fWaveguideCutoffGHz!).toBeLessThan(overlaysWg.fKittelGHz - 0.4);
+    expect(overlaysWg.fWaveguideCutoffGHz!).toBeCloseTo(8.71, 1);
+    expect(overlaysWg.transverseSubbands).toHaveLength(2);
+    expect(overlaysWg.transverseSubbands[0]!.modeNy).toBe(2);
+    expect(overlaysWg.transverseSubbands[1]!.modeNy).toBe(4);
+    // Higher transverse modes sit strictly above fundamental at k = 0
+    const mid = 60;
+    const f0 = overlaysWg.primaryPoints[mid]!.freqGHz;
+    const f2 = overlaysWg.transverseSubbands[0]!.points[mid]!.freqGHz;
+    const f4 = overlaysWg.transverseSubbands[1]!.points[mid]!.freqGHz;
+    expect(f2).toBeGreaterThan(f0 + 1.5);
+    expect(f4).toBeGreaterThan(f2 + 2.5);
+
+    // FDM discrete exchange (dx = 5 nm) softens high-k frequency slightly compared to continuum
+    const overlaysCont = evaluateAnalyticOverlayCurvesForSkf({
+      kMin: -120,
+      kMax: 120,
+      material: { ...pyWg, fdmCellSizeNm: undefined },
+      physicsRegime: "dipolar_saddle",
+      pathKind: "de",
+      angleDeg: 0,
+      modelShortName: "Kalinikos–Slavin",
+      secondaryBranchLabel: "PSSW n=1",
+      includeSecondary: false,
+      includeOrthogonalComparison: false,
+      showTransverseSubbands: false,
+      sampleCount: 121,
+    });
+    expect(overlaysWg.primaryPoints[120]!.freqGHz).toBeLessThan(
+      overlaysCont.primaryPoints[120]!.freqGHz - 0.15,
+    );
+
+    // SNR + constant-frequency cutoff artifact ridge filter
+    const nK = 65;
+    const nF = 81;
+    const kAxis = Array.from({ length: nK }, (_, i) => -320 + (i / (nK - 1)) * 640);
+    const fAxis = Array.from({ length: nF }, (_, j) => (j / (nF - 1)) * 40);
+    const norm = new Float64Array(nK * nF);
+    const jfCutoff = Math.round((30 / 40) * (nF - 1)); // 30 GHz sinc-cutoff artifact
+    for (let ik = 0; ik < nK; ik++) {
+      const k = kAxis[ik]!;
+      // Low-level background + ubiquitous 30 GHz horizontal Gibbs cutoff line
+      for (let jf = 0; jf < nF; jf++) norm[ik * nF + jf] = 1e-7;
+      norm[ik * nF + jfCutoff] = Math.abs(k) <= 125 ? 0.02 : 2e-6;
+      // Real spin-wave branch for |k| <= 120 rad/um
+      if (Math.abs(k) <= 120) {
+        const fSw = 8.9 + (Math.abs(k) / 120) * 19.0;
+        const jfSw = Math.round((fSw / 40) * (nF - 1));
+        norm[ik * nF + jfSw] = Math.abs(k) < 100 ? 0.2 : 0.01;
+      }
+    }
+
+    const filtered = extractFilteredSkfRidgePoints({
+      kAxisRadPerUm: kAxis,
+      freqAxisGHz: fAxis,
+      normValues: norm,
+      snrThresholdDb: -30,
+      suppressCutoffArtifacts: true,
+    });
+    expect(filtered.artifactFreqsGHz).toContain(30);
+    expect(filtered.points.length).toBeGreaterThan(15);
+    expect(filtered.points.length).toBeLessThan(30);
+    for (const pt of filtered.points) {
+      expect(Math.abs(pt.kCoordRadPerUm)).toBeLessThanOrEqual(120.5);
+      expect(pt.freqGHz).toBeLessThan(29.0);
+    }
+
+    const raw = extractFilteredSkfRidgePoints({
+      kAxisRadPerUm: kAxis,
+      freqAxisGHz: fAxis,
+      normValues: norm,
+      snrThresholdDb: null,
+      suppressCutoffArtifacts: false,
+    });
+    expect(raw.points).toHaveLength(nK);
   });
 });

@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fullmag_ir::*;
 use fullmag_plan::mtj::{
-    ERR_MTJ_BARRIER_BREAKDOWN_EXCEEDED, ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN,
-    ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE,
+    ERR_MTJ_BARRIER_BREAKDOWN_EXCEEDED, ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH,
+    ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN,
 };
 use fullmag_plan::plan;
 use fullmag_runner::hysteresis::{HysteresisMetrics, HysteresisPoint};
@@ -2904,10 +2904,43 @@ fn fem_gpu_mtj_fail_closed_and_auto_provenance_contracts() {
         err_fp32.reasons
     );
 
-    // 2. Forced GPU + thermal noise > 0 K fails closed
-    let mut therm = with_runtime_device(base.clone(), "cuda");
-    therm.temperature = Some(300.0);
-    let err_therm = plan(&therm).expect_err("forced GPU thermal MTJ must fail closed");
+    // 2. Forced GPU + fixed-step thermal noise > 0 K plans legally (M3.3a);
+    // forced GPU + adaptive rk45 thermal noise fails closed without CPU fallback.
+    let mut therm_fixed = with_runtime_device(base.clone(), "cuda");
+    therm_fixed.temperature = Some(300.0);
+    let therm_plan = plan(&therm_fixed).expect("forced GPU fixed-step thermal MTJ must plan");
+    assert!(matches!(therm_plan.backend_plan, fullmag_ir::BackendPlanIR::Fem(_)));
+
+    let mut therm_adaptive = with_runtime_device(base.clone(), "cuda");
+    therm_adaptive.temperature = Some(300.0);
+    if let StudyIR::TimeEvolution {
+        dynamics:
+            DynamicsIR::Llg {
+                integrator,
+                fixed_timestep,
+                adaptive_timestep,
+                ..
+            },
+        ..
+    } = &mut therm_adaptive.study
+    {
+        *integrator = "rk45".to_string();
+        *fixed_timestep = None;
+        *adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+            tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::Advanced,
+            atol: 1.0e-6,
+            rtol: 1.0e-4,
+            dt_initial: Some(1.0e-15),
+            dt_min: 1.0e-16,
+            dt_max: Some(1.0e-14),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.2,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        });
+    }
+    let err_therm = plan(&therm_adaptive).expect_err("forced GPU adaptive thermal MTJ must fail closed");
     assert!(
         err_therm
             .reasons
@@ -2936,7 +2969,8 @@ fn fem_gpu_mtj_fail_closed_and_auto_provenance_contracts() {
         err_abm3.reasons
     );
 
-    // 4. Forced GPU + SolvedAntennaDrive fails closed
+    // 4. Forced GPU + unresolved SolvedAntennaDrive fails closed (M3.1 admits
+    // valid solved antenna drives on FEM GPU and rejects missing drive_id).
     let mut ant = with_runtime_device(base.clone(), "cuda");
     ant.external_circuits.push(ExternalCircuitIR {
         id: "circ_ant".to_string(),
@@ -2962,13 +2996,22 @@ fn fem_gpu_mtj_fail_closed_and_auto_provenance_contracts() {
         field_line_drive: Some(serde_json::json!({ "drive_id": "ant1" })),
         enabled: true,
     });
-    let err_ant = plan(&ant).expect_err("forced GPU SolvedAntennaDrive must fail closed");
+    let err_ant = plan(&ant).expect_err("forced GPU unresolved SolvedAntennaDrive must fail closed");
     assert!(
         err_ant
             .reasons
             .iter()
-            .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)),
-        "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}, got {:?}",
+            .any(|r| r.contains(ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH)
+                && r.contains("missing solved_antenna_drive 'ant1'")),
+        "expected {ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH} missing drive_id, got {:?}",
+        err_ant.reasons
+    );
+    assert!(
+        err_ant
+            .reasons
+            .iter()
+            .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)),
+        "expected {ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}, got {:?}",
         err_ant.reasons
     );
 

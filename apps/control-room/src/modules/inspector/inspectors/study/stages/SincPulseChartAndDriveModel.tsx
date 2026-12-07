@@ -67,20 +67,13 @@ export function SincPulseChart({
 
   const optionBuilder = useCallback(
     (palette: ResolvedChartThemePalette): EChartsOption => {
-      const timeSeries: [number, number][] =
-        previewModel.waveform.length > 0
-          ? previewModel.waveform.map((pt) => [pt.timeS * 1e12, pt.value * 1e3])
-          : [
-              [0, 0],
-              [t0Seconds * 1e12, amplitudeTesla * waveformAmplitude * 1e3],
-            ];
-      const spectrumSeries: [number, number][] =
-        previewModel.spectrum.length > 0
-          ? previewModel.spectrum.map((pt) => [
-              pt.frequencyHz / 1e9,
-              pt.magnitude * 1e3,
-            ])
-          : [[cutoffHz / 1e9, 0]];
+      const timeSeries: [number, number][] = previewModel.waveform.map((pt) => [
+        pt.timeS * 1e12,
+        pt.value * 1e3,
+      ]);
+      const spectrumSeries: [number, number][] = previewModel.spectrum.map(
+        (pt) => [pt.frequencyHz / 1e9, pt.magnitude * 1e3],
+      );
 
       return {
         animation: false,
@@ -153,16 +146,26 @@ export function SincPulseChart({
         ],
       };
     },
-    [amplitudeTesla, cutoffHz, previewModel.spectrum, previewModel.waveform, t0Seconds, waveformAmplitude],
+    [cutoffHz, previewModel.spectrum, previewModel.waveform, t0Seconds],
   );
 
   return (
     <div className="grid gap-2 text-xs" role="group" aria-label="Sinc pulse and source FFT preview">
-      <ScientificEChart
-        ariaLabel="Sinc pulse time waveform B(t) and sampled source spectrum |FFT(B)|"
-        height={240}
-        optionBuilder={optionBuilder}
-      />
+      {previewModel.status === "unavailable" || previewModel.waveform.length === 0 ? (
+        <div className="rounded border border-fm-border-subtle bg-fm-app p-3 text-fm-muted">
+          {previewModel.message ??
+            "Sinc pulse preview is unavailable until cutoff frequency and sampling clock are valid."}
+        </div>
+      ) : (
+        <ScientificEChart
+          ariaLabel="Sinc pulse time waveform B(t) and sampled source spectrum |FFT(B)|"
+          height={240}
+          optionBuilder={optionBuilder}
+        />
+      )}
+      {previewModel.status !== "unavailable" && previewModel.message ? (
+        <div className="text-fm-muted">{previewModel.message}</div>
+      ) : null}
       <div className="grid grid-cols-2 gap-1.5 rounded border border-fm-border-subtle p-2 tabular-nums">
         <div>
           <span className="text-fm-muted">Samples N: </span>
@@ -514,7 +517,7 @@ export function buildAddFieldDriveHydratedBaseline({
           : "uniform",
       waveformKind: wf?.kind ?? "sinc_pulse",
       cutoffHz: wf?.kind === "sinc_pulse" ? wf.cutoff_hz : 40e9,
-      pulseCenterS: wf?.kind === "sinc_pulse" ? (wf.t0 ?? 50e-12) : 50e-12,
+      pulseCenterS: wf?.kind === "sinc_pulse" ? (wf.t0 ?? 200e-12) : 200e-12,
       waveformAmplitude:
         wf?.kind === "sinc_pulse" ? (wf.amplitude ?? 1) : 1,
       sineFrequencyHz: wf?.kind === "sinusoidal" ? wf.frequency_hz : 10e9,

@@ -7,6 +7,7 @@ import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { useExecutionProfilesResource } from "@/kernel/resources/useExecutionProfilesResource";
 import type { ComputeProbeController } from "../model/types";
 import { Button } from "@/shared/ui/Button";
+import { safeRandomUuid } from "@/shared/utils/safeRandomUuid";
 import { Input } from "@/shared/ui/Input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 
@@ -113,7 +114,7 @@ function ProfileEditor({ executionAvailability, resource, canPublish, onPublish 
     if (!draft || !resource.data || !ready || refreshRequired) return;
     try {
       const profile = profileFromDraft(draft);
-      void publish({ expected_revision: resource.data.revision, client_intent_id: crypto.randomUUID(), profile });
+      void publish({ expected_revision: resource.data.revision, client_intent_id: safeRandomUuid(), profile });
     } catch (error) { report(error instanceof Error ? error.message : "Check the profile fields.", true); }
   };
   const begin = (profile?: ExecutionProfile) => {
@@ -123,7 +124,7 @@ function ProfileEditor({ executionAvailability, resource, canPublish, onPublish 
     report("");
   };
   const beginDuplicate = (profile: ExecutionProfile) => {
-    setDraft(duplicateProfileDraft(profile, `exec:copy:${crypto.randomUUID()}`));
+    setDraft(duplicateProfileDraft(profile, `exec:copy:${safeRandomUuid()}`));
     setRefreshRequired(false);
     report("");
   };

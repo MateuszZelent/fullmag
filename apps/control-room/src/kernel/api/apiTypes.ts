@@ -1500,6 +1500,16 @@ export interface RequestOptions {
    */
   sessionScopeKey?: string;
   signal?: AbortSignal;
+  /**
+   * Optional per-request client timeout in milliseconds. Set to `0` to disable
+   * the automatic client deadline for a request.
+   */
+  timeoutMs?: number;
+  /**
+   * Optional Fetch Priority API hint (`"low"` for background polls/telemetry,
+   * `"high"` for user-initiated actions).
+   */
+  priority?: "high" | "low" | "auto";
 }
 
 export interface BinaryRequestOptions extends RequestOptions {

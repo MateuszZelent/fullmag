@@ -31,6 +31,7 @@ pub const FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1: u64 = 1_u64 << 5;
 pub const FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1: u64 = 1_u64 << 6;
 pub const FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1: u32 = 1;
+pub const FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_PLAN_DESC_ABI_V2: u32 = 2;
 pub const FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_LAYERS_ABI_V1: u32 = 1;
@@ -423,6 +424,17 @@ pub struct fullmag_fdm_multilayer_spatial_material_fields_desc_v1 {
     pub struct_size: u32,
     pub layers: *const fullmag_fdm_layer_spatial_material_v1,
     pub entry_count: u32,
+    pub reserved0: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_multilayer_thermal_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub temperature: f64,
+    pub thermal_seed: u64,
+    pub flags: u32,
     pub reserved0: u32,
 }
 
@@ -2525,6 +2537,11 @@ extern "C" {
     pub fn fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
         handle: *mut fullmag_fdm_backend,
         descriptor: *const fullmag_fdm_multilayer_spatial_material_fields_desc_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_multilayer_thermal_v1(
+        handle: *mut fullmag_fdm_backend,
+        descriptor: *const fullmag_fdm_multilayer_thermal_desc_v1,
     ) -> i32;
 
     pub fn fullmag_fdm_backend_set_multilayer_mtj_v1(
@@ -5724,5 +5741,28 @@ mod tests {
             *mut fullmag_fdm_backend,
             *const fullmag_fdm_multilayer_spatial_material_fields_desc_v1,
         ) -> i32 = fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1;
+    }
+
+    #[test]
+    fn multilayer_thermal_abi_v1_layout_matches_c() {
+        assert_eq!(FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1, 1);
+        assert_eq!(size_of::<fullmag_fdm_multilayer_thermal_desc_v1>(), 32);
+        assert_eq!(align_of::<fullmag_fdm_multilayer_thermal_desc_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_thermal_desc_v1, temperature),
+            8
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_thermal_desc_v1, thermal_seed),
+            16
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_thermal_desc_v1, flags),
+            24
+        );
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_multilayer_thermal_desc_v1,
+        ) -> i32 = fullmag_fdm_backend_set_multilayer_thermal_v1;
     }
 }

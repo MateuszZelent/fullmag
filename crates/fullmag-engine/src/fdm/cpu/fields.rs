@@ -833,12 +833,12 @@ impl ExchangeLlgProblem {
         }
     }
 
-    pub(crate) fn thermal_field_add_into(&self, h_eff: &mut [Vector3]) {
+    pub fn thermal_field_add_into(&self, h_eff: &mut [Vector3]) {
         self.thermal_field_add_into_step(h_eff, self.thermal_step());
     }
 
     /// Counter-based thermal field with an explicit step index for reproducibility.
-    pub(crate) fn thermal_field_add_into_step(&self, h_eff: &mut [Vector3], step: u64) {
+    pub fn thermal_field_add_into_step(&self, h_eff: &mut [Vector3], step: u64) {
         let thermal_dt = self.thermal_dt_for_evaluation();
         let base_factor = match thermal_base_factor(
             self.temperature,

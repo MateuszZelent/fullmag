@@ -3011,6 +3011,7 @@ fn validate_and_check_mixed_v3_runtime_scope(
     let mut demag_count = 0usize;
     let mut demag_realization_supported = true;
     let mut energy_supported = true;
+    let mut has_thermal_noise = problem.temperature.is_some_and(|t| t > 0.0);
     let resolved_demag_is_supported_poisson = fem_plan.is_some_and(|fem| {
         !fem.enable_demag
             || matches!(
@@ -3024,6 +3025,11 @@ fn validate_and_check_mixed_v3_runtime_scope(
     for term in &problem.energy_terms {
         match term {
             fullmag_ir::EnergyTermIR::Exchange => exchange_count += 1,
+            fullmag_ir::EnergyTermIR::ThermalNoise { temperature, .. } => {
+                if *temperature > 0.0 {
+                    has_thermal_noise = true;
+                }
+            }
             fullmag_ir::EnergyTermIR::Demag { realization } => {
                 demag_count += 1;
                 if !matches!(
@@ -3099,8 +3105,18 @@ fn validate_and_check_mixed_v3_runtime_scope(
             {
                 failed_predicates.push("fem_demag_realization_not_poisson_robin_or_dirichlet");
             }
-            if fem.temperature.is_some() {
+            let thermal_active = has_thermal_noise || fem.temperature.is_some_and(|t| t > 0.0);
+            if thermal_active
+                && matches!(
+                    &problem.study,
+                    fullmag_ir::StudyIR::Relaxation { .. }
+                        | fullmag_ir::StudyIR::Eigenmodes { .. }
+                )
+            {
                 failed_predicates.push("fem_temperature_present");
+            }
+            if thermal_active && requested_device == "gpu" && fem.adaptive_timestep.is_some() {
+                failed_predicates.push("fem_gpu_thermal_adaptive_unsupported");
             }
             if fem.magnetoelastic.is_some() {
                 failed_predicates.push("fem_magnetoelastic_present");
@@ -3165,6 +3181,9 @@ fn validate_and_check_mixed_v3_runtime_scope(
         "fem_eigen" => {
             if !matches!(problem.study, fullmag_ir::StudyIR::Eigenmodes { .. }) {
                 failed_predicates.push("study_not_eigenmodes");
+            }
+            if has_thermal_noise {
+                failed_predicates.push("fem_temperature_present");
             }
         }
         _ => failed_predicates.push("study_kind_unsupported_for_mixed_v3"),
