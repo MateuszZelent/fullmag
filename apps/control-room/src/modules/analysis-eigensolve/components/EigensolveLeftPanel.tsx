@@ -118,9 +118,30 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         title="Eigensolve Runs"
       />
 
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Eigenmode Spectrum</strong>
-        <Badge variant="secondary">{bundle.sortedModes.length}</Badge>
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Eigenmode Spectrum</strong>
+          <Badge variant="secondary">{bundle.sortedModes.length}</Badge>
+        </div>
+        {bundle.sortedModes.length > 0 && (
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+            <Badge
+              variant={
+                bundle.spectrumContext.kind === "k0_fmr" ||
+                bundle.spectrumContext.kind === "dispersion"
+                  ? "accent"
+                  : "secondary"
+              }
+            >
+              {bundle.spectrumContext.shortBadge}
+            </Badge>
+            {bundle.spectrumContext.externalFieldMT != null && (
+              <Badge variant="secondary">
+                B₀ {formatEigenNumber(bundle.spectrumContext.externalFieldMT, 0, "mT")}
+              </Badge>
+            )}
+          </div>
+        )}
       </div>
 
       <SegmentedControl

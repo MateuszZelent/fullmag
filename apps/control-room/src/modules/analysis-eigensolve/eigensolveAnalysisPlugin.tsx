@@ -12,6 +12,7 @@ import {
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
 import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "./bulkModeLoader";
+import { EigenmodeSpectrumCard } from "./components/EigenmodeSpectrumCard";
 import { EigensolveLeftPanel } from "./components/EigensolveLeftPanel";
 import { EIGENSOLVE_RIGHT_TOOL_PANELS } from "./components/EigensolveRightToolPanels";
 import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
@@ -155,6 +156,12 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
           Could not load eigenmode spectrum: {nativeError}
         </div>
       )}
+
+      <EigenmodeSpectrumCard
+        bundle={bundle}
+        loader={eigensolveBulkModeLoader}
+        ownerScopeKey={scopedSourceKey}
+      />
 
       <ModeThumbnailStrip
         modes={bundle.sortedModes}
