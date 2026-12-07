@@ -1698,3 +1698,206 @@
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ── FullMagValid Auth Gate, User Pill & API Tokens Modal ── */
+.tl-auth-gate {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--fm-bg-base);
+  color: var(--fm-text-primary);
+}
+
+.tl-auth-card {
+  width: min(460px, 100%);
+  padding: 28px;
+  border: 1px solid var(--fm-glass-line);
+  border-radius: var(--fm-radius-section);
+  background: var(--fm-glass-strong);
+  box-shadow: var(--fm-elevation-lg), inset 0 1px 0 var(--fm-glass-highlight);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.tl-auth-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tl-auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.tl-auth-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.tl-auth-subtitle {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--fm-text-muted);
+}
+
+.tl-auth-copy {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--fm-text-secondary);
+}
+
+.tl-auth-cta {
+  width: 100%;
+  justify-content: center;
+  min-height: 38px;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.tl-auth-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--fm-border-subtle);
+  font-size: 11px;
+  color: var(--fm-text-muted);
+}
+
+.tl-user-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--fm-control-height-compact);
+  padding: 0 4px 0 6px;
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-field-bg);
+  font-size: var(--fm-font-size-xs);
+  color: var(--fm-text-primary);
+}
+
+.tl-user-pill__avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  object-fit: cover;
+}
+
+.tl-user-pill__login {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.tl-user-pill__logout {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fm-text-muted);
+  cursor: pointer;
+}
+
+.tl-user-pill__logout:hover {
+  background: var(--fm-bg-hover);
+  color: var(--fm-text-primary);
+}
+
+.tl-tokens-dialog {
+  width: min(860px, calc(100vw - 32px));
+  max-height: min(86vh, 820px);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--fm-glass-line);
+  border-radius: var(--fm-radius-section);
+  background: var(--fm-glass-strong);
+  -webkit-backdrop-filter: var(--fm-glass-backdrop);
+  backdrop-filter: var(--fm-glass-backdrop);
+  box-shadow: var(--fm-elevation-lg), inset 0 1px 0 var(--fm-glass-highlight);
+  overflow: hidden;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .tl-tokens-dialog {
+    background: var(--fm-bg-panel);
+  }
+}
+
+.tl-tokens-dialog__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--fm-border-subtle);
+}
+
+.tl-tokens-dialog__body {
+  padding: 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tl-tokens-form {
+  padding: 12px 14px;
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-field);
+  background: var(--fm-section-bg);
+}
+
+.tl-tokens-form__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.tl-minted-box {
+  padding: 12px 14px;
+  border: 1px solid var(--fm-accent-border, var(--fm-border-subtle));
+  border-radius: var(--fm-radius-field);
+  background: var(--fm-field-bg);
+}
+
+.tl-minted-box__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.tl-minted-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tl-minted-secret {
+  flex: 1 1 260px;
+  padding: 6px 10px;
+  border-radius: var(--fm-radius-field);
+  border: 1px solid var(--fm-border-subtle);
+  background: var(--fm-bg-base);
+  font-family: var(--fm-font-mono);
+  font-size: 12px;
+  word-break: break-all;
+}

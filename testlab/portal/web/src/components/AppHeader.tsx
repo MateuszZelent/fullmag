@@ -1,4 +1,6 @@
 import {
+  KeyRound,
+  LogOut,
   Menu,
   Moon,
   Play,
@@ -10,6 +12,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import type { EnvironmentRecord, LabRunRecord, ScenarioMode } from "@testlab/contracts";
+import type { AuthStatusResponse } from "../api/client";
 import type { PortalTheme } from "../hooks/useTheme";
 
 export interface AppHeaderProps {
@@ -37,6 +40,9 @@ export interface AppHeaderProps {
   readonly onToggleBottomDock: () => void;
   readonly onRefresh: () => void;
   readonly onSelectSection: (section: "solver_headless" | "ui" | "suites" | "runs" | "schedules" | "environments") => void;
+  readonly authStatus?: AuthStatusResponse | null;
+  readonly onOpenTokensModal?: () => void;
+  readonly onLogout?: () => void;
 }
 
 type MenuKey = "katalog" | "uruchomienia" | "widok" | "srodowiska" | "pomoc";
@@ -222,6 +228,17 @@ export function AppHeader(props: AppHeaderProps) {
           label: "Harmonogramy",
           onSelect: () => props.onSelectSection("schedules"),
         },
+        ...(props.onOpenTokensModal
+          ? [
+              { kind: "separator", id: "sep-tokens" } as const,
+              {
+                kind: "action" as const,
+                id: "open-tokens-modal",
+                label: "Stacje robocze i tokeny API…",
+                onSelect: props.onOpenTokensModal,
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -405,6 +422,19 @@ export function AppHeader(props: AppHeaderProps) {
 
           <span className="fm-header__separator" aria-hidden="true" />
 
+          {props.onOpenTokensModal ? (
+            <button
+              type="button"
+              className="fm-header__action-btn"
+              aria-label="Stacje robocze i tokeny API"
+              title="Stacje robocze i tokeny API (fmv_...)"
+              data-testid="header-tokens-button"
+              onClick={props.onOpenTokensModal}
+            >
+              <KeyRound size={15} aria-hidden="true" />
+            </button>
+          ) : null}
+
           <button
             type="button"
             className="fm-header__action-btn"
@@ -415,6 +445,31 @@ export function AppHeader(props: AppHeaderProps) {
           >
             {props.theme === "dark" ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
           </button>
+
+          {props.authStatus?.user ? (
+            <div className="tl-user-pill" data-testid="header-user-badge">
+              {props.authStatus.user.avatar_url?.startsWith("https://") ? (
+                <img
+                  src={props.authStatus.user.avatar_url}
+                  alt={props.authStatus.user.github_login}
+                  className="tl-user-pill__avatar"
+                />
+              ) : null}
+              <span className="tl-user-pill__login">@{props.authStatus.user.github_login}</span>
+              {props.onLogout ? (
+                <button
+                  type="button"
+                  className="tl-user-pill__logout"
+                  aria-label="Wyloguj z FullMagValid"
+                  title="Wyloguj"
+                  data-testid="header-logout-button"
+                  onClick={props.onLogout}
+                >
+                  <LogOut size={13} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
 
           <div
             className="fm-header__session-indicator"
