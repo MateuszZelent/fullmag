@@ -13015,6 +13015,27 @@
           "name": "analysis_x_max_m",
           "required": false,
           "unit": "m"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Thermal sample period s parameter for FiniteKResponseAnalysis (s).",
+          "name": "thermal_sample_period_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Thermal warmup s parameter for FiniteKResponseAnalysis (s).",
+          "name": "thermal_warmup_s",
+          "required": false,
+          "unit": "s"
         }
       ],
       "summary": "Construct a Fullmag FiniteKResponseAnalysis model object.",
@@ -51472,6 +51493,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "96cbb33c0b489cea5235f3171b2cc33435718b275291914fcbd949983e3cc2a6",
+  "schema_sha256": "bbfcf0c938d24f3c0c5b503857b3e4a35c56336b6e77277c0488fb210dd7f227",
   "schema_version": "dsl_schema.v1"
 }

@@ -199,6 +199,20 @@
       "symbol": "four_lane_b5_voronoi_vortex_thermal_300k_and_prism6_mtj_parity",
       "responsibility": "M3.3c 4-lane B5 300 K Voronoi vortex and Prism6 split-interface MTJ parity gate.",
       "evidence_status": "contract_test"
+    },
+    {
+      "id": "runner-thermal-spectrum-capture",
+      "path": "crates/fullmag-runner/src/spin_wave_sampling.rs",
+      "symbol": "ThermalSpectrumCapture",
+      "responsibility": "Samples finite-mesh thermal fluctuations on physical time events and publishes projected power.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "runner-thermal-cross-section-op",
+      "path": "crates/fullmag-runner/src/spin_wave_sampling.rs",
+      "symbol": "build_p1_x_cross_section_operator",
+      "responsibility": "Integrates P1 magnetization over magnetic cross-sections with Ms area weights.",
+      "evidence_status": "source_implemented"
     }
   ],
   "symbols": [
@@ -218,7 +232,14 @@
     {"id": "Vil", "latex": "$V_{i,l}$", "meaning": "variable-$\\Delta z_l$ multilayer FDM cell volume", "si_unit": "$\\mathrm{m^3}$"},
     {"id": "Wi", "latex": "$W_i$", "meaning": "variational DG0 $M_s$-weighted nodal magnetic moment integral", "si_unit": "$\\mathrm{A\\,m^2}$"},
     {"id": "dt_n", "latex": "$\\Delta t_n$", "meaning": "timestep used for the sampled accepted interval", "si_unit": "$\\mathrm{s}$"},
-    {"id": "E_therm", "latex": "$E_{\\mathrm{therm}}$", "meaning": "deliberately absent standalone deterministic thermal energy", "si_unit": "$\\mathrm{J}$"}
+    {"id": "E_therm", "latex": "$E_{\\mathrm{therm}}$", "meaning": "deliberately absent standalone deterministic thermal energy", "si_unit": "$\\mathrm{J}$"},
+    {"id": "s_c", "latex": "$s_c$", "meaning": "cross-section average of reduced magnetization", "si_unit": "$1$"},
+    {"id": "m_c", "latex": "$m_c$", "meaning": "local reduced magnetization component", "si_unit": "$1$"},
+    {"id": "A_x", "latex": "$A_x$", "meaning": "magnetic cross-section at coordinate $x$", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "dA", "latex": "$\\mathrm{d}A$", "meaning": "cross-section area measure", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "x_coord", "latex": "$x$", "meaning": "coordinate along the sample", "si_unit": "$\\mathrm{m}$"},
+    {"id": "t_phys", "latex": "$t$", "meaning": "physical time", "si_unit": "$\\mathrm{s}$"},
+    {"id": "comp_c", "latex": "$c$", "meaning": "selected Cartesian component index", "si_unit": "$1$"}
   ],
   "equations": [
     {
@@ -260,6 +281,11 @@
       "id": "eq-thermal-no-energy",
       "symbols": ["E_therm", "H_therm"],
       "sources": ["py-thermal-noise", "ir-energy-term", "runner-thermal-provenance"]
+    },
+    {
+      "id": "eq-thermal-cross-section",
+      "symbols": ["s_c", "m_c", "Ms", "A_x", "dA", "x_coord", "t_phys", "comp_c"],
+      "sources": ["runner-thermal-spectrum-capture", "runner-thermal-cross-section-op"]
     }
   ],
   "public_api": {
@@ -324,6 +350,26 @@
         "meaning": "requested sampled thermal field output",
         "backend_support": "lane-specific (`FEM CPU` only for direct field; `H_eff` across all 4 lanes)",
         "problem_ir": "study.sampling.outputs[]"
+      },
+      {
+        "python": "FiniteKResponseAnalysis.thermal_sample_period_s",
+        "type": "float | None",
+        "default": "`None`",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "finite and positive when set",
+        "meaning": "physical sampling period for thermal power",
+        "backend_support": "FEM CPU double",
+        "problem_ir": "problem_meta.runtime_metadata.spin_wave_response.thermal_sample_period_s"
+      },
+      {
+        "python": "FiniteKResponseAnalysis.thermal_warmup_s",
+        "type": "float",
+        "default": "`0.0`",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "finite and nonnegative; requires thermal sampling when nonzero",
+        "meaning": "physical warmup before the first sample",
+        "backend_support": "FEM CPU double",
+        "problem_ir": "problem_meta.runtime_metadata.spin_wave_response.thermal_warmup_s"
       }
     ]
   }
