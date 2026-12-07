@@ -30,7 +30,10 @@ import {
   type FrequencyDomainCalculationModeRow,
 } from "../../../panels/frequencyDomainInspectorModel";
 import type { StudyStageModel } from "../../../panels/StudyInspectorPanelModel";
-import { readStageTextureAssignments } from "../../../panels/StudyStageAuthoringModel";
+import {
+  isPeriodicSpinWaveBc,
+  readStageTextureAssignments,
+} from "../../../panels/StudyStageAuthoringModel";
 import {
   FIELD_TESLA_UNITS_SI,
   FREQUENCY_UNITS_SI,
@@ -638,9 +641,9 @@ function EigenmodesStageInspectorPanelView({
               label: "Periodic boundary pairs",
               type: "readonly",
               showWhen: (d) =>
-                d.lateralBc === "periodic_1d" ||
-                d.lateralBc === "periodic_2d" ||
-                d.magnetostaticBc !== "open",
+                isPeriodicSpinWaveBc(
+                  d.lateralBc === "custom" ? d.customBcText : d.lateralBc,
+                ) || d.magnetostaticBc !== "open",
               format: () => summarizePeriodicPairsResource(periodicPairs),
             },
             {
@@ -648,9 +651,9 @@ function EigenmodesStageInspectorPanelView({
               type: "readonly",
               mono: true,
               showWhen: (d) =>
-                d.lateralBc === "periodic_1d" ||
-                d.lateralBc === "periodic_2d" ||
-                d.magnetostaticBc === "floquet_airbox",
+                isPeriodicSpinWaveBc(
+                  d.lateralBc === "custom" ? d.customBcText : d.lateralBc,
+                ) || d.magnetostaticBc === "floquet_airbox",
               format: () => "exp(-i k · Δr)",
             },
           ],
