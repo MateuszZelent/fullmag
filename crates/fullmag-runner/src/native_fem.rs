@@ -4440,7 +4440,7 @@ impl NativeFemBackend {
             abi_version: ffi::FULLMAG_FEM_SOT_ENVELOPE_ABI_VERSION,
             struct_size: std::mem::size_of::<ffi::fullmag_fem_sot_envelope_desc>() as u32,
             kind: ffi::fullmag_fem_time_dependence_kind::FULLMAG_FEM_TIME_CONSTANT as u32,
-            time_origin: ffi::fullmag_fem_field_time_origin::FULLMAG_FEM_TIME_ABSOLUTE as u32,
+            time_origin: ffi::fullmag_fem_time_origin::FULLMAG_FEM_TIME_ABSOLUTE as u32,
             amplitude: 1.0,
             frequency_hz: 0.0,
             phase_rad: 0.0,
