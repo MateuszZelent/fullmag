@@ -127,10 +127,10 @@ export function AnalyzeCalculationRunsShelf({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
   useEffect(() => {
-    if (!api) return;
+    if (!api || typeof api.getBaseUrl !== "function") return;
     if (loaded) return;
     const controller = new AbortController();
-    void catalogStore.refresh(api, { signal: controller.signal });
+    void catalogStore.refresh(api, { signal: controller.signal }).catch(() => undefined);
     return () => controller.abort();
   }, [api, catalogStore, loaded]);
 

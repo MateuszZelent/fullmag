@@ -62,7 +62,9 @@ export function useDispersionSessionSync(): void {
       return;
     }
 
-    const sourceKey = `${kernelApi.getBaseUrl()}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::r${catalogRevision}`;
+    const apiBaseUrl =
+      typeof kernelApi.getBaseUrl === "function" ? kernelApi.getBaseUrl() : "";
+    const sourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::r${catalogRevision}`;
     const currentSpectrum = dispersionModuleStore.get().nativeFourierSpectrum;
     if (
       (activeSyncedSpectrumKey === sourceKey && currentSpectrum !== null) ||

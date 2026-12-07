@@ -232,6 +232,9 @@ export class AnalysisRunCatalogStore {
     api: ControlRoomApiTargetLike,
     options?: { force?: boolean; signal?: AbortSignal },
   ): Promise<readonly AnalysisRunCatalogItem[]> {
+    if (!api || typeof api.getBaseUrl !== "function") {
+      return this.state.runs;
+    }
     const baseUrl = api.getBaseUrl();
     if (
       !options?.force &&
@@ -342,7 +345,7 @@ export class AnalysisRunCatalogStore {
               catalogItemToAnalysisSource(
                 nextCandidate,
                 labels.get(nextCandidate.run_id) ?? nextCandidate.label,
-                api.getBaseUrl(),
+                typeof api.getBaseUrl === "function" ? api.getBaseUrl() : undefined,
               ),
             );
           } else {
