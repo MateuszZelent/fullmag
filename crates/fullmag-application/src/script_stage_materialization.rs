@@ -5012,6 +5012,7 @@ fn payload_spin_wave_bc(
 ) -> Result<Option<fullmag_ir::SpinWaveBoundaryConditionIR>> {
     let value = payload
         .get("eigen_spin_wave_bc_config")
+        .filter(|value| !value.is_null())
         .or_else(|| payload.get("eigen_spin_wave_bc"));
     let value = match value {
         None | Some(Value::Null) => return Ok(None),
