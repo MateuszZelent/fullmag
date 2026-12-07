@@ -802,7 +802,7 @@ impl ExchangeLlgProblem {
         #[cfg(feature = "parallel")]
         {
             const AOS_PAR_CHUNK: usize = 4096;
-            if n > AOS_PAR_CHUNK {
+            if n > AOS_PAR_CHUNK && rayon::current_num_threads() > 1 {
                 out[..n]
                     .par_chunks_mut(AOS_PAR_CHUNK)
                     .enumerate()
@@ -902,7 +902,7 @@ impl ExchangeLlgProblem {
         #[cfg(feature = "parallel")]
         {
             const AOS_PAR_CHUNK: usize = 4096;
-            if h_eff.len() > AOS_PAR_CHUNK {
+            if h_eff.len() > AOS_PAR_CHUNK && rayon::current_num_threads() > 1 {
                 h_eff
                     .par_chunks_mut(AOS_PAR_CHUNK)
                     .enumerate()
@@ -1078,7 +1078,7 @@ impl ExchangeLlgProblem {
         #[cfg(feature = "parallel")]
         {
             const AOS_PAR_CHUNK: usize = 4096;
-            if n > AOS_PAR_CHUNK {
+            if n > AOS_PAR_CHUNK && rayon::current_num_threads() > 1 {
                 h_eff[..n]
                     .par_chunks_mut(AOS_PAR_CHUNK)
                     .enumerate()
@@ -1458,7 +1458,7 @@ impl ExchangeLlgProblem {
         {
             use rayon::prelude::*;
             const AOS_PAR_CHUNK: usize = 4096;
-            if n > AOS_PAR_CHUNK {
+            if n > AOS_PAR_CHUNK && rayon::current_num_threads() > 1 {
                 rhs_out[..n]
                     .par_chunks_mut(AOS_PAR_CHUNK)
                     .enumerate()
@@ -1571,7 +1571,7 @@ impl ExchangeLlgProblem {
         {
             use rayon::prelude::*;
             const AOS_PAR_CHUNK: usize = 4096;
-            if n > AOS_PAR_CHUNK {
+            if n > AOS_PAR_CHUNK && rayon::current_num_threads() > 1 {
                 rhs_out[..n]
                     .par_chunks_mut(AOS_PAR_CHUNK)
                     .enumerate()

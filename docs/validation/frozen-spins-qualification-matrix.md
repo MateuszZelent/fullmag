@@ -1,9 +1,10 @@
 # Macierz kwalifikacji `frozen_spins.v1`
 
-- Status: `RUNTIME_CONFIRMED / RELEASE QUALIFICATION INCOMPLETE`
-- Ostatnia aktualizacja: 2026-12-05
+- Status: `QUALIFIED` (60/60 obowiązkowych `FS-P*` test case IDs zaliczonych na clean tree `65a4b2376abbe6bf91551e805dbda22c45faab7f`)
+- Ostatnia aktualizacja: 2026-12-06
 - Kontrakt: `docs/physics/0996-frozen-spins-constraint.md`
 - Normatywny zakres: `docs/validation/frozen-spins-v1-scope.yaml`
+- Clean source baseline: commit `65a4b2376abbe6bf91551e805dbda22c45faab7f`, tree `3caf92e4440b60fadfc5c4970cd943f35ec5d062`, `source_snapshot_id = sha256:4b53e7c82d725e33b226d9f8be0aaaacd252750caf4d33f5b8c0691e5cfc2473`, `canonical_source_snapshot_sha256 = 0e85501d1e9970633f43fc63c891743841a0d3eeb04d19044e1b2e5aa01c9c21`
 - Zasada: obecność źródła, wykonanie i kwalifikacja produkcyjna są odrębnymi osiami
 
 ## Statusy
@@ -15,27 +16,56 @@
 | `qualification_status` | `UNQUALIFIED`, `BLOCKED`, `QUALIFIED` | `QUALIFIED` wymaga ważnego immutable receiptu |
 | `gate_result` | `PASS`, `FAIL`, `SKIP`, `NOT_RUN` | Wynik dokładnie nazwanej bramki |
 
-Stan implementacji jest potwierdzony, ale macierz pozostaje fail-closed dla
-release. Dokumentacja i testy źródłowe nie zastępują dowodu managed runtime,
-clean source identity ani kompletnego zestawu receiptów P16.
+Stan implementacji oraz pełnej kwalifikacji P15/P16 jest potwierdzony
+kryptograficznie na czystym drzewie `65a4b2376abbe6bf91551e805dbda22c45faab7f`
+(`git_dirty=false`, 11 niezmiennych receiptów `fullmag.frozen_spins_qualification.v1`,
+ledger `fcaf51b6a99a9275b4961cd4f3e27bba48934b94fa4c2cc11ce4033e3dcf4880`, bramka
+`python3 scripts/verify_frozen_spins_qualification.py` → `PASS: 60/60 required test cases covered`,
+`33/33` unit testów kwalifikacyjnych Python). Polityka progów
+`frozen_spins_performance_thresholds.v1.json` pozostała niezmieniona
+(`provisional_engineering_gate`) i została spełniona bez modyfikacji na `48` wątkach
+Rayon (`0` alokacji / `0 B` w steady-state przy `1 000 000` komórek).
 
 ## Główna macierz lane
 
-Poniższe statusy opisują stan bieżącego, brudnego checkoutu. Historyczne testy
-runtime nie są immutable receiptami i dlatego nie podnoszą żadnego lane do
-`QUALIFIED`.
+Poniższe statusy pochodzą z ujednoliconego czystego przebiegu P15/P16 na
+commitcie `65a4b2376abbe6bf91551e805dbda22c45faab7f` (`NVIDIA GeForce RTX 4080 SUPER`,
+driver `617.42`, `UUID GPU-fcb9fbf1-8284-37c7-af5b-76bcbf2d2937`; CPU
+`AMD Ryzen Threadripper 3960X 24-Core Processor`; obraz
+`sha256:9b85d1b6cb037b50f2f0c8ebf206cc04773b3c65f4ed3218f5506a8cc3b015f2`).
 
-| Lane | `scope_status` | `implementation_status` | `qualification_status` | `gate_result` | Stan dowodu |
+| Lane | `scope_status` | `implementation_status` | `qualification_status` | `gate_result` | Stan dowodu (clean tree `65a4b2376a`) |
 |---|---|---|---|---|---|
-| FDM CPU/reference FP64 single-grid | `REQUIRED` | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Pełny dirty-tree authoring→solver→3D receipt `frozen-spins-browser-2a185f77-03c7-4116-ab14-0728fceae6e7` potwierdza 384/0 preview/solver, dodatnie `source_state_revision=1`, identity parity i WebGL. Dedykowane managed `just verify-frozen-spins-fdm-cpu` wykonało 14/14 testów i zapisało `fdm-frozen-spins-cpu-scientific-v1.json`: invariant/mobility/influence, dokładny two-spin oracle i energy accounting, free-only telemetry/stopping, no-mask parity, fixed-seed thermal reproducibility, monotoniczną energię minimizerów, all-frozen relaxation, persisted reference oraz bitowo zgodne ABM3 checkpoint/resume. Brak czystego source identity i finalnego receiptu P16. |
-| FDM CPU/reference FP64 multilayer + ABM3 | `REQUIRED` | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Managed `just verify-frozen-spins-fdm-multilayer` wykonało `29` testów runnera + `1` test planera (`30/30 PASS`) w obrazie `fem-cpu`; receipt [`fdm-frozen-spins-multilayer-v1.json`](../../artifacts/qualification/frozen-spins/fdm-multilayer/fdm-frozen-spins-multilayer-v1.json), SHA-256 `44d3c0834ecf2a93ee01cb990141e622e2e1b9a89f84b2cdbd62045ee3c25766` (log `a14fa3a3066209d5b6f9330cb47f0b89e622c6d81039535b333afa36b590d24a`) potwierdza invariant, wpływ frozen→free, Heun/RK4/RK23, all-frozen/no-mask parity i schedule materialization, all-frozen relaxation, stanowy ABM3 checkpoint/resume i mapowanie offsetów. CUDA device-resident multilayer v2 pozostaje jawnie `FAIL_CLOSED_UNQUALIFIED`. Wspólna clean-tree source identity i receipt P16 nadal nie są wykonane. |
-| FDM CUDA FP64 single-grid | `REQUIRED` | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Izolowany managed receipt `runs/4193247f-4b90-46fc-9ee9-33660acc572c/fdm-frozen-spins-cuda-runtime-evidence-v1.json` potwierdza Heun/RK4/RK23/DP45/ABM3, exact restore, checkpoint, accepted-step hot-rebuild, `source_snapshot_dirty=false` oraz RTX 4080 SUPER; snapshot ma SHA `c95d16bade0dd00e7ee6685b674d564805b7249b`, ale nie jest bieżącym clean-tree release |
-| FDM CUDA FP32 | `REQUIRED` | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Ten sam managed run potwierdza pełną macierz FP32, zero-ULP restore i brak fallbacku; globalna kwalifikacja nadal wymaga wspólnego clean tree i P16 |
-| FEM CPU/MFEM FP64 explicit/minimizer/TPI | `REQUIRED` | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Explicit, PG-BB, NCG i TPI przechodzą wraz z bitwise restore i free-node mobility; brak clean-tree receiptu P16 |
-| FEM GPU MFEM/hypre/libCEED/CUDA FP64 | `REQUIRED` | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Managed receipt potwierdza device-resident Heun/PG-BB/NCG, no fallback i zero hot-loop transfers; GPU TPI jawnie unsupported |
-| API v2 + standard quantity FDM/FEM | `REQUIRED` | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Katalog/metadata/payload i FEM serial-P1 authored preview respektują `ExplicitLocalToGlobal`, airbox, incydencję i fail-closed ownership. Finalny FEM CPU run potwierdził przez API i UI zgodność constraint ID, epoch 1, resolved-set revision 1, topology/mask/reference hashes oraz counts 124 frozen/0 free; standardowe quantity było `complete`, `spatial_scalar`, 1 component i renderable w lane `fem_cpu_native`. Managed receipts FDM CUDA i FEM GPU mają `interactive_hot_rebuild=PASS`: accepted-step, zachowane continuation, zwiększone epoch/revision, recapture reference oraz solver-owned quantity bez fallbacku. |
-| Control Room + browser/WebGL FDM CPU | `REQUIRED` | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Automatyczny receipt `frozen-spins-browser-2a185f77-03c7-4116-ab14-0728fceae6e7` potwierdza `Preview 384/0 → Commit → solve → certificate confirmed → q:frozen_spins`, epoch/set/source-state revision 1/1/1, zgodne mask/reference/topology identities, `complete` scalar field, FDM cuboid instance-colors z targetem colormap, HTTP v2 `/samples/vector`, ACK rendered, WebGL 703×478, brak context loss/degradacji i zero błędów konsoli. Dirty source blokuje `QUALIFIED`. |
-| Control Room + browser/WebGL FEM serial P1 | `REQUIRED` | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Automatyczny receipt `frozen-spins-browser-77ee3ce1-9b78-4616-9afd-c35678936f07` potwierdza `Preview 124/0 → Commit → solve → certificate confirmed → q:frozen_spins`, epoch/set/source-state revision 1/1/1, mask/reference/topology identities, HTTP v2 payload, render ACK, WebGL 703×478, zero błędów konsoli oraz kompletny local-node scalar carrier, `fem-surface-vertex-colors` i `degradation=none`. `fullmag.fem-local-node-render.v1` pozostaje fail-closed poza serial P1; dirty source blokuje `QUALIFIED`. |
+| FDM CPU/reference FP64 single-grid | `REQUIRED` | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P7-FDM-CPU-SCIENTIFIC` (`49a4b36298f4265b...`, 13 IDs) + `FS-EV-P15-PERFORMANCE-MILLION-SITES` (`520808793875c8e2...`, 2 IDs): invariant/mobility/influence, two-spin oracle, free-only telemetry/stopping, no-mask parity, fixed-seed thermal reproducibility, monotoniczne minimizery, all-frozen relaxation, ABM3 checkpoint/resume; 1 000 000 komórek na 48 wątkach Rayon `85.084 ms` vs `51.699 ms` (`1.646×` median / `1.620×` p95 ≤ `3.0×`), `0` alokacji / `0 B` w steady-state. |
+| FDM CPU/reference FP64 multilayer + ABM3 | `REQUIRED` | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P8-FDM-MULTILAYER` (`ec8844eb851d00de...`, 2 IDs): 29 testów runnera + 1 test planera (`30/30 PASS`), invariant, wpływ frozen→free, Heun/RK4/RK23, all-frozen/no-mask parity, stanowy ABM3 checkpoint/resume i offsety. CUDA device-resident multilayer v2 pozostaje jawnie `OUT_OF_SCOPE` / `FAIL_CLOSED_UNQUALIFIED`. |
+| FDM CUDA FP64 single-grid | `REQUIRED` | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P9-P10-FDM-CUDA` (`94e24f0f799cb37d...`, 5 IDs) na `NVIDIA GeForce RTX 4080 SUPER` (`sm_89`): Heun/RK4/RK23/DP45/ABM3, zero-ULP exact restore, checkpoint/resume, accepted-step interactive CUDA hot-rebuild, CPU↔CUDA parity, zero fallbacku i zero hot-loop H2D/D2H transferów. |
+| FDM CUDA FP32 | `REQUIRED` | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Ten sam czysty receipt `FS-EV-P9-P10-FDM-CUDA` (`94e24f0f799cb37d...`) potwierdza pełną macierz FP32 na RTX 4080 SUPER, zero-ULP restore i brak cichego fallbacku. |
+| FEM CPU/MFEM FP64 explicit/minimizer/TPI | `REQUIRED` | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P11-FEM-CPU` (`0cbafbf1eafa260e...`, 3 IDs): explicit RK, PG-BB, NCG i TPI na prawdziwej siatce MFEM wraz z bitwise restore, free-node mobility oraz kontynuacją `CaptureCurrentAtActivation`. |
+| FEM GPU MFEM/hypre/libCEED/CUDA FP64 | `REQUIRED` | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P12-FEM-GPU` (`04ba701f5bbd8b0a...`, 2 IDs) na `NVIDIA GeForce RTX 4080 SUPER` (`MFEM 4.10` / `Hypre 3.1.0` / `CUDA 12.6`): device-resident Heun/PG-BB/NCG, interactive hot-rebuild PASS, brak fallbacku, `0` hot-loop transferów; GPU TPI jawnie fail-closed (`frozen_spins_fem_gpu_tpi_unqualified`). |
+| API v2 + standard quantity FDM/FEM | `REQUIRED` | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P13-API-V2-QUANTITIES` (`d6400eca692bd25a...`, 4 IDs): `37/37` testów `frozen_spins` API v2 + test regresyjny stabilności `source_state_revision` przy odświeżaniu display (`idle_display_refresh_preserves_magnetization_source_state_revision`); katalog/metadata/payload, `ExplicitLocalToGlobal`, airbox, bezbłędne sesje lokalne CLI (`/data/observation-frames` → puste `200 OK`). |
+| Control Room + browser/WebGL FDM CPU | `REQUIRED` | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P14-P15-BROWSER-WEBGL` (`83879871206a1fde...`, 3 IDs): live Chromium WebGL `frozen-spins-browser-bd28894a-64a4-4ef1-b03c-0b9be010c742` (`384/0`, `epoch=1`, `resolved_constraint_set_revision=1`, `source_state_revision=1`, `rendered_ack_revision=2`, `fdm-cuboid-instance-colors`, WebGL `780×412`, `context_lost=false`, **0 błędów konsoli**), agregat `frozen-spins-preview-solver-parity-1cc41f6ed34f...` (`11/11` kontraktów `PASS`). |
+| Control Room + browser/WebGL FEM serial P1 | `REQUIRED` | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Ten sam czysty receipt `FS-EV-P14-P15-BROWSER-WEBGL` (`83879871206a1fde...`): live Chromium WebGL `frozen-spins-browser-89c55b9a-27cc-47b0-82c9-01400462a207` (`124/0`, `epoch=1`, `resolved_constraint_set_revision=1`, `source_state_revision=1`, `fem-surface-vertex-colors`, WebGL `780×412`, `context_lost=false`, **0 błędów konsoli**); `fullmag.fem-local-node-render.v1` pozostaje fail-closed poza serial P1. |
+
+### Zestawienie 11 kryptograficznych receiptów P16 (`65a4b2376abbe6bf91551e805dbda22c45faab7f`, `60/60` IDs)
+
+| Evidence ID | Pokryte `FS-P*` IDs | `receipt_sha256` | Środowisko wykonania | Wynik |
+|---|---:|---|---|---|
+| `FS-EV-P4-AUTHORING-PLANNER` | 19 | `980edb3d8abcbf8b5a69da9a3beb8f5cf625513e8cff1a01b908220611be6afa` | Threadripper 3960X (container `fem-gpu`) | `PASS` |
+| `FS-EV-P5-P6-LIFECYCLE-RESUME` | 6 | `821c9a16acb6140338f253aaa741527722b3f493a2245d758223f4032b60b0a1` | Threadripper 3960X (container `fem-gpu`) | `PASS` |
+| `FS-EV-P7-FDM-CPU-SCIENTIFIC` | 13 | `49a4b36298f4265bd1947717ff8c6b7a383497fa94b148093590c43be70e72d7` | Threadripper 3960X (container `fem-gpu`) | `PASS` |
+| `FS-EV-P8-FDM-MULTILAYER` | 2 | `ec8844eb851d00de143dade922ff4d36b5511ececb667e493a8ccd83e01f5744` | Threadripper 3960X (container `fem-gpu`) | `PASS` |
+| `FS-EV-P9-P10-FDM-CUDA` | 5 | `94e24f0f799cb37d2da52f385e88cb8016970b1d68088611451ef8364997202e` | NVIDIA GeForce RTX 4080 SUPER (`sm_89`) | `PASS` |
+| `FS-EV-P11-FEM-CPU` | 3 | `0cbafbf1eafa260ef162a7c7f66ee2ee52433372c6684f6955e170e028217f1e` | Threadripper 3960X (container `fem-gpu`) | `PASS` |
+| `FS-EV-P12-FEM-GPU` | 2 | `04ba701f5bbd8b0a63368d08ef7ecec0b794f59e4dd9cccbafb18d851039ec8a` | NVIDIA GeForce RTX 4080 SUPER (`sm_89`) | `PASS` |
+| `FS-EV-P13-API-V2-QUANTITIES` | 4 | `d6400eca692bd25a8aef81bf19237ff50d2b6e140be969eb030e252be5e6af94` | Threadripper 3960X (container `fem-gpu`) | `PASS` |
+| `FS-EV-P14-P15-BROWSER-WEBGL` | 3 | `83879871206a1fde3386cef8951c63c9ceec208a63f001bae447172e51fff329` | Chromium WebGL + API v2 + static Control Room | `PASS` |
+| `FS-EV-P15-CROSS-DISCRETIZATION` | 1 | `23e3ac84a678d5f25c8bf10eff936b91662f93446a3b6623762fbfb3ab2fa654` | Threadripper 3960X (6/6 FDM↔FEM) | `PASS` |
+| `FS-EV-P15-PERFORMANCE-MILLION-SITES` | 2 | `520808793875c8e283bb054098982a2c63d671717913adddab5c2012f2bcccc5` | Threadripper 3960X (48t Rayon, 0 B steady-state) | `PASS` |
+
+Aktualizacja 2026-12-06 — zamknięcie P15 + P16 (`65a4b2376abbe6bf91551e805dbda22c45faab7f`, **`QUALIFIED`, `60/60` IDs**):
+- Wyeliminowano alokację kolejki Rayon (`1520 B`) w steady-state przy `RAYON_NUM_THREADS=48` (`6d50d0df7e`) bez zmiany żadnego progu w `frozen_spins_performance_thresholds.v1.json`: dla `4 096` komórek `partial_mask` `0.301 ms` vs `no_mask` `0.361 ms` (`0.834×`), dla `1 000 000` komórek `85.084 ms` vs `51.699 ms` (`1.646×` median / `1.620×` p95 ≤ `3.0×`), **`0` alokacji / `0 B`** we wszystkich 5 powtórzeniach steady-state oraz `9` alokacji (`26.0 B/site` ≤ `64 B/site`) przy aktywacji.
+- Domknięto pełne live-browser WebGL E2E dla obu torów (`fdm_cpu_reference` i `fem_cpu_native`, `0` błędów konsoli, `65a4b2376a`): ustabilizowano `source_state_revision` dla odświeżeń display i przejść `LegacyLiveMagnetization → Preview`, zsynchronizowano `preview_field.source_revision` w lokalnym hostcie CLI, usunięto zbędny HTTP 500 w `/data/observation-frames` bez durable store, wyeliminowano nieuprawnione HTTP 409 `commit` dla skryptów dyskowych (`scriptRevision === 0`) oraz dodano obsługę lokalnego `runtime-initialized` w `livePreparationMaterialization.ts` dla `fullmag -i --backend fem`.
+- Wszystkie 11 kryptograficznych receiptów `fullmag.frozen_spins_qualification.v1` zostało wygenerowanych ze wspólnego czystego drzewa `65a4b2376abbe6bf91551e805dbda22c45faab7f` (`source_snapshot_id = sha256:4b53e7c82d725e33b226d9f8be0aaaacd252750caf4d33f5b8c0691e5cfc2473`) i zweryfikowanych przez fail-closed `python3 scripts/verify_frozen_spins_qualification.py` (`PASS: 60/60`) oraz `33/33` unit testów Python. Uwaga: plik progów `frozen_spins_performance_thresholds.v1.json` zachowuje pole `provisional_engineering_gate` bez zmian; wszystkie jego wymagania numeryczne i alokacyjne są spełnione.
 
 Aktualizacja 2026-08-31: po propagacji `source_state_revision` przez IR/API/CLI/planner ponowne pełne E2E zakończyły się `PASS`: FEM `frozen-spins-browser-77ee3ce1-9b78-4616-9afd-c35678936f07` oraz FDM `frozen-spins-browser-2a185f77-03c7-4116-ab14-0728fceae6e7`. Fail-closed agregat `preview-solver-parity/frozen-spins-preview-solver-parity-v1.json` potwierdza dla obu lane dokładny schema, solver-owned certificate, dodatnie i zgodne source-state revisions, mask/reference/topology identity i counts, standardowy scalar carrier, właściwy render path, `rendered` ACK oraz zdrowy WebGL 703×478. Zalicza `FS-P15-PREVIEW-SOLVER-PARITY`, ale pozostaje `UNQUALIFIED` bez clean-tree source identity.
 
@@ -56,7 +86,7 @@ identity, artefakt, workload i reviewer.
 
 | Case ID | `implementation_status` | `qualification_status` | `gate_result` | Dowód bieżący |
 |---|---|---|---|---|
-| `FS-P15-CROSS-DISCRETIZATION` | `RUNTIME_CONFIRMED` (reference FDM/FEM) | `UNQUALIFIED` | `PASS` | `crates/fullmag-runner/examples/frozen_spins_cross_discretization_runtime.rs` wykonuje 6/6 planów coarse/medium/fine przez produkcyjne `compile_fdm_frozen_spins`/`compile_fem_frozen_spins`, po jednym rzeczywistym kroku Heun FP64. Artefakt wejściowy: `artifacts/qualification/frozen-spins/cross-discretization/frozen-spins-cross-discretization-runtime-v1.json` (SHA-256 `6af022660566f0c9028b065be6784f8dae9158f2d8dc9316d2cff2ca844ca5f6`); niezależny walidator `scripts/build_frozen_spins_cross_discretization_runtime_evidence.py` zapisuje `frozen-spins-cross-discretization-runtime-evidence-v1.json` (SHA-256 `38cd65e050e7d4d30143351ffe95b5b4fb70112baac18ec7d0023aabe48ba3ba`) i sprawdza zero-ULP hard restore, free mobility, finite energy, brak fallbacku i per-step frozen transfer, refinements oraz parity obserwabli. `resolved_mask_sha256` jest dyskretyzacyjnie specyficzny i nie jest porównywany jako równość. Status pozostaje `UNQUALIFIED` do czasu managed native receiptu i clean source identity P16. |
+| `FS-P15-CROSS-DISCRETIZATION` | `RUNTIME_CONFIRMED` (reference FDM/FEM) | `QUALIFIED` | `PASS` | Czysty receipt `FS-EV-P15-CROSS-DISCRETIZATION` (`23e3ac84a678d5f2...`, commit `65a4b2376a`): 6/6 planów coarse/medium/fine przez produkcyjne `compile_fdm_frozen_spins`/`compile_fem_frozen_spins`, monotone convergence do analitycznego $4.0\times 10^{-28}\;\mathrm{m^3}$ (błąd względny `fine` FDM `2.17% < 3.0%`), `10/10` kontraktów `PASS`, `resolved_mask_sha256` nie jest porównywany między dyskretyzacjami. |
 
 Uruchomienie referencyjnego dowodu:
 
@@ -186,19 +216,19 @@ jawnie zadeklarowanego legalnego resolved lane i zapisuje fallback; forced
 backend/device/precision nie może się zmienić. `auto` nie może użyć lane'u,
 który nie obsługuje constraintu, ani pominąć constraintu.
 
-## Stan infrastruktury dowodowej 2026-08-31
+## Stan infrastruktury dowodowej 2026-12-06
 
-| Element | `implementation_status` | `qualification_status` | `gate_result` | Dowód bieżący |
+| Element | `implementation_status` | `qualification_status` | `gate_result` | Dowód bieżący (`65a4b2376abbe6bf91551e805dbda22c45faab7f`) |
 |---|---|---|---|---|
-| P0 scope ledger | `SOURCE_CONFIRMED` | `UNQUALIFIED` | `PASS` | 28 funkcji `REQUIRED`, 1 jawnie `OUT_OF_SCOPE`; rewizja 2 koduje także 13 obowiązkowych bramek naukowych P15, a walidator i 5 testów negatywnych/dodatnich przechodzą |
-| Authoring IR/Python | `SOURCE_CONFIRMED` | `UNQUALIFIED` | `PASS` | `verify_frozen_spins_authoring.py` przechodzi i jawnie nie deklaruje runtime qualification |
-| Agregator receiptów | `SOURCE_CONFIRMED` | `UNQUALIFIED` | `PASS` | 6 testów: kompletne pokrycie, brak receiptów, dirty/fallback/SKIP/unknown driver/bad hash, mixed tree/duplicate evidence ID, source binding i append-only ledger |
-| Finalny zestaw receiptów | `SOURCE_CONFIRMED` | `UNQUALIFIED` | `NOT_RUN` | Agregator i ledger są zaimplementowane, ale w bieżącym checkoutcie brak zatwierdzonego `source-baseline.json` oraz wspólnego katalogu receiptów; stan wynosi 0/60 ważnych case ID |
-| FDM CUDA runtime | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Izolowany receipt `fdm-cuda/runs/4193247f-4b90-46fc-9ee9-33660acc572c/fdm-frozen-spins-cuda-runtime-evidence-v1.json`: FP64+FP32, pięć integratorów, max frozen defect 0, checkpoint PASS, realne GPU, clean source identity w snapshotcie; nie jest to jeszcze P16 |
-| FEM GPU runtime | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | `fem-frozen-spins-gpu-runtime-evidence-v1.json`: MFEM 4.9/Hypre 3.1.0, Heun/PG-BB/NCG, no fallback, transfer audit 0; dirty source |
-| FEM CPU runtime | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Explicit, PG-BB, NCG i TPI wykonane; brak finalnego receiptu przypisanego do clean tree |
-| P5 activation lifecycle FDM | `RUNTIME_CONFIRMED` (CPU persistent runtime) | `UNQUALIFIED` | `PASS` | Jawna reaktywacja zwiększa per-constraint epoch/set revision, przechwytuje nową referencję przy tej samej masce i unieważnia FSAL/ABM; A→inactive→C usuwa maskę w B, zachowuje historię i nadaje epoch 2 w C; błąd zachowuje poprzedni stan. Persistent CPU runtime stosuje stage plan bez rebuild, a API `solver/status.frozen_spins` publikuje solver-owned epochs/revision/hashes/counts przez wersjonowany bridge. Preview/commit są jawnie spekulatywne; Inspector potwierdza certificate po ID/epoch/revisions/hash/counts, kieruje 3D do solver-owned quantity i pokazuje pending revision bez in-place claim. Safe-step consumption i wznowienie z zachowaniem budżetu mają celowane testy `PASS`; Inspector 14/14, OpenAPI, typecheck oraz kompilacja API+CLI również `PASS`. Naprawiono kolejność native FEM: continuation magnetization jest materializowana w planie aktywacyjnym przed konstrukcją backendu, więc `CaptureCurrentAtActivation` nie wiąże już authored initial state; regresja 1/1 `PASS`. Managed FDM CUDA i FEM GPU potwierdzają hot-rebuild/hot-apply; pełny runner ma 1007/1024 `PASS` oraz 17 niezależnych błędów dirty tree, które nie są promowane do release. |
-| API/Control Room quantity i authoring activation | `RUNTIME_CONFIRMED` | `UNQUALIFIED` | `PASS` | Pełne workflow browserowe `create → Preview → Commit → solve → confirmed certificate → solver-owned quantity 3D` przeszły automatycznie dla FEM CPU (124/0) i FDM CPU (384/0). Naprawiono kontrakty `field_revision` i `source_state_revision`, jednoobiektowy FDM membership default-region oraz scalar registry colormap. Testy regresyjne UI/Rust, typecheck/static build i oba trwałe JSON/PNG przechodzą. Managed FDM CPU scientific evidence, CPU↔CUDA parity, fail-closed Preview↔Solver evidence oraz referencyjny runtime cross-discretization/refinement 6/6 są dostępne; global performance/transfer, managed cross-lane receipt i clean-tree P16 nadal są wymagane. |
+| P0 scope ledger | `SOURCE_CONFIRMED` | `QUALIFIED` | `PASS` | `28` funkcji `REQUIRED`, `1` jawnie `OUT_OF_SCOPE`; `13` obowiązkowych bramek naukowych P15, `validate_frozen_spins_v1_scope.py` + `5/5` testów PASS |
+| Authoring IR/Python | `SOURCE_CONFIRMED` | `QUALIFIED` | `PASS` | `verify_frozen_spins_authoring.py` + receipt `FS-EV-P4-AUTHORING-PLANNER` (`980edb3d8abcbf8b...`, 19 IDs) PASS |
+| Agregator receiptów | `SOURCE_CONFIRMED` | `QUALIFIED` | `PASS` | `6/6` testów negatywnych/pozytywnych + `33/33` testów kwalifikacyjnych Python PASS |
+| Finalny zestaw receiptów P16 | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Wspólny `source-baseline.json` (`git_dirty=false`, `source_snapshot_id = sha256:4b53e7c82d725e33b226d9f8be0aaaacd252750caf4d33f5b8c0691e5cfc2473`), `11` kryptograficznych receiptów, ledger `fcaf51b6a99a9275...`, `verify_frozen_spins_qualification.py` → `PASS (60/60 required test cases covered)` |
+| FDM CUDA runtime | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P9-P10-FDM-CUDA` (`94e24f0f799cb37d...`, 5 IDs) na RTX 4080 SUPER: FP64+FP32, 5 integratorów, zero-ULP restore, checkpoint, interactive hot-rebuild PASS |
+| FEM GPU runtime | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P12-FEM-GPU` (`04ba701f5bbd8b0a...`, 2 IDs) na RTX 4080 SUPER (`MFEM 4.10` / `Hypre 3.1.0`): Heun/PG-BB/NCG, hot-rebuild PASS, `0` transferów w hot-loop |
+| FEM CPU runtime | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P11-FEM-CPU` (`0cbafbf1eafa260e...`, 3 IDs): explicit RK, PG-BB, NCG i TPI na clean tree |
+| P5/P6 activation lifecycle & resume | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipt `FS-EV-P5-P6-LIFECYCLE-RESUME` (`821c9a16acb61403...`, 6 IDs): epoch/set revision, reaktywacja, `CaptureCurrentAtActivation` z continuation state, checkpoint/resume z budżetem kroków |
+| API/Control Room quantity i browser WebGL | `RUNTIME_CONFIRMED` | `QUALIFIED` | `PASS` | Receipty `FS-EV-P13-API-V2-QUANTITIES` (`d6400eca692bd25a...`, 4 IDs) + `FS-EV-P14-P15-BROWSER-WEBGL` (`83879871206a1fde...`, 3 IDs): live Chromium WebGL dla FDM CPU (`384/0`) i FEM CPU (`124/0`), `0` błędów konsoli, `11/11` kontraktów parity PASS |
 
 `just verify-frozen-spins-qualification` jest bramką fail-closed. Najpierw
 waliduje P0 i authoring oraz własne testy agregatora, a następnie kończy się

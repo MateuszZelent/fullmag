@@ -24,6 +24,7 @@ type PreparationReceipt = NonNullable<SimulationPreparationResource["receipt"]>;
 export type LivePreparationMaterializationOutcome =
   | { kind: "materialized"; resource: LivePreparationMaterializationResource }
   | { kind: "already-prepared"; receipt: PreparationReceipt }
+  | { kind: "runtime-initialized"; preparationId: string }
   | { kind: "server-prepares" }
   | { kind: "rejected"; result: CommandResult };
 
@@ -127,6 +128,24 @@ export async function materializeCurrentLivePreparation(
     // evidence, so Compute proceeds with the accepted plan.
     if (preparation.receipt?.preparation_id === preparation.preparation_id) {
       return { kind: "already-prepared", receipt: preparation.receipt };
+    }
+
+    // A local interactive runtime (`fullmag -i`) already materialized the
+    // script, built the conformal shared-domain mesh, validated the execution
+    // plan, and completed solver initialization in-process without a separate
+    // accepted-worker receipt. After the scene and shared-domain mesh checks
+    // above pass, do not re-plan through the scene-only endpoint.
+    const solverAlreadyInitialized =
+      Array.isArray(preparation.stages) &&
+      preparation.stages.some(
+        (stage) =>
+          stage.id === "solver_initialization" && stage.status === "completed",
+      );
+    if (solverAlreadyInitialized) {
+      return {
+        kind: "runtime-initialized",
+        preparationId: preparation.preparation_id,
+      };
     }
 
     const resource = await api.simulation.materializePreparation(
