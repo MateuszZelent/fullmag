@@ -63,7 +63,7 @@ from ._gmsh_swept import (
     _supports_scoped_layer_partitioned_box,
 )
 from ._gmsh_extraction import recertify_tet4_quality_reports
-from ._gmsh_types import FEM_TOPOLOGY_VOLUME_EPS, MeshQualityReport, _MIXED_CELL_LOCAL_FACETS
+from ._gmsh_types import MeshQualityReport, _MIXED_CELL_LOCAL_FACETS
 from .surface_assets import _geometry_to_trimesh, _import_trimesh, build_surface_preview_payload
 from .voxelization import VoxelMaskData, voxelize_geometry
 
@@ -878,15 +878,16 @@ def _air_element_mask_outside_frozen_magnetic_submesh(
     return keep
 
 
-def _boundary_faces_for_kept_elements(
+def _boundary_faces_markers_and_roles_for_kept_elements(
     mesh: MeshData,
     element_mask: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     elements = np.asarray(mesh.elements, dtype=np.int32)[np.asarray(element_mask, dtype=bool)]
     if elements.size == 0 or mesh.boundary_faces.size == 0:
         return (
             np.empty((0, 3), dtype=np.int32),
-            np.empty((0,), dtype=np.int32),
+            np.empty((0,), dtype=np.uint32),
+            np.empty((0,), dtype=np.str_),
         )
     kept_faces: set[tuple[int, int, int]] = set()
     for a, b, c, d in elements:
@@ -901,10 +902,27 @@ def _boundary_faces_for_kept_elements(
         ],
         dtype=bool,
     )
+    facet_roles = np.asarray(mesh.facet_roles, dtype=np.str_)
+    kept_roles = (
+        facet_roles[boundary_keep]
+        if facet_roles.shape[0] == boundary_keep.shape[0]
+        else np.asarray(["exterior"] * int(np.count_nonzero(boundary_keep)), dtype=np.str_)
+    )
     return (
         np.asarray(mesh.boundary_faces[boundary_keep], dtype=np.int32),
         np.asarray(mesh.boundary_markers[boundary_keep], dtype=np.uint32),
+        kept_roles,
     )
+
+
+def _boundary_faces_for_kept_elements(
+    mesh: MeshData,
+    element_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    boundary_faces, boundary_markers, _ = _boundary_faces_markers_and_roles_for_kept_elements(
+        mesh, element_mask
+    )
+    return boundary_faces, boundary_markers
 
 
 def _validate_domain_mesh_workflow(
@@ -1139,7 +1157,6 @@ def _drop_degenerate_tetrahedra(
     scale = float(np.max(bbox))
     eps = max(
         np.finfo(np.float64).tiny,
-        FEM_TOPOLOGY_VOLUME_EPS,
         (scale if scale > 0.0 else 1.0) ** 3 * 1e-18,
     )
     keep_tetrahedra = np.abs(volumes) > eps
@@ -1211,7 +1228,9 @@ def _drop_degenerate_tetrahedra(
         f"{context}: removed {removed} degenerate tetrahedra below strict volume threshold"
         f"{quality_note}"
     )
-    boundary_faces, boundary_markers = _boundary_faces_for_kept_elements(mesh, keep)
+    boundary_faces, boundary_markers, boundary_roles = (
+        _boundary_faces_markers_and_roles_for_kept_elements(mesh, keep)
+    )
     cleaned = MeshData.from_legacy_tet4(
         nodes=mesh.nodes,
         vertex_identity=mesh.vertex_identity,
@@ -1219,6 +1238,7 @@ def _drop_degenerate_tetrahedra(
         element_markers=kept_markers,
         boundary_faces=boundary_faces,
         boundary_markers=boundary_markers,
+        facet_roles=boundary_roles,
         periodic_boundary_pairs=mesh.periodic_boundary_pairs,
         periodic_node_pairs=mesh.periodic_node_pairs,
         quality=recertified_quality,
@@ -4573,7 +4593,12 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             }
         )
         if (
-            build_mode not in {"conformal_occ", "single_geometry_geo_ring", "pure_prism_extruded_shared_domain"}
+            build_mode not in {
+                "conformal_occ",
+                "single_geometry_geo_ring",
+                "single_geometry_geo_layered_box",
+                "pure_prism_extruded_shared_domain",
+            }
             and getattr(mesh, "mixed_layer_topology_certificate", None) is None
             and getattr(mesh, "pure_prism_topology_certificate", None) is None
         ):

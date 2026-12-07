@@ -805,6 +805,13 @@ pub enum OerstedFieldModel {
     FromCurrentSolution,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneOerstedRealization {
+    FemVectorPotential,
+    DirectTetraQuadrature,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KnownSceneOerstedField {
@@ -823,6 +830,8 @@ pub enum KnownSceneOerstedField {
         id: String,
         source: String,
         model: OerstedFieldModel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        realization: Option<SceneOerstedRealization>,
     },
 }
 

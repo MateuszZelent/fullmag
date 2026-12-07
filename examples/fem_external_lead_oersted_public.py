@@ -147,7 +147,7 @@ study.engine("fem")
 study.device("cpu", precision="double")
 study.mode("strict")
 study.universe(mode="manual", size=(1.0, 1.0, 1.0), center=(0.5, 0.5, 0.5))
-study.domain_mesh(DEVICE_MESH, region_markers={"device": 1})
+study.domain_mesh(DEVICE_MESH, region_markers={"device_geom": 1})
 study.disable_exchange()
 study.demag(enabled=False)
 
@@ -159,12 +159,12 @@ device.m = fm.init.UniformMagnetization((0.0, 0.0, 1.0))
 
 region = fm.RegionRef("device")
 device_surfaces = [
-    fm.SurfaceRef("device", "x_min", (-1.0, 0.0, 0.0)),
-    fm.SurfaceRef("device", "x_max", (1.0, 0.0, 0.0)),
-    fm.SurfaceRef("device", "y_min", (0.0, -1.0, 0.0)),
-    fm.SurfaceRef("device", "y_max", (0.0, 1.0, 0.0)),
-    fm.SurfaceRef("device", "z_min", (0.0, 0.0, -1.0)),
-    fm.SurfaceRef("device", "z_max", (0.0, 0.0, 1.0)),
+    fm.SurfaceRef("device", "left", (-1.0, 0.0, 0.0)),
+    fm.SurfaceRef("device", "right", (1.0, 0.0, 0.0)),
+    fm.SurfaceRef("device", "front", (0.0, -1.0, 0.0)),
+    fm.SurfaceRef("device", "back", (0.0, 1.0, 0.0)),
+    fm.SurfaceRef("device", "bottom", (0.0, 0.0, -1.0)),
+    fm.SurfaceRef("device", "top", (0.0, 0.0, 1.0)),
 ]
 charge = study.current_transport(
     name="external_lead_charge",
@@ -178,7 +178,12 @@ charge = study.current_transport(
     # the conservative RT0 closure below owns the external voltage drive.
     boundaries=[fm.ChargeInsulating("device_outer", device_surfaces)],
     gauge=fm.ChargePotentialGauge("zero_mean"),
-    solver=fm.ChargeSolverPolicy(),
+    solver=fm.ChargeSolverPolicy(
+        relative_tolerance=1.0e-10,
+        absolute_tolerance=0.0,
+        max_iterations=10_000,
+        operator_version="fem_charge_conforming_h1_p1.transparent.v1",
+    ),
     conservative_current_view=view,
 )
 study.spin_transport(
@@ -197,6 +202,12 @@ study.spin_transport(
                 ),
             )
         ],
+        solver=fm.SpinSolverPolicy(
+            relative_tolerance=1.0e-10,
+            absolute_tolerance=0.0,
+            max_iterations=10_000,
+            operator_version="fem_charge_spin_conforming_h1_p1.transparent.v1",
+        ),
         requested_execution=fm.TransportExecution(
             discretization="fem",
             device="cpu",
@@ -205,5 +216,11 @@ study.spin_transport(
         ),
     )
 )
-study.oersted(fm.OerstedField(source=charge.name))
+study.oersted(
+    fm.OerstedField(
+        source=charge.name,
+        realization="direct_tetra_quadrature",
+    )
+)
+study.solver(integrator="heun", fix_dt=1.0e-13)
 study.stages.add_run(3.0e-13, stage_id="external_lead_oersted_run")

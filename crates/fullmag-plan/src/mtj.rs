@@ -4476,6 +4476,7 @@ mod tests {
             id: Some("mtj_oersted".to_string()),
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "mtj_charge".to_string(),
+            realization: None,
         });
         ir.external_circuits.push(ExternalCircuitIR {
             id: "circ".to_string(),
@@ -6412,6 +6413,7 @@ mod tests {
             id: Some("mtj_oersted".to_string()),
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "mtj_charge".to_string(),
+            realization: None,
         });
         if let StudyIR::TimeEvolution { sampling, .. } = &mut ir_4t.study {
             sampling.outputs.push(OutputIR::Scalar {

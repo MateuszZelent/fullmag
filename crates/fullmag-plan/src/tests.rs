@@ -17244,6 +17244,7 @@ fn fdm_cuda_general_oersted_field_plans() {
         id: None,
         model: OerstedFieldModelIR::FromCurrentSolution,
         source: "drive".to_string(),
+        realization: None,
     });
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
