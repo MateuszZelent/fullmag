@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 pub const FEM_RELAX_STAGE_HANDOFF_PORT_ID: &str = "relax_handoff";
 pub const FEM_RELAX_STAGE_HANDOFF_CODEC_ID: &str = "fullmag.fem.relax_stage_handoff";
 pub const FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION: &str = "v1";
-pub const FEM_RELAX_STAGE_HANDOFF_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const FEM_RELAX_STAGE_HANDOFF_MAX_BYTES: usize = 512 * 1024 * 1024;
 const SCHEMA_VERSION: &str = "fullmag.fem.relax_stage_handoff.v1";
 const MAGIC: &[u8; 8] = b"FMMRHL01";
 const MANIFEST_MAX_BYTES: usize = 1024 * 1024;

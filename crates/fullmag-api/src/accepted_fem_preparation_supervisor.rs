@@ -1018,6 +1018,7 @@ where
     };
     let started = Instant::now();
     let mut last_heartbeat = Instant::now();
+    let mut last_successful_heartbeat = Instant::now();
     loop {
         if let Some(status) = child.try_wait().context("observe FEM preparer exit")? {
             return collect_child_output(
@@ -1063,6 +1064,14 @@ where
         }
         if last_heartbeat.elapsed() >= heartbeat_interval {
             if let Err(error) = heartbeat() {
+                if is_store_writer_busy(&error)
+                    && last_successful_heartbeat.elapsed()
+                        < fullmag_runtime_control::WORKER_STORE_WRITER_WAIT
+                {
+                    last_heartbeat = Instant::now();
+                    std::thread::sleep(CHILD_POLL_INTERVAL);
+                    continue;
+                }
                 let reason = format!("renew preparation lease heartbeat: {error:#}");
                 let _ = child.kill();
                 let status = child
@@ -1079,6 +1088,7 @@ where
                 );
             }
             last_heartbeat = Instant::now();
+            last_successful_heartbeat = last_heartbeat;
         }
         std::thread::sleep(CHILD_POLL_INTERVAL);
     }
