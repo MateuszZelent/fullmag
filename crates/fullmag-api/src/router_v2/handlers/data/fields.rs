@@ -7399,6 +7399,15 @@ fn try_parse_fem_mesh_json(path: &std::path::Path) -> Result<Option<FemMeshPaylo
     Ok(try_parse_fem_mesh_bytes(&bytes))
 }
 
+fn generation_fem_mesh_cache(
+) -> &'static std::sync::Mutex<std::collections::VecDeque<(std::path::PathBuf, String, RunScopedFemMesh)>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(std::path::PathBuf, String, RunScopedFemMesh)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(4)))
+}
+
 /// Load a FEM mesh directly from a run/folder directory without touching any active live session.
 pub(crate) fn load_run_scoped_fem_mesh(
     artifact_dir: &std::path::Path,
@@ -7439,15 +7448,36 @@ pub(crate) fn load_run_scoped_fem_mesh(
         }
         // Fallback to active frequency-domain generation metadata (e.g. live accepted modal worker output).
         if let Ok(Some(generation)) = fullmag_runner::artifact_generation::capture(dir) {
+            let gen_id = generation.commit.generation_id.clone();
+            if let Ok(guard) = generation_fem_mesh_cache().lock() {
+                if let Some((_, _, cached)) = guard
+                    .iter()
+                    .find(|(cached_dir, cached_id, _)| cached_dir == dir && cached_id == &gen_id)
+                {
+                    return Ok(Some(cached.clone()));
+                }
+            }
             if let Ok(bytes) = generation.read_member(dir, "metadata.json") {
                 if let Some(payload) = try_parse_fem_mesh_bytes(&bytes) {
                     let topology_fingerprint =
                         fullmag_runner::fem_mesh_topology_fingerprint(&payload);
-                    return Ok(Some(RunScopedFemMesh {
+                    let resolved = RunScopedFemMesh {
                         payload,
                         mesh_revision: 1,
                         topology_fingerprint,
-                    }));
+                    };
+                    if let Ok(mut guard) = generation_fem_mesh_cache().lock() {
+                        if !guard
+                            .iter()
+                            .any(|(cached_dir, cached_id, _)| cached_dir == dir && cached_id == &gen_id)
+                        {
+                            if guard.len() >= 4 {
+                                guard.pop_front();
+                            }
+                            guard.push_back((dir.clone(), gen_id, resolved.clone()));
+                        }
+                    }
+                    return Ok(Some(resolved));
                 }
             }
         }
@@ -12962,6 +12992,93 @@ mod tests {
             )
             .unwrap(),
             None
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_run_scoped_fem_mesh_reads_and_caches_immutable_generation_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "run-scoped-fem-mesh-gen-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mesh = FemMeshPayload {
+            mesh_name: "gen-cache-test".to_string(),
+            mesh_id: "mesh:gen-cache-test".to_string(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+            element_markers: vec![1],
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            object_segments: Vec::new(),
+            mesh_parts: Vec::new(),
+            domain_mesh_mode: None,
+            domain_frame: None,
+            generation_id: Some("mesh-gen-immutable-1".to_string()),
+            per_domain_quality: std::collections::HashMap::new(),
+            build_report: None,
+        };
+        let expected_fp = fullmag_runner::fem_mesh_topology_fingerprint(&mesh);
+        let mesh_bytes = serde_json::to_vec(&mesh).unwrap();
+        let commit = fullmag_runner::artifact_generation::publish_immutable(
+            &root,
+            None,
+            vec![("metadata.json".to_string(), mesh_bytes)],
+        )
+        .unwrap();
+
+        // First load parses immutable generation metadata.json and populates cache.
+        let loaded = super::load_run_scoped_fem_mesh(&root)
+            .unwrap()
+            .expect("immutable generation metadata.json should resolve RunScopedFemMesh");
+        assert_eq!(loaded.topology_fingerprint, expected_fp);
+        assert_eq!(loaded.payload.nodes.len(), 4);
+
+        // Removing the underlying generation metadata file while preserving the commit
+        // pointer proves a subsequent load is served from the immutable generation cache.
+        let gen_hex = commit
+            .generation_id
+            .strip_prefix("sha256:")
+            .unwrap_or(&commit.generation_id);
+        let stored_metadata = root
+            .join("frequency_domain")
+            .join("generations")
+            .join(gen_hex)
+            .join("metadata.json");
+        assert!(stored_metadata.is_file());
+        std::fs::remove_file(&stored_metadata).unwrap();
+
+        let cached = super::load_run_scoped_fem_mesh(&root)
+            .unwrap()
+            .expect("cached generation mesh must resolve without re-reading metadata.json");
+        assert_eq!(cached.topology_fingerprint, expected_fp);
+        assert_eq!(cached.payload.nodes.len(), 4);
+
+        // Run-scoped FMMT v2 mesh response succeeds using the resolved mesh.
+        let resp = super::build_run_scoped_field_mesh_response_with_fallback_mesh(
+            &root,
+            "current",
+            "analysis:eigen:sample-0000:mode-0000",
+            &axum::http::HeaderMap::new(),
+            None,
+        )
+        .expect("run-scoped mesh response should succeed from cached generation mesh");
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-fullmag-mesh-topology-hash")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_fp.as_str())
         );
 
         std::fs::remove_dir_all(root).unwrap();

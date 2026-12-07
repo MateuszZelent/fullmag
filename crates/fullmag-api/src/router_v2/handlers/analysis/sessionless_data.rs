@@ -331,18 +331,6 @@ pub async fn get_sessionless_run_dataset_manifest(
 // Sessionless Run-Scoped Binary Fields (FMVP v5) & Mesh (FMMT v2)
 // ============================================================================
 
-#[utoipa::path(
-    get,
-    path = "/v2/analysis/runs/{run_id}/fields/{quantity_id}/samples/vector",
-    params(("run_id" = String, Path), ("quantity_id" = String, Path), RunScopedFieldQuery),
-    responses(
-        (status = 200, description = "Sessionless run-scoped FMVP v5 binary field vector validated against the run's mesh", content_type = "application/octet-stream"),
-        (status = 400, description = "Invalid host folder path or field parameter"),
-        (status = 404, description = "Run or field payload not found"),
-        (status = 409, description = "Field payload does not match the run's FEM mesh identity"),
-    ),
-    tag = "analysis"
-)]
 async fn active_session_mesh_for_live_run_scope(
     state: &Arc<AppState>,
     run_id: &str,
@@ -375,6 +363,18 @@ async fn active_session_mesh_for_live_run_scope(
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/fields/{quantity_id}/samples/vector",
+    params(("run_id" = String, Path), ("quantity_id" = String, Path), RunScopedFieldQuery),
+    responses(
+        (status = 200, description = "Sessionless run-scoped FMVP v5 binary field vector validated against the run's mesh", content_type = "application/octet-stream"),
+        (status = 400, description = "Invalid host folder path or field parameter"),
+        (status = 404, description = "Run or field payload not found"),
+        (status = 409, description = "Field payload does not match the run's FEM mesh identity"),
+    ),
+    tag = "analysis"
+)]
 pub async fn get_sessionless_run_field_vector(
     State(state): State<Arc<AppState>>,
     AxumPath((run_id, quantity_id)): AxumPath<(String, String)>,
