@@ -12,9 +12,13 @@ export {
   type VisualizationInspectorOwner,
 } from "../../panels/ObjectVisualizationPanel";
 export { CurrentTransportInspectorPanel } from "../../panels/transport/CurrentTransportPanel";
+export { ExchangeBiasInspectorPanel } from "../../panels/mtj/ExchangeBiasInspectorPanel";
+export { ExternalCircuitInspectorPanel } from "../../panels/mtj/ExternalCircuitInspectorPanel";
+export { InterfacialAnisotropyInspectorPanel } from "../../panels/mtj/InterfacialAnisotropyInspectorPanel";
 export { OerstedFieldInspectorPanel } from "../../panels/transport/OerstedFieldPanel";
 export { SpinInterfaceInspectorPanel } from "../../panels/transport/SpinInterfacePanel";
 export { SpinTransportInspectorPanel } from "../../panels/transport/SpinTransportPanel";
+export { TunnelBarrierInspectorPanel } from "../../panels/mtj/TunnelBarrierInspectorPanel";
 export {
   StructuredCurrentClosureInspectorPanel,
   StructuredCurrentSourceCutInspectorPanel,
