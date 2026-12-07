@@ -101,17 +101,19 @@ function AbsorptionChart({ spectrum }: { spectrum: AbsorptionSpectrum }) {
   return (
     <ChartSection
       footer={
-        <table className="fm-analysis-plots__native-table fm-absorption-spectrum__peaks">
-          <caption>Maximum sampled absorption by RF drive profile</caption>
-          <thead>
-            <tr>
-              <th scope="col">Drive profile</th>
-              <th scope="col">Frequency</th>
-              <th scope="col">Absorbed power</th>
-            </tr>
-          </thead>
-          <tbody>{peakRows}</tbody>
-        </table>
+        <div style={{ overflowX: "auto", maxInlineSize: "100%", overscrollBehavior: "contain" }}>
+          <table className="fm-analysis-plots__native-table fm-absorption-spectrum__peaks">
+            <caption>Maximum sampled absorption by RF drive profile</caption>
+            <thead>
+              <tr>
+                <th scope="col">Drive profile</th>
+                <th scope="col">Frequency</th>
+                <th scope="col">Absorbed power</th>
+              </tr>
+            </thead>
+            <tbody>{peakRows}</tbody>
+          </table>
+        </div>
       }
       legend={
         <ChartLegend

@@ -3,10 +3,16 @@
 import {
   Box,
   Camera,
+  ChevronDown,
+  CircleDashed,
   Download,
+  Grid3X3,
+  MoveUpRight,
+  Palette,
   Pause,
   Play,
   RotateCcw,
+  Sparkles,
 } from "lucide-react";
 import {
   useCallback,
@@ -30,6 +36,7 @@ import {
   savedStudyStageResultPayloadLeaseId,
   useAnalysisContextSelector,
   useAnalysisContextStore,
+  useAnalysisRunCatalogSelector,
   useDerivedDatasetRegistry,
   type ActiveResultFieldPlane,
   type ActiveResultFieldRef,
@@ -63,9 +70,13 @@ import {
 } from "@/shared/ui/ContextMenu";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/shared/ui/DropdownMenu";
 import {
@@ -93,6 +104,7 @@ import {
 } from "./spatialModeExport";
 import {
   computeModeSliceDifference,
+  computeSharedCompareColorRange,
   formatFrequencyGHz,
   formatPhaseDegrees,
   isCircularNanodiskGeometry,
@@ -231,6 +243,7 @@ function useResolvedSpatialField(
   explicitData: SpatialModeFieldData | null | undefined,
   datasetRegistry: DerivedDatasetRegistry,
   api: ControlRoomApi | null | undefined,
+  activeLiveRunId: string | null,
 ): {
   readonly data: SpatialModeFieldData | null;
   readonly loading: boolean;
@@ -260,7 +273,7 @@ function useResolvedSpatialField(
       return `study-result:${savedStudyStageResultPayloadLeaseId(ref.studyStageResult)}`;
     }
     if (!ref.runId || !ref.quantityId) return "";
-    return `${ref.id}|${ref.runId}|${ref.quantityId}|${ref.folderPath ?? ""}|${ref.snapshotId ?? ""}`;
+    return `${ref.id}|${ref.runId}|${ref.projectId ?? ""}|${ref.stageId ?? ""}|${ref.quantityId}|${ref.folderPath ?? ""}|${ref.snapshotId ?? ""}`;
   }, [api, cachedSync, ref]);
 
   useEffect(() => {
@@ -294,12 +307,17 @@ function useResolvedSpatialField(
           ref.quantityId.startsWith("analysis:eigen:") ||
           ref.quantityId.startsWith("analysis:frequency-response:");
         const liveSessionScopeKey = api?.getSessionScopeKey?.() ?? null;
+        const isTargetActiveLiveRun =
+          ref.runId === "current" ||
+          ref.runId === "run:current" ||
+          (activeLiveRunId !== null && ref.runId === activeLiveRunId);
         const useLiveSessionApi =
           !ref.folderPath &&
           !ref.projectId &&
           isAnalysisComplexField &&
           typeof api?.data?.fields?.vector === "function" &&
-          (ref.runId === "current" || Boolean(liveSessionScopeKey));
+          Boolean(liveSessionScopeKey) &&
+          isTargetActiveLiveRun;
         let decoded = null;
         if (useLiveSessionApi && api) {
           const liveVec = await api.data.fields.vector(
@@ -434,7 +452,7 @@ function useResolvedSpatialField(
       active = false;
       controller.abort();
     };
-  }, [api, datasetRegistry, fetchKey, ref]);
+  }, [activeLiveRunId, api, datasetRegistry, fetchKey, ref]);
 
   if (cachedSync) {
     return { data: cachedSync, loading: false, error: null };
@@ -493,17 +511,23 @@ export function SpatialModeViewerPane({
   const secondaryRef =
     secondaryFieldRefProp !== undefined ? secondaryFieldRefProp : storeSecondaryRef;
 
+  const activeLiveRunId = useAnalysisRunCatalogSelector(
+    (s) => s.activeSessionRunId,
+  );
+
   const primaryResolved = useResolvedSpatialField(
     primaryRef,
     primaryDataProp,
     datasetRegistry,
     kernel?.api,
+    activeLiveRunId,
   );
   const secondaryResolved = useResolvedSpatialField(
     secondaryRef,
     secondaryDataProp,
     datasetRegistry,
     kernel?.api,
+    activeLiveRunId,
   );
 
   const activeQuantity = useMemo(() => {
@@ -534,6 +558,7 @@ export function SpatialModeViewerPane({
     readonly height: number;
   } | null>(null);
   const roiStageRef = useRef<HTMLDivElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
 
   // Sync representation when switching to a newly selected eigenmode / frequency ref
   // OR when an Analyze right tool panel updates `activeResultFieldRef.representation`,
@@ -615,6 +640,10 @@ export function SpatialModeViewerPane({
     return Math.max(16, Math.min(160, Math.round(requested)));
   }, [spatialViz.planarQuality, spatialViz.resolutionWidth]);
 
+  const chordHostRef = useRef<HTMLDivElement | null>(null);
+  const compareAHostRef = useRef<HTMLDivElement | null>(null);
+  const compareBHostRef = useRef<HTMLDivElement | null>(null);
+  const compareDiffHostRef = useRef<HTMLDivElement | null>(null);
   const chordCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const compareACanvasRef = useRef<HTMLCanvasElement | null>(null);
   const compareBCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -728,6 +757,41 @@ export function SpatialModeViewerPane({
     for (let i = 0; i < pointCount; i += 1) {
       scalarValues[i] = scalarField.values[i] ?? 0;
     }
+    const alphaValues = new Float32Array(pointCount);
+    if (effectiveRepresentation === "phase") {
+      let maxAmp = 0;
+      for (let i = 0; i < pointCount; i += 1) {
+        const amp = Math.hypot(
+          field.vector.reX[i] ?? 0,
+          field.vector.imX[i] ?? 0,
+          field.vector.reY[i] ?? 0,
+          field.vector.imY[i] ?? 0,
+          field.vector.reZ[i] ?? 0,
+          field.vector.imZ[i] ?? 0,
+        );
+        alphaValues[i] = amp;
+        if (amp > maxAmp) maxAmp = amp;
+      }
+      if (maxAmp > 1e-30) {
+        const inv = 1 / maxAmp;
+        for (let i = 0; i < pointCount; i += 1) alphaValues[i] = Math.min(1, alphaValues[i]! * inv);
+      } else {
+        alphaValues.fill(1);
+      }
+    } else {
+      let maxAbs = 0;
+      for (let i = 0; i < pointCount; i += 1) {
+        const a = Math.abs(scalarValues[i]!);
+        alphaValues[i] = a;
+        if (Number.isFinite(a) && a > maxAbs) maxAbs = a;
+      }
+      if (maxAbs > 1e-30) {
+        const inv = 1 / maxAbs;
+        for (let i = 0; i < pointCount; i += 1) alphaValues[i] = Math.min(1, alphaValues[i]! * inv);
+      } else {
+        alphaValues.fill(1);
+      }
+    }
     const vectorValues = isScalarQuantity
       ? null
       : rotateComplexVectorsByPhasor(
@@ -747,6 +811,7 @@ export function SpatialModeViewerPane({
         nz: field.nz,
         bounds,
         scalarValues,
+        alphaValues,
         vectorValues,
       };
     }
@@ -756,6 +821,7 @@ export function SpatialModeViewerPane({
       positions: field.positions,
       triangles: field.triangles,
       scalarValues,
+      alphaValues,
       vectorValues,
     };
   }, [
@@ -769,6 +835,39 @@ export function SpatialModeViewerPane({
   ]);
 
   const [chordZeroCrossings, setChordZeroCrossings] = useState<number>(0);
+
+  const compareDiffIncompatibility = useMemo<string | null>(() => {
+    if (mode !== "compare-ab" || !primarySlice || !secondarySlice) return null;
+    const m0Dir = primaryResolved.data?.m0Dir ?? [0, 0, 1];
+    const diff = computeModeSliceDifference(
+      primarySlice,
+      secondarySlice,
+      effectiveRepresentation,
+      phaseSliderRad,
+      m0Dir,
+      {
+        component: effectiveComponent ?? "transverse_1",
+        phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+        m0DirB: secondaryResolved.data?.m0Dir ?? m0Dir,
+        phasorConventionB:
+          secondaryRef?.phasorConvention ?? primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+      },
+    );
+    return diff.compatible
+      ? null
+      : (diff.incompatibilityReason ?? "Slices are physically incompatible for subtraction.");
+  }, [
+    effectiveComponent,
+    effectiveRepresentation,
+    mode,
+    phaseSliderRad,
+    primaryRef?.phasorConvention,
+    primaryResolved.data?.m0Dir,
+    primarySlice,
+    secondaryRef?.phasorConvention,
+    secondaryResolved.data?.m0Dir,
+    secondarySlice,
+  ]);
 
   // Draw docked 1D chord cut (in 2D mode) and Mode A vs B comparison canvases
   const themeRevision = useThemeRevision();
@@ -802,14 +901,71 @@ export function SpatialModeViewerPane({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [roiBrushArmed]);
 
+  // Roving tabindex fallback for `focusgroup="toolbar wrap"` when native focusgroup is unavailable.
+  useEffect(() => {
+    const bar = toolbarRef.current;
+    if (!bar || typeof HTMLElement === "undefined" || "focusGroup" in HTMLElement.prototype) {
+      return;
+    }
+    const getItems = () =>
+      Array.from(bar.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+    const items = getItems();
+    if (items.length === 0) return;
+    if (!items.some((b) => b.tabIndex === 0)) {
+      items.forEach((b, i) => {
+        b.tabIndex = i === 0 ? 0 : -1;
+      });
+    }
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      const current = getItems();
+      if (!(target instanceof HTMLButtonElement) || !current.includes(target)) return;
+      current.forEach((b) => {
+        b.tabIndex = b === target ? 0 : -1;
+      });
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const current = getItems();
+      const idx = current.findIndex((b) => b === document.activeElement);
+      if (idx < 0 || current.length === 0) return;
+      const rtl = getComputedStyle(bar).direction === "rtl";
+      let nextIdx = -1;
+      if (event.key === "ArrowRight") {
+        nextIdx = (idx + (rtl ? -1 : 1) + current.length) % current.length;
+      } else if (event.key === "ArrowLeft") {
+        nextIdx = (idx + (rtl ? 1 : -1) + current.length) % current.length;
+      } else if (event.key === "Home") {
+        nextIdx = 0;
+      } else if (event.key === "End") {
+        nextIdx = current.length - 1;
+      }
+      if (nextIdx >= 0) {
+        event.preventDefault();
+        current.forEach((b, i) => {
+          b.tabIndex = i === nextIdx ? 0 : -1;
+        });
+        current[nextIdx]?.focus();
+      }
+    };
+    bar.addEventListener("focusin", onFocusIn);
+    bar.addEventListener("keydown", onKeyDown);
+    return () => {
+      bar.removeEventListener("focusin", onFocusIn);
+      bar.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mode, primaryRef?.sourceKind]);
+
   useEffect(() => {
     if (typeof ResizeObserver === "undefined") return;
+    // Observe the bounded wrapper containers rather than <canvas> elements
+    // directly so writing canvas.width/height for HiDPI never triggers a
+    // vertical layout growth loop (especially in A/B compare mode).
     const targets = [
-      chordCanvasRef.current,
-      compareACanvasRef.current,
-      compareBCanvasRef.current,
-      compareDiffCanvasRef.current,
-    ].filter((el): el is HTMLCanvasElement => el !== null);
+      chordHostRef.current,
+      compareAHostRef.current,
+      compareBHostRef.current,
+      compareDiffHostRef.current,
+    ].filter((el): el is HTMLDivElement => el !== null);
     if (targets.length === 0) return;
     const ro = new ResizeObserver(() => setCanvasResizeRevision((v) => v + 1));
     for (const el of targets) ro.observe(el);
@@ -826,12 +982,14 @@ export function SpatialModeViewerPane({
 
       const prepareHiDpiCanvas = (
         canvas: HTMLCanvasElement,
+        host: HTMLElement | null,
         fallbackW: number,
         fallbackH: number,
       ): { ctx: CanvasRenderingContext2D; width: number; height: number } | null => {
         const ctx = canvas.getContext("2d");
         if (!ctx) return null;
-        const rect = canvas.getBoundingClientRect();
+        const measureEl = host ?? canvas;
+        const rect = measureEl.getBoundingClientRect();
         const cssW = Math.max(1, Math.round(rect.width > 1 ? rect.width : fallbackW));
         const cssH = Math.max(1, Math.round(rect.height > 1 ? rect.height : fallbackH));
         const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
@@ -847,7 +1005,9 @@ export function SpatialModeViewerPane({
 
       if (mode === "2d" && primarySlice) {
         const chordCanvas = chordCanvasRef.current;
-        const prepared = chordCanvas ? prepareHiDpiCanvas(chordCanvas, 380, 76) : null;
+        const prepared = chordCanvas
+          ? prepareHiDpiCanvas(chordCanvas, chordHostRef.current, 380, 76)
+          : null;
         if (prepared) {
           const chord = extractModeChordCut(primarySlice, chordAxis, chordFraction, phaseRad, m0Dir, {
             component: effectiveComponent ?? "transverse_1",
@@ -868,8 +1028,32 @@ export function SpatialModeViewerPane({
       }
 
       if (mode === "compare-ab" && primarySlice) {
+        // Use a single shared color range for Mode A and Mode B in `auto` mode so identical
+        // color saturation represents equal physical magnitude across both compared modes.
+        const sharedCompareRange =
+          secondarySlice && spatialViz.rangeMode === "auto"
+            ? computeSharedCompareColorRange(
+                primarySlice,
+                secondarySlice,
+                effectiveRepresentation,
+                phaseRad,
+                m0Dir,
+                {
+                  componentA: effectiveComponent,
+                  componentB: secondaryRef?.component ?? effectiveComponent,
+                  phasorConventionA: primaryRef?.phasorConvention,
+                  phasorConventionB: secondaryRef?.phasorConvention,
+                  m0DirB: secondaryResolved.data?.m0Dir ?? m0Dir,
+                },
+              )
+            : null;
+        const effectiveCompareRangeMode = sharedCompareRange ? "manual" : spatialViz.rangeMode;
+        const effectiveCompareRange = sharedCompareRange ?? explicitRange;
+
         const canvasA = compareACanvasRef.current;
-        const prepA = canvasA ? prepareHiDpiCanvas(canvasA, 220, 220) : null;
+        const prepA = canvasA
+          ? prepareHiDpiCanvas(canvasA, compareAHostRef.current, 220, 200)
+          : null;
         if (prepA) {
           renderSpatialMode2DToCanvas(prepA.ctx, primarySlice, {
             width: prepA.width,
@@ -880,8 +1064,8 @@ export function SpatialModeViewerPane({
             phasorConvention: primaryRef?.phasorConvention,
             m0Dir,
             colormap: effectiveColormap,
-            rangeMode: spatialViz.rangeMode,
-            explicitRange,
+            rangeMode: effectiveCompareRangeMode,
+            explicitRange: effectiveCompareRange,
             showColor: spatialViz.showColor,
             rasterOpacity: spatialViz.rasterOpacity,
             showNodes,
@@ -893,7 +1077,9 @@ export function SpatialModeViewerPane({
 
         if (secondarySlice) {
           const canvasB = compareBCanvasRef.current;
-          const prepB = canvasB ? prepareHiDpiCanvas(canvasB, 220, 220) : null;
+          const prepB = canvasB
+            ? prepareHiDpiCanvas(canvasB, compareBHostRef.current, 220, 200)
+            : null;
           if (prepB) {
             renderSpatialMode2DToCanvas(prepB.ctx, secondarySlice, {
               width: prepB.width,
@@ -904,8 +1090,8 @@ export function SpatialModeViewerPane({
               phasorConvention: secondaryRef?.phasorConvention,
               m0Dir: secondaryResolved.data?.m0Dir ?? m0Dir,
               colormap: effectiveColormap,
-              rangeMode: spatialViz.rangeMode,
-              explicitRange,
+              rangeMode: effectiveCompareRangeMode,
+              explicitRange: effectiveCompareRange,
               showColor: spatialViz.showColor,
               rasterOpacity: spatialViz.rasterOpacity,
               showNodes,
@@ -916,7 +1102,9 @@ export function SpatialModeViewerPane({
           }
 
           const diffCanvas = compareDiffCanvasRef.current;
-          const prepDiff = diffCanvas ? prepareHiDpiCanvas(diffCanvas, 220, 220) : null;
+          const prepDiff = diffCanvas
+            ? prepareHiDpiCanvas(diffCanvas, compareDiffHostRef.current, 220, 200)
+            : null;
           if (prepDiff) {
             const diff = computeModeSliceDifference(
               primarySlice,
@@ -1245,6 +1433,10 @@ export function SpatialModeViewerPane({
   const quantityId = activeQuantity?.id ?? primaryRef?.quantityId ?? "m";
   const canonicalUnit = activeQuantity?.unit ?? "1";
   const isSavedRealField = primaryRef?.sourceKind === "saved-field";
+  const effectiveViewerComponent: "direction" | "x" | "y" | "z" | "magnitude" =
+    isScalarQuantity || effectiveRepresentation === "amplitude"
+      ? "magnitude"
+      : spatialViz.component;
 
   return (
     <section
@@ -1263,7 +1455,13 @@ export function SpatialModeViewerPane({
           <span className="fm-spatial-viewer__meta">{discretizationTag}</span>
         </div>
 
-        <div className="fm-spatial-viewer__controls">
+        <div
+          aria-label="Mode visualization controls"
+          className="fm-spatial-viewer__controls"
+          ref={toolbarRef}
+          role="toolbar"
+          {...({ focusgroup: "toolbar wrap" } as Record<string, string>)}
+        >
           {!isSavedRealField ? (
             <div aria-label="Scalar representation" className="fm-spatial-viewer__seg" role="group">
               {REPRESENTATIONS.map((item) => (
@@ -1335,122 +1533,243 @@ export function SpatialModeViewerPane({
             </div>
           )}
 
-          {mode !== "3d" ? (
-            <button
-              aria-pressed={showNodes}
-              className="fm-spatial-viewer__seg-btn"
-              onClick={() =>
-                store.patchSpatialVisualization({ showContours: !spatialViz.showContours })
-              }
-              type="button"
-            >
-              Contours
-            </button>
-          ) : (
-            <button
-              aria-pressed={showWireframe}
-              className="fm-spatial-viewer__seg-btn"
-              onClick={() => {
-                const nextStyle =
-                  spatialViz.surfaceRenderStyle3D === "surface" ? "surface+edges" : "surface";
-                store.patchSpatialVisualization({
-                  surfaceRenderStyle3D: nextStyle,
-                  showMesh: nextStyle !== "surface",
-                  showColor: true,
-                });
-              }}
-              type="button"
-            >
-              Mesh
-            </button>
-          )}
+          <span
+            aria-orientation="vertical"
+            className="fm-spatial-viewer__sep"
+            role="separator"
+          />
 
-          {mode !== "compare-ab" ? (
-            <button
-              aria-pressed={showArrows}
-              className="fm-spatial-viewer__seg-btn"
-              disabled={isScalarQuantity}
-              onClick={() =>
-                store.patchSpatialVisualization({ showArrows: !spatialViz.showArrows })
-              }
-              title={
-                isScalarQuantity
-                  ? "Vector arrows require a 3-component vector quantity"
-                  : "Toggle vector arrows"
-              }
-              type="button"
-            >
-              Arrows
-            </button>
-          ) : null}
+          <div aria-label="Display layers" className="fm-spatial-viewer__layers" role="group">
+            {mode !== "compare-ab" ? (
+              <button
+                aria-disabled={isScalarQuantity ? "true" : undefined}
+                aria-pressed={showArrows}
+                className="fm-spatial-viewer__seg-btn fm-spatial-viewer__layer-btn"
+                onClick={() => {
+                  if (isScalarQuantity) return;
+                  store.patchSpatialVisualization({ showArrows: !spatialViz.showArrows });
+                }}
+                title={
+                  isScalarQuantity
+                    ? "Vectors require a 3-component vector quantity"
+                    : "Toggle vector arrows (on/off)"
+                }
+                type="button"
+              >
+                <MoveUpRight aria-hidden="true" size={11} />
+                <span>Vectors</span>
+              </button>
+            ) : null}
 
-          {mode === "3d" ? (
-            <>
+            {mode !== "3d" ? (
+              <button
+                aria-pressed={showNodes}
+                className="fm-spatial-viewer__seg-btn fm-spatial-viewer__layer-btn"
+                onClick={() =>
+                  store.patchSpatialVisualization({ showContours: !spatialViz.showContours })
+                }
+                title="Toggle nodal contour lines (on/off)"
+                type="button"
+              >
+                <CircleDashed aria-hidden="true" size={11} />
+                <span>Contours</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  aria-pressed={showWireframe}
+                  className="fm-spatial-viewer__seg-btn fm-spatial-viewer__layer-btn"
+                  onClick={() => {
+                    const nextStyle =
+                      spatialViz.surfaceRenderStyle3D === "surface" ? "surface+edges" : "surface";
+                    store.patchSpatialVisualization({
+                      surfaceRenderStyle3D: nextStyle,
+                      showMesh: nextStyle !== "surface",
+                      showColor: true,
+                    });
+                  }}
+                  title="Toggle mesh edges overlay (on/off)"
+                  type="button"
+                >
+                  <Grid3X3 aria-hidden="true" size={11} />
+                  <span>Mesh</span>
+                </button>
+                <button
+                  aria-pressed={spatialViz.amplitudeAlpha3D}
+                  className="fm-spatial-viewer__seg-btn fm-spatial-viewer__layer-btn"
+                  onClick={() =>
+                    store.patchSpatialVisualization({
+                      amplitudeAlpha3D: !spatialViz.amplitudeAlpha3D,
+                    })
+                  }
+                  title="Amplitude Alpha: opacity proportional to mode amplitude (0 amplitude is transparent)"
+                  type="button"
+                >
+                  <Sparkles aria-hidden="true" size={11} />
+                  <span>Alpha</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          <span
+            aria-orientation="vertical"
+            className="fm-spatial-viewer__sep"
+            role="separator"
+          />
+
+          <div aria-label="View actions" className="fm-spatial-viewer__actions" role="group">
+            {mode !== "compare-ab" ? (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <button
-                    aria-label="Export 3D spatial view"
-                    className="fm-spatial-viewer__seg-btn"
-                    disabled={!geometry3D}
-                    title="Export PNG or 3D model (GLB, glTF, VTK)"
+                    aria-label="Colorbar placement and visibility"
+                    className="fm-spatial-viewer__seg-btn fm-spatial-viewer__action-btn"
+                    title="Configure colorbar (hide, dock outside, or floating overlay)"
                     type="button"
                   >
-                    <Download aria-hidden="true" size={11} />
-                    <span>Export</span>
+                    <Palette aria-hidden="true" size={11} />
+                    <span>Colorbar</span>
+                    <ChevronDown aria-hidden="true" size={11} />
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuLabel>Export 3D view</DropdownMenuLabel>
-                  <DropdownMenuItem onSelect={() => setExportDialogMode("png")}>
-                    <Camera aria-hidden="true" size={13} />
-                    Export PNG (2D)…
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => setExportDialogMode("3d")}>
-                    <Box aria-hidden="true" size={13} />
-                    Export 3D model (GLB, glTF, VTK)…
-                  </DropdownMenuItem>
+                  <DropdownMenuLabel>Colorbar</DropdownMenuLabel>
+                  <DropdownMenuCheckboxItem
+                    checked={spatialViz.colorbarVisible}
+                    onCheckedChange={(checked) =>
+                      store.patchSpatialVisualization({ colorbarVisible: Boolean(checked) })
+                    }
+                  >
+                    Show colorbar
+                  </DropdownMenuCheckboxItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel>Layout</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup
+                    value={spatialViz.colorbarLayout}
+                    onValueChange={(value) => {
+                      if (
+                        value === "docked-right" ||
+                        value === "docked-bottom" ||
+                        value === "floating"
+                      ) {
+                        store.patchSpatialVisualization({
+                          colorbarVisible: true,
+                          colorbarLayout: value,
+                        });
+                      }
+                    }}
+                  >
+                    <DropdownMenuRadioItem value="docked-right">
+                      Embedded · Right (outside)
+                    </DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="docked-bottom">
+                      Embedded · Bottom (outside)
+                    </DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="floating">
+                      Floating (Flow · draggable)
+                    </DropdownMenuRadioItem>
+                  </DropdownMenuRadioGroup>
+                  {spatialViz.colorbarLayout === "floating" ? (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuLabel>Floating corner</DropdownMenuLabel>
+                      <DropdownMenuRadioGroup
+                        value={spatialViz.colorbarFloatingCorner}
+                        onValueChange={(value) => {
+                          if (
+                            value === "top-right" ||
+                            value === "top-left" ||
+                            value === "bottom-right" ||
+                            value === "bottom-left"
+                          ) {
+                            store.patchSpatialVisualization({
+                              colorbarVisible: true,
+                              colorbarFloatingCorner: value,
+                            });
+                          }
+                        }}
+                      >
+                        <DropdownMenuRadioItem value="top-right">Top right</DropdownMenuRadioItem>
+                        <DropdownMenuRadioItem value="top-left">Top left</DropdownMenuRadioItem>
+                        <DropdownMenuRadioItem value="bottom-right">Bottom right</DropdownMenuRadioItem>
+                        <DropdownMenuRadioItem value="bottom-left">Bottom left</DropdownMenuRadioItem>
+                      </DropdownMenuRadioGroup>
+                    </>
+                  ) : null}
                 </DropdownMenuContent>
               </DropdownMenu>
-              <button
-                aria-label="Reset 3D camera"
-                className="fm-spatial-viewer__seg-btn"
-                onClick={() => setCameraResetNonce((n) => n + 1)}
-                title="Reset camera"
-                type="button"
-              >
-                <RotateCcw aria-hidden="true" size={11} />
-              </button>
-            </>
-          ) : (
-            <>
-              {roiBrushingEnabled && primaryResolved.data?.kind === "fdm-grid" && onRoiBoxSelect ? (
+            ) : null}
+
+            {mode === "3d" ? (
+              <>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      aria-label="Export 3D spatial view"
+                      className="fm-spatial-viewer__seg-btn fm-spatial-viewer__action-btn"
+                      disabled={!geometry3D}
+                      title="Export PNG or 3D model (GLB, glTF, VTK)"
+                      type="button"
+                    >
+                      <Download aria-hidden="true" size={11} />
+                      <span>Export</span>
+                      <ChevronDown aria-hidden="true" size={11} />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuLabel>Export 3D view</DropdownMenuLabel>
+                    <DropdownMenuItem onSelect={() => setExportDialogMode("png")}>
+                      <Camera aria-hidden="true" size={13} />
+                      Export PNG (2D)…
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setExportDialogMode("3d")}>
+                      <Box aria-hidden="true" size={13} />
+                      Export 3D model (GLB, glTF, VTK)…
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
                 <button
-                  aria-label="Toggle 2D ROI box brush"
-                  aria-pressed={roiBrushArmed}
-                  className="fm-spatial-viewer__seg-btn"
-                  onClick={() => {
-                    setRoiBrushArmed((v) => !v);
-                    setRoiDragRect(null);
-                  }}
-                  title="Click to arm ROI brush, then drag on the 2D map (Esc to cancel)"
+                  aria-label="Reset 3D camera"
+                  className="fm-spatial-viewer__seg-btn fm-spatial-viewer__action-btn"
+                  onClick={() => setCameraResetNonce((n) => n + 1)}
+                  title="Reset camera"
                   type="button"
                 >
-                  <span>{roiBrushArmed ? "ROI: Drag…" : "Brush ROI"}</span>
+                  <RotateCcw aria-hidden="true" size={11} />
                 </button>
-              ) : null}
-              <button
-                aria-label="Export 2D spatial view as PNG"
-                className="fm-spatial-viewer__seg-btn"
-                disabled={!primaryResolved.data}
-                onClick={() => setExportDialogMode("png")}
-                title="Export 2D view as PNG"
-                type="button"
-              >
-                <Camera aria-hidden="true" size={11} />
-                <span>PNG</span>
-              </button>
-            </>
-          )}
+              </>
+            ) : (
+              <>
+                {roiBrushingEnabled && primaryResolved.data?.kind === "fdm-grid" && onRoiBoxSelect ? (
+                  <button
+                    aria-label="Toggle 2D ROI box brush"
+                    aria-pressed={roiBrushArmed}
+                    className="fm-spatial-viewer__seg-btn fm-spatial-viewer__layer-btn"
+                    onClick={() => {
+                      setRoiBrushArmed((v) => !v);
+                      setRoiDragRect(null);
+                    }}
+                    title="Click to arm ROI brush, then drag on the 2D map (Esc to cancel)"
+                    type="button"
+                  >
+                    <span>{roiBrushArmed ? "ROI: Drag…" : "Brush ROI"}</span>
+                  </button>
+                ) : null}
+                <button
+                  aria-label="Export 2D spatial view as PNG"
+                  className="fm-spatial-viewer__seg-btn fm-spatial-viewer__action-btn"
+                  disabled={!primaryResolved.data}
+                  onClick={() => setExportDialogMode("png")}
+                  title="Export 2D view as PNG"
+                  type="button"
+                >
+                  <Camera aria-hidden="true" size={11} />
+                  <span>PNG</span>
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </header>
 
@@ -1482,14 +1801,15 @@ export function SpatialModeViewerPane({
               </div>
               <div
                 className={cn(
-                  "fm-spatial-viewer__canvas-box",
-                  isSquareNanodisk && "fm-spatial-viewer__canvas-box--square",
+                  "fm-spatial-viewer__compare-canvas-box",
+                  isSquareNanodisk && "fm-spatial-viewer__compare-canvas-box--square",
                 )}
+                ref={compareAHostRef}
               >
                 <canvas
                   aria-label="Mode A spatial map"
-                  className="fm-spatial-viewer__canvas"
-                  height={220}
+                  className="fm-spatial-viewer__canvas fm-spatial-viewer__canvas--fill"
+                  height={200}
                   ref={compareACanvasRef}
                   width={220}
                 />
@@ -1510,14 +1830,15 @@ export function SpatialModeViewerPane({
               {secondarySlice ? (
                 <div
                   className={cn(
-                    "fm-spatial-viewer__canvas-box",
-                    isSquareNanodisk && "fm-spatial-viewer__canvas-box--square",
+                    "fm-spatial-viewer__compare-canvas-box",
+                    isSquareNanodisk && "fm-spatial-viewer__compare-canvas-box--square",
                   )}
+                  ref={compareBHostRef}
                 >
                   <canvas
                     aria-label="Mode B spatial map"
-                    className="fm-spatial-viewer__canvas"
-                    height={220}
+                    className="fm-spatial-viewer__canvas fm-spatial-viewer__canvas--fill"
+                    height={200}
                     ref={compareBCanvasRef}
                     width={220}
                   />
@@ -1538,20 +1859,30 @@ export function SpatialModeViewerPane({
                 {isSquareNanodisk ? <span>1:1 disk</span> : null}
               </div>
               {secondarySlice ? (
-                <div
-                  className={cn(
-                    "fm-spatial-viewer__canvas-box",
-                    isSquareNanodisk && "fm-spatial-viewer__canvas-box--square",
-                  )}
-                >
-                  <canvas
-                    aria-label="Mode A minus B spatial difference"
-                    className="fm-spatial-viewer__canvas"
-                    height={220}
-                    ref={compareDiffCanvasRef}
-                    width={220}
+                compareDiffIncompatibility ? (
+                  <AnalyzeStateNotice
+                    compact
+                    message={compareDiffIncompatibility}
+                    state="partial"
+                    title="Incompatible for A − B"
                   />
-                </div>
+                ) : (
+                  <div
+                    className={cn(
+                      "fm-spatial-viewer__compare-canvas-box",
+                      isSquareNanodisk && "fm-spatial-viewer__compare-canvas-box--square",
+                    )}
+                    ref={compareDiffHostRef}
+                  >
+                    <canvas
+                      aria-label="Mode A minus B spatial difference"
+                      className="fm-spatial-viewer__canvas fm-spatial-viewer__canvas--fill"
+                      height={200}
+                      ref={compareDiffCanvasRef}
+                      width={220}
+                    />
+                  </div>
+                )
               ) : (
                 <AnalyzeStateNotice
                   compact
@@ -1572,8 +1903,11 @@ export function SpatialModeViewerPane({
               <StandalonePlanarFieldViewer
                 bounds={planar2DInputs.bounds}
                 canonicalUnit={canonicalUnit}
+                colorbarFloatingCorner={spatialViz.colorbarFloatingCorner}
+                colorbarLayout={spatialViz.colorbarLayout}
+                colorbarVisible={spatialViz.colorbarVisible}
                 colormap={effectiveColormap}
-                component={isScalarQuantity ? "magnitude" : spatialViz.component}
+                component={effectiveViewerComponent}
                 mask={planar2DInputs.mask}
                 plane={plane}
                 quantityId={quantityId}
@@ -1589,7 +1923,7 @@ export function SpatialModeViewerPane({
                 showContours={showNodes}
                 showStreamlines={!isScalarQuantity && spatialViz.showStreamlines}
                 sliceCoordinate={planar2DInputs.sliceCoordinate}
-                targetLabel={activeQuantity?.label}
+                targetLabel={titleLabel}
                 vectorBudget={spatialViz.vectorBudget}
                 vectorScale={spatialViz.vectorScale}
                 vectorStyle={{
@@ -1600,6 +1934,15 @@ export function SpatialModeViewerPane({
                   thickness: spatialViz.vectorThickness,
                 }}
                 worldVectors={planar2DInputs.worldVectors}
+                onColorbarHide={() =>
+                  store.patchSpatialVisualization({ colorbarVisible: false })
+                }
+                onColorbarLayoutChange={(nextLayout) =>
+                  store.patchSpatialVisualization({
+                    colorbarVisible: true,
+                    colorbarLayout: nextLayout,
+                  })
+                }
                 onColormapChange={(nextColormap) =>
                   store.patchSpatialVisualization({ colormap: nextColormap })
                 }
@@ -1728,13 +2071,15 @@ export function SpatialModeViewerPane({
                     />
                   </div>
                 </div>
-                <canvas
-                  aria-label="1D chord cut profile"
-                  className="fm-spatial-viewer__chord-canvas"
-                  height={76}
-                  ref={chordCanvasRef}
-                  width={380}
-                />
+                <div className="fm-spatial-viewer__chord-host" ref={chordHostRef}>
+                  <canvas
+                    aria-label="1D chord cut profile"
+                    className="fm-spatial-viewer__chord-canvas"
+                    height={76}
+                    ref={chordCanvasRef}
+                    width={380}
+                  />
+                </div>
               </div>
             ) : null}
           </>
@@ -1743,14 +2088,18 @@ export function SpatialModeViewerPane({
             <ContextMenuTrigger asChild>
               <Spatial3DContextStage className="fm-spatial-viewer__stage">
                 <StandaloneFieldViewport3D
+                  amplitudeAlpha={spatialViz.amplitudeAlpha3D}
                   cameraResetNonce={cameraResetNonce}
                   canonicalUnit={canonicalUnit}
                   clipAxis={clipAxis}
                   clipEnabled={clipEnabled}
                   clipFlipped={spatialViz.clipFlipped}
                   clipPositionPercent={spatialViz.clipPositionPercent}
+                  colorbarFloatingCorner={spatialViz.colorbarFloatingCorner}
+                  colorbarLayout={spatialViz.colorbarLayout}
+                  colorbarVisible={spatialViz.colorbarVisible}
                   colormap={effectiveColormap}
-                  component={isScalarQuantity ? "magnitude" : spatialViz.component}
+                  component={effectiveViewerComponent}
                   geometry={geometry3D}
                   qualityProfile={spatialViz.qualityProfile3D}
                   quantityId={quantityId}
@@ -1762,6 +2111,7 @@ export function SpatialModeViewerPane({
                   showArrows={showArrows}
                   showColor={spatialViz.showColor}
                   surfaceRenderStyle={spatialViz.surfaceRenderStyle3D}
+                  targetLabel={titleLabel}
                   vectorBudget={spatialViz.vectorBudget}
                   vectorColorMode={spatialViz.vectorColorMode}
                   vectorLengthMode={spatialViz.vectorLengthMode}
@@ -1769,6 +2119,25 @@ export function SpatialModeViewerPane({
                   vectorOpacity={spatialViz.vectorOpacity}
                   vectorScale={spatialViz.vectorScale}
                   vectorThickness={spatialViz.vectorThickness}
+                  onColorbarHide={() =>
+                    store.patchSpatialVisualization({ colorbarVisible: false })
+                  }
+                  onColorbarLayoutChange={(nextLayout) =>
+                    store.patchSpatialVisualization({
+                      colorbarVisible: true,
+                      colorbarLayout: nextLayout,
+                    })
+                  }
+                  onColormapChange={(nextColormap) =>
+                    store.patchSpatialVisualization({ colormap: nextColormap })
+                  }
+                  onRangeChange={(next) =>
+                    store.patchSpatialVisualization({
+                      rangeMode: next.mode,
+                      rangeMin: next.min,
+                      rangeMax: next.max,
+                    })
+                  }
                 />
               </Spatial3DContextStage>
             </ContextMenuTrigger>
