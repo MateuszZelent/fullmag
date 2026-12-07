@@ -2525,6 +2525,9 @@ mod tests {
     fn gpu_floquet_result_metadata_requires_the_signed_wavevector_and_exact_execution() {
         let mut plan = crate::fem::eigen_tests::minimal_native_modal_plan();
         plan.count = 1;
+        plan.target = fullmag_ir::EigenTargetIR::Nearest {
+            frequency_hz: 5.0e9,
+        };
         plan.k_sampling = Some(fullmag_ir::KSamplingIR::Single {
             k_vector: [0.0, -3.0e6, 0.0],
         });
