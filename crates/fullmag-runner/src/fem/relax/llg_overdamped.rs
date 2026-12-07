@@ -207,6 +207,7 @@ pub(crate) fn execute_llg_overdamped(
         field_schedules,
         last_preview_revision,
         None,
+        None,
     )
 }
 
