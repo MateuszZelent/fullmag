@@ -3240,6 +3240,23 @@ pub fn materialize_pipeline_eigenmodes(
             include_branch_table: true,
         });
     }
+    if matches!(
+        magnetostatic_bc,
+        fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+            | fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0
+    ) && !sampling
+        .outputs
+        .iter()
+        .any(|output| matches!(output, fullmag_ir::OutputIR::EigenMode { .. }))
+    {
+        sampling.outputs.push(fullmag_ir::OutputIR::EigenMode {
+            field: "mode".to_string(),
+            all_modes: true,
+            indices: Vec::new(),
+            branches: Vec::new(),
+            sample_selector: None,
+        });
+    }
     ir.study = fullmag_ir::StudyIR::Eigenmodes {
         dynamics,
         operator: fullmag_ir::EigenOperatorConfigIR {

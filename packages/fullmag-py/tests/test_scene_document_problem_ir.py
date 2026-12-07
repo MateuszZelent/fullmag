@@ -1143,3 +1143,54 @@ def test_scene_document_rejects_pinned_fem_mesh_for_explicit_fdm(tmp_path: Path)
             requested_mode="strict",
             source_root=tmp_path,
         )
+
+
+def test_scene_document_k0_eigenmodes_emits_all_modes_field_output(
+    tmp_path: Path,
+) -> None:
+    from fullmag.runtime.scene_document_ir import scene_document_to_execution_config
+
+    scene = _minimal_scene_document(tmp_path)
+    scene["study"]["backend"] = "fem"
+    scene["study"]["requested_backend"] = "fem"
+    scene["study"]["demag_enabled"] = True
+    scene["study"]["pbc"] = {
+        "axes": ["periodic", "periodic", "open"],
+        "demag": "periodic_airbox_k0",
+    }
+    scene["study"]["stages"] = [
+        {
+            "kind": "eigenmodes",
+            "stage_id": "eigen_gamma",
+            "eigen_count": 4,
+            "eigen_operator": "full_2x2",
+            "eigen_include_demag": True,
+            "eigen_damping_policy": "ignore",
+            "eigen_normalization": "unit_l2",
+            "eigen_equilibrium_source": "relax",
+            "eigen_magnetostatic_bc": "periodic_airbox_k0",
+            "eigen_spin_wave_bc": "periodic",
+            "eigen_k_vector": [0.0, 0.0, 0.0],
+            "eigen_target": "frequency_window",
+            "eigen_frequency_min": "4.0e9",
+            "eigen_frequency_max": "12.0e9",
+        }
+    ]
+    scene["study"].pop("study_pipeline", None)
+
+    execution_config = scene_document_to_execution_config(
+        scene,
+        requested_backend="fem",
+        requested_device="cpu",
+        requested_precision="double",
+        requested_mode="strict",
+        source_root=tmp_path,
+    )
+    outputs = execution_config["stages"][0]["ir"]["study"]["sampling"]["outputs"]
+    assert any(
+        out.get("kind") == "eigen_mode"
+        and out.get("field") == "mode"
+        and out.get("all_modes") is True
+        for out in outputs
+    ), f"expected all_modes eigen_mode output, got {outputs!r}"
+

@@ -1246,6 +1246,25 @@ mod tests {
             &compiled.source_bytes,
         )
         .expect("pure Gamma periodic_airbox_k0 source should validate");
+        let fullmag_ir::StudyIR::Eigenmodes { sampling, .. } =
+            &compiled.catalog.entries()[1].problem().study
+        else {
+            panic!("expected captured periodic_airbox_k0 eigenmodes stage");
+        };
+        assert!(
+            sampling.outputs.iter().any(|output| matches!(
+                output,
+                fullmag_ir::OutputIR::EigenMode {
+                    field,
+                    all_modes: true,
+                    indices,
+                    branches,
+                    sample_selector: None,
+                } if field == "mode" && indices.is_empty() && branches.is_empty()
+            )),
+            "pure Gamma periodic_airbox_k0 should include default all_modes=true mode-field export: {:?}",
+            sampling.outputs
+        );
     }
 
     #[test]

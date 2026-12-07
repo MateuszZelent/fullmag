@@ -3287,17 +3287,31 @@ def _apply_stage(
         if isinstance(bc, (str, Mapping)) and bc:
             e_kw["bc"] = _build_spin_wave_bc(bc)
         capture_dispersion = stage.get("eigen_calculation_mode") == "dispersion_modal"
-        state = world._state.current() if capture_dispersion else None
+        capture_k0_modes = e_kw["magnetostatic_bc"] in {
+            "periodic_airbox_k0",
+            "open_airbox_k0",
+        }
+        state = (
+            world._state.current()
+            if (capture_dispersion or capture_k0_modes)
+            else None
+        )
         previous_outputs = list(state._outputs) if state is not None else None
         previous_outputs_explicit = state._outputs_explicit if state is not None else None
         try:
             if state is not None:
-                from fullmag.model.outputs import SaveDispersion, SaveSpectrum
+                from fullmag.model.outputs import SaveDispersion, SaveMode, SaveSpectrum
 
                 if not any(isinstance(output, SaveSpectrum) for output in state._outputs):
                     study.save("spectrum")
-                if not any(isinstance(output, SaveDispersion) for output in state._outputs):
+                if capture_dispersion and not any(
+                    isinstance(output, SaveDispersion) for output in state._outputs
+                ):
                     study.save("dispersion")
+                if capture_k0_modes and not any(
+                    isinstance(output, SaveMode) for output in state._outputs
+                ):
+                    study.save("mode", all_modes=True)
             _apply_solver(study, stage)
             spec = world.eigenmodes_stage(**e_kw)  # type: ignore[arg-type]
             study.stages.add_stage(spec, **stage_id_kw)
