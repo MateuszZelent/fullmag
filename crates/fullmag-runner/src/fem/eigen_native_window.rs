@@ -2420,27 +2420,27 @@ fn matrix_abs_max(matrix: &DMatrix<f64>) -> f64 {
 // Byte-for-byte Rust implementation of the native CanonicalDigestBuilder
 // protocol. Keep field tags and normalized IEEE-754 encoding in lockstep with
 // backends/fem/src/frequency_domain/canonical_digest.cpp.
+// Stream directly into Sha256 so large non-shared modal pencils (e.g. COMSOL C0
+// at 14 848 DOFs -> 661M dense entries) use O(1) memory instead of tens of GB.
 pub(super) struct CanonicalDigestBuilder {
-    pub(super) payload: Vec<u8>,
+    hasher: Sha256,
 }
 
 impl CanonicalDigestBuilder {
     pub(super) fn new(schema: &str) -> Self {
         let mut digest = Self {
-            payload: Vec::new(),
+            hasher: Sha256::new(),
         };
         digest.add_string("schema", schema);
         digest
     }
 
     pub(super) fn add_field(&mut self, name: &str, field_type: u8, value: &[u8]) {
-        self.payload
-            .extend_from_slice(&(name.len() as u64).to_be_bytes());
-        self.payload.extend_from_slice(name.as_bytes());
-        self.payload.push(field_type);
-        self.payload
-            .extend_from_slice(&(value.len() as u64).to_be_bytes());
-        self.payload.extend_from_slice(value);
+        self.hasher.update(&(name.len() as u64).to_be_bytes());
+        self.hasher.update(name.as_bytes());
+        self.hasher.update(&[field_type]);
+        self.hasher.update(&(value.len() as u64).to_be_bytes());
+        self.hasher.update(value);
     }
 
     pub(super) fn add_string(&mut self, name: &str, value: &str) {
@@ -2467,14 +2467,24 @@ impl CanonicalDigestBuilder {
     }
 
     pub(super) fn add_double_slice(&mut self, name: &str, values: &[f64]) {
-        self.add_u64(&format!("{name}.count"), values.len() as u64);
+        use std::fmt::Write as _;
+
+        let mut key = String::with_capacity(name.len() + 24);
+        key.push_str(name);
+        key.push_str(".count");
+        self.add_u64(&key, values.len() as u64);
+        let prefix_len = name.len() + 1;
+        key.truncate(name.len());
+        key.push('[');
         for (index, value) in values.iter().enumerate() {
-            self.add_double(&format!("{name}[{index}]"), *value);
+            key.truncate(prefix_len);
+            let _ = write!(&mut key, "{index}]");
+            self.add_double(&key, *value);
         }
     }
 
     pub(super) fn sha256_hex(self) -> String {
-        format!("{:x}", Sha256::digest(self.payload))
+        format!("{:x}", self.hasher.finalize())
     }
 }
 

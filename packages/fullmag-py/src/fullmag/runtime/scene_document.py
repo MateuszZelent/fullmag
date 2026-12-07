@@ -1193,10 +1193,16 @@ def _decode_oersted_field(value: object) -> OerstedCylinder | OerstedField:
     kind = entry.get("kind")
     if kind == "oersted_field":
         source = _nonempty_string(entry.get("source"), "oersted_field.source")
+        realization_raw = entry.get("realization")
         return OerstedField(
             source=source,
             model=_nonempty_string(entry.get("model"), "oersted_field.model"),
             id=_nonempty_string(entry.get("id", f"oersted:{source}"), "oersted_field.id"),
+            realization=(
+                _nonempty_string(realization_raw, "oersted_field.realization")
+                if realization_raw is not None
+                else None
+            ),
         )
     if kind == "oersted_cylinder":
         time_dependence = entry.get("time_dependence")

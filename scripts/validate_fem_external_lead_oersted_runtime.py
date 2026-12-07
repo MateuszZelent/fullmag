@@ -59,13 +59,11 @@ def _finite_vectors(path: Path) -> list[list[float]]:
     return result
 
 
-def _digest(value: object, field: str) -> str:
-    if (
-        not isinstance(value, str)
-        or not value.startswith("sha256:")
-        or len(value) != 71
-        or any(character not in "0123456789abcdef" for character in value[7:])
-    ):
+def _digest(value: object, field: str, *, allow_bare_hex: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"callback {field} is not a canonical sha256 digest")
+    hex_part = value[7:] if value.startswith("sha256:") else (value if allow_bare_hex else "")
+    if len(hex_part) != 64 or any(character not in "0123456789abcdef" for character in hex_part):
         raise ValueError(f"callback {field} is not a canonical sha256 digest")
     return value
 
@@ -161,7 +159,11 @@ def validate_runtime_log(path: Path) -> dict[str, object]:
         raise ValueError("callback accepted observation has no source revision")
     if not math.isfinite(float(observation.get("evaluation_time_s", math.nan))):
         raise ValueError("callback accepted observation has invalid evaluation time")
-    _digest(observation.get("source_view_identity_digest"), "source_view_identity_digest")
+    _digest(
+        observation.get("source_view_identity_digest"),
+        "source_view_identity_digest",
+        allow_bare_hex=True,
+    )
     _digest(observation.get("field_sha256"), "field_sha256")
 
     initial = _finite_vectors(artifact_dir / "m_initial.json")

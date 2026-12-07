@@ -2253,6 +2253,7 @@ fn attach_tunnel_transport_and_circuit(
             id: Some("mtj_oersted".to_string()),
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "mtj_charge".to_string(),
+            realization: None,
         });
     }
     if let Some(circ) = circuit {

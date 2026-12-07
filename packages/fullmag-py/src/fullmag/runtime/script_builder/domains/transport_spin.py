@@ -1474,7 +1474,7 @@ def _render_oersted_entry(entry: Mapping[str, object]) -> str:
     if kind == "oersted_field":
         _reject_unexpected_fields(
             entry,
-            {"kind", "id", "model", "source"},
+            {"kind", "id", "model", "source", "realization"},
             context="oersted_field",
         )
         model = _required_entry(entry, "model", context="oersted_field")
@@ -1482,6 +1482,15 @@ def _render_oersted_entry(entry: Mapping[str, object]) -> str:
             raise ValueError(f"unsupported OerstedField model {model!r}")
         source = _required_nonempty_string(entry, "source", context="oersted_field")
         module_id = _required_nonempty_string(entry, "id", context="oersted_field")
+        realization = entry.get("realization")
+        if realization is not None:
+            realization_str = _required_nonempty_string(
+                entry, "realization", context="oersted_field"
+            )
+            return (
+                f"fm.OerstedField(source={_py_repr(source)}, model={_py_repr(model)}, "
+                f"id={_py_repr(module_id)}, realization={_py_repr(realization_str)})"
+            )
         return f"fm.OerstedField(source={_py_repr(source)}, model={_py_repr(model)}, id={_py_repr(module_id)})"
     if kind != "oersted_cylinder":
         raise ValueError(f"unsupported Oersted term kind {kind!r}")

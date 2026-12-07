@@ -348,7 +348,11 @@ def _assess_benchmark_mesh(
             if isinstance(domain.get("build_report"), Mapping)
             else None
         )
-        if build_mode not in {"single_geometry_geo_ring", "single_geometry_geo_mixed"}:
+        if build_mode not in {
+            "single_geometry_geo_ring",
+            "single_geometry_geo_mixed",
+            "single_geometry_geo_layered_box",
+        }:
             reasons.append(f"build mode {build_mode!r} does not prove a swept shared-GEO mesh")
         if isinstance(details, Mapping):
             requested_layers = details.get("through_thickness_elements")

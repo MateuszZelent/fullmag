@@ -5014,6 +5014,7 @@ pub(crate) fn plan_fem(
     let mut rotated_interfacial_dmi: Option<f64> = None;
     let mut bulk_dmi: Option<f64> = None;
     let mut has_magnetoelastic = false;
+    let mut has_oersted = false;
     let mut has_thermal_noise = false;
     let mut thermal_seed_config = None;
     let mut thermal_temperature = problem.temperature;
@@ -5088,6 +5089,7 @@ pub(crate) fn plan_fem(
             fullmag_ir::EnergyTermIR::OerstedCylinder { .. }
             | fullmag_ir::EnergyTermIR::OerstedField { .. } => {
                 // Oersted field: extracted separately below.
+                has_oersted = true;
             }
             fullmag_ir::EnergyTermIR::StaticFieldMap { .. } => {
                 errors.push(
@@ -5152,10 +5154,11 @@ pub(crate) fn plan_fem(
         || bulk_dmi.is_some()
         || has_material_interfacial_dmi
         || has_material_bulk_dmi
-        || has_any_mechanics)
+        || has_any_mechanics
+        || has_oersted)
     {
         errors.push(
-            "the current FEM planning baseline requires at least one of Exchange, Demag, Zeeman, InterfacialDmi, RotatedInterfacialDmi, BulkDmi, or Magnetoelastic"
+            "the current FEM planning baseline requires at least one of Exchange, Demag, Zeeman, InterfacialDmi, RotatedInterfacialDmi, BulkDmi, Oersted, or Magnetoelastic"
                 .to_string(),
         );
     }
@@ -5531,7 +5534,8 @@ pub(crate) fn plan_fem(
         // Demag PBC with open boundary: allowed (P^T A P reduction via Rust reference path).
         // Fully 3D periodic demag is not supported in v1.
     }
-    if shared_domain_mesh_requested(problem, demag_realization)
+    if enable_demag
+        && shared_domain_mesh_requested(problem, demag_realization)
         && domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
     {
         return Err(PlanError {
@@ -6276,14 +6280,19 @@ pub(crate) fn plan_fem(
                     fem_plan.oersted_realization =
                         Some(fullmag_ir::OerstedRealization::BiotSavartMidpoint);
                 }
-                ResolvedOerstedTerm::SolvedCurrent { .. } => {
+                ResolvedOerstedTerm::SolvedCurrent {
+                    requested_realization,
+                    ..
+                } => {
                     // The steady transport runtime solves charge first and
-                    // derives the nodal Oersted field from the bounded
-                    // H(curl) x H1 vector-potential realization before
-                    // constructing the LLG backend.  Do not synthesize a
-                    // prescribed field in the planner.
-                    fem_plan.oersted_realization =
-                        Some(fullmag_ir::OerstedRealization::FemVectorPotential);
+                    // derives the nodal Oersted field using either OE-F2
+                    // (bounded H(curl) x H1 vector potential, default) or
+                    // OE-F1 (direct tetrahedral Biot-Savart quadrature) before
+                    // constructing the LLG backend.
+                    fem_plan.oersted_realization = Some(
+                        requested_realization
+                            .unwrap_or(fullmag_ir::OerstedRealization::FemVectorPotential),
+                    );
                 }
             }
             break;
@@ -7810,7 +7819,8 @@ fn plan_fem_eigen_with_mechanics_proxy(
             ],
         });
     }
-    if shared_domain_mesh_requested(problem, demag_realization)
+    if enable_demag
+        && shared_domain_mesh_requested(problem, demag_realization)
         && domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
     {
         return Err(PlanError {

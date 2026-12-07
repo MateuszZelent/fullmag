@@ -46,6 +46,7 @@ from tests.standard_problems.mumag.comsol_nonzero_k_dispersion.config import (
     UNIVERSE_SIZE_M,
     build_k_sampling,
     case_from_environment,
+    device_from_environment,
     guide_metadata,
     mode_field_selection,
     requested_mode_count,
@@ -53,11 +54,11 @@ from tests.standard_problems.mumag.comsol_nonzero_k_dispersion.config import (
 
 
 CASE = case_from_environment()
+DEVICE = device_from_environment()
 
 study = fm.study(CASE.study_name)
 study.engine("fem")
-# Floquet dynamic demagnetization is currently a strict CPU lane.
-study.device("cpu", precision="double")
+study.device(DEVICE, precision="double")
 study.mode("strict")
 study.interactive(False)
 study.wait_for_solve(True)
@@ -158,7 +159,7 @@ study.runtime_metadata(
             "case_selector": "FULLMAG_COMSOL_DISPERSION_CASE",
             "default_case": "a1",
             "requested_backend": "fem",
-            "requested_device": "cpu",
+            "requested_device": DEVICE,
             "requested_precision": "double",
             "execution_mode": "strict",
         },
@@ -182,12 +183,15 @@ study.stages.add_relax(
 )
 
 sampling = build_k_sampling(CASE)
-if CASE.use_floquet:
+if CASE.use_floquet and not isinstance(sampling, fm.KPoint):
     spin_bc = fm.FloquetBC(
         ["x_faces", "y_faces"],
         phase_convention="exp_minus_i_k_dot_delta_r",
     )
     dynamic_demag_bc = "floquet_airbox"
+elif CASE.use_floquet:
+    spin_bc = fm.PeriodicBC(["x_faces", "y_faces"])
+    dynamic_demag_bc = "periodic_airbox_k0"
 else:
     spin_bc = fm.PeriodicBC(["x_faces", "y_faces"])
     dynamic_demag_bc = "open"
