@@ -36,6 +36,8 @@ pub(crate) mod accepted_solver_profile;
 pub(crate) mod accepted_antenna_progress;
 #[path = "completed_inspection_recovery.rs"]
 pub(crate) mod completed_inspection_recovery;
+#[path = "recovered_modal_publication.rs"]
+pub(crate) mod recovered_modal_publication;
 
 #[path = "accepted_frequency_response_lifecycle.rs"]
 pub(crate) mod frequency_response_lifecycle;

@@ -37909,6 +37909,82 @@
         ],
         "type": "object"
       },
+      "RecoverModalPublicationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_id": {
+            "type": "string"
+          },
+          "ownership_epoch": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "attempt_id",
+          "ownership_epoch",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "RecoverModalPublicationResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "already_recovered": {
+            "type": "boolean"
+          },
+          "generation_id": {
+            "type": "string"
+          },
+          "logical_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "member_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "solution_set_id": {
+            "type": "string"
+          },
+          "unique_cas_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "run_id",
+          "solution_set_id",
+          "generation_id",
+          "mode_count",
+          "member_count",
+          "logical_bytes",
+          "unique_cas_bytes",
+          "already_recovered"
+        ],
+        "type": "object"
+      },
       "RecoveryClearResponse": {
         "properties": {
           "cleared": {
@@ -57384,6 +57460,75 @@
         },
         "tags": [
           "platform"
+        ]
+      }
+    },
+    "/v2/analysis/runs/{run_id}/recover-modal-publication": {
+      "post": {
+        "operationId": "analysis_post_analysis_runs_run_id_recover_modal_publication",
+        "parameters": [
+          {
+            "description": "Target accepted analysis run ID",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoverModalPublicationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoverModalPublicationResponse"
+                }
+              }
+            },
+            "description": "Recovered modal generation published or replayed as closed failed SolutionSet"
+          },
+          "400": {
+            "description": "Invalid run_id or recovery request parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Persistent session store or run_id not found"
+          },
+          "409": {
+            "description": "Recovery preconditions failed, lease or generation verification failed, or conflicting recovery exists"
+          }
+        },
+        "tags": [
+          "analysis"
         ]
       }
     },

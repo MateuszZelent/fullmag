@@ -382,7 +382,7 @@ pub(crate) fn execute(
     Ok(Some(output))
 }
 
-fn checked_immutable_member_path(
+pub(crate) fn checked_immutable_member_path(
     root: &Path,
     generation_id: &str,
     relative: &str,
@@ -397,7 +397,7 @@ fn checked_immutable_member_path(
     fg::checked_path(root, &physical).map_err(Into::into)
 }
 
-fn validate_modal_control_json_members(
+pub(crate) fn validate_modal_control_json_members(
     identity: &FrequencyDomainArtifactIdentity,
     expected_samples: &[[f64; 3]],
     has_member: impl Fn(&str) -> bool,

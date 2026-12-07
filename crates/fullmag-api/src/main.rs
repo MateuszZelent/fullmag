@@ -6177,6 +6177,17 @@ fn build_api_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 fn run_api_server() {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("recover-modal-publication"))
+    {
+        if let Err(error) = accepted_study_worker::recovered_modal_publication::run_cli_from_args(
+            std::env::args_os().skip(2),
+        ) {
+            eprintln!("fullmag-api recover-modal-publication failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     build_api_runtime()
         .expect("failed to build the Fullmag API runtime")
         .block_on(serve_api());

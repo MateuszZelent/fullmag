@@ -270,6 +270,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             delete(handlers::analysis::delete_analysis_run),
         )
         .route(
+            "/v2/analysis/runs/:run_id/recover-modal-publication",
+            post(handlers::analysis::recover_modal_publication_handler),
+        )
+        .route(
             "/v2/sessions/current/analysis/runs/:run_id",
             delete(handlers::analysis::delete_analysis_run),
         )

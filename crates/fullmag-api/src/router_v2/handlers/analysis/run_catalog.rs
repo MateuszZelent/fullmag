@@ -20,6 +20,9 @@ use fullmag_session::{FmsTaskLifecycle, RunDeletionBlocked, SessionStore, StoreW
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::accepted_study_worker::recovered_modal_publication::{
+    recover_modal_publication, RecoverModalPublicationRequest, RecoverModalPublicationResponse,
+};
 use crate::error::ApiError;
 use crate::router_v2::handlers::analysis::frequency_domain::{
     decode_frequency_domain_artifact_payload, FrequencyDomainArtifactGenerationStatus,
@@ -751,6 +754,84 @@ pub async fn delete_analysis_run(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/v2/analysis/runs/{run_id}/recover-modal-publication",
+    params(
+        ("run_id" = String, Path, description = "Target accepted analysis run ID")
+    ),
+    request_body = RecoverModalPublicationRequest,
+    responses(
+        (
+            status = 200,
+            description = "Recovered modal generation published or replayed as closed failed SolutionSet",
+            body = RecoverModalPublicationResponse
+        ),
+        (status = 400, description = "Invalid run_id or recovery request parameters"),
+        (status = 404, description = "Persistent session store or run_id not found"),
+        (status = 409, description = "Recovery preconditions failed, lease or generation verification failed, or conflicting recovery exists")
+    ),
+    tag = "analysis"
+)]
+pub async fn recover_modal_publication_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(request): Json<RecoverModalPublicationRequest>,
+) -> Result<Json<RecoverModalPublicationResponse>, ApiError> {
+    if run_id == "current"
+        || run_id == "run:current"
+        || run_id.ends_with(":current")
+        || fullmag_session::repository_path::validate_store_id(&run_id).is_err()
+    {
+        return Err(ApiError::bad_request(format!(
+            "invalid run_id for modal publication recovery: '{run_id}'"
+        )));
+    }
+    if fullmag_session::repository_path::validate_store_id(&request.task_id).is_err()
+        || fullmag_session::repository_path::validate_store_id(&request.attempt_id).is_err()
+        || request.ownership_epoch == 0
+        || request.reason.trim().is_empty()
+        || request.reason.trim() != request.reason
+        || request.reason.len() > 1024
+        || request.reason.chars().any(char::is_control)
+    {
+        return Err(ApiError::bad_request(
+            "invalid modal publication recovery request parameters",
+        ));
+    }
+
+    let Some(store_root) = state.submit_store_root.clone().filter(|p| p.is_dir()) else {
+        return Err(ApiError::not_found(format!(
+            "run '{run_id}' cannot be recovered because persistent session storage is not configured"
+        )));
+    };
+    if !store_root.join("runs").join(&run_id).is_dir() {
+        return Err(ApiError::not_found(format!(
+            "analysis run '{run_id}' not found in persistent session storage"
+        )));
+    }
+
+    let run_id_clone = run_id.clone();
+    let response = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let store = SessionStore::open_existing(&store_root)?;
+        recover_modal_publication(&store, &run_id_clone, &request)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("modal publication recovery task panicked: {err}")))?
+    .map_err(|err| {
+        if err.downcast_ref::<StoreWriterBusy>().is_some() {
+            ApiError::conflict_with_code(
+                "store_writer_busy",
+                format!("session store writer is busy during modal publication recovery: {err:#}"),
+            )
+        } else {
+            ApiError::conflict(format!("{err:#}"))
+        }
+    })?;
+
+    Ok(Json(response))
+}
+
 async fn read_run_scoped_frequency_domain_json(
     state: &Arc<AppState>,
     run_id: &str,
@@ -1110,5 +1191,137 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn http_post_recover_modal_publication_recovers_gpu_run_and_maps_errors() {
+        let fx = crate::accepted_study_worker::recovered_modal_publication::tests::setup_failed_modal_attempt(true);
+        let mut state = crate::router_v2::tests::test_app_state();
+        Arc::get_mut(&mut state).unwrap().submit_store_root =
+            Some(fx.store.root().to_path_buf());
+        let app = build_v2_router().with_state(state);
+
+        let payload = serde_json::to_vec(&RecoverModalPublicationRequest {
+            task_id: fx.task_id.clone(),
+            attempt_id: fx.attempt_id.clone(),
+            ownership_epoch: fx.ownership_epoch,
+            reason: "HTTP GPU modal publication recovery test".into(),
+        })
+        .unwrap();
+
+        // 1. First POST recovers GPU modal generation with already_recovered == false.
+        let first_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v2/analysis/runs/{}/recover-modal-publication", fx.run_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_resp.status(), StatusCode::OK);
+        let first_body: RecoverModalPublicationResponse =
+            serde_json::from_slice(&to_bytes(first_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(!first_body.already_recovered);
+        assert_eq!(first_body.generation_id, fx.generation_id);
+        assert!(first_body.solution_set_id.starts_with("recovered-modal-"));
+
+        // 2. Second POST is idempotent with already_recovered == true.
+        let second_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v2/analysis/runs/{}/recover-modal-publication", fx.run_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_resp.status(), StatusCode::OK);
+        let second_body: RecoverModalPublicationResponse =
+            serde_json::from_slice(&to_bytes(second_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(second_body.already_recovered);
+        assert_eq!(second_body.solution_set_id, first_body.solution_set_id);
+
+        // 3. Invalid symbolic run_id returns 400 Bad Request; unknown run returns 404 Not Found.
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/analysis/runs/current/recover-modal-publication")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let missing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/analysis/runs/run-does-not-exist/recover-modal-publication")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // 4. Tampered generation member on disk returns 409 Conflict via HTTP.
+        let tampered_fx = crate::accepted_study_worker::recovered_modal_publication::tests::setup_failed_modal_attempt(true);
+        let gen_hex = tampered_fx.generation_id.strip_prefix("sha256:").unwrap();
+        let member_path = tampered_fx
+            .attempt_dir
+            .join("frequency_domain/generations")
+            .join(gen_hex)
+            .join("eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0");
+        let mut bytes = std::fs::read(&member_path).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::write(&member_path, bytes).unwrap();
+        let mut tampered_state = crate::router_v2::tests::test_app_state();
+        Arc::get_mut(&mut tampered_state).unwrap().submit_store_root =
+            Some(tampered_fx.store.root().to_path_buf());
+        let tampered_app = build_v2_router().with_state(tampered_state);
+        let tampered_payload = serde_json::to_vec(&RecoverModalPublicationRequest {
+            task_id: tampered_fx.task_id.clone(),
+            attempt_id: tampered_fx.attempt_id.clone(),
+            ownership_epoch: tampered_fx.ownership_epoch,
+            reason: "tampered HTTP test".into(),
+        })
+        .unwrap();
+        let conflict_resp = tampered_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/v2/analysis/runs/{}/recover-modal-publication",
+                        tampered_fx.run_id
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(tampered_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        // 5. OpenAPI v2 contract exposes path and request/response schemas.
+        let openapi = crate::openapi_v2::openapi_json();
+        assert!(openapi["paths"]["/v2/analysis/runs/{run_id}/recover-modal-publication"]["post"]
+            .is_object());
+        assert!(openapi["components"]["schemas"]["RecoverModalPublicationRequest"].is_object());
+        assert!(openapi["components"]["schemas"]["RecoverModalPublicationResponse"].is_object());
     }
 }
