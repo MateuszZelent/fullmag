@@ -1567,7 +1567,8 @@ bool validate_periodic_plan_compatibility(Context &ctx, std::string &error)
 #endif
     if ((!demag_pbc_supported && ctx.demag.enabled) ||
         ctx.magnetoelastic.enabled || ctx.oersted.has_cylinder ||
-        ctx.oersted.has_explicit_field || ctx.thermal_brown.temperature > 0.0 ||
+        ctx.oersted.has_explicit_field || ctx.oersted.has_scaled_basis_field ||
+        ctx.thermal_brown.temperature > 0.0 ||
         ctx.stt.zhang_li_enabled || ctx.stt.slonczewski_enabled) {
         error =
             "native FEM time-domain periodic_node_pairs currently support only "

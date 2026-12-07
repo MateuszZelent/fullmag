@@ -49,6 +49,16 @@ bool gpu_rk_reduce_final_exchange_energy_terms(
     std::string &reason)
 {
     auto &gpu = ctx.gpu_state.device;
+    if (!ctx.exchange.enabled) {
+        return cuda_ok(
+            cudaMemsetAsync(
+                gpu_rk_final_scalar_result(gpu, GpuFinalScalarSlot::ExchangeEnergy),
+                0,
+                sizeof(double),
+                stream),
+            "zero disabled GPU RK exchange energy",
+            reason);
+    }
     int reduction_blocks = blocks;
     if (gpu.mesh_regions.has_periodic_reduced_nodes) {
         if (!gpu.legacy_exchange.periodic_reduced_ready ||

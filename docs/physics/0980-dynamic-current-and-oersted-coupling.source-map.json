@@ -1122,7 +1122,7 @@
     },
     {
       "id": "python-spin-transport-script-builder",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/transport_spin.py",
       "symbol": "_render_spin_transports",
       "responsibility": "Round-trip all canonical spin-transport materials, interfaces, boundaries, solver, execution and mode parameters into Python."
     },
@@ -1140,7 +1140,7 @@
     },
     {
       "id": "python-oersted-script-builder",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/transport_spin.py",
       "symbol": "_render_oersted_entry",
       "responsibility": "Preserve the explicit Oersted module identity in canonical Python export."
     },

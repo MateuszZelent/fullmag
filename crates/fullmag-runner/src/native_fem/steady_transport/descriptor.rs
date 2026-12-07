@@ -33,10 +33,15 @@ pub(crate) fn preflight_transport_plans(
             message: "FEM M1 steady transport supports exactly one module because v2 field resource identity is quantity-scoped; refusing artifact overwrite".into(),
         });
     }
+    let all_gpu_oersted_admitted = plan
+        .spin_transport_plans
+        .iter()
+        .all(|resolved| resolved.resolved_device == fullmag_ir::ExecutionDevice::Gpu);
     if plan
         .mfem_device_string
         .as_deref()
         .is_some_and(|device| device != "cpu")
+        && !all_gpu_oersted_admitted
     {
         return Err(RunError {
             message: "FEM M1 steady transport resolved CPU but the enclosing plan requests a non-CPU MFEM device; refusing hidden fallback before provenance".into(),

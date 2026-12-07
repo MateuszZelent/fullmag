@@ -4446,6 +4446,16 @@ FULLMAG_FEM_API int fullmag_fem_backend_set_stage_oersted_callback_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_stage_oersted_callback_v1 *callback);
 
+/* Install or clear a separable scaled Oersted basis field H_oe(t) = I(t) * H_0
+ * for device-resident GPU (and CPU) RK evaluation without hot-loop transfers.
+ * Passing basis_h_xyz == NULL clears the scaled basis field and invalidates
+ * FSAL. When envelope == NULL, a constant multiplier of 1.0 is used. */
+FULLMAG_FEM_API int fullmag_fem_backend_set_oersted_scaled_field_v1(
+    fullmag_fem_backend *handle,
+    const double *basis_h_xyz,
+    uint64_t basis_h_len,
+    const fullmag_fem_sot_envelope_desc *envelope);
+
 /* Install or clear the append-only CPU reciprocal transport torque callback.
  * Passing NULL clears the hook and invalidates FSAL. */
 FULLMAG_FEM_API int fullmag_fem_backend_set_stage_transport_callback_v1(

@@ -1049,12 +1049,20 @@ pub(crate) fn resolve_fem_charge_only_transport(
         if problem.validation_profile.execution_mode != fullmag_ir::ExecutionMode::Strict {
             errors.push(format!("{prefix} requires execution_mode=strict"));
         }
+        let oersted_source_bound = problem.energy_terms.iter().any(|term| {
+            matches!(
+                term,
+                fullmag_ir::EnergyTermIR::OerstedField { source, .. } if source == name
+            )
+        });
         let requested_device = match crate::util::runtime_device_request(problem) {
             Some("cpu") => ExecutionDevice::Cpu,
             Some("gpu" | "cuda") => {
-                errors.push(format!(
-                    "{prefix} requested GPU, but charge-only FEM has no GPU realization and cannot fall back silently"
-                ));
+                if !oersted_source_bound {
+                    errors.push(format!(
+                        "{prefix} requested GPU, but charge-only FEM has no GPU realization and cannot fall back silently"
+                    ));
+                }
                 ExecutionDevice::Gpu
             }
             _ => ExecutionDevice::Auto,
@@ -1062,13 +1070,6 @@ pub(crate) fn resolve_fem_charge_only_transport(
         if errors.iter().any(|reason| reason.starts_with(&prefix)) {
             continue;
         }
-
-        let oersted_source_bound = problem.energy_terms.iter().any(|term| {
-            matches!(
-                term,
-                fullmag_ir::EnergyTermIR::OerstedField { source, .. } if source == name
-            )
-        });
         match materialize_fem_charge_components(
             charge,
             mesh,
@@ -1101,7 +1102,13 @@ pub(crate) fn resolve_fem_charge_only_transport(
                         execution_mode: problem.validation_profile.execution_mode,
                     },
                     resolved_discretization: BackendTarget::Fem,
-                    resolved_device: ExecutionDevice::Cpu,
+                    resolved_device: if oersted_source_bound
+                        && requested_device == ExecutionDevice::Gpu
+                    {
+                        ExecutionDevice::Gpu
+                    } else {
+                        ExecutionDevice::Cpu
+                    },
                     resolved_precision: ExecutionPrecision::Double,
                     resolved_execution_mode: problem.validation_profile.execution_mode,
                     operator_version: charge.solver.operator_version.clone(),
@@ -1219,6 +1226,25 @@ pub(crate) fn resolve_m1_fem_spin_transport_with_cert(
             ));
             continue;
         }
+        let oersted_only_one_way_gpu_eligible = problem.energy_terms.iter().any(|term| {
+            matches!(
+                term,
+                fullmag_ir::EnergyTermIR::OerstedField { source, .. }
+                    if source == &module.current_source_id
+            )
+        }) && problem.current_modules.iter().any(|current| {
+            matches!(
+                current,
+                CurrentModuleIR::OhmicPoisson {
+                    name,
+                    coupling: TransportCouplingIR::OneWay,
+                    ..
+                } if name == &module.current_source_id
+            )
+        }) && module.interfaces.is_empty()
+            && module.materials.iter().all(|assignment| {
+                assignment.material.polarization_p == 0.0 && assignment.material.theta_sh == 0.0
+            });
         let requested = &module.requested_execution;
         if !matches!(
             requested.discretization,
@@ -1229,7 +1255,8 @@ pub(crate) fn resolve_m1_fem_spin_transport_with_cert(
         if !matches!(
             requested.device,
             ExecutionDevice::Cpu | ExecutionDevice::Auto
-        ) {
+        ) && !oersted_only_one_way_gpu_eligible
+        {
             errors.push(format!("{prefix} requested GPU, but bounded FEM steady transport has no GPU realization and cannot fall back silently"));
         }
         if requested.precision != ExecutionPrecision::Double
@@ -1389,7 +1416,17 @@ pub(crate) fn resolve_m1_fem_spin_transport_with_cert(
                 resolved_coupling: coupling,
                 requested_execution: requested.clone(),
                 resolved_discretization: BackendTarget::Fem,
-                resolved_device: ExecutionDevice::Cpu,
+                resolved_device: if oersted_only_one_way_gpu_eligible
+                    && (requested.device == ExecutionDevice::Gpu
+                        || matches!(
+                            crate::util::runtime_device_request(problem),
+                            Some("gpu" | "cuda")
+                        ))
+                {
+                    ExecutionDevice::Gpu
+                } else {
+                    ExecutionDevice::Cpu
+                },
                 resolved_precision: ExecutionPrecision::Double,
                 resolved_execution_mode: problem.validation_profile.execution_mode,
                 constitutive_version: module.constitutive_version.clone(),

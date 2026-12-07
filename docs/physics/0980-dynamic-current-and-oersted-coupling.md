@@ -2679,7 +2679,7 @@ evidence that the approximation is accurate.
 | `packages/fullmag-py/src/fullmag/model/spin_transport.py` | `class DriftDiffusionSpinTorque` | explicit transport-to-LLG torque binding and angular-rate contract |
 | `packages/fullmag-py/src/fullmag/model/energy.py` | `class OerstedCylinder` | stable authored identity for the analytic cylinder Oersted term |
 | `packages/fullmag-py/src/fullmag/model/energy.py` | `class OerstedField` | stable authored identity and binding to a named solved-current source |
-| `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_oersted_entry` | canonical Python export preserving the explicit Oersted identity |
+| `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/transport_spin.py` | `_render_oersted_entry` | canonical Python export preserving the explicit Oersted identity |
 | `crates/fullmag-ir/src/validation.rs` | `validate_oersted_energy_terms` | reject present-but-empty IDs while retaining read compatibility for historical ID-less IR |
 | `crates/fullmag-authoring/src/validation.rs` | `validate_scene_conservative_current_view` | SceneDocument/API shape validation for closed_geometry and complete external_lead descriptors; full public runtime qualification remains open |
 | `apps/control-room/src/modules/inspector/panels/TransportAuthoringInspectorModel.ts` | `buildCurrentTransport` | Control Room descriptor JSON round-trip without dropping closure parameters |
@@ -2702,7 +2702,7 @@ evidence that the approximation is accurate.
 | `crates/fullmag-runner/src/time_envelope.rs` | `evaluate_time_envelope` | shared exact-stage evaluation of source envelopes; unresolved tabulated artifacts fail closed |
 | `crates/fullmag-runner/src/fdm/cpu/spin_transport.rs` | `source_envelope_multiplier` | FDM CPU one-way source scaling and accepted multiplier provenance |
 | `packages/fullmag-py/src/fullmag/world.py` | `spin_transport` | flat/study registration of canonical spin transport into ProblemIR |
-| `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_spin_transports` | canonical Python export of spin transport and torque parameters |
+| `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/transport_spin.py` | `_render_spin_transports` | canonical Python export of spin transport and torque parameters |
 | `packages/fullmag-py/src/fullmag/runtime/scene_document.py` | `_canonical_spin_transports` | preserve validated spin-transport payload across UI scene round-trip |
 | `packages/fullmag-py/tests/test_spin_transport_runtime_roundtrip.py` | `test_canonical_fem_spin_transport_and_torque_round_trip_through_flat_script` | Python, SceneDocument and flat-script regression |
 | `packages/fullmag-py/tests/test_external_lead_roundtrip.py` | `ExternalLeadRoundTripTests` | typed external-lead serialization, script/SceneDocument round-trip and invalid-input rejection |
@@ -2717,7 +2717,9 @@ evidence that the approximation is accurate.
 | `backends/fem/tests/steady_transport_contract.cpp` | `main` | managed transport contract |
 | `backends/fem/tests/conservative_current_view_contract.cpp` | `main` | OE-T0 contract |
 | `backends/fem/tests/oersted_direct_tetra_contract.cpp` | `main` | OE-F1 contract |
-| `backends/fem/tests/oersted_vector_potential_contract.cpp` | `main` | OE-F2 contract |
+| `backends/fem/tests/oersted_vector_potential_contract.cpp` | `main` | OE-F2 contract (including stream-ordered GPU cuDSS `GpuVectorPotentialSolver` CPU/GPU parity and D2D rollback) |
+| `backends/fem/gpu/cuda/interactions/oersted/vector_potential_gpu.cu` | `GpuVectorPotentialSolver` | stream-ordered device-resident OE-F2 H_0(curl) x H^1_0 cuDSS LU/SPD solver writing directly into device SoA `H_oe` with zero hot-loop host transfers |
+| `native/include/fullmag_fem.h` | `fullmag_fem_backend_set_oersted_scaled_field_v1` | separable time-envelope GPU/CPU Oersted basis field ABI (`H_oe(t) = I(t) H_0`) with zero hot-loop host transfers |
 | `backends/fem/tests/rk_explicit_contract.cpp` | `main` | managed reciprocal FEM M2 torque/RK stage contract |
 
 (scientific-bibliography)=

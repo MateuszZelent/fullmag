@@ -4430,6 +4430,107 @@ impl NativeFemBackend {
         Ok(())
     }
 
+    pub(crate) fn set_oersted_scaled_field(
+        &mut self,
+        basis_h_xyz: &[f64],
+        envelope: Option<&fullmag_ir::TimeEnvelopeIR>,
+    ) -> Result<(), RunError> {
+        let mut points: Vec<ffi::fullmag_fem_time_point> = Vec::new();
+        let mut desc = ffi::fullmag_fem_sot_envelope_desc {
+            abi_version: ffi::FULLMAG_FEM_SOT_ENVELOPE_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_sot_envelope_desc>() as u32,
+            kind: ffi::fullmag_fem_time_dependence_kind::FULLMAG_FEM_TIME_CONSTANT as u32,
+            time_origin: ffi::fullmag_fem_field_time_origin::FULLMAG_FEM_TIME_ABSOLUTE as u32,
+            amplitude: 1.0,
+            frequency_hz: 0.0,
+            phase_rad: 0.0,
+            offset: 0.0,
+            t_on_s: 0.0,
+            t_off_s: 0.0,
+            center_s: 0.0,
+            bandwidth_hz: 0.0,
+            points: std::ptr::null(),
+            point_count: 0,
+        };
+        if let Some(env) = envelope {
+            match env {
+                fullmag_ir::TimeEnvelopeIR::Constant { value } => {
+                    desc.amplitude = *value;
+                }
+                fullmag_ir::TimeEnvelopeIR::Sinusoidal {
+                    amplitude,
+                    frequency_hz,
+                    phase_rad,
+                    offset,
+                } => {
+                    desc.kind =
+                        ffi::fullmag_fem_time_dependence_kind::FULLMAG_FEM_TIME_SINUSOIDAL as u32;
+                    desc.amplitude = *amplitude;
+                    desc.frequency_hz = *frequency_hz;
+                    desc.phase_rad = *phase_rad;
+                    desc.offset = *offset;
+                }
+                fullmag_ir::TimeEnvelopeIR::Pulse {
+                    amplitude,
+                    t_on_s,
+                    t_off_s,
+                } => {
+                    desc.kind =
+                        ffi::fullmag_fem_time_dependence_kind::FULLMAG_FEM_TIME_PULSE as u32;
+                    desc.amplitude = *amplitude;
+                    desc.t_on_s = *t_on_s;
+                    desc.t_off_s = *t_off_s;
+                }
+                fullmag_ir::TimeEnvelopeIR::PiecewiseLinear { points: source } => {
+                    desc.kind =
+                        ffi::fullmag_fem_time_dependence_kind::FULLMAG_FEM_TIME_PIECEWISE_LINEAR
+                            as u32;
+                    points = source
+                        .iter()
+                        .map(|pt| ffi::fullmag_fem_time_point {
+                            time_s: pt.time_s,
+                            value: pt.value,
+                        })
+                        .collect();
+                    desc.points = optional_slice_ptr(&points);
+                    desc.point_count = points.len() as u64;
+                }
+                fullmag_ir::TimeEnvelopeIR::Sinc {
+                    amplitude,
+                    center_s,
+                    bandwidth_hz,
+                    offset,
+                } => {
+                    desc.kind =
+                        ffi::fullmag_fem_time_dependence_kind::FULLMAG_FEM_TIME_SINC_PULSE as u32;
+                    desc.amplitude = *amplitude;
+                    desc.center_s = *center_s;
+                    desc.bandwidth_hz = *bandwidth_hz;
+                    desc.offset = *offset;
+                }
+                fullmag_ir::TimeEnvelopeIR::Tabulated { artifact_ref, .. } => {
+                    return Err(RunError {
+                        message: format!(
+                            "GPU scaled Oersted tabulated envelope '{artifact_ref}' is not yet supported"
+                        ),
+                    });
+                }
+            }
+        }
+        let status = unsafe {
+            ffi::fullmag_fem_backend_set_oersted_scaled_field_v1(
+                self.handle,
+                basis_h_xyz.as_ptr(),
+                basis_h_xyz.len() as u64,
+                &desc,
+            )
+        };
+        if status != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("configuring native FEM GPU scaled Oersted field failed"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn install_stage_transport_provider(
         &mut self,
         mut provider: Box<StageTransportProvider>,

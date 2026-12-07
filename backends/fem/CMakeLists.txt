@@ -408,6 +408,7 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/transport/tier2_spin_transport_gpu.cu
             gpu/cuda/interactions/oersted/oersted_kernels.cu
             gpu/cuda/interactions/oersted/direct_tetra_farfield_kernels.cu
+            gpu/cuda/interactions/oersted/vector_potential_gpu.cu
             gpu/cuda/interactions/stt/stt_kernels.cu
             gpu/cuda/interactions/sot/sot_kernels.cu
             gpu/cuda/interactions/thermal/thermal_kernels.cu
@@ -869,6 +870,9 @@ if(FULLMAG_USE_MFEM_STACK)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
+    if(TARGET CUDA::cudart)
+        target_link_libraries(fem_oersted_vector_potential_contract PRIVATE CUDA::cudart)
+    endif()
     add_test(
         NAME fem_oersted_vector_potential_contract
         COMMAND fem_oersted_vector_potential_contract)

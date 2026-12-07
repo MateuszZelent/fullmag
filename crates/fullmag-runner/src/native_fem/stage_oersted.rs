@@ -223,6 +223,87 @@ impl StageOerstedProvider {
         )
     }
 
+    /// Solve the unit-envelope H0 basis field once for separable GPU RK
+    /// execution (`H_oe(t) = I(t) * H0`, zero hot-loop host transfers).
+    /// Returns `Ok(None)` when the provider requires bidirectional coupled
+    /// stage solves (`coupled_evaluator.is_some()`).
+    pub(crate) fn materialize_separable_gpu_basis(
+        &mut self,
+        expected_len: usize,
+    ) -> Result<Option<(Vec<f64>, Option<TimeEnvelopeIR>)>, RunError> {
+        if self.coupled_evaluator.is_some() {
+            return Ok(None);
+        }
+        let view_ref = self.view_template.as_ref().ok_or_else(|| RunError {
+            message: "GPU separable Oersted requires a conservative current view".into(),
+        })?;
+        if self.separable_cache.is_none() {
+            let mut unit_view = view_ref.clone();
+            apply_stage_envelope_to_closure(&mut unit_view.closure, 1.0)
+                .map_err(|message| RunError { message })?;
+            unit_view.identity.evaluated_envelope_multiplier = 1.0;
+            unit_view.identity.evaluation_time_s = 0.0;
+            unit_view.identity.stage_identity = 0;
+
+            let result = solve_native_fem_steady_transport_rt0(
+                &self.request_template,
+                &unit_view,
+                self.method,
+                self.target_points.as_deref(),
+            )?;
+            let raw_unit_field = result.oersted_h_xyz_apm.ok_or_else(|| RunError {
+                message: "GPU separable Oersted solve published no H_oe field".into(),
+            })?;
+            let unit_field = if let Some(indices) = self.magnetic_node_indices.as_ref() {
+                if raw_unit_field.len() != indices.len() * 3
+                    || raw_unit_field.iter().any(|value| !value.is_finite())
+                {
+                    return Err(RunError {
+                        message: "GPU separable Oersted compact magnetic-node solve returned an invalid H_oe field".into(),
+                    });
+                }
+                let mut scattered = vec![0.0; expected_len];
+                for (pos, &node_idx) in indices.iter().enumerate() {
+                    let dst = node_idx * 3;
+                    let src = pos * 3;
+                    if dst + 3 > expected_len {
+                        return Err(RunError {
+                            message: "GPU separable Oersted magnetic-node index exceeds output length".into(),
+                        });
+                    }
+                    scattered[dst] = raw_unit_field[src];
+                    scattered[dst + 1] = raw_unit_field[src + 1];
+                    scattered[dst + 2] = raw_unit_field[src + 2];
+                }
+                scattered
+            } else {
+                if raw_unit_field.len() != expected_len
+                    || raw_unit_field.iter().any(|value| !value.is_finite())
+                {
+                    return Err(RunError {
+                        message: "GPU separable Oersted solve returned an invalid H_oe field".into(),
+                    });
+                }
+                raw_unit_field
+            };
+            let digest = result
+                .oersted_source_view_identity_digest
+                .unwrap_or(result.view_identity_digest);
+            let unit_field_sha256 = sha256_f64_slice(&unit_field);
+            self.separable_cache = Some(SeparableH0Cache {
+                unit_field,
+                unit_field_sha256,
+                source_view_identity_digest: digest,
+            });
+            self.separable_solve_count = self.separable_solve_count.saturating_add(1);
+        }
+        let cache = self
+            .separable_cache
+            .as_ref()
+            .expect("separable H0 cache initialized");
+        Ok(Some((cache.unit_field.clone(), self.time_envelope.clone())))
+    }
+
     fn materialize_observation(
         &self,
         record: &StageOerstedObservationRecord,

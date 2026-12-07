@@ -8,6 +8,7 @@ production qualification case.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import fullmag as fm
@@ -142,9 +143,14 @@ view = fm.ConservativeCurrentView(
     physical_absolute_gate_a=1.0e-12,
 )
 
+DEVICE = os.environ.get("FULLMAG_OERSTED_DEVICE", "cpu").strip().lower()
+REALIZATION = os.environ.get(
+    "FULLMAG_OERSTED_REALIZATION", "direct_tetra_quadrature"
+).strip()
+
 study = fm.study("fem_external_lead_oersted_public")
 study.engine("fem")
-study.device("cpu", precision="double")
+study.device(DEVICE, precision="double")
 study.mode("strict")
 study.universe(mode="manual", size=(1.0, 1.0, 1.0), center=(0.5, 0.5, 0.5))
 study.domain_mesh(DEVICE_MESH, region_markers={"device_geom": 1})
@@ -210,7 +216,7 @@ study.spin_transport(
         ),
         requested_execution=fm.TransportExecution(
             discretization="fem",
-            device="cpu",
+            device=DEVICE,
             precision="double",
             execution_mode="strict",
         ),
@@ -219,7 +225,7 @@ study.spin_transport(
 study.oersted(
     fm.OerstedField(
         source=charge.name,
-        realization="direct_tetra_quadrature",
+        realization=REALIZATION,
     )
 )
 study.solver(integrator="heun", fix_dt=1.0e-13)

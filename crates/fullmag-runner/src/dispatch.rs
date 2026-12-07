@@ -3042,7 +3042,17 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
             }
         }
         if has_conforming_spin_transport || !normalized_plan.charge_transport_plans.is_empty() {
-            if engine != FemEngine::CpuNative {
+            let gpu_oersted_transport_admitted = engine == FemEngine::NativeGpu
+                && normalized_plan
+                    .charge_transport_plans
+                    .iter()
+                    .all(|p| p.resolved_device == fullmag_ir::ExecutionDevice::Gpu)
+                && normalized_plan
+                    .spin_transport_plans
+                    .iter()
+                    .filter(|p| p.fem_tier2_broken_h1.is_none())
+                    .all(|p| p.resolved_device == fullmag_ir::ExecutionDevice::Gpu);
+            if engine != FemEngine::CpuNative && !gpu_oersted_transport_admitted {
                 return Err(RunError {
                     message: "FEM charge/spin transport resolved CPU-double, but runtime selected GPU; refusing hidden fallback before provenance".to_string(),
                 });
@@ -3890,10 +3900,10 @@ pub(crate) fn native_fem_gpu_rk_plan_is_device_resident_for_plan(
 ) -> bool {
     let exchange_device_resident = gpu_rk_plan.exchange_only_enabled
         && gpu_rk_plan.stage_exchange_device_resident
-        && matches!(
+        && (matches!(
             gpu_rk_plan.exchange_operator_mode.as_str(),
             "legacy_sparse_gpu" | "partial_assembly_gpu"
-        );
+        ) || (!plan.enable_exchange && gpu_rk_plan.exchange_operator_mode == "disabled"));
     let demag_device_resident = !plan.enable_demag
         || (gpu_rk_plan.uses_gpu_poisson
             && matches!(
@@ -4214,16 +4224,24 @@ fn execute_native_fem(
     if engine == FemEngine::NativeGpu {
         backend.set_gpu_execution_request(execution_mode == ExecutionMode::Strict)?;
     }
-    let gpu_rk_plan_info = backend.gpu_rk_plan_info()?;
-    if let Some(provider) =
+    let mut gpu_rk_plan_info = backend.gpu_rk_plan_info()?;
+    if let Some(mut provider) =
         StageOerstedProvider::from_plan_with_coupled(plan, coupled_stage_provider.clone())?
     {
-        if engine != FemEngine::CpuNative {
-            return Err(RunError {
-                message: "native FEM stage Oersted callback is qualified only on the CPU lane; refusing GPU fallback".into(),
-            });
+        if engine == FemEngine::NativeGpu {
+            let expected_len = plan.mesh.nodes.len() * 3;
+            let Some((unit_field, envelope)) =
+                provider.materialize_separable_gpu_basis(expected_len)?
+            else {
+                return Err(RunError {
+                    message: "native FEM coupled stage Oersted callback is qualified only on the CPU lane; refusing GPU fallback".into(),
+                });
+            };
+            backend.set_oersted_scaled_field(&unit_field, envelope.as_ref())?;
+            gpu_rk_plan_info = backend.gpu_rk_plan_info()?;
+        } else {
+            backend.install_stage_oersted_provider(Box::new(provider))?;
         }
-        backend.install_stage_oersted_provider(Box::new(provider))?;
     }
     if let Some(provider) = crate::native_fem::StageTransportProvider::from_plan_with_coupled(
         plan,
