@@ -5171,9 +5171,11 @@ bool finish_modal_gpu_native_scope_v1(
     {
         const std::lock_guard<std::mutex> lock(
             fullmag::fem::runtime::petsc_slepc_process_mutex());
-#if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
-        release_cached_cudss_modal_session_locked();
-#endif
+        // Preserve cached_cudss_modal_session() across k-points in a dispersion
+        // path so cuDSS symbolic analysis (CUDSS_PHASE_ANALYSIS) is reused
+        // whenever the augmented CSR sparsity pattern is unchanged. The session
+        // is still released on error and in
+        // finalize_poisson_airbox_modal_eigen_gpu_petsc_slepc_runtime().
         GpuPersistentContext *cached = cached_gpu_context();
         if (cached != nullptr && cached->stage_owner_token == token) {
             if (!destroy_cached_gpu_context_locked()) {

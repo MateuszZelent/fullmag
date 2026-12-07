@@ -89,10 +89,12 @@ PRODUCTION_SOLVER_MODELS = frozenset(
         # operator actually handed to the managed CPU adapter.
         "slepc_multi_shift_invert_production_cpu_sparse_csr",
         # Native shared-domain production adapters used by the demagnetizing
-        # C1/A1 lanes.
+        # C1/A1 lanes (CPU Schur SLEPc and GPU augmented cuDSS).
         "floquet_airbox_cpu_schur_slepc",
         "k0_poisson_airbox_cpu_schur_slepc",
         "k0_poisson_airbox_cpu_full_coupled_slepc",
+        "floquet_airbox_gpu_augmented_cudss",
+        "k0_poisson_airbox_gpu_augmented_cudss",
     }
 )
 _REQUIRED_ARTIFACTS = (

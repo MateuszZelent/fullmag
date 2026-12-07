@@ -3970,7 +3970,9 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
     {
         path_result.solver_model = crate::eigen::EigenSolverModel::ProductionCpuShiftInvert;
     }
-    if (periodic_airbox_k0_runtime_supported(plan) || open_airbox_k0_runtime)
+    if (periodic_airbox_k0_runtime_supported(plan)
+        || open_airbox_k0_runtime
+        || native_gpu_modal_window_has_floquet_dynamic_demag_path(plan))
         && engine == FemEngine::NativeGpu
     {
         path_result.solver_model = crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov;

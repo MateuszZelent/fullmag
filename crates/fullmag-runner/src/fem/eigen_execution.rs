@@ -271,7 +271,9 @@ pub(super) fn execute_fem_eigen_path_single_k(
             validate_modal_solver_policy_admission(plan, true, true)?;
             if let Some(handoff) = source_relax_handoff {
                 let prepared = prepare_single_k_stage_continuation(plan, handoff)?;
-                if !native_gpu_shared_domain_modal_supported(&prepared) {
+                if !native_gpu_shared_domain_modal_supported(&prepared)
+                    && !native_gpu_modal_window_has_floquet_dynamic_demag_path(&prepared)
+                {
                     return Err(RunError {
                         message: "relax_to_eigen_handoff_requires_shared_domain_modal_execution"
                             .to_string(),
@@ -1507,7 +1509,9 @@ pub(crate) fn execute_gpu_fem_eigen_with_progress_and_stage_handoff_and_producer
         );
     }
     let prepared = prepare_single_k_stage_continuation(plan, handoff)?;
-    if !native_gpu_shared_domain_modal_supported(&prepared) {
+    if !native_gpu_shared_domain_modal_supported(&prepared)
+        && !native_gpu_modal_window_has_floquet_dynamic_demag_path(&prepared)
+    {
         return Err(RunError {
             message: "relax_to_eigen_handoff_requires_shared_domain_modal_execution".to_string(),
         });

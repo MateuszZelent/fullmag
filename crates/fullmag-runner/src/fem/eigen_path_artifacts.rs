@@ -2501,8 +2501,12 @@ pub(super) fn eigen_path_single_k_solver_model(
             && execution_lane == Some("production_gpu")
             && (solver_model == Some("k0_poisson_airbox_gpu_petsc_slepc")
                 || solver_model == Some("k0_poisson_airbox_gpu_modal_device_krylov")
+                || solver_model == Some("k0_poisson_airbox_gpu_augmented_cudss")
+                || solver_model == Some("floquet_airbox_gpu_augmented_cudss")
                 || solver_adapter == Some("k0_poisson_airbox_gpu_petsc_slepc")
-                || solver_adapter == Some("k0_poisson_airbox_gpu_modal_device_krylov"))
+                || solver_adapter == Some("k0_poisson_airbox_gpu_modal_device_krylov")
+                || solver_adapter == Some("k0_poisson_airbox_gpu_augmented_cudss")
+                || solver_adapter == Some("floquet_airbox_gpu_augmented_cudss"))
             && diagnostics.is_some_and(eigen_path_gpu_modal_device_contract)
         {
             return crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov;
@@ -3566,8 +3570,8 @@ pub(super) fn eigen_path_solver_diagnostics(
             }
         }
     }
-    if let Some(sample_identity) =
-        homogeneous_floquet_cpu_schur_sample_identity(plan, result)
+    if let Some(sample_identity) = homogeneous_floquet_cpu_schur_sample_identity(plan, result)
+        .or_else(|| homogeneous_floquet_gpu_cudss_sample_identity(plan, result))
     {
         if let Some(object) = diagnostics.as_object_mut() {
             for field in [
@@ -3598,6 +3602,107 @@ pub(super) fn eigen_path_solver_diagnostics(
         }
     }
     diagnostics
+}
+
+fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
+    plan: &FemEigenPlanIR,
+    result: &'a crate::eigen::PathSolveResult,
+) -> Option<&'a serde_json::Value> {
+    let plan_has_nonzero_k = match plan.k_sampling.as_ref() {
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
+            k_vector.iter().all(|component| component.is_finite())
+                && k_vector.iter().any(|component| component.abs() > 0.0)
+        }
+        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
+            !points.is_empty()
+                && points
+                    .iter()
+                    .all(|point| point.k_vector.iter().all(|component| component.is_finite()))
+                && points.iter().any(|point| {
+                    point
+                        .k_vector
+                        .iter()
+                        .any(|component| component.abs() > 0.0)
+                })
+        }
+        None => false,
+    };
+    if result.solver_model != crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov
+        || !result
+            .samples
+            .iter()
+            .all(|sample| sample.solver_model == result.solver_model)
+        || !plan.enable_demag
+        || !plan.operator.include_demag
+        || !plan_has_nonzero_k
+        || !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+        || !matches!(
+            plan.spin_wave_bc.kind(),
+            fullmag_ir::SpinWaveBoundaryKindIR::Floquet
+        )
+        || !result.samples.iter().any(|sample| {
+            sample
+                .sample
+                .k_vector
+                .iter()
+                .any(|component| component.is_finite() && component.abs() > 0.0)
+        })
+        || !result.samples.iter().all(|sample| {
+            sample
+                .sample
+                .k_vector
+                .iter()
+                .all(|component| component.is_finite())
+        })
+    {
+        return None;
+    }
+
+    fn string<'a>(diagnostics: &'a serde_json::Value, field: &str) -> Option<&'a str> {
+        diagnostics.get(field).and_then(serde_json::Value::as_str)
+    }
+    fn boolean(diagnostics: &serde_json::Value, field: &str) -> Option<bool> {
+        diagnostics.get(field).and_then(serde_json::Value::as_bool)
+    }
+    let is_valid_floquet_gpu = |diag: &serde_json::Value| {
+        matches!(
+            string(diag, "solver_adapter"),
+            Some("floquet_airbox_gpu_augmented_cudss")
+        ) && string(diag, "execution_lane") == Some("production_gpu")
+            && string(diag, "demag_kind") == Some("floquet_airbox")
+            && boolean(diag, "production_solver_available") == Some(true)
+            && boolean(diag, "production_native_solver_available") == Some(true)
+            && boolean(diag, "validation_only") != Some(true)
+    };
+    let is_valid_gamma_k0_gpu = |diag: &serde_json::Value| {
+        matches!(
+            string(diag, "solver_adapter"),
+            Some("k0_poisson_airbox_gpu_augmented_cudss")
+        ) && string(diag, "execution_lane") == Some("production_gpu")
+            && boolean(diag, "production_solver_available") == Some(true)
+            && boolean(diag, "production_native_solver_available") == Some(true)
+            && boolean(diag, "validation_only") != Some(true)
+    };
+
+    let mut canonical_floquet: Option<&'a serde_json::Value> = None;
+    for sample in &result.samples {
+        let diag = sample.solver_diagnostics.as_ref()?;
+        let is_gamma = sample
+            .sample
+            .k_vector
+            .iter()
+            .all(|component| component.abs() == 0.0);
+        if is_valid_floquet_gpu(diag) {
+            if canonical_floquet.is_none() {
+                canonical_floquet = Some(diag);
+            }
+        } else if is_gamma && is_valid_gamma_k0_gpu(diag) {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    canonical_floquet
 }
 
 fn homogeneous_floquet_cpu_schur_sample_identity<'a>(

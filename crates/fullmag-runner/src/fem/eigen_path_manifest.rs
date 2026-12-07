@@ -157,11 +157,14 @@ pub(super) fn build_eigen_path_frequency_domain_manifest(
         production_open_airbox_k0 && engine == FemEngine::NativeGpu;
     let production_open_airbox_cpu =
         production_open_airbox_k0 && engine == FemEngine::CpuNative;
-    let production_native_solver =
-        production_shift_invert
-            || production_gpu_k0_kittel
-            || production_periodic_airbox_k0
-            || production_open_airbox_k0;
+    let production_floquet_gpu =
+        crate::fem::eigen_capability::native_gpu_modal_window_has_floquet_dynamic_demag_path(plan)
+            && engine == FemEngine::NativeGpu;
+    let production_native_solver = production_shift_invert
+        || production_gpu_k0_kittel
+        || production_periodic_airbox_k0
+        || production_open_airbox_k0
+        || production_floquet_gpu;
     let transport_geometry = crate::fem::eigen_output::modal_tangent_transport_diagnostics(plan);
     let execution_provenance =
         eigen_path_sample_execution_provenance(result, Some(&transport_geometry));
@@ -335,7 +338,7 @@ pub(super) fn build_eigen_path_frequency_domain_manifest(
             "ui_mode": "auto",
             "operator": "linearized_llg",
             "solver_family": "modal_eigen",
-            "solve_equation": if production_periodic_airbox_k0 || production_open_airbox_k0 { "L_eff q = lambda B_qq q; phi(q) = -P^-1 A_phiq q" } else if production_native_solver { "A q = lambda B q; lambda = i omega" } else { "K u = lambda M u; omega_rad_s = gamma0 * max(lambda, 0)" },
+            "solve_equation": if production_floquet_gpu { "K_aug(k) u = lambda M_aug u" } else if production_periodic_airbox_k0 || production_open_airbox_k0 { "L_eff q = lambda B_qq q; phi(q) = -P^-1 A_phiq q" } else if production_native_solver { "A q = lambda B q; lambda = i omega" } else { "K u = lambda M u; omega_rad_s = gamma0 * max(lambda, 0)" },
             "include_demag": plan.operator.include_demag,
             "damping_policy": format!("{:?}", plan.damping_policy).to_lowercase(),
             "equilibrium_source": format!("{:?}", plan.equilibrium).to_lowercase(),
@@ -452,7 +455,8 @@ pub(super) fn build_eigen_path_frequency_domain_manifest(
                     || production_open_airbox_cpu,
                 production_gpu_k0_kittel
                     || production_periodic_airbox_gpu
-                    || production_open_airbox_gpu,
+                    || production_open_airbox_gpu
+                    || production_floquet_gpu,
                 production_periodic_airbox_k0,
                 production_open_airbox_k0,
             ),

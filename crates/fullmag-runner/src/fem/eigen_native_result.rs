@@ -1294,20 +1294,41 @@ fn validate_gpu_floquet_result_metadata(
             message: "native GPU Floquet result signed wavevector differs from the plan".to_string(),
         });
     }
+    let accepted_mode_count = result
+        .get("accepted_mode_count")
+        .and_then(serde_json::Value::as_u64);
+    let spectrum_completeness = result
+        .get("spectrum_completeness")
+        .and_then(serde_json::Value::as_str);
+    let window_complete = result
+        .get("window_complete")
+        .and_then(serde_json::Value::as_bool);
+    let target_metadata_ok = match plan.target {
+        fullmag_ir::EigenTargetIR::Nearest { .. } => {
+            accepted_mode_count == Some(u64::from(plan.count))
+                && spectrum_completeness == Some("selected_only")
+                && window_complete == Some(false)
+        }
+        fullmag_ir::EigenTargetIR::FrequencyWindow { .. } => {
+            accepted_mode_count.is_some_and(|count| count <= u64::from(plan.count))
+                && matches!(
+                    spectrum_completeness,
+                    Some("certified_window" | "incomplete_window")
+                )
+                && window_complete == Some(spectrum_completeness == Some("certified_window"))
+        }
+        fullmag_ir::EigenTargetIR::Lowest => false,
+    };
     if result.get("solver_adapter").and_then(serde_json::Value::as_str)
         != Some(FLOQUET_GPU_CUDSS_ADAPTER)
         || result.get("status").and_then(serde_json::Value::as_str) != Some("ok")
         || result.get("complete").and_then(serde_json::Value::as_bool) != Some(true)
-        || result.get("accepted_mode_count").and_then(serde_json::Value::as_u64)
-            != Some(u64::from(plan.count))
+        || !target_metadata_ok
         || result.get("execution_lane").and_then(serde_json::Value::as_str)
             != Some("production_gpu")
         || result.get("demag_kind").and_then(serde_json::Value::as_str) != Some("floquet_airbox")
         || result.get("fallback_used").and_then(serde_json::Value::as_bool) != Some(false)
         || result.get("cpu_fallback").and_then(serde_json::Value::as_str) != Some("disabled")
-        || result.get("spectrum_completeness").and_then(serde_json::Value::as_str)
-            != Some("selected_only")
-        || result.get("window_complete").and_then(serde_json::Value::as_bool) != Some(false)
     {
         return Err(RunError {
             message: "native GPU Floquet result has incompatible execution or spectrum metadata"
@@ -3390,5 +3411,51 @@ mod tests {
             .unwrap_err()
             .message
             .contains("mode_cluster_ids count disagrees"));
+    }
+
+    #[test]
+    fn gpu_floquet_result_metadata_accepts_frequency_window_and_nearest() {
+        let mut plan = super::super::eigen_tests::minimal_native_modal_plan();
+        plan.count = 8;
+        plan.k_sampling = Some(fullmag_ir::KSamplingIR::Single {
+            k_vector: [1.0e7, 0.0, 0.0],
+        });
+        plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: 1.0e9,
+            frequency_max_hz: 20.0e9,
+        };
+        let mut payload = serde_json::json!({
+            "solver_adapter": FLOQUET_GPU_CUDSS_ADAPTER,
+            "status": "ok",
+            "complete": true,
+            "accepted_mode_count": 6,
+            "execution_lane": "production_gpu",
+            "demag_kind": "floquet_airbox",
+            "fallback_used": false,
+            "cpu_fallback": "disabled",
+            "k_vector_rad_m": [1.0e7, 0.0, 0.0],
+            "k_vector_len": 3,
+            "spectrum_completeness": "certified_window",
+            "window_complete": true,
+        });
+        validate_gpu_floquet_result_metadata(&plan, &payload)
+            .expect("certified FrequencyWindow metadata must be accepted");
+
+        payload["spectrum_completeness"] = serde_json::json!("incomplete_window");
+        payload["window_complete"] = serde_json::json!(false);
+        payload["accepted_mode_count"] = serde_json::json!(8);
+        validate_gpu_floquet_result_metadata(&plan, &payload)
+            .expect("truncated FrequencyWindow metadata must be accepted");
+
+        payload["window_complete"] = serde_json::json!(true);
+        assert!(validate_gpu_floquet_result_metadata(&plan, &payload).is_err());
+
+        plan.target = fullmag_ir::EigenTargetIR::Nearest {
+            frequency_hz: 5.0e9,
+        };
+        payload["spectrum_completeness"] = serde_json::json!("selected_only");
+        payload["window_complete"] = serde_json::json!(false);
+        validate_gpu_floquet_result_metadata(&plan, &payload)
+            .expect("Nearest metadata must continue to be accepted");
     }
 }
