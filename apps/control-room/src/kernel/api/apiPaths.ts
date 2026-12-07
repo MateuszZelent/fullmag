@@ -289,6 +289,62 @@ export const ANALYSIS_EIGEN_BRANCHES_V2_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/eigen/branches.v2",
 );
 
+export const ANALYSIS_MTJ_BIAS_CURRENT_SWEEP_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/bias-current-sweep/{stage_id}",
+);
+
+export const ANALYSIS_MTJ_IV_SWEEP_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/iv-sweep/{stage_id}",
+);
+
+export const ANALYSIS_MTJ_RF_FREQUENCY_SWEEP_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/rf-frequency-sweep/{stage_id}",
+);
+
+export const ANALYSIS_MTJ_SPATIAL_FFT_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/spatial-fft/{stage_id}",
+);
+
+export const ANALYSIS_MTJ_SPATIAL_FFT_FIELD_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/spatial-fft/{stage_id}/field.bin",
+);
+
+export const MODEL_TUNNEL_BARRIERS_PATH = openApiV2Path(
+  "/v2/sessions/current/model/tunnel-barriers",
+);
+
+export const MODEL_TUNNEL_BARRIER_PATH = openApiV2Path(
+  "/v2/sessions/current/model/tunnel-barriers/{id}",
+);
+
+export const MODEL_EXCHANGE_BIAS_INTERFACES_PATH = openApiV2Path(
+  "/v2/sessions/current/model/exchange-bias-interfaces",
+);
+
+export const MODEL_EXCHANGE_BIAS_INTERFACE_PATH = openApiV2Path(
+  "/v2/sessions/current/model/exchange-bias-interfaces/{id}",
+);
+
+export const MODEL_INTERFACIAL_ANISOTROPIES_PATH = openApiV2Path(
+  "/v2/sessions/current/model/interfacial-anisotropies",
+);
+
+export const MODEL_INTERFACIAL_ANISOTROPY_PATH = openApiV2Path(
+  "/v2/sessions/current/model/interfacial-anisotropies/{id}",
+);
+
+export const MODEL_EXTERNAL_CIRCUITS_PATH = openApiV2Path(
+  "/v2/sessions/current/model/external-circuits",
+);
+
+export const MODEL_EXTERNAL_CIRCUIT_PATH = openApiV2Path(
+  "/v2/sessions/current/model/external-circuits/{id}",
+);
+
+export const MODEL_MTJ_VALIDATION_PATH = openApiV2Path(
+  "/v2/sessions/current/model/mtj-validation",
+);
+
 export const ANALYSIS_EIGEN_DISPERSION_CSV_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/eigen/dispersion.csv",
 );
