@@ -12,7 +12,6 @@ use fullmag_runner::artifact_generation;
 use fullmag_runner::eigen::FrequencyDomainArtifactIdentity;
 use fullmag_session::{
     FmsResourceKind, FmsResourceLeaseState, FmsTaskLifecycle, FmsWorkerProcessExitReceipt,
-    ReadTransaction,
 };
 use std::ffi::OsString;
 
@@ -139,41 +138,107 @@ fn find_single_failed_exit_receipt(
 }
 
 fn resolve_generation_root_and_capture(
+    store: &SessionStore,
     attempt_dir: &Path,
-    run_id: &str,
+    claim: &fullmag_application::TaskClaim,
+    step_id: &str,
     problem: &fullmag_ir::ProblemIR,
 ) -> Result<(PathBuf, artifact_generation::GenerationCapture)> {
     if let Some(capture) = artifact_generation::capture(attempt_dir)? {
         return Ok((attempt_dir.to_path_buf(), capture));
     }
-    if problem
-        .problem_meta
-        .runtime_metadata
-        .contains_key("output_storage")
+    if let Some((_settings, _source_dir, base)) =
+        crate::accepted_project_storage::AcceptedProjectStorage::configuration(
+            problem, store, step_id,
+        )?
     {
-        let leaf_dir = attempt_dir.join("leaf");
-        if leaf_dir.join("output-storage.json").is_file() {
+        let leaf = base.join(claim.run_id.as_str()).join(format!(
+            "{step_id}-attempt-{}",
+            claim.ownership_epoch.value()
+        ));
+        if leaf.join("output-storage.json").is_file() {
             let raw = fullmag_session::repository_path::read_bounded_regular_file(
-                &leaf_dir,
+                &leaf,
                 "output-storage.json",
                 256 * 1024,
             )?;
             let doc: serde_json::Value = serde_json::from_slice(&raw)?;
-            if let Some(temp_dir) = doc.pointer("/resolved/temp_dir").and_then(serde_json::Value::as_str)
+            let expected_owner_run_id =
+                format!("{}-{}", claim.run_id.as_str(), claim.ownership_epoch.value());
+            if doc.get("schema").and_then(serde_json::Value::as_str)
+                != Some("fullmag.output_storage.resolved.v1")
+                || doc
+                    .pointer("/resolved/run_id")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(expected_owner_run_id.as_str())
+            {
+                bail!("output_storage receipt belongs to another run or attempt epoch");
+            }
+            let resolved_output_dir = doc
+                .pointer("/resolved/output_dir")
+                .and_then(serde_json::Value::as_str)
+                .context("output_storage receipt missing resolved output_dir")?;
+            fullmag_session::repository_path::checked_path(&leaf, "output-storage.json")?;
+            if std::fs::canonicalize(&leaf)? != Path::new(resolved_output_dir) {
+                bail!("output_storage resolved output_dir does not match expected attempt leaf");
+            }
+            if let Some(temp_dir) = doc
+                .pointer("/resolved/temp_dir")
+                .and_then(serde_json::Value::as_str)
             {
                 let temp_path = Path::new(temp_dir);
-                let candidate = temp_path.join("data");
-                if temp_path.join(".private-tmp-owner.json").is_file() {
-                    let owner_raw = fullmag_session::repository_path::read_bounded_regular_file(
-                        temp_path,
-                        ".private-tmp-owner.json",
-                        64 * 1024,
-                    )?;
+                if temp_path
+                    .join(fullmag_runner::project_storage::OWNER_FILE)
+                    .is_file()
+                {
+                    let owner_raw =
+                        fullmag_session::repository_path::read_bounded_regular_file(
+                            temp_path,
+                            fullmag_runner::project_storage::OWNER_FILE,
+                            64 * 1024,
+                        )?;
                     let owner: serde_json::Value = serde_json::from_slice(&owner_raw)?;
-                    if owner.get("run_id").and_then(serde_json::Value::as_str) == Some(run_id) {
-                        if let Some(capture) = artifact_generation::capture(&candidate)? {
-                            return Ok((candidate, capture));
-                        }
+                    if owner.get("schema").and_then(serde_json::Value::as_str)
+                        != Some("fullmag.private_tmp.v1")
+                        || owner.get("run_id").and_then(serde_json::Value::as_str)
+                            != Some(expected_owner_run_id.as_str())
+                        || owner.get("output_dir").and_then(serde_json::Value::as_str)
+                            != Some(resolved_output_dir)
+                    {
+                        bail!("output_storage private scratch owner differs from failed attempt");
+                    }
+                    let candidate =
+                        fullmag_session::repository_path::checked_path(temp_path, "data")?;
+                    if let Some(capture) = artifact_generation::capture(&candidate)? {
+                        return Ok((candidate, capture));
+                    }
+                }
+            }
+            if doc
+                .get("temp_cleaned")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+                && doc.get("state").and_then(serde_json::Value::as_str) == Some("succeeded")
+                && leaf.join("run.json").is_file()
+            {
+                let run_raw = fullmag_session::repository_path::read_bounded_regular_file(
+                    &leaf,
+                    "run.json",
+                    256 * 1024,
+                )?;
+                let run_doc: serde_json::Value = serde_json::from_slice(&run_raw)?;
+                let receipt_dir = run_doc
+                    .get("attempt_receipt_directory")
+                    .and_then(serde_json::Value::as_str)
+                    .map(Path::new);
+                let canonical_attempt = std::fs::canonicalize(attempt_dir)
+                    .unwrap_or_else(|_| attempt_dir.to_path_buf());
+                if run_doc.get("schema").and_then(serde_json::Value::as_str)
+                    == Some("fullmag.accepted_project_output.v1")
+                    && receipt_dir == Some(canonical_attempt.as_path())
+                {
+                    if let Some(capture) = artifact_generation::capture(&leaf)? {
+                        return Ok((leaf, capture));
                     }
                 }
             }
@@ -189,53 +254,80 @@ fn verify_solver_diagnostics_contract(
     relax_handoff: Option<&fullmag_runner::AcceptedFemRelaxStageHandoff>,
 ) -> Result<()> {
     let max_meta = u64::try_from(MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES)?;
+    let manifest_bytes = capture.read_member_bounded_unchecked_current(
+        root,
+        "frequency_domain/manifest.v1.json",
+        max_meta,
+    )?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+    if let Some(manifest_topo) = manifest.get("source_mesh_topology_sha256") {
+        if !manifest_topo.is_null() && manifest_topo.as_str() != Some(expected_mesh_topology) {
+            bail!("modal generation manifest mesh topology fingerprint differs from accepted plan");
+        }
+    }
     let bytes = capture.read_member_bounded_unchecked_current(
         root,
         "eigen/diagnostics/solver.v1.json",
         max_meta,
     )?;
     let diag: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if diag
-        .get("source_mesh_topology_sha256")
-        .and_then(serde_json::Value::as_str)
-        != Some(expected_mesh_topology)
+    // Top-level source_mesh_topology_sha256 is optional on CPU-reference fallback runs,
+    // but when present on solver diagnostics, manifest, or per-sample diagnostics it must match.
+    if let Some(top_topo) = diag.get("source_mesh_topology_sha256") {
+        if top_topo.as_str() != Some(expected_mesh_topology) {
+            bail!("modal generation solver diagnostics mesh topology fingerprint differs from accepted plan");
+        }
+    }
+    if let Some(samples) = diag
+        .get("sample_solver_diagnostics")
+        .and_then(serde_json::Value::as_array)
     {
-        bail!("modal generation solver diagnostics mesh topology fingerprint differs from accepted plan");
+        for sample in samples {
+            if let Some(sample_topo) = sample
+                .get("diagnostics")
+                .and_then(|d| d.get("source_mesh_topology_sha256"))
+            {
+                if !sample_topo.is_null() && sample_topo.as_str() != Some(expected_mesh_topology) {
+                    bail!("modal generation per-sample solver diagnostics mesh topology fingerprint differs");
+                }
+            }
+        }
     }
     if let Some(handoff) = relax_handoff {
         let expected_handoff = handoff.content_sha256();
-        let top_matches = diag
-            .get("relax_to_eigen_handoff_sha256")
-            .and_then(serde_json::Value::as_str)
-            == Some(expected_handoff);
-        let nested_matches = diag
-            .get("relax_to_eigen_handoff")
-            .and_then(|v| v.get("content_sha256"))
-            .and_then(serde_json::Value::as_str)
-            == Some(expected_handoff);
-        let samples_match = diag
-            .get("sample_solver_diagnostics")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|samples| {
-                !samples.is_empty()
-                    && samples.iter().all(|sample| {
-                        sample
-                            .get("diagnostics")
-                            .and_then(|d| d.get("relax_to_eigen_handoff_sha256"))
-                            .and_then(serde_json::Value::as_str)
-                            == Some(expected_handoff)
-                    })
-            });
-        if !top_matches && !nested_matches && !samples_match {
-            bail!("modal generation solver diagnostics Relax-to-Eigen handoff digest differs or is missing");
-        }
-        if let Some(found) = diag
-            .get("relax_to_eigen_handoff_sha256")
-            .and_then(serde_json::Value::as_str)
-        {
-            if found != expected_handoff {
+        let mut saw_handoff = false;
+        if let Some(found) = diag.get("relax_to_eigen_handoff_sha256") {
+            if found.as_str() != Some(expected_handoff) {
                 bail!("modal generation top-level Relax-to-Eigen handoff digest differs");
             }
+            saw_handoff = true;
+        }
+        if let Some(nested) = diag.get("relax_to_eigen_handoff") {
+            if let Some(found) = nested.get("content_sha256") {
+                if found.as_str() != Some(expected_handoff) {
+                    bail!("modal generation nested Relax-to-Eigen handoff content_sha256 differs");
+                }
+                saw_handoff = true;
+            }
+        }
+        if let Some(samples) = diag
+            .get("sample_solver_diagnostics")
+            .and_then(serde_json::Value::as_array)
+        {
+            for sample in samples {
+                if let Some(found) = sample
+                    .get("diagnostics")
+                    .and_then(|d| d.get("relax_to_eigen_handoff_sha256"))
+                {
+                    if found.as_str() != Some(expected_handoff) {
+                        bail!("modal generation sample solver diagnostics Relax-to-Eigen handoff digest differs");
+                    }
+                    saw_handoff = true;
+                }
+            }
+        }
+        if !saw_handoff {
+            bail!("modal generation solver diagnostics Relax-to-Eigen handoff digest is missing");
         }
     }
     Ok(())
@@ -317,6 +409,7 @@ fn check_existing_modal_recovery(
     mode_count: usize,
 ) -> Result<Option<RecoverModalPublicationResponse>> {
     let mut after = None;
+    let mut reached_end = false;
     for _ in 0..64 {
         let page = store
             .solution_sets()
@@ -341,9 +434,13 @@ fn check_existing_modal_recovery(
             }
         }
         let Some(next) = page.next_after_directory else {
+            reached_end = true;
             break;
         };
         after = Some(next);
+    }
+    if !reached_end {
+        bail!("modal publication recovery discovery exceeds its bounded run catalog budget");
     }
 
     let Some(existing) = store.solution_sets().read(expected_solution_set_id)? else {
@@ -370,7 +467,18 @@ fn check_existing_modal_recovery(
     if manifest.generation_id != generation_id {
         bail!("existing recovered modal manifest generation_id differs");
     }
+    let mut verified_refs = BTreeMap::new();
     for (relative, member) in &manifest.members {
+        if let Some(prev_len) = verified_refs.insert(member.object_ref.as_str(), member.byte_length)
+        {
+            if prev_len != member.byte_length {
+                bail!(
+                    "existing recovered modal member `{relative}` has conflicting byte_length for shared CAS `{}`",
+                    member.object_ref
+                );
+            }
+            continue;
+        }
         let len = store
             .cas()
             .verified_length(&member.object_ref)?
@@ -421,13 +529,11 @@ struct VerifiedModalAttempt {
     mode_count: usize,
 }
 
-fn verify_read_only(
+fn verify_under_writer(
     store: &SessionStore,
     run_id: &str,
     request: &RecoverModalPublicationRequest,
-    transaction: &ReadTransaction,
 ) -> Result<VerifiedModalAttempt> {
-    validate_request(run_id, request)?;
     let intent = store
         .read_run_intent(run_id)?
         .context("modal recovery run intent absent")?;
@@ -526,8 +632,7 @@ fn verify_read_only(
     {
         bail!("modal recovery genesis identity differs");
     }
-    let recovered =
-        fullmag_runtime_control::recover_coordinator_readonly(store, &genesis_claim, transaction)?;
+    let recovered = fullmag_runtime_control::recover_coordinator(store, &genesis_claim)?;
     if recovered.coordinator.task().lifecycle != TaskLifecycle::Failed
         || recovered
             .commands
@@ -553,6 +658,14 @@ fn verify_read_only(
             replayed_claim.lease.lease_token.as_str(),
         )?
         .context("modal recovery resource lease absent")?;
+    if spec.requested_execution.backend != "fem"
+        || spec.requested_execution.precision != "double"
+        || spec.requested_execution.mode != "strict"
+        || plan.common.resolved_backend != fullmag_ir::BackendTarget::Fem
+        || plan.common.execution_mode != fullmag_ir::ExecutionMode::Strict
+    {
+        bail!("modal publication recovery requires strict FP64 FEM execution");
+    }
     let resolved_lease_device = resolve_requested_fem_device(
         &spec.requested_execution.device,
         lease.kind,
@@ -611,6 +724,9 @@ fn verify_read_only(
         fullmag_ir::BackendTarget::Fem,
         &plan,
     )?;
+    if eigen.operator.kind != fullmag_ir::EigenOperatorIR::Full2x2 {
+        bail!("modal publication recovery requires the full_2x2 passive FEM eigen operator");
+    }
     let requires_handoff = step
         .inputs
         .iter()
@@ -658,8 +774,13 @@ fn verify_read_only(
         None
     };
 
-    let (generation_root, capture) =
-        resolve_generation_root_and_capture(&attempt_dir, run_id, &problem)?;
+    let (generation_root, capture) = resolve_generation_root_and_capture(
+        store,
+        &attempt_dir,
+        &proof_claim,
+        &step.step_id,
+        &problem,
+    )?;
     if !capture.is_immutable() {
         bail!("modal publication recovery requires an immutable frequency_domain/generation.v2.json");
     }
@@ -702,6 +823,7 @@ fn verify_read_only(
     modal_adapter::validate_modal_control_json_members(
         &identity,
         &samples,
+        Some(resolved_lease_device),
         |rel| capture.commit.content.members.contains_key(rel),
         |rel| {
             capture
@@ -730,6 +852,7 @@ fn verify_read_only(
         ownership_epoch: request.ownership_epoch,
         case_id: "default".into(),
         samples,
+        resolved_device: Some(resolved_lease_device.to_owned()),
     };
     let step_id = step.step_id.clone();
     Ok(VerifiedModalAttempt {
@@ -760,10 +883,18 @@ pub fn recover_modal_publication(
     run_id: &str,
     request: &RecoverModalPublicationRequest,
 ) -> Result<RecoverModalPublicationResponse> {
-    let verified = {
-        let transaction = store.read_transaction()?;
-        verify_read_only(store, run_id, request, &transaction)?
-    };
+    recover_modal_publication_with_post_manifest_hook(store, run_id, request, None)
+}
+
+fn recover_modal_publication_with_post_manifest_hook(
+    store: &SessionStore,
+    run_id: &str,
+    request: &RecoverModalPublicationRequest,
+    after_manifest_pin: Option<Box<dyn FnOnce(&SessionStore, &str) -> Result<()>>>,
+) -> Result<RecoverModalPublicationResponse> {
+    validate_request(run_id, request)?;
+    let _writer = store.write_transaction()?;
+    let verified = verify_under_writer(store, run_id, request)?;
     let expected_solution_set_id = format!(
         "recovered-modal-{}",
         fullmag_session::canonical_json_sha256(&serde_json::json!({
@@ -775,7 +906,6 @@ pub fn recover_modal_publication(
         }))
     );
 
-    let _writer = store.write_transaction()?;
     if let Some(existing) = check_existing_modal_recovery(
         store,
         &verified.claim,
@@ -794,74 +924,91 @@ pub fn recover_modal_publication(
         recovered_at: recovered_at.clone(),
         verification_mode: VERIFICATION_MODE.into(),
     };
-    let manifest_output = modal_adapter::publish_streaming_manifest_v2(
-        store,
-        &verified.context,
-        &verified.generation_root,
-        Some(recovery),
-    )?;
-    let manifest = decode_modal_eigen_manifest_v2(&manifest_output.bytes)?;
-    let manifest_ref = store.cas().put(&manifest_output.bytes)?;
+    let mut pin_scope = store.cas().pin_scope();
+    let outcome = (|| -> Result<RecoverModalPublicationResponse> {
+        let manifest_output = modal_adapter::publish_streaming_manifest_v2_in_scope(
+            store,
+            &verified.context,
+            &verified.generation_root,
+            Some(recovery),
+            &mut pin_scope,
+        )?;
+        let manifest = decode_modal_eigen_manifest_v2(&manifest_output.bytes)?;
+        let manifest_ref = pin_scope.put(&manifest_output.bytes)?;
+        if let Some(hook) = after_manifest_pin {
+            hook(store, &expected_solution_set_id)?;
+        }
 
-    let mut journal = store.read_coordinator_journal(run_id)?;
-    journal.sort_by(|a, b| a.entry_id.cmp(&b.entry_id));
-    let evidence = serde_json::json!({
-        "schema_version": fullmag_runtime_control::MODAL_PUBLICATION_RECOVERY_SCHEMA,
-        "original_task_status": "failed",
-        "action": "recover_modal_publication_only",
-        "scientific_assessment": "unassessed",
-        "run_id": run_id,
-        "task_id": request.task_id,
-        "attempt_id": request.attempt_id,
-        "ownership_epoch": request.ownership_epoch,
-        "reason": request.reason,
-        "resource_kind": if verified.claim.lease.kind == ResourceKind::Gpu { "gpu" } else { "cpu" },
-        "resource_id": verified.claim.lease.resource_id,
-        "gpu_memory_bytes": verified.claim.lease.budget.gpu_memory_bytes,
-        "generation_id": manifest.generation_id,
-        "manifest_object_ref": manifest_ref,
-        "manifest_byte_length": manifest_output.bytes.len() as u64,
-        "logical_bytes": manifest.logical_bytes,
-        "unique_cas_bytes": manifest.unique_cas_bytes,
-        "member_count": manifest.member_count,
-        "mode_count": verified.mode_count,
-        "exit_receipt_id": verified.exit.receipt_id,
-        "recovered_at": recovered_at,
-        "verification_mode": VERIFICATION_MODE,
-        "verified_evidence": {
-            "run_spec_sha256": verified.accepted.run.specification.fingerprint()?,
-            "plan_sha256": hash_json(&verified.plan)?,
-            "preparation_sha256": hash_json(&verified.preparation)?,
-            "durable_preparation_sha256": hash_json(&verified.durable_preparation)?,
-            "run_intent_sha256": hash_json(&verified.intent)?,
-            "task_sha256": hash_json(&verified.task)?,
-            "lease_sha256": hash_json(&verified.lease)?,
-            "journal_sha256": hash_json(&journal)?,
-            "started_sha256": hash_json(&verified.started)?,
-            "exit_receipt_sha256": hash_json(&verified.exit)?,
+        let mut journal = store.read_coordinator_journal(run_id)?;
+        journal.sort_by(|a, b| a.entry_id.cmp(&b.entry_id));
+        let evidence = serde_json::json!({
+            "schema_version": fullmag_runtime_control::MODAL_PUBLICATION_RECOVERY_SCHEMA,
+            "original_task_status": "failed",
+            "action": "recover_modal_publication_only",
+            "scientific_assessment": "unassessed",
+            "run_id": run_id,
+            "task_id": request.task_id,
+            "attempt_id": request.attempt_id,
+            "ownership_epoch": request.ownership_epoch,
+            "reason": request.reason,
+            "resource_kind": if verified.claim.lease.kind == ResourceKind::Gpu { "gpu" } else { "cpu" },
+            "resource_id": verified.claim.lease.resource_id,
+            "gpu_memory_bytes": verified.claim.lease.budget.gpu_memory_bytes,
             "generation_id": manifest.generation_id,
-            "manifest_sha256": manifest_ref,
-        },
-    });
-    let solution = fullmag_runtime_control::publish_recovered_modal_solution(
-        store,
-        &verified.accepted,
-        &verified.claim,
-        &verified.step_id,
-        &manifest_output,
-        &evidence,
-    )?;
-    Ok(RecoverModalPublicationResponse {
-        schema_version: RECOVER_MODAL_PUBLICATION_RESPONSE_SCHEMA.into(),
-        run_id: run_id.into(),
-        solution_set_id: solution.solution_set_id,
-        generation_id: manifest.generation_id,
-        mode_count: verified.mode_count,
-        member_count: manifest.member_count,
-        logical_bytes: manifest.logical_bytes,
-        unique_cas_bytes: manifest.unique_cas_bytes,
-        already_recovered: false,
-    })
+            "manifest_object_ref": manifest_ref,
+            "manifest_byte_length": manifest_output.bytes.len() as u64,
+            "logical_bytes": manifest.logical_bytes,
+            "unique_cas_bytes": manifest.unique_cas_bytes,
+            "member_count": manifest.member_count,
+            "mode_count": verified.mode_count,
+            "exit_receipt_id": verified.exit.receipt_id,
+            "recovered_at": recovered_at,
+            "verification_mode": VERIFICATION_MODE,
+            "verified_evidence": {
+                "run_spec_sha256": verified.accepted.run.specification.fingerprint()?,
+                "plan_sha256": hash_json(&verified.plan)?,
+                "preparation_sha256": hash_json(&verified.preparation)?,
+                "durable_preparation_sha256": hash_json(&verified.durable_preparation)?,
+                "run_intent_sha256": hash_json(&verified.intent)?,
+                "task_sha256": hash_json(&verified.task)?,
+                "lease_sha256": hash_json(&verified.lease)?,
+                "journal_sha256": hash_json(&journal)?,
+                "started_sha256": hash_json(&verified.started)?,
+                "exit_receipt_sha256": hash_json(&verified.exit)?,
+                "generation_id": manifest.generation_id,
+                "manifest_sha256": manifest_ref,
+            },
+        });
+        let solution = fullmag_runtime_control::publish_recovered_modal_solution(
+            store,
+            &verified.accepted,
+            &verified.claim,
+            &verified.step_id,
+            &manifest_output,
+            &evidence,
+        )?;
+        Ok(RecoverModalPublicationResponse {
+            schema_version: RECOVER_MODAL_PUBLICATION_RESPONSE_SCHEMA.into(),
+            run_id: run_id.into(),
+            solution_set_id: solution.solution_set_id,
+            generation_id: manifest.generation_id,
+            mode_count: verified.mode_count,
+            member_count: manifest.member_count,
+            logical_bytes: manifest.logical_bytes,
+            unique_cas_bytes: manifest.unique_cas_bytes,
+            already_recovered: false,
+        })
+    })();
+    match outcome {
+        Ok(response) => {
+            pin_scope.disarm();
+            Ok(response)
+        }
+        Err(err) => {
+            let _ = pin_scope.release_new_pins();
+            Err(err)
+        }
+    }
 }
 
 pub(crate) fn run_cli_from_args<I>(args: I) -> Result<()>
@@ -1179,11 +1326,42 @@ pub(crate) mod tests {
         pub(crate) lease_token: String,
         pub(crate) step_id: String,
         pub(crate) attempt_dir: PathBuf,
+        pub(crate) generation_root: PathBuf,
+        pub(crate) device: &'static str,
         pub(crate) mesh_topology_sha256: String,
         pub(crate) relax_handoff_sha256: String,
         pub(crate) session_id: String,
         pub(crate) runtime_id: String,
         pub(crate) generation_id: String,
+    }
+
+    fn modal_manifest_json(
+        session_id: &str,
+        run_id: &str,
+        step_id: &str,
+        runtime_id: &str,
+        device: &str,
+    ) -> serde_json::Value {
+        json!({
+            "schema_version": "frequency_domain_manifest.v1",
+            "study_product": "modal_eigen",
+            "scope_id": "scope:modal-eigen",
+            "session_id": session_id,
+            "run_id": run_id,
+            "stage_id": step_id,
+            "stage_kind": "eigenmodes",
+            "runtime_id": runtime_id,
+            "requested_execution": {
+                "backend": "fem",
+                "device": device,
+                "precision": "double",
+                "operator": "full_2x2",
+                "execution_mode": "strict",
+            },
+            "resolved_execution": {
+                "device": device,
+            },
+        })
     }
 
     fn prefixed_sha256(bytes: &[u8]) -> String {
@@ -1200,11 +1378,43 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn setup_failed_modal_attempt(gpu: bool) -> FailedModalAttemptFixture {
+        setup_failed_modal_attempt_inner(gpu, false)
+    }
+
+    fn setup_failed_modal_attempt_with_output_storage(gpu: bool) -> FailedModalAttemptFixture {
+        setup_failed_modal_attempt_inner(gpu, true)
+    }
+
+    fn setup_failed_modal_attempt_inner(
+        gpu: bool,
+        with_output_storage: bool,
+    ) -> FailedModalAttemptFixture {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path().join("store")).unwrap();
         let relax_step_id = "relax".to_string();
         let step_id = "eigen".to_string();
         let session_id = "sim-modal-pub-recovery".to_string();
+        let device = if gpu { "gpu" } else { "cpu" };
+        let mut eigen_prob = eigen_problem_ir(gpu);
+        if with_output_storage {
+            let results_dir = dir.path().join("project-results");
+            let scratch_dir = dir.path().join("project-scratch");
+            std::fs::create_dir_all(&results_dir).unwrap();
+            std::fs::create_dir_all(&scratch_dir).unwrap();
+            let output_storage = fullmag_ir::OutputStorageIR {
+                output_dir: Some(results_dir.to_string_lossy().into_owned()),
+                temp_dir: Some(scratch_dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            eigen_prob.problem_meta.runtime_metadata.insert(
+                "output_storage".into(),
+                serde_json::to_value(output_storage).unwrap(),
+            );
+            eigen_prob.problem_meta.runtime_metadata.insert(
+                "output_storage_source_dir".into(),
+                json!(dir.path().to_string_lossy().into_owned()),
+            );
+        }
         let study: StudyPlan = serde_json::from_value(json!({
             "schema_version": STUDY_PLAN_SCHEMA_VERSION,
             "study_id": "modal-pub-recovery",
@@ -1255,7 +1465,7 @@ pub(crate) mod tests {
             &study,
             vec![
                 StudyProblemCatalogEntry::from_step(&study.steps[0], relax_problem_ir()),
-                StudyProblemCatalogEntry::from_step(&study.steps[1], eigen_problem_ir(gpu)),
+                StudyProblemCatalogEntry::from_step(&study.steps[1], eigen_prob),
             ],
         )
         .unwrap();
@@ -1871,6 +2081,30 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
+        let eigen_problem = accepted.catalog.entries()[1].problem().clone();
+        let mut project_storage = if with_output_storage {
+            let run_manifest = crate::accepted_project_storage::accepted_run_manifest(
+                &specification.snapshot,
+                &specification.requested_execution,
+                &specification.fingerprint().unwrap(),
+                &claim,
+                plan.common.resolved_backend,
+            );
+            crate::accepted_project_storage::AcceptedProjectStorage::prepare(
+                &eigen_problem,
+                &store,
+                &claim,
+                &step_id,
+                run_manifest,
+            )
+            .unwrap()
+        } else {
+            None
+        };
+        let generation_root = project_storage
+            .as_ref()
+            .map(|ps| ps.data_root().to_path_buf())
+            .unwrap_or_else(|| attempt_dir.clone());
         let failed_envelope = WorkerEventEnvelope {
             schema_version: WORKER_PROTOCOL_SCHEMA.into(),
             message_id: "modal-ev-2".into(),
@@ -1924,15 +2158,13 @@ pub(crate) mod tests {
             claim.ownership_epoch.value()
         );
         let shared_field = vec![0x5a_u8; 4096];
-        let manifest_v1 = serde_json::to_vec(&json!({
-            "schema_version": "frequency_domain_manifest.v1",
-            "study_product": "modal_eigen",
-            "session_id": session_id,
-            "run_id": run_id,
-            "stage_id": step_id,
-            "stage_kind": "eigenmodes",
-            "runtime_id": runtime_id,
-        }))
+        let manifest_v1 = serde_json::to_vec(&modal_manifest_json(
+            &session_id,
+            &run_id,
+            &step_id,
+            &runtime_id,
+            device,
+        ))
         .unwrap();
         let solver_diag = serde_json::to_vec(&json!({
             "schema_version": "eigen_solver_diagnostics.v1",
@@ -1960,7 +2192,7 @@ pub(crate) mod tests {
             stage_kind: "eigenmodes".into(),
         };
         let commit = artifact_generation::publish_immutable(
-            &attempt_dir,
+            &generation_root,
             Some(owner),
             vec![
                 ("frequency_domain/manifest.v1.json".into(), manifest_v1),
@@ -1977,6 +2209,9 @@ pub(crate) mod tests {
             ],
         )
         .unwrap();
+        if let Some(ref mut ps) = project_storage {
+            ps.finish(false, &attempt_dir).unwrap();
+        }
 
         FailedModalAttemptFixture {
             _dir: dir,
@@ -1989,6 +2224,8 @@ pub(crate) mod tests {
             lease_token: claim.lease.lease_token.as_str().into(),
             step_id,
             attempt_dir,
+            generation_root,
+            device,
             mesh_topology_sha256,
             relax_handoff_sha256,
             session_id,
@@ -2191,15 +2428,13 @@ pub(crate) mod tests {
                 stage_id: fx.step_id.clone(),
                 stage_kind: "eigenmodes".into(),
             };
-            let manifest_v1 = serde_json::to_vec(&json!({
-                "schema_version": "frequency_domain_manifest.v1",
-                "study_product": "modal_eigen",
-                "session_id": fx.session_id,
-                "run_id": fx.run_id,
-                "stage_id": fx.step_id,
-                "stage_kind": "eigenmodes",
-                "runtime_id": fx.runtime_id,
-            }))
+            let manifest_v1 = serde_json::to_vec(&modal_manifest_json(
+                &fx.session_id,
+                &fx.run_id,
+                &fx.step_id,
+                &fx.runtime_id,
+                fx.device,
+            ))
             .unwrap();
             let solver_diag = serde_json::to_vec(&json!({
                 "schema_version": "eigen_solver_diagnostics.v1",
@@ -2249,15 +2484,13 @@ pub(crate) mod tests {
                 stage_id: fx.step_id.clone(),
                 stage_kind: "eigenmodes".into(),
             };
-            let manifest_v1 = serde_json::to_vec(&json!({
-                "schema_version": "frequency_domain_manifest.v1",
-                "study_product": "modal_eigen",
-                "session_id": fx.session_id,
-                "run_id": fx.run_id,
-                "stage_id": fx.step_id,
-                "stage_kind": "eigenmodes",
-                "runtime_id": fx.runtime_id,
-            }))
+            let manifest_v1 = serde_json::to_vec(&modal_manifest_json(
+                &fx.session_id,
+                &fx.run_id,
+                &fx.step_id,
+                &fx.runtime_id,
+                fx.device,
+            ))
             .unwrap();
             let solver_diag = serde_json::to_vec(&json!({
                 "schema_version": "eigen_solver_diagnostics.v1",
@@ -2334,5 +2567,410 @@ pub(crate) mod tests {
         // Unknown or missing flag rejected cleanly.
         assert!(run_cli_from_args([OsString::from("--unknown"), OsString::from("1")]).is_err());
         assert!(run_cli_from_args([OsString::from("--store-root")]).is_err());
+    }
+
+    #[test]
+    fn recovers_failed_gpu_attempt_with_output_storage_and_validates_tmp_owner() {
+        let fx = setup_failed_modal_attempt_with_output_storage(true);
+        assert!(
+            !fx.attempt_dir
+                .join(artifact_generation::IMMUTABLE_COMMIT_PATH)
+                .exists(),
+            "output_storage failed attempt stores generation under scratch data/, not attempt_dir"
+        );
+        assert!(fx
+            .generation_root
+            .join(artifact_generation::IMMUTABLE_COMMIT_PATH)
+            .is_file());
+        let leaf = fx
+            ._dir
+            .path()
+            .join("project-results")
+            .join(&fx.run_id)
+            .join(format!("{}-attempt-{}", fx.step_id, fx.ownership_epoch));
+        assert!(leaf.join("output-storage.json").is_file());
+
+        let req = RecoverModalPublicationRequest {
+            task_id: fx.task_id.clone(),
+            attempt_id: fx.attempt_id.clone(),
+            ownership_epoch: fx.ownership_epoch,
+            reason: "recover failed GPU attempt configured with output_storage".into(),
+        };
+        let recovered = recover_modal_publication(&fx.store, &fx.run_id, &req).unwrap();
+        assert!(!recovered.already_recovered);
+        assert_eq!(recovered.generation_id, fx.generation_id);
+        assert_eq!(recovered.mode_count, 2);
+        assert!(fx.store.gc_preview().unwrap().candidates.is_empty());
+
+        // Mismatched .fullmag-tmp-owner.json run_id must fail closed cleanly.
+        let fx_bad = setup_failed_modal_attempt_with_output_storage(true);
+        let scratch_root = fx_bad.generation_root.parent().unwrap();
+        let owner_path = scratch_root.join(fullmag_runner::project_storage::OWNER_FILE);
+        let mut owner: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&owner_path).unwrap()).unwrap();
+        owner["run_id"] = json!("wrong-run-id-1");
+        std::fs::write(&owner_path, serde_json::to_vec(&owner).unwrap()).unwrap();
+        let err = recover_modal_publication(
+            &fx_bad.store,
+            &fx_bad.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fx_bad.task_id,
+                attempt_id: fx_bad.attempt_id,
+                ownership_epoch: fx_bad.ownership_epoch,
+                reason: "mismatched output_storage owner".into(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("owner") || err.contains("differ") || err.contains("no artifact"),
+            "expected output_storage owner rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn rolls_back_newly_created_cas_pins_on_post_manifest_failure_preserving_existing_pins() {
+        let fx = setup_failed_modal_attempt(true);
+        let unrelated_pin = fx.store.cas().put(b"unrelated-active-cas-blob").unwrap();
+        let shared_blob_bytes = vec![0x5a_u8; 4096];
+        let shared_existing_pin = fx.store.cas().put(&shared_blob_bytes).unwrap();
+        let read_pin_hashes = || -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(fx.store.root().join("objects/pins"))
+                .unwrap()
+                .map(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .into_string()
+                        .unwrap()
+                        .strip_suffix(".json")
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+        let pins_before = read_pin_hashes();
+
+        let hook_run_id = fx.run_id.clone();
+        let err = recover_modal_publication_with_post_manifest_hook(
+            &fx.store,
+            &fx.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fx.task_id.clone(),
+                attempt_id: fx.attempt_id.clone(),
+                ownership_epoch: fx.ownership_epoch,
+                reason: "post-manifest failure rollback test".into(),
+            },
+            Some(Box::new(move |store, expected_solution_set_id| {
+                // Simulate a conflicting SolutionSet appearing / failing inside publish_recovered_modal_solution
+                // right after member CAS blobs AND manifest_ref were pinned.
+                let placeholder = fullmag_quantities::SolutionSet {
+                    schema_version: fullmag_quantities::SOLUTION_SET_SCHEMA_VERSION.into(),
+                    solution_set_id: expected_solution_set_id.to_owned(),
+                    revision: 1,
+                    run_id: hook_run_id,
+                    manifest_state: fullmag_quantities::SolutionSetManifestState::Closed,
+                    execution_status: fullmag_quantities::SolutionExecutionStatus::Failed,
+                    scientific_assessment: fullmag_quantities::ScientificAssessment {
+                        status: fullmag_quantities::ScientificAssessmentStatus::Unassessed,
+                        reason: Some("colliding placeholder".into()),
+                        evidence_artifact_ids: vec![],
+                    },
+                    provenance: fullmag_quantities::SolutionSetProvenance {
+                        run_spec_digest: format!("sha256:{}", "1".repeat(64)),
+                        model_digest: format!("sha256:{}", "2".repeat(64)),
+                        physics_digest: format!("sha256:{}", "3".repeat(64)),
+                        discretization_digest: format!("sha256:{}", "4".repeat(64)),
+                        resolved_plan_digest: format!("sha256:{}", "5".repeat(64)),
+                        acquisition_digest: format!("sha256:{}", "6".repeat(64)),
+                        seed_digest: None,
+                    },
+                    members: Vec::new(),
+                    coverage: Vec::new(),
+                };
+                store.publish_solution_set(&placeholder)?;
+                Ok(())
+            })),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("collides"), "expected collision failure, got: {err}");
+
+        let pins_after = read_pin_hashes();
+        assert!(pins_after.contains(&unrelated_pin));
+        assert!(pins_after.contains(&shared_existing_pin));
+        assert_eq!(
+            pins_after, pins_before,
+            "post-manifest failure must roll back all newly created member, manifest, and evidence pins without stripping pre-existing pins"
+        );
+    }
+
+    #[test]
+    fn enforces_full_manifest_execution_contract_and_nested_sample_diagnostics_with_cpu_reference_fallback()
+    {
+        let publish_diag = |fx: &FailedModalAttemptFixture,
+                            manifest: serde_json::Value,
+                            diag: serde_json::Value| {
+            let owner = PublicationOwner {
+                run_id: fx.run_id.clone(),
+                stage_id: fx.step_id.clone(),
+                stage_kind: "eigenmodes".into(),
+            };
+            let spectrum = serde_json::to_vec(&json!({
+                "schema_version": "eigen_spectrum.v2",
+                "samples": [{
+                    "sample_index": 0,
+                    "k_vector": [0.0, 0.0, 0.0],
+                    "modes": [{"mode_index": 0, "frequency_hz": 1.2e9, "residual_relative_l2": 1.0e-11}]
+                }]
+            }))
+            .unwrap();
+            artifact_generation::publish_immutable(
+                &fx.generation_root,
+                Some(owner),
+                vec![
+                    (
+                        "frequency_domain/manifest.v1.json".into(),
+                        serde_json::to_vec(&manifest).unwrap(),
+                    ),
+                    (
+                        "eigen/diagnostics/solver.v1.json".into(),
+                        serde_json::to_vec(&diag).unwrap(),
+                    ),
+                    ("eigen/spectrum.v2.json".into(), spectrum),
+                ],
+            )
+            .unwrap()
+        };
+
+        // 1. CPU-reference fallback: top-level source_mesh_topology_sha256 omitted -> succeeds cleanly.
+        {
+            let fx = setup_failed_modal_attempt(false);
+            let commit = publish_diag(
+                &fx,
+                modal_manifest_json(
+                    &fx.session_id,
+                    &fx.run_id,
+                    &fx.step_id,
+                    &fx.runtime_id,
+                    fx.device,
+                ),
+                json!({
+                    "schema_version": "frequency_domain_modal_solver_diagnostics.v1",
+                    "solver_model": "reference_modal",
+                    "relax_to_eigen_handoff": {
+                        "content_sha256": fx.relax_handoff_sha256,
+                    },
+                    "sample_solver_diagnostics": [{
+                        "sample_index": 0,
+                        "diagnostics": {
+                            "relax_to_eigen_handoff_sha256": fx.relax_handoff_sha256,
+                        }
+                    }]
+                }),
+            );
+            let resp = recover_modal_publication(
+                &fx.store,
+                &fx.run_id,
+                &RecoverModalPublicationRequest {
+                    task_id: fx.task_id,
+                    attempt_id: fx.attempt_id,
+                    ownership_epoch: fx.ownership_epoch,
+                    reason: "CPU reference fallback recovery".into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(resp.generation_id, commit.generation_id);
+        }
+
+        // 2. Nested relax_to_eigen_handoff.content_sha256 mismatch even when top-level matches -> rejected.
+        {
+            let fx = setup_failed_modal_attempt(true);
+            publish_diag(
+                &fx,
+                modal_manifest_json(
+                    &fx.session_id,
+                    &fx.run_id,
+                    &fx.step_id,
+                    &fx.runtime_id,
+                    fx.device,
+                ),
+                json!({
+                    "schema_version": "eigen_solver_diagnostics.v1",
+                    "source_mesh_topology_sha256": fx.mesh_topology_sha256,
+                    "relax_to_eigen_handoff_sha256": fx.relax_handoff_sha256,
+                    "relax_to_eigen_handoff": {
+                        "content_sha256": format!("sha256:{}", "f".repeat(64)),
+                    }
+                }),
+            );
+            assert!(recover_modal_publication(
+                &fx.store,
+                &fx.run_id,
+                &RecoverModalPublicationRequest {
+                    task_id: fx.task_id,
+                    attempt_id: fx.attempt_id,
+                    ownership_epoch: fx.ownership_epoch,
+                    reason: "nested handoff mismatch".into(),
+                },
+            )
+            .is_err());
+        }
+
+        // 3. Per-sample sample_solver_diagnostics mismatch on sample 1 even when top-level and sample 0 match -> rejected.
+        {
+            let fx = setup_failed_modal_attempt(true);
+            publish_diag(
+                &fx,
+                modal_manifest_json(
+                    &fx.session_id,
+                    &fx.run_id,
+                    &fx.step_id,
+                    &fx.runtime_id,
+                    fx.device,
+                ),
+                json!({
+                    "schema_version": "eigen_solver_diagnostics.v1",
+                    "source_mesh_topology_sha256": fx.mesh_topology_sha256,
+                    "relax_to_eigen_handoff_sha256": fx.relax_handoff_sha256,
+                    "sample_solver_diagnostics": [
+                        {"diagnostics": {"relax_to_eigen_handoff_sha256": fx.relax_handoff_sha256}},
+                        {"diagnostics": {"relax_to_eigen_handoff_sha256": format!("sha256:{}", "e".repeat(64))}},
+                    ]
+                }),
+            );
+            assert!(recover_modal_publication(
+                &fx.store,
+                &fx.run_id,
+                &RecoverModalPublicationRequest {
+                    task_id: fx.task_id,
+                    attempt_id: fx.attempt_id,
+                    ownership_epoch: fx.ownership_epoch,
+                    reason: "sample handoff mismatch".into(),
+                },
+            )
+            .is_err());
+        }
+
+        // 4. Per-sample source_mesh_topology_sha256 mismatch -> rejected.
+        {
+            let fx = setup_failed_modal_attempt(true);
+            publish_diag(
+                &fx,
+                modal_manifest_json(
+                    &fx.session_id,
+                    &fx.run_id,
+                    &fx.step_id,
+                    &fx.runtime_id,
+                    fx.device,
+                ),
+                json!({
+                    "schema_version": "eigen_solver_diagnostics.v1",
+                    "relax_to_eigen_handoff_sha256": fx.relax_handoff_sha256,
+                    "sample_solver_diagnostics": [
+                        {"diagnostics": {"source_mesh_topology_sha256": format!("sha256:{}", "d".repeat(64))}},
+                    ]
+                }),
+            );
+            assert!(recover_modal_publication(
+                &fx.store,
+                &fx.run_id,
+                &RecoverModalPublicationRequest {
+                    task_id: fx.task_id,
+                    attempt_id: fx.attempt_id,
+                    ownership_epoch: fx.ownership_epoch,
+                    reason: "sample topology mismatch".into(),
+                },
+            )
+            .is_err());
+        }
+
+        // 5. Incomplete / wrong manifest.v1.json scope_id, operator, or resolved_execution.device -> rejected.
+        for mutate in [
+            Box::new(|m: &mut serde_json::Value| {
+                m["scope_id"] = json!("scope:other");
+            }) as Box<dyn FnOnce(&mut serde_json::Value)>,
+            Box::new(|m: &mut serde_json::Value| {
+                m["requested_execution"]["operator"] = json!("linearized_llg");
+            }),
+            Box::new(|m: &mut serde_json::Value| {
+                m["resolved_execution"]["device"] = json!("cpu");
+            }),
+        ] {
+            let fx = setup_failed_modal_attempt(true);
+            let mut m = modal_manifest_json(
+                &fx.session_id,
+                &fx.run_id,
+                &fx.step_id,
+                &fx.runtime_id,
+                fx.device,
+            );
+            mutate(&mut m);
+            publish_diag(
+                &fx,
+                m,
+                json!({
+                    "schema_version": "eigen_solver_diagnostics.v1",
+                    "source_mesh_topology_sha256": fx.mesh_topology_sha256,
+                    "relax_to_eigen_handoff_sha256": fx.relax_handoff_sha256,
+                }),
+            );
+            assert!(recover_modal_publication(
+                &fx.store,
+                &fx.run_id,
+                &RecoverModalPublicationRequest {
+                    task_id: fx.task_id,
+                    attempt_id: fx.attempt_id,
+                    ownership_epoch: fx.ownership_epoch,
+                    reason: "manifest contract mismatch".into(),
+                },
+            )
+            .is_err());
+        }
+
+        // 6. Spec requested_execution backend != "fem" (e.g. "auto") rejected cleanly.
+        {
+            let fx = setup_failed_modal_attempt(true);
+            let mut intent = fx.store.read_run_intent(&fx.run_id).unwrap().unwrap();
+            let mut spec: RunSpecification = serde_json::from_value(intent.specification).unwrap();
+            spec.requested_execution.backend = "auto".into();
+            intent.specification = serde_json::to_value(&spec).unwrap();
+            intent.payload_sha256 =
+                fullmag_session::canonical_json_sha256(&intent.specification);
+            let run_id_parsed = RunId::parse(fx.run_id.clone()).unwrap();
+            let accepted = fullmag_runtime_control::load_accepted_study_snapshot(
+                &fx.store,
+                &run_id_parsed,
+                &spec.snapshot.project_id,
+            )
+            .unwrap();
+            let new_fp = fullmag_application::study_task_input_fingerprint(
+                &spec,
+                &accepted.lowered.steps[1],
+            )
+            .unwrap();
+            let intent_path = fx.store.root().join("runs").join(&fx.run_id).join("run_intent.json");
+            std::fs::write(&intent_path, serde_json::to_vec_pretty(&intent).unwrap()).unwrap();
+            let mut cat = fx.store.read_run_catalog(&fx.run_id).unwrap().unwrap();
+            cat.revision += 1;
+            cat.tasks[1].input_fingerprint = new_fp;
+            fx.store.commit_run_catalog(&cat).unwrap();
+            let err = recover_modal_publication(
+                &fx.store,
+                &fx.run_id,
+                &RecoverModalPublicationRequest {
+                    task_id: fx.task_id,
+                    attempt_id: fx.attempt_id,
+                    ownership_epoch: fx.ownership_epoch,
+                    reason: "non-fem backend rejection".into(),
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("strict FP64 FEM"),
+                "expected strict FP64 FEM rejection, got: {err}"
+            );
+        }
     }
 }

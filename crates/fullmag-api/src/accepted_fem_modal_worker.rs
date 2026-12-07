@@ -30,6 +30,7 @@ pub(crate) struct ModalManifestPublishContext {
     pub(crate) ownership_epoch: u64,
     pub(crate) case_id: String,
     pub(crate) samples: Vec<[f64; 3]>,
+    pub(crate) resolved_device: Option<String>,
 }
 
 pub(crate) struct PreparedModalExecution {
@@ -43,6 +44,7 @@ pub(crate) struct PreparedModalExecution {
     ownership_epoch: u64,
     case_id: String,
     samples: Vec<[f64; 3]>,
+    resolved_device: String,
     pub(crate) estimated_generation_bytes: u64,
     pub(crate) storage_bytes: u64,
     pub(crate) required_free_storage_bytes: u64,
@@ -61,6 +63,7 @@ impl PreparedModalExecution {
             ownership_epoch: self.ownership_epoch,
             case_id: self.case_id.clone(),
             samples: self.samples.clone(),
+            resolved_device: Some(self.resolved_device.clone()),
         }
     }
 }
@@ -207,6 +210,7 @@ pub(crate) fn prepare(
         ownership_epoch: step.claim.ownership_epoch.value(),
         case_id: case_id.into(),
         samples,
+        resolved_device: runtime.resolved_device.clone(),
         estimated_generation_bytes,
         storage_bytes,
         required_free_storage_bytes,
@@ -400,21 +404,44 @@ pub(crate) fn checked_immutable_member_path(
 pub(crate) fn validate_modal_control_json_members(
     identity: &FrequencyDomainArtifactIdentity,
     expected_samples: &[[f64; 3]],
+    expected_resolved_device: Option<&str>,
     has_member: impl Fn(&str) -> bool,
     mut read_member: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<()> {
     let manifest_bytes = read_member("frequency_domain/manifest.v1.json")?;
     let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
     if manifest["session_id"].as_str() != Some(identity.session_id.as_str())
+        || manifest["run_id"].as_str() != Some(identity.run_id.as_str())
+        || manifest["stage_id"].as_str() != Some(identity.stage_id.as_str())
+        || manifest["stage_kind"].as_str() != Some("eigenmodes")
+        || manifest["study_product"].as_str() != Some("modal_eigen")
+        || manifest["scope_id"].as_str() != Some("scope:modal-eigen")
         || manifest["runtime_id"].as_str() != Some(identity.runtime_id.as_str())
-        || manifest
-            .get("run_id")
-            .is_some_and(|value| value.as_str() != Some(identity.run_id.as_str()))
-        || manifest
-            .get("stage_id")
-            .is_some_and(|value| value.as_str() != Some(identity.stage_id.as_str()))
+        || manifest["requested_execution"]["backend"].as_str() != Some("fem")
+        || !matches!(
+            manifest["requested_execution"]["device"].as_str(),
+            Some("cpu" | "gpu" | "auto")
+        )
+        || manifest["requested_execution"]["precision"].as_str() != Some("double")
+        || manifest["requested_execution"]["operator"].as_str() != Some("full_2x2")
+        || manifest["requested_execution"]["execution_mode"].as_str() != Some("strict")
     {
-        bail!("modal result belongs to another session or worker attempt");
+        bail!("modal result manifest is not bound to the exact passive FEM eigen execution contract");
+    }
+    if let Some(resolved_dev) = manifest
+        .get("resolved_execution")
+        .and_then(|value| value.get("device"))
+    {
+        if !resolved_dev.is_null() {
+            let actual = resolved_dev
+                .as_str()
+                .context("modal manifest resolved_execution.device must be a string")?;
+            if !matches!(actual, "cpu" | "gpu")
+                || expected_resolved_device.is_some_and(|expected| actual != expected)
+            {
+                bail!("modal manifest resolved_execution.device differs from leased device");
+            }
+        }
     }
     let solver_diag_bytes = read_member("eigen/diagnostics/solver.v1.json")?;
     let _: Value =
@@ -472,7 +499,12 @@ pub(crate) fn validate_modal_control_json_members(
         false
     };
     let has_path_dispersion = path_bytes.is_some() && has_member("eigen/dispersion.csv");
-    if !samples_valid || (!has_path_dispersion && !has_member("eigen/spectrum.v2.json")) {
+    let has_spectrum_or_dispersion =
+        has_member("eigen/dispersion.csv") || has_member("eigen/spectrum.v2.json");
+    if !samples_valid
+        || (!has_path_dispersion && !has_member("eigen/spectrum.v2.json"))
+        || !has_spectrum_or_dispersion
+    {
         bail!(
             "modal result does not contain the accepted modal spectrum/k-path, residuals, and dispersion"
         );
@@ -482,11 +514,32 @@ pub(crate) fn validate_modal_control_json_members(
 
 /// Stream an immutable modal generation into CAS via `put_verified_cas_file`
 /// and emit a compact `fullmag.study.modal_eigen_manifest@v2` payload.
+/// Rolls back only newly created CAS pins on error.
 pub(crate) fn publish_streaming_manifest_v2(
     store: &SessionStore,
     context: &ModalManifestPublishContext,
     root: &Path,
     recovery: Option<ModalEigenManifestRecovery>,
+) -> Result<StudyOutputPayload> {
+    let mut pin_scope = store.cas().pin_scope();
+    match publish_streaming_manifest_v2_in_scope(store, context, root, recovery, &mut pin_scope) {
+        Ok(output) => {
+            pin_scope.disarm();
+            Ok(output)
+        }
+        Err(err) => {
+            let _ = pin_scope.release_new_pins();
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn publish_streaming_manifest_v2_in_scope(
+    store: &SessionStore,
+    context: &ModalManifestPublishContext,
+    root: &Path,
+    recovery: Option<ModalEigenManifestRecovery>,
+    pin_scope: &mut fullmag_session::CasPinScope<'_>,
 ) -> Result<StudyOutputPayload> {
     context.identity.validate()?;
     let capture = artifact_generation::capture(root)?
@@ -559,6 +612,7 @@ pub(crate) fn publish_streaming_manifest_v2(
     validate_modal_control_json_members(
         &context.identity,
         &context.samples,
+        context.resolved_device.as_deref(),
         |relative| capture.commit.content.members.contains_key(relative),
         |relative| {
             capture
@@ -572,7 +626,7 @@ pub(crate) fn publish_streaming_manifest_v2(
         let source_path =
             checked_immutable_member_path(root, &capture.commit.generation_id, relative)?;
         let stored_ref = fullmag_runtime_control::retry_worker_store_transient(|| {
-            store.put_verified_cas_file(&source_path, object_ref, *byte_length)
+            pin_scope.put_file(&source_path, object_ref, *byte_length)
         })?;
         if stored_ref != *object_ref {
             bail!("CAS stored object_ref differs from expected generation member digest");
@@ -687,6 +741,7 @@ pub(crate) fn validate_manifest_v2_output(
     validate_modal_control_json_members(
         &context.identity,
         &context.samples,
+        context.resolved_device.as_deref(),
         |relative| manifest.members.contains_key(relative),
         |relative| {
             let member = manifest
@@ -734,6 +789,7 @@ fn validate_output(
     validate_modal_control_json_members(
         identity,
         &prepared.samples,
+        Some(prepared.resolved_device.as_str()),
         |relative| bundle.payloads.contains_key(relative),
         |relative| {
             bundle
@@ -900,6 +956,7 @@ mod tests {
             ownership_epoch: epoch,
             case_id: "default".into(),
             samples: vec![[0.0, 0.0, 0.0], [1.0e6, 0.0, 0.0]],
+            resolved_device: Some("cpu".into()),
         };
         let owner = PublicationOwner {
             run_id: run_id.into(),
@@ -910,11 +967,22 @@ mod tests {
         let manifest_bytes = serde_json::to_vec(&json!({
             "schema_version": "frequency_domain_manifest.v1",
             "study_product": "modal_eigen",
+            "scope_id": "scope:modal-eigen",
             "session_id": session_id,
             "run_id": run_id,
             "stage_id": step_id,
             "stage_kind": "eigenmodes",
             "runtime_id": runtime_id,
+            "requested_execution": {
+                "backend": "fem",
+                "device": "cpu",
+                "precision": "double",
+                "operator": "full_2x2",
+                "execution_mode": "strict",
+            },
+            "resolved_execution": {
+                "device": "cpu",
+            },
         }))
         .unwrap();
         let path_bytes = serde_json::to_vec(&json!({
@@ -955,20 +1023,45 @@ mod tests {
         assert_eq!(decoded.generation_id, commit.generation_id);
         assert_eq!(decoded.member_count, 5);
 
-        // 2. Tampering a binary member file on disk after generation.v2.json fails ingestion.
+        // 2. Tampering a binary member file on disk after generation.v2.json fails ingestion
+        //    and leaves zero newly leaked CAS pins while preserving pre-existing pins.
+        let preexisting_pin = store.cas().put(b"preexisting-active-pin").unwrap();
         let gen_hex = commit.generation_id.strip_prefix("sha256:").unwrap();
         let zarr_member = kpath_root
             .join("frequency_domain/generations")
             .join(gen_hex)
             .join("eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0");
         std::fs::write(&zarr_member, vec![9_u8; 512]).unwrap();
-        let tamper_err = publish_streaming_manifest_v2(&store, &context, &kpath_root, None)
+        let dir2 = tempfile::tempdir().unwrap();
+        let isolated_store = SessionStore::open(dir2.path().join("store")).unwrap();
+        let unrelated_pin = isolated_store.cas().put(b"other-op-active-pin").unwrap();
+        let tamper_err = publish_streaming_manifest_v2(&isolated_store, &context, &kpath_root, None)
             .unwrap_err()
             .to_string();
         assert!(
             tamper_err.contains("mismatch") || tamper_err.contains("CAS"),
             "expected tamper rejection error, got: {tamper_err}"
         );
+        let isolated_pins: std::collections::BTreeSet<String> =
+            std::fs::read_dir(isolated_store.root().join("objects/pins"))
+                .unwrap()
+                .map(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .into_string()
+                        .unwrap()
+                        .strip_suffix(".json")
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+        assert_eq!(
+            isolated_pins,
+            std::collections::BTreeSet::from([unrelated_pin]),
+            "mid-stream CAS ingestion failure must release newly created pins without stripping pre-existing pins"
+        );
+        assert!(store.root().join("objects/pins").join(format!("{preexisting_pin}.json")).exists());
 
         // 3. Legacy mutable generation.v1.json is rejected by v2 streaming publisher.
         let v1_root = dir.path().join("legacy-v1");

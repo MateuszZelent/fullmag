@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-const OWNER_FILE: &str = ".fullmag-tmp-owner.json";
+pub const OWNER_FILE: &str = ".fullmag-tmp-owner.json";
 const ACTIVE_FILE: &str = ".fullmag-active.lock";
 
 #[derive(Debug, Clone, Serialize)]

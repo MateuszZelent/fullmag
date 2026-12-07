@@ -58,7 +58,7 @@ pub(crate) fn accepted_run_manifest(
 }
 
 impl AcceptedProjectStorage {
-    fn configuration(
+    pub(crate) fn configuration(
         problem: &ProblemIR,
         store: &SessionStore,
         step_id: &str,

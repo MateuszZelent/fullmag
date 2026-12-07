@@ -20,6 +20,58 @@ pub struct CasStore {
     writer: Arc<Writer>,
 }
 
+/// Tracks CAS pins newly created through it so multi-step publication or
+/// recovery error paths roll back only newly created pins without removing
+/// pre-existing pins held by other active operations.
+pub struct CasPinScope<'a> {
+    cas: &'a CasStore,
+    newly_pinned: std::collections::HashSet<String>,
+    disarmed: bool,
+}
+
+impl<'a> CasPinScope<'a> {
+    /// Store raw bytes in CAS and track the pin only if it did not exist before.
+    pub fn put(&mut self, data: &[u8]) -> Result<String> {
+        self.cas.put_scoped(data, &mut self.newly_pinned)
+    }
+
+    /// Stream a verified file into CAS and track the pin only if it did not exist before.
+    pub fn put_file(
+        &mut self,
+        source: &Path,
+        expected_hash: &str,
+        expected_length: u64,
+    ) -> Result<String> {
+        self.cas
+            .put_file_scoped(source, expected_hash, expected_length, &mut self.newly_pinned)
+    }
+
+    /// Release all newly created pins tracked by this scope and disarm it.
+    pub fn release_new_pins(&mut self) -> Result<()> {
+        if self.newly_pinned.is_empty() {
+            self.disarmed = true;
+            return Ok(());
+        }
+        let pins = std::mem::take(&mut self.newly_pinned);
+        self.disarmed = true;
+        self.cas.release_referenced_pins(&pins)
+    }
+
+    /// Disarm rollback once the caller or committed durable graph owns the pins.
+    pub fn disarm(&mut self) {
+        self.newly_pinned.clear();
+        self.disarmed = true;
+    }
+}
+
+impl Drop for CasPinScope<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed && !self.newly_pinned.is_empty() {
+            let _ = self.release_new_pins();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCasRange {
     pub bytes: Vec<u8>,
@@ -65,20 +117,40 @@ impl CasStore {
 
     /// Store raw bytes, returning their SHA-256 hex digest.
     pub fn put(&self, data: &[u8]) -> Result<String> {
+        self.put_inner(data, None)
+    }
+
+    fn put_scoped(
+        &self,
+        data: &[u8],
+        newly_pinned: &mut std::collections::HashSet<String>,
+    ) -> Result<String> {
+        self.put_inner(data, Some(newly_pinned))
+    }
+
+    fn put_inner(
+        &self,
+        data: &[u8],
+        mut newly_pinned: Option<&mut std::collections::HashSet<String>>,
+    ) -> Result<String> {
         let _lease = self.writer.acquire()?;
         let hash = hex_sha256(data);
         let dest = self.object_path(&hash)?;
+        let expected_length = u64::try_from(data.len())?;
         if let Some(existing_length) = self.verified_length(&hash)? {
-            if existing_length != u64::try_from(data.len())? {
+            if existing_length != expected_length {
                 anyhow::bail!("CAS object {hash} length differs from the supplied bytes");
             }
-            self.pin(&hash)?;
+            self.pin_for_scope(&hash, newly_pinned)?;
             return Ok(hash);
         }
         // Durable pin precedes publication: a later, separate checkpoint write
         // must not lose this blob to a concurrent GC between the two calls.
-        self.pin(&hash)?;
-        crate::durability::atomic_write(&dest, data)?;
+        let (pin_path, was_pinned) = self.pin_for_scope(&hash, newly_pinned.as_deref_mut())?;
+        if let Err(err) = crate::durability::atomic_write(&dest, data) {
+            self.rollback_failed_pin_write(&pin_path, &hash, was_pinned, newly_pinned);
+            return Err(err);
+        }
         Ok(hash)
     }
 
@@ -143,6 +215,26 @@ impl CasStore {
         expected_hash: &str,
         expected_length: u64,
     ) -> Result<String> {
+        self.put_file_inner(source, expected_hash, expected_length, None)
+    }
+
+    fn put_file_scoped(
+        &self,
+        source: &Path,
+        expected_hash: &str,
+        expected_length: u64,
+        newly_pinned: &mut std::collections::HashSet<String>,
+    ) -> Result<String> {
+        self.put_file_inner(source, expected_hash, expected_length, Some(newly_pinned))
+    }
+
+    fn put_file_inner(
+        &self,
+        source: &Path,
+        expected_hash: &str,
+        expected_length: u64,
+        mut newly_pinned: Option<&mut std::collections::HashSet<String>>,
+    ) -> Result<String> {
         validate_hash(expected_hash)?;
         reject_link(source)?;
         let _lease = self.writer.acquire()?;
@@ -166,20 +258,66 @@ impl CasStore {
                     "CAS object {expected_hash} length mismatch: expected {expected_length}, found {existing_length}"
                 );
             }
-            self.pin(expected_hash)?;
+            self.pin_for_scope(expected_hash, newly_pinned)?;
             return Ok(expected_hash.to_owned());
         }
 
         // Durable pin precedes publication: a later, separate checkpoint write
         // must not lose this blob to a concurrent GC between the two calls.
-        self.pin(expected_hash)?;
-        crate::durability::atomic_write_verified_file(
+        let (pin_path, was_pinned) =
+            self.pin_for_scope(expected_hash, newly_pinned.as_deref_mut())?;
+        if let Err(err) = crate::durability::atomic_write_verified_file(
             &dest,
             source,
             expected_hash,
             expected_length,
-        )?;
+        ) {
+            self.rollback_failed_pin_write(&pin_path, expected_hash, was_pinned, newly_pinned);
+            return Err(err);
+        }
         Ok(expected_hash.to_owned())
+    }
+
+    fn pin_for_scope(
+        &self,
+        hash: &str,
+        newly_pinned: Option<&mut std::collections::HashSet<String>>,
+    ) -> Result<(PathBuf, bool)> {
+        let pin_path = checked_path(&self.root, &format!("pins/{hash}.json"))?;
+        let was_pinned = pin_path.exists();
+        if !was_pinned {
+            if let Some(set) = newly_pinned {
+                set.insert(hash.to_owned());
+            }
+        }
+        self.pin(hash)?;
+        Ok((pin_path, was_pinned))
+    }
+
+    fn rollback_failed_pin_write(
+        &self,
+        pin_path: &Path,
+        hash: &str,
+        was_pinned: bool,
+        newly_pinned: Option<&mut std::collections::HashSet<String>>,
+    ) {
+        if !was_pinned && pin_path.exists() {
+            let _ = fs::remove_file(pin_path);
+            let _ = crate::durability::sync_directory(&self.root.join("pins"));
+            if let Some(set) = newly_pinned {
+                set.remove(hash);
+            }
+        }
+    }
+
+    /// Create a rollback scope that tracks only CAS pins newly created through
+    /// it, releasing them cleanly on error without touching pre-existing pins.
+    pub fn pin_scope(&self) -> CasPinScope<'_> {
+        CasPinScope {
+            cas: self,
+            newly_pinned: std::collections::HashSet::new(),
+            disarmed: false,
+        }
     }
 
     fn pin(&self, hash: &str) -> Result<()> {
@@ -720,6 +858,44 @@ mod tests {
         assert!(cas.get_bounded(&hash,0).is_err());
         assert!(cas.get_bounded(&"0".repeat(64),1).unwrap().is_none());
         assert!(cas.get_bounded("../escape",1).is_err());
+    }
+
+    #[test]
+    fn pin_scope_rolls_back_only_newly_created_pins_and_preserves_existing_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("objects")).unwrap();
+        let existing_shared = cas.put(b"already-pinned-shared").unwrap();
+        let existing_other = cas.put(b"already-pinned-other").unwrap();
+
+        let temp_file = dir.path().join("streamed.bin");
+        let streamed_bytes = b"newly-streamed-member".to_vec();
+        let streamed_hash = hex_sha256(&streamed_bytes);
+        fs::write(&temp_file, &streamed_bytes).unwrap();
+
+        let new_blob_hash;
+        {
+            let mut scope = cas.pin_scope();
+            assert_eq!(scope.put(b"already-pinned-shared").unwrap(), existing_shared);
+            new_blob_hash = scope.put(b"newly-pinned-manifest").unwrap();
+            assert_eq!(
+                scope
+                    .put_file(&temp_file, &streamed_hash, streamed_bytes.len() as u64)
+                    .unwrap(),
+                streamed_hash
+            );
+            let active_pins = cas.pinned_refs().unwrap();
+            assert!(active_pins.contains(&existing_shared));
+            assert!(active_pins.contains(&existing_other));
+            assert!(active_pins.contains(&new_blob_hash));
+            assert!(active_pins.contains(&streamed_hash));
+            // Drop without disarming simulates failure rollback.
+        }
+
+        let after_rollback = cas.pinned_refs().unwrap();
+        assert!(after_rollback.contains(&existing_shared));
+        assert!(after_rollback.contains(&existing_other));
+        assert!(!after_rollback.contains(&new_blob_hash));
+        assert!(!after_rollback.contains(&streamed_hash));
     }
 
 }

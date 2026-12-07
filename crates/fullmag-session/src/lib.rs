@@ -74,7 +74,7 @@ pub use capture::{
     CaptureRequest, CaptureResult, CheckpointSnapshotProvider, capture_checkpoint,
     determine_restore_class,
 };
-pub use cas::{CasStore, hex_sha256};
+pub use cas::{CasPinScope, CasStore, hex_sha256};
 pub use durability::{
     DirectorySyncCapability, DurabilityCapability, PowerLossCapability, PublicationUncertain,
     WriterReleaseUnconfirmed, durability_capability, publish_directory,

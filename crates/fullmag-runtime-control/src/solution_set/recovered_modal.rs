@@ -205,8 +205,9 @@ pub fn publish_recovered_modal_solution(
         byte_length: manifest_output.bytes.len() as u64,
         accepted_state: None,
     };
+    let mut pin_scope = store.cas().pin_scope();
     let evidence_bytes = fullmag_session::canonical_json_bytes(evidence);
-    let evidence_ref = store.cas().put(&evidence_bytes)?;
+    let evidence_ref = pin_scope.put(&evidence_bytes)?;
     let diagnostic_id = format!("modal-publication-recovery-{evidence_ref}");
     let diagnostic_artifact = SolutionArtifactRef {
         artifact_id: diagnostic_id.clone(),
@@ -254,10 +255,15 @@ pub fn publish_recovered_modal_solution(
     };
     if let Some(existing) = store.solution_sets().read(&solution.solution_set_id)? {
         if existing != solution {
+            pin_scope.release_new_pins()?;
             bail!("modal publication recovery collides with a different saved result");
         }
     }
-    store.publish_solution_set(&solution)?;
+    if let Err(err) = store.publish_solution_set(&solution) {
+        let _ = pin_scope.release_new_pins();
+        return Err(err);
+    }
+    pin_scope.disarm();
     Ok(solution)
 }
 
@@ -291,7 +297,18 @@ fn validate_manifest_owner_and_members(
     {
         bail!("recovered modal manifest recovery metadata differs from attempt identity");
     }
+    let mut verified_refs = std::collections::BTreeMap::new();
     for (relative, member) in &manifest.members {
+        if let Some(prev_len) = verified_refs.insert(member.object_ref.as_str(), member.byte_length)
+        {
+            if prev_len != member.byte_length {
+                bail!(
+                    "recovered modal manifest member `{relative}` has conflicting byte_length for shared CAS `{}`",
+                    member.object_ref
+                );
+            }
+            continue;
+        }
         let actual = store
             .cas()
             .verified_length(&member.object_ref)?
@@ -1233,5 +1250,64 @@ mod tests {
             &evidence,
         )
         .is_err());
+    }
+
+    #[test]
+    fn rolls_back_evidence_pin_on_failure_and_deduplicates_member_cas_verification() {
+        let fx = build_failed_modal_fixture(true);
+        let unrelated_active_pin = fx.store.cas().put(b"unrelated-active-pin").unwrap();
+        let (output, evidence, _) = build_manifest_and_evidence(&fx, "gen-pin-rollback", b"payload");
+        let manifest = decode_modal_eigen_manifest_v2(&output.bytes).unwrap();
+        let evidence_bytes = fullmag_session::canonical_json_bytes(&evidence);
+        let evidence_ref = fullmag_session::hex_sha256(&evidence_bytes);
+
+        let colliding_id = format!(
+            "recovered-modal-{}",
+            fullmag_session::canonical_json_sha256(&json!({
+                "run_id": fx.claim.run_id.as_str(),
+                "task_id": fx.claim.task_id.as_str(),
+                "attempt_id": fx.claim.attempt_id.as_str(),
+                "ownership_epoch": fx.claim.ownership_epoch.value(),
+                "generation_id": manifest.generation_id.as_str(),
+            }))
+        );
+        let problem = &fx.accepted.catalog.entries()[0].problem().clone();
+        let step = &fx.accepted.study.steps[0];
+        let plan = fx.accepted.lowered.steps[0].execution_plan.as_ref().unwrap();
+        let colliding = SolutionSet {
+            schema_version: SOLUTION_SET_SCHEMA_VERSION.into(),
+            solution_set_id: colliding_id,
+            revision: 1,
+            run_id: fx.claim.run_id.as_str().into(),
+            manifest_state: SolutionSetManifestState::Closed,
+            execution_status: SolutionExecutionStatus::Failed,
+            scientific_assessment: unassessed("colliding test record"),
+            provenance: solution_provenance(&fx.accepted, step, problem, plan).unwrap(),
+            members: Vec::new(),
+            coverage: Vec::new(),
+        };
+        fx.store.publish_solution_set(&colliding).unwrap();
+
+        let err = publish_recovered_modal_solution(
+            &fx.store,
+            &fx.accepted,
+            &fx.claim,
+            &fx.step_id,
+            &output,
+            &evidence,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("collides"), "expected collision error, got: {err}");
+
+        let pins_dir = fx.store.root().join("objects/pins");
+        assert!(
+            !pins_dir.join(format!("{evidence_ref}.json")).exists(),
+            "failed publish_recovered_modal_solution must release its newly created evidence CAS pin"
+        );
+        assert!(
+            pins_dir.join(format!("{unrelated_active_pin}.json")).exists(),
+            "unrelated pre-existing CAS pin must remain untouched"
+        );
     }
 }

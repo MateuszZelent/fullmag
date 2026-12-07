@@ -556,6 +556,7 @@ mod tests {
             ownership_epoch: claim.ownership_epoch.value(),
             case_id: "default".to_owned(),
             samples: vec![[0.0, 0.0, 0.0]],
+            resolved_device: Some("cpu".to_owned()),
         };
 
         let attempt = create_private_attempt_output_dir(&store, &claim).unwrap();
@@ -582,11 +583,22 @@ mod tests {
         let manifest_json = serde_json::to_vec(&json!({
             "schema_version": "frequency_domain_manifest.v1",
             "study_product": "modal_eigen",
+            "scope_id": "scope:modal-eigen",
             "session_id": session_id,
             "run_id": run_id,
             "stage_id": step_id,
             "stage_kind": "eigenmodes",
             "runtime_id": runtime_id,
+            "requested_execution": {
+                "backend": "fem",
+                "device": "cpu",
+                "precision": "double",
+                "operator": "full_2x2",
+                "execution_mode": "strict",
+            },
+            "resolved_execution": {
+                "device": "cpu",
+            },
         }))
         .unwrap();
         let solver_diag_json = serde_json::to_vec(&json!({
@@ -819,11 +831,22 @@ mod tests {
                 serde_json::to_vec(&json!({
                     "schema_version": "frequency_domain_manifest.v1",
                     "study_product": "modal_eigen",
+                    "scope_id": "scope:modal-eigen",
                     "session_id": session_id,
                     "run_id": run_id,
                     "stage_id": step_id,
                     "stage_kind": "eigenmodes",
                     "runtime_id": runtime_id,
+                    "requested_execution": {
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double",
+                        "operator": "full_2x2",
+                        "execution_mode": "strict",
+                    },
+                    "resolved_execution": {
+                        "device": "cpu",
+                    },
                 }))
                 .unwrap(),
             ),
