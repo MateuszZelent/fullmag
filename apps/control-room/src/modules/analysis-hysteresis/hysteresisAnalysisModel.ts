@@ -38,6 +38,7 @@ import {
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   buildHysteresisChartOption,
+  getPointYValue,
   resolveHysteresisChartPointById,
   type HysteresisChartColors,
   type YAxisKey,
@@ -410,20 +411,7 @@ export function getHysteresisPointYValue(
   point: HysteresisPointSchema,
   yAxisKey: YAxisKey,
 ): number {
-  switch (yAxisKey) {
-    case "m_parallel":
-      return point.m_parallel;
-    case "m_oop":
-      return point.m_oop;
-    case "m_ip":
-      return point.m_ip;
-    case "m_avg_x":
-      return point.m_avg[0] ?? 0;
-    case "m_avg_y":
-      return point.m_avg[1] ?? 0;
-    case "m_avg_z":
-      return point.m_avg[2] ?? 0;
-  }
+  return getPointYValue(point, yAxisKey);
 }
 
 /**

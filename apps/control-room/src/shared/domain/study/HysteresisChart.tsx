@@ -75,7 +75,125 @@ export type YAxisKey =
   | "m_ip"
   | "m_avg_x"
   | "m_avg_y"
-  | "m_avg_z";
+  | "m_avg_z"
+  | "mtj_resistance_ohm"
+  | "mtj_voltage_v"
+  | "mtj_current_a"
+  | "mtj_conductance_s"
+  | "mtj_tmr"
+  | "vortex_core_local_energy_j";
+
+export interface HysteresisYAxisMeta {
+  readonly key: YAxisKey;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly axisName: string;
+  readonly unit: string;
+  readonly isElectricalOrVortex: boolean;
+}
+
+export const HYSTERESIS_Y_AXIS_META: Readonly<Record<YAxisKey, HysteresisYAxisMeta>> = {
+  m_parallel: {
+    key: "m_parallel",
+    label: "M∥ (Parallel)",
+    shortLabel: "M",
+    axisName: "Magnetization M/Ms (parallel)",
+    unit: "",
+    isElectricalOrVortex: false,
+  },
+  m_oop: {
+    key: "m_oop",
+    label: "M_oop (z)",
+    shortLabel: "M",
+    axisName: "Magnetization M/Ms (oop)",
+    unit: "",
+    isElectricalOrVortex: false,
+  },
+  m_ip: {
+    key: "m_ip",
+    label: "M_ip (In-plane)",
+    shortLabel: "M",
+    axisName: "Magnetization M/Ms (ip)",
+    unit: "",
+    isElectricalOrVortex: false,
+  },
+  m_avg_x: {
+    key: "m_avg_x",
+    label: "⟨mx⟩",
+    shortLabel: "M",
+    axisName: "Magnetization M/Ms (avg_x)",
+    unit: "",
+    isElectricalOrVortex: false,
+  },
+  m_avg_y: {
+    key: "m_avg_y",
+    label: "⟨my⟩",
+    shortLabel: "M",
+    axisName: "Magnetization M/Ms (avg_y)",
+    unit: "",
+    isElectricalOrVortex: false,
+  },
+  m_avg_z: {
+    key: "m_avg_z",
+    label: "⟨mz⟩",
+    shortLabel: "M",
+    axisName: "Magnetization M/Ms (avg_z)",
+    unit: "",
+    isElectricalOrVortex: false,
+  },
+  mtj_resistance_ohm: {
+    key: "mtj_resistance_ohm",
+    label: "R [Ω] (Resistance)",
+    shortLabel: "R",
+    axisName: "Resistance R [Ω]",
+    unit: "Ω",
+    isElectricalOrVortex: true,
+  },
+  mtj_voltage_v: {
+    key: "mtj_voltage_v",
+    label: "V [V] (Voltage)",
+    shortLabel: "V",
+    axisName: "Voltage V [V]",
+    unit: "V",
+    isElectricalOrVortex: true,
+  },
+  mtj_current_a: {
+    key: "mtj_current_a",
+    label: "I [A] (Current)",
+    shortLabel: "I",
+    axisName: "Current I [A]",
+    unit: "A",
+    isElectricalOrVortex: true,
+  },
+  mtj_conductance_s: {
+    key: "mtj_conductance_s",
+    label: "G [S] (Conductance)",
+    shortLabel: "G",
+    axisName: "Conductance G [S]",
+    unit: "S",
+    isElectricalOrVortex: true,
+  },
+  mtj_tmr: {
+    key: "mtj_tmr",
+    label: "TMR [ratio]",
+    shortLabel: "TMR",
+    axisName: "TMR [ratio]",
+    unit: "",
+    isElectricalOrVortex: true,
+  },
+  vortex_core_local_energy_j: {
+    key: "vortex_core_local_energy_j",
+    label: "E_core [J] (Vortex Core Energy)",
+    shortLabel: "E_core",
+    axisName: "Vortex Core Local Energy E_core [J]",
+    unit: "J",
+    isElectricalOrVortex: true,
+  },
+};
+
+export const HYSTERESIS_Y_AXIS_OPTIONS: readonly HysteresisYAxisMeta[] = Object.values(
+  HYSTERESIS_Y_AXIS_META,
+);
 type XAxisUnit = "mT" | "kA/m";
 type ViewMode = "full" | "virgin" | "forward" | "return" | "minor" | "oop-ip-overlay" | "rgb-overlay" | "angular-family";
 type ChartDataPoint = [number, number, number];
@@ -342,7 +460,11 @@ function isViewMode(value: string): value is ViewMode {
   return value === "full" || value === "virgin" || value === "forward" || value === "return" || value === "minor" || value === "oop-ip-overlay" || value === "rgb-overlay" || value === "angular-family";
 }
 
-function getPointYValue(p: HysteresisPointSchema, key: YAxisKey): number {
+function finiteOrNaN(raw: number | null | undefined): number {
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : Number.NaN;
+}
+
+export function getPointYValue(p: HysteresisPointSchema, key: YAxisKey): number {
   switch (key) {
     case "m_parallel":
       return p.m_parallel;
@@ -356,7 +478,41 @@ function getPointYValue(p: HysteresisPointSchema, key: YAxisKey): number {
       return p.m_avg[1] ?? 0;
     case "m_avg_z":
       return p.m_avg[2] ?? 0;
+    case "mtj_resistance_ohm":
+      return finiteOrNaN(p.mtj_resistance_ohm);
+    case "mtj_voltage_v":
+      return finiteOrNaN(p.mtj_voltage_v);
+    case "mtj_current_a":
+      return finiteOrNaN(p.mtj_current_a);
+    case "mtj_conductance_s":
+      return finiteOrNaN(p.mtj_conductance_s);
+    case "mtj_tmr":
+      return finiteOrNaN(p.mtj_tmr);
+    case "vortex_core_local_energy_j":
+      return finiteOrNaN(p.vortex_core_local_energy_j);
   }
+}
+
+export function formatHysteresisScrubberYReadout(
+  point: HysteresisPointSchema,
+  key: YAxisKey,
+): string {
+  const meta = HYSTERESIS_Y_AXIS_META[key];
+  const value = getPointYValue(point, key);
+  if (!meta.isElectricalOrVortex) {
+    return `${meta.shortLabel} = ${value.toFixed(5)}`;
+  }
+  if (!Number.isFinite(value)) {
+    return `${meta.shortLabel} = —`;
+  }
+  const absVal = Math.abs(value);
+  const formatted =
+    absVal === 0
+      ? "0"
+      : absVal >= 1e-3 && absVal < 1e4
+        ? value.toPrecision(5)
+        : value.toExponential(3);
+  return meta.unit ? `${meta.shortLabel} = ${formatted} ${meta.unit}` : `${meta.shortLabel} = ${formatted}`;
 }
 
 function uniqueHysteresisPointsById(
@@ -721,6 +877,8 @@ export function getProgressYValue(
       return mAvg[1] ?? null;
     case "m_avg_z":
       return mAvg[2] ?? null;
+    default:
+      return null;
   }
 }
 
@@ -1271,8 +1429,8 @@ export function buildHysteresisChartOption({
         : viewMode === "rgb-overlay"
           ? "Magnetization M/Ms (x / y / z)"
           : viewMode === "angular-family"
-            ? `Magnetization M/Ms (${yAxisKey.replace("m_", "")}) by angle`
-        : `Magnetization M/Ms (${yAxisKey.replace("m_", "")})`,
+            ? `${HYSTERESIS_Y_AXIS_META[yAxisKey].axisName} by angle`
+            : HYSTERESIS_Y_AXIS_META[yAxisKey].axisName,
       splitLine: { show: true, lineStyle: { color: colors.border } },
       axisLabel: { color: colors.axis },
     },
@@ -1702,12 +1860,11 @@ function HysteresisChartPresentational({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="m_parallel">M_parallel</SelectItem>
-              <SelectItem value="m_oop">M_oop</SelectItem>
-              <SelectItem value="m_ip">M_ip</SelectItem>
-              <SelectItem value="m_avg_x">M_x</SelectItem>
-              <SelectItem value="m_avg_y">M_y</SelectItem>
-              <SelectItem value="m_avg_z">M_z</SelectItem>
+              {HYSTERESIS_Y_AXIS_OPTIONS.map((option) => (
+                <SelectItem key={option.key} value={option.key}>
+                  {option.label}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
 
@@ -1864,7 +2021,7 @@ function HysteresisChartPresentational({
             </span>
             {activePoint && (
               <span className="fm-hysteresis-scrubber-active">
-                H = {activePoint.field_value_mT.toFixed(2)} mT | M = {getPointYValue(activePoint, yAxisKey).toFixed(5)}
+                H = {activePoint.field_value_mT.toFixed(2)} mT | {formatHysteresisScrubberYReadout(activePoint, yAxisKey)}
               </span>
             )}
             {!activePoint && liveFieldValue != null && (
