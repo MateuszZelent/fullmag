@@ -1244,6 +1244,9 @@ fn refresh_interactive_preview_runtime_display(
         fullmag_runner::DisplayPayload::VectorField(mut field)
         | fullmag_runner::DisplayPayload::SpatialScalar(mut field) => {
             field.config_revision = display_selection.revision;
+            if field.source_step == 0 {
+                field.source_revision = display_selection.revision;
+            }
             Some(field)
         }
         fullmag_runner::DisplayPayload::GlobalScalar { .. } => None,

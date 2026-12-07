@@ -148,10 +148,17 @@ async function runFrozenSpinsAuthoringWorkflow(page) {
 
   await page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 });
   await waitForWorkspace(page);
-  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  const refreshButton = page.getByRole('button', { name: 'Refresh', exact: true });
+  if (await refreshButton.isVisible().catch(() => false)) {
+    await refreshButton.click();
+  }
   await page.waitForTimeout(2_000);
   const filter = page.getByRole('searchbox', { name: 'Filter explorer' });
   await filter.fill('pin');
+  const expandAllButton = page.getByRole('button', { name: 'Expand all explorer nodes' });
+  if (await expandAllButton.isVisible().catch(() => false)) {
+    await expandAllButton.click();
+  }
   await page
     .getByRole('treeitem', { name: 'Frozen Spins', exact: true })
     .last()
@@ -167,8 +174,9 @@ async function runFrozenSpinsAuthoringWorkflow(page) {
     const previewResponsePromise = page.waitForResponse(
       (response) =>
         response.request().method() === 'POST' &&
-        new URL(response.url()).pathname ===
-          '/v2/sessions/current/model/frozen-spins/previews',
+        /^\/v2\/sessions\/[^/]+\/model\/frozen-spins\/previews$/.test(
+          new URL(response.url()).pathname,
+        ),
       { timeout: 60_000 },
     );
     await page.getByRole('button', { name: 'Preview mask', exact: true }).click();
@@ -197,7 +205,20 @@ async function runFrozenSpinsAuthoringWorkflow(page) {
       previewResponse.status() === 409 &&
       previewFailureBody.includes('selection_stale_revision');
     if (!transientRevisionRace || attempt === 5) break;
-    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    if (await refreshButton.isVisible().catch(() => false)) {
+      await refreshButton.click();
+    } else {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 });
+      await waitForWorkspace(page);
+      await page.getByRole('searchbox', { name: 'Filter explorer' }).fill('pin');
+      if (await expandAllButton.isVisible().catch(() => false)) {
+        await expandAllButton.click();
+      }
+      await page
+        .getByRole('treeitem', { name: 'Frozen Spins', exact: true })
+        .last()
+        .click();
+    }
     await page.waitForTimeout(1_000);
   }
   assert(
@@ -259,14 +280,30 @@ async function runFrozenSpinsAuthoringWorkflow(page) {
     `Frozen Spins activation failed with HTTP ${activationResponse.status()}: ${JSON.stringify(activationResponseBody)}`,
   );
   await inspector.getByText('pending', { exact: true }).first().waitFor({ timeout: 30_000 });
-  const solveCommandResponsePromise = page.waitForResponse(
-    (response) =>
-      response.request().method() === 'POST' &&
-      new URL(response.url()).pathname === '/v2/sessions/current/simulation/commands',
-    { timeout: 30_000 },
-  );
-  await page.getByRole('button', { name: 'Compute Study', exact: true }).click();
-  const solveCommandResponse = await solveCommandResponsePromise;
+  let solveCommandResponse;
+  try {
+    const solveCommandResponsePromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'POST' &&
+        /^\/v2\/sessions\/[^/]+\/simulation\/commands$/.test(
+          new URL(response.url()).pathname,
+        ),
+      { timeout: 30_000 },
+    );
+    await page.getByRole('button', { name: 'Compute Study', exact: true }).click();
+    solveCommandResponse = await solveCommandResponsePromise;
+  } catch (error) {
+    const [statusAtTimeout, sceneAtTimeout, manifestAtTimeout, prepAtTimeout] = await Promise.all([
+      apiJson('/v2/sessions/current/status').then((r) => r.value).catch((e) => String(e)),
+      apiJson('/v2/sessions/current/model/scene').then((r) => r.value?.revision ?? r.value).catch((e) => String(e)),
+      apiJson('/v2/sessions/current/meshing/meshes/shared-domain/manifest').then((r) => r.value).catch((e) => String(e)),
+      apiJson('/v2/sessions/current/simulation/preparation').then((r) => r.value).catch((e) => String(e)),
+    ]);
+    throw new Error(
+      `Compute Study did not dispatch /simulation/commands.\nStatus: ${JSON.stringify(statusAtTimeout, null, 2)}\nScene revision: ${JSON.stringify(sceneAtTimeout)}\nManifest: ${JSON.stringify(manifestAtTimeout, null, 2)}\nPreparation: ${JSON.stringify(prepAtTimeout, null, 2)}\nRecent network:\n${JSON.stringify(networkLog.slice(-20), null, 2)}`,
+      { cause: error },
+    );
+  }
   const solveCommandResponseBody = await solveCommandResponse.json();
   assert(
     solveCommandResponse.ok() && solveCommandResponseBody?.accepted === true,
@@ -308,6 +345,28 @@ async function runFrozenSpinsAuthoringWorkflow(page) {
   await page
     .getByRole('button', { name: 'Show solver frozen_spins in 3D', exact: true })
     .click();
+  if (!(await page.locator('[aria-label="Render diagnostics"]').isVisible().catch(() => false))) {
+    const layersButton = page
+      .locator('.fm-viewport-3d')
+      .getByRole('button', { name: 'Layers', exact: true });
+    if (
+      (await layersButton.isVisible().catch(() => false)) &&
+      !(await page.locator('[aria-label="View layers"]').isVisible().catch(() => false))
+    ) {
+      await layersButton.click();
+      await page.locator('[aria-label="View layers"]').waitFor({ state: 'visible', timeout: 5_000 });
+    }
+    const renderDetailsButton = page.getByRole('button', {
+      name: 'Render details',
+      exact: true,
+    });
+    if (await renderDetailsButton.isVisible().catch(() => false)) {
+      await renderDetailsButton.click();
+      await page
+        .locator('[aria-label="Render diagnostics"]')
+        .waitFor({ state: 'visible', timeout: 5_000 });
+    }
+  }
   const renderFieldMeta = (
     await apiJson('/v2/sessions/current/data/fields/frozen_spins/meta?component=full')
   ).value;
@@ -317,7 +376,10 @@ async function runFrozenSpinsAuthoringWorkflow(page) {
   try {
     await page.waitForFunction(
       (fdmPath) => {
-        const text = document.querySelector('.fm-viewport-3d')?.textContent ?? '';
+        const text = [
+          document.querySelector('.fm-viewport-3d')?.textContent ?? '',
+          document.querySelector('[aria-label="Render diagnostics"]')?.textContent ?? '',
+        ].join('\n');
         const femScalarCarrierAdopted =
           (text.includes('scalar-complete') || text.includes('state=derived-global')) &&
           !text.includes('surface-colors-unavailable');
@@ -338,8 +400,14 @@ async function runFrozenSpinsAuthoringWorkflow(page) {
     const visualizationAtTimeout = (
       await apiJson('/v2/sessions/current/visualization/state')
     ).value;
+    const diagnosticsAtTimeout = (await page
+      .locator('[aria-label="Render diagnostics"]')
+      .isVisible()
+      .catch(() => false))
+      ? await page.locator('[aria-label="Render diagnostics"]').innerText()
+      : '';
     throw new Error(
-      `Frozen Spins 3D quantity was not render-ready. Viewport state:\n${await page.locator('.fm-viewport-3d').innerText()}\nField meta:\n${JSON.stringify(fieldAtTimeout, null, 2)}\nVisualization state:\n${JSON.stringify(visualizationAtTimeout, null, 2)}\nFrozen Spins data-plane responses:\n${JSON.stringify(networkLog.filter((entry) => entry.url.includes('/data/fields/frozen_spins')), null, 2)}`,
+      `Frozen Spins 3D quantity was not render-ready. Viewport state:\n${await page.locator('.fm-viewport-3d').innerText()}\nRender diagnostics:\n${diagnosticsAtTimeout}\nField meta:\n${JSON.stringify(fieldAtTimeout, null, 2)}\nVisualization state:\n${JSON.stringify(visualizationAtTimeout, null, 2)}\nFrozen Spins data-plane responses:\n${JSON.stringify(networkLog.filter((entry) => entry.url.includes('/data/fields/frozen_spins')), null, 2)}`,
       { cause: error },
     );
   }
@@ -350,7 +418,13 @@ async function runFrozenSpinsAuthoringWorkflow(page) {
   const field = (
     await apiJson('/v2/sessions/current/data/fields/frozen_spins/meta?component=full')
   ).value;
-  const viewportText = await page.locator('.fm-viewport-3d').innerText();
+  const diagnosticsText = (await page
+    .locator('[aria-label="Render diagnostics"]')
+    .isVisible()
+    .catch(() => false))
+    ? await page.locator('[aria-label="Render diagnostics"]').innerText()
+    : '';
+  const viewportText = `${await page.locator('.fm-viewport-3d').innerText()}\n${diagnosticsText}`;
   const visualizationState = (
     await apiJson('/v2/sessions/current/visualization/state')
   ).value;

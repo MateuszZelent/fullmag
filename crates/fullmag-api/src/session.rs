@@ -1466,14 +1466,34 @@ fn same_live_magnetization_projection(
         return false;
     }
     match (previous, next) {
-        (
-            Some(previous),
-            Some(mut next),
-        ) if previous.kind == EffectiveFieldSourceKind::LegacyLiveMagnetization
-            && next.kind == EffectiveFieldSourceKind::Latest =>
-        {
-            next.kind = previous.kind;
-            previous == next
+        (Some(previous), Some(next)) => {
+            // Different live transport projections (LegacyLiveMagnetization,
+            // Preview, or promoted Latest) and idle display-selection refreshes
+            // can re-export the identical magnetization state with a different
+            // display/config revision, optional step-0 timestamp, or wall-clock
+            // materialization timestamp. Preserve the authoritative `m`
+            // source-state revision whenever the physical step, time, domain
+            // shape, explicit baseline revision, authored frame, and sample
+            // payload are unchanged.
+            let compatible_step = previous.source_step == next.source_step
+                || matches!(
+                    (previous.source_step, next.source_step),
+                    (None, Some(0)) | (Some(0), None)
+                );
+            let compatible_time = match (
+                previous.source_time_seconds_bits,
+                next.source_time_seconds_bits,
+            ) {
+                (Some(prev_time), Some(next_time)) => prev_time == next_time,
+                (None, _) | (_, None) => true,
+            };
+            compatible_step
+                && compatible_time
+                && previous.baseline_revision == next.baseline_revision
+                && previous.value_count == next.value_count
+                && previous.grid == next.grid
+                && previous.payload_hash == next.payload_hash
+                && previous.authored_frame_hash == next.authored_frame_hash
         }
         _ => false,
     }
@@ -6336,6 +6356,87 @@ mod tests {
         assert!(
             current.field_samples_revision > first_sample_revision,
             "field samples revision must advance so realtime emits fields:samples and field-vector ETags change"
+        );
+    }
+
+    #[test]
+    fn idle_display_refresh_preserves_magnetization_source_state_revision() {
+        let mut current = test_current_snapshot();
+        current.metadata = Some(
+            json!({
+                "artifact_layout": {
+                    "backend": "fdm",
+                    "grid_cells": [1, 1, 1]
+                }
+            })
+            .into(),
+        );
+        add_physical_observation(&mut current, 0, Some(0.0));
+
+        let mut initial = preview_field("m");
+        initial.source_step = 0;
+        initial.source_time_seconds = Some(0.0);
+        initial.source_revision = 1;
+        initial.config_revision = 1;
+        initial.materialized_at_unix_ms = 1_700_000_000_100;
+        initial.vector_field_values = vec![0.0, 1.0, 0.0];
+
+        apply_current_live_field_frame(
+            &mut current,
+            CurrentLiveFieldFrameRequest {
+                session_id: "test-session".to_string(),
+                latest_fields: None,
+                replace_latest_fields: false,
+                field_generation: None,
+                preview_fields: Some(vec![initial.clone()]),
+                clear_preview_cache: false,
+            },
+        )
+        .expect("initial m preview frame should apply");
+        let first_revision = current.field_quantity_revisions["m"];
+        assert!(first_revision > 0);
+
+        let mut reexported = initial.clone();
+        reexported.source_revision = 2;
+        reexported.config_revision = 2;
+        reexported.materialized_at_unix_ms = 1_700_000_000_900;
+        apply_current_live_field_frame(
+            &mut current,
+            CurrentLiveFieldFrameRequest {
+                session_id: "test-session".to_string(),
+                latest_fields: None,
+                replace_latest_fields: false,
+                field_generation: None,
+                preview_fields: Some(vec![reexported]),
+                clear_preview_cache: false,
+            },
+        )
+        .expect("display-selection re-export of unchanged m should apply");
+        assert_eq!(
+            current.field_quantity_revisions["m"], first_revision,
+            "display-selection refresh of identical m must not churn source_state_revision"
+        );
+
+        let mut modified = initial;
+        modified.source_revision = 3;
+        modified.config_revision = 3;
+        modified.materialized_at_unix_ms = 1_700_000_001_500;
+        modified.vector_field_values = vec![1.0, 0.0, 0.0];
+        apply_current_live_field_frame(
+            &mut current,
+            CurrentLiveFieldFrameRequest {
+                session_id: "test-session".to_string(),
+                latest_fields: None,
+                replace_latest_fields: false,
+                field_generation: None,
+                preview_fields: Some(vec![modified]),
+                clear_preview_cache: false,
+            },
+        )
+        .expect("changed m payload should apply");
+        assert!(
+            current.field_quantity_revisions["m"] > first_revision,
+            "changed m payload must advance source_state_revision"
         );
     }
 
