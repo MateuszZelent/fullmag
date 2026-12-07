@@ -845,11 +845,32 @@ async function readAndAssertHudDomLayout(page) {
 async function switchThemeThroughUi(page, targetTheme, timeout) {
   const currentPreference = await page.locator("html").getAttribute("data-theme-preference");
   if (currentPreference === targetTheme) return;
-  const group = page.getByRole("radiogroup", { name: /^Color theme:/ });
-  await group.waitFor({ state: "visible", timeout });
-  if (await group.count() !== 1) throw new Error("Expected one visible color theme control");
   const label = { dark: "Dark", light: "Light", system: "System" }[targetTheme];
-  await group.getByRole("radio", { name: label, exact: true }).click({ timeout });
+  const group = page.getByRole("radiogroup", { name: /^Color theme:/ });
+  if (await group.first().isVisible().catch(() => false)) {
+    if (await group.count() !== 1) throw new Error("Expected one visible color theme control");
+    await group.getByRole("radio", { name: label, exact: true }).click({ timeout });
+  } else {
+    const menubar = page.getByRole("menubar", { name: "Application menu" });
+    if (await menubar.isVisible().catch(() => false)) {
+      await menubar.getByRole("button", { name: "View", exact: true }).click({ timeout });
+    } else {
+      await page.getByRole("button", { name: "Main menu", exact: true }).click({ timeout });
+      const viewSubTrigger = page.getByRole("menuitem", { name: "View", exact: true });
+      await viewSubTrigger.waitFor({ state: "visible", timeout });
+      await viewSubTrigger.hover({ timeout });
+    }
+    const colorThemeTrigger = page.getByRole("menuitem", { name: "Color Theme", exact: true });
+    await colorThemeTrigger.waitFor({ state: "visible", timeout });
+    await colorThemeTrigger.hover({ timeout });
+    const option = page.getByRole("menuitemcheckbox", { name: label, exact: true });
+    if (!(await option.isVisible().catch(() => false))) {
+      await colorThemeTrigger.focus({ timeout });
+      await page.keyboard.press("ArrowRight");
+    }
+    await option.waitFor({ state: "visible", timeout });
+    await option.click({ timeout });
+  }
   await page.waitForFunction(
     (theme) => document.documentElement.dataset.themePreference === theme &&
       document.documentElement.dataset.theme === (theme === "system"

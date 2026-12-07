@@ -429,7 +429,7 @@ export default function StatusBarModule() {
       state: statusFreshness,
       title: apiErrorDetails
         ? `${apiErrorDetails.errorMessage} (${apiErrorDetails.apiBase})`
-        : kernel.api.getBaseUrl(),
+        : kernel.api?.getBaseUrl?.() ?? "",
     },
     {
       label: "Realtime",
