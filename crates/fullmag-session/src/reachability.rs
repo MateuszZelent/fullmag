@@ -1696,6 +1696,15 @@ impl StoreWalker {
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let relative = format!("{prefix}/{name}");
+                if name == "worker-attempts"
+                    && prefix.strip_prefix("runs/").is_some_and(|run| !run.contains('/'))
+                {
+                    if !file_type.is_dir() {
+                        bail!("unsupported session run entry `{relative}`");
+                    }
+                    reject_link_chain(&self.root, &relative)?;
+                    continue;
+                }
                 if file_type.is_dir() {
                     pending.push((entry.path(), relative));
                     continue;
@@ -6976,5 +6985,87 @@ mod modal_eigen_manifest_v2_tests {
         archive_docs.remove(&format!("objects/sha256/{blob_ref}"));
         let missing_report = walk_archive_documents(&archive_docs, ReachabilityMode::Restore).unwrap();
         assert!(!missing_report.complete);
+    }
+
+    #[test]
+    fn worker_attempts_directory_allows_store_gc_and_rejects_symlinks_while_archive_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::SessionStore::open(dir.path().join("store")).unwrap();
+        let run_id = "run-worker-attempts-gc";
+        let now = chrono::Utc::now();
+        let run_dir = store.root().join("runs").join(run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let run_manifest_bytes = serde_json::to_vec(&crate::types::FmsRunManifest {
+            run_id: run_id.into(),
+            status: crate::types::RunStatus::Completed,
+            study_kind: "modal_eigen".into(),
+            backend: "fem".into(),
+            precision: "f64".into(),
+            started_at: now,
+            finished_at: Some(now),
+            total_steps: 1,
+            total_time_s: 1.0,
+            plan_ref: None,
+            live_state_ref: None,
+            latest_checkpoint_ref: None,
+            artifact_index_ref: None,
+        })
+        .unwrap();
+        std::fs::write(run_dir.join("run_manifest.json"), &run_manifest_bytes).unwrap();
+
+        let attempt_dir = run_dir
+            .join("worker-attempts")
+            .join("task-1")
+            .join("attempt-1")
+            .join("epoch-1");
+        std::fs::create_dir_all(attempt_dir.join("frequency_domain")).unwrap();
+        std::fs::write(attempt_dir.join("worker_execution_started.v1.json"), b"{}").unwrap();
+        std::fs::write(attempt_dir.join("worker_execution_completed.v1.json"), b"{}").unwrap();
+        std::fs::write(attempt_dir.join("frequency_domain/generation.v2.json"), b"{}").unwrap();
+
+        let report = walk_store_root(store.root(), ReachabilityMode::Gc).unwrap();
+        assert!(report.complete);
+        store.release_published_pins().unwrap();
+        assert!(store.gc_preview().unwrap().candidates.is_empty());
+
+        // ArchiveWalker must continue rejecting `worker-attempts/` inside untrusted `.fms` archives.
+        let archive_docs = HashMap::from([
+            (
+                format!("runs/{run_id}/run_manifest.json"),
+                run_manifest_bytes,
+            ),
+            (
+                format!("runs/{run_id}/worker-attempts/task-1/attempt-1/epoch-1/worker_execution_started.v1.json"),
+                b"{}".to_vec(),
+            ),
+        ]);
+        let restore_report = walk_archive_documents(&archive_docs, ReachabilityMode::Restore).unwrap();
+        assert!(!restore_report.complete);
+        assert!(
+            restore_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown archive run document")),
+            "{:?}",
+            restore_report.warnings
+        );
+        assert!(walk_archive_documents(&archive_docs, ReachabilityMode::Gc).is_err());
+
+        // Symlink at `runs/<run_id>/worker-attempts` must still be rejected.
+        #[cfg(unix)]
+        {
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_store = crate::SessionStore::open(sym_dir.path().join("store")).unwrap();
+            let sym_run_dir = sym_store.root().join("runs/run-sym");
+            let outside_dir = sym_dir.path().join("outside");
+            std::fs::create_dir_all(&sym_run_dir).unwrap();
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, sym_run_dir.join("worker-attempts")).unwrap();
+            let err = walk_store_root(sym_store.root(), ReachabilityMode::Gc).unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink rejection error, got: {err:#}"
+            );
+        }
     }
 }

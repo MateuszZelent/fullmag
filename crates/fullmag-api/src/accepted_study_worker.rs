@@ -2610,8 +2610,8 @@ fn expected_output_binding_for_contract(
     }
     match port.data_kind {
         StudyPortDataKind::Artifact if port.port_id == fullmag_application::MODAL_EIGEN_OUTPUT_PORT => Ok((
-            "artifact", fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_ID,
-            fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_VERSION,
+            "artifact", fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID,
+            fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_VERSION,
         )),
         StudyPortDataKind::Artifact if port.port_id == fullmag_application::FEM_RELAX_STAGE_HANDOFF_PORT_ID => Ok((
             "artifact", fullmag_application::FEM_RELAX_STAGE_HANDOFF_CODEC_ID,
@@ -2666,6 +2666,13 @@ fn frozen_output_binding(port: &StudyOutputPort, codec_id: &str, version: &str) 
     matches!(port.data_kind, StudyPortDataKind::State | StudyPortDataKind::InitialState)
         && codec_id == fullmag_application::STUDY_FROZEN_STATE_CODEC_ID
         && version == fullmag_application::STUDY_FROZEN_STATE_CODEC_VERSION
+}
+
+fn legacy_modal_output_binding(port: &StudyOutputPort, codec_id: &str, version: &str) -> bool {
+    port.data_kind == StudyPortDataKind::Artifact
+        && port.port_id == fullmag_application::MODAL_EIGEN_OUTPUT_PORT
+        && codec_id == fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_ID
+        && version == fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_VERSION
 }
 
 fn persist_completed_worker_execution(
@@ -3111,6 +3118,13 @@ fn recover_completed_worker_execution_from_receipt(
         {
             bail!("recovered antenna package exceeds its codec read budget");
         }
+        if output.codec_id == fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID
+            && output.byte_count > u64::try_from(
+                fullmag_application::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES,
+            )?
+        {
+            bail!("recovered modal eigen manifest exceeds its codec read budget");
+        }
         record_size(&output.object_ref, output.byte_count)?;
     }
     if let Some(source) = &completed.observation_source {
@@ -3152,7 +3166,8 @@ fn recover_completed_worker_execution_from_receipt(
         if output.case_id != expected_identity.case_id
             || output.data_kind != data_kind
             || ((output.codec_id != codec_id || output.codec_version != codec_version)
-                && !frozen_output_binding(port, &output.codec_id, &output.codec_version))
+                && !frozen_output_binding(port, &output.codec_id, &output.codec_version)
+                && !legacy_modal_output_binding(port, &output.codec_id, &output.codec_version))
         {
             bail!(
                 "completed worker output `{}` differs from its accepted port",
@@ -5040,6 +5055,12 @@ fn apply_accepted_start_effect(
         fullmag_runtime_control::validate_study_task_completion(store, claim)
     })
     .context("validate accepted worker completion barrier")?;
+    if let Err(error) = retry_store_writer_busy(|| store.release_published_pins()) {
+        tracing::warn!(
+            error = %error,
+            "deferring published CAS pin retirement after durable output catalog commit"
+        );
+    }
     let recovered_before_completion =
         retry_store_writer_busy(|| fullmag_runtime_control::recover_coordinator(store, claim))
             .context("recover worker coordinator before completion publication")?;

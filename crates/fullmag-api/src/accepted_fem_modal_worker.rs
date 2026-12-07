@@ -2,9 +2,13 @@
 
 use anyhow::{bail, Context, Result};
 use fullmag_application::{
-    decode_modal_eigen_bundle, encode_modal_eigen_bundle, ModalEigenBundle, PreparationBinding,
+    decode_modal_eigen_bundle, decode_modal_eigen_manifest_v2, encode_modal_eigen_manifest_v2,
+    ModalEigenBundle, ModalEigenManifestMember, ModalEigenManifestOwner,
+    ModalEigenManifestRecovery, ModalEigenManifestV2, PreparationBinding,
     MODAL_EIGEN_BUNDLE_CODEC_ID, MODAL_EIGEN_BUNDLE_CODEC_VERSION, MODAL_EIGEN_BUNDLE_MAX_BYTES,
-    MODAL_EIGEN_OUTPUT_PORT,
+    MODAL_EIGEN_MANIFEST_CODEC_ID, MODAL_EIGEN_MANIFEST_CODEC_VERSION,
+    MODAL_EIGEN_MANIFEST_MAX_MEMBERS, MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES,
+    MODAL_EIGEN_MANIFEST_SCHEMA_V2, MODAL_EIGEN_OUTPUT_PORT,
 };
 use fullmag_authoring::{StudyOutputPort, StudyPortDataKind};
 use fullmag_ir::{BackendTarget, KSamplingIR};
@@ -15,8 +19,18 @@ use fullmag_runtime_control::{AcceptedStudySnapshot, AcceptedWorkerStep, StudyOu
 use fullmag_session::SessionStore;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Debug)]
+pub(crate) struct ModalManifestPublishContext {
+    pub(crate) identity: FrequencyDomainArtifactIdentity,
+    pub(crate) task_id: String,
+    pub(crate) attempt_id: String,
+    pub(crate) ownership_epoch: u64,
+    pub(crate) case_id: String,
+    pub(crate) samples: Vec<[f64; 3]>,
+}
 
 pub(crate) struct PreparedModalExecution {
     pub(crate) problem: fullmag_ir::ProblemIR,
@@ -24,6 +38,9 @@ pub(crate) struct PreparedModalExecution {
     mesh: StageFemMeshAsset,
     pub(crate) identity: FrequencyDomainArtifactIdentity,
     relax_handoff: fullmag_runner::AcceptedFemRelaxStageHandoff,
+    task_id: String,
+    attempt_id: String,
+    ownership_epoch: u64,
     case_id: String,
     samples: Vec<[f64; 3]>,
     pub(crate) estimated_generation_bytes: u64,
@@ -34,6 +51,17 @@ pub(crate) struct PreparedModalExecution {
 impl PreparedModalExecution {
     pub(crate) fn sample_count(&self) -> usize {
         self.samples.len()
+    }
+
+    pub(crate) fn publish_context(&self) -> ModalManifestPublishContext {
+        ModalManifestPublishContext {
+            identity: self.identity.clone(),
+            task_id: self.task_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            ownership_epoch: self.ownership_epoch,
+            case_id: self.case_id.clone(),
+            samples: self.samples.clone(),
+        }
     }
 }
 
@@ -174,6 +202,9 @@ pub(crate) fn prepare(
         mesh,
         identity,
         relax_handoff,
+        task_id: step.claim.task_id.as_str().into(),
+        attempt_id: step.claim.attempt_id.as_str().into(),
+        ownership_epoch: step.claim.ownership_epoch.value(),
         case_id: case_id.into(),
         samples,
         estimated_generation_bytes,
@@ -314,6 +345,7 @@ pub(crate) fn preflight_storage_capacity(
 }
 
 pub(crate) fn execute(
+    store: &SessionStore,
     prepared: &PreparedModalExecution,
     root: &Path,
     interrupted: Option<&AtomicBool>,
@@ -345,85 +377,65 @@ pub(crate) fn execute(
     if result.status != RunStatus::Completed {
         bail!("native modal solve did not complete");
     }
-    let bytes = capture_bundle(root, MODAL_EIGEN_BUNDLE_MAX_BYTES)?;
-    let output = StudyOutputPayload {
-        port_id: MODAL_EIGEN_OUTPUT_PORT.into(),
-        case_id: prepared.case_id.clone(),
-        codec_id: MODAL_EIGEN_BUNDLE_CODEC_ID.into(),
-        codec_version: MODAL_EIGEN_BUNDLE_CODEC_VERSION.into(),
-        bytes,
-    };
-    validate_output(&output, prepared)?;
+    let context = prepared.publish_context();
+    let output = publish_streaming_manifest_v2(store, &context, root, None)?;
     Ok(Some(output))
 }
 
-fn capture_bundle(root: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-    let capture = artifact_generation::capture(root)?
-        .context("completed FEM modal solver has no artifact generation")?;
-    if !capture.is_immutable() {
-        bail!("accepted FEM modal execution requires an immutable artifact generation");
-    }
-    let commit = serde_json::to_vec_pretty(&capture.commit)?;
-    let mut used = commit
-        .len()
-        .checked_add(20)
-        .context("modal bundle size overflow")?;
-    for (path, member) in &capture.commit.content.members {
-        used = used
-            .checked_add(path.len() + 10)
-            .and_then(|total| total.checked_add(usize::try_from(member.byte_length).ok()?))
-            .context("modal bundle size overflow")?;
-    }
-    if used > max_bytes {
-        bail!("native FEM modal generation exceeds the accepted artifact budget");
-    }
-    let mut payloads = BTreeMap::new();
-    for (path, member) in &capture.commit.content.members {
-        payloads.insert(
-            path.clone(),
-            capture.read_member_bounded(root, path, member.byte_length)?,
-        );
-    }
-    capture.ensure_current(root)?;
-    encode_modal_eigen_bundle(&commit, &payloads, max_bytes).map_err(Into::into)
+fn checked_immutable_member_path(
+    root: &Path,
+    generation_id: &str,
+    relative: &str,
+) -> Result<PathBuf> {
+    use fullmag_session::frequency_domain_artifact_generation as fg;
+    fg::validate_member_path(relative)?;
+    let generation_name = generation_id
+        .strip_prefix("sha256:")
+        .filter(|value| fg::valid_digest(generation_id) && value.len() == 64)
+        .context("immutable generation ID is invalid")?;
+    let physical = format!("{}/{generation_name}/{relative}", fg::GENERATION_DIRECTORY);
+    fg::checked_path(root, &physical).map_err(Into::into)
 }
 
-fn validate_output(
-    output: &StudyOutputPayload,
-    prepared: &PreparedModalExecution,
-) -> Result<ModalEigenBundle> {
-    if output.port_id != MODAL_EIGEN_OUTPUT_PORT
-        || output.case_id != prepared.case_id
-        || output.codec_id != MODAL_EIGEN_BUNDLE_CODEC_ID
-        || output.codec_version != MODAL_EIGEN_BUNDLE_CODEC_VERSION
-    {
-        bail!("modal completion has another output port, case, or codec");
-    }
-    let bundle = decode_modal_eigen_bundle(&output.bytes, MODAL_EIGEN_BUNDLE_MAX_BYTES)?;
-    let identity = &prepared.identity;
-    if bundle.run_id != identity.run_id || bundle.stage_id != identity.stage_id {
-        bail!("modal result belongs to another run or stage");
-    }
-    let manifest: Value = serde_json::from_slice(
-        bundle
-            .payloads
-            .get("frequency_domain/manifest.v1.json")
-            .context("missing modal manifest")?,
-    )?;
+fn validate_modal_control_json_members(
+    identity: &FrequencyDomainArtifactIdentity,
+    expected_samples: &[[f64; 3]],
+    has_member: impl Fn(&str) -> bool,
+    mut read_member: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let manifest_bytes = read_member("frequency_domain/manifest.v1.json")?;
+    let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
     if manifest["session_id"].as_str() != Some(identity.session_id.as_str())
         || manifest["runtime_id"].as_str() != Some(identity.runtime_id.as_str())
+        || manifest
+            .get("run_id")
+            .is_some_and(|value| value.as_str() != Some(identity.run_id.as_str()))
+        || manifest
+            .get("stage_id")
+            .is_some_and(|value| value.as_str() != Some(identity.stage_id.as_str()))
     {
         bail!("modal result belongs to another session or worker attempt");
     }
-    let samples_valid = if let Some(path_bytes) = bundle.payloads.get("eigen/path.json") {
+    let solver_diag_bytes = read_member("eigen/diagnostics/solver.v1.json")?;
+    let _: Value =
+        serde_json::from_slice(&solver_diag_bytes).context("parse modal solver diagnostics")?;
+    let path_bytes = has_member("eigen/path.json")
+        .then(|| read_member("eigen/path.json"))
+        .transpose()?;
+    let spectrum_bytes = if path_bytes.is_none() && has_member("eigen/spectrum.v2.json") {
+        Some(read_member("eigen/spectrum.v2.json")?)
+    } else {
+        None
+    };
+    let samples_valid = if let Some(path_bytes) = path_bytes.as_deref() {
         let path: Value = serde_json::from_slice(path_bytes)?;
         let published = path["samples"]
             .as_array()
             .context("missing modal samples")?;
-        published.len() == prepared.samples.len()
+        published.len() == expected_samples.len()
             && published
                 .iter()
-                .zip(&prepared.samples)
+                .zip(expected_samples)
                 .enumerate()
                 .all(|(index, (sample, k))| {
                     sample["sample_index"].as_u64() == u64::try_from(index).ok()
@@ -442,12 +454,12 @@ fn validate_output(
                             })
                         })
                 })
-    } else if let Some(spectrum_bytes) = bundle.payloads.get("eigen/spectrum.v2.json") {
+    } else if let Some(spectrum_bytes) = spectrum_bytes.as_deref() {
         let spectrum: Value = serde_json::from_slice(spectrum_bytes)?;
         let published = spectrum["samples"]
             .as_array()
             .context("missing modal spectrum samples")?;
-        prepared.samples.len() == 1
+        expected_samples.len() == 1
             && published.len() == 1
             && published[0]["modes"].as_array().is_some_and(|modes| {
                 modes.iter().all(|mode| {
@@ -459,17 +471,278 @@ fn validate_output(
     } else {
         false
     };
-    let has_path_dispersion = bundle.payloads.contains_key("eigen/path.json")
-        && bundle.payloads.contains_key("eigen/dispersion.csv");
-    let has_single_k_spectrum = bundle.payloads.contains_key("eigen/spectrum.v2.json");
-    if !samples_valid
-        || (!has_path_dispersion && !has_single_k_spectrum)
-        || !bundle
-            .payloads
-            .contains_key("eigen/diagnostics/solver.v1.json")
-    {
-        bail!("modal result does not contain the accepted modal spectrum/k-path, residuals, and dispersion");
+    let has_path_dispersion = path_bytes.is_some() && has_member("eigen/dispersion.csv");
+    if !samples_valid || (!has_path_dispersion && !has_member("eigen/spectrum.v2.json")) {
+        bail!(
+            "modal result does not contain the accepted modal spectrum/k-path, residuals, and dispersion"
+        );
     }
+    Ok(())
+}
+
+/// Stream an immutable modal generation into CAS via `put_verified_cas_file`
+/// and emit a compact `fullmag.study.modal_eigen_manifest@v2` payload.
+pub(crate) fn publish_streaming_manifest_v2(
+    store: &SessionStore,
+    context: &ModalManifestPublishContext,
+    root: &Path,
+    recovery: Option<ModalEigenManifestRecovery>,
+) -> Result<StudyOutputPayload> {
+    context.identity.validate()?;
+    let capture = artifact_generation::capture(root)?
+        .context("completed FEM modal solver has no artifact generation")?;
+    if !capture.is_immutable() {
+        bail!("accepted FEM modal execution requires an immutable artifact generation");
+    }
+    let producer = capture
+        .commit
+        .content
+        .producer
+        .as_ref()
+        .context("immutable modal generation is missing producer owner")?;
+    if producer.run_id != context.identity.run_id
+        || producer.stage_id != context.identity.stage_id
+        || !matches!(producer.stage_kind.as_str(), "eigenmodes" | "flat_eigenmodes")
+    {
+        bail!("modal generation producer differs from the exact task owner");
+    }
+    if capture.commit.content.members.is_empty()
+        || capture.commit.content.members.len() > MODAL_EIGEN_MANIFEST_MAX_MEMBERS
+    {
+        bail!("modal generation member count is empty or exceeds Stage 1 limit");
+    }
+
+    let mut members = BTreeMap::new();
+    let mut unique_objects: BTreeMap<String, (&str, u64)> = BTreeMap::new();
+    let mut duplicate_members: Vec<(&str, &str, u64)> = Vec::new();
+    let mut logical_bytes = 0_u64;
+    let mut unique_cas_bytes = 0_u64;
+    for (relative, member) in &capture.commit.content.members {
+        let object_ref = member
+            .sha256
+            .strip_prefix("sha256:")
+            .filter(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            })
+            .with_context(|| format!("invalid modal generation digest for `{relative}`"))?;
+        logical_bytes = logical_bytes
+            .checked_add(member.byte_length)
+            .context("modal generation logical_bytes overflow")?;
+        members.insert(
+            relative.clone(),
+            ModalEigenManifestMember {
+                object_ref: object_ref.to_owned(),
+                byte_length: member.byte_length,
+            },
+        );
+        match unique_objects.get(object_ref) {
+            Some(&(_, existing_len)) if existing_len != member.byte_length => {
+                bail!("conflicting byte_length for shared modal object `{object_ref}`");
+            }
+            Some(_) => {
+                duplicate_members.push((relative.as_str(), object_ref, member.byte_length));
+            }
+            None => {
+                unique_objects.insert(object_ref.to_owned(), (relative.as_str(), member.byte_length));
+                unique_cas_bytes = unique_cas_bytes
+                    .checked_add(member.byte_length)
+                    .context("modal generation unique_cas_bytes overflow")?;
+            }
+        }
+    }
+
+    // Read and validate only the bounded control JSON members before touching CAS.
+    let max_meta = u64::try_from(MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES)?;
+    validate_modal_control_json_members(
+        &context.identity,
+        &context.samples,
+        |relative| capture.commit.content.members.contains_key(relative),
+        |relative| {
+            capture
+                .read_member_bounded_unchecked_current(root, relative, max_meta)
+                .map_err(Into::into)
+        },
+    )?;
+
+    // Stream each distinct member once directly from disk into CAS.
+    for (object_ref, (relative, byte_length)) in &unique_objects {
+        let source_path =
+            checked_immutable_member_path(root, &capture.commit.generation_id, relative)?;
+        let stored_ref = fullmag_runtime_control::retry_worker_store_transient(|| {
+            store.put_verified_cas_file(&source_path, object_ref, *byte_length)
+        })?;
+        if stored_ref != *object_ref {
+            bail!("CAS stored object_ref differs from expected generation member digest");
+        }
+    }
+    if recovery.is_some() {
+        for (relative, object_ref, byte_length) in duplicate_members {
+            let source_path =
+                checked_immutable_member_path(root, &capture.commit.generation_id, relative)?;
+            let measured =
+                fullmag_session::frequency_domain_artifact_generation::hash_file_with_budget(
+                    &source_path,
+                    byte_length,
+                )?;
+            if measured.byte_length != byte_length
+                || measured.sha256.strip_prefix("sha256:") != Some(object_ref)
+            {
+                bail!("duplicate modal generation member `{relative}` changed or was tampered");
+            }
+        }
+    }
+    capture.ensure_current(root)?;
+
+    let manifest = ModalEigenManifestV2 {
+        schema_version: MODAL_EIGEN_MANIFEST_SCHEMA_V2.into(),
+        generation_id: capture.commit.generation_id.clone(),
+        commit: serde_json::to_value(&capture.commit)?,
+        owner: ModalEigenManifestOwner {
+            session_id: context.identity.session_id.clone(),
+            run_id: context.identity.run_id.clone(),
+            step_id: context.identity.stage_id.clone(),
+            stage_kind: producer.stage_kind.clone(),
+            task_id: context.task_id.clone(),
+            attempt_id: context.attempt_id.clone(),
+            ownership_epoch: context.ownership_epoch,
+            runtime_id: context.identity.runtime_id.clone(),
+        },
+        logical_bytes,
+        unique_cas_bytes,
+        member_count: members.len(),
+        members,
+        recovery,
+    };
+    let bytes = encode_modal_eigen_manifest_v2(&manifest)?;
+    let output = StudyOutputPayload {
+        port_id: MODAL_EIGEN_OUTPUT_PORT.into(),
+        case_id: context.case_id.clone(),
+        codec_id: MODAL_EIGEN_MANIFEST_CODEC_ID.into(),
+        codec_version: MODAL_EIGEN_MANIFEST_CODEC_VERSION.into(),
+        bytes,
+    };
+    validate_manifest_v2_output(store, &output, context)?;
+    Ok(output)
+}
+
+/// Validate a `modal_eigen_manifest@v2` output payload, its owner binding,
+/// CAS existence/length of every unique member, and control JSON bindings.
+pub(crate) fn validate_manifest_v2_output(
+    store: &SessionStore,
+    output: &StudyOutputPayload,
+    context: &ModalManifestPublishContext,
+) -> Result<ModalEigenManifestV2> {
+    context.identity.validate()?;
+    if output.port_id != MODAL_EIGEN_OUTPUT_PORT
+        || output.case_id != context.case_id
+        || output.codec_id != MODAL_EIGEN_MANIFEST_CODEC_ID
+        || output.codec_version != MODAL_EIGEN_MANIFEST_CODEC_VERSION
+    {
+        bail!("modal completion has another output port, case, or codec");
+    }
+    let manifest = decode_modal_eigen_manifest_v2(&output.bytes)?;
+    if manifest.owner.session_id != context.identity.session_id
+        || manifest.owner.run_id != context.identity.run_id
+        || manifest.owner.step_id != context.identity.stage_id
+        || manifest.owner.task_id != context.task_id
+        || manifest.owner.attempt_id != context.attempt_id
+        || manifest.owner.ownership_epoch != context.ownership_epoch
+        || manifest.owner.runtime_id != context.identity.runtime_id
+    {
+        bail!("modal manifest v2 owner differs from the exact task attempt");
+    }
+
+    let mut verified_refs = BTreeMap::new();
+    for member in manifest.members.values() {
+        if let Some(prev_len) = verified_refs.insert(member.object_ref.as_str(), member.byte_length)
+        {
+            if prev_len != member.byte_length {
+                bail!("modal manifest v2 has conflicting byte_length for shared CAS object");
+            }
+            continue;
+        }
+        let actual_len = store
+            .cas()
+            .verified_length(&member.object_ref)?
+            .with_context(|| {
+                format!(
+                    "modal manifest v2 member CAS object `{}` is missing",
+                    member.object_ref
+                )
+            })?;
+        if actual_len != member.byte_length {
+            bail!(
+                "modal manifest v2 member CAS object `{}` length mismatch: expected {}, found {}",
+                member.object_ref,
+                member.byte_length,
+                actual_len
+            );
+        }
+    }
+
+    let max_meta = u64::try_from(MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES)?;
+    validate_modal_control_json_members(
+        &context.identity,
+        &context.samples,
+        |relative| manifest.members.contains_key(relative),
+        |relative| {
+            let member = manifest
+                .members
+                .get(relative)
+                .with_context(|| format!("missing required modal member `{relative}`"))?;
+            if member.byte_length > max_meta {
+                bail!("modal control member `{relative}` exceeds metadata read budget");
+            }
+            let bytes = store
+                .cas()
+                .get_bounded(&member.object_ref, max_meta)?
+                .with_context(|| {
+                    format!(
+                        "modal control CAS object `{}` is missing",
+                        member.object_ref
+                    )
+                })?;
+            if u64::try_from(bytes.len())? != member.byte_length {
+                bail!("modal control member `{relative}` byte length mismatch in CAS");
+            }
+            Ok(bytes)
+        },
+    )?;
+
+    Ok(manifest)
+}
+
+fn validate_output(
+    output: &StudyOutputPayload,
+    prepared: &PreparedModalExecution,
+) -> Result<ModalEigenBundle> {
+    if output.port_id != MODAL_EIGEN_OUTPUT_PORT
+        || output.case_id != prepared.case_id
+        || output.codec_id != MODAL_EIGEN_BUNDLE_CODEC_ID
+        || output.codec_version != MODAL_EIGEN_BUNDLE_CODEC_VERSION
+    {
+        bail!("modal completion has another output port, case, or codec");
+    }
+    let bundle = decode_modal_eigen_bundle(&output.bytes, MODAL_EIGEN_BUNDLE_MAX_BYTES)?;
+    let identity = &prepared.identity;
+    if bundle.run_id != identity.run_id || bundle.stage_id != identity.stage_id {
+        bail!("modal result belongs to another run or stage");
+    }
+    validate_modal_control_json_members(
+        identity,
+        &prepared.samples,
+        |relative| bundle.payloads.contains_key(relative),
+        |relative| {
+            bundle
+                .payloads
+                .get(relative)
+                .cloned()
+                .with_context(|| format!("missing modal control member `{relative}`"))
+        },
+    )?;
     Ok(bundle)
 }
 
@@ -599,5 +872,177 @@ mod tests {
             }
             assert_eq!(modal_output_selection(&problem, 160), (3, false));
         }
+    }
+
+    #[test]
+    fn publish_streaming_manifest_v2_validates_k_path_and_rejects_tampering() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path().join("store")).unwrap();
+        let run_id = "run-modal-kpath";
+        let step_id = "eigen";
+        let task_id = "task-eigen";
+        let attempt_id = "attempt-1";
+        let epoch = 1_u64;
+        let session_id = "sim-kpath";
+        let runtime_id = "runtime:modal:attempt-1:epoch-1";
+        let context = ModalManifestPublishContext {
+            identity: FrequencyDomainArtifactIdentity::try_new(
+                session_id,
+                run_id,
+                step_id,
+                runtime_id,
+            )
+            .unwrap(),
+            task_id: task_id.into(),
+            attempt_id: attempt_id.into(),
+            ownership_epoch: epoch,
+            case_id: "default".into(),
+            samples: vec![[0.0, 0.0, 0.0], [1.0e6, 0.0, 0.0]],
+        };
+        let owner = PublicationOwner {
+            run_id: run_id.into(),
+            stage_id: step_id.into(),
+            stage_kind: "eigenmodes".into(),
+        };
+
+        let manifest_bytes = serde_json::to_vec(&json!({
+            "schema_version": "frequency_domain_manifest.v1",
+            "study_product": "modal_eigen",
+            "session_id": session_id,
+            "run_id": run_id,
+            "stage_id": step_id,
+            "stage_kind": "eigenmodes",
+            "runtime_id": runtime_id,
+        }))
+        .unwrap();
+        let path_bytes = serde_json::to_vec(&json!({
+            "schema_version": "eigen_path.v2",
+            "samples": [
+                {
+                    "sample_index": 0,
+                    "k_vector": [0.0, 0.0, 0.0],
+                    "modes": [{"mode_index": 0, "residual_relative_l2": 1.0e-10}]
+                },
+                {
+                    "sample_index": 1,
+                    "k_vector": [1.0e6, 0.0, 0.0],
+                    "modes": [{"mode_index": 0, "residual_relative_l2": 2.0e-10}]
+                }
+            ]
+        }))
+        .unwrap();
+        let solver_bytes = br#"{"schema_version":"eigen_solver_diagnostics.v1"}"#.to_vec();
+        let dispersion_bytes = b"sample_index,k_x,freq_hz\n0,0,1e9\n1,1e6,2e9\n".to_vec();
+
+        // 1. Happy path for multi-k path + dispersion.csv.
+        let kpath_root = dir.path().join("kpath");
+        let commit = artifact_generation::publish_immutable(
+            &kpath_root,
+            Some(owner.clone()),
+            vec![
+                ("frequency_domain/manifest.v1.json".into(), manifest_bytes.clone()),
+                ("eigen/diagnostics/solver.v1.json".into(), solver_bytes.clone()),
+                ("eigen/path.json".into(), path_bytes.clone()),
+                ("eigen/dispersion.csv".into(), dispersion_bytes.clone()),
+                ("eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0".into(), vec![7_u8; 512]),
+            ],
+        )
+        .unwrap();
+        let output = publish_streaming_manifest_v2(&store, &context, &kpath_root, None).unwrap();
+        let decoded = validate_manifest_v2_output(&store, &output, &context).unwrap();
+        assert_eq!(decoded.generation_id, commit.generation_id);
+        assert_eq!(decoded.member_count, 5);
+
+        // 2. Tampering a binary member file on disk after generation.v2.json fails ingestion.
+        let gen_hex = commit.generation_id.strip_prefix("sha256:").unwrap();
+        let zarr_member = kpath_root
+            .join("frequency_domain/generations")
+            .join(gen_hex)
+            .join("eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0");
+        std::fs::write(&zarr_member, vec![9_u8; 512]).unwrap();
+        let tamper_err = publish_streaming_manifest_v2(&store, &context, &kpath_root, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            tamper_err.contains("mismatch") || tamper_err.contains("CAS"),
+            "expected tamper rejection error, got: {tamper_err}"
+        );
+
+        // 3. Legacy mutable generation.v1.json is rejected by v2 streaming publisher.
+        let v1_root = dir.path().join("legacy-v1");
+        std::fs::create_dir_all(v1_root.join("frequency_domain")).unwrap();
+        std::fs::create_dir_all(v1_root.join("eigen/diagnostics")).unwrap();
+        std::fs::write(v1_root.join("frequency_domain/manifest.v1.json"), &manifest_bytes).unwrap();
+        std::fs::write(v1_root.join("eigen/diagnostics/solver.v1.json"), &solver_bytes).unwrap();
+        std::fs::write(v1_root.join("eigen/path.json"), &path_bytes).unwrap();
+        std::fs::write(v1_root.join("eigen/dispersion.csv"), &dispersion_bytes).unwrap();
+        let v1_body = fullmag_session::frequency_domain_artifact_generation::GenerationBody {
+            schema_version: fullmag_session::frequency_domain_artifact_generation::SCHEMA.into(),
+            producer: Some(owner),
+            members: BTreeMap::from([
+                (
+                    "frequency_domain/manifest.v1.json".into(),
+                    fullmag_session::frequency_domain_artifact_generation::GenerationMember {
+                        byte_length: manifest_bytes.len() as u64,
+                        sha256: fullmag_session::frequency_domain_artifact_generation::digest(
+                            &manifest_bytes,
+                        ),
+                    },
+                ),
+                (
+                    "eigen/diagnostics/solver.v1.json".into(),
+                    fullmag_session::frequency_domain_artifact_generation::GenerationMember {
+                        byte_length: solver_bytes.len() as u64,
+                        sha256: fullmag_session::frequency_domain_artifact_generation::digest(
+                            &solver_bytes,
+                        ),
+                    },
+                ),
+                (
+                    "eigen/path.json".into(),
+                    fullmag_session::frequency_domain_artifact_generation::GenerationMember {
+                        byte_length: path_bytes.len() as u64,
+                        sha256: fullmag_session::frequency_domain_artifact_generation::digest(
+                            &path_bytes,
+                        ),
+                    },
+                ),
+                (
+                    "eigen/dispersion.csv".into(),
+                    fullmag_session::frequency_domain_artifact_generation::GenerationMember {
+                        byte_length: dispersion_bytes.len() as u64,
+                        sha256: fullmag_session::frequency_domain_artifact_generation::digest(
+                            &dispersion_bytes,
+                        ),
+                    },
+                ),
+            ]),
+        };
+        let v1_commit = GenerationCommit {
+            generation_id: fullmag_session::frequency_domain_artifact_generation::generation_id(
+                &v1_body,
+            )
+            .unwrap(),
+            content: v1_body,
+        };
+        std::fs::write(
+            v1_root.join(artifact_generation::COMMIT_PATH),
+            serde_json::to_vec_pretty(&v1_commit).unwrap(),
+        )
+        .unwrap();
+        let v1_err = publish_streaming_manifest_v2(&store, &context, &v1_root, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            v1_err.contains("immutable"),
+            "expected immutable generation requirement error, got: {v1_err}"
+        );
+
+        // 4. validate_manifest_v2_output rejects owner mismatch.
+        let mut wrong_owner = context.clone();
+        wrong_owner.attempt_id = "other-attempt".into();
+        assert!(validate_manifest_v2_output(&store, &output, &wrong_owner).is_err());
     }
 }
