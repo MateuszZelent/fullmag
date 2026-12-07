@@ -30,6 +30,7 @@ import {
   type AuthoringSessionRecord,
   type CertifiedAttemptResult,
   type EnvironmentRecord,
+  type FrozenScenarioPin,
   type GitHubIssueLinkRecord,
   type GpuDeviceTelemetrySummary,
   type HubUserRole,
@@ -58,6 +59,7 @@ import {
   type ScenarioVersionRecord,
   type ScheduleInput,
   type ScheduleOccurrenceRecord,
+  type SuiteRunRecord,
   type ScheduleRecord,
   type TestPipelineInput,
   type TestPipelineRecord,
@@ -1450,6 +1452,15 @@ export class TestLabStore {
           row.target_commit === null || row.target_commit === undefined
             ? null
             : String(row.target_commit),
+        requested_commit_sha:
+          row.requested_commit_sha === null || row.requested_commit_sha === undefined
+            ? null
+            : String(row.requested_commit_sha),
+        executed_commit_sha:
+          row.executed_commit_sha === null || row.executed_commit_sha === undefined
+            ? null
+            : String(row.executed_commit_sha),
+        commit_mismatch: Boolean(Number(row.commit_mismatch ?? 0)),
         target_dirty: Boolean(row.target_dirty),
         provision_mode:
           row.provision_mode === null || row.provision_mode === undefined
@@ -1521,6 +1532,15 @@ export class TestLabStore {
         row.target_commit === null || row.target_commit === undefined
           ? null
           : String(row.target_commit),
+      requested_commit_sha:
+        row.requested_commit_sha === null || row.requested_commit_sha === undefined
+          ? null
+          : String(row.requested_commit_sha),
+      executed_commit_sha:
+        row.executed_commit_sha === null || row.executed_commit_sha === undefined
+          ? null
+          : String(row.executed_commit_sha),
+      commit_mismatch: Boolean(Number(row.commit_mismatch ?? 0)),
       target_dirty: Boolean(Number(row.target_dirty ?? 0)),
       validation_key:
         row.validation_key === null || row.validation_key === undefined
@@ -1823,10 +1843,11 @@ export class TestLabStore {
           `INSERT INTO lab_runs (
             lab_run_id, trigger_source, scenario_id, version_id, mode, ui_scope,
             environment_id, requested_profile, target_checkout, target_commit,
+            requested_commit_sha, executed_commit_sha, commit_mismatch,
             target_dirty, validation_key, machine_id, triggered_by_user_id,
             provision_mode, status, verdict, idempotency_key,
             request_payload_hash, requested_by, cancel_requested_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, NULL, ?, ?)`,
         )
         .run(
           labRunId,
@@ -1838,6 +1859,7 @@ export class TestLabStore {
           resolvedEnv.environment_id,
           requestedProfile,
           rawTargetCheckout,
+          rawTargetCommit,
           rawTargetCommit,
           targetDirty ? 1 : 0,
           validationKey,
@@ -1856,9 +1878,10 @@ export class TestLabStore {
           `INSERT INTO run_attempts (
             attempt_id, lab_run_id, attempt_number, scenario_id, version_id,
             mode, ui_scope, environment_id, requested_profile,
-            target_checkout, target_commit, target_dirty, provision_mode,
+            target_checkout, target_commit, requested_commit_sha, executed_commit_sha, commit_mismatch,
+            target_dirty, provision_mode,
             status, wait_reason, lease_generation, queued_at, created_at, updated_at
-          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)`,
+          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, 'queued', ?, 0, ?, ?, ?)`,
         )
         .run(
           attemptId,
@@ -1870,6 +1893,7 @@ export class TestLabStore {
           resolvedEnv.environment_id,
           requestedProfile,
           rawTargetCheckout,
+          rawTargetCommit,
           rawTargetCommit,
           targetDirty ? 1 : 0,
           rawProvisionMode,
@@ -2873,19 +2897,15 @@ export class TestLabStore {
       }
 
       if (req.target_commit || req.target_software_version) {
-        this.db
-          .prepare(
-            `UPDATE run_attempts
-                SET target_commit = COALESCE(?, target_commit),
-                    target_software_version = COALESCE(?, target_software_version),
-                    updated_at = ?
-              WHERE attempt_id = ?`,
-          )
-          .run(req.target_commit ?? null, req.target_software_version ?? null, now, attemptId);
-        if (req.target_commit) {
+        const reportedSha =
+          typeof req.target_commit === "string" && req.target_commit.trim().length > 0
+            ? req.target_commit.trim().toLowerCase()
+            : null;
+        if (reportedSha) {
           const runMeta = this.db
             .prepare(
-              `SELECT r.scenario_id, r.version_id, r.environment_id, r.requested_profile, r.target_dirty, v.package_sha256
+              `SELECT r.scenario_id, r.version_id, r.environment_id, r.requested_profile,
+                      r.target_dirty, r.requested_commit_sha, v.package_sha256
                  FROM lab_runs r
                  JOIN scenario_versions v ON v.version_id = r.version_id
                 WHERE r.lab_run_id = ?`,
@@ -2897,28 +2917,72 @@ export class TestLabStore {
                 environment_id: string;
                 requested_profile: string;
                 target_dirty: number;
+                requested_commit_sha: string | null;
                 package_sha256: string;
               }
             | undefined;
-          const computedKey = runMeta
-            ? computeValidationKey({
-                commitSha: req.target_commit,
-                targetDirty: Boolean(runMeta.target_dirty),
-                scenarioId: runMeta.scenario_id,
-                packageSha256: runMeta.package_sha256,
-                requestedProfile: runMeta.requested_profile,
-                environmentId: runMeta.environment_id,
-              })
-            : null;
+          const requestedSha =
+            typeof runMeta?.requested_commit_sha === "string" &&
+            runMeta.requested_commit_sha.trim().length > 0
+              ? runMeta.requested_commit_sha.trim().toLowerCase()
+              : null;
+          const isCommitMismatch = Boolean(requestedSha && reportedSha !== requestedSha);
+          const computedKey =
+            !isCommitMismatch && runMeta
+              ? computeValidationKey({
+                  commitSha: reportedSha,
+                  targetDirty: Boolean(runMeta.target_dirty),
+                  scenarioId: runMeta.scenario_id,
+                  packageSha256: runMeta.package_sha256,
+                  requestedProfile: runMeta.requested_profile,
+                  environmentId: runMeta.environment_id,
+                })
+              : null;
+          this.db
+            .prepare(
+              `UPDATE run_attempts
+                  SET target_commit = ?,
+                      executed_commit_sha = ?,
+                      commit_mismatch = CASE WHEN ? = 1 THEN 1 ELSE commit_mismatch END,
+                      target_software_version = COALESCE(?, target_software_version),
+                      updated_at = ?
+                WHERE attempt_id = ?`,
+            )
+            .run(
+              reportedSha,
+              reportedSha,
+              isCommitMismatch ? 1 : 0,
+              req.target_software_version ?? null,
+              now,
+              attemptId,
+            );
           this.db
             .prepare(
               `UPDATE lab_runs
                   SET target_commit = ?,
-                      validation_key = COALESCE(validation_key, ?),
+                      executed_commit_sha = ?,
+                      commit_mismatch = CASE WHEN ? = 1 THEN 1 ELSE commit_mismatch END,
+                      validation_key = ?,
                       updated_at = ?
                 WHERE lab_run_id = ?`,
             )
-            .run(req.target_commit, computedKey, now, labRunId);
+            .run(
+              reportedSha,
+              reportedSha,
+              isCommitMismatch ? 1 : 0,
+              isCommitMismatch ? null : computedKey,
+              now,
+              labRunId,
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE run_attempts
+                  SET target_software_version = COALESCE(?, target_software_version),
+                      updated_at = ?
+                WHERE attempt_id = ?`,
+            )
+            .run(req.target_software_version ?? null, now, attemptId);
         }
       }
 
@@ -3255,12 +3319,21 @@ export class TestLabStore {
           };
         }
 
+        const actualUnit = (extractedActual.unit ?? assertion.unit).trim();
+        const refRecordUnit = refRecord.unit.trim();
+        const refPayloadUnit = extractedRef.unit?.trim() ?? null;
+        const refUnitConflict = Boolean(refPayloadUnit && refRecordUnit && refPayloadUnit !== refRecordUnit);
+        const referenceUnit = refUnitConflict
+          ? `${refPayloadUnit}!=${refRecordUnit}`
+          : (refPayloadUnit ?? refRecordUnit);
+
         const comparison = evaluateNumericClose({
           actual: extractedActual.value,
           reference: extractedRef.value,
           atol: assertion.atol,
           rtol: assertion.rtol,
-          actualUnit: extractedActual.unit ?? assertion.unit,
+          actualUnit,
+          referenceUnit,
           expectedUnit: assertion.unit,
         });
 
@@ -3275,13 +3348,13 @@ export class TestLabStore {
             reference_id: refRecord.reference_id,
             expected: {
               value: extractedRef.value,
-              unit: extractedRef.unit ?? refRecord.unit,
+              unit: refPayloadUnit ?? refRecordUnit,
               reference_sha256: refSha,
               field: assertion.reference.field,
             },
             observed: {
               value: extractedActual.value,
-              unit: extractedActual.unit ?? assertion.unit,
+              unit: actualUnit,
               field: assertion.actual.field,
             },
             deviation: {
@@ -3291,6 +3364,9 @@ export class TestLabStore {
               reason: comparison.reason,
               atol: assertion.atol,
               rtol: assertion.rtol,
+              actual_unit: actualUnit,
+              reference_unit: refPayloadUnit ?? refRecordUnit,
+              assertion_unit: assertion.unit,
             },
             passed: comparison.passed,
             observed_at: now,
@@ -3669,10 +3745,39 @@ export class TestLabStore {
           );
       }
 
+      const requestedShaAtComplete =
+        typeof attempt.requested_commit_sha === "string" && attempt.requested_commit_sha.trim().length > 0
+          ? attempt.requested_commit_sha.trim().toLowerCase()
+          : null;
+      const reportedCompleteSha =
+        typeof (req.executed_commit_sha ?? req.target_commit) === "string" &&
+        String(req.executed_commit_sha ?? req.target_commit).trim().length > 0
+          ? String(req.executed_commit_sha ?? req.target_commit).trim().toLowerCase()
+          : null;
+      const effectiveExecutedSha =
+        reportedCompleteSha ??
+        (typeof attempt.executed_commit_sha === "string" && attempt.executed_commit_sha.trim().length > 0
+          ? attempt.executed_commit_sha.trim().toLowerCase()
+          : null);
+      const hasCommitMismatch =
+        Boolean(Number(attempt.commit_mismatch ?? 0)) ||
+        Boolean(
+          requestedShaAtComplete &&
+            effectiveExecutedSha &&
+            requestedShaAtComplete !== effectiveExecutedSha,
+        );
+
       let finalVerdict: Verdict;
       let evaluationReasons: string[] = [...portalIncompleteReasons];
+      if (hasCommitMismatch) {
+        evaluationReasons.push(
+          `COMMIT_SHA_MISMATCH:requested=${requestedShaAtComplete ?? "unknown"}:executed=${effectiveExecutedSha ?? "unknown"}`,
+        );
+      }
       if (req.status === "cancelled") {
         finalVerdict = "cancelled";
+      } else if (hasCommitMismatch) {
+        finalVerdict = "infra_error";
       } else if (req.verdict === "infra_error" || req.verdict === "timed_out") {
         finalVerdict = req.verdict;
       } else if (version) {
@@ -3687,7 +3792,17 @@ export class TestLabStore {
           targetExecutionId,
           telemetryComplete,
         });
-        evaluationReasons = Array.from(new Set([...portalIncompleteReasons, ...evaluation.reasons]));
+        evaluationReasons = Array.from(
+          new Set([
+            ...portalIncompleteReasons,
+            ...(hasCommitMismatch
+              ? [
+                  `COMMIT_SHA_MISMATCH:requested=${requestedShaAtComplete ?? "unknown"}:executed=${effectiveExecutedSha ?? "unknown"}`,
+                ]
+              : []),
+            ...evaluation.reasons,
+          ]),
+        );
         if (req.status === "failed") {
           finalVerdict = req.verdict === "incomplete" ? "incomplete" : "failed";
         } else if (
@@ -3806,6 +3921,9 @@ export class TestLabStore {
                   lease_generation = ?,
                   resolved_profile = COALESCE(?, resolved_profile),
                   target_software_version = COALESCE(?, target_software_version),
+                  target_commit = COALESCE(?, target_commit),
+                  executed_commit_sha = COALESCE(?, executed_commit_sha),
+                  commit_mismatch = CASE WHEN ? = 1 THEN 1 ELSE commit_mismatch END,
                   target_execution_id = ?,
                   solver_duration_ms = COALESCE(?, solver_duration_ms),
                   result_json = ?,
@@ -3820,6 +3938,9 @@ export class TestLabStore {
           fencedGeneration,
           req.resolved_profile ?? null,
           req.target_software_version ?? null,
+          effectiveExecutedSha,
+          effectiveExecutedSha,
+          hasCommitMismatch ? 1 : 0,
           targetExecutionId,
           req.solver_duration_ms ?? null,
           finalResultText,
@@ -3833,13 +3954,43 @@ export class TestLabStore {
         : req.status === "cancelled"
           ? "cancelled"
           : "completed";
+      const cacheEligible =
+        !hasCommitMismatch &&
+        !Boolean(Number(attempt.target_dirty ?? 0)) &&
+        (finalVerdict === "passed" || finalVerdict === "failed");
+      const finalValidationKey =
+        cacheEligible && version
+          ? computeValidationKey({
+              commitSha: effectiveExecutedSha ?? requestedShaAtComplete,
+              targetDirty: Boolean(Number(attempt.target_dirty ?? 0)),
+              scenarioId: String(attempt.scenario_id),
+              packageSha256: version.package_sha256,
+              requestedProfile: String(attempt.requested_profile),
+              environmentId: String(attempt.environment_id),
+            })
+          : null;
       this.db
         .prepare(
           `UPDATE lab_runs
-              SET status = ?, verdict = ?, updated_at = ?
+              SET status = ?,
+                  verdict = ?,
+                  target_commit = COALESCE(?, target_commit),
+                  executed_commit_sha = COALESCE(?, executed_commit_sha),
+                  commit_mismatch = CASE WHEN ? = 1 THEN 1 ELSE commit_mismatch END,
+                  validation_key = ?,
+                  updated_at = ?
             WHERE lab_run_id = ?`,
         )
-        .run(nextRunStatus, finalVerdict, now, String(attempt.lab_run_id));
+        .run(
+          nextRunStatus,
+          finalVerdict,
+          effectiveExecutedSha,
+          effectiveExecutedSha,
+          hasCommitMismatch ? 1 : 0,
+          finalValidationKey,
+          now,
+          String(attempt.lab_run_id),
+        );
 
       if (needsReconciliation) {
         this.db
@@ -3955,6 +4106,7 @@ export class TestLabStore {
     });
 
     this.advancePipelineRunsForRun(labRunId);
+    this.advanceSuiteRunsForRun(labRunId);
 
     const run = this.getRun(labRunId);
     if (!run) throw new NotFoundError(`Nie znaleziono wykonania '${labRunId}'.`);
@@ -5023,22 +5175,172 @@ export class TestLabStore {
     return this.getSuite(suiteId)!;
   }
 
+  private mapSuiteRun(row: Record<string, unknown>): SuiteRunRecord {
+    return {
+      suite_run_id: String(row.suite_run_id),
+      suite_id: String(row.suite_id),
+      suite_version: Number(row.suite_version),
+      trigger_source: row.trigger_source as RunTriggerSource,
+      environment_id: row.environment_id === null ? null : String(row.environment_id),
+      target_checkout: row.target_checkout === null ? null : String(row.target_checkout),
+      target_commit: row.target_commit === null ? null : String(row.target_commit),
+      target_dirty: Boolean(Number(row.target_dirty ?? 0)),
+      status: row.status as SuiteRunRecord["status"],
+      verdict: row.verdict === null ? null : (row.verdict as Verdict),
+      frozen_items: JSON.parse(String(row.frozen_items_json ?? "[]")) as FrozenScenarioPin[],
+      run_ids: JSON.parse(String(row.run_ids_json ?? "[]")) as string[],
+      total_count: Number(row.total_count ?? 0),
+      passed_count: Number(row.passed_count ?? 0),
+      failed_count: Number(row.failed_count ?? 0),
+      incomplete_count: Number(row.incomplete_count ?? 0),
+      requested_by: String(row.requested_by),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  listSuiteRuns(limit = 50): SuiteRunRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM suite_runs ORDER BY created_at DESC LIMIT ?")
+      .all(Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
+    return rows.map((r) => this.mapSuiteRun(r));
+  }
+
+  getSuiteRun(suiteRunId: string): SuiteRunRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM suite_runs WHERE suite_run_id = ?")
+      .get(suiteRunId) as Record<string, unknown> | undefined;
+    return row ? this.mapSuiteRun(row) : null;
+  }
+
+  private recomputeSuiteRun(suiteRunId: string): SuiteRunRecord | null {
+    const srun = this.getSuiteRun(suiteRunId);
+    if (!srun) return null;
+    const missingCount = srun.frozen_items.filter((it) => it.missing).length;
+    const totalCount = srun.frozen_items.length;
+    const childRuns = srun.run_ids
+      .map((rid) => this.getRun(rid))
+      .filter((r): r is LabRunRecord => r !== null);
+
+    let passedCount = 0;
+    let failedCount = missingCount;
+    let incompleteCount = 0;
+    let anyActive = false;
+
+    for (const run of childRuns) {
+      if (run.status === "queued" || run.status === "running" || run.status === "reconciling") {
+        anyActive = true;
+      } else if (run.verdict === "passed") {
+        passedCount += 1;
+      } else if (run.verdict === "incomplete") {
+        incompleteCount += 1;
+      } else {
+        failedCount += 1;
+      }
+    }
+
+    const expectedRuns = totalCount - missingCount;
+    if (childRuns.length < expectedRuns) {
+      failedCount += expectedRuns - childRuns.length;
+    }
+
+    let finalStatus: SuiteRunRecord["status"] = anyActive ? "running" : "completed";
+    let finalVerdict: Verdict | null = null;
+    if (!anyActive) {
+      if (totalCount === 0 || missingCount > 0 || failedCount > 0) {
+        finalVerdict = "failed";
+      } else if (incompleteCount > 0) {
+        finalVerdict = "incomplete";
+      } else if (passedCount === totalCount) {
+        finalVerdict = "passed";
+      } else {
+        finalVerdict = "failed";
+      }
+      finalStatus = "completed";
+    }
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE suite_runs
+            SET status = ?, verdict = ?, total_count = ?, passed_count = ?,
+                failed_count = ?, incomplete_count = ?, updated_at = ?
+          WHERE suite_run_id = ?`,
+      )
+      .run(
+        finalStatus,
+        finalVerdict,
+        totalCount,
+        passedCount,
+        failedCount,
+        incompleteCount,
+        now,
+        suiteRunId,
+      );
+    return this.getSuiteRun(suiteRunId);
+  }
+
+  private advanceSuiteRunsForRun(labRunId: string): void {
+    const activeRows = this.db
+      .prepare("SELECT suite_run_id, run_ids_json FROM suite_runs WHERE status IN ('queued', 'running')")
+      .all() as Array<{ suite_run_id: string; run_ids_json: string }>;
+    for (const row of activeRows) {
+      const runIds = JSON.parse(row.run_ids_json) as string[];
+      if (runIds.includes(labRunId)) {
+        this.recomputeSuiteRun(row.suite_run_id);
+      }
+    }
+  }
+
+  private freezeScenarioIds(scenarioIds: readonly string[]): FrozenScenarioPin[] {
+    const unique = Array.from(new Set(scenarioIds));
+    return unique.map((sid) => {
+      const scenario = this.getScenario(sid);
+      if (!scenario) {
+        return { scenario_id: sid, version_id: null, package_sha256: null, missing: true };
+      }
+      const pinnedVersionId = scenario.active_version_id ?? scenario.latest_version_id;
+      const version = this.getVersion(pinnedVersionId);
+      if (!version) {
+        return { scenario_id: sid, version_id: null, package_sha256: null, missing: true };
+      }
+      return {
+        scenario_id: sid,
+        version_id: version.version_id,
+        package_sha256: version.package_sha256,
+        missing: false,
+      };
+    });
+  }
+
   runSuite(
     suiteId: string,
     options: {
       environment_id?: string | null;
       target_checkout?: string | null;
+      target_commit?: string | null;
+      target_dirty?: boolean;
+      force_rerun?: boolean;
+      machine_id?: string | null;
       provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
       trigger_source?: RunTriggerSource;
       requested_by?: string;
       idempotency_key?: string | null;
     } = {},
-  ): { suite: TestSuiteRecord; runs: LabRunRecord[] } {
+  ): { suite: TestSuiteRecord; suite_run: SuiteRunRecord; runs: LabRunRecord[] } {
     const suite = this.getSuite(suiteId);
     if (!suite) throw new NotFoundError(`Nie znaleziono zestawu '${suiteId}'.`);
+    const frozenItems = this.freezeScenarioIds(suite.scenario_ids);
+    const targetCommit =
+      typeof options.target_commit === "string" && options.target_commit.trim().length > 0
+        ? options.target_commit.trim().toLowerCase()
+        : null;
+    const targetDirty = Boolean(options.target_dirty);
+    const forceRerun = Boolean(options.force_rerun);
     const runs: LabRunRecord[] = [];
-    for (const sid of suite.scenario_ids) {
-      const scenario = this.getScenario(sid);
+    for (const pin of frozenItems) {
+      if (pin.missing || !pin.version_id) continue;
+      const scenario = this.getScenario(pin.scenario_id);
       if (!scenario) continue;
       const envForScenario =
         options.environment_id &&
@@ -5046,17 +5348,54 @@ export class TestLabStore {
           ? options.environment_id
           : null;
       const { run } = this.enqueueRun({
-        scenario_id: sid,
+        scenario_id: pin.scenario_id,
+        version_id: pin.version_id,
         environment_id: envForScenario,
         target_checkout: options.target_checkout ?? null,
+        target_commit: targetCommit,
+        target_dirty: targetDirty,
+        force_rerun: forceRerun,
+        machine_id: options.machine_id ?? null,
         provision_mode: options.provision_mode ?? null,
         trigger_source: options.trigger_source ?? "portal",
         requested_by: options.requested_by ?? "operator",
-        idempotency_key: options.idempotency_key ? `${options.idempotency_key}:${sid}` : null,
+        idempotency_key: options.idempotency_key ? `${options.idempotency_key}:${pin.scenario_id}` : null,
       });
       runs.push(run);
     }
-    return { suite, runs };
+
+    const now = nowIso();
+    const suiteRunId = `srun_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    this.db
+      .prepare(
+        `INSERT INTO suite_runs (
+          suite_run_id, suite_id, suite_version, trigger_source,
+          environment_id, target_checkout, target_commit, target_dirty, force_rerun,
+          status, verdict, frozen_items_json, run_ids_json,
+          total_count, passed_count, failed_count, incomplete_count,
+          requested_by, idempotency_key, request_payload_hash, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, ?, ?, 0, 0, 0, ?, ?, NULL, ?, ?)`,
+      )
+      .run(
+        suiteRunId,
+        suite.suite_id,
+        suite.version_number,
+        options.trigger_source ?? "portal",
+        options.environment_id ?? null,
+        options.target_checkout ?? null,
+        targetCommit,
+        targetDirty ? 1 : 0,
+        forceRerun ? 1 : 0,
+        JSON.stringify(frozenItems),
+        JSON.stringify(runs.map((r) => r.lab_run_id)),
+        frozenItems.length,
+        options.requested_by ?? "operator",
+        options.idempotency_key ? `suite:${options.idempotency_key}` : null,
+        now,
+        now,
+      );
+    const suiteRun = this.recomputeSuiteRun(suiteRunId)!;
+    return { suite, suite_run: suiteRun, runs };
   }
 
   private validatePipelineDag(stages: readonly PipelineStageDefinition[]): PipelineStageDefinition[] {
@@ -5226,6 +5565,11 @@ export class TestLabStore {
       trigger_source: row.trigger_source as RunTriggerSource,
       environment_id: row.environment_id === null ? null : String(row.environment_id),
       target_checkout: row.target_checkout === null ? null : String(row.target_checkout),
+      target_commit:
+        row.target_commit === null || row.target_commit === undefined
+          ? null
+          : String(row.target_commit),
+      target_dirty: Boolean(Number(row.target_dirty ?? 0)),
       status: row.status as PipelineRunRecord["status"],
       verdict: row.verdict === null ? null : (row.verdict as Verdict),
       stages: JSON.parse(String(row.stage_states_json)) as PipelineStageExecutionState[],
@@ -5255,6 +5599,9 @@ export class TestLabStore {
     options: {
       environment_id?: string | null;
       target_checkout?: string | null;
+      target_commit?: string | null;
+      target_dirty?: boolean;
+      force_rerun?: boolean;
       provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
       trigger_source?: RunTriggerSource;
       requested_by?: string;
@@ -5263,11 +5610,20 @@ export class TestLabStore {
   ): { pipeline_run: PipelineRunRecord; reused: boolean } {
     const pipeline = this.getPipeline(pipelineId);
     if (!pipeline) throw new NotFoundError(`Nie znaleziono pipeline'u '${pipelineId}'.`);
+    const targetCommit =
+      typeof options.target_commit === "string" && options.target_commit.trim().length > 0
+        ? options.target_commit.trim().toLowerCase()
+        : null;
+    const targetDirty = Boolean(options.target_dirty);
+    const forceRerun = Boolean(options.force_rerun);
     const key = options.idempotency_key?.trim() || null;
     const payloadHash = sha256Json({
       pipeline_id: pipelineId,
       environment_id: options.environment_id ?? null,
       target_checkout: options.target_checkout ?? null,
+      target_commit: targetCommit,
+      target_dirty: targetDirty,
+      force_rerun: forceRerun,
       trigger_source: options.trigger_source ?? "portal",
       requested_by: options.requested_by ?? "operator",
     });
@@ -5289,6 +5645,23 @@ export class TestLabStore {
 
     const now = nowIso();
     const pipelineRunId = `prun_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const frozenStages = pipeline.stages.map((st) => {
+      const ids: string[] = [];
+      if (st.suite_id) {
+        const suite = this.getSuite(st.suite_id);
+        if (suite) ids.push(...suite.scenario_ids);
+      }
+      if (st.scenario_ids) {
+        ids.push(...st.scenario_ids);
+      }
+      return {
+        stage_id: st.stage_id,
+        name: st.name,
+        depends_on: [...st.depends_on],
+        required: st.required !== false,
+        frozen_scenarios: this.freezeScenarioIds(ids),
+      };
+    });
     const initialStages: PipelineStageExecutionState[] = pipeline.stages.map((st) => ({
       stage_id: st.stage_id,
       name: st.name,
@@ -5301,10 +5674,11 @@ export class TestLabStore {
       .prepare(
         `INSERT INTO pipeline_runs (
           pipeline_run_id, pipeline_id, pipeline_version, trigger_source,
-          environment_id, target_checkout, status, verdict,
+          environment_id, target_checkout, target_commit, target_dirty, force_rerun,
+          frozen_stages_json, status, verdict,
           stage_states_json, run_ids_json, requested_by,
           idempotency_key, request_payload_hash, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, ?, '[]', ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, '[]', ?, ?, ?, ?, ?)`,
       )
       .run(
         pipelineRunId,
@@ -5313,6 +5687,10 @@ export class TestLabStore {
         options.trigger_source ?? "portal",
         options.environment_id ?? null,
         options.target_checkout ?? null,
+        targetCommit,
+        targetDirty ? 1 : 0,
+        forceRerun ? 1 : 0,
+        JSON.stringify(frozenStages),
         JSON.stringify(initialStages),
         options.requested_by ?? "operator",
         key,
@@ -5343,12 +5721,53 @@ export class TestLabStore {
     pipelineRunId: string,
     provisionMode: "reuse_or_build" | "rebuild" | "none" | null,
   ): void {
-    const prun = this.getPipelineRun(pipelineRunId);
-    if (!prun || prun.status === "completed" || prun.status === "cancelled") return;
+    const rawRow = this.db
+      .prepare("SELECT * FROM pipeline_runs WHERE pipeline_run_id = ?")
+      .get(pipelineRunId) as Record<string, unknown> | undefined;
+    if (!rawRow) return;
+    const prun = this.mapPipelineRun(rawRow);
+    if (prun.status === "completed" || prun.status === "cancelled") return;
     const pipeline = this.getPipeline(prun.pipeline_id);
-    if (!pipeline) return;
 
-    const defsById = new Map(pipeline.stages.map((s) => [s.stage_id, s]));
+    interface FrozenPipelineStage {
+      readonly stage_id: string;
+      readonly name: string;
+      readonly depends_on: readonly string[];
+      readonly required: boolean;
+      readonly frozen_scenarios: readonly FrozenScenarioPin[];
+    }
+
+    let frozenStages: FrozenPipelineStage[];
+    if (rawRow.frozen_stages_json) {
+      frozenStages = JSON.parse(String(rawRow.frozen_stages_json)) as FrozenPipelineStage[];
+    } else if (pipeline) {
+      frozenStages = pipeline.stages.map((st) => {
+        const ids: string[] = [];
+        if (st.suite_id) {
+          const suite = this.getSuite(st.suite_id);
+          if (suite) ids.push(...suite.scenario_ids);
+        }
+        if (st.scenario_ids) ids.push(...st.scenario_ids);
+        return {
+          stage_id: st.stage_id,
+          name: st.name,
+          depends_on: st.depends_on,
+          required: st.required !== false,
+          frozen_scenarios: this.freezeScenarioIds(ids),
+        };
+      });
+    } else {
+      return;
+    }
+
+    const inheritedCommit =
+      rawRow.target_commit === null || rawRow.target_commit === undefined
+        ? null
+        : String(rawRow.target_commit);
+    const inheritedDirty = Boolean(Number(rawRow.target_dirty ?? 0));
+    const inheritedForceRerun = Boolean(Number(rawRow.force_rerun ?? 0));
+
+    const defsById = new Map(frozenStages.map((s) => [s.stage_id, s]));
     const states: PipelineStageExecutionState[] = prun.stages.map((s) => ({ ...s, run_ids: [...s.run_ids] }));
     const allRunIds = new Set<string>(prun.run_ids);
 
@@ -5356,14 +5775,32 @@ export class TestLabStore {
     for (let i = 0; i < states.length; i += 1) {
       const st = states[i]!;
       if (st.status !== "running") continue;
+      const def = defsById.get(st.stage_id);
       const runs = st.run_ids.map((id) => this.getRun(id)).filter((r): r is LabRunRecord => r !== null);
-      if (runs.length === 0) continue;
+      if (runs.length < st.run_ids.length) {
+        states[i] = {
+          ...st,
+          status: "failed",
+          blocked_reason: "Brak części wyników wykonań potomnych w wymaganym etapie.",
+        };
+        continue;
+      }
+      if (runs.length === 0) {
+        states[i] = {
+          ...st,
+          status: def?.required !== false ? "failed" : "skipped",
+          blocked_reason: def?.required !== false ? "EMPTY_REQUIRED_STAGE" : null,
+        };
+        continue;
+      }
       const allTerminal = runs.every((r) => r.status === "completed" || r.status === "cancelled");
       if (!allTerminal) continue;
-      const allPassed = runs.every((r) => r.verdict === "passed");
+      const expectedCount = def?.frozen_scenarios.length ?? st.run_ids.length;
+      const allPassed = runs.length === expectedCount && runs.every((r) => r.verdict === "passed");
       states[i] = {
         ...st,
         status: allPassed ? "passed" : "failed",
+        blocked_reason: allPassed ? null : st.blocked_reason,
       };
     }
 
@@ -5383,7 +5820,9 @@ export class TestLabStore {
           const depDef = defsById.get(depId);
           return (
             depState &&
-            (depState.status === "failed" || depState.status === "blocked") &&
+            (depState.status === "failed" ||
+              depState.status === "blocked" ||
+              (depState.status === "skipped" && depDef?.required !== false)) &&
             depDef?.required !== false
           );
         });
@@ -5399,33 +5838,41 @@ export class TestLabStore {
 
         const depsReady = def.depends_on.every((depId) => {
           const depState = byId.get(depId);
-          return depState && (depState.status === "passed" || (depState.status === "failed" && defsById.get(depId)?.required === false));
+          const depDef = defsById.get(depId);
+          return (
+            depState &&
+            (depState.status === "passed" ||
+              ((depState.status === "failed" || depState.status === "skipped") &&
+                depDef?.required === false))
+          );
         });
         if (!depsReady) continue;
 
-        // Dispatch scenarios for this stage!
-        const scenarioIds: string[] = [];
-        if (def.suite_id) {
-          const suite = this.getSuite(def.suite_id);
-          if (suite) scenarioIds.push(...suite.scenario_ids);
-        }
-        if (def.scenario_ids) {
-          scenarioIds.push(...def.scenario_ids);
-        }
-        const uniqueScenarioIds = Array.from(new Set(scenarioIds));
+        const missingIds: string[] = [];
         const dispatchedIds: string[] = [];
-        for (const sid of uniqueScenarioIds) {
-          const scenario = this.getScenario(sid);
-          if (!scenario) continue;
+        for (const pin of def.frozen_scenarios) {
+          if (pin.missing || !pin.version_id) {
+            missingIds.push(pin.scenario_id);
+            continue;
+          }
+          const scenario = this.getScenario(pin.scenario_id);
+          if (!scenario) {
+            missingIds.push(pin.scenario_id);
+            continue;
+          }
           const envForScenario =
             prun.environment_id &&
             this.getEnvironment(prun.environment_id)?.supported_modes.includes(scenario.mode)
               ? prun.environment_id
               : null;
           const { run } = this.enqueueRun({
-            scenario_id: sid,
+            scenario_id: pin.scenario_id,
+            version_id: pin.version_id,
             environment_id: envForScenario,
             target_checkout: prun.target_checkout,
+            target_commit: inheritedCommit,
+            target_dirty: inheritedDirty,
+            force_rerun: inheritedForceRerun,
             provision_mode: provisionMode,
             trigger_source: prun.trigger_source,
             requested_by: prun.requested_by,
@@ -5433,11 +5880,46 @@ export class TestLabStore {
           dispatchedIds.push(run.lab_run_id);
           allRunIds.add(run.lab_run_id);
         }
-        states[i] = {
-          ...st,
-          status: dispatchedIds.length > 0 ? "running" : "skipped",
-          run_ids: dispatchedIds,
-        };
+
+        if (def.required !== false && (missingIds.length > 0 || dispatchedIds.length === 0)) {
+          states[i] = {
+            ...st,
+            status: "failed",
+            blocked_reason:
+              missingIds.length > 0
+                ? `MISSING_REQUIRED_SCENARIO:${missingIds.join(",")}`
+                : "EMPTY_REQUIRED_STAGE",
+            run_ids: dispatchedIds,
+          };
+        } else if (dispatchedIds.length === 0) {
+          states[i] = {
+            ...st,
+            status: "skipped",
+            run_ids: [],
+          };
+        } else {
+          // Immediately evaluate in case all dispatched runs were already terminal cache hits!
+          const dispatchedRuns = dispatchedIds
+            .map((id) => this.getRun(id))
+            .filter((r): r is LabRunRecord => r !== null);
+          const allTerminal =
+            dispatchedRuns.length === dispatchedIds.length &&
+            dispatchedRuns.every((r) => r.status === "completed" || r.status === "cancelled");
+          if (allTerminal) {
+            const allPassed = dispatchedRuns.every((r) => r.verdict === "passed");
+            states[i] = {
+              ...st,
+              status: allPassed ? "passed" : "failed",
+              run_ids: dispatchedIds,
+            };
+          } else {
+            states[i] = {
+              ...st,
+              status: "running",
+              run_ids: dispatchedIds,
+            };
+          }
+        }
         progress = true;
       }
     }
@@ -5446,12 +5928,13 @@ export class TestLabStore {
     let finalStatus: PipelineRunRecord["status"] = anyActive ? "running" : "completed";
     let finalVerdict: Verdict | null = null;
     if (!anyActive) {
-      const requiredFailed = states.some(
-        (s) =>
-          (s.status === "failed" || s.status === "blocked") &&
-          defsById.get(s.stage_id)?.required !== false,
-      );
-      finalVerdict = requiredFailed ? "failed" : "passed";
+      const requiredStages = states.filter((s) => defsById.get(s.stage_id)?.required !== false);
+      const anyRequiredNotPassed = requiredStages.some((s) => s.status !== "passed");
+      const totalExecutedRequiredRuns = requiredStages.reduce((acc, s) => acc + s.run_ids.length, 0);
+      finalVerdict =
+        anyRequiredNotPassed || (requiredStages.length > 0 && totalExecutedRequiredRuns === 0)
+          ? "failed"
+          : "passed";
       finalStatus = "completed";
     }
 

@@ -1106,6 +1106,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<{
               environment_id?: string | null;
               target_checkout?: string | null;
+              target_commit?: string | null;
+              target_dirty?: boolean;
+              force_rerun?: boolean;
+              machine_id?: string | null;
               provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
               trigger_source?: "portal" | "ci" | "schedule";
               requested_by?: string;
@@ -1116,6 +1120,20 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               idempotency_key: idemKey,
             });
             sendJson(res, 202, out);
+            return;
+          }
+          if (method === "GET" && pathname === "/api/suite-runs") {
+            sendJson(res, 200, { suite_runs: store.listSuiteRuns() });
+            return;
+          }
+          const suiteRunGetMatch = pathname.match(/^\/api\/suite-runs\/([^/]+)$/);
+          if (method === "GET" && suiteRunGetMatch) {
+            const srun = store.getSuiteRun(suiteRunGetMatch[1]!);
+            if (!srun) {
+              sendJson(res, 404, { error: "Nie znaleziono wykonania zestawu.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { suite_run: srun });
             return;
           }
 
@@ -1141,6 +1159,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<{
               environment_id?: string | null;
               target_checkout?: string | null;
+              target_commit?: string | null;
+              target_dirty?: boolean;
+              force_rerun?: boolean;
               provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
               trigger_source?: "portal" | "ci" | "schedule";
               requested_by?: string;
@@ -1222,6 +1243,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               const out = store.startPipelineRun(body.pipeline_id, {
                 environment_id: body.environment_id,
                 target_checkout: body.target_checkout,
+                target_commit: body.target_commit ?? null,
+                target_dirty: Boolean(body.target_dirty),
+                force_rerun: Boolean(body.force_rerun),
                 provision_mode: body.provision_mode,
                 trigger_source: "ci",
                 requested_by: effectiveCiActor,
@@ -1237,6 +1261,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               const out = store.runSuite(body.suite_id, {
                 environment_id: body.environment_id,
                 target_checkout: body.target_checkout,
+                target_commit: body.target_commit ?? null,
+                target_dirty: Boolean(body.target_dirty),
+                force_rerun: Boolean(body.force_rerun),
+                machine_id: body.machine_id ?? null,
                 provision_mode: body.provision_mode,
                 trigger_source: "ci",
                 requested_by: effectiveCiActor,

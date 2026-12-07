@@ -11,6 +11,7 @@ export interface NumericCloseInput {
   readonly atol: number;
   readonly rtol: number;
   readonly actualUnit: string;
+  readonly referenceUnit?: string | null;
   readonly expectedUnit: string;
 }
 
@@ -23,7 +24,24 @@ export interface NumericCloseResult {
 }
 
 export function evaluateNumericClose(input: NumericCloseInput): NumericCloseResult {
-  if (input.actualUnit !== input.expectedUnit) {
+  const actualUnit = input.actualUnit.trim();
+  const expectedUnit = input.expectedUnit.trim();
+  const referenceUnit =
+    input.referenceUnit === undefined || input.referenceUnit === null
+      ? expectedUnit
+      : input.referenceUnit.trim();
+
+  if (!actualUnit || !expectedUnit || !referenceUnit) {
+    return {
+      passed: false,
+      maxDeviation: null,
+      allowedTolerance: null,
+      worstIndex: null,
+      reason: "UNIT_MISMATCH",
+    };
+  }
+
+  if (actualUnit !== expectedUnit || referenceUnit !== expectedUnit || actualUnit !== referenceUnit) {
     return {
       passed: false,
       maxDeviation: null,

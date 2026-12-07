@@ -698,6 +698,69 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE run_attempts ADD COLUMN target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1));
     `,
   },
+  {
+    id: "008_phase0_soundness_and_frozen_campaigns",
+    sql: `
+      ALTER TABLE lab_runs ADD COLUMN requested_commit_sha TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_commit_sha TEXT;
+      ALTER TABLE lab_runs ADD COLUMN commit_mismatch INTEGER NOT NULL DEFAULT 0 CHECK (commit_mismatch IN (0, 1));
+
+      ALTER TABLE run_attempts ADD COLUMN requested_commit_sha TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_commit_sha TEXT;
+      ALTER TABLE run_attempts ADD COLUMN commit_mismatch INTEGER NOT NULL DEFAULT 0 CHECK (commit_mismatch IN (0, 1));
+
+      UPDATE lab_runs
+         SET requested_commit_sha = target_commit,
+             executed_commit_sha = target_commit
+       WHERE target_commit IS NOT NULL AND requested_commit_sha IS NULL;
+
+      UPDATE run_attempts
+         SET requested_commit_sha = target_commit,
+             executed_commit_sha = target_commit
+       WHERE target_commit IS NOT NULL AND requested_commit_sha IS NULL;
+
+      ALTER TABLE pipeline_runs ADD COLUMN target_commit TEXT;
+      ALTER TABLE pipeline_runs ADD COLUMN target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1));
+      ALTER TABLE pipeline_runs ADD COLUMN force_rerun INTEGER NOT NULL DEFAULT 0 CHECK (force_rerun IN (0, 1));
+      ALTER TABLE pipeline_runs ADD COLUMN frozen_stages_json TEXT;
+
+      CREATE TABLE IF NOT EXISTS suite_runs (
+        suite_run_id TEXT PRIMARY KEY,
+        suite_id TEXT NOT NULL REFERENCES test_suites(suite_id) ON DELETE CASCADE,
+        suite_version INTEGER NOT NULL,
+        trigger_source TEXT NOT NULL DEFAULT 'portal' CHECK (
+          trigger_source IN ('portal', 'ci', 'schedule', 'verification')
+        ),
+        environment_id TEXT,
+        target_checkout TEXT,
+        target_commit TEXT,
+        target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1)),
+        force_rerun INTEGER NOT NULL DEFAULT 0 CHECK (force_rerun IN (0, 1)),
+        status TEXT NOT NULL DEFAULT 'queued' CHECK (
+          status IN ('queued', 'running', 'completed', 'cancelled')
+        ),
+        verdict TEXT CHECK (
+          verdict IS NULL OR verdict IN ('passed', 'failed', 'incomplete', 'infra_error', 'timed_out', 'cancelled')
+        ),
+        frozen_items_json TEXT NOT NULL DEFAULT '[]',
+        run_ids_json TEXT NOT NULL DEFAULT '[]',
+        total_count INTEGER NOT NULL DEFAULT 0,
+        passed_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        incomplete_count INTEGER NOT NULL DEFAULT 0,
+        requested_by TEXT NOT NULL,
+        idempotency_key TEXT UNIQUE,
+        request_payload_hash TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_suite_runs_created ON suite_runs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_scenario_created ON lab_runs(scenario_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_executed_commit ON lab_runs(executed_commit_sha, created_at DESC)
+        WHERE executed_commit_sha IS NOT NULL;
+    `,
+  },
 ];
 
 export function applyMigrations(db: DatabaseSync): void {

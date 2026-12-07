@@ -305,4 +305,254 @@ describe("FullMagValid Hub SQLite persistence (migration 007: auth, tokens, dedu
       assert.equal(store.getOpenGitHubIssueLink("scn-gh-1", "fullmag-solver-cpu"), null);
     });
   });
+
+  it("Phase 0 Bug 1: blocks passed verdict and shared cache poisoning when worker executes commit B instead of requested commit A", () => {
+    withStore((store) => {
+      seedSimpleSolverScenario(store, "scn-sha-guard");
+      const shaA = "a".repeat(40);
+      const shaB = "b".repeat(40);
+
+      const ordered = store.enqueueRun({
+        scenario_id: "scn-sha-guard",
+        environment_id: "env-fullmag-solver",
+        target_checkout: "master",
+        target_commit: shaA,
+        target_dirty: false,
+        requested_by: "dev-a",
+      });
+      assert.equal(ordered.run.requested_commit_sha, shaA);
+      assert.ok(ordered.run.validation_key);
+
+      store.registerWorker({
+        worker_id: "w-sha",
+        worker_type: "runner-solver",
+        environment_ids: ["env-fullmag-solver"],
+      });
+      const claimed = store.claimNextAttempt({
+        worker_id: "w-sha",
+        worker_type: "runner-solver",
+        environment_ids: ["env-fullmag-solver"],
+      });
+      assert.ok(claimed);
+
+      // Worker executes commit B instead of requested commit A!
+      store.updateAttemptStage(claimed!.attempt_id, {
+        worker_id: "w-sha",
+        lease_token: claimed!.lease_token,
+        lease_generation: claimed!.lease_generation,
+        stage_key: "checkout_build",
+        status: "completed",
+        target_commit: shaB,
+        target_software_version: `master@${shaB.slice(0, 8)}`,
+      });
+      store.uploadAttemptArtifact(claimed!.attempt_id, {
+        worker_id: "w-sha",
+        lease_token: claimed!.lease_token,
+        lease_generation: claimed!.lease_generation,
+        relative_path: "output/result.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "J", energy: -1.0 }), "utf8").toString("base64"),
+      });
+
+      const finished = store.completeAttempt(claimed!.attempt_id, {
+        worker_id: "w-sha",
+        lease_token: claimed!.lease_token,
+        lease_generation: claimed!.lease_generation,
+        status: "completed",
+        verify_artifacts: true,
+        solver_completed: true,
+        target_confirmed_stopped: true,
+        target_execution_id: "exec-sha-1",
+        resolved_profile: "fullmag-solver-cpu",
+        solver_duration_ms: 50,
+        telemetry: {
+          target_execution_id: "exec-sha-1",
+          requested_profile: "fullmag-solver-cpu",
+          resolved_profile: "fullmag-solver-cpu",
+          telemetry_profile_version: "telemetry/v1-cpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.1,
+          cpu_avg_pct: 50,
+          cpu_peak_pct: 80,
+          ram_peak_bytes: 1024 * 1024,
+          gpu_device_id: null,
+          gpu_driver_version: null,
+          gpu_avg_util_pct: null,
+          gpu_peak_util_pct: null,
+          vram_peak_bytes: null,
+          telemetry_jsonl_path: "telemetry.jsonl",
+          telemetry_jsonl_sha256: null,
+        },
+      });
+
+      // Verdict MUST NOT be passed, and validation_key MUST be cleared so A never receives B's result from cache!
+      assert.equal(finished.verdict, "infra_error");
+      assert.equal(finished.commit_mismatch, true);
+      assert.equal(finished.requested_commit_sha, shaA);
+      assert.equal(finished.executed_commit_sha, shaB);
+      assert.equal(finished.validation_key, null);
+
+      const retryA = store.enqueueRun({
+        scenario_id: "scn-sha-guard",
+        environment_id: "env-fullmag-solver",
+        target_checkout: "master",
+        target_commit: shaA,
+        target_dirty: false,
+        requested_by: "dev-b",
+      });
+      assert.equal(retryA.reused, false);
+      assert.equal(retryA.dedup_status, "executed");
+      assert.notEqual(retryA.run.lab_run_id, ordered.run.lab_run_id);
+    });
+  });
+
+  it("Phase 0 Bug 2: fails closed when a required pipeline stage has its only scenario deleted before run", () => {
+    withStore((store) => {
+      seedSimpleSolverScenario(store, "scn-pipe-only");
+      const pipe = store.createPipeline({
+        name: "Release Gate",
+        stages: [
+          {
+            stage_id: "gate",
+            name: "Required Gate",
+            scenario_ids: ["scn-pipe-only"],
+            depends_on: [],
+            required: true,
+          },
+        ],
+      });
+
+      // Delete the only required scenario before starting the pipeline.
+      store.deleteScenario("scn-pipe-only");
+
+      const { pipeline_run } = store.startPipelineRun(pipe.pipeline_id, {
+        target_checkout: "master",
+        target_commit: "c".repeat(40),
+      });
+      assert.equal(pipeline_run.status, "completed");
+      assert.equal(pipeline_run.verdict, "failed");
+      assert.equal(pipeline_run.stages[0]?.status, "failed");
+      assert.match(pipeline_run.stages[0]?.blocked_reason ?? "", /MISSING_REQUIRED_SCENARIO|EMPTY_REQUIRED_STAGE/);
+    });
+  });
+
+  it("Phase 0 Bug 3: fails numeric.close when actual is 2 T and reference artifact is 2 A/m (even with zero tolerance)", () => {
+    withStore((store) => {
+      const refAm = store.registerReferenceArtifact({
+        name: "ref-field-am",
+        unit: "A/m",
+        source_description: "Reference in A/m",
+        approved_by: "physicist",
+        data: { field: 2 },
+      });
+      store.createScenarioDraft({
+        scenario_id: "scn-unit-guard",
+        title: "Unit mismatch guard",
+        goal: "Ensure 2 T vs 2 A/m fails",
+        author: "physicist",
+        mode: "solver_headless",
+        target: "fullmag-solver",
+        profile: "fullmag-solver-cpu",
+        timeout_s: 60,
+        steps: [{ step_id: "s1", action: "Compute field" }],
+        assertions: [
+          { assertion_id: "a_done", step_id: "s1", kind: "solver.completed" },
+          {
+            assertion_id: "a_field",
+            step_id: "s1",
+            kind: "numeric.close",
+            actual: { artifact: "output/field.json", field: "field" },
+            reference: { field: "field", source: "ref-am", sha256: refAm.sha256 },
+            unit: "T",
+            atol: 0,
+            rtol: 0,
+          },
+        ],
+      });
+
+      const { run } = store.enqueueRun({
+        scenario_id: "scn-unit-guard",
+        environment_id: "env-fullmag-solver",
+      });
+      store.registerWorker({
+        worker_id: "w-unit",
+        worker_type: "runner-solver",
+        environment_ids: ["env-fullmag-solver"],
+      });
+      const claimed = store.claimNextAttempt({
+        worker_id: "w-unit",
+        worker_type: "runner-solver",
+        environment_ids: ["env-fullmag-solver"],
+      });
+      assert.equal(claimed?.lab_run_id, run.lab_run_id);
+      store.uploadAttemptArtifact(claimed!.attempt_id, {
+        worker_id: "w-unit",
+        lease_token: claimed!.lease_token,
+        lease_generation: claimed!.lease_generation,
+        relative_path: "output/field.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "T", field: 2 }), "utf8").toString("base64"),
+      });
+      const completed = store.completeAttempt(claimed!.attempt_id, {
+        worker_id: "w-unit",
+        lease_token: claimed!.lease_token,
+        lease_generation: claimed!.lease_generation,
+        status: "completed",
+        verify_artifacts: true,
+        solver_completed: true,
+        target_confirmed_stopped: true,
+        target_execution_id: "exec-unit-1",
+        resolved_profile: "fullmag-solver-cpu",
+        solver_duration_ms: 40,
+        telemetry: {
+          target_execution_id: "exec-unit-1",
+          requested_profile: "fullmag-solver-cpu",
+          resolved_profile: "fullmag-solver-cpu",
+          telemetry_profile_version: "telemetry/v1-cpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.1,
+          cpu_avg_pct: 40,
+          cpu_peak_pct: 70,
+          ram_peak_bytes: 1024 * 1024,
+          gpu_device_id: null,
+          gpu_driver_version: null,
+          gpu_avg_util_pct: null,
+          gpu_peak_util_pct: null,
+          vram_peak_bytes: null,
+          telemetry_jsonl_path: "telemetry.jsonl",
+          telemetry_jsonl_sha256: null,
+        },
+      });
+
+      assert.equal(completed.verdict, "failed");
+      const numEv = completed.attempts[0]?.evidence.find((e) => e.assertion_id === "a_field");
+      assert.equal(numEv?.passed, false);
+      assert.equal(numEv?.deviation?.reason, "UNIT_MISMATCH");
+      assert.equal(numEv?.deviation?.actual_unit, "T");
+      assert.equal(numEv?.deviation?.reference_unit, "A/m");
+      assert.equal(numEv?.deviation?.assertion_unit, "T");
+    });
+  });
+
+  it("Phase 0: suite_runs freezes composition and inherits target_commit cleanly", () => {
+    withStore((store) => {
+      seedSimpleSolverScenario(store, "scn-suite-1");
+      const suite = store.createSuite({
+        name: "Smoke Suite",
+        scenario_ids: ["scn-suite-1"],
+      });
+      const sha = "e".repeat(40);
+      const { suite_run, runs } = store.runSuite(suite.suite_id, {
+        target_checkout: "master",
+        target_commit: sha,
+        target_dirty: false,
+      });
+      assert.equal(suite_run.target_commit, sha);
+      assert.equal(suite_run.total_count, 1);
+      assert.equal(runs.length, 1);
+      assert.equal(runs[0]?.requested_commit_sha, sha);
+    });
+  });
 });

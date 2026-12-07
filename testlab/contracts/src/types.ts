@@ -426,6 +426,9 @@ export interface RunAttemptRecord {
   readonly resolved_profile: string | null;
   readonly target_checkout: string | null;
   readonly target_commit: string | null;
+  readonly requested_commit_sha?: string | null;
+  readonly executed_commit_sha?: string | null;
+  readonly commit_mismatch?: boolean;
   readonly target_dirty?: boolean;
   readonly validation_key?: string | null;
   readonly machine_id?: string | null;
@@ -466,6 +469,9 @@ export interface LabRunRecord {
   readonly requested_profile: string;
   readonly target_checkout: string | null;
   readonly target_commit: string | null;
+  readonly requested_commit_sha?: string | null;
+  readonly executed_commit_sha?: string | null;
+  readonly commit_mismatch?: boolean;
   readonly target_dirty?: boolean;
   readonly validation_key?: string | null;
   readonly machine_id?: string | null;
@@ -639,6 +645,8 @@ export interface WorkerCompleteAttemptRequest {
   readonly target_confirmed_stopped?: boolean;
   readonly resolved_profile?: string;
   readonly target_software_version?: string;
+  readonly target_commit?: string | null;
+  readonly executed_commit_sha?: string | null;
   readonly target_execution_id?: string | null;
   readonly solver_duration_ms?: number | null;
   readonly evidence?: readonly Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[];
@@ -837,6 +845,35 @@ export interface PipelineStageExecutionState {
   readonly run_ids: readonly string[];
 }
 
+export interface FrozenScenarioPin {
+  readonly scenario_id: string;
+  readonly version_id: string | null;
+  readonly package_sha256: string | null;
+  readonly missing?: boolean;
+}
+
+export interface SuiteRunRecord {
+  readonly suite_run_id: string;
+  readonly suite_id: string;
+  readonly suite_version: number;
+  readonly trigger_source: RunTriggerSource;
+  readonly environment_id: string | null;
+  readonly target_checkout: string | null;
+  readonly target_commit: string | null;
+  readonly target_dirty: boolean;
+  readonly status: "queued" | "running" | "completed" | "cancelled";
+  readonly verdict: Verdict | null;
+  readonly frozen_items: readonly FrozenScenarioPin[];
+  readonly run_ids: readonly string[];
+  readonly total_count: number;
+  readonly passed_count: number;
+  readonly failed_count: number;
+  readonly incomplete_count: number;
+  readonly requested_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
 export interface PipelineRunRecord {
   readonly pipeline_run_id: string;
   readonly pipeline_id: string;
@@ -844,6 +881,8 @@ export interface PipelineRunRecord {
   readonly trigger_source: RunTriggerSource;
   readonly environment_id: string | null;
   readonly target_checkout: string | null;
+  readonly target_commit?: string | null;
+  readonly target_dirty?: boolean;
   readonly status: "queued" | "running" | "completed" | "cancelled";
   readonly verdict: Verdict | null;
   readonly stages: readonly PipelineStageExecutionState[];
