@@ -319,6 +319,39 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertIn("--read-only", run_calls[0])
         self.assertIn(f"{locked_dir.resolve()}:/cleanup/d0:rw", run_calls[0])
 
+    def test_gc_reports_stray_in_tree_targets_and_removes_only_safe_reclaim_target(self):
+        wt_merged = self._add_worktree("merged-with-target")
+        wt_dirty = self._add_worktree("dirty-with-target")
+        (wt_dirty / "wip.txt").write_text("wip\n", encoding="utf-8")
+        # Git ignores target/ in real repo; add .gitignore in test repo so merged worktree stays git-clean.
+        (wt_merged / ".gitignore").write_text("target/\n", encoding="utf-8")
+        _git(wt_merged, "add", ".gitignore")
+        _git(wt_merged, "commit", "-m", "ignore target")
+        _git(self.main, "merge", "--ff-only", "codex/merged-with-target")
+
+        merged_target = wt_merged / "target" / "debug"
+        merged_target.mkdir(parents=True)
+        (merged_target / "big.rlib").write_bytes(b"m" * 100)
+        dirty_target = wt_dirty / "target" / "debug"
+        dirty_target.mkdir(parents=True)
+        (dirty_target / "keep.rlib").write_bytes(b"d" * 200)
+
+        def fake_docker(*args: str, allow_failure: bool = False, timeout: int = 120):
+            if args[:1] == ("inspect",):
+                return subprocess.CompletedProcess(["docker", *args], 0, "[]", "")
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+        with patch.object(lifecycle, "_docker", side_effect=fake_docker):
+            dry = lifecycle.gc_worktrees(self.main, apply=False)
+        self.assertEqual(dry["counts"]["stray_in_tree_targets"], 2)
+        self.assertEqual(dry["counts"]["stray_in_tree_target_bytes"], 300)
+
+        with patch.object(lifecycle, "_docker", side_effect=fake_docker):
+            applied = lifecycle.gc_worktrees(self.main, apply=True)
+        self.assertEqual(applied["applied"]["errors"], [])
+        self.assertFalse(wt_merged.exists())
+        self.assertTrue((wt_dirty / "target" / "debug" / "keep.rlib").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
