@@ -682,14 +682,12 @@ function checkRibbonModuleSessionStatusSelector() {
 function checkHeaderSessionStatusSelector() {
   const source = readFileSync(appMenuBarPath, "utf8");
   requireTokens(source, "AppMenuBar header session selector", [
-    "selectHeaderSessionSource",
-    "headerSessionSourceEquals",
-    "useSessionStatusSelector(selectHeaderSessionSource",
-    "isEqual: headerSessionSourceEquals",
+    "useSessionResourceIdentity",
   ]);
   forbidTokens(source, "AppMenuBar header session selector", [
     "import { useSessionStatus }",
     "const sessionStatus = useSessionStatus()",
+    "useSessionStatusSelector(",
   ]);
 }
 

@@ -1156,6 +1156,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/analysis/frequency-domain/eigen/mode-field/{sample_index}/{mode_index}/meta": {
         parameters: {
             query?: never;
@@ -5587,6 +5603,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_session_id_analysis_frequency_domain_eigen_field_sweep"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v1"];
         put?: never;
         post?: never;
         delete?: never;
@@ -14183,13 +14215,32 @@ export interface components {
             schema_version: string;
             status?: string | null;
         };
+        FrequencyDomainFourierSpectrumArtifactPayload: components["schemas"]["FrequencyDomainArtifactExtras"] & {
+            components: string[];
+            k_vectors_rad_per_m: number[][];
+            modes: components["schemas"]["FrequencyDomainFourierSpectrumModePayload"][];
+            schema_version: string;
+            weighting: string;
+        };
+        FrequencyDomainFourierSpectrumModePayload: components["schemas"]["FrequencyDomainArtifactExtras"] & {
+            /** Format: double */
+            frequency_hz: number;
+            /** Format: double */
+            frequency_imag_hz?: number | null;
+            intensity_by_component?: {
+                [key: string]: number[];
+            } | null;
+            intensity_total: number[];
+            /** Format: int64 */
+            mode_index: number;
+        };
         /**
          * @description Typed control-plane payloads published by the frequency-domain artifact
          *     family.  The enum is intentionally untagged so the JSON body remains
          *     backward compatible with the existing artifact files: the artifact's
          *     `schema_version` remains the discriminator on the wire.
          */
-        FrequencyDomainJsonArtifactPayload: components["schemas"]["FrequencyDomainManifestArtifactPayload"] | components["schemas"]["FrequencyDomainSpectrumV3ArtifactPayload"] | components["schemas"]["FrequencyDomainSpectrumArtifactPayload"] | components["schemas"]["FrequencyDomainBranchesArtifactPayload"] | components["schemas"]["FrequencyDomainFieldSweepArtifactPayload"] | components["schemas"]["FrequencyDomainDiagnosticsArtifactPayload"] | components["schemas"]["FrequencyDomainModeArtifactPayload"] | components["schemas"]["FrequencyDomainResponseSweepArtifactPayload"] | components["schemas"]["FrequencyDomainResponsePointPayload"] | components["schemas"]["FrequencyDomainFmrPeaksArtifactPayload"] | components["schemas"]["FrequencyDomainResonanceFitsArtifactPayload"] | components["schemas"]["FrequencyDomainKittelFitArtifactPayload"];
+        FrequencyDomainJsonArtifactPayload: components["schemas"]["FrequencyDomainManifestArtifactPayload"] | components["schemas"]["FrequencyDomainSpectrumV3ArtifactPayload"] | components["schemas"]["FrequencyDomainSpectrumArtifactPayload"] | components["schemas"]["FrequencyDomainFourierSpectrumArtifactPayload"] | components["schemas"]["FrequencyDomainBranchesArtifactPayload"] | components["schemas"]["FrequencyDomainFieldSweepArtifactPayload"] | components["schemas"]["FrequencyDomainDiagnosticsArtifactPayload"] | components["schemas"]["FrequencyDomainModeArtifactPayload"] | components["schemas"]["FrequencyDomainResponseSweepArtifactPayload"] | components["schemas"]["FrequencyDomainResponsePointPayload"] | components["schemas"]["FrequencyDomainFmrPeaksArtifactPayload"] | components["schemas"]["FrequencyDomainResonanceFitsArtifactPayload"] | components["schemas"]["FrequencyDomainKittelFitArtifactPayload"];
         FrequencyDomainJsonArtifactResource: {
             artifact_path: string;
             /** @description Opaque identity of the canonical artifact directory shared by its files. */
@@ -28926,6 +28977,40 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Frequency-domain eigen field sweep resource */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v1: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -47289,6 +47374,43 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Frequency-domain eigen field sweep resource */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v1: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f) */
             200: {
                 headers: {
                     [name: string]: unknown;

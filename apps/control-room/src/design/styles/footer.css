@@ -1207,18 +1207,24 @@
   rotate: 180deg;
 }
 
-/* Folded dock: only the header row remains; the open tab loses its raised
-   look so the strip reads as a launcher, not an open panel. */
+/* Folded dock: only the header row remains; anchor it to the top at its
+   intrinsic single-row height so it can never stretch or float vertically
+   inside a taller container, and drop the active tab's raised styling so
+   the strip reads as a compact launcher. */
 .fm-footer[data-expanded="false"] {
-  grid-template-rows: auto 0;
+  grid-template-rows: max-content 0;
+  align-content: start;
 }
 
 .fm-footer[data-expanded="false"] .fm-footer__bar {
+  min-block-size: 40px;
+  border-bottom-width: 0;
   border-bottom-color: transparent;
 }
 
 .fm-footer[data-expanded="false"] > .fm-footer__content {
   visibility: hidden;
+  overflow: hidden;
 }
 
 .fm-footer[data-expanded="false"] .fm-footer__tab:is([aria-selected="true"], [data-state="active"]) {

@@ -347,8 +347,8 @@ function renderTextPlaqueTexture(params: {
 
   const bg = theme === "light" ? "rgba(255, 255, 255, 0.94)" : "rgba(22, 24, 38, 0.92)";
   const border = accentCss ?? (theme === "light" ? "rgba(30, 41, 59, 0.28)" : "rgba(180, 190, 254, 0.36)");
-  const ink = theme === "light" ? "#0f172a" : "#f1f5f9";
-  const subInk = theme === "light" ? "#475569" : "#cbd5e1";
+  const ink = theme === "light" ? "rgb(15, 23, 42)" : "rgb(241, 245, 249)";
+  const subInk = theme === "light" ? "rgb(71, 85, 105)" : "rgb(203, 213, 225)";
 
   ctx.clearRect(0, 0, w, h);
   const r = Math.min(14, h * 0.28);
@@ -413,8 +413,8 @@ function renderColorbarPlaqueTexture(params: {
 
   const bg = theme === "light" ? "rgba(255, 255, 255, 0.95)" : "rgba(22, 24, 38, 0.92)";
   const border = theme === "light" ? "rgba(30, 41, 59, 0.25)" : "rgba(180, 190, 254, 0.34)";
-  const ink = theme === "light" ? "#0f172a" : "#f1f5f9";
-  const muted = theme === "light" ? "#334155" : "#cbd5e1";
+  const ink = theme === "light" ? "rgb(15, 23, 42)" : "rgb(241, 245, 249)";
+  const muted = theme === "light" ? "rgb(51, 65, 85)" : "rgb(203, 213, 225)";
 
   ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = bg;
@@ -470,7 +470,7 @@ function renderColorbarPlaqueTexture(params: {
   if (highlightValue != null && Number.isFinite(highlightValue) && highlightValue >= min && highlightValue <= max) {
     const frac = (highlightValue - min) / span;
     const hy = barY + barH * (1 - frac);
-    ctx.strokeStyle = "#a855f7";
+    ctx.strokeStyle = "rgb(168, 85, 247)";
     ctx.lineWidth = 4;
     ctx.beginPath();
     ctx.moveTo(barX - 8, hy);

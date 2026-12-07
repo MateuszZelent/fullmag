@@ -212,6 +212,49 @@ async function defaultRunScopedVectorFetcher(
   const isAnalysisComplexField =
     request.quantityId.startsWith("analysis:eigen:") ||
     request.quantityId.startsWith("analysis:frequency-response:");
+  const sessionScopeKey =
+    clientOptions?.sessionScopeKey ?? clientOptions?.api?.getSessionScopeKey?.() ?? null;
+  interface LiveFieldVectorApiLike {
+    readonly data?: {
+      readonly fields?: {
+        readonly vector?: (
+          quantityId: string,
+          query: { component?: string; scope_kind?: string; view?: string },
+          options?: { sessionScopeKey?: string; signal?: AbortSignal },
+        ) => Promise<{ readonly status: string; readonly data?: Parameters<typeof asDecodedComplexFieldVector>[0] | null }>;
+      };
+    };
+  }
+  const liveVectorFn = (clientOptions?.api as LiveFieldVectorApiLike | undefined)?.data?.fields
+    ?.vector;
+  const useLiveSessionApi =
+    !request.folderPath &&
+    !request.projectId &&
+    isAnalysisComplexField &&
+    typeof liveVectorFn === "function" &&
+    (request.runId === "current" || Boolean(sessionScopeKey));
+  if (useLiveSessionApi && liveVectorFn) {
+    const liveRes = await liveVectorFn(
+      request.quantityId,
+      {
+        component: "full",
+        scope_kind: "full",
+        view: "complex",
+      },
+      {
+        sessionScopeKey: sessionScopeKey ?? undefined,
+        signal,
+      },
+    );
+    const liveDecoded =
+      liveRes.status === "ready" && liveRes.data
+        ? asDecodedComplexFieldVector(liveRes.data)
+        : null;
+    if (!liveDecoded) {
+      throw new Error(`Mode "${request.modeId}" did not decode as an FMVP v5 complex vector.`);
+    }
+    return complexModeVectorFromInterleaved(liveDecoded);
+  }
   const response = await fetchRunScopedVectorField(
     {
       runId: request.runId,

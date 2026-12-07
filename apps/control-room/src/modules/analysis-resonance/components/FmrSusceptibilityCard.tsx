@@ -263,7 +263,7 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
     if (analysisContext.get().splitMode === "solo") {
       analysisContext.setSplitMode("split-2d");
     }
-  }, [fit.fResHz]);
+  }, [analysisContext, fit.fResHz]);
 
   const handleOpenPostprocessAtPeak = useCallback(() => {
     if (!Number.isFinite(fit.fResHz) || fit.fResHz <= 0) return;
@@ -279,7 +279,7 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
         kernel?.layout ? { layout: kernel.layout } : undefined,
       );
     }
-  }, [fit.fResHz, kernel]);
+  }, [analysisContext, fit.fResHz, kernel]);
 
   const fResGHz = fit.fResHz * 1e-9;
   const fwhmGHz = Math.max(0.05, fit.fwhmHz * 1e-9);
