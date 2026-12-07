@@ -33,8 +33,14 @@ import type {
 } from "@testlab/contracts";
 import { validateScenarioDraftInput } from "@testlab/contracts";
 
-import { ApiClientError, testlabApi } from "./api/client";
+import {
+  ApiClientError,
+  type AuthStatusResponse,
+  setApiUnauthorizedHandler,
+  testlabApi,
+} from "./api/client";
 import { AppHeader } from "./components/AppHeader";
+import { ApiTokensModal, GitHubAuthGate } from "./components/AuthGateAndTokens";
 import { BottomDock, type BottomDockTabId } from "./components/BottomDock";
 import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
 import { CommandRibbon, type RibbonTabId } from "./components/CommandRibbon";
@@ -146,6 +152,13 @@ export function App() {
   const [bottomTab, setBottomTab] = useState<BottomDockTabId>("events");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const centerScrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Auth & tokens modal state
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authInitFailed, setAuthInitFailed] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [tokensModalOpen, setTokensModalOpen] = useState(false);
 
   // Server data
   const [connected, setConnected] = useState(true);
@@ -328,21 +341,83 @@ export function App() {
       setSelectedEnvId((prev) =>
         resolvePreferredEnvironmentId(envData, activeModeRef.current, prev),
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 401 && error.code === "AUTH_REQUIRED") {
+        // Handled globally via setApiUnauthorizedHandler(markSessionExpired).
+        return;
+      }
       setConnected(false);
     }
   }, []);
 
+  const markSessionExpired = useCallback(() => {
+    setTokensModalOpen(false);
+    setAuthStatus((prev) => ({
+      auth_mode: "github_oauth",
+      authenticated: false,
+      user: null,
+      actor: null,
+      is_admin: false,
+      github_repo: prev?.github_repo ?? null,
+      public_origin: prev?.public_origin ?? null,
+    }));
+    setAuthError("Sesja wygasła — zaloguj się ponownie przez GitHub.");
+  }, []);
+
   useEffect(() => {
+    setApiUnauthorizedHandler(markSessionExpired);
+    return () => setApiUnauthorizedHandler(null);
+  }, [markSessionExpired]);
+
+  const checkAuthStatus = useCallback(async () => {
+    setAuthLoading(true);
+    setAuthInitFailed(false);
+    try {
+      const st = await testlabApi.getAuthStatus();
+      setAuthStatus(st);
+      setAuthError(null);
+      setConnected(true);
+    } catch {
+      setConnected(false);
+      setAuthInitFailed(true);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const isAuthLocked = Boolean(
+    authStatus && authStatus.auth_mode === "github_oauth" && !authStatus.authenticated,
+  );
+  const isAuthReady = !authLoading && !authInitFailed && Boolean(authStatus) && !isAuthLocked;
+
+  useEffect(() => {
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
+
+  useEffect(() => {
+    if (!isAuthReady) return;
     void refreshPortal();
-  }, [refreshPortal]);
+  }, [isAuthReady, refreshPortal]);
 
   // Global live SSE subscription so queue, status bar, runs, events, and pipeline runs update automatically.
   useEffect(() => {
-    if (typeof EventSource === "undefined") return;
+    if (!isAuthReady || typeof EventSource === "undefined") return;
     const es = new EventSource("/api/stream");
     es.onopen = () => setConnected(true);
-    es.onerror = () => setConnected(false);
+    es.onerror = () => {
+      setConnected(false);
+      if (authStatus?.auth_mode === "github_oauth") {
+        void testlabApi
+          .getAuthStatus()
+          .then((st) => {
+            if (!st.authenticated) {
+              es.close();
+              markSessionExpired();
+            }
+          })
+          .catch(() => {});
+      }
+    };
 
     const onRunUpdated = (ev: MessageEvent) => {
       try {
@@ -395,11 +470,31 @@ export function App() {
     return () => {
       es.close();
     };
-  }, []);
+  }, [authStatus?.auth_mode, isAuthReady, markSessionExpired]);
 
   // Honor deep-links returned by `testlab publish` (`/?scenario=<id>&version=<version_id>`)
+  // and GitHub Issues reports (`/?run=<lab_run_id>`).
   useEffect(() => {
+    if (!isAuthReady) return;
     const params = new URLSearchParams(window.location.search);
+    const linkedRun = params.get("run");
+    if (linkedRun) {
+      void (async () => {
+        try {
+          const run = await testlabApi.getRun(linkedRun);
+          setRuns((prev) =>
+            prev.some((r) => r.lab_run_id === run.lab_run_id) ? prev : [run, ...prev],
+          );
+          selectLeftSection("runs");
+          setSelectedRunId(run.lab_run_id);
+          setCenterTab("queue");
+        } catch {
+          // Ignore stale deep-link run IDs.
+        }
+      })();
+      return;
+    }
+
     const linkedScenario = params.get("scenario");
     const linkedVersion = params.get("version");
     if (!linkedScenario) return;
@@ -415,7 +510,49 @@ export function App() {
         // Ignore stale deep-link IDs.
       }
     })();
-  }, [selectLeftSection]);
+  }, [isAuthReady, selectLeftSection]);
+
+  const handleCloseTokensModal = useCallback(() => {
+    setTokensModalOpen(false);
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await testlabApi.logout();
+    } catch {
+      // Ignore logout transport errors and still refresh auth status.
+    }
+    setTokensModalOpen(false);
+    setStatus(null);
+    setEnvironments([]);
+    setScenarios([]);
+    setRuns([]);
+    setEvents([]);
+    setWorkers([]);
+    setSuites([]);
+    setPipelines([]);
+    setPipelineRuns([]);
+    setSchedules([]);
+    setCheckouts([]);
+    setSelectedScenario(null);
+    setSelectedVersionId(null);
+    setSelectedRunId(null);
+    setSelectedRunVersion(null);
+    setDraftState(createNeutralDraftState("solver_headless"));
+    setDraftDirty(false);
+    setEditingScenarioId(null);
+    try {
+      const st = await testlabApi.getAuthStatus();
+      setAuthStatus(st);
+      setAuthError(null);
+    } catch {
+      setAuthStatus((prev) =>
+        prev
+          ? { ...prev, authenticated: false, user: null, actor: null, is_admin: false }
+          : null,
+      );
+    }
+  }, []);
 
   // Select first scenario in current mode if nothing is selected and not editing a draft
   useEffect(() => {
@@ -607,6 +744,8 @@ export function App() {
       overrides?: {
         readonly environmentId?: string;
         readonly targetCheckout?: string | null;
+        readonly targetCommit?: string | null;
+        readonly forceRerun?: boolean;
         readonly provisionMode?: "reuse_or_build" | "rebuild" | "none" | null;
       },
     ) => {
@@ -644,11 +783,17 @@ export function App() {
         const preferredCheckout =
           overrides?.targetCheckout !== undefined ? overrides.targetCheckout : selectedCheckout;
         const effectiveCheckout = usesFullmagProvision ? preferredCheckout || "master" : null;
+        const effectiveCommit =
+          overrides?.targetCommit !== undefined
+            ? overrides.targetCommit
+            : effectiveCheckout
+              ? (checkouts.find((c) => c.checkout_id === effectiveCheckout)?.commit_sha ?? null)
+              : null;
         const effectiveProvisionMode = usesFullmagProvision
           ? (overrides?.provisionMode ?? provisionMode)
           : null;
 
-        const signature = `${scenarioId}|${versionId ?? ""}|${compatibleEnv.environment_id}|${targetVer.profile}|${effectiveCheckout ?? ""}`;
+        const signature = `${scenarioId}|${versionId ?? ""}|${compatibleEnv.environment_id}|${targetVer.profile}|${effectiveCheckout ?? ""}|${effectiveCommit ?? ""}|${overrides?.forceRerun ? "force" : "dedup"}`;
         if (!runIdemRef.current || runIdemRef.current.signature !== signature) {
           runIdemRef.current = {
             signature,
@@ -662,8 +807,10 @@ export function App() {
           environment_id: compatibleEnv.environment_id,
           requested_profile: targetVer.profile,
           target_checkout: effectiveCheckout,
+          target_commit: effectiveCommit,
+          force_rerun: Boolean(overrides?.forceRerun),
           provision_mode: effectiveProvisionMode,
-          requested_by: "operator",
+          requested_by: authStatus?.actor ?? "operator",
           idempotency_key: runIdemRef.current.key,
         });
 
@@ -672,9 +819,19 @@ export function App() {
         setSelectedRunId(res.lab_run_id);
         setCenterTab("queue");
         setBottomTab("events");
-        setBannerNotice(
-          `Uruchomiono pipeline ${res.lab_run_id} (próba ${res.attempt_id ?? "—"}) w środowisku ${compatibleEnv.name}${effectiveCheckout ? ` · checkout ${effectiveCheckout}` : ""}.`,
-        );
+        if (res.dedup_status === "cache_hit") {
+          setBannerNotice(
+            `Wynik pobrany z centralnego cache FullMagValid (${res.lab_run_id}) — commit został już zweryfikowany bez ponownego obliczenia.`,
+          );
+        } else if (res.dedup_status === "in_progress") {
+          setBannerNotice(
+            `Podpięto do już trwającego uruchomienia ${res.lab_run_id} na tym samym commicie (deduplikacja w toku).`,
+          );
+        } else {
+          setBannerNotice(
+            `Uruchomiono pipeline ${res.lab_run_id} (próba ${res.attempt_id ?? "—"}) w środowisku ${compatibleEnv.name}${effectiveCheckout ? ` · checkout ${effectiveCheckout}` : ""}.`,
+          );
+        }
         await refreshPortal();
       } catch (error) {
         if (error instanceof ApiClientError && error.status >= 400 && error.status < 500) {
@@ -687,7 +844,7 @@ export function App() {
         setQueueingRun(false);
       }
     },
-    [environments, provisionMode, queueingRun, refreshPortal, selectedCheckout, selectedEnvId, selectedScenario],
+    [authStatus?.actor, checkouts, environments, provisionMode, queueingRun, refreshPortal, selectedCheckout, selectedEnvId, selectedScenario],
   );
 
   const handleRerunRun = useCallback(
@@ -695,6 +852,8 @@ export function App() {
       handleEnqueueRun(run.scenario_id, run.version_id, {
         environmentId: run.environment_id,
         targetCheckout: run.target_checkout,
+        targetCommit: run.target_commit,
+        forceRerun: true,
         provisionMode: run.provision_mode,
       }),
     [handleEnqueueRun],
@@ -989,6 +1148,12 @@ export function App() {
         },
       },
       {
+        id: "open-tokens",
+        label: "Stacje robocze i tokeny API (fmv_…)",
+        detail: "Tokeny",
+        onRun: () => setTokensModalOpen(true),
+      },
+      {
         id: "toggle-theme",
         label: "Przełącz motyw (Catppuccin Mocha / Latte)",
         detail: theme,
@@ -1018,10 +1183,59 @@ export function App() {
     }
   }, [environments, selectedEnvId, selectedVersionObj]);
 
+  if (authLoading) {
+    return (
+      <div className="tl-auth-gate" data-testid="auth-loading-gate">
+        <div className="tl-auth-card" style={{ textAlign: "center" }}>
+          <div className="fm-header__logo tl-header-logo-mark" style={{ margin: "0 auto 12px" }} aria-hidden="true">
+            FV
+          </div>
+          <h1 className="tl-auth-title">FullMagValid</h1>
+          <p className="tl-auth-subtitle">Sprawdzanie sesji zespołu…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authInitFailed) {
+    return (
+      <div className="tl-auth-gate" data-testid="auth-network-error-gate">
+        <div className="tl-auth-card" style={{ textAlign: "center" }}>
+          <div className="fm-header__logo tl-header-logo-mark" style={{ margin: "0 auto 12px" }} aria-hidden="true">
+            FV
+          </div>
+          <h1 className="tl-auth-title">FullMagValid</h1>
+          <p className="tl-auth-copy">
+            Nie udało się połączyć z centralnym serwerem FullMagValid. Sprawdź połączenie z siecią uczelnianą lub stan usługi Hubu.
+          </p>
+          <button
+            type="button"
+            className="fm-button fm-button--primary tl-auth-cta"
+            onClick={() => void checkAuthStatus()}
+          >
+            Spróbuj ponownie
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (isAuthLocked) {
+    return (
+      <GitHubAuthGate
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        publicOrigin={authStatus?.public_origin ?? null}
+        githubRepo={authStatus?.github_repo ?? null}
+        errorMessage={authError}
+      />
+    );
+  }
+
   return (
     <div className="fm-workspace-frame" data-workspace-surface="live">
       <a className="fm-skip-link" href="#fm-main-content">
-        Przejdź do obszaru pracy TestLab
+        Przejdź do obszaru pracy FullMagValid
       </a>
 
       <main className="fm-workspace-shell" data-workspace-surface="live">
@@ -1065,6 +1279,9 @@ export function App() {
           }
           onRefresh={() => void refreshPortal()}
           onSelectSection={handleSelectLeftSection}
+          authStatus={authStatus}
+          onOpenTokensModal={() => setTokensModalOpen(true)}
+          onLogout={() => void handleLogout()}
         />
 
         <CommandRibbon
@@ -1136,7 +1353,7 @@ export function App() {
                           <section
                             className="fm-slot"
                             data-slot-id="panel-left"
-                            aria-label="Panel nawigacji TestLab"
+                            aria-label="Panel nawigacji FullMagValid"
                           >
                             <LeftNavigationPanel
                               activeSection={leftSection}
@@ -1186,7 +1403,7 @@ export function App() {
                       <section
                         className="fm-slot"
                         data-slot-id="viewport-main"
-                        aria-label="Obszar pracy TestLab"
+                        aria-label="Obszar pracy FullMagValid"
                         style={{ height: "100%" }}
                       >
                         <div className="tl-center-shell">
@@ -1431,7 +1648,7 @@ export function App() {
                                 <div className="tl-surface-card__header">
                                   <div>
                                     <h2 className="tl-surface-card__title">
-                                      TestLab — wybierz tryb i utwórz szkic scenariusza
+                                      FullMagValid — wybierz tryb i utwórz szkic scenariusza
                                     </h2>
                                     <p className="tl-surface-card__subtitle">
                                       Oba główne tryby korzystają ze wspólnej powłoki Control Room,
@@ -1550,7 +1767,7 @@ export function App() {
                           <section
                             className="fm-slot"
                             data-slot-id="panel-right"
-                            aria-label="Prawy panel szczegółów TestLab"
+                            aria-label="Prawy panel szczegółów FullMagValid"
                             style={{ height: "100%" }}
                           >
                             <RightInspectorPanel
@@ -1643,6 +1860,14 @@ export function App() {
         actions={paletteActions}
         onSelectScenario={(id) => void loadScenarioDetail(id, { openCardTab: true })}
         onClose={() => setPaletteOpen(false)}
+      />
+
+      <ApiTokensModal
+        open={tokensModalOpen}
+        isAdmin={Boolean(authStatus?.is_admin)}
+        environments={environments}
+        publicOrigin={authStatus?.public_origin ?? null}
+        onClose={handleCloseTokensModal}
       />
     </div>
   );

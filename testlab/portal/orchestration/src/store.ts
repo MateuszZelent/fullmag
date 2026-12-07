@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -13,6 +13,8 @@ import {
   validateScenarioDraftInput,
   workerTypeForMode,
   type ActorRole,
+  type ApiTokenRecord,
+  type ApiTokenScope,
   type AttemptArtifactRecord,
   type AttemptEvidenceRecord,
   type AttemptEventRecord,
@@ -22,12 +24,15 @@ import {
   type AttemptStageRecord,
   type AttemptStageStatus,
   type AttemptTelemetrySummary,
+  type AuthUserRecord,
   type AuthoringClientId,
   type AuthoringSessionActionRecord,
   type AuthoringSessionRecord,
   type CertifiedAttemptResult,
   type EnvironmentRecord,
+  type GitHubIssueLinkRecord,
   type GpuDeviceTelemetrySummary,
+  type HubUserRole,
   type LabRunRecord,
   type LiveFrameRecord,
   type NumericCloseAssertion,
@@ -42,6 +47,7 @@ import {
   type ReferenceArtifactRecord,
   type ResourceReservationRecord,
   type RunAttemptRecord,
+  type RunDedupStatus,
   type RunTriggerSource,
   type ScenarioDetailRecord,
   type ScenarioDraftInput,
@@ -58,6 +64,8 @@ import {
   type TestSuiteInput,
   type TestSuiteRecord,
   type UiScope,
+  type UserSessionRecord,
+  type ValidationCacheLookupResult,
   type Verdict,
   type VersionActivationRecord,
   type VersionQualificationRecord,
@@ -103,6 +111,11 @@ export interface EnqueueRunInput {
   readonly environment_id?: string | null;
   readonly requested_profile?: string | null;
   readonly target_checkout?: string | null;
+  readonly target_commit?: string | null;
+  readonly target_dirty?: boolean;
+  readonly force_rerun?: boolean;
+  readonly machine_id?: string | null;
+  readonly triggered_by_user_id?: string | null;
   readonly provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
   readonly trigger_source?: RunTriggerSource;
   readonly requested_by?: string;
@@ -112,6 +125,31 @@ export interface EnqueueRunInput {
 export interface EnqueueRunResult {
   readonly run: LabRunRecord;
   readonly reused: boolean;
+  readonly dedup_status: RunDedupStatus;
+}
+
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+export function computeValidationKey(input: {
+  readonly commitSha: string | null | undefined;
+  readonly targetDirty?: boolean;
+  readonly scenarioId: string;
+  readonly packageSha256: string;
+  readonly requestedProfile: string;
+  readonly environmentId?: string | null;
+}): string | null {
+  if (input.targetDirty) return null;
+  const normalizedCommit = typeof input.commitSha === "string" ? input.commitSha.trim().toLowerCase() : "";
+  if (!COMMIT_SHA_RE.test(normalizedCommit)) return null;
+  const envId = typeof input.environmentId === "string" && input.environmentId.trim() ? input.environmentId.trim() : null;
+  return sha256Json({
+    v: 1,
+    commit_sha: normalizedCommit,
+    scenario_id: input.scenarioId.trim(),
+    package_sha256: input.packageSha256.trim().toLowerCase(),
+    profile: input.requestedProfile.trim(),
+    ...(envId ? { environment_id: envId } : {}),
+  });
 }
 
 export interface CreateScenarioVersionResult {
@@ -1164,10 +1202,14 @@ export class TestLabStore {
       );
     }
     const safeRel = sanitizeRelativePath(req.relative_path, "relative_path");
-    const contentType =
+    const rawContentType =
       typeof req.content_type === "string" && req.content_type.trim().length > 0
         ? req.content_type.trim()
         : "application/octet-stream";
+    if (/[\r\n]/.test(rawContentType)) {
+      throw new ValidationError("Pole content_type nie może zawierać znaków nowej linii.");
+    }
+    const contentType = rawContentType;
     const producer: "worker" | "observer" = req.producer === "observer" ? "observer" : "worker";
 
     this.reconcileExpiredLeases();
@@ -1408,6 +1450,7 @@ export class TestLabStore {
           row.target_commit === null || row.target_commit === undefined
             ? null
             : String(row.target_commit),
+        target_dirty: Boolean(row.target_dirty),
         provision_mode:
           row.provision_mode === null || row.provision_mode === undefined
             ? null
@@ -1478,6 +1521,27 @@ export class TestLabStore {
         row.target_commit === null || row.target_commit === undefined
           ? null
           : String(row.target_commit),
+      target_dirty: Boolean(Number(row.target_dirty ?? 0)),
+      validation_key:
+        row.validation_key === null || row.validation_key === undefined
+          ? null
+          : String(row.validation_key),
+      machine_id:
+        row.machine_id === null || row.machine_id === undefined
+          ? null
+          : String(row.machine_id),
+      triggered_by_user_id:
+        row.triggered_by_user_id === null || row.triggered_by_user_id === undefined
+          ? null
+          : String(row.triggered_by_user_id),
+      github_issue_number:
+        row.github_issue_number === null || row.github_issue_number === undefined
+          ? null
+          : Number(row.github_issue_number),
+      github_issue_url:
+        row.github_issue_url === null || row.github_issue_url === undefined
+          ? null
+          : String(row.github_issue_url),
       provision_mode:
         row.provision_mode === null || row.provision_mode === undefined
           ? null
@@ -1517,6 +1581,20 @@ export class TestLabStore {
       typeof input.target_checkout === "string" && input.target_checkout.trim().length > 0
         ? input.target_checkout.trim()
         : null;
+    const rawTargetCommit =
+      typeof input.target_commit === "string" && input.target_commit.trim().length > 0
+        ? input.target_commit.trim().toLowerCase()
+        : null;
+    const targetDirty = Boolean(input.target_dirty);
+    const forceRerun = Boolean(input.force_rerun);
+    const machineId =
+      typeof input.machine_id === "string" && input.machine_id.trim().length > 0
+        ? input.machine_id.trim()
+        : null;
+    const triggeredByUserId =
+      typeof input.triggered_by_user_id === "string" && input.triggered_by_user_id.trim().length > 0
+        ? input.triggered_by_user_id.trim()
+        : null;
     const rawProvisionMode =
       input.provision_mode === "reuse_or_build" ||
       input.provision_mode === "rebuild" ||
@@ -1540,16 +1618,23 @@ export class TestLabStore {
       environment_id: rawEnvironmentId,
       requested_profile: rawRequestedProfile,
       ...(rawTargetCheckout ? { target_checkout: rawTargetCheckout } : {}),
+      ...(rawTargetCommit ? { target_commit: rawTargetCommit } : {}),
+      ...(targetDirty ? { target_dirty: true } : {}),
+      ...(forceRerun ? { force_rerun: true } : {}),
+      ...(machineId ? { machine_id: machineId } : {}),
       ...(rawProvisionMode ? { provision_mode: rawProvisionMode } : {}),
       trigger_source: triggerSource,
       requested_by: requestedBy,
     });
 
+    this.reconcileExpiredLeases();
     const outcome = this.runInTransaction(() => {
       if (key) {
         const existing = this.db
-          .prepare("SELECT lab_run_id, request_payload_hash FROM lab_runs WHERE idempotency_key = ?")
-          .get(key) as { lab_run_id: string; request_payload_hash: string | null } | undefined;
+          .prepare("SELECT lab_run_id, request_payload_hash, status, target_dirty FROM lab_runs WHERE idempotency_key = ?")
+          .get(key) as
+          | { lab_run_id: string; request_payload_hash: string | null; status: string; target_dirty: number }
+          | undefined;
         if (existing) {
           if (existing.request_payload_hash !== payloadHash) {
             throw new ConflictError(
@@ -1557,7 +1642,13 @@ export class TestLabStore {
               "IDEMPOTENCY_CONFLICT",
             );
           }
-          return { labRunId: existing.lab_run_id, reused: true };
+          const replayStatus: RunDedupStatus =
+            existing.status === "queued" || existing.status === "running"
+              ? "in_progress"
+              : existing.target_dirty
+                ? "executed"
+                : "cache_hit";
+          return { labRunId: existing.lab_run_id, reused: true, dedupStatus: replayStatus };
         }
       }
 
@@ -1682,6 +1773,47 @@ export class TestLabStore {
             ? `Oczekuje na dostępnego wykonawcę z obsługą GPU (${requestedProfile})`
             : "Oczekuje na dostępnego wykonawcę";
 
+      const validationKey = computeValidationKey({
+        commitSha: rawTargetCommit,
+        targetDirty,
+        scenarioId: scenario.scenario_id,
+        packageSha256: version.package_sha256,
+        requestedProfile,
+        environmentId: resolvedEnv.environment_id,
+      });
+
+      if (validationKey && !forceRerun) {
+        const certifiedHit = this.db
+          .prepare(
+            `SELECT lab_run_id FROM lab_runs
+             WHERE validation_key = ? AND status = 'completed' AND verdict IN ('passed', 'failed')
+             ORDER BY created_at DESC LIMIT 1`,
+          )
+          .get(validationKey) as { lab_run_id: string } | undefined;
+        if (certifiedHit) {
+          return {
+            labRunId: certifiedHit.lab_run_id,
+            reused: true,
+            dedupStatus: "cache_hit" as RunDedupStatus,
+          };
+        }
+
+        const inflightHit = this.db
+          .prepare(
+            `SELECT lab_run_id FROM lab_runs
+             WHERE validation_key = ? AND status IN ('queued', 'running')
+             ORDER BY created_at DESC LIMIT 1`,
+          )
+          .get(validationKey) as { lab_run_id: string } | undefined;
+        if (inflightHit) {
+          return {
+            labRunId: inflightHit.lab_run_id,
+            reused: true,
+            dedupStatus: "in_progress" as RunDedupStatus,
+          };
+        }
+      }
+
       const now = nowIso();
       const labRunId = `run_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
       const attemptId = `att_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -1690,10 +1822,11 @@ export class TestLabStore {
         .prepare(
           `INSERT INTO lab_runs (
             lab_run_id, trigger_source, scenario_id, version_id, mode, ui_scope,
-            environment_id, requested_profile, target_checkout, target_commit, provision_mode,
-            status, verdict, idempotency_key,
+            environment_id, requested_profile, target_checkout, target_commit,
+            target_dirty, validation_key, machine_id, triggered_by_user_id,
+            provision_mode, status, verdict, idempotency_key,
             request_payload_hash, requested_by, cancel_requested_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'queued', NULL, ?, ?, ?, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, NULL, ?, ?)`,
         )
         .run(
           labRunId,
@@ -1705,6 +1838,11 @@ export class TestLabStore {
           resolvedEnv.environment_id,
           requestedProfile,
           rawTargetCheckout,
+          rawTargetCommit,
+          targetDirty ? 1 : 0,
+          validationKey,
+          machineId,
+          triggeredByUserId,
           rawProvisionMode,
           key,
           payloadHash,
@@ -1718,9 +1856,9 @@ export class TestLabStore {
           `INSERT INTO run_attempts (
             attempt_id, lab_run_id, attempt_number, scenario_id, version_id,
             mode, ui_scope, environment_id, requested_profile,
-            target_checkout, target_commit, provision_mode,
+            target_checkout, target_commit, target_dirty, provision_mode,
             status, wait_reason, lease_generation, queued_at, created_at, updated_at
-          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'queued', ?, 0, ?, ?, ?)`,
+          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)`,
         )
         .run(
           attemptId,
@@ -1732,6 +1870,8 @@ export class TestLabStore {
           resolvedEnv.environment_id,
           requestedProfile,
           rawTargetCheckout,
+          rawTargetCommit,
+          targetDirty ? 1 : 0,
           rawProvisionMode,
           initialWaitReason,
           now,
@@ -1812,7 +1952,7 @@ export class TestLabStore {
         },
       });
 
-      return { labRunId, reused: false };
+      return { labRunId, reused: false, dedupStatus: "executed" as RunDedupStatus };
     });
 
     const run = this.getRun(outcome.labRunId);
@@ -1822,7 +1962,7 @@ export class TestLabStore {
     if (!outcome.reused) {
       this.emitStream("run.updated", { run }, { lab_run_id: run.lab_run_id });
     }
-    return { run, reused: outcome.reused };
+    return { run, reused: outcome.reused, dedup_status: outcome.dedupStatus };
   }
 
   listRuns(filter: { mode?: string | null; status?: string | null } = {}): LabRunRecord[] {
@@ -2743,9 +2883,42 @@ export class TestLabStore {
           )
           .run(req.target_commit ?? null, req.target_software_version ?? null, now, attemptId);
         if (req.target_commit) {
+          const runMeta = this.db
+            .prepare(
+              `SELECT r.scenario_id, r.version_id, r.environment_id, r.requested_profile, r.target_dirty, v.package_sha256
+                 FROM lab_runs r
+                 JOIN scenario_versions v ON v.version_id = r.version_id
+                WHERE r.lab_run_id = ?`,
+            )
+            .get(labRunId) as
+            | {
+                scenario_id: string;
+                version_id: string;
+                environment_id: string;
+                requested_profile: string;
+                target_dirty: number;
+                package_sha256: string;
+              }
+            | undefined;
+          const computedKey = runMeta
+            ? computeValidationKey({
+                commitSha: req.target_commit,
+                targetDirty: Boolean(runMeta.target_dirty),
+                scenarioId: runMeta.scenario_id,
+                packageSha256: runMeta.package_sha256,
+                requestedProfile: runMeta.requested_profile,
+                environmentId: runMeta.environment_id,
+              })
+            : null;
           this.db
-            .prepare("UPDATE lab_runs SET target_commit = ?, updated_at = ? WHERE lab_run_id = ?")
-            .run(req.target_commit, now, labRunId);
+            .prepare(
+              `UPDATE lab_runs
+                  SET target_commit = ?,
+                      validation_key = COALESCE(validation_key, ?),
+                      updated_at = ?
+                WHERE lab_run_id = ?`,
+            )
+            .run(req.target_commit, computedKey, now, labRunId);
         }
       }
 
@@ -5570,6 +5743,515 @@ export class TestLabStore {
       size_bytes: buf.length,
       sha256: sha256Buffer(buf),
     };
+  }
+
+  // ── FullMagValid Hub: Users, Sessions, Machine API Tokens, Dedup Lookup & GitHub Issues ──
+
+  private mapUser(row: Record<string, unknown>): AuthUserRecord {
+    return {
+      user_id: String(row.user_id),
+      github_id: Number(row.github_id),
+      github_login: String(row.github_login),
+      display_name: row.display_name === null || row.display_name === undefined ? null : String(row.display_name),
+      avatar_url: row.avatar_url === null || row.avatar_url === undefined ? null : String(row.avatar_url),
+      role: row.role === "admin" ? "admin" : "member",
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+      last_login_at: String(row.last_login_at),
+    };
+  }
+
+  private mapApiToken(row: Record<string, unknown>): ApiTokenRecord {
+    return {
+      token_id: String(row.token_id),
+      owner_user_id: String(row.owner_user_id),
+      owner_github_login:
+        row.owner_github_login === null || row.owner_github_login === undefined
+          ? null
+          : String(row.owner_github_login),
+      label: String(row.label),
+      token_prefix: String(row.token_prefix),
+      scopes: JSON.parse(String(row.scopes_json || "[]")) as ApiTokenScope[],
+      worker_id: row.worker_id === null || row.worker_id === undefined ? null : String(row.worker_id),
+      worker_type:
+        row.worker_type === "runner-solver" || row.worker_type === "runner-ui" ? row.worker_type : null,
+      allowed_environment_ids: JSON.parse(String(row.allowed_environments_json || "[]")) as string[],
+      created_at: String(row.created_at),
+      last_used_at: row.last_used_at === null || row.last_used_at === undefined ? null : String(row.last_used_at),
+      revoked_at: row.revoked_at === null || row.revoked_at === undefined ? null : String(row.revoked_at),
+    };
+  }
+
+  private mapGitHubIssueLink(row: Record<string, unknown>): GitHubIssueLinkRecord {
+    return {
+      link_id: String(row.link_id),
+      scenario_id: String(row.scenario_id),
+      profile: String(row.profile),
+      repo: String(row.repo),
+      issue_number: Number(row.issue_number),
+      issue_url: String(row.issue_url),
+      state: row.state === "closed" ? "closed" : "open",
+      last_lab_run_id:
+        row.last_lab_run_id === null || row.last_lab_run_id === undefined ? null : String(row.last_lab_run_id),
+      last_commit_sha:
+        row.last_commit_sha === null || row.last_commit_sha === undefined ? null : String(row.last_commit_sha),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  upsertGitHubUser(input: {
+    readonly github_id: number;
+    readonly github_login: string;
+    readonly display_name?: string | null;
+    readonly avatar_url?: string | null;
+    readonly role?: HubUserRole;
+  }): AuthUserRecord {
+    const now = nowIso();
+    const login = input.github_login.trim();
+    if (!login || !Number.isInteger(input.github_id) || input.github_id <= 0) {
+      throw new ValidationError("Nieprawidłowe dane użytkownika GitHub.");
+    }
+    const existing = this.db
+      .prepare("SELECT * FROM users WHERE github_id = ?")
+      .get(input.github_id) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const nextRole: HubUserRole = input.role ?? (existing.role === "admin" ? "admin" : "member");
+      this.db
+        .prepare(
+          `UPDATE users
+           SET github_login = ?, display_name = ?, avatar_url = ?, role = ?, updated_at = ?, last_login_at = ?
+           WHERE user_id = ?`,
+        )
+        .run(
+          login,
+          input.display_name ?? null,
+          input.avatar_url ?? null,
+          nextRole,
+          now,
+          now,
+          String(existing.user_id),
+        );
+      const updated = this.db
+        .prepare("SELECT * FROM users WHERE user_id = ?")
+        .get(String(existing.user_id)) as Record<string, unknown>;
+      return this.mapUser(updated);
+    }
+
+    const userId = `usr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const role: HubUserRole = input.role ?? "member";
+    this.db
+      .prepare(
+        `INSERT INTO users (
+          user_id, github_id, github_login, display_name, avatar_url, role, created_at, updated_at, last_login_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        userId,
+        input.github_id,
+        login,
+        input.display_name ?? null,
+        input.avatar_url ?? null,
+        role,
+        now,
+        now,
+        now,
+      );
+    const created = this.db
+      .prepare("SELECT * FROM users WHERE user_id = ?")
+      .get(userId) as Record<string, unknown>;
+    return this.mapUser(created);
+  }
+
+  createUserSession(
+    userId: string,
+    ttlSeconds: number,
+  ): { readonly rawToken: string; readonly session: UserSessionRecord } {
+    const now = new Date();
+    const nowStr = now.toISOString();
+    const expiresAt = new Date(now.getTime() + Math.max(60, ttlSeconds) * 1000).toISOString();
+    const sessionId = `ses_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const rawToken = `fmvs_${randomBytes(32).toString("base64url")}`;
+    const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
+
+    this.db
+      .prepare(
+        `INSERT INTO user_sessions (
+          session_id, user_id, token_hash, expires_at, revoked_at, created_at, last_seen_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+      )
+      .run(sessionId, userId, tokenHash, expiresAt, nowStr, nowStr);
+
+    return {
+      rawToken,
+      session: {
+        session_id: sessionId,
+        user_id: userId,
+        expires_at: expiresAt,
+        revoked_at: null,
+        created_at: nowStr,
+        last_seen_at: nowStr,
+      },
+    };
+  }
+
+  resolveUserSession(
+    rawToken: string,
+  ): { readonly user: AuthUserRecord; readonly session: UserSessionRecord } | null {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return null;
+    const tokenHash = createHash("sha256").update(trimmed, "utf8").digest("hex");
+    const row = this.db
+      .prepare(
+        `SELECT s.session_id, s.user_id, s.expires_at, s.revoked_at, s.created_at AS session_created_at, s.last_seen_at,
+                u.github_id, u.github_login, u.display_name, u.avatar_url, u.role,
+                u.created_at AS user_created_at, u.updated_at AS user_updated_at, u.last_login_at
+         FROM user_sessions s
+         JOIN users u ON u.user_id = s.user_id
+         WHERE s.token_hash = ?`,
+      )
+      .get(tokenHash) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    if (row.revoked_at !== null) return null;
+    if (Date.parse(String(row.expires_at)) <= Date.now()) return null;
+
+    const now = nowIso();
+    this.db.prepare("UPDATE user_sessions SET last_seen_at = ? WHERE session_id = ?").run(now, String(row.session_id));
+
+    return {
+      user: {
+        user_id: String(row.user_id),
+        github_id: Number(row.github_id),
+        github_login: String(row.github_login),
+        display_name: row.display_name === null ? null : String(row.display_name),
+        avatar_url: row.avatar_url === null ? null : String(row.avatar_url),
+        role: row.role === "admin" ? "admin" : "member",
+        created_at: String(row.user_created_at),
+        updated_at: String(row.user_updated_at),
+        last_login_at: String(row.last_login_at),
+      },
+      session: {
+        session_id: String(row.session_id),
+        user_id: String(row.user_id),
+        expires_at: String(row.expires_at),
+        revoked_at: null,
+        created_at: String(row.session_created_at),
+        last_seen_at: now,
+      },
+    };
+  }
+
+  revokeUserSession(rawToken: string): void {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return;
+    const tokenHash = createHash("sha256").update(trimmed, "utf8").digest("hex");
+    this.db
+      .prepare("UPDATE user_sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL")
+      .run(nowIso(), tokenHash);
+  }
+
+  assertWorkerOwnsActiveAttempt(attemptId: string, workerId: string): void {
+    const row = this.db
+      .prepare(
+        `SELECT status, claimed_by_worker_id
+           FROM run_attempts
+          WHERE attempt_id = ?`,
+      )
+      .get(attemptId) as { status: string; claimed_by_worker_id: string | null } | undefined;
+    if (!row) {
+      throw new NotFoundError(`Nie znaleziono próby '${attemptId}'.`);
+    }
+    if (row.claimed_by_worker_id !== workerId || (row.status !== "running" && row.status !== "reconciling")) {
+      throw new ForbiddenError(
+        `Wykonawca '${workerId}' nie posiada aktywnej dzierżawy próby '${attemptId}'.`,
+      );
+    }
+  }
+
+  createApiToken(input: {
+    readonly owner_user_id: string;
+    readonly label: string;
+    readonly scopes: readonly ApiTokenScope[];
+    readonly worker_id?: string | null;
+    readonly worker_type?: "runner-solver" | "runner-ui" | null;
+    readonly allowed_environment_ids?: readonly string[];
+  }): { readonly rawToken: string; readonly token: ApiTokenRecord } {
+    const label = typeof input.label === "string" ? input.label.trim() : "";
+    if (!label) {
+      throw new ValidationError("Pole label tokenu jest wymagane.");
+    }
+    const validScopes = new Set<ApiTokenScope>([
+      "worker:solver",
+      "worker:ui",
+      "provisioner",
+      "reporter",
+      "operator",
+    ]);
+    const scopes = Array.from(new Set(input.scopes.filter((s): s is ApiTokenScope => validScopes.has(s))));
+    if (scopes.length === 0) {
+      throw new ValidationError("Token musi posiadać co najmniej jeden zakres uprawnień (scope).");
+    }
+    const workerId = input.worker_id?.trim() || null;
+    const workerType = input.worker_type ?? null;
+    if (workerType !== null && workerType !== "runner-solver" && workerType !== "runner-ui") {
+      throw new ValidationError("Nieprawidłowa wartość worker_type (dozwolone: runner-solver, runner-ui).");
+    }
+    if ((scopes.includes("worker:solver") || scopes.includes("worker:ui")) && (!workerId || !workerType)) {
+      throw new ValidationError("Token workera wymaga worker_id oraz worker_type.");
+    }
+    const now = nowIso();
+    const tokenId = `tok_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const rawToken = `fmv_${randomBytes(32).toString("base64url")}`;
+    const tokenPrefix = rawToken.slice(0, 12);
+    const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
+    const allowedEnvs = (input.allowed_environment_ids ?? []).map((e) => e.trim()).filter(Boolean);
+
+    this.db
+      .prepare(
+        `INSERT INTO api_tokens (
+          token_id, owner_user_id, label, token_prefix, token_hash, scopes_json,
+          worker_id, worker_type, allowed_environments_json, created_at, last_used_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+      )
+      .run(
+        tokenId,
+        input.owner_user_id,
+        label,
+        tokenPrefix,
+        tokenHash,
+        JSON.stringify(scopes),
+        workerId,
+        workerType,
+        JSON.stringify(allowedEnvs),
+        now,
+      );
+
+    const row = this.db
+      .prepare(
+        `SELECT t.*, u.github_login AS owner_github_login
+         FROM api_tokens t LEFT JOIN users u ON u.user_id = t.owner_user_id
+         WHERE t.token_id = ?`,
+      )
+      .get(tokenId) as Record<string, unknown>;
+    return { rawToken, token: this.mapApiToken(row) };
+  }
+
+  listApiTokens(ownerUserId?: string): ApiTokenRecord[] {
+    const rows = ownerUserId
+      ? (this.db
+          .prepare(
+            `SELECT t.*, u.github_login AS owner_github_login
+             FROM api_tokens t LEFT JOIN users u ON u.user_id = t.owner_user_id
+             WHERE t.owner_user_id = ?
+             ORDER BY t.created_at DESC`,
+          )
+          .all(ownerUserId) as Record<string, unknown>[])
+      : (this.db
+          .prepare(
+            `SELECT t.*, u.github_login AS owner_github_login
+             FROM api_tokens t LEFT JOIN users u ON u.user_id = t.owner_user_id
+             ORDER BY t.created_at DESC`,
+          )
+          .all() as Record<string, unknown>[]);
+    return rows.map((r) => this.mapApiToken(r));
+  }
+
+  resolveApiToken(rawToken: string): ApiTokenRecord | null {
+    const trimmed = rawToken.trim();
+    if (!trimmed.startsWith("fmv_")) return null;
+    const tokenHash = createHash("sha256").update(trimmed, "utf8").digest("hex");
+    const row = this.db
+      .prepare(
+        `SELECT t.*, u.github_login AS owner_github_login
+         FROM api_tokens t LEFT JOIN users u ON u.user_id = t.owner_user_id
+         WHERE t.token_hash = ? AND t.revoked_at IS NULL`,
+      )
+      .get(tokenHash) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const now = nowIso();
+    this.db.prepare("UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?").run(now, String(row.token_id));
+    return this.mapApiToken({ ...row, last_used_at: now });
+  }
+
+  revokeApiToken(tokenId: string, actorUserId: string, isAdmin: boolean): boolean {
+    const existing = this.db
+      .prepare("SELECT token_id, owner_user_id, revoked_at FROM api_tokens WHERE token_id = ?")
+      .get(tokenId) as { token_id: string; owner_user_id: string; revoked_at: string | null } | undefined;
+    if (!existing || existing.revoked_at !== null) return false;
+    if (!isAdmin && existing.owner_user_id !== actorUserId) return false;
+    this.db.prepare("UPDATE api_tokens SET revoked_at = ? WHERE token_id = ?").run(nowIso(), tokenId);
+    return true;
+  }
+
+  lookupValidationCache(input: {
+    readonly scenario_id: string;
+    readonly version_id?: string | null;
+    readonly environment_id?: string | null;
+    readonly target_commit: string | null;
+    readonly target_dirty?: boolean;
+    readonly requested_profile?: string | null;
+  }): ValidationCacheLookupResult {
+    if (input.target_dirty) {
+      return { validation_key: null, status: "ineligible_dirty", existing_run: null };
+    }
+    this.reconcileExpiredLeases();
+    const scenario = this.getScenario(input.scenario_id);
+    if (!scenario) {
+      return { validation_key: null, status: "miss", existing_run: null };
+    }
+    const pinnedVersionId = input.version_id ?? scenario.active_version_id ?? scenario.latest_version_id;
+    const version = this.getVersion(pinnedVersionId);
+    if (!version || version.scenario_id !== scenario.scenario_id) {
+      return { validation_key: null, status: "miss", existing_run: null };
+    }
+    const profile = input.requested_profile?.trim() || version.profile;
+    let resolvedEnvId = input.environment_id?.trim() || null;
+    if (!resolvedEnvId) {
+      const needsGpu = profileRequiresGpu(profile);
+      const envs = this.listEnvironments().filter(
+        (e) =>
+          e.supported_modes.includes(version.mode) &&
+          (!needsGpu || (e.hardware_profile.gpu_available === true && e.capabilities.includes("gpu"))),
+      );
+      const picked =
+        envs.find((e) => e.status === "online" && e.target_key === version.target) ??
+        envs.find((e) => e.status === "online" && e.default_profile === profile) ??
+        envs.find((e) => e.status === "online" && !e.capabilities.includes("fullmag-checkout-provision")) ??
+        envs.find((e) => e.status === "online") ??
+        envs[0];
+      resolvedEnvId = picked?.environment_id ?? null;
+    }
+    const validationKey = computeValidationKey({
+      commitSha: input.target_commit,
+      targetDirty: false,
+      scenarioId: scenario.scenario_id,
+      packageSha256: version.package_sha256,
+      requestedProfile: profile,
+      environmentId: resolvedEnvId,
+    });
+    if (!validationKey) {
+      return { validation_key: null, status: "miss", existing_run: null };
+    }
+    const certifiedHit = this.db
+      .prepare(
+        `SELECT lab_run_id FROM lab_runs
+         WHERE validation_key = ? AND status = 'completed' AND verdict IN ('passed', 'failed')
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(validationKey) as { lab_run_id: string } | undefined;
+    if (certifiedHit) {
+      return {
+        validation_key: validationKey,
+        status: "cache_hit",
+        existing_run: this.getRun(certifiedHit.lab_run_id),
+      };
+    }
+    const inflightHit = this.db
+      .prepare(
+        `SELECT lab_run_id FROM lab_runs
+         WHERE validation_key = ? AND status IN ('queued', 'running')
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(validationKey) as { lab_run_id: string } | undefined;
+    if (inflightHit) {
+      return {
+        validation_key: validationKey,
+        status: "in_progress",
+        existing_run: this.getRun(inflightHit.lab_run_id),
+      };
+    }
+    return { validation_key: validationKey, status: "miss", existing_run: null };
+  }
+
+  getOpenGitHubIssueLink(scenarioId: string, profile: string): GitHubIssueLinkRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM github_issue_links
+         WHERE scenario_id = ? AND profile = ? AND state = 'open'
+         ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get(scenarioId, profile) as Record<string, unknown> | undefined;
+    return row ? this.mapGitHubIssueLink(row) : null;
+  }
+
+  upsertGitHubIssueLink(input: {
+    readonly scenario_id: string;
+    readonly profile: string;
+    readonly repo: string;
+    readonly issue_number: number;
+    readonly issue_url: string;
+    readonly state: "open" | "closed";
+    readonly last_lab_run_id?: string | null;
+    readonly last_commit_sha?: string | null;
+  }): GitHubIssueLinkRecord {
+    const now = nowIso();
+    const existing = this.db
+      .prepare(
+        `SELECT * FROM github_issue_links
+         WHERE scenario_id = ? AND profile = ? AND issue_number = ?`,
+      )
+      .get(input.scenario_id, input.profile, input.issue_number) as Record<string, unknown> | undefined;
+
+    let linkId: string;
+    if (existing) {
+      linkId = String(existing.link_id);
+      this.db
+        .prepare(
+          `UPDATE github_issue_links
+           SET state = ?, issue_url = ?, last_lab_run_id = ?, last_commit_sha = ?, updated_at = ?
+           WHERE link_id = ?`,
+        )
+        .run(
+          input.state,
+          input.issue_url,
+          input.last_lab_run_id ?? null,
+          input.last_commit_sha ?? null,
+          now,
+          linkId,
+        );
+    } else {
+      linkId = `ghl_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      this.db
+        .prepare(
+          `INSERT INTO github_issue_links (
+            link_id, scenario_id, profile, repo, issue_number, issue_url, state,
+            last_lab_run_id, last_commit_sha, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          linkId,
+          input.scenario_id,
+          input.profile,
+          input.repo,
+          input.issue_number,
+          input.issue_url,
+          input.state,
+          input.last_lab_run_id ?? null,
+          input.last_commit_sha ?? null,
+          now,
+          now,
+        );
+    }
+
+    if (input.last_lab_run_id) {
+      this.db
+        .prepare(
+          `UPDATE lab_runs
+           SET github_issue_number = ?, github_issue_url = ?, updated_at = ?
+           WHERE lab_run_id = ?`,
+        )
+        .run(input.issue_number, input.issue_url, now, input.last_lab_run_id);
+      const updatedRun = this.getRun(input.last_lab_run_id);
+      if (updatedRun) {
+        this.emitStream("run.updated", { run: updatedRun }, { lab_run_id: updatedRun.lab_run_id });
+      }
+    }
+
+    const row = this.db
+      .prepare("SELECT * FROM github_issue_links WHERE link_id = ?")
+      .get(linkId) as Record<string, unknown>;
+    return this.mapGitHubIssueLink(row);
   }
 }
 

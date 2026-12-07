@@ -16,10 +16,24 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
-const PORTAL_URL = (process.env.TESTLAB_PORTAL_URL || "http://127.0.0.1:4180").replace(/\/+$/, "");
-const TOKEN = (process.env.TESTLAB_PROVISIONER_TOKEN || "testlab-local-provisioner-token-v1").trim();
-const RUNNER_UI_CONTAINER = process.env.TESTLAB_RUNNER_UI_CONTAINER || "testlab-runner-ui-1";
-const RUNNER_SOLVER_CONTAINER = process.env.TESTLAB_RUNNER_SOLVER_CONTAINER || "testlab-runner-solver-1";
+const PORTAL_URL = (
+  process.env.FULLMAGVALID_HUB_URL ||
+  process.env.TESTLAB_PORTAL_URL ||
+  "http://127.0.0.1:4180"
+).replace(/\/+$/, "");
+const TOKEN = (
+  process.env.FULLMAGVALID_PROVISIONER_TOKEN ||
+  process.env.TESTLAB_PROVISIONER_TOKEN ||
+  "testlab-local-provisioner-token-v1"
+).trim();
+const RUNNER_UI_CONTAINER =
+  process.env.FULLMAGVALID_RUNNER_UI_CONTAINER ||
+  process.env.TESTLAB_RUNNER_UI_CONTAINER ||
+  "testlab-runner-ui-1";
+const RUNNER_SOLVER_CONTAINER =
+  process.env.FULLMAGVALID_RUNNER_SOLVER_CONTAINER ||
+  process.env.TESTLAB_RUNNER_SOLVER_CONTAINER ||
+  "testlab-runner-solver-1";
 const SAFE_NETWORK_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
 
 function resolveRunnerContainerForWorker(workerId) {

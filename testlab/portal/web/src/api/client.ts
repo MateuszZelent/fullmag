@@ -1,10 +1,14 @@
 import type {
+  ApiTokenRecord,
+  ApiTokenScope,
   AttemptArtifactRecord,
   AttemptEventRecord,
   AttemptLogEntry,
   AttemptStageRecord,
+  AuthUserRecord,
   CertifiedAttemptResult,
   EnvironmentRecord,
+  GitHubIssueLinkRecord,
   LabRunRecord,
   PipelineRunRecord,
   PortalStatusSnapshot,
@@ -12,6 +16,7 @@ import type {
   ReconcileAttemptInput,
   ReferenceArtifactInput,
   ReferenceArtifactRecord,
+  RunDedupStatus,
   ScenarioDetailRecord,
   ScenarioDraftInput,
   ScenarioMode,
@@ -25,11 +30,29 @@ import type {
   TestPipelineRecord,
   TestSuiteInput,
   TestSuiteRecord,
+  ValidationCacheLookupResult,
   ValidationIssue,
   VersionActivationRecord,
   VersionQualificationRecord,
   WorkerRegistrationRecord,
+  WorkerType,
 } from "@testlab/contracts";
+
+export interface AuthStatusResponse {
+  readonly auth_mode: "disabled" | "github_oauth";
+  readonly authenticated: boolean;
+  readonly user: AuthUserRecord | null;
+  readonly actor: string | null;
+  readonly is_admin: boolean;
+  readonly github_repo: string | null;
+  readonly public_origin: string | null;
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setApiUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -52,6 +75,7 @@ export class ApiClientError extends Error {
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
+    credentials: "include",
     ...init,
     headers: {
       Accept: "application/json",
@@ -61,12 +85,26 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   const text = await response.text();
-  const parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      const candidate = JSON.parse(text) as unknown;
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsed = { error: text.slice(0, 300) };
+    }
+  }
 
   if (!response.ok) {
+    const code = typeof parsed.code === "string" ? parsed.code : "API_ERROR";
+    if (response.status === 401 && code === "AUTH_REQUIRED" && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     throw new ApiClientError(
       response.status,
-      typeof parsed.code === "string" ? parsed.code : "API_ERROR",
+      code,
       typeof parsed.error === "string" ? parsed.error : `HTTP ${response.status}`,
       Array.isArray(parsed.issues) ? (parsed.issues as ValidationIssue[]) : [],
     );
@@ -76,6 +114,41 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const testlabApi = {
+  getAuthStatus(): Promise<AuthStatusResponse> {
+    return apiRequest<AuthStatusResponse>("/api/auth/status");
+  },
+
+  logout(): Promise<{ ok: boolean }> {
+    return apiRequest<{ ok: boolean }>("/api/auth/logout", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  },
+
+  async listApiTokens(): Promise<ApiTokenRecord[]> {
+    const res = await apiRequest<{ tokens: ApiTokenRecord[] }>("/api/auth/tokens");
+    return res.tokens;
+  },
+
+  createApiToken(input: {
+    label: string;
+    scopes: ApiTokenScope[];
+    worker_id?: string | null;
+    worker_type?: WorkerType | null;
+    allowed_environment_ids?: string[];
+  }): Promise<{ token_plaintext: string; token: ApiTokenRecord }> {
+    return apiRequest("/api/auth/tokens", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  revokeApiToken(tokenId: string): Promise<{ revoked: boolean; token_id: string }> {
+    return apiRequest(`/api/auth/tokens/${encodeURIComponent(tokenId)}`, {
+      method: "DELETE",
+    });
+  },
+
   getStatus(): Promise<PortalStatusSnapshot> {
     return apiRequest<PortalStatusSnapshot>("/api/status");
   },
@@ -161,14 +234,51 @@ export const testlabApi = {
     environment_id?: string;
     requested_profile?: string;
     target_checkout?: string | null;
+    target_commit?: string | null;
+    target_dirty?: boolean;
+    machine_id?: string | null;
+    force_rerun?: boolean;
     provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
     requested_by?: string;
     idempotency_key?: string;
-  }): Promise<{ lab_run_id: string; attempt_id: string | null; reused: boolean; run: LabRunRecord }> {
+  }): Promise<{
+    lab_run_id: string;
+    attempt_id: string | null;
+    reused: boolean;
+    dedup_status: RunDedupStatus;
+    run: LabRunRecord;
+  }> {
     return apiRequest("/api/runs", {
       method: "POST",
       headers: input.idempotency_key ? { "Idempotency-Key": input.idempotency_key } : undefined,
       body: JSON.stringify(input),
+    });
+  },
+
+  async checkRunsCache(
+    items: readonly {
+      scenario_id: string;
+      version_id?: string | null;
+      target_commit: string | null;
+      target_dirty?: boolean;
+      requested_profile?: string | null;
+    }[],
+  ): Promise<Array<{ scenario_id: string } & ValidationCacheLookupResult>> {
+    const res = await apiRequest<{
+      results: Array<{ scenario_id: string } & ValidationCacheLookupResult>;
+    }>("/api/runs/check-cache", {
+      method: "POST",
+      body: JSON.stringify({ items }),
+    });
+    return res.results;
+  },
+
+  reportRunGitHubIssue(
+    labRunId: string,
+  ): Promise<{ link: GitHubIssueLinkRecord; run: LabRunRecord | null }> {
+    return apiRequest(`/api/runs/${encodeURIComponent(labRunId)}/github-issue`, {
+      method: "POST",
+      body: JSON.stringify({}),
     });
   },
 
@@ -215,7 +325,9 @@ export const testlabApi = {
   },
 
   async readArtifactText(attemptId: string, relativePath: string): Promise<string> {
-    const res = await fetch(this.artifactDownloadUrl(attemptId, relativePath));
+    const res = await fetch(this.artifactDownloadUrl(attemptId, relativePath), {
+      credentials: "include",
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.text();
   },

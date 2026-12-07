@@ -63,7 +63,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
         <div className="fm-inspector__header">
           <div className="fm-inspector__path-bar">
             <span style={{ fontSize: 12, color: "var(--fm-text-muted)" }}>
-              TestLab / Szczegóły
+              FullMagValid / Szczegóły
             </span>
           </div>
           <div className="tl-inspector-identity">
@@ -103,7 +103,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
         <div className="fm-inspector__path-bar">
           <nav className="fm-inspector__breadcrumbs" aria-label="Ścieżka inspektora">
             <ol className="fm-inspector__breadcrumb-list">
-              <li className="fm-inspector__breadcrumb-item">TestLab</li>
+              <li className="fm-inspector__breadcrumb-item">FullMagValid</li>
               <li className="fm-inspector__breadcrumb-separator" aria-hidden="true">
                 <ChevronRight size={12} />
               </li>

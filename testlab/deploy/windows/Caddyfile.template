@@ -1,0 +1,22 @@
+{
+    auto_https disable_redirects
+    admin 127.0.0.1:2019
+    storage file_system {
+        root "{{CADDY_STORAGE_DIR}}"
+    }
+}
+
+https://{{DOMAIN}}:{{HTTPS_PORT}} {
+    tls {
+        dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+    }
+
+    @denied not remote_ip {{ALLOWED_CIDRS}}
+    respond @denied "Forbidden: campus network only" 403
+
+    reverse_proxy 127.0.0.1:{{INTERNAL_PORT}} {
+        flush_interval -1
+        header_up X-Forwarded-Proto https
+        header_up Host {host}
+    }
+}

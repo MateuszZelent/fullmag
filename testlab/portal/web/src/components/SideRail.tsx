@@ -88,7 +88,7 @@ export function LeftSideRail({
       ref={railRef}
       role="toolbar"
       aria-orientation="vertical"
-      aria-label="Główna listwa nawigacji TestLab"
+      aria-label="Główna listwa nawigacji FullMagValid"
       className="fm-side-rail"
       data-side="left"
       data-open={open ? "true" : "false"}
@@ -170,7 +170,7 @@ export function RightSideRail({
       ref={railRef}
       role="toolbar"
       aria-orientation="vertical"
-      aria-label="Listwa panelu szczegółów TestLab"
+      aria-label="Listwa panelu szczegółów FullMagValid"
       className="fm-side-rail"
       data-side="right"
       data-open={open ? "true" : "false"}
