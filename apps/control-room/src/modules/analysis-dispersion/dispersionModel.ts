@@ -2661,6 +2661,7 @@ export function buildFourierDispersionHeatmap(
   options: {
     readonly component?: string;
     readonly broadeningGHz?: number;
+    readonly kernel?: "gaussian" | "lorentzian";
     readonly nFreqBins?: number;
     readonly dynamicRangeDb?: number;
   } = {},
@@ -2703,9 +2704,10 @@ export function buildFourierDispersionHeatmap(
   const fMinGHz = Math.max(0, Math.floor((rawFMin - 0.12 * fSpan) * 4) / 4);
   const fMaxGHz = Math.ceil((rawFMax + 0.14 * fSpan) * 4) / 4;
 
-  const nF = Math.max(48, Math.min(320, options.nFreqBins ?? 180));
-  const gamma = Math.max(0.02, Math.min(1.0, options.broadeningGHz ?? 0.12));
+  const nF = Math.max(48, Math.min(900, options.nFreqBins ?? 360));
+  const gamma = Math.max(0.003, Math.min(1.0, options.broadeningGHz ?? 0.04));
   const gammaSq = gamma * gamma;
+  const kernel = options.kernel ?? "lorentzian";
   const dynamicRangeDb = Math.max(10, Math.min(60, options.dynamicRangeDb ?? 35));
   const selectedComp = options.component && options.component !== "total" ? options.component : null;
 
@@ -2770,18 +2772,26 @@ export function buildFourierDispersionHeatmap(
       }
     }
 
-    // Precompute Lorentzian frequency profile for this mode
-    const lorentz = new Float64Array(nF);
-    for (let jf = 0; jf < nF; jf++) {
-      const df = freqAxisGHz[jf]! - f0;
-      lorentz[jf] = gammaSq / (df * df + gammaSq);
+    // Precompute frequency lineshape profile for this mode (Gaussian or Lorentzian)
+    const profile = new Float64Array(nF);
+    if (kernel === "gaussian") {
+      const invTwoSigmaSq = 0.5 / gammaSq;
+      for (let jf = 0; jf < nF; jf++) {
+        const df = freqAxisGHz[jf]! - f0;
+        profile[jf] = Math.exp(-df * df * invTwoSigmaSq);
+      }
+    } else {
+      for (let jf = 0; jf < nF; jf++) {
+        const df = freqAxisGHz[jf]! - f0;
+        profile[jf] = gammaSq / (df * df + gammaSq);
+      }
     }
     for (let ik = 0; ik < nK; ik++) {
       const w = weights[ik] ?? 0;
       if (w <= 0) continue;
       const rowOffset = ik * nF;
       for (let jf = 0; jf < nF; jf++) {
-        rawGrid[rowOffset + jf] = rawGrid[rowOffset + jf]! + w * lorentz[jf]!;
+        rawGrid[rowOffset + jf] = rawGrid[rowOffset + jf]! + w * profile[jf]!;
       }
     }
   }

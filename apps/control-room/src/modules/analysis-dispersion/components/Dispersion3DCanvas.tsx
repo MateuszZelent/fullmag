@@ -320,7 +320,7 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
     if (dragRef.current.moved) {
       dispersionModuleStore.patchState({
         azimuthDeg: dragRef.current.startAz + dx * 0.45,
-        elevationDeg: Math.max(8, Math.min(82, dragRef.current.startEl + dy * 0.35)),
+        elevationDeg: Math.max(-85, Math.min(85, dragRef.current.startEl + dy * 0.35)),
       });
     }
   };
@@ -461,14 +461,28 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
         <ContextMenuTrigger asChild>
           <div
             ref={hostRef}
-            style={{ position: "relative", minHeight: 280, flex: "1 1 auto", minInlineSize: 0 }}
+            style={{
+              position: "relative",
+              height: "clamp(250px, 38vh, 360px)",
+              minHeight: 240,
+              flex: "0 0 auto",
+              minInlineSize: 0,
+              overflow: "hidden",
+            }}
           >
             <canvas
               ref={canvasRef}
               tabIndex={0}
               role="application"
               aria-roledescription="interactive 3D dispersion surface"
-              style={{ width: "100%", height: "100%", display: "block", cursor: "grab" }}
+              style={{
+                position: "absolute",
+                inset: 0,
+                width: "100%",
+                height: "100%",
+                display: "block",
+                cursor: "grab",
+              }}
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
@@ -492,7 +506,7 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
                 } else if (event.key === "ArrowDown") {
                   event.preventDefault();
                   dispersionModuleStore.patchState({
-                    elevationDeg: Math.max(5, state.elevationDeg - stepEl),
+                    elevationDeg: Math.max(-85, state.elevationDeg - stepEl),
                   });
                 } else if (event.key === "+" || event.key === "=") {
                   event.preventDefault();

@@ -4,6 +4,7 @@ import { useContext, useEffect, useState, type JSX } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  AnalyzeCalculationRunsShelf,
   useAnalysisContextSelector,
   useAnalysisContextStore,
   useDerivedDatasetRegistry,
@@ -112,6 +113,11 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         overscrollBehavior: "contain",
       }}
     >
+      <AnalyzeCalculationRunsShelf
+        moduleId="analysis.eigensolve"
+        title="Eigensolve Runs"
+      />
+
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Eigenmode Spectrum</strong>
         <Badge variant="secondary">{bundle.sortedModes.length}</Badge>

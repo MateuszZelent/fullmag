@@ -125,6 +125,10 @@ impl ReadonlyResultArchive {
         value.with_store(|_| Ok(()))?;
         Ok(Some(value))
     }
+    pub(crate) fn contains_run(&self, run_id: &str) -> bool {
+        self.manifest.runs.iter().any(|r| r.run_id == run_id)
+    }
+
     fn with_store<T>(&self, build: impl FnOnce(&SessionStore) -> Result<T>) -> Result<T> {
         #[cfg(not(target_os = "linux"))] { let _ = build; bail!("result archive requires Linux read-only mount evidence"); }
         #[cfg(target_os = "linux")]

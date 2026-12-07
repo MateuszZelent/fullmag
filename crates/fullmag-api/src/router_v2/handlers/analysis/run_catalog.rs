@@ -1,0 +1,1114 @@
+//! Unified Analysis Run Catalog (`GET /v2/analysis/runs`), Fail-Closed Run
+//! Deletion (`DELETE /v2/analysis/runs/:run_id`), and Per-Run Frequency-Domain
+//! Read Endpoints (`fourier-spectrum.v1`, `magnetic-sweep`, `fmr/peaks`).
+//!
+//! Enables every Analyze module (Dispersion, Eigensolve, FMR/Resonance,
+//! Hysteresis, Time & Tables, Postprocess, Runs & Sweeps) to list, switch
+//! between, compare, and safely delete multiple calculation runs stored in the
+//! session store without being restricted to `/v2/sessions/current`.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::StatusCode,
+    Json,
+};
+use fullmag_session::{FmsTaskLifecycle, RunDeletionBlocked, SessionStore, StoreWriterBusy};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::error::ApiError;
+use crate::router_v2::handlers::analysis::frequency_domain::{
+    decode_frequency_domain_artifact_payload, FrequencyDomainArtifactGenerationStatus,
+    FrequencyDomainJsonArtifactResource,
+};
+use crate::router_v2::handlers::analysis::results::{
+    read_result_artifact_snapshot_in_generation, resolve_worker_attempt_analysis_dir,
+};
+use crate::router_v2::handlers::analysis::sessionless_data::resolve_run_or_folder_artifact_dir;
+use crate::schemas::analysis_sessionless::RunScopedFolderQuery;
+use crate::types::AppState;
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AnalysisRunCapabilities {
+    pub has_fourier_spectrum: bool,
+    pub has_eigenmodes: bool,
+    pub has_response: bool,
+    pub has_hysteresis: bool,
+    pub has_tables: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AnalysisRunTaskSummary {
+    pub task_id: String,
+    pub lifecycle: String,
+    pub artifact_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AnalysisRunCatalogItem {
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<String>,
+    pub lifecycle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precision: Option<String>,
+    pub is_active_session_run: bool,
+    pub can_delete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_blocked_reason: Option<String>,
+    pub capabilities: AnalysisRunCapabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_mode_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub k_point_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter_summary: Option<String>,
+    pub tasks: Vec<AnalysisRunTaskSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AnalysisRunCatalogResponse {
+    pub schema_version: String,
+    pub total_runs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_session_run_id: Option<String>,
+    pub runs: Vec<AnalysisRunCatalogItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DeletedAnalysisRunResponse {
+    pub schema_version: String,
+    pub run_id: String,
+    pub deleted: bool,
+    pub deleted_solution_sets: usize,
+    pub removed_bytes_estimate: u64,
+    pub cleared_active_session: bool,
+}
+
+fn lifecycle_label(lifecycle: FmsTaskLifecycle) -> &'static str {
+    match lifecycle {
+        FmsTaskLifecycle::Accepted => "accepted",
+        FmsTaskLifecycle::Queued => "queued",
+        FmsTaskLifecycle::Preparing => "preparing",
+        FmsTaskLifecycle::Running => "running",
+        FmsTaskLifecycle::Stopping => "stopping",
+        FmsTaskLifecycle::Succeeded => "succeeded",
+        FmsTaskLifecycle::Failed => "failed",
+        FmsTaskLifecycle::Cancelled => "cancelled",
+        FmsTaskLifecycle::Interrupted => "interrupted",
+    }
+}
+
+fn aggregate_run_lifecycle(tasks: &[fullmag_session::FmsTaskCatalogEntry]) -> &'static str {
+    if tasks.is_empty() {
+        return "queued";
+    }
+    if tasks.iter().any(|t| matches!(t.lifecycle, FmsTaskLifecycle::Running)) {
+        return "running";
+    }
+    if tasks.iter().any(|t| matches!(t.lifecycle, FmsTaskLifecycle::Preparing)) {
+        return "preparing";
+    }
+    if tasks.iter().any(|t| matches!(t.lifecycle, FmsTaskLifecycle::Stopping)) {
+        return "stopping";
+    }
+    if tasks.iter().all(|t| matches!(t.lifecycle, FmsTaskLifecycle::Succeeded)) {
+        return "succeeded";
+    }
+    if tasks.iter().any(|t| matches!(t.lifecycle, FmsTaskLifecycle::Failed)) {
+        return "failed";
+    }
+    if tasks.iter().any(|t| matches!(t.lifecycle, FmsTaskLifecycle::Cancelled)) {
+        return "cancelled";
+    }
+    if tasks.iter().any(|t| matches!(t.lifecycle, FmsTaskLifecycle::Interrupted)) {
+        return "interrupted";
+    }
+    if tasks
+        .iter()
+        .any(|t| matches!(t.lifecycle, FmsTaskLifecycle::Accepted | FmsTaskLifecycle::Queued))
+    {
+        return "queued";
+    }
+    "unknown"
+}
+
+fn inspect_analysis_dir_summary(
+    analysis_dir: &Path,
+) -> (
+    AnalysisRunCapabilities,
+    Option<usize>,
+    Option<usize>,
+    Option<usize>,
+) {
+    let generation = fullmag_runner::artifact_generation::capture(analysis_dir)
+        .ok()
+        .flatten();
+    let gen_ref = generation.as_ref();
+
+    let mut caps = AnalysisRunCapabilities {
+        has_fourier_spectrum: false,
+        has_eigenmodes: false,
+        has_response: false,
+        has_hysteresis: false,
+        has_tables: false,
+    };
+    let mut mode_count: Option<usize> = None;
+    let mut saved_mode_count: Option<usize> = None;
+    let mut k_point_count: Option<usize> = None;
+
+    if let Ok(Some((fourier_val, _))) = read_result_artifact_snapshot_in_generation(
+        analysis_dir,
+        "eigen/fourier_spectrum.v1.json",
+        gen_ref,
+    ) {
+        caps.has_fourier_spectrum = true;
+        caps.has_eigenmodes = true;
+        if let Some(modes) = fourier_val.get("modes").and_then(serde_json::Value::as_array) {
+            mode_count = Some(modes.len());
+        }
+        if let Some(kvecs) = fourier_val
+            .get("k_vectors_rad_per_m")
+            .and_then(serde_json::Value::as_array)
+        {
+            k_point_count = Some(kvecs.len());
+        }
+    }
+
+    if let Ok(Some((spec_val, _))) = read_result_artifact_snapshot_in_generation(
+        analysis_dir,
+        "eigen/spectrum.v2.json",
+        gen_ref,
+    ) {
+        caps.has_eigenmodes = true;
+        if mode_count.is_none() {
+            if let Some(modes) = spec_val.get("modes").and_then(serde_json::Value::as_array) {
+                mode_count = Some(modes.len());
+            } else if let Some(samples) =
+                spec_val.get("samples").and_then(serde_json::Value::as_array)
+            {
+                let total: usize = samples
+                    .iter()
+                    .filter_map(|s| s.get("modes").and_then(serde_json::Value::as_array))
+                    .map(Vec::len)
+                    .sum();
+                if total > 0 {
+                    mode_count = Some(total);
+                }
+            }
+        }
+    }
+
+    if let Ok(Some((sel_val, _))) = read_result_artifact_snapshot_in_generation(
+        analysis_dir,
+        "eigen/mode_output_selection.v1.json",
+        gen_ref,
+    ) {
+        if let Some(indices) = sel_val
+            .get("saved_mode_indices")
+            .or_else(|| sel_val.get("selected_indices"))
+            .or_else(|| sel_val.get("indices"))
+            .and_then(serde_json::Value::as_array)
+        {
+            saved_mode_count = Some(indices.len());
+        }
+    }
+
+    for rel in [
+        "response/magnetic_response_sweep.v3.json",
+        "response/magnetic_response_sweep.v2.json",
+        "response/magnetic_response_sweep.v1.json",
+    ] {
+        if read_result_artifact_snapshot_in_generation(analysis_dir, rel, gen_ref)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            caps.has_response = true;
+            break;
+        }
+    }
+
+    if analysis_dir.join("hysteresis_points.json").is_file()
+        || analysis_dir.join("hysteresis").is_dir()
+    {
+        caps.has_hysteresis = true;
+    }
+
+    if analysis_dir.join("scalars.csv").is_file() || analysis_dir.join("table.txt").is_file() {
+        caps.has_tables = true;
+    }
+
+    (caps, mode_count, saved_mode_count, k_point_count)
+}
+
+fn detect_run_tables_on_disk(run_dir: &Path) -> bool {
+    if run_dir.join("scalars.csv").is_file() || run_dir.join("table.txt").is_file() {
+        return true;
+    }
+    let attempts = run_dir.join("worker-attempts");
+    if let Ok(tasks) = std::fs::read_dir(&attempts) {
+        for task in tasks.flatten() {
+            if let Ok(atts) = std::fs::read_dir(task.path()) {
+                for att in atts.flatten() {
+                    if let Ok(epochs) = std::fs::read_dir(att.path()) {
+                        for ep in epochs.flatten() {
+                            if ep.path().join("scalars.csv").is_file() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn build_parameter_summary(
+    backend: Option<&str>,
+    device: Option<&str>,
+    mode_count: Option<usize>,
+    k_point_count: Option<usize>,
+    saved_mode_count: Option<usize>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    match (backend, device) {
+        (Some(b), Some(d)) => parts.push(format!("{} {}", b.to_ascii_uppercase(), d.to_ascii_uppercase())),
+        (Some(b), None) => parts.push(b.to_ascii_uppercase()),
+        (None, Some(d)) => parts.push(d.to_ascii_uppercase()),
+        (None, None) => {}
+    }
+    if let Some(m) = mode_count {
+        parts.push(format!("{m} modes"));
+    }
+    if let Some(k) = k_point_count {
+        parts.push(format!("{k} k-pts"));
+    }
+    if let Some(s) = saved_mode_count {
+        parts.push(format!("{s} 3D"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+/// `GET /v2/analysis/runs` — list all durable runs in the SessionStore (newest
+/// first) with their capabilities, lifecycle, mode/k-point counts, active
+/// session binding, and safe-deletion eligibility.
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs",
+    responses(
+        (status = 200, description = "Catalog of all calculation runs available for Analyze modules", body = AnalysisRunCatalogResponse),
+    ),
+    tag = "analysis"
+)]
+pub async fn list_analysis_runs(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<AnalysisRunCatalogResponse>, ApiError> {
+    let (active_session_run_id, active_run_is_running, active_live_artifact_dir, active_session_name) = {
+        let guard = state.current_live_state.read().await;
+        if let Some(snapshot) = guard.as_ref() {
+            let run_id = snapshot
+                .run
+                .as_ref()
+                .map(|r| r.run_id.clone())
+                .filter(|id| !id.trim().is_empty());
+            let status_code = crate::session::effective_runtime_status_code(snapshot);
+            let is_running = matches!(
+                status_code.as_str(),
+                "running" | "preparing" | "starting" | "stopping"
+            );
+            let dir = crate::session::current_artifact_dir(snapshot);
+            let name = (!snapshot.session.problem_name.trim().is_empty())
+                .then(|| snapshot.session.problem_name.clone());
+            (run_id, is_running, dir, name)
+        } else {
+            (None, false, None, None)
+        }
+    };
+
+    let active_in_any_session: HashSet<String> = {
+        let mut set = HashSet::new();
+        for (_, ctx) in state.all_live_sessions() {
+            if let Some(snapshot) = ctx.current_live_state.read().await.as_ref() {
+                let status_code = crate::session::effective_runtime_status_code(snapshot);
+                if matches!(
+                    status_code.as_str(),
+                    "running" | "preparing" | "starting" | "stopping"
+                ) {
+                    if let Some(run) = snapshot.run.as_ref() {
+                        set.insert(run.run_id.clone());
+                    }
+                }
+            }
+        }
+        set
+    };
+
+    let store_root = state.submit_store_root.clone();
+    let active_run_clone = active_session_run_id.clone();
+
+    let mut runs = tokio::task::spawn_blocking(move || -> Result<Vec<AnalysisRunCatalogItem>, ApiError> {
+        let Some(store_root) = store_root.filter(|p| p.is_dir()) else {
+            return Ok(Vec::new());
+        };
+        let store = match SessionStore::open_existing(&store_root) {
+            Ok(s) => s,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let intents = store.list_run_intents().unwrap_or_default();
+        let mut out = Vec::with_capacity(intents.len());
+
+        for intent in intents {
+            let run_id = intent.run_id.clone();
+            let run_dir = store_root.join("runs").join(&run_id);
+            let catalog = store.read_run_catalog(&run_id).ok().flatten();
+            let tasks_raw = catalog.as_ref().map(|c| c.tasks.as_slice()).unwrap_or(&[]);
+            let lifecycle = aggregate_run_lifecycle(tasks_raw).to_string();
+            let tasks: Vec<AnalysisRunTaskSummary> = tasks_raw
+                .iter()
+                .map(|t| AnalysisRunTaskSummary {
+                    task_id: t.task_id.clone(),
+                    lifecycle: lifecycle_label(t.lifecycle).to_string(),
+                    artifact_count: t.artifact_ids.len(),
+                })
+                .collect();
+
+            let project_id = intent
+                .specification
+                .get("snapshot")
+                .and_then(|s| s.get("project_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let session_id = intent
+                .specification
+                .get("parameters")
+                .and_then(|p| p.get("live_workspace"))
+                .and_then(|lw| lw.get("session_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let req_exec = intent.specification.get("requested_execution");
+            let backend = req_exec
+                .and_then(|r| r.get("backend"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let device = req_exec
+                .and_then(|r| r.get("device"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let precision = req_exec
+                .and_then(|r| r.get("precision"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+
+            let analysis_dir = resolve_worker_attempt_analysis_dir(&run_dir)
+                .or_else(|| {
+                    if run_dir.join("artifacts").is_dir() {
+                        Some(run_dir.join("artifacts"))
+                    } else {
+                        Some(run_dir.clone())
+                    }
+                });
+            let (mut capabilities, mode_count, saved_mode_count, k_point_count) = analysis_dir
+                .as_deref()
+                .map(inspect_analysis_dir_summary)
+                .unwrap_or((
+                    AnalysisRunCapabilities {
+                        has_fourier_spectrum: false,
+                        has_eigenmodes: false,
+                        has_response: false,
+                        has_hysteresis: false,
+                        has_tables: false,
+                    },
+                    None,
+                    None,
+                    None,
+                ));
+            if !capabilities.has_tables && detect_run_tables_on_disk(&run_dir) {
+                capabilities.has_tables = true;
+            }
+
+            let is_active_session_run = active_run_clone.as_deref() == Some(run_id.as_str());
+            let actively_computing = matches!(lifecycle.as_str(), "running" | "preparing" | "stopping")
+                || active_in_any_session.contains(&run_id)
+                || (is_active_session_run && active_run_is_running);
+
+            let (can_delete, delete_blocked_reason) = if actively_computing {
+                (
+                    false,
+                    Some(format!("Run is currently {lifecycle}; stop or wait before deleting.")),
+                )
+            } else {
+                (true, None)
+            };
+
+            let short_id = run_id
+                .strip_prefix("run-live-")
+                .unwrap_or(&run_id)
+                .chars()
+                .take(8)
+                .collect::<String>();
+            let label = if is_active_session_run {
+                active_session_name
+                    .clone()
+                    .unwrap_or_else(|| format!("Run {short_id}"))
+            } else {
+                format!("Run {short_id}")
+            };
+            let parameter_summary = build_parameter_summary(
+                backend.as_deref(),
+                device.as_deref(),
+                mode_count,
+                k_point_count,
+                saved_mode_count,
+            );
+
+            out.push(AnalysisRunCatalogItem {
+                run_id,
+                project_id,
+                session_id,
+                label,
+                accepted_at: Some(intent.accepted_at.to_rfc3339()),
+                lifecycle,
+                backend,
+                device,
+                precision,
+                is_active_session_run,
+                can_delete,
+                delete_blocked_reason,
+                capabilities,
+                mode_count,
+                saved_mode_count,
+                k_point_count,
+                parameter_summary,
+                tasks,
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("list analysis runs task failed: {e}")))??;
+
+    // Include an in-memory live run if not backed by submit_store_root (e.g. non-Docker local runs).
+    if let Some(active_id) = active_session_run_id.as_ref() {
+        if !runs.iter().any(|r| &r.run_id == active_id) {
+            if let Some(dir) = active_live_artifact_dir.as_deref() {
+                let (capabilities, mode_count, saved_mode_count, k_point_count) =
+                    inspect_analysis_dir_summary(dir);
+                runs.insert(
+                    0,
+                    AnalysisRunCatalogItem {
+                        run_id: active_id.clone(),
+                        project_id: None,
+                        session_id: None,
+                        label: format!("Active Run ({})", &active_id[..active_id.len().min(12)]),
+                        accepted_at: None,
+                        lifecycle: if active_run_is_running {
+                            "running".to_string()
+                        } else {
+                            "succeeded".to_string()
+                        },
+                        backend: None,
+                        device: None,
+                        precision: None,
+                        is_active_session_run: true,
+                        can_delete: false,
+                        delete_blocked_reason: Some(
+                            "Run is not backed by a deletable SessionStore entry.".to_string(),
+                        ),
+                        capabilities,
+                        mode_count,
+                        saved_mode_count,
+                        k_point_count,
+                        parameter_summary: build_parameter_summary(
+                            None,
+                            None,
+                            mode_count,
+                            k_point_count,
+                            saved_mode_count,
+                        ),
+                        tasks: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    let total_runs = runs.len();
+    Ok(Json(AnalysisRunCatalogResponse {
+        schema_version: "analysis_run_catalog.v1".to_string(),
+        total_runs,
+        active_session_run_id,
+        runs,
+    }))
+}
+
+/// `DELETE /v2/analysis/runs/:run_id` (and `/v2/sessions/current/analysis/runs/:run_id`) —
+/// Fail-closed deletion of a completed/failed/cancelled run and all of its
+/// associated eigenmodes, spatial fields, and solution-set records.
+#[utoipa::path(
+    delete,
+    path = "/v2/analysis/runs/{run_id}",
+    params(("run_id" = String, Path)),
+    responses(
+        (status = 200, description = "Run and associated modal/field artifacts deleted", body = DeletedAnalysisRunResponse),
+        (status = 400, description = "Invalid run_id"),
+        (status = 404, description = "Run not found"),
+        (status = 409, description = "Run is active, leased, or read-only and cannot be deleted"),
+    ),
+    tag = "analysis"
+)]
+pub async fn delete_analysis_run(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Result<Json<DeletedAnalysisRunResponse>, ApiError> {
+    if run_id == "current"
+        || run_id == "run:current"
+        || fullmag_session::repository_path::validate_store_id(&run_id).is_err()
+    {
+        return Err(ApiError::bad_request(format!(
+            "invalid run_id for deletion: '{run_id}'"
+        )));
+    }
+
+    let Some(store_root) = state.submit_store_root.clone().filter(|p| p.is_dir()) else {
+        return Err(ApiError::not_found(format!(
+            "run '{run_id}' cannot be deleted because persistent session storage is not configured"
+        )));
+    };
+
+    // Refuse if this run lives in the read-only archive rather than writable submit_store_root.
+    if let Some(readonly_archive) = state.readonly_result_archive.as_ref() {
+        let in_writable = store_root.join("runs").join(&run_id).exists();
+        if !in_writable && readonly_archive.contains_run(&run_id) {
+            return Err(ApiError::conflict(format!(
+                "run '{run_id}' belongs to a read-only archive and cannot be deleted"
+            )));
+        }
+    }
+
+    // Acquire session transition lock in canonical order so no live compute
+    // submission or status transition races with our active-run check + cleanup.
+    let _registry_guard = state.session_registry_transition.lock().await;
+    let sessions = state.all_live_sessions();
+
+    // Check every live session for in-flight compute preparation or active execution of `run_id`.
+    let mut is_waiting_active_session_run = false;
+    for (_, ctx) in &sessions {
+        let _tx_guard = ctx.current_live_session_transition.lock().await;
+        let mut session_matches_run = false;
+        if let Some(snapshot) = ctx.current_live_state.read().await.as_ref() {
+            let matches_run = snapshot
+                .run
+                .as_ref()
+                .is_some_and(|r| r.run_id == run_id)
+                || snapshot.session.run_id == run_id;
+            if matches_run {
+                session_matches_run = true;
+                let status_code = crate::session::effective_runtime_status_code(snapshot);
+                if matches!(
+                    status_code.as_str(),
+                    "running" | "preparing" | "starting" | "stopping"
+                ) {
+                    return Err(ApiError::conflict(format!(
+                        "run '{run_id}' is actively {status_code} in a live session and cannot be deleted"
+                    )));
+                }
+                if status_code == "waiting_for_compute" {
+                    is_waiting_active_session_run = true;
+                }
+            }
+        }
+        let receipt_matches_run = ctx
+            .current_live_preparation_receipt
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|r| r.run_id == run_id);
+        let has_pending_prep = !ctx.current_live_compute_preparations.lock().await.is_empty();
+        if has_pending_prep && (session_matches_run || receipt_matches_run) {
+            return Err(ApiError::conflict(format!(
+                "run '{run_id}' has an in-flight compute preparation and cannot be deleted"
+            )));
+        }
+    }
+
+    // Perform fail-closed disk deletion under SessionStore WRITER.lock.
+    let run_id_for_disk = run_id.clone();
+    let store_root_for_disk = store_root.clone();
+    let allow_inactive_queued = !is_waiting_active_session_run;
+    let deleted_summary = tokio::task::spawn_blocking(move || {
+        let store = SessionStore::open_existing(&store_root_for_disk)?;
+        store.delete_terminal_run(&run_id_for_disk, allow_inactive_queued)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("delete run task panicked: {e}")))?
+    .map_err(|err| {
+        if err.chain().any(|c| c.is::<RunDeletionBlocked>()) {
+            ApiError::with_status_and_code(
+                StatusCode::CONFLICT,
+                "run_deletion_blocked",
+                format!("{err:#}"),
+            )
+        } else if err.chain().any(|c| c.is::<StoreWriterBusy>()) {
+            ApiError::with_status_and_code(
+                StatusCode::CONFLICT,
+                "run_store_busy",
+                format!("{err:#}"),
+            )
+        } else {
+            ApiError::internal(format!("failed to delete run '{run_id}': {err:#}"))
+        }
+    })?;
+
+    let Some(summary) = deleted_summary else {
+        return Err(ApiError::not_found(format!(
+            "RESULT_RUN_NOT_FOUND: run '{run_id}' does not exist"
+        )));
+    };
+
+    // Cleanly detach any live session that was pointing at the deleted run so
+    // `/v2/sessions/current/status` and background projectors remain 100% valid.
+    let mut cleared_active_session = false;
+    let deleted_run_prefix = store_root.join("runs").join(&run_id);
+    for (_, ctx) in &sessions {
+        let _tx_guard = ctx.current_live_session_transition.lock().await;
+        let mut clear_prep_receipt = false;
+        {
+            let mut guard = ctx.current_live_state.write().await;
+            if let Some(snapshot) = guard.as_mut() {
+                let run_matches = snapshot
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| r.run_id == run_id)
+                    || snapshot.session.run_id == run_id
+                    || crate::session::current_artifact_dir(snapshot)
+                        .is_some_and(|d| d.starts_with(&deleted_run_prefix));
+                if run_matches {
+                    snapshot.run = None;
+                    snapshot.session.run_id.clear();
+                    snapshot.session.artifact_dir.clear();
+                    snapshot.stage_execution = None;
+                    snapshot.artifacts.clear();
+                    snapshot.scalar_rows.clear();
+                    snapshot.latest_scalar_source = None;
+                    snapshot.live_state = None;
+                    snapshot.preclaim_cancelled_run_id = None;
+                    snapshot.accepted_terminal_field_generation = None;
+                    snapshot.runtime_status = crate::session::build_runtime_status_view("idle");
+                    snapshot.state_version = snapshot.state_version.saturating_add(1);
+                    snapshot.scalar_revision = snapshot.scalar_revision.saturating_add(1);
+                    snapshot.field_catalog_revision =
+                        snapshot.field_catalog_revision.saturating_add(1);
+                    snapshot.field_samples_revision =
+                        snapshot.field_samples_revision.saturating_add(1);
+                    clear_prep_receipt = true;
+                    cleared_active_session = true;
+                }
+            }
+        }
+        if clear_prep_receipt {
+            let mut prep = ctx.current_live_preparation_receipt.write().await;
+            if prep.as_ref().is_some_and(|r| r.run_id == run_id) {
+                *prep = None;
+            }
+            let mut reattach = ctx.accepted_run_reattach_identity.write().await;
+            if reattach.as_ref().is_some_and(|r| r.run_id == run_id) {
+                *reattach = None;
+            }
+        }
+    }
+
+    // Evict in-memory data-plane caches so deleted modes/meshes are never served from cache.
+    state.quantity_data_plane.clear_all().await;
+
+    Ok(Json(DeletedAnalysisRunResponse {
+        schema_version: "deleted_analysis_run.v1".to_string(),
+        run_id: summary.run_id,
+        deleted: true,
+        deleted_solution_sets: summary.deleted_solution_sets,
+        removed_bytes_estimate: summary.removed_bytes_estimate,
+        cleared_active_session,
+    }))
+}
+
+async fn read_run_scoped_frequency_domain_json(
+    state: &Arc<AppState>,
+    run_id: &str,
+    query: &RunScopedFolderQuery,
+    schema_version: &str,
+    artifact_paths: &[&str],
+    resource_key_suffix: &str,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        state,
+        run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+
+    let run_id_owned = run_id.to_string();
+    let schema_owned = schema_version.to_string();
+    let paths_owned: Vec<String> = artifact_paths.iter().map(|s| (*s).to_string()).collect();
+    let resource_key = format!("/v2/analysis/runs/{run_id}/{resource_key_suffix}");
+
+    tokio::task::spawn_blocking(move || -> Result<FrequencyDomainJsonArtifactResource, ApiError> {
+        let generation = fullmag_runner::artifact_generation::capture(&artifact_dir)
+            .map_err(|e| ApiError::internal(format!("capture frequency-domain generation: {e}")))?;
+        for rel in &paths_owned {
+            if let Some((payload_value, content_digest)) =
+                read_result_artifact_snapshot_in_generation(
+                    &artifact_dir,
+                    rel,
+                    generation.as_ref(),
+                )?
+            {
+                let payload = decode_frequency_domain_artifact_payload(rel, payload_value)?;
+                let generation_id = generation
+                    .as_ref()
+                    .map(|g| g.commit.generation_id.clone());
+                let generation_status = Some(match generation.as_ref() {
+                    Some(_) => FrequencyDomainArtifactGenerationStatus::MemberVerifiedUnbound,
+                    None => FrequencyDomainArtifactGenerationStatus::LegacyUnverified,
+                });
+                return Ok(FrequencyDomainJsonArtifactResource {
+                    schema_version: schema_owned,
+                    status: "ready".to_string(),
+                    artifact_path: rel.clone(),
+                    resource_key,
+                    payload: Some(payload),
+                    revision: Some(content_digest.clone()),
+                    generation_id,
+                    generation_status,
+                    content_digest: Some(content_digest),
+                    artifact_set_id: Some(artifact_dir.to_string_lossy().to_string()),
+                    session_id: None,
+                    run_id: Some(run_id_owned),
+                    stage_id: None,
+                    mesh_generation_id: None,
+                    missing_reason: None,
+                });
+            }
+        }
+        Err(ApiError::not_found(format!(
+            "frequency-domain artifact '{}' not found for run '{}'",
+            paths_owned.join(" | "),
+            run_id_owned
+        )))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("run-scoped frequency-domain read failed: {e}")))?
+    .map(Json)
+}
+
+/// `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v1`
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-spectrum.v1",
+    params(("run_id" = String, Path), RunScopedFolderQuery),
+    responses(
+        (status = 200, description = "Run-scoped FEM Fourier dispersion spectrum I(k, f)", body = FrequencyDomainJsonArtifactResource),
+        (status = 404, description = "Run or Fourier spectrum not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_eigen_fourier_spectrum_v1(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    read_run_scoped_frequency_domain_json(
+        &state,
+        &run_id,
+        &query,
+        "frequency_domain_eigen_fourier_spectrum.v1",
+        &["eigen/fourier_spectrum.v1.json"],
+        "frequency-domain/eigen/fourier-spectrum.v1",
+    )
+    .await
+}
+
+/// `GET /v2/analysis/runs/:run_id/frequency-domain/response/magnetic-sweep`
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/frequency-domain/response/magnetic-sweep",
+    params(("run_id" = String, Path), RunScopedFolderQuery),
+    responses(
+        (status = 200, description = "Run-scoped driven frequency-response susceptibility sweep", body = FrequencyDomainJsonArtifactResource),
+        (status = 404, description = "Run or magnetic sweep not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_response_magnetic_sweep(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    read_run_scoped_frequency_domain_json(
+        &state,
+        &run_id,
+        &query,
+        "frequency_domain_response_sweep_resource.v1",
+        &[
+            "response/magnetic_response_sweep.v3.json",
+            "response/magnetic_response_sweep.v2.json",
+            "response/magnetic_response_sweep.v1.json",
+        ],
+        "frequency-domain/response/magnetic-sweep",
+    )
+    .await
+}
+
+/// `GET /v2/analysis/runs/:run_id/frequency-domain/fmr/peaks`
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/frequency-domain/fmr/peaks",
+    params(("run_id" = String, Path), RunScopedFolderQuery),
+    responses(
+        (status = 200, description = "Run-scoped FMR peak summary", body = FrequencyDomainJsonArtifactResource),
+        (status = 404, description = "Run or FMR peaks not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_fmr_peaks(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    read_run_scoped_frequency_domain_json(
+        &state,
+        &run_id,
+        &query,
+        "frequency_domain_fmr_peaks_resource.v1",
+        &["fmr/peaks.v1.json", "response/fmr_peaks.v1.json"],
+        "frequency-domain/fmr/peaks",
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Method, Request, StatusCode},
+    };
+    use fullmag_session::{
+        FmsRunCatalog, FmsRunIntent, FmsTaskCatalogEntry, FmsTaskLifecycle, FmsTaskReadiness,
+        FMS_RUN_CATALOG_SCHEMA,
+    };
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    use crate::router_v2::build_v2_router;
+
+    fn seed_run_with_fourier(
+        store: &SessionStore,
+        store_path: &Path,
+        run_id: &str,
+        lifecycle: FmsTaskLifecycle,
+        n_modes: usize,
+    ) {
+        let intent = FmsRunIntent::new(
+            run_id,
+            format!("intent-{run_id}"),
+            json!({
+                "run_id": run_id,
+                "snapshot": { "project_id": "proj-cofeb" },
+                "requested_execution": { "backend": "fem", "device": "gpu", "precision": "double" }
+            }),
+        );
+        store.commit_run_intent(&intent).unwrap();
+
+        let task_id = format!("task-eigen-{run_id}");
+        let catalog = FmsRunCatalog {
+            schema_version: FMS_RUN_CATALOG_SCHEMA.into(),
+            run_id: run_id.into(),
+            revision: 1,
+            updated_at: chrono::Utc::now(),
+            tasks: vec![FmsTaskCatalogEntry {
+                task_id: task_id.clone(),
+                input_fingerprint: "a".repeat(64),
+                lifecycle,
+                readiness: FmsTaskReadiness::Ready,
+                observation: None,
+                attempt_id: Some("attempt-1".into()),
+                ownership_epoch: Some(1),
+                resolved_input_fingerprint: None,
+                artifact_ids: Vec::new(),
+                resource_id: None,
+                coordinator_watermark: None,
+                coordinator_genesis: None,
+            }],
+        };
+        store.commit_run_catalog(&catalog).unwrap();
+
+        let analysis_dir = store_path
+            .join("runs")
+            .join(run_id)
+            .join("worker-attempts")
+            .join(&task_id)
+            .join("attempt-1")
+            .join("epoch-1")
+            .join("analysis");
+        let eigen_dir = analysis_dir.join("eigen");
+        std::fs::create_dir_all(&eigen_dir).unwrap();
+
+        let modes: Vec<serde_json::Value> = (0..n_modes)
+            .map(|i| {
+                json!({
+                    "mode_index": i,
+                    "frequency_hz": (1.05 + 0.05 * i as f64) * 1e9,
+                    "intensity_total": [0.1, 1.0, 0.1],
+                    "intensity_by_component": { "x": [0.1, 1.0, 0.1] }
+                })
+            })
+            .collect();
+        let fourier = json!({
+            "schema_version": "eigen_fourier_spectrum.v1",
+            "weighting": "fem_volume",
+            "components": ["x"],
+            "k_vectors_rad_per_m": [[-10.0e6, 0.0, 0.0], [0.0, 0.0, 0.0], [10.0e6, 0.0, 0.0]],
+            "modes": modes
+        });
+        std::fs::write(
+            eigen_dir.join("fourier_spectrum.v1.json"),
+            serde_json::to_vec(&fourier).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            eigen_dir.join("mode_output_selection.v1.json"),
+            serde_json::to_vec(&json!({ "saved_mode_indices": [0, 1] })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_read_and_delete_multi_run_analysis_catalog_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("session-store");
+        let store = SessionStore::open(&store_path).unwrap();
+
+        seed_run_with_fourier(&store, &store_path, "run-done-a", FmsTaskLifecycle::Succeeded, 4);
+        seed_run_with_fourier(&store, &store_path, "run-done-b", FmsTaskLifecycle::Succeeded, 8);
+        seed_run_with_fourier(&store, &store_path, "run-active-c", FmsTaskLifecycle::Running, 2);
+
+        let mut state = crate::router_v2::tests::test_app_state();
+        Arc::get_mut(&mut state).unwrap().submit_store_root = Some(store_path.clone());
+        let app = build_v2_router().with_state(state);
+
+        // 1. GET /v2/analysis/runs lists all 3 runs with capabilities & safe deletion flags
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/analysis/runs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body: AnalysisRunCatalogResponse =
+            serde_json::from_slice(&to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(list_body.total_runs, 3);
+        let run_a = list_body.runs.iter().find(|r| r.run_id == "run-done-a").unwrap();
+        assert!(run_a.capabilities.has_fourier_spectrum);
+        assert_eq!(run_a.mode_count, Some(4));
+        assert_eq!(run_a.saved_mode_count, Some(2));
+        assert_eq!(run_a.k_point_count, Some(3));
+        assert!(run_a.can_delete);
+        let run_c = list_body.runs.iter().find(|r| r.run_id == "run-active-c").unwrap();
+        assert!(!run_c.can_delete);
+
+        // 2. GET per-run fourier-spectrum.v1 bridges worker-attempts/<task>/.../analysis
+        let spec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/analysis/runs/run-done-b/frequency-domain/eigen/fourier-spectrum.v1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spec_resp.status(), StatusCode::OK);
+        let spec_val: serde_json::Value =
+            serde_json::from_slice(&to_bytes(spec_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(spec_val["status"], "ready");
+        assert_eq!(spec_val["payload"]["modes"].as_array().unwrap().len(), 8);
+
+        // 3. DELETE running run is rejected with 409 Conflict
+        let conflict_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/v2/analysis/runs/run-active-c")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+        assert!(store_path.join("runs").join("run-active-c").is_dir());
+
+        // 4. DELETE completed run succeeds (200 OK) and removes disk files
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/v2/analysis/runs/run-done-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_body: DeletedAnalysisRunResponse =
+            serde_json::from_slice(&to_bytes(del_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(del_body.deleted);
+        assert!(del_body.removed_bytes_estimate > 0);
+        assert!(!store_path.join("runs").join("run-done-a").exists());
+
+        // 5. Re-deleting removed run returns 404 Not Found
+        let not_found_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/v2/analysis/runs/run-done-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+    }
+}

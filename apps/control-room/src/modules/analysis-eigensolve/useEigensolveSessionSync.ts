@@ -42,6 +42,8 @@ export function useEigensolveSessionSync(
   const analysisContext = useAnalysisContextStore();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeSourceId = activeSource?.id ?? null;
+  const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
+  const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
 
   const scopedSourceKey = activeSource
@@ -103,13 +105,17 @@ export function useEigensolveSessionSync(
       return;
     }
 
-    const pinnedSourceId =
+    const baseSourceId =
       scopedSourceKey ??
       buildModeVectorCacheKey(activeSource.id, {
         apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
         sessionId: activeSessionId,
         sessionScopeKey: activeSessionScopeKey,
       });
+    const pinnedSourceId =
+      focusDatasetId || focusStageId
+        ? `${baseSourceId}::ds=${focusDatasetId ?? ""}::st=${focusStageId ?? ""}`
+        : baseSourceId;
 
     const current = eigensolveModuleStore.get().nativeModes;
     if (
@@ -136,6 +142,8 @@ export function useEigensolveSessionSync(
     void loadNativeEigenModesForSource(
       activeSource,
       {
+        preferredDatasetId: focusDatasetId,
+        preferredStageId: focusStageId,
         clientOptions: {
           ...(kernelApi ? { api: kernelApi } : {}),
           ...(activeSessionScopeKey ? { sessionScopeKey: activeSessionScopeKey } : {}),
@@ -194,5 +202,14 @@ export function useEigensolveSessionSync(
         inFlightModesSourceKey = null;
       }
     };
-  }, [activeSessionId, activeSessionScopeKey, activeSource, analysisContext, kernelApi, scopedSourceKey]);
+  }, [
+    activeSessionId,
+    activeSessionScopeKey,
+    activeSource,
+    analysisContext,
+    focusDatasetId,
+    focusStageId,
+    kernelApi,
+    scopedSourceKey,
+  ]);
 }

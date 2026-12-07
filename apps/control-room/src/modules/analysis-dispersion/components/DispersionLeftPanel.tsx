@@ -4,6 +4,7 @@ import { useCallback, useContext, useEffect, useState, useSyncExternalStore, typ
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  AnalyzeCalculationRunsShelf,
   useAnalysisContextSelector,
   useAnalysisContextStore,
   useDerivedDatasetRegistry,
@@ -11,18 +12,12 @@ import {
 } from "@/kernel/analysis";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
-import { Switch } from "@/shared/ui/Switch";
 import {
   buildFourierDispersionHeatmap,
-  formatScientificNumber,
-  regimeDisplayLabel,
   resolveDispersionBundle,
-  type DispersionUiRegime,
 } from "../dispersionModel";
-import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore";
+import { useDispersionSelector } from "../dispersionStore";
 import { useDispersionSessionSync } from "../useDispersionSessionSync";
-
-const REGIMES: readonly DispersionUiRegime[] = ["dipolar_de_bv", "exchange_wide", "oop_fvmsw"];
 
 export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   useDispersionSessionSync();
@@ -93,7 +88,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)" }}>
         <strong style={{ fontSize: "var(--fm-font-size-sm)", color: "var(--fm-text-primary)" }}>
-          Dispersion Sources
+          Dispersion
         </strong>
         <Badge
           variant={
@@ -106,30 +101,14 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         </Badge>
       </div>
 
+      <AnalyzeCalculationRunsShelf
+        moduleId="analysis.dispersion"
+        title="Dispersion Runs"
+      />
+
       <p style={{ margin: 0, fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
         {bundle.provenanceSummary}
       </p>
-
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          padding: "var(--fm-space-2)",
-          border: "1px solid var(--fm-border-default)",
-          borderRadius: "var(--fm-radius-md)",
-          background: "var(--fm-bg-surface)",
-        }}
-      >
-        <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-secondary)" }}>
-          ANALYTIC MODEL Layer
-        </span>
-        <Switch
-          checked={analyticOverlayEnabled}
-          onCheckedChange={(checked) => analysisContext.setAnalyticOverlayEnabled(checked)}
-          aria-label="Toggle ANALYTIC MODEL dispersion layer"
-        />
-      </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-1)" }}>
         <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
@@ -192,70 +171,6 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
             );
           })
         )}
-      </div>
-
-      <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-1)" }}>
-        <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
-          Regime Quick Switch
-        </span>
-        <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-1)" }}>
-          {REGIMES.map((r) => (
-            <Button
-              key={r}
-              size="sm"
-              variant={uiRegime === r ? "primary" : "ghost"}
-              aria-pressed={uiRegime === r}
-              onClick={() => dispersionModuleStore.setUiRegime(r)}
-              style={{ justifyContent: "flex-start" }}
-            >
-              {regimeDisplayLabel(r)}
-            </Button>
-          ))}
-        </div>
-      </div>
-
-      <div
-        style={{
-          display: "grid",
-          gap: "var(--fm-space-1)",
-          padding: "var(--fm-space-2)",
-          border: "1px solid var(--fm-border-subtle)",
-          borderRadius: "var(--fm-radius-md)",
-          fontSize: "var(--fm-font-size-xs)",
-          fontVariantNumeric: "tabular-nums",
-          color: "var(--fm-text-secondary)",
-        }}
-      >
-        <div style={{ fontWeight: 600, color: "var(--fm-text-primary)" }}>
-          {bundle.modelMeta.shortName} ({bundle.modelMeta.year})
-        </div>
-        <div>
-          Kittel <em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>(0):{" "}
-          {formatScientificNumber(bundle.fKittelGHz, 2, "GHz")}
-        </div>
-        <div>
-          Slice <em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>₀:{" "}
-          {formatScientificNumber(bundle.defaultF0GHz, 2, "GHz")}
-        </div>
-        {bundle.safEquilibrium ? (
-          <div>
-            SAF: {bundle.safEquilibrium.stateLabel} (φ₁=
-            {formatScientificNumber(bundle.safEquilibrium.phi1Deg, 0, "°")}, φ₂=
-            {formatScientificNumber(bundle.safEquilibrium.phi2Deg, 0, "°")})
-          </div>
-        ) : (
-          <div>
-            Tilt <em style={{ fontFamily: "var(--fm-font-symbol)" }}>θ</em>_M:{" "}
-            {formatScientificNumber(bundle.equilibrium.thetaMDeg, 1, "°")} · μ₀M_eff:{" "}
-            {formatScientificNumber(bundle.equilibrium.mu0Meff_T * 1e3, 0, "mT")}
-          </div>
-        )}
-        <div>
-          Caustics:{" "}
-          {bundle.caustics.meanConeHalfAngleDeg != null
-            ? `±${formatScientificNumber(bundle.caustics.meanConeHalfAngleDeg, 1, "°")}`
-            : "Isotropic"}
-        </div>
       </div>
     </div>
   );

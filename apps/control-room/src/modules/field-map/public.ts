@@ -1,11 +1,14 @@
 export {
   StandalonePlanarFieldViewer,
+  type StandaloneColorbarCorner,
   type StandalonePlanarFieldViewerProps,
   type StandalonePlanarPlane,
 } from "./StandalonePlanarFieldViewer";
-export type {
-  PlanarColorRangeMode,
-  PlanarColorRangeUpdate,
+export {
+  PlanarColorLegend,
+  type PlanarColorbarLayout,
+  type PlanarColorRangeMode,
+  type PlanarColorRangeUpdate,
 } from "./components/PlanarColorLegend";
 export { fieldMapManifest } from "./manifest";
 export {

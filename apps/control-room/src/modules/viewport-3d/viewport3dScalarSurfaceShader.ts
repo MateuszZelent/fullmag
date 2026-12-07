@@ -29,6 +29,7 @@ import {
 } from "./viewport3dTrimShader";
 
 export const VIEWPORT_3D_SCALAR_VALUE_ATTRIBUTE = "fmScalarValue";
+export const VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE = "fmAlphaWeight";
 export const VIEWPORT_3D_TENSOR_ROW_ATTRIBUTES = ["fmTensorRow0", "fmTensorRow1", "fmTensorRow2"] as const;
 
 export const VIEWPORT_3D_VECTOR_VALUE_ATTRIBUTE = "fmVectorValue";
@@ -46,6 +47,7 @@ export interface Viewport3DScalarSurfaceShaderOptions {
   side: Side;
   toneMapped?: boolean;
   transparent: boolean;
+  amplitudeAlpha?: boolean;
   presentation?: Viewport3DFieldPresentation | null;
 }
 
@@ -121,6 +123,7 @@ export function createScalarSurfaceShaderMaterial(
     uniforms: {
       fmColorModeId: { value: colorModeId },
       fmAmplitudeScale: { value: finiteAmplitudeScale(buffer.amplitudeScale) },
+      fmAmplitudeAlphaEnabled: { value: options.amplitudeAlpha ? 1 : 0 },
       fmOpacity: { value: options.opacity },
       fmPaletteId: { value: scalarPaletteId(buffer.colorPalette) },
       fmPhaseRad: scalarSurfacePhaseUniform(buffer),
@@ -375,11 +378,14 @@ const SCALAR_SURFACE_VERTEX_SHADER = `
 #include <clipping_planes_pars_vertex>
 ${VIEWPORT_3D_TRIM_VERTEX_PARS_GLSL}
 attribute float ${VIEWPORT_3D_SCALAR_VALUE_ATTRIBUTE};
+attribute float ${VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE};
 varying float vScalarValue;
+varying float vAlphaWeight;
 varying vec3 vNormalView;
 
 void main() {
   vScalarValue = ${VIEWPORT_3D_SCALAR_VALUE_ATTRIBUTE};
+  vAlphaWeight = ${VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE};
   vNormalView = normalize(normalMatrix * normal);
   ${VIEWPORT_3D_TRIM_SHADER_VERTEX_BODY_GLSL}
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
@@ -392,11 +398,14 @@ const ORIENTATION_SURFACE_VERTEX_SHADER = `
 #include <clipping_planes_pars_vertex>
 ${VIEWPORT_3D_TRIM_VERTEX_PARS_GLSL}
 attribute vec3 ${VIEWPORT_3D_VECTOR_VALUE_ATTRIBUTE};
+attribute float ${VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE};
 varying vec3 vVectorValue;
+varying float vAlphaWeight;
 varying vec3 vNormalView;
 
 void main() {
   vVectorValue = ${VIEWPORT_3D_VECTOR_VALUE_ATTRIBUTE};
+  vAlphaWeight = ${VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE};
   vNormalView = normalize(normalMatrix * normal);
   ${VIEWPORT_3D_TRIM_SHADER_VERTEX_BODY_GLSL}
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
@@ -422,6 +431,7 @@ uniform int fmFloquetActive;
 uniform float fmScalarMin;
 uniform float fmScalarMax;
 varying float vScalarValue;
+varying float vAlphaWeight;
 varying vec3 vNormalView;
 
 float safeAtan2(float y, float x) {
@@ -472,6 +482,7 @@ void main() {
   if (vScalarValue == vScalarValue && abs(vScalarValue) <= 3.0e38) {
     vScalarValue = scalarSpan > 0.0 ? (vScalarValue - fmScalarMin) / scalarSpan : 0.5;
   }
+  vAlphaWeight = 1.0;
   vNormalView = normalize(normalMatrix * normal);
   ${VIEWPORT_3D_TRIM_SHADER_VERTEX_BODY_GLSL}
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
@@ -494,6 +505,7 @@ uniform float fmSpatialPhaseSign;
 uniform float fmTemporalPhaseSign;
 uniform int fmFloquetActive;
 varying vec3 vVectorValue;
+varying float vAlphaWeight;
 varying vec3 vNormalView;
 
 float safeAtan2(float y, float x) {
@@ -532,6 +544,7 @@ void main() {
   vec3 complexReal = ${VIEWPORT_3D_COMPLEX_REAL_VALUE_ATTRIBUTE};
   vec3 complexImag = ${VIEWPORT_3D_COMPLEX_IMAG_VALUE_ATTRIBUTE};
   vVectorValue = projectComplex(complexReal, complexImag, theta);
+  vAlphaWeight = 1.0;
   vNormalView = normalize(normalMatrix * normal);
   ${VIEWPORT_3D_TRIM_SHADER_VERTEX_BODY_GLSL}
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
@@ -546,11 +559,13 @@ precision highp float;
 #include <clipping_planes_pars_fragment>
 ${VIEWPORT_3D_TRIM_FRAGMENT_PARS_GLSL}
 uniform float fmOpacity;
+uniform int fmAmplitudeAlphaEnabled;
 uniform float fmShadeStrength;
 uniform int fmPaletteId;
 uniform float fmScalarMin;
 uniform float fmScalarMax;
 varying float vScalarValue;
+varying float vAlphaWeight;
 varying vec3 vNormalView;
 
 vec3 paletteColor(float t) {
@@ -582,6 +597,10 @@ void main() {
   }
   vec3 color = srgbToLinearVec3(shaded);
   float alpha = fmOpacity;
+  if (fmAmplitudeAlphaEnabled == 1) {
+    alpha *= clamp(vAlphaWeight, 0.0, 1.0);
+    if (alpha < 0.01) discard;
+  }
   fmEvaluateTrimAndPeel(color, alpha);
   gl_FragColor = vec4(color, alpha);
   #include <colorspace_fragment>
@@ -649,8 +668,10 @@ precision highp float;
 #include <clipping_planes_pars_fragment>
 ${VIEWPORT_3D_TRIM_FRAGMENT_PARS_GLSL}
 uniform float fmOpacity;
+uniform int fmAmplitudeAlphaEnabled;
 uniform float fmShadeStrength;
 varying vec3 vVectorValue;
+varying float vAlphaWeight;
 varying vec3 vNormalView;
 
 ${VIEWPORT_3D_ORIENTATION_COLOR_GLSL}
@@ -672,6 +693,10 @@ void main() {
   // while scalar surfaces stayed correct.
   vec3 color = srgbToLinearVec3(shaded);
   float alpha = fmOpacity;
+  if (fmAmplitudeAlphaEnabled == 1) {
+    alpha *= clamp(vAlphaWeight, 0.0, 1.0);
+    if (alpha < 0.01) discard;
+  }
   fmEvaluateTrimAndPeel(color, alpha);
   gl_FragColor = vec4(color, alpha);
   #include <colorspace_fragment>
@@ -692,11 +717,13 @@ attribute vec3 fmTensorRow2;
 varying vec3 vTensorRow0;
 varying vec3 vTensorRow1;
 varying vec3 vTensorRow2;
+varying float vAlphaWeight;
 varying vec3 vNormalView;
 void main() {
   vTensorRow0 = fmTensorRow0;
   vTensorRow1 = fmTensorRow1;
   vTensorRow2 = fmTensorRow2;
+  vAlphaWeight = 1.0;
   vNormalView = normalize(normalMatrix * normal);
   ${VIEWPORT_3D_TRIM_SHADER_VERTEX_BODY_GLSL}
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);

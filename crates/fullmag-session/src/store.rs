@@ -248,6 +248,34 @@ impl std::fmt::Display for CheckpointStillReferenced {
 
 impl std::error::Error for CheckpointStillReferenced {}
 
+/// A run cannot be deleted because it has active/running tasks, active leases,
+/// or durable references from another active record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunDeletionBlocked {
+    pub run_id: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for RunDeletionBlocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "run `{}` cannot be deleted: {}",
+            self.run_id, self.reason
+        )
+    }
+}
+
+impl std::error::Error for RunDeletionBlocked {}
+
+/// Outcome of deleting a non-active run and its owned modal/field artifacts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedRunSummary {
+    pub run_id: String,
+    pub deleted_solution_sets: usize,
+    pub removed_bytes_estimate: u64,
+}
+
 /// The internal session store backed by a directory tree and a CAS.
 pub struct SessionStore {
     root: PathBuf,
@@ -7085,6 +7113,207 @@ impl SessionStore {
         Ok(true)
     }
 
+    /// Delete one non-active run directory (`runs/<run_id>/`) and all owned
+    /// solution-set records (`solutions/<hash>/`) under the store writer lock.
+    ///
+    /// Fail-closed invariants:
+    /// - Rejects any run with active compute or preparation leases.
+    /// - Rejects any run with `Preparing`, `Running`, or `Stopping` tasks (and
+    ///   when `allow_inactive_queued` is false, also rejects `Accepted`/`Queued`
+    ///   tasks unless the run already has a failed/cancelled/interrupted task).
+    /// - Rejects any run referenced by an active batch or legacy session manifest.
+    /// - Removes owned `SolutionSet` directories and run commit markers first
+    ///   so an interrupted deletion never leaves a half-deleted readable run.
+    /// - Never deletes shared CAS blobs directly; `gc_preview`/`gc_apply`
+    ///   reclaim unreferenced objects safely.
+    pub fn delete_terminal_run(
+        &self,
+        run_id: &str,
+        allow_inactive_queued: bool,
+    ) -> Result<Option<DeletedRunSummary>> {
+        validate_store_id(run_id)?;
+        let _lease = self.write_transaction()?;
+        let run_dir = checked_path(&self.root, &format!("runs/{run_id}"))?;
+        if !run_dir.exists() {
+            return Ok(None);
+        }
+        reject_link(&run_dir)?;
+        if !run_dir.is_dir() {
+            anyhow::bail!("run path is not a directory: {}", run_dir.display());
+        }
+
+        // 1. Refuse if any compute or preparation lease is still Active.
+        for lease in self.list_resource_leases_for_run_locked(run_id)? {
+            if lease.state == FmsResourceLeaseState::Active {
+                return Err(RunDeletionBlocked {
+                    run_id: run_id.to_string(),
+                    reason: format!("active compute lease `{}` on `{}`", lease.lease_token, lease.resource_id),
+                }
+                .into());
+            }
+        }
+        for lease in self.list_preparation_resource_leases_for_run_locked(run_id)? {
+            if lease.state == FmsResourceLeaseState::Active {
+                return Err(RunDeletionBlocked {
+                    run_id: run_id.to_string(),
+                    reason: format!(
+                        "active preparation lease `{}` on `{}`",
+                        lease.lease_token, lease.resource_id
+                    ),
+                }
+                .into());
+            }
+        }
+
+        // 2. Refuse if tasks are actively running/preparing/stopping (or
+        //    awaiting initial catalog materialization / queued without failure).
+        let intent_exists = run_dir.join("run_intent.json").exists();
+        let catalog = self.read_run_catalog(run_id)?;
+        if intent_exists && catalog.is_none() && !allow_inactive_queued {
+            return Err(RunDeletionBlocked {
+                run_id: run_id.to_string(),
+                reason: "run is still awaiting catalog materialization".to_string(),
+            }
+            .into());
+        }
+        if let Some(catalog) = catalog.as_ref() {
+            let has_terminal_failure = catalog.tasks.iter().any(|task| {
+                matches!(
+                    task.lifecycle,
+                    FmsTaskLifecycle::Failed
+                        | FmsTaskLifecycle::Cancelled
+                        | FmsTaskLifecycle::Interrupted
+                )
+            });
+            for task in &catalog.tasks {
+                match task.lifecycle {
+                    FmsTaskLifecycle::Preparing
+                    | FmsTaskLifecycle::Running
+                    | FmsTaskLifecycle::Stopping => {
+                        return Err(RunDeletionBlocked {
+                            run_id: run_id.to_string(),
+                            reason: format!(
+                                "task `{}` is currently {:?}",
+                                task.task_id, task.lifecycle
+                            ),
+                        }
+                        .into());
+                    }
+                    FmsTaskLifecycle::Accepted | FmsTaskLifecycle::Queued => {
+                        if !allow_inactive_queued && !has_terminal_failure {
+                            return Err(RunDeletionBlocked {
+                                run_id: run_id.to_string(),
+                                reason: format!(
+                                    "task `{}` is still queued ({:?})",
+                                    task.task_id, task.lifecycle
+                                ),
+                            }
+                            .into());
+                        }
+                    }
+                    FmsTaskLifecycle::Succeeded
+                    | FmsTaskLifecycle::Failed
+                    | FmsTaskLifecycle::Cancelled
+                    | FmsTaskLifecycle::Interrupted => {}
+                }
+            }
+        }
+
+        // 3. Refuse if an active batch owns this run.
+        if let Some(intent) = self.read_run_intent(run_id)? {
+            let owning_batch_id = intent
+                .specification
+                .get("batch_id")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    intent
+                        .specification
+                        .get("batch")
+                        .and_then(|b| b.get("batch_id"))
+                        .and_then(serde_json::Value::as_str)
+                });
+            if let Some(batch_id) = owning_batch_id {
+                if let Some(progress) = self.read_batch_expansion_progress(batch_id)? {
+                    let batch_active = matches!(
+                        progress.state,
+                        FmsBatchExpansionState::Pending
+                            | FmsBatchExpansionState::Expanding
+                            | FmsBatchExpansionState::Paused
+                    );
+                    if batch_active {
+                        return Err(RunDeletionBlocked {
+                            run_id: run_id.to_string(),
+                            reason: format!("referenced by active batch `{batch_id}`"),
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+
+        // 4. Refuse if a legacy session manifest still pins this run's manifest.
+        let run_manifest_ref = format!("runs/{run_id}/run_manifest.json");
+        if let Some(session_manifest) = self.current_session()? {
+            if session_manifest.run_refs.iter().any(|r| r == &run_manifest_ref) {
+                return Err(RunDeletionBlocked {
+                    run_id: run_id.to_string(),
+                    reason: "referenced by active session manifest run_refs".to_string(),
+                }
+                .into());
+            }
+        }
+
+        // 5. Walk tree without following symlinks and estimate bytes to remove.
+        fn inspect_tree_no_symlinks(dir: &Path) -> Result<u64> {
+            let mut total = 0u64;
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                reject_link(&path)?;
+                let meta = fs::symlink_metadata(&path)?;
+                if meta.is_dir() {
+                    total = total.saturating_add(inspect_tree_no_symlinks(&path)?);
+                } else {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+            Ok(total)
+        }
+        let removed_bytes_estimate = inspect_tree_no_symlinks(&run_dir)?;
+
+        // 6. Remove owned SolutionSets first so SessionStore::open() remains
+        //    referentially intact even on a crash mid-delete.
+        let deleted_solution_sets = self.solution_sets.delete_for_run_locked(run_id)?;
+
+        // 7. Unlink authoritative commit markers first + fsync run_dir.
+        for marker in [
+            "run_intent.json",
+            "run_manifest.json",
+            "run_catalog.json",
+            "artifact_catalog.json",
+            "start_release.json",
+            "preparation_receipt.json",
+        ] {
+            let path = run_dir.join(marker);
+            if path.exists() {
+                reject_link(&path)?;
+                fs::remove_file(&path)?;
+            }
+        }
+        sync_directory(&run_dir)?;
+
+        // 8. Remove the entire run directory (including worker-attempts/ modes
+        //    and analysis artifacts) and sync parent runs/ directory.
+        fs::remove_dir_all(&run_dir)?;
+        sync_directory(run_dir.parent().expect("run directory has a parent"))?;
+
+        Ok(Some(DeletedRunSummary {
+            run_id: run_id.to_string(),
+            deleted_solution_sets,
+            removed_bytes_estimate,
+        }))
+    }
+
     // ── Tensor storage ─────────────────────────────────────────────────
 
     /// Store a magnetization vector `Vec<[f64; 3]>` and return the CAS hash.
@@ -12473,5 +12702,110 @@ mod windows_folder_observation_retry_tests {
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io| io.raw_os_error() == Some(61))
         }));
+    }
+
+    #[test]
+    fn delete_terminal_run_removes_completed_run_and_keeps_store_openable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("session-store");
+        let store = SessionStore::open(&store_path).unwrap();
+        let run_id = "run-delete-ok";
+        let intent = FmsRunIntent::new(
+            run_id,
+            "intent-delete-ok",
+            serde_json::json!({ "run_id": run_id, "solver": "fem" }),
+        );
+        store.commit_run_intent(&intent).unwrap();
+        let now = chrono::Utc::now();
+        let catalog = FmsRunCatalog {
+            schema_version: FMS_RUN_CATALOG_SCHEMA.into(),
+            run_id: run_id.into(),
+            revision: 1,
+            updated_at: now,
+            tasks: vec![FmsTaskCatalogEntry {
+                task_id: task_id_for_study_step(run_id, "eigen").unwrap(),
+                input_fingerprint: "b".repeat(64),
+                lifecycle: FmsTaskLifecycle::Succeeded,
+                readiness: FmsTaskReadiness::Ready,
+                observation: None,
+                attempt_id: Some("attempt-1".into()),
+                ownership_epoch: Some(1),
+                resolved_input_fingerprint: None,
+                artifact_ids: Vec::new(),
+                resource_id: None,
+                coordinator_watermark: None,
+                coordinator_genesis: None,
+            }],
+        };
+        store.commit_run_catalog(&catalog).unwrap();
+        let analysis_file = store_path
+            .join("runs")
+            .join(run_id)
+            .join("worker-attempts")
+            .join("eigen")
+            .join("attempt-1")
+            .join("epoch-1")
+            .join("analysis")
+            .join("eigen")
+            .join("fourier_spectrum.v1.json");
+        std::fs::create_dir_all(analysis_file.parent().unwrap()).unwrap();
+        std::fs::write(&analysis_file, br#"{"modes":[]}"#).unwrap();
+
+        let deleted = store
+            .delete_terminal_run(run_id, true)
+            .unwrap()
+            .expect("expected summary for deleted run");
+        assert_eq!(deleted.run_id, run_id);
+        assert!(deleted.removed_bytes_estimate > 0);
+        assert!(!store_path.join("runs").join(run_id).exists());
+        assert!(store.list_run_intents().unwrap().is_empty());
+
+        // Store must reopen cleanly with zero corrupt manifests.
+        let reopened = SessionStore::open_existing(&store_path).unwrap();
+        assert!(reopened.list_run_intents().unwrap().is_empty());
+        assert!(reopened.delete_terminal_run(run_id, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_terminal_run_refuses_active_running_task_or_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("session-store");
+        let store = SessionStore::open(&store_path).unwrap();
+        let run_id = "run-delete-blocked";
+        let intent = FmsRunIntent::new(
+            run_id,
+            "intent-delete-blocked",
+            serde_json::json!({ "run_id": run_id }),
+        );
+        store.commit_run_intent(&intent).unwrap();
+        let now = chrono::Utc::now();
+        let catalog = FmsRunCatalog {
+            schema_version: FMS_RUN_CATALOG_SCHEMA.into(),
+            run_id: run_id.into(),
+            revision: 1,
+            updated_at: now,
+            tasks: vec![FmsTaskCatalogEntry {
+                task_id: task_id_for_study_step(run_id, "relax").unwrap(),
+                input_fingerprint: "c".repeat(64),
+                lifecycle: FmsTaskLifecycle::Running,
+                readiness: FmsTaskReadiness::Ready,
+                observation: Some(FmsObservationState::Live),
+                attempt_id: Some("attempt-1".into()),
+                ownership_epoch: Some(1),
+                resolved_input_fingerprint: None,
+                artifact_ids: Vec::new(),
+                resource_id: Some("gpu-0".into()),
+                coordinator_watermark: None,
+                coordinator_genesis: None,
+            }],
+        };
+        store.commit_run_catalog(&catalog).unwrap();
+
+        let err = store.delete_terminal_run(run_id, true).unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<RunDeletionBlocked>()),
+            "expected RunDeletionBlocked, got: {err:#}"
+        );
+        assert!(store_path.join("runs").join(run_id).is_dir());
     }
 }

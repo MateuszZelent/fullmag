@@ -1433,4 +1433,61 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       dom.restore();
     }
   });
+
+  it("paginates native eigen_spectrum items across next_cursor and preserves dataset stage_id", async () => {
+    const requestedCursors: Array<string | undefined> = [];
+    const result = await loadNativeEigenModesForSource(
+      {
+        kind: "saved-run",
+        id: "saved-run:big-eigen",
+        runId: "big-eigen",
+        label: "Eigensolve #1",
+        discretization: "fem",
+      },
+      {
+        fetchDatasets: async () => ({
+          schema_version: "analysis_result_dataset_catalog.v1",
+          run_id: "big-eigen",
+          items: [
+            {
+              dataset_id: "ds-eigen-main",
+              stage_id: "stage-eigen-gamma",
+              dataset_revision: "rev-1",
+              product_kind: "modal_eigen",
+              title: "Modal Eigenmodes",
+              run_id: "big-eigen",
+              item_count: 3,
+              sample_count: 1,
+              manifest_resource_key: "k",
+              status: { availability: "ready", completeness: "complete", qualification: "verified" },
+            },
+          ],
+        } as unknown as Awaited<ReturnType<NonNullable<Parameters<typeof loadNativeEigenModesForSource>[1]>["fetchDatasets"]>>),
+        fetchDatasetItems: async (_runId, _datasetId, query) => {
+          requestedCursors.push(query?.cursor);
+          if (!query?.cursor) {
+            return {
+              dataset_id: "ds-eigen-main",
+              items: [
+                { mode_index: 0, frequency_hz: 1.0e9 },
+                { mode_index: 1, frequency_hz: 1.2e9 },
+              ],
+              next_cursor: "page-2",
+            } as unknown as Awaited<ReturnType<NonNullable<Parameters<typeof loadNativeEigenModesForSource>[1]>["fetchDatasetItems"]>>;
+          }
+          return {
+            dataset_id: "ds-eigen-main",
+            items: [{ mode_index: 2, frequency_hz: 1.5e9 }],
+            next_cursor: null,
+          } as unknown as Awaited<ReturnType<NonNullable<Parameters<typeof loadNativeEigenModesForSource>[1]>["fetchDatasetItems"]>>;
+        },
+      },
+    );
+
+    expect(requestedCursors).toEqual([undefined, "page-2"]);
+    expect(result.datasetId).toBe("ds-eigen-main");
+    expect(result.modes.length).toBe(3);
+    expect(result.modes[0]?.stageId).toBe("stage-eigen-gamma");
+    expect(result.modes[2]?.stageId).toBe("stage-eigen-gamma");
+  });
 });

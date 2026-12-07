@@ -2,7 +2,7 @@
 
 import { OrbitControls, PerspectiveCamera } from "@react-three/drei";
 import { useFrame, useThree } from "@react-three/fiber";
-import { useContext, useEffect, useMemo, useRef } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, type PointerEventHandler } from "react";
 import {
   BoxGeometry,
   BufferAttribute,
@@ -12,6 +12,7 @@ import {
   ConeGeometry,
   CylinderGeometry,
   DoubleSide,
+  InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
   MeshBasicMaterial,
@@ -24,7 +25,12 @@ import { KernelContext } from "@/kernel/KernelContext";
 import type { VisualizationStateResource } from "@/kernel/api/apiTypes";
 import { useInstanceTabHidden } from "@/kernel/layout/instanceTabVisibility";
 import { acquireWebglContextLease } from "@/kernel/visualization/webglContextTracker";
-import { formatValueWithUnit } from "@/shared/domain/physics/displayUnits";
+import {
+  PlanarColorLegend,
+  type PlanarColorbarLayout,
+  type PlanarColorRangeUpdate,
+  type StandaloneColorbarCorner,
+} from "@/modules/field-map/public";
 import { cn } from "@/shared/utils/className";
 import {
   VIEWPORT_3D_QUALITY_PROFILE_LABELS,
@@ -32,7 +38,6 @@ import {
 } from "@/shared/viewport3dQualityLabels";
 import { directionHslSrgb, isDirectionColormap } from "@/shared/visualization/directionColor";
 import {
-  scalarColorPaletteGradientCss,
   scalarColorRgb,
 } from "@/shared/visualization/scalarColorPalette";
 
@@ -60,6 +65,7 @@ import type { ScalarColorBuffer } from "./viewport3dFieldMapping";
 import type { Viewport3DBounds } from "./viewport3dRenderModel";
 import {
   createScalarSurfaceShaderMaterial,
+  VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE,
   VIEWPORT_3D_SCALAR_VALUE_ATTRIBUTE,
   VIEWPORT_3D_VECTOR_VALUE_ATTRIBUTE,
 } from "./viewport3dScalarSurfaceShader";
@@ -80,6 +86,8 @@ export type StandaloneField3DGeometry =
       readonly bounds: readonly [number, number, number, number, number, number];
       /** Row-major `(iz * ny + iy) * nx + ix` scalar values. */
       readonly scalarValues: Float32Array;
+      /** Optional normalized per-cell amplitude alpha weights in `[0, 1]`. */
+      readonly alphaValues?: Float32Array | null;
       /** Optional world vectors `[vx, vy, vz]` per cell (null for scalar-only quantities). */
       readonly vectorValues: Float32Array | null;
     }
@@ -91,6 +99,8 @@ export type StandaloneField3DGeometry =
       readonly triangles: Uint32Array | readonly number[];
       /** Per-node scalar values. */
       readonly scalarValues: Float32Array;
+      /** Optional normalized per-node amplitude alpha weights in `[0, 1]`. */
+      readonly alphaValues?: Float32Array | null;
       /** Optional per-node world vectors `[vx, vy, vz]`. */
       readonly vectorValues: Float32Array | null;
     };
@@ -105,6 +115,8 @@ export interface StandaloneFieldViewport3DProps {
   readonly rangeMin?: number | null;
   readonly rangeMax?: number | null;
   readonly rasterOpacity: number;
+  /** When true, vertex/voxel opacity scales linearly with local mode amplitude (0 => transparent). */
+  readonly amplitudeAlpha?: boolean;
   readonly showColor: boolean;
   readonly showArrows: boolean;
   readonly vectorBudget: number;
@@ -122,6 +134,14 @@ export interface StandaloneFieldViewport3DProps {
   readonly clipPositionPercent: number;
   readonly clipFlipped: boolean;
   readonly cameraResetNonce?: number;
+  readonly targetLabel?: string;
+  readonly colorbarVisible?: boolean;
+  readonly colorbarLayout?: PlanarColorbarLayout;
+  readonly colorbarFloatingCorner?: StandaloneColorbarCorner;
+  readonly onColorbarLayoutChange?: (next: PlanarColorbarLayout) => void;
+  readonly onColorbarHide?: () => void;
+  readonly onRangeChange?: (next: PlanarColorRangeUpdate) => void;
+  readonly onColormapChange?: (colormap: string) => void;
   readonly className?: string;
 }
 
@@ -205,16 +225,32 @@ function computeDisplayBoundsAndScale(geometry: StandaloneField3DGeometry): {
   let maxY = Number.NEGATIVE_INFINITY;
   let minZ = Number.POSITIVE_INFINITY;
   let maxZ = Number.NEGATIVE_INFINITY;
-  for (let i = 0; i < n; i += 1) {
-    const x = geometry.positions[3 * i]!;
-    const y = geometry.positions[3 * i + 1]!;
-    const z = geometry.positions[3 * i + 2]!;
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
-    if (z < minZ) minZ = z;
-    if (z > maxZ) maxZ = z;
+  if (geometry.triangles.length >= 3) {
+    for (let t = 0; t < geometry.triangles.length; t += 1) {
+      const i = geometry.triangles[t]!;
+      if (i < 0 || i >= n) continue;
+      const x = geometry.positions[3 * i]!;
+      const y = geometry.positions[3 * i + 1]!;
+      const z = geometry.positions[3 * i + 2]!;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      const x = geometry.positions[3 * i]!;
+      const y = geometry.positions[3 * i + 1]!;
+      const z = geometry.positions[3 * i + 2]!;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
   }
   if (!Number.isFinite(minX)) {
     return {
@@ -287,8 +323,8 @@ function FittedCameraAndOrbit({
       cz + distance * 0.62,
     );
     camera.up.set(0, 0, 1);
-    camera.near = Math.max(1e-6, distance / 1000);
-    camera.far = Math.max(10, distance * 1000);
+    camera.near = Math.max(1e-6, distance / 100);
+    camera.far = Math.max(10, distance * 100);
     camera.updateProjectionMatrix();
     if (controlsRef.current) {
       controlsRef.current.target.set(cx, cy, cz);
@@ -302,9 +338,9 @@ function FittedCameraAndOrbit({
   return (
     <>
       <PerspectiveCamera
-        far={Math.max(10, distance * 1000)}
+        far={Math.max(10, distance * 100)}
         makeDefault
-        near={Math.max(1e-6, distance / 1000)}
+        near={Math.max(1e-6, distance / 100)}
         position={[
           bounds.center[0] + distance * 0.42,
           bounds.center[1] - distance * 0.78,
@@ -331,6 +367,7 @@ function FdmVoxelFieldLayer({
   useDirectionColor,
   colormap,
   rasterOpacity,
+  amplitudeAlpha,
   showColor,
   surfaceRenderStyle,
   renderMode,
@@ -347,6 +384,7 @@ function FdmVoxelFieldLayer({
   readonly useDirectionColor: boolean;
   readonly colormap: string;
   readonly rasterOpacity: number;
+  readonly amplitudeAlpha: boolean;
   readonly showColor: boolean;
   readonly surfaceRenderStyle: "surface" | "surface+edges" | "wireframe";
   readonly renderMode: "scientific" | "presentation";
@@ -398,25 +436,47 @@ function FdmVoxelFieldLayer({
 
   const showSurface = showColor && surfaceRenderStyle !== "wireframe" && rasterOpacity > 0.001;
   const showEdges = surfaceRenderStyle === "surface+edges" || surfaceRenderStyle === "wireframe";
-  const transparent = rasterOpacity < 0.999;
+  const transparent = amplitudeAlpha || rasterOpacity < 0.999;
 
   const surfaceMaterial = useMemo(() => {
     const mat =
       renderMode === "presentation"
         ? new MeshStandardMaterial({
             clipShadows: true,
+            depthWrite: !amplitudeAlpha && rasterOpacity >= 0.999,
             metalness,
             opacity: rasterOpacity,
             roughness,
             transparent,
           })
         : new MeshBasicMaterial({
+            depthWrite: !amplitudeAlpha && rasterOpacity >= 0.999,
             opacity: rasterOpacity,
             toneMapped: false,
             transparent,
           });
+    if (amplitudeAlpha) {
+      mat.onBeforeCompile = (shader) => {
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            "#include <common>",
+            `#include <common>\nattribute float ${VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE};\nvarying float vFmAlphaWeight;`,
+          )
+          .replace(
+            "#include <begin_vertex>",
+            `#include <begin_vertex>\nvFmAlphaWeight = ${VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE};`,
+          );
+        shader.fragmentShader = shader.fragmentShader
+          .replace("#include <common>", "#include <common>\nvarying float vFmAlphaWeight;")
+          .replace(
+            "#include <dithering_fragment>",
+            "gl_FragColor.a *= clamp(vFmAlphaWeight, 0.0, 1.0);\nif (gl_FragColor.a < 0.01) discard;\n#include <dithering_fragment>",
+          );
+      };
+      mat.customProgramCacheKey = () => `fm-fdm-voxel-alpha:${renderMode}`;
+    }
     return tracker.track("material", mat);
-  }, [metalness, rasterOpacity, renderMode, roughness, tracker, transparent]);
+  }, [amplitudeAlpha, metalness, rasterOpacity, renderMode, roughness, tracker, transparent]);
   useEffect(() => () => tracker.release("material", surfaceMaterial), [surfaceMaterial, tracker]);
 
   const wireMaterial = useMemo(
@@ -445,16 +505,38 @@ function FdmVoxelFieldLayer({
     const [sx, sy, sz] = sampled.scale;
     const span = Math.max(1e-30, range.max - range.min);
 
+    let maxAbsScalar = 0;
+    if (amplitudeAlpha && !geometry.alphaValues) {
+      for (let i = 0; i < geometry.scalarValues.length; i += 1) {
+        const a = Math.abs(geometry.scalarValues[i]!);
+        if (Number.isFinite(a) && a > maxAbsScalar) maxAbsScalar = a;
+      }
+    }
+    const alphaBuffer = new Float32Array(sampled.count);
+
     for (let i = 0; i < sampled.count; i += 1) {
       const px = sampled.positions[i * 3]!;
       const py = sampled.positions[i * 3 + 1]!;
       const pz = sampled.positions[i * 3 + 2]!;
-      matrix.makeScale(sx, sy, sz);
+      const cellIdx = sampled.indices[i]!;
+      let alphaWeight = 1;
+      if (amplitudeAlpha) {
+        if (geometry.alphaValues && cellIdx < geometry.alphaValues.length) {
+          alphaWeight = Math.max(0, Math.min(1, geometry.alphaValues[cellIdx] ?? 0));
+        } else if (maxAbsScalar > 1e-30) {
+          alphaWeight = Math.max(0, Math.min(1, Math.abs(geometry.scalarValues[cellIdx] ?? 0) / maxAbsScalar));
+        }
+      }
+      alphaBuffer[i] = alphaWeight;
+      if (amplitudeAlpha && alphaWeight < 0.015) {
+        matrix.makeScale(0, 0, 0);
+      } else {
+        matrix.makeScale(sx, sy, sz);
+      }
       matrix.setPosition(px, py, pz);
       if (mesh) mesh.setMatrixAt(i, matrix);
       if (wire) wire.setMatrixAt(i, matrix);
 
-      const cellIdx = sampled.indices[i]!;
       let lr: number;
       let lg: number;
       let lb: number;
@@ -472,6 +554,10 @@ function FdmVoxelFieldLayer({
       if (mesh) mesh.setColorAt(i, color);
       if (wire && surfaceRenderStyle === "wireframe") wire.setColorAt(i, color);
     }
+    boxGeometry.setAttribute(
+      VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE,
+      new InstancedBufferAttribute(alphaBuffer, 1),
+    );
     if (mesh) {
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) {
@@ -492,7 +578,10 @@ function FdmVoxelFieldLayer({
     }
     invalidate();
   }, [
+    amplitudeAlpha,
+    boxGeometry,
     colormap,
+    geometry.alphaValues,
     geometry.scalarValues,
     geometry.vectorValues,
     invalidate,
@@ -538,6 +627,7 @@ function FemShaderFieldLayer({
   useDirectionColor,
   colormap,
   rasterOpacity,
+  amplitudeAlpha,
   showColor,
   surfaceRenderStyle,
   renderMode,
@@ -552,6 +642,7 @@ function FemShaderFieldLayer({
   readonly useDirectionColor: boolean;
   readonly colormap: string;
   readonly rasterOpacity: number;
+  readonly amplitudeAlpha: boolean;
   readonly showColor: boolean;
   readonly surfaceRenderStyle: "surface" | "surface+edges" | "wireframe";
   readonly renderMode: "scientific" | "presentation";
@@ -561,6 +652,45 @@ function FemShaderFieldLayer({
   readonly tracker: Viewport3DResourceTracker;
 }) {
   const invalidate = useBatchedInvalidate("material-style");
+
+  const normalizedScalars = useMemo(() => {
+    const src = geometry.scalarValues;
+    const out = new Float32Array(src.length);
+    const span = range.max - range.min;
+    const invSpan = span > 1e-30 ? 1 / span : 0;
+    for (let i = 0; i < src.length; i += 1) {
+      const v = src[i]!;
+      out[i] = Number.isFinite(v)
+        ? invSpan > 0
+          ? Math.max(0, Math.min(1, (v - range.min) * invSpan))
+          : 0.5
+        : Number.NaN;
+    }
+    return out;
+  }, [geometry.scalarValues, range.max, range.min]);
+
+  const alphaWeights = useMemo(() => {
+    if (geometry.alphaValues && geometry.alphaValues.length === geometry.scalarValues.length) {
+      return geometry.alphaValues;
+    }
+    const src = geometry.scalarValues;
+    const out = new Float32Array(src.length);
+    let maxAbs = 0;
+    for (let i = 0; i < src.length; i += 1) {
+      const a = Math.abs(src[i]!);
+      if (Number.isFinite(a) && a > maxAbs) maxAbs = a;
+    }
+    if (maxAbs <= 1e-30) {
+      out.fill(1);
+      return out;
+    }
+    const invMax = 1 / maxAbs;
+    for (let i = 0; i < src.length; i += 1) {
+      const a = Math.abs(src[i]!);
+      out[i] = Number.isFinite(a) ? Math.max(0, Math.min(1, a * invMax)) : 0;
+    }
+    return out;
+  }, [geometry.alphaValues, geometry.scalarValues]);
 
   const bufferGeometry = useMemo(() => {
     const geom = new BufferGeometry();
@@ -577,7 +707,11 @@ function FemShaderFieldLayer({
     geom.computeVertexNormals();
     geom.setAttribute(
       VIEWPORT_3D_SCALAR_VALUE_ATTRIBUTE,
-      new BufferAttribute(geometry.scalarValues, 1),
+      new BufferAttribute(normalizedScalars, 1),
+    );
+    geom.setAttribute(
+      VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE,
+      new BufferAttribute(alphaWeights, 1),
     );
     if (geometry.vectorValues) {
       geom.setAttribute(
@@ -586,7 +720,15 @@ function FemShaderFieldLayer({
       );
     }
     return tracker.track("geometry", geom);
-  }, [coordScale, geometry.positions, geometry.scalarValues, geometry.triangles, geometry.vectorValues, tracker]);
+  }, [
+    alphaWeights,
+    coordScale,
+    geometry.positions,
+    geometry.triangles,
+    geometry.vectorValues,
+    normalizedScalars,
+    tracker,
+  ]);
   useEffect(() => () => tracker.release("geometry", bufferGeometry), [bufferGeometry, tracker]);
 
   const shaderMaterial = useMemo(() => {
@@ -595,12 +737,14 @@ function FemShaderFieldLayer({
       colorMode: useDirectionColor && geometry.vectorValues ? "orientation" : "scalar",
       colorPalette: colormap,
       range: { min: range.min, max: range.max },
-      scalarValues: geometry.scalarValues,
+      scalarValues: normalizedScalars,
       vectorValues: geometry.vectorValues ?? undefined,
     };
+    const isTransparent = amplitudeAlpha || rasterOpacity < 0.999;
     const mat = createScalarSurfaceShaderMaterial(scalarBuffer, {
+      amplitudeAlpha,
       depthTest: true,
-      depthWrite: rasterOpacity >= 0.999,
+      depthWrite: !isTransparent,
       opacity: rasterOpacity,
       polygonOffset: surfaceRenderStyle === "surface+edges",
       polygonOffsetFactor: 1,
@@ -609,14 +753,15 @@ function FemShaderFieldLayer({
       shadeStrength: renderMode === "presentation" ? 1 : 0,
       side: DoubleSide,
       toneMapped: renderMode === "presentation",
-      transparent: rasterOpacity < 0.999,
+      transparent: isTransparent,
     });
     return tracker.track("material", mat);
   }, [
+    amplitudeAlpha,
     colormap,
-    geometry.scalarValues,
     geometry.vectorValues,
     metalness,
+    normalizedScalars,
     range.max,
     range.min,
     rasterOpacity,
@@ -678,6 +823,7 @@ function StandaloneVectorArrows3D({
   coordScale,
   bounds,
   colormap,
+  amplitudeAlpha,
   vectorBudget,
   vectorScale,
   vectorOpacity,
@@ -693,6 +839,7 @@ function StandaloneVectorArrows3D({
   readonly coordScale: number;
   readonly bounds: Viewport3DBounds;
   readonly colormap: string;
+  readonly amplitudeAlpha: boolean;
   readonly vectorBudget: number;
   readonly vectorScale: number;
   readonly vectorOpacity: number;
@@ -759,17 +906,35 @@ function StandaloneVectorArrows3D({
     }
 
     const totalNodes = Math.min(Math.floor(geometry.positions.length / 3), Math.floor(vecs.length / 3));
-    const stride = Math.max(1, Math.ceil(totalNodes / budget));
-    for (let i = 0; i < totalNodes; i += stride) {
+    const maxXY = Math.max(bounds.size[0], bounds.size[1]);
+    const isThinFilm = maxXY > 0 && bounds.size[2] < maxXY * 0.03;
+    const topZ = bounds.center[2] + bounds.size[2] * 0.5;
+    const liftZ = isThinFilm ? maxXY * 0.016 : 0;
+    const activeIndices: number[] = [];
+    let maxMag = 0;
+    for (let i = 0; i < totalNodes; i += 1) {
       const vx = vecs[i * 3] ?? 0;
       const vy = vecs[i * 3 + 1] ?? 0;
       const vz = vecs[i * 3 + 2] ?? 0;
       const mag = Math.hypot(vx, vy, vz);
       if (mag <= 1e-30) continue;
+      if (mag > maxMag) maxMag = mag;
+      activeIndices.push(i);
+    }
+    const stride = Math.max(1, Math.ceil(activeIndices.length / budget));
+    for (let k = 0; k < activeIndices.length; k += stride) {
+      const i = activeIndices[k]!;
+      const vx = vecs[i * 3] ?? 0;
+      const vy = vecs[i * 3 + 1] ?? 0;
+      const vz = vecs[i * 3 + 2] ?? 0;
+      const mag = Math.hypot(vx, vy, vz);
+      if (mag <= 1e-30) continue;
+      if (amplitudeAlpha && maxMag > 1e-30 && mag / maxMag < 0.05) continue;
+      const rawPz = geometry.positions[i * 3 + 2]! * coordScale;
       out.push({
         px: geometry.positions[i * 3]! * coordScale,
         py: geometry.positions[i * 3 + 1]! * coordScale,
-        pz: geometry.positions[i * 3 + 2]! * coordScale,
+        pz: isThinFilm ? topZ + liftZ : rawPz,
         vx,
         vy,
         vz,
@@ -777,7 +942,7 @@ function StandaloneVectorArrows3D({
       });
     }
     return out;
-  }, [cellSizeDisplay, coordScale, geometry, origin, vectorBudget]);
+  }, [amplitudeAlpha, bounds.center, bounds.size, cellSizeDisplay, coordScale, geometry, origin, vectorBudget]);
 
   const material = useMemo(
     () =>
@@ -917,6 +1082,7 @@ export function StandaloneFieldViewport3D({
   rangeMin = null,
   rangeMax = null,
   rasterOpacity,
+  amplitudeAlpha = false,
   showColor,
   showArrows,
   vectorBudget,
@@ -934,11 +1100,58 @@ export function StandaloneFieldViewport3D({
   clipPositionPercent,
   clipFlipped,
   cameraResetNonce = 0,
+  targetLabel,
+  colorbarVisible = true,
+  colorbarLayout = "docked-right",
+  colorbarFloatingCorner = "bottom-right",
+  onColorbarLayoutChange,
+  onColorbarHide,
+  onRangeChange,
+  onColormapChange,
   className,
 }: StandaloneFieldViewport3DProps) {
   const tabHidden = useInstanceTabHidden();
   const kernel = useContext(KernelContext);
   const { colors, colorsUnavailable } = useViewport3DColors();
+
+  const [floatingOffset, setFloatingOffset] = useState<{
+    readonly corner: StandaloneColorbarCorner;
+    readonly dx: number;
+    readonly dy: number;
+  }>({ corner: colorbarFloatingCorner, dx: 0, dy: 0 });
+  const dragOriginRef = useRef<{
+    readonly startX: number;
+    readonly startY: number;
+    readonly baseDx: number;
+    readonly baseDy: number;
+  } | null>(null);
+  const activeOffset =
+    floatingOffset.corner === colorbarFloatingCorner
+      ? { dx: floatingOffset.dx, dy: floatingOffset.dy }
+      : { dx: 0, dy: 0 };
+
+  const onDragPointerDown: PointerEventHandler<HTMLElement> = (event) => {
+    if (event.button !== 0 || (event.target as HTMLElement).closest("button, input")) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragOriginRef.current = {
+      startX: event.clientX,
+      startY: event.clientY,
+      baseDx: activeOffset.dx,
+      baseDy: activeOffset.dy,
+    };
+  };
+  const onDragPointerMove: PointerEventHandler<HTMLElement> = (event) => {
+    const drag = dragOriginRef.current;
+    if (!drag) return;
+    setFloatingOffset({
+      corner: colorbarFloatingCorner,
+      dx: drag.baseDx + (event.clientX - drag.startX),
+      dy: drag.baseDy + (event.clientY - drag.startY),
+    });
+  };
+  const onDragPointerEnd: PointerEventHandler<HTMLElement> = () => {
+    dragOriginRef.current = null;
+  };
 
   const kernelRecorder = kernel?.diagnosticRecorder;
   const diagnosticRecorder = useMemo(
@@ -1067,152 +1280,204 @@ export function StandaloneFieldViewport3D({
     );
   }
 
+  const legendNode = colorbarVisible ? (
+    <PlanarColorLegend
+      colormap={useDirectionColor ? "hsl_direction" : colormap}
+      compact
+      component={useDirectionColor ? "direction" : component}
+      dragHandleProps={
+        colorbarLayout === "floating"
+          ? {
+              onPointerDown: onDragPointerDown,
+              onPointerMove: onDragPointerMove,
+              onPointerUp: onDragPointerEnd,
+              onPointerCancel: onDragPointerEnd,
+            }
+          : undefined
+      }
+      layout={colorbarLayout}
+      legendUnit={unitLabel || "1"}
+      probeScale={1}
+      quantityId={quantityId}
+      range={range}
+      rangeMode={rangeMode}
+      targetLabel={targetLabel}
+      onColormapChange={onColormapChange}
+      onHide={onColorbarHide}
+      onLayoutChange={onColorbarLayoutChange}
+      onRangeChange={onRangeChange}
+    />
+  ) : null;
+
+  const isDockedRight = colorbarVisible && colorbarLayout === "docked-right";
+  const isDockedBottom = colorbarVisible && colorbarLayout === "docked-bottom";
+  const isFloating = colorbarVisible && colorbarLayout === "floating";
+
   return (
     <div
-      className={cn("relative flex h-full min-h-[220px] w-full min-w-0 flex-1 overflow-hidden", className)}
+      className={cn(
+        "fm-field-map fm-field-map--embedded",
+        isDockedRight && "fm-field-map--colorbar-docked-right",
+        isDockedBottom && "fm-field-map--colorbar-docked-bottom",
+        className,
+      )}
+      data-amplitude-alpha={amplitudeAlpha ? "true" : "false"}
+      data-colorbar-layout={colorbarVisible ? colorbarLayout : "hidden"}
       data-live-viewport3d-engine="true"
       data-render-mode={renderMode}
       data-quality-profile={qualityProfile}
     >
-      <Viewport3DErrorBoundary diagnosticRecorder={diagnosticRecorder}>
-        <Viewport3DCanvas
-          className="h-full min-h-0 w-full flex-1"
-          dpr={canvasDpr}
-          frameloop="demand"
-          gl={glOptions}
-          onCreated={({ gl }) => {
-            configureViewport3DRenderer(gl, visualProfile);
-            releaseWebglLeaseRef.current?.();
-            const release = acquireWebglContextLease();
-            releaseWebglLeaseRef.current = release;
-            const onContextLost = () => {
-              release();
-              if (releaseWebglLeaseRef.current === release) {
-                releaseWebglLeaseRef.current = null;
-              }
-            };
-            gl.domElement.addEventListener("webglcontextlost", onContextLost, { once: true });
-          }}
-        >
-          <StandaloneSceneRenderPass />
-          <Viewport3DCaptureSource bounds={bounds} />
-          <Viewport3DBackground
-            colors={colors}
-            mode={appearance.backgroundMode}
-            strength={appearance.backgroundStrength}
-            tracker={tracker}
-          />
-          <Viewport3DLightingRig
-            appearance={appearance}
-            bounds={bounds}
-            profileId={visualProfile.id}
-            tracker={tracker}
-          />
-          <FittedCameraAndOrbit bounds={bounds} resetNonce={cameraResetNonce} />
-          <ClipPlaneLayer
-            bounds={bounds}
-            clip={clipResource}
-            colors={colors}
-            frameRotationDegrees={0}
-            intersectionMarkers={null}
-            tracker={tracker}
-          />
-          {geometry.kind === "fdm-grid" ? (
-            <FdmVoxelFieldLayer
-              cellSizeDisplay={cellSizeDisplay}
-              colormap={colormap}
-              geometry={geometry}
-              maxDimPerAxis={maxFdmDim}
-              metalness={appearance.materialMetalness}
-              origin={origin}
-              range={range}
-              rasterOpacity={rasterOpacity}
-              renderMode={renderMode}
-              roughness={appearance.materialRoughness}
-              showColor={showColor}
-              surfaceRenderStyle={surfaceRenderStyle}
+      <div className="relative flex h-full min-h-[220px] w-full min-w-0 flex-1 overflow-hidden">
+        <Viewport3DErrorBoundary diagnosticRecorder={diagnosticRecorder}>
+          <Viewport3DCanvas
+            className="h-full min-h-0 w-full flex-1"
+            dpr={canvasDpr}
+            frameloop="demand"
+            gl={glOptions}
+            onCreated={({ gl }) => {
+              configureViewport3DRenderer(gl, visualProfile);
+              releaseWebglLeaseRef.current?.();
+              const release = acquireWebglContextLease();
+              releaseWebglLeaseRef.current = release;
+              const onContextLost = () => {
+                release();
+                if (releaseWebglLeaseRef.current === release) {
+                  releaseWebglLeaseRef.current = null;
+                }
+              };
+              gl.domElement.addEventListener("webglcontextlost", onContextLost, { once: true });
+            }}
+          >
+            <StandaloneSceneRenderPass />
+            <Viewport3DCaptureSource bounds={bounds} />
+            <Viewport3DBackground
+              colors={colors}
+              mode={appearance.backgroundMode}
+              strength={appearance.backgroundStrength}
               tracker={tracker}
-              useDirectionColor={useDirectionColor}
-              wireframeColor={colors.wire}
             />
-          ) : (
-            <FemShaderFieldLayer
-              colormap={colormap}
-              coordScale={coordScale}
-              geometry={geometry}
-              metalness={materialProfile.magneticSurface.presentation?.metalness ?? appearance.materialMetalness}
-              range={range}
-              rasterOpacity={rasterOpacity}
-              renderMode={renderMode}
-              roughness={materialProfile.magneticSurface.presentation?.roughness ?? appearance.materialRoughness}
-              showColor={showColor}
-              surfaceRenderStyle={surfaceRenderStyle}
-              tracker={tracker}
-              useDirectionColor={useDirectionColor}
-              wireframeColor={colors.wire}
-            />
-          )}
-          {showArrows && geometry.vectorValues ? (
-            <StandaloneVectorArrows3D
+            <Viewport3DLightingRig
+              appearance={appearance}
               bounds={bounds}
-              cellSizeDisplay={cellSizeDisplay}
-              colormap={colormap}
-              coordScale={coordScale}
-              geometry={geometry}
-              origin={origin}
+              profileId={visualProfile.id}
               tracker={tracker}
-              vectorBudget={vectorBudget}
-              vectorColorMode={vectorColorMode}
-              vectorLengthMode={vectorLengthMode}
-              vectorMonochromeColor={vectorMonochromeColor}
-              vectorOpacity={vectorOpacity}
-              vectorScale={vectorScale}
-              vectorThickness={vectorThickness}
             />
-          ) : null}
-        </Viewport3DCanvas>
-      </Viewport3DErrorBoundary>
+            <FittedCameraAndOrbit bounds={bounds} resetNonce={cameraResetNonce} />
+            <ClipPlaneLayer
+              bounds={bounds}
+              clip={clipResource}
+              colors={colors}
+              frameRotationDegrees={0}
+              intersectionMarkers={null}
+              tracker={tracker}
+            />
+            {geometry.kind === "fdm-grid" ? (
+              <FdmVoxelFieldLayer
+                amplitudeAlpha={amplitudeAlpha}
+                cellSizeDisplay={cellSizeDisplay}
+                colormap={colormap}
+                geometry={geometry}
+                maxDimPerAxis={maxFdmDim}
+                metalness={appearance.materialMetalness}
+                origin={origin}
+                range={range}
+                rasterOpacity={rasterOpacity}
+                renderMode={renderMode}
+                roughness={appearance.materialRoughness}
+                showColor={showColor}
+                surfaceRenderStyle={surfaceRenderStyle}
+                tracker={tracker}
+                useDirectionColor={useDirectionColor}
+                wireframeColor={colors.wire}
+              />
+            ) : (
+              <FemShaderFieldLayer
+                amplitudeAlpha={amplitudeAlpha}
+                colormap={colormap}
+                coordScale={coordScale}
+                geometry={geometry}
+                metalness={materialProfile.magneticSurface.presentation?.metalness ?? appearance.materialMetalness}
+                range={range}
+                rasterOpacity={rasterOpacity}
+                renderMode={renderMode}
+                roughness={materialProfile.magneticSurface.presentation?.roughness ?? appearance.materialRoughness}
+                showColor={showColor}
+                surfaceRenderStyle={surfaceRenderStyle}
+                tracker={tracker}
+                useDirectionColor={useDirectionColor}
+                wireframeColor={colors.wire}
+              />
+            )}
+            {showArrows && geometry.vectorValues ? (
+              <StandaloneVectorArrows3D
+                amplitudeAlpha={amplitudeAlpha}
+                bounds={bounds}
+                cellSizeDisplay={cellSizeDisplay}
+                colormap={colormap}
+                coordScale={coordScale}
+                geometry={geometry}
+                origin={origin}
+                tracker={tracker}
+                vectorBudget={vectorBudget}
+                vectorColorMode={vectorColorMode}
+                vectorLengthMode={vectorLengthMode}
+                vectorMonochromeColor={vectorMonochromeColor}
+                vectorOpacity={vectorOpacity}
+                vectorScale={vectorScale}
+                vectorThickness={vectorThickness}
+              />
+            ) : null}
+          </Viewport3DCanvas>
+        </Viewport3DErrorBoundary>
 
-      {/* Compact live 3D mode & color scale HUD */}
-      <div
-        className="pointer-events-none absolute bottom-2 left-2 right-2 flex items-end justify-between gap-2"
-        data-standalone-viewport-3d-hud=""
-      >
-        <span
-          className="rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)]/90 px-2 py-0.5 text-[10px] font-medium text-[var(--fm-text-secondary)]"
-          data-standalone-viewport-3d-badge=""
-        >
-          {renderMode === "presentation" ? "Presentation" : "Scientific"} · {qualityLabel}
-        </span>
+        {/* Compact live 3D mode badge */}
         <div
-          className="flex items-center gap-2 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)]/90 px-2 py-1 text-[10px] tabular-nums text-[var(--fm-text-primary)]"
+          className="pointer-events-none absolute bottom-2 left-2 flex items-end gap-2"
+          data-standalone-viewport-3d-hud=""
+        >
+          <span
+            className="rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)]/90 px-2 py-0.5 text-[10px] font-medium text-[var(--fm-text-secondary)]"
+            data-standalone-viewport-3d-badge=""
+          >
+            {renderMode === "presentation" ? "Presentation" : "Scientific"} · {qualityLabel}
+            {amplitudeAlpha ? " · Alpha" : ""}
+          </span>
+        </div>
+
+        {isFloating ? (
+          <div
+            className={cn(
+              "fm-field-map__single-legend",
+              `fm-field-map__single-legend--${colorbarFloatingCorner}`,
+            )}
+            data-standalone-viewport-3d-legend=""
+            style={
+              activeOffset.dx !== 0 || activeOffset.dy !== 0
+                ? { transform: `translate3d(${activeOffset.dx}px, ${activeOffset.dy}px, 0)` }
+                : undefined
+            }
+          >
+            {legendNode}
+          </div>
+        ) : null}
+      </div>
+
+      {isDockedRight ? (
+        <div
+          className="fm-field-map__docked-legend fm-field-map__docked-legend--right"
           data-standalone-viewport-3d-legend=""
         >
-          <span className="font-mono font-semibold" data-export-annotation-text="">
-            {quantityId}
-          </span>
-          {useDirectionColor ? (
-            <span className="text-[var(--fm-text-secondary)]" data-export-annotation-text="">
-              HSL direction
-            </span>
-          ) : (
-            <>
-              <span className="font-mono text-[var(--fm-text-muted)]" data-export-annotation-text="">
-                {formatValueWithUnit(range.min, unitLabel || "1")}
-              </span>
-              <span
-                aria-hidden="true"
-                className="inline-block h-2.5 w-16 rounded-sm border border-[var(--fm-border-subtle)]"
-                data-export-annotation-ramp=""
-                style={{ background: scalarColorPaletteGradientCss(colormap) }}
-              />
-              <span className="font-mono text-[var(--fm-text-muted)]" data-export-annotation-text="">
-                {formatValueWithUnit(range.max, unitLabel || "1")}
-              </span>
-            </>
-          )}
+          {legendNode}
         </div>
-      </div>
+      ) : null}
+      {isDockedBottom ? (
+        <div
+          className="fm-field-map__docked-legend fm-field-map__docked-legend--bottom"
+          data-standalone-viewport-3d-legend=""
+        >
+          {legendNode}
+        </div>
+      ) : null}
     </div>
   );
 }

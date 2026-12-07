@@ -1401,20 +1401,22 @@ fn saved_run_container_dirs(state: &AppState, active_artifact_dir: Option<&Path>
     containers
 }
 
-pub(crate) fn dir_has_saved_result_artifacts(dir: &Path) -> bool {
+pub(crate) fn dir_has_direct_result_artifacts(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    const MARKERS: [&str; 11] = [
+    const MARKERS: [&str; 13] = [
         "eigen/field_sweep.v1.json",
         "eigen/spectrum.v3.json",
         "eigen/spectrum.v2.json",
+        "eigen/fourier_spectrum.v1.json",
         "response/magnetic_response_sweep.v3.json",
         "response/magnetic_response_sweep.v2.json",
         "response/magnetic_response_sweep.v1.json",
         "analysis/spin_wave_response.gamma.v1.json",
         "analysis/dynamic_structure_factor.1d.v1.json",
         "frequency_domain/manifest.v1.json",
+        "frequency_domain/generation.v2.json",
         "hysteresis_points.json",
         "frequency_domain/generation.commit.v1.json",
     ];
@@ -1430,6 +1432,89 @@ pub(crate) fn dir_has_saved_result_artifacts(dir: &Path) -> bool {
                 }
             }
         }
+    }
+    false
+}
+
+/// Resolve the restored immutable `analysis/` directory inside an accepted
+/// SessionStore run's `worker-attempts/<task>/<attempt>/epoch-<n>/analysis`
+/// tree (preferring succeeded downstream tasks listed in `run_catalog.json`).
+pub(crate) fn resolve_worker_attempt_analysis_dir(run_dir: &Path) -> Option<PathBuf> {
+    let attempts_root = run_dir.join("worker-attempts");
+    if !attempts_root.is_dir() {
+        return None;
+    }
+
+    // 1. Prefer exact succeeded attempt paths from `run_catalog.json` (reverse order
+    //    so downstream eigenmodes/frequency-response wins over upstream relax).
+    let catalog_path = run_dir.join("run_catalog.json");
+    if let Ok(raw) = std::fs::read(&catalog_path) {
+        if let Ok(catalog) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            if let Some(tasks) = catalog.get("tasks").and_then(serde_json::Value::as_array) {
+                for task in tasks.iter().rev() {
+                    let lifecycle = task
+                        .get("lifecycle")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if lifecycle != "succeeded" {
+                        continue;
+                    }
+                    let (Some(task_id), Some(attempt_id), Some(epoch)) = (
+                        task.get("task_id").and_then(serde_json::Value::as_str),
+                        task.get("attempt_id").and_then(serde_json::Value::as_str),
+                        task.get("ownership_epoch").and_then(serde_json::Value::as_u64),
+                    ) else {
+                        continue;
+                    };
+                    let analysis_dir = attempts_root
+                        .join(task_id)
+                        .join(attempt_id)
+                        .join(format!("epoch-{epoch}"))
+                        .join("analysis");
+                    if dir_has_direct_result_artifacts(&analysis_dir) {
+                        return Some(analysis_dir);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Deterministic fallback scan over worker-attempts/*/*/epoch-*/analysis.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(tasks) = std::fs::read_dir(&attempts_root) {
+        for task_entry in tasks.flatten() {
+            let task_path = task_entry.path();
+            if !task_path.is_dir() {
+                continue;
+            }
+            if let Ok(attempts) = std::fs::read_dir(&task_path) {
+                for attempt_entry in attempts.flatten() {
+                    let attempt_path = attempt_entry.path();
+                    if !attempt_path.is_dir() {
+                        continue;
+                    }
+                    if let Ok(epochs) = std::fs::read_dir(&attempt_path) {
+                        for epoch_entry in epochs.flatten() {
+                            let analysis_dir = epoch_entry.path().join("analysis");
+                            if dir_has_direct_result_artifacts(&analysis_dir) {
+                                candidates.push(analysis_dir);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.pop()
+}
+
+pub(crate) fn dir_has_saved_result_artifacts(dir: &Path) -> bool {
+    if dir_has_direct_result_artifacts(dir) {
+        return true;
+    }
+    if resolve_worker_attempt_analysis_dir(dir).is_some() {
+        return true;
     }
     dir_has_persistence_project_results(dir)
 }
@@ -1452,14 +1537,51 @@ fn dir_has_persistence_project_results(dir: &Path) -> bool {
 }
 
 pub(crate) fn resolve_saved_run_candidate(run_dir: &Path) -> Option<PathBuf> {
-    if dir_has_saved_result_artifacts(run_dir) {
+    if dir_has_direct_result_artifacts(run_dir) {
         return Some(run_dir.to_path_buf());
     }
     let nested = run_dir.join("artifacts");
-    if dir_has_saved_result_artifacts(&nested) {
+    if dir_has_direct_result_artifacts(&nested) {
         return Some(nested);
     }
+    if let Some(analysis_dir) = resolve_worker_attempt_analysis_dir(run_dir) {
+        return Some(analysis_dir);
+    }
+    if dir_has_persistence_project_results(run_dir) {
+        return Some(run_dir.to_path_buf());
+    }
     None
+}
+
+fn saved_run_dir_matches_project(resolved_dir: &Path, expected_project_id: &str) -> bool {
+    let mut probe = Some(resolved_dir);
+    for _ in 0..5 {
+        let Some(dir) = probe else { break };
+        for candidate in ["manifest.json", "run_intent.json"] {
+            let path = dir.join(candidate);
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(pid) = val.get("project_id").and_then(serde_json::Value::as_str) {
+                        if !pid.trim().is_empty() {
+                            return pid == expected_project_id;
+                        }
+                    }
+                }
+            }
+        }
+        probe = dir.parent();
+    }
+    // Check if the path is nested inside `projects/<other_project_id>/runs/...`.
+    let parts: Vec<&str> = resolved_dir
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    for window in parts.windows(2) {
+        if window[0] == "projects" {
+            return window[1] == expected_project_id;
+        }
+    }
+    true
 }
 
 pub(crate) fn resolve_saved_run_artifact_dir_with_project(
@@ -1486,6 +1608,13 @@ pub(crate) fn resolve_saved_run_artifact_dir_with_project(
                 }
             }
         }
+        // Fallback into SessionStore runs ONLY when the resolved run's manifest does not
+        // belong to a different project (prevents cross-project silent leaks).
+        let fallback = resolve_saved_run_artifact_dir(state, active_artifact_dir, requested_run_id)?;
+        if saved_run_dir_matches_project(&fallback, project_id) {
+            return Some(fallback);
+        }
+        return None;
     }
     resolve_saved_run_artifact_dir(state, active_artifact_dir, requested_run_id)
 }

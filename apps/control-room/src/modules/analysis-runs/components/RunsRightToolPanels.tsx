@@ -538,7 +538,10 @@ function ExportAndProvenanceToolPanel(_props: AnalyzeModulePanelProps) {
         ))}
       </dl>
 
-      <div className="grid grid-cols-2 gap-1.5">
+      <div
+        className="grid gap-1.5"
+        style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 104px), 1fr))" }}
+      >
         <Button
           size="sm"
           variant="secondary"

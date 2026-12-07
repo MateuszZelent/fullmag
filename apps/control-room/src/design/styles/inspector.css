@@ -674,6 +674,7 @@ button.fm-inspector__breadcrumb:hover {
   display: flex;
   flex-direction: column;
   gap: var(--fm-space-2);
+  min-inline-size: 0;
   animation: fm-inspector-rise var(--fm-duration-moderate) var(--fm-ease-out-soft);
 }
 
@@ -1898,6 +1899,8 @@ button.fm-inspector__commit-status--error {
 
 .fm-inspector-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
   gap: var(--fm-inspector-group-gap);
 }
 
@@ -1983,6 +1986,8 @@ button.fm-inspector__commit-status--error {
 
 .fm-inspector-form-field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
   gap: var(--fm-inspector-row-gap);
   padding: var(--fm-space-1) var(--fm-space-2);
 }
@@ -3023,12 +3028,21 @@ button.fm-inspector__commit-status--error {
   overflow: hidden;
 }
 
-/* Analyze tool panels mounted inside right inspector slots must remain scrollable. */
+/* Analyze tool panels mounted inside right inspector slots must remain scrollable
+   and expose the `inspector` container query context for responsive controls. */
 .fm-inspector-view.fm-analyze-left-drawer {
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
   overscroll-behavior: contain;
+  container: inspector / inline-size;
+}
+
+.fm-inspector-view.fm-analyze-left-drawer:has(> .fm-inspector) {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
 }
 
 .fm-viewport-inspector-outlet__placeholder {
@@ -3117,6 +3131,7 @@ button.fm-inspector__commit-status--error {
 }
 
 .fm-inspector-group__content {
+  min-inline-size: 0;
   padding: 0 var(--fm-space-3) var(--fm-space-3);
 }
 

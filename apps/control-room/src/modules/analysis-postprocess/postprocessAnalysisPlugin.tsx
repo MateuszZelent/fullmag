@@ -43,6 +43,7 @@ export function PostprocessCenterWorkspace({
   const controller = usePostprocessWorkspaceController(explicitController);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const focusRoiBox = useAnalysisContextSelector((s) => s.focus?.roiBox ?? null);
+  const focusTimeWindow = useAnalysisContextSelector((s) => s.focus?.timeWindowS ?? null);
   const activeSessionId = useSyncExternalStore(
     useCallback(
       (cb) =>
@@ -77,7 +78,7 @@ export function PostprocessCenterWorkspace({
 
   useEffect(() => {
     controller.syncFromAnalysisContext();
-  }, [activeSource, activeSessionId, activeSessionScopeKey, controller, focusRoiBox]);
+  }, [activeSource, activeSessionId, activeSessionScopeKey, controller, focusRoiBox, focusTimeWindow]);
 
   useEffect(() => {
     controller.setRuntimeApi(kernelApi);

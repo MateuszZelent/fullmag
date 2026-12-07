@@ -1145,16 +1145,34 @@ export function ViewportTabHost({
                 })}
               </TabsList>
 
-              {overflowedModules.length > 0 ? (
+              {overflowedModules.length > 0 ? (() => {
+                const activeInOverflow = overflowedModules.find(
+                  (m) => m.id === activeModule.id,
+                );
+                const activeOverflowMeta = activeInOverflow
+                  ? resolveViewportTabDisplayMeta(
+                      activeInOverflow.id,
+                      activeInOverflow.title,
+                    )
+                  : null;
+                return (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <button
-                      aria-label="More viewport tabs"
+                      aria-label={
+                        activeOverflowMeta
+                          ? `More viewport tabs (active: ${activeOverflowMeta.shortLabel})`
+                          : "More viewport tabs"
+                      }
                       className="fm-viewport-tabs__overflow-btn"
+                      data-has-active={activeOverflowMeta ? "true" : undefined}
                       data-viewport-overflow-menu="true"
                       type="button"
                     >
-                      <MoreHorizontal aria-hidden="true" size={16} />
+                      {activeOverflowMeta ? (
+                        <span>{activeOverflowMeta.compactLabel}</span>
+                      ) : null}
+                      <MoreHorizontal aria-hidden="true" size={15} />
                     </button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="start">
@@ -1193,7 +1211,8 @@ export function ViewportTabHost({
                     })}
                   </DropdownMenuContent>
                 </DropdownMenu>
-              ) : null}
+                );
+              })() : null}
             </div>
 
             {isAnalyzeActive ? (

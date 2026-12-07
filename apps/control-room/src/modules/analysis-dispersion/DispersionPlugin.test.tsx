@@ -457,6 +457,17 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     expect(Math.abs(grid.modePeaks[1]!.kCoordRadPerUm)).toBeCloseTo(20, 6);
     expect(grid.simulated1DPoints.length).toBeGreaterThanOrEqual(2);
 
+    const sharpGrid = buildFourierDispersionHeatmap(parsed!, {
+      component: "total",
+      broadeningGHz: 0.005,
+      kernel: "gaussian",
+      nFreqBins: 600,
+    });
+    expect(sharpGrid.nF).toBe(600);
+    // Gaussian tails decay far more sharply away from f0 than Lorentzian tails.
+    const midIdx = Math.floor(sharpGrid.nF / 2);
+    expect(sharpGrid.linearValues[2 * sharpGrid.nF + midIdx]!).toBeLessThan(1e-6);
+
     // Bundle provenance uses true eigenmode count (2), not symmetric ±k marker count (3).
     const emptyReg = createDerivedDatasetRegistry();
     const fourierBundle = resolveDispersionBundle({

@@ -102,14 +102,14 @@ export function resolveViewportTabDisplayMeta(
     case "script-editor":
       return {
         shortLabel: "Script",
-        compactLabel: "Script",
+        compactLabel: "Code",
         domain: "neutral",
         isLive: true,
       };
     case ANALYZE_VIEWPORT_MODULE_ID:
       return {
         shortLabel: "Analyze",
-        compactLabel: "Analyze",
+        compactLabel: "Anlz",
         domain: "mauve",
         isLive: false,
       };

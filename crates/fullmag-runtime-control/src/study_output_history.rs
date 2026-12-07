@@ -1355,7 +1355,7 @@ fn open_prepared_terminal_publication(
             .cas()
             .verified_length(reference)?
             .context("prepared terminal raw object missing")?;
-        if count == 0 || count > 64 * 1024 * 1024 {
+        if count == 0 || count > fullmag_application::FEM_RELAX_STAGE_HANDOFF_MAX_BYTES as u64 {
             bail!("prepared terminal raw object exceeds bounded decode budget");
         }
         raw_sizes.insert(reference.to_owned(), count);
@@ -1434,7 +1434,11 @@ fn open_prepared_terminal_publication(
     let plan = crate::study::materialize_accepted_worker_execution_plan(store, step)?;
     let (snapshot, state) = validate_primary(step, &plan, &source)?;
     for output in &manifest.outputs {
-        let raw = bounded_cas(store, &output.object_ref, 64 * 1024 * 1024)?;
+        let raw = bounded_cas(
+            store,
+            &output.object_ref,
+            fullmag_application::FEM_RELAX_STAGE_HANDOFF_MAX_BYTES as u64,
+        )?;
         let decoded = fullmag_application::decode_study_artifact_bytes(
             &output.data_kind,
             &output.codec_id,
