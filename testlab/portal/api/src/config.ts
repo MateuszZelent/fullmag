@@ -131,6 +131,12 @@ function normalizeOrigin(raw: string | undefined): string | null {
   return parsed.origin;
 }
 
+function assertNotPlaceholder(name: string, value: string | undefined): void {
+  if (value && value.startsWith("REPLACE_WITH_")) {
+    throw new Error(`${name} still contains a placeholder value ('${value.slice(0, 24)}...').`);
+  }
+}
+
 export function loadPortalConfig(
   env: Record<string, string | undefined> = process.env,
   defaultWebDistDir?: string,
@@ -151,8 +157,12 @@ export function loadPortalConfig(
     defaultWebDistDir ??
     path.resolve(process.cwd(), "portal/web/dist");
   const provisionerUrl = readEnv(env, "FULLMAGVALID_PROVISIONER_URL", "TESTLAB_PROVISIONER_URL") ?? null;
-  const provisionerToken =
+  const rawProvisionerToken =
     readEnv(env, "FULLMAGVALID_PROVISIONER_TOKEN", "TESTLAB_PROVISIONER_TOKEN") ?? null;
+  if (rawProvisionerToken?.startsWith("REPLACE_WITH_")) {
+    throw new Error("FULLMAGVALID_PROVISIONER_TOKEN still contains a placeholder value.");
+  }
+  const provisionerToken = rawProvisionerToken;
   const publicOrigin = normalizeOrigin(readEnv(env, "FULLMAGVALID_PUBLIC_ORIGIN"));
   const trustProxy =
     readEnv(env, "FULLMAGVALID_TRUST_PROXY") === "1" ||
@@ -170,6 +180,9 @@ export function loadPortalConfig(
     const clientId = readEnv(env, "FULLMAGVALID_GITHUB_CLIENT_ID");
     const clientSecret = readEnv(env, "FULLMAGVALID_GITHUB_CLIENT_SECRET");
     const sessionSecret = readEnv(env, "FULLMAGVALID_SESSION_SECRET");
+    assertNotPlaceholder("FULLMAGVALID_GITHUB_CLIENT_ID", clientId);
+    assertNotPlaceholder("FULLMAGVALID_GITHUB_CLIENT_SECRET", clientSecret);
+    assertNotPlaceholder("FULLMAGVALID_SESSION_SECRET", sessionSecret);
     if (!clientId || !clientSecret) {
       throw new Error(
         "FULLMAGVALID_AUTH_MODE=github_oauth requires FULLMAGVALID_GITHUB_CLIENT_ID and FULLMAGVALID_GITHUB_CLIENT_SECRET.",
@@ -202,6 +215,7 @@ export function loadPortalConfig(
   }
 
   const issuesToken = readEnv(env, "FULLMAGVALID_GITHUB_ISSUES_TOKEN");
+  assertNotPlaceholder("FULLMAGVALID_GITHUB_ISSUES_TOKEN", issuesToken);
   const githubIssues: GitHubIssuesConfig | null = issuesToken
     ? {
         token: issuesToken,

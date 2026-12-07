@@ -2,7 +2,7 @@
     auto_https disable_redirects
     admin 127.0.0.1:2019
     storage file_system {
-        root {{CADDY_STORAGE_DIR}}
+        root "{{CADDY_STORAGE_DIR}}"
     }
 }
 

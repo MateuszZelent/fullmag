@@ -4,10 +4,11 @@
   Installs or updates the native Windows FullMagValid Central Hub (Node 24 + Caddy Cloudflare DNS-01).
 .DESCRIPTION
   - Verifies Node >= 22.13 (Node 24 LTS recommended) and F:\FullMagValid\fullmagvalid.env
-  - Locks NTFS ACL on fullmagvalid.env to SYSTEM, Administrators, and current user (locale-independent SIDs)
+  - Hardens NTFS ACL recursively on F:\FullMagValid (SYSTEM, Administrators, current user SID)
   - Downloads official Caddy with github.com/caddy-dns/cloudflare plugin
   - Stages and builds testlab workspaces into F:\FullMagValid\app (without Playwright browser download)
-  - Configures Windows Defender Firewall (allows TCP 8443 from campus CIDR + local WSL; blocks external 4180)
+  - Renders UTF-8 (no BOM) Caddyfile and UTF-8 supervisor scripts immune to PS 5.1 stderr errors
+  - Configures Windows Defender Firewall (TCP 8443 from campus CIDR + WSL adapter; blocks external 4180)
   - Registers and starts persistent Scheduled Tasks FullMagValid-Server and FullMagValid-Caddy as SYSTEM
   - Verifies local API health and HTTPS endpoint health
 #>
@@ -26,9 +27,25 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+# Ensure Windows PowerShell 5.1 negotiates TLS 1.2/1.3 for caddyserver.com and HTTPS healthchecks.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072
+} catch {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+
 function Write-Step([string]$Msg) {
     Write-Host ""
     Write-Host "==> $Msg" -ForegroundColor Cyan
+}
+
+function Write-Utf8NoBom([string]$Path, [string]$Content) {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
+function Escape-PsSingle([string]$Value) {
+    return $Value.Replace("'", "''")
 }
 
 function Parse-EnvFile([string]$Path) {
@@ -40,7 +57,7 @@ function Parse-EnvFile([string]$Path) {
         if ($idx -le 0) { continue }
         $k = $trimmed.Substring(0, $idx).Trim()
         $v = $trimmed.Substring($idx + 1).Trim()
-        if (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'"))) {
+        if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
             $v = $v.Substring(1, $v.Length - 2)
         }
         $map[$k] = $v
@@ -48,39 +65,27 @@ function Parse-EnvFile([string]$Path) {
     return $map
 }
 
-function Get-WslLocalCidrs {
-    $cidrs = @()
+function Invoke-NativeChecked([scriptblock]$Command, [string]$FailureMessage, [int]$MaxOkExitCode = 0) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
-        $adapters = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object { $_.InterfaceAlias -like "vEthernet (WSL*" }
-        foreach ($a in $adapters) {
-            $ipBytes = ([System.Net.IPAddress]::Parse($a.IPAddress)).GetAddressBytes()
-            $prefix = [int]$a.PrefixLength
-            $mask = [uint32]0
-            if ($prefix -gt 0) {
-                $mask = ([uint32]::MaxValue) -shl (32 - $prefix)
-            }
-            $ipInt = ([uint32]$ipBytes[0] -shl 24) -bor ([uint32]$ipBytes[1] -shl 16) -bor ([uint32]$ipBytes[2] -shl 8) -bor [uint32]$ipBytes[3]
-            $netInt = $ipInt -band $mask
-            $netBytes = @(
-                [byte](($netInt -shr 24) -band 0xFF),
-                [byte](($netInt -shr 16) -band 0xFF),
-                [byte](($netInt -shr 8) -band 0xFF),
-                [byte]($netInt -band 0xFF)
-            )
-            $netIp = ([System.Net.IPAddress]::new($netBytes)).IPAddressToString
-            $cidrs += "$netIp/$prefix"
-        }
-    } catch {
-        # Ignore if WSL adapter is not present.
+        $output = & $Command 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
     }
-    return $cidrs
+    if ($code -gt $MaxOkExitCode) {
+        $details = ($output | Out-String).Trim()
+        throw "$FailureMessage (exit code $code)`n$details"
+    }
+    return $output
 }
 
 if (-not $SourceTestlabDir) {
-    $SourceTestlabDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+    # ProviderPath strips the PS 5.1 'Microsoft.PowerShell.Core\FileSystem::' prefix on \\wsl.localhost UNC paths.
+    $SourceTestlabDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).ProviderPath.TrimEnd("\")
 }
-if (-not (Test-Path (Join-Path $SourceTestlabDir "package.json"))) {
+if (-not (Test-Path -LiteralPath (Join-Path $SourceTestlabDir "package.json"))) {
     throw "Cannot locate testlab/package.json under '$SourceTestlabDir'."
 }
 
@@ -93,7 +98,7 @@ $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
 if (-not $npmCmd) {
     throw "npm.cmd not found in PATH."
 }
-$nodeVerRaw = (& $nodeCmd.Source -v).Trim()
+$nodeVerRaw = ((Invoke-NativeChecked { & $nodeCmd.Source -v } "Failed to query node version") -join "").Trim()
 if ($nodeVerRaw -notmatch '^v(\d+)\.(\d+)\.') {
     throw "Unexpected node version output: $nodeVerRaw"
 }
@@ -104,7 +109,8 @@ if ($nodeMajor -lt 22 -or ($nodeMajor -eq 22 -and $nodeMinor -lt 13)) {
 }
 Write-Host "Node runtime OK: $nodeVerRaw ($($nodeCmd.Source))"
 
-Write-Step "2/8 Validating directory layout and fullmagvalid.env"
+Write-Step "2/8 Validating directory layout, fullmagvalid.env, and NTFS ACLs"
+$DataRoot = $DataRoot.TrimEnd("\")
 $dirs = @(
     $DataRoot,
     (Join-Path $DataRoot "app"),
@@ -116,14 +122,14 @@ $dirs = @(
     (Join-Path $DataRoot "logs")
 )
 foreach ($d in $dirs) {
-    if (-not (Test-Path $d)) {
+    if (-not (Test-Path -LiteralPath $d)) {
         New-Item -ItemType Directory -Path $d -Force | Out-Null
     }
 }
 
 $envPath = Join-Path $DataRoot "fullmagvalid.env"
-if (-not (Test-Path $envPath)) {
-    Copy-Item (Join-Path $PSScriptRoot "fullmagvalid.env.example") $envPath
+if (-not (Test-Path -LiteralPath $envPath)) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "fullmagvalid.env.example") -Destination $envPath
     throw "Created template at $envPath. Fill in all secrets and re-run install-hub.ps1."
 }
 
@@ -139,16 +145,32 @@ foreach ($rk in $requiredKeys) {
         throw "Missing or placeholder secret '$rk' in $envPath."
     }
 }
+foreach ($optKey in @("FULLMAGVALID_PROVISIONER_TOKEN", "FULLMAGVALID_GITHUB_ISSUES_TOKEN")) {
+    if ($envMap.ContainsKey($optKey) -and $envMap[$optKey].StartsWith("REPLACE_WITH_")) {
+        throw "Placeholder value detected for '$optKey' in $envPath. Set a real secret or remove the line."
+    }
+}
 if ($envMap["FULLMAGVALID_SESSION_SECRET"].Length -lt 32) {
     throw "FULLMAGVALID_SESSION_SECRET in $envPath must be at least 32 characters."
 }
-
-# Lock down ACL on env file using locale-independent well-known SIDs (SYSTEM + Administrators + current user)
-& icacls $envPath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "$($env:USERDOMAIN)\$($env:USERNAME):(F)" | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to harden NTFS ACL on $envPath."
+if ($envMap.ContainsKey("FULLMAGVALID_PORT") -and $envMap["FULLMAGVALID_PORT"]) {
+    $envPort = [int]$envMap["FULLMAGVALID_PORT"]
+    if ($envPort -ne $InternalPort) {
+        Write-Warning "FULLMAGVALID_PORT in fullmagvalid.env ($envPort) differs from -InternalPort ($InternalPort); aligning InternalPort to $envPort."
+        $InternalPort = $envPort
+    }
 }
-Write-Host "Env file verified and NTFS ACL restricted: $envPath"
+
+# Lock down NTFS ACL on the ENTIRE DataRoot tree using locale-independent SIDs (SYSTEM, Administrators, current user)
+# so non-admin local users cannot tamper with SYSTEM-executed scripts or read TLS private keys / env secrets.
+$currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Invoke-NativeChecked {
+    & icacls $DataRoot /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*${currentSid}:(OI)(CI)(F)"
+} "Failed to harden NTFS ACL on $DataRoot" | Out-Null
+Invoke-NativeChecked {
+    & icacls $envPath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*${currentSid}:(F)"
+} "Failed to harden NTFS ACL on $envPath" | Out-Null
+Write-Host "Env file verified and NTFS ACL restricted on $DataRoot (SYSTEM, Administrators, current user SID)."
 
 Write-Step "3/8 Stopping any existing FullMagValid tasks before update"
 foreach ($taskName in @("FullMagValid-Caddy", "FullMagValid-Server")) {
@@ -161,13 +183,13 @@ Start-Sleep -Seconds 2
 
 Write-Step "4/8 Installing Caddy with Cloudflare DNS-01 module"
 $caddyExe = Join-Path $DataRoot "bin\caddy.exe"
-if ($ForceCaddyDownload -or -not (Test-Path $caddyExe)) {
+if ($ForceCaddyDownload -or -not (Test-Path -LiteralPath $caddyExe)) {
     $caddyUrl = "https://caddyserver.com/api/download?os=windows&arch=amd64&p=github.com%2Fcaddy-dns%2Fcloudflare"
     Write-Host "Downloading Caddy (with caddy-dns/cloudflare) from caddyserver.com..."
     Invoke-WebRequest -Uri $caddyUrl -OutFile $caddyExe -UseBasicParsing
 }
-$modules = & $caddyExe list-modules 2>&1
-if ($LASTEXITCODE -ne 0 -or -not ($modules -match "dns\.providers\.cloudflare")) {
+$modulesText = (Invoke-NativeChecked { & $caddyExe list-modules } "Failed to inspect Caddy modules") -join "`n"
+if ($modulesText -notmatch "dns\.providers\.cloudflare") {
     throw "Caddy binary at $caddyExe does not include dns.providers.cloudflare. Re-run with -ForceCaddyDownload."
 }
 Write-Host "Caddy ready: $caddyExe (dns.providers.cloudflare verified)"
@@ -175,56 +197,63 @@ Write-Host "Caddy ready: $caddyExe (dns.providers.cloudflare verified)"
 Write-Step "5/8 Staging and building FullMagValid portal in $DataRoot\app"
 $appDir = Join-Path $DataRoot "app"
 if (-not $SkipBuild) {
-    & robocopy $SourceTestlabDir $appDir /MIR /XD node_modules .git dist storage .next /XF *.log *.sqlite *.sqlite-wal *.sqlite-shm | Out-Null
-    if ($LASTEXITCODE -ge 8) {
-        throw "robocopy failed with exit code $LASTEXITCODE"
-    }
+    Invoke-NativeChecked {
+        & robocopy $SourceTestlabDir $appDir /MIR /XD node_modules .git dist storage .next /XF *.log *.sqlite *.sqlite-wal *.sqlite-shm
+    } "robocopy staging failed" -MaxOkExitCode 7 | Out-Null
+
     Push-Location $appDir
     try {
         $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
-        & $npmCmd.Source ci --no-audit --no-fund
-        if ($LASTEXITCODE -ne 0) { throw "npm ci failed with exit code $LASTEXITCODE" }
-        & $npmCmd.Source run build
-        if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }
+        Invoke-NativeChecked { & $npmCmd.Source ci --no-audit --no-fund } "npm ci failed" | Out-Null
+        Invoke-NativeChecked { & $npmCmd.Source run build } "npm run build failed" | Out-Null
     } finally {
         Pop-Location
     }
 }
 $serverEntry = Join-Path $appDir "portal\api\dist\main.js"
-if (-not (Test-Path $serverEntry)) {
+if (-not (Test-Path -LiteralPath $serverEntry)) {
     throw "Built entrypoint missing: $serverEntry"
 }
 Write-Host "Portal built cleanly: $serverEntry"
 
-Write-Step "6/8 Rendering Caddyfile and runner wrappers"
-$wslCidrs = @(Get-WslLocalCidrs)
-$allCaddyCidrs = @($CampusCidrs + $wslCidrs + @("127.0.0.1/8", "::1/128")) | Select-Object -Unique
+Write-Step "6/8 Rendering UTF-8 (no BOM) Caddyfile and resilient supervisor scripts"
+# Allow campus CIDR + loopback + RFC1918 WSL2 NAT range (external NICs remain restricted strictly to CampusCidrs by Firewall).
+$allCaddyCidrs = @($CampusCidrs + @("172.16.0.0/12", "127.0.0.1/8", "::1/128")) | Select-Object -Unique
 $caddyStorageDir = (Join-Path $DataRoot "caddy-data").Replace("\", "/")
 $template = Get-Content -LiteralPath (Join-Path $PSScriptRoot "Caddyfile.template") -Raw -Encoding UTF8
-$caddyfileContent = $template `
-    -replace '\{\{CADDY_STORAGE_DIR\}\}', $caddyStorageDir `
-    -replace '\{\{DOMAIN\}\}', $Domain `
-    -replace '\{\{HTTPS_PORT\}\}', [string]$HttpsPort `
-    -replace '\{\{INTERNAL_PORT\}\}', [string]$InternalPort `
-    -replace '\{\{ALLOWED_CIDRS\}\}', ($allCaddyCidrs -join " ")
+$caddyfileContent = $template.Replace("{{CADDY_STORAGE_DIR}}", $caddyStorageDir)
+$caddyfileContent = $caddyfileContent.Replace("{{DOMAIN}}", $Domain)
+$caddyfileContent = $caddyfileContent.Replace("{{HTTPS_PORT}}", [string]$HttpsPort)
+$caddyfileContent = $caddyfileContent.Replace("{{INTERNAL_PORT}}", [string]$InternalPort)
+$caddyfileContent = $caddyfileContent.Replace("{{ALLOWED_CIDRS}}", ($allCaddyCidrs -join " "))
 
 $caddyfilePath = Join-Path $DataRoot "config\Caddyfile"
-Set-Content -LiteralPath $caddyfilePath -Value $caddyfileContent -Encoding UTF8
+Write-Utf8NoBom -Path $caddyfilePath -Content $caddyfileContent
 
 # Validate Caddyfile with CLOUDFLARE_API_TOKEN present in process env
 $prevCf = $env:CLOUDFLARE_API_TOKEN
 $env:CLOUDFLARE_API_TOKEN = $envMap["CLOUDFLARE_API_TOKEN"]
 try {
-    & $caddyExe validate --config $caddyfilePath --adapter caddyfile
-    if ($LASTEXITCODE -ne 0) { throw "Caddyfile validation failed." }
+    Invoke-NativeChecked {
+        & $caddyExe validate --config $caddyfilePath --adapter caddyfile
+    } "Caddyfile validation failed" | Out-Null
 } finally {
     $env:CLOUDFLARE_API_TOKEN = $prevCf
 }
 
+$envPathEsc = Escape-PsSingle $envPath
+$appDirEsc = Escape-PsSingle $appDir
+$nodeExeEsc = Escape-PsSingle $nodeCmd.Source
+$serverEntryEsc = Escape-PsSingle $serverEntry
+$caddyExeEsc = Escape-PsSingle $caddyExe
+$caddyfileEsc = Escape-PsSingle $caddyfilePath
+$serverLogEsc = Escape-PsSingle (Join-Path $DataRoot "logs\server.log")
+$caddyLogEsc = Escape-PsSingle (Join-Path $DataRoot "logs\caddy.log")
+
 $runServerPs1 = Join-Path $DataRoot "bin\run-server.ps1"
 $runServerScript = @"
 `$ErrorActionPreference = 'Stop'
-`$envPath = '$envPath'
+`$envPath = '$envPathEsc'
 foreach (`$line in Get-Content -LiteralPath `$envPath -Encoding UTF8) {
     `$t = `$line.Trim()
     if (-not `$t -or `$t.StartsWith('#')) { continue }
@@ -232,26 +261,28 @@ foreach (`$line in Get-Content -LiteralPath `$envPath -Encoding UTF8) {
     if (`$i -le 0) { continue }
     `$k = `$t.Substring(0, `$i).Trim()
     `$v = `$t.Substring(`$i + 1).Trim()
-    if ((`$v.StartsWith('"') -and `$v.EndsWith('"')) -or (`$v.StartsWith("'") -and `$v.EndsWith("'"))) {
+    if (`$v.Length -ge 2 -and ((`$v.StartsWith('"') -and `$v.EndsWith('"')) -or (`$v.StartsWith("'") -and `$v.EndsWith("'")))) {
         `$v = `$v.Substring(1, `$v.Length - 2)
     }
     [System.Environment]::SetEnvironmentVariable(`$k, `$v, 'Process')
 }
 [System.Environment]::SetEnvironmentVariable('NODE_ENV', 'production', 'Process')
-[System.Environment]::SetEnvironmentVariable('FULLMAGVALID_WEB_DIST_DIR', '$appDir\portal\web\dist', 'Process')
-`$logFile = '$DataRoot\logs\server.log'
-if ((Test-Path `$logFile) -and ((Get-Item `$logFile).Length -gt 20MB)) {
-    Move-Item -Force `$logFile "`$logFile.1"
+[System.Environment]::SetEnvironmentVariable('FULLMAGVALID_WEB_DIST_DIR', '$appDirEsc\portal\web\dist', 'Process')
+`$logFile = '$serverLogEsc'
+if ((Test-Path -LiteralPath `$logFile) -and ((Get-Item -LiteralPath `$logFile).Length -gt 20MB)) {
+    Move-Item -Force -LiteralPath `$logFile -Destination "`$logFile.1"
 }
-Set-Location '$appDir'
-& '$($nodeCmd.Source)' '$serverEntry' *>> `$logFile
+Set-Location -LiteralPath '$appDirEsc'
+`$ErrorActionPreference = 'Continue'
+& cmd.exe /d /c "`"$nodeExeEsc`" --no-warnings `"$serverEntryEsc`" >> `"$serverLogEsc`" 2>&1"
+exit `$LASTEXITCODE
 "@
-Set-Content -LiteralPath $runServerPs1 -Value $runServerScript -Encoding UTF8
+Write-Utf8NoBom -Path $runServerPs1 -Content $runServerScript
 
 $runCaddyPs1 = Join-Path $DataRoot "bin\run-caddy.ps1"
 $runCaddyScript = @"
 `$ErrorActionPreference = 'Stop'
-`$envPath = '$envPath'
+`$envPath = '$envPathEsc'
 foreach (`$line in Get-Content -LiteralPath `$envPath -Encoding UTF8) {
     `$t = `$line.Trim()
     if (-not `$t -or `$t.StartsWith('#')) { continue }
@@ -259,34 +290,62 @@ foreach (`$line in Get-Content -LiteralPath `$envPath -Encoding UTF8) {
     if (`$i -le 0) { continue }
     `$k = `$t.Substring(0, `$i).Trim()
     `$v = `$t.Substring(`$i + 1).Trim()
-    if ((`$v.StartsWith('"') -and `$v.EndsWith('"')) -or (`$v.StartsWith("'") -and `$v.EndsWith("'"))) {
+    if (`$v.Length -ge 2 -and ((`$v.StartsWith('"') -and `$v.EndsWith('"')) -or (`$v.StartsWith("'") -and `$v.EndsWith("'")))) {
         `$v = `$v.Substring(1, `$v.Length - 2)
     }
     if (`$k -eq 'CLOUDFLARE_API_TOKEN') {
         [System.Environment]::SetEnvironmentVariable(`$k, `$v, 'Process')
     }
 }
-`$logFile = '$DataRoot\logs\caddy.log'
-if ((Test-Path `$logFile) -and ((Get-Item `$logFile).Length -gt 20MB)) {
-    Move-Item -Force `$logFile "`$logFile.1"
+`$logFile = '$caddyLogEsc'
+if ((Test-Path -LiteralPath `$logFile) -and ((Get-Item -LiteralPath `$logFile).Length -gt 20MB)) {
+    Move-Item -Force -LiteralPath `$logFile -Destination "`$logFile.1"
 }
-& '$caddyExe' run --config '$caddyfilePath' --adapter caddyfile *>> `$logFile
+`$ErrorActionPreference = 'Continue'
+& cmd.exe /d /c "`"$caddyExeEsc`" run --config `"$caddyfileEsc`" --adapter caddyfile >> `"$caddyLogEsc`" 2>&1"
+exit `$LASTEXITCODE
 "@
-Set-Content -LiteralPath $runCaddyPs1 -Value $runCaddyScript -Encoding UTF8
+Write-Utf8NoBom -Path $runCaddyPs1 -Content $runCaddyScript
+
+# Re-apply ACLs so newly created app/bin/config files inherit strict permissions cleanly.
+Invoke-NativeChecked {
+    & icacls $DataRoot /reset /T /C /Q
+} "Failed to normalize inherited ACLs under $DataRoot" -MaxOkExitCode 1 | Out-Null
+Invoke-NativeChecked {
+    & icacls $DataRoot /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*${currentSid}:(OI)(CI)(F)"
+} "Failed to finalize NTFS ACL on $DataRoot" | Out-Null
 
 Write-Step "7/8 Configuring Windows Defender Firewall"
-$fwAllowed = @($CampusCidrs + $wslCidrs) | Select-Object -Unique
-foreach ($ruleName in @("FullMagValid-HTTPS-$HttpsPort", "FullMagValid-Block-Internal-$InternalPort")) {
+$oldRules = @(
+    "FullMagValid-HTTPS-$HttpsPort",
+    "FullMagValid-HTTPS-WSL-$HttpsPort",
+    "FullMagValid-Block-Internal-$InternalPort"
+)
+foreach ($ruleName in $oldRules) {
     Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 }
+
 New-NetFirewallRule `
     -DisplayName "FullMagValid-HTTPS-$HttpsPort" `
     -Direction Inbound `
     -Action Allow `
     -Protocol TCP `
     -LocalPort $HttpsPort `
-    -RemoteAddress $fwAllowed `
+    -RemoteAddress $CampusCidrs `
     -Profile Any | Out-Null
+
+# Allow local WSL2 runners regardless of dynamic WSL vSwitch IP changes across Windows reboots.
+$wslAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "vEthernet (WSL*" })
+foreach ($wslNic in $wslAdapters) {
+    New-NetFirewallRule `
+        -DisplayName "FullMagValid-HTTPS-WSL-$HttpsPort" `
+        -Direction Inbound `
+        -Action Allow `
+        -Protocol TCP `
+        -LocalPort $HttpsPort `
+        -InterfaceAlias $wslNic.Name `
+        -Profile Any | Out-Null
+}
 
 New-NetFirewallRule `
     -DisplayName "FullMagValid-Block-Internal-$InternalPort" `
@@ -296,7 +355,7 @@ New-NetFirewallRule `
     -LocalPort $InternalPort `
     -Profile Any | Out-Null
 
-Write-Host "Firewall configured: TCP $HttpsPort allowed ONLY from [$($fwAllowed -join ', ')]; TCP $InternalPort blocked externally."
+Write-Host "Firewall configured: TCP $HttpsPort allowed from [$($CampusCidrs -join ', ')] + local WSL adapter; TCP $InternalPort blocked externally."
 
 Write-Step "8/8 Registering persistent Windows Scheduled Tasks and verifying health"
 $taskSettings = New-ScheduledTaskSettingsSet `

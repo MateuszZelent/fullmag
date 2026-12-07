@@ -1,7 +1,24 @@
 import type { CertifiedAttemptResult, GitHubIssueLinkRecord, LabRunRecord } from "@testlab/contracts";
-import type { TestLabStore } from "@testlab/orchestration";
+import { TestLabError, type TestLabStore } from "@testlab/orchestration";
 
 import type { GitHubIssuesConfig } from "./config.js";
+
+const MAX_MARKDOWN_CELL_LEN = 200;
+const MAX_ISSUE_BODY_LEN = 60_000;
+
+function sanitizeInline(value: unknown, maxLen = MAX_MARKDOWN_CELL_LEN): string {
+  const raw =
+    typeof value === "string"
+      ? value
+      : value === null || value === undefined
+        ? "null"
+        : JSON.stringify(value);
+  const cleaned = raw
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\|/g, "\\|")
+    .replace(/`/g, "'");
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3)}...` : cleaned;
+}
 
 export interface GitHubIssuesSyncOptions {
   readonly store: TestLabStore;
@@ -37,29 +54,32 @@ function formatRunReportMarkdown(
   const reportUrl = publicOrigin ? `${publicOrigin}/?run=${encodeURIComponent(run.lab_run_id)}` : run.lab_run_id;
   const failedAssertions = (result?.assertions ?? []).filter((a) => !a.passed);
   const lines: string[] = [
-    `### ${heading}`,
+    `### ${sanitizeInline(heading, 160)}`,
     "",
-    `- **Scenario:** \`${run.scenario_id}\` (\`${run.version_id}\`)`,
-    `- **Profile:** \`${run.requested_profile}\``,
-    `- **Branch / Checkout:** \`${run.target_checkout ?? "unknown"}\` (${run.target_dirty ? "DIRTY local" : "clean"})`,
-    `- **Commit SHA:** \`${run.target_commit ?? "unknown"}\``,
-    `- **Run ID:** \`${run.lab_run_id}\` (${reportUrl})`,
-    `- **Triggered by:** \`${run.requested_by}\`${run.machine_id ? ` on \`${run.machine_id}\`` : ""}`,
-    `- **Verdict:** \`${run.verdict ?? "unknown"}\``,
+    `- **Scenario:** \`${sanitizeInline(run.scenario_id)}\` (\`${sanitizeInline(run.version_id)}\`)`,
+    `- **Profile:** \`${sanitizeInline(run.requested_profile)}\``,
+    `- **Branch / Checkout:** \`${sanitizeInline(run.target_checkout ?? "unknown")}\` (${run.target_dirty ? "DIRTY local" : "clean"})`,
+    `- **Commit SHA:** \`${sanitizeInline(run.target_commit ?? "unknown")}\``,
+    `- **Run ID:** \`${sanitizeInline(run.lab_run_id)}\` (${reportUrl})`,
+    `- **Triggered by:** \`${sanitizeInline(run.requested_by)}\`${run.machine_id ? ` on \`${sanitizeInline(run.machine_id)}\`` : ""}`,
+    `- **Verdict:** \`${sanitizeInline(run.verdict ?? "unknown")}\``,
   ];
 
   if (failedAssertions.length > 0) {
     lines.push("", "#### Failed assertions", "", "| Assertion | Kind | Expected | Observed | Deviation |", "|---|---|---|---|---|");
     for (const a of failedAssertions.slice(0, 20)) {
       lines.push(
-        `| \`${a.assertion_id}\` | \`${a.kind}\` | \`${JSON.stringify(a.expected)}\` | \`${JSON.stringify(a.observed)}\` | \`${JSON.stringify(a.deviation)}\` |`,
+        `| \`${sanitizeInline(a.assertion_id, 80)}\` | \`${sanitizeInline(a.kind, 40)}\` | \`${sanitizeInline(a.expected)}\` | \`${sanitizeInline(a.observed)}\` | \`${sanitizeInline(a.deviation)}\` |`,
       );
     }
   } else if (result?.verification_reasons && result.verification_reasons.length > 0) {
-    lines.push("", `**Verification reasons:** ${result.verification_reasons.map((r) => `\`${r}\``).join(", ")}`);
+    lines.push("", `**Verification reasons:** ${result.verification_reasons.map((r) => `\`${sanitizeInline(r, 120)}\``).join(", ")}`);
   }
 
-  return lines.join("\n");
+  const full = lines.join("\n");
+  return full.length > MAX_ISSUE_BODY_LEN
+    ? `${full.slice(0, MAX_ISSUE_BODY_LEN - 40)}\n\n_(truncated to GitHub body limit)_`
+    : full;
 }
 
 export class GitHubIssuesSync {
@@ -67,6 +87,7 @@ export class GitHubIssuesSync {
   private readonly config: GitHubIssuesConfig | null;
   private readonly publicOrigin: string | null;
   private readonly fetchImpl: typeof fetch;
+  private readonly pendingLocks = new Map<string, Promise<unknown>>();
 
   constructor(options: GitHubIssuesSyncOptions) {
     this.store = options.store;
@@ -79,9 +100,32 @@ export class GitHubIssuesSync {
     return Boolean(this.config);
   }
 
+  private async withIssueLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.pendingLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => next);
+    this.pendingLocks.set(key, chained);
+    await prev.catch(() => undefined);
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.pendingLocks.get(key) === chained) {
+        this.pendingLocks.delete(key);
+      }
+    }
+  }
+
   private async ghRequest<T>(method: string, route: string, body: unknown): Promise<T> {
     if (!this.config) {
-      throw new Error("GitHub Issues sync is not configured (missing FULLMAGVALID_GITHUB_ISSUES_TOKEN).");
+      throw new TestLabError(
+        503,
+        "GITHUB_ISSUES_NOT_CONFIGURED",
+        "Brak konfiguracji FULLMAGVALID_GITHUB_ISSUES_TOKEN na serwerze.",
+      );
     }
     const res = await this.fetchImpl(`https://api.github.com${route}`, {
       method,
@@ -93,10 +137,15 @@ export class GitHubIssuesSync {
         "X-GitHub-Api-Version": "2022-11-28",
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
       const txt = await res.text().catch(() => "");
-      throw new Error(`GitHub API ${method} ${route} failed with HTTP ${res.status}: ${txt.slice(0, 300)}`);
+      throw new TestLabError(
+        502,
+        "GITHUB_API_ERROR",
+        `GitHub API ${method} ${route} failed with HTTP ${res.status}: ${txt.slice(0, 300)}`,
+      );
     }
     return (await res.json()) as T;
   }
@@ -110,48 +159,61 @@ export class GitHubIssuesSync {
     if (!matchesAutoBranch(run.target_checkout, this.config.autoBranches)) return null;
 
     const profile = run.attempts[run.attempts.length - 1]?.resolved_profile ?? run.requested_profile;
-    const existingOpen = this.store.getOpenGitHubIssueLink(run.scenario_id, profile);
+    return this.withIssueLock(`${run.scenario_id}::${profile}`, async () => {
+      const existingOpen = this.store.getOpenGitHubIssueLink(run.scenario_id, profile);
 
-    if (run.verdict === "failed") {
-      return this.createOrCommentIssue(run, result, profile, existingOpen, "Automated regression report");
-    }
-
-    if (run.verdict === "passed" && existingOpen) {
-      const commentBody = formatRunReportMarkdown(
-        run,
-        result,
-        this.publicOrigin,
-        "Resolved — scenario passed on newer commit",
-      );
-      await this.ghRequest(
-        "POST",
-        `/repos/${this.config.repo}/issues/${existingOpen.issue_number}/comments`,
-        { body: commentBody },
-      );
-
-      let nextState: "open" | "closed" = "open";
-      if (this.config.autoCloseOnPass) {
-        await this.ghRequest(
-          "PATCH",
-          `/repos/${this.config.repo}/issues/${existingOpen.issue_number}`,
-          { state: "closed", state_reason: "completed" },
-        );
-        nextState = "closed";
+      if (run.verdict === "failed") {
+        return this.createOrCommentIssue(run, result, profile, existingOpen, "Automated regression report");
       }
 
-      return this.store.upsertGitHubIssueLink({
-        scenario_id: run.scenario_id,
-        profile,
-        repo: this.config.repo,
-        issue_number: existingOpen.issue_number,
-        issue_url: existingOpen.issue_url,
-        state: nextState,
-        last_lab_run_id: run.lab_run_id,
-        last_commit_sha: run.target_commit,
-      });
-    }
+      if (run.verdict === "passed" && existingOpen) {
+        // Avoid repeating recovery comments when autoCloseOnPass=false or when a stale/older run finishes.
+        const lastLinkedRun = existingOpen.last_lab_run_id
+          ? this.store.getRun(existingOpen.last_lab_run_id)
+          : null;
+        if (lastLinkedRun?.verdict === "passed") {
+          return existingOpen;
+        }
+        if (lastLinkedRun && run.created_at < lastLinkedRun.created_at) {
+          return null;
+        }
 
-    return null;
+        const commentBody = formatRunReportMarkdown(
+          run,
+          result,
+          this.publicOrigin,
+          "Resolved — scenario passed on newer commit",
+        );
+        await this.ghRequest(
+          "POST",
+          `/repos/${this.config!.repo}/issues/${existingOpen.issue_number}/comments`,
+          { body: commentBody },
+        );
+
+        let nextState: "open" | "closed" = "open";
+        if (this.config!.autoCloseOnPass) {
+          await this.ghRequest(
+            "PATCH",
+            `/repos/${this.config!.repo}/issues/${existingOpen.issue_number}`,
+            { state: "closed", state_reason: "completed" },
+          );
+          nextState = "closed";
+        }
+
+        return this.store.upsertGitHubIssueLink({
+          scenario_id: run.scenario_id,
+          profile,
+          repo: this.config!.repo,
+          issue_number: existingOpen.issue_number,
+          issue_url: existingOpen.issue_url,
+          state: nextState,
+          last_lab_run_id: run.lab_run_id,
+          last_commit_sha: run.target_commit,
+        });
+      }
+
+      return null;
+    });
   }
 
   async reportRunManually(
@@ -160,17 +222,23 @@ export class GitHubIssuesSync {
     actorLogin: string,
   ): Promise<GitHubIssueLinkRecord> {
     if (!this.config) {
-      throw new Error("Brak konfiguracji FULLMAGVALID_GITHUB_ISSUES_TOKEN na serwerze.");
+      throw new TestLabError(
+        503,
+        "GITHUB_ISSUES_NOT_CONFIGURED",
+        "Brak konfiguracji FULLMAGVALID_GITHUB_ISSUES_TOKEN na serwerze.",
+      );
     }
     const profile = run.attempts[run.attempts.length - 1]?.resolved_profile ?? run.requested_profile;
-    const existingOpen = this.store.getOpenGitHubIssueLink(run.scenario_id, profile);
-    return this.createOrCommentIssue(
-      run,
-      result,
-      profile,
-      existingOpen,
-      `Manual regression report by @${actorLogin}`,
-    );
+    return this.withIssueLock(`${run.scenario_id}::${profile}`, async () => {
+      const existingOpen = this.store.getOpenGitHubIssueLink(run.scenario_id, profile);
+      return this.createOrCommentIssue(
+        run,
+        result,
+        profile,
+        existingOpen,
+        `Manual regression report by @${actorLogin}`,
+      );
+    });
   }
 
   private async createOrCommentIssue(

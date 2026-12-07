@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -75,7 +76,33 @@ const MIME_TYPES: Record<string, string> = {
   ".yaml": "application/yaml; charset=utf-8",
 };
 
-function sendJson(
+const SAFE_INLINE_ARTIFACT_TYPES = new Set<string>([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "text/plain",
+  "application/json",
+  "application/x-ndjson",
+  "text/csv",
+  "text/tab-separated-values",
+  "application/yaml",
+  "text/yaml",
+]);
+
+function safeSecretEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function sanitizeDownloadFilename(relativePath: string): string {
+  const base = path.basename(relativePath).replace(/[^a-zA-Z0-9._-]/g, "_");
+  return base || "artifact.bin";
+}
+
+function writeJsonResponse(
   res: ServerResponse,
   statusCode: number,
   body: unknown,
@@ -92,7 +119,7 @@ function sendJson(
   res.end(payload);
 }
 
-function sendNoContent(res: ServerResponse, isHttps = false): void {
+function writeNoContentResponse(res: ServerResponse, isHttps = false): void {
   res.writeHead(204, {
     ...buildSecurityHeaders({ isHttps }),
     "Cache-Control": "no-store",
@@ -196,11 +223,13 @@ function serveStaticFile(
 export function createPortalServer(options: PortalServerOptions): http.Server {
   const { store, webDistDir = null } = options;
   const serverStartedAt = options.serverStartedAt ?? new Date().toISOString();
-  const provisionerToken =
-    options.provisionerToken?.trim() || "testlab-local-provisioner-token-v1";
   const publicOrigin = options.publicOrigin ?? null;
   const trustProxy = Boolean(options.trustProxy);
   const authMode: PortalAuthMode = options.authMode ?? "disabled";
+  // Never fall back to the public default dev provisioner token in production github_oauth mode.
+  const provisionerToken =
+    options.provisionerToken?.trim() ||
+    (authMode === "disabled" ? "testlab-local-provisioner-token-v1" : null);
   const auth = new AuthController({
     store,
     authMode,
@@ -245,11 +274,11 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
   const authenticateProvisioner = (req: IncomingMessage): void => {
     const authHeader = readHeaderString(req, "authorization");
-    if (authHeader === `Bearer ${provisionerToken}`) {
-      return;
-    }
     if (authHeader?.startsWith("Bearer ")) {
       const raw = authHeader.slice("Bearer ".length).trim();
+      if (provisionerToken && safeSecretEquals(raw, provisionerToken)) {
+        return;
+      }
       if (auth.hasProvisionerApiToken(raw)) {
         return;
       }
@@ -265,8 +294,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     req: IncomingMessage,
     res: ServerResponse,
     filterRunId: string | null,
+    isHttps: boolean,
   ): void => {
     res.writeHead(200, {
+      ...buildSecurityHeaders({ isHttps }),
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
@@ -389,11 +420,20 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         statusCode: number,
         body: unknown,
         extraHeaders?: Record<string, string | string[]>,
-      ) => sendJson(res, statusCode, body, { isHttps, extraHeaders });
+      ) => writeJsonResponse(res, statusCode, body, { isHttps, extraHeaders });
+      const sendJson = (r: ServerResponse, statusCode: number, body: unknown) =>
+        writeJsonResponse(r, statusCode, body, { isHttps });
+      const sendNoContent = (r: ServerResponse) => writeNoContentResponse(r, isHttps);
       try {
         const method = (req.method ?? "GET").toUpperCase();
         const url = new URL(req.url ?? "/", "http://localhost");
-        const pathname = decodeURIComponent(url.pathname);
+        let pathname: string;
+        try {
+          pathname = decodeURIComponent(url.pathname);
+        } catch {
+          replyJson(400, { error: "Nieprawidłowe kodowanie ścieżki URL.", code: "INVALID_URL" });
+          return;
+        }
 
         // Enforce Fetch Metadata resource isolation BEFORE authentication (Modern Web Guidance §3.7).
         if (!isFetchMetadataAllowed(req, res, method, pathname)) {
@@ -437,8 +477,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               replyJson(403, { error: "Niedozwolony nagłówek Origin dla strumienia SSE.", code: "ORIGIN_FORBIDDEN" });
               return;
             }
-            auth.requireOperatorPrincipal(req);
-            openSseStream(req, res, null);
+            auth.requireAuthenticatedPrincipal(req);
+            openSseStream(req, res, null, isHttps);
             return;
           }
 
@@ -448,11 +488,16 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             pathname === "/api/provisioner/claim" ||
             /^\/api\/provisioner\/jobs\/[^/]+\/(?:logs|complete)$/.test(pathname);
           const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
+          const isReadOrReporterRoute =
+            method === "GET" ||
+            (method === "POST" && (pathname === "/api/runs/check-cache" || pathname === "/api/runs"));
 
           const operatorPrincipal =
             isWorkerMachineRoute || isProvisionerMachineRoute
               ? null
-              : auth.requireOperatorPrincipal(req);
+              : isReadOrReporterRoute
+                ? auth.requireAuthenticatedPrincipal(req)
+                : auth.requireOperatorPrincipal(req);
 
           if (method === "GET" && pathname === "/api/status") {
             replyJson(200, store.getStatusSnapshot(serverStartedAt));
@@ -614,11 +659,22 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               reason?: string | null;
             }>(req);
             const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const effectiveActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.actor;
+            const effectiveRole: ActorRole =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.isAdmin
+                  ? "admin"
+                  : "activator"
+                : (body.actor_role ?? headerRole ?? "activator");
             const { scenario, activation } = store.rollbackScenarioVersion(
               scenarioRollbackMatch[1]!,
               {
                 ...body,
-                actor_role: body.actor_role ?? headerRole ?? "activator",
+                actor: effectiveActor,
+                actor_role: effectiveRole,
               },
             );
             sendJson(res, 200, { scenario, activation });
@@ -753,11 +809,22 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               reason?: string | null;
             }>(req);
             const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const effectiveActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.actor;
+            const effectiveRole: ActorRole =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.isAdmin
+                  ? "admin"
+                  : "activator"
+                : (body.actor_role ?? headerRole ?? "activator");
             const { scenario, activation } = store.activateScenarioVersion(
               versionActivateMatch[1]!,
               {
                 ...body,
-                actor_role: body.actor_role ?? headerRole ?? "activator",
+                actor: effectiveActor,
+                actor_role: effectiveRole,
               },
             );
             sendJson(res, 200, { scenario, activation });
@@ -804,9 +871,20 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           if (method === "POST" && attemptReconcileMatch) {
             const body = await readJsonBody<ReconcileAttemptInput>(req);
             const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const effectiveActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.actor;
+            const effectiveRole: ActorRole =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.isAdmin
+                  ? "admin"
+                  : "operator"
+                : (body.actor_role ?? headerRole ?? "operator");
             const run = store.reconcileAttempt(attemptReconcileMatch[1]!, {
               ...body,
-              actor_role: body.actor_role ?? headerRole ?? "operator",
+              actor: effectiveActor,
+              actor_role: effectiveRole,
             });
             sendJson(res, 200, { run });
             return;
@@ -845,6 +923,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               return;
             }
             res.writeHead(200, {
+              ...buildSecurityHeaders({ isHttps }),
               "Content-Type": frame.meta.mime_type,
               "Content-Length": frame.buffer.length,
               "Cache-Control": "no-store",
@@ -873,11 +952,19 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               sendJson(res, 404, { error: "Nie znaleziono artefaktu próby.", code: "NOT_FOUND" });
               return;
             }
+            const rawCt = file.record.content_type.replace(/[\r\n]/g, "").trim();
+            const baseMime = (rawCt.split(";")[0] ?? "").trim().toLowerCase();
+            const isSafeInline = SAFE_INLINE_ARTIFACT_TYPES.has(baseMime);
+            const downloadName = sanitizeDownloadFilename(file.record.relative_path);
             res.writeHead(200, {
-              "Content-Type": file.record.content_type,
+              ...buildSecurityHeaders({ isHttps }),
+              "Content-Security-Policy": "sandbox; default-src 'none'",
+              "Content-Type": isSafeInline ? rawCt : "application/octet-stream",
+              ...(isSafeInline
+                ? {}
+                : { "Content-Disposition": `attachment; filename="${downloadName}"` }),
               "Content-Length": file.content.length,
               "Cache-Control": "no-store",
-              "X-Content-Type-Options": "nosniff",
               ETag: `"${file.record.sha256}"`,
             });
             res.end(file.content);
@@ -899,6 +986,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               items?: Array<{
                 scenario_id: string;
                 version_id?: string | null;
+                environment_id?: string | null;
                 target_commit: string | null;
                 target_dirty?: boolean;
                 requested_profile?: string | null;
@@ -916,12 +1004,18 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           if (method === "POST" && pathname === "/api/runs") {
             const body = await readJsonBody<EnqueueRunInput>(req);
             const idemKey = readHeaderString(req, "idempotency-key") ?? body.idempotency_key ?? null;
+            const effectiveRequestedBy =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
+            const effectiveUserId =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.user?.user_id ?? null
+                : body.triggered_by_user_id ?? operatorPrincipal?.user?.user_id ?? null;
             const { run, reused, dedup_status } = store.enqueueRun({
               ...body,
-              requested_by:
-                body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator",
-              triggered_by_user_id:
-                body.triggered_by_user_id ?? operatorPrincipal?.user?.user_id ?? null,
+              requested_by: effectiveRequestedBy,
+              triggered_by_user_id: effectiveUserId,
               idempotency_key: idemKey,
             });
             replyJson(reused ? 200 : 202, {
@@ -985,7 +1079,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               replyJson(404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
               return;
             }
-            openSseStream(req, res, runStreamMatch[1]!);
+            openSseStream(req, res, runStreamMatch[1]!, isHttps);
             return;
           }
 
@@ -1112,17 +1206,25 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               version_id?: string;
               environment_id?: string;
               target_checkout?: string;
+              target_commit?: string | null;
+              target_dirty?: boolean;
+              force_rerun?: boolean;
+              machine_id?: string | null;
               provision_mode?: "reuse_or_build" | "rebuild" | "none";
               requested_by?: string;
             }>(req);
             const idemKey = readHeaderString(req, "idempotency-key");
+            const effectiveCiActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : (body.requested_by ?? "ci");
             if (body.pipeline_id) {
               const out = store.startPipelineRun(body.pipeline_id, {
                 environment_id: body.environment_id,
                 target_checkout: body.target_checkout,
                 provision_mode: body.provision_mode,
                 trigger_source: "ci",
-                requested_by: body.requested_by ?? "ci",
+                requested_by: effectiveCiActor,
                 idempotency_key: idemKey,
               });
               sendJson(res, out.reused ? 200 : 202, {
@@ -1137,7 +1239,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 target_checkout: body.target_checkout,
                 provision_mode: body.provision_mode,
                 trigger_source: "ci",
-                requested_by: body.requested_by ?? "ci",
+                requested_by: effectiveCiActor,
                 idempotency_key: idemKey,
               });
               sendJson(res, 202, { kind: "suite", ...out });
@@ -1149,9 +1251,14 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 version_id: body.version_id,
                 environment_id: body.environment_id,
                 target_checkout: body.target_checkout,
+                target_commit: body.target_commit ?? null,
+                target_dirty: Boolean(body.target_dirty),
+                force_rerun: Boolean(body.force_rerun),
+                machine_id: body.machine_id ?? null,
                 provision_mode: body.provision_mode,
                 trigger_source: "ci",
-                requested_by: body.requested_by ?? "ci",
+                requested_by: effectiveCiActor,
+                triggered_by_user_id: operatorPrincipal?.user?.user_id ?? null,
                 idempotency_key: idemKey,
               });
               sendJson(res, out.reused ? 200 : 202, { kind: "scenario", ...out });
@@ -1202,7 +1309,11 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           const runCancelMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cancel$/);
           if (method === "POST" && runCancelMatch) {
             const body = await readJsonBody<{ requested_by?: string }>(req);
-            const run = store.cancelRun(runCancelMatch[1]!, body.requested_by);
+            const cancelActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by;
+            const run = store.cancelRun(runCancelMatch[1]!, cancelActor);
             sendJson(res, 200, { run });
             return;
           }
@@ -1338,6 +1449,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               attached_container?: string | null;
             }>(req);
             assertBoundWorkerIdentity(binding, body.worker_id);
+            store.assertWorkerOwnsActiveAttempt(workerProvisionCreateMatch[1]!, binding.worker_id);
             const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
             if (!fresh) {
               throw new TestLabError(
@@ -1390,9 +1502,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             /^\/api\/workers\/attempts\/([^/]+)\/provision\/([^/]+)$/,
           );
           if (method === "GET" && workerProvisionGetMatch) {
-            authenticateWorker(req);
+            const binding = authenticateWorker(req);
             const job = provisionJobs.get(workerProvisionGetMatch[2]!);
-            if (!job || job.attempt_id !== workerProvisionGetMatch[1]) {
+            if (
+              !job ||
+              job.attempt_id !== workerProvisionGetMatch[1] ||
+              job.worker_id !== binding.worker_id
+            ) {
               sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
               return;
             }

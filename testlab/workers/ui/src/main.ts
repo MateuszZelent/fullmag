@@ -3,11 +3,17 @@ import { createUiRunnerLoop } from "./index.js";
 const portalUrl =
   process.env.FULLMAGVALID_HUB_URL ?? process.env.TESTLAB_PORTAL_URL ?? "http://portal:8080";
 const workerId =
-  process.env.FULLMAGVALID_WORKER_ID ??
-  process.env.TESTLAB_WORKER_ID ??
+  process.env.FULLMAGVALID_WORKER_ID?.trim() ||
+  process.env.TESTLAB_WORKER_ID?.trim() ||
   `runner-ui-${process.pid}`;
 const workerToken =
-  process.env.FULLMAGVALID_WORKER_TOKEN || process.env.TESTLAB_WORKER_TOKEN || undefined;
+  process.env.FULLMAGVALID_WORKER_TOKEN?.trim() ||
+  process.env.TESTLAB_WORKER_TOKEN?.trim() ||
+  undefined;
+if (portalUrl.startsWith("https://") && !workerToken) {
+  console.error("FATAL: FULLMAGVALID_WORKER_TOKEN is required when connecting to an HTTPS FullMagValid Hub.");
+  process.exit(1);
+}
 const pollIntervalMs = Number(
   process.env.FULLMAGVALID_POLL_INTERVAL_MS ?? process.env.TESTLAB_POLL_INTERVAL_MS ?? "1200",
 );

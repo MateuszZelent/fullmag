@@ -39,19 +39,33 @@ function parseCookies(req: IncomingMessage): Record<string, string> {
   return out;
 }
 
-function signState(rawNonce: string, secret: string): string {
-  const sig = createHmac("sha256", secret).update(rawNonce, "utf8").digest("base64url");
-  return `${rawNonce}.${sig}`;
+const VALID_TOKEN_SCOPES = new Set<ApiTokenScope>([
+  "worker:solver",
+  "worker:ui",
+  "provisioner",
+  "reporter",
+  "operator",
+]);
+
+function signState(rawNonce: string, secret: string, ttlSeconds = 600): string {
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const payload = `${rawNonce}.${exp}`;
+  const sig = createHmac("sha256", secret).update(payload, "utf8").digest("base64url");
+  return `${payload}.${sig}`;
 }
 
 function verifySignedState(signed: string, secret: string): string | null {
   const parts = signed.split(".");
-  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
-  const expected = signState(parts[0], secret);
-  const a = Buffer.from(signed, "utf8");
-  const b = Buffer.from(expected, "utf8");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return null;
+  const [nonce, expRaw, sig] = parts;
+  const exp = Number(expRaw);
+  if (!Number.isFinite(exp) || Date.now() > exp * 1000) return null;
+  const payload = `${nonce}.${expRaw}`;
+  const expectedSig = createHmac("sha256", secret).update(payload, "utf8").digest("base64url");
+  const a = Buffer.from(sig, "utf8");
+  const b = Buffer.from(expectedSig, "utf8");
   if (a.length !== b.length) return null;
-  return timingSafeEqual(a, b) ? parts[0] : null;
+  return timingSafeEqual(a, b) ? nonce : null;
 }
 
 function sessionCookieName(isHttps: boolean): string {
@@ -108,13 +122,16 @@ export class AuthController {
           actorLogin: token.owner_github_login ?? `token:${token.token_prefix}`,
           user: null,
           apiToken: token,
-          isAdmin: token.scopes.includes("operator"),
+          // API tokens never inherit admin privilege for token/user administration.
+          isAdmin: false,
         };
       }
     }
 
+    const isHttps = isRequestHttps(req, this.trustProxy, this.publicOrigin);
     const cookies = parseCookies(req);
-    const rawSession = cookies["__Host-fmv_session"] ?? cookies["fmv_session"];
+    // Strict __Host- prefix enforcement under HTTPS — never fall back to unprefixed cookies.
+    const rawSession = cookies[sessionCookieName(isHttps)];
     if (rawSession) {
       const resolved = this.store.resolveUserSession(rawSession);
       if (resolved) {
@@ -141,7 +158,10 @@ export class AuthController {
     return null;
   }
 
-  requireOperatorPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
+  /**
+   * Allows signed-in users, operator tokens, and reporter tokens (for read/query/enqueue/cache routes).
+   */
+  requireAuthenticatedPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
     const principal = this.resolveOptionalPrincipal(req);
     if (!principal) {
       throw new TestLabError(
@@ -156,7 +176,34 @@ export class AuthController {
       !principal.apiToken.scopes.includes("operator") &&
       !principal.apiToken.scopes.includes("reporter")
     ) {
-      throw new ForbiddenError("Ten token API nie posiada uprawnień operatora ani reportera.");
+      throw new ForbiddenError("Ten token API nie posiada uprawnień odczytu/operatora.");
+    }
+    return principal;
+  }
+
+  /**
+   * Allows signed-in users and operator tokens, explicitly rejecting reporter-only tokens
+   * for mutating/destructive operator endpoints (scenarios, activations, references, cancel, issues, backup).
+   */
+  requireOperatorPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
+    const principal = this.requireAuthenticatedPrincipal(req);
+    if (
+      principal.kind === "api_token" &&
+      principal.apiToken &&
+      !principal.apiToken.scopes.includes("operator")
+    ) {
+      throw new ForbiddenError("Ten token API (scope reporter) nie może wykonywać operacji modyfikujących.");
+    }
+    return principal;
+  }
+
+  /**
+   * Restricts token administration strictly to interactive browser user sessions (never API tokens).
+   */
+  requireTokenManagementPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
+    const principal = this.requireAuthenticatedPrincipal(req);
+    if (principal.kind === "api_token") {
+      throw new ForbiddenError("Zarządzanie tokenami API wymaga aktywnej sesji użytkownika w przeglądarce.");
     }
     return principal;
   }
@@ -212,13 +259,15 @@ export class AuthController {
         authenticated: Boolean(principal),
         user: principal?.user ?? null,
         actor: principal?.actorLogin ?? null,
+        is_admin: principal?.isAdmin ?? false,
+        github_repo: this.githubOAuth?.repo ?? null,
         public_origin: this.publicOrigin,
       });
       return true;
     }
 
     if (method === "GET" && pathname === "/api/auth/me") {
-      const principal = this.requireOperatorPrincipal(req);
+      const principal = this.requireAuthenticatedPrincipal(req);
       sendJson(200, {
         auth_mode: this.authMode,
         authenticated: true,
@@ -267,7 +316,8 @@ export class AuthController {
       const code = url.searchParams.get("code")?.trim() ?? "";
       const stateParam = url.searchParams.get("state")?.trim() ?? "";
       const cookies = parseCookies(req);
-      const stateCookie = cookies[stateCookieName(isHttps)] ?? cookies["fmv_oauth_state"] ?? "";
+      // Strict cookie name matching — never fall back to unprefixed cookie under HTTPS.
+      const stateCookie = cookies[stateCookieName(isHttps)] ?? "";
       const verifiedNonce = verifySignedState(stateCookie, this.githubOAuth.sessionSecret);
 
       if (!code || !stateParam || !verifiedNonce || verifiedNonce !== stateParam) {
@@ -334,7 +384,19 @@ export class AuthController {
             },
           },
         );
-        isCollaborator = collabRes.status === 204;
+        if (collabRes.status === 204) {
+          isCollaborator = true;
+        } else if (collabRes.status === 401 || collabRes.status === 403) {
+          console.error(
+            JSON.stringify({
+              event: "fullmagvalid.oauth.collaborator_check_insufficient_scope",
+              repo: this.githubOAuth.repo,
+              login: ghUser.login,
+              status: collabRes.status,
+              hint: "Add collaborator login to FULLMAGVALID_GITHUB_ALLOWED_USERS or grant repository collaborator read permission.",
+            }),
+          );
+        }
       }
 
       if (!isCollaborator) {
@@ -370,7 +432,7 @@ export class AuthController {
 
     if (method === "POST" && pathname === "/api/auth/logout") {
       const cookies = parseCookies(req);
-      const rawSession = cookies["__Host-fmv_session"] ?? cookies["fmv_session"];
+      const rawSession = cookies[sessionCookieName(isHttps)];
       if (rawSession) {
         this.store.revokeUserSession(rawSession);
       }
@@ -389,7 +451,7 @@ export class AuthController {
     }
 
     if (method === "GET" && pathname === "/api/auth/tokens") {
-      const principal = this.requireOperatorPrincipal(req);
+      const principal = this.requireTokenManagementPrincipal(req);
       const tokens = principal.isAdmin
         ? this.store.listApiTokens()
         : principal.user
@@ -400,11 +462,11 @@ export class AuthController {
     }
 
     if (method === "POST" && pathname === "/api/auth/tokens") {
-      const principal = this.requireOperatorPrincipal(req);
+      const principal = this.requireTokenManagementPrincipal(req);
       let ownerUserId = principal.user?.user_id ?? null;
       if (!ownerUserId && principal.kind === "anonymous_dev") {
         const localAdmin = this.store.upsertGitHubUser({
-          github_id: 1,
+          github_id: -1,
           github_login: "local-operator",
           display_name: "Local Operator",
           role: "admin",
@@ -416,23 +478,55 @@ export class AuthController {
       }
 
       const body = await readJson<{
-        label?: string;
-        scopes?: ApiTokenScope[];
-        worker_id?: string | null;
-        worker_type?: "runner-solver" | "runner-ui" | null;
-        allowed_environment_ids?: string[];
+        label?: unknown;
+        scopes?: unknown;
+        worker_id?: unknown;
+        worker_type?: unknown;
+        allowed_environment_ids?: unknown;
       }>();
-      if (!body.label || !Array.isArray(body.scopes) || body.scopes.length === 0) {
-        throw new ValidationError("Wymagane pola: label oraz niepusta tablica scopes.");
+      if (typeof body.label !== "string" || !body.label.trim() || !Array.isArray(body.scopes) || body.scopes.length === 0) {
+        throw new ValidationError("Wymagane pola: label (tekst) oraz niepusta tablica scopes.");
       }
+      const scopes: ApiTokenScope[] = [];
+      for (const sc of body.scopes) {
+        if (typeof sc !== "string" || !VALID_TOKEN_SCOPES.has(sc as ApiTokenScope)) {
+          throw new ValidationError(`Nieznany zakres tokenu API: '${String(sc)}'.`);
+        }
+        scopes.push(sc as ApiTokenScope);
+      }
+      const hasPrivilegedScope = scopes.some(
+        (sc) => sc === "operator" || sc === "provisioner" || sc === "worker:solver" || sc === "worker:ui",
+      );
+      if (hasPrivilegedScope && !principal.isAdmin) {
+        throw new ForbiddenError(
+          "Tylko administrator Hubu może generować tokeny o zakresach operator, provisioner lub worker:*.",
+        );
+      }
+
+      const workerId =
+        typeof body.worker_id === "string" && body.worker_id.trim() ? body.worker_id.trim() : null;
+      const workerType =
+        body.worker_type === null || body.worker_type === undefined || body.worker_type === ""
+          ? null
+          : body.worker_type === "runner-solver" || body.worker_type === "runner-ui"
+            ? body.worker_type
+            : (() => {
+                throw new ValidationError("worker_type musi być równy 'runner-solver' lub 'runner-ui'.");
+              })();
+      if ((scopes.includes("worker:solver") || scopes.includes("worker:ui")) && (!workerId || !workerType)) {
+        throw new ValidationError("Token workera wymaga podania worker_id oraz zgodnego worker_type.");
+      }
+      const allowedEnvironmentIds = Array.isArray(body.allowed_environment_ids)
+        ? body.allowed_environment_ids.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
+        : [];
 
       const { rawToken, token } = this.store.createApiToken({
         owner_user_id: ownerUserId,
-        label: body.label,
-        scopes: body.scopes,
-        worker_id: body.worker_id ?? null,
-        worker_type: body.worker_type ?? null,
-        allowed_environment_ids: body.allowed_environment_ids ?? [],
+        label: body.label.trim(),
+        scopes,
+        worker_id: workerId,
+        worker_type: workerType,
+        allowed_environment_ids: allowedEnvironmentIds,
       });
       sendJson(201, { token_plaintext: rawToken, token });
       return true;
@@ -440,7 +534,7 @@ export class AuthController {
 
     const tokenDeleteMatch = pathname.match(/^\/api\/auth\/tokens\/([^/]+)$/);
     if (method === "DELETE" && tokenDeleteMatch) {
-      const principal = this.requireOperatorPrincipal(req);
+      const principal = this.requireTokenManagementPrincipal(req);
       const actorId = principal.user?.user_id ?? "local-operator";
       const ok = this.store.revokeApiToken(tokenDeleteMatch[1]!, actorId, principal.isAdmin);
       if (!ok) {

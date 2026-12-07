@@ -43,7 +43,15 @@ export interface AuthStatusResponse {
   readonly authenticated: boolean;
   readonly user: AuthUserRecord | null;
   readonly actor: string | null;
+  readonly is_admin: boolean;
+  readonly github_repo: string | null;
   readonly public_origin: string | null;
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setApiUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
 }
 
 export class ApiClientError extends Error {
@@ -77,12 +85,26 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   const text = await response.text();
-  const parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      const candidate = JSON.parse(text) as unknown;
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsed = { error: text.slice(0, 300) };
+    }
+  }
 
   if (!response.ok) {
+    const code = typeof parsed.code === "string" ? parsed.code : "API_ERROR";
+    if (response.status === 401 && code === "AUTH_REQUIRED" && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     throw new ApiClientError(
       response.status,
-      typeof parsed.code === "string" ? parsed.code : "API_ERROR",
+      code,
       typeof parsed.error === "string" ? parsed.error : `HTTP ${response.status}`,
       Array.isArray(parsed.issues) ? (parsed.issues as ValidationIssue[]) : [],
     );

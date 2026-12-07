@@ -33,7 +33,12 @@ import type {
 } from "@testlab/contracts";
 import { validateScenarioDraftInput } from "@testlab/contracts";
 
-import { ApiClientError, type AuthStatusResponse, testlabApi } from "./api/client";
+import {
+  ApiClientError,
+  type AuthStatusResponse,
+  setApiUnauthorizedHandler,
+  testlabApi,
+} from "./api/client";
 import { AppHeader } from "./components/AppHeader";
 import { ApiTokensModal, GitHubAuthGate } from "./components/AuthGateAndTokens";
 import { BottomDock, type BottomDockTabId } from "./components/BottomDock";
@@ -150,6 +155,7 @@ export function App() {
 
   // Auth & tokens modal state
   const [authLoading, setAuthLoading] = useState(true);
+  const [authInitFailed, setAuthInitFailed] = useState(false);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [tokensModalOpen, setTokensModalOpen] = useState(false);
@@ -337,44 +343,56 @@ export function App() {
       );
     } catch (error) {
       if (error instanceof ApiClientError && error.status === 401 && error.code === "AUTH_REQUIRED") {
-        setAuthStatus((prev) => ({
-          auth_mode: "github_oauth",
-          authenticated: false,
-          user: null,
-          actor: null,
-          public_origin: prev?.public_origin ?? null,
-        }));
-        setAuthError("Sesja wygasła — zaloguj się ponownie przez GitHub.");
+        // Handled globally via setApiUnauthorizedHandler(markSessionExpired).
         return;
       }
       setConnected(false);
     }
   }, []);
 
+  const markSessionExpired = useCallback(() => {
+    setTokensModalOpen(false);
+    setAuthStatus((prev) => ({
+      auth_mode: "github_oauth",
+      authenticated: false,
+      user: null,
+      actor: null,
+      is_admin: false,
+      github_repo: prev?.github_repo ?? null,
+      public_origin: prev?.public_origin ?? null,
+    }));
+    setAuthError("Sesja wygasła — zaloguj się ponownie przez GitHub.");
+  }, []);
+
+  useEffect(() => {
+    setApiUnauthorizedHandler(markSessionExpired);
+    return () => setApiUnauthorizedHandler(null);
+  }, [markSessionExpired]);
+
+  const checkAuthStatus = useCallback(async () => {
+    setAuthLoading(true);
+    setAuthInitFailed(false);
+    try {
+      const st = await testlabApi.getAuthStatus();
+      setAuthStatus(st);
+      setAuthError(null);
+      setConnected(true);
+    } catch {
+      setConnected(false);
+      setAuthInitFailed(true);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
   const isAuthLocked = Boolean(
     authStatus && authStatus.auth_mode === "github_oauth" && !authStatus.authenticated,
   );
-  const isAuthReady = !authLoading && !isAuthLocked;
+  const isAuthReady = !authLoading && !authInitFailed && Boolean(authStatus) && !isAuthLocked;
 
   useEffect(() => {
-    let active = true;
-    void (async () => {
-      try {
-        const st = await testlabApi.getAuthStatus();
-        if (!active) return;
-        setAuthStatus(st);
-        setAuthError(null);
-      } catch {
-        if (!active) return;
-        setConnected(false);
-      } finally {
-        if (active) setAuthLoading(false);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, []);
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
 
   useEffect(() => {
     if (!isAuthReady) return;
@@ -386,7 +404,20 @@ export function App() {
     if (!isAuthReady || typeof EventSource === "undefined") return;
     const es = new EventSource("/api/stream");
     es.onopen = () => setConnected(true);
-    es.onerror = () => setConnected(false);
+    es.onerror = () => {
+      setConnected(false);
+      if (authStatus?.auth_mode === "github_oauth") {
+        void testlabApi
+          .getAuthStatus()
+          .then((st) => {
+            if (!st.authenticated) {
+              es.close();
+              markSessionExpired();
+            }
+          })
+          .catch(() => {});
+      }
+    };
 
     const onRunUpdated = (ev: MessageEvent) => {
       try {
@@ -439,7 +470,7 @@ export function App() {
     return () => {
       es.close();
     };
-  }, [isAuthReady]);
+  }, [authStatus?.auth_mode, isAuthReady, markSessionExpired]);
 
   // Honor deep-links returned by `testlab publish` (`/?scenario=<id>&version=<version_id>`)
   // and GitHub Issues reports (`/?run=<lab_run_id>`).
@@ -481,6 +512,10 @@ export function App() {
     })();
   }, [isAuthReady, selectLeftSection]);
 
+  const handleCloseTokensModal = useCallback(() => {
+    setTokensModalOpen(false);
+  }, []);
+
   const handleLogout = useCallback(async () => {
     try {
       await testlabApi.logout();
@@ -488,11 +523,24 @@ export function App() {
       // Ignore logout transport errors and still refresh auth status.
     }
     setTokensModalOpen(false);
+    setStatus(null);
+    setEnvironments([]);
     setScenarios([]);
     setRuns([]);
     setEvents([]);
+    setWorkers([]);
+    setSuites([]);
+    setPipelines([]);
+    setPipelineRuns([]);
+    setSchedules([]);
+    setCheckouts([]);
     setSelectedScenario(null);
+    setSelectedVersionId(null);
     setSelectedRunId(null);
+    setSelectedRunVersion(null);
+    setDraftState(createNeutralDraftState("solver_headless"));
+    setDraftDirty(false);
+    setEditingScenarioId(null);
     try {
       const st = await testlabApi.getAuthStatus();
       setAuthStatus(st);
@@ -500,7 +548,7 @@ export function App() {
     } catch {
       setAuthStatus((prev) =>
         prev
-          ? { ...prev, authenticated: false, user: null, actor: null }
+          ? { ...prev, authenticated: false, user: null, actor: null, is_admin: false }
           : null,
       );
     }
@@ -696,6 +744,8 @@ export function App() {
       overrides?: {
         readonly environmentId?: string;
         readonly targetCheckout?: string | null;
+        readonly targetCommit?: string | null;
+        readonly forceRerun?: boolean;
         readonly provisionMode?: "reuse_or_build" | "rebuild" | "none" | null;
       },
     ) => {
@@ -733,11 +783,17 @@ export function App() {
         const preferredCheckout =
           overrides?.targetCheckout !== undefined ? overrides.targetCheckout : selectedCheckout;
         const effectiveCheckout = usesFullmagProvision ? preferredCheckout || "master" : null;
+        const effectiveCommit =
+          overrides?.targetCommit !== undefined
+            ? overrides.targetCommit
+            : effectiveCheckout
+              ? (checkouts.find((c) => c.checkout_id === effectiveCheckout)?.commit_sha ?? null)
+              : null;
         const effectiveProvisionMode = usesFullmagProvision
           ? (overrides?.provisionMode ?? provisionMode)
           : null;
 
-        const signature = `${scenarioId}|${versionId ?? ""}|${compatibleEnv.environment_id}|${targetVer.profile}|${effectiveCheckout ?? ""}`;
+        const signature = `${scenarioId}|${versionId ?? ""}|${compatibleEnv.environment_id}|${targetVer.profile}|${effectiveCheckout ?? ""}|${effectiveCommit ?? ""}|${overrides?.forceRerun ? "force" : "dedup"}`;
         if (!runIdemRef.current || runIdemRef.current.signature !== signature) {
           runIdemRef.current = {
             signature,
@@ -751,6 +807,8 @@ export function App() {
           environment_id: compatibleEnv.environment_id,
           requested_profile: targetVer.profile,
           target_checkout: effectiveCheckout,
+          target_commit: effectiveCommit,
+          force_rerun: Boolean(overrides?.forceRerun),
           provision_mode: effectiveProvisionMode,
           requested_by: authStatus?.actor ?? "operator",
           idempotency_key: runIdemRef.current.key,
@@ -786,7 +844,7 @@ export function App() {
         setQueueingRun(false);
       }
     },
-    [authStatus?.actor, environments, provisionMode, queueingRun, refreshPortal, selectedCheckout, selectedEnvId, selectedScenario],
+    [authStatus?.actor, checkouts, environments, provisionMode, queueingRun, refreshPortal, selectedCheckout, selectedEnvId, selectedScenario],
   );
 
   const handleRerunRun = useCallback(
@@ -794,6 +852,8 @@ export function App() {
       handleEnqueueRun(run.scenario_id, run.version_id, {
         environmentId: run.environment_id,
         targetCheckout: run.target_checkout,
+        targetCommit: run.target_commit,
+        forceRerun: true,
         provisionMode: run.provision_mode,
       }),
     [handleEnqueueRun],
@@ -1137,12 +1197,36 @@ export function App() {
     );
   }
 
+  if (authInitFailed) {
+    return (
+      <div className="tl-auth-gate" data-testid="auth-network-error-gate">
+        <div className="tl-auth-card" style={{ textAlign: "center" }}>
+          <div className="fm-header__logo tl-header-logo-mark" style={{ margin: "0 auto 12px" }} aria-hidden="true">
+            FV
+          </div>
+          <h1 className="tl-auth-title">FullMagValid</h1>
+          <p className="tl-auth-copy">
+            Nie udało się połączyć z centralnym serwerem FullMagValid. Sprawdź połączenie z siecią uczelnianą lub stan usługi Hubu.
+          </p>
+          <button
+            type="button"
+            className="fm-button fm-button--primary tl-auth-cta"
+            onClick={() => void checkAuthStatus()}
+          >
+            Spróbuj ponownie
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (isAuthLocked) {
     return (
       <GitHubAuthGate
         theme={theme}
         onToggleTheme={toggleTheme}
         publicOrigin={authStatus?.public_origin ?? null}
+        githubRepo={authStatus?.github_repo ?? null}
         errorMessage={authError}
       />
     );
@@ -1780,9 +1864,10 @@ export function App() {
 
       <ApiTokensModal
         open={tokensModalOpen}
+        isAdmin={Boolean(authStatus?.is_admin)}
         environments={environments}
         publicOrigin={authStatus?.public_origin ?? null}
-        onClose={() => setTokensModalOpen(false)}
+        onClose={handleCloseTokensModal}
       />
     </div>
   );

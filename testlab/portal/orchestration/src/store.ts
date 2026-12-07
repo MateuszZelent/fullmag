@@ -136,16 +136,19 @@ export function computeValidationKey(input: {
   readonly scenarioId: string;
   readonly packageSha256: string;
   readonly requestedProfile: string;
+  readonly environmentId?: string | null;
 }): string | null {
   if (input.targetDirty) return null;
   const normalizedCommit = typeof input.commitSha === "string" ? input.commitSha.trim().toLowerCase() : "";
   if (!COMMIT_SHA_RE.test(normalizedCommit)) return null;
+  const envId = typeof input.environmentId === "string" && input.environmentId.trim() ? input.environmentId.trim() : null;
   return sha256Json({
     v: 1,
     commit_sha: normalizedCommit,
     scenario_id: input.scenarioId.trim(),
     package_sha256: input.packageSha256.trim().toLowerCase(),
     profile: input.requestedProfile.trim(),
+    ...(envId ? { environment_id: envId } : {}),
   });
 }
 
@@ -1199,10 +1202,14 @@ export class TestLabStore {
       );
     }
     const safeRel = sanitizeRelativePath(req.relative_path, "relative_path");
-    const contentType =
+    const rawContentType =
       typeof req.content_type === "string" && req.content_type.trim().length > 0
         ? req.content_type.trim()
         : "application/octet-stream";
+    if (/[\r\n]/.test(rawContentType)) {
+      throw new ValidationError("Pole content_type nie może zawierać znaków nowej linii.");
+    }
+    const contentType = rawContentType;
     const producer: "worker" | "observer" = req.producer === "observer" ? "observer" : "worker";
 
     this.reconcileExpiredLeases();
@@ -1443,6 +1450,7 @@ export class TestLabStore {
           row.target_commit === null || row.target_commit === undefined
             ? null
             : String(row.target_commit),
+        target_dirty: Boolean(row.target_dirty),
         provision_mode:
           row.provision_mode === null || row.provision_mode === undefined
             ? null
@@ -1610,16 +1618,23 @@ export class TestLabStore {
       environment_id: rawEnvironmentId,
       requested_profile: rawRequestedProfile,
       ...(rawTargetCheckout ? { target_checkout: rawTargetCheckout } : {}),
+      ...(rawTargetCommit ? { target_commit: rawTargetCommit } : {}),
+      ...(targetDirty ? { target_dirty: true } : {}),
+      ...(forceRerun ? { force_rerun: true } : {}),
+      ...(machineId ? { machine_id: machineId } : {}),
       ...(rawProvisionMode ? { provision_mode: rawProvisionMode } : {}),
       trigger_source: triggerSource,
       requested_by: requestedBy,
     });
 
+    this.reconcileExpiredLeases();
     const outcome = this.runInTransaction(() => {
       if (key) {
         const existing = this.db
-          .prepare("SELECT lab_run_id, request_payload_hash FROM lab_runs WHERE idempotency_key = ?")
-          .get(key) as { lab_run_id: string; request_payload_hash: string | null } | undefined;
+          .prepare("SELECT lab_run_id, request_payload_hash, status, target_dirty FROM lab_runs WHERE idempotency_key = ?")
+          .get(key) as
+          | { lab_run_id: string; request_payload_hash: string | null; status: string; target_dirty: number }
+          | undefined;
         if (existing) {
           if (existing.request_payload_hash !== payloadHash) {
             throw new ConflictError(
@@ -1627,7 +1642,13 @@ export class TestLabStore {
               "IDEMPOTENCY_CONFLICT",
             );
           }
-          return { labRunId: existing.lab_run_id, reused: true, dedupStatus: "cache_hit" as RunDedupStatus };
+          const replayStatus: RunDedupStatus =
+            existing.status === "queued" || existing.status === "running"
+              ? "in_progress"
+              : existing.target_dirty
+                ? "executed"
+                : "cache_hit";
+          return { labRunId: existing.lab_run_id, reused: true, dedupStatus: replayStatus };
         }
       }
 
@@ -1758,6 +1779,7 @@ export class TestLabStore {
         scenarioId: scenario.scenario_id,
         packageSha256: version.package_sha256,
         requestedProfile,
+        environmentId: resolvedEnv.environment_id,
       });
 
       if (validationKey && !forceRerun) {
@@ -2861,9 +2883,42 @@ export class TestLabStore {
           )
           .run(req.target_commit ?? null, req.target_software_version ?? null, now, attemptId);
         if (req.target_commit) {
+          const runMeta = this.db
+            .prepare(
+              `SELECT r.scenario_id, r.version_id, r.environment_id, r.requested_profile, r.target_dirty, v.package_sha256
+                 FROM lab_runs r
+                 JOIN scenario_versions v ON v.version_id = r.version_id
+                WHERE r.lab_run_id = ?`,
+            )
+            .get(labRunId) as
+            | {
+                scenario_id: string;
+                version_id: string;
+                environment_id: string;
+                requested_profile: string;
+                target_dirty: number;
+                package_sha256: string;
+              }
+            | undefined;
+          const computedKey = runMeta
+            ? computeValidationKey({
+                commitSha: req.target_commit,
+                targetDirty: Boolean(runMeta.target_dirty),
+                scenarioId: runMeta.scenario_id,
+                packageSha256: runMeta.package_sha256,
+                requestedProfile: runMeta.requested_profile,
+                environmentId: runMeta.environment_id,
+              })
+            : null;
           this.db
-            .prepare("UPDATE lab_runs SET target_commit = ?, updated_at = ? WHERE lab_run_id = ?")
-            .run(req.target_commit, now, labRunId);
+            .prepare(
+              `UPDATE lab_runs
+                  SET target_commit = ?,
+                      validation_key = COALESCE(validation_key, ?),
+                      updated_at = ?
+                WHERE lab_run_id = ?`,
+            )
+            .run(req.target_commit, computedKey, now, labRunId);
         }
       }
 
@@ -5896,6 +5951,24 @@ export class TestLabStore {
       .run(nowIso(), tokenHash);
   }
 
+  assertWorkerOwnsActiveAttempt(attemptId: string, workerId: string): void {
+    const row = this.db
+      .prepare(
+        `SELECT status, claimed_by_worker_id
+           FROM run_attempts
+          WHERE attempt_id = ?`,
+      )
+      .get(attemptId) as { status: string; claimed_by_worker_id: string | null } | undefined;
+    if (!row) {
+      throw new NotFoundError(`Nie znaleziono próby '${attemptId}'.`);
+    }
+    if (row.claimed_by_worker_id !== workerId || (row.status !== "running" && row.status !== "reconciling")) {
+      throw new ForbiddenError(
+        `Wykonawca '${workerId}' nie posiada aktywnej dzierżawy próby '${attemptId}'.`,
+      );
+    }
+  }
+
   createApiToken(input: {
     readonly owner_user_id: string;
     readonly label: string;
@@ -5904,7 +5977,7 @@ export class TestLabStore {
     readonly worker_type?: "runner-solver" | "runner-ui" | null;
     readonly allowed_environment_ids?: readonly string[];
   }): { readonly rawToken: string; readonly token: ApiTokenRecord } {
-    const label = input.label.trim();
+    const label = typeof input.label === "string" ? input.label.trim() : "";
     if (!label) {
       throw new ValidationError("Pole label tokenu jest wymagane.");
     }
@@ -5919,13 +5992,19 @@ export class TestLabStore {
     if (scopes.length === 0) {
       throw new ValidationError("Token musi posiadać co najmniej jeden zakres uprawnień (scope).");
     }
+    const workerId = input.worker_id?.trim() || null;
+    const workerType = input.worker_type ?? null;
+    if (workerType !== null && workerType !== "runner-solver" && workerType !== "runner-ui") {
+      throw new ValidationError("Nieprawidłowa wartość worker_type (dozwolone: runner-solver, runner-ui).");
+    }
+    if ((scopes.includes("worker:solver") || scopes.includes("worker:ui")) && (!workerId || !workerType)) {
+      throw new ValidationError("Token workera wymaga worker_id oraz worker_type.");
+    }
     const now = nowIso();
     const tokenId = `tok_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const rawToken = `fmv_${randomBytes(32).toString("base64url")}`;
     const tokenPrefix = rawToken.slice(0, 12);
     const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
-    const workerId = input.worker_id?.trim() || null;
-    const workerType = input.worker_type ?? null;
     const allowedEnvs = (input.allowed_environment_ids ?? []).map((e) => e.trim()).filter(Boolean);
 
     this.db
@@ -6008,6 +6087,7 @@ export class TestLabStore {
   lookupValidationCache(input: {
     readonly scenario_id: string;
     readonly version_id?: string | null;
+    readonly environment_id?: string | null;
     readonly target_commit: string | null;
     readonly target_dirty?: boolean;
     readonly requested_profile?: string | null;
@@ -6015,22 +6095,40 @@ export class TestLabStore {
     if (input.target_dirty) {
       return { validation_key: null, status: "ineligible_dirty", existing_run: null };
     }
+    this.reconcileExpiredLeases();
     const scenario = this.getScenario(input.scenario_id);
     if (!scenario) {
       return { validation_key: null, status: "miss", existing_run: null };
     }
     const pinnedVersionId = input.version_id ?? scenario.active_version_id ?? scenario.latest_version_id;
     const version = this.getVersion(pinnedVersionId);
-    if (!version) {
+    if (!version || version.scenario_id !== scenario.scenario_id) {
       return { validation_key: null, status: "miss", existing_run: null };
     }
     const profile = input.requested_profile?.trim() || version.profile;
+    let resolvedEnvId = input.environment_id?.trim() || null;
+    if (!resolvedEnvId) {
+      const needsGpu = profileRequiresGpu(profile);
+      const envs = this.listEnvironments().filter(
+        (e) =>
+          e.supported_modes.includes(version.mode) &&
+          (!needsGpu || (e.hardware_profile.gpu_available === true && e.capabilities.includes("gpu"))),
+      );
+      const picked =
+        envs.find((e) => e.status === "online" && e.target_key === version.target) ??
+        envs.find((e) => e.status === "online" && e.default_profile === profile) ??
+        envs.find((e) => e.status === "online" && !e.capabilities.includes("fullmag-checkout-provision")) ??
+        envs.find((e) => e.status === "online") ??
+        envs[0];
+      resolvedEnvId = picked?.environment_id ?? null;
+    }
     const validationKey = computeValidationKey({
       commitSha: input.target_commit,
       targetDirty: false,
       scenarioId: scenario.scenario_id,
       packageSha256: version.package_sha256,
       requestedProfile: profile,
+      environmentId: resolvedEnvId,
     });
     if (!validationKey) {
       return { validation_key: null, status: "miss", existing_run: null };
@@ -6144,6 +6242,10 @@ export class TestLabStore {
            WHERE lab_run_id = ?`,
         )
         .run(input.issue_number, input.issue_url, now, input.last_lab_run_id);
+      const updatedRun = this.getRun(input.last_lab_run_id);
+      if (updatedRun) {
+        this.emitStream("run.updated", { run: updatedRun }, { lab_run_id: updatedRun.lab_run_id });
+      }
     }
 
     const row = this.db

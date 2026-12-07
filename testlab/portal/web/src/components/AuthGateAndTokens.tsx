@@ -24,6 +24,7 @@ export interface GitHubAuthGateProps {
   readonly theme: PortalTheme;
   readonly onToggleTheme: () => void;
   readonly publicOrigin: string | null;
+  readonly githubRepo?: string | null;
   readonly errorMessage?: string | null;
 }
 
@@ -55,7 +56,7 @@ export function GitHubAuthGate(props: GitHubAuthGateProps) {
         <p className="tl-auth-copy">
           Dostęp do wyników walidacji, kolejki uruchomień oraz tokenów stacji roboczych wymaga
           uwierzytelnienia kontem GitHub ze statusem współpracownika repozytorium{" "}
-          <code>MateuszZelent/fullmag</code>.
+          <code>{props.githubRepo ?? "MateuszZelent/fullmag"}</code>.
         </p>
 
         {props.errorMessage ? (
@@ -173,18 +174,25 @@ function formatIsoShort(iso: string | null): string {
 
 export interface ApiTokensModalProps {
   readonly open: boolean;
+  readonly isAdmin: boolean;
   readonly environments: readonly EnvironmentRecord[];
   readonly publicOrigin: string | null;
   readonly onClose: () => void;
 }
 
 export function ApiTokensModal(props: ApiTokensModalProps) {
+  const availablePresets = props.isAdmin
+    ? TOKEN_PRESETS
+    : TOKEN_PRESETS.filter((p) => p.id === "reporter");
+
   const [tokens, setTokens] = useState<ApiTokenRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [presetId, setPresetId] = useState<TokenPresetId>("worker-solver");
+  const [presetId, setPresetId] = useState<TokenPresetId>(
+    props.isAdmin ? "worker-solver" : "reporter",
+  );
   const [label, setLabel] = useState("");
   const [workerId, setWorkerId] = useState("");
   const [selectedEnvs, setSelectedEnvs] = useState<string[]>([
@@ -200,9 +208,26 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(props.onClose);
+  onCloseRef.current = props.onClose;
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activePreset =
-    TOKEN_PRESETS.find((p) => p.id === presetId) ?? TOKEN_PRESETS[0]!;
+    availablePresets.find((p) => p.id === presetId) ?? availablePresets[0]!;
+
+  useEffect(() => {
+    if (!props.isAdmin && presetId !== "reporter") {
+      setPresetId("reporter");
+      setWorkerId("");
+      setSelectedEnvs([]);
+    }
+  }, [props.isAdmin, presetId]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const loadTokens = useCallback(async () => {
     setLoading(true);
@@ -232,7 +257,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        props.onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -240,7 +265,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
       window.removeEventListener("keydown", onKeyDown);
       previousFocusRef.current?.focus();
     };
-  }, [props.open, props.onClose, loadTokens]);
+  }, [props.open, loadTokens]);
 
   if (!props.open) return null;
 
@@ -341,7 +366,8 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedField(field);
-      setTimeout(() => setCopiedField(null), 1800);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedField(null), 1800);
     } catch {
       // Ignore clipboard permission errors.
     }
@@ -448,7 +474,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
                   value={presetId}
                   onChange={(e) => handleSelectPreset(e.target.value as TokenPresetId)}
                 >
-                  {TOKEN_PRESETS.map((p) => (
+                  {availablePresets.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.label}
                     </option>

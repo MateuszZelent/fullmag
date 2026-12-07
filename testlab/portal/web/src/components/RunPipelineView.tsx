@@ -179,6 +179,13 @@ export function RunPipelineView(props: RunPipelineViewProps) {
   const [telemetryRows, setTelemetryRows] = useState<TelemetrySampleRow[]>([]);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setLiveRun(props.run);
@@ -437,7 +444,8 @@ export function RunPipelineView(props: RunPipelineViewProps) {
     try {
       await navigator.clipboard.writeText(raw);
       setCopiedLogs(true);
-      setTimeout(() => setCopiedLogs(false), 1600);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedLogs(false), 1600);
     } catch {
       // Ignore clipboard failure.
     }

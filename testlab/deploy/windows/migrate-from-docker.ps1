@@ -3,9 +3,10 @@
 .SYNOPSIS
   Migrates SQLite database and artifacts from the running Docker TestLab portal container to native Windows F:\FullMagValid.
 .DESCRIPTION
-  - Performs an online, WAL-safe VACUUM INTO snapshot inside the running Docker container
-  - Copies the snapshot into F:\FullMagValid\data\fullmagvalid.sqlite (backing up any existing DB first)
-  - Copies /var/lib/testlab/artifacts into F:\FullMagValid\artifacts
+  - Stops FullMagValid-Server scheduled task (if installed) before touching target SQLite files
+  - Backs up and removes any existing fullmagvalid.sqlite plus -wal/-shm sidecars to prevent WAL corruption
+  - Performs an online, WAL-safe VACUUM INTO snapshot (with busy_timeout=10000) inside the Docker container
+  - Copies database and artifacts into F:\FullMagValid\
   - Runs PRAGMA integrity_check and scenario count verification using native Windows node:sqlite
   - Stops the legacy Docker portal container to free 127.0.0.1:4180 (while keeping its Docker volume intact as rollback)
 #>
@@ -24,28 +25,60 @@ function Write-Step([string]$Msg) {
     Write-Host "==> $Msg" -ForegroundColor Cyan
 }
 
+function Invoke-NativeCapture([scriptblock]$Command) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $lines = & $Command 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    return @{
+        ExitCode = $code
+        Output   = (($lines | ForEach-Object { [string]$_ }) -join "`n").Trim()
+    }
+}
+
 Write-Step "1/5 Verifying Docker container '$PortalContainer' and Windows Node.js"
 $dockerCmd = Get-Command docker.exe -ErrorAction SilentlyContinue
 if (-not $dockerCmd) { throw "docker.exe not found in PATH." }
 $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
 if (-not $nodeCmd) { throw "node.exe not found in PATH." }
 
-$running = (& $dockerCmd.Source inspect -f "{{.State.Running}}" $PortalContainer 2>$null).Trim()
-if ($running -ne "true") {
+$inspect = Invoke-NativeCapture { & $dockerCmd.Source inspect -f "{{.State.Running}}" $PortalContainer }
+if ($inspect.ExitCode -ne 0 -or $inspect.Output -ne "true") {
     throw "Container '$PortalContainer' is not running. Start it before migration or skip migration for a fresh database."
 }
 
+# Stop native Windows FullMagValid-Server if already installed so SQLite files are never overwritten live.
+$existingTask = Get-ScheduledTask -TaskName "FullMagValid-Server" -ErrorAction SilentlyContinue
+if ($existingTask) {
+    Write-Host "Stopping existing FullMagValid-Server task before database replacement..."
+    Stop-ScheduledTask -TaskName "FullMagValid-Server" -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+}
+
+$DataRoot = $DataRoot.TrimEnd("\")
 $dataDir = Join-Path $DataRoot "data"
 $artifactsDir = Join-Path $DataRoot "artifacts"
 New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
 New-Item -ItemType Directory -Path $artifactsDir -Force | Out-Null
 
 $targetDb = Join-Path $dataDir "fullmagvalid.sqlite"
-if (Test-Path $targetDb) {
-    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+if (Test-Path -LiteralPath $targetDb) {
     $backupPath = "$targetDb.bak-$stamp"
     Copy-Item -LiteralPath $targetDb -Destination $backupPath -Force
     Write-Host "Existing database backed up to: $backupPath"
+}
+# Always remove stale WAL/SHM sidecar files before replacing the main SQLite database file!
+foreach ($sidecar in @("$targetDb-wal", "$targetDb-shm")) {
+    if (Test-Path -LiteralPath $sidecar) {
+        Copy-Item -LiteralPath $sidecar -Destination "$sidecar.bak-$stamp" -Force
+        Remove-Item -LiteralPath $sidecar -Force
+        Write-Host "Cleared stale SQLite sidecar: $sidecar"
+    }
 }
 
 Write-Step "2/5 Taking online WAL-safe SQLite snapshot (VACUUM INTO) inside $PortalContainer"
@@ -54,6 +87,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { rmSync } from 'node:fs';
 rmSync('/tmp/fullmagvalid-migrate.sqlite', { force: true });
 const db = new DatabaseSync('/var/lib/testlab/db/testlab.sqlite');
+db.exec('PRAGMA busy_timeout = 10000;');
 db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
 db.exec("VACUUM INTO '/tmp/fullmagvalid-migrate.sqlite';");
 const sc = db.prepare('SELECT COUNT(*) AS n FROM scenarios').get();
@@ -61,20 +95,22 @@ const runs = db.prepare('SELECT COUNT(*) AS n FROM lab_runs').get();
 console.log(JSON.stringify({ scenarios: sc.n, runs: runs.n }));
 db.close();
 '@
-$srcSummaryRaw = ($snapshotJs | & $dockerCmd.Source exec -i $PortalContainer node --input-type=module -).Trim()
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to create SQLite snapshot inside $PortalContainer."
+$snapRes = Invoke-NativeCapture {
+    $snapshotJs | & $dockerCmd.Source exec -i $PortalContainer node --no-warnings --input-type=module -
 }
-$srcSummary = $srcSummaryRaw | ConvertFrom-Json
+if ($snapRes.ExitCode -ne 0) {
+    throw "Failed to create SQLite snapshot inside ${PortalContainer}: $($snapRes.Output)"
+}
+$srcSummary = ($snapRes.Output -split "`n")[-1].Trim() | ConvertFrom-Json
 Write-Host "Source container counts: scenarios=$($srcSummary.scenarios), runs=$($srcSummary.runs)"
 
 Write-Step "3/5 Copying database and artifacts into $DataRoot"
-& $dockerCmd.Source cp "${PortalContainer}:/tmp/fullmagvalid-migrate.sqlite" $targetDb
-if ($LASTEXITCODE -ne 0) { throw "docker cp database failed." }
-& $dockerCmd.Source exec $PortalContainer rm -f /tmp/fullmagvalid-migrate.sqlite | Out-Null
+$cpDb = Invoke-NativeCapture { & $dockerCmd.Source cp "${PortalContainer}:/tmp/fullmagvalid-migrate.sqlite" $targetDb }
+if ($cpDb.ExitCode -ne 0) { throw "docker cp database failed: $($cpDb.Output)" }
+Invoke-NativeCapture { & $dockerCmd.Source exec $PortalContainer rm -f /tmp/fullmagvalid-migrate.sqlite } | Out-Null
 
-& $dockerCmd.Source cp "${PortalContainer}:/var/lib/testlab/artifacts/." $artifactsDir
-if ($LASTEXITCODE -ne 0) { throw "docker cp artifacts failed." }
+$cpArt = Invoke-NativeCapture { & $dockerCmd.Source cp "${PortalContainer}:/var/lib/testlab/artifacts/." $artifactsDir }
+if ($cpArt.ExitCode -ne 0) { throw "docker cp artifacts failed: $($cpArt.Output)" }
 
 Write-Step "4/5 Verifying migrated SQLite integrity on Windows"
 $verifyJs = @'
@@ -89,12 +125,14 @@ db.close();
 $prevVerifyDb = $env:FMV_VERIFY_DB
 $env:FMV_VERIFY_DB = $targetDb
 try {
-    $dstSummaryRaw = ($verifyJs | & $nodeCmd.Source --input-type=module -).Trim()
+    $verRes = Invoke-NativeCapture {
+        $verifyJs | & $nodeCmd.Source --no-warnings --input-type=module -
+    }
 } finally {
     $env:FMV_VERIFY_DB = $prevVerifyDb
 }
-if ($LASTEXITCODE -ne 0) { throw "Integrity check failed on $targetDb." }
-$dstSummary = $dstSummaryRaw | ConvertFrom-Json
+if ($verRes.ExitCode -ne 0) { throw "Integrity check failed on ${targetDb}: $($verRes.Output)" }
+$dstSummary = ($verRes.Output -split "`n")[-1].Trim() | ConvertFrom-Json
 if ($dstSummary.integrity -ne "ok") {
     throw "SQLite integrity_check failed: $($dstSummary.integrity)"
 }
@@ -106,7 +144,8 @@ Write-Host "Verified migrated DB: integrity=ok, scenarios=$($dstSummary.scenario
 Write-Step "5/5 Finalizing legacy container state"
 if (-not $KeepLegacyRunning) {
     Write-Host "Stopping legacy container '$PortalContainer' (Docker volumes remain untouched as backup)..."
-    & $dockerCmd.Source stop $PortalContainer | Out-Null
+    $stopRes = Invoke-NativeCapture { & $dockerCmd.Source stop $PortalContainer }
+    if ($stopRes.ExitCode -ne 0) { throw "Failed to stop ${PortalContainer}: $($stopRes.Output)" }
     Write-Host "Stopped '$PortalContainer'. Port 127.0.0.1:4180 is now free for install-hub.ps1." -ForegroundColor Green
 } else {
     Write-Host "Keeping '$PortalContainer' running (-KeepLegacyRunning specified)."

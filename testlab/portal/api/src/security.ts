@@ -7,14 +7,8 @@ export interface SecurityHeaderOptions {
 
 export function isRequestHttps(req: IncomingMessage, trustProxy: boolean, publicOrigin: string | null): boolean {
   if (publicOrigin?.startsWith("https://")) {
-    if (trustProxy) {
-      const forwardedProto = req.headers["x-forwarded-proto"];
-      if (typeof forwardedProto === "string") {
-        const first = forwardedProto.split(",")[0]?.trim().toLowerCase();
-        if (first === "https") return true;
-        if (first === "http") return false;
-      }
-    }
+    // Once configured for an HTTPS public origin, never allow a spoofed/downgraded
+    // X-Forwarded-Proto: http header to strip Secure/__Host- cookies or HSTS.
     return true;
   }
   if (trustProxy) {
@@ -88,9 +82,10 @@ export function isFetchMetadataAllowed(
   const mode = typeof modeRaw === "string" ? modeRaw.trim().toLowerCase() : "";
   const dest = typeof destRaw === "string" ? destRaw.trim().toLowerCase() : "";
 
-  // Allow standard top-level GET navigations (including GitHub OAuth redirects back to callback).
+  // Allow standard top-level GET navigations (including GitHub OAuth redirects back to callback
+  // and links from sibling subdomains such as *.mzelent.pl which send Sec-Fetch-Site: same-site).
   if (
-    site === "cross-site" &&
+    (site === "cross-site" || site === "same-site") &&
     method === "GET" &&
     mode === "navigate" &&
     dest !== "object" &&
