@@ -22332,6 +22332,16 @@
               "model": {
                 "$ref": "#/components/schemas/OerstedFieldModel"
               },
+              "realization": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SceneOerstedRealization"
+                  }
+                ]
+              },
               "source": {
                 "type": "string"
               }
@@ -42807,6 +42817,13 @@
             "$ref": "#/components/schemas/UnsupportedAuthoringRecord"
           }
         ]
+      },
+      "SceneOerstedRealization": {
+        "enum": [
+          "fem_vector_potential",
+          "direct_tetra_quadrature"
+        ],
+        "type": "string"
       },
       "SceneOerstedTimeDependence": {
         "oneOf": [

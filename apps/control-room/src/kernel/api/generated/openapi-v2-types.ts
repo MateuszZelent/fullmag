@@ -15662,6 +15662,7 @@ export interface components {
             /** @enum {string} */
             kind: "oersted_field";
             model: components["schemas"]["OerstedFieldModel"];
+            realization?: null | components["schemas"]["SceneOerstedRealization"];
             source: string;
         };
         KnownSceneSpinTorque: {
@@ -20925,6 +20926,8 @@ export interface components {
             };
         };
         SceneOerstedField: components["schemas"]["KnownSceneOerstedField"] | components["schemas"]["UnsupportedAuthoringRecord"];
+        /** @enum {string} */
+        SceneOerstedRealization: "fem_vector_potential" | "direct_tetra_quadrature";
         SceneOerstedTimeDependence: {
             /** @enum {string} */
             kind: "constant";
