@@ -2586,7 +2586,7 @@ int fullmag_fdm_backend_set_multilayer_layer_volume_transfer_v1(
     (void)handle; (void)layer_index; (void)push_offsets; (void)push_indices; (void)push_weights;
     (void)push_cell_count; (void)push_entry_count; (void)pull_offsets; (void)pull_indices;
     (void)pull_weights; (void)pull_cell_count; (void)pull_entry_count;
-    return FULLMAG_FDM_ERR_UNAVAILABLE;
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
 #endif
 }
 
