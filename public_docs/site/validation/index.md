@@ -15,17 +15,16 @@ to the active source revision and device identity, and an accepted tolerance all
 source presence, nor compilation, nor skipped tests, nor superseded historical snapshots can promote
 a lane.
 
-## Validation tracks
+## Validation categories
 
-FullMag organizes numerical verification into five complementary tracks:
+FullMag's validation suite is organized into four categorized tracks:
 
-| Track | Scope | Representative benchmarks and gates | Reference page |
-|---|---|---|---|
-| **Analytical cases** | Closed-form continuum and algebraic oracles independent of external micromagnetic codes | Aharoni (1998) exact rectangular prism demagnetization ($300\times 300\times 5\;\mathrm{nm}$ Permalloy), exchange sinusoidal Laplacian mode, uniformly magnetized sphere, Osborn ellipsoid demagnetization factors, macrospin LLG/STT/DMI/thermal contracts, modal Kittel and Kalinikos–Slavin dispersion ({doc}`../numerical-methods/eigensolvers/modal-validation`), bidirectional magnetoelastic and pure-phonon analytical gates (`G1`–`G8` and `elastic_only` Bulk/Lamb/Rayleigh/Love/Sezawa), and research-only quasistatic / full-wave FIT surface gap-port contracts | {doc}`analytical-cases` |
-| **µMAG standard problems** | Community micromagnetic benchmarks and external-solver dispersion harnesses | NIST µMAG Standard Problem 4 (strict FEM and FDM relaxation and dynamic reversal), bounded µMAG Standard Problem 5 FDM CPU/CUDA FP64 fixed-step `converged_demag` qualification, and the COMSOL-aligned nonzero-$k$ spin-wave dispersion harness | {doc}`mumag-standard-problems` |
-| **CPU/GPU parity** | Same-discretization agreement and strict device residency across CPU and GPU lanes | RTX 4080 SUPER (SM 8.9) and RTX 5050 A/B parity campaigns covering FDM CUDA core (PR #561), FDM STT/SHE/M1 (PR #562), FEM GPU core demag and time-stepping (PR #550 / #564), FEM `pure_prism_p2` and unified CSR DMI (PR #577), FEM Wave 3 PGBB/kernels/driven response (PR #578), FEM Wave 2 multiphysics (PR #567), guarded GPU modal eigensolvers (PR #539 / #558), and bidirectional magnetoelasticity (`G8` FDM/FEM CPU/GPU parity $< 10^{-14}$) | {doc}`cpu-gpu-parity` |
-| **FEM/FDM comparison** | Cross-discretization physics agreement and backend state transfer | $300\times 300\times 5\;\mathrm{nm}$ Permalloy thin-film cross-backend comparison (Aharoni, FullMag FDM GPU, MuMax3 3.12, FEM `tet P2`, `mixed prism P1`, and `pure_prism_p2`), 4-lane µMAG SP4 relaxation comparison, periodic airbox supercell consistency, YIG/GGG coupled magnetoelastic FDM$\leftrightarrow$FEM parity (`G8`: `3.69e-5`), and conservative FDM $\leftrightarrow$ FEM state transfer | {doc}`fem-fdm-comparison` |
-| **Qualification governance** | Authoritative fail-closed 4-lane `(FDM CPU / FDM GPU / FEM CPU / FEM GPU)` support and release-readiness ledger | Capability matrix synchronization, universal relaxation gate (`FM-RELAX-017 QUALIFIED` 16/16), 4-lane magnetoelastic & pure-phonon qualification (`G1`–`G13`, 4-rank MPI `G8`, `elastic_only`), `frozen_spins.v1` **`QUALIFIED` (60/60)**, MTJ M3.1–M3.3, D-07 Phase E, canonical Oersted OE-F1/OE-F2, and explicit open gaps | {doc}`qualification-status` |
+| Category | Scope & included pages |
+|---|---|
+| **{doc}`general/index`** | Cross-cutting verification rules, {doc}`analytical-cases`, {doc}`cpu-gpu-parity`, {doc}`fem-fdm-comparison`, and {doc}`qualification-status`. |
+| **{doc}`standard-problems/index`** | Community micromagnetic benchmarks: {doc}`mumag-standard-problems` (SP4, SP5 & COMSOL overview) and the dedicated {doc}`mumag-sp4-fem-fdm-study`. |
+| **{doc}`exchange-spin-waves/index`** | Heisenberg exchange operators, thin-film exchange parity, Kalinikos–Slavin waveguide dispersion, modal eigensolvers, COMSOL nonzero-$k$, and `G5`/`G6` magnon–polarons. |
+| **{doc}`anisotropy-interactions/index`** | Uniaxial/cubic anisotropy (`G4`), interfacial/bulk/rotated DMI & Göbel bimeron, Aharoni/Osborn demag, STT/SOT/Oersted/M1 transport, thermal noise, and `G1`–`G13` multiphysics. |
 
 ## Evidence levels and status governance
 
@@ -55,11 +54,10 @@ Hardware speedups, memory footprints, solver architectures (`cuFFT` D2Z/R2C, dev
 documented alongside their mathematical formulations in {ref}`numerical-methods-performance`.
 
 ```{toctree}
-:maxdepth: 1
+:maxdepth: 2
 
-analytical-cases
-mumag-standard-problems
-cpu-gpu-parity
-fem-fdm-comparison
-qualification-status
+general/index
+standard-problems/index
+exchange-spin-waves/index
+anisotropy-interactions/index
 ```
