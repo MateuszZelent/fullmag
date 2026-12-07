@@ -1,3 +1,4 @@
+import { openAppMenu } from "./app-menu-browser.mjs";
 import { ensureViewportSettingsSection, getViewportSettingsRegion, readViewportInspectorState, restoreViewportInspectorState, selectViewportInspectorContext } from "./viewport-export-browser-qa.mjs";
 import { createHash } from "node:crypto";
 import { visitSequentially } from "./visitSequentially.mjs";
@@ -847,28 +848,22 @@ async function switchThemeThroughUi(page, targetTheme, timeout) {
   if (currentPreference === targetTheme) return;
   const label = { dark: "Dark", light: "Light", system: "System" }[targetTheme];
   const group = page.getByRole("radiogroup", { name: /^Color theme:/ });
-  if (await group.first().isVisible().catch(() => false)) {
+  if (await group.count() > 0 && await group.first().isVisible()) {
     if (await group.count() !== 1) throw new Error("Expected one visible color theme control");
     await group.getByRole("radio", { name: label, exact: true }).click({ timeout });
   } else {
-    const menubar = page.getByRole("menubar", { name: "Application menu" });
-    if (await menubar.isVisible().catch(() => false)) {
-      await menubar.getByRole("button", { name: "View", exact: true }).click({ timeout });
-    } else {
-      await page.getByRole("button", { name: "Main menu", exact: true }).click({ timeout });
-      const viewSubTrigger = page.getByRole("menuitem", { name: "View", exact: true });
-      await viewSubTrigger.waitFor({ state: "visible", timeout });
-      await viewSubTrigger.hover({ timeout });
-    }
-    const colorThemeTrigger = page.getByRole("menuitem", { name: "Color Theme", exact: true });
-    await colorThemeTrigger.waitFor({ state: "visible", timeout });
-    await colorThemeTrigger.hover({ timeout });
+    // Theme selection lives under View -> Color Theme in the streamlined header menu bar.
+    await openAppMenu(page, "View", { timeout });
+    const themeSubTrigger = page.getByRole("menuitem", { name: "Color Theme", exact: true });
+    await themeSubTrigger.waitFor({ state: "visible", timeout });
+    await themeSubTrigger.hover({ timeout });
     const option = page.getByRole("menuitemcheckbox", { name: label, exact: true });
-    if (!(await option.isVisible().catch(() => false))) {
-      await colorThemeTrigger.focus({ timeout });
-      await page.keyboard.press("ArrowRight");
+    try {
+      await option.waitFor({ state: "visible", timeout: Math.min(timeout, 3000) });
+    } catch {
+      await themeSubTrigger.click({ timeout });
+      await option.waitFor({ state: "visible", timeout });
     }
-    await option.waitFor({ state: "visible", timeout });
     await option.click({ timeout });
   }
   await page.waitForFunction(

@@ -293,38 +293,78 @@ function useResolvedSpatialField(
           ref.sourceKind === "eigen-mode" ||
           ref.quantityId.startsWith("analysis:eigen:") ||
           ref.quantityId.startsWith("analysis:frequency-response:");
-        const fieldResp = await fetchRunScopedVectorField(
-          {
-            runId: ref.runId,
-            quantityId: ref.quantityId,
-            ...(isAnalysisComplexField ? { view: "complex" } : {}),
-            folderPath: ref.folderPath,
-            projectId: ref.projectId,
-            stageId: ref.stageId,
-            snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
-            component: ref.component,
-            decode: true,
-          },
-          api ? { api } : undefined,
-          { signal: controller.signal },
-        );
+        const liveSessionScopeKey = api?.getSessionScopeKey?.() ?? null;
+        const useLiveSessionApi =
+          !ref.folderPath &&
+          !ref.projectId &&
+          isAnalysisComplexField &&
+          typeof api?.data?.fields?.vector === "function" &&
+          (ref.runId === "current" || Boolean(liveSessionScopeKey));
+        let decoded = null;
+        if (useLiveSessionApi && api) {
+          const liveVec = await api.data.fields.vector(
+            ref.quantityId,
+            {
+              component: "full",
+              scope_kind: "full",
+              view: "complex",
+            },
+            {
+              sessionScopeKey: liveSessionScopeKey ?? undefined,
+              signal: controller.signal,
+            },
+          );
+          decoded = liveVec.status === "ready" ? (liveVec.data ?? null) : null;
+        } else {
+          const fieldResp = await fetchRunScopedVectorField(
+            {
+              runId: ref.runId,
+              quantityId: ref.quantityId,
+              ...(isAnalysisComplexField ? { view: "complex" } : {}),
+              folderPath: ref.folderPath,
+              projectId: ref.projectId,
+              stageId: ref.stageId,
+              snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
+              component: ref.component,
+              decode: true,
+            },
+            api ? { api } : undefined,
+            { signal: controller.signal },
+          );
+          decoded = fieldResp.decoded ?? null;
+        }
         let topology = null;
         if (ref.discretization === "fem") {
           try {
-            const meshResp = await fetchRunScopedMesh(
-              {
-                runId: ref.runId,
-                quantityId: ref.quantityId,
-                folderPath: ref.folderPath,
-                projectId: ref.projectId,
-                stageId: ref.stageId,
-                snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
-                decode: true,
-              },
-              api ? { api } : undefined,
-              { signal: controller.signal },
-            );
-            topology = meshResp.decoded ?? null;
+            if (useLiveSessionApi && api && typeof api.data?.domain?.topology === "function") {
+              const topoRes = await api.data.domain.topology({
+                sessionScopeKey: liveSessionScopeKey ?? undefined,
+                signal: controller.signal,
+              });
+              topology = topoRes.status === "ready" ? (topoRes.data ?? null) : null;
+              if (!topology && typeof api.meshing?.sharedDomainTopology === "function") {
+                const sharedRes = await api.meshing.sharedDomainTopology({
+                  sessionScopeKey: liveSessionScopeKey ?? undefined,
+                  signal: controller.signal,
+                });
+                topology = sharedRes.status === "ready" ? (sharedRes.data ?? null) : null;
+              }
+            } else {
+              const meshResp = await fetchRunScopedMesh(
+                {
+                  runId: ref.runId,
+                  quantityId: ref.quantityId,
+                  folderPath: ref.folderPath,
+                  projectId: ref.projectId,
+                  stageId: ref.stageId,
+                  snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
+                  decode: true,
+                },
+                api ? { api } : undefined,
+                { signal: controller.signal },
+              );
+              topology = meshResp.decoded ?? null;
+            }
           } catch (meshErr) {
             if (!active || controller.signal.aborted) return;
             const meshMessage =
@@ -352,7 +392,6 @@ function useResolvedSpatialField(
           }
         }
         if (!active || controller.signal.aborted) return;
-        const decoded = fieldResp.decoded;
         if (decoded) {
           const isComplex =
             "dtype" in decoded && (decoded as { dtype?: string }).dtype === "complex128";

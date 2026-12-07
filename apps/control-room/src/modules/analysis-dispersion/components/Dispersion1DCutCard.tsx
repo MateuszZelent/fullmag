@@ -223,7 +223,7 @@ function SkfIntensityHeatmapCanvas({
     viewRef.current = viewRange;
     fullRef.current = fullRange;
     onViewRangeChangeRef.current = onViewRangeChange;
-  }, [fullRange, onViewRangeChange, viewRange]);
+  }, [viewRange, fullRange, onViewRangeChange]);
 
   useEffect(() => {
     const host = hostRef.current;

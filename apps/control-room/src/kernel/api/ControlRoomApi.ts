@@ -5746,12 +5746,37 @@ export class ControlRoomApi {
     metaQuery: QueryParams,
     options: BinaryRequestOptions = {},
   ): Promise<BinaryResourceResult<DecodedFieldVector, FieldVectorResponseMetadata>> {
-    const result = await this.requestFieldVector(path, pathParams, query, options);
+    let effectiveQuery = query;
+    const eigenMatch =
+      !query["expected_artifact_generation_id"]
+        ? /^analysis:eigen:sample-(\d+):mode-(\d+)$/.exec(quantityId)
+        : null;
+    if (eigenMatch) {
+      try {
+        const meta = await this.analysis.eigen.eigenModeFieldMeta(
+          Number.parseInt(eigenMatch[1]!, 10),
+          Number.parseInt(eigenMatch[2]!, 10),
+          {
+            sessionScopeKey: options.sessionScopeKey,
+            signal: options.signal,
+          },
+        );
+        if (typeof meta?.generation_id === "string" && meta.generation_id.trim().length > 0) {
+          effectiveQuery = {
+            ...query,
+            expected_artifact_generation_id: meta.generation_id,
+          };
+        }
+      } catch {
+        // Fall through to the direct vector request when metadata lookup is unavailable.
+      }
+    }
+    const result = await this.requestFieldVector(path, pathParams, effectiveQuery, options);
     if (result.status === "pending") {
       return this.retryFieldVectorUntilReady(
         path,
         pathParams,
-        query,
+        effectiveQuery,
         options,
         result,
       );
@@ -5769,7 +5794,7 @@ export class ControlRoomApi {
     return this.retryFieldVectorUntilReady(
       path,
       pathParams,
-      query,
+      effectiveQuery,
       options,
       result,
     );
