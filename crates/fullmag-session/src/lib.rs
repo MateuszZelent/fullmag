@@ -44,6 +44,7 @@ pub use host_resource_ledger::{SucceededWorkerNamespaceTeardownRequest, Succeede
 mod host_ledger_registry;
 pub mod materialized_dataset;
 pub mod mesh_operation;
+pub(crate) mod modal_eigen_manifest_refs;
 pub mod reachability;
 pub mod repository_path;
 pub mod runtime_service;

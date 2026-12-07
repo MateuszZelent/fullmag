@@ -137,7 +137,7 @@ impl CasStore {
     /// is copied into the atomic publication staging file.  This closes the
     /// source-identity race without weakening the existing pin-before-
     /// publication rule.
-    pub(crate) fn put_file(
+    pub fn put_file(
         &self,
         source: &Path,
         expected_hash: &str,
