@@ -667,6 +667,49 @@ class ThemedDiagramsExtensionTests(unittest.TestCase):
             self.assertEqual(len(list(outside_para.findall(nodes.image))), 1)
             self.assertEqual(outside_img["classes"], [])
 
+    def test_inject_themed_diagrams_pairs_validation_png_with_dark_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            srcdir = Path(tmp_dir)
+            val_images = srcdir / "_static" / "images" / "validation"
+            val_images.mkdir(parents=True)
+            (val_images / "sp4-maps.png").write_bytes(b"\x89PNG")
+            (val_images / "sp4-maps-dark.png").write_bytes(b"\x89PNG")
+            (val_images / "single-map.png").write_bytes(b"\x89PNG")
+
+            doc = nodes.document("", None)
+            fig = nodes.figure("", classes=["fm-physics-figure"])
+            paired_img = nodes.image(
+                uri="_static/images/validation/sp4-maps.png",
+                alt="SP4 spatial maps",
+            )
+            paired_img["candidates"] = {"*": "_static/images/validation/sp4-maps.png"}
+            fig += paired_img
+            doc += fig
+
+            single_para = nodes.paragraph("")
+            single_img = nodes.image(
+                uri="_static/images/validation/single-map.png",
+                alt="Single PNG",
+            )
+            single_img["candidates"] = {"*": "_static/images/validation/single-map.png"}
+            single_para += single_img
+            doc += single_para
+
+            app = self._make_app(srcdir)
+            themed_diagrams._inject_themed_diagrams(app, doc, "validation/sp4")
+            themed_diagrams._inject_themed_diagrams(app, doc, "validation/sp4")
+
+            self.assertIn("fm-themed-figure", fig["classes"])
+            fig_images = list(fig.findall(nodes.image))
+            self.assertEqual(len(fig_images), 2)
+            self.assertEqual(fig_images[0]["uri"], "_static/images/validation/sp4-maps.png")
+            self.assertIn("fm-diagram-light", fig_images[0]["classes"])
+            self.assertEqual(fig_images[1]["uri"], "_static/images/validation/sp4-maps-dark.png")
+            self.assertIn("fm-diagram-dark", fig_images[1]["classes"])
+            self.assertIn("_static/images/validation/sp4-maps-dark.png", app.env.images)
+            self.assertEqual(len(list(single_para.findall(nodes.image))), 1)
+            self.assertEqual(single_img["classes"], [])
+
     def test_inject_themed_diagrams_skips_non_html_builders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             srcdir = Path(tmp_dir)

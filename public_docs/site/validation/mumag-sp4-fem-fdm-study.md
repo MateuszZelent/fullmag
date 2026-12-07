@@ -125,9 +125,9 @@ $\mathbb{R}^3$:
 \qquad
 -\nabla^2 \phi = 0 \;\text{in } \mathbb{R}^3 \setminus \overline{\Omega_{\mathrm{m}}},
 \qquad
-\llbracket \phi \rrbracket = 0,
+[\![ \phi ]\!] = 0,
 \quad
-\llbracket \partial_n \phi \rrbracket = M_s \mathbf{m}\cdot\mathbf{n} \;\text{on } \partial\Omega_{\mathrm{m}},
+[\![ \partial_n \phi ]\!] = M_s \mathbf{m}\cdot\mathbf{n} \;\text{on } \partial\Omega_{\mathrm{m}},
 ```
 
 with decay $\phi(\mathbf{r}) = \mathcal{O}(\lVert\mathbf{r}\rVert^{-2})$ as

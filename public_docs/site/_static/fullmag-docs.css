@@ -782,9 +782,11 @@ main article figure.align-default img[src$=".svg"]:not(.fm-diagram-light):not(.f
   display: block;
 }
 
-/* Minimalist transparent scientific SVGs blend directly into light & dark figure surfaces. */
+/* Minimalist transparent scientific SVGs & dual-theme rasters blend directly into light & dark surfaces. */
 main article figure.fm-physics-figure img[src$=".svg"],
-main article figure.align-default img[src$=".svg"] {
+main article figure.align-default img[src$=".svg"],
+main article figure.fm-physics-figure img.fm-diagram-light,
+main article figure.fm-physics-figure img.fm-diagram-dark {
   background-color: transparent;
   border: 0;
   border-radius: 0;
@@ -792,8 +794,8 @@ main article figure.align-default img[src$=".svg"] {
   padding: 0;
 }
 
-/* Non-SVG validation plots (e.g. raster PNGs) keep a subtle hairline border. */
-main article figure.fm-physics-figure img:not([src$=".svg"]) {
+/* Non-SVG single-theme validation plots keep a subtle hairline border. */
+main article figure.fm-physics-figure img:not([src$=".svg"]):not(.fm-diagram-light):not(.fm-diagram-dark) {
   background-color: var(--fm-docs-bg-surface);
   border: 1px solid var(--fm-docs-border-subtle);
   border-radius: 0.35rem;
