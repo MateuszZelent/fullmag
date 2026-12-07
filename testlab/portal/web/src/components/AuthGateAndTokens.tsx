@@ -374,8 +374,8 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
     }
     if (tok.scopes.includes("ci:ingest")) {
       return [
-        `FULLMAGVALID_HUB_URL=${hubOrigin}`,
-        `FULLMAGVALID_INGEST_TOKEN=${plaintext}`,
+        `FULLMAGVALID_INGEST_URL=${hubOrigin.replace(/\/+$/, "")}/api/ingest/runs`,
+        `FULLMAGVALID_CI_INGEST_TOKEN=${plaintext}`,
       ].join("\n");
     }
     return [

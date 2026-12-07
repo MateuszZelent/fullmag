@@ -906,13 +906,15 @@ export function App() {
           force_rerun: false,
         });
         setBannerNotice(
-          res.runs.length > 0
-            ? `Dodano do kolejki ${res.runs.length} testów wymagających powtórzenia (${res.ref_name}${res.target_commit ? ` @ ${res.target_commit.slice(0, 8)}` : ""}).`
-            : "Brak testów wymagających powtórzenia dla wybranej gałęzi.",
+          res.enqueued.length > 0
+            ? `Dodano do kolejki ${res.enqueued.length} testów wymagających powtórzenia (${res.ref_name}${res.target_commit ? ` @ ${res.target_commit.slice(0, 8)}` : ""})${res.skipped.length > 0 ? ` · pominięto: ${res.skipped.length}` : ""}.`
+            : res.skipped.length > 0
+              ? `Nie zakolejkowano nowych testów (pominięto: ${res.skipped.length}).`
+              : "Brak testów wymagających powtórzenia dla wybranej gałęzi.",
         );
         await refreshPortal();
-        if (res.runs[0]) {
-          setSelectedRunId(res.runs[0].lab_run_id);
+        if (res.enqueued[0]) {
+          setSelectedRunId(res.enqueued[0].lab_run_id);
         }
       } catch (error) {
         setBannerNotice(
@@ -965,7 +967,11 @@ export function App() {
             ? targetVer.profile.includes("gpu")
               ? targetVer.profile
               : "fullmag-solver-gpu"
-            : targetVer.profile;
+            : effectiveLane === "fdm_cpu" || effectiveLane === "fem_cpu"
+              ? targetVer.profile.includes("gpu")
+                ? "fullmag-solver"
+                : targetVer.profile
+              : targetVer.profile;
 
         const compatibleEnv = resolveCompatibleEnvironment(
           environments,

@@ -189,14 +189,18 @@ describe("FullMagValid v2 HTTP API: Remote Sync, Freshness, CI Artifact Ingest &
                 id: 991,
                 name: "fullmagvalid-report-storage-guards",
                 expired: false,
-                archive_download_url: "https://api.github.com/download/991.zip",
+                archive_download_url:
+                  "https://api.github.com/repos/MateuszZelent/fullmag/actions/artifacts/991/zip",
               },
             ],
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
-      if (method === "GET" && url === "https://api.github.com/download/991.zip") {
+      if (
+        method === "GET" &&
+        url === "https://api.github.com/repos/MateuszZelent/fullmag/actions/artifacts/991/zip"
+      ) {
         return new Response(new Uint8Array(artifactZip), {
           status: 200,
           headers: { "Content-Type": "application/zip" },
@@ -240,7 +244,7 @@ describe("FullMagValid v2 HTTP API: Remote Sync, Freshness, CI Artifact Ingest &
     const base = `http://127.0.0.1:${port}`;
 
     try {
-      // 1. Trigger remote sync -> pulls master HEAD, PR #42, AND fullmagvalid-report artifact!
+      // 1. Trigger remote sync -> pulls master HEAD, PR #42, fullmagvalid-report artifact, AND opens Issue #901 with 'initial-failure' (NOT false 'regression'!)
       const syncRes = await fetch(`${base}/api/remote/sync`, { method: "POST" });
       assert.equal(syncRes.status, 200);
       const syncBody = (await syncRes.json()) as {
@@ -250,6 +254,9 @@ describe("FullMagValid v2 HTTP API: Remote Sync, Freshness, CI Artifact Ingest &
       assert.equal(syncBody.master?.commit_sha, shaHead);
       assert.equal(syncBody.summary.prs_synced, 1);
       assert.equal(syncBody.summary.ci_reports_ingested, 1);
+      assert.equal(ghMutations.length, 1);
+      assert.ok((ghMutations[0]?.body.labels as string[]).includes("initial-failure"));
+      assert.equal((ghMutations[0]?.body.labels as string[]).includes("regression"), false);
 
       // 2. Second sync fills diff (shaFail -> shaHead touching scripts/fullmag_storage.py) -> freshness is RED 'needs_rerun'!
       await fetch(`${base}/api/remote/sync`, { method: "POST" });
@@ -259,7 +266,7 @@ describe("FullMagValid v2 HTTP API: Remote Sync, Freshness, CI Artifact Ingest &
       assert.equal(freshBody.freshness.status, "needs_rerun");
       assert.deepEqual(freshBody.freshness.impacting_files, ["scripts/fullmag_storage.py"]);
 
-      // 3. Direct CI ingest of initial failure on shaFail (new attempt) opens Issue #901 with 'initial-failure' label (NOT false 'regression'!)
+      // 3. Direct CI ingest of another failure on shaFail comments on open Issue #901 (no duplicate issue!)
       const ingestFail = await fetch(`${base}/api/ingest/runs`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -275,9 +282,8 @@ describe("FullMagValid v2 HTTP API: Remote Sync, Freshness, CI Artifact Ingest &
         }),
       });
       assert.equal(ingestFail.status, 201);
-      assert.equal(ghMutations.length, 1);
-      assert.ok((ghMutations[0]?.body.labels as string[]).includes("initial-failure"));
-      assert.equal((ghMutations[0]?.body.labels as string[]).includes("regression"), false);
+      assert.equal(ghMutations.length, 2);
+      assert.ok(ghMutations[1]?.url.endsWith("/issues/901/comments"));
 
       // 4. Passing an OLDER commit (shaOld, status='behind') MUST NOT close open Issue #901!
       const ingestOldPass = await fetch(`${base}/api/ingest/runs`, {
@@ -295,7 +301,26 @@ describe("FullMagValid v2 HTTP API: Remote Sync, Freshness, CI Artifact Ingest &
         }),
       });
       assert.equal(ingestOldPass.status, 201);
-      assert.equal(ghMutations.length, 1, "Older commit PASS must NOT comment or close open issue!");
+      assert.equal(ghMutations.length, 2, "Older commit PASS must NOT comment or close open issue!");
+
+      // 4b. Passing an UNKNOWN commit (compare fails / returns null) MUST ALSO fail closed and NOT close Issue #901!
+      const shaUnreachable = "9".repeat(40);
+      const ingestUnknownPass = await fetch(`${base}/api/ingest/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "contract-guard-storage",
+          provider: "github_actions",
+          external_run_id: "777003b",
+          external_run_attempt: 1,
+          ref_name: "master",
+          commit_sha: shaUnreachable,
+          verdict: "passed",
+          cases: [{ name: "test_storage_root", status: "passed" }],
+        }),
+      });
+      assert.equal(ingestUnknownPass.status, 201);
+      assert.equal(ghMutations.length, 2, "Unverified commit ancestry (compare=null) MUST fail closed!");
 
       // 5. Passing a NEWER commit (shaHead, status='ahead') posts recovery comment AND closes Issue #901!
       const ingestNewPass = await fetch(`${base}/api/ingest/runs`, {
@@ -313,9 +338,9 @@ describe("FullMagValid v2 HTTP API: Remote Sync, Freshness, CI Artifact Ingest &
         }),
       });
       assert.equal(ingestNewPass.status, 201);
-      assert.equal(ghMutations.length, 3);
-      assert.equal(ghMutations[2]?.method, "PATCH");
-      assert.equal(ghMutations[2]?.body.state, "closed");
+      assert.equal(ghMutations.length, 4);
+      assert.equal(ghMutations[3]?.method, "PATCH");
+      assert.equal(ghMutations[3]?.body.state, "closed");
 
       // 6. Freshness is now GREEN 'current'!
       const freshAfter = await fetch(`${base}/api/scenarios/contract-guard-storage/freshness?ref_name=master`);

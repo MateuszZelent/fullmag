@@ -1058,7 +1058,8 @@ export default {
       solverCompleted,
       resolvedProfile,
       targetSoftwareVersion: effectiveSoftwareVersion ?? undefined,
-      executedCommitSha: detectedBuildIdentity?.git_commit ?? resolvedCommitSha,
+      // Report checkout Git SHA separately from binary buildIdentity.git_commit so Hub can detect BINARY_COMMIT_MISMATCH.
+      executedCommitSha: resolvedCommitSha ?? detectedBuildIdentity?.git_commit ?? null,
       executedCommitDate: resolvedCommitDate,
       buildIdentity: detectedBuildIdentity,
       targetExecutionId,

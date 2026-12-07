@@ -219,7 +219,8 @@ export class GitHubIssuesSync {
           const diff =
             this.store.getCommitDiff(failedSha, passedSha) ??
             (this.compareCommitsFn ? await this.compareCommitsFn(failedSha, passedSha) : null);
-          if (diff && diff.status !== "ahead") {
+          // Fail closed: require confirmed `ahead` ancestry before auto-closing an open regression issue.
+          if (!diff || diff.status !== "ahead") {
             return null;
           }
         }

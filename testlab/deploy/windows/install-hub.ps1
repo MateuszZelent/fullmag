@@ -145,7 +145,7 @@ foreach ($rk in $requiredKeys) {
         throw "Missing or placeholder secret '$rk' in $envPath."
     }
 }
-foreach ($optKey in @("FULLMAGVALID_PROVISIONER_TOKEN", "FULLMAGVALID_GITHUB_ISSUES_TOKEN")) {
+foreach ($optKey in @("FULLMAGVALID_PROVISIONER_TOKEN", "FULLMAGVALID_GITHUB_ISSUES_TOKEN", "FULLMAGVALID_GITHUB_READ_TOKEN")) {
     if ($envMap.ContainsKey($optKey) -and $envMap[$optKey].StartsWith("REPLACE_WITH_")) {
         throw "Placeholder value detected for '$optKey' in $envPath. Set a real secret or remove the line."
     }

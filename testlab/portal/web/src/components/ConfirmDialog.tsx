@@ -14,11 +14,15 @@ export interface ConfirmDialogProps {
 
 /**
  * Native top-layer modal confirmation dialog built on `<dialog>` + `showModal()`.
- * Relies on browser-managed Escape handling, focus trapping, inert backdrop,
- * and puts initial focus on the safe Cancel button for destructive actions.
+ * Relies on browser-managed Escape handling, focus trapping, and inert backdrop,
+ * and programmatically places initial focus on Cancel for destructive confirmations
+ * (or Confirm for non-destructive confirmations) right after `showModal()`.
  */
 export function ConfirmDialog(props: ConfirmDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
+  const programmaticCloseRef = useRef(false);
   const titleId = useId();
   const descId = useId();
 
@@ -30,17 +34,24 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
       dialog.returnValue = "";
       if (!dialog.open) {
         dialog.showModal();
+        const targetBtn = props.destructive ? cancelBtnRef.current : confirmBtnRef.current;
+        targetBtn?.focus();
       }
     } else if (dialog.open) {
+      programmaticCloseRef.current = true;
       dialog.close("cancel");
     }
-  }, [props.open]);
+  }, [props.destructive, props.open]);
 
   const handleClose = () => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     const outcome = dialog.returnValue;
     dialog.returnValue = "";
+    if (programmaticCloseRef.current) {
+      programmaticCloseRef.current = false;
+      return;
+    }
     if (outcome === "confirm") {
       props.onConfirm();
     } else {
@@ -80,18 +91,18 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
 
         <div className="tl-native-dialog__actions">
           <button
+            ref={cancelBtnRef}
             type="button"
             className="fm-button fm-button--secondary"
-            autoFocus={Boolean(props.destructive)}
             onClick={() => dialogRef.current?.close("cancel")}
             data-testid="confirm-dialog-cancel"
           >
             {props.cancelLabel ?? "Anuluj"}
           </button>
           <button
+            ref={confirmBtnRef}
             type="button"
             className={`fm-button ${props.destructive ? "fm-button--danger" : "fm-button--primary"}`}
-            autoFocus={!props.destructive}
             onClick={() => dialogRef.current?.close("confirm")}
             data-testid="confirm-dialog-confirm"
           >

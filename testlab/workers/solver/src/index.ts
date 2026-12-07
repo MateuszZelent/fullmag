@@ -685,7 +685,8 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       targetConfirmedStopped: true,
       resolvedProfile: assignment.requested_profile,
       targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
-      executedCommitSha: provisionedBuildIdentity?.git_commit ?? provisionedCommitSha,
+      // Report checkout Git SHA separately from binary buildIdentity.git_commit so Hub can detect BINARY_COMMIT_MISMATCH.
+      executedCommitSha: provisionedCommitSha ?? provisionedBuildIdentity?.git_commit ?? null,
       executedCommitDate: provisionedCommitDate,
       buildIdentity: provisionedBuildIdentity,
       resolvedLane,

@@ -51,6 +51,21 @@ export function evaluateNumericClose(input: NumericCloseInput): NumericCloseResu
     };
   }
 
+  if (
+    !Number.isFinite(input.atol) ||
+    input.atol < 0 ||
+    !Number.isFinite(input.rtol) ||
+    input.rtol < 0
+  ) {
+    return {
+      passed: false,
+      maxDeviation: null,
+      allowedTolerance: null,
+      worstIndex: null,
+      reason: "INVALID_TOLERANCE",
+    };
+  }
+
   if (Array.isArray(input.actual) !== Array.isArray(input.reference)) {
     return {
       passed: false,

@@ -51,6 +51,12 @@ for (const catalogFile of candidateCatalogPaths) {
   }
 }
 
+// Single shared GitHubRemoteSync instance for background polling, /api/remote/status, and /api/remote/sync
+const remoteSync = new GitHubRemoteSync({
+  store,
+  config: config.githubRemote,
+});
+
 const server = createPortalServer({
   store,
   webDistDir: config.webDistDir,
@@ -63,14 +69,11 @@ const server = createPortalServer({
   githubOAuth: config.githubOAuth,
   githubIssues: config.githubIssues,
   githubRemote: config.githubRemote,
+  githubRemoteSync: remoteSync,
   catalogEntries,
 });
 
 // Background continuous remote HEAD, diff-impact, and GitHub Actions CI artifact syncer
-const remoteSync = new GitHubRemoteSync({
-  store,
-  config: config.githubRemote,
-});
 if (remoteSync.configured) {
   const runRemoteSync = async () => {
     try {

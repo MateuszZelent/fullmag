@@ -3,12 +3,17 @@ import { inflateRawSync } from "node:zlib";
 import type {
   CiIngestRunRequest,
   CommitDiffRecord,
+  LabRunRecord,
   RemoteRefRecord,
   TargetRefKind,
 } from "@testlab/contracts";
 import { TestLabError, ValidationError, type TestLabStore } from "@testlab/orchestration";
 
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const MAX_ZIP_DOWNLOAD_BYTES = 10 * 1024 * 1024; // 10 MiB hard cap on CI artifact ZIP download
+const MAX_ZIP_ENTRIES = 64;
+const MAX_ZIP_ENTRY_BYTES = 2 * 1024 * 1024; // 2 MiB per JSON report entry
+const MAX_ZIP_TOTAL_BYTES = 8 * 1024 * 1024; // 8 MiB cumulative uncompressed output
 
 export interface GitHubRemoteSyncConfig {
   readonly repo: string;
@@ -20,6 +25,7 @@ export interface GitHubRemoteSyncOptions {
   readonly store: TestLabStore;
   readonly config: GitHubRemoteSyncConfig;
   readonly fetchImpl?: typeof fetch;
+  readonly onIngestedRun?: (run: LabRunRecord) => Promise<void> | void;
 }
 
 export interface ResolvedTargetRevision {
@@ -61,14 +67,16 @@ export function extractJsonFilesFromZip(zipBuf: Buffer): Array<{ name: string; c
     return results;
   }
 
-  const cdEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdEntries = Math.min(zipBuf.readUInt16LE(eocdOffset + 10), MAX_ZIP_ENTRIES);
   const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
   let pos = cdOffset;
+  let totalUncompressedBytes = 0;
 
   for (let idx = 0; idx < cdEntries && pos + 46 <= zipBuf.length; idx += 1) {
     if (zipBuf.readUInt32LE(pos) !== 0x02014b50) break;
     const method = zipBuf.readUInt16LE(pos + 10);
     const compressedSize = zipBuf.readUInt32LE(pos + 20);
+    const declaredUncompressedSize = zipBuf.readUInt32LE(pos + 24);
     const fileNameLen = zipBuf.readUInt16LE(pos + 28);
     const extraLen = zipBuf.readUInt16LE(pos + 30);
     const commentLen = zipBuf.readUInt16LE(pos + 32);
@@ -77,6 +85,7 @@ export function extractJsonFilesFromZip(zipBuf: Buffer): Array<{ name: string; c
     pos += 46 + fileNameLen + extraLen + commentLen;
 
     if (!name.toLowerCase().endsWith(".json") || name.endsWith("/")) continue;
+    if (declaredUncompressedSize > MAX_ZIP_ENTRY_BYTES) continue;
     if (localHeaderOffset + 30 > zipBuf.length) continue;
     if (zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue;
 
@@ -88,22 +97,81 @@ export function extractJsonFilesFromZip(zipBuf: Buffer): Array<{ name: string; c
     const rawSlice = zipBuf.subarray(dataStart, dataEnd);
 
     try {
+      let decoded: Buffer | null = null;
       if (method === 0) {
-        results.push({ name, content: rawSlice.toString("utf8") });
+        if (rawSlice.length > MAX_ZIP_ENTRY_BYTES) continue;
+        decoded = rawSlice;
       } else if (method === 8) {
-        results.push({ name, content: inflateRawSync(rawSlice).toString("utf8") });
+        decoded = inflateRawSync(rawSlice, { maxOutputLength: MAX_ZIP_ENTRY_BYTES });
+      }
+      if (decoded) {
+        if (totalUncompressedBytes + decoded.length > MAX_ZIP_TOTAL_BYTES) {
+          break;
+        }
+        totalUncompressedBytes += decoded.length;
+        results.push({ name, content: decoded.toString("utf8") });
       }
     } catch {
-      // Ignore corrupt zip entry
+      // Ignore corrupt or oversized zip entry (fail-safe against ZIP bombs)
     }
   }
   return results;
+}
+
+function isAllowedGitHubArchiveUrl(rawUrl: string, repo: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname === "api.github.com" &&
+      parsed.pathname.startsWith(`/repos/${repo}/actions/artifacts/`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function readBoundedResponseBuffer(res: Response, maxBytes: number): Promise<Buffer> {
+  const contentLengthHeader = res.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`Artifact ZIP exceeds ${maxBytes} byte safety limit (Content-Length=${declared})`);
+    }
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new Error(`Artifact ZIP exceeds ${maxBytes} byte safety limit`);
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`Artifact ZIP stream exceeded ${maxBytes} byte safety limit`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
 }
 
 export class GitHubRemoteSync {
   private readonly store: TestLabStore;
   private readonly config: GitHubRemoteSyncConfig;
   private readonly fetchImpl: typeof fetch;
+  private onIngestedRunCb: ((run: LabRunRecord) => Promise<void> | void) | null;
   private readonly processedArtifactIds = new Set<number>();
   private lastSyncSummary: RemoteSyncSummary | null = null;
   private syncInFlight: Promise<RemoteSyncSummary> | null = null;
@@ -112,6 +180,11 @@ export class GitHubRemoteSync {
     this.store = options.store;
     this.config = options.config;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.onIngestedRunCb = options.onIngestedRun ?? null;
+  }
+
+  setOnIngestedRun(cb: ((run: LabRunRecord) => Promise<void> | void) | null): void {
+    this.onIngestedRunCb = cb;
   }
 
   get repo(): string {
@@ -221,7 +294,7 @@ export class GitHubRemoteSync {
           base?: { ref?: string };
           updated_at?: string;
         }>
-      >(`/repos/${this.config.repo}/pulls?state=open&per_page=25`);
+      >(`/repos/${this.config.repo}/pulls?state=open&per_page=100`);
       if (Array.isArray(pulls)) {
         const openNames: string[] = [];
         for (const pr of pulls) {
@@ -242,7 +315,10 @@ export class GitHubRemoteSync {
           });
           prsSynced += 1;
         }
-        this.store.pruneClosedRemotePrs(openNames);
+        // Only prune closed PR refs when we received the complete page (avoid false pruning on >100 open PRs).
+        if (pulls.length < 100) {
+          this.store.pruneClosedRemotePrs(openNames);
+        }
       }
     } catch (err) {
       errors.push(`pulls: ${err instanceof Error ? err.message : String(err)}`);
@@ -268,16 +344,20 @@ export class GitHubRemoteSync {
         files?: Array<{ filename?: string }>;
       }>(`/repos/${this.config.repo}/compare/${base}...${head}`);
 
-      const status: CommitDiffRecord["status"] =
-        data.status === "ahead" ||
-        data.status === "behind" ||
-        data.status === "diverged" ||
-        data.status === "identical"
-          ? data.status
-          : "unknown";
       const changedFiles = Array.isArray(data.files)
         ? data.files.map((f) => String(f.filename ?? "").trim()).filter(Boolean)
         : [];
+      // GitHub compare API truncates `files` at 300 entries; fail closed to "unknown" when truncated so
+      // impacted scenarios are never misclassified as `stale_unrelated`.
+      const filesTruncated = changedFiles.length >= 300;
+      const status: CommitDiffRecord["status"] = filesTruncated
+        ? "unknown"
+        : data.status === "ahead" ||
+            data.status === "behind" ||
+            data.status === "diverged" ||
+            data.status === "identical"
+          ? data.status
+          : "unknown";
       return this.store.upsertCommitDiff({
         base_sha: base,
         head_sha: head,
@@ -351,6 +431,10 @@ export class GitHubRemoteSync {
 
           for (const art of matching) {
             if (!art.archive_download_url) continue;
+            if (!isAllowedGitHubArchiveUrl(art.archive_download_url, this.config.repo)) {
+              errors.push(`artifact ${art.id} (${art.name}): rejected untrusted archive_download_url origin`);
+              continue;
+            }
             const zipRes = await this.fetchImpl(art.archive_download_url, {
               method: "GET",
               headers: this.headers(),
@@ -361,7 +445,7 @@ export class GitHubRemoteSync {
               errors.push(`artifact ${art.id} (${art.name}): HTTP ${zipRes.status}`);
               continue;
             }
-            const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+            const zipBuf = await readBoundedResponseBuffer(zipRes, MAX_ZIP_DOWNLOAD_BYTES);
             const jsonFiles = extractJsonFilesFromZip(zipBuf);
             let allOk = true;
             for (const file of jsonFiles) {
@@ -380,7 +464,16 @@ export class GitHubRemoteSync {
                     ref_name: report.ref_name ?? wfRun.head_branch ?? null,
                     commit_sha: report.commit_sha ?? wfRun.head_sha ?? "",
                   });
-                  if (!res.deduplicated) ingested += 1;
+                  if (!res.deduplicated) {
+                    ingested += 1;
+                    if (this.onIngestedRunCb) {
+                      try {
+                        await this.onIngestedRunCb(res.run);
+                      } catch {
+                        // Do not abort artifact ingestion if downstream issue notification fails.
+                      }
+                    }
+                  }
                 }
               } catch (err) {
                 allOk = false;

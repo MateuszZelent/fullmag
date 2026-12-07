@@ -2227,13 +2227,15 @@ export class TestLabStore {
         }
       } else {
         const compatible = envs.filter(envSatisfiesCapabilities);
+        // Exact target_key ownership MUST take precedence over generic checkout-provisioner matching
+        // (e.g. `fullmag-repo-unit` -> `env-fullmag-repo-unit`, not `env-fullmag-solver`).
         resolvedEnv =
+          compatible.find((e) => e.status === "online" && e.target_key === version.target) ??
           (rawTargetCheckout
             ? compatible.find(
                 (e) => e.status === "online" && e.capabilities.includes("fullmag-checkout-provision"),
               )
             : undefined) ??
-          compatible.find((e) => e.status === "online" && e.target_key === version.target) ??
           compatible.find((e) => e.status === "online" && e.default_profile === requestedProfile) ??
           compatible.find(
             (e) => e.status === "online" && !e.capabilities.includes("fullmag-checkout-provision"),
@@ -3443,7 +3445,7 @@ export class TestLabStore {
           const runMeta = this.db
             .prepare(
               `SELECT r.scenario_id, r.version_id, r.environment_id, r.requested_profile,
-                      r.target_dirty, r.requested_commit_sha, v.package_sha256
+                      r.requested_lane, r.target_dirty, r.requested_commit_sha, v.package_sha256
                  FROM lab_runs r
                  JOIN scenario_versions v ON v.version_id = r.version_id
                 WHERE r.lab_run_id = ?`,
@@ -3454,6 +3456,7 @@ export class TestLabStore {
                 version_id: string;
                 environment_id: string;
                 requested_profile: string;
+                requested_lane: string | null;
                 target_dirty: number;
                 requested_commit_sha: string | null;
                 package_sha256: string;
@@ -3474,6 +3477,7 @@ export class TestLabStore {
                   packageSha256: runMeta.package_sha256,
                   requestedProfile: runMeta.requested_profile,
                   environmentId: runMeta.environment_id,
+                  requestedLane: isExecutionLane(runMeta.requested_lane) ? runMeta.requested_lane : null,
                 })
               : null;
           this.db
@@ -4342,20 +4346,25 @@ export class TestLabStore {
         String(req.executed_commit_sha ?? req.target_commit).trim().length > 0
           ? String(req.executed_commit_sha ?? req.target_commit).trim().toLowerCase()
           : null;
+      const stageReportedSha =
+        typeof attempt.executed_commit_sha === "string" && attempt.executed_commit_sha.trim().length > 0
+          ? attempt.executed_commit_sha.trim().toLowerCase()
+          : null;
       const effectiveExecutedSha =
         reportedCompleteSha ??
         buildCommit ??
-        (typeof attempt.executed_commit_sha === "string" && attempt.executed_commit_sha.trim().length > 0
-          ? attempt.executed_commit_sha.trim().toLowerCase()
-          : null);
+        stageReportedSha;
       const binaryMatchesGit = (gitSha: string, binSha: string): boolean => {
         if (gitSha === binSha) return true;
         if (binSha.length >= 7 && gitSha.startsWith(binSha)) return true;
         if (gitSha.length >= 7 && binSha.startsWith(gitSha)) return true;
         return false;
       };
+      const checkoutShaForBinaryCheck = reportedCompleteSha ?? stageReportedSha;
       const hasBinaryCommitMismatch = Boolean(
-        reportedCompleteSha && buildCommit && !binaryMatchesGit(reportedCompleteSha, buildCommit),
+        checkoutShaForBinaryCheck &&
+          buildCommit &&
+          !binaryMatchesGit(checkoutShaForBinaryCheck, buildCommit),
       );
       const hasCommitMismatch =
         Boolean(Number(attempt.commit_mismatch ?? 0)) ||
@@ -4364,6 +4373,11 @@ export class TestLabStore {
           requestedShaAtComplete &&
             effectiveExecutedSha &&
             !binaryMatchesGit(requestedShaAtComplete, effectiveExecutedSha),
+        ) ||
+        Boolean(
+          requestedShaAtComplete &&
+            buildCommit &&
+            !binaryMatchesGit(requestedShaAtComplete, buildCommit),
         );
 
       const executedCommitDate =
@@ -4408,6 +4422,9 @@ export class TestLabStore {
       if (evidenceTier === "source_unit") {
         if (!effectiveExecutedSha) {
           missingProvenanceFields.push("executed_commit_sha");
+          if (req.status === "completed") {
+            evidenceReasons.push("MISSING_EXECUTED_COMMIT_SHA");
+          }
         }
         if (
           executedWorktreeState === "dirty" &&
@@ -4688,16 +4705,18 @@ export class TestLabStore {
         : req.status === "cancelled"
           ? "cancelled"
           : "completed";
+      const effectiveTargetDirty =
+        Boolean(Number(attempt.target_dirty ?? 0)) || executedWorktreeState === "dirty";
       const cacheEligible =
         !hasCommitMismatch &&
-        !Boolean(Number(attempt.target_dirty ?? 0)) &&
-        executedWorktreeState !== "dirty" &&
+        !effectiveTargetDirty &&
+        Boolean(effectiveExecutedSha) &&
         (finalVerdict === "passed" || finalVerdict === "failed");
       const finalValidationKey =
         cacheEligible && version
           ? computeValidationKey({
-              commitSha: effectiveExecutedSha ?? requestedShaAtComplete,
-              targetDirty: Boolean(Number(attempt.target_dirty ?? 0)),
+              commitSha: effectiveExecutedSha,
+              targetDirty: false,
               scenarioId: String(attempt.scenario_id),
               packageSha256: version.package_sha256,
               requestedProfile: String(attempt.requested_profile),
@@ -4710,6 +4729,7 @@ export class TestLabStore {
           `UPDATE lab_runs
               SET status = ?,
                   verdict = ?,
+                  target_dirty = CASE WHEN ? = 1 THEN 1 ELSE target_dirty END,
                   target_commit = COALESCE(?, target_commit),
                   executed_commit_sha = COALESCE(?, executed_commit_sha),
                   executed_commit_date = COALESCE(?, executed_commit_date),
@@ -4728,6 +4748,7 @@ export class TestLabStore {
         .run(
           nextRunStatus,
           finalVerdict,
+          effectiveTargetDirty ? 1 : 0,
           effectiveExecutedSha,
           effectiveExecutedSha,
           executedCommitDate,
@@ -5864,8 +5885,9 @@ export class TestLabStore {
     const scenarioIds = Array.isArray(input.scenario_ids)
       ? Array.from(new Set(input.scenario_ids.map((s) => String(s).trim()).filter(Boolean)))
       : [];
-    if (scenarioIds.length === 0) {
-      throw new ValidationError("Zestaw musi zawierać co najmniej jeden scenariusz.");
+    const selectorJson = input.selector ? JSON.stringify(input.selector) : null;
+    if (scenarioIds.length === 0 && !selectorJson) {
+      throw new ValidationError("Zestaw musi zawierać co najmniej jeden scenariusz lub selektor.");
     }
     for (const sid of scenarioIds) {
       if (!this.getScenario(sid)) {
@@ -5884,15 +5906,16 @@ export class TestLabStore {
       this.db
         .prepare(
           `INSERT INTO test_suites (
-            suite_id, name, description, version_number, scenario_ids_json,
+            suite_id, name, description, version_number, scenario_ids_json, selector_json,
             created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)`,
         )
         .run(
           suiteId,
           name,
           typeof input.description === "string" ? input.description.trim() : "",
           JSON.stringify(scenarioIds),
+          selectorJson,
           input.created_by?.trim() || "operator",
           now,
           now,
@@ -5911,8 +5934,9 @@ export class TestLabStore {
     const nextScenarioIds = Array.isArray(patch.scenario_ids)
       ? Array.from(new Set(patch.scenario_ids.map((s) => String(s).trim()).filter(Boolean)))
       : [...existing.scenario_ids];
-    if (nextScenarioIds.length === 0) {
-      throw new ValidationError("Zestaw musi zawierać co najmniej jeden scenariusz.");
+    const nextSelector = patch.selector !== undefined ? patch.selector : (existing.selector ?? null);
+    if (nextScenarioIds.length === 0 && !nextSelector) {
+      throw new ValidationError("Zestaw musi zawierać co najmniej jeden scenariusz lub selektor.");
     }
     for (const sid of nextScenarioIds) {
       if (!this.getScenario(sid)) {
@@ -5924,10 +5948,17 @@ export class TestLabStore {
       .prepare(
         `UPDATE test_suites
             SET name = ?, description = ?, version_number = version_number + 1,
-                scenario_ids_json = ?, updated_at = ?
+                scenario_ids_json = ?, selector_json = ?, updated_at = ?
           WHERE suite_id = ?`,
       )
-      .run(nextName, nextDesc, JSON.stringify(nextScenarioIds), now, suiteId);
+      .run(
+        nextName,
+        nextDesc,
+        JSON.stringify(nextScenarioIds),
+        nextSelector ? JSON.stringify(nextSelector) : null,
+        now,
+        suiteId,
+      );
     return this.getSuite(suiteId)!;
   }
 
@@ -6097,7 +6128,51 @@ export class TestLabStore {
   ): { suite: TestSuiteRecord; suite_run: SuiteRunRecord; runs: LabRunRecord[] } {
     const suite = this.getSuite(suiteId);
     if (!suite) throw new NotFoundError(`Nie znaleziono zestawu '${suiteId}'.`);
-    const frozenItems = this.freezeScenarioIds(suite.scenario_ids);
+
+    const suiteIdemKey = options.idempotency_key ? `suite:${options.idempotency_key}` : null;
+    if (suiteIdemKey) {
+      const existingRow = this.db
+        .prepare("SELECT suite_run_id FROM suite_runs WHERE idempotency_key = ?")
+        .get(suiteIdemKey) as { suite_run_id: string } | undefined;
+      if (existingRow) {
+        const existingSuiteRun = this.getSuiteRun(existingRow.suite_run_id)!;
+        const existingRuns = existingSuiteRun.run_ids
+          .map((rid) => this.getRun(rid))
+          .filter((r): r is LabRunRecord => r !== null);
+        return { suite, suite_run: existingSuiteRun, runs: existingRuns };
+      }
+    }
+
+    // Resolve dynamic selector (if present) merged with explicit scenario_ids before freezing campaign.
+    const resolvedIds = new Set<string>(suite.scenario_ids);
+    if (suite.selector) {
+      const allScenarios = this.listScenarios();
+      for (const sc of allScenarios) {
+        if (suite.selector.test_levels?.length && !suite.selector.test_levels.includes(sc.test_level)) {
+          continue;
+        }
+        if (
+          suite.selector.product_areas?.length &&
+          !suite.selector.product_areas.includes(sc.product_area)
+        ) {
+          continue;
+        }
+        if (
+          suite.selector.purposes?.length &&
+          !suite.selector.purposes.some((p) => sc.purposes.includes(p))
+        ) {
+          continue;
+        }
+        if (
+          suite.selector.lanes?.length &&
+          (!sc.requested_lane || !suite.selector.lanes.includes(sc.requested_lane))
+        ) {
+          continue;
+        }
+        resolvedIds.add(sc.scenario_id);
+      }
+    }
+    const frozenItems = this.freezeScenarioIds(Array.from(resolvedIds));
     const targetCommit =
       typeof options.target_commit === "string" && options.target_commit.trim().length > 0
         ? options.target_commit.trim().toLowerCase()
@@ -7392,6 +7467,7 @@ export class TestLabStore {
     readonly target_commit: string | null;
     readonly target_dirty?: boolean;
     readonly requested_profile?: string | null;
+    readonly requested_lane?: string | null;
   }): ValidationCacheLookupResult {
     if (input.target_dirty) {
       return { validation_key: null, status: "ineligible_dirty", existing_run: null };
@@ -7407,6 +7483,9 @@ export class TestLabStore {
       return { validation_key: null, status: "miss", existing_run: null };
     }
     const profile = input.requested_profile?.trim() || version.profile;
+    const requestedLane: ExecutionLane | null = isExecutionLane(input.requested_lane)
+      ? input.requested_lane
+      : version.requested_lane ?? null;
     let resolvedEnvId = input.environment_id?.trim() || null;
     if (!resolvedEnvId) {
       const needsGpu = profileRequiresGpu(profile);
@@ -7430,6 +7509,7 @@ export class TestLabStore {
       packageSha256: version.package_sha256,
       requestedProfile: profile,
       environmentId: resolvedEnvId,
+      requestedLane,
     });
     if (!validationKey) {
       return { validation_key: null, status: "miss", existing_run: null };
@@ -8542,8 +8622,21 @@ export class TestLabStore {
     if (!scenarioId) {
       throw new ValidationError("Pole scenario_id jest wymagane przy imporcie raportu CI.");
     }
-    if (!COMMIT_SHA_RE.test(commitSha)) {
-      throw new ValidationError("Pole commit_sha musi być pełnym 40-znakowym skrótem SHA.");
+    if (!COMMIT_SHA_RE.test(commitSha) || /^0{40}$/.test(commitSha)) {
+      throw new ValidationError("Pole commit_sha musi być poprawnym 40-znakowym skrótem SHA.");
+    }
+    if (input.external_job_url !== undefined && input.external_job_url !== null && input.external_job_url !== "") {
+      const rawUrl = String(input.external_job_url).trim();
+      let validHttps = false;
+      try {
+        const parsed = new URL(rawUrl);
+        validHttps = parsed.protocol === "https:";
+      } catch {
+        validHttps = false;
+      }
+      if (!validHttps) {
+        throw new ValidationError("Pole external_job_url musi być poprawnym adresem https://.");
+      }
     }
     if (!externalRunId) {
       throw new ValidationError("Pole external_run_id jest wymagane przy imporcie raportu CI.");
@@ -8653,10 +8746,19 @@ export class TestLabStore {
         provenanceCompleteness = "incomplete_snapshot";
       }
 
-      // Enforce verdict soundness against submitted cases
+      // Enforce graduated evidence tier & verdict soundness on CI ingest (prevent cache poisoning!).
       const hasFailedCase = casesInput.some((c) => c.status === "failed" || c.status === "error");
+      const ingestBuildCommit = input.build_identity?.git_commit?.trim().toLowerCase() ?? null;
+      const ingestTargetExecId = input.target_execution_id?.trim() ?? null;
+      const ingestBuildMismatch = Boolean(
+        ingestBuildCommit &&
+          ingestBuildCommit !== commitSha &&
+          !(ingestBuildCommit.length >= 7 && commitSha.startsWith(ingestBuildCommit)),
+      );
       let finalVerdict: Verdict = input.verdict;
-      if (finalVerdict === "passed" && hasFailedCase) {
+      if (ingestBuildMismatch) {
+        finalVerdict = "infra_error";
+      } else if (finalVerdict === "passed" && hasFailedCase) {
         finalVerdict = "failed";
       } else if (
         finalVerdict === "passed" &&
@@ -8664,6 +8766,31 @@ export class TestLabStore {
         casesInput.length === 0
       ) {
         finalVerdict = "incomplete";
+      } else if (
+        finalVerdict === "passed" &&
+        (version.evidence_tier === "runtime_api" || version.evidence_tier === "runtime_solver")
+      ) {
+        if (!ingestBuildCommit || !builtAt) {
+          missingProvenance.push("build_identity");
+          provenanceCompleteness = "incomplete_snapshot";
+          finalVerdict = "incomplete";
+        }
+        if (version.evidence_tier === "runtime_solver") {
+          if (!ingestTargetExecId || ingestTargetExecId.startsWith("exec_")) {
+            missingProvenance.push("target_execution_id");
+            finalVerdict = "incomplete";
+          }
+          if (!resolvedLane) {
+            missingProvenance.push("resolved_lane");
+            finalVerdict = "incomplete";
+          } else if (
+            version.requested_lane &&
+            version.requested_lane !== "auto" &&
+            resolvedLane !== version.requested_lane
+          ) {
+            finalVerdict = "failed";
+          }
+        }
       }
 
       const now = nowIso();
@@ -8671,18 +8798,22 @@ export class TestLabStore {
       const finishedAt = input.finished_at?.trim() || now;
       const labRunId = `run_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
       const attemptId = `att_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-      const validationKey =
-        !targetDirty && (finalVerdict === "passed" || finalVerdict === "failed")
-          ? computeValidationKey({
-              commitSha,
-              targetDirty: false,
-              scenarioId: scenario.scenario_id,
-              packageSha256: version.package_sha256,
-              requestedProfile: profile,
-              environmentId: env.environment_id,
-              requestedLane: resolvedLane,
-            })
-          : null;
+      const canPopulateCache =
+        !targetDirty &&
+        !ingestBuildMismatch &&
+        (finalVerdict === "passed" || finalVerdict === "failed") &&
+        (version.execution_adapter === "external_ci" || version.evidence_tier === "source_unit");
+      const validationKey = canPopulateCache
+        ? computeValidationKey({
+            commitSha,
+            targetDirty: false,
+            scenarioId: scenario.scenario_id,
+            packageSha256: version.package_sha256,
+            requestedProfile: profile,
+            environmentId: env.environment_id,
+            requestedLane: resolvedLane,
+          })
+        : null;
 
       this.db
         .prepare(

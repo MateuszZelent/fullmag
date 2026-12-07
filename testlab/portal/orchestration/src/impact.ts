@@ -108,48 +108,75 @@ function normalizeRepoPath(raw: string): string {
   return raw.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
 }
 
-function escapeRegexChar(ch: string): string {
-  return ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+function matchSingleSegment(segment: string, pattern: string): boolean {
+  // Polynomial-time wildcard DP matching `*` (0+ chars) and `?` (1 char) within one path segment.
+  const n = segment.length;
+  const m = pattern.length;
+  let prev = new Array<boolean>(m + 1).fill(false);
+  let curr = new Array<boolean>(m + 1).fill(false);
+  prev[0] = true;
+  for (let j = 1; j <= m; j += 1) {
+    if (pattern[j - 1] === "*") prev[j] = prev[j - 1]!;
+  }
+  for (let i = 1; i <= n; i += 1) {
+    curr.fill(false);
+    for (let j = 1; j <= m; j += 1) {
+      const pc = pattern[j - 1]!;
+      if (pc === "*") {
+        curr[j] = Boolean(curr[j - 1] || prev[j]);
+      } else if (pc === "?" || pc === segment[i - 1]) {
+        curr[j] = Boolean(prev[j - 1]);
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return Boolean(prev[m]);
 }
 
 /**
  * Matches a repository-relative file path against a gitignore/GitHub-style glob pattern
  * supporting `**` (any depth including zero directories), `*` (single segment), and `?`.
+ * Uses polynomial-time DP over path segments (immune to ReDoS catastrophic backtracking).
  */
 export function matchesGlobPattern(filePath: string, pattern: string): boolean {
   const pathNorm = normalizeRepoPath(filePath);
   const patNorm = normalizeRepoPath(pattern);
-  if (!pathNorm || !patNorm) return false;
+  if (!pathNorm || !patNorm || patNorm.length > 512) return false;
 
-  let regexStr = "^";
-  let i = 0;
-  while (i < patNorm.length) {
-    const ch = patNorm[i]!;
-    if (ch === "*") {
-      if (patNorm[i + 1] === "*") {
-        // `/**/` matches zero or more directories; trailing `/**` matches anything below; leading `**/` matches any prefix.
-        if (patNorm[i + 2] === "/") {
-          regexStr += "(?:.+/)?";
-          i += 3;
-        } else {
-          regexStr += ".*";
-          i += 2;
-        }
-      } else {
-        regexStr += "[^/]*";
-        i += 1;
-      }
-    } else if (ch === "?") {
-      regexStr += "[^/]";
-      i += 1;
-    } else {
-      regexStr += escapeRegexChar(ch);
-      i += 1;
-    }
+  const pathSegs = pathNorm.split("/");
+  const rawPatSegs = patNorm.split("/");
+  // Collapse consecutive `**` segments into one.
+  const patSegs: string[] = [];
+  for (const seg of rawPatSegs) {
+    if (seg === "**" && patSegs[patSegs.length - 1] === "**") continue;
+    patSegs.push(seg);
   }
-  regexStr += "$";
 
-  return new RegExp(regexStr).test(pathNorm);
+  const n = pathSegs.length;
+  const m = patSegs.length;
+  let prev = new Array<boolean>(m + 1).fill(false);
+  let curr = new Array<boolean>(m + 1).fill(false);
+  prev[0] = true;
+  for (let j = 1; j <= m; j += 1) {
+    if (patSegs[j - 1] === "**") prev[j] = prev[j - 1]!;
+  }
+  for (let i = 1; i <= n; i += 1) {
+    curr.fill(false);
+    for (let j = 1; j <= m; j += 1) {
+      const pSeg = patSegs[j - 1]!;
+      if (pSeg === "**") {
+        curr[j] = Boolean(curr[j - 1] || prev[j]);
+      } else if (matchSingleSegment(pathSegs[i - 1]!, pSeg)) {
+        curr[j] = Boolean(prev[j - 1]);
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return Boolean(prev[m]);
 }
 
 export function resolveEffectiveWatchPaths(
@@ -274,7 +301,15 @@ export function evaluateScenarioFreshness(input: EvaluateFreshnessInput): Scenar
   }
 
   const diff = input.commit_diff;
-  if (!diff || diff.status === "unknown") {
+  // Fail closed when diff is missing, truncated/unknown, behind, or diverged:
+  // GitHub three-dot compare (`base...head`) omits base-side changes for `behind`/`diverged`,
+  // so it cannot prove the scenario is unaffected (`stale_unrelated`).
+  if (
+    !diff ||
+    diff.status === "unknown" ||
+    diff.status === "behind" ||
+    diff.status === "diverged"
+  ) {
     return {
       ...baseFields,
       status: "unknown",
@@ -282,13 +317,16 @@ export function evaluateScenarioFreshness(input: EvaluateFreshnessInput): Scenar
       commits_behind: diff ? diff.ahead_by : null,
       impacting_files: [],
       unrelated_files_count: 0,
-      reason: `Remote ${input.ref_name} (${headSha.slice(0, 8)}) różni się od testowanego ${lastSha.slice(0, 8)}, lecz brak listy zmienionych plików.`,
+      reason:
+        diff?.status === "behind" || diff?.status === "diverged"
+          ? `Historia ${input.ref_name} (${headSha.slice(0, 8)}) względem testowanego ${lastSha.slice(0, 8)} jest ${diff.status} — nie można bezpiecznie wykluczyć wpływu zmian.`
+          : `Remote ${input.ref_name} (${headSha.slice(0, 8)}) różni się od testowanego ${lastSha.slice(0, 8)}, lecz brak pełnej listy zmienionych plików.`,
     };
   }
 
   const impactingFiles = findImpactingFiles(diff.changed_files, watchPaths);
   const unrelatedCount = Math.max(0, diff.changed_files.length - impactingFiles.length);
-  const commitsBehind = diff.ahead_by > 0 ? diff.ahead_by : diff.status === "diverged" ? diff.ahead_by : 0;
+  const commitsBehind = diff.ahead_by > 0 ? diff.ahead_by : 0;
 
   if (impactingFiles.length > 0) {
     const sample = impactingFiles.slice(0, 3).join(", ");

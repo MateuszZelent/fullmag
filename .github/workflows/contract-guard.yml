@@ -36,7 +36,7 @@ jobs:
           --cmd "python -B -m unittest -v test_windows_storage_preflight"
           --cmd "python -B -m unittest -v test_fullmagvalid_report"
           --cmd "python -B -m unittest -v test_docker_group_storage test_docker_group_backend_cache test_docker_group_ledger test_docker_cache_retirement test_docker_worktree_finish test_worktree_lifecycle test_cargo_target_guard test_docker_compose_identity.SourceOnlyComposeIdentityTests test_backend_group_cache_cleanup test_docker_group_frontend_seed test_docker_dev_defaults test_bootstrap_docker_toolchain test_docker_volume_post_build_integration"
-          --cmd "node --test scripts/clean-control-room-next.test.mjs"
+          --cmd "node --test --test-reporter=tap scripts/clean-control-room-next.test.mjs"
       - name: Upload FullMagValid CI report artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -59,18 +59,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ripgrep
 
-      - name: Run contract guard checks
-        run: ./scripts/ci/contract_guard.sh --strict
+      - name: Run canonicalization and scientific docs guards and emit FullMagValid report
+        run: >-
+          python3 -B scripts/ci/fullmagvalid_report.py
+          --scenario-id contract-guard-canonical
+          --job-name canonicalization-guards
+          --commit-sha "${{ github.event.pull_request.head.sha || github.sha }}"
+          --output fullmagvalid-reports/contract-guard-canonical.json
+          --cmd "./scripts/ci/contract_guard.sh --strict"
+          --cmd "bash -c 'set -euo pipefail; while IFS= read -r -d \"\" manifest; do python3 .agents/skills/scientific-documentation-contract/scripts/validate_scientific_docs.py \"\$manifest\" --repo-root .; done < <(find public_docs/site -name \"*.source-map.json\" -print0)'"
+          --cmd "python3 .agents/skills/scientific-documentation-contract/scripts/validate_scientific_docs.py docs/physics/poisson-airbox-schur-execution-observability.source-map.json --repo-root ."
+          --cmd "python3 .agents/skills/scientific-documentation-contract/scripts/validate_scientific_docs.py docs/physics/r4-linearization-identity-v2.source-map.json --repo-root ."
 
-      - name: Revalidate scientific documentation against current source
-        run: |
-          set -euo pipefail
-          while IFS= read -r -d '' manifest; do
-            python3 .agents/skills/scientific-documentation-contract/scripts/validate_scientific_docs.py \
-              "$manifest" --repo-root .
-          done < <(find public_docs/site -name '*.source-map.json' -print0)
-
-      - name: Validate Schur observability and R4 source contracts
-        run: |
-          python3 .agents/skills/scientific-documentation-contract/scripts/validate_scientific_docs.py docs/physics/poisson-airbox-schur-execution-observability.source-map.json --repo-root .
-          python3 .agents/skills/scientific-documentation-contract/scripts/validate_scientific_docs.py docs/physics/r4-linearization-identity-v2.source-map.json --repo-root .
+      - name: Upload FullMagValid canonicalization CI report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fullmagvalid-report-canonicalization-guards
+          path: fullmagvalid-reports/contract-guard-canonical.json
+          retention-days: 14
+          if-no-files-found: ignore

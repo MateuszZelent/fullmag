@@ -196,6 +196,26 @@ function parseRepoSuiteCases(output, fallbackSuite) {
   return cases;
 }
 
+const ALLOWED_BACKEND_CONTAINER_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)-backend(?:-\d+)?$/i;
+const ALLOWED_COMPOSE_NETWORK_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)_default$/i;
+const REPO_SUITE_TIMEOUT_MS = 180_000;
+const REPO_SUITE_MAX_OUTPUT_CHARS = 512 * 1024;
+
+function removeDetachedEvalWorktree(evalDir, pushLog) {
+  if (!evalDir || !path.basename(evalDir).startsWith("_valid-")) return;
+  try {
+    execFileSync("git", ["-C", MAIN_REPO, "worktree", "remove", "--force", evalDir], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+  } catch {
+    // Ignore best-effort cleanup errors for ephemeral eval worktrees
+  }
+  if (pushLog) {
+    pushLog(`[PROVISIONER] Usunięto tymczasowe worktree ewaluacyjne ${evalDir}.`, "system");
+  }
+}
+
 function ensureDetachedWorktreeForSha(targetSha, pushLog) {
   if (!COMMIT_SHA_RE.test(targetSha)) {
     throw new Error(`Nieprawidłowy target_commit SHA: '${targetSha}'`);
@@ -203,26 +223,45 @@ function ensureDetachedWorktreeForSha(targetSha, pushLog) {
   const shortSha = targetSha.slice(0, 10);
   const worktreesDir = path.resolve(MAIN_REPO, "..", "worktrees");
   const evalDir = path.join(worktreesDir, `_valid-${shortSha}`);
-  if (!existsSync(evalDir)) {
+  if (existsSync(evalDir)) {
+    // Verify existing detached worktree matches exact SHA and is strictly clean.
+    let reusable = false;
     try {
-      execFileSync("git", ["-C", MAIN_REPO, "cat-file", "-e", `${targetSha}^{commit}`], {
-        stdio: "ignore",
-        timeout: 5000,
-      });
-    } catch {
-      pushLog(`[PROVISIONER] Pobieranie commita ${shortSha} z origin (git fetch)...`, "build");
-      execFileSync("git", ["-C", MAIN_REPO, "fetch", "origin"], {
+      const head = execFileSync("git", ["-C", evalDir, "rev-parse", "HEAD"], {
         encoding: "utf8",
-        timeout: 60_000,
-      });
+        timeout: 5000,
+      }).trim().toLowerCase();
+      const dirty = execFileSync("git", ["-C", evalDir, "status", "--porcelain"], {
+        encoding: "utf8",
+        timeout: 5000,
+      }).trim();
+      reusable = head === targetSha.toLowerCase() && dirty.length === 0;
+    } catch {
+      reusable = false;
     }
-    pushLog(`[PROVISIONER] Tworzenie czystego worktree ewaluacyjnego ${evalDir} @ ${shortSha}...`, "build");
-    execFileSync("git", ["-C", MAIN_REPO, "worktree", "add", "--detach", evalDir, targetSha], {
+    if (reusable) {
+      return { evalDir, created: false };
+    }
+    removeDetachedEvalWorktree(evalDir, pushLog);
+  }
+  try {
+    execFileSync("git", ["-C", MAIN_REPO, "cat-file", "-e", `${targetSha}^{commit}`], {
+      stdio: "ignore",
+      timeout: 5000,
+    });
+  } catch {
+    pushLog(`[PROVISIONER] Pobieranie commita ${shortSha} z origin (git fetch)...`, "build");
+    execFileSync("git", ["-C", MAIN_REPO, "fetch", "origin"], {
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: 60_000,
     });
   }
-  return evalDir;
+  pushLog(`[PROVISIONER] Tworzenie czystego worktree ewaluacyjnego ${evalDir} @ ${shortSha}...`, "build");
+  execFileSync("git", ["-C", MAIN_REPO, "worktree", "add", "--detach", evalDir, targetSha], {
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  return { evalDir, created: true };
 }
 
 function discoverRegisteredCheckouts() {
@@ -452,38 +491,49 @@ async function executeProvisionJob(job) {
       if (!ephemeralDir && !attachedNetwork) {
         throw new Error("Brak ephemeral_dir oraz attached_network w zadaniu czyszczenia.");
       }
+      const allowedRunnerContainers = new Set([RUNNER_UI_CONTAINER, RUNNER_SOLVER_CONTAINER].filter(Boolean));
       const errors = [];
       let cleanedDir = false;
       let detachedNetwork = false;
       if (containerName && ephemeralDir) {
-        try {
-          cleanupEphemeralWorkspaceInContainer(containerName, ephemeralDir);
-          cleanedDir = true;
-          pushLog(
-            `[CLEANUP] Usunięto izolowany katalog testowy ${ephemeralDir} z kontenera ${containerName} i potwierdzono brak pozostałości na dysku.`,
-            "system",
-            "execution",
-          );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          errors.push(msg);
-          pushLog(`[CLEANUP] Błąd czyszczenia katalogu ${ephemeralDir}: ${msg}`, "stderr", "execution");
+        if (!ALLOWED_BACKEND_CONTAINER_RE.test(containerName)) {
+          errors.push(`Odrzucono nieautoryzowaną nazwę kontenera backendu: '${containerName}'`);
+        } else {
+          try {
+            cleanupEphemeralWorkspaceInContainer(containerName, ephemeralDir);
+            cleanedDir = true;
+            pushLog(
+              `[CLEANUP] Usunięto izolowany katalog testowy ${ephemeralDir} z kontenera ${containerName} i potwierdzono brak pozostałości na dysku.`,
+              "system",
+              "execution",
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            errors.push(msg);
+            pushLog(`[CLEANUP] Błąd czyszczenia katalogu ${ephemeralDir}: ${msg}`, "stderr", "execution");
+          }
         }
       }
       if (attachedNetwork) {
-        try {
-          detachedNetwork = detachRunnerFromNetwork(attachedNetwork, attachedContainer);
-          pushLog(
-            detachedNetwork
-              ? `[CLEANUP] Odłączono ${attachedContainer} od sieci ${attachedNetwork}.`
-              : `[CLEANUP] Kontener ${attachedContainer} nie był już podłączony do sieci ${attachedNetwork}.`,
-            "system",
-            "execution",
+        if (!ALLOWED_COMPOSE_NETWORK_RE.test(attachedNetwork) || !allowedRunnerContainers.has(attachedContainer)) {
+          errors.push(
+            `Odrzucono nieautoryzowane odłączenie kontenera '${attachedContainer}' od sieci '${attachedNetwork}'`,
           );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          errors.push(msg);
-          pushLog(`[CLEANUP] Błąd odłączania sieci ${attachedNetwork}: ${msg}`, "stderr", "execution");
+        } else {
+          try {
+            detachedNetwork = detachRunnerFromNetwork(attachedNetwork, attachedContainer);
+            pushLog(
+              detachedNetwork
+                ? `[CLEANUP] Odłączono ${attachedContainer} od sieci ${attachedNetwork}.`
+                : `[CLEANUP] Kontener ${attachedContainer} nie był już podłączony do sieci ${attachedNetwork}.`,
+              "system",
+              "execution",
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            errors.push(msg);
+            pushLog(`[CLEANUP] Błąd odłączania sieci ${attachedNetwork}: ${msg}`, "stderr", "execution");
+          }
         }
       }
       await flushLogs();
@@ -512,15 +562,23 @@ async function executeProvisionJob(job) {
       }
       const checkouts = discoverRegisteredCheckouts();
       let target = checkouts.find((c) => c.checkout_id === job.checkout_id);
-      if (job.target_commit && (!target || target.commit_sha.toLowerCase() !== job.target_commit.toLowerCase())) {
-        const evalPath = ensureDetachedWorktreeForSha(job.target_commit, pushLog);
+      let createdEvalDir = null;
+      // Never execute a clean pinned target_commit against a dirty local checkout!
+      if (
+        job.target_commit &&
+        (!target ||
+          target.dirty ||
+          target.commit_sha.toLowerCase() !== job.target_commit.toLowerCase())
+      ) {
+        const { evalDir, created } = ensureDetachedWorktreeForSha(job.target_commit, pushLog);
+        if (created) createdEvalDir = evalDir;
         const refreshed = discoverRegisteredCheckouts();
-        target = refreshed.find((c) => path.resolve(c.path) === path.resolve(evalPath)) || {
-          checkout_id: path.basename(evalPath),
-          path: evalPath,
+        target = refreshed.find((c) => path.resolve(c.path) === path.resolve(evalDir)) || {
+          checkout_id: path.basename(evalDir),
+          path: evalDir,
           branch: "detached",
           commit_sha: job.target_commit,
-          ...inspectCheckoutGitState(evalPath, job.target_commit),
+          ...inspectCheckoutGitState(evalDir, job.target_commit),
         };
       }
       if (!target) {
@@ -533,11 +591,18 @@ async function executeProvisionJob(job) {
       );
       await flushLogs();
       const t0 = Date.now();
+      const containerLabel = `fmv-suite-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       const dockerArgs = [
         "run",
         "--rm",
+        "--name",
+        containerLabel,
         "--network",
         "none",
+        "--memory",
+        "2g",
+        "--pids-limit",
+        "256",
         "-v",
         `${target.path}:/workspace:ro`,
         "-w",
@@ -546,22 +611,49 @@ async function executeProvisionJob(job) {
         ...cmd,
       ];
       let combinedOutput = "";
-      const exitCode = await new Promise((resolve) => {
-        const child = spawn("docker", dockerArgs, { stdio: ["ignore", "pipe", "pipe"] });
-        const pump = (text, stream) => {
-          combinedOutput += text;
-          for (const line of text.split(/\r?\n/)) {
-            if (line.length > 0) pushLog(line, stream, "execution");
-          }
-        };
-        child.stdout.on("data", (c) => pump(c.toString("utf8"), "stdout"));
-        child.stderr.on("data", (c) => pump(c.toString("utf8"), "stderr"));
-        child.on("close", (code) => resolve(code ?? 1));
-        child.on("error", (err) => {
-          pushLog(`Docker spawn error: ${err.message}`, "stderr", "execution");
-          resolve(1);
+      let timedOut = false;
+      let exitCode = 1;
+      try {
+        exitCode = await new Promise((resolve) => {
+          const child = spawn("docker", dockerArgs, { stdio: ["ignore", "pipe", "pipe"] });
+          const killTimer = setTimeout(() => {
+            timedOut = true;
+            pushLog(
+              `[REPO-SUITE] Przekroczono limit czasu ${Math.round(REPO_SUITE_TIMEOUT_MS / 1000)}s — zatrzymywanie kontenera ${containerLabel}.`,
+              "stderr",
+              "execution",
+            );
+            try {
+              execFileSync("docker", ["rm", "-f", containerLabel], { stdio: "ignore", timeout: 8000 });
+            } catch {
+              child.kill("SIGKILL");
+            }
+          }, REPO_SUITE_TIMEOUT_MS);
+          const pump = (text, stream) => {
+            if (combinedOutput.length < REPO_SUITE_MAX_OUTPUT_CHARS) {
+              combinedOutput += text.slice(0, REPO_SUITE_MAX_OUTPUT_CHARS - combinedOutput.length);
+            }
+            for (const line of text.split(/\r?\n/)) {
+              if (line.length > 0) pushLog(line, stream, "execution");
+            }
+          };
+          child.stdout.on("data", (c) => pump(c.toString("utf8"), "stdout"));
+          child.stderr.on("data", (c) => pump(c.toString("utf8"), "stderr"));
+          child.on("close", (code) => {
+            clearTimeout(killTimer);
+            resolve(timedOut ? 124 : (code ?? 1));
+          });
+          child.on("error", (err) => {
+            clearTimeout(killTimer);
+            pushLog(`Docker spawn error: ${err.message}`, "stderr", "execution");
+            resolve(1);
+          });
         });
-      });
+      } finally {
+        if (createdEvalDir) {
+          removeDetachedEvalWorktree(createdEvalDir, pushLog);
+        }
+      }
       const durationMs = Math.max(1, Date.now() - t0);
       const cases = parseRepoSuiteCases(combinedOutput, job.repo_suite_key || "repo_suite");
       await flushLogs();
@@ -584,10 +676,16 @@ async function executeProvisionJob(job) {
 
     const checkouts = discoverRegisteredCheckouts();
     let target = checkouts.find((c) => c.checkout_id === job.checkout_id);
-    if (job.target_commit && (!target || target.commit_sha.toLowerCase() !== job.target_commit.toLowerCase())) {
-      const evalPath = ensureDetachedWorktreeForSha(job.target_commit, pushLog);
+    // Never run a pinned clean commit against a dirty local checkout!
+    if (
+      job.target_commit &&
+      (!target ||
+        target.dirty ||
+        target.commit_sha.toLowerCase() !== job.target_commit.toLowerCase())
+    ) {
+      const { evalDir } = ensureDetachedWorktreeForSha(job.target_commit, pushLog);
       const refreshed = discoverRegisteredCheckouts();
-      target = refreshed.find((c) => path.resolve(c.path) === path.resolve(evalPath)) || target;
+      target = refreshed.find((c) => path.resolve(c.path) === path.resolve(evalDir)) || target;
     }
     if (!target) {
       throw new Error(
@@ -787,6 +885,15 @@ async function publishLocalRemoteSnapshot() {
     if (missing.length === 0) return;
     const diffs = [];
     for (const pair of missing) {
+      if (
+        !pair ||
+        typeof pair.base_sha !== "string" ||
+        typeof pair.head_sha !== "string" ||
+        !COMMIT_SHA_RE.test(pair.base_sha) ||
+        !COMMIT_SHA_RE.test(pair.head_sha)
+      ) {
+        continue;
+      }
       try {
         const counts = execFileSync(
           "git",

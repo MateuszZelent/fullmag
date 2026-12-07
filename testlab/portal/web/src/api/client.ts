@@ -82,8 +82,15 @@ export interface ResolvedTargetRevisionResponse {
 export interface RerunImpactedResponse {
   readonly ref_name: string;
   readonly target_commit: string | null;
-  readonly impacted_scenario_ids: readonly string[];
-  readonly runs: readonly LabRunRecord[];
+  readonly enqueued: readonly {
+    readonly scenario_id: string;
+    readonly lab_run_id: string;
+    readonly dedup_status: string;
+  }[];
+  readonly skipped: readonly {
+    readonly scenario_id: string;
+    readonly reason: string;
+  }[];
 }
 
 export interface AuthStatusResponse {

@@ -169,10 +169,12 @@ def resolve_git_head(cwd: Path) -> str:
         text=True,
         check=False,
     )
-    sha = proc.stdout.strip()
-    if re.fullmatch(r"[0-9a-fA-F]{40}", sha):
-        return sha.lower()
-    return "0" * 40
+    sha = proc.stdout.strip().lower()
+    if re.fullmatch(r"[0-9a-f]{40}", sha) and sha != "0" * 40:
+        return sha
+    raise RuntimeError(
+        "Unable to resolve a valid 40-char Git HEAD SHA; pass --commit-sha explicitly."
+    )
 
 
 def run_commands_and_collect(
@@ -228,8 +230,20 @@ def run_commands_and_collect(
 
 def maybe_push_report(report: dict[str, Any], env: dict[str, str]) -> None:
     ingest_url = env.get("FULLMAGVALID_INGEST_URL", "").strip()
-    ingest_token = env.get("FULLMAGVALID_CI_INGEST_TOKEN", "").strip()
+    if not ingest_url:
+        hub_url = env.get("FULLMAGVALID_HUB_URL", "").strip().rstrip("/")
+        if hub_url:
+            ingest_url = f"{hub_url}/api/ingest/runs"
+    ingest_token = (
+        env.get("FULLMAGVALID_CI_INGEST_TOKEN", "").strip()
+        or env.get("FULLMAGVALID_INGEST_TOKEN", "").strip()
+    )
     if not ingest_url or not ingest_token:
+        return
+    if not (ingest_url.startswith("https://") or ingest_url.startswith("http://")):
+        sys.stderr.write(
+            "[fullmagvalid-report] Refusing non-HTTP(S) FULLMAGVALID_INGEST_URL.\n"
+        )
         return
     req = urllib.request.Request(
         ingest_url,
@@ -267,7 +281,11 @@ def main(argv: list[str] | None = None) -> int:
             k, v = item.split("=", 1)
             extra_env[k.strip()] = v
 
-    commit_sha = (args.commit_sha or "").strip() or resolve_git_head(cwd)
+    commit_sha = (args.commit_sha or "").strip().lower()
+    if not commit_sha:
+        commit_sha = resolve_git_head(cwd)
+    if not re.fullmatch(r"[0-9a-f]{40}", commit_sha) or commit_sha == "0" * 40:
+        raise ValueError(f"Invalid 40-char commit SHA: '{commit_sha}'")
     rc, cases, duration_ms, started_at, finished_at = run_commands_and_collect(
         args.cmd, cwd=cwd, extra_env=extra_env
     )

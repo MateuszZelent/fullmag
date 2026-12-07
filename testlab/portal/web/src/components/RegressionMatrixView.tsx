@@ -75,7 +75,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
   const [productArea, setProductArea] = useState<ProductArea | "">("");
   const [purpose, setPurpose] = useState("");
   const [lane, setLane] = useState<ExecutionLane | "">("");
-  const [freshnessFilter, setFreshnessFilter] = useState<ScenarioFreshnessStatus | "">("");
+  const [freshnessFilter, setFreshnessFilter] = useState<ScenarioFreshnessStatus | "untested" | "">("");
   const [includeNeverRun, setIncludeNeverRun] = useState(false);
 
   const [matrix, setMatrix] = useState<RegressionMatrixResponse | null>(null);
@@ -110,6 +110,12 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
   const visibleRows = useMemo(() => {
     if (!matrix) return [];
     if (!freshnessFilter) return matrix.rows;
+    if (freshnessFilter === "untested") {
+      return matrix.rows.filter((r) => {
+        const st = r.freshness?.status ?? "never_run";
+        return st === "never_run" || st === "unknown";
+      });
+    }
     return matrix.rows.filter((r) => (r.freshness?.status ?? "never_run") === freshnessFilter);
   }, [freshnessFilter, matrix]);
 
@@ -255,9 +261,9 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
           <button
             type="button"
             className="tl-kpi-card tl-kpi-card--muted"
-            aria-pressed={freshnessFilter === "never_run"}
+            aria-pressed={freshnessFilter === "untested"}
             onClick={() =>
-              setFreshnessFilter((prev) => (prev === "never_run" ? "" : "never_run"))
+              setFreshnessFilter((prev) => (prev === "untested" ? "" : "untested"))
             }
             data-testid="kpi-never-run"
           >

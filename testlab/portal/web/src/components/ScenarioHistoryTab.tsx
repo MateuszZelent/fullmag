@@ -13,7 +13,7 @@ import {
   RefreshCw,
   RotateCcw,
 } from "lucide-react";
-import { Fragment, useCallback, useEffect, useId, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import type {
   AttemptTestCaseRecord,
@@ -86,9 +86,16 @@ export function ScenarioHistoryTab(props: ScenarioHistoryTabProps) {
 
   // Filters
   const [branchFilter, setBranchFilter] = useState("");
+  const [debouncedBranch, setDebouncedBranch] = useState("");
   const [verdictFilter, setVerdictFilter] = useState("");
   const [laneFilter, setLaneFilter] = useState<ExecutionLane | "">("");
   const [includeDirty, setIncludeDirty] = useState(true);
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedBranch(branchFilter.trim()), 250);
+    return () => clearTimeout(timer);
+  }, [branchFilter]);
 
   // Sorting state (Modern Web Guidance sortable table pattern)
   const [sortKey, setSortKey] = useState<HistorySortKey>("created_at");
@@ -102,33 +109,38 @@ export function ScenarioHistoryTab(props: ScenarioHistoryTabProps) {
   const captionId = useId();
 
   const loadData = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const [histRes, sumRes] = await Promise.all([
         testlabApi.getScenarioHistory(props.scenarioId, {
-          branch: branchFilter.trim() || undefined,
+          branch: debouncedBranch || undefined,
           verdict: verdictFilter || undefined,
           lane: laneFilter || undefined,
           include_dirty: includeDirty,
           limit: 100,
         }),
         testlabApi.getScenarioRegressionSummary(props.scenarioId, {
-          branch: branchFilter.trim() || undefined,
+          branch: debouncedBranch || undefined,
           lane: laneFilter || undefined,
         }),
       ]);
+      if (seq !== reqSeqRef.current) return;
       setItems(histRes.items);
       setTotal(histRes.total);
       setSummary(sumRes);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setError(
         err instanceof Error ? err.message : "Nie udało się wczytać historii uruchomień.",
       );
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [branchFilter, includeDirty, laneFilter, props.scenarioId, verdictFilter]);
+  }, [debouncedBranch, includeDirty, laneFilter, props.scenarioId, verdictFilter]);
 
   useEffect(() => {
     void loadData();

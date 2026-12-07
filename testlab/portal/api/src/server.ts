@@ -66,6 +66,7 @@ export interface PortalServerOptions {
   readonly githubOAuth?: GitHubOAuthConfig | null;
   readonly githubIssues?: GitHubIssuesConfig | null;
   readonly githubRemote?: GitHubRemoteConfig | null;
+  readonly githubRemoteSync?: GitHubRemoteSync;
   readonly catalogEntries?: readonly DeclarativeCatalogEntry[];
   readonly fetchImpl?: typeof fetch;
 }
@@ -252,21 +253,28 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     githubIssuesToken: options.githubIssues?.token ?? null,
     fetchImpl: options.fetchImpl,
   });
-  const githubRemoteSync = new GitHubRemoteSync({
-    store,
-    config: options.githubRemote ?? {
-      repo: options.githubIssues?.repo ?? options.githubOAuth?.repo ?? "MateuszZelent/fullmag",
-      token: options.githubIssues?.token ?? null,
-      syncIntervalS: 60,
-    },
-    fetchImpl: options.fetchImpl,
-  });
+  const githubRemoteSync =
+    options.githubRemoteSync ??
+    new GitHubRemoteSync({
+      store,
+      config: options.githubRemote ?? {
+        repo: options.githubIssues?.repo ?? options.githubOAuth?.repo ?? "MateuszZelent/fullmag",
+        token: options.githubIssues?.token ?? null,
+        syncIntervalS: 60,
+      },
+      fetchImpl: options.fetchImpl,
+    });
   const githubIssuesSync = new GitHubIssuesSync({
     store,
     config: options.githubIssues ?? null,
     publicOrigin,
     fetchImpl: options.fetchImpl,
     compareCommits: (baseSha, headSha) => githubRemoteSync.compareCommits(baseSha, headSha),
+  });
+  githubRemoteSync.setOnIngestedRun(async (run) => {
+    if (githubIssuesSync.enabled) {
+      await githubIssuesSync.onRunCompleted(run, null);
+    }
   });
   const catalogByRepoSuiteKey = new Map<string, DeclarativeCatalogEntry>();
   for (const entry of options.catalogEntries ?? []) {
@@ -299,8 +307,36 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     created_at: string;
     updated_at: string;
   }
+  interface AttemptProvisionRecord {
+    readonly node_id: string | null;
+    readonly backend_container: string | null;
+    readonly ephemeral_dir: string | null;
+    readonly attached_network: string | null;
+    readonly attached_container: string | null;
+  }
   const provisionJobs = new Map<string, ProvisionJob>();
+  const attemptProvisionRecords = new Map<string, AttemptProvisionRecord>();
   let provisionSeq = 0;
+
+  const pruneProvisionMaps = () => {
+    if (provisionJobs.size <= 400) return;
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const [id, job] of provisionJobs) {
+      if ((job.status === "ready" || job.status === "failed") && Date.parse(job.updated_at) < cutoff) {
+        provisionJobs.delete(id);
+      }
+    }
+    while (provisionJobs.size > 500) {
+      const oldest = provisionJobs.keys().next().value;
+      if (!oldest) break;
+      provisionJobs.delete(oldest);
+    }
+    while (attemptProvisionRecords.size > 500) {
+      const oldest = attemptProvisionRecords.keys().next().value;
+      if (!oldest) break;
+      attemptProvisionRecords.delete(oldest);
+    }
+  };
 
   const authenticateProvisioner = (req: IncomingMessage): void => {
     const authHeader = readHeaderString(req, "authorization");
@@ -731,12 +767,16 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               });
               refsUpserted += 1;
             }
+            const allowedDiffStatuses = new Set(["ahead", "behind", "diverged", "identical", "unknown"]);
             for (const diff of body.diffs ?? []) {
               if (!diff?.base_sha || !diff?.head_sha) continue;
+              const diffStatus = allowedDiffStatuses.has(String(diff.status ?? ""))
+                ? (diff.status as "ahead" | "behind" | "diverged" | "identical" | "unknown")
+                : "unknown";
               store.upsertCommitDiff({
                 base_sha: diff.base_sha,
                 head_sha: diff.head_sha,
-                status: diff.status ?? "ahead",
+                status: diffStatus,
                 ahead_by: Number(diff.ahead_by ?? 0),
                 behind_by: Number(diff.behind_by ?? 0),
                 changed_files: Array.isArray(diff.changed_files) ? diff.changed_files : [],
@@ -761,7 +801,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const pending = Array.from(provisionJobs.values()).find(
               (j) =>
                 j.status === "pending" &&
-                (j.node_id === null || !claimingNodeId || j.node_id === claimingNodeId),
+                (j.node_id === null || (claimingNodeId !== null && j.node_id === claimingNodeId)),
             );
             if (!pending) {
               sendNoContent(res);
@@ -806,6 +846,34 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             job.result = body.result ?? null;
             job.error = body.error ?? null;
             job.updated_at = new Date().toISOString();
+            if (
+              job.status === "ready" &&
+              (job.mode === "reuse_or_build" || job.mode === "rebuild") &&
+              job.result
+            ) {
+              const r = job.result;
+              attemptProvisionRecords.set(job.attempt_id, {
+                node_id: job.node_id,
+                backend_container:
+                  typeof r.backend_container === "string" && r.backend_container.trim()
+                    ? r.backend_container.trim()
+                    : null,
+                ephemeral_dir:
+                  typeof r.ephemeral_dir === "string" && r.ephemeral_dir.trim()
+                    ? r.ephemeral_dir.trim()
+                    : null,
+                attached_network:
+                  typeof r.attached_network === "string" && r.attached_network.trim()
+                    ? r.attached_network.trim()
+                    : null,
+                attached_container:
+                  typeof r.attached_container === "string" && r.attached_container.trim()
+                    ? r.attached_container.trim()
+                    : null,
+              });
+            } else if (job.mode === "cleanup" && job.status === "ready") {
+              attemptProvisionRecords.delete(job.attempt_id);
+            }
             sendJson(res, 200, { job });
             return;
           }
@@ -1433,8 +1501,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const resolved = body.target_ref_kind
               ? await githubRemoteSync.resolveTargetRevision(body)
               : null;
+            const effectiveSuiteActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
             const out = store.runSuite(suiteRunMatch[1]!, {
               ...body,
+              requested_by: effectiveSuiteActor,
               ...(resolved
                 ? {
                     target_checkout: resolved.target_checkout,
@@ -1501,8 +1574,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const resolved = body.target_ref_kind
               ? await githubRemoteSync.resolveTargetRevision(body)
               : null;
+            const effectivePipeActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
             const out = store.startPipelineRun(pipelineRunCreateMatch[1]!, {
               ...body,
+              requested_by: effectivePipeActor,
               ...(resolved
                 ? {
                     target_checkout: resolved.target_checkout,
@@ -1858,13 +1936,48 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               repoSuiteCommand = catalogEntry.command;
               repoSuiteImage = catalogEntry.docker_image ?? "python:3.12-slim";
             }
+            // Server-owned cleanup enforcement: never trust worker-supplied container/network/path targets.
+            // Only clean up exact resources recorded by the trusted host provisioner for this attempt.
+            const recordedProvision =
+              provMode === "cleanup" ? attemptProvisionRecords.get(workerProvisionCreateMatch[1]!) ?? null : null;
+            if (provMode === "cleanup" && !recordedProvision) {
+              const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
+              const now = new Date().toISOString();
+              const noopJob: ProvisionJob = {
+                job_id: jobId,
+                attempt_id: workerProvisionCreateMatch[1]!,
+                worker_id: binding.worker_id,
+                node_id: requestedNodeId,
+                checkout_id: String(body.checkout_id || "master").trim(),
+                target_commit: null,
+                needs_frontend: false,
+                mode: "cleanup",
+                gpu_access: "auto",
+                repo_suite_key: null,
+                repo_suite_command: null,
+                repo_suite_image: null,
+                ephemeral_dir: null,
+                backend_container: null,
+                attached_network: null,
+                attached_container: null,
+                status: "ready",
+                result: { cleaned: false, detached_network: false, noop: true },
+                error: null,
+                created_at: now,
+                updated_at: now,
+              };
+              pruneProvisionMaps();
+              provisionJobs.set(jobId, noopJob);
+              sendJson(res, 202, { job: noopJob });
+              return;
+            }
             const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
             const now = new Date().toISOString();
             const job: ProvisionJob = {
               job_id: jobId,
               attempt_id: workerProvisionCreateMatch[1]!,
               worker_id: binding.worker_id,
-              node_id: requestedNodeId,
+              node_id: provMode === "cleanup" ? (recordedProvision?.node_id ?? requestedNodeId) : requestedNodeId,
               checkout_id: String(body.checkout_id || "master").trim(),
               target_commit:
                 typeof body.target_commit === "string" && body.target_commit.trim()
@@ -1879,28 +1992,17 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               repo_suite_key: repoSuiteKey,
               repo_suite_command: repoSuiteCommand,
               repo_suite_image: repoSuiteImage,
-              ephemeral_dir:
-                typeof body.ephemeral_dir === "string" && body.ephemeral_dir.trim()
-                  ? body.ephemeral_dir.trim()
-                  : null,
-              backend_container:
-                typeof body.backend_container === "string" && body.backend_container.trim()
-                  ? body.backend_container.trim()
-                  : null,
-              attached_network:
-                typeof body.attached_network === "string" && body.attached_network.trim()
-                  ? body.attached_network.trim()
-                  : null,
-              attached_container:
-                typeof body.attached_container === "string" && body.attached_container.trim()
-                  ? body.attached_container.trim()
-                  : null,
+              ephemeral_dir: provMode === "cleanup" ? (recordedProvision?.ephemeral_dir ?? null) : null,
+              backend_container: provMode === "cleanup" ? (recordedProvision?.backend_container ?? null) : null,
+              attached_network: provMode === "cleanup" ? (recordedProvision?.attached_network ?? null) : null,
+              attached_container: provMode === "cleanup" ? (recordedProvision?.attached_container ?? null) : null,
               status: "pending",
               result: null,
               error: null,
               created_at: now,
               updated_at: now,
             };
+            pruneProvisionMaps();
             provisionJobs.set(jobId, job);
             sendJson(res, 202, { job });
             return;

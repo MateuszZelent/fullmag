@@ -543,4 +543,162 @@ describe("FullMagValid v2: Graduated Evidence Tiers, Regression Summary & CI Ing
       assert.equal(matrix.rows[0]?.cells[shaPass]?.verdict, "passed");
     });
   });
+
+  it("enforces hardening invariants: CI ingest tier checks, URL/SHA validation, behind/diverged unknown, runSuite idempotency, and binary mismatch", () => {
+    withStore((store) => {
+      // 1. behind/diverged diff MUST classify as unknown (fail-closed, never stale_unrelated)
+      const behindFreshness = evaluateScenarioFreshness({
+        scenario_id: "fdm-test",
+        product_area: "fdm",
+        active_version_id: "fdm-test@v1",
+        ref_name: "master",
+        remote_head_sha: "b".repeat(40),
+        remote_head_date: "2026-12-07T12:00:00Z",
+        last_verified_run: {
+          lab_run_id: "r1",
+          verdict: "passed",
+          executed_commit_sha: "a".repeat(40),
+          version_id: "fdm-test@v1",
+          created_at: "2026-12-07T10:00:00Z",
+        },
+        commit_diff: {
+          base_sha: "a".repeat(40),
+          head_sha: "b".repeat(40),
+          status: "behind",
+          ahead_by: 0,
+          behind_by: 3,
+          changed_files: [],
+          source: "github_api",
+          synced_at: "2026-12-07T12:00:00Z",
+        },
+      });
+      assert.equal(behindFreshness.status, "unknown");
+
+      // 2. Register a strict runtime_solver scenario and test CI ingest cannot forge PASS or poison cache
+      store.syncDeclarativeCatalog([
+        {
+          scenario_id: "strict-fdm-solver",
+          title: "Strict FDM Solver",
+          goal: "Verify FDM CPU physics",
+          mode: "solver_headless",
+          target: "fullmag-solver",
+          profile: "fullmag-solver-cpu",
+          test_level: "physics_validation",
+          purposes: ["regression"],
+          product_area: "fdm",
+          evidence_tier: "runtime_solver",
+          execution_adapter: "fullmag_solver",
+          requested_lane: "fdm_cpu",
+          steps: [{ step_id: "s1", action: "Run FDM" }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "out.json", field: "mx" },
+              reference: { field: "mx", source: "sp4" },
+              unit: "1",
+              atol: 1e-3,
+              rtol: 1e-3,
+            },
+          ],
+        },
+      ]);
+
+      // Reject all-zero SHA and non-https external_job_url
+      assert.throws(() => {
+        store.ingestExternalReport({
+          scenario_id: "strict-fdm-solver",
+          provider: "github_actions",
+          external_run_id: "z1",
+          commit_sha: "0".repeat(40),
+          verdict: "passed",
+        });
+      }, /commit_sha/);
+
+      assert.throws(() => {
+        store.ingestExternalReport({
+          scenario_id: "strict-fdm-solver",
+          provider: "github_actions",
+          external_run_id: "z2",
+          external_job_url: "javascript:alert(1)",
+          commit_sha: "c".repeat(40),
+          verdict: "passed",
+        });
+      }, /https:\/\//);
+
+      // Missing build_identity / target_execution_id / resolved_lane on runtime_solver downgrades PASS -> incomplete and skips cache
+      const forged = store.ingestExternalReport({
+        scenario_id: "strict-fdm-solver",
+        provider: "github_actions",
+        external_run_id: "z3",
+        commit_sha: "c".repeat(40),
+        verdict: "passed",
+      });
+      assert.equal(forged.run.verdict, "incomplete");
+      const cacheCheck = store.lookupValidationCache({
+        scenario_id: "strict-fdm-solver",
+        target_commit: "c".repeat(40),
+        requested_lane: "fdm_cpu",
+      });
+      assert.equal(cacheCheck.status, "miss");
+
+      // 3. runSuite idempotent replay returns existing suite_run without UNIQUE constraint error
+      const suite = store.createSuite({
+        name: "Idem Suite",
+        scenario_ids: ["strict-fdm-solver"],
+      });
+      const sr1 = store.runSuite(suite.suite_id, {
+        target_commit: "d".repeat(40),
+        idempotency_key: "suite-idem-001",
+      });
+      const sr2 = store.runSuite(suite.suite_id, {
+        target_commit: "d".repeat(40),
+        idempotency_key: "suite-idem-001",
+      });
+      assert.equal(sr2.suite_run.suite_run_id, sr1.suite_run.suite_run_id);
+
+      // 4. BINARY_COMMIT_MISMATCH detected when worker checkout SHA differs from binary build_identity.git_commit
+      store.registerWorker({
+        worker_id: "w-cpu-bin",
+        worker_type: "runner-solver",
+        capabilities: ["cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      });
+      const enqBin = store.enqueueRun({
+        scenario_id: "strict-fdm-solver",
+        environment_id: "env-fullmag-solver",
+        requested_lane: "fdm_cpu",
+        force_rerun: true,
+      });
+      assert.equal(enqBin.reused, false);
+      const claimBin = store.claimNextAttempt({
+        worker_id: "w-cpu-bin",
+        worker_type: "runner-solver",
+        capabilities: ["cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      })!;
+      const completedBin = store.completeAttempt(claimBin.attempt_id, {
+        worker_id: "w-cpu-bin",
+        lease_token: claimBin.lease_token,
+        lease_generation: claimBin.lease_generation,
+        status: "completed",
+        verify_artifacts: true,
+        solver_completed: true,
+        executed_commit_sha: "1".repeat(40),
+        target_execution_id: "fullmag-run-bin-1",
+        resolved_lane: "fdm_cpu",
+        build_identity: {
+          built_at_utc: "2026-12-07T10:00:00Z",
+          git_commit: "2".repeat(40),
+          worktree_state: "dirty",
+          source_snapshot_sha256: "e".repeat(64),
+        },
+      });
+      assert.equal(completedBin.verdict, "infra_error");
+      assert.equal(completedBin.commit_mismatch, true);
+      assert.equal(completedBin.target_dirty, true);
+    });
+  });
 });
