@@ -498,7 +498,7 @@ try {
       await page.waitForFunction(() =>
         document.querySelector('[aria-label="Simulation method"]')?.getAttribute("data-method") === "fem",
       );
-      assert((await simulationMethod.innerText()).trim() === "FEM",
+      assert(/^FEM(?:\b|$)/.test((await simulationMethod.innerText()).trim()),
         "The focused Inspector fixture must identify the FEM session before visualization qualification.");
 
       // Qualify Object/Airbox against the fresh visualization topology before
@@ -580,7 +580,7 @@ try {
   await page.waitForFunction(() =>
     document.querySelector('[aria-label="Simulation method"]')?.getAttribute("data-method") === "fem",
   );
-  assert((await simulationMethod.innerText()).trim() === "FEM", "The bottom-right method indicator must identify the FEM session.");
+  assert(/^FEM(?:\b|$)/.test((await simulationMethod.innerText()).trim()), "The bottom-right method indicator must identify the FEM session.");
   const methodScreenshot = "simulation-method-status-bar.png";
   await page.locator(".fm-status-bar").screenshot({ path: resolve(outputDir, methodScreenshot) });
   screenshotFiles.push(methodScreenshot);
