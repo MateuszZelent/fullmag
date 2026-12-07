@@ -620,6 +620,84 @@ const MIGRATIONS: readonly Migration[] = [
         ON schedule_occurrences(schedule_id, created_at DESC);
     `,
   },
+  {
+    id: "007_fullmagvalid_auth_dedup_github_issues",
+    sql: `
+      CREATE TABLE IF NOT EXISTS users (
+        user_id TEXT PRIMARY KEY,
+        github_id INTEGER NOT NULL UNIQUE,
+        github_login TEXT NOT NULL UNIQUE,
+        display_name TEXT,
+        avatar_url TEXT,
+        role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_login_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        session_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user
+        ON user_sessions(user_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS api_tokens (
+        token_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        label TEXT NOT NULL,
+        token_prefix TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        scopes_json TEXT NOT NULL,
+        worker_id TEXT,
+        worker_type TEXT CHECK (worker_type IS NULL OR worker_type IN ('runner-solver', 'runner-ui')),
+        allowed_environments_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        revoked_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_api_tokens_owner
+        ON api_tokens(owner_user_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS github_issue_links (
+        link_id TEXT PRIMARY KEY,
+        scenario_id TEXT NOT NULL REFERENCES scenarios(scenario_id) ON DELETE CASCADE,
+        profile TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        issue_number INTEGER NOT NULL,
+        issue_url TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'closed')),
+        last_lab_run_id TEXT,
+        last_commit_sha TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_gh_issue_open_unique
+        ON github_issue_links(scenario_id, profile)
+        WHERE state = 'open';
+
+      ALTER TABLE lab_runs ADD COLUMN target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1));
+      ALTER TABLE lab_runs ADD COLUMN validation_key TEXT;
+      ALTER TABLE lab_runs ADD COLUMN machine_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN triggered_by_user_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN github_issue_number INTEGER;
+      ALTER TABLE lab_runs ADD COLUMN github_issue_url TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_validation_key
+        ON lab_runs(validation_key, created_at DESC)
+        WHERE validation_key IS NOT NULL;
+
+      ALTER TABLE run_attempts ADD COLUMN target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1));
+    `,
+  },
 ];
 
 export function applyMigrations(db: DatabaseSync): void {

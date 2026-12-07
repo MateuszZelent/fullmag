@@ -426,6 +426,12 @@ export interface RunAttemptRecord {
   readonly resolved_profile: string | null;
   readonly target_checkout: string | null;
   readonly target_commit: string | null;
+  readonly target_dirty?: boolean;
+  readonly validation_key?: string | null;
+  readonly machine_id?: string | null;
+  readonly triggered_by_user_id?: string | null;
+  readonly github_issue_number?: number | null;
+  readonly github_issue_url?: string | null;
   readonly provision_mode: "reuse_or_build" | "rebuild" | "none" | null;
   readonly target_software_version: string | null;
   readonly target_execution_id: string | null;
@@ -460,6 +466,12 @@ export interface LabRunRecord {
   readonly requested_profile: string;
   readonly target_checkout: string | null;
   readonly target_commit: string | null;
+  readonly target_dirty?: boolean;
+  readonly validation_key?: string | null;
+  readonly machine_id?: string | null;
+  readonly triggered_by_user_id?: string | null;
+  readonly github_issue_number?: number | null;
+  readonly github_issue_url?: string | null;
   readonly provision_mode: "reuse_or_build" | "rebuild" | "none" | null;
   readonly status: RunStatus;
   readonly verdict: Verdict | null;
@@ -911,4 +923,73 @@ export interface PortalStreamMessage {
   readonly attempt_id?: string;
   readonly payload: unknown;
   readonly emitted_at: string;
+}
+
+// ── FullMagValid Central Hub: Auth, Machine Tokens, Deduplication & GitHub Issues ──
+
+export type HubUserRole = "admin" | "member";
+
+export interface AuthUserRecord {
+  readonly user_id: string;
+  readonly github_id: number;
+  readonly github_login: string;
+  readonly display_name: string | null;
+  readonly avatar_url: string | null;
+  readonly role: HubUserRole;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly last_login_at: string;
+}
+
+export interface UserSessionRecord {
+  readonly session_id: string;
+  readonly user_id: string;
+  readonly expires_at: string;
+  readonly revoked_at: string | null;
+  readonly created_at: string;
+  readonly last_seen_at: string;
+}
+
+export type ApiTokenScope =
+  | "worker:solver"
+  | "worker:ui"
+  | "provisioner"
+  | "reporter"
+  | "operator";
+
+export interface ApiTokenRecord {
+  readonly token_id: string;
+  readonly owner_user_id: string;
+  readonly owner_github_login?: string | null;
+  readonly label: string;
+  readonly token_prefix: string;
+  readonly scopes: readonly ApiTokenScope[];
+  readonly worker_id: string | null;
+  readonly worker_type: WorkerType | null;
+  readonly allowed_environment_ids: readonly string[];
+  readonly created_at: string;
+  readonly last_used_at: string | null;
+  readonly revoked_at: string | null;
+}
+
+export type RunDedupStatus = "executed" | "cache_hit" | "in_progress";
+
+export interface ValidationCacheLookupResult {
+  readonly validation_key: string | null;
+  readonly status: "miss" | "cache_hit" | "in_progress" | "ineligible_dirty";
+  readonly existing_run: LabRunRecord | null;
+}
+
+export interface GitHubIssueLinkRecord {
+  readonly link_id: string;
+  readonly scenario_id: string;
+  readonly profile: string;
+  readonly repo: string;
+  readonly issue_number: number;
+  readonly issue_url: string;
+  readonly state: "open" | "closed";
+  readonly last_lab_run_id: string | null;
+  readonly last_commit_sha: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
 }
