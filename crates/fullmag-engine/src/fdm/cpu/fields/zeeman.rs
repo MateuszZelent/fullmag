@@ -63,7 +63,7 @@ impl ExchangeLlgProblem {
             #[cfg(feature = "parallel")]
             {
                 const AOS_PAR_CHUNK: usize = 4096;
-                if h_eff.len() > AOS_PAR_CHUNK {
+                if h_eff.len() > AOS_PAR_CHUNK && rayon::current_num_threads() > 1 {
                     h_eff
                         .par_chunks_mut(AOS_PAR_CHUNK)
                         .enumerate()

@@ -25,6 +25,12 @@ where
     let (x, y, z) = (&mut x[..n], &mut y[..n], &mut z[..n]);
     #[cfg(feature = "parallel")]
     {
+        if n <= SOA_PAR_CHUNK || rayon::current_num_threads() <= 1 {
+            for i in 0..n {
+                f(i, &mut x[i], &mut y[i], &mut z[i]);
+            }
+            return;
+        }
         x.par_chunks_mut(SOA_PAR_CHUNK)
             .zip(y.par_chunks_mut(SOA_PAR_CHUNK))
             .zip(z.par_chunks_mut(SOA_PAR_CHUNK))
@@ -56,6 +62,14 @@ where
     let VectorFieldSoA { x, y, z } = out;
     #[cfg(feature = "parallel")]
     {
+        if x.len() <= SOA_PAR_CHUNK || rayon::current_num_threads() <= 1 {
+            x.chunks_mut(row_len)
+                .zip(y.chunks_mut(row_len))
+                .zip(z.chunks_mut(row_len))
+                .enumerate()
+                .for_each(|(row, ((xs, ys), zs))| f(row, xs, ys, zs));
+            return;
+        }
         x.par_chunks_mut(row_len)
             .zip(y.par_chunks_mut(row_len))
             .zip(z.par_chunks_mut(row_len))
@@ -99,6 +113,15 @@ where
     let (x, y, z) = (&mut x[..n], &mut y[..n], &mut z[..n]);
     #[cfg(feature = "parallel")]
     {
+        if n <= SOA_PAR_CHUNK || rayon::current_num_threads() <= 1 {
+            for i in 0..n {
+                let value = f(i)?;
+                x[i] = value[0];
+                y[i] = value[1];
+                z[i] = value[2];
+            }
+            return Ok(());
+        }
         x.par_chunks_mut(SOA_PAR_CHUNK)
             .zip(y.par_chunks_mut(SOA_PAR_CHUNK))
             .zip(z.par_chunks_mut(SOA_PAR_CHUNK))
