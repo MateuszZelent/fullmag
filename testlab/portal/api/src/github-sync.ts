@@ -1,0 +1,576 @@
+import { inflateRawSync } from "node:zlib";
+
+import type {
+  CiIngestRunRequest,
+  CommitDiffRecord,
+  RemoteRefRecord,
+  TargetRefKind,
+} from "@testlab/contracts";
+import { TestLabError, ValidationError, type TestLabStore } from "@testlab/orchestration";
+
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+export interface GitHubRemoteSyncConfig {
+  readonly repo: string;
+  readonly token: string | null;
+  readonly syncIntervalS: number;
+}
+
+export interface GitHubRemoteSyncOptions {
+  readonly store: TestLabStore;
+  readonly config: GitHubRemoteSyncConfig;
+  readonly fetchImpl?: typeof fetch;
+}
+
+export interface ResolvedTargetRevision {
+  readonly target_ref_kind: TargetRefKind;
+  readonly requested_ref: string | null;
+  readonly target_checkout: string | null;
+  readonly target_commit: string | null;
+  readonly target_dirty: boolean;
+  readonly requested_node_id: string | null;
+  readonly source: "github_api" | "cached_remote" | "direct_sha" | "runner_node";
+}
+
+export interface RemoteSyncSummary {
+  readonly synced_at: string;
+  readonly repo: string;
+  readonly github_configured: boolean;
+  readonly refs_synced: number;
+  readonly prs_synced: number;
+  readonly diffs_synced: number;
+  readonly ci_reports_ingested: number;
+  readonly errors: readonly string[];
+}
+
+/**
+ * Minimal zero-dependency ZIP reader for GitHub Actions `fullmagvalid-report-*` artifacts.
+ * Supports Store (method 0) and Deflate (method 8) entries via `node:zlib`.
+ */
+export function extractJsonFilesFromZip(zipBuf: Buffer): Array<{ name: string; content: string }> {
+  const results: Array<{ name: string; content: string }> = [];
+  // Find End of Central Directory (EOCD) signature 0x06054b50 from the end of the buffer.
+  let eocdOffset = -1;
+  for (let i = zipBuf.length - 22; i >= Math.max(0, zipBuf.length - 65557); i -= 1) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    return results;
+  }
+
+  const cdEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  let pos = cdOffset;
+
+  for (let idx = 0; idx < cdEntries && pos + 46 <= zipBuf.length; idx += 1) {
+    if (zipBuf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const compressedSize = zipBuf.readUInt32LE(pos + 20);
+    const fileNameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(pos + 42);
+    const name = zipBuf.subarray(pos + 46, pos + 46 + fileNameLen).toString("utf8");
+    pos += 46 + fileNameLen + extraLen + commentLen;
+
+    if (!name.toLowerCase().endsWith(".json") || name.endsWith("/")) continue;
+    if (localHeaderOffset + 30 > zipBuf.length) continue;
+    if (zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue;
+
+    const lNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+    const lExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > zipBuf.length) continue;
+    const rawSlice = zipBuf.subarray(dataStart, dataEnd);
+
+    try {
+      if (method === 0) {
+        results.push({ name, content: rawSlice.toString("utf8") });
+      } else if (method === 8) {
+        results.push({ name, content: inflateRawSync(rawSlice).toString("utf8") });
+      }
+    } catch {
+      // Ignore corrupt zip entry
+    }
+  }
+  return results;
+}
+
+export class GitHubRemoteSync {
+  private readonly store: TestLabStore;
+  private readonly config: GitHubRemoteSyncConfig;
+  private readonly fetchImpl: typeof fetch;
+  private readonly processedArtifactIds = new Set<number>();
+  private lastSyncSummary: RemoteSyncSummary | null = null;
+  private syncInFlight: Promise<RemoteSyncSummary> | null = null;
+
+  constructor(options: GitHubRemoteSyncOptions) {
+    this.store = options.store;
+    this.config = options.config;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  get repo(): string {
+    return this.config.repo;
+  }
+
+  get configured(): boolean {
+    return Boolean(this.config.token);
+  }
+
+  get lastSummary(): RemoteSyncSummary | null {
+    return this.lastSyncSummary;
+  }
+
+  private headers(): Record<string, string> {
+    const out: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "FullMagValid-Hub",
+      "X-GitHub-Api-Version": "2022-11-28",
+    };
+    if (this.config.token) {
+      out.Authorization = `Bearer ${this.config.token}`;
+    }
+    return out;
+  }
+
+  private async ghGetJson<T>(route: string): Promise<T> {
+    const res = await this.fetchImpl(`https://api.github.com${route}`, {
+      method: "GET",
+      headers: this.headers(),
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      throw new Error(`GitHub GET ${route} -> HTTP ${res.status}: ${txt.slice(0, 200)}`);
+    }
+    return (await res.json()) as T;
+  }
+
+  async syncRemoteRefs(): Promise<{ refsSynced: number; prsSynced: number; errors: string[] }> {
+    const errors: string[] = [];
+    let refsSynced = 0;
+    let prsSynced = 0;
+
+    if (!this.config.token) {
+      return { refsSynced: 0, prsSynced: 0, errors };
+    }
+
+    // 1. Fetch default master commit details (with commit_date & message)
+    try {
+      const masterCommit = await this.ghGetJson<{
+        sha: string;
+        commit?: {
+          message?: string;
+          committer?: { date?: string };
+          author?: { date?: string };
+        };
+      }>(`/repos/${this.config.repo}/commits/master`);
+      if (masterCommit?.sha && COMMIT_SHA_RE.test(masterCommit.sha)) {
+        const title = (masterCommit.commit?.message ?? "").split(/\r?\n/)[0] ?? null;
+        const commitDate =
+          masterCommit.commit?.committer?.date ?? masterCommit.commit?.author?.date ?? null;
+        this.store.upsertRemoteRef({
+          ref_name: "master",
+          ref_kind: "branch",
+          commit_sha: masterCommit.sha,
+          commit_date: commitDate,
+          commit_title: title,
+          source: "github_api",
+        });
+        refsSynced += 1;
+      }
+    } catch (err) {
+      errors.push(`master: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // 2. Fetch tracked branches
+    try {
+      const branches = await this.ghGetJson<
+        Array<{ name: string; commit?: { sha?: string } }>
+      >(`/repos/${this.config.repo}/branches?per_page=25`);
+      if (Array.isArray(branches)) {
+        for (const br of branches) {
+          const sha = br.commit?.sha?.trim();
+          if (!br.name || !sha || !COMMIT_SHA_RE.test(sha)) continue;
+          if (br.name === "master") continue; // already synced with commit_date/title
+          this.store.upsertRemoteRef({
+            ref_name: br.name,
+            ref_kind: "branch",
+            commit_sha: sha,
+            source: "github_api",
+          });
+          refsSynced += 1;
+        }
+      }
+    } catch (err) {
+      errors.push(`branches: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // 3. Fetch open pull requests
+    try {
+      const pulls = await this.ghGetJson<
+        Array<{
+          number: number;
+          title?: string;
+          head?: { sha?: string; ref?: string };
+          base?: { ref?: string };
+          updated_at?: string;
+        }>
+      >(`/repos/${this.config.repo}/pulls?state=open&per_page=25`);
+      if (Array.isArray(pulls)) {
+        const openNames: string[] = [];
+        for (const pr of pulls) {
+          const sha = pr.head?.sha?.trim();
+          if (!pr.number || !sha || !COMMIT_SHA_RE.test(sha)) continue;
+          const refName = `pr/${pr.number}`;
+          openNames.push(refName);
+          this.store.upsertRemoteRef({
+            ref_name: refName,
+            ref_kind: "pr",
+            commit_sha: sha,
+            commit_date: pr.updated_at ?? null,
+            commit_title: pr.head?.ref ?? null,
+            pr_number: pr.number,
+            pr_title: pr.title ?? null,
+            pr_base_ref: pr.base?.ref ?? "master",
+            source: "github_api",
+          });
+          prsSynced += 1;
+        }
+        this.store.pruneClosedRemotePrs(openNames);
+      }
+    } catch (err) {
+      errors.push(`pulls: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    return { refsSynced, prsSynced, errors };
+  }
+
+  async compareCommits(baseSha: string, headSha: string): Promise<CommitDiffRecord | null> {
+    const base = baseSha.trim().toLowerCase();
+    const head = headSha.trim().toLowerCase();
+    if (!COMMIT_SHA_RE.test(base) || !COMMIT_SHA_RE.test(head)) return null;
+
+    const cached = this.store.getCommitDiff(base, head);
+    if (cached) return cached;
+    if (!this.config.token) return null;
+
+    try {
+      const data = await this.ghGetJson<{
+        status?: string;
+        ahead_by?: number;
+        behind_by?: number;
+        files?: Array<{ filename?: string }>;
+      }>(`/repos/${this.config.repo}/compare/${base}...${head}`);
+
+      const status: CommitDiffRecord["status"] =
+        data.status === "ahead" ||
+        data.status === "behind" ||
+        data.status === "diverged" ||
+        data.status === "identical"
+          ? data.status
+          : "unknown";
+      const changedFiles = Array.isArray(data.files)
+        ? data.files.map((f) => String(f.filename ?? "").trim()).filter(Boolean)
+        : [];
+      return this.store.upsertCommitDiff({
+        base_sha: base,
+        head_sha: head,
+        status,
+        ahead_by: Number(data.ahead_by ?? 0),
+        behind_by: Number(data.behind_by ?? 0),
+        changed_files: changedFiles,
+        source: "github_api",
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async syncMissingDiffs(refName = "master", maxPairs = 15): Promise<{ diffsSynced: number; errors: string[] }> {
+    const errors: string[] = [];
+    let diffsSynced = 0;
+    if (!this.config.token) {
+      return { diffsSynced: 0, errors };
+    }
+    const pairs = this.store.getMissingDiffPairs(refName).slice(0, maxPairs);
+    for (const pair of pairs) {
+      try {
+        const diff = await this.compareCommits(pair.base_sha, pair.head_sha);
+        if (diff) diffsSynced += 1;
+      } catch (err) {
+        errors.push(`diff ${pair.base_sha.slice(0, 7)}..${pair.head_sha.slice(0, 7)}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return { diffsSynced, errors };
+  }
+
+  async syncCiArtifacts(maxRuns = 8): Promise<{ ingested: number; errors: string[] }> {
+    const errors: string[] = [];
+    let ingested = 0;
+    if (!this.config.token) {
+      return { ingested: 0, errors };
+    }
+
+    try {
+      const runsPayload = await this.ghGetJson<{
+        workflow_runs?: Array<{
+          id: number;
+          run_attempt?: number;
+          head_sha?: string;
+          head_branch?: string;
+          html_url?: string;
+          status?: string;
+        }>;
+      }>(`/repos/${this.config.repo}/actions/runs?status=completed&per_page=${maxRuns}`);
+
+      const runs = Array.isArray(runsPayload.workflow_runs) ? runsPayload.workflow_runs : [];
+      for (const wfRun of runs) {
+        try {
+          const artifactsPayload = await this.ghGetJson<{
+            artifacts?: Array<{
+              id: number;
+              name: string;
+              expired?: boolean;
+              archive_download_url?: string;
+            }>;
+          }>(`/repos/${this.config.repo}/actions/runs/${wfRun.id}/artifacts?per_page=30`);
+
+          const matching = (artifactsPayload.artifacts ?? []).filter(
+            (a) =>
+              !a.expired &&
+              typeof a.name === "string" &&
+              a.name.startsWith("fullmagvalid-report-") &&
+              !this.processedArtifactIds.has(a.id),
+          );
+
+          for (const art of matching) {
+            if (!art.archive_download_url) continue;
+            const zipRes = await this.fetchImpl(art.archive_download_url, {
+              method: "GET",
+              headers: this.headers(),
+              redirect: "follow",
+              signal: AbortSignal.timeout(20_000),
+            });
+            if (!zipRes.ok) {
+              errors.push(`artifact ${art.id} (${art.name}): HTTP ${zipRes.status}`);
+              continue;
+            }
+            const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+            const jsonFiles = extractJsonFilesFromZip(zipBuf);
+            let allOk = true;
+            for (const file of jsonFiles) {
+              try {
+                const parsed = JSON.parse(file.content) as CiIngestRunRequest | CiIngestRunRequest[];
+                const reports = Array.isArray(parsed) ? parsed : [parsed];
+                for (const report of reports) {
+                  if (!report || typeof report.scenario_id !== "string") continue;
+                  const res = this.store.ingestExternalReport({
+                    ...report,
+                    provider: report.provider ?? "github_actions",
+                    repo: report.repo ?? this.config.repo,
+                    external_run_id: report.external_run_id ?? String(wfRun.id),
+                    external_run_attempt: report.external_run_attempt ?? wfRun.run_attempt ?? 1,
+                    external_job_url: report.external_job_url ?? wfRun.html_url ?? null,
+                    ref_name: report.ref_name ?? wfRun.head_branch ?? null,
+                    commit_sha: report.commit_sha ?? wfRun.head_sha ?? "",
+                  });
+                  if (!res.deduplicated) ingested += 1;
+                }
+              } catch (err) {
+                allOk = false;
+                errors.push(
+                  `artifact ${art.name}/${file.name}: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            }
+            if (allOk) {
+              this.processedArtifactIds.add(art.id);
+              // Keep bounded memory
+              if (this.processedArtifactIds.size > 2000) {
+                const first = this.processedArtifactIds.values().next().value;
+                if (first !== undefined) this.processedArtifactIds.delete(first);
+              }
+            }
+          }
+        } catch (err) {
+          errors.push(`run ${wfRun.id} artifacts: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    } catch (err) {
+      errors.push(`actions/runs: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    return { ingested, errors };
+  }
+
+  async syncAll(): Promise<RemoteSyncSummary> {
+    if (this.syncInFlight) return this.syncInFlight;
+    this.syncInFlight = (async () => {
+      const refsRes = await this.syncRemoteRefs();
+      const diffsRes = await this.syncMissingDiffs("master");
+      const ciRes = await this.syncCiArtifacts();
+      const summary: RemoteSyncSummary = {
+        synced_at: new Date().toISOString(),
+        repo: this.config.repo,
+        github_configured: this.configured,
+        refs_synced: refsRes.refsSynced,
+        prs_synced: refsRes.prsSynced,
+        diffs_synced: diffsRes.diffsSynced,
+        ci_reports_ingested: ciRes.ingested,
+        errors: [...refsRes.errors, ...diffsRes.errors, ...ciRes.errors],
+      };
+      this.lastSyncSummary = summary;
+      return summary;
+    })().finally(() => {
+      this.syncInFlight = null;
+    });
+    return this.syncInFlight;
+  }
+
+  /**
+   * Resolves an operator's target selection ONCE at enqueue time so every single run,
+   * suite child, and pipeline stage pins the exact immutable 40-char commit SHA.
+   */
+  async resolveTargetRevision(input: {
+    readonly target_ref_kind?: TargetRefKind | null;
+    readonly target_ref?: string | null;
+    readonly target_commit?: string | null;
+    readonly target_checkout?: string | null;
+    readonly target_node_id?: string | null;
+    readonly target_dirty?: boolean;
+  }): Promise<ResolvedTargetRevision> {
+    const kind = input.target_ref_kind ?? null;
+    const explicitSha =
+      typeof input.target_commit === "string" && COMMIT_SHA_RE.test(input.target_commit.trim())
+        ? input.target_commit.trim().toLowerCase()
+        : null;
+
+    if (kind === "commit_sha") {
+      if (!explicitSha) {
+        throw new ValidationError("Tryb 'commit_sha' wymaga pełnego 40-znakowego skrótu SHA commita.");
+      }
+      return {
+        target_ref_kind: "commit_sha",
+        requested_ref: input.target_ref?.trim() || explicitSha.slice(0, 8),
+        target_checkout: input.target_checkout?.trim() || `sha:${explicitSha.slice(0, 12)}`,
+        target_commit: explicitSha,
+        target_dirty: false,
+        requested_node_id: input.target_node_id?.trim() || null,
+        source: "direct_sha",
+      };
+    }
+
+    if (kind === "worktree") {
+      const nodeId = input.target_node_id?.trim() || null;
+      const checkoutId = input.target_checkout?.trim() || input.target_ref?.trim() || null;
+      if (!checkoutId) {
+        throw new ValidationError("Tryb 'worktree' wymaga wskazania checkout_id / worktree na stacji.");
+      }
+      const node = nodeId
+        ? this.store.getRunnerNode(nodeId)
+        : this.store.listRunnerNodes().find((n) => n.checkouts.some((c) => c.checkout_id === checkoutId)) ??
+          null;
+      const checkout = node?.checkouts.find((c) => c.checkout_id === checkoutId) ?? null;
+      const sha =
+        explicitSha ??
+        (checkout?.commit_sha && COMMIT_SHA_RE.test(checkout.commit_sha)
+          ? checkout.commit_sha.toLowerCase()
+          : null);
+      return {
+        target_ref_kind: "worktree",
+        requested_ref: checkout?.branch ?? checkoutId,
+        target_checkout: checkoutId,
+        target_commit: sha,
+        target_dirty: input.target_dirty ?? Boolean(checkout?.dirty),
+        requested_node_id: node?.node_id ?? nodeId,
+        source: "runner_node",
+      };
+    }
+
+    if (kind === "latest_remote_master" || kind === "branch") {
+      const refName =
+        kind === "latest_remote_master"
+          ? "master"
+          : (input.target_ref?.trim() || input.target_checkout?.trim() || "master");
+      if (explicitSha) {
+        return {
+          target_ref_kind: kind,
+          requested_ref: refName,
+          target_checkout: refName,
+          target_commit: explicitSha,
+          target_dirty: false,
+          requested_node_id: input.target_node_id?.trim() || null,
+          source: "direct_sha",
+        };
+      }
+
+      // 1. Live GitHub API resolution (if configured and not a pr/<n> ref already cached)
+      if (this.config.token && !refName.startsWith("pr/")) {
+        try {
+          const data = await this.ghGetJson<{
+            sha: string;
+            commit?: { message?: string; committer?: { date?: string } };
+          }>(`/repos/${this.config.repo}/commits/${encodeURIComponent(refName)}`);
+          if (data?.sha && COMMIT_SHA_RE.test(data.sha)) {
+            this.store.upsertRemoteRef({
+              ref_name: refName,
+              ref_kind: "branch",
+              commit_sha: data.sha,
+              commit_date: data.commit?.committer?.date ?? null,
+              commit_title: (data.commit?.message ?? "").split(/\r?\n/)[0] ?? null,
+              source: "github_api",
+            });
+            return {
+              target_ref_kind: kind,
+              requested_ref: refName,
+              target_checkout: refName,
+              target_commit: data.sha.toLowerCase(),
+              target_dirty: false,
+              requested_node_id: input.target_node_id?.trim() || null,
+              source: "github_api",
+            };
+          }
+        } catch {
+          // Fall back to cached remote_refs below
+        }
+      }
+
+      // 2. Cached remote_refs (synced from GitHub API or runner_node local git ls-remote)
+      const cached: RemoteRefRecord | null = this.store.getRemoteRef(refName);
+      if (cached) {
+        return {
+          target_ref_kind: kind,
+          requested_ref: refName,
+          target_checkout: refName,
+          target_commit: cached.commit_sha.toLowerCase(),
+          target_dirty: false,
+          requested_node_id: input.target_node_id?.trim() || null,
+          source: "cached_remote",
+        };
+      }
+
+      throw new TestLabError(
+        503,
+        "REMOTE_REF_UNRESOLVED",
+        `Nie udało się rozwiązać rewizji '${refName}' do 40-znakowego SHA. Skonfiguruj FULLMAGVALID_GITHUB_READ_TOKEN albo odśwież połączenie ze stacją provisionera.`,
+      );
+    }
+
+    // Legacy caller without explicit target_ref_kind
+    return {
+      target_ref_kind: explicitSha ? "commit_sha" : "worktree",
+      requested_ref: input.target_ref?.trim() || input.target_checkout?.trim() || null,
+      target_checkout: input.target_checkout?.trim() || null,
+      target_commit: explicitSha,
+      target_dirty: Boolean(input.target_dirty),
+      requested_node_id: input.target_node_id?.trim() || null,
+      source: explicitSha ? "direct_sha" : "runner_node",
+    };
+  }
+}

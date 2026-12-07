@@ -1,15 +1,56 @@
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import type { DeclarativeCatalogEntry } from "@testlab/contracts";
 import { TestLabStore } from "@testlab/orchestration";
 
 import { loadPortalConfig } from "./config.js";
+import { GitHubRemoteSync } from "./github-sync.js";
 import { createPortalServer } from "./server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const config = loadPortalConfig(process.env, path.resolve(__dirname, "../../web/dist"));
 
 const store = new TestLabStore({ dbPath: config.dbPath, artifactsDir: config.artifactsDir });
+
+// Load and sync trusted declarative catalog (repo-suites.json) on startup.
+let catalogEntries: DeclarativeCatalogEntry[] = [];
+const candidateCatalogPaths = [
+  config.catalogPath,
+  path.resolve(__dirname, "../../../catalog/repo-suites.json"),
+  path.resolve(process.cwd(), "catalog/repo-suites.json"),
+].filter((p): p is string => Boolean(p));
+
+for (const catalogFile of candidateCatalogPaths) {
+  if (!existsSync(catalogFile)) continue;
+  try {
+    const parsed = JSON.parse(readFileSync(catalogFile, "utf8")) as {
+      scenarios?: DeclarativeCatalogEntry[];
+    };
+    if (Array.isArray(parsed.scenarios)) {
+      catalogEntries = parsed.scenarios;
+      const syncStats = store.syncDeclarativeCatalog(catalogEntries);
+      console.log(
+        JSON.stringify({
+          event: "fullmagvalid.catalog.synced",
+          catalogFile,
+          ...syncStats,
+        }),
+      );
+      break;
+    }
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "fullmagvalid.catalog.load_error",
+        catalogFile,
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  }
+}
+
 const server = createPortalServer({
   store,
   webDistDir: config.webDistDir,
@@ -21,7 +62,39 @@ const server = createPortalServer({
   trustProxy: config.trustProxy,
   githubOAuth: config.githubOAuth,
   githubIssues: config.githubIssues,
+  githubRemote: config.githubRemote,
+  catalogEntries,
 });
+
+// Background continuous remote HEAD, diff-impact, and GitHub Actions CI artifact syncer
+const remoteSync = new GitHubRemoteSync({
+  store,
+  config: config.githubRemote,
+});
+if (remoteSync.configured) {
+  const runRemoteSync = async () => {
+    try {
+      const summary = await remoteSync.syncAll();
+      if (summary.errors.length > 0) {
+        console.warn(
+          JSON.stringify({
+            event: "fullmagvalid.remote_sync.partial",
+            ...summary,
+          }),
+        );
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: "fullmagvalid.remote_sync.error",
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  };
+  setTimeout(() => void runRemoteSync(), 3_000).unref();
+  setInterval(() => void runRemoteSync(), config.githubRemote.syncIntervalS * 1000).unref();
+}
 
 // Background scheduler ticker (idempotent logical keys guard against duplicates across restarts).
 const scheduleTimer = setInterval(() => {
@@ -49,6 +122,8 @@ server.listen(config.port, config.host, () => {
       webDistDir: config.webDistDir,
       authMode: config.authMode,
       publicOrigin: config.publicOrigin,
+      githubRemoteConfigured: remoteSync.configured,
+      catalogCount: catalogEntries.length,
     }),
   );
 });

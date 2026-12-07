@@ -761,6 +761,188 @@ const MIGRATIONS: readonly Migration[] = [
         WHERE executed_commit_sha IS NOT NULL;
     `,
   },
+  {
+    id: "009_fullmagvalid_v2_revision_freshness_ingest",
+    sql: `
+      -- 1. Scenario & version taxonomy, evidence tier, execution adapter, lane, and impact watch paths
+      ALTER TABLE scenarios ADD COLUMN test_level TEXT NOT NULL DEFAULT 'integration';
+      ALTER TABLE scenarios ADD COLUMN purposes_json TEXT NOT NULL DEFAULT '["regression"]';
+      ALTER TABLE scenarios ADD COLUMN product_area TEXT NOT NULL DEFAULT 'other';
+      ALTER TABLE scenarios ADD COLUMN evidence_tier TEXT NOT NULL DEFAULT 'legacy_compat';
+      ALTER TABLE scenarios ADD COLUMN execution_adapter TEXT NOT NULL DEFAULT 'fullmag_solver';
+      ALTER TABLE scenarios ADD COLUMN requested_lane TEXT;
+      ALTER TABLE scenarios ADD COLUMN repo_suite_key TEXT;
+      ALTER TABLE scenarios ADD COLUMN watch_paths_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE scenarios ADD COLUMN catalog_managed INTEGER NOT NULL DEFAULT 0 CHECK (catalog_managed IN (0, 1));
+
+      ALTER TABLE scenario_versions ADD COLUMN test_level TEXT NOT NULL DEFAULT 'integration';
+      ALTER TABLE scenario_versions ADD COLUMN purposes_json TEXT NOT NULL DEFAULT '["regression"]';
+      ALTER TABLE scenario_versions ADD COLUMN product_area TEXT NOT NULL DEFAULT 'other';
+      ALTER TABLE scenario_versions ADD COLUMN evidence_tier TEXT NOT NULL DEFAULT 'legacy_compat';
+      ALTER TABLE scenario_versions ADD COLUMN execution_adapter TEXT NOT NULL DEFAULT 'fullmag_solver';
+      ALTER TABLE scenario_versions ADD COLUMN requested_lane TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN repo_suite_key TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN watch_paths_json TEXT NOT NULL DEFAULT '[]';
+
+      -- Backfill existing scenario_versions (Choice 2a: strict evidence for fullmag-* targets, legacy_compat for neutral self-tests)
+      UPDATE scenario_versions
+         SET execution_adapter = CASE
+               WHEN mode = 'ui' THEN 'playwright_ui'
+               ELSE 'fullmag_solver'
+             END,
+             test_level = CASE
+               WHEN mode = 'ui' THEN 'ui_e2e'
+               ELSE 'physics_validation'
+             END,
+             product_area = CASE
+               WHEN target_key LIKE 'fullmag-control-room%' OR mode = 'ui' THEN 'control_room'
+               WHEN target_key LIKE 'fullmag-solver%' THEN 'fdm'
+               ELSE 'other'
+             END,
+             evidence_tier = CASE
+               WHEN target_key LIKE 'fullmag%' AND mode = 'ui' AND ui_scope = 'interface_only' THEN 'runtime_api'
+               WHEN target_key LIKE 'fullmag%' THEN 'runtime_solver'
+               ELSE 'legacy_compat'
+             END;
+
+      UPDATE scenarios
+         SET execution_adapter = COALESCE(
+               (SELECT sv.execution_adapter FROM scenario_versions sv WHERE sv.version_id = scenarios.latest_version_id),
+               CASE WHEN mode = 'ui' THEN 'playwright_ui' ELSE 'fullmag_solver' END
+             ),
+             test_level = COALESCE(
+               (SELECT sv.test_level FROM scenario_versions sv WHERE sv.version_id = scenarios.latest_version_id),
+               CASE WHEN mode = 'ui' THEN 'ui_e2e' ELSE 'physics_validation' END
+             ),
+             product_area = COALESCE(
+               (SELECT sv.product_area FROM scenario_versions sv WHERE sv.version_id = scenarios.latest_version_id),
+               'other'
+             ),
+             evidence_tier = COALESCE(
+               (SELECT sv.evidence_tier FROM scenario_versions sv WHERE sv.version_id = scenarios.latest_version_id),
+               'legacy_compat'
+             );
+
+      -- 2. Provenance, build identity, lanes, target revision intent, and external CI metadata on runs & attempts
+      ALTER TABLE lab_runs ADD COLUMN requested_target_kind TEXT;
+      ALTER TABLE lab_runs ADD COLUMN requested_ref TEXT;
+      ALTER TABLE lab_runs ADD COLUMN requested_node_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN requested_lane TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_commit_date TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_worktree_state TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_source_snapshot_sha256 TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_built_at_utc TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_product_version TEXT;
+      ALTER TABLE lab_runs ADD COLUMN resolved_lane TEXT;
+      ALTER TABLE lab_runs ADD COLUMN provenance_completeness TEXT NOT NULL DEFAULT 'legacy';
+      ALTER TABLE lab_runs ADD COLUMN missing_provenance_fields_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE lab_runs ADD COLUMN external_source TEXT;
+      ALTER TABLE lab_runs ADD COLUMN external_run_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN external_run_attempt INTEGER;
+      ALTER TABLE lab_runs ADD COLUMN external_job_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN external_job_url TEXT;
+      ALTER TABLE lab_runs ADD COLUMN external_pr_number INTEGER;
+      ALTER TABLE lab_runs ADD COLUMN ingest_idempotency_key TEXT;
+
+      ALTER TABLE run_attempts ADD COLUMN requested_target_kind TEXT;
+      ALTER TABLE run_attempts ADD COLUMN requested_ref TEXT;
+      ALTER TABLE run_attempts ADD COLUMN requested_node_id TEXT;
+      ALTER TABLE run_attempts ADD COLUMN requested_lane TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_commit_date TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_worktree_state TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_source_snapshot_sha256 TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_built_at_utc TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_product_version TEXT;
+      ALTER TABLE run_attempts ADD COLUMN resolved_lane TEXT;
+      ALTER TABLE run_attempts ADD COLUMN provenance_completeness TEXT NOT NULL DEFAULT 'legacy';
+      ALTER TABLE run_attempts ADD COLUMN missing_provenance_fields_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE run_attempts ADD COLUMN external_source TEXT;
+      ALTER TABLE run_attempts ADD COLUMN external_run_id TEXT;
+      ALTER TABLE run_attempts ADD COLUMN external_run_attempt INTEGER;
+      ALTER TABLE run_attempts ADD COLUMN external_job_id TEXT;
+      ALTER TABLE run_attempts ADD COLUMN external_job_url TEXT;
+      ALTER TABLE run_attempts ADD COLUMN external_pr_number INTEGER;
+
+      -- 3. Multi-node worker binding & campaign target selection metadata
+      ALTER TABLE workers ADD COLUMN node_id TEXT;
+      ALTER TABLE test_suites ADD COLUMN selector_json TEXT;
+
+      ALTER TABLE suite_runs ADD COLUMN target_ref_kind TEXT;
+      ALTER TABLE suite_runs ADD COLUMN target_ref TEXT;
+      ALTER TABLE suite_runs ADD COLUMN target_node_id TEXT;
+
+      ALTER TABLE pipeline_runs ADD COLUMN target_ref_kind TEXT;
+      ALTER TABLE pipeline_runs ADD COLUMN target_ref TEXT;
+      ALTER TABLE pipeline_runs ADD COLUMN target_node_id TEXT;
+
+      ALTER TABLE schedules ADD COLUMN target_ref_kind TEXT;
+      ALTER TABLE schedules ADD COLUMN target_ref TEXT;
+      ALTER TABLE schedules ADD COLUMN target_node_id TEXT;
+
+      -- 4. Multi-node provisioner registry (replaces in-memory provisionerState singleton)
+      CREATE TABLE IF NOT EXISTS runner_nodes (
+        node_id TEXT PRIMARY KEY,
+        hostname TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        main_repo TEXT,
+        checkouts_json TEXT NOT NULL DEFAULT '[]',
+        capabilities_json TEXT NOT NULL DEFAULT '[]',
+        gpu_available INTEGER NOT NULL DEFAULT 0 CHECK (gpu_available IN (0, 1)),
+        gpu_label TEXT,
+        last_heartbeat_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      -- 5. Per-test-case records for unit, contract, repo_command, and CI-ingested suites
+      CREATE TABLE IF NOT EXISTS attempt_test_cases (
+        case_id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        suite_name TEXT,
+        status TEXT NOT NULL CHECK (status IN ('passed', 'failed', 'skipped', 'error')),
+        duration_ms REAL,
+        message TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      -- 6. Continuous remote ref monitor (origin/master, tracked branches, open PRs)
+      CREATE TABLE IF NOT EXISTS remote_refs (
+        ref_name TEXT PRIMARY KEY,
+        ref_kind TEXT NOT NULL CHECK (ref_kind IN ('branch', 'pr')),
+        commit_sha TEXT NOT NULL,
+        commit_date TEXT,
+        commit_title TEXT,
+        pr_number INTEGER,
+        pr_title TEXT,
+        pr_base_ref TEXT,
+        source TEXT NOT NULL CHECK (source IN ('github_api', 'provisioner_git')),
+        synced_at TEXT NOT NULL
+      );
+
+      -- 7. Cached Git commit diffs (used for impact/staleness analysis AND Git-aware GitHub Issues ancestry)
+      CREATE TABLE IF NOT EXISTS commit_diffs (
+        base_sha TEXT NOT NULL,
+        head_sha TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('ahead', 'behind', 'diverged', 'identical', 'unknown')),
+        ahead_by INTEGER NOT NULL DEFAULT 0,
+        behind_by INTEGER NOT NULL DEFAULT 0,
+        changed_files_json TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL CHECK (source IN ('github_api', 'provisioner_git')),
+        synced_at TEXT NOT NULL,
+        PRIMARY KEY (base_sha, head_sha)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_scenario_verdict_commit
+        ON lab_runs(scenario_id, executed_commit_sha, created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_lab_runs_ingest_key
+        ON lab_runs(ingest_idempotency_key)
+        WHERE ingest_idempotency_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_attempt_cases_attempt
+        ON attempt_test_cases(attempt_id, status);
+      CREATE INDEX IF NOT EXISTS idx_remote_refs_kind_synced
+        ON remote_refs(ref_kind, synced_at DESC);
+    `,
+  },
 ];
 
 export function applyMigrations(db: DatabaseSync): void {
@@ -892,7 +1074,7 @@ export function seedDefaultEnvironments(db: DatabaseSync): void {
     },
     {
       environment_id: "env-fullmag-solver",
-      name: "Fullmag Solver (Docker DEV checkout)",
+      name: "Fullmag Solver CPU (Docker DEV checkout)",
       kind: "solver",
       supported_modes_json: JSON.stringify(["solver_headless"]),
       capabilities_json: JSON.stringify([
@@ -907,6 +1089,80 @@ export function seedDefaultEnvironments(db: DatabaseSync): void {
       hardware_profile_json: JSON.stringify({
         cpu_cores: 8,
         ram_gib: 32,
+        gpu_available: false,
+        gpu_label: null,
+      }),
+    },
+    {
+      environment_id: "env-fullmag-solver-gpu",
+      name: "Fullmag Solver GPU (Docker DEV checkout)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify([
+        "python3",
+        "cpu",
+        "gpu",
+        "nvidia-telemetry",
+        "fullmag-checkout-provision",
+      ]),
+      target_key: "fullmag-solver",
+      default_profile: "fullmag-solver-gpu",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 8,
+        ram_gib: 32,
+        gpu_available: true,
+        gpu_label: "Fullmag Docker DEV CUDA GPU",
+      }),
+    },
+    {
+      environment_id: "env-fullmag-repo-unit",
+      name: "Fullmag Repo Unit / Contract Runner (Docker izolowany)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify([
+        "repo-suite",
+        "docker-isolated",
+        "fullmag-checkout-provision",
+      ]),
+      target_key: "fullmag-repo-unit",
+      default_profile: "repo-unit-isolated",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 4,
+        ram_gib: 8,
+        gpu_available: false,
+        gpu_label: null,
+      }),
+    },
+    {
+      environment_id: "env-github-ubuntu",
+      name: "GitHub Actions (ubuntu-latest)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify(["external-ci", "ubuntu"]),
+      target_key: "github-actions",
+      default_profile: "github-ubuntu-latest",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 4,
+        ram_gib: 16,
+        gpu_available: false,
+        gpu_label: null,
+      }),
+    },
+    {
+      environment_id: "env-github-windows",
+      name: "GitHub Actions (windows-latest)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify(["external-ci", "windows"]),
+      target_key: "github-actions",
+      default_profile: "github-windows-latest",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 4,
+        ram_gib: 16,
         gpu_available: false,
         gpu_label: null,
       }),

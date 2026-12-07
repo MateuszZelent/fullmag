@@ -1,7 +1,14 @@
-import type { CertifiedAttemptResult, GitHubIssueLinkRecord, LabRunRecord } from "@testlab/contracts";
+import type {
+  CertifiedAttemptResult,
+  CommitDiffRecord,
+  GitHubIssueLinkRecord,
+  LabRunRecord,
+} from "@testlab/contracts";
 import { TestLabError, type TestLabStore } from "@testlab/orchestration";
 
 import type { GitHubIssuesConfig } from "./config.js";
+
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 
 const MAX_MARKDOWN_CELL_LEN = 200;
 const MAX_ISSUE_BODY_LEN = 60_000;
@@ -25,6 +32,7 @@ export interface GitHubIssuesSyncOptions {
   readonly config: GitHubIssuesConfig | null;
   readonly publicOrigin: string | null;
   readonly fetchImpl?: typeof fetch;
+  readonly compareCommits?: (baseSha: string, headSha: string) => Promise<CommitDiffRecord | null>;
 }
 
 export function matchesAutoBranch(
@@ -87,6 +95,9 @@ export class GitHubIssuesSync {
   private readonly config: GitHubIssuesConfig | null;
   private readonly publicOrigin: string | null;
   private readonly fetchImpl: typeof fetch;
+  private readonly compareCommitsFn:
+    | ((baseSha: string, headSha: string) => Promise<CommitDiffRecord | null>)
+    | null;
   private readonly pendingLocks = new Map<string, Promise<unknown>>();
 
   constructor(options: GitHubIssuesSyncOptions) {
@@ -94,6 +105,7 @@ export class GitHubIssuesSync {
     this.config = options.config;
     this.publicOrigin = options.publicOrigin;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.compareCommitsFn = options.compareCommits ?? null;
   }
 
   get enabled(): boolean {
@@ -155,19 +167,38 @@ export class GitHubIssuesSync {
     result: CertifiedAttemptResult | null,
   ): Promise<GitHubIssueLinkRecord | null> {
     if (!this.config) return null;
-    if (run.target_dirty) return null;
-    if (!matchesAutoBranch(run.target_checkout, this.config.autoBranches)) return null;
+    if (run.target_dirty || run.commit_mismatch) return null;
+    const branchRef = run.requested_ref ?? run.target_checkout;
+    if (!matchesAutoBranch(branchRef, this.config.autoBranches)) return null;
 
     const profile = run.attempts[run.attempts.length - 1]?.resolved_profile ?? run.requested_profile;
+    const effectiveSha = run.executed_commit_sha ?? run.target_commit ?? null;
     return this.withIssueLock(`${run.scenario_id}::${profile}`, async () => {
       const existingOpen = this.store.getOpenGitHubIssueLink(run.scenario_id, profile);
 
       if (run.verdict === "failed") {
-        return this.createOrCommentIssue(run, result, profile, existingOpen, "Automated regression report");
+        // Distinguish real regressions (prior comparable PASS exists) from initial failures.
+        const regSummary = this.store.getScenarioRegressionSummary(run.scenario_id, {
+          branch: branchRef,
+          environment_id: run.environment_id,
+          lane: run.resolved_lane ?? run.requested_lane ?? null,
+        });
+        const isTrueRegression = regSummary.last_comparable_pass !== null;
+        const heading = isTrueRegression
+          ? `Automated regression report (last PASS: ${regSummary.last_comparable_pass?.executed_commit_sha?.slice(0, 8) ?? "unknown"})`
+          : "Initial failure report (no prior comparable PASS)";
+        const labels = isTrueRegression
+          ? this.config!.labels
+          : Array.from(
+              new Set([
+                ...this.config!.labels.filter((l) => l.toLowerCase() !== "regression"),
+                "initial-failure",
+              ]),
+            );
+        return this.createOrCommentIssue(run, result, profile, existingOpen, heading, labels);
       }
 
       if (run.verdict === "passed" && existingOpen) {
-        // Avoid repeating recovery comments when autoCloseOnPass=false or when a stale/older run finishes.
         const lastLinkedRun = existingOpen.last_lab_run_id
           ? this.store.getRun(existingOpen.last_lab_run_id)
           : null;
@@ -176,6 +207,21 @@ export class GitHubIssuesSync {
         }
         if (lastLinkedRun && run.created_at < lastLinkedRun.created_at) {
           return null;
+        }
+
+        // Git-ancestry verification: never auto-close an open issue when an older/diverged SHA passes!
+        const failedSha = existingOpen.last_commit_sha?.trim().toLowerCase() ?? null;
+        const passedSha = effectiveSha?.trim().toLowerCase() ?? null;
+        if (failedSha && passedSha && COMMIT_SHA_RE.test(failedSha) && COMMIT_SHA_RE.test(passedSha)) {
+          if (failedSha === passedSha) {
+            return null;
+          }
+          const diff =
+            this.store.getCommitDiff(failedSha, passedSha) ??
+            (this.compareCommitsFn ? await this.compareCommitsFn(failedSha, passedSha) : null);
+          if (diff && diff.status !== "ahead") {
+            return null;
+          }
         }
 
         const commentBody = formatRunReportMarkdown(
@@ -208,7 +254,7 @@ export class GitHubIssuesSync {
           issue_url: existingOpen.issue_url,
           state: nextState,
           last_lab_run_id: run.lab_run_id,
-          last_commit_sha: run.target_commit,
+          last_commit_sha: effectiveSha,
         });
       }
 
@@ -247,10 +293,12 @@ export class GitHubIssuesSync {
     profile: string,
     existingOpen: GitHubIssueLinkRecord | null,
     heading: string,
+    labelsOverride?: readonly string[],
   ): Promise<GitHubIssueLinkRecord> {
     if (!this.config) {
       throw new Error("GitHub Issues sync is not configured.");
     }
+    const effectiveSha = run.executed_commit_sha ?? run.target_commit ?? null;
     const body = formatRunReportMarkdown(run, result, this.publicOrigin, heading);
 
     if (existingOpen) {
@@ -267,7 +315,7 @@ export class GitHubIssuesSync {
         issue_url: existingOpen.issue_url,
         state: "open",
         last_lab_run_id: run.lab_run_id,
-        last_commit_sha: run.target_commit,
+        last_commit_sha: effectiveSha,
       });
     }
 
@@ -278,7 +326,7 @@ export class GitHubIssuesSync {
       {
         title,
         body,
-        labels: this.config.labels,
+        labels: labelsOverride ?? this.config.labels,
       },
     );
 
@@ -290,7 +338,7 @@ export class GitHubIssuesSync {
       issue_url: created.html_url,
       state: "open",
       last_lab_run_id: run.lab_run_id,
-      last_commit_sha: run.target_commit,
+      last_commit_sha: effectiveSha,
     });
   }
 }
