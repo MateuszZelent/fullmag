@@ -350,6 +350,7 @@ export const openApiV2PathLiterals = [
   "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/diagnostics.v2",
   "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/dispersion",
   "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/field-sweep",
+  "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v1",
   "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/mode-field/{sample_index}/{mode_index}/meta",
   "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/modes/{sample_index}/{mode_index}",
   "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/spectrum.v2",

@@ -217,11 +217,13 @@ function SkfIntensityHeatmapCanvas({
   const [dragBox, setDragBox] = useState<DragBoxState | null>(null);
 
   const viewRef = useRef<SkfHeatmapViewRange>(viewRange);
-  viewRef.current = viewRange;
   const fullRef = useRef<SkfHeatmapViewRange>(fullRange);
-  fullRef.current = fullRange;
   const onViewRangeChangeRef = useRef(onViewRangeChange);
-  onViewRangeChangeRef.current = onViewRangeChange;
+  useEffect(() => {
+    viewRef.current = viewRange;
+    fullRef.current = fullRange;
+    onViewRangeChangeRef.current = onViewRangeChange;
+  }, [viewRange, fullRange, onViewRangeChange]);
 
   useEffect(() => {
     const host = hostRef.current;
