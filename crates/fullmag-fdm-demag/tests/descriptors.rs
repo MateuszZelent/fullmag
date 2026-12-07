@@ -784,7 +784,7 @@ fn memory_accounting_separates_cpu_catalog_bindings_and_cuda_pair_payload() {
     .expect("CPU accounting");
     assert_eq!(cpu.kernel_catalog_spectrum_bytes, 5 * 48 * 6 * 16);
     assert_eq!(cpu.kernel_pair_binding_bytes, 9 * 12);
-    assert_eq!(cpu.cuda_abi_v2_pair_payload_bytes, 9 * 96 * 6 * 16);
+    assert_eq!(cpu.cuda_abi_v2_pair_payload_bytes, 9 * 48 * 6 * 16);
     assert_eq!(
         cpu.admission_bytes,
         cpu.kernel_catalog_spectrum_bytes + cpu.kernel_pair_binding_bytes

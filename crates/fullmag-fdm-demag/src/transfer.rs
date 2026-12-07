@@ -1262,7 +1262,14 @@ mod tests {
         let fft_px = 8usize;
         let fft_py = 6usize;
         let real_pitch_x = 2 * (fft_px / 2 + 1);
-        let csr = transfer.export_push_and_pull_csr(real_pitch_x, fft_py);
+        let (
+            push_offsets,
+            push_indices,
+            push_weights,
+            pull_offsets,
+            pull_fft_indices,
+            pull_weights,
+        ) = transfer.export_push_and_pull_csr(real_pitch_x, fft_py);
 
         let native_count = native_cells.iter().product::<usize>();
         let conv_count = conv_cells.iter().product::<usize>();
@@ -1272,13 +1279,13 @@ mod tests {
         let mask = vec![true, false, true, true, true, true];
 
         let cpu_push = transfer.push_m(&native_m, Some(&mask)).expect("cpu push");
-        assert_eq!(csr.push_offsets.len(), conv_count + 1);
+        assert_eq!(push_offsets.len(), conv_count + 1);
         for q in 0..conv_count {
             let mut acc = [0.0; 3];
-            for k in csr.push_offsets[q] as usize..csr.push_offsets[q + 1] as usize {
-                let n = csr.push_indices[k] as usize;
+            for k in push_offsets[q] as usize..push_offsets[q + 1] as usize {
+                let n = push_indices[k] as usize;
                 if mask[n] {
-                    let w = csr.push_weights[k];
+                    let w = push_weights[k];
                     for c in 0..3 {
                         acc[c] += w * native_m[n][c];
                     }
@@ -1305,16 +1312,16 @@ mod tests {
         let cpu_pull = transfer
             .pull_h_adjoint(&conv_h, Some(&mask))
             .expect("cpu pull");
-        assert_eq!(csr.pull_offsets.len(), native_count + 1);
+        assert_eq!(pull_offsets.len(), native_count + 1);
         let mut gpu_pull = vec![[0.0; 3]; native_count];
         for n in 0..native_count {
             if !mask[n] {
                 continue;
             }
             let mut acc = [0.0; 3];
-            for k in csr.pull_offsets[n] as usize..csr.pull_offsets[n + 1] as usize {
-                let idx = csr.pull_fft_indices[k] as usize;
-                let w = csr.pull_weights[k];
+            for k in pull_offsets[n] as usize..pull_offsets[n + 1] as usize {
+                let idx = pull_fft_indices[k] as usize;
+                let w = pull_weights[k];
                 for c in 0..3 {
                     acc[c] += w * fft_buf[idx][c];
                 }

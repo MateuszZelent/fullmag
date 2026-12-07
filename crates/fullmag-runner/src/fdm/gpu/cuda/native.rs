@@ -1397,7 +1397,51 @@ impl NativeFdmBackend {
             plan.thermal_seed_config.as_ref(),
         )?;
         let centered_aligned_multilayer = plan.enable_demag
-            && plan.layers.iter().any(|l| l.transfer_kind == "push_pull");
+            && plan.mode == "three_d"
+            && plan.layers.iter().any(|l| l.transfer_kind == "push_pull")
+            && plan.layers.first().is_some_and(|first| {
+                plan.layers.iter().all(|layer| {
+                    if layer.convolution_grid != first.convolution_grid
+                        || layer.convolution_cell_size != first.convolution_cell_size
+                    {
+                        return false;
+                    }
+                    if layer.transfer_kind == "identity" {
+                        return layer.native_grid == layer.convolution_grid
+                            && layer.native_cell_size == layer.convolution_cell_size;
+                    }
+                    if layer.transfer_kind != "push_pull" {
+                        return false;
+                    }
+                    let same_cell = (0..3).all(|axis| {
+                        let c = layer.convolution_cell_size[axis];
+                        (layer.native_cell_size[axis] - c).abs() <= 1e-12 * c.abs().max(1e-30)
+                    });
+                    if !same_cell
+                        || layer.native_grid[0] > layer.convolution_grid[0]
+                        || layer.native_grid[1] > layer.convolution_grid[1]
+                        || layer.native_grid[2] > layer.convolution_grid[2]
+                        || (layer.convolution_grid[0] - layer.native_grid[0]) % 2 != 0
+                        || (layer.convolution_grid[1] - layer.native_grid[1]) % 2 != 0
+                    {
+                        return false;
+                    }
+                    let pad_x = (layer.convolution_grid[0] - layer.native_grid[0]) as f64 * 0.5
+                        * layer.convolution_cell_size[0];
+                    let pad_y = (layer.convolution_grid[1] - layer.native_grid[1]) as f64 * 0.5
+                        * layer.convolution_cell_size[1];
+                    let z_off = ((layer.native_origin[2] - layer.convolution_origin[2])
+                        / layer.convolution_cell_size[2])
+                        .round() as i32;
+                    z_off == 0
+                        && (layer.native_origin[0] - (layer.convolution_origin[0] + pad_x)).abs()
+                            <= 1e-12 * layer.convolution_cell_size[0]
+                        && (layer.native_origin[1] - (layer.convolution_origin[1] + pad_y)).abs()
+                            <= 1e-12 * layer.convolution_cell_size[1]
+                        && (layer.native_origin[2] - layer.convolution_origin[2]).abs()
+                            <= 1e-12 * layer.convolution_cell_size[2]
+                })
+            });
         validate_multilayer_grid_budget(
             plan,
             fullmag_fdm_demag::KernelAdmissionModel::CudaAbiV2PairPayload,

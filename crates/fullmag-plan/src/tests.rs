@@ -9721,7 +9721,22 @@ fn cuda_multilayer_admits_two_d_stack_push_pull_heterogeneous_hz_xy_offset_and_f
 
     let mut fp32_spatial = cuda_three_d_identity_multilayer_problem();
     fp32_spatial.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
-    fp32_spatial.materials[0].ms_field = Some(vec![800e3; 200]);
+    fp32_spatial
+        .material_parameter_fields
+        .push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "free_linear_ms_field".to_string(),
+            owner_object: "free".to_string(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ms,
+            value: fullmag_ir::MaterialParameterFieldIR::Linear {
+                base: 800e3,
+                gradient: [1.0e10, 0.0, 0.0],
+                frame: fullmag_ir::RegionFrameIR::Object,
+                unit: Some("A/m".to_string()),
+            },
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
+        });
     assert_cuda_multilayer_rejects_reason(
         &fp32_spatial,
         "fdm_cuda_multilayer_material_field_unqualified",
