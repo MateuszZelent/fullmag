@@ -139,6 +139,72 @@ impl SolutionSetCatalog {
         Ok(solutions)
     }
 
+    /// Delete every durable SolutionSet owned by `run_id` while the caller
+    /// already holds the session-store writer lease. Unlinks `manifest.json`
+    /// first so a crash mid-deletion never leaves a readable solution set
+    /// pointing to a deleted run.
+    pub(crate) fn delete_for_run_locked(&self, run_id: &str) -> Result<usize> {
+        crate::repository_path::validate_store_id(run_id)?;
+        let solutions_root = checked_path(&self.root, "solutions")?;
+        if !solutions_root.exists() {
+            return Ok(0);
+        }
+        let mut dirs_to_remove: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&solutions_root)? {
+            let entry = entry?;
+            let dir_path = entry.path();
+            reject_link(&dir_path)?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let directory_name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF8 solution-set catalog directory"))?;
+            validate_directory_name(&directory_name)?;
+            let manifest_path = checked_path(&self.root, &format!("solutions/{directory_name}/manifest.json"))?;
+            let owns_run = if manifest_path.exists() {
+                let solution = read_solution_set(&manifest_path)?;
+                solution.run_id == run_id
+            } else {
+                // Check immutable revisions in case manifest was never promoted.
+                let rev_dir = dir_path.join("revisions");
+                let mut found = false;
+                if rev_dir.is_dir() {
+                    for rev in fs::read_dir(&rev_dir)? {
+                        let rev = rev?;
+                        if rev.file_type()?.is_file() {
+                            if let Ok(solution) = read_solution_set(&rev.path()) {
+                                if solution.run_id == run_id {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            if owns_run {
+                dirs_to_remove.push(dir_path);
+            }
+        }
+        let mut deleted = 0usize;
+        for dir in dirs_to_remove {
+            let manifest = dir.join("manifest.json");
+            if manifest.exists() {
+                reject_link(&manifest)?;
+                fs::remove_file(&manifest)?;
+            }
+            fs::remove_dir_all(&dir)?;
+            deleted += 1;
+        }
+        if deleted > 0 {
+            crate::durability::sync_directory(&solutions_root)?;
+        }
+        Ok(deleted)
+    }
+
     /// Return a bounded page of published SolutionSet references for one run.
     ///
     /// Discovery scans immutable catalog directory names and reads at most

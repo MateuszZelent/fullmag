@@ -136,6 +136,30 @@ pub async fn inspect_postprocessing_trajectory(
     Ok(Json(response))
 }
 
+fn resolve_owning_persistence_artifact_dir(
+    resolved_trajectory: &Path,
+    session_artifact_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let dir = session_artifact_dir?;
+    let canon_traj = fs::canonicalize(resolved_trajectory).unwrap_or_else(|_| resolved_trajectory.to_path_buf());
+    let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if canon_traj.starts_with(&canon_dir) {
+        return Some(dir.to_path_buf());
+    }
+    // Also accept trajectories stored inside the same run root as the active session's analysis dir
+    // (e.g. `<run_dir>/trajectories/*.zarr` alongside `<run_dir>/analysis`).
+    if let Some(run_root) = canon_dir.parent() {
+        let is_analysis_subdir = canon_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "analysis");
+        if is_analysis_subdir && canon_traj.starts_with(run_root) {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
 #[utoipa::path(
     post,
     path = "/v2/sessions/current/analysis/postprocessing/trajectories/run",
@@ -153,7 +177,14 @@ pub async fn run_postprocessing_trajectory(
     Json(spec): Json<TrajectoryPipelineSpec>,
 ) -> Result<Json<TrajectoryPostprocessResult>, ApiError> {
     let resolved = resolve_trajectory_path(&state, &spec.path).await?;
-    let artifact_dir = current_session_artifact_dir(&state).await;
+    let session_artifact_dir = current_session_artifact_dir(&state).await;
+    let artifact_dir =
+        resolve_owning_persistence_artifact_dir(&resolved, session_artifact_dir.as_deref());
+    if spec.persist_to_results && artifact_dir.is_none() {
+        return Err(ApiError::conflict(
+            "cannot persist trajectory postprocessing result into the active session because the source trajectory does not belong to the active run",
+        ));
+    }
     let result = tokio::task::spawn_blocking(move || {
         run_trajectory_pipeline_on_disk(&resolved, &spec, artifact_dir.as_deref())
     })
@@ -4723,6 +4754,7 @@ fn execute_transform_pipeline(
                 n_t,
                 stride_t,
                 eff_dt_s,
+                strictly_increasing && window_uniform,
                 cell_size_m,
                 spec,
                 cache_key,
@@ -7115,6 +7147,11 @@ fn run_stft(
     python_script: String,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
     let t_wall = Instant::now();
+    if spec.compute_device == TrajectoryComputeDevice::Gpu {
+        return Err(ApiError::bad_request(
+            "compute_device='gpu' is not supported for STFT; select 'auto' or 'cpu'",
+        ));
+    }
     let st = stride_t.max(1);
     let dt_eff = dt_s * (st as f64);
     let n_xy = roi.nx() * roi.ny();
@@ -7138,6 +7175,11 @@ fn run_stft(
         }
     }
     let n_t_eff = trace.len();
+    if n_t_eff < 4 {
+        return Err(ApiError::bad_request(
+            "STFT requires at least 4 frames in the selected time window after temporal striding",
+        ));
+    }
     apply_baseline_and_detrend_1d(&mut trace, spec.baseline, spec.detrend, 0.0);
     if let Some(t2) = trace2.as_mut() {
         apply_baseline_and_detrend_1d(t2, spec.baseline, spec.detrend, 0.0);
@@ -7257,7 +7299,8 @@ fn run_stft(
             requested_device: device_policy_label(spec.compute_device).to_string(),
             executed_mode: "cpu".to_string(),
             backend_label: "rust_stft".to_string(),
-            fallback_reason: None,
+            fallback_reason: (spec.compute_device == TrajectoryComputeDevice::Auto)
+                .then(|| "stft executes on CPU".to_string()),
             estimated_vram_bytes: 0,
             free_vram_bytes: 0,
             usable_vram_bytes: 0,
@@ -7282,12 +7325,18 @@ fn run_core_tracking(
     n_t: usize,
     stride_t: usize,
     dt_s: f64,
+    is_uniform_time: bool,
     cell_size_m: [f64; 3],
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
     let t_wall = Instant::now();
+    if spec.compute_device == TrajectoryComputeDevice::Gpu {
+        return Err(ApiError::bad_request(
+            "compute_device='gpu' is not supported for core_tracking; select 'auto' or 'cpu'",
+        ));
+    }
     if layout.nc < 3 {
         return Err(ApiError::bad_request(
             "core_tracking requires a 3-component vector magnetization trajectory",
@@ -7396,33 +7445,56 @@ fn run_core_tracking(
         topological_charge.push(q_total);
     }
 
-    // Gyrotropic orbit FFT on (x(t) - <x>, y(t) - <y>).
+    // Gyrotropic orbit FFT on (x(t) - <x>, y(t) - <y>) — ONLY when time axis is strictly
+    // increasing and uniformly sampled (never fabricate a uniform FFT over irregular steps).
     let n_t_eff = x_m.len();
-    let mut dx_trace = x_m.clone();
-    let mut dy_trace = y_m.clone();
-    apply_baseline_1d(&mut dx_trace, TrajectoryBaseline::Mean);
-    apply_baseline_1d(&mut dy_trace, TrajectoryBaseline::Mean);
-    let window = build_window_with_param(spec.window, n_t_eff, spec.window_param);
-    let w_power = window.iter().map(|w| w * w).sum::<f64>().max(1.0e-30);
-    let n_fft = n_t_eff * spec.zero_pad_factor as usize;
-    let df_hz = 1.0 / (n_fft as f64 * dt_eff);
-    let n_freq = n_fft / 2 + 1;
-    let sx = fft_1d_forward_padded(&dx_trace, &window, n_fft);
-    let sy = fft_1d_forward_padded(&dy_trace, &window, n_fft);
+    let (frequencies_hz, psd, peaks, gyrotropic_frequency_hz, n_fft_opt, dt_eff_opt, sampling_method) =
+        if is_uniform_time && dt_eff.is_finite() && dt_eff > 0.0 && n_t_eff >= 2 {
+            let mut dx_trace = x_m.clone();
+            let mut dy_trace = y_m.clone();
+            apply_baseline_1d(&mut dx_trace, TrajectoryBaseline::Mean);
+            apply_baseline_1d(&mut dy_trace, TrajectoryBaseline::Mean);
+            let window = build_window_with_param(spec.window, n_t_eff, spec.window_param);
+            let w_power = window.iter().map(|w| w * w).sum::<f64>().max(1.0e-30);
+            let n_fft = n_t_eff * spec.zero_pad_factor as usize;
+            let df_hz = 1.0 / (n_fft as f64 * dt_eff);
+            let n_freq = n_fft / 2 + 1;
+            let sx = fft_1d_forward_padded(&dx_trace, &window, n_fft);
+            let sy = fft_1d_forward_padded(&dy_trace, &window, n_fft);
 
-    let mut frequencies_hz = Vec::with_capacity(n_freq);
-    let mut psd = Vec::with_capacity(n_freq);
-    for k in 0..n_freq {
-        frequencies_hz.push(k as f64 * df_hz);
-        let one_sided = if k == 0 || (n_fft % 2 == 0 && k == n_freq - 1) {
-            1.0
+            let mut freqs = Vec::with_capacity(n_freq);
+            let mut orbit_psd = Vec::with_capacity(n_freq);
+            for k in 0..n_freq {
+                freqs.push(k as f64 * df_hz);
+                let one_sided = if k == 0 || (n_fft % 2 == 0 && k == n_freq - 1) {
+                    1.0
+                } else {
+                    2.0
+                };
+                orbit_psd.push(one_sided * dt_eff * (sx[k].norm_sqr() + sy[k].norm_sqr()) / w_power);
+            }
+            let detected = detect_spectral_peaks(&freqs, &orbit_psd);
+            let gyro = detected.first().map(|p| p.frequency_hz);
+            (
+                freqs,
+                orbit_psd,
+                detected,
+                gyro,
+                Some(n_fft),
+                Some(dt_eff),
+                "uniform_measured".to_string(),
+            )
         } else {
-            2.0
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                "non_uniform_no_fft".to_string(),
+            )
         };
-        psd.push(one_sided * dt_eff * (sx[k].norm_sqr() + sy[k].norm_sqr()) / w_power);
-    }
-    let peaks = detect_spectral_peaks(&frequencies_hz, &psd);
-    let gyrotropic_frequency_hz = peaks.first().map(|p| p.frequency_hz);
 
     Ok(TrajectoryPostprocessResult {
         cache_key: cache_key.to_string(),
@@ -7451,13 +7523,13 @@ fn run_core_tracking(
         }),
         python_script,
         persisted_artifact_path: None,
-        dt_s_effective: Some(dt_eff),
-        n_fft: Some(n_fft),
-        psd_unit: Some("m^2/Hz".to_string()),
+        dt_s_effective: dt_eff_opt,
+        n_fft: n_fft_opt,
+        psd_unit: n_fft_opt.map(|_| "m^2/Hz".to_string()),
         amplitude_spectrum: None,
         power_spectrum: None,
-        spectrum_quantity: Some("core_orbit_psd".to_string()),
-        time_sampling_method: Some("uniform_measured".to_string()),
+        spectrum_quantity: n_fft_opt.map(|_| "core_orbit_psd".to_string()),
+        time_sampling_method: Some(sampling_method),
         effective_grid_shape: Some([nx, ny, nz]),
         effective_cell_size_m: Some(cell_size_m),
         effective_nt: Some(n_t_eff),
@@ -7466,7 +7538,8 @@ fn run_core_tracking(
             requested_device: device_policy_label(spec.compute_device).to_string(),
             executed_mode: "cpu".to_string(),
             backend_label: "rust_core_tracking".to_string(),
-            fallback_reason: None,
+            fallback_reason: (spec.compute_device == TrajectoryComputeDevice::Auto)
+                .then(|| "core_tracking executes on CPU".to_string()),
             estimated_vram_bytes: 0,
             free_vram_bytes: 0,
             usable_vram_bytes: 0,
@@ -9232,5 +9305,133 @@ mod tests {
         let (grid, cell) = extract_grid_and_cell_from_json(&cert);
         assert_eq!(grid, Some([400, 40, 1]));
         assert_eq!(cell, Some([5e-9, 5e-9, 5e-9]));
+    }
+
+    #[test]
+    fn stft_rejects_forced_gpu_and_short_window_without_panic() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("short_stft.zarr");
+        write_zarr_v2_store(
+            &store,
+            [3, 2, 2, 1, 3],
+            [3, 2, 2, 1, 3],
+            1.0e-12,
+            [4.0e-9, 4.0e-9, 2.0e-9],
+            false,
+            |t, _, _, _| [1.0, 0.0, (t as f32) * 0.1],
+        );
+
+        // 1. Short window (3 frames < 4) must return BadRequest instead of panicking in clamp(4, n_t_eff).
+        let mut short_spec = base_spec(&store, TrajectoryOperation::Stft);
+        short_spec.compute_device = TrajectoryComputeDevice::Cpu;
+        let short_err = run_trajectory_pipeline_on_disk(&store, &short_spec, None)
+            .expect_err("STFT with 3 frames must return explicit error, not panic");
+        assert!(
+            short_err.message.contains("at least 4 frames"),
+            "unexpected error: {}",
+            short_err.message
+        );
+
+        // 2. Forced GPU on STFT must fail closed (never silently run on CPU).
+        let store_ok = tmp.path().join("ok_stft.zarr");
+        write_zarr_v2_store(
+            &store_ok,
+            [16, 2, 2, 1, 3],
+            [16, 2, 2, 1, 3],
+            1.0e-12,
+            [4.0e-9, 4.0e-9, 2.0e-9],
+            false,
+            |t, _, _, _| [1.0, 0.0, (t as f32 * 0.2).sin()],
+        );
+        let mut gpu_spec = base_spec(&store_ok, TrajectoryOperation::Stft);
+        gpu_spec.compute_device = TrajectoryComputeDevice::Gpu;
+        let gpu_err = run_trajectory_pipeline_on_disk(&store_ok, &gpu_spec, None)
+            .expect_err("forced GPU on STFT must fail closed");
+        assert!(
+            gpu_err.message.contains("not supported"),
+            "unexpected error: {}",
+            gpu_err.message
+        );
+    }
+
+    #[test]
+    fn core_tracking_rejects_forced_gpu_and_skips_fft_on_nonuniform_time_axis() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("nonuniform_core.zarr");
+        write_zarr_v2_store(
+            &store,
+            [8, 4, 4, 1, 3],
+            [8, 4, 4, 1, 3],
+            1.0e-12,
+            [4.0e-9, 4.0e-9, 2.0e-9],
+            false,
+            |t, x, y, _| {
+                let dx = x as f64 - (1.5 + 0.2 * (t as f64).sin());
+                let dy = y as f64 - 1.5;
+                let r = (dx * dx + dy * dy + 0.25).sqrt();
+                [(dx / r) as f32, (dy / r) as f32, (0.5 / r) as f32]
+            },
+        );
+        // Write an explicit non-uniform strictly-increasing `time_s` Zarr v2 array.
+        let irregular_times: [f64; 8] = [
+            0.0, 1.0e-12, 5.0e-12, 6.0e-12, 14.0e-12, 15.0e-12, 27.0e-12, 28.0e-12,
+        ];
+        fs::create_dir_all(store.join("time_s")).unwrap();
+        fs::write(
+            store.join("time_s/.zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [8],
+                "chunks": [8],
+                "dtype": "<f8",
+                "compressor": null,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut t_bytes = Vec::with_capacity(8 * 8);
+        for v in irregular_times {
+            t_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(store.join("time_s/0"), &t_bytes).unwrap();
+
+        // 1. Forced GPU must fail closed.
+        let mut gpu_spec = base_spec(&store, TrajectoryOperation::CoreTracking);
+        gpu_spec.compute_device = TrajectoryComputeDevice::Gpu;
+        assert!(run_trajectory_pipeline_on_disk(&store, &gpu_spec, None).is_err());
+
+        // 2. Non-uniform time axis must still return x(t), y(t), Q(t) but MUST NOT fabricate a uniform orbit FFT.
+        let mut cpu_spec = base_spec(&store, TrajectoryOperation::CoreTracking);
+        cpu_spec.compute_device = TrajectoryComputeDevice::Cpu;
+        let res = run_trajectory_pipeline_on_disk(&store, &cpu_spec, None).unwrap();
+        let core = res.core_trajectory.as_ref().expect("core_trajectory present");
+        assert_eq!(core.t_s.len(), 8);
+        assert!(core.gyrotropic_frequency_hz.is_none());
+        assert!(res.frequencies_hz.is_empty());
+        assert!(res.psd.is_empty());
+        assert_eq!(res.time_sampling_method.as_deref(), Some("non_uniform_no_fft"));
+    }
+
+    #[test]
+    fn resolve_owning_persistence_artifact_dir_blocks_cross_run_contamination() {
+        let tmp = TempDir::new().unwrap();
+        let run_a_dir = tmp.path().join("runs").join("run-a").join("analysis");
+        let run_b_dir = tmp.path().join("runs").join("run-b").join("analysis");
+        fs::create_dir_all(&run_a_dir).unwrap();
+        fs::create_dir_all(&run_b_dir).unwrap();
+        let traj_a = tmp.path().join("runs").join("run-a").join("m_t.zarr");
+        fs::create_dir_all(&traj_a).unwrap();
+
+        // Trajectory from run-a MUST NOT persist into active run-b's artifact_dir!
+        assert!(resolve_owning_persistence_artifact_dir(&traj_a, Some(&run_b_dir)).is_none());
+        // Trajectory from run-a MAY persist into run-a's own analysis dir!
+        assert_eq!(
+            resolve_owning_persistence_artifact_dir(&traj_a, Some(&run_a_dir)),
+            Some(run_a_dir)
+        );
     }
 }

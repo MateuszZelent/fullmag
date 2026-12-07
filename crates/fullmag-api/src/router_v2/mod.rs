@@ -262,6 +262,30 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             post(handlers::analysis::run_postprocessing_als_baseline),
         )
         .route(
+            "/v2/analysis/runs",
+            get(handlers::analysis::list_analysis_runs),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id",
+            delete(handlers::analysis::delete_analysis_run),
+        )
+        .route(
+            "/v2/sessions/current/analysis/runs/:run_id",
+            delete(handlers::analysis::delete_analysis_run),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v1",
+            get(handlers::analysis::get_sessionless_run_eigen_fourier_spectrum_v1),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/response/magnetic-sweep",
+            get(handlers::analysis::get_sessionless_run_response_magnetic_sweep),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/fmr/peaks",
+            get(handlers::analysis::get_sessionless_run_fmr_peaks),
+        )
+        .route(
             "/v2/analysis/runs/:run_id/tables",
             get(handlers::analysis::list_sessionless_run_tables),
         )
