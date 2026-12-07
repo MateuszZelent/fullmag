@@ -104,17 +104,20 @@ pub(crate) fn execute(
             store,
             &step.step_id,
             prepared.required_free_storage_bytes,
-        )?;
+        )
+        .with_context(|| {
+            format!(
+                "FEM modal solve preflight storage check failed: estimated_bytes={}, required_free_storage_bytes={}",
+                prepared.estimated_generation_bytes,
+                prepared.required_free_storage_bytes,
+            )
+        })?;
     } else {
-        let available =
-            fullmag_runtime_control::local_resources::available_storage_bytes(store.root())
-                .context("measure FEM modal attempt storage")?;
-        if available < prepared.required_free_storage_bytes {
-            bail!(
-                "FEM modal solve requires {} bytes of attempt storage, {available} available",
-                prepared.required_free_storage_bytes
-            );
-        }
+        adapter::preflight_storage_capacity(
+            prepared.estimated_generation_bytes,
+            prepared.required_free_storage_bytes,
+            store.root(),
+        )?;
     }
     let attempt =
         match retry_store_writer_busy(|| create_private_attempt_output_dir(store, &step.claim)) {

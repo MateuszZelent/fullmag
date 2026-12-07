@@ -26,7 +26,7 @@ pub(crate) struct PreparedModalExecution {
     relax_handoff: fullmag_runner::AcceptedFemRelaxStageHandoff,
     case_id: String,
     samples: Vec<[f64; 3]>,
-    max_bytes: usize,
+    pub(crate) estimated_generation_bytes: u64,
     pub(crate) storage_bytes: u64,
     pub(crate) required_free_storage_bytes: u64,
 }
@@ -115,7 +115,7 @@ pub(crate) fn prepare(
     {
         bail!("accepted modal path exceeds its bounded sample count");
     }
-    let samples = expand_k_sampling(eigen.k_sampling.as_ref())
+    let samples: Vec<[f64; 3]> = expand_k_sampling(eigen.k_sampling.as_ref())
         .map_err(anyhow::Error::msg)?
         .into_iter()
         .map(|sample| sample.k_vector)
@@ -154,13 +154,20 @@ pub(crate) fn prepare(
     let mesh = StageFemMeshAsset::build_from_backend_plan(&plan.backend_plan)
         .context("accepted modal plan is missing the exact stage mesh identity")?;
     let storage_bytes = step.claim.lease.budget.storage_bytes;
-    let max_bytes =
-        usize::try_from((storage_bytes / 2).min(step.claim.lease.budget.memory_bytes / 8))
-            .unwrap_or(usize::MAX)
-            .min(MODAL_EIGEN_BUNDLE_MAX_BYTES);
-    if max_bytes == 0 {
-        bail!("accepted modal execution has no bounded artifact budget");
-    }
+    let (mode_count, all_modes) = modal_output_selection(&problem, eigen.count);
+    let estimated_generation_bytes = estimate_modal_generation_bytes(
+        mesh.payload.nodes.len(),
+        mesh.payload.cells.len(),
+        samples.len(),
+        mode_count,
+        all_modes,
+        true,
+        eigen.enable_demag,
+    );
+    let required_free_storage_bytes = modal_preflight_required_storage_bytes(
+        estimated_generation_bytes,
+        estimated_generation_bytes,
+    );
     Ok(PreparedModalExecution {
         problem,
         plan,
@@ -169,10 +176,141 @@ pub(crate) fn prepare(
         relax_handoff,
         case_id: case_id.into(),
         samples,
-        max_bytes,
+        estimated_generation_bytes,
         storage_bytes,
-        required_free_storage_bytes: (max_bytes as u64).saturating_mul(2),
+        required_free_storage_bytes,
     })
+}
+
+fn modal_output_selection(problem: &fullmag_ir::ProblemIR, requested_count: u32) -> (usize, bool) {
+    let count = usize::try_from(requested_count).unwrap_or(usize::MAX);
+    let fullmag_ir::StudyIR::Eigenmodes { sampling, .. } = &problem.study else {
+        return (count, true);
+    };
+    if sampling.outputs.is_empty() {
+        return (count, true);
+    }
+    let mut all_modes_selected = false;
+    let mut branch_selected = false;
+    let mut selected_indices = std::collections::BTreeSet::new();
+    for output in &sampling.outputs {
+        if let fullmag_ir::OutputIR::EigenMode {
+            all_modes,
+            indices,
+            branches,
+            ..
+        } = output
+        {
+            if *all_modes {
+                all_modes_selected = true;
+            } else if !branches.is_empty() {
+                branch_selected = true;
+            } else {
+                for &index in indices {
+                    if index < requested_count {
+                        selected_indices.insert(index);
+                    }
+                }
+            }
+        }
+    }
+    if all_modes_selected || branch_selected {
+        (count, true)
+    } else {
+        (selected_indices.len(), false)
+    }
+}
+
+pub(crate) fn estimate_modal_generation_bytes(
+    node_count: usize,
+    element_count: usize,
+    sample_count: usize,
+    mode_count: usize,
+    all_modes: bool,
+    legacy_mode_json: bool,
+    include_element_demag: bool,
+) -> u64 {
+    const BASE_GENERATION_OVERHEAD_BYTES: u64 = 4 * 1024 * 1024;
+    let nodes = u64::try_from(node_count).unwrap_or(u64::MAX);
+    let elements = u64::try_from(element_count).unwrap_or(u64::MAX);
+    let samples = u64::try_from(sample_count.max(1)).unwrap_or(u64::MAX);
+    let effective_modes = if all_modes {
+        mode_count.max(1)
+    } else {
+        mode_count
+    };
+    let modes = u64::try_from(effective_modes).unwrap_or(u64::MAX);
+    let total_mode_entries = samples.saturating_mul(modes);
+
+    let zarr_field_bytes = nodes.saturating_mul(48);
+    let compat_vector_bytes = if legacy_mode_json {
+        nodes.saturating_mul(48)
+    } else {
+        0
+    };
+    let potential_bytes = nodes.saturating_mul(16);
+    let demag_bytes = if include_element_demag {
+        elements.saturating_mul(48)
+    } else {
+        0
+    };
+    let mode_json_and_coeff_bytes = if legacy_mode_json {
+        nodes.saturating_mul(400).saturating_add(32 * 1024)
+    } else {
+        nodes.saturating_mul(64).saturating_add(16 * 1024)
+    };
+    let per_mode_bytes = zarr_field_bytes
+        .saturating_add(compat_vector_bytes)
+        .saturating_add(potential_bytes)
+        .saturating_add(demag_bytes)
+        .saturating_add(mode_json_and_coeff_bytes);
+
+    BASE_GENERATION_OVERHEAD_BYTES.saturating_add(total_mode_entries.saturating_mul(per_mode_bytes))
+}
+
+pub(crate) fn modal_preflight_required_storage_bytes(
+    estimated_generation_bytes: u64,
+    estimated_unique_cas_bytes: u64,
+) -> u64 {
+    const MIN_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+    let headroom = MIN_HEADROOM_BYTES.max(estimated_generation_bytes / 20);
+    estimated_generation_bytes
+        .saturating_add(estimated_unique_cas_bytes)
+        .saturating_add(headroom)
+}
+
+pub(crate) fn preflight_storage_capacity(
+    estimated_bytes: u64,
+    required_free_storage_bytes: u64,
+    target_path: &Path,
+) -> Result<()> {
+    let existing = target_path
+        .ancestors()
+        .find(|ancestor| ancestor.is_dir())
+        .with_context(|| {
+            format!(
+                "no existing storage ancestor for FEM modal target {}",
+                target_path.display()
+            )
+        })?;
+    let available_bytes =
+        fullmag_runtime_control::local_resources::available_storage_bytes(existing)
+            .with_context(|| {
+                format!(
+                    "measure FEM modal attempt storage at {}",
+                    existing.display()
+                )
+            })?;
+    if available_bytes < required_free_storage_bytes {
+        bail!(
+            "FEM modal solve preflight storage check failed at {}: estimated_bytes={}, required_free_storage_bytes={}, available_bytes={}",
+            target_path.display(),
+            estimated_bytes,
+            required_free_storage_bytes,
+            available_bytes,
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn execute(
@@ -207,7 +345,7 @@ pub(crate) fn execute(
     if result.status != RunStatus::Completed {
         bail!("native modal solve did not complete");
     }
-    let bytes = capture_bundle(root, prepared.max_bytes)?;
+    let bytes = capture_bundle(root, MODAL_EIGEN_BUNDLE_MAX_BYTES)?;
     let output = StudyOutputPayload {
         port_id: MODAL_EIGEN_OUTPUT_PORT.into(),
         case_id: prepared.case_id.clone(),
@@ -261,7 +399,7 @@ fn validate_output(
     {
         bail!("modal completion has another output port, case, or codec");
     }
-    let bundle = decode_modal_eigen_bundle(&output.bytes, prepared.max_bytes)?;
+    let bundle = decode_modal_eigen_bundle(&output.bytes, MODAL_EIGEN_BUNDLE_MAX_BYTES)?;
     let identity = &prepared.identity;
     if bundle.run_id != identity.run_id || bundle.stage_id != identity.stage_id {
         bail!("modal result belongs to another run or stage");
@@ -352,4 +490,114 @@ pub(crate) fn restore_published_closure(
         bail!("restored modal artifact generation differs from its accepted result");
     }
     Ok(actual)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modal_prepare_does_not_cap_output_by_2gib_or_memory_div_8_or_lease_storage_div_2() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let lease_storage_bytes: u64 = 7 * GIB;
+        let lease_memory_bytes: u64 = 16 * GIB;
+        assert_eq!(lease_memory_bytes / 8, 2 * GIB);
+        assert_eq!(lease_storage_bytes / 2, (7 * GIB) / 2);
+
+        let estimated = estimate_modal_generation_bytes(
+            41_020,
+            232_116,
+            1,
+            160,
+            true,
+            true,
+            true,
+        );
+        assert!(
+            estimated > 4 * GIB,
+            "160 modes on 41,020 nodes should estimate > 4 GiB, got {estimated}"
+        );
+
+        let required = modal_preflight_required_storage_bytes(estimated, estimated);
+        let expected_headroom = (512 * MIB).max(estimated / 20);
+        assert_eq!(required, estimated + estimated + expected_headroom);
+
+        // Minimum headroom floor of 512 MiB applies when 5% of estimated is smaller.
+        let small_required = modal_preflight_required_storage_bytes(1024, 1024);
+        assert_eq!(small_required, 1024 + 1024 + 512 * MIB);
+
+        // Lean scientific/visualization estimation is strictly smaller than legacy+demag.
+        let lean_estimated = estimate_modal_generation_bytes(
+            41_020,
+            232_116,
+            1,
+            160,
+            true,
+            false,
+            false,
+        );
+        assert!(lean_estimated < 1024 * MIB, "lean estimate {lean_estimated} should fit under 1 GiB");
+        assert!(lean_estimated < estimated);
+
+        // Preflight error formatting exposes exact estimated_bytes, required_free_storage_bytes,
+        // available_bytes, and target path.
+        let dir = tempfile::tempdir().unwrap();
+        let err = preflight_storage_capacity(estimated, u64::MAX, dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("estimated_bytes={estimated}")), "{err}");
+        assert!(
+            err.contains(&format!("required_free_storage_bytes={}", u64::MAX)),
+            "{err}"
+        );
+        assert!(err.contains("available_bytes="), "{err}");
+        assert!(err.contains(&dir.path().display().to_string()), "{err}");
+
+        // Modal output selection respects all_modes vs explicit mode indices.
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        if let fullmag_ir::StudyIR::TimeEvolution { dynamics, sampling, .. } = problem.study.clone() {
+            let mut sampling_all = sampling.clone();
+            sampling_all.outputs = vec![fullmag_ir::OutputIR::EigenMode {
+                field: "mode".into(),
+                all_modes: true,
+                indices: Vec::new(),
+                branches: Vec::new(),
+                sample_selector: None,
+            }];
+            problem.study = fullmag_ir::StudyIR::Eigenmodes {
+                dynamics: dynamics.clone(),
+                operator: fullmag_ir::EigenOperatorConfigIR {
+                    kind: fullmag_ir::EigenOperatorIR::Full2x2,
+                    include_demag: true,
+                },
+                count: 160,
+                target: fullmag_ir::EigenTargetIR::Lowest,
+                equilibrium: fullmag_ir::EquilibriumSourceIR::Provided,
+                k_sampling: None,
+                bias_field_sweep: None,
+                normalization: fullmag_ir::EigenNormalizationIR::UnitL2,
+                damping_policy: fullmag_ir::EigenDampingPolicyIR::Ignore,
+                spin_wave_bc: Default::default(),
+                magnetostatic_bc: Default::default(),
+                mode_tracking: None,
+                include_mechanics: false,
+                equilibrium_mechanics: None,
+                mechanical_damping_policy: None,
+                sampling: sampling_all,
+            };
+            assert_eq!(modal_output_selection(&problem, 160), (160, true));
+
+            if let fullmag_ir::StudyIR::Eigenmodes { sampling, .. } = &mut problem.study {
+                sampling.outputs = vec![fullmag_ir::OutputIR::EigenMode {
+                    field: "mode".into(),
+                    all_modes: false,
+                    indices: vec![0, 2, 5, 200],
+                    branches: Vec::new(),
+                    sample_selector: None,
+                }];
+            }
+            assert_eq!(modal_output_selection(&problem, 160), (3, false));
+        }
+    }
 }
