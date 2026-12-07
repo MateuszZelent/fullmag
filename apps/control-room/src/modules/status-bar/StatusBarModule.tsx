@@ -520,6 +520,7 @@ export default function StatusBarModule() {
             data-state={compactExecution.state}
             data-tone={compactExecution.tone}
             data-method={method.method ?? "unresolved"}
+            aria-label="Simulation method"
             onClick={() => handleItemClick("diagnostics")}
           >
             <span className="fm-status-bar__engine-label">
