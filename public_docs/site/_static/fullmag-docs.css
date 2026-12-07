@@ -399,6 +399,21 @@ main article span.math {
   border-bottom: 1px solid var(--fm-docs-border-subtle);
 }
 
+#main-header > .container > .flex-1:first-child {
+  flex: 0 1 auto;
+}
+
+#main-header .header-menu--desktop .menu-horizontal {
+  flex-wrap: nowrap;
+  gap: 0.2rem;
+}
+
+#main-header .header-menu--desktop .menu-horizontal > li > a,
+#main-header .header-menu--desktop .menu-horizontal > li > .tooltip > a {
+  white-space: nowrap;
+  padding-inline: 0.45rem;
+}
+
 .fm-header-build-stamp {
   background-color: var(--fm-docs-bg-chrome);
   border-top-color: var(--fm-docs-border-subtle);

@@ -26,6 +26,7 @@ DIAGRAM_GROUPS: tuple[str, ...] = (
     "demag_exchange",
     "dmi_local",
     "spintronics",
+    "sp4_validation",
 )
 
 

@@ -169,6 +169,7 @@ class PublicDocumentationInformationArchitectureTests(unittest.TestCase):
             "numerical-methods/index.md",
             "numerical-methods/meshing/index.md",
             "numerical-methods/performance/index.md",
+            "validation/index.md",
         ):
             index = next(spec for spec in PAGE_SPECS if spec.path == index_path)
             text = (PUBLIC_DOCS_ROOT / index.path).read_text(encoding="utf-8")
@@ -241,6 +242,16 @@ class PublicDocumentationInformationArchitectureTests(unittest.TestCase):
         ]
         self.maxDiff = None
         self.assertEqual(missing, [])
+
+    def test_validation_header_tab_and_sp4_comparative_study_are_registered(self) -> None:
+        pages = {spec.path: spec for spec in PAGE_SPECS}
+        self.assertIn("validation/mumag-sp4-fem-fdm-study.md", pages["validation/index.md"].children)
+        sp4 = pages["validation/mumag-sp4-fem-fdm-study.md"]
+        self.assertEqual(sp4.label, "public-docs-validation-mumag-sp4-fem-fdm-study")
+        self.assertEqual(sp4.status, "implemented")
+        conf_text = (PUBLIC_DOCS_ROOT / "conf.py").read_text(encoding="utf-8")
+        self.assertIn('"content": "Validation"', conf_text)
+        self.assertIn('"url": "validation/index"', conf_text)
 
 if __name__ == "__main__":
     unittest.main()

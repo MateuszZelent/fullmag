@@ -70,6 +70,11 @@ html_theme_options = {
         {"content": "Control Room", "url": "frontend/index"},
         {"content": "Python API", "url": "python-api/index"},
         {
+            "content": "Validation",
+            "url": "validation/index",
+            "tooltip": "Analytical oracles, µMAG Standard Problems, CPU/GPU parity, and FEM/FDM benchmarks",
+        },
+        {
             "content": "Acknowledgements",
             "url": "acknowledgements/index",
             "tooltip": "EU Horizon Europe MSCA Grant 101208951 (CNMA) & Scientific Heritage",
