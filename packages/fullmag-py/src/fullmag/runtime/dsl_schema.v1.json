@@ -20133,9 +20133,11 @@
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Numerical realization strategy for demagnetization.",
+          "meaning": "explicit FEM Oersted solver realization (`OE-F1` vs `OE-F2`)",
           "name": "realization",
-          "required": false
+          "problem_ir": "realization",
+          "required": false,
+          "validation": "`None`, `\"direct_tetra_quadrature\"`, or `\"fem_vector_potential\"` (case-insensitive)"
         }
       ],
       "summary": "Oersted field driven by a named current-transport solution.",
@@ -51470,6 +51472,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "f1594dad31bf2cbc1928a5e3aa2f715c721f2162dbaa290c12f79d99e44961cf",
+  "schema_sha256": "96cbb33c0b489cea5235f3171b2cc33435718b275291914fcbd949983e3cc2a6",
   "schema_version": "dsl_schema.v1"
 }

@@ -4,8 +4,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-11-26
-reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
+last_updated: 2026-12-07
+reviewed_revision: 71f759b0598294c768caa9a013f05b6120bf22ba
 ---
 
 # Oersted field
@@ -15,7 +15,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 
 Fullmag exposes two Oersted field interaction contracts registered on a study via `study.oersted(term)` (or flat `fm.oersted(term)`):
 
-1. `fm.OerstedField(source, model="from_current_solution", id=None)` — couples an upstream `CurrentTransport` solution by name (`source`) to Biot–Savart or vector-potential Oersted field evaluation; unlinked Oersted fields are rejected.
+1. `fm.OerstedField(source, model="from_current_solution", id=None, realization=None)` — couples an upstream `CurrentTransport` solution by name (`source`) to Biot–Savart (`"direct_tetra_quadrature"`, `OE-F1`) or vector-potential (`"fem_vector_potential"`, `OE-F2`) Oersted field evaluation; unlinked Oersted fields are rejected.
 2. `fm.OerstedCylinder(current, radius, center=(0.0, 0.0, 0.0), axis=(0.0, 0.0, 1.0), time_dependence=None, id="oersted:cylinder")` — analytic Ampère-law Oersted field for an infinite cylindrical conductor (such as an STNO or MTJ pillar) modulated by a typed `TimeDependence` (`Constant`, `Sinusoidal`, `Pulse`, `PiecewiseLinear`, or `SincPulse`).
 
 (python-api-interactions-oersted-field-governing-equations)=
@@ -26,14 +26,14 @@ Solved-current Oersted magnetostatics (`fm.OerstedField`) reconstructs $\mathbf{
 (python-api-interactions-oersted-field-symbols-and-si-units)=
 ## Symbols and SI units
 
-- `fm.OerstedField`: `source`, `model`, and `id` are dimensionless identifiers ($1$). The referenced charge current density $\mathbf{J}_c$ uses $\mathrm{A\,m^{-2}}$, and the reconstructed Oersted field $\mathbf{H}_{\mathrm{oe}}$ uses $\mathrm{A\,m^{-1}}$.
+- `fm.OerstedField`: `source`, `model`, `id`, and `realization` are dimensionless identifiers ($1$). The referenced charge current density $\mathbf{J}_c$ uses $\mathrm{A\,m^{-2}}$, and the reconstructed Oersted field $\mathbf{H}_{\mathrm{oe}}$ uses $\mathrm{A\,m^{-1}}$.
 - `fm.OerstedCylinder`: `current` uses amperes ($\mathrm{A}$), `radius` and `center` coordinates use metres ($\mathrm{m}$), and `axis`, `time_dependence`, and `id` are dimensionless ($1$).
 - `TimeDependence` parameters: frequencies (`frequency_hz`, `cutoff_hz`) use hertz ($\mathrm{Hz}$), times (`t_on`, `t_off`, `t0`, `points[][0]`) use seconds ($\mathrm{s}$), phase (`phase_rad`) uses radians ($\mathrm{rad}$), and scalar envelope amplitudes/offsets (`offset`, `amplitude`, `points[][1]`) are dimensionless ($1$).
 
 (python-api-interactions-oersted-field-assumptions-and-validity)=
 ## Assumptions and validity
 
-- `fm.OerstedField`: `source` must be a non-empty string identifying an upstream `CurrentTransport` module; `model` must currently be `"from_current_solution"`; and `id` defaults to `f"oersted:{source}"` when omitted.
+- `fm.OerstedField`: `source` must be a non-empty string identifying an upstream `CurrentTransport` module; `model` must currently be `"from_current_solution"`; `id` defaults to `f"oersted:{source}"` when omitted; and optional `realization` accepts `"direct_tetra_quadrature"` (`OE-F1`) or `"fem_vector_potential"` (`OE-F2`) (normalized to lowercase; `None` defers selection to planner policy).
 - `fm.OerstedCylinder`: `radius` must be finite and strictly positive (`require_positive`); `current` is converted via `float`; `center` and `axis` are checked for length 3 via `as_vector3` (planner/backend enforces finiteness and non-zero unit axis); `id` must be non-empty.
 - `TimeDependence` classes validate: `Sinusoidal` (`frequency_hz > 0`, finite `phase_rad`/`offset`); `Pulse` (finite `t_on`, `t_off` with `t_off > t_on`); `PiecewiseLinear` (at least 2 finite `(time, value)` points with strictly increasing times); `SincPulse` (`cutoff_hz > 0`, finite `t0 >= 0`, finite `amplitude`).
 - `study.oersted(term)` accepts only `OerstedCylinder` or `OerstedField` instances and raises `TypeError` otherwise.
@@ -43,7 +43,7 @@ Solved-current Oersted magnetostatics (`fm.OerstedField`) reconstructs $\mathbf{
 
 ### Constructors, time dependences, and study helper
 
-- `fm.OerstedField(source, model="from_current_solution", id=None)`
+- `fm.OerstedField(source, model="from_current_solution", id=None, realization=None)`
 - `fm.OerstedCylinder(current, radius, center=(0.0, 0.0, 0.0), axis=(0.0, 0.0, 1.0), time_dependence=None, id="oersted:cylinder")`
 - `TimeDependence = fm.Constant | fm.Sinusoidal | fm.Pulse | fm.PiecewiseLinear | fm.SincPulse`
 - `study.oersted(term)` (also flat `fm.oersted(term)`)
@@ -55,6 +55,7 @@ Solved-current Oersted magnetostatics (`fm.OerstedField`) reconstructs $\mathbf{
 | `source` | `str` | `required` | $1$ | non-empty current transport source | upstream `CurrentTransport` module identifier | FEM/FDM CPU/GPU: IR; solved transport runtime required | `source` |
 | `model` | `str` | `from_current_solution` | $1$ | `"from_current_solution"` | field reconstruction model | FEM/FDM CPU/GPU: IR; solved transport runtime required | `model` |
 | `id` | `str \| None` | `None` | $1$ | non-empty when supplied; otherwise derived as `oersted:<source>` | stable interaction identifier | FEM/FDM CPU/GPU: IR; resolver-specific | `id` |
+| `realization` | `str \| None` | `None` | $1$ | `None`, `"direct_tetra_quadrature"`, or `"fem_vector_potential"` (case-insensitive) | explicit FEM Oersted solver realization (`OE-F1` vs `OE-F2`) | FEM CPU: normal-runtime explicit `OE-F1`/`OE-F2` dispatch (`PR #688`); FEM GPU: `OE-F1` hybrid; FDM: unsupported/fail-closed | `realization` |
 | `fm.OerstedCylinder.current` | `float` | `required` | $\mathrm{A}$ | converted via `float`; sign sets chirality | DC current amplitude of cylindrical conductor | FDM/FEM CPU/GPU: analytic cylinder field precomputed and scaled per step | `current` |
 | `fm.OerstedCylinder.radius` | `float` | `required` | $\mathrm{m}$ | finite and strictly positive via `require_positive` | cylinder radius | FDM/FEM CPU/GPU: analytic cylinder radius | `radius` |
 | `fm.OerstedCylinder.center` | `Sequence[float]` | `(0.0, 0.0, 0.0)` | $\mathrm{m}$ | length-3 sequence via `as_vector3`; planner checks finiteness | cross-section center coordinates | FDM/FEM CPU/GPU: cylinder origin | `center` |
@@ -124,13 +125,13 @@ solved_ir = oersted_solved.to_ir()
 (python-api-interactions-oersted-field-problem-ir)=
 ## ProblemIR
 
-- `fm.OerstedField.to_ir()` emits `{"kind": "oersted_field", "id": ..., "model": "from_current_solution", "source": ...}`.
+- `fm.OerstedField.to_ir()` emits `{"kind": "oersted_field", "id": ..., "model": "from_current_solution", "source": ...}` and includes `"realization": "direct_tetra_quadrature" | "fem_vector_potential"` when explicitly provided.
 - `fm.OerstedCylinder.to_ir()` emits `{"kind": "oersted_cylinder", "id": ..., "current": ..., "radius": ..., "center": [...], "axis": [...]}` and includes `"time_dependence": {...}` when provided.
 
 (python-api-interactions-oersted-field-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves `source`, `model`, geometric cylinder parameters, `time_dependence`, and `id` in `ProblemIR` independently of `resolved execution`. `Validation errors` reject empty `source`/`id`, non-positive `radius`, invalid `TimeDependence` bounds, or unsupported `model` values in Python, while non-finite or zero `OerstedCylinder.axis` vectors fail closed at planner validation. `Unsupported combinations` (such as solved-current Oersted evaluation on backends lacking conservative RT0 / $H(\mathrm{curl})$ transport coupling) fail closed at planning.
+`requested intent` preserves `source`, `model`, optional `realization`, geometric cylinder parameters, `time_dependence`, and `id` in `ProblemIR` independently of `resolved execution`. `Validation errors` reject empty `source`/`id`, unsupported `realization` tokens, non-positive `radius`, invalid `TimeDependence` bounds, or unsupported `model` values in Python, while non-finite or zero `OerstedCylinder.axis` vectors fail closed at planner validation. `Unsupported combinations` (such as solved-current Oersted evaluation on backends lacking conservative RT0 / $H(\mathrm{curl})$ transport coupling) fail closed at planning.
 
 (python-api-interactions-oersted-field-discrete-realization)=
 ## Discrete realization
@@ -171,11 +172,11 @@ Control Room surfaces physics modules through `apps/control-room/src/modules/ins
 
 | Source path | Symbol | Responsibility |
 |---|---|---|
-| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/energy.py#L443) | `class OerstedField` | solved-current Oersted constructor and IR lowering |
-| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/energy.py#L383) | `class OerstedCylinder` | analytic cylindrical conductor Oersted constructor and IR lowering |
-| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/energy.py#L254) | `class Constant` | constant `TimeDependence` envelope |
-| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/energy.py#L262) | `class Sinusoidal` | harmonic `TimeDependence` envelope |
-| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/energy.py#L287) | `class Pulse` | rectangular pulse `TimeDependence` envelope |
-| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/energy.py#L306) | `class PiecewiseLinear` | piecewise-linear `TimeDependence` envelope |
-| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/energy.py#L342) | `class SincPulse` | normalized sinc `TimeDependence` envelope |
-| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L6439) | `class StudyBuilder` | `study.oersted(...)` registration facade |
+| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/packages/fullmag-py/src/fullmag/model/energy.py#L577) | `class OerstedField` | solved-current Oersted constructor (`realization` selection) and IR lowering |
+| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/packages/fullmag-py/src/fullmag/model/energy.py#L517) | `class OerstedCylinder` | analytic cylindrical conductor Oersted constructor and IR lowering |
+| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/packages/fullmag-py/src/fullmag/model/energy.py#L387) | `class Constant` | constant `TimeDependence` envelope |
+| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/packages/fullmag-py/src/fullmag/model/energy.py#L395) | `class Sinusoidal` | harmonic `TimeDependence` envelope |
+| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/packages/fullmag-py/src/fullmag/model/energy.py#L420) | `class Pulse` | rectangular pulse `TimeDependence` envelope |
+| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/packages/fullmag-py/src/fullmag/model/energy.py#L439) | `class PiecewiseLinear` | piecewise-linear `TimeDependence` envelope |
+| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/packages/fullmag-py/src/fullmag/model/energy.py#L475) | `class SincPulse` | normalized sinc `TimeDependence` envelope |
+| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/packages/fullmag-py/src/fullmag/world.py#L7892) | `class StudyBuilder` | `study.oersted(...)` registration facade |
