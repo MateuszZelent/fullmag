@@ -339,7 +339,15 @@ fn cargo_makeflags_for_unix_makefiles(
     Ok(makeflags)
 }
 
+#[path = "../../scripts/rust/cargo_target_guard.rs"]
+mod cargo_target_guard;
+
 fn main() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("fullmag-fem-sys must live below the workspace crates directory");
+    cargo_target_guard::enforce_external_target_dir(repo_root);
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     generate_gpu_execution_receipt_abi_assertions(&out_dir);
     generate_mechanics_abi_v1_assertions(&out_dir);
