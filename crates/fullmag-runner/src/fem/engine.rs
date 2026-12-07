@@ -74,7 +74,10 @@ pub fn availability() -> GpuAvailability {
 /// uploaded geometry, and hypre-device workspace are still checked by the
 /// native `gpu_rk_plan_device_resident` contract before provenance is built.
 pub(crate) fn gpu_rk_plan_preflight_block_reason(plan: &FemPlanIR) -> Option<&'static str> {
-    if !plan.enable_exchange {
+    let has_oersted = plan.has_oersted_cylinder
+        || plan.oersted_field_xyz.is_some()
+        || plan.oersted_realization.is_some();
+    if !plan.enable_exchange && !has_oersted {
         return Some("GPU RK device-resident path requires enable_exchange=true");
     }
     if matches!(plan.integrator, Some(fullmag_ir::IntegratorChoice::Abm3)) {

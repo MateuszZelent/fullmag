@@ -774,6 +774,16 @@ fn resolved_fem_descriptor_contradiction(
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
+    let gpu_oersted_admitted = !reciprocal
+        && descriptor.oersted_source_bound
+        && descriptor.torque_target.is_none();
+    let requested_device_valid = matches!(
+        resolved.requested_execution.device,
+        fullmag_ir::ExecutionDevice::Cpu | fullmag_ir::ExecutionDevice::Auto
+    ) || (gpu_oersted_admitted
+        && resolved.requested_execution.device == fullmag_ir::ExecutionDevice::Gpu);
+    let resolved_device_valid = resolved.resolved_device == fullmag_ir::ExecutionDevice::Cpu
+        || (gpu_oersted_admitted && resolved.resolved_device == fullmag_ir::ExecutionDevice::Gpu);
     resolved.fdm_cpu_double.is_some()
         || resolved.fdm_cpu_double_reciprocal.is_some()
         || resolved.requested_execution.execution_mode != fullmag_ir::ExecutionMode::Strict
@@ -781,13 +791,10 @@ fn resolved_fem_descriptor_contradiction(
             resolved.requested_execution.discretization,
             fullmag_ir::BackendTarget::Fem | fullmag_ir::BackendTarget::Auto
         )
-        || !matches!(
-            resolved.requested_execution.device,
-            fullmag_ir::ExecutionDevice::Cpu | fullmag_ir::ExecutionDevice::Auto
-        )
+        || !requested_device_valid
         || resolved.requested_execution.precision != fullmag_ir::ExecutionPrecision::Double
         || resolved.resolved_discretization != fullmag_ir::BackendTarget::Fem
-        || resolved.resolved_device != fullmag_ir::ExecutionDevice::Cpu
+        || !resolved_device_valid
         || resolved.resolved_precision != fullmag_ir::ExecutionPrecision::Double
         || resolved.constitutive_version != expected_constitutive
         || resolved.operator_version != expected_operator

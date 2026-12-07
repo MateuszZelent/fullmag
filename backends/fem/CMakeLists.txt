@@ -870,8 +870,18 @@ if(FULLMAG_USE_MFEM_STACK)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
-    if(TARGET CUDA::cudart)
+    if(FULLMAG_ENABLE_CUDA AND TARGET CUDA::cudart)
         target_link_libraries(fem_oersted_vector_potential_contract PRIVATE CUDA::cudart)
+        target_compile_definitions(
+            fem_oersted_vector_potential_contract PRIVATE
+            FULLMAG_HAS_CUDA_RUNTIME=1
+        )
+    endif()
+    if(FULLMAG_FEM_CUDSS_SUPPORTED)
+        target_compile_definitions(
+            fem_oersted_vector_potential_contract PRIVATE
+            FULLMAG_FEM_CUDSS_ENABLED=1
+        )
     endif()
     add_test(
         NAME fem_oersted_vector_potential_contract

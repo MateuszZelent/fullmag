@@ -227,7 +227,10 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     if plan
         .spin_transport_plans
         .iter()
-        .any(|p| p.fem_tier2_broken_h1.is_none())
+        .any(|p| {
+            p.fem_tier2_broken_h1.is_none()
+                && p.resolved_device != fullmag_ir::ExecutionDevice::Gpu
+        })
     {
         let policy = std::env::var("FULLMAG_FEM_EXECUTION")
             .unwrap_or_else(|_| runtime_fem_policy(problem).to_string());

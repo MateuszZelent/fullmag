@@ -1940,7 +1940,10 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     if plan
         .spin_transport_plans
         .iter()
-        .any(|p| p.fem_tier2_broken_h1.is_none())
+        .any(|p| {
+            p.fem_tier2_broken_h1.is_none()
+                && p.resolved_device != fullmag_ir::ExecutionDevice::Gpu
+        })
     {
         if fem_gpu_execution_forced() || strict_fem_gpu_requested(problem) {
             return Err(RunError {
@@ -10206,7 +10209,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_fem_oersted_only_plan_falls_back_to_cpu_with_gpu_rk_reason() {
+    fn auto_fem_oersted_only_plan_admits_gpu_rk() {
         let resolution = apply_fem_gpu_plan_constraints(
             &oersted_only_fem_plan(),
             EngineResolution {
@@ -10216,12 +10219,10 @@ mod tests {
             false,
             None,
         )
-        .expect("auto FEM must resolve a GPU-RK-ineligible Oersted-only plan to CPU");
+        .expect("Oersted-only GPU plan with disabled exchange is now device-resident GPU-RK eligible");
 
-        assert_eq!(resolution.engine, FemEngine::CpuNative);
-        let fallback = resolution.fallback.expect("auto fallback provenance");
-        assert_eq!(fallback.reason, "fem_gpu_rk_plan_ineligible");
-        assert!(fallback.message.contains("enable_exchange=true"));
+        assert_eq!(resolution.engine, FemEngine::NativeGpu);
+        assert!(resolution.fallback.is_none());
     }
 
     #[test]
@@ -10303,8 +10304,8 @@ mod tests {
     }
 
     #[test]
-    fn strict_fem_oersted_only_gpu_plan_fails_closed_before_execution() {
-        let err = apply_fem_gpu_plan_constraints(
+    fn strict_fem_oersted_only_gpu_plan_admits_gpu_rk() {
+        let resolution = apply_fem_gpu_plan_constraints(
             &oersted_only_fem_plan(),
             EngineResolution {
                 engine: FemEngine::NativeGpu,
@@ -10313,10 +10314,10 @@ mod tests {
             true,
             None,
         )
-        .expect_err("strict GPU must reject a GPU-RK-ineligible Oersted-only plan");
+        .expect("strict Oersted-only GPU plan with disabled exchange is device-resident GPU-RK eligible");
 
-        assert!(err.message.contains("fem_gpu_rk_plan_ineligible"));
-        assert!(err.message.contains("enable_exchange=true"));
+        assert_eq!(resolution.engine, FemEngine::NativeGpu);
+        assert!(resolution.fallback.is_none());
     }
 
     #[test]
