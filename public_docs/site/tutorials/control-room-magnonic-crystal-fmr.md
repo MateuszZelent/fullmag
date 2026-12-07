@@ -701,13 +701,14 @@ $\mathrm{coh}_z = 0.420$).
 ```
 
 ```{figure} /_static/images/tutorials/control-room-magnonic-crystal-fmr/c06-fem-eigen-mode-3d.png
-:alt: Analyze 3D WebGL smooth fem-surface visualization of dominant bulk eigenmode m23 (Mode 24, 8.86 GHz) with triangular mesh wireframe and magnitude-scaled Inferno precession vector arrows
+:alt: Analyze 3D WebGL smooth fem-surface visualization of dominant bulk eigenmode m23 (Mode 24, 8.86 GHz) on the compacted boundary-conforming Permalloy antidot surface with Inferno amplitude coloring and lifted dynamic precession arrows
 :class: fm-ui-figure
 :width: 100%
 
 Part 3, Step 4.3c: **Analyze 3D** WebGL `fem-surface` visualization of **`m23` (`Mode 24`,
-`8.8586 GHz`)** displaying the periodic triangular FEM mesh wireframe overlaid with
-magnitude-scaled Inferno dynamic precession vector arrows.
+`8.8586 GHz`)** rendered directly on the compacted boundary-conforming Permalloy antidot surface
+(`R = 200 nm` circular hole, airbox culled) with Inferno amplitude coloring and lifted dynamic
+precession vector arrows.
 ```
 
 ---
