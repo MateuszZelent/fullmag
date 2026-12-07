@@ -77,6 +77,10 @@ export function buildSpinOrbitAndTransferSections({
               label: "Canonical FullMag v1 (zhang_li.fullmag.v1)",
             },
             {
+              value: "zhang_li.fullmag.v2",
+              label: "Canonical FullMag v2 (zhang_li.fullmag.v2, electron-drift sign)",
+            },
+            {
               value: "zhang_li.mumax3.v1",
               label: "MuMax3 compatible v1 (zhang_li.mumax3.v1, g=2)",
             },

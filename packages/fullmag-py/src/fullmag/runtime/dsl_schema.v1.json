@@ -29851,6 +29851,17 @@
           "problem_ir": "operator_version",
           "required": false,
           "validation": "`\"zl_central_reference_v1\"` or `\"zl_mumax3_central_v1\"`"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "explicit Zhang–Li formula version (`v2` uses physically aligned electron-drift sign for conventional $\\mathbf{J}_c$)",
+          "name": "formula_version",
+          "problem_ir": "formula_version",
+          "required": false,
+          "validation": "`\"zhang_li.fullmag.v1\"`, `\"zhang_li.fullmag.v2\"`, `\"zhang_li.mumax3.v1\"`, or `\"zhang_li.legacy_fullmag.v0\"`"
         }
       ],
       "summary": "Zhang-Li spin-transfer torque for CIP geometry.",
@@ -51493,6 +51504,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "bbfcf0c938d24f3c0c5b503857b3e4a35c56336b6e77277c0488fb210dd7f227",
+  "schema_sha256": "69dab7a29f1c2d066d7c0ba8ca2890bfe041fc9045a49f79c7e7d69639221fb9",
   "schema_version": "dsl_schema.v1"
 }

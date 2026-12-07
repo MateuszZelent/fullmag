@@ -146,7 +146,8 @@ bool initialize_stt_plan_fields(
         error = "slonczewski.fullmag.v1 is read-only provenance; use slonczewski.fullmag.v2";
         return false;
     } else if (ctx.stt.zhang_li_enabled &&
-               ctx.stt.formula_version == FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V1) {
+               (ctx.stt.formula_version == FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V1 ||
+                ctx.stt.formula_version == FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V2)) {
         if (ctx.stt.operator_version != FULLMAG_FEM_STT_OPERATOR_ZL_CENTRAL_REFERENCE_V1) {
             error = "canonical FEM Zhang-Li requires zl_central_reference_v1";
             return false;
