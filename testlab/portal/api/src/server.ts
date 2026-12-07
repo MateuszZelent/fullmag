@@ -31,6 +31,16 @@ import {
   type EnqueueRunInput,
 } from "@testlab/orchestration";
 
+import { AuthController } from "./auth.js";
+import type { GitHubIssuesConfig, GitHubOAuthConfig, PortalAuthMode } from "./config.js";
+import { GitHubIssuesSync } from "./github-issues.js";
+import {
+  buildSecurityHeaders,
+  isAllowedStreamOrigin,
+  isFetchMetadataAllowed,
+  isRequestHttps,
+} from "./security.js";
+
 export interface PortalServerOptions {
   readonly store: TestLabStore;
   readonly webDistDir?: string | null;
@@ -38,6 +48,12 @@ export interface PortalServerOptions {
   readonly serverStartedAt?: string;
   readonly provisionerUrl?: string | null;
   readonly provisionerToken?: string | null;
+  readonly authMode?: PortalAuthMode;
+  readonly publicOrigin?: string | null;
+  readonly trustProxy?: boolean;
+  readonly githubOAuth?: GitHubOAuthConfig | null;
+  readonly githubIssues?: GitHubIssuesConfig | null;
+  readonly fetchImpl?: typeof fetch;
 }
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -59,21 +75,27 @@ const MIME_TYPES: Record<string, string> = {
   ".yaml": "application/yaml; charset=utf-8",
 };
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  options: { readonly isHttps?: boolean; readonly extraHeaders?: Record<string, string | string[]> } = {},
+): void {
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
+    ...buildSecurityHeaders({ isHttps: Boolean(options.isHttps) }),
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(payload),
     "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
+    ...(options.extraHeaders ?? {}),
   });
   res.end(payload);
 }
 
-function sendNoContent(res: ServerResponse): void {
+function sendNoContent(res: ServerResponse, isHttps = false): void {
   res.writeHead(204, {
+    ...buildSecurityHeaders({ isHttps }),
     "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
   });
   res.end();
 }
@@ -126,6 +148,7 @@ function serveStaticFile(
   res: ServerResponse,
   webRoot: string,
   pathname: string,
+  isHttps = false,
 ): boolean {
   const resolvedRoot = path.resolve(webRoot);
   if (!existsSync(resolvedRoot)) {
@@ -161,12 +184,10 @@ function serveStaticFile(
       : "no-cache";
 
   res.writeHead(200, {
+    ...buildSecurityHeaders({ isHttps, isHtml: ext === ".html" }),
     "Content-Type": contentType,
     "Content-Length": content.length,
     "Cache-Control": cacheControl,
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "SAMEORIGIN",
-    "Referrer-Policy": "same-origin",
   });
   res.end(content);
   return true;
@@ -177,6 +198,24 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
   const serverStartedAt = options.serverStartedAt ?? new Date().toISOString();
   const provisionerToken =
     options.provisionerToken?.trim() || "testlab-local-provisioner-token-v1";
+  const publicOrigin = options.publicOrigin ?? null;
+  const trustProxy = Boolean(options.trustProxy);
+  const authMode: PortalAuthMode = options.authMode ?? "disabled";
+  const auth = new AuthController({
+    store,
+    authMode,
+    publicOrigin,
+    trustProxy,
+    githubOAuth: options.githubOAuth ?? null,
+    githubIssuesToken: options.githubIssues?.token ?? null,
+    fetchImpl: options.fetchImpl,
+  });
+  const githubIssuesSync = new GitHubIssuesSync({
+    store,
+    config: options.githubIssues ?? null,
+    publicOrigin,
+    fetchImpl: options.fetchImpl,
+  });
 
   // Outbound-pull host Provisioner hub (zero inbound firewall or docker.sock needed inside containers!)
   interface ProvisionJob {
@@ -205,14 +244,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
   let provisionSeq = 0;
 
   const authenticateProvisioner = (req: IncomingMessage): void => {
-    const auth = readHeaderString(req, "authorization");
-    if (!auth || auth !== `Bearer ${provisionerToken}`) {
-      throw new TestLabError(
-        401,
-        "PROVISIONER_UNAUTHORIZED",
-        "Wymagane poświadczenie hostowego provisionera Fullmaga.",
-      );
+    const authHeader = readHeaderString(req, "authorization");
+    if (authHeader === `Bearer ${provisionerToken}`) {
+      return;
     }
+    if (authHeader?.startsWith("Bearer ")) {
+      const raw = authHeader.slice("Bearer ".length).trim();
+      if (auth.hasProvisionerApiToken(raw)) {
+        return;
+      }
+    }
+    throw new TestLabError(
+      401,
+      "PROVISIONER_UNAUTHORIZED",
+      "Wymagane poświadczenie hostowego provisionera Fullmaga.",
+    );
   };
 
   const openSseStream = (
@@ -284,16 +330,16 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
   }
 
   const authenticateWorker = (req: IncomingMessage): WorkerCredentialBinding => {
-    const auth = readHeaderString(req, "authorization");
-    if (!auth || !auth.startsWith("Bearer ")) {
+    const authHeader = readHeaderString(req, "authorization");
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
       throw new TestLabError(
         401,
         "WORKER_UNAUTHORIZED",
         "Wymagane poświadczenie wykonawcy (Authorization: Bearer <token>).",
       );
     }
-    const token = auth.slice("Bearer ".length).trim();
-    const binding = credentialByToken.get(token);
+    const token = authHeader.slice("Bearer ".length).trim();
+    const binding = credentialByToken.get(token) ?? auth.resolveDbWorkerCredential(token);
     if (!binding) {
       throw new TestLabError(
         401,
@@ -338,30 +384,78 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
   return http.createServer((req, res) => {
     void (async () => {
+      const isHttps = isRequestHttps(req, trustProxy, publicOrigin);
+      const replyJson = (
+        statusCode: number,
+        body: unknown,
+        extraHeaders?: Record<string, string | string[]>,
+      ) => sendJson(res, statusCode, body, { isHttps, extraHeaders });
       try {
         const method = (req.method ?? "GET").toUpperCase();
         const url = new URL(req.url ?? "/", "http://localhost");
         const pathname = decodeURIComponent(url.pathname);
 
+        // Enforce Fetch Metadata resource isolation BEFORE authentication (Modern Web Guidance §3.7).
+        if (!isFetchMetadataAllowed(req, res, method, pathname)) {
+          replyJson(403, {
+            error: "Odrzucono nieautoryzowane żądanie cross-site (Fetch Metadata).",
+            code: "FETCH_METADATA_FORBIDDEN",
+          });
+          return;
+        }
+
         // API routes
         if (pathname.startsWith("/api/")) {
           if (method === "GET" && pathname === "/api/health") {
-            sendJson(res, 200, {
+            replyJson(200, {
               status: "ok",
-              service: "testlab-portal",
+              service: "fullmagvalid-portal",
               schema_version: "testlab/v1",
+              auth_mode: authMode,
+              github_issues_enabled: githubIssuesSync.enabled,
               started_at: serverStartedAt,
             });
             return;
           }
 
-          if (method === "GET" && pathname === "/api/status") {
-            sendJson(res, 200, store.getStatusSnapshot(serverStartedAt));
+          if (
+            await auth.handleAuthRoute(
+              req,
+              res,
+              method,
+              pathname,
+              url,
+              <T>() => readJsonBody<T>(req),
+              replyJson,
+            )
+          ) {
             return;
           }
 
           if (method === "GET" && pathname === "/api/stream") {
+            if (!isAllowedStreamOrigin(req, publicOrigin, trustProxy)) {
+              replyJson(403, { error: "Niedozwolony nagłówek Origin dla strumienia SSE.", code: "ORIGIN_FORBIDDEN" });
+              return;
+            }
+            auth.requireOperatorPrincipal(req);
             openSseStream(req, res, null);
+            return;
+          }
+
+          // Provisioner outbound-pull routes use provisioner bearer auth rather than user sessions.
+          const isProvisionerMachineRoute =
+            pathname === "/api/provisioner/heartbeat" ||
+            pathname === "/api/provisioner/claim" ||
+            /^\/api\/provisioner\/jobs\/[^/]+\/(?:logs|complete)$/.test(pathname);
+          const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
+
+          const operatorPrincipal =
+            isWorkerMachineRoute || isProvisionerMachineRoute
+              ? null
+              : auth.requireOperatorPrincipal(req);
+
+          if (method === "GET" && pathname === "/api/status") {
+            replyJson(200, store.getStatusSnapshot(serverStartedAt));
             return;
           }
 
@@ -800,19 +894,61 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          if (method === "POST" && pathname === "/api/runs/check-cache") {
+            const body = await readJsonBody<{
+              items?: Array<{
+                scenario_id: string;
+                version_id?: string | null;
+                target_commit: string | null;
+                target_dirty?: boolean;
+                requested_profile?: string | null;
+              }>;
+            }>(req);
+            const items = Array.isArray(body.items) ? body.items : [];
+            const results = items.map((item) => ({
+              scenario_id: item.scenario_id,
+              ...store.lookupValidationCache(item),
+            }));
+            replyJson(200, { results });
+            return;
+          }
+
           if (method === "POST" && pathname === "/api/runs") {
             const body = await readJsonBody<EnqueueRunInput>(req);
             const idemKey = readHeaderString(req, "idempotency-key") ?? body.idempotency_key ?? null;
-            const { run, reused } = store.enqueueRun({
+            const { run, reused, dedup_status } = store.enqueueRun({
               ...body,
+              requested_by:
+                body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator",
+              triggered_by_user_id:
+                body.triggered_by_user_id ?? operatorPrincipal?.user?.user_id ?? null,
               idempotency_key: idemKey,
             });
-            sendJson(res, reused ? 200 : 202, {
+            replyJson(reused ? 200 : 202, {
               lab_run_id: run.lab_run_id,
               attempt_id: run.attempts[0]?.attempt_id ?? null,
               reused,
+              dedup_status,
               run,
             });
+            return;
+          }
+
+          const runGhIssueMatch = pathname.match(/^\/api\/runs\/([^/]+)\/github-issue$/);
+          if (method === "POST" && runGhIssueMatch) {
+            const run = store.getRun(runGhIssueMatch[1]!);
+            if (!run) {
+              replyJson(404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
+              return;
+            }
+            const latestAttempt = run.attempts[run.attempts.length - 1];
+            const result = latestAttempt ? store.getAttemptResult(latestAttempt.attempt_id) : null;
+            const link = await githubIssuesSync.reportRunManually(
+              run,
+              result,
+              operatorPrincipal?.actorLogin ?? "operator",
+            );
+            replyJson(200, { link, run: store.getRun(run.lab_run_id) });
             return;
           }
 
@@ -840,9 +976,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const runStreamMatch = pathname.match(/^\/api\/runs\/([^/]+)\/stream$/);
           if (method === "GET" && runStreamMatch) {
+            if (!isAllowedStreamOrigin(req, publicOrigin, trustProxy)) {
+              replyJson(403, { error: "Niedozwolony nagłówek Origin dla strumienia SSE.", code: "ORIGIN_FORBIDDEN" });
+              return;
+            }
             const run = store.getRun(runStreamMatch[1]!);
             if (!run) {
-              sendJson(res, 404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
+              replyJson(404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
               return;
             }
             openSseStream(req, res, runStreamMatch[1]!);
@@ -1293,15 +1433,32 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerCompleteAttemptRequest>(req);
             assertBoundWorkerIdentity(binding, body.worker_id);
-            const run = store.completeAttempt(completeMatch[1]!, {
+            let run = store.completeAttempt(completeMatch[1]!, {
               ...body,
               worker_id: binding.worker_id,
             });
-            sendJson(res, 200, { run });
+            if (githubIssuesSync.enabled) {
+              try {
+                const result = store.getAttemptResult(completeMatch[1]!);
+                const link = await githubIssuesSync.onRunCompleted(run, result);
+                if (link) {
+                  run = store.getRun(run.lab_run_id) ?? run;
+                }
+              } catch (ghErr) {
+                console.error(
+                  JSON.stringify({
+                    event: "fullmagvalid.github_issues.sync_error",
+                    lab_run_id: run.lab_run_id,
+                    message: ghErr instanceof Error ? ghErr.message : String(ghErr),
+                  }),
+                );
+              }
+            }
+            replyJson(200, { run });
             return;
           }
 
-          sendJson(res, 404, {
+          replyJson(404, {
             error: `Nieznany zasób API: ${method} ${pathname}`,
             code: "ENDPOINT_NOT_FOUND",
           });
@@ -1310,18 +1467,18 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
         // Static web frontend under the same portal URL
         if ((method === "GET" || method === "HEAD") && webDistDir) {
-          if (serveStaticFile(res, webDistDir, pathname)) {
+          if (serveStaticFile(res, webDistDir, pathname, isHttps)) {
             return;
           }
         }
 
-        sendJson(res, 404, {
+        replyJson(404, {
           error: `Nie znaleziono zasobu: ${pathname}`,
           code: "NOT_FOUND",
         });
       } catch (error) {
         if (error instanceof TestLabError) {
-          sendJson(res, error.statusCode, {
+          replyJson(error.statusCode, {
             error: error.message,
             code: error.code,
             issues: error.issues,
@@ -1332,12 +1489,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         // Keep internal exception details in server logs; never leak stack/messages in HTTP 500 responses.
         console.error(
           JSON.stringify({
-            event: "testlab.portal.internal_error",
+            event: "fullmagvalid.portal.internal_error",
             message: error instanceof Error ? error.message : String(error),
           }),
         );
-        sendJson(res, 500, {
-          error: "Wewnętrzny błąd portalu TestLab.",
+        replyJson(500, {
+          error: "Wewnętrzny błąd portalu FullMagValid.",
           code: "INTERNAL_ERROR",
         });
       }

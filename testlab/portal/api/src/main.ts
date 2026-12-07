@@ -16,6 +16,11 @@ const server = createPortalServer({
   workerCredentials: config.workerCredentials,
   provisionerUrl: config.provisionerUrl,
   provisionerToken: config.provisionerToken,
+  authMode: config.authMode,
+  publicOrigin: config.publicOrigin,
+  trustProxy: config.trustProxy,
+  githubOAuth: config.githubOAuth,
+  githubIssues: config.githubIssues,
 });
 
 // Background scheduler ticker (idempotent logical keys guard against duplicates across restarts).
