@@ -129,14 +129,6 @@ export function useMtjSpatialFftMetadataResource(
   const { api } = useKernel();
   const normalizedStageId = stageId?.trim() || null;
   const basePath = resolveStagePath(ANALYSIS_MTJ_SPATIAL_FFT_PATH, normalizedStageId);
-  const querySuffix = useMemo(() => spatialFftQuerySuffix(query), [
-    query.point_index,
-    query.frequency_hz,
-    query.window_function,
-    query.source_component,
-  ]);
-  const { resourceKey: revisionKey, sessionIdentity } = useSessionScopedResourceKey(basePath);
-  const { resourceKey } = useSessionScopedResourceKey(`${basePath}${querySuffix}`);
   const stableQuery = useMemo<MtjSpatialFftQuery>(
     () => ({
       point_index: query.point_index,
@@ -151,6 +143,9 @@ export function useMtjSpatialFftMetadataResource(
       query.source_component,
     ],
   );
+  const querySuffix = useMemo(() => spatialFftQuerySuffix(stableQuery), [stableQuery]);
+  const { resourceKey: revisionKey, sessionIdentity } = useSessionScopedResourceKey(basePath);
+  const { resourceKey } = useSessionScopedResourceKey(`${basePath}${querySuffix}`);
   const load = useCallback(
     ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) => {
       if (!normalizedStageId) {
@@ -182,15 +177,6 @@ export function useMtjSpatialFftFieldResource(
   const normalizedStageId = stageId?.trim() || null;
   const metadataPath = resolveStagePath(ANALYSIS_MTJ_SPATIAL_FFT_PATH, normalizedStageId);
   const fieldBasePath = resolveStagePath(ANALYSIS_MTJ_SPATIAL_FFT_FIELD_PATH, normalizedStageId);
-  const querySuffix = useMemo(() => spatialFftQuerySuffix(query), [
-    query.point_index,
-    query.frequency_hz,
-    query.window_function,
-    query.source_component,
-  ]);
-  const { resourceKey: revisionKey, sessionIdentity } =
-    useSessionScopedResourceKey(metadataPath);
-  const { resourceKey } = useSessionScopedResourceKey(`${fieldBasePath}${querySuffix}`);
   const stableQuery = useMemo<MtjSpatialFftQuery>(
     () => ({
       point_index: query.point_index,
@@ -205,6 +191,10 @@ export function useMtjSpatialFftFieldResource(
       query.source_component,
     ],
   );
+  const querySuffix = useMemo(() => spatialFftQuerySuffix(stableQuery), [stableQuery]);
+  const { resourceKey: revisionKey, sessionIdentity } =
+    useSessionScopedResourceKey(metadataPath);
+  const { resourceKey } = useSessionScopedResourceKey(`${fieldBasePath}${querySuffix}`);
   const load = useCallback(
     ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) => {
       if (!normalizedStageId) {

@@ -7678,8 +7678,11 @@ async fn status_payload_remains_thin_even_with_large_field_buffers() {
     assert_eq!(response.status(), StatusCode::OK);
 
     let payload = body_bytes(response).await;
+    // LiveStatus carries thin capability maps (active_lane.operations,
+    // transport_authoring, mtj_authoring per ADR 0089, script_authoring ~13.5 KB)
+    // while excluding latest_fields (4096 vectors, >65 KB) and preview_cache.
     assert!(
-        payload.len() < 12_000,
+        payload.len() < 16_000,
         "status payload unexpectedly large: {} bytes",
         payload.len()
     );

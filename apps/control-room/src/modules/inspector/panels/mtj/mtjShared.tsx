@@ -2,7 +2,6 @@
 
 import { FileCode2, RefreshCw, type LucideIcon } from "lucide-react";
 import {
-  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -145,20 +144,29 @@ export function useCloneOnlyMtjValidation({
   const validateMtj = useValidateMtjCandidate();
   const [validation, setValidation] = useState<MtjValidationResponse | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [buildError, setBuildError] = useState<string | null>(null);
+
+  const candidateState = useMemo<{
+    candidate: MtjValidationCandidate | null;
+    buildError: string | null;
+  }>(() => {
+    if (!enabled || !sessionScopeKey || sceneRevision === undefined) {
+      return { candidate: null, buildError: null };
+    }
+    try {
+      return { candidate: buildCandidate(), buildError: null };
+    } catch (error) {
+      return {
+        candidate: null,
+        buildError: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }, [enabled, sceneRevision, sessionScopeKey, buildCandidate]);
 
   useEffect(() => {
-    if (!enabled || !sessionScopeKey || sceneRevision === undefined) {
+    if (!enabled || !sessionScopeKey || sceneRevision === undefined || !candidateKey || !candidateState.candidate) {
       return;
     }
-    let candidate: MtjValidationCandidate;
-    try {
-      candidate = buildCandidate();
-      setBuildError(null);
-    } catch (error) {
-      setBuildError(error instanceof Error ? error.message : String(error));
-      return;
-    }
+    const candidate = candidateState.candidate;
 
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
@@ -187,9 +195,13 @@ export function useCloneOnlyMtjValidation({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [enabled, sceneRevision, sessionScopeKey, candidateKey, buildCandidate, validateMtj]);
+  }, [enabled, sceneRevision, sessionScopeKey, candidateKey, candidateState.candidate, validateMtj]);
 
-  return { validation, validationError, buildError };
+  return {
+    validation: candidateState.candidate ? validation : null,
+    validationError: candidateState.candidate ? validationError : null,
+    buildError: candidateState.buildError,
+  };
 }
 
 export function buildMtjValidationNotices<TDraft = unknown>({

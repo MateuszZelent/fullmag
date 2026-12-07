@@ -40,7 +40,7 @@ export function InterfacialAnisotropyInspectorPanel({
   const kernel = useKernel();
   const res = useInterfacialAnisotropiesResource();
   const session = useMtjSessionContext("interfacial_anisotropy");
-  const items = res.data?.items ?? [];
+  const items = useMemo(() => res.data?.items ?? [], [res.data?.items]);
 
   const ref = selection.ref?.type === "interfacial-anisotropy" ? selection.ref : null;
   const pinnedByRef = Boolean(

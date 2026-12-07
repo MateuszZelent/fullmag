@@ -32,7 +32,7 @@ export function TunnelBarrierInspectorPanel({ selection }: InspectorPanelProps) 
   const kernel = useKernel();
   const res = useTunnelBarriersResource();
   const session = useMtjSessionContext("tunnel_barrier");
-  const items = res.data?.items ?? [];
+  const items = useMemo(() => res.data?.items ?? [], [res.data?.items]);
 
   const ref = selection.ref?.type === "tunnel-barrier" ? selection.ref : null;
   const pinnedByRef = Boolean(

@@ -43,7 +43,7 @@ export function ExternalCircuitInspectorPanel({
   const res = useExternalCircuitsResource();
   const barriersRes = useTunnelBarriersResource();
   const session = useMtjSessionContext("external_circuit");
-  const items = res.data?.items ?? [];
+  const items = useMemo(() => res.data?.items ?? [], [res.data?.items]);
 
   const barrierIds = useMemo(
     () =>

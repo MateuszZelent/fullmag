@@ -21,43 +21,35 @@ pub(crate) fn mtj_authoring_capabilities() -> MtjAuthoringCapabilityMap {
     MtjAuthoringCapabilityMap {
         contract_version: "mtj-authoring-capabilities.v1".to_string(),
         validation_state: "unvalidated".to_string(),
-        interlayer_exchange: semantic(
-            "Interlayer exchange (J1, J2) authoring is available; runtime qualification remains lane-scoped.",
-        ),
-        exchange_bias: semantic(
-            "Exchange bias (J_eb, K_rot) authoring is available for static_unidirectional; rotatable AF remains gated by planner.",
-        ),
+        interlayer_exchange: semantic("IEC (J1, J2) authoring enabled; qualification lane-scoped."),
+        exchange_bias: semantic("Exchange bias authoring enabled; rotatable AF planner-gated."),
         interfacial_anisotropy: semantic(
-            "Interfacial PMA/VCMA authoring is available; coupled barrier voltage requires a valid tunnel_barrier_id.",
+            "PMA/VCMA authoring enabled; coupled V requires tunnel_barrier_id.",
         ),
         voronoi_granular: semantic(
-            "Voronoi granular disorder authoring is available; planner enforces discretization compatibility.",
+            "Voronoi disorder authoring enabled; planner checks discretization.",
         ),
         tunnel_barrier: semantic(
-            "Tunnel barrier (BDR & interfacial torkance) authoring is available across compatible FDM/FEM lanes.",
+            "Tunnel barrier (BDR/torkance) authoring enabled on compatible lanes.",
         ),
         external_circuit: semantic(
-            "External circuit (4T, 2T+FL, SeriesRectenna) authoring is available with topology validation.",
+            "External circuit (4T/2T+FL/Rectenna) authoring with topology checks.",
         ),
-        mtj_sweeps: semantic(
-            "MTJ electrical sweeps (hysteresis record_electrical, iv_sweep, bias_current_sweep, rf_frequency_sweep) are authorable.",
-        ),
-        fdm_multilayer_cpu: semantic("FDM multilayer CPU MTJ authoring is enabled (qualification unvalidated)."),
+        mtj_sweeps: semantic("MTJ electrical sweeps (hysteresis, I-V, bias-I, RF) authorable."),
+        fdm_multilayer_cpu: semantic("FDM multilayer CPU MTJ authoring enabled (unvalidated)."),
         fdm_multilayer_gpu: semantic(
-            "FDM multilayer CUDA MTJ authoring is enabled; forced GPU rejects silent CPU fallback.",
+            "FDM multilayer CUDA MTJ authoring enabled; no silent CPU fallback.",
         ),
         fem_swept_prism_cpu: semantic(
-            "FEM swept-prism CPU MTJ authoring is enabled; mixed v3 certificate and broken-H1 rules remain planner-enforced.",
+            "FEM swept-prism CPU MTJ authoring enabled; v3/H1 planner-enforced.",
         ),
         fem_swept_prism_gpu: semantic(
-            "FEM swept-prism CUDA MTJ authoring is enabled; forced GPU rejects silent CPU fallback.",
+            "FEM swept-prism CUDA MTJ authoring enabled; no silent CPU fallback.",
         ),
         thermal_sllg: semantic(
-            "Fixed-step Heun thermal sLLG authoring is enabled for compatible FDM/FEM lanes.",
+            "Fixed-step Heun thermal sLLG authoring enabled on compatible lanes.",
         ),
-        valet_fert_3d: semantic(
-            "Tier-2 3D Valet-Fert authoring is enabled on compatible transport/barrier models.",
-        ),
+        valet_fert_3d: semantic("Tier-2 3D Valet-Fert authoring enabled on compatible models."),
     }
 }
 

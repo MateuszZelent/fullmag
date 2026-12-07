@@ -38,7 +38,7 @@ export function ExchangeBiasInspectorPanel({ selection }: InspectorPanelProps) {
   const kernel = useKernel();
   const res = useExchangeBiasInterfacesResource();
   const session = useMtjSessionContext("exchange_bias");
-  const items = res.data?.items ?? [];
+  const items = useMemo(() => res.data?.items ?? [], [res.data?.items]);
 
   const ref = selection.ref?.type === "exchange-bias" ? selection.ref : null;
   const pinnedByRef = Boolean(
