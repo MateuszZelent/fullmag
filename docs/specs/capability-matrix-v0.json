@@ -1256,7 +1256,31 @@
       "implementation_state": "implemented",
       "validation_state": "unvalidated",
       "validated_workloads": [],
-      "notes": "Milestone 3.3 development suites (mtj_m3_3b_multilayer_fdm_thermal, mtj_m3_3c_four_lane_thermal_fdt_b5 Boltzmann equipartition FDT R in [0.9987, 1.0206] & B5 300 K Voronoi + Prism6 MTJ parity, fem_mesh_contract, thermal_brown_contract) pass across all four lanes on CPU and CUDA RTX 3080 with requested intent separate from resolved execution and zero silent CPU fallback. Control Room API v2 wiring (M3.4) and formal source-bound managed release qualification receipts remain pending, so validation_state remains unvalidated and validated_workloads=[]."
+      "notes": "Milestone 3.3 development suites (mtj_m3_3b_multilayer_fdm_thermal, mtj_m3_3c_four_lane_thermal_fdt_b5 Boltzmann equipartition FDT R in [0.9987, 1.0206] & B5 300 K Voronoi + Prism6 MTJ parity, fem_mesh_contract, thermal_brown_contract) pass across all four lanes on CPU and CUDA RTX 3080 with requested intent separate from resolved execution and zero silent CPU fallback. Milestone 3.4 Control Room API v2 and UI authoring/analysis wiring are implemented separately below; formal source-bound managed release qualification receipts remain pending, so validation_state remains unvalidated and validated_workloads=[]."
+    },
+    {
+      "id": "mtj.control_room_authoring_and_analysis.m3_4.v1",
+      "capability_id": "mtj.control_room_authoring_and_analysis",
+      "formula_version": "mtj_authoring_parameter_parity.fullmag.v1",
+      "operator_versions": [
+        "openapi_v2_mtj_authoring_crud.v1",
+        "openapi_v2_mtj_electrical_analysis.v1",
+        "fmvp_v2_spatial_fft_overlay.v1"
+      ],
+      "label": "MTJ Control Room API v2, Explorer/Ribbon/Inspector authoring parity, electrical charts, and shared 3D/2D overlays",
+      "lanes": {
+        "fdm_cpu_reference": "implemented",
+        "fdm_gpu_production": "implemented",
+        "fem_cpu_public": "implemented",
+        "fem_gpu_public": "implemented"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Control Room OpenAPI v2 CRUD and clone-only /model/mtj/validate endpoints across TunnelBarrier, ExchangeBias, InterfacialAnisotropy, and ExternalCircuit (25 ui_fields + canonical Python export, explicit Unsupported(_)/granular_thermal_af/field_line_array fail-closed locking, 409 revision conflict handling), Explorer Model/Physics/Interfaces placement, Ribbon Add Physics commands, electrical hysteresis channels (R, V, I, G, TMR, E_core), I-V/bias-current/spin-diode charts, and shared 3D/2D vortex-core and FMVP v2 spatial-FFT overlays.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Milestone 3.4 Control Room API v2, OpenAPI regeneration, Python-Rust-UI parameter parity manifest gate (docs/specs/mtj-authoring-parameter-parity-v1.json), unit/contract suites, and browser/WebGL workspace verification are implemented; formal source-bound managed release qualification receipts remain pending, so validation_state remains unvalidated and validated_workloads=[]."
     }
   ]
 }

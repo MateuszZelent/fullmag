@@ -115,8 +115,8 @@ def run_gate(
     if not skip_rust:
         if container_backend:
             rust_cmds = [
-                (["docker", "exec", container_backend, "cargo", "test", "--locked", "-p", "fullmag-authoring", "mtj"], REPO_ROOT, None),
-                (["docker", "exec", container_backend, "cargo", "test", "--locked", "-p", "fullmag-api", "mtj_authoring"], REPO_ROOT, None),
+                (["docker", "exec", "-w", "/opt/fullmag/source", "-e", "CARGO_TARGET_DIR=/workspace/.fullmag-build/cargo-targets/direct", container_backend, "cargo", "test", "--locked", "--lib", "-p", "fullmag-authoring", "mtj"], REPO_ROOT, None),
+                (["docker", "exec", "-w", "/opt/fullmag/source", "-e", "CARGO_TARGET_DIR=/workspace/.fullmag-build/cargo-targets/direct", container_backend, "cargo", "test", "--locked", "--lib", "-p", "fullmag-api", "mtj_authoring"], REPO_ROOT, None),
             ]
         else:
             raise ValueError("Refusing to invoke host cargo; pass --container-backend <name> or --skip-rust")
@@ -132,10 +132,16 @@ def run_gate(
         ]
         if container_frontend:
             ui_cmds = [
-                (["docker", "exec", "-w", "/opt/fullmag/source/apps/control-room", container_frontend, *vitest_args], REPO_ROOT, None),
+                (["docker", "exec", "-w", "/state/development/workspace/apps/control-room", container_frontend, *vitest_args], REPO_ROOT, None),
             ]
         else:
             ui_cmds = [(vitest_args, REPO_ROOT / "apps/control-room", None)]
+
+    python_cmds = (
+        [(["docker", "exec", "-w", "/opt/fullmag/source", "-e", "PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src", container_backend, "python3", "-m", "unittest", "packages.fullmag-py.tests.test_mtj_authoring_parameter_parity"], REPO_ROOT, None)]
+        if container_backend
+        else [([sys.executable, "-m", "unittest", "packages.fullmag-py.tests.test_mtj_authoring_parameter_parity"], REPO_ROOT, python_env)]
+    )
 
     layers: dict[str, object] = {
         "manifest": _layer(
@@ -144,7 +150,7 @@ def run_gate(
         ),
         "python": _layer(
             "python",
-            [([sys.executable, "-m", "unittest", "packages.fullmag-py.tests.test_mtj_authoring_parameter_parity"], REPO_ROOT, python_env)],
+            python_cmds,
         ),
         "rust": _layer(
             "rust",
