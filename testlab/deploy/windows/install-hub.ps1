@@ -180,6 +180,20 @@ foreach ($taskName in @("FullMagValid-Caddy", "FullMagValid-Server")) {
     }
 }
 Start-Sleep -Seconds 2
+# Also terminate any lingering node.exe / caddy.exe spawned from this DataRoot so files and ports are cleanly freed.
+try {
+    $lingering = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -eq "node.exe" -or $_.Name -eq "caddy.exe") -and
+        $_.CommandLine -and
+        $_.CommandLine.IndexOf($DataRoot, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+    }
+    foreach ($p in $lingering) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+} catch {
+    # Ignore CIM query errors on restricted hosts.
+}
+Start-Sleep -Seconds 1
 
 Write-Step "4/8 Installing Caddy with Cloudflare DNS-01 module"
 $caddyExe = Join-Path $DataRoot "bin\caddy.exe"
@@ -248,7 +262,9 @@ $serverEntryEsc = Escape-PsSingle $serverEntry
 $caddyExeEsc = Escape-PsSingle $caddyExe
 $caddyfileEsc = Escape-PsSingle $caddyfilePath
 $serverLogEsc = Escape-PsSingle (Join-Path $DataRoot "logs\server.log")
+$serverErrLogEsc = Escape-PsSingle (Join-Path $DataRoot "logs\server.err.log")
 $caddyLogEsc = Escape-PsSingle (Join-Path $DataRoot "logs\caddy.log")
+$caddyErrLogEsc = Escape-PsSingle (Join-Path $DataRoot "logs\caddy.err.log")
 
 $runServerPs1 = Join-Path $DataRoot "bin\run-server.ps1"
 $runServerScript = @"
@@ -268,14 +284,13 @@ foreach (`$line in Get-Content -LiteralPath `$envPath -Encoding UTF8) {
 }
 [System.Environment]::SetEnvironmentVariable('NODE_ENV', 'production', 'Process')
 [System.Environment]::SetEnvironmentVariable('FULLMAGVALID_WEB_DIST_DIR', '$appDirEsc\portal\web\dist', 'Process')
-`$logFile = '$serverLogEsc'
-if ((Test-Path -LiteralPath `$logFile) -and ((Get-Item -LiteralPath `$logFile).Length -gt 20MB)) {
-    Move-Item -Force -LiteralPath `$logFile -Destination "`$logFile.1"
+foreach (`$lf in @('$serverLogEsc', '$serverErrLogEsc')) {
+    if (Test-Path -LiteralPath `$lf) {
+        Move-Item -Force -LiteralPath `$lf -Destination "`$lf.prev" -ErrorAction SilentlyContinue
+    }
 }
-Set-Location -LiteralPath '$appDirEsc'
-`$ErrorActionPreference = 'Continue'
-& cmd.exe /d /c "`"$nodeExeEsc`" --no-warnings `"$serverEntryEsc`" >> `"$serverLogEsc`" 2>&1"
-exit `$LASTEXITCODE
+`$proc = Start-Process -FilePath '$nodeExeEsc' -ArgumentList @('--no-warnings', '$serverEntryEsc') -WorkingDirectory '$appDirEsc' -RedirectStandardOutput '$serverLogEsc' -RedirectStandardError '$serverErrLogEsc' -NoNewWindow -Wait -PassThru
+exit `$proc.ExitCode
 "@
 Write-Utf8NoBom -Path $runServerPs1 -Content $runServerScript
 
@@ -297,15 +312,25 @@ foreach (`$line in Get-Content -LiteralPath `$envPath -Encoding UTF8) {
         [System.Environment]::SetEnvironmentVariable(`$k, `$v, 'Process')
     }
 }
-`$logFile = '$caddyLogEsc'
-if ((Test-Path -LiteralPath `$logFile) -and ((Get-Item -LiteralPath `$logFile).Length -gt 20MB)) {
-    Move-Item -Force -LiteralPath `$logFile -Destination "`$logFile.1"
+foreach (`$lf in @('$caddyLogEsc', '$caddyErrLogEsc')) {
+    if (Test-Path -LiteralPath `$lf) {
+        Move-Item -Force -LiteralPath `$lf -Destination "`$lf.prev" -ErrorAction SilentlyContinue
+    }
 }
-`$ErrorActionPreference = 'Continue'
-& cmd.exe /d /c "`"$caddyExeEsc`" run --config `"$caddyfileEsc`" --adapter caddyfile >> `"$caddyLogEsc`" 2>&1"
-exit `$LASTEXITCODE
+`$proc = Start-Process -FilePath '$caddyExeEsc' -ArgumentList @('run', '--config', '$caddyfileEsc', '--adapter', 'caddyfile') -WorkingDirectory '$appDirEsc' -RedirectStandardOutput '$caddyLogEsc' -RedirectStandardError '$caddyErrLogEsc' -NoNewWindow -Wait -PassThru
+exit `$proc.ExitCode
 "@
 Write-Utf8NoBom -Path $runCaddyPs1 -Content $runCaddyScript
+
+# Verify generated supervisor wrappers parse cleanly in Windows PowerShell 5.1 before registering tasks.
+foreach ($wrapper in @($runServerPs1, $runCaddyPs1)) {
+    $parseErrs = $null
+    $parseToks = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($wrapper, [ref]$parseToks, [ref]$parseErrs)
+    if ($parseErrs -and $parseErrs.Count -gt 0) {
+        throw "Generated supervisor script '$wrapper' has syntax errors: $($parseErrs | Out-String)"
+    }
+}
 
 # Re-apply ACLs so newly created app/bin/config files inherit strict permissions cleanly.
 Invoke-NativeChecked {
