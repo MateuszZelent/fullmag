@@ -1304,7 +1304,7 @@ fn validate_gpu_floquet_result_metadata(
         .get("window_complete")
         .and_then(serde_json::Value::as_bool);
     let target_metadata_ok = match plan.target {
-        fullmag_ir::EigenTargetIR::Nearest { .. } => {
+        fullmag_ir::EigenTargetIR::Lowest | fullmag_ir::EigenTargetIR::Nearest { .. } => {
             accepted_mode_count == Some(u64::from(plan.count))
                 && spectrum_completeness == Some("selected_only")
                 && window_complete == Some(false)
@@ -1317,7 +1317,6 @@ fn validate_gpu_floquet_result_metadata(
                 )
                 && window_complete == Some(spectrum_completeness == Some("certified_window"))
         }
-        fullmag_ir::EigenTargetIR::Lowest => false,
     };
     if result.get("solver_adapter").and_then(serde_json::Value::as_str)
         != Some(FLOQUET_GPU_CUDSS_ADAPTER)
