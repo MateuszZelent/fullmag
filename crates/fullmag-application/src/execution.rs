@@ -1393,6 +1393,9 @@ fn is_supported_study_artifact_codec(data_kind: &str, codec_id: &str, version: &
         || (data_kind == "artifact"
             && codec_id == crate::modal_eigen_bundle::MODAL_EIGEN_BUNDLE_CODEC_ID
             && version == crate::modal_eigen_bundle::MODAL_EIGEN_BUNDLE_CODEC_VERSION)
+        || (data_kind == "artifact"
+            && codec_id == crate::modal_eigen_manifest::MODAL_EIGEN_MANIFEST_CODEC_ID
+            && version == crate::modal_eigen_manifest::MODAL_EIGEN_MANIFEST_CODEC_VERSION)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
