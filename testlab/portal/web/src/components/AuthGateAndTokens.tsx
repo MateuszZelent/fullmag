@@ -86,6 +86,7 @@ export function GitHubAuthGate(props: GitHubAuthGateProps) {
 type TokenPresetId =
   | "worker-solver"
   | "worker-ui"
+  | "ci-ingest"
   | "reporter"
   | "operator"
   | "provisioner";
@@ -104,11 +105,17 @@ const TOKEN_PRESETS: readonly TokenPresetDef[] = [
   {
     id: "worker-solver",
     label: "Runner solvera (Docker)",
-    description: "Zdalna stacja uruchamiająca scenariusze solver_headless (CPU / GPU).",
+    description: "Zdalna stacja uruchamiająca scenariusze solver_headless (CPU / GPU) oraz testy repo_command.",
     scopes: ["worker:solver"],
     workerType: "runner-solver",
     defaultWorkerPrefix: "runner-solver-",
-    defaultEnvs: ["env-solver-cpu", "env-solver-gpu", "env-fullmag-solver"],
+    defaultEnvs: [
+      "env-solver-cpu",
+      "env-solver-gpu",
+      "env-fullmag-solver",
+      "env-fullmag-solver-gpu",
+      "env-fullmag-repo-unit",
+    ],
   },
   {
     id: "worker-ui",
@@ -118,6 +125,15 @@ const TOKEN_PRESETS: readonly TokenPresetDef[] = [
     workerType: "runner-ui",
     defaultWorkerPrefix: "runner-ui-",
     defaultEnvs: ["env-app-ui", "env-fullmag-ui"],
+  },
+  {
+    id: "ci-ingest",
+    label: "CI Ingest (GitHub Actions / zewnętrzny runner)",
+    description: "Wyłącznie przesyłanie raportów testowych z CI (POST /api/ingest/runs) bez uprawnień modyfikacji katalogu.",
+    scopes: ["ci:ingest"],
+    workerType: null,
+    defaultWorkerPrefix: null,
+    defaultEnvs: [],
   },
   {
     id: "reporter",
@@ -354,6 +370,12 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
         `FMV_SOLVER_WORKER_ID=${tok.worker_id ?? "runner-solver-remote"}`,
         `FMV_SOLVER_WORKER_TOKEN=${plaintext}`,
         `FMV_SOLVER_ENVS=${tok.allowed_environment_ids.join(",") || "env-solver-cpu,env-solver-gpu,env-fullmag-solver"}`,
+      ].join("\n");
+    }
+    if (tok.scopes.includes("ci:ingest")) {
+      return [
+        `FULLMAGVALID_HUB_URL=${hubOrigin}`,
+        `FULLMAGVALID_INGEST_TOKEN=${plaintext}`,
       ].join("\n");
     }
     return [

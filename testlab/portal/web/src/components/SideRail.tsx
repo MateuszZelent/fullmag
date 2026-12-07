@@ -4,6 +4,7 @@ import {
   Cpu,
   FileCode2,
   GitBranch,
+  LayoutGrid,
   ListChecks,
   MonitorPlay,
   Server,
@@ -18,6 +19,7 @@ import { useToolbarRovingFocus } from "../hooks/useToolbarRovingFocus";
 export type LeftSectionId =
   | "solver_headless"
   | "ui"
+  | "matrix"
   | "suites"
   | "runs"
   | "schedules"
@@ -31,12 +33,14 @@ interface RailItemDef<TId extends string> {
   readonly icon: LucideIcon;
   readonly tone?: "default" | "physics" | "ui";
   readonly badgeCount?: number;
+  readonly badgeTone?: "accent" | "danger";
 }
 
 export interface LeftSideRailProps {
   readonly open: boolean;
   readonly activeSection: LeftSectionId;
   readonly pendingQueueCount: number;
+  readonly impactedCount?: number;
   readonly onSelectSection: (section: LeftSectionId) => void;
 }
 
@@ -44,6 +48,7 @@ export function LeftSideRail({
   open,
   activeSection,
   pendingQueueCount,
+  impactedCount = 0,
   onSelectSection,
 }: LeftSideRailProps) {
   const railRef = useRef<HTMLDivElement | null>(null);
@@ -70,12 +75,20 @@ export function LeftSideRail({
   ];
 
   const secondaryViews: readonly RailItemDef<LeftSectionId>[] = [
+    {
+      id: "matrix",
+      label: "Macierz regresji i świeżość",
+      icon: LayoutGrid,
+      badgeCount: impactedCount > 0 ? impactedCount : undefined,
+      badgeTone: "danger",
+    },
     { id: "suites", label: "Zestawy i pipeline’y", icon: Workflow },
     {
       id: "runs",
       label: "Uruchomienia",
       icon: ListChecks,
       badgeCount: pendingQueueCount > 0 ? pendingQueueCount : undefined,
+      badgeTone: "accent",
     },
     { id: "schedules", label: "Harmonogramy", icon: CalendarClock },
     { id: "environments", label: "Środowiska", icon: Server },
@@ -107,7 +120,9 @@ export function LeftSideRail({
             const active = activeSection === item.id;
             const pressed = open && active;
             const accessibleLabel = item.badgeCount
-              ? `${item.label} (${item.badgeCount} oczekujących)`
+              ? item.badgeTone === "danger"
+                ? `${item.label} (${item.badgeCount} wymagających powtórzenia)`
+                : `${item.label} (${item.badgeCount} oczekujących)`
               : item.label;
 
             return (
@@ -126,7 +141,12 @@ export function LeftSideRail({
               >
                 <Icon size={18} strokeWidth={1.75} aria-hidden="true" />
                 {item.badgeCount ? (
-                  <span className="tl-rail-count-badge" aria-hidden="true">
+                  <span
+                    className={`tl-rail-count-badge ${
+                      item.badgeTone === "danger" ? "tl-rail-count-badge--danger" : ""
+                    }`}
+                    aria-hidden="true"
+                  >
                     {item.badgeCount > 99 ? "99+" : item.badgeCount}
                   </span>
                 ) : null}

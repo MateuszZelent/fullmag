@@ -1,0 +1,523 @@
+import {
+  AlertOctagon,
+  CheckCircle2,
+  Clock,
+  GitBranch,
+  HelpCircle,
+  Play,
+  RefreshCw,
+} from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
+
+import type {
+  ExecutionLane,
+  ProductArea,
+  RegressionMatrixCell,
+  RegressionMatrixResponse,
+  ScenarioFreshnessStatus,
+  TestLevel,
+} from "@testlab/contracts";
+import { testlabApi, type RemoteStatusResponse } from "../api/client";
+import {
+  formatUtcDateTime,
+  laneLabel,
+  productAreaLabel,
+  shortSha,
+  testLevelLabel,
+  verdictLabelPl,
+} from "../model/v2Helpers";
+import { FreshnessBadge } from "./FreshnessBadge";
+
+export interface RegressionMatrixViewProps {
+  readonly remoteStatus: RemoteStatusResponse | null;
+  readonly syncingRemote: boolean;
+  readonly rerunningImpacted: boolean;
+  readonly refreshNonce?: number;
+  readonly onSyncRemote: () => void;
+  readonly onRerunImpacted: (options: { refName: string; includeNeverRun: boolean }) => void;
+  readonly onOpenScenarioHistory: (scenarioId: string) => void;
+  readonly onOpenRun: (labRunId: string) => void;
+}
+
+function cellShortCode(cell: RegressionMatrixCell): string {
+  switch (cell.verdict) {
+    case "passed":
+      return "PASS";
+    case "failed":
+      return "FAIL";
+    case "incomplete":
+      return "INC";
+    case "infra_error":
+      return "ERR";
+    case "timed_out":
+      return "TIME";
+    case "cancelled":
+      return "CANC";
+    default:
+      return cell.status === "running" ? "RUN" : "QUE";
+  }
+}
+
+function cellToneClass(cell: RegressionMatrixCell): string {
+  if (cell.verdict === "passed") return "tl-matrix-cell--ok";
+  if (cell.verdict === "failed" || cell.verdict === "infra_error" || cell.verdict === "timed_out") {
+    return "tl-matrix-cell--danger";
+  }
+  if (cell.verdict === "incomplete" || cell.verdict === "cancelled") {
+    return "tl-matrix-cell--warn";
+  }
+  return "tl-matrix-cell--running";
+}
+
+export function RegressionMatrixView(props: RegressionMatrixViewProps) {
+  const [branch, setBranch] = useState("master");
+  const [testLevel, setTestLevel] = useState<TestLevel | "">("");
+  const [productArea, setProductArea] = useState<ProductArea | "">("");
+  const [purpose, setPurpose] = useState("");
+  const [lane, setLane] = useState<ExecutionLane | "">("");
+  const [freshnessFilter, setFreshnessFilter] = useState<ScenarioFreshnessStatus | "">("");
+  const [includeNeverRun, setIncludeNeverRun] = useState(false);
+
+  const [matrix, setMatrix] = useState<RegressionMatrixResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const captionId = useId();
+
+  const loadMatrix = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await testlabApi.getRegressionMatrix({
+        branch,
+        test_level: testLevel || undefined,
+        product_area: productArea || undefined,
+        purpose: purpose || undefined,
+        lane: lane || undefined,
+        limit_commits: 12,
+      });
+      setMatrix(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Nie udało się załadować macierzy regresji.");
+    } finally {
+      setLoading(false);
+    }
+  }, [branch, lane, productArea, purpose, testLevel]);
+
+  useEffect(() => {
+    void loadMatrix();
+  }, [loadMatrix, props.refreshNonce]);
+
+  const visibleRows = useMemo(() => {
+    if (!matrix) return [];
+    if (!freshnessFilter) return matrix.rows;
+    return matrix.rows.filter((r) => (r.freshness?.status ?? "never_run") === freshnessFilter);
+  }, [freshnessFilter, matrix]);
+
+  const masterRef = props.remoteStatus?.master ?? null;
+  const availableBranches = props.remoteStatus?.branches ?? [];
+  const summary = matrix?.summary ?? {
+    total_scenarios: 0,
+    current_count: 0,
+    stale_unrelated_count: 0,
+    needs_rerun_count: 0,
+    never_run_count: 0,
+    unknown_count: 0,
+  };
+  const rerunActionCount =
+    summary.needs_rerun_count + (includeNeverRun ? summary.never_run_count : 0);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }} data-testid="regression-matrix-view">
+      {/* Continuous Remote Monitor & Impact Control Card */}
+      <div className="tl-surface-card">
+        <div className="tl-matrix-monitor-head">
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <GitBranch size={16} aria-hidden="true" />
+              <h2 className="tl-surface-card__title">
+                Monitor zdalnego repozytorium i aktualność testów
+              </h2>
+              {props.remoteStatus?.repo ? (
+                <span className="tl-pill tl-pill--mono">{props.remoteStatus.repo}</span>
+              ) : null}
+            </div>
+            <p className="tl-surface-card__subtitle" style={{ marginTop: 4 }}>
+              {masterRef ? (
+                <>
+                  Aktualny zdalny <code>origin/master</code>:{" "}
+                  <strong><code>{shortSha(masterRef.commit_sha)}</code></strong>{" "}
+                  ({formatUtcDateTime(masterRef.commit_date)})
+                  {masterRef.commit_title ? ` — ${masterRef.commit_title}` : ""}
+                </>
+              ) : (
+                "Brak zsynchronizowanego zdalnego HEAD. Kliknij „Synchronizuj remote” lub uruchom lokalny provisioner z dostępem do Git."
+              )}
+            </p>
+            {props.remoteStatus?.last_sync ? (
+              <div style={{ fontSize: 11, color: "var(--fm-text-muted)", marginTop: 3 }}>
+                Ostatnia synchronizacja: {formatUtcDateTime(props.remoteStatus.last_sync.synced_at)}
+                {" · "}gałęzi: {props.remoteStatus.last_sync.refs_synced}
+                {" · "}PR: {props.remoteStatus.last_sync.prs_synced}
+                {" · "}diffy: {props.remoteStatus.last_sync.diffs_synced}
+                {" · "}raporty CI: {props.remoteStatus.last_sync.ci_reports_ingested}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="tl-card-actions-row">
+            <button
+              type="button"
+              className="fm-button fm-button--secondary"
+              style={{ paddingInline: 12 }}
+              disabled={props.syncingRemote}
+              onClick={props.onSyncRemote}
+              data-testid="matrix-sync-remote-btn"
+            >
+              <RefreshCw
+                size={13}
+                className={props.syncingRemote ? "tl-spin" : undefined}
+                aria-hidden="true"
+              />
+              <span>{props.syncingRemote ? "Synchronizacja…" : "Synchronizuj remote"}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`fm-button ${summary.needs_rerun_count > 0 ? "fm-button--danger" : "fm-button--primary"}`}
+              style={{ paddingInline: 14 }}
+              disabled={props.rerunningImpacted || rerunActionCount === 0}
+              onClick={() => props.onRerunImpacted({ refName: branch, includeNeverRun })}
+              data-testid="matrix-rerun-impacted-btn"
+            >
+              <Play size={13} aria-hidden="true" />
+              <span>
+                {props.rerunningImpacted
+                  ? "Kolejkowanie…"
+                  : `Uruchom wszystkie wymagające powtórzenia (${rerunActionCount})`}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Freshness KPI Summary Cards (also act as quick status filters) */}
+        <div className="tl-freshness-kpi-grid" role="group" aria-label="Filtruj macierz po aktualności">
+          <button
+            type="button"
+            className="tl-kpi-card tl-kpi-card--danger"
+            aria-pressed={freshnessFilter === "needs_rerun"}
+            onClick={() =>
+              setFreshnessFilter((prev) => (prev === "needs_rerun" ? "" : "needs_rerun"))
+            }
+            data-testid="kpi-needs-rerun"
+          >
+            <div className="tl-kpi-card__top">
+              <AlertOctagon size={15} aria-hidden="true" />
+              <span>Wymagają powtórzenia</span>
+            </div>
+            <strong className="tl-kpi-card__value">{summary.needs_rerun_count}</strong>
+            <span className="tl-kpi-card__hint">Zmiany bezpośrednio w kodzie objętym testem</span>
+          </button>
+
+          <button
+            type="button"
+            className="tl-kpi-card tl-kpi-card--warn"
+            aria-pressed={freshnessFilter === "stale_unrelated"}
+            onClick={() =>
+              setFreshnessFilter((prev) => (prev === "stale_unrelated" ? "" : "stale_unrelated"))
+            }
+            data-testid="kpi-stale-unrelated"
+          >
+            <div className="tl-kpi-card__top">
+              <Clock size={15} aria-hidden="true" />
+              <span>Poza obszarem zmian</span>
+            </div>
+            <strong className="tl-kpi-card__value">{summary.stale_unrelated_count}</strong>
+            <span className="tl-kpi-card__hint">Nowsze commity bez wpływu na ścieżki testu</span>
+          </button>
+
+          <button
+            type="button"
+            className="tl-kpi-card tl-kpi-card--ok"
+            aria-pressed={freshnessFilter === "current"}
+            onClick={() =>
+              setFreshnessFilter((prev) => (prev === "current" ? "" : "current"))
+            }
+            data-testid="kpi-current"
+          >
+            <div className="tl-kpi-card__top">
+              <CheckCircle2 size={15} aria-hidden="true" />
+              <span>Aktualne na HEAD</span>
+            </div>
+            <strong className="tl-kpi-card__value">{summary.current_count}</strong>
+            <span className="tl-kpi-card__hint">Czysto zweryfikowane na aktualnym SHA</span>
+          </button>
+
+          <button
+            type="button"
+            className="tl-kpi-card tl-kpi-card--muted"
+            aria-pressed={freshnessFilter === "never_run"}
+            onClick={() =>
+              setFreshnessFilter((prev) => (prev === "never_run" ? "" : "never_run"))
+            }
+            data-testid="kpi-never-run"
+          >
+            <div className="tl-kpi-card__top">
+              <HelpCircle size={15} aria-hidden="true" />
+              <span>Nieprzetestowane / brak diffu</span>
+            </div>
+            <strong className="tl-kpi-card__value">
+              {summary.never_run_count + summary.unknown_count}
+            </strong>
+            <span className="tl-kpi-card__hint">Brak czystego wyniku lub diffu na gałęzi</span>
+          </button>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
+          <label className="tl-inline-checkbox">
+            <input
+              type="checkbox"
+              checked={includeNeverRun}
+              onChange={(e) => setIncludeNeverRun(e.target.checked)}
+            />
+            <span>Przy masowym uruchomieniu uwzględnij także testy nieprzetestowane</span>
+          </label>
+          {freshnessFilter ? (
+            <button
+              type="button"
+              className="fm-button fm-button--ghost"
+              style={{ minHeight: 24, paddingInline: 8, fontSize: 11 }}
+              onClick={() => setFreshnessFilter("")}
+            >
+              Pokaż wszystkie statusy ({summary.total_scenarios})
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Taxonomy filters & Matrix Grid */}
+      <div className="tl-surface-card">
+        <div className="tl-history-toolbar" style={{ marginBottom: 12 }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
+              Macierz regresji (Scenariusz × Kompilacja)
+            </h3>
+            <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
+              Kliknij nazwę scenariusza, aby otworzyć jego historię i analizę regresji, lub komórkę wyniku, aby przejść do próby.
+            </p>
+          </div>
+
+          <div className="tl-history-filters">
+            <select
+              className="tl-select tl-input--mono"
+              style={{ width: 140 }}
+              aria-label="Gałąź macierzy"
+              value={branch}
+              onChange={(e) => setBranch(e.target.value)}
+            >
+              <option value="master">master</option>
+              {availableBranches
+                .filter((b) => b.ref_name !== "master")
+                .map((b) => (
+                  <option key={b.ref_name} value={b.ref_name}>
+                    {b.ref_name}
+                  </option>
+                ))}
+            </select>
+
+            <select
+              className="tl-select"
+              style={{ width: 140 }}
+              aria-label="Poziom testu"
+              value={testLevel}
+              onChange={(e) => setTestLevel(e.target.value as TestLevel | "")}
+            >
+              <option value="">Wszystkie poziomy</option>
+              <option value="unit">Jednostkowe</option>
+              <option value="contract">Kontraktowe</option>
+              <option value="integration">Integracyjne</option>
+              <option value="physics_validation">Fizyka</option>
+              <option value="ui_e2e">UI E2E</option>
+              <option value="performance">Wydajność</option>
+            </select>
+
+            <select
+              className="tl-select"
+              style={{ width: 145 }}
+              aria-label="Obszar produktu"
+              value={productArea}
+              onChange={(e) => setProductArea(e.target.value as ProductArea | "")}
+            >
+              <option value="">Wszystkie obszary</option>
+              <option value="fdm">FDM</option>
+              <option value="fem">FEM</option>
+              <option value="mesh">Siatki</option>
+              <option value="control_room">Control Room</option>
+              <option value="api">API / OpenAPI</option>
+              <option value="python_dsl">Python DSL</option>
+              <option value="storage_build">Storage & Build</option>
+              <option value="docs_contracts">Kontrakty</option>
+            </select>
+
+            <select
+              className="tl-select"
+              style={{ width: 145 }}
+              aria-label="Cel testu"
+              value={purpose}
+              onChange={(e) => setPurpose(e.target.value)}
+            >
+              <option value="">Wszystkie cele</option>
+              <option value="smoke">Smoke</option>
+              <option value="pr_gate">Brama PR</option>
+              <option value="regression">Regresja</option>
+              <option value="scientific_qualification">Kwalifikacja naukowa</option>
+              <option value="release_gate">Brama wydania</option>
+            </select>
+
+            <select
+              className="tl-select tl-input--mono"
+              style={{ width: 120 }}
+              aria-label="Tor obliczeniowy"
+              value={lane}
+              onChange={(e) => setLane(e.target.value as ExecutionLane | "")}
+            >
+              <option value="">Wszystkie tory</option>
+              <option value="fdm_cpu">FDM CPU</option>
+              <option value="fdm_gpu">FDM GPU</option>
+              <option value="fem_cpu">FEM CPU</option>
+              <option value="fem_gpu">FEM GPU</option>
+            </select>
+          </div>
+        </div>
+
+        {error ? (
+          <div className="tl-alert" role="alert" style={{ marginBottom: 10 }}>
+            {error}
+          </div>
+        ) : null}
+
+        {loading && !matrix ? (
+          <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-muted)" }}>
+            Ładowanie macierzy regresji…
+          </p>
+        ) : visibleRows.length === 0 ? (
+          <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-muted)" }}>
+            Brak scenariuszy spełniających wybrane filtry.
+          </p>
+        ) : (
+          <div
+            className="tl-table-region"
+            tabIndex={0}
+            role="region"
+            aria-labelledby={captionId}
+          >
+            <table className="tl-table tl-matrix-table" data-testid="regression-matrix-table">
+              <caption id={captionId} className="tl-sr-only">
+                Macierz regresji scenariuszy względem kolejnych kompilacji na gałęzi {branch}
+              </caption>
+              <thead>
+                <tr>
+                  <th scope="col" className="tl-matrix-sticky-col">
+                    Scenariusz i aktualność
+                  </th>
+                  {(matrix?.columns ?? []).map((col) => (
+                    <th key={col.commit_sha} scope="col" className="tl-matrix-col-head">
+                      <code>{col.short_sha}</code>
+                      {col.ref_label ? (
+                        <div className="tl-matrix-col-sub">{col.ref_label}</div>
+                      ) : null}
+                      <div className="tl-matrix-col-sub">
+                        {formatUtcDateTime(col.commit_date ?? col.latest_run_at).slice(5, 16)}
+                      </div>
+                    </th>
+                  ))}
+                  {(matrix?.columns.length ?? 0) === 0 ? (
+                    <th scope="col">Ostatnie kompilacje</th>
+                  ) : null}
+                </tr>
+              </thead>
+              <tbody>
+                {visibleRows.map((row) => (
+                  <tr
+                    key={row.scenario_id}
+                    className={
+                      row.freshness?.status === "needs_rerun" ? "tl-matrix-row--impacted" : undefined
+                    }
+                  >
+                    <th scope="row" className="tl-matrix-sticky-col">
+                      <div className="tl-matrix-row-head">
+                        <button
+                          type="button"
+                          className="tl-matrix-scenario-link"
+                          onClick={() => props.onOpenScenarioHistory(row.scenario_id)}
+                        >
+                          {row.title}
+                        </button>
+                        <FreshnessBadge freshness={row.freshness} variant="pill" />
+                      </div>
+                      <div className="tl-matrix-row-meta">
+                        <code>{row.scenario_id}</code>
+                        <span className="tl-pill">{testLevelLabel(row.test_level)}</span>
+                        <span className="tl-pill">{productAreaLabel(row.product_area)}</span>
+                        {row.requested_lane ? (
+                          <span className="tl-pill tl-pill--solver">
+                            {laneLabel(row.requested_lane)}
+                          </span>
+                        ) : null}
+                      </div>
+                      {row.freshness?.status === "needs_rerun" &&
+                      row.freshness.impacting_files.length > 0 ? (
+                        <div className="tl-matrix-impact-line">
+                          Zmienione:{" "}
+                          <code>{row.freshness.impacting_files.slice(0, 2).join(", ")}</code>
+                          {row.freshness.impacting_files.length > 2
+                            ? ` (+${row.freshness.impacting_files.length - 2})`
+                            : ""}
+                        </div>
+                      ) : null}
+                    </th>
+
+                    {(matrix?.columns ?? []).length === 0 ? (
+                      <td style={{ fontSize: 11, color: "var(--fm-text-muted)" }}>
+                        Brak wykonanych kompilacji dla wybranego zakresu.
+                      </td>
+                    ) : (
+                      (matrix?.columns ?? []).map((col) => {
+                        const cell = row.cells[col.commit_sha];
+                        if (!cell) {
+                          return (
+                            <td key={col.commit_sha} className="tl-matrix-td">
+                              <span className="tl-matrix-empty" aria-label="Brak wyniku">
+                                —
+                              </span>
+                            </td>
+                          );
+                        }
+                        return (
+                          <td key={col.commit_sha} className="tl-matrix-td">
+                            <button
+                              type="button"
+                              className={`tl-matrix-cell ${cellToneClass(cell)}`}
+                              title={`${row.scenario_id} @ ${col.short_sha}: ${verdictLabelPl(cell.verdict, cell.status)} (${cell.version_id})${cell.target_dirty ? " · DIRTY" : ""}${cell.provenance_completeness !== "verified" ? ` · ${cell.provenance_completeness}` : ""}`}
+                              onClick={() => props.onOpenRun(cell.lab_run_id)}
+                            >
+                              <span>{cellShortCode(cell)}</span>
+                              {cell.target_dirty ? (
+                                <span className="tl-matrix-cell__tag">D</span>
+                              ) : cell.provenance_completeness !== "verified" ? (
+                                <span className="tl-matrix-cell__tag">!</span>
+                              ) : null}
+                            </button>
+                          </td>
+                        );
+                      })
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
