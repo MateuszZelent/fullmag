@@ -24,8 +24,8 @@
   background: var(--fm-bg-surface);
 }
 
-/* Narrow Inspector dock (< 280px): transform stats table into readable stacked cards */
-@container (width < 280px) {
+/* Narrow Inspector dock (< 340px): transform stats table into readable stacked cards */
+@container (width < 340px) {
   .fm-tt-stats-table table,
   .fm-tt-stats-table thead,
   .fm-tt-stats-table tbody,

@@ -225,7 +225,14 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
 
       <div
         ref={hostRef}
-        style={{ position: "relative", minHeight: 280, flex: "1 1 auto", minInlineSize: 0 }}
+        style={{
+          position: "relative",
+          height: "clamp(250px, 38vh, 360px)",
+          minHeight: 240,
+          flex: "0 0 auto",
+          minInlineSize: 0,
+          overflow: "hidden",
+        }}
       >
         <canvas
           ref={canvasRef}
@@ -234,7 +241,14 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
           aria-roledescription="interactive 2D iso-frequency contour map"
           onClick={handleClick}
           onKeyDown={handleKeyDown}
-          style={{ width: "100%", height: "100%", display: "block", cursor: "crosshair" }}
+          style={{
+            position: "absolute",
+            inset: 0,
+            width: "100%",
+            height: "100%",
+            display: "block",
+            cursor: "crosshair",
+          }}
           aria-label="Interactive 2D iso-frequency contour canvas (use Arrow keys to pick wavevector k_z, k_y, Home to center, Escape to clear)"
         />
       </div>

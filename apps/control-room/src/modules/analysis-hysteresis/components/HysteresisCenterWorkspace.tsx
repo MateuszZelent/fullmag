@@ -323,6 +323,39 @@ export function HysteresisCenterWorkspace({
   const handleChartPointSelect = useCallback(
     (params: ScientificEChartPointSelectParams) => {
       if (!stageData) return;
+      // When the user clicks a pinned comparison overlay series (`compare:<sourceId>`),
+      // resolve the point strictly inside THAT overlay's run — never hijack Active Run A!
+      const compareOverlay =
+        typeof params.seriesId === "string" && params.seriesId.startsWith("compare:")
+          ? overlays.find((ov) => `compare:${ov.source.id}` === params.seriesId) ?? null
+          : typeof params.seriesName === "string" && params.seriesName.endsWith(" (compare)")
+            ? overlays.find((ov) => `${ov.label} (compare)` === params.seriesName) ?? null
+            : null;
+      if (compareOverlay) {
+        const clickedPointId =
+          Array.isArray(params.value) && typeof params.value[2] === "number"
+            ? params.value[2]
+            : null;
+        const overlayPoint =
+          (clickedPointId !== null
+            ? compareOverlay.points.find((pt) => pt.point_id === clickedPointId)
+            : null) ??
+          compareOverlay.points[params.dataIndex] ??
+          null;
+        if (overlayPoint) {
+          selectHysteresisPointIntoContext({
+            point: overlayPoint,
+            source: compareOverlay.source,
+            stageId: compareOverlay.stageId,
+            settings,
+            revision: null,
+            store,
+            viewStore,
+          });
+        }
+        return;
+      }
+
       if (Array.isArray(params.value) && typeof params.value[2] === "number") {
         const matched = resolveHysteresisChartPointById(
           stageData.points,
@@ -338,7 +371,7 @@ export function HysteresisCenterWorkspace({
       const fallbackPoint = stageData.points[params.dataIndex] ?? null;
       if (fallbackPoint) selectPoint(fallbackPoint);
     },
-    [selectPoint, stageData],
+    [overlays, selectPoint, settings, stageData, store, viewStore],
   );
 
   const handleKeyDown = useCallback(
@@ -440,7 +473,10 @@ export function HysteresisCenterWorkspace({
       {/* Key Loop Metrics Strip */}
       <section
         aria-label="Hysteresis loop metrics"
-        className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-5"
+        className="grid min-w-0 gap-2"
+        style={{
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 118px), 1fr))",
+        }}
       >
         {metricCards.map((card) => (
           <div

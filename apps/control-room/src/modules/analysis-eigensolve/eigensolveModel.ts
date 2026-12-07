@@ -721,7 +721,7 @@ export async function loadNativeEigenModesForSource(
         readonly items?: (
           runId: string,
           datasetId: string,
-          query?: { limit?: number },
+          query?: { limit?: number; cursor?: string },
           options?: { sessionScopeKey?: string; signal?: AbortSignal },
         ) => Promise<AnalysisResultItemPageResource>;
       };
@@ -754,7 +754,10 @@ export async function loadNativeEigenModesForSource(
         ? liveItemsFn(
             rid,
             did,
-            { limit: q?.limit ?? 200 },
+            {
+              limit: q?.limit ?? 200,
+              ...(q?.cursor ? { cursor: q.cursor } : {}),
+            },
             { sessionScopeKey, signal: sig },
           )
         : fetchRunScopedDatasetItems(
@@ -776,16 +779,43 @@ export async function loadNativeEigenModesForSource(
     return { datasetId: null, modes: [] };
   }
 
-  const itemsPage = await loadItems(
-    runId,
-    eigenDataset.dataset_id,
-    { ...query, limit: 200 },
-    signal,
-  );
-  const modes = parseNativeEigenModesPayload(itemsPage, {
+  const MAX_PAGES = 20;
+  const allItems: AnalysisResultItemPageResource["items"] = [];
+  let cursor: string | undefined;
+  let lastPage: AnalysisResultItemPageResource | null = null;
+  const seenCursors = new Set<string>();
+
+  for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+    const page = await loadItems(
+      runId,
+      eigenDataset.dataset_id,
+      { ...query, limit: 200, ...(cursor ? { cursor } : {}) },
+      signal,
+    );
+    lastPage = page;
+    if (Array.isArray(page?.items) && page.items.length > 0) {
+      allItems.push(...page.items);
+    }
+    const nextCursor =
+      typeof page?.next_cursor === "string" && page.next_cursor.trim().length > 0
+        ? page.next_cursor.trim()
+        : null;
+    if (!nextCursor || seenCursors.has(nextCursor) || !Array.isArray(page?.items) || page.items.length === 0) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  const combinedPage = lastPage ? { ...lastPage, items: allItems } : { items: allItems };
+  const resolvedStageId =
+    typeof eigenDataset.stage_id === "string" && eigenDataset.stage_id.trim().length > 0
+      ? eigenDataset.stage_id.trim()
+      : eigenDataset.dataset_id;
+  const modes = parseNativeEigenModesPayload(combinedPage, {
     runId,
     ...(folderPath ? { folderPath } : {}),
-    stageId: eigenDataset.dataset_id,
+    stageId: resolvedStageId,
     discretization: source.discretization ?? "fem",
   });
   return { datasetId: eigenDataset.dataset_id, modes };

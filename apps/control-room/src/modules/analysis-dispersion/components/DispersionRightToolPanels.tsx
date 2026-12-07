@@ -1,17 +1,37 @@
 "use client";
 
-import { useContext, useState, type JSX } from "react";
-import { Box, Camera, Compass, Download, Layers, RefreshCw, Sliders } from "lucide-react";
+import { useContext, useMemo, useState, type JSX } from "react";
+import {
+  Activity,
+  Box,
+  Camera,
+  Columns2,
+  Compass,
+  Crosshair,
+  Download,
+  ExternalLink,
+  Layers,
+  Palette,
+  RefreshCw,
+  RotateCcw,
+  Sliders,
+  SlidersHorizontal,
+} from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   useAnalysisContextSelector,
   useAnalysisContextStore,
+  useAnalysisRunCatalogSelector,
   type ActiveResultFieldPlane,
   type AnalyzeModulePanelProps,
   type AnalyzeRightToolPanelDescriptor,
   type AnalyzeSplitMode,
 } from "@/kernel/analysis";
+import {
+  InspectorOverviewFrame,
+  type InspectorOverviewSection,
+} from "@/modules/inspector/public";
 import {
   DISPERSION_MODEL_CATALOG,
   getDispersionModelMetadata,
@@ -41,8 +61,514 @@ import {
   type DispersionUiRegime,
   type WaveguideHintMode,
 } from "../dispersionModel";
-import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore";
+import {
+  dispersionModuleStore,
+  useDispersionSelector,
+  type FourierColormapId,
+} from "../dispersionStore";
+import {
+  buildFourierColormapGradient,
+  FOURIER_COLORMAP_SPECS,
+  getSavedModeCountForActiveRun,
+  jumpToFourierModeVisualization,
+} from "../fourierColormap";
 import { derivedDatasetRegistry } from "@/kernel/analysis";
+
+const RESPONSIVE_TWO_COL_GRID = {
+  display: "grid",
+  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 116px), 1fr))",
+  gap: "var(--fm-space-2)",
+  minInlineSize: 0,
+} as const;
+
+const FREQ_BIN_OPTIONS: readonly { label: string; value: "200" | "400" | "600" | "900" }[] = [
+  { label: "200", value: "200" },
+  { label: "400", value: "400" },
+  { label: "600", value: "600" },
+  { label: "900", value: "900" },
+];
+
+/**
+ * Primary Live-style right inspector for Dispersion charts:
+ * manages Plot & Axes ranges, Colorbar & Scale (colormap + dB/Linear bounds),
+ * Spectrum Processing (component, lineshape, γ, frequency bins), and
+ * Selected Mode → 2D/3D/Eigensolve/A-B jump actions.
+ */
+function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  useAnalysisRunCatalogSelector((s) => s.revision);
+
+  const payload = useDispersionSelector((s) => s.nativeFourierSpectrum);
+  const scale = useDispersionSelector((s) => s.fourierScale);
+  const kernel = useDispersionSelector((s) => s.fourierKernel);
+  const component = useDispersionSelector((s) => s.fourierComponent);
+  const broadeningGHz = useDispersionSelector((s) => s.fourierBroadeningGHz);
+  const freqBins = useDispersionSelector((s) => s.fourierFreqBins);
+  const colormap = useDispersionSelector((s) => s.fourierColormap);
+  const dbMin = useDispersionSelector((s) => s.fourierDbMin);
+  const dbMax = useDispersionSelector((s) => s.fourierDbMax);
+  const linearMin = useDispersionSelector((s) => s.fourierLinearMin);
+  const linearMax = useDispersionSelector((s) => s.fourierLinearMax);
+  const showColorbar = useDispersionSelector((s) => s.fourierShowColorbar);
+  const kMin = useDispersionSelector((s) => s.fourierKMinRadPerUm);
+  const kMax = useDispersionSelector((s) => s.fourierKMaxRadPerUm);
+  const fMin = useDispersionSelector((s) => s.fourierFMinGHz);
+  const fMax = useDispersionSelector((s) => s.fourierFMaxGHz);
+  const showOverlay = useDispersionSelector((s) => s.fourierShowOverlay);
+  const showPeaks = useDispersionSelector((s) => s.fourierShowPeaks);
+  const showGrid = useDispersionSelector((s) => s.fourierShowGrid);
+  const showK0Line = useDispersionSelector((s) => s.fourierShowK0Line);
+  const selectedMode = useDispersionSelector((s) => s.selectedFourierMode);
+
+  const componentOptions = useMemo(() => {
+    const opts: { label: string; value: string }[] = [{ label: "Total", value: "total" }];
+    for (const c of payload?.components ?? ["x", "y", "z"]) {
+      opts.push({ label: `m_${c}`, value: c });
+    }
+    return opts;
+  }, [payload?.components]);
+
+  const savedModeCount = getSavedModeCountForActiveRun(activeSource);
+  const colormapLabel =
+    FOURIER_COLORMAP_SPECS.find((c) => c.id === colormap)?.label ?? colormap;
+  const hasCustomAxes =
+    kMin !== null || kMax !== null || fMin !== null || fMax !== null;
+
+  const metrics = [
+    {
+      label: "Modes",
+      value: payload ? `${payload.modes.length}` : "Analytic",
+    },
+    {
+      label: "Colorbar",
+      value:
+        scale === "log"
+          ? `${dbMin}..${dbMax} dB`
+          : `${linearMin.toFixed(2)}..${linearMax.toFixed(2)}`,
+    },
+    {
+      label: "Palette",
+      value: colormapLabel,
+    },
+    {
+      label: "Selected",
+      value: selectedMode ? `M${selectedMode.modeIndex + 1}` : "None",
+    },
+  ];
+
+  const colorbarPrimary = (
+    <div style={{ display: "grid", gap: "var(--fm-space-2-5)", minInlineSize: 0 }}>
+      <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
+        <span style={{ color: "var(--fm-text-muted)", fontWeight: 600 }}>Colormap</span>
+        <select
+          aria-label="Dispersion spectrum colormap"
+          className="fm-analysis-plots__select"
+          style={{ width: "100%", maxWidth: "100%" }}
+          value={colormap}
+          onChange={(e) =>
+            dispersionModuleStore.patchState({
+              fourierColormap: e.target.value as FourierColormapId,
+            })
+          }
+        >
+          {FOURIER_COLORMAP_SPECS.map((spec) => (
+            <option key={spec.id} value={spec.id}>
+              {spec.label}
+            </option>
+          ))}
+        </select>
+        <div
+          aria-hidden="true"
+          style={{
+            height: 10,
+            width: "100%",
+            borderRadius: "var(--fm-radius-xs)",
+            border: "1px solid var(--fm-border-default)",
+            backgroundImage: buildFourierColormapGradient(colormap),
+          }}
+        />
+      </label>
+
+      <div style={{ display: "grid", gap: 4 }}>
+        <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
+          Intensity Scale
+        </span>
+        <SegmentedControl<"log" | "linear">
+          aria-label="Dispersion colorbar scale"
+          options={[
+            { label: "Log (dB)", value: "log" },
+            { label: "Linear", value: "linear" },
+          ]}
+          value={scale}
+          onValueChange={(next) => dispersionModuleStore.patchState({ fourierScale: next })}
+        />
+      </div>
+
+      {scale === "log" ? (
+        <div style={RESPONSIVE_TWO_COL_GRID}>
+          <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
+            <span>Floor (dB)</span>
+            <NumericDraftInput
+              max={-1}
+              min={-120}
+              value={dbMin}
+              onCommit={(v) => {
+                if (v !== null && Number.isFinite(v) && v < dbMax) {
+                  dispersionModuleStore.patchState({ fourierDbMin: v });
+                }
+              }}
+            />
+          </label>
+          <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
+            <span>Ceiling (dB)</span>
+            <NumericDraftInput
+              max={0}
+              min={-119}
+              value={dbMax}
+              onCommit={(v) => {
+                if (v !== null && Number.isFinite(v) && v > dbMin) {
+                  dispersionModuleStore.patchState({ fourierDbMax: v });
+                }
+              }}
+            />
+          </label>
+        </div>
+      ) : (
+        <div style={RESPONSIVE_TWO_COL_GRID}>
+          <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
+            <span>Min (norm.)</span>
+            <NumericDraftInput
+              max={0.99}
+              min={0}
+              value={linearMin}
+              onCommit={(v) => {
+                if (v !== null && Number.isFinite(v) && v >= 0 && v < linearMax) {
+                  dispersionModuleStore.patchState({ fourierLinearMin: v });
+                }
+              }}
+            />
+          </label>
+          <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
+            <span>Max (norm.)</span>
+            <NumericDraftInput
+              max={1}
+              min={0.01}
+              value={linearMax}
+              onCommit={(v) => {
+                if (v !== null && Number.isFinite(v) && v > linearMin && v <= 1) {
+                  dispersionModuleStore.patchState({ fourierLinearMax: v });
+                }
+              }}
+            />
+          </label>
+        </div>
+      )}
+
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)" }}>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--fm-font-size-xs)" }}>
+          <Switch
+            checked={showColorbar}
+            onCheckedChange={(v) => dispersionModuleStore.patchState({ fourierShowColorbar: v })}
+            aria-label="Show dispersion colorbar"
+          />
+          <span>Show colorbar</span>
+        </label>
+        <Button
+          onClick={() => dispersionModuleStore.resetFourierColorRange()}
+          size="sm"
+          variant="ghost"
+        >
+          <RotateCcw aria-hidden="true" size={12} />
+          <span>Auto</span>
+        </Button>
+      </div>
+    </div>
+  );
+
+  const sections: InspectorOverviewSection[] = [
+    {
+      id: "dispersion-axes",
+      title: "Plot & Axes",
+      summary: hasCustomAxes ? "Custom range" : "Auto",
+      defaultOpen: true,
+      icon: <SlidersHorizontal size={15} strokeWidth={1.6} />,
+      content: (
+        <div style={{ display: "grid", gap: "var(--fm-space-2-5)", minInlineSize: 0 }}>
+          <div style={RESPONSIVE_TWO_COL_GRID}>
+            <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
+              <span>k min (rad/μm)</span>
+              <NumericDraftInput
+                placeholder="Auto"
+                value={kMin}
+                onCommit={(v) =>
+                  dispersionModuleStore.patchState({ fourierKMinRadPerUm: v })
+                }
+              />
+            </label>
+            <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
+              <span>k max (rad/μm)</span>
+              <NumericDraftInput
+                placeholder="Auto"
+                value={kMax}
+                onCommit={(v) =>
+                  dispersionModuleStore.patchState({ fourierKMaxRadPerUm: v })
+                }
+              />
+            </label>
+            <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
+              <span>f min (GHz)</span>
+              <NumericDraftInput
+                min={0}
+                placeholder="Auto"
+                value={fMin}
+                onCommit={(v) =>
+                  dispersionModuleStore.patchState({ fourierFMinGHz: v })
+                }
+              />
+            </label>
+            <label style={{ display: "grid", gap: 4, fontSize: "var(--fm-font-size-xs)" }}>
+              <span>f max (GHz)</span>
+              <NumericDraftInput
+                min={0.05}
+                placeholder="Auto"
+                value={fMax}
+                onCommit={(v) =>
+                  dispersionModuleStore.patchState({ fourierFMaxGHz: v })
+                }
+              />
+            </label>
+          </div>
+
+          <Button
+            disabled={!hasCustomAxes}
+            onClick={() => dispersionModuleStore.resetFourierPlotRanges()}
+            size="sm"
+            variant="secondary"
+          >
+            <RotateCcw aria-hidden="true" size={12} />
+            <span>Reset Axes to Auto</span>
+          </Button>
+
+          <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
+            <span>Analytic KS overlay</span>
+            <Switch
+              checked={showOverlay && analyticOverlayEnabled}
+              onCheckedChange={(v) => {
+                dispersionModuleStore.patchState({ fourierShowOverlay: v });
+                analysisContext.setAnalyticOverlayEnabled(v);
+              }}
+            />
+          </label>
+          <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
+            <span>Discrete mode peaks</span>
+            <Switch
+              checked={showPeaks}
+              onCheckedChange={(v) => dispersionModuleStore.patchState({ fourierShowPeaks: v })}
+            />
+          </label>
+          <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
+            <span>Gridlines</span>
+            <Switch
+              checked={showGrid}
+              onCheckedChange={(v) => dispersionModuleStore.patchState({ fourierShowGrid: v })}
+            />
+          </label>
+          <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
+            <span>k = 0 reference line</span>
+            <Switch
+              checked={showK0Line}
+              onCheckedChange={(v) => dispersionModuleStore.patchState({ fourierShowK0Line: v })}
+            />
+          </label>
+        </div>
+      ),
+    },
+    {
+      id: "dispersion-processing",
+      title: "Spectrum Processing",
+      summary: `${kernel === "gaussian" ? "Gauss" : "Lorentz"} · ${freqBins} bins`,
+      defaultOpen: true,
+      icon: <Activity size={15} strokeWidth={1.6} />,
+      content: (
+        <div style={{ display: "grid", gap: "var(--fm-space-2-5)", minInlineSize: 0 }}>
+          <div style={{ display: "grid", gap: 4 }}>
+            <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
+              Component
+            </span>
+            <SegmentedControl
+              aria-label="Dispersion magnetization component"
+              options={componentOptions}
+              value={component}
+              onValueChange={(next) =>
+                dispersionModuleStore.patchState({ fourierComponent: next })
+              }
+            />
+          </div>
+
+          <div style={{ display: "grid", gap: 4 }}>
+            <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
+              Lineshape Kernel
+            </span>
+            <SegmentedControl<"gaussian" | "lorentzian">
+              aria-label="Dispersion spectral lineshape"
+              options={[
+                { label: "Gaussian", value: "gaussian" },
+                { label: "Lorentzian", value: "lorentzian" },
+              ]}
+              value={kernel}
+              onValueChange={(next) =>
+                dispersionModuleStore.patchState({ fourierKernel: next })
+              }
+            />
+          </div>
+
+          <div style={{ display: "grid", gap: 4 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
+              <span style={{ color: "var(--fm-text-muted)", fontWeight: 600 }}>
+                Broadening γ
+              </span>
+              <span style={{ fontVariantNumeric: "tabular-nums" }}>
+                {formatScientificNumber(broadeningGHz, 3, "GHz")}
+              </span>
+            </div>
+            <Slider
+              aria-label="Inspector broadening gamma (GHz)"
+              max={0.2}
+              min={0.005}
+              step={0.005}
+              value={[broadeningGHz]}
+              onValueChange={(vals) => {
+                const v = vals[0];
+                if (v !== undefined) {
+                  dispersionModuleStore.patchState({ fourierBroadeningGHz: v });
+                }
+              }}
+            />
+          </div>
+
+          <div style={{ display: "grid", gap: 4 }}>
+            <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
+              Frequency Bins
+            </span>
+            <SegmentedControl<"200" | "400" | "600" | "900">
+              aria-label="Frequency resolution bins"
+              options={FREQ_BIN_OPTIONS}
+              value={String(freqBins) as "200" | "400" | "600" | "900"}
+              onValueChange={(next) =>
+                dispersionModuleStore.patchState({
+                  fourierFreqBins: Number(next) as 200 | 400 | 600 | 900,
+                })
+              }
+            />
+          </div>
+        </div>
+      ),
+    },
+    {
+      id: "dispersion-selected-mode",
+      title: "Selected Mode",
+      summary: selectedMode ? `Mode #${selectedMode.modeIndex + 1}` : "Click plot",
+      defaultOpen: true,
+      icon: <Crosshair size={15} strokeWidth={1.6} />,
+      content: selectedMode ? (
+        <div style={{ display: "grid", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)", minInlineSize: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-1)" }}>
+            <strong>Mode #{selectedMode.modeIndex + 1}</strong>
+            <Badge variant="accent">
+              {formatScientificNumber(selectedMode.frequencyGHz, 3, "GHz")}
+            </Badge>
+          </div>
+          <div style={{ color: "var(--fm-text-secondary)", fontVariantNumeric: "tabular-nums" }}>
+            Peak k = {formatScientificNumber(selectedMode.kCoordRadPerUm, 2, "rad/μm")}
+          </div>
+          {savedModeCount !== null && selectedMode.modeIndex >= savedModeCount ? (
+            <div style={{ color: "var(--fm-warning-text)", fontSize: "var(--fm-font-size-2xs)" }}>
+              3D spatial vector fields saved for modes #1–#{savedModeCount}. Higher modes have full spectral I(k, f) data.
+            </div>
+          ) : null}
+          <div style={RESPONSIVE_TWO_COL_GRID}>
+            <Button
+              onClick={() =>
+                jumpToFourierModeVisualization(selectedMode, "split-2d", analysisContext)
+              }
+              size="sm"
+              variant="primary"
+            >
+              <Layers aria-hidden="true" size={12} />
+              <span>View +2D</span>
+            </Button>
+            <Button
+              onClick={() =>
+                jumpToFourierModeVisualization(selectedMode, "split-3d", analysisContext)
+              }
+              size="sm"
+              variant="secondary"
+            >
+              <Box aria-hidden="true" size={12} />
+              <span>View +3D</span>
+            </Button>
+            <Button
+              onClick={() =>
+                jumpToFourierModeVisualization(selectedMode, "pin-b", analysisContext)
+              }
+              size="sm"
+              variant="secondary"
+            >
+              <Columns2 aria-hidden="true" size={12} />
+              <span>Pin A/B</span>
+            </Button>
+            <Button
+              onClick={() =>
+                jumpToFourierModeVisualization(selectedMode, "eigensolve", analysisContext)
+              }
+              size="sm"
+              variant="ghost"
+            >
+              <ExternalLink aria-hidden="true" size={12} />
+              <span>Eigensolve</span>
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <p style={{ margin: 0, fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
+          Click any mode dot on the I(k, f) dispersion spectrum to inspect it here and jump directly to its 2D or 3D spatial field.
+        </p>
+      ),
+    },
+  ];
+
+  return (
+    <div className="fm-inspector" data-slot="dispersion-plot-inspector">
+      <div className="fm-inspector-body">
+        <div className="fm-inspector-panel">
+          <div className="fm-inspector-header">
+            <div className="fm-inspector-header__title-row">
+              <SlidersHorizontal
+                aria-hidden="true"
+                className="fm-inspector-header__icon"
+                size={15}
+              />
+              <span className="fm-inspector-header__title">Dispersion Plot</span>
+            </div>
+            <Badge variant={payload ? "accent" : "warning"}>
+              {payload ? "FEM I(k, f)" : "Analytic"}
+            </Badge>
+          </div>
+
+          <InspectorOverviewFrame
+            metrics={metrics}
+            primary={colorbarPrimary}
+            primaryIcon={<Palette size={15} strokeWidth={1.6} />}
+            primaryTitle="Colorbar & Scale"
+            sections={sections}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
@@ -509,7 +1035,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
               <div
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "1fr 1fr",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 116px), 1fr))",
                   gap: 4,
                   fontSize: "var(--fm-font-size-2xs)",
                   fontVariantNumeric: "tabular-nums",
@@ -590,7 +1116,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 
       {/* Multi-Mode Hybridization Matrix Controls */}
       {modelMeta.supportsMultiMode && (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 116px), 1fr))", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
           <label style={{ display: "grid", gap: 4 }}>
             <span>Basis Modes N</span>
             <Input
@@ -648,7 +1174,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             value={material.saf.branch}
             onValueChange={(branch) => dispersionModuleStore.patchSaf({ branch })}
           />
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-2)" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 116px), 1fr))", gap: "var(--fm-space-2)" }}>
             <label style={{ display: "grid", gap: 4 }}>
               <span>M_s2 (kA/m)</span>
               <Input
@@ -737,7 +1263,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "1fr 1fr",
+            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 116px), 1fr))",
             gap: 4,
             padding: "var(--fm-space-2)",
             border: "1px solid var(--fm-border-subtle)",
@@ -828,12 +1354,11 @@ function IfcCausticsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         </span>
         <SegmentedControl<string>
           aria-label="Simulated ridge SNR threshold"
-          columns={4}
           options={[
             { label: "Off", value: "off" },
-            { label: "−40 dB", value: "-40" },
-            { label: "−30 dB", value: "-30" },
-            { label: "−20 dB", value: "-20" },
+            { label: "−40", value: "-40" },
+            { label: "−30", value: "-30" },
+            { label: "−20", value: "-20" },
           ]}
           value={ridgeSnrThresholdDb === null ? "off" : String(ridgeSnrThresholdDb)}
           onValueChange={(next) =>
@@ -1114,8 +1639,14 @@ function DispersionExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
 
 export const DISPERSION_RIGHT_TOOL_PANELS: readonly AnalyzeRightToolPanelDescriptor[] = [
   {
+    id: "dispersion-plot",
+    label: "Plot & Spectrum",
+    icon: SlidersHorizontal,
+    Component: DispersionPlotToolPanel,
+  },
+  {
     id: "dispersion-ks",
-    label: "Model & Params",
+    label: "Analytic Model",
     icon: Sliders,
     Component: DispersionKsToolPanel,
   },

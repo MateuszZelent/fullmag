@@ -1,19 +1,56 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type JSX, type MouseEvent as ReactMouseEvent } from "react";
+import {
+  Box,
+  Camera,
+  Columns2,
+  Download,
+  ExternalLink,
+  Layers,
+  RotateCcw,
+  X,
+} from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 
-import { evalDispersionFreqGHz } from "@/shared/domain/analysis/magnonicsPhysics";
+import {
+  useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useAnalysisRunCatalogSelector,
+} from "@/kernel/analysis";
+import {
+  evalDispersionFreqGHz,
+  type DispersionRegime,
+} from "@/shared/domain/analysis/magnonicsPhysics";
 import { Badge } from "@/shared/ui/Badge";
+import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Slider } from "@/shared/ui/Slider";
 import { Switch } from "@/shared/ui/Switch";
+
 import {
   buildFourierDispersionHeatmap,
   formatScientificNumber,
   type DispersionMaterialConfig,
   type NativeEigenFourierSpectrumPayload,
 } from "../dispersionModel";
-import type { DispersionRegime } from "@/shared/domain/analysis/magnonicsPhysics";
+import {
+  dispersionModuleStore,
+  useDispersionSelector,
+  type SelectedFourierMode,
+} from "../dispersionStore";
+import {
+  getSavedModeCountForActiveRun,
+  jumpToFourierModeVisualization,
+  sampleFourierLut,
+} from "../fourierColormap";
 
 export interface FourierDispersionSpectrumCardProps {
   readonly payload: NativeEigenFourierSpectrumPayload;
@@ -21,62 +58,97 @@ export interface FourierDispersionSpectrumCardProps {
   readonly physicsRegime: DispersionRegime;
 }
 
-// Perceptually uniform Inferno-inspired numeric LUT (zero raw hex/rgb string literals)
-const INFERNO_LUT: readonly (readonly [number, number, number])[] = [
-  [10, 10, 22],
-  [44, 17, 95],
-  [114, 31, 129],
-  [182, 54, 121],
-  [230, 93, 72],
-  [251, 159, 58],
-  [252, 248, 176],
-];
-
 const SCALE_OPTIONS: readonly { label: string; value: "log" | "linear" }[] = [
   { label: "Log (dB)", value: "log" },
   { label: "Linear", value: "linear" },
 ];
 
-function sampleLut(t: number): readonly [number, number, number] {
-  const clamped = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
-  const scaled = clamped * (INFERNO_LUT.length - 1);
-  const idx = Math.min(INFERNO_LUT.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = INFERNO_LUT[idx]!;
-  const b = INFERNO_LUT[idx + 1]!;
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
+const KERNEL_OPTIONS: readonly { label: string; value: "gaussian" | "lorentzian" }[] = [
+  { label: "Gauss", value: "gaussian" },
+  { label: "Lorentz", value: "lorentzian" },
+];
 
 function hslColor(h: number, s: number, l: number, a = 1): string {
   return `hsl(${h}deg ${s}% ${l}% / ${a})`;
 }
 
+interface PlotLayout {
+  readonly cssWidth: number;
+  readonly cssHeight: number;
+  readonly padLeft: number;
+  readonly padRight: number;
+  readonly padTop: number;
+  readonly padBottom: number;
+  readonly plotW: number;
+  readonly plotH: number;
+}
+
+function computePlotLayout(rectWidth: number, showColorbar: boolean): PlotLayout {
+  const cssWidth = Math.max(220, Math.round(rectWidth || 640));
+  const cssHeight = 360;
+  const padLeft = cssWidth < 380 ? 46 : 58;
+  const padRight = showColorbar ? (cssWidth < 380 ? 58 : 72) : 16;
+  const padTop = 18;
+  const padBottom = 42;
+  const plotW = Math.max(96, cssWidth - padLeft - padRight);
+  const plotH = Math.max(120, cssHeight - padTop - padBottom);
+  return { cssWidth, cssHeight, padLeft, padRight, padTop, padBottom, plotW, plotH };
+}
+
 /**
- * High-DPI Canvas2D dispersion relation spectrum `I(k, f)` rendered from
- * FEM-volume-weighted Fourier projections (`eigen/fourier_spectrum.v1.json`)
- * with interactive crosshair readout, discrete modal peaks, and optional
- * analytic Kalinikos-Slavin curve overlay.
+ * Interactive High-DPI Canvas2D dispersion relation spectrum `I(k, f)` rendered
+ * from FEM-volume-weighted Fourier projections (`eigen/fourier_spectrum.v1.json`).
+ *
+ * Supports:
+ * - Full Plot & Colorbar management synced with the right inspector (colormap,
+ *   Log dB / Linear scale, manual colorbar range, manual k/f axis bounds, grid)
+ * - Drag-to-zoom rectangle + double-click auto-range reset
+ * - Click any mode dot/region to select that eigenmode and jump directly to
+ *   its 2D/3D spatial visualization, Eigensolve tab, or A/B mode comparison
+ * - Direct PNG & CSV spectrum export
  */
 export function FourierDispersionSpectrumCard({
   payload,
   material,
   physicsRegime,
 }: FourierDispersionSpectrumCardProps): JSX.Element {
-  const [scale, setScale] = useState<"log" | "linear">("log");
-  const [component, setComponent] = useState<string>("total");
-  const [broadeningGHz, setBroadeningGHz] = useState<number>(0.04);
-  const [showOverlay, setShowOverlay] = useState<boolean>(true);
-  const [showPeaks, setShowPeaks] = useState<boolean>(true);
+  const analysisContext = useAnalysisContextStore();
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  // Subscribe to run catalog revision so saved_mode_count badge stays fresh
+  useAnalysisRunCatalogSelector((s) => s.revision);
+
+  const scale = useDispersionSelector((s) => s.fourierScale);
+  const kernel = useDispersionSelector((s) => s.fourierKernel);
+  const component = useDispersionSelector((s) => s.fourierComponent);
+  const broadeningGHz = useDispersionSelector((s) => s.fourierBroadeningGHz);
+  const freqBins = useDispersionSelector((s) => s.fourierFreqBins);
+  const colormap = useDispersionSelector((s) => s.fourierColormap);
+  const dbMin = useDispersionSelector((s) => s.fourierDbMin);
+  const dbMax = useDispersionSelector((s) => s.fourierDbMax);
+  const linearMin = useDispersionSelector((s) => s.fourierLinearMin);
+  const linearMax = useDispersionSelector((s) => s.fourierLinearMax);
+  const showColorbar = useDispersionSelector((s) => s.fourierShowColorbar);
+  const customKMin = useDispersionSelector((s) => s.fourierKMinRadPerUm);
+  const customKMax = useDispersionSelector((s) => s.fourierKMaxRadPerUm);
+  const customFMin = useDispersionSelector((s) => s.fourierFMinGHz);
+  const customFMax = useDispersionSelector((s) => s.fourierFMaxGHz);
+  const showOverlay = useDispersionSelector((s) => s.fourierShowOverlay);
+  const showPeaks = useDispersionSelector((s) => s.fourierShowPeaks);
+  const showGrid = useDispersionSelector((s) => s.fourierShowGrid);
+  const showK0Line = useDispersionSelector((s) => s.fourierShowK0Line);
+  const selectedMode = useDispersionSelector((s) => s.selectedFourierMode);
+
   const [hoverInfo, setHoverInfo] = useState<{
     readonly kRadPerUm: number;
     readonly freqGHz: number;
     readonly normIntensity: number;
-    readonly nearestModeIndex: number | null;
-    readonly nearestModeFreqGHz: number | null;
+    readonly nearestMode: SelectedFourierMode | null;
+  } | null>(null);
+  const [dragBox, setDragBox] = useState<{
+    readonly startX: number;
+    readonly startY: number;
+    readonly curX: number;
+    readonly curY: number;
   } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -90,28 +162,98 @@ export function FourierDispersionSpectrumCard({
     return opts;
   }, [payload.components]);
 
+  const effectiveComponent = useMemo(() => {
+    if (component === "total" || payload.components.includes(component)) return component;
+    return "total";
+  }, [component, payload.components]);
+
   const grid = useMemo(
     () =>
       buildFourierDispersionHeatmap(payload, {
-        component,
+        component: effectiveComponent,
         broadeningGHz,
-        nFreqBins: 200,
-        dynamicRangeDb: 35,
+        kernel,
+        nFreqBins: freqBins,
+        dynamicRangeDb: Math.max(10, Math.min(80, Math.abs(dbMax - dbMin))),
       }),
-    [broadeningGHz, component, payload],
+    [broadeningGHz, dbMax, dbMin, effectiveComponent, freqBins, kernel, payload],
   );
+
+  // Active axis ranges (manual override or auto grid bounds)
+  const viewKMin =
+    customKMin !== null && Number.isFinite(customKMin) ? customKMin : grid.kMinRadPerUm;
+  const viewKMax =
+    customKMax !== null && Number.isFinite(customKMax) && customKMax > viewKMin
+      ? customKMax
+      : Math.max(viewKMin + 0.5, grid.kMaxRadPerUm);
+  const viewFMin =
+    customFMin !== null && Number.isFinite(customFMin) ? customFMin : grid.fMinGHz;
+  const viewFMax =
+    customFMax !== null && Number.isFinite(customFMax) && customFMax > viewFMin
+      ? customFMax
+      : Math.max(viewFMin + 0.05, grid.fMaxGHz);
+
+  const isZoomed =
+    customKMin !== null ||
+    customKMax !== null ||
+    customFMin !== null ||
+    customFMax !== null;
 
   const ksCurve = useMemo(() => {
     const pts: { readonly k: number; readonly f: number }[] = [];
-    for (let i = 0; i < grid.nK; i++) {
-      const k = grid.kAxisRadPerUm[i]!;
+    const nPts = Math.max(120, grid.nK);
+    const span = viewKMax - viewKMin;
+    for (let i = 0; i < nPts; i++) {
+      const k = viewKMin + (span * i) / (nPts - 1);
       const f = evalDispersionFreqGHz(0, k, material, 0, physicsRegime);
       if (Number.isFinite(f)) {
         pts.push({ k, f });
       }
     }
     return pts;
-  }, [grid.kAxisRadPerUm, grid.nK, material, physicsRegime]);
+  }, [grid.nK, material, physicsRegime, viewKMax, viewKMin]);
+
+  // Pre-build offscreen raster image whenever grid / colormap / scale / colorbar range changes
+  const heatmapOffscreen = useMemo(() => {
+    if (typeof document === "undefined") return null;
+    const offscreen = document.createElement("canvas");
+    offscreen.width = grid.nK;
+    offscreen.height = grid.nF;
+    const octx = offscreen.getContext("2d");
+    if (!octx) return null;
+
+    const img = octx.createImageData(grid.nK, grid.nF);
+    const data = img.data;
+    const loDb = Math.min(dbMin, dbMax - 1);
+    const hiDb = Math.max(dbMax, loDb + 1);
+    const invDbSpan = 1 / Math.max(1e-6, hiDb - loDb);
+    const loLin = Math.max(0, Math.min(linearMin, linearMax - 0.001));
+    const hiLin = Math.max(loLin + 0.001, linearMax);
+    const invLinSpan = 1 / Math.max(1e-6, hiLin - loLin);
+
+    for (let ik = 0; ik < grid.nK; ik++) {
+      const colOffset = ik * grid.nF;
+      for (let jf = 0; jf < grid.nF; jf++) {
+        const norm = grid.linearValues[colOffset + jf] ?? 0;
+        let t: number;
+        if (scale === "log") {
+          const db = norm <= 1e-12 ? loDb : 10 * Math.log10(norm);
+          t = Math.max(0, Math.min(1, (db - loDb) * invDbSpan));
+        } else {
+          t = Math.max(0, Math.min(1, (norm - loLin) * invLinSpan));
+        }
+        const [r, g, b] = sampleFourierLut(colormap, t);
+        const rowY = grid.nF - 1 - jf;
+        const out = (rowY * grid.nK + ik) * 4;
+        data[out] = r;
+        data[out + 1] = g;
+        data[out + 2] = b;
+        data[out + 3] = 255;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    return offscreen;
+  }, [colormap, dbMax, dbMin, grid, linearMax, linearMin, scale]);
 
   const paint = useCallback(() => {
     const canvas = canvasRef.current;
@@ -121,8 +263,8 @@ export function FourierDispersionSpectrumCard({
     if (!ctx) return;
 
     const rect = host.getBoundingClientRect();
-    const cssWidth = Math.max(420, Math.round(rect.width || 720));
-    const cssHeight = 360;
+    const layout = computePlotLayout(rect.width, showColorbar);
+    const { cssWidth, cssHeight, padLeft, padTop, plotW, plotH } = layout;
     const dpr = Math.min(2, typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1);
     const pxW = Math.round(cssWidth * dpr);
     const pxH = Math.round(cssHeight * dpr);
@@ -132,58 +274,62 @@ export function FourierDispersionSpectrumCard({
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const padLeft = 58;
-    const padRight = 68;
-    const padTop = 18;
-    const padBottom = 42;
-    const plotW = Math.max(120, cssWidth - padLeft - padRight);
-    const plotH = Math.max(120, cssHeight - padTop - padBottom);
-
-    // Clear surface
+    // Background
     ctx.fillStyle = hslColor(240, 24, 9, 1);
     ctx.fillRect(0, 0, cssWidth, cssHeight);
 
-    // Render heatmap via offscreen ImageData (1:1 [nK x nF] then crisp bilinear drawImage)
-    const values = scale === "log" ? grid.logValues : grid.linearValues;
-    const offscreen = document.createElement("canvas");
-    offscreen.width = grid.nK;
-    offscreen.height = grid.nF;
-    const octx = offscreen.getContext("2d");
-    if (octx) {
-      const img = octx.createImageData(grid.nK, grid.nF);
-      const data = img.data;
-      for (let ik = 0; ik < grid.nK; ik++) {
-        for (let jf = 0; jf < grid.nF; jf++) {
-          const val = values[ik * grid.nF + jf] ?? 0;
-          const [r, g, b] = sampleLut(val);
-          // Flip Y so low frequency is at bottom and high frequency is at top
-          const rowY = grid.nF - 1 - jf;
-          const out = (rowY * grid.nK + ik) * 4;
-          data[out] = r;
-          data[out + 1] = g;
-          data[out + 2] = b;
-          data[out + 3] = 255;
-        }
-      }
-      octx.putImageData(img, 0, 0);
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(offscreen, padLeft, padTop, plotW, plotH);
-    }
+    const kSpan = Math.max(1e-6, viewKMax - viewKMin);
+    const fSpan = Math.max(1e-6, viewFMax - viewFMin);
+    const xOfK = (k: number) => padLeft + ((k - viewKMin) / kSpan) * plotW;
+    const yOfF = (f: number) => padTop + plotH - ((f - viewFMin) / fSpan) * plotH;
 
-    const kSpan = Math.max(1e-6, grid.kMaxRadPerUm - grid.kMinRadPerUm);
-    const fSpan = Math.max(1e-6, grid.fMaxGHz - grid.fMinGHz);
-    const xOfK = (k: number) => padLeft + ((k - grid.kMinRadPerUm) / kSpan) * plotW;
-    const yOfF = (f: number) => padTop + plotH - ((f - grid.fMinGHz) / fSpan) * plotH;
-
-    // Subtle gridlines and k=0 reference
+    // Clipped plot interior
     ctx.save();
     ctx.beginPath();
     ctx.rect(padLeft, padTop, plotW, plotH);
     ctx.clip();
 
-    if (grid.kMinRadPerUm < 0 && grid.kMaxRadPerUm > 0) {
+    // Draw raster heatmap mapped strictly to physical (k, f) coordinates (supports zoom-in & zoom-out)
+    if (heatmapOffscreen) {
+      const destX0 = xOfK(grid.kMinRadPerUm);
+      const destX1 = xOfK(grid.kMaxRadPerUm);
+      const destY0 = yOfF(grid.fMaxGHz);
+      const destY1 = yOfF(grid.fMinGHz);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(
+        heatmapOffscreen,
+        destX0,
+        destY0,
+        Math.max(1, destX1 - destX0),
+        Math.max(1, destY1 - destY0),
+      );
+    }
+
+    // Subtle interior gridlines
+    const xTicks = cssWidth < 380 ? 4 : 8;
+    const yTicks = 6;
+    if (showGrid) {
+      ctx.strokeStyle = hslColor(220, 20, 82, 0.12);
+      ctx.lineWidth = 1;
+      for (let i = 1; i < xTicks; i++) {
+        const x = Math.round(padLeft + (plotW * i) / xTicks) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(x, padTop);
+        ctx.lineTo(x, padTop + plotH);
+        ctx.stroke();
+      }
+      for (let i = 1; i < yTicks; i++) {
+        const y = Math.round(padTop + (plotH * i) / yTicks) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(padLeft, y);
+        ctx.lineTo(padLeft + plotW, y);
+        ctx.stroke();
+      }
+    }
+
+    if (showK0Line && viewKMin < 0 && viewKMax > 0) {
       const x0 = xOfK(0);
-      ctx.strokeStyle = hslColor(220, 20, 82, 0.25);
+      ctx.strokeStyle = hslColor(220, 20, 84, 0.34);
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
@@ -217,20 +363,84 @@ export function FourierDispersionSpectrumCard({
 
     // Discrete eigenmode peaks
     if (showPeaks) {
-      ctx.fillStyle = hslColor(50, 96, 84, 0.9);
-      ctx.strokeStyle = hslColor(240, 30, 10, 0.85);
-      ctx.lineWidth = 1;
       for (let i = 0; i < grid.modePeaks.length; i++) {
         const pk = grid.modePeaks[i]!;
         if (pk.peakIntensity <= 0) continue;
         const px = xOfK(pk.kCoordRadPerUm);
         const py = yOfF(pk.frequencyGHz);
+        if (px < padLeft - 8 || px > padLeft + plotW + 8 || py < padTop - 8 || py > padTop + plotH + 8) {
+          continue;
+        }
+        const isHovered = hoverInfo?.nearestMode?.modeIndex === pk.modeIndex;
+        const isSelected = selectedMode?.modeIndex === pk.modeIndex;
+        ctx.fillStyle = isSelected
+          ? hslColor(186, 98, 72, 1)
+          : isHovered
+            ? hslColor(52, 100, 92, 1)
+            : hslColor(50, 96, 84, 0.88);
+        ctx.strokeStyle = hslColor(240, 30, 10, 0.9);
+        ctx.lineWidth = isSelected ? 1.6 : 1;
         ctx.beginPath();
-        ctx.arc(px, py, 3, 0, Math.PI * 2);
+        ctx.arc(px, py, isSelected ? 4.8 : isHovered ? 4 : 2.8, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
       }
     }
+
+    // Selected mode crosshair & reticle
+    if (selectedMode) {
+      const sx = xOfK(selectedMode.kCoordRadPerUm);
+      const sy = yOfF(selectedMode.frequencyGHz);
+      ctx.strokeStyle = hslColor(186, 96, 72, 0.55);
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(sx, padTop);
+      ctx.lineTo(sx, padTop + plotH);
+      ctx.moveTo(padLeft, sy);
+      ctx.lineTo(padLeft + plotW, sy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.strokeStyle = hslColor(186, 98, 74, 0.95);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 8.5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const tag = `M${selectedMode.modeIndex + 1} · ${selectedMode.frequencyGHz.toFixed(2)} GHz`;
+      ctx.font = "11px var(--fm-font-mono, monospace)";
+      const tw = ctx.measureText(tag).width + 10;
+      const boxX = Math.min(padLeft + plotW - tw - 4, Math.max(padLeft + 4, sx + 12));
+      const boxY = Math.max(padTop + 4, sy - 24);
+      ctx.fillStyle = hslColor(240, 26, 12, 0.92);
+      ctx.strokeStyle = hslColor(186, 92, 68, 0.85);
+      ctx.lineWidth = 1;
+      ctx.fillRect(boxX, boxY, tw, 18);
+      ctx.strokeRect(boxX + 0.5, boxY + 0.5, tw - 1, 17);
+      ctx.fillStyle = hslColor(186, 96, 86, 1);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(tag, boxX + 5, boxY + 9);
+    }
+
+    // Interactive drag-to-zoom selection rectangle
+    if (dragBox) {
+      const rx = Math.min(dragBox.startX, dragBox.curX);
+      const ry = Math.min(dragBox.startY, dragBox.curY);
+      const rw = Math.abs(dragBox.curX - dragBox.startX);
+      const rh = Math.abs(dragBox.curY - dragBox.startY);
+      if (rw > 4 && rh > 4) {
+        ctx.fillStyle = hslColor(272, 76, 68, 0.18);
+        ctx.strokeStyle = hslColor(272, 86, 76, 0.92);
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+        ctx.setLineDash([]);
+      }
+    }
+
     ctx.restore();
 
     // Plot border
@@ -243,28 +453,26 @@ export function FourierDispersionSpectrumCard({
     ctx.font = "11px var(--fm-font-mono, monospace)";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    const xTicks = 8;
     for (let i = 0; i <= xTicks; i++) {
-      const k = grid.kMinRadPerUm + (kSpan * i) / xTicks;
+      const k = viewKMin + (kSpan * i) / xTicks;
       const x = xOfK(k);
       ctx.beginPath();
       ctx.moveTo(x, padTop + plotH);
       ctx.lineTo(x, padTop + plotH + 4);
       ctx.stroke();
-      ctx.fillText(formatScientificNumber(k, 0), x, padTop + plotH + 7);
+      ctx.fillText(formatScientificNumber(k, kSpan < 10 ? 1 : 0), x, padTop + plotH + 7);
     }
 
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    const yTicks = 6;
     for (let i = 0; i <= yTicks; i++) {
-      const f = grid.fMinGHz + (fSpan * i) / yTicks;
+      const f = viewFMin + (fSpan * i) / yTicks;
       const y = yOfF(f);
       ctx.beginPath();
       ctx.moveTo(padLeft - 4, y);
       ctx.lineTo(padLeft, y);
       ctx.stroke();
-      ctx.fillText(formatScientificNumber(f, 1), padLeft - 7, y);
+      ctx.fillText(formatScientificNumber(f, fSpan < 0.8 ? 2 : 1), padLeft - 7, y);
     }
 
     // Axis titles
@@ -275,49 +483,90 @@ export function FourierDispersionSpectrumCard({
     ctx.fillText(grid.axisLabel, padLeft + plotW / 2, cssHeight - 4);
 
     ctx.save();
-    ctx.translate(15, padTop + plotH / 2);
+    ctx.translate(14, padTop + plotH / 2);
     ctx.rotate(-Math.PI / 2);
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     ctx.fillText("Frequency f (GHz)", 0, 0);
     ctx.restore();
 
-    // Vertical colorbar on right (rendered via ImageData — zero raw rgb/hex string literals)
-    const barX = padLeft + plotW + 14;
-    const barW = 12;
-    const barCanvas = document.createElement("canvas");
-    barCanvas.width = 1;
-    barCanvas.height = Math.max(2, Math.round(plotH));
-    const bctx = barCanvas.getContext("2d");
-    if (bctx) {
-      const bimg = bctx.createImageData(1, barCanvas.height);
-      for (let py = 0; py < barCanvas.height; py++) {
-        const t = 1 - py / Math.max(1, barCanvas.height - 1);
-        const [r, g, b] = sampleLut(t);
-        const off = py * 4;
-        bimg.data[off] = r;
-        bimg.data[off + 1] = g;
-        bimg.data[off + 2] = b;
-        bimg.data[off + 3] = 255;
+    // Vertical colorbar on right (rendered via ImageData)
+    if (showColorbar) {
+      const barX = padLeft + plotW + 12;
+      const barW = 12;
+      const barCanvas = document.createElement("canvas");
+      barCanvas.width = 1;
+      barCanvas.height = Math.max(2, Math.round(plotH));
+      const bctx = barCanvas.getContext("2d");
+      if (bctx) {
+        const bimg = bctx.createImageData(1, barCanvas.height);
+        for (let py = 0; py < barCanvas.height; py++) {
+          const t = 1 - py / Math.max(1, barCanvas.height - 1);
+          const [r, g, b] = sampleFourierLut(colormap, t);
+          const off = py * 4;
+          bimg.data[off] = r;
+          bimg.data[off + 1] = g;
+          bimg.data[off + 2] = b;
+          bimg.data[off + 3] = 255;
+        }
+        bctx.putImageData(bimg, 0, 0);
+        ctx.drawImage(barCanvas, barX, padTop, barW, plotH);
       }
-      bctx.putImageData(bimg, 0, 0);
-      ctx.drawImage(barCanvas, barX, padTop, barW, plotH);
-    }
-    ctx.strokeStyle = hslColor(225, 18, 42, 0.85);
-    ctx.strokeRect(barX + 0.5, padTop + 0.5, barW - 1, plotH - 1);
+      ctx.strokeStyle = hslColor(225, 18, 42, 0.85);
+      ctx.strokeRect(barX + 0.5, padTop + 0.5, barW - 1, plotH - 1);
 
-    ctx.fillStyle = hslColor(220, 18, 78, 0.95);
-    ctx.font = "10px var(--fm-font-mono, monospace)";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "top";
-    ctx.fillText(scale === "log" ? "0 dB" : "1.0", barX + barW + 5, padTop);
-    ctx.textBaseline = "bottom";
-    ctx.fillText(
-      scale === "log" ? `${formatScientificNumber(-grid.dynamicRangeDb, 0)} dB` : "0.0",
-      barX + barW + 5,
-      padTop + plotH,
-    );
-  }, [grid, ksCurve, scale, showOverlay, showPeaks]);
+      const loDb = Math.min(dbMin, dbMax - 1);
+      const hiDb = Math.max(dbMax, loDb + 1);
+      const loLin = Math.max(0, Math.min(linearMin, linearMax - 0.001));
+      const hiLin = Math.max(loLin + 0.001, linearMax);
+
+      ctx.fillStyle = hslColor(220, 18, 78, 0.95);
+      ctx.font = "10px var(--fm-font-mono, monospace)";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText(
+        scale === "log" ? `${formatScientificNumber(hiDb, 0)} dB` : formatScientificNumber(hiLin, 2),
+        barX + barW + 5,
+        padTop,
+      );
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        scale === "log"
+          ? `${formatScientificNumber(0.5 * (hiDb + loDb), 0)} dB`
+          : formatScientificNumber(0.5 * (hiLin + loLin), 2),
+        barX + barW + 5,
+        padTop + plotH / 2,
+      );
+      ctx.textBaseline = "bottom";
+      ctx.fillText(
+        scale === "log" ? `${formatScientificNumber(loDb, 0)} dB` : formatScientificNumber(loLin, 2),
+        barX + barW + 5,
+        padTop + plotH,
+      );
+    }
+  }, [
+    colormap,
+    dbMax,
+    dbMin,
+    dragBox,
+    grid,
+    heatmapOffscreen,
+    hoverInfo?.nearestMode?.modeIndex,
+    ksCurve,
+    linearMax,
+    linearMin,
+    scale,
+    selectedMode,
+    showColorbar,
+    showGrid,
+    showK0Line,
+    showOverlay,
+    showPeaks,
+    viewFMax,
+    viewFMin,
+    viewKMax,
+    viewKMin,
+  ]);
 
   useEffect(() => {
     paint();
@@ -338,47 +587,200 @@ export function FourierDispersionSpectrumCard({
     };
   }, [paint]);
 
+  const mapPointerToPhysical = useCallback(
+    (clientX: number, clientY: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      const layout = computePlotLayout(rect.width, showColorbar);
+      const localX = clientX - rect.left;
+      const localY = clientY - rect.top;
+      const rx = (localX - layout.padLeft) / layout.plotW;
+      const ry = 1 - (localY - layout.padTop) / layout.plotH;
+      const inPlot = rx >= 0 && rx <= 1 && ry >= 0 && ry <= 1;
+      const clampedRx = Math.max(0, Math.min(1, rx));
+      const clampedRy = Math.max(0, Math.min(1, ry));
+      const k = viewKMin + clampedRx * (viewKMax - viewKMin);
+      const f = viewFMin + clampedRy * (viewFMax - viewFMin);
+      return { localX, localY, rx: clampedRx, ry: clampedRy, inPlot, k, f, layout };
+    },
+    [showColorbar, viewFMax, viewFMin, viewKMax, viewKMin],
+  );
+
+  const findNearestModeAt = useCallback(
+    (k: number, f: number): SelectedFourierMode | null => {
+      const kSpan = Math.max(1e-6, viewKMax - viewKMin);
+      const fSpan = Math.max(1e-6, viewFMax - viewFMin);
+      let best: { mode: SelectedFourierMode; distSq: number } | null = null;
+      for (let i = 0; i < grid.modePeaks.length; i++) {
+        const pk = grid.modePeaks[i]!;
+        if (pk.peakIntensity <= 0) continue;
+        // Consider both +k and symmetric -k standing wave position when picking
+        const dkPos = (pk.kCoordRadPerUm - k) / kSpan;
+        const dkNeg = (-pk.kCoordRadPerUm - k) / kSpan;
+        const dk = Math.abs(dkPos) <= Math.abs(dkNeg) ? dkPos : dkNeg;
+        const pickedK = Math.abs(dkPos) <= Math.abs(dkNeg) ? pk.kCoordRadPerUm : -pk.kCoordRadPerUm;
+        const df = (pk.frequencyGHz - f) / fSpan;
+        const distSq = dk * dk + df * df;
+        if (!best || distSq < best.distSq) {
+          best = {
+            distSq,
+            mode: {
+              modeIndex: pk.modeIndex,
+              frequencyGHz: pk.frequencyGHz,
+              kCoordRadPerUm: pickedK,
+              peakIntensity: pk.peakIntensity,
+            },
+          };
+        }
+      }
+      return best ? best.mode : null;
+    },
+    [grid.modePeaks, viewFMax, viewFMin, viewKMax, viewKMin],
+  );
+
+  const handleMouseDown = useCallback(
+    (event: ReactMouseEvent<HTMLCanvasElement>) => {
+      if (event.button !== 0) return;
+      const hit = mapPointerToPhysical(event.clientX, event.clientY);
+      if (!hit || !hit.inPlot) return;
+      setDragBox({
+        startX: hit.localX,
+        startY: hit.localY,
+        curX: hit.localX,
+        curY: hit.localY,
+      });
+    },
+    [mapPointerToPhysical],
+  );
+
   const handlePointerMove = useCallback(
     (event: ReactMouseEvent<HTMLCanvasElement>) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const rect = canvas.getBoundingClientRect();
-      const padLeft = 58;
-      const padRight = 68;
-      const padTop = 18;
-      const padBottom = 42;
-      const plotW = Math.max(120, rect.width - padLeft - padRight);
-      const plotH = Math.max(120, rect.height - padTop - padBottom);
-      const rx = (event.clientX - rect.left - padLeft) / plotW;
-      const ry = 1 - (event.clientY - rect.top - padTop) / plotH;
-      if (rx < 0 || rx > 1 || ry < 0 || ry > 1) {
+      const hit = mapPointerToPhysical(event.clientX, event.clientY);
+      if (!hit) return;
+      if (dragBox) {
+        setDragBox((prev) =>
+          prev
+            ? {
+                ...prev,
+                curX: Math.max(
+                  hit.layout.padLeft,
+                  Math.min(hit.layout.padLeft + hit.layout.plotW, hit.localX),
+                ),
+                curY: Math.max(
+                  hit.layout.padTop,
+                  Math.min(hit.layout.padTop + hit.layout.plotH, hit.localY),
+                ),
+              }
+            : null,
+        );
+      }
+      if (!hit.inPlot) {
         setHoverInfo(null);
         return;
       }
-      const k = grid.kMinRadPerUm + rx * (grid.kMaxRadPerUm - grid.kMinRadPerUm);
-      const f = grid.fMinGHz + ry * (grid.fMaxGHz - grid.fMinGHz);
-      const ik = Math.max(0, Math.min(grid.nK - 1, Math.round(rx * (grid.nK - 1))));
-      const jf = Math.max(0, Math.min(grid.nF - 1, Math.round(ry * (grid.nF - 1))));
+      const gridRx =
+        (hit.k - grid.kMinRadPerUm) / Math.max(1e-6, grid.kMaxRadPerUm - grid.kMinRadPerUm);
+      const gridRy = (hit.f - grid.fMinGHz) / Math.max(1e-6, grid.fMaxGHz - grid.fMinGHz);
+      const ik = Math.max(0, Math.min(grid.nK - 1, Math.round(gridRx * (grid.nK - 1))));
+      const jf = Math.max(0, Math.min(grid.nF - 1, Math.round(gridRy * (grid.nF - 1))));
       const val = (scale === "log" ? grid.logValues : grid.linearValues)[ik * grid.nF + jf] ?? 0;
-
-      let bestMode: { index: number; freq: number; dist: number } | null = null;
-      for (let i = 0; i < grid.modePeaks.length; i++) {
-        const pk = grid.modePeaks[i]!;
-        const df = Math.abs(pk.frequencyGHz - f);
-        if (!bestMode || df < bestMode.dist) {
-          bestMode = { index: pk.modeIndex, freq: pk.frequencyGHz, dist: df };
-        }
-      }
+      const nearestMode = findNearestModeAt(hit.k, hit.f);
       setHoverInfo({
-        kRadPerUm: k,
-        freqGHz: f,
+        kRadPerUm: hit.k,
+        freqGHz: hit.f,
         normIntensity: val,
-        nearestModeIndex: bestMode ? bestMode.index : null,
-        nearestModeFreqGHz: bestMode ? bestMode.freq : null,
+        nearestMode,
       });
     },
-    [grid, scale],
+    [dragBox, findNearestModeAt, grid, mapPointerToPhysical, scale],
   );
+
+  const handleMouseUp = useCallback(
+    (event: ReactMouseEvent<HTMLCanvasElement>) => {
+      if (!dragBox) return;
+      const hit = mapPointerToPhysical(event.clientX, event.clientY);
+      const dx = Math.abs((hit?.localX ?? dragBox.curX) - dragBox.startX);
+      const dy = Math.abs((hit?.localY ?? dragBox.curY) - dragBox.startY);
+      const box = dragBox;
+      setDragBox(null);
+
+      // Drag > 10px: apply interactive box zoom on k and f axes
+      if (dx > 10 && dy > 10 && hit) {
+        const { padLeft, padTop, plotW, plotH } = hit.layout;
+        const x0 = Math.max(padLeft, Math.min(box.startX, hit.localX));
+        const x1 = Math.min(padLeft + plotW, Math.max(box.startX, hit.localX));
+        const y0 = Math.max(padTop, Math.min(box.startY, hit.localY));
+        const y1 = Math.min(padTop + plotH, Math.max(box.startY, hit.localY));
+        const k0 = viewKMin + ((x0 - padLeft) / plotW) * (viewKMax - viewKMin);
+        const k1 = viewKMin + ((x1 - padLeft) / plotW) * (viewKMax - viewKMin);
+        const f1 = viewFMin + (1 - (y0 - padTop) / plotH) * (viewFMax - viewFMin);
+        const f0 = viewFMin + (1 - (y1 - padTop) / plotH) * (viewFMax - viewFMin);
+        if (k1 - k0 > 0.2 && f1 - f0 > 0.01) {
+          dispersionModuleStore.patchState({
+            fourierKMinRadPerUm: Number(k0.toFixed(2)),
+            fourierKMaxRadPerUm: Number(k1.toFixed(2)),
+            fourierFMinGHz: Number(f0.toFixed(3)),
+            fourierFMaxGHz: Number(f1.toFixed(3)),
+          });
+        }
+        return;
+      }
+
+      // Click: select nearest eigenmode for inspection / 2D / 3D visualization jump
+      if (hit && hit.inPlot) {
+        const nearest = findNearestModeAt(hit.k, hit.f);
+        if (nearest) {
+          dispersionModuleStore.setSelectedFourierMode(nearest);
+          analysisContext.patchFocus({
+            modeId: `mode-${nearest.modeIndex}`,
+            frequencyHz: nearest.frequencyGHz * 1e9,
+          });
+        }
+      }
+    },
+    [
+      analysisContext,
+      dragBox,
+      findNearestModeAt,
+      mapPointerToPhysical,
+      viewFMax,
+      viewFMin,
+      viewKMax,
+      viewKMin,
+    ],
+  );
+
+  const handleExportPng = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const url = canvas.toDataURL("image/png");
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `dispersion-spectrum-${effectiveComponent}-${colormap}.png`;
+    a.click();
+  }, [colormap, effectiveComponent]);
+
+  const handleExportCsv = useCallback(() => {
+    const rows = ["mode_index,frequency_ghz,k_peak_rad_per_um,peak_intensity"];
+    for (const pk of grid.modePeaks) {
+      rows.push(
+        `${pk.modeIndex},${pk.frequencyGHz.toFixed(6)},${pk.kCoordRadPerUm.toFixed(6)},${pk.peakIntensity.toExponential(6)}`,
+      );
+    }
+    const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `dispersion-mode-peaks-${effectiveComponent}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [effectiveComponent, grid.modePeaks]);
+
+  const savedModeCount = getSavedModeCountForActiveRun(activeSource);
+  const selectedModeLikelySaved =
+    selectedMode !== null &&
+    (savedModeCount === null || selectedMode.modeIndex < savedModeCount);
 
   return (
     <section
@@ -391,7 +793,15 @@ export function FourierDispersionSpectrumCard({
         className="fm-analysis-plots__header"
         style={{ flexWrap: "wrap", gap: "var(--fm-space-2)" }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", minInlineSize: 0 }}>
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "var(--fm-space-2)",
+            minInlineSize: 0,
+          }}
+        >
           <h3>
             Dispersion Relation Spectrum{" "}
             <span style={{ fontFamily: "var(--fm-font-symbol)", fontStyle: "italic" }}>
@@ -402,56 +812,131 @@ export function FourierDispersionSpectrumCard({
           <Badge variant="secondary">{payload.modes.length} modes</Badge>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "var(--fm-space-2)",
+            flexWrap: "wrap",
+          }}
+        >
           <SegmentedControl
             aria-label="Intensity scale"
             options={SCALE_OPTIONS}
             value={scale}
-            onValueChange={(next) => setScale(next)}
+            onValueChange={(next) => dispersionModuleStore.patchState({ fourierScale: next })}
+          />
+          <SegmentedControl
+            aria-label="Spectral lineshape kernel"
+            options={KERNEL_OPTIONS}
+            value={kernel}
+            onValueChange={(next) => dispersionModuleStore.patchState({ fourierKernel: next })}
           />
           {componentOptions.length > 1 && (
             <SegmentedControl
               aria-label="Magnetization component"
               options={componentOptions}
-              value={component}
-              onValueChange={(next) => setComponent(next)}
+              value={effectiveComponent}
+              onValueChange={(next) =>
+                dispersionModuleStore.patchState({ fourierComponent: next })
+              }
             />
           )}
-          <div style={{ display: "inline-flex", alignItems: "center", gap: "var(--fm-space-1)", minWidth: 132 }}>
+          <div
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "var(--fm-space-1)",
+              minWidth: 132,
+            }}
+          >
             <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
               γ
             </span>
             <Slider
               aria-label="Spectral broadening gamma (GHz)"
-              min={0.04}
-              max={0.35}
-              step={0.01}
+              min={0.005}
+              max={0.2}
+              step={0.005}
               value={[broadeningGHz]}
               onValueChange={(vals) => {
                 const v = vals[0];
-                if (v !== undefined) setBroadeningGHz(v);
+                if (v !== undefined) {
+                  dispersionModuleStore.patchState({ fourierBroadeningGHz: v });
+                }
               }}
             />
-            <span style={{ fontSize: "var(--fm-font-size-xs)", fontVariantNumeric: "tabular-nums" }}>
-              {formatScientificNumber(broadeningGHz, 2, "GHz")}
+            <span
+              style={{
+                fontSize: "var(--fm-font-size-xs)",
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              {formatScientificNumber(broadeningGHz, 3, "GHz")}
             </span>
           </div>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--fm-font-size-xs)" }}>
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: "var(--fm-font-size-xs)",
+            }}
+          >
             <span>KS Overlay</span>
             <Switch
               checked={showOverlay}
-              onCheckedChange={setShowOverlay}
+              onCheckedChange={(v) => dispersionModuleStore.patchState({ fourierShowOverlay: v })}
               aria-label="Toggle Kalinikos-Slavin analytic overlay"
             />
           </label>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--fm-font-size-xs)" }}>
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: "var(--fm-font-size-xs)",
+            }}
+          >
             <span>Peaks</span>
             <Switch
               checked={showPeaks}
-              onCheckedChange={setShowPeaks}
+              onCheckedChange={(v) => dispersionModuleStore.patchState({ fourierShowPeaks: v })}
               aria-label="Toggle discrete eigenmode peaks"
             />
           </label>
+          {isZoomed ? (
+            <Button
+              aria-label="Reset axis zoom to auto range"
+              onClick={() => dispersionModuleStore.resetFourierPlotRanges()}
+              size="sm"
+              title="Reset zoom (or double-click plot)"
+              variant="secondary"
+            >
+              <RotateCcw aria-hidden="true" size={12} />
+              <span>Reset Zoom</span>
+            </Button>
+          ) : null}
+          <Button
+            aria-label="Export dispersion plot as PNG"
+            onClick={handleExportPng}
+            size="sm"
+            title="Export dispersion plot as PNG"
+            variant="ghost"
+          >
+            <Camera aria-hidden="true" size={12} />
+            <span>PNG</span>
+          </Button>
+          <Button
+            aria-label="Export dispersion mode peaks as CSV"
+            onClick={handleExportCsv}
+            size="sm"
+            title="Export mode peaks as CSV"
+            variant="ghost"
+          >
+            <Download aria-hidden="true" size={12} />
+            <span>CSV</span>
+          </Button>
         </div>
       </header>
 
@@ -467,12 +952,132 @@ export function FourierDispersionSpectrumCard({
       >
         <canvas
           ref={canvasRef}
-          aria-label="2D finite-sample FEM dispersion spectrum heatmap I(k, f)"
+          aria-label="Interactive 2D finite-sample FEM dispersion spectrum heatmap I(k, f). Click a mode to inspect and jump to 2D/3D visualization; drag to zoom; double-click to reset."
+          onDoubleClick={() => dispersionModuleStore.resetFourierPlotRanges()}
+          onMouseDown={handleMouseDown}
+          onMouseLeave={() => {
+            setHoverInfo(null);
+            setDragBox(null);
+          }}
           onMouseMove={handlePointerMove}
-          onMouseLeave={() => setHoverInfo(null)}
-          style={{ width: "100%", height: "100%", display: "block", cursor: "crosshair" }}
+          onMouseUp={handleMouseUp}
+          style={{
+            position: "absolute",
+            inset: 0,
+            width: "100%",
+            height: "100%",
+            display: "block",
+            cursor: dragBox ? "zoom-in" : "crosshair",
+          }}
         />
       </div>
+
+      {/* Selected Mode Action Strip: 1-click jump from Dispersion to 2D / 3D / Eigensolve / A-B */}
+      {selectedMode ? (
+        <div
+          aria-label="Selected dispersion mode actions"
+          data-testid="dispersion-selected-mode-bar"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "var(--fm-space-2)",
+            padding: "var(--fm-space-1-5) var(--fm-space-2-5)",
+            borderTop: "1px solid var(--fm-border-subtle)",
+            background:
+              "color-mix(in oklab, var(--fm-analyze-accent) 10%, var(--fm-bg-panel))",
+            fontSize: "var(--fm-font-size-xs)",
+            fontVariantNumeric: "tabular-nums",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: "var(--fm-space-2)",
+              minInlineSize: 0,
+            }}
+          >
+            <Badge variant="accent">Mode #{selectedMode.modeIndex + 1}</Badge>
+            <strong>{formatScientificNumber(selectedMode.frequencyGHz, 3, "GHz")}</strong>
+            <span style={{ color: "var(--fm-text-secondary)" }}>
+              k = {formatScientificNumber(selectedMode.kCoordRadPerUm, 2, "rad/μm")}
+            </span>
+            {savedModeCount !== null && !selectedModeLikelySaved ? (
+              <Badge variant="warning">
+                Spectrum only (3D saved: #1–#{savedModeCount})
+              </Badge>
+            ) : (
+              <Badge variant="success">3D Field Ready</Badge>
+            )}
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: "var(--fm-space-1)",
+            }}
+          >
+            <Button
+              onClick={() =>
+                jumpToFourierModeVisualization(selectedMode, "split-2d", analysisContext)
+              }
+              size="sm"
+              title="Open selected mode in 2D split beside dispersion"
+              variant="primary"
+            >
+              <Layers aria-hidden="true" size={12} />
+              <span>+2D</span>
+            </Button>
+            <Button
+              onClick={() =>
+                jumpToFourierModeVisualization(selectedMode, "split-3d", analysisContext)
+              }
+              size="sm"
+              title="Open selected mode in 3D split beside dispersion"
+              variant="secondary"
+            >
+              <Box aria-hidden="true" size={12} />
+              <span>+3D</span>
+            </Button>
+            <Button
+              onClick={() =>
+                jumpToFourierModeVisualization(selectedMode, "pin-b", analysisContext)
+              }
+              size="sm"
+              title="Pin as Mode B for side-by-side A/B comparison"
+              variant="secondary"
+            >
+              <Columns2 aria-hidden="true" size={12} />
+              <span>Pin B</span>
+            </Button>
+            <Button
+              onClick={() =>
+                jumpToFourierModeVisualization(selectedMode, "eigensolve", analysisContext)
+              }
+              size="sm"
+              title="Jump to this mode in Eigensolve workbench"
+              variant="ghost"
+            >
+              <ExternalLink aria-hidden="true" size={12} />
+              <span>Eigensolve</span>
+            </Button>
+            <Button
+              aria-label="Clear selected mode"
+              onClick={() => dispersionModuleStore.setSelectedFourierMode(null)}
+              size="sm"
+              title="Clear selected mode"
+              variant="ghost"
+            >
+              <X aria-hidden="true" size={12} />
+            </Button>
+          </div>
+        </div>
+      ) : null}
 
       <footer
         className="fm-analysis-plots__physical-context"
@@ -480,28 +1085,25 @@ export function FourierDispersionSpectrumCard({
       >
         <span>
           Weighting: <strong>{payload.weighting}</strong> · k ∈ [
-          {formatScientificNumber(grid.kMinRadPerUm, 1)},{" "}
-          {formatScientificNumber(grid.kMaxRadPerUm, 1)}] rad/μm · f ∈ [
-          {formatScientificNumber(grid.fMinGHz, 2)},{" "}
-          {formatScientificNumber(grid.fMaxGHz, 2)}] GHz
+          {formatScientificNumber(viewKMin, 1)},{" "}
+          {formatScientificNumber(viewKMax, 1)}] rad/μm · f ∈ [
+          {formatScientificNumber(viewFMin, 2)},{" "}
+          {formatScientificNumber(viewFMax, 2)}] GHz
         </span>
         <span>
           {hoverInfo ? (
             <>
               k = {formatScientificNumber(hoverInfo.kRadPerUm, 2, "rad/μm")} · f ={" "}
               {formatScientificNumber(hoverInfo.freqGHz, 3, "GHz")} · nearest mode #
-              {hoverInfo.nearestModeIndex ?? "—"} (
-              {hoverInfo.nearestModeFreqGHz != null
-                ? formatScientificNumber(hoverInfo.nearestModeFreqGHz, 3, "GHz")
+              {hoverInfo.nearestMode ? hoverInfo.nearestMode.modeIndex + 1 : "—"} (
+              {hoverInfo.nearestMode
+                ? formatScientificNumber(hoverInfo.nearestMode.frequencyGHz, 3, "GHz")
                 : "—"}
-              )
+              ) · Click to inspect · Drag to zoom
             </>
           ) : (
             <>
-              Fundamental mode:{" "}
-              {grid.modePeaks[0]
-                ? `${formatScientificNumber(grid.modePeaks[0].frequencyGHz, 3, "GHz")} @ k=${formatScientificNumber(grid.modePeaks[0].kCoordRadPerUm, 1, "rad/μm")}`
-                : "—"}
+              Click any mode to inspect 2D/3D · Drag to zoom · Double-click to reset
             </>
           )}
         </span>

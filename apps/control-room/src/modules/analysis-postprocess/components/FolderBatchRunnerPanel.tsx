@@ -398,7 +398,14 @@ export function FolderBatchRunnerPanel({
       {/* Editable Sweep Parameter & Aggregation Controls */}
       {folderSource ? (
         <>
-          <div className="grid grid-cols-1 gap-fm-3 md:grid-cols-3">
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 168px), 1fr))",
+              gap: "var(--fm-space-3)",
+              minInlineSize: 0,
+            }}
+          >
             <label className="flex min-w-0 flex-col gap-fm-1">
               <span className="text-fm-2xs font-medium text-fm-muted">
                 Sweep Parameter Name
@@ -449,9 +456,9 @@ export function FolderBatchRunnerPanel({
           </div>
 
           {/* Per-file editable sweep values */}
-          <div className="max-h-44 overflow-y-auto rounded-fm-field border border-fm-subtle bg-fm-app [overscroll-behavior:contain] [scrollbar-gutter:stable]">
-            <table className="w-full border-collapse text-left text-fm-xs">
-              <thead>
+          <div className="max-h-44 overflow-x-auto overflow-y-auto rounded-fm-field border border-fm-subtle bg-fm-app [overscroll-behavior:contain] [scrollbar-gutter:stable]">
+            <table className="w-full min-w-[320px] border-collapse text-left text-fm-xs">
+              <thead className="sticky top-0 z-10 bg-fm-app">
                 <tr className="border-b border-fm-subtle text-fm-2xs text-fm-muted">
                   <th className="px-fm-2 py-fm-1 font-medium">#</th>
                   <th className="px-fm-2 py-fm-1 font-medium">Trajectory Member</th>

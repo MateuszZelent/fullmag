@@ -22,6 +22,7 @@ import {
   type SavedRunAnalysisSource,
   type StandaloneFileAnalysisSource,
 } from "@/kernel/analysis";
+import { AnalyzeCalculationRunsShelf } from "@/kernel/analysis";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
@@ -44,7 +45,6 @@ import {
   resolvePresetColumns,
   type ColumnGroupId,
   type TimeTablesPresetId,
-  type TimeTablesSpatialComponent,
   type TimeTablesViewStore,
 } from "../timeTablesModel";
 
@@ -66,17 +66,6 @@ const GROUP_ORDER: readonly ColumnGroupId[] = [
   "field",
   "solver",
   "other",
-];
-
-const SPATIAL_COMPONENTS: readonly {
-  readonly id: TimeTablesSpatialComponent;
-  readonly vizComponent: "x" | "y" | "z" | "magnitude";
-  readonly label: string;
-}[] = [
-  { id: "x", vizComponent: "x", label: "x" },
-  { id: "y", vizComponent: "y", label: "y" },
-  { id: "z", vizComponent: "z", label: "z" },
-  { id: "norm", vizComponent: "magnitude", label: "|v|" },
 ];
 
 function inferStandaloneFormat(path: string): StandaloneFileAnalysisSource["format"] {
@@ -247,7 +236,6 @@ export function TimeTablesLeftPanel({
     availableSpatialQuantities.find((q) => q.id === spatialViz.selectedQuantityId) ??
     availableSpatialQuantities[0] ??
     null;
-  const isScalarQuantity = activeSpatialQuantity ? !activeSpatialQuantity.vector : false;
 
   return (
     <div
@@ -272,6 +260,11 @@ export function TimeTablesLeftPanel({
             </Badge>
           ) : null}
         </div>
+
+        <AnalyzeCalculationRunsShelf
+          moduleId="analysis.time-tables"
+          title="Table Runs"
+        />
 
         <form
           className="grid min-w-0 gap-1.5 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] p-2"
@@ -603,56 +596,6 @@ export function TimeTablesLeftPanel({
               }
             >
               <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />
-            </Button>
-          </div>
-
-          <div className="grid min-w-0 grid-cols-4 gap-1" role="group" aria-label="Spatial component">
-            {SPATIAL_COMPONENTS.map((comp) => {
-              const disabled = isScalarQuantity && comp.vizComponent !== "magnitude";
-              const active = isScalarQuantity
-                ? comp.vizComponent === "magnitude"
-                : spatialViz.component === comp.vizComponent;
-              return (
-                <button
-                  key={comp.id}
-                  aria-pressed={active}
-                  className={cn(
-                    "min-w-0 rounded border px-1 py-0.5 text-center font-mono text-[10px] transition-colors",
-                    disabled
-                      ? "cursor-not-allowed border-[var(--fm-border-subtle)] opacity-45"
-                      : active
-                        ? "border-[var(--fm-analyze-accent)] bg-[var(--fm-bg-elevated)] text-[var(--fm-text-primary)]"
-                        : "border-[var(--fm-border-default)] text-[var(--fm-text-secondary)]",
-                  )}
-                  disabled={disabled}
-                  type="button"
-                  onClick={() => {
-                    viewStore.patch({ spatialComponent: comp.id });
-                    store.patchSpatialVisualization({ component: comp.vizComponent });
-                  }}
-                >
-                  {comp.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="grid min-w-0 grid-cols-2 gap-1">
-            <Button
-              className="w-full justify-center px-1.5 text-[11px]"
-              size="sm"
-              variant="secondary"
-              onClick={() => store.setSplitMode("split-2d")}
-            >
-              +2D
-            </Button>
-            <Button
-              className="w-full justify-center px-1.5 text-[11px]"
-              size="sm"
-              variant="secondary"
-              onClick={() => store.setSplitMode("split-3d")}
-            >
-              +3D
             </Button>
           </div>
         </section>

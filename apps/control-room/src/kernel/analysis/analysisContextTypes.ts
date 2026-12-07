@@ -212,6 +212,12 @@ export type AnalyzeSpatialRenderMode3D = "scientific" | "presentation";
 export type AnalyzeSpatialPlanarQuality = "interactive" | "export";
 export type AnalyzeSpatialVectorLengthMode = "magnitude" | "uniform";
 export type AnalyzeSpatialVectorColorMode = "orientation" | "monochrome" | "magnitude";
+export type AnalyzeSpatialColorbarLayout = "docked-right" | "docked-bottom" | "floating";
+export type AnalyzeSpatialColorbarCorner =
+  | "top-right"
+  | "top-left"
+  | "bottom-right"
+  | "bottom-left";
 
 /**
  * Constrained spatial quantity descriptor advertised by the currently loaded
@@ -269,6 +275,14 @@ export interface AnalyzeSpatialVisualizationState {
   readonly clipAxis: "x" | "y" | "z";
   readonly clipPositionPercent: number;
   readonly clipFlipped: boolean;
+  /** 3D transparency proportional to local mode amplitude (0 amplitude -> transparent). */
+  readonly amplitudeAlpha3D: boolean;
+  /** Toggle colorbar visibility in Analyze 2D / 3D mode visualization. */
+  readonly colorbarVisible: boolean;
+  /** Dock colorbar outside visualization (`docked-right`, `docked-bottom`) or overlay (`floating`). */
+  readonly colorbarLayout: AnalyzeSpatialColorbarLayout;
+  /** Corner anchor when `colorbarLayout === "floating"`. */
+  readonly colorbarFloatingCorner: AnalyzeSpatialColorbarCorner;
 }
 
 export interface AnalysisContextState {

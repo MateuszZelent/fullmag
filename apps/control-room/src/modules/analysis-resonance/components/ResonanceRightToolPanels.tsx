@@ -120,7 +120,7 @@ function FmrFitsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         onValueChange={(next) => resonanceModuleStore.patchMaterial({ geometry: next })}
       />
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 116px), 1fr))", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
         <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
           <span>M<sub>s</sub> (kA/m)</span>
           <NumericDraftInput
@@ -312,7 +312,7 @@ function AntennaUblsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         onValueChange={(next) => resonanceModuleStore.setAntennaPreset(next)}
       />
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 116px), 1fr))", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
         <label style={{ display: "grid", gap: 4, minWidth: 0, opacity: usesSignalWidth ? 1 : 0.55 }}>
           <span>Signal w_s (μm)</span>
           <NumericDraftInput

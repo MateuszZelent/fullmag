@@ -38,6 +38,10 @@ export interface ResonanceModuleState {
     readonly sourceId: string | null;
     readonly modes: readonly AntennaCouplingModeInput[];
   };
+  readonly nativeResponseSweep: {
+    readonly sourceId: string | null;
+    readonly payload: unknown | null;
+  };
 }
 
 export const DEFAULT_RESONANCE_MODULE_STATE: ResonanceModuleState = {
@@ -66,6 +70,7 @@ export const DEFAULT_RESONANCE_MODULE_STATE: ResonanceModuleState = {
   selectedParamDisplay: null,
   selectedFreqGHz: null,
   nativeEigenModes: { sourceId: null, modes: [] },
+  nativeResponseSweep: { sourceId: null, payload: null },
 };
 
 type Listener = () => void;

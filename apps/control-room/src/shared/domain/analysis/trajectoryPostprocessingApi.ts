@@ -629,6 +629,70 @@ export interface TrajectoryPostprocessingClientOptions {
   fallbackToLocal?: boolean;
 }
 
+export interface AnalysisRunCapabilities {
+  has_fourier_spectrum: boolean;
+  has_eigenmodes: boolean;
+  has_response: boolean;
+  has_hysteresis: boolean;
+  has_tables: boolean;
+}
+
+export interface AnalysisRunTaskSummary {
+  task_id: string;
+  lifecycle: string;
+  artifact_count: number;
+}
+
+export interface AnalysisRunCatalogItem {
+  run_id: string;
+  project_id?: string | null;
+  session_id?: string | null;
+  label: string;
+  accepted_at?: string | null;
+  lifecycle: string;
+  backend?: string | null;
+  device?: string | null;
+  precision?: string | null;
+  is_active_session_run: boolean;
+  can_delete: boolean;
+  delete_blocked_reason?: string | null;
+  capabilities: AnalysisRunCapabilities;
+  mode_count?: number | null;
+  saved_mode_count?: number | null;
+  k_point_count?: number | null;
+  parameter_summary?: string | null;
+  tasks: AnalysisRunTaskSummary[];
+}
+
+export interface AnalysisRunCatalogResponse {
+  schema_version: string;
+  total_runs: number;
+  active_session_run_id?: string | null;
+  runs: AnalysisRunCatalogItem[];
+}
+
+export interface DeletedAnalysisRunResponse {
+  schema_version: string;
+  run_id: string;
+  deleted: boolean;
+  deleted_solution_sets: number;
+  removed_bytes_estimate: number;
+  cleared_active_session: boolean;
+}
+
+export interface RunScopedFrequencyDomainResource {
+  schema_version: string;
+  status: string;
+  artifact_path: string;
+  resource_key: string;
+  payload: unknown;
+  revision?: string | null;
+  generation_id?: string | null;
+  content_digest?: string | null;
+  artifact_set_id?: string | null;
+  run_id?: string | null;
+}
+
 export interface TrajectoryRequestOptions {
   signal?: AbortSignal;
   /** Optional `x-fullmag-session-scope` precondition header for this request. */
@@ -719,6 +783,26 @@ export interface TrajectoryPostprocessingClient {
     query?: RunScopedTableRowsQuery,
     options?: TrajectoryRequestOptions,
   ): Promise<TableRowsResource>;
+  listAnalysisRuns(options?: TrajectoryRequestOptions): Promise<AnalysisRunCatalogResponse>;
+  deleteAnalysisRun(
+    runId: string,
+    options?: TrajectoryRequestOptions,
+  ): Promise<DeletedAnalysisRunResponse>;
+  fetchRunScopedFourierSpectrumV1(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
+  fetchRunScopedMagneticResponseSweep(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
+  fetchRunScopedFmrPeaks(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
 }
 
 function cleanQuery(query?: TrajectoryQueryParams): Record<string, string | number | boolean> | undefined {
@@ -1028,6 +1112,22 @@ function buildRunScopedTablesPath(runId: string): string {
 
 function buildRunScopedTableRowsPath(runId: string, tableId: string): string {
   return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/tables/${encodeURIComponent(tableId)}/rows`;
+}
+
+function buildRunScopedDeletePath(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}`;
+}
+
+function buildRunScopedFourierSpectrumPath(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/eigen/fourier-spectrum.v1`;
+}
+
+function buildRunScopedMagneticResponseSweepPath(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/response/magnetic-sweep`;
+}
+
+function buildRunScopedFmrPeaksPath(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/fmr/peaks`;
 }
 
 export function createTrajectoryPostprocessingClient(
@@ -1449,6 +1549,85 @@ export function createTrajectoryPostprocessingClient(
         },
       );
     },
+
+    async listAnalysisRuns(
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<AnalysisRunCatalogResponse> {
+      return transport.requestJson<AnalysisRunCatalogResponse>(ANALYSIS_SESSIONLESS_PATHS.runsBase, {
+        method: "GET",
+        signal: reqOptions?.signal,
+      });
+    },
+
+    async deleteAnalysisRun(
+      runId: string,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<DeletedAnalysisRunResponse> {
+      return transport.requestJson<DeletedAnalysisRunResponse>(buildRunScopedDeletePath(runId), {
+        method: "DELETE",
+        signal: reqOptions?.signal,
+      });
+    },
+
+    async fetchRunScopedFourierSpectrumV1(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return transport.requestJson<RunScopedFrequencyDomainResource>(
+        buildRunScopedFourierSpectrumPath(runId),
+        {
+          method: "GET",
+          query: query
+            ? {
+                folder_path: query.folder_path,
+                project_id: query.project_id,
+              }
+            : undefined,
+          signal: reqOptions?.signal,
+        },
+      );
+    },
+
+    async fetchRunScopedMagneticResponseSweep(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return transport.requestJson<RunScopedFrequencyDomainResource>(
+        buildRunScopedMagneticResponseSweepPath(runId),
+        {
+          method: "GET",
+          query: query
+            ? {
+                folder_path: query.folder_path,
+                project_id: query.project_id,
+              }
+            : undefined,
+          signal: reqOptions?.signal,
+        },
+      );
+    },
+
+    async fetchRunScopedFmrPeaks(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return transport.requestJson<RunScopedFrequencyDomainResource>(
+        buildRunScopedFmrPeaksPath(runId),
+        {
+          method: "GET",
+          query: query
+            ? {
+                folder_path: query.folder_path,
+                project_id: query.project_id,
+              }
+            : undefined,
+          signal: reqOptions?.signal,
+        },
+      );
+    },
   };
 }
 
@@ -1634,6 +1813,63 @@ export async function fetchRunScopedTableRows(
     ? clientOrOptions
     : createTrajectoryPostprocessingClient(clientOrOptions);
   return client.fetchRunScopedTableRows(runId, tableId, query, reqOptions);
+}
+
+export async function listAnalysisRuns(
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<AnalysisRunCatalogResponse> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.listAnalysisRuns(reqOptions);
+}
+
+export async function deleteAnalysisRun(
+  runId: string,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<DeletedAnalysisRunResponse> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.deleteAnalysisRun(runId, reqOptions);
+}
+
+export async function fetchRunScopedFourierSpectrumV1(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedFourierSpectrumV1(runId, query, reqOptions);
+}
+
+export async function fetchRunScopedMagneticResponseSweep(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedMagneticResponseSweep(runId, query, reqOptions);
+}
+
+export async function fetchRunScopedFmrPeaks(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedFmrPeaks(runId, query, reqOptions);
 }
 
 function isClient(

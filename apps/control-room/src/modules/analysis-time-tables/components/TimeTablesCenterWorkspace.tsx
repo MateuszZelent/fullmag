@@ -536,7 +536,7 @@ export function TimeTablesCenterWorkspace({
   return (
     <div
       aria-label="Time and Tables workspace"
-      className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-hidden p-3"
+      className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-y-auto overflow-x-hidden overscroll-contain p-3 [scrollbar-gutter:stable]"
     >
       {/* Top Toolbar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] px-3 py-2">

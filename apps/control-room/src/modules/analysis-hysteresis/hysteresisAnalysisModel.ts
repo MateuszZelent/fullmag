@@ -712,7 +712,28 @@ export function selectHysteresisPointIntoContext({
   readonly revision?: number | null;
   readonly store?: AnalysisContextStore;
   readonly viewStore?: HysteresisViewStore;
-}): ActiveResultFieldRef {
+}): ActiveResultFieldRef | null {
+  viewStore.patch({ activePointId: point.point_id });
+  store.patchFocus({
+    stageId,
+    pointIndex: point.point_id,
+    fieldValueT: point.field_value_mT * 1e-3,
+  });
+
+  // Never emit a snapshot-less hysteresis field reference, because the plain field endpoint
+  // falls back to `fields/m/latest.json` and would mislabel the final state as point H_i.
+  const hasSnapshot =
+    typeof point.snapshot_id === "string" && point.snapshot_id.trim().length > 0;
+  if (!hasSnapshot) {
+    const fieldLabel = formatFieldWithUnit(point.field_value_mT, settings.fieldUnit, 2);
+    store.setActiveResultFieldRef(null);
+    store.setAnalyticOnlyNotice(
+      true,
+      `No spatial magnetization snapshot was recorded at H = ${fieldLabel} (pt #${point.point_id}).`,
+    );
+    return null;
+  }
+
   const fieldRef = buildHysteresisResultFieldRef({
     point,
     source,
@@ -720,13 +741,8 @@ export function selectHysteresisPointIntoContext({
     settings,
     revision,
   });
-  viewStore.patch({ activePointId: point.point_id });
+  store.setAnalyticOnlyNotice(false, null);
   store.setActiveResultFieldRef(fieldRef);
-  store.patchFocus({
-    stageId,
-    pointIndex: point.point_id,
-    fieldValueT: point.field_value_mT * 1e-3,
-  });
   return fieldRef;
 }
 

@@ -24,3 +24,11 @@ export {
   type InspectorTabInfo,
 } from "./InspectorTabState";
 export { DeleteObjectImpactDialogHost } from "./inspectors/objects/geometry/DeleteObjectImpactDialog";
+export {
+  InspectorOverviewFrame,
+  type InspectorOverviewFrameProps,
+  type InspectorOverviewSection,
+} from "./primitives/InspectorOverviewFrame";
+export { InspectorGroup, type InspectorGroupProps } from "./primitives/InspectorGroup";
+export { FieldRow } from "./primitives/FieldRow";
+export { FormField } from "./primitives/FormField";
