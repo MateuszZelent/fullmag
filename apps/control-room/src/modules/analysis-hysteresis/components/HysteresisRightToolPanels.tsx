@@ -24,7 +24,7 @@ import {
   type AnalyzeSplitMode,
 } from "@/kernel/analysis";
 import type { ModeScalarRepresentation } from "@/shared/domain/analysis/modeDiagnostics";
-import type { YAxisKey } from "@/shared/domain/study/HysteresisChart";
+import { HYSTERESIS_Y_AXIS_OPTIONS, type YAxisKey } from "@/shared/domain/study/HysteresisChart";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
@@ -141,12 +141,11 @@ function LoopAndBranchesToolPanel(_props: AnalyzeModulePanelProps) {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="m_parallel">M∥ (Parallel)</SelectItem>
-              <SelectItem value="m_oop">M_oop (z)</SelectItem>
-              <SelectItem value="m_ip">M_ip (In-plane)</SelectItem>
-              <SelectItem value="m_avg_x">⟨mx⟩</SelectItem>
-              <SelectItem value="m_avg_y">⟨my⟩</SelectItem>
-              <SelectItem value="m_avg_z">⟨mz⟩</SelectItem>
+              {HYSTERESIS_Y_AXIS_OPTIONS.map((option) => (
+                <SelectItem key={option.key} value={option.key}>
+                  {option.label}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </label>

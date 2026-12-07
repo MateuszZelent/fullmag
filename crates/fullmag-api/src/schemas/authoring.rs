@@ -301,6 +301,8 @@ pub struct SceneObjectResource {
     pub allocated_region_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub material_parameter_fields: Vec<fullmag_authoring::SceneMaterialParameterAssignment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voronoi_fields: Vec<fullmag_authoring::SceneVoronoiParameterField>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absorbing_boundary: Option<fullmag_ir::AbsorbingBoundaryIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -656,6 +658,14 @@ pub struct SceneResource {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<BTreeMap<String, Value>>)]
     pub mechanical_interfaces: Vec<fullmag_ir::MechanicalInterfaceIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_barriers: Vec<fullmag_authoring::SceneTunnelBarrier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchange_bias_interfaces: Vec<fullmag_authoring::SceneExchangeBiasInterface>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfacial_anisotropies: Vec<fullmag_authoring::SceneInterfacialAnisotropy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_circuits: Vec<fullmag_authoring::SceneExternalCircuit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(additional_properties, nullable)]
     pub study: Option<BTreeMap<String, Value>>,

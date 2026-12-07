@@ -1,5 +1,7 @@
 "use client";
 
+import { ResonanceSpinDiodeSection } from "./components/SpinDiodeSpectrumCard";
+
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type JSX } from "react";
 import { Activity } from "lucide-react";
 
@@ -261,6 +263,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         <FieldFrequencyMapCard bundle={bundle} />
         <GilbertLinewidthCard bundle={bundle} />
       </div>
+      <ResonanceSpinDiodeSection />
     </div>
   );
 }

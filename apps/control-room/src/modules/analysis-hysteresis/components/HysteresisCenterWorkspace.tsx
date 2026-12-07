@@ -36,11 +36,13 @@ import type { TableRowsLike } from "@/shared/domain/analysis/scalarTableChart";
 import type { TrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   adjacentHysteresisPointIndex,
+  HYSTERESIS_Y_AXIS_OPTIONS,
   resolveHysteresisChartPointById,
   resolveHysteresisKeyboardNavigationIndex,
   resolveHysteresisScrubberPointIndex,
   type YAxisKey,
 } from "@/shared/domain/study/HysteresisChart";
+import { MtjIvSweepCard } from "./MtjIvSweepCard";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
@@ -573,12 +575,11 @@ export function HysteresisCenterWorkspace({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="m_parallel">M∥ (Parallel)</SelectItem>
-                <SelectItem value="m_oop">M_oop (z)</SelectItem>
-                <SelectItem value="m_ip">M_ip (In-plane)</SelectItem>
-                <SelectItem value="m_avg_x">⟨mx⟩</SelectItem>
-                <SelectItem value="m_avg_y">⟨my⟩</SelectItem>
-                <SelectItem value="m_avg_z">⟨mz⟩</SelectItem>
+                {HYSTERESIS_Y_AXIS_OPTIONS.map((option) => (
+                  <SelectItem key={option.key} value={option.key}>
+                    {option.label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
 
@@ -740,6 +741,22 @@ export function HysteresisCenterWorkspace({
           </ul>
         ) : null}
       </section>
+
+      <MtjIvSweepCard
+        stageId={stageData?.stageId ?? target?.stageId ?? null}
+        enabled={
+          activeSource.kind === "active-study" &&
+          (points.some(
+            (pt) =>
+              pt.mtj_resistance_ohm != null ||
+              pt.mtj_voltage_v != null ||
+              pt.mtj_current_a != null ||
+              pt.mtj_conductance_s != null ||
+              pt.mtj_tmr != null,
+          ) ||
+            /mtj|iv|bias/i.test(stageData?.stageId ?? target?.stageId ?? ""))
+        }
+      />
 
       {/* Non-live Archived Run Scalar Traces (strictly separated from Live Charts) */}
       <section

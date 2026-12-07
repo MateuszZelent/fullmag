@@ -128,12 +128,15 @@ try:
     )
     from fullmag.model.study import (
         AntennaFieldSolve,
+        BiasCurrentSweep,
         Eigenmodes,
         FieldOnly,
         FiniteKResponseAnalysis,
         FrequencyResponse,
         Hysteresis,
+        IvSweep,
         Relaxation,
+        RfFrequencySweep,
         TableAutosave,
         TimeEvolution,
     )
@@ -874,6 +877,27 @@ def _render_stages(
                 f"study.stages.add_hysteresis_sweep({', '.join(_render_hysteresis_stage_args(study))})"
             )
             continue
+        if isinstance(study, IvSweep):
+            if not is_study_surface:
+                raise ValueError("canonical iv_sweep rewrite requires the study API surface")
+            lines.append(
+                f"study.stages.add_iv_sweep({', '.join(_render_iv_sweep_payload_args(study.to_ir(), stage_id=stage.stage_id))})"
+            )
+            continue
+        if isinstance(study, BiasCurrentSweep):
+            if not is_study_surface:
+                raise ValueError("canonical bias_current_sweep rewrite requires the study API surface")
+            lines.append(
+                f"study.stages.add_bias_current_sweep({', '.join(_render_bias_current_sweep_payload_args(study.to_ir(), stage_id=stage.stage_id))})"
+            )
+            continue
+        if isinstance(study, RfFrequencySweep):
+            if not is_study_surface:
+                raise ValueError("canonical rf_frequency_sweep rewrite requires the study API surface")
+            lines.append(
+                f"study.stages.add_rf_frequency_sweep({', '.join(_render_rf_frequency_sweep_payload_args(study.to_ir(), stage_id=stage.stage_id))})"
+            )
+            continue
         if isinstance(study, (FieldOnly, AntennaFieldSolve)):
             continue
         # `Relaxation` stages carry their own stage-local solver/dt/adaptive
@@ -1608,7 +1632,120 @@ def _render_hysteresis_payload_args(payload: Mapping[str, object]) -> list[str]:
         )
     if "minor_loops" in payload:
         args.append(f"minor_loops={_render_hysteresis_minor_loops(payload['minor_loops'])}")
+    if payload.get("record_electrical") is True:
+        args.append("record_electrical=True")
+    if payload.get("per_layer_magnetization") is True:
+        args.append("per_layer_magnetization=True")
+    if payload.get("dc_bias_current") not in (None, 0.0):
+        args.append(f"dc_bias_current={_py_number(float(payload['dc_bias_current']))}")
+    if payload.get("circuit_id") is not None:
+        args.append(f"circuit_id={_py_repr(str(payload['circuit_id']))}")
     return args
+
+
+def _iv_sweep_kwargs_items(
+    payload: Mapping[str, object], *, stage_id: str | None = None
+) -> list[tuple[str, object]]:
+    items: list[tuple[str, object]] = [
+        ("mode", str(payload.get("mode") or "voltage")),
+        ("schedule", [float(v) for v in (payload.get("schedule") or [])]),  # type: ignore[union-attr]
+    ]
+    if payload.get("circuit_id") is not None:
+        items.append(("circuit_id", str(payload["circuit_id"])))
+    if payload.get("settle_policy") is not None:
+        items.append(("settle_policy", str(payload["settle_policy"])))
+    if payload.get("stop_on_breakdown_ratio") is not None:
+        items.append(("stop_on_breakdown_ratio", float(payload["stop_on_breakdown_ratio"])))
+    if isinstance(payload.get("record_per_layer_magnetization"), bool):
+        items.append(("record_per_layer_magnetization", bool(payload["record_per_layer_magnetization"])))
+    if stage_id is not None:
+        items.append(("stage_id", stage_id))
+    return items
+
+
+def _bias_current_sweep_kwargs_items(
+    payload: Mapping[str, object], *, stage_id: str | None = None
+) -> list[tuple[str, object]]:
+    items: list[tuple[str, object]] = [
+        ("currents_a", [float(v) for v in (payload.get("currents_a") or [])]),  # type: ignore[union-attr]
+    ]
+    if payload.get("transient_discard_s") is not None:
+        items.append(("transient_discard_s", float(payload["transient_discard_s"])))
+    if payload.get("window_duration_s") is not None:
+        items.append(("window_duration_s", float(payload["window_duration_s"])))
+    if payload.get("circuit_id") is not None:
+        items.append(("circuit_id", str(payload["circuit_id"])))
+    if isinstance(payload.get("record_psd"), bool):
+        items.append(("record_psd", bool(payload["record_psd"])))
+    if isinstance(payload.get("record_vortex_core"), bool):
+        items.append(("record_vortex_core", bool(payload["record_vortex_core"])))
+    if stage_id is not None:
+        items.append(("stage_id", stage_id))
+    return items
+
+
+def _rf_frequency_sweep_kwargs_items(
+    payload: Mapping[str, object], *, stage_id: str | None = None
+) -> list[tuple[str, object]]:
+    raw_power = payload.get("rf_power_dbm", -20.0)
+    power_val: object = (
+        [float(v) for v in raw_power]
+        if isinstance(raw_power, Sequence) and not isinstance(raw_power, (str, bytes))
+        else float(raw_power)  # type: ignore[arg-type]
+    )
+    items: list[tuple[str, object]] = [
+        ("frequencies_hz", [float(v) for v in (payload.get("frequencies_hz") or [])]),  # type: ignore[union-attr]
+        ("rf_power_dbm", power_val),
+    ]
+    if payload.get("circuit_id") is not None:
+        items.append(("circuit_id", str(payload["circuit_id"])))
+    raw_fv = payload.get("field_vector_T")
+    if isinstance(raw_fv, Sequence) and not isinstance(raw_fv, (str, bytes)) and len(raw_fv) == 3:
+        items.append(("field_vector_T", tuple(float(c) for c in raw_fv)))
+    raw_fs = payload.get("field_schedule_t")
+    if isinstance(raw_fs, Sequence) and not isinstance(raw_fs, (str, bytes)):
+        items.append(
+            ("field_schedule_t", [tuple(float(c) for c in v) for v in raw_fs])  # type: ignore[union-attr]
+        )
+    if payload.get("dc_bias_current") not in (None, 0.0):
+        items.append(("dc_bias_current", float(payload["dc_bias_current"])))
+    if payload.get("transient_cycles") is not None:
+        items.append(("transient_cycles", int(payload["transient_cycles"])))
+    if payload.get("average_cycles") is not None:
+        items.append(("average_cycles", int(payload["average_cycles"])))
+    if isinstance(payload.get("lockin_demodulation"), bool):
+        items.append(("lockin_demodulation", bool(payload["lockin_demodulation"])))
+    if isinstance(payload.get("record_spatial_fft_snapshots"), bool):
+        items.append(
+            ("record_spatial_fft_snapshots", bool(payload["record_spatial_fft_snapshots"]))
+        )
+    if stage_id is not None:
+        items.append(("stage_id", stage_id))
+    return items
+
+
+def _render_iv_sweep_payload_args(
+    payload: Mapping[str, object], *, stage_id: str | None = None
+) -> list[str]:
+    return [f"{k}={_py_literal(v)}" for k, v in _iv_sweep_kwargs_items(payload, stage_id=stage_id)]
+
+
+def _render_bias_current_sweep_payload_args(
+    payload: Mapping[str, object], *, stage_id: str | None = None
+) -> list[str]:
+    return [
+        f"{k}={_py_literal(v)}"
+        for k, v in _bias_current_sweep_kwargs_items(payload, stage_id=stage_id)
+    ]
+
+
+def _render_rf_frequency_sweep_payload_args(
+    payload: Mapping[str, object], *, stage_id: str | None = None
+) -> list[str]:
+    return [
+        f"{k}={_py_literal(v)}"
+        for k, v in _rf_frequency_sweep_kwargs_items(payload, stage_id=stage_id)
+    ]
 
 
 def _render_hysteresis_orientation(value: object) -> str:
@@ -2806,7 +2943,17 @@ def emit_stages(
             else:
                 statements.append(CallStmt(callee=rendered_assign.rstrip("()"), meta=meta))
 
-        is_physical = kind in {"relax", "run", "minimize", "eigenmodes", "frequency_response", "hysteresis"}
+        is_physical = kind in {
+            "relax",
+            "run",
+            "minimize",
+            "eigenmodes",
+            "frequency_response",
+            "hysteresis",
+            "iv_sweep",
+            "bias_current_sweep",
+            "rf_frequency_sweep",
+        }
 
         # 2. Stage-local external field transition BEFORE physical stages
         if is_physical:
@@ -3043,6 +3190,39 @@ def emit_stages(
                 CallStmt(
                     callee="study.stages.add_hysteresis_sweep",
                     args=(RawExpr(", ".join(h_args)),) if h_args else (),
+                    meta=meta,
+                )
+            )
+            continue
+        if kind == "iv_sweep":
+            if not is_study:
+                raise ValueError("canonical iv_sweep rewrite requires the study API surface")
+            statements.append(
+                CallStmt(
+                    callee="study.stages.add_iv_sweep",
+                    kwargs=tuple(_iv_sweep_kwargs_items(stage, stage_id=stage_id)),
+                    meta=meta,
+                )
+            )
+            continue
+        if kind == "bias_current_sweep":
+            if not is_study:
+                raise ValueError("canonical bias_current_sweep rewrite requires the study API surface")
+            statements.append(
+                CallStmt(
+                    callee="study.stages.add_bias_current_sweep",
+                    kwargs=tuple(_bias_current_sweep_kwargs_items(stage, stage_id=stage_id)),
+                    meta=meta,
+                )
+            )
+            continue
+        if kind == "rf_frequency_sweep":
+            if not is_study:
+                raise ValueError("canonical rf_frequency_sweep rewrite requires the study API surface")
+            statements.append(
+                CallStmt(
+                    callee="study.stages.add_rf_frequency_sweep",
+                    kwargs=tuple(_rf_frequency_sweep_kwargs_items(stage, stage_id=stage_id)),
                     meta=meta,
                 )
             )
@@ -4115,7 +4295,8 @@ def _render_scene_stage_bootstrap(
                 "initial_protocol", "initial_state_ref", "branch_mode", "orientation",
                 "angular_family", "saturation", "settle_pipeline", "storage",
                 "field_schedule", "schedule_refinements", "adaptive_refinement",
-                "minor_loops",
+                "minor_loops", "record_electrical", "per_layer_magnetization",
+                "dc_bias_current", "circuit_id",
             },
         )
         kwargs = {}
@@ -4138,6 +4319,15 @@ def _render_scene_stage_bootstrap(
             value = stage.get(key, default)
             if value not in (None, ""):
                 kwargs[key] = value
+        if stage.get("record_electrical") is True:
+            kwargs["record_electrical"] = True
+        if stage.get("per_layer_magnetization") is True:
+            kwargs["per_layer_magnetization"] = True
+        dc_bias = _finite_number(stage.get("dc_bias_current"))
+        if dc_bias is not None and dc_bias != 0.0:
+            kwargs["dc_bias_current"] = dc_bias
+        if stage.get("circuit_id") not in (None, ""):
+            kwargs["circuit_id"] = str(stage["circuit_id"])
         unsupported = (
             "orientation", "angular_family", "saturation", "settle_pipeline",
             "storage", "field_schedule", "schedule_refinements",
@@ -4154,6 +4344,58 @@ def _render_scene_stage_bootstrap(
         return [
             *([solver_call] if solver_call is not None else []),
             f"study.stages.add_hysteresis_sweep({hysteresis_args})",
+        ]
+
+    if kind == "iv_sweep":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "schema_version", "mode", "schedule", "circuit_id",
+                "settle_policy", "stop_on_breakdown_ratio",
+                "record_per_layer_magnetization", "sampling",
+            },
+        )
+        solver_call = _render_scene_solver_call(stage)
+        iv_args = ", ".join(_render_iv_sweep_payload_args(stage, stage_id=stage_id))
+        return [
+            *([solver_call] if solver_call is not None else []),
+            f"study.stages.add_iv_sweep({iv_args})",
+        ]
+
+    if kind == "bias_current_sweep":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "schema_version", "currents_a", "transient_discard_s",
+                "window_duration_s", "circuit_id", "record_psd",
+                "record_vortex_core", "sampling",
+            },
+        )
+        solver_call = _render_scene_solver_call(stage)
+        bc_args = ", ".join(_render_bias_current_sweep_payload_args(stage, stage_id=stage_id))
+        return [
+            *([solver_call] if solver_call is not None else []),
+            f"study.stages.add_bias_current_sweep({bc_args})",
+        ]
+
+    if kind == "rf_frequency_sweep":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "schema_version", "frequencies_hz", "rf_power_dbm",
+                "circuit_id", "field_vector_T", "field_schedule_t",
+                "dc_bias_current", "transient_cycles", "average_cycles",
+                "lockin_demodulation", "record_spatial_fft_snapshots", "sampling",
+            },
+        )
+        solver_call = _render_scene_solver_call(stage)
+        rf_args = ", ".join(_render_rf_frequency_sweep_payload_args(stage, stage_id=stage_id))
+        return [
+            *([solver_call] if solver_call is not None else []),
+            f"study.stages.add_rf_frequency_sweep({rf_args})",
         ]
 
     if kind == "save_state":

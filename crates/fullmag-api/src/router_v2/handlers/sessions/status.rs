@@ -410,6 +410,7 @@ pub(crate) fn build_live_status(
         ],
         active_lane: active_lane_capability_snapshot(snapshot, is_fem),
         transport_authoring: Some(crate::router_v2::handlers::transport_authoring_policy::transport_authoring_capabilities()),
+        mtj_authoring: Some(crate::router_v2::handlers::mtj_authoring_policy::mtj_authoring_capabilities()),
         script_authoring: Some(crate::router_v2::handlers::model::script_authoring::script_authoring_capabilities()),
     };
 
