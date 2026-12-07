@@ -76,7 +76,11 @@ class BackendPackageTests(unittest.TestCase):
             path.write_text(content, encoding="utf-8")
             if relative.startswith("bin/"):
                 path.chmod(0o755)
-        for relative in ("lib/libfullmag_fdm.so.1", "lib/libfullmag_fem.so.1"):
+        for relative in (
+            "lib/libfullmag_fdm.so.1",
+            "lib/libfullmag_fem.so.1",
+            "lib/libfullmag_postprocess.so",
+        ):
             path = source.joinpath(*relative.split("/"))
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"native-library")
@@ -122,7 +126,11 @@ class BackendPackageTests(unittest.TestCase):
             path.write_bytes(content)
             if relative.startswith("bin/"):
                 path.chmod(0o755)
-        for relative in ("lib/libfullmag_fdm.so.1", "lib/libfullmag_fem.so.1"):
+        for relative in (
+            "lib/libfullmag_fdm.so.1",
+            "lib/libfullmag_fem.so.1",
+            "lib/libfullmag_postprocess.so",
+        ):
             path = candidate.joinpath(*relative.split("/"))
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"native-library")
@@ -3788,7 +3796,11 @@ class BackendPackageTests(unittest.TestCase):
                 other_workspace, other_root, first_native, 1
             )
 
-            names = ("FULLMAG_FDM_NATIVE_BUILD_ROOT", "FULLMAG_FEM_NATIVE_BUILD_ROOT")
+            names = (
+                "FULLMAG_FDM_NATIVE_BUILD_ROOT",
+                "FULLMAG_FEM_NATIVE_BUILD_ROOT",
+                "FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT",
+            )
             for name in names:
                 first = Path(first_environment[name])
                 self.assertEqual(first, Path(second_environment[name]))

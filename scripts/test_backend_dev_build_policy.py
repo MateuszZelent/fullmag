@@ -361,6 +361,70 @@ def test_native_library_fallback_stays_within_selected_profile():
         assert not list((case_root / ".fullmag/local/lib").glob("libfullmag_*.so*"))
 
 
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None,
+    reason="The extracted Makefile recipe is a Linux-container regression",
+)
+def test_install_cli_dev_pins_postprocess_package_to_explicit_native_root():
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    start = makefile.index('\tif [ -n "$${FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT:-}" ]; then')
+    end = makefile.index("\tprintf '%s\\n' \"$$build_mode\"", start)
+    recipe = makefile[start:end].replace("$$", "$").replace(
+        "$(FULLMAG_INTERNAL_INSTALL_ROOT)", '"$FULLMAG_INTERNAL_INSTALL_ROOT"'
+    )
+
+    def run_fragment(case_root, configured_root=None, create_destination=True):
+        (case_root / ".fullmag/local").mkdir(parents=True, exist_ok=True)
+        if create_destination:
+            (case_root / ".fullmag/local/lib").mkdir()
+        environment = os.environ.copy()
+        environment.pop("FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT", None)
+        environment.pop("FULLMAG_POSTPROCESS_LIB_DIR", None)
+        environment["FULLMAG_INTERNAL_INSTALL_ROOT"] = str(case_root / ".fullmag/local")
+        if configured_root is not None:
+            environment["FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT"] = str(configured_root)
+        script = "\n".join(
+            (
+                "set -eu",
+                f"cargo_target_dir={shlex.quote(str(case_root / 'cargo-target'))}",
+                "cargo_profile_dir=release",
+                "cargo_target_profile_dir=\"$cargo_target_dir/$cargo_profile_dir\"",
+                recipe,
+            )
+        )
+        return subprocess.run(
+            ["bash", "-c", script],
+            cwd=case_root,
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        selected_case = root / "selected"
+        selected = selected_case / "native/libfullmag_postprocess.so"
+        selected.parent.mkdir(parents=True)
+        selected.write_text("selected-postprocess", encoding="utf-8")
+        foreign = selected_case / "cargo-target/release/build/fullmag-postprocess-sys-new/out/postprocess-cmake-build/libfullmag_postprocess.so"
+        foreign.parent.mkdir(parents=True)
+        foreign.write_text("foreign-postprocess", encoding="utf-8")
+
+        result = run_fragment(selected_case, selected_case / "native")
+        assert result.returncode == 0, result.stderr
+        assert (selected_case / ".fullmag/local/lib/libfullmag_postprocess.so").read_text(encoding="utf-8") == "selected-postprocess"
+
+        missing_case = root / "missing"
+        missing_result = run_fragment(missing_case, missing_case / "does-not-exist")
+        assert missing_result.returncode == 2
+        assert "no regular libfullmag_postprocess.so*" in missing_result.stderr
+
+        relative_case = root / "relative"
+        relative_result = run_fragment(relative_case, Path("relative-root"))
+        assert relative_result.returncode == 2
+        assert "must be absolute" in relative_result.stderr
+
+
 @pytest.mark.skipif(not shutil.which("cmake"), reason="CMake required")
 def test_cuda_source_digest_changes_only_its_consumer_compile_definition(tmp_path):
     source = (ROOT / "backends/fdm/CMakeLists.txt").read_text(encoding="utf-8")
