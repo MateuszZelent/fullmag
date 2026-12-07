@@ -112,16 +112,16 @@ function button(root: TestNode, text: string): TestElement {
 const filmCandidate = { id: "object:film", label: "film", target: { id: "object:film", kind: "object" as const } };
 
 describe("PlanarTargetFieldSection", () => {
-  it("shows Color and Arrows directly and keeps the other passes under More drawing", () => {
+  it("shows Color and Vectors directly and keeps the other passes under More drawing", () => {
     const html = renderToStaticMarkup(render({ ...film, vectors_visible: true, mesh_visible: true }));
     expect(html).toContain("Field in film");
     expect(html).toContain("Own setting · Magnetization · direction");
-    for (const pass of ["Color", "Arrows", "Points", "Mesh", "Contours", "Streamlines"]) {
+    for (const pass of ["Color", "Vectors", "Points", "Mesh", "Contours", "Streamlines"]) {
       expect(html).toContain(`aria-label="Toggle ${pass}"`);
     }
-    expect(html.indexOf('aria-label="Toggle Arrows"')).toBeLessThan(html.indexOf("More drawing"));
+    expect(html.indexOf('aria-label="Toggle Vectors"')).toBeLessThan(html.indexOf("More drawing"));
     expect(html.indexOf("More drawing")).toBeLessThan(html.indexOf('aria-label="Toggle Mesh"'));
-    expect(html).toMatch(/aria-label="Toggle Arrows" aria-pressed="true"[^>]*>.*?hidden in toolbar/);
+    expect(html).toMatch(/aria-label="Toggle Vectors" aria-pressed="true"[^>]*>.*?hidden in toolbar/);
     expect(html).toMatch(/aria-label="Toggle Mesh" aria-pressed="true"/);
   });
 

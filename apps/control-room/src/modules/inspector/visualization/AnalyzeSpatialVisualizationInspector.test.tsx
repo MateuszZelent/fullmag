@@ -85,19 +85,37 @@ describe("AnalyzeSpatialVisualizationInspector (shared modular 2D/3D viewport co
     return container;
   }
 
-  it("renders constrained shared 2D viewport inspector sections and switches quantities cleanly", () => {
+  it("renders unified Live-style 2D visualization inspector shell and toggles Vectors + quantities cleanly", () => {
     const store = new AnalysisContextStore();
     store.setAvailableSpatialQuantities(TEST_QUANTITIES);
 
     const el = mount(<AnalyzeSpatialVisualizationInspector mode="2d" store={store} />);
-    expect(el.textContent).toContain("2D Visualization");
+    const root = el.querySelector('[data-slot="inspector-root"]');
+    expect(root?.getAttribute("data-domain")).toBe("visualization");
+    expect(el.querySelector('[data-slot="object-visualization-overview"]')).not.toBeNull();
+    expect(el.querySelector('[data-slot="inspector-overview-frame"]')).not.toBeNull();
+    expect(el.textContent).toContain("Visualization");
+    expect(el.textContent).toContain("Analyze 2D");
     expect(el.textContent).toContain("3 quantities");
+    expect(el.textContent).toContain("Display");
+    expect(el.textContent).toContain("Surface Coloring");
+    expect(el.textContent).toContain("Vectors");
+    expect(el.textContent).toContain("Colorbar");
     expect(el.textContent).toContain("Section plane");
     expect(el.textContent).toContain("Render quality");
-    // Vector Magnetization enables Arrows controls (shows scale/opacity summary, not Scalar field)
+    // Vector Magnetization enables Vectors controls (shows scale/opacity summary, not Scalar field)
     expect(el.textContent).toContain("1.0× · 85%");
 
-    // Switching to scalar Energy Density automatically marks Arrows as Scalar field
+    // Clicking the top-level Vectors chip in Display turns vectors off immediately
+    const vectorsToggle = el.querySelector<HTMLButtonElement>('button[aria-label="Toggle Vectors"]');
+    expect(vectorsToggle).not.toBeNull();
+    expect(vectorsToggle!.getAttribute("aria-pressed")).toBe("true");
+    act(() => {
+      vectorsToggle!.click();
+    });
+    expect(store.getSnapshot().spatialVisualization.showArrows).toBe(false);
+
+    // Switching to scalar Energy Density automatically marks Vectors as Scalar field
     act(() => {
       store.patchSpatialVisualization({ selectedQuantityId: "e_dens" });
     });
@@ -105,17 +123,31 @@ describe("AnalyzeSpatialVisualizationInspector (shared modular 2D/3D viewport co
     expect(el.textContent).toContain("Scalar field");
   });
 
-  it("renders shared live 3D controls (Scientific/Presentation, Quality profile, Surface mode, Clipping)", () => {
+  it("renders unified Live-style 3D controls (Display passes, Render Mode, Clipping, Quality & View switch)", () => {
     const store = new AnalysisContextStore();
     store.setAvailableSpatialQuantities(TEST_QUANTITIES);
+    store.setViewSurface("analyze-3d");
 
     const el = mount(<AnalyzeSpatialVisualizationInspector mode="3d" store={store} />);
-    expect(el.textContent).toContain("3D Visualization");
+    expect(el.textContent).toContain("Visualization");
+    expect(el.textContent).toContain("Analyze 3D");
     expect(el.textContent).toContain("3 quantities");
+    expect(el.textContent).toContain("Display");
+    expect(el.textContent).toContain("Surface Coloring");
+    expect(el.textContent).toContain("Vectors");
+    expect(el.textContent).toContain("Colorbar");
+    expect(el.textContent).toContain("Clipping & Section");
+    expect(el.textContent).toContain("Quality & Rendering");
     expect(el.textContent).toContain("Visualization mode");
-    expect(el.textContent).toContain("Surface & Quality");
     expect(el.textContent).toContain("Quality profile");
-    expect(el.textContent).toContain("Section Clipping");
+
+    // Top-level Display chips toggle Vectors and Alpha directly
+    const alphaBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Toggle Alpha"]');
+    expect(alphaBtn).not.toBeNull();
+    act(() => {
+      alphaBtn!.click();
+    });
+    expect(store.getSnapshot().spatialVisualization.amplitudeAlpha3D).toBe(true);
 
     // Clicking Presentation updates store.spatialVisualization.renderMode3D
     const presBtn = Array.from(el.querySelectorAll("button")).find(
@@ -146,5 +178,15 @@ describe("AnalyzeSpatialVisualizationInspector (shared modular 2D/3D viewport co
       wireframeBtn!.click();
     });
     expect(store.getSnapshot().spatialVisualization.surfaceRenderStyle3D).toBe("wireframe");
+
+    // View mode switch (3D | 2D) switches analyze viewSurface
+    const view2DBtn = Array.from(
+      el.querySelectorAll('[data-slot="visualization-view-switch"] button'),
+    ).find((btn) => btn.textContent?.trim() === "2D") as HTMLButtonElement | undefined;
+    expect(view2DBtn).toBeDefined();
+    act(() => {
+      view2DBtn!.click();
+    });
+    expect(store.getSnapshot().viewSurface).toBe("analyze-2d");
   });
 });

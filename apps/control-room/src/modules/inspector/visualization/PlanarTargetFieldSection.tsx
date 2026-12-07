@@ -71,7 +71,7 @@ type PassItem = { pass: PlanarLayerPass; label: string; icon: typeof Square };
 /** The two everyday passes, shown directly under the quantity. */
 const MAIN_PASS_ITEMS: readonly PassItem[] = [
   { pass: "raster", label: "Color", icon: Square },
-  { pass: "vectors", label: "Arrows", icon: MoveUpRight },
+  { pass: "vectors", label: "Vectors", icon: MoveUpRight },
 ];
 
 /** Less common passes, kept in the "More drawing" group. */
@@ -524,7 +524,7 @@ export function PlanarTargetFieldSection({
         defaultOpen={false}
         icon={<ArrowRightLeft aria-hidden="true" size={16} strokeWidth={1.75} />}
         summary={vectorQuantity ? `${vectorStyle.scale.toFixed(1)}× · ${Math.round(vectorStyle.opacity * 100)}%` : "Scalar field"}
-        title="Arrows"
+        title="Vectors"
         variant="nav"
       >
         {vectorBudget !== undefined && onVectorBudgetChange ? (

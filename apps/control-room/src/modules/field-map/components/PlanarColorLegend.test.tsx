@@ -79,4 +79,47 @@ describe("PlanarColorLegend", () => {
     expect(html).toContain("rgb(226, 217, 226)");
     expect(html).not.toContain("rgb(68, 1, 84)");
   });
+
+  it("supports docked-right vertical and docked-bottom embedded layouts, hide/layout actions, and compact scientific formatting", () => {
+    const verticalHtml = renderToStaticMarkup(
+      <PlanarColorLegend
+        colormap="plasma"
+        component="magnitude"
+        layout="docked-right"
+        legendUnit="1"
+        probeScale={1}
+        quantityId="analysis:eigen:sample-0000:mode-0002"
+        range={{ min: 0, max: 41_720_000_000 }}
+        targetLabel="Mode 3 (1.09 GHz)"
+        onHide={() => undefined}
+        onLayoutChange={() => undefined}
+        onRangeChange={() => undefined}
+      />,
+    );
+    expect(verticalHtml).toContain('data-colorbar-layout="docked-right"');
+    expect(verticalHtml).toContain("linear-gradient(to top");
+    expect(verticalHtml).toContain("4.17e10");
+    expect(verticalHtml).not.toContain("analysis:eigen:sample-0000:mode-0002");
+    expect(verticalHtml).toContain('aria-label="Hide colorbar"');
+
+    const bottomHtml = renderToStaticMarkup(
+      <PlanarColorLegend
+        colormap="rdbu"
+        component="z"
+        layout="docked-bottom"
+        legendUnit="1"
+        probeScale={1}
+        quantityId="analysis:eigen:sample-0000:mode-0002"
+        range={{ min: -41_720_000_000, max: 41_720_000_000 }}
+        targetLabel="Mode 3 (1.09 GHz)"
+        onHide={() => undefined}
+        onLayoutChange={() => undefined}
+      />,
+    );
+    expect(bottomHtml).toContain('data-colorbar-layout="docked-bottom"');
+    expect(bottomHtml).toContain("linear-gradient(to right");
+    expect(bottomHtml).toContain("Mode 3 (1.09 GHz)");
+    expect(bottomHtml).toContain("-4.17e10");
+    expect(bottomHtml).toContain("4.17e10");
+  });
 });
