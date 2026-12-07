@@ -686,9 +686,10 @@ fn ffi_zhang_li_formula(
         Some("zhang_li.mumax3.v1") => Ok(
             ffi::fullmag_fdm_zhang_li_formula::FULLMAG_FDM_ZHANG_LI_MUMAX3_CENTRAL_V1,
         ),
-        Some("zhang_li.fullmag.v1") => Err(RunError {
-            message: "zhang_li.fullmag.v1 is the canonical FEM realization and is not executable on FDM CUDA; select zhang_li.mumax3.v1 or use the FDM CPU reference"
-                .to_string(),
+        Some(v @ ("zhang_li.fullmag.v1" | "zhang_li.fullmag.v2")) => Err(RunError {
+            message: format!(
+                "{v} is the canonical FEM realization and is not executable on FDM CUDA; select zhang_li.mumax3.v1 or use the FDM CPU reference"
+            ),
         }),
         Some(other) => Err(RunError {
             message: format!("unsupported FDM CUDA Zhang-Li formula_version '{other}'"),

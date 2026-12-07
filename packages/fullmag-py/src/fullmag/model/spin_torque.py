@@ -694,6 +694,7 @@ class ZhangLiSTT:
         target: RegionRef | None = None,
         lande_g: float | None = None,
         operator_version: str | None = None,
+        formula_version: str | None = None,
     ) -> None:
         # Resolve xi / beta alias
         resolved_beta = beta
@@ -717,19 +718,52 @@ class ZhangLiSTT:
             "zl_mumax3_central_v1",
         }:
             raise ValueError(f"unsupported ZhangLiSTT operator_version {operator_version!r}")
+        if formula_version is not None and formula_version not in {
+            "zhang_li.fullmag.v1",
+            "zhang_li.fullmag.v2",
+            "zhang_li.mumax3.v1",
+            "zhang_li.legacy_fullmag.v0",
+        }:
+            raise ValueError(f"unsupported ZhangLiSTT formula_version {formula_version!r}")
         canonical = (
             id is not None
             or target is not None
             or lande_g is not None
             or operator_version is not None
+            or (formula_version is not None and formula_version != "zhang_li.legacy_fullmag.v0")
         )
         if canonical:
+            if formula_version == "zhang_li.legacy_fullmag.v0":
+                raise ValueError(
+                    "legacy zhang_li.legacy_fullmag.v0 cannot be combined with canonical ZhangLiSTT fields"
+                )
             if id is None or target is None or lande_g is None:
                 raise ValueError("canonical ZhangLiSTT requires id, target, and lande_g")
             if not isinstance(target, RegionRef):
                 raise TypeError("target must be a RegionRef")
             require_positive(lande_g, "lande_g")
-            if operator_version == "zl_mumax3_central_v1" and lande_g != 2.0:
+            if formula_version == "zhang_li.mumax3.v1":
+                if operator_version is not None and operator_version != "zl_mumax3_central_v1":
+                    raise ValueError(
+                        "zhang_li.mumax3.v1 requires operator_version='zl_mumax3_central_v1'"
+                    )
+                resolved_operator = "zl_mumax3_central_v1"
+                resolved_formula = "zhang_li.mumax3.v1"
+            elif formula_version in {"zhang_li.fullmag.v1", "zhang_li.fullmag.v2"}:
+                if operator_version is not None and operator_version != "zl_central_reference_v1":
+                    raise ValueError(
+                        f"{formula_version} requires operator_version='zl_central_reference_v1'"
+                    )
+                resolved_operator = "zl_central_reference_v1"
+                resolved_formula = formula_version
+            else:
+                resolved_operator = operator_version or "zl_central_reference_v1"
+                resolved_formula = (
+                    "zhang_li.mumax3.v1"
+                    if resolved_operator == "zl_mumax3_central_v1"
+                    else "zhang_li.fullmag.v1"
+                )
+            if resolved_operator == "zl_mumax3_central_v1" and lande_g != 2.0:
                 raise ValueError(
                     "zl_mumax3_central_v1 is source-compatible with MuMax3's "
                     "fixed g=2.0; use lande_g=2.0"
@@ -737,15 +771,8 @@ class ZhangLiSTT:
             object.__setattr__(self, "id", require_non_empty(id, "id"))
             object.__setattr__(self, "target", target)
             object.__setattr__(self, "lande_g", float(lande_g))
-            resolved_operator = operator_version or "zl_central_reference_v1"
             object.__setattr__(self, "operator_version", resolved_operator)
-            object.__setattr__(
-                self,
-                "formula_version",
-                "zhang_li.mumax3.v1"
-                if resolved_operator == "zl_mumax3_central_v1"
-                else "zhang_li.fullmag.v1",
-            )
+            object.__setattr__(self, "formula_version", resolved_formula)
         else:
             object.__setattr__(self, "id", None)
             object.__setattr__(self, "target", None)
@@ -760,7 +787,11 @@ class ZhangLiSTT:
             "degree": self.degree,
             "beta": self.beta,
         }
-        if self.formula_version in {"zhang_li.fullmag.v1", "zhang_li.mumax3.v1"}:
+        if self.formula_version in {
+            "zhang_li.fullmag.v1",
+            "zhang_li.fullmag.v2",
+            "zhang_li.mumax3.v1",
+        }:
             assert self.id is not None and self.target is not None
             assert self.lande_g is not None and self.operator_version is not None
             ir.update({

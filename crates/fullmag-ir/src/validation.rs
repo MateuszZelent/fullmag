@@ -3452,7 +3452,7 @@ pub(crate) fn validate_spin_torque_modules(problem: &ProblemIR, errors: &mut Vec
                     ));
                 }
                 match formula_version.as_str() {
-                    "zhang_li.fullmag.v1" | "zhang_li.mumax3.v1" => {
+                    "zhang_li.fullmag.v1" | "zhang_li.fullmag.v2" | "zhang_li.mumax3.v1" => {
                         if schema_version.as_deref() != Some("zhang_li_torque.v1") {
                             errors.push(format!("spin_torque_modules[{index}] canonical zhang_li schema_version must be zhang_li_torque.v1"));
                         }

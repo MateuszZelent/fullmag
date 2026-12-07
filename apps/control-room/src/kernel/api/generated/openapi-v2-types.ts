@@ -24647,7 +24647,7 @@ export interface components {
         /** @enum {string} */
         WorkspaceThumbnailOrigin: "item" | "source_project";
         /** @enum {string} */
-        ZhangLiFormulaVersion: "zhang_li.fullmag.v1" | "zhang_li.mumax3.v1" | "zhang_li.legacy_fullmag.v0";
+        ZhangLiFormulaVersion: "zhang_li.fullmag.v1" | "zhang_li.fullmag.v2" | "zhang_li.mumax3.v1" | "zhang_li.legacy_fullmag.v0";
         /** @enum {string} */
         ZhangLiOperatorVersion: "zl_central_reference_v1" | "zl_mumax3_central_v1";
     };
