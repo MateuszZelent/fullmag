@@ -415,8 +415,40 @@ bool create_real_frequency_rotated_pencil(
         return false;
     }
     const PetscInt doubled_size = 2 * stiffness_rows;
+    // Exact row preallocation avoids O(N^2) PETSc SeqAIJ chunk-list growth
+    // when inserting rotated 3D FEM pencils (e.g. 29 696 DOFs in COMSOL C0).
+    // +1 per row reserves space for the structural zero diagonal inserted below.
+    std::vector<PetscInt> stiff_nnz(static_cast<std::size_t>(doubled_size), 1);
+    std::vector<PetscInt> gyro_nnz(static_cast<std::size_t>(doubled_size), 1);
+    auto count_row_nnz = [&](Mat source, std::vector<PetscInt> &target_nnz) {
+        for (PetscInt row = 0; row < stiffness_rows; ++row) {
+            PetscInt entry_count = 0;
+            const PetscInt *columns = nullptr;
+            const PetscScalar *values = nullptr;
+            if (MatGetRow(source, row, &entry_count, &columns, &values) != 0) {
+                quarantine_slepc_modal_objects(
+                    nullptr, nullptr, nullptr, stiffness, gyrotropic);
+                *graph_quarantined = true;
+                return false;
+            }
+            const PetscInt row_budget = std::max<PetscInt>(0, entry_count) + 1;
+            target_nnz[static_cast<std::size_t>(row)] = row_budget;
+            target_nnz[static_cast<std::size_t>(row + stiffness_rows)] = row_budget;
+            if (MatRestoreRow(source, row, &entry_count, &columns, &values) != 0) {
+                quarantine_slepc_modal_objects(
+                    nullptr, nullptr, nullptr, stiffness, gyrotropic);
+                *graph_quarantined = true;
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!count_row_nnz(stiffness, stiff_nnz) ||
+        !count_row_nnz(gyrotropic, gyro_nnz)) {
+        return false;
+    }
     if (MatCreateSeqAIJ(
-            PETSC_COMM_SELF, doubled_size, doubled_size, 0, nullptr,
+            PETSC_COMM_SELF, doubled_size, doubled_size, 0, stiff_nnz.data(),
             rotated_stiffness) != 0) {
         quarantine_slepc_modal_objects(
             nullptr, nullptr, nullptr, stiffness, gyrotropic,
@@ -425,7 +457,7 @@ bool create_real_frequency_rotated_pencil(
         return false;
     }
     if (MatCreateSeqAIJ(
-            PETSC_COMM_SELF, doubled_size, doubled_size, 0, nullptr,
+            PETSC_COMM_SELF, doubled_size, doubled_size, 0, gyro_nnz.data(),
             rotated_gyrotropic) != 0) {
         quarantine_slepc_modal_objects(
             nullptr, nullptr, nullptr, stiffness, gyrotropic,
@@ -1058,15 +1090,29 @@ SLEPcTinyGyrotropicModalEigenResult solve_slepc_gyrotropic_modal_eigen_attempt(
     }
     KSP ksp = nullptr;
     PC pc = nullptr;
-    const bool ksp_configured =
+    bool ksp_configured =
         STGetKSP(spectral_transform, &ksp) == 0 &&
         KSPSetType(ksp, KSPPREONLY) == 0 &&
         KSPGetPC(ksp, &pc) == 0 &&
-        PCSetType(pc, PCLU) == 0 &&
+        PCSetType(pc, PCLU) == 0;
+#if defined(PETSC_HAVE_MUMPS)
+    // Large 3D tetrahedral rotated-real pencils (e.g. COMSOL C0, 29 696 DOFs)
+    // suffer catastrophic fill-in under PETSc's built-in sequential LU. Use
+    // MUMPS with threshold partial pivoting on larger sparse matrices while
+    // keeping small unit-test pencils on the historical PETSc LU shift path.
+    if (ksp_configured && rotated_size >= 128) {
+        ksp_configured = PCFactorSetMatSolverType(pc, MATSOLVERMUMPS) == 0;
+    } else
+#endif
+    if (ksp_configured) {
         // Let PETSc reorder for nonzero pivots without perturbing operator values.
-        PCFactorReorderForNonzeroDiagonal(pc, PETSC_DECIDE) == 0 &&
-        PCFactorSetShiftType(pc, MAT_SHIFT_NONZERO) == 0 &&
-        PCFactorSetShiftAmount(pc, factorization_shift) == 0 &&
+        ksp_configured =
+            PCFactorReorderForNonzeroDiagonal(pc, PETSC_DECIDE) == 0 &&
+            PCFactorSetShiftType(pc, MAT_SHIFT_NONZERO) == 0 &&
+            PCFactorSetShiftAmount(pc, factorization_shift) == 0;
+    }
+    ksp_configured =
+        ksp_configured &&
         KSPSetTolerances(
             ksp,
             ksp_rtol,

@@ -3,9 +3,9 @@ use std::f64::consts::PI;
 
 use fullmag_ir::{
     CurrentModuleIR, CurrentTransportModelIR, EnergyTermIR, FemMeshPartIR, FemMeshPartSelector,
-    FemObjectSegmentIR, GeometryEntryIR, MeshIR, OerstedFieldModelIR, ProblemIR,
-    ResolvedChargeTransportPlanIR, SpinTransportModeIR, TimeDependenceIR, TimeEnvelopeIR,
-    TransportCouplingIR,
+    FemObjectSegmentIR, GeometryEntryIR, MeshIR, OerstedFieldModelIR, OerstedRealization,
+    ProblemIR, ResolvedChargeTransportPlanIR, SpinTransportModeIR, TimeDependenceIR,
+    TimeEnvelopeIR, TransportCouplingIR,
 };
 
 use crate::current_transport::ResolvedCurrentTransport;
@@ -37,6 +37,7 @@ pub(crate) enum ResolvedOerstedTerm {
     /// never be materialized from a prescribed current during planning.
     SolvedCurrent {
         source: String,
+        requested_realization: Option<OerstedRealization>,
     },
 }
 
@@ -113,16 +114,27 @@ pub(crate) fn resolve_fem_oersted_term(
         EnergyTermIR::OerstedField {
             model: OerstedFieldModelIR::FromCurrentSolution,
             source,
+            realization,
             ..
         } => {
             if let Some(dynamic) = resolve_solved_current_source(
                 problem,
                 term_index,
                 source,
+                *realization,
                 true,
                 charge_transport_plans,
             )? {
                 return Ok(Some(dynamic));
+            }
+            if let Some(requested) = *realization {
+                if requested != OerstedRealization::BiotSavartMidpoint {
+                    return Err(PlanError {
+                        reasons: vec![format!(
+                            "energy_terms[{term_index}] oersted_field realization '{requested:?}' requires FEM solved-current transport; prescribed current density supports only biot_savart_midpoint"
+                        )],
+                    });
+                }
             }
             resolve_fem_oersted_from_current_solution(
                 problem,
@@ -171,11 +183,26 @@ pub(crate) fn resolve_fdm_oersted_term(
         EnergyTermIR::OerstedField {
             model: OerstedFieldModelIR::FromCurrentSolution,
             source,
+            realization,
             ..
         } => {
-            if let Some(dynamic) =
-                resolve_solved_current_source(problem, term_index, source, false, &[])?
-            {
+            if let Some(requested) = *realization {
+                if requested != OerstedRealization::BiotSavartMidpoint {
+                    return Err(PlanError {
+                        reasons: vec![format!(
+                            "energy_terms[{term_index}] oersted_field realization '{requested:?}' is not supported on FDM; use FEM solved-current transport for direct_tetra_quadrature or fem_vector_potential"
+                        )],
+                    });
+                }
+            }
+            if let Some(dynamic) = resolve_solved_current_source(
+                problem,
+                term_index,
+                source,
+                *realization,
+                false,
+                &[],
+            )? {
                 return Ok(Some(dynamic));
             }
             resolve_fdm_oersted_from_current_solution(
@@ -252,6 +279,7 @@ fn resolve_solved_current_source(
     problem: &ProblemIR,
     term_index: usize,
     source: &str,
+    requested_realization: Option<OerstedRealization>,
     fem: bool,
     charge_transport_plans: &[ResolvedChargeTransportPlanIR],
 ) -> Result<Option<ResolvedOerstedTerm>, PlanError> {
@@ -274,6 +302,21 @@ fn resolve_solved_current_source(
         return Ok(None);
     }
 
+    if fem {
+        if let Some(realization) = requested_realization {
+            if !matches!(
+                realization,
+                OerstedRealization::FemVectorPotential | OerstedRealization::DirectTetraQuadrature
+            ) {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "energy_terms[{term_index}] oersted_field source '{source}' on FEM solved-current transport supports only 'fem_vector_potential' (OE-F2) or 'direct_tetra_quadrature' (OE-F1)"
+                    )],
+                });
+            }
+        }
+    }
+
     let spin_module = problem
         .spin_transport_modules
         .iter()
@@ -290,6 +333,7 @@ fn resolve_solved_current_source(
         if charge_only_bound {
             return Ok(Some(ResolvedOerstedTerm::SolvedCurrent {
                 source: source.to_string(),
+                requested_realization,
             }));
         }
         return Err(PlanError {
@@ -323,6 +367,7 @@ fn resolve_solved_current_source(
 
     Ok(Some(ResolvedOerstedTerm::SolvedCurrent {
         source: source.to_string(),
+        requested_realization,
     }))
 }
 
@@ -1101,6 +1146,7 @@ mod tests {
             id: None,
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "drive".to_string(),
+            realization: None,
         }];
 
         let resolved = resolve_oersted_term(
@@ -1137,6 +1183,7 @@ mod tests {
             id: None,
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "drive".to_string(),
+            realization: None,
         }];
 
         let err = resolve_oersted_term(
@@ -1169,6 +1216,7 @@ mod tests {
             id: None,
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "drive".to_string(),
+            realization: None,
         }];
 
         let mesh = MeshIR {
@@ -1248,6 +1296,7 @@ mod tests {
             id: None,
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "drive".to_string(),
+            realization: None,
         }];
 
         let resolved = resolve_fdm_oersted_term(

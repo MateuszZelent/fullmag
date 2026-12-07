@@ -741,6 +741,10 @@ pub enum EnergyTermIR {
         id: Option<String>,
         model: OerstedFieldModelIR,
         source: String,
+        /// Optional explicit Oersted operator realization for FEM solved-current transport
+        /// (`fem_vector_potential` = OE-F2 default, `direct_tetra_quadrature` = OE-F1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        realization: Option<OerstedRealization>,
     },
     /// Magnetoelastic coupling energy between a magnet and an elastic body.
     Magnetoelastic {
@@ -1152,6 +1156,7 @@ pub enum OerstedRealization {
     InfiniteCylinder,
     BiotSavartMidpoint,
     FemVectorPotential,
+    DirectTetraQuadrature,
 }
 
 impl Default for OerstedRealization {

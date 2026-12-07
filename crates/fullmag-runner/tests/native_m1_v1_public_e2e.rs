@@ -391,6 +391,7 @@ fn public_closed_loop_oersted_problem() -> ProblemIR {
             id: Some("oersted".into()),
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "charge".into(),
+            realization: None,
         },
     ];
     problem.physics_graph = None;

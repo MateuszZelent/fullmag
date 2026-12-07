@@ -5135,6 +5135,7 @@ class MeshData:
         element_markers: NDArray[np.uint32] | list[int],
         boundary_faces: NDArray[np.int32] | list[list[int]],
         boundary_markers: NDArray[np.uint32] | list[int],
+        facet_roles: NDArray[np.str_] | Sequence[str] | None = None,
         periodic_boundary_pairs: list[dict[str, object]] | None = None,
         periodic_node_pairs: list[dict[str, object]] | None = None,
         periodic_mesh_certificate: dict[str, object] | None = None,
@@ -5168,7 +5169,11 @@ class MeshData:
             cell_nodes=tet.reshape(-1),
             element_markers=element_markers,
             facet_types=["tri3"] * len(tri),
-            facet_roles=["exterior"] * len(tri),
+            facet_roles=(
+                list(facet_roles)
+                if facet_roles is not None
+                else ["exterior"] * len(tri)
+            ),
             facet_offsets=np.arange(0, 3 * len(tri) + 1, 3, dtype=np.int64),
             facet_nodes=tri.reshape(-1),
             boundary_markers=boundary_markers,

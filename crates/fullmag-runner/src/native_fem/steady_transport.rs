@@ -327,7 +327,14 @@ pub(crate) fn execute_native_fem_steady_transport_plans(
         Some(fullmag_ir::OerstedRealization::FemVectorPotential) => {
             NativeFemSteadyTransportOerstedMethod::FemVectorPotential
         }
-        _ => NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
+        Some(fullmag_ir::OerstedRealization::DirectTetraQuadrature)
+        | Some(fullmag_ir::OerstedRealization::BiotSavartMidpoint)
+        | None => NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
+        Some(fullmag_ir::OerstedRealization::InfiniteCylinder) => {
+            return Err(RunError {
+                message: "FEM steady transport Oersted does not support infinite_cylinder realization".into(),
+            });
+        }
     };
     if oersted_method == NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature {
         let oersted_evaluation_count = prepared
@@ -4539,6 +4546,114 @@ mod tests {
         let error =
             preflight_direct_oersted_pair_budget_for_evaluations(2, 2, usize::MAX).unwrap_err();
         assert!(error.message.contains("global pair count overflows"));
+    }
+
+    #[test]
+    fn normal_runtime_dispatches_explicit_oe_f1_direct_tetra_and_oe_f2_vector_potential() {
+        // 1. On the nontrivial-topology external-lead loop (chi != 1), explicit OE-F1
+        //    succeeds with non-zero Biot-Savart quadrature field, while OE-F2 fails closed
+        //    on its harmonic-domain topology certificate.
+        let mut plan_oe_f1 = external_lead_stage_plan();
+        plan_oe_f1.oersted_realization =
+            Some(fullmag_ir::OerstedRealization::DirectTetraQuadrature);
+        let bundle_oe_f1 = execute_native_fem_steady_transport_plans(&plan_oe_f1)
+            .expect("explicit OE-F1 direct_tetra_quadrature must succeed on external-lead loop")
+            .expect("transport bundle");
+        let h_f1 = bundle_oe_f1
+            .oersted_field_xyz
+            .as_ref()
+            .expect("OE-F1 nodal Oersted field");
+        assert!(h_f1.iter().all(|v| v.is_finite()));
+        assert!(h_f1.iter().any(|v| v.abs() > 0.0));
+        assert_eq!(
+            bundle_oe_f1.provenance[0].oersted_source_kind.as_deref(),
+            Some("fem_conservative_current_rt0_view.v1")
+        );
+
+        let mut plan_oe_f2_loop = external_lead_stage_plan();
+        plan_oe_f2_loop.oersted_realization =
+            Some(fullmag_ir::OerstedRealization::FemVectorPotential);
+        let loop_err = execute_native_fem_steady_transport_plans(&plan_oe_f2_loop)
+            .err()
+            .expect("OE-F2 must fail closed on nontrivial harmonic external-lead domain");
+        assert!(loop_err.message.contains("OE-F2 topology certificate"));
+
+        // 2. On a simply-connected 3D cube (chi = 1) with ClosedGeometry RT0 view,
+        //    both OE-F1 and OE-F2 succeed and publish their distinct canonical source kinds.
+        let mut simply_connected = external_lead_stage_plan();
+        if let Some(view) = simply_connected.spin_transport_plans[0]
+            .fem_cpu_double
+            .as_mut()
+            .and_then(|descriptor| descriptor.conservative_current_view.as_mut())
+        {
+            for face in &mut view.boundary_faces {
+                if face.role == fullmag_ir::ConservativeCurrentBoundaryRoleIR::ClosureInterface {
+                    face.role = fullmag_ir::ConservativeCurrentBoundaryRoleIR::SourceCut;
+                    face.circuit_id = Some("x-cut".into());
+                } else {
+                    face.role = fullmag_ir::ConservativeCurrentBoundaryRoleIR::InsulatingOuter;
+                    face.circuit_id = None;
+                }
+            }
+            view.closure = fullmag_ir::ConservativeCurrentClosureIR::ClosedGeometry {
+                operator_version: "fem_closed_current_geometry.v1".into(),
+                revision: "closed-cube-r1".into(),
+                digest: "closed-cube-digest-r1".into(),
+                source_cuts: vec![fullmag_ir::ConservativeCurrentSourceCutIR {
+                    id: "x-cut".into(),
+                    translation_m: [1.0, 0.0, 0.0],
+                    potential_drop_v: -1.0,
+                    face_pairs: vec![
+                        fullmag_ir::ConservativeCurrentSourceCutFacePairIR {
+                            minus_face_vertex_ids: [1, 5, 8],
+                            plus_face_vertex_ids: [2, 6, 7],
+                        },
+                        fullmag_ir::ConservativeCurrentSourceCutFacePairIR {
+                            minus_face_vertex_ids: [1, 4, 8],
+                            plus_face_vertex_ids: [2, 3, 7],
+                        },
+                    ],
+                }],
+            };
+        }
+
+        let mut sc_f1 = simply_connected.clone();
+        sc_f1.oersted_realization = Some(fullmag_ir::OerstedRealization::DirectTetraQuadrature);
+        let sc_bundle_f1 = execute_native_fem_steady_transport_plans(&sc_f1)
+            .expect("OE-F1 must succeed on simply-connected cube")
+            .expect("transport bundle");
+        assert_eq!(
+            sc_bundle_f1.provenance[0].oersted_source_kind.as_deref(),
+            Some("fem_conservative_current_rt0_view.v1")
+        );
+
+        let mut sc_f2 = simply_connected;
+        sc_f2.oersted_realization = Some(fullmag_ir::OerstedRealization::FemVectorPotential);
+        let sc_bundle_f2 = execute_native_fem_steady_transport_plans(&sc_f2)
+            .expect("OE-F2 must succeed on simply-connected cube")
+            .expect("transport bundle");
+        let h_sc_f2 = sc_bundle_f2
+            .oersted_field_xyz
+            .as_ref()
+            .expect("OE-F2 nodal Oersted field");
+        assert!(h_sc_f2.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            sc_bundle_f2.provenance[0].oersted_source_kind.as_deref(),
+            Some("fem_conservative_current_rt0_vector_potential.v1")
+        );
+        assert_eq!(
+            sc_bundle_f1.oersted_field_xyz.as_ref().unwrap().len(),
+            h_sc_f2.len()
+        );
+
+        // 3. Unsupported infinite_cylinder fails closed.
+        let mut plan_invalid = external_lead_stage_plan();
+        plan_invalid.oersted_realization =
+            Some(fullmag_ir::OerstedRealization::InfiniteCylinder);
+        let err = execute_native_fem_steady_transport_plans(&plan_invalid)
+            .err()
+            .expect("infinite_cylinder must fail closed in steady transport");
+        assert!(err.message.contains("infinite_cylinder"));
     }
 }
 

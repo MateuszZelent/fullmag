@@ -20127,6 +20127,15 @@
           "problem_ir": "id",
           "required": false,
           "validation": "non-empty when supplied; otherwise derived as `oersted:<source>`"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Numerical realization strategy for demagnetization.",
+          "name": "realization",
+          "required": false
         }
       ],
       "summary": "Oersted field driven by a named current-transport solution.",
@@ -51461,6 +51470,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "59f6f1f51de10ca487b272c492a30300cccbbb7db7f59903c6a8f030625d7d1c",
+  "schema_sha256": "f1594dad31bf2cbc1928a5e3aa2f715c721f2162dbaa290c12f79d99e44961cf",
   "schema_version": "dsl_schema.v1"
 }

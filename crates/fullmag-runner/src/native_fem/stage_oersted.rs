@@ -141,7 +141,14 @@ impl StageOerstedProvider {
             Some(fullmag_ir::OerstedRealization::FemVectorPotential) => {
                 NativeFemSteadyTransportOerstedMethod::FemVectorPotential
             }
-            _ => NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
+            Some(fullmag_ir::OerstedRealization::DirectTetraQuadrature)
+            | Some(fullmag_ir::OerstedRealization::BiotSavartMidpoint)
+            | None => NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
+            Some(fullmag_ir::OerstedRealization::InfiniteCylinder) => {
+                return Err(RunError {
+                    message: "FEM stage Oersted callback does not support infinite_cylinder realization".into(),
+                });
+            }
         };
         let (target_points, magnetic_node_indices) = match method {
             NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature => {

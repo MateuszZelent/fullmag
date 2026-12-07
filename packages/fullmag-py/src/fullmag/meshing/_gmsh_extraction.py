@@ -1167,6 +1167,28 @@ def _extract_mesh_data(
             provisional_interface_markers,
         )
 
+    # Compact away unreferenced 0D geometric construction nodes (e.g. Gmsh
+    # Circle arc centers emitted by shared-GEO ring/antidot geometries) that
+    # belong to no volume cell or boundary facet and would otherwise receive
+    # zero FEM projection mass during recovery.
+    if nodes.shape[0] > 0 and (cell_nodes_array.size > 0 or facet_nodes_array.size > 0):
+        used_mask = np.zeros(nodes.shape[0], dtype=bool)
+        if cell_nodes_array.size > 0:
+            used_mask[cell_nodes_array] = True
+        if facet_nodes_array.size > 0:
+            used_mask[facet_nodes_array] = True
+        if not bool(np.all(used_mask)):
+            kept_indices = np.flatnonzero(used_mask)
+            remap = np.full(nodes.shape[0], -1, dtype=np.int32)
+            remap[kept_indices] = np.arange(kept_indices.size, dtype=np.int32)
+            nodes = nodes[kept_indices]
+            node_tags = np.asarray(node_tags, dtype=np.int64)[kept_indices]
+            node_index, _ = _build_node_lookup(node_tags)
+            if cell_nodes_array.size > 0:
+                cell_nodes_array = remap[cell_nodes_array]
+            if facet_nodes_array.size > 0:
+                facet_nodes_array = remap[facet_nodes_array]
+
     aligned_quality = _align_quality_report_to_element_tags(
         quality,
         extracted_element_tags,

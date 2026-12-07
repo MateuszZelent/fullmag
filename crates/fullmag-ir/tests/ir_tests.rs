@@ -7210,6 +7210,7 @@ fn oersted_field_source_must_reference_current_transport() {
         id: None,
         model: OerstedFieldModelIR::FromCurrentSolution,
         source: "drive".to_string(),
+        realization: None,
     });
 
     let errors = ir
@@ -7237,6 +7238,7 @@ fn oersted_stable_identity_round_trips_and_rejects_empty_present_id() {
         id: Some("oe:drive".to_string()),
         model: OerstedFieldModelIR::FromCurrentSolution,
         source: "drive".to_string(),
+        realization: None,
     });
 
     let encoded = serde_json::to_value(&ir).expect("serialize stable Oersted id");
@@ -7288,6 +7290,7 @@ fn validation_rejects_multiple_oersted_terms() {
             id: None,
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "drive".to_string(),
+            realization: None,
         },
     ];
 

@@ -360,6 +360,7 @@ fn public_fdm_gpu_m1_rejects_every_unqualified_extension_without_fallback() {
             id: None,
             model: fullmag_ir::OerstedFieldModelIR::FromCurrentSolution,
             source: "charge".into(),
+            realization: None,
         });
     cases.push((
         "Oersted coupling",

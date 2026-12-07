@@ -838,6 +838,7 @@ fn build_problem(
             id: Some("mtj_oersted".to_string()),
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "mtj_charge".to_string(),
+            realization: None,
         },
     ];
     ir.validation_profile.execution_mode = ExecutionMode::Strict;

@@ -1054,6 +1054,28 @@ impl MeshTopology {
         let mut element_stiffness = Vec::with_capacity(n_elements);
         let mut magnetic_total_volume = 0.0;
 
+        let bbox_scale = coords
+            .iter()
+            .fold(None::<([f64; 3], [f64; 3])>, |acc, node| match acc {
+                Some((mut min, mut max)) => {
+                    for axis in 0..3 {
+                        min[axis] = min[axis].min(node[axis]);
+                        max[axis] = max[axis].max(node[axis]);
+                    }
+                    Some((min, max))
+                }
+                None => Some((*node, *node)),
+            })
+            .map(|(min, max)| {
+                (max[0] - min[0])
+                    .abs()
+                    .max((max[1] - min[1]).abs())
+                    .max((max[2] - min[2]).abs())
+            })
+            .unwrap_or(1.0);
+        let scale_len = if bbox_scale > 0.0 { bbox_scale } else { 1.0 };
+        let det_threshold = (scale_len.powi(3) * 1e-18 * 6.0).max(f64::MIN_POSITIVE);
+
         for (element_index, element) in elements.iter().enumerate() {
             let p0 = coords[element[0] as usize];
             let p1 = coords[element[1] as usize];
@@ -1064,7 +1086,7 @@ impl MeshTopology {
             let d2 = sub(p2, p0);
             let d3 = sub(p3, p0);
             let det = dot(d1, cross(d2, d3));
-            if det.abs() <= ZERO_THRESHOLD {
+            if det.abs() <= det_threshold {
                 return Err(EngineError::new(
                     "degenerate tetrahedral element encountered in MeshIR",
                 ));
