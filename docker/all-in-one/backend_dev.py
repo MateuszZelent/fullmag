@@ -1616,7 +1616,7 @@ def _copy_regular_file(source: Path, target: Path, source_mode: int, label: str)
     os.chmod(target, 0o755 if source_mode & 0o111 else 0o644)
 
 
-PACKAGE_LIBRARY_PREFIXES = ("libfullmag_fdm.so", "libfullmag_fem.so")
+PACKAGE_LIBRARY_PREFIXES = ("libfullmag_fdm.so", "libfullmag_fem.so", "libfullmag_postprocess.so")
 
 
 def _resolve_package_library_alias(source_lib: Path, child: Path) -> Path:
@@ -2050,6 +2050,10 @@ def _build_environment(
         / "fullmag-fem-sys-stable"
         / "out"
         / "native-build",
+        "FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT": native_target_build_root
+        / "fullmag-postprocess-sys-stable"
+        / "out"
+        / "postprocess-cmake-build",
     }
     environment = dict(os.environ)
     environment.update(
@@ -2099,6 +2103,7 @@ def _build_environment(
             _fail(f"DEV compilation requires {DEV_CUDA_ARCHITECTURES_ENV} from the managed launcher")
         environment["FULLMAG_CUDA_ARCHITECTURES"] = architectures
         environment["FULLMAG_FDM_CUDA_ARCHITECTURES"] = architectures
+        environment["FULLMAG_POSTPROCESS_CUDA_ARCHITECTURES"] = architectures
         _log_phase("cuda", "architectures", target=architectures)
     for path in (build_root / "cargo", build_root / "home", build_root / "tmp"):
         _ensure_directory(path, f"build directory {path}")
@@ -2122,6 +2127,11 @@ def _hash_package(root: Path) -> list[dict[str, Any]]:
         matches = sorted(root.glob(pattern))
         if not matches or any(path.is_symlink() or not path.is_file() for path in matches):
             _fail(f"built package is missing native library family: {pattern}")
+        libraries.extend(matches)
+    for pattern in ("lib/libfullmag_postprocess.so*",):
+        matches = sorted(root.glob(pattern))
+        if any(path.is_symlink() or not path.is_file() for path in matches):
+            _fail(f"built package contains invalid native library family: {pattern}")
         libraries.extend(matches)
     selected: set[Path] = set()
     for relative in REQUIRED_PACKAGE_PATHS:

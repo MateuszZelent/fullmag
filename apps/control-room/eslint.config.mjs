@@ -16,6 +16,7 @@ const eslintConfig = defineConfig([
     ".fullmag/**",
     "out/**",
     "build/**",
+    "public/docs/**",
     "storybook-static/**",
     "next-env.d.ts",
     "target-host/**",

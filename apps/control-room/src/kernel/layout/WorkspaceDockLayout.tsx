@@ -51,9 +51,35 @@ import { useWorkspaceSessionMode } from "./WorkspaceContentScope";
 import { workspaceSurfaceForViewportModule } from "./workspaceSessionMode";
 import { WorkspaceSideRail } from "./WorkspaceSideRail";
 
-/* Height of the dock header (tab strip + run status) kept by a collapsed
-   dock; matches .fm-footer__bar plus the panel frame border. */
-const BOTTOM_DOCK_COLLAPSED_SIZE = "42px";
+const BOTTOM_DOCK_LAYOUT_AUTO_SAVE_ID = "fullmag-workspace-main:retained-v1";
+const BOTTOM_DOCK_MIN_RESTORED_PERCENT = 10;
+
+/**
+ * Earlier versions persisted a folded (42px, ~4-5%) or hidden (0%) ratio into
+ * `fullmag-workspace-main:retained-v1`. Drop any such poisoned entry before the
+ * vertical `ResizablePanelGroup` mounts so expanding opens to the default split.
+ */
+function sanitizeStoredBottomDockLayout(): void {
+  if (typeof window === "undefined") return;
+  try {
+    const raw = window.localStorage.getItem(BOTTOM_DOCK_LAYOUT_AUTO_SAVE_ID);
+    if (!raw) return;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return;
+    }
+    const bottom = (parsed as Record<string, unknown>)["panel-bottom"];
+    if (
+      typeof bottom === "number" &&
+      Number.isFinite(bottom) &&
+      bottom < BOTTOM_DOCK_MIN_RESTORED_PERCENT
+    ) {
+      window.localStorage.removeItem(BOTTOM_DOCK_LAYOUT_AUTO_SAVE_ID);
+    }
+  } catch {
+    /* Storage is optional. */
+  }
+}
 
 interface SortableWorkspaceColumnProps {
   column: WorkspaceColumnLayout;
@@ -245,6 +271,7 @@ export function WorkspaceDockLayout() {
 
   useEffect(() => {
     const restore = (event?: Event) => {
+      sanitizeStoredBottomDockLayout();
       let layout = DEFAULT_WORKSPACE_LAYOUT;
       try {
         layout = restoreWorkspaceLayout(
@@ -316,6 +343,7 @@ export function WorkspaceDockLayout() {
       visible,
     ],
   );
+  const bottomDockHidden = !dockedPanels["panel-bottom"] && !bottomDockFolded;
   const resetInspectorWidth = useCallback(() => {
     const initial = DEFAULT_WORKSPACE_LAYOUT.columns.find(
       (column) => column.slotId === "panel-right",
@@ -353,17 +381,18 @@ export function WorkspaceDockLayout() {
 
     for (const [id, panel] of Object.entries(panels.current)) {
       if (!panel || dockedPanels[id] === undefined) continue;
+      // Folded (42px) and hidden (0px) bottom dock heights are pinned via
+      // data-folded / data-dock-hidden CSS flex rules so react-resizable-panels
+      // keeps the user's expanded split ratio intact without resize/restore races.
+      if (id === "panel-bottom") continue;
       if (hideNarrowSides && (id === "panel-left" || id === "panel-right")) continue;
       if (dockedPanels[id]) {
         if (panel.isCollapsed()) panel.expand();
-      } else {
-        if (!panel.isCollapsed()) panel.collapse();
-        if (id === "panel-bottom") {
-          panel.resize(bottomDockFolded ? BOTTOM_DOCK_COLLAPSED_SIZE : "0px");
-        }
+      } else if (!panel.isCollapsed()) {
+        panel.collapse();
       }
     }
-  }, [bottomDockFolded, dockedPanels, dockState.restored]);
+  }, [dockedPanels, dockState.restored]);
 
   const columns = dockState.layout.columns.filter(
     (column) => column.slotId !== "viewport-aux" || hasAuxViewportModule,
@@ -430,11 +459,11 @@ export function WorkspaceDockLayout() {
       tabIndex={-1}
     >
       <ResizablePanelGroup
-        autoSaveId="fullmag-workspace-main:retained-v1"
+        autoSaveId={BOTTOM_DOCK_LAYOUT_AUTO_SAVE_ID}
         direction="vertical"
         panelCount={2}
       >
-        <ResizablePanel defaultSize="78%" id="workspace-main" minSize="160px">
+        <ResizablePanel id="workspace-main" minSize="160px">
           <div className="fm-workspace-main-row">
             <WorkspaceSideRail side="left" />
             <SortableList
@@ -546,21 +575,18 @@ export function WorkspaceDockLayout() {
         <ResizableHandle
           className="fm-resize-handle--horizontal"
           aria-label="Resize bottom diagnostics"
-          disabled={bottomDockFolded}
-          style={
-            dockedPanels["panel-bottom"] === false && !bottomDockFolded
-              ? { display: "none" }
-              : undefined
-          }
+          disabled={bottomDockFolded || bottomDockHidden}
+          style={bottomDockHidden ? { display: "none" } : undefined}
         />
         <ResizablePanel
           defaultSize={`${dockState.layout.bottomDockDefaultSize}%`}
           minSize="100px"
           className="fm-workspace-bottom-panel"
           data-folded={bottomDockFolded || undefined}
+          data-dock-hidden={bottomDockHidden || undefined}
           id="panel-bottom"
-          collapsible
-          collapsedSize={bottomDockFolded ? BOTTOM_DOCK_COLLAPSED_SIZE : 0}
+          collapsible={false}
+          style={bottomDockFolded ? { overflow: "hidden" } : undefined}
           panelRef={(handle) => {
             panels.current["panel-bottom"] = handle;
           }}

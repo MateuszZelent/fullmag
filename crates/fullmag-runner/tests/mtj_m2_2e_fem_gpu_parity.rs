@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fullmag_ir::*;
 use fullmag_plan::mtj::{
-    ERR_MTJ_BARRIER_BREAKDOWN_EXCEEDED, ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN,
-    ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE,
+    ERR_MTJ_BARRIER_BREAKDOWN_EXCEEDED, ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH,
+    ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN,
 };
 use fullmag_plan::plan;
 use fullmag_runner::hysteresis::{HysteresisMetrics, HysteresisPoint};
@@ -2969,7 +2969,8 @@ fn fem_gpu_mtj_fail_closed_and_auto_provenance_contracts() {
         err_abm3.reasons
     );
 
-    // 4. Forced GPU + SolvedAntennaDrive fails closed
+    // 4. Forced GPU + unresolved SolvedAntennaDrive fails closed (M3.1 admits
+    // valid solved antenna drives on FEM GPU and rejects missing drive_id).
     let mut ant = with_runtime_device(base.clone(), "cuda");
     ant.external_circuits.push(ExternalCircuitIR {
         id: "circ_ant".to_string(),
@@ -2995,13 +2996,22 @@ fn fem_gpu_mtj_fail_closed_and_auto_provenance_contracts() {
         field_line_drive: Some(serde_json::json!({ "drive_id": "ant1" })),
         enabled: true,
     });
-    let err_ant = plan(&ant).expect_err("forced GPU SolvedAntennaDrive must fail closed");
+    let err_ant = plan(&ant).expect_err("forced GPU unresolved SolvedAntennaDrive must fail closed");
     assert!(
         err_ant
             .reasons
             .iter()
-            .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)),
-        "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}, got {:?}",
+            .any(|r| r.contains(ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH)
+                && r.contains("missing solved_antenna_drive 'ant1'")),
+        "expected {ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH} missing drive_id, got {:?}",
+        err_ant.reasons
+    );
+    assert!(
+        err_ant
+            .reasons
+            .iter()
+            .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)),
+        "expected {ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}, got {:?}",
         err_ant.reasons
     );
 

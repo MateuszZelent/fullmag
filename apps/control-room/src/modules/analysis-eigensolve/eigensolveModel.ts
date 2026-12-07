@@ -710,22 +710,60 @@ export async function loadNativeEigenModesForSource(
         }
       : undefined;
 
+  interface LiveEigenResultsApiLike {
+    readonly analysis?: {
+      readonly results?: {
+        readonly datasets?: (
+          runId: string,
+          query?: Record<string, unknown>,
+          options?: { sessionScopeKey?: string; signal?: AbortSignal },
+        ) => Promise<AnalysisResultDatasetCatalogResource>;
+        readonly items?: (
+          runId: string,
+          datasetId: string,
+          query?: { limit?: number },
+          options?: { sessionScopeKey?: string; signal?: AbortSignal },
+        ) => Promise<AnalysisResultItemPageResource>;
+      };
+    };
+  }
+  const maybeLiveApi = deps.clientOptions?.api as LiveEigenResultsApiLike | undefined;
+  const liveDatasetsFn = maybeLiveApi?.analysis?.results?.datasets;
+  const liveItemsFn = maybeLiveApi?.analysis?.results?.items;
+  const useLiveApi =
+    source.kind === "active-study" &&
+    !folderPath &&
+    !projectId &&
+    typeof liveDatasetsFn === "function" &&
+    typeof liveItemsFn === "function" &&
+    (runId === "current" || Boolean(deps.clientOptions?.sessionScopeKey));
+  const sessionScopeKey = deps.clientOptions?.sessionScopeKey ?? undefined;
+
   const listDatasets =
     deps.fetchDatasets ??
     ((rid: string, q?: RunScopedDatasetsQuery, sig?: AbortSignal) =>
-      fetchRunScopedDatasets(rid, q, deps.client ?? { sessionless: true, ...deps.clientOptions }, {
-        signal: sig,
-      }));
+      useLiveApi && liveDatasetsFn
+        ? liveDatasetsFn(rid, {}, { sessionScopeKey, signal: sig })
+        : fetchRunScopedDatasets(rid, q, deps.client ?? { sessionless: true, ...deps.clientOptions }, {
+            signal: sig,
+          }));
   const loadItems =
     deps.fetchDatasetItems ??
     ((rid: string, did: string, q?: RunScopedDatasetsQuery, sig?: AbortSignal) =>
-      fetchRunScopedDatasetItems(
-        rid,
-        did,
-        q,
-        deps.client ?? { sessionless: true, ...deps.clientOptions },
-        { signal: sig },
-      ));
+      useLiveApi && liveItemsFn
+        ? liveItemsFn(
+            rid,
+            did,
+            { limit: q?.limit ?? 200 },
+            { sessionScopeKey, signal: sig },
+          )
+        : fetchRunScopedDatasetItems(
+            rid,
+            did,
+            q,
+            deps.client ?? { sessionless: true, ...deps.clientOptions },
+            { signal: sig },
+          ));
 
   const catalog = await listDatasets(runId, query, signal);
   const datasets = Array.isArray(catalog?.items) ? catalog.items : [];

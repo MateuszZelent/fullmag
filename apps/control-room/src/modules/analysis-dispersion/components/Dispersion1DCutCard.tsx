@@ -216,6 +216,14 @@ function SkfIntensityHeatmapCanvas({
   const [hover, setHover] = useState<HoverReadout | null>(null);
   const [dragBox, setDragBox] = useState<DragBoxState | null>(null);
 
+  const viewRef = useRef<SkfHeatmapViewRange>(viewRange);
+  const fullRef = useRef<SkfHeatmapViewRange>(fullRange);
+  const onViewRangeChangeRef = useRef(onViewRangeChange);
+  useEffect(() => {
+    viewRef.current = viewRange;
+    fullRef.current = fullRange;
+    onViewRangeChangeRef.current = onViewRangeChange;
+  }, [viewRange, fullRange, onViewRangeChange]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -296,20 +304,20 @@ function SkfIntensityHeatmapCanvas({
       const u = Math.max(0, Math.min(1, (cx - pad.left) / plotW));
       const v = Math.max(0, Math.min(1, 1 - (cy - pad.top) / plotH));
 
-      const cur = viewRange;
-      const full = fullRange;
+      const cur = viewRef.current;
+      const full = fullRef.current;
       const anchorK = cur.kMin + u * (cur.kMax - cur.kMin);
       const anchorF = cur.fMin + v * (cur.fMax - cur.fMin);
       const factor = event.deltaY > 0 ? 1.22 : 1 / 1.22;
       const factorK = event.altKey ? 1 : factor;
       const factorF = event.shiftKey ? 1 : factor;
-      onViewRangeChange(
+      onViewRangeChangeRef.current(
         zoomSkfViewRange(cur, full, anchorK, anchorF, factorK, factorF),
       );
     };
     canvas.addEventListener("wheel", handleWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", handleWheel);
-  }, [fullRange, height, onViewRangeChange, pad.left, pad.top, plotH, plotW, viewRange, width]);
+  }, [height, pad.left, pad.top, plotH, plotW, width]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

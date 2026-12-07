@@ -298,7 +298,7 @@ install-cli install-cli-dev install-cli-static:
 	fi; \
 	cp "$$cargo_target_profile_dir/lib_fullmag_core.so" "$(FULLMAG_INTERNAL_INSTALL_ROOT)/_fullmag_core.so.new"; \
 	mv -f "$(FULLMAG_INTERNAL_INSTALL_ROOT)/_fullmag_core.so.new" "$(FULLMAG_INTERNAL_INSTALL_ROOT)/_fullmag_core.so"; \
-	rm -f "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/"libfullmag_fdm.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/"libfullmag_fem.so*; \
+	rm -f "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/"libfullmag_fdm.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/"libfullmag_fem.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/"libfullmag_postprocess.so*; \
 	if [ -n "$${FULLMAG_FDM_NATIVE_BUILD_ROOT:-}" ]; then \
 		fdm_root="$${FULLMAG_FDM_NATIVE_BUILD_ROOT}"; \
 		case "$$fdm_root" in \
@@ -335,6 +335,15 @@ install-cli install-cli-dev install-cli-static:
 			fi; \
 			if [ -n "$$fem_dir" ]; then cp -a "$$fem_dir"/libfullmag_fem.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/" 2>/dev/null || true; fi; \
 		fi; \
+	fi; \
+	if [ -n "$${FULLMAG_POSTPROCESS_LIB_DIR:-}" ] && [ -d "$${FULLMAG_POSTPROCESS_LIB_DIR}" ]; then \
+		cp -a "$${FULLMAG_POSTPROCESS_LIB_DIR}"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/" 2>/dev/null || true; \
+	elif [ -n "$${FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT:-}" ]; then \
+		pp_dir=$$((find "$${FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT}" -name 'libfullmag_postprocess.so*' -type f -printf '%T@ %h\n' 2>/dev/null || true) | sort -nr | awk 'NR==1 { print $$2 }'); \
+		if [ -n "$$pp_dir" ]; then cp -a "$$pp_dir"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/" 2>/dev/null || true; fi; \
+	else \
+		pp_dir=$$((find "$$cargo_target_profile_dir/build" -path '*fullmag-postprocess-sys*/out/*/libfullmag_postprocess.so*' -type f -printf '%T@ %h\n' 2>/dev/null || true) | sort -nr | awk 'NR==1 { print $$2 }'); \
+		if [ -n "$$pp_dir" ]; then cp -a "$$pp_dir"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/" 2>/dev/null || true; fi; \
 	fi; \
 	printf '%s\n' "$$build_mode" > "$(FULLMAG_INTERNAL_INSTALL_ROOT)/launcher-build-mode"
 	@mkdir -p "$(FULLMAG_INTERNAL_INSTALL_ROOT)/bin"
