@@ -9698,7 +9698,7 @@ fn cuda_qualified_extended_multilayer_operator_cases() -> Vec<(ProblemIR, &'stat
     cases.push((xy_offset, "xy_offset"));
 
     let mut fp32 = cuda_three_d_identity_multilayer_problem();
-    fp32.backend_policy.precision = fullmag_ir::ExecutionPrecision::Single;
+    fp32.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
     cases.push((fp32, "cuda_fp32"));
 
     cases
@@ -9720,7 +9720,7 @@ fn cuda_multilayer_admits_two_d_stack_push_pull_heterogeneous_hz_xy_offset_and_f
     }
 
     let mut fp32_spatial = cuda_three_d_identity_multilayer_problem();
-    fp32_spatial.backend_policy.precision = fullmag_ir::ExecutionPrecision::Single;
+    fp32_spatial.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
     fp32_spatial.materials[0].ms_field = Some(vec![800e3; 200]);
     assert_cuda_multilayer_rejects_reason(
         &fp32_spatial,
