@@ -73,30 +73,39 @@ const server = createPortalServer({
   catalogEntries,
 });
 
+let shuttingDown = false;
+let remoteSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
 // Background continuous remote HEAD, diff-impact, and GitHub Actions CI artifact syncer
 if (remoteSync.configured) {
-  const runRemoteSync = async () => {
-    try {
-      const summary = await remoteSync.syncAll();
-      if (summary.errors.length > 0) {
-        console.warn(
+  const scheduleNextRemoteSync = (delayMs: number) => {
+    remoteSyncTimer = setTimeout(async () => {
+      try {
+        const summary = await remoteSync.syncAll();
+        if (summary.errors.length > 0) {
+          console.warn(
+            JSON.stringify({
+              event: "fullmagvalid.remote_sync.partial",
+              ...summary,
+            }),
+          );
+        }
+      } catch (err) {
+        console.error(
           JSON.stringify({
-            event: "fullmagvalid.remote_sync.partial",
-            ...summary,
+            event: "fullmagvalid.remote_sync.error",
+            message: err instanceof Error ? err.message : String(err),
           }),
         );
+      } finally {
+        if (!shuttingDown) {
+          scheduleNextRemoteSync(config.githubRemote.syncIntervalS * 1000);
+        }
       }
-    } catch (err) {
-      console.error(
-        JSON.stringify({
-          event: "fullmagvalid.remote_sync.error",
-          message: err instanceof Error ? err.message : String(err),
-        }),
-      );
-    }
+    }, delayMs);
+    remoteSyncTimer.unref();
   };
-  setTimeout(() => void runRemoteSync(), 3_000).unref();
-  setInterval(() => void runRemoteSync(), config.githubRemote.syncIntervalS * 1000).unref();
+  scheduleNextRemoteSync(3_000);
 }
 
 // Background scheduler ticker (idempotent logical keys guard against duplicates across restarts).
@@ -131,10 +140,13 @@ server.listen(config.port, config.host, () => {
   );
 });
 
-let shuttingDown = false;
 function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (remoteSyncTimer !== null) {
+    clearTimeout(remoteSyncTimer);
+    remoteSyncTimer = null;
+  }
   console.log(JSON.stringify({ event: "fullmagvalid.portal.shutdown", signal }));
   server.close(() => {
     store.close();

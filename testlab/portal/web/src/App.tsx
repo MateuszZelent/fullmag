@@ -560,20 +560,54 @@ export function App() {
       }
     };
 
+    let disposed = false;
+    let remoteRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let remoteRefreshInFlight = false;
+    let remoteRefreshPending = false;
+    const flushRemoteRefresh = () => {
+      if (disposed) return;
+      if (remoteRefreshInFlight) {
+        remoteRefreshPending = true;
+        return;
+      }
+      remoteRefreshInFlight = true;
+      remoteRefreshPending = false;
+      void Promise.all([
+        testlabApi.getRemoteStatus().then((data) => {
+          if (!disposed) setRemoteStatus(data);
+        }).catch(() => {}),
+        testlabApi
+          .listScenarios({ include_freshness: true, ref_name: "master" })
+          .then((freshScenarios) => {
+            if (disposed) return;
+            setScenarios(freshScenarios);
+            setSelectedScenario((prev) => {
+              if (!prev) return prev;
+              const match = freshScenarios.find((s) => s.scenario_id === prev.scenario_id);
+              return match ? { ...prev, freshness: match.freshness ?? prev.freshness } : prev;
+            });
+          })
+          .catch(() => {}),
+      ]).finally(() => {
+        remoteRefreshInFlight = false;
+        if (disposed) return;
+        setHistoryRefreshNonce((n) => n + 1);
+        if (remoteRefreshPending) {
+          remoteRefreshPending = false;
+          remoteRefreshTimer = setTimeout(flushRemoteRefresh, 400);
+        }
+      });
+    };
+
     const onRemoteUpdated = () => {
-      void testlabApi.getRemoteStatus().then(setRemoteStatus).catch(() => {});
-      void testlabApi
-        .listScenarios({ include_freshness: true, ref_name: "master" })
-        .then((freshScenarios) => {
-          setScenarios(freshScenarios);
-          setSelectedScenario((prev) => {
-            if (!prev) return prev;
-            const match = freshScenarios.find((s) => s.scenario_id === prev.scenario_id);
-            return match ? { ...prev, freshness: match.freshness ?? prev.freshness } : prev;
-          });
-        })
-        .catch(() => {});
-      setHistoryRefreshNonce((n) => n + 1);
+      if (disposed) return;
+      if (remoteRefreshTimer !== null) {
+        clearTimeout(remoteRefreshTimer);
+      }
+      remoteRefreshTimer = setTimeout(() => {
+        remoteRefreshTimer = null;
+        flushRemoteRefresh();
+      }, 400);
     };
 
     es.addEventListener("run.updated", onRunUpdated as EventListener);
@@ -583,6 +617,10 @@ export function App() {
     es.addEventListener("remote.updated", onRemoteUpdated as EventListener);
 
     return () => {
+      disposed = true;
+      if (remoteRefreshTimer !== null) {
+        clearTimeout(remoteRefreshTimer);
+      }
       es.close();
     };
   }, [authStatus?.auth_mode, isAuthReady, markSessionExpired]);

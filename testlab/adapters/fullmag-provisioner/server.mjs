@@ -866,6 +866,8 @@ async function executeProvisionJob(job) {
   }
 }
 
+let lastPublishedRefsHash = null;
+
 async function publishLocalRemoteSnapshot() {
   try {
     const lsRaw = execFileSync("git", ["-C", MAIN_REPO, "ls-remote", "--heads", "origin"], {
@@ -880,7 +882,12 @@ async function publishLocalRemoteSnapshot() {
       }
     }
     if (refs.length === 0) return;
-    const res = await portalFetch("/api/provisioner/remote-snapshot", { refs });
+    const refsHash = createHash("sha256").update(lsRaw, "utf8").digest("hex");
+    const refsToSend = refsHash === lastPublishedRefsHash ? [] : refs;
+    const res = await portalFetch("/api/provisioner/remote-snapshot", { refs: refsToSend });
+    if (res.status >= 200 && res.status < 300) {
+      lastPublishedRefsHash = refsHash;
+    }
     const missing = Array.isArray(res.data?.missing_diffs) ? res.data.missing_diffs.slice(0, 10) : [];
     if (missing.length === 0) return;
     const diffs = [];

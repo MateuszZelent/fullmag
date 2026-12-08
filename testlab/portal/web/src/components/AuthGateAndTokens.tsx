@@ -212,9 +212,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
   const [label, setLabel] = useState("");
   const [workerId, setWorkerId] = useState("");
   const [selectedEnvs, setSelectedEnvs] = useState<string[]>([
-    "env-solver-cpu",
-    "env-solver-gpu",
-    "env-fullmag-solver",
+    ...TOKEN_PRESETS[0]!.defaultEnvs,
   ]);
   const [mintedResult, setMintedResult] = useState<{
     plaintext: string;

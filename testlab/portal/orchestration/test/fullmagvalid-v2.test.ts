@@ -701,4 +701,85 @@ describe("FullMagValid v2: Graduated Evidence Tiers, Regression Summary & CI Ing
       assert.equal(completedBin.target_dirty, true);
     });
   });
+
+  it("coalesces batch remote ref upserts into at most one SSE event and emits zero events when unchanged", () => {
+    withStore((store) => {
+      const remoteEvents: unknown[] = [];
+      const unsubscribe = store.subscribe((msg) => {
+        if (msg.type === "remote.updated") {
+          remoteEvents.push(msg.payload);
+        }
+      });
+      try {
+        const refs = Array.from({ length: 120 }, (_, i) => ({
+          ref_name: i === 0 ? "master" : `branch-${i}`,
+          ref_kind: "branch" as const,
+          commit_sha: `${i.toString(16).padStart(4, "0")}${"a".repeat(36)}`,
+          source: "provisioner_git" as const,
+        }));
+
+        const first = store.upsertRemoteRefsBatch(refs);
+        assert.equal(first.upserted, 120);
+        assert.equal(first.changed, 120);
+        assert.equal(remoteEvents.length, 1);
+
+        // Identical re-sync emits ZERO SSE events
+        const second = store.upsertRemoteRefsBatch(refs);
+        assert.equal(second.upserted, 120);
+        assert.equal(second.changed, 0);
+        assert.equal(remoteEvents.length, 1);
+
+        // Changing one ref emits exactly ONE coalesced SSE event
+        const mutated = refs.map((r, idx) =>
+          idx === 0 ? { ...r, commit_sha: "b".repeat(40) } : r,
+        );
+        const third = store.upsertRemoteRefsBatch(mutated);
+        assert.equal(third.changed, 1);
+        assert.equal(remoteEvents.length, 2);
+      } finally {
+        unsubscribe();
+      }
+    });
+  });
+
+  it("evaluates freshness across 100 scenarios and 2100 changed files without blocking the event loop", () => {
+    const changedFiles = Array.from({ length: 2100 }, (_, i) =>
+      i === 1500
+        ? "crates/fullmag-fdm-cpu/src/demag_fft.rs"
+        : `docs/reports/2026/sample_file_${i}/nested/output_${i}.md`,
+    );
+    const t0 = performance.now();
+    for (let s = 0; s < 100; s += 1) {
+      const res = evaluateScenarioFreshness({
+        scenario_id: `perf-scenario-${s}`,
+        product_area: "fdm",
+        watch_paths: null,
+        active_version_id: "v1",
+        ref_name: "master",
+        remote_head_sha: "5".repeat(40),
+        remote_head_date: "2026-12-08T00:00:00Z",
+        last_verified_run: {
+          lab_run_id: `run-${s}`,
+          verdict: "passed",
+          executed_commit_sha: "a".repeat(40),
+          version_id: "v1",
+          created_at: "2026-12-07T00:00:00Z",
+        },
+        commit_diff: {
+          base_sha: "a".repeat(40),
+          head_sha: "5".repeat(40),
+          status: "ahead",
+          ahead_by: 313,
+          behind_by: 0,
+          changed_files: changedFiles,
+          source: "provisioner_git",
+          synced_at: "2026-12-08T09:26:16Z",
+        },
+      });
+      assert.equal(res.status, "needs_rerun");
+      assert.deepEqual(res.impacting_files, ["crates/fullmag-fdm-cpu/src/demag_fft.rs"]);
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 500, `Expected < 500 ms for 100x2100 freshness evaluation, got ${elapsedMs.toFixed(1)} ms`);
+  });
 });

@@ -753,20 +753,19 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 changed_files: string[];
               }>;
             }>(req);
-            let refsUpserted = 0;
-            let diffsUpserted = 0;
-            for (const ref of body.refs ?? []) {
-              if (!ref?.ref_name || !ref?.commit_sha) continue;
-              store.upsertRemoteRef({
+            const validRefs = (body.refs ?? [])
+              .filter((ref) => Boolean(ref?.ref_name && ref?.commit_sha))
+              .map((ref) => ({
                 ref_name: ref.ref_name,
-                ref_kind: ref.ref_kind === "pr" ? "pr" : "branch",
+                ref_kind: (ref.ref_kind === "pr" ? "pr" : "branch") as "branch" | "pr",
                 commit_sha: ref.commit_sha,
                 commit_date: ref.commit_date ?? null,
                 commit_title: ref.commit_title ?? null,
-                source: "provisioner_git",
-              });
-              refsUpserted += 1;
-            }
+                source: "provisioner_git" as const,
+              }));
+            const batchRes = store.upsertRemoteRefsBatch(validRefs, { emitEvent: false });
+            const refsUpserted = batchRes.upserted;
+            let diffsUpserted = 0;
             const allowedDiffStatuses = new Set(["ahead", "behind", "diverged", "identical", "unknown"]);
             for (const diff of body.diffs ?? []) {
               if (!diff?.base_sha || !diff?.head_sha) continue;
@@ -784,10 +783,18 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               });
               diffsUpserted += 1;
             }
+            if (batchRes.changed > 0 || diffsUpserted > 0) {
+              store.notifyRemoteUpdated({
+                refs_changed: batchRes.changed,
+                diffs_changed: diffsUpserted,
+                source: "provisioner_git",
+              });
+            }
             const missingDiffs = store.getMissingDiffPairs("master");
             sendJson(res, 200, {
               ok: true,
               refs_upserted: refsUpserted,
+              refs_changed: batchRes.changed,
               diffs_upserted: diffsUpserted,
               missing_diffs: missingDiffs,
             });

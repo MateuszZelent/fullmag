@@ -828,9 +828,12 @@ export class TestLabStore {
     }
     if (filter.include_freshness) {
       const refName = filter.ref_name?.trim() || "master";
+      const remoteRef = this.getRemoteRef(refName);
+      const diffCache = new Map<string, CommitDiffRecord | null>();
+      const nowMs = Date.now();
       scenarios = scenarios.map((s) => ({
         ...s,
-        freshness: this.getScenarioFreshness(s.scenario_id, refName),
+        freshness: this.computeScenarioFreshness(s, refName, remoteRef, diffCache, nowMs),
       }));
     }
     return scenarios;
@@ -7764,7 +7767,7 @@ export class TestLabStore {
     };
   }
 
-  upsertRemoteRef(input: {
+  private upsertRemoteRefUnlocked(input: {
     readonly ref_name: string;
     readonly ref_kind: "branch" | "pr";
     readonly commit_sha: string;
@@ -7774,12 +7777,26 @@ export class TestLabStore {
     readonly pr_title?: string | null;
     readonly pr_base_ref?: string | null;
     readonly source: "github_api" | "provisioner_git";
-  }): RemoteRefRecord {
+  }): { saved: RemoteRefRecord; changed: boolean } {
     const refName = input.ref_name.trim();
     const sha = input.commit_sha.trim().toLowerCase();
     if (!refName || !COMMIT_SHA_RE.test(sha)) {
       throw new ValidationError(`Nieprawidłowy ref '${refName}' lub SHA '${sha}'.`);
     }
+    const prev = this.getRemoteRef(refName);
+    const nextCommitTitle = input.commit_title ? input.commit_title.slice(0, 240) : null;
+    const nextPrTitle = input.pr_title ? input.pr_title.slice(0, 240) : null;
+    const nextPrNumber = input.pr_number ?? null;
+    const nextPrBaseRef = input.pr_base_ref ?? null;
+    const changed =
+      !prev ||
+      prev.commit_sha !== sha ||
+      prev.ref_kind !== input.ref_kind ||
+      (nextCommitTitle !== null && prev.commit_title !== nextCommitTitle) ||
+      prev.pr_number !== nextPrNumber ||
+      prev.pr_title !== nextPrTitle ||
+      prev.pr_base_ref !== nextPrBaseRef;
+
     const now = nowIso();
     this.db
       .prepare(
@@ -7803,16 +7820,81 @@ export class TestLabStore {
         input.ref_kind,
         sha,
         input.commit_date ?? null,
-        input.commit_title ? input.commit_title.slice(0, 240) : null,
-        input.pr_number ?? null,
-        input.pr_title ? input.pr_title.slice(0, 240) : null,
-        input.pr_base_ref ?? null,
+        nextCommitTitle,
+        nextPrNumber,
+        nextPrTitle,
+        nextPrBaseRef,
         input.source,
         now,
       );
     const saved = this.getRemoteRef(refName)!;
-    this.emitStream("remote.updated", { ref: saved });
+    return { saved, changed };
+  }
+
+  upsertRemoteRef(
+    input: {
+      readonly ref_name: string;
+      readonly ref_kind: "branch" | "pr";
+      readonly commit_sha: string;
+      readonly commit_date?: string | null;
+      readonly commit_title?: string | null;
+      readonly pr_number?: number | null;
+      readonly pr_title?: string | null;
+      readonly pr_base_ref?: string | null;
+      readonly source: "github_api" | "provisioner_git";
+    },
+    options?: { readonly emitEvent?: boolean },
+  ): RemoteRefRecord {
+    const { saved, changed } = this.upsertRemoteRefUnlocked(input);
+    if (options?.emitEvent !== false && changed) {
+      this.emitStream("remote.updated", { ref: saved });
+    }
     return saved;
+  }
+
+  upsertRemoteRefsBatch(
+    inputs: ReadonlyArray<{
+      readonly ref_name: string;
+      readonly ref_kind: "branch" | "pr";
+      readonly commit_sha: string;
+      readonly commit_date?: string | null;
+      readonly commit_title?: string | null;
+      readonly pr_number?: number | null;
+      readonly pr_title?: string | null;
+      readonly pr_base_ref?: string | null;
+      readonly source: "github_api" | "provisioner_git";
+    }>,
+    options?: { readonly emitEvent?: boolean },
+  ): { upserted: number; changed: number } {
+    if (inputs.length === 0) {
+      return { upserted: 0, changed: 0 };
+    }
+    const result = this.runInTransaction(() => {
+      let upserted = 0;
+      let changed = 0;
+      for (const item of inputs) {
+        const res = this.upsertRemoteRefUnlocked(item);
+        upserted += 1;
+        if (res.changed) changed += 1;
+      }
+      return { upserted, changed };
+    });
+    if (options?.emitEvent !== false && result.changed > 0) {
+      this.emitStream("remote.updated", {
+        refs_upserted: result.upserted,
+        refs_changed: result.changed,
+      });
+    }
+    return result;
+  }
+
+  notifyRemoteUpdated(payload?: {
+    readonly refs_changed?: number;
+    readonly diffs_changed?: number;
+    readonly ci_reports_ingested?: number;
+    readonly source?: string;
+  }): void {
+    this.emitStream("remote.updated", payload ?? {});
   }
 
   getRemoteRef(refName: string): RemoteRefRecord | null {
@@ -7946,11 +8028,16 @@ export class TestLabStore {
     return missing;
   }
 
-  getScenarioFreshness(scenarioId: string, refName = "master"): ScenarioFreshnessRecord | null {
-    const scenario = this.getScenario(scenarioId);
-    if (!scenario) return null;
-    const remoteRef = this.getRemoteRef(refName);
-
+  private computeScenarioFreshness(
+    scenario: Pick<
+      ScenarioRecord,
+      "scenario_id" | "product_area" | "watch_paths" | "active_version_id" | "latest_version_id"
+    >,
+    refName: string,
+    remoteRef: RemoteRefRecord | null,
+    diffCache?: Map<string, CommitDiffRecord | null>,
+    nowMs?: number,
+  ): ScenarioFreshnessRecord {
     // Find the newest clean, non-mismatched completed run for this scenario (preferring matching branch if set).
     const lastRunRow = this.db
       .prepare(
@@ -7970,7 +8057,7 @@ export class TestLabStore {
             created_at DESC
           LIMIT 1`,
       )
-      .get(scenarioId, refName, refName) as
+      .get(scenario.scenario_id, refName, refName) as
       | {
           lab_run_id: string;
           verdict: Verdict;
@@ -7980,10 +8067,16 @@ export class TestLabStore {
         }
       | undefined;
 
-    const commitDiff =
-      lastRunRow && remoteRef
-        ? this.getCommitDiff(lastRunRow.executed_commit_sha, remoteRef.commit_sha)
-        : null;
+    let commitDiff: CommitDiffRecord | null = null;
+    if (lastRunRow && remoteRef) {
+      const cacheKey = `${lastRunRow.executed_commit_sha.trim().toLowerCase()}..${remoteRef.commit_sha.trim().toLowerCase()}`;
+      if (diffCache?.has(cacheKey)) {
+        commitDiff = diffCache.get(cacheKey) ?? null;
+      } else {
+        commitDiff = this.getCommitDiff(lastRunRow.executed_commit_sha, remoteRef.commit_sha);
+        diffCache?.set(cacheKey, commitDiff);
+      }
+    }
 
     return evaluateScenarioFreshness({
       scenario_id: scenario.scenario_id,
@@ -7995,7 +8088,18 @@ export class TestLabStore {
       remote_head_date: remoteRef?.commit_date ?? null,
       last_verified_run: lastRunRow ?? null,
       commit_diff: commitDiff,
+      now_ms: nowMs,
     });
+  }
+
+  getScenarioFreshness(scenarioId: string, refName = "master"): ScenarioFreshnessRecord | null {
+    const scenarioRow = this.db
+      .prepare("SELECT * FROM scenarios WHERE scenario_id = ?")
+      .get(scenarioId) as Record<string, unknown> | undefined;
+    if (!scenarioRow) return null;
+    const scenario = this.mapScenario(scenarioRow);
+    const remoteRef = this.getRemoteRef(refName);
+    return this.computeScenarioFreshness(scenario, refName, remoteRef);
   }
 
   enqueueImpactedScenarios(options: {

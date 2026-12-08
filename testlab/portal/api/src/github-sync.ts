@@ -173,6 +173,7 @@ export class GitHubRemoteSync {
   private readonly fetchImpl: typeof fetch;
   private onIngestedRunCb: ((run: LabRunRecord) => Promise<void> | void) | null;
   private readonly processedArtifactIds = new Set<number>();
+  private readonly checkedCompletedRuns = new Set<string>();
   private lastSyncSummary: RemoteSyncSummary | null = null;
   private syncInFlight: Promise<RemoteSyncSummary> | null = null;
 
@@ -224,14 +225,26 @@ export class GitHubRemoteSync {
     return (await res.json()) as T;
   }
 
-  async syncRemoteRefs(): Promise<{ refsSynced: number; prsSynced: number; errors: string[] }> {
+  async syncRemoteRefs(): Promise<{ refsSynced: number; refsChanged: number; prsSynced: number; errors: string[] }> {
     const errors: string[] = [];
     let refsSynced = 0;
     let prsSynced = 0;
 
     if (!this.config.token) {
-      return { refsSynced: 0, prsSynced: 0, errors };
+      return { refsSynced: 0, refsChanged: 0, prsSynced: 0, errors };
     }
+
+    const batch: Array<{
+      readonly ref_name: string;
+      readonly ref_kind: "branch" | "pr";
+      readonly commit_sha: string;
+      readonly commit_date?: string | null;
+      readonly commit_title?: string | null;
+      readonly pr_number?: number | null;
+      readonly pr_title?: string | null;
+      readonly pr_base_ref?: string | null;
+      readonly source: "github_api";
+    }> = [];
 
     // 1. Fetch default master commit details (with commit_date & message)
     try {
@@ -247,7 +260,7 @@ export class GitHubRemoteSync {
         const title = (masterCommit.commit?.message ?? "").split(/\r?\n/)[0] ?? null;
         const commitDate =
           masterCommit.commit?.committer?.date ?? masterCommit.commit?.author?.date ?? null;
-        this.store.upsertRemoteRef({
+        batch.push({
           ref_name: "master",
           ref_kind: "branch",
           commit_sha: masterCommit.sha,
@@ -271,7 +284,7 @@ export class GitHubRemoteSync {
           const sha = br.commit?.sha?.trim();
           if (!br.name || !sha || !COMMIT_SHA_RE.test(sha)) continue;
           if (br.name === "master") continue; // already synced with commit_date/title
-          this.store.upsertRemoteRef({
+          batch.push({
             ref_name: br.name,
             ref_kind: "branch",
             commit_sha: sha,
@@ -285,6 +298,7 @@ export class GitHubRemoteSync {
     }
 
     // 3. Fetch open pull requests
+    let openPrNames: string[] | null = null;
     try {
       const pulls = await this.ghGetJson<
         Array<{
@@ -296,13 +310,13 @@ export class GitHubRemoteSync {
         }>
       >(`/repos/${this.config.repo}/pulls?state=open&per_page=100`);
       if (Array.isArray(pulls)) {
-        const openNames: string[] = [];
+        const names: string[] = [];
         for (const pr of pulls) {
           const sha = pr.head?.sha?.trim();
           if (!pr.number || !sha || !COMMIT_SHA_RE.test(sha)) continue;
           const refName = `pr/${pr.number}`;
-          openNames.push(refName);
-          this.store.upsertRemoteRef({
+          names.push(refName);
+          batch.push({
             ref_name: refName,
             ref_kind: "pr",
             commit_sha: sha,
@@ -317,14 +331,19 @@ export class GitHubRemoteSync {
         }
         // Only prune closed PR refs when we received the complete page (avoid false pruning on >100 open PRs).
         if (pulls.length < 100) {
-          this.store.pruneClosedRemotePrs(openNames);
+          openPrNames = names;
         }
       }
     } catch (err) {
       errors.push(`pulls: ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    return { refsSynced, prsSynced, errors };
+    const batchRes = this.store.upsertRemoteRefsBatch(batch, { emitEvent: false });
+    if (openPrNames !== null) {
+      this.store.pruneClosedRemotePrs(openPrNames);
+    }
+
+    return { refsSynced, refsChanged: batchRes.changed, prsSynced, errors };
   }
 
   async compareCommits(baseSha: string, headSha: string): Promise<CommitDiffRecord | null> {
@@ -411,6 +430,10 @@ export class GitHubRemoteSync {
 
       const runs = Array.isArray(runsPayload.workflow_runs) ? runsPayload.workflow_runs : [];
       for (const wfRun of runs) {
+        const runKey = `${wfRun.id}:${wfRun.run_attempt ?? 1}`;
+        if (this.checkedCompletedRuns.has(runKey)) {
+          continue;
+        }
         try {
           const artifactsPayload = await this.ghGetJson<{
             artifacts?: Array<{
@@ -429,6 +452,7 @@ export class GitHubRemoteSync {
               !this.processedArtifactIds.has(a.id),
           );
 
+          let runFullyProcessed = true;
           for (const art of matching) {
             if (!art.archive_download_url) continue;
             if (!isAllowedGitHubArchiveUrl(art.archive_download_url, this.config.repo)) {
@@ -442,6 +466,7 @@ export class GitHubRemoteSync {
               signal: AbortSignal.timeout(20_000),
             });
             if (!zipRes.ok) {
+              runFullyProcessed = false;
               errors.push(`artifact ${art.id} (${art.name}): HTTP ${zipRes.status}`);
               continue;
             }
@@ -477,6 +502,7 @@ export class GitHubRemoteSync {
                 }
               } catch (err) {
                 allOk = false;
+                runFullyProcessed = false;
                 errors.push(
                   `artifact ${art.name}/${file.name}: ${err instanceof Error ? err.message : String(err)}`,
                 );
@@ -491,8 +517,19 @@ export class GitHubRemoteSync {
               }
             }
           }
+          if (runFullyProcessed) {
+            this.checkedCompletedRuns.add(runKey);
+            if (this.checkedCompletedRuns.size > 2000) {
+              const first = this.checkedCompletedRuns.values().next().value;
+              if (first !== undefined) this.checkedCompletedRuns.delete(first);
+            }
+          }
         } catch (err) {
-          errors.push(`run ${wfRun.id} artifacts: ${err instanceof Error ? err.message : String(err)}`);
+          const message = err instanceof Error ? err.message : String(err);
+          errors.push(`run ${wfRun.id} artifacts: ${message}`);
+          if (/timeout|aborted/i.test(message)) {
+            break;
+          }
         }
       }
     } catch (err) {
@@ -508,6 +545,14 @@ export class GitHubRemoteSync {
       const refsRes = await this.syncRemoteRefs();
       const diffsRes = await this.syncMissingDiffs("master");
       const ciRes = await this.syncCiArtifacts();
+      if (refsRes.refsChanged > 0 || diffsRes.diffsSynced > 0 || ciRes.ingested > 0) {
+        this.store.notifyRemoteUpdated({
+          refs_changed: refsRes.refsChanged,
+          diffs_changed: diffsRes.diffsSynced,
+          ci_reports_ingested: ciRes.ingested,
+          source: "github_api",
+        });
+      }
       const summary: RemoteSyncSummary = {
         synced_at: new Date().toISOString(),
         repo: this.config.repo,

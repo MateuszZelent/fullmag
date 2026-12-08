@@ -228,6 +228,7 @@ describe("FullMagValid v2 HTTP API: Remote Sync, Freshness, CI Artifact Ingest &
     const server = createPortalServer({
       store,
       publicOrigin: "https://valid.fullmag.mzelent.pl:8443",
+      provisionerToken: "prov-secret",
       githubRemote: { repo: "MateuszZelent/fullmag", token: "gh_read_mock", syncIntervalS: 60 },
       githubIssues: {
         token: "gh_issues_mock",
@@ -373,6 +374,47 @@ describe("FullMagValid v2 HTTP API: Remote Sync, Freshness, CI Artifact Ingest &
       assert.equal(enqBody.run.requested_commit_sha, shaHead);
       assert.equal(enqBody.run.requested_target_kind, "latest_remote_master");
       assert.equal(enqBody.run.requested_ref, "master");
+
+      // 9. Provisioner remote-snapshot with 60 refs coalesces SSE remote.updated to <=1 event (0 when unchanged)
+      const remoteEvents: unknown[] = [];
+      const unsubscribe = store.subscribe((msg) => {
+        if (msg.type === "remote.updated") remoteEvents.push(msg.payload);
+      });
+      try {
+        const snapshotRefs = Array.from({ length: 60 }, (_, idx) => ({
+          ref_name: `feature/test-${idx}`,
+          ref_kind: "branch" as const,
+          commit_sha: `${idx.toString(16).padStart(4, "0")}${"9".repeat(36)}`,
+        }));
+        const snap1 = await fetch(`${base}/api/provisioner/remote-snapshot`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer prov-secret",
+          },
+          body: JSON.stringify({ refs: snapshotRefs }),
+        });
+        assert.equal(snap1.status, 200);
+        const snap1Body = (await snap1.json()) as { refs_upserted: number; refs_changed: number };
+        assert.equal(snap1Body.refs_upserted, 60);
+        assert.equal(snap1Body.refs_changed, 60);
+        assert.equal(remoteEvents.length, 1);
+
+        const snap2 = await fetch(`${base}/api/provisioner/remote-snapshot`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer prov-secret",
+          },
+          body: JSON.stringify({ refs: snapshotRefs }),
+        });
+        assert.equal(snap2.status, 200);
+        const snap2Body = (await snap2.json()) as { refs_changed: number };
+        assert.equal(snap2Body.refs_changed, 0);
+        assert.equal(remoteEvents.length, 1);
+      } finally {
+        unsubscribe();
+      }
     } finally {
       server.close();
       store.close();

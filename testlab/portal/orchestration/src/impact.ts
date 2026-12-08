@@ -109,74 +109,132 @@ function normalizeRepoPath(raw: string): string {
 }
 
 function matchSingleSegment(segment: string, pattern: string): boolean {
-  // Polynomial-time wildcard DP matching `*` (0+ chars) and `?` (1 char) within one path segment.
-  const n = segment.length;
-  const m = pattern.length;
-  let prev = new Array<boolean>(m + 1).fill(false);
-  let curr = new Array<boolean>(m + 1).fill(false);
-  prev[0] = true;
-  for (let j = 1; j <= m; j += 1) {
-    if (pattern[j - 1] === "*") prev[j] = prev[j - 1]!;
+  if (pattern === "*") return true;
+  if (!pattern.includes("*") && !pattern.includes("?")) {
+    return segment === pattern;
   }
-  for (let i = 1; i <= n; i += 1) {
-    curr.fill(false);
-    for (let j = 1; j <= m; j += 1) {
-      const pc = pattern[j - 1]!;
-      if (pc === "*") {
-        curr[j] = Boolean(curr[j - 1] || prev[j]);
-      } else if (pc === "?" || pc === segment[i - 1]) {
-        curr[j] = Boolean(prev[j - 1]);
-      }
+  // Zero-allocation linear-time wildcard matching (`*` = 0+ chars, `?` = 1 char), immune to ReDoS.
+  let si = 0;
+  let pi = 0;
+  let starPi = -1;
+  let matchSi = 0;
+  const sLen = segment.length;
+  const pLen = pattern.length;
+  while (si < sLen) {
+    if (pi < pLen && (pattern.charCodeAt(pi) === 63 /* ? */ || pattern.charCodeAt(pi) === segment.charCodeAt(si))) {
+      si += 1;
+      pi += 1;
+    } else if (pi < pLen && pattern.charCodeAt(pi) === 42 /* * */) {
+      starPi = pi;
+      matchSi = si;
+      pi += 1;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      matchSi += 1;
+      si = matchSi;
+    } else {
+      return false;
     }
-    const tmp = prev;
-    prev = curr;
-    curr = tmp;
   }
-  return Boolean(prev[m]);
+  while (pi < pLen && pattern.charCodeAt(pi) === 42 /* * */) {
+    pi += 1;
+  }
+  return pi === pLen;
+}
+
+type CompiledGlobMatcher = (normalizedPath: string) => boolean;
+
+const compiledGlobCache = new Map<string, CompiledGlobMatcher>();
+const MAX_COMPILED_GLOB_CACHE = 512;
+
+function compileGlobMatcher(pattern: string): CompiledGlobMatcher {
+  const patNorm = normalizeRepoPath(pattern);
+  if (!patNorm || patNorm.length > 512) {
+    return () => false;
+  }
+  const cached = compiledGlobCache.get(patNorm);
+  if (cached) return cached;
+
+  let matcher: CompiledGlobMatcher;
+  const hasWildcard = patNorm.includes("*") || patNorm.includes("?");
+  if (!hasWildcard) {
+    matcher = (p) => p === patNorm;
+  } else if (patNorm === "**") {
+    matcher = (p) => p.length > 0;
+  } else if (patNorm.endsWith("/**") && !patNorm.slice(0, -3).includes("*") && !patNorm.slice(0, -3).includes("?")) {
+    const prefix = patNorm.slice(0, -3);
+    const prefixSlash = `${prefix}/`;
+    matcher = (p) => p === prefix || p.startsWith(prefixSlash);
+  } else {
+    const rawPatSegs = patNorm.split("/");
+    const patSegs: string[] = [];
+    for (const seg of rawPatSegs) {
+      if (seg === "**" && patSegs[patSegs.length - 1] === "**") continue;
+      patSegs.push(seg);
+    }
+    const m = patSegs.length;
+    // Fast path for `<literal-parent>/<wildcard-segment>/**` (e.g. `crates/fullmag-fdm-*/**`)
+    if (
+      m >= 2 &&
+      patSegs[m - 1] === "**" &&
+      patSegs.slice(0, m - 2).every((s) => !s.includes("*") && !s.includes("?"))
+    ) {
+      const parentPrefix = m === 2 ? "" : `${patSegs.slice(0, m - 2).join("/")}/`;
+      const wildcardSeg = patSegs[m - 2]!;
+      matcher = (p) => {
+        if (parentPrefix && !p.startsWith(parentPrefix)) return false;
+        const rest = parentPrefix ? p.slice(parentPrefix.length) : p;
+        const slashIdx = rest.indexOf("/");
+        const firstSeg = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+        return firstSeg.length > 0 && matchSingleSegment(firstSeg, wildcardSeg);
+      };
+    } else {
+      matcher = (pathNorm) => {
+        const pathSegs = pathNorm.split("/");
+        const n = pathSegs.length;
+        let prev = new Array<boolean>(m + 1).fill(false);
+        let curr = new Array<boolean>(m + 1).fill(false);
+        prev[0] = true;
+        for (let j = 1; j <= m; j += 1) {
+          if (patSegs[j - 1] === "**") prev[j] = prev[j - 1]!;
+        }
+        for (let i = 1; i <= n; i += 1) {
+          curr.fill(false);
+          const seg = pathSegs[i - 1]!;
+          for (let j = 1; j <= m; j += 1) {
+            const pSeg = patSegs[j - 1]!;
+            if (pSeg === "**") {
+              curr[j] = Boolean(curr[j - 1] || prev[j]);
+            } else if (prev[j - 1] && matchSingleSegment(seg, pSeg)) {
+              curr[j] = true;
+            }
+          }
+          const tmp = prev;
+          prev = curr;
+          curr = tmp;
+        }
+        return Boolean(prev[m]);
+      };
+    }
+  }
+
+  if (compiledGlobCache.size >= MAX_COMPILED_GLOB_CACHE) {
+    const firstKey = compiledGlobCache.keys().next().value;
+    if (firstKey !== undefined) compiledGlobCache.delete(firstKey);
+  }
+  compiledGlobCache.set(patNorm, matcher);
+  return matcher;
 }
 
 /**
  * Matches a repository-relative file path against a gitignore/GitHub-style glob pattern
  * supporting `**` (any depth including zero directories), `*` (single segment), and `?`.
- * Uses polynomial-time DP over path segments (immune to ReDoS catastrophic backtracking).
+ * Uses pre-compiled prefix fast-paths and polynomial-time DP (immune to ReDoS).
  */
 export function matchesGlobPattern(filePath: string, pattern: string): boolean {
   const pathNorm = normalizeRepoPath(filePath);
-  const patNorm = normalizeRepoPath(pattern);
-  if (!pathNorm || !patNorm || patNorm.length > 512) return false;
-
-  const pathSegs = pathNorm.split("/");
-  const rawPatSegs = patNorm.split("/");
-  // Collapse consecutive `**` segments into one.
-  const patSegs: string[] = [];
-  for (const seg of rawPatSegs) {
-    if (seg === "**" && patSegs[patSegs.length - 1] === "**") continue;
-    patSegs.push(seg);
-  }
-
-  const n = pathSegs.length;
-  const m = patSegs.length;
-  let prev = new Array<boolean>(m + 1).fill(false);
-  let curr = new Array<boolean>(m + 1).fill(false);
-  prev[0] = true;
-  for (let j = 1; j <= m; j += 1) {
-    if (patSegs[j - 1] === "**") prev[j] = prev[j - 1]!;
-  }
-  for (let i = 1; i <= n; i += 1) {
-    curr.fill(false);
-    for (let j = 1; j <= m; j += 1) {
-      const pSeg = patSegs[j - 1]!;
-      if (pSeg === "**") {
-        curr[j] = Boolean(curr[j - 1] || prev[j]);
-      } else if (matchSingleSegment(pathSegs[i - 1]!, pSeg)) {
-        curr[j] = Boolean(prev[j - 1]);
-      }
-    }
-    const tmp = prev;
-    prev = curr;
-    curr = tmp;
-  }
-  return Boolean(prev[m]);
+  if (!pathNorm) return false;
+  return compileGlobMatcher(pattern)(pathNorm);
 }
 
 export function resolveEffectiveWatchPaths(
@@ -196,10 +254,17 @@ export function findImpactingFiles(
   changedFiles: readonly string[],
   watchPaths: readonly string[],
 ): string[] {
+  if (changedFiles.length === 0 || watchPaths.length === 0) return [];
+  const matchers = watchPaths.map((pat) => compileGlobMatcher(pat));
   const impacted: string[] = [];
   for (const file of changedFiles) {
-    if (watchPaths.some((pat) => matchesGlobPattern(file, pat))) {
-      impacted.push(file);
+    const pathNorm = normalizeRepoPath(file);
+    if (!pathNorm) continue;
+    for (let k = 0; k < matchers.length; k += 1) {
+      if (matchers[k]!(pathNorm)) {
+        impacted.push(file);
+        break;
+      }
     }
   }
   return impacted;
@@ -337,7 +402,7 @@ export function evaluateScenarioFreshness(input: EvaluateFreshnessInput): Scenar
       status,
       scenario_version_changed: false,
       commits_behind: commitsBehind,
-      impacting_files: impactingFiles,
+      impacting_files: impactingFiles.slice(0, 50),
       unrelated_files_count: unrelatedCount,
       reason: `Wymaga powtórzenia: zmieniono ${impactingFiles.length} plik(ów) bezpośrednio objętych testem (${sample}${suffix}).`,
     };
