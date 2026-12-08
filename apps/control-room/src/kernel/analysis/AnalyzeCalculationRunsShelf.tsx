@@ -29,6 +29,11 @@ import {
   type AnalysisRunCatalogStore,
 } from "./analysisRunCatalogStore";
 import { KernelContext } from "@/kernel/KernelContext";
+import {
+  ANALYSIS_SESSIONLESS_RUNS_BASE_PATH,
+  SIMULATION_STAGES_EXECUTION_PATH,
+} from "@/kernel/api/apiPaths";
+import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
 import type { AnalysisRunCatalogItem } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
@@ -127,6 +132,9 @@ export function AnalyzeCalculationRunsShelf({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
+  const refreshInFlightRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
+
   useEffect(() => {
     if (!api || typeof api.getBaseUrl !== "function") return;
     if (loaded) return;
@@ -136,6 +144,63 @@ export function AnalyzeCalculationRunsShelf({
       .catch(() => undefined);
     return () => controller.abort();
   }, [api, catalogStore, contextStore, loaded, moduleId]);
+
+  useEffect(() => {
+    if (!api || typeof api.getBaseUrl !== "function") return;
+    const resources = kernel?.resources;
+    if (!resources || typeof resources.subscribe !== "function") return;
+
+    let alive = true;
+    let activeController: AbortController | null = null;
+
+    const triggerRefresh = (): void => {
+      if (!alive) return;
+      if (refreshInFlightRef.current) {
+        refreshQueuedRef.current = true;
+        return;
+      }
+      refreshInFlightRef.current = true;
+      refreshQueuedRef.current = false;
+      const controller = new AbortController();
+      activeController = controller;
+      void catalogStore
+        .refresh(api, { signal: controller.signal, contextStore, moduleId })
+        .catch(() => undefined)
+        .finally(() => {
+          refreshInFlightRef.current = false;
+          if (activeController === controller) {
+            activeController = null;
+          }
+          if (alive && refreshQueuedRef.current) {
+            refreshQueuedRef.current = false;
+            triggerRefresh();
+          }
+        });
+    };
+
+    const unsubRuns = resources.subscribe(
+      ANALYSIS_SESSIONLESS_RUNS_BASE_PATH,
+      triggerRefresh,
+    );
+    const unsubStatus = resources.subscribe(
+      SESSION_STATUS_RESOURCE_KEY,
+      triggerRefresh,
+    );
+    const unsubStages = resources.subscribe(
+      SIMULATION_STAGES_EXECUTION_PATH,
+      triggerRefresh,
+    );
+
+    return () => {
+      alive = false;
+      unsubRuns();
+      unsubStatus();
+      unsubStages();
+      activeController?.abort();
+      refreshInFlightRef.current = false;
+      refreshQueuedRef.current = false;
+    };
+  }, [api, catalogStore, contextStore, kernel?.resources, moduleId]);
 
   // Open / close native `<dialog>` imperatively (Modern Web Guidance dialog pattern).
   useEffect(() => {

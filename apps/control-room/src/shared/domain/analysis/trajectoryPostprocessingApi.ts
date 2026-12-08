@@ -653,6 +653,7 @@ export interface AnalysisRunCatalogItem {
   recovery_status?: "recovered" | string | null;
   recovered_generation_id?: string | null;
   failure_reason?: string | null;
+  stage_kinds?: readonly string[] | null;
   backend?: string | null;
   device?: string | null;
   precision?: string | null;

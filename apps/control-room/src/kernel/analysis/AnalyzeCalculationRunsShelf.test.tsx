@@ -405,4 +405,69 @@ describe("AnalyzeCalculationRunsShelf", () => {
       moduleId: "analysis.eigensolve",
     });
   });
+
+  it("automatically refreshes an already-loaded catalog when session status or run catalog resources are invalidated", async () => {
+    const contextStore = new AnalysisContextStore();
+    const catalogStore = new AnalysisRunCatalogStore();
+    catalogStore.setRunsForTesting(MOCK_RUNS, "run-live-newer");
+    const refreshSpy = vi
+      .spyOn(catalogStore, "refresh")
+      .mockResolvedValue(MOCK_RUNS);
+
+    const listeners = new Map<string, Set<(rev: unknown) => void>>();
+    const mockResources = {
+      subscribe: (key: string, fn: (rev: unknown) => void) => {
+        const set = listeners.get(key) ?? new Set();
+        set.add(fn);
+        listeners.set(key, set);
+        return () => {
+          set.delete(fn);
+        };
+      },
+    };
+    const mockApi = {
+      getBaseUrl: () => "http://127.0.0.1:8765",
+    };
+
+    mount(
+      <KernelContext.Provider
+        value={{ analysisContext: contextStore, api: mockApi, resources: mockResources } as never}
+      >
+        <AnalyzeCalculationRunsShelf
+          catalogStore={catalogStore}
+          moduleId="analysis.eigensolve"
+          title="Eigensolve Runs"
+        />
+      </KernelContext.Provider>,
+    );
+
+    expect(refreshSpy).not.toHaveBeenCalled();
+
+    // Simulate a lifecycle / recovery invalidation on session:status while the shelf stays open.
+    await act(async () => {
+      for (const fn of listeners.get("session:status") ?? []) {
+        fn("status:recovered:1");
+      }
+      await Promise.resolve();
+    });
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(refreshSpy).toHaveBeenCalledWith(
+      mockApi,
+      expect.objectContaining({
+        contextStore,
+        moduleId: "analysis.eigensolve",
+      }),
+    );
+
+    // Simulate a direct /v2/analysis/runs artifact invalidation.
+    await act(async () => {
+      for (const fn of listeners.get("/v2/analysis/runs") ?? []) {
+        fn("artifacts:2");
+      }
+      await Promise.resolve();
+    });
+
+    expect(refreshSpy).toHaveBeenCalledTimes(2);
+  });
 });

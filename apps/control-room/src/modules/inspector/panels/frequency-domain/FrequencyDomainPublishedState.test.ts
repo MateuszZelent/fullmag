@@ -463,5 +463,50 @@ describe("frequencyDomainPublishedState", () => {
         tasks: [],
       }),
     ).toBe(false);
+
+    // Non-modal relaxation/dynamics run that failed before writing any tables or fields
+    // MUST NOT be misclassified as a failed modal run just because all capability flags are false.
+    const emptyCaps = {
+      has_fourier_spectrum: false,
+      has_eigenmodes: false,
+      has_response: false,
+      has_hysteresis: false,
+      has_tables: false,
+    };
+    expect(
+      isModalCatalogRun({
+        run_id: "relax-failed-early",
+        label: "Relaxation Run",
+        lifecycle: "failed",
+        is_active_session_run: true,
+        can_delete: true,
+        capabilities: emptyCaps,
+        stage_kinds: ["relax"],
+        tasks: [],
+      }),
+    ).toBe(false);
+    expect(
+      isModalCatalogRun({
+        run_id: "unknown-early-failed",
+        label: "Dynamics Run",
+        lifecycle: "failed",
+        is_active_session_run: true,
+        can_delete: true,
+        capabilities: emptyCaps,
+        tasks: [],
+      }),
+    ).toBe(false);
+    expect(
+      isModalCatalogRun({
+        run_id: "eigen-failed-early",
+        label: "Eigenmodes Run",
+        lifecycle: "failed",
+        is_active_session_run: true,
+        can_delete: true,
+        capabilities: emptyCaps,
+        stage_kinds: ["eigenmodes"],
+        tasks: [],
+      }),
+    ).toBe(true);
   });
 });

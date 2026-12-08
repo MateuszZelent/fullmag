@@ -190,7 +190,7 @@ export function drawAnimationOverlayBadge(
   ctx.lineWidth = Math.max(1, Math.round(fontSize / 12));
   ctx.stroke();
 
-  ctx.fillStyle = "#f1f5f9";
+  ctx.fillStyle = "rgb(241, 245, 249)";
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
   ctx.fillText(text, margin + padX, margin + boxH * 0.5, boxW - padX * 2);

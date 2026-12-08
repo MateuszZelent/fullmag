@@ -1215,6 +1215,7 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
               recovery_status: null,
               recovered_generation_id: null,
               failure_reason: "Boundary leakage exceeded eigen tolerance",
+              stage_kinds: ["eigenmodes"],
               mode_count: 0,
               capabilities: {
                 has_fourier_spectrum: false,

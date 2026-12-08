@@ -470,26 +470,40 @@ export function deriveModalWindowCompleteness(input: {
   };
 }
 
+const MODAL_STAGE_KINDS = new Set([
+  "eigenmodes",
+  "flat_eigenmodes",
+  "modal_eigen",
+  "eigensolve",
+  "dispersion",
+]);
+
 /**
- * Returns true when a catalog run represents a modal/eigen/fourier solve rather than
- * an unrelated non-modal task (e.g., hysteresis or scalar time tables).
+ * Returns true when a catalog run carries explicit modal/eigen/fourier evidence
+ * (published modal artifacts, modal recovery state, mode counts, or a declared
+ * modal stage kind) rather than guessing from the absence of other artifacts.
  */
 export function isModalCatalogRun(run: AnalysisRunCatalogItem | null): boolean {
   if (!run) return false;
   if (run.capabilities.has_eigenmodes || run.capabilities.has_fourier_spectrum) {
     return true;
   }
-  if (run.recovery_status === "recovered") {
+  if (
+    run.recovery_status === "recovered" ||
+    run.recovery_status === "recoverable" ||
+    run.recovery_status === "failed_unrecoverable"
+  ) {
     return true;
   }
   if ((run.mode_count ?? 0) > 0 || (run.saved_mode_count ?? 0) > 0) {
     return true;
   }
-  return (
-    !run.capabilities.has_hysteresis &&
-    !run.capabilities.has_tables &&
-    !run.capabilities.has_response
-  );
+  if (Array.isArray(run.stage_kinds) && run.stage_kinds.length > 0) {
+    return run.stage_kinds.some((kind) =>
+      MODAL_STAGE_KINDS.has(kind.trim().toLowerCase()),
+    );
+  }
+  return false;
 }
 
 export function extractArtifactJsonRecord(

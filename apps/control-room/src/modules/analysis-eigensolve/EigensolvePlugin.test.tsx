@@ -2056,6 +2056,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       lifecycle: "failed",
       recovery_status: null,
       failure_reason: "Post-solver publication failure",
+      stage_kinds: ["eigenmodes"],
       is_active_session_run: false,
       can_delete: true,
       capabilities: {
