@@ -2941,7 +2941,7 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         auxiliary_artifacts.push(json_artifact("eigen/spectrum.json", &summary_payload)?);
     }
     if let Some(projector) = fourier_projector {
-        auxiliary_artifacts.push(projector.into_artifact()?);
+        auxiliary_artifacts.extend(projector.into_artifacts()?);
     }
     auxiliary_artifacts.push(json_artifact(
         "eigen/metadata/eigen_summary.json",

@@ -9641,6 +9641,11 @@ fn eigenmodes_o8_fourier_projection_roundtrip_validation_and_k_grid_expansion() 
         components: vec!["x".to_string(), "y".to_string(), "z".to_string()],
         weighting: "fem_volume".to_string(),
         include_complex_amplitudes: false,
+        observable: None,
+        normalization: None,
+        window: None,
+        region_id: None,
+        phase_origin_m: None,
     };
     let k_vectors = projection.resolve_k_vectors().expect("valid line k_grid");
     assert_eq!(k_vectors.len(), 5);
@@ -9665,6 +9670,62 @@ fn eigenmodes_o8_fourier_projection_roundtrip_validation_and_k_grid_expansion() 
         .validate()
         .expect("valid O-8 fourier_projection should pass validation");
 
+    // Plane grid & v2 fields roundtrip + collinear axis rejection
+    let plane_projection = EigenFourierProjectionIR {
+        k_grid: EigenFourierKGridIR::Plane {
+            origin_rad_per_m: [0.0, 0.0, 0.0],
+            e1: [1.0, 0.0, 0.0],
+            e2: [0.0, 1.0, 0.0],
+            k1_min_rad_per_m: -1.0e7,
+            k1_max_rad_per_m: 1.0e7,
+            n1: 3,
+            k2_min_rad_per_m: -2.0e7,
+            k2_max_rad_per_m: 2.0e7,
+            n2: 2,
+        },
+        components: vec!["z".to_string()],
+        weighting: "fem_volume".to_string(),
+        include_complex_amplitudes: true,
+        observable: Some("delta_m".to_string()),
+        normalization: Some("v2_volume_weighted_mean".to_string()),
+        window: Some("uniform".to_string()),
+        region_id: Some("film".to_string()),
+        phase_origin_m: Some([0.0, 0.0, 0.0]),
+    };
+    let plane_ks = plane_projection.resolve_k_vectors().expect("valid plane k_grid");
+    assert_eq!(plane_ks.len(), 6);
+    assert!((plane_ks[0][0] - (-1.0e7)).abs() < 1e-6 && (plane_ks[0][1] - (-2.0e7)).abs() < 1e-6);
+    assert!((plane_ks[5][0] - 1.0e7).abs() < 1e-6 && (plane_ks[5][1] - 2.0e7).abs() < 1e-6);
+
+    let collinear_plane = EigenFourierProjectionIR {
+        k_grid: EigenFourierKGridIR::Plane {
+            origin_rad_per_m: [0.0, 0.0, 0.0],
+            e1: [1.0, 0.0, 0.0],
+            e2: [2.0, 0.0, 0.0],
+            k1_min_rad_per_m: -1.0e7,
+            k1_max_rad_per_m: 1.0e7,
+            n1: 3,
+            k2_min_rad_per_m: -1.0e7,
+            k2_max_rad_per_m: 1.0e7,
+            n2: 3,
+        },
+        components: vec!["z".to_string()],
+        weighting: "fem_volume".to_string(),
+        include_complex_amplitudes: false,
+        observable: Some("bad_obs".to_string()),
+        normalization: Some("bad_norm".to_string()),
+        window: Some("bad_win".to_string()),
+        region_id: Some("  ".to_string()),
+        phase_origin_m: Some([f64::NAN, 0.0, 0.0]),
+    };
+    let plane_errs = collinear_plane.validation_errors("fp_plane");
+    assert!(plane_errs.iter().any(|e| e.contains("linearly independent")));
+    assert!(plane_errs.iter().any(|e| e.contains("observable")));
+    assert!(plane_errs.iter().any(|e| e.contains("normalization")));
+    assert!(plane_errs.iter().any(|e| e.contains("window")));
+    assert!(plane_errs.iter().any(|e| e.contains("region_id")));
+    assert!(plane_errs.iter().any(|e| e.contains("phase_origin_m")));
+
     // Invalid empty explicit k-grid and unknown component must fail validation
     let bad = EigenFourierProjectionIR {
         k_grid: EigenFourierKGridIR::Explicit {
@@ -9673,6 +9734,11 @@ fn eigenmodes_o8_fourier_projection_roundtrip_validation_and_k_grid_expansion() 
         components: vec!["w".to_string()],
         weighting: "bad".to_string(),
         include_complex_amplitudes: false,
+        observable: None,
+        normalization: None,
+        window: None,
+        region_id: None,
+        phase_origin_m: None,
     };
     let errs = bad.validation_errors("fp");
     assert!(errs.iter().any(|e| e.contains("must not be empty")));

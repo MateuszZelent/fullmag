@@ -103,6 +103,86 @@ def test_fourier_projection_line_and_explicit_ir_roundtrip() -> None:
     assert FourierProjection.from_ir(explicit.to_ir()) == explicit
 
 
+def test_fourier_projection_plane_v2_fields_and_script_export_roundtrip() -> None:
+    plane = fm.FourierProjection.plane(
+        e1=(1.0, 0.0, 0.0),
+        e2=(0.0, 1.0, 0.0),
+        k1_min=-20.0e6,
+        k1_max=20.0e6,
+        n1=11,
+        k2_min=-10.0e6,
+        k2_max=10.0e6,
+        n2=5,
+        origin=(1.0e6, 0.0, 0.0),
+        components=("z",),
+        include_complex_amplitudes=True,
+        observable="delta_m",
+        normalization="v2_volume_weighted_mean",
+        window="hann",
+        region_id="cofeb_film",
+        phase_origin_m=(0.0, 0.0, 0.0),
+    )
+    ir = plane.to_ir()
+    assert ir["k_grid"] == {
+        "kind": "plane",
+        "origin_rad_per_m": [1.0e6, 0.0, 0.0],
+        "e1": [1.0, 0.0, 0.0],
+        "e2": [0.0, 1.0, 0.0],
+        "k1_min_rad_per_m": -20.0e6,
+        "k1_max_rad_per_m": 20.0e6,
+        "n1": 11,
+        "k2_min_rad_per_m": -10.0e6,
+        "k2_max_rad_per_m": 10.0e6,
+        "n2": 5,
+    }
+    assert ir["observable"] == "delta_m"
+    assert ir["normalization"] == "v2_volume_weighted_mean"
+    assert ir["window"] == "hann"
+    assert ir["region_id"] == "cofeb_film"
+    assert ir["phase_origin_m"] == [0.0, 0.0, 0.0]
+    assert FourierProjection.from_ir(ir) == plane
+
+    # Single-point explicit projection & script export
+    single = fm.FourierProjection.explicit(
+        [(9.5e6, 0.0, 0.0)],
+        components=("z",),
+        normalization="v2_volume_weighted_mean",
+    )
+    assert FourierProjection.from_ir(single.to_ir()) == single
+    rendered = _render_output_statements(
+        [SaveSpectrum(fourier_projection=plane)], {}, surface="study"
+    )
+    joined = "\n".join(rendered)
+    assert "fm.FourierProjection.plane(" in joined
+    assert "normalization=" in joined and "v2_volume_weighted_mean" in joined
+    assert "window=" in joined and "hann" in joined
+    assert "region_id=" in joined and "cofeb_film" in joined
+
+
+def test_fourier_projection_plane_and_v2_reject_invalid_inputs() -> None:
+    with pytest.raises(ValueError, match="linearly independent"):
+        FourierProjection.plane(
+            e1=(1.0, 0.0, 0.0),
+            e2=(3.0, 0.0, 0.0),
+            k1_min=-1e6,
+            k1_max=1e6,
+            n1=3,
+            k2_min=-1e6,
+            k2_max=1e6,
+            n2=3,
+        )
+    with pytest.raises(ValueError, match="observable"):
+        FourierProjection.explicit([(0.0, 0.0, 0.0)], observable="bad")
+    with pytest.raises(ValueError, match="normalization"):
+        FourierProjection.explicit([(0.0, 0.0, 0.0)], normalization="bad")
+    with pytest.raises(ValueError, match="window"):
+        FourierProjection.explicit([(0.0, 0.0, 0.0)], window="hamming")
+    with pytest.raises(ValueError, match="region_id"):
+        FourierProjection.explicit([(0.0, 0.0, 0.0)], region_id="   ")
+    with pytest.raises(ValueError, match="phase_origin_m"):
+        FourierProjection.explicit([(0.0, 0.0, 0.0)], phase_origin_m=(math.inf, 0.0, 0.0))
+
+
 def test_fourier_projection_rejects_invalid_inputs() -> None:
     with pytest.raises(ValueError, match="direction"):
         FourierProjection.line(direction=(0.0, 0.0, 0.0), k_min=-1e6, k_max=1e6, count=5)

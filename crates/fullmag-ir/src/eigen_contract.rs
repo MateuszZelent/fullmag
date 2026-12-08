@@ -156,7 +156,7 @@ fn default_fourier_weighting() -> String {
 }
 
 /// Wavevector grid for FEM-volume-weighted Fourier projection `I(k, f)` of
-/// finite-sample eigenmodes (O-8).
+/// finite-sample eigenmodes (O-8 + Fourier v2).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EigenFourierKGridIR {
@@ -168,6 +168,18 @@ pub enum EigenFourierKGridIR {
     },
     Explicit {
         k_vectors_rad_per_m: Vec<[f64; 3]>,
+    },
+    Plane {
+        #[serde(default)]
+        origin_rad_per_m: [f64; 3],
+        e1: [f64; 3],
+        e2: [f64; 3],
+        k1_min_rad_per_m: f64,
+        k1_max_rad_per_m: f64,
+        n1: usize,
+        k2_min_rad_per_m: f64,
+        k2_max_rad_per_m: f64,
+        n2: usize,
     },
 }
 
@@ -181,6 +193,16 @@ pub struct EigenFourierProjectionIR {
     pub weighting: String,
     #[serde(default)]
     pub include_complex_amplitudes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_origin_m: Option<[f64; 3]>,
 }
 
 impl EigenFourierProjectionIR {
@@ -232,6 +254,81 @@ impl EigenFourierProjectionIR {
                     }
                 }
             }
+            EigenFourierKGridIR::Plane {
+                origin_rad_per_m,
+                e1,
+                e2,
+                k1_min_rad_per_m,
+                k1_max_rad_per_m,
+                n1,
+                k2_min_rad_per_m,
+                k2_max_rad_per_m,
+                n2,
+            } => {
+                if !origin_rad_per_m.iter().all(|v| v.is_finite()) {
+                    errors.push(format!(
+                        "{path}.k_grid.origin_rad_per_m must contain finite values"
+                    ));
+                }
+                let e1_finite = e1.iter().all(|v| v.is_finite());
+                let e2_finite = e2.iter().all(|v| v.is_finite());
+                if !e1_finite {
+                    errors.push(format!("{path}.k_grid.e1 must contain finite values"));
+                }
+                if !e2_finite {
+                    errors.push(format!("{path}.k_grid.e2 must contain finite values"));
+                }
+                if e1_finite && e2_finite {
+                    let n1_sq = e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2];
+                    let n2_sq = e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2];
+                    if n1_sq <= 1.0e-30 {
+                        errors.push(format!("{path}.k_grid.e1 must be non-zero"));
+                    }
+                    if n2_sq <= 1.0e-30 {
+                        errors.push(format!("{path}.k_grid.e2 must be non-zero"));
+                    }
+                    if n1_sq > 1.0e-30 && n2_sq > 1.0e-30 {
+                        let cross = [
+                            e1[1] * e2[2] - e1[2] * e2[1],
+                            e1[2] * e2[0] - e1[0] * e2[2],
+                            e1[0] * e2[1] - e1[1] * e2[0],
+                        ];
+                        let cross_norm =
+                            (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+                        let scale = (n1_sq * n2_sq).sqrt();
+                        if cross_norm <= 1.0e-9 * scale {
+                            errors.push(format!(
+                                "{path}.k_grid.e1 and e2 must be linearly independent (non-collinear)"
+                            ));
+                        }
+                    }
+                }
+                if !k1_min_rad_per_m.is_finite() || !k1_max_rad_per_m.is_finite() {
+                    errors.push(format!(
+                        "{path}.k_grid.k1_min_rad_per_m and k1_max_rad_per_m must be finite"
+                    ));
+                } else if k1_min_rad_per_m > k1_max_rad_per_m {
+                    errors.push(format!(
+                        "{path}.k_grid.k1_min_rad_per_m must be <= k1_max_rad_per_m"
+                    ));
+                }
+                if !k2_min_rad_per_m.is_finite() || !k2_max_rad_per_m.is_finite() {
+                    errors.push(format!(
+                        "{path}.k_grid.k2_min_rad_per_m and k2_max_rad_per_m must be finite"
+                    ));
+                } else if k2_min_rad_per_m > k2_max_rad_per_m {
+                    errors.push(format!(
+                        "{path}.k_grid.k2_min_rad_per_m must be <= k2_max_rad_per_m"
+                    ));
+                }
+                if *n1 == 0 || *n2 == 0 {
+                    errors.push(format!("{path}.k_grid.n1 and n2 must be >= 1"));
+                } else if n1.saturating_mul(*n2) > 1_000_000 {
+                    errors.push(format!(
+                        "{path}.k_grid plane total sample count n1*n2 must be <= 1000000"
+                    ));
+                }
+            }
         }
         if self.components.is_empty() {
             errors.push(format!("{path}.components must not be empty"));
@@ -254,6 +351,40 @@ impl EigenFourierProjectionIR {
                 "{path}.weighting '{}' is unsupported; supported weighting is 'fem_volume'",
                 self.weighting
             ));
+        }
+        if let Some(observable) = &self.observable {
+            if !matches!(observable.as_str(), "delta_m" | "delta_M") {
+                errors.push(format!(
+                    "{path}.observable '{observable}' is unsupported; expected 'delta_m' or 'delta_M'"
+                ));
+            }
+        }
+        if let Some(normalization) = &self.normalization {
+            if !matches!(
+                normalization.as_str(),
+                "v1_fem_volume" | "v2_volume_weighted_mean"
+            ) {
+                errors.push(format!(
+                    "{path}.normalization '{normalization}' is unsupported; expected 'v1_fem_volume' or 'v2_volume_weighted_mean'"
+                ));
+            }
+        }
+        if let Some(window) = &self.window {
+            if !matches!(window.as_str(), "uniform" | "hann" | "tukey") {
+                errors.push(format!(
+                    "{path}.window '{window}' is unsupported; expected 'uniform', 'hann', or 'tukey'"
+                ));
+            }
+        }
+        if let Some(region_id) = &self.region_id {
+            if region_id.trim().is_empty() {
+                errors.push(format!("{path}.region_id must not be empty"));
+            }
+        }
+        if let Some(origin) = &self.phase_origin_m {
+            if !origin.iter().all(|v| v.is_finite()) {
+                errors.push(format!("{path}.phase_origin_m must contain finite values"));
+            }
         }
         errors
     }
@@ -293,6 +424,46 @@ impl EigenFourierProjectionIR {
             EigenFourierKGridIR::Explicit {
                 k_vectors_rad_per_m,
             } => Ok(k_vectors_rad_per_m.clone()),
+            EigenFourierKGridIR::Plane {
+                origin_rad_per_m,
+                e1,
+                e2,
+                k1_min_rad_per_m,
+                k1_max_rad_per_m,
+                n1,
+                k2_min_rad_per_m,
+                k2_max_rad_per_m,
+                n2,
+            } => {
+                let norm1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
+                let norm2 = (e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]).sqrt();
+                let u1 = [e1[0] / norm1, e1[1] / norm1, e1[2] / norm1];
+                let u2 = [e2[0] / norm2, e2[1] / norm2, e2[2] / norm2];
+                let mut out = Vec::with_capacity((*n1) * (*n2));
+                for j in 0..*n2 {
+                    let k2 = if *n2 == 1 {
+                        0.5 * (*k2_min_rad_per_m + *k2_max_rad_per_m)
+                    } else {
+                        *k2_min_rad_per_m
+                            + (j as f64 / (*n2 - 1) as f64) * (*k2_max_rad_per_m - *k2_min_rad_per_m)
+                    };
+                    for i in 0..*n1 {
+                        let k1 = if *n1 == 1 {
+                            0.5 * (*k1_min_rad_per_m + *k1_max_rad_per_m)
+                        } else {
+                            *k1_min_rad_per_m
+                                + (i as f64 / (*n1 - 1) as f64)
+                                    * (*k1_max_rad_per_m - *k1_min_rad_per_m)
+                        };
+                        out.push([
+                            origin_rad_per_m[0] + k1 * u1[0] + k2 * u2[0],
+                            origin_rad_per_m[1] + k1 * u1[1] + k2 * u2[1],
+                            origin_rad_per_m[2] + k1 * u1[2] + k2 * u2[2],
+                        ]);
+                    }
+                }
+                Ok(out)
+            }
         }
     }
 }

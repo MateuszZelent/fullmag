@@ -1191,7 +1191,7 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
         auxiliary_artifacts.push(json_artifact("eigen/spectrum.json", &summary_payload)?);
     }
     if let Some(projector) = fourier_projector {
-        auxiliary_artifacts.push(projector.into_artifact()?);
+        auxiliary_artifacts.extend(projector.into_artifacts()?);
     }
     auxiliary_artifacts.push(json_artifact(
         "eigen/metadata/eigen_summary.json",
