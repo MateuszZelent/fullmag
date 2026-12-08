@@ -1,0 +1,138 @@
+{
+  "schema_version": "fullmag.mtj.scope.v1",
+  "scope_revision": 1,
+  "product_version": "mtj.v1",
+  "policy": {
+    "default_scope_status": "REQUIRED",
+    "out_of_scope_requires_product_approval": true,
+    "missing_entry_is_error": true
+  },
+  "features": [
+    {
+      "id": "mtj.multilayer_interfaces.fdm_m1.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M1-B1-SAF-FDM-CPU",
+        "MTJ-Q-M1-B1-SAF-FDM-CUDA",
+        "MTJ-Q-M1-INTERFACES-FAIL-CLOSED"
+      ]
+    },
+    {
+      "id": "mtj.tunnel_transport_and_circuit.fdm_m1.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M1-TRANSPORT-CIRCUIT-FDM-CPU",
+        "MTJ-Q-M1-TRANSPORT-CIRCUIT-FDM-CUDA"
+      ]
+    },
+    {
+      "id": "mtj.observables_and_sweeps.fdm_m1.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M1-B2-RH-HYSTERESIS-FDM",
+        "MTJ-Q-M1-B3-MODES-FFT-FDM",
+        "MTJ-Q-M1-B4-CHIRALITY-OFT-FDM",
+        "MTJ-Q-M1-B6-IV-RECTENNA-FDM"
+      ]
+    },
+    {
+      "id": "mtj.multilayer_interfaces_and_eigenmodes.fem_m2.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M2-B1-SAF-FEM-CPU-GPU",
+        "MTJ-Q-M2-B3-EIGEN-FEM-CPU-GPU"
+      ]
+    },
+    {
+      "id": "mtj.broken_h1_transport_circuit_demag.fem_m2.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M2-TUNNEL-ORACLE-FEM",
+        "MTJ-Q-M2-INTERFACE-STT-FEM-CPU",
+        "MTJ-Q-M2-CIRCUIT-OERSTED-FEM-CPU",
+        "MTJ-Q-M2-DEMAG-SWEEPS-FEM-CPU",
+        "MTJ-Q-M2-FEM-GPU-PARITY-B2-B4-B6"
+      ]
+    },
+    {
+      "id": "mtj.observables_and_sweeps.fem_m2.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M2-OBS-SWEEPS-FEM-CPU",
+        "MTJ-Q-M2-OBS-SWEEPS-FEM-GPU"
+      ]
+    },
+    {
+      "id": "mtj.tier2_valet_fert_transport.m3_1.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M3-1-TIER2-VALET-FERT-FEM-CPU-GPU",
+        "MTJ-Q-M3-1-TIER2-VALET-FERT-FDM-CPU-GPU-CROSS"
+      ]
+    },
+    {
+      "id": "mtj.tunnel_barrier.volumetric_ref.fem_m3_1.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M3-1-VOLUMETRIC-2B-FEM-CPU-GPU"
+      ]
+    },
+    {
+      "id": "mtj.external_circuit.solved_antenna_drive.m3_1.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M3-1-SOLVED-ANTENNA-CIRCUIT-CPU-GPU"
+      ]
+    },
+    {
+      "id": "mtj.voronoi_granular_and_vortex_energy.m3_2.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M3-2-VORONOI-FEM-CPU-GPU",
+        "MTJ-Q-M3-2-VORONOI-FDM-CPU-GPU",
+        "MTJ-Q-M3-2-B5-VORONOI-VORTEX-ENERGY-4LANE"
+      ]
+    },
+    {
+      "id": "mtj.thermal_sllg_four_lane.m3_3.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M3-3-MULTILAYER-FDM-THERMAL-CPU-GPU",
+        "MTJ-Q-M3-3-FOUR-LANE-THERMAL-FDT-B5-300K"
+      ]
+    },
+    {
+      "id": "mtj.control_room_authoring_and_analysis.m3_4.v1",
+      "scope_status": "REQUIRED",
+      "required_test_case_ids": [
+        "MTJ-Q-M3-4-AUTHORING-PARITY-4LAYER",
+        "MTJ-Q-M3-4-CONTROL-ROOM-API-V2",
+        "MTJ-Q-M3-4-CONTROL-ROOM-UI-CONTRACTS"
+      ]
+    },
+    {
+      "id": "mtj.precision.fp32_multilayer_and_fem",
+      "scope_status": "OUT_OF_SCOPE",
+      "reason_code": "mtj_fp32_unqualified_fail_closed",
+      "required_test_case_ids": [
+        "MTJ-Q-OOS-FP32-FAIL-CLOSED"
+      ]
+    },
+    {
+      "id": "mtj.exchange_bias.granular_thermal_af",
+      "scope_status": "OUT_OF_SCOPE",
+      "reason_code": "mtj_granular_thermal_af_deferred_fail_closed",
+      "required_test_case_ids": [
+        "MTJ-Q-OOS-GRANULAR-AF-FAIL-CLOSED"
+      ]
+    },
+    {
+      "id": "mtj.oersted.field_line_array",
+      "scope_status": "OUT_OF_SCOPE",
+      "reason_code": "mtj_field_line_array_deferred_fail_closed",
+      "required_test_case_ids": [
+        "MTJ-Q-OOS-FIELD-LINE-ARRAY-FAIL-CLOSED"
+      ]
+    }
+  ]
+}
