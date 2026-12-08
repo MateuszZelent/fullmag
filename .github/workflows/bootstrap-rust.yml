@@ -697,11 +697,11 @@ jobs:
           cargo test --locked -p fullmag-engine --lib half_spectrum_3d_matches_direct_dft_and_normalized_round_trip
           cargo test --locked -p fullmag-engine --lib single_layer_workspace_shape_has_a_distinct_lifecycle_key
           cargo test --locked -p fullmag-engine --lib open_single_layer_workspace_matches_legacy_aos_and_soa_oracle
-          cargo test --locked -p fullmag-engine --lib single_layer_specialization_excludes_3d_pbc_and_non_open_demag
+          cargo test --locked -p fullmag-engine --lib workspace_shape_respects_fdm_boundary_and_demag_modes
           cargo test --locked -p fullmag-engine --features parallel --lib single_layer_workspace_shape_has_a_distinct_lifecycle_key
           cargo test --locked -p fullmag-engine --features parallel --lib half_spectrum_3d_matches_direct_dft_and_normalized_round_trip
           cargo test --locked -p fullmag-engine --features parallel --lib open_single_layer_workspace_matches_legacy_aos_and_soa_oracle
-          cargo test --locked -p fullmag-engine --features parallel --lib single_layer_specialization_excludes_3d_pbc_and_non_open_demag
+          cargo test --locked -p fullmag-engine --features parallel --lib workspace_shape_respects_fdm_boundary_and_demag_modes
 
       - name: Run native session writer lease contracts
         run: cargo test -p fullmag-session --lib writer --no-fail-fast
