@@ -43,7 +43,7 @@ pub(crate) mod recovered_modal_publication;
 pub(crate) mod frequency_response_lifecycle;
 
 #[path = "accepted_modal_lifecycle.rs"]
-mod modal_lifecycle;
+pub(crate) mod modal_lifecycle;
 
 #[path = "accepted_scalar_history.rs"]
 pub(crate) mod scalar_history;

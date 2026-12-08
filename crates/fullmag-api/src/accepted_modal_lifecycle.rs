@@ -1,7 +1,297 @@
-//! Durable modal CPU execution on the shared accepted worker lifecycle.
+//! Durable modal CPU/GPU execution on the shared accepted worker lifecycle.
 
 use super::*;
 use crate::accepted_fem_modal_worker as adapter;
+
+pub(crate) const PROGRESS_FILE: &str = "modal_eigen_progress.v1.json";
+const PROGRESS_SCHEMA: &str = "fullmag.accepted_modal_eigen_progress.v1";
+const PROGRESS_MAX_BYTES: usize = 64 * 1024;
+const PROGRESS_WRITE_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModalProgressFrame {
+    pub schema_version: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub step_id: String,
+    pub attempt_id: String,
+    pub ownership_epoch: u64,
+    pub sequence: u64,
+    pub started_at_unix_ms: u64,
+    pub written_at_unix_ms: u64,
+    pub resolved_device: String,
+    pub sample_count: u64,
+    pub requested_modes: u64,
+    pub metrics: BTreeMap<String, f64>,
+}
+
+impl ModalProgressFrame {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.schema_version != PROGRESS_SCHEMA
+            || self.sequence == 0
+            || self.ownership_epoch == 0
+            || self.started_at_unix_ms == 0
+            || self.written_at_unix_ms < self.started_at_unix_ms
+            || !matches!(self.resolved_device.as_str(), "cpu" | "gpu")
+            || self.sample_count == 0
+            || self.sample_count > (1_u64 << 53)
+            || self.requested_modes > (1_u64 << 53)
+            || self.metrics.len() > 128
+            || self
+                .metrics
+                .iter()
+                .any(|(key, value)| key.is_empty() || key.len() > 128 || !value.is_finite())
+        {
+            bail!("invalid bounded modal progress frame");
+        }
+        for id in [&self.run_id, &self.task_id, &self.step_id, &self.attempt_id] {
+            fullmag_session::repository_path::validate_store_id(id)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn read_progress(
+    store_root: &Path,
+    run_id: &str,
+    task_id: &str,
+    step_id: &str,
+    attempt_id: &str,
+    epoch: u64,
+) -> Result<Option<ModalProgressFrame>> {
+    let path = match existing_private_attempt_output_dir_for_identity(
+        &SessionStore::open_existing(store_root)?,
+        run_id,
+        task_id,
+        attempt_id,
+        epoch,
+    ) {
+        Ok(path) => path,
+        Err(error) if is_not_found_error(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let bytes = match fullmag_session::repository_path::read_bounded_regular_file(
+        &path,
+        PROGRESS_FILE,
+        PROGRESS_MAX_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) if is_not_found_error(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let frame: ModalProgressFrame = serde_json::from_slice(&bytes)?;
+    frame.validate()?;
+    if frame.run_id != run_id
+        || frame.task_id != task_id
+        || frame.step_id != step_id
+        || frame.attempt_id != attempt_id
+        || frame.ownership_epoch != epoch
+    {
+        bail!("modal eigen progress belongs to another worker attempt");
+    }
+    Ok(Some(frame))
+}
+
+fn modal_unix_now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+    .max(1)
+}
+
+fn progress_metric_counter(metrics: &BTreeMap<String, f64>, key: &str) -> Option<u64> {
+    let value = *metrics.get(key)?;
+    (value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value < (1_u64 << 53) as f64)
+        .then_some(value as u64)
+}
+
+fn progress_phase_signature(metrics: &BTreeMap<String, f64>) -> Option<String> {
+    if metrics.get("window_phase_refinement") == Some(&1.0) {
+        return Some("window_phase_refinement".to_owned());
+    }
+    if metrics.get("window_phase_base") == Some(&1.0) {
+        return Some("window_phase_base".to_owned());
+    }
+    if let Some((key, _)) = metrics
+        .iter()
+        .find(|(key, value)| key.starts_with("phase_kind:") && **value == 1.0)
+    {
+        return Some(key.clone());
+    }
+    [
+        "phase_materializing_equilibrium",
+        "phase_assembling_operator",
+        "phase_solving_sparse_lobpcg",
+        "phase_solving_dense",
+        "phase_writing_artifacts",
+        "phase_completed",
+    ]
+    .into_iter()
+    .find(|key| metrics.get(*key).is_some_and(|v| *v > 0.0))
+    .map(str::to_owned)
+}
+
+struct ModalProgressWriter<'a> {
+    root: &'a Path,
+    claim: &'a fullmag_application::TaskClaim,
+    step_id: &'a str,
+    resolved_device: String,
+    sample_count: u64,
+    requested_modes: u64,
+    started_at_unix_ms: u64,
+    sequence: u64,
+    last_write: Option<Instant>,
+    last_phase: Option<String>,
+    last_sample: Option<u64>,
+    last_subwindow: Option<u64>,
+    last_metrics: BTreeMap<String, f64>,
+}
+
+impl<'a> ModalProgressWriter<'a> {
+    fn new(
+        root: &'a Path,
+        claim: &'a fullmag_application::TaskClaim,
+        step_id: &'a str,
+        resolved_device: &str,
+        sample_count: usize,
+        requested_modes: u64,
+    ) -> Self {
+        Self {
+            root,
+            claim,
+            step_id,
+            resolved_device: resolved_device.to_owned(),
+            sample_count: (sample_count.max(1)) as u64,
+            requested_modes,
+            started_at_unix_ms: modal_unix_now_ms(),
+            sequence: 0,
+            last_write: None,
+            last_phase: None,
+            last_sample: None,
+            last_subwindow: None,
+            last_metrics: BTreeMap::new(),
+        }
+    }
+
+    fn write_initial(&mut self) {
+        let mut metrics = BTreeMap::new();
+        metrics.insert("phase_kind:starting_modal_solver".to_owned(), 1.0);
+        metrics.insert("requested_modes".to_owned(), self.requested_modes as f64);
+        metrics.insert("total_samples".to_owned(), self.sample_count as f64);
+        if self.sample_count > 1 {
+            metrics.insert("current_sample".to_owned(), 1.0);
+        }
+        self.write_frame(metrics);
+    }
+
+    fn write_publishing(&mut self) {
+        let mut metrics = self.last_metrics.clone();
+        metrics.retain(|key, _| {
+            !key.starts_with("phase_kind:")
+                && !key.starts_with("phase_")
+                && !key.starts_with("window_phase_")
+                && !key.starts_with("residual_source:")
+                && !key.starts_with("linear_")
+                && key != "max_linear_iterations"
+                && key != "current_subwindow"
+                && key != "total_subwindows"
+                && key != "subwindow_elapsed_seconds"
+        });
+        metrics.insert("phase_kind:publishing_artifacts".to_owned(), 1.0);
+        metrics.insert("percent".to_owned(), 95.0);
+        metrics
+            .entry("requested_modes".to_owned())
+            .or_insert(self.requested_modes as f64);
+        metrics
+            .entry("total_samples".to_owned())
+            .or_insert(self.sample_count as f64);
+        self.write_frame(metrics);
+    }
+
+    fn observe(&mut self, update: fullmag_runner::StepUpdate) -> StepAction {
+        let raw_metrics = match update.stats.solver_progress.as_ref() {
+            Some(fullmag_quantities::SolverProgress::FemEigen { metrics }) => Some(metrics),
+            None => update.stats.per_object_scalars.get("fem_eigen_progress"),
+        };
+        let Some(raw_metrics) = raw_metrics else {
+            return StepAction::Continue;
+        };
+        let mut metrics: BTreeMap<String, f64> = raw_metrics
+            .iter()
+            .filter(|(k, v)| !k.is_empty() && k.len() <= 128 && v.is_finite())
+            .take(128)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        if metrics.is_empty() {
+            return StepAction::Continue;
+        }
+        if !metrics.contains_key("total_samples") && metrics.len() < 128 {
+            metrics.insert("total_samples".to_owned(), self.sample_count as f64);
+        }
+        let phase = progress_phase_signature(&metrics);
+        let sample = progress_metric_counter(&metrics, "current_sample");
+        let subwindow = progress_metric_counter(&metrics, "current_subwindow");
+        let is_transition = phase != self.last_phase
+            || sample != self.last_sample
+            || subwindow != self.last_subwindow
+            || metrics.get("phase_completed") == Some(&1.0);
+        if !is_transition
+            && self
+                .last_write
+                .is_some_and(|time| time.elapsed() < PROGRESS_WRITE_INTERVAL)
+        {
+            return StepAction::Continue;
+        }
+        self.write_frame(metrics);
+        StepAction::Continue
+    }
+
+    fn write_frame(&mut self, metrics: BTreeMap<String, f64>) {
+        let result = (|| -> Result<()> {
+            let next_sequence = self
+                .sequence
+                .checked_add(1)
+                .context("modal progress sequence overflow")?;
+            let written_at_unix_ms = modal_unix_now_ms().max(self.started_at_unix_ms);
+            let frame = ModalProgressFrame {
+                schema_version: PROGRESS_SCHEMA.into(),
+                run_id: self.claim.run_id.as_str().into(),
+                task_id: self.claim.task_id.as_str().into(),
+                step_id: self.step_id.into(),
+                attempt_id: self.claim.attempt_id.as_str().into(),
+                ownership_epoch: self.claim.ownership_epoch.value(),
+                sequence: next_sequence,
+                started_at_unix_ms: self.started_at_unix_ms,
+                written_at_unix_ms,
+                resolved_device: self.resolved_device.clone(),
+                sample_count: self.sample_count,
+                requested_modes: self.requested_modes,
+                metrics: metrics.clone(),
+            };
+            frame.validate()?;
+            let bytes = serde_json::to_vec(&frame)?;
+            if bytes.len() > PROGRESS_MAX_BYTES {
+                bail!("modal eigen progress exceeds its read bound");
+            }
+            write_live_file_atomically(self.root, PROGRESS_FILE, &bytes)?;
+            self.sequence = next_sequence;
+            self.last_write = Some(Instant::now());
+            self.last_phase = progress_phase_signature(&metrics);
+            self.last_sample = progress_metric_counter(&metrics, "current_sample");
+            self.last_subwindow = progress_metric_counter(&metrics, "current_subwindow");
+            self.last_metrics = metrics;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            tracing::warn!(%error, "modal eigen progress publication failed");
+        }
+    }
+}
 
 pub(crate) fn execute(
     store: &SessionStore,
@@ -157,7 +447,28 @@ pub(crate) fn execute(
             .as_ref()
             .map(|storage| storage.data_root())
             .unwrap_or(&attempt);
-        let output = adapter::execute(store, &prepared, native_root, interrupt)?;
+        let mut progress = ModalProgressWriter::new(
+            &attempt,
+            &step.claim,
+            &step.step_id,
+            prepared.resolved_device(),
+            prepared.sample_count(),
+            prepared.requested_modes(),
+        );
+        progress.write_initial();
+        let output = adapter::execute(
+            store,
+            &prepared,
+            native_root,
+            interrupt,
+            |event| match event {
+                adapter::ModalExecutionProgressEvent::Step(update) => progress.observe(update),
+                adapter::ModalExecutionProgressEvent::Publishing => {
+                    progress.write_publishing();
+                    StepAction::Continue
+                }
+            },
+        )?;
         let (status, completed_step_count, outputs) = match output {
             Some(output) => (RunStatus::Completed, prepared.sample_count(), vec![output]),
             None => (RunStatus::Cancelled, 0, Vec::new()),
@@ -1109,5 +1420,148 @@ mod tests {
             1
         );
         assert!(store.gc_preview().unwrap().candidates.contains(&obj_ref));
+    }
+
+    #[test]
+    fn modal_progress_writer_publishes_initial_solver_and_publishing_frames_with_identity_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_id = fullmag_application::RunId::parse("run-modal-progress").unwrap();
+        let mut task = TaskRecord::new(run_id.clone(), "a".repeat(64)).unwrap();
+        task.task_id = TaskId::parse("task-eigen").unwrap();
+        task.queue().unwrap();
+        let claim = task
+            .claim(
+                ResourceLease::new(
+                    "gpu-modal-0",
+                    ResourceKind::Gpu,
+                    ResourceBudget {
+                        cpu_millis: 100,
+                        memory_bytes: 64 * 1024 * 1024,
+                        gpu_memory_bytes: 1024 * 1024 * 1024,
+                        storage_bytes: 64 * 1024 * 1024,
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let attempt_id = claim.attempt_id.as_str().to_owned();
+        let epoch = claim.ownership_epoch.value();
+        let attempt_dir = store
+            .root()
+            .join("runs")
+            .join(claim.run_id.as_str())
+            .join("worker-attempts")
+            .join(claim.task_id.as_str())
+            .join(&attempt_id)
+            .join(format!("epoch-{epoch}"));
+        std::fs::create_dir_all(&attempt_dir).unwrap();
+
+        let mut writer = ModalProgressWriter::new(&attempt_dir, &claim, "eigenmodes", "gpu", 5, 12);
+        writer.write_initial();
+
+        let initial = read_progress(
+            dir.path(),
+            "run-modal-progress",
+            "task-eigen",
+            "eigenmodes",
+            &attempt_id,
+            epoch,
+        )
+        .unwrap()
+        .expect("initial modal progress frame");
+        assert_eq!(initial.sequence, 1);
+        assert_eq!(initial.resolved_device, "gpu");
+        assert_eq!(initial.sample_count, 5);
+        assert_eq!(initial.requested_modes, 12);
+        assert_eq!(
+            initial.metrics.get("phase_kind:starting_modal_solver"),
+            Some(&1.0)
+        );
+
+        // Transition immediately flushes even within the 250ms throttle window.
+        let mut solver_metrics = std::collections::HashMap::new();
+        solver_metrics.insert("phase_kind:solving_native_shift_invert".into(), 1.0);
+        solver_metrics.insert("solver_kind:slepc_gpu_shift_invert".into(), 1.0);
+        solver_metrics.insert("percent".into(), 48.0);
+        solver_metrics.insert("current_sample".into(), 2.0);
+        solver_metrics.insert("total_samples".into(), 5.0);
+        solver_metrics.insert("current_subwindow".into(), 3.0);
+        solver_metrics.insert("total_subwindows".into(), 8.0);
+        solver_metrics.insert("requested_modes".into(), 12.0);
+        solver_metrics.insert("computed_modes".into(), 4.0);
+        solver_metrics.insert("residual".into(), 1.25e-8);
+        let update = fullmag_runner::StepUpdate {
+            coupled_checkpoint: None,
+            stats: fullmag_runner::StepStats {
+                kind: fullmag_quantities::StepDataKind::SolverProgress,
+                solver_progress: Some(fullmag_quantities::SolverProgress::FemEigen {
+                    metrics: solver_metrics,
+                }),
+                ..fullmag_runner::StepStats::default()
+            },
+            grid: [0, 0, 0],
+            fem_mesh_generation_id: None,
+            magnetization: None,
+            magnetization_carrier: None,
+            preview_field: None,
+            cached_preview_fields: None,
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: false,
+            terminal_field_snapshot: false,
+            finished: false,
+        };
+        assert_eq!(writer.observe(update), StepAction::Continue);
+
+        let solving = read_progress(
+            dir.path(),
+            "run-modal-progress",
+            "task-eigen",
+            "eigenmodes",
+            &attempt_id,
+            epoch,
+        )
+        .unwrap()
+        .expect("solving modal progress frame");
+        assert_eq!(solving.sequence, 2);
+        assert_eq!(solving.metrics.get("percent"), Some(&48.0));
+        assert_eq!(solving.metrics.get("computed_modes"), Some(&4.0));
+        assert_eq!(solving.metrics.get("residual"), Some(&1.25e-8));
+
+        // Publishing transition updates phase while keeping solver & mode counts.
+        writer.write_publishing();
+        let publishing = read_progress(
+            dir.path(),
+            "run-modal-progress",
+            "task-eigen",
+            "eigenmodes",
+            &attempt_id,
+            epoch,
+        )
+        .unwrap()
+        .expect("publishing modal progress frame");
+        assert_eq!(publishing.sequence, 3);
+        assert_eq!(
+            publishing.metrics.get("phase_kind:publishing_artifacts"),
+            Some(&1.0)
+        );
+        assert_eq!(publishing.metrics.get("percent"), Some(&95.0));
+        assert_eq!(publishing.metrics.get("computed_modes"), Some(&4.0));
+        assert!(!publishing.metrics.contains_key("current_subwindow"));
+
+        // Foreign attempt / step identity must be rejected by the fence.
+        assert!(read_progress(
+            dir.path(),
+            "run-modal-progress",
+            "task-eigen",
+            "other-step",
+            &attempt_id,
+            epoch,
+        )
+        .is_err());
     }
 }

@@ -8,6 +8,11 @@ import {
 
 type TimerHandle = unknown;
 
+interface PerformanceScriptLike {
+  duration?: number;
+  sourceURL?: string;
+}
+
 interface PerformanceEntryLike {
   decodedBodySize?: number;
   duration: number;
@@ -16,6 +21,7 @@ interface PerformanceEntryLike {
   initiatorType?: string;
   name: string;
   nextHopProtocol?: string;
+  scripts?: readonly PerformanceScriptLike[];
   startTime: number;
   transferSize?: number;
 }
@@ -97,8 +103,9 @@ const DEFAULT_MAX_RECORDS = 512;
 const EVENT_LOOP_PROBE_INTERVAL_MS = 100;
 const EVENT_LOOP_LAG_THRESHOLD_MS = 50;
 const EVENT_LOOP_PROBE_WINDOW_MS = 120_000;
-const LONG_TASK_CRITICAL_MS = 100;
+const LONG_TASK_CRITICAL_MS = 1_000;
 const LONG_ANIMATION_FRAME_WARNING_MS = 50;
+const MEASURE_WARNING_MS = 100;
 
 export function installEarlyDiagnosticRecorder(
   options: InstallEarlyDiagnosticRecorderOptions = {},
@@ -266,8 +273,17 @@ function performanceEntryToDiagnosticRecord(
   }
 
   if (entry.entryType === "long-animation-frame") {
+    const topScript = summarizeHeavyLoafScript(entry);
     return {
-      detail: { source: entry.name || "unknown" },
+      detail: {
+        source: topScript?.source ?? (entry.name || "unknown"),
+        ...(topScript
+          ? {
+              scriptCount: topScript.scriptCount,
+              topScriptDurationMs: topScript.durationMs,
+            }
+          : {}),
+      },
       durationMs: entry.duration,
       kind: "performance",
       lane: "main-thread",
@@ -325,7 +341,7 @@ function performanceEntryToDiagnosticRecord(
           ? "viewport-3d"
           : "startup",
       name: entry.name,
-      severity: entry.duration >= LONG_TASK_CRITICAL_MS ? "warning" : "info",
+      severity: entry.duration >= MEASURE_WARNING_MS ? "warning" : "info",
       startTimeMs: entry.startTime,
     };
   }
@@ -465,6 +481,35 @@ function normalizeNullableNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value)
     ? Math.max(0, value)
     : null;
+}
+
+function summarizeHeavyLoafScript(
+  entry: PerformanceEntryLike,
+): { durationMs: number; scriptCount: number; source: string } | null {
+  const scripts = entry.scripts;
+  if (!Array.isArray(scripts) || scripts.length === 0) return null;
+  let topSource: string | null = null;
+  let topDuration = -1;
+  for (const script of scripts) {
+    const duration =
+      typeof script?.duration === "number" && Number.isFinite(script.duration)
+        ? Math.max(0, script.duration)
+        : 0;
+    const rawSource =
+      typeof script?.sourceURL === "string" && script.sourceURL.trim().length > 0
+        ? script.sourceURL.trim()
+        : null;
+    if (duration > topDuration || (duration === topDuration && !topSource && rawSource)) {
+      topDuration = duration;
+      topSource = rawSource;
+    }
+  }
+  if (!topSource && topDuration < 0) return null;
+  return {
+    durationMs: Number(Math.max(0, topDuration).toFixed(1)),
+    scriptCount: scripts.length,
+    source: topSource ? shortSourceName(topSource) : entry.name || "unknown",
+  };
 }
 
 function shortSourceName(source: string): string {

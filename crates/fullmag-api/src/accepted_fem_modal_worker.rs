@@ -55,6 +55,17 @@ impl PreparedModalExecution {
         self.samples.len()
     }
 
+    pub(crate) fn resolved_device(&self) -> &str {
+        &self.resolved_device
+    }
+
+    pub(crate) fn requested_modes(&self) -> u64 {
+        match &self.problem.study {
+            fullmag_ir::StudyIR::Eigenmodes { count, .. } => u64::from(*count),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn publish_context(&self) -> ModalManifestPublishContext {
         ModalManifestPublishContext {
             identity: self.identity.clone(),
@@ -472,11 +483,17 @@ pub(crate) fn preflight_storage_capacity(
     )
 }
 
+pub(crate) enum ModalExecutionProgressEvent {
+    Step(fullmag_runner::StepUpdate),
+    Publishing,
+}
+
 pub(crate) fn execute(
     store: &SessionStore,
     prepared: &PreparedModalExecution,
     root: &Path,
     interrupted: Option<&AtomicBool>,
+    mut on_progress: impl FnMut(ModalExecutionProgressEvent) -> StepAction + Send,
 ) -> Result<Option<StudyOutputPayload>> {
     let result = fullmag_runner::run_planned_problem_with_callback_and_artifact_identity(
         &prepared.problem,
@@ -486,11 +503,11 @@ pub(crate) fn execute(
         root,
         1,
         Some(&prepared.relax_handoff),
-        |_| {
+        |update| {
             if interrupted.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 StepAction::Stop
             } else {
-                StepAction::Continue
+                on_progress(ModalExecutionProgressEvent::Step(update))
             }
         },
         &prepared.identity,
@@ -505,6 +522,7 @@ pub(crate) fn execute(
     if result.status != RunStatus::Completed {
         bail!("native modal solve did not complete");
     }
+    let _ = on_progress(ModalExecutionProgressEvent::Publishing);
     let context = prepared.publish_context();
     let output = publish_streaming_manifest_v2(store, &context, root, None)?;
     Ok(Some(output))

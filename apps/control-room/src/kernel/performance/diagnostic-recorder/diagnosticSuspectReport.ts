@@ -47,13 +47,25 @@ export function buildDiagnosticSuspectReport(
   };
 }
 
+const SUSPECT_CRITICAL_DURATION_MS = 1_000;
+
+function isSamplingWindowRecord(record: DiagnosticRecord): boolean {
+  return (
+    record.kind === "viewport-frame-window" ||
+    record.name === "fullmag.viewport3d.frame-window"
+  );
+}
+
 function topLongestRecords(
   records: readonly DiagnosticRecord[],
   limit: number,
 ): DiagnosticSuspect[] {
   const candidates: DiagnosticRecord[] = [];
   for (const record of records) {
-    if (isLegacyViewport3DAsyncWallTimeMeasure(record)) {
+    if (
+      isSamplingWindowRecord(record) ||
+      isLegacyViewport3DAsyncWallTimeMeasure(record)
+    ) {
       continue;
     }
     if (typeof record.durationMs === "number" && record.durationMs >= 50) {
@@ -66,6 +78,7 @@ function topLongestRecords(
     (left, right) => (right.durationMs ?? 0) - (left.durationMs ?? 0),
   );
   for (const record of sorted.slice(0, limit)) {
+    const durationMs = record.durationMs ?? 0;
     suspects.push({
       detail: {
         durationMs: record.durationMs,
@@ -75,7 +88,11 @@ function topLongestRecords(
       id: `slow:${record.id || record.name}`,
       lane: record.lane,
       reason: `slow ${record.lane} record: ${record.name} (${record.durationMs} ms)`,
-      severity: (record.durationMs ?? 0) >= 100 ? "critical" : "warning",
+      severity:
+        record.severity === "critical" ||
+        durationMs >= SUSPECT_CRITICAL_DURATION_MS
+          ? "critical"
+          : "warning",
     });
   }
   return suspects;

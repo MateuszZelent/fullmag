@@ -3355,6 +3355,7 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         progress: std::sync::Mutex<Option<&'p mut fem_eigen::FemEigenProgressCallback<'c>>>,
         execution: PlannedFemEigenExecution<'a>,
         engine: FemEngine,
+        total_samples: usize,
         mode_artifacts: RefCell<Vec<AuxiliaryArtifact>>,
         checkpoint_root: Option<std::path::PathBuf>,
         publication_outputs: Vec<OutputIR>,
@@ -3414,7 +3415,15 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
                         &mut *sink,
                         fem_eigen::FemEigenProgress {
                             phase: "preparing_k_path_sample",
+                            percent: if self.total_samples > 1 {
+                                (sample.sample_index as f64 / self.total_samples as f64) * 100.0
+                            } else {
+                                0.0
+                            },
                             requested_modes: plan.count as usize,
+                            current_sample: u32::try_from(sample.sample_index.saturating_add(1))
+                                .ok(),
+                            total_samples: u32::try_from(self.total_samples.max(1)).ok(),
                             ..Default::default()
                         },
                     ))
@@ -3538,13 +3547,32 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             let progress_sink = &self.progress;
             // Keep cancellation and native EPS/KSP telemetry connected for every
             // path sample, including the first relax-stage continuation.
-            let mut forward = |event| match progress_sink.lock() {
-                Ok(mut sink) => sink
-                    .as_deref_mut()
-                    .map_or(crate::types::StepAction::Continue, |callback| {
-                        callback(event)
-                    }),
-                Err(_) => crate::types::StepAction::Stop,
+            let total_samples = self.total_samples.max(1);
+            let sample_index = sample.sample_index;
+            let current_sample = u32::try_from(sample_index.saturating_add(1)).ok();
+            let total_samples_u32 = u32::try_from(total_samples).ok();
+            let mut forward = |mut event: fem_eigen::FemEigenProgress| {
+                if event.current_sample.is_none() {
+                    event.current_sample = current_sample;
+                }
+                if event.total_samples.is_none() {
+                    event.total_samples = total_samples_u32;
+                }
+                if total_samples > 1 && event.percent.is_finite() {
+                    let local_fraction = event.percent.clamp(0.0, 100.0) / 100.0;
+                    event.percent = (((sample_index as f64) + local_fraction)
+                        / (total_samples as f64)
+                        * 100.0)
+                        .clamp(0.0, 100.0);
+                }
+                match progress_sink.lock() {
+                    Ok(mut sink) => sink
+                        .as_deref_mut()
+                        .map_or(crate::types::StepAction::Continue, |callback| {
+                            callback(event)
+                        }),
+                    Err(_) => crate::types::StepAction::Stop,
+                }
             };
             let potential_publication = EigenPathPotentialPublication {
                 outputs: self.publication_outputs.clone(),
@@ -3919,6 +3947,10 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         } else {
             (HashMap::new(), None, None)
         };
+    let total_samples = crate::eigen::expand_k_sampling(plan.k_sampling.as_ref())
+        .map(|samples| samples.len())
+        .unwrap_or(1)
+        .max(1);
     let adapter = KSolverAdapter {
         progress: std::sync::Mutex::new(if pool_interruption.is_some() {
             None
@@ -3927,6 +3959,7 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         }),
         execution,
         engine,
+        total_samples,
         mode_artifacts: RefCell::new(Vec::new()),
         checkpoint_root,
         publication_outputs: outputs.to_vec(),

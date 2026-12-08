@@ -257,6 +257,8 @@ struct ProjectionCursor {
     live_observation_sequence: Option<u64>,
     live_magnetization_sequence: Option<u64>,
     live_field_sequence: Option<u64>,
+    live_modal_progress_identity: Option<String>,
+    live_modal_progress_sequence: Option<u64>,
     stage_execution: crate::types::StageExecutionState,
     stage_journal_details: StageJournalDetailsCache,
     stage_journal_pending: bool,
@@ -328,6 +330,8 @@ struct DurableProjection {
     live_observation_sequence: Option<u64>,
     live_magnetization_sequence: Option<u64>,
     live_field_sequence: Option<u64>,
+    live_modal_progress_identity: Option<String>,
+    live_modal_progress_sequence: Option<u64>,
     solver_profile: Option<crate::schemas::diagnostics::SolverProfileResource>,
     stage_execution: crate::types::StageExecutionState,
     stage_journal_details: StageJournalDetailsCache,
@@ -634,6 +638,8 @@ async fn poll_once(
         live_observation_sequence: projection.live_observation_sequence,
         live_magnetization_sequence: projection.live_magnetization_sequence,
         live_field_sequence: projection.live_field_sequence,
+        live_modal_progress_identity: projection.live_modal_progress_identity.clone(),
+        live_modal_progress_sequence: projection.live_modal_progress_sequence,
         stage_execution: projection.stage_execution.clone(),
         stage_journal_details: projection.stage_journal_details.clone(),
         stage_journal_pending: projection.stage_journal_pending,
@@ -1052,6 +1058,8 @@ fn load_durable_projection_with_journal_and_revision(
             && cursor.live_observation_sequence.is_none()
             && cursor.live_magnetization_sequence.is_none()
             && cursor.live_field_sequence.is_none()
+            && cursor.live_modal_progress_identity.is_none()
+            && cursor.live_modal_progress_sequence.is_none()
     });
     if !prelaunch_failure_candidate
         && durable_unchanged && previous_journal_pending && !stage_journal_attempted
@@ -1310,12 +1318,22 @@ fn load_durable_projection_with_journal_and_revision(
     } else {
         None
     };
+    let (live_modal_progress, live_modal_progress_identity, live_modal_progress_sequence) =
+        load_live_modal_progress(
+            store_root,
+            context,
+            previous_cursor,
+            &accepted,
+            active_task,
+        )?;
     let live_changed = previous_cursor.is_none_or(|cursor| {
         !cursor_matches_context(cursor, context)
             || cursor.live_observation_identity != live_observation_identity
             || cursor.live_observation_sequence != live_observation_sequence
             || cursor.live_magnetization_sequence != live_magnetization_sequence
             || cursor.live_field_sequence != live_field_sequence
+            || cursor.live_modal_progress_identity != live_modal_progress_identity
+            || cursor.live_modal_progress_sequence != live_modal_progress_sequence
     });
     if !durable_changed && !live_changed {
         // Keep the bounded sidecar header fresh, but do not decode CAS outputs
@@ -1471,6 +1489,9 @@ fn load_durable_projection_with_journal_and_revision(
             status,
         )?
     };
+    if let Some(frame) = live_modal_progress.as_ref() {
+        apply_live_modal_progress_to_stage_execution(&mut stage_execution, frame);
+    }
     if let Some(modal) = modal_eigen_root.as_ref() {
         associate_completed_modal_manifest_ref(&mut stage_execution, modal)?;
     } else if !modal_output_identity_changed {
@@ -1562,6 +1583,8 @@ fn load_durable_projection_with_journal_and_revision(
         live_observation_sequence,
         live_magnetization_sequence,
         live_field_sequence,
+        live_modal_progress_identity,
+        live_modal_progress_sequence,
         stage_execution,
         stage_journal_details,
         stage_journal_pending: stage_journal.pending,
@@ -2182,6 +2205,423 @@ fn apply_observation_stage_progress(
             stage.last_progress_unix_ms = Some(observation.header.written_at_unix_ms);
         }
     }
+}
+
+fn modal_progress_counter(
+    metrics: &std::collections::BTreeMap<String, f64>,
+    key: &str,
+) -> Option<u64> {
+    let value = *metrics.get(key)?;
+    (value.is_finite()
+        && value >= 0.0
+        && value.fract() == 0.0
+        && value < (1_u64 << 53) as f64)
+        .then_some(value as u64)
+}
+
+fn modal_progress_tagged<'a>(
+    metrics: &'a std::collections::BTreeMap<String, f64>,
+    prefix: &str,
+) -> Option<&'a str> {
+    let mut matches = metrics.iter().filter_map(|(key, value)| {
+        key.strip_prefix(prefix)
+            .filter(|suffix| !suffix.is_empty() && *value == 1.0)
+    });
+    let value = matches.next()?;
+    matches.next().is_none().then_some(value)
+}
+
+fn modal_progress_phase(
+    metrics: &std::collections::BTreeMap<String, f64>,
+) -> (&'static str, &'static str) {
+    if metrics.get("window_phase_base") == Some(&1.0) {
+        return ("solving_native_frequency_window_base", "Solving frequency window (base)");
+    }
+    if metrics.get("window_phase_refinement") == Some(&1.0) {
+        return (
+            "solving_native_frequency_window_refinement",
+            "Solving frequency window (refinement)",
+        );
+    }
+    if let Some(kind) = modal_progress_tagged(metrics, "phase_kind:") {
+        return match kind {
+            "starting_modal_solver" => ("starting_modal_solver", "Starting modal solver"),
+            "preparing_k_path_sample" => ("preparing_k_path_sample", "Preparing k-path sample"),
+            "admitting_eigen_k_workers" => {
+                ("admitting_eigen_k_workers", "Scheduling k-path workers")
+            }
+            "materializing_equilibrium" => {
+                ("materializing_equilibrium", "Materializing equilibrium")
+            }
+            "assembling_operator" => ("assembling_operator", "Assembling eigen operator"),
+            "solving_native_shift_invert" => {
+                ("solving_native_shift_invert", "Solving native shift-invert")
+            }
+            "solving_native_contour_interval" => {
+                ("solving_native_contour_interval", "Solving contour interval")
+            }
+            "cancelling_native_shift_invert" => {
+                ("cancelling_native_shift_invert", "Cancelling modal solve")
+            }
+            "solving_sparse_lobpcg" => ("solving_sparse_lobpcg", "Solving sparse LOBPCG"),
+            "solving_dense" => ("solving_dense", "Solving dense eigenproblem"),
+            "writing_artifacts" => ("writing_artifacts", "Writing eigen artifacts"),
+            "publishing_artifacts" => ("publishing_artifacts", "Publishing modal artifacts"),
+            "completed" => ("completed", "Finalizing modal solve"),
+            _ => ("solving", "Solving eigenmodes"),
+        };
+    }
+    if metrics
+        .get("phase_materializing_equilibrium")
+        .is_some_and(|v| *v > 0.0)
+    {
+        ("materializing_equilibrium", "Materializing equilibrium")
+    } else if metrics
+        .get("phase_assembling_operator")
+        .is_some_and(|v| *v > 0.0)
+    {
+        ("assembling_operator", "Assembling eigen operator")
+    } else if metrics
+        .get("phase_solving_sparse_lobpcg")
+        .is_some_and(|v| *v > 0.0)
+    {
+        ("solving_sparse_lobpcg", "Solving sparse LOBPCG")
+    } else if metrics.get("phase_solving_dense").is_some_and(|v| *v > 0.0) {
+        ("solving_dense", "Solving dense eigenproblem")
+    } else if metrics
+        .get("phase_writing_artifacts")
+        .is_some_and(|v| *v > 0.0)
+    {
+        ("writing_artifacts", "Writing eigen artifacts")
+    } else if metrics.get("phase_completed").is_some_and(|v| *v > 0.0) {
+        ("completed", "Finalizing modal solve")
+    } else {
+        ("solving", "Solving eigenmodes")
+    }
+}
+
+fn modal_progress_solver<'a>(
+    metrics: &'a std::collections::BTreeMap<String, f64>,
+) -> Option<&'a str> {
+    if let Some(kind) = modal_progress_tagged(metrics, "solver_kind:") {
+        return Some(kind);
+    }
+    if metrics.get("solver_cpu_sparse_lobpcg") == Some(&1.0) {
+        return Some("cpu_sparse_lobpcg");
+    }
+    None
+}
+
+fn modal_parallel_execution_telemetry(
+    metrics: &std::collections::BTreeMap<String, f64>,
+) -> Option<fullmag_runner::LiveParallelExecutionTelemetry> {
+    if metrics.get("parallel_telemetry_available") != Some(&1.0) {
+        return None;
+    }
+    let scalar_u32 = |key: &str| -> Option<u32> {
+        let v = modal_progress_counter(metrics, key)?;
+        u32::try_from(v).ok()
+    };
+    let scalar_u64_pair = |key: &str| -> Option<u64> {
+        let lo = scalar_u32(&format!("{key}_lo"))?;
+        let hi = scalar_u32(&format!("{key}_hi"))?;
+        Some((u64::from(hi) << 32) | u64::from(lo))
+    };
+    let optional_u32 = |key: &str| -> Option<Option<u32>> {
+        match metrics.get(key) {
+            None => Some(None),
+            Some(_) => scalar_u32(key).map(Some),
+        }
+    };
+    let optional_f64 = |key: &str| -> Option<Option<f64>> {
+        match metrics.get(key) {
+            None => Some(None),
+            Some(v) if v.is_finite() => Some(Some(*v)),
+            Some(_) => None,
+        }
+    };
+    let optional_u64_pair = |key: &str| -> Option<Option<u64>> {
+        let has_lo = metrics.contains_key(&format!("{key}_lo"));
+        let has_hi = metrics.contains_key(&format!("{key}_hi"));
+        match (has_lo, has_hi) {
+            (false, false) => Some(None),
+            (true, true) => scalar_u64_pair(key).map(Some),
+            _ => None,
+        }
+    };
+    let cpu_target_percent = metrics.get("parallel_cpu_target_percent").copied()?;
+    let memory_target_percent = metrics.get("parallel_memory_target_percent").copied()?;
+    if !cpu_target_percent.is_finite()
+        || !memory_target_percent.is_finite()
+        || cpu_target_percent <= 0.0
+        || memory_target_percent <= 0.0
+    {
+        return None;
+    }
+    Some(fullmag_runner::LiveParallelExecutionTelemetry {
+        sampled_at_unix_ms: scalar_u64_pair("parallel_sampled_at_unix_ms")?,
+        active_workers: scalar_u32("parallel_active_workers")?,
+        admission_desired_workers: scalar_u32("parallel_admission_desired_workers")?,
+        admission_worker_limit: optional_u32("parallel_admission_worker_limit")?,
+        admission_pending_samples: scalar_u32("parallel_admission_pending_samples")?,
+        resolved_workers: optional_u32("parallel_resolved_workers")?,
+        cpu_target_percent,
+        memory_target_percent,
+        memory_reserve_bytes: scalar_u64_pair("parallel_memory_reserve_bytes")?,
+        cpu_target_kind: modal_progress_tagged(metrics, "parallel_cpu_target_kind:")?.to_owned(),
+        cpu_busy_percent: optional_f64("parallel_cpu_busy_percent")?,
+        allocated_cpu_cores: optional_f64("parallel_allocated_cpu_cores")?,
+        cpu_available_cores: optional_f64("parallel_cpu_available_cores")?,
+        memory_limit_bytes: optional_u64_pair("parallel_memory_limit_bytes")?,
+        memory_available_bytes: optional_u64_pair("parallel_memory_available_bytes")?,
+        worker_peak_cpu_cores: optional_f64("parallel_worker_peak_cpu_cores")?,
+        worker_peak_rss_bytes: optional_u64_pair("parallel_worker_peak_rss_bytes")?,
+        admission_reason: modal_progress_tagged(metrics, "parallel_admission_reason:")?.to_owned(),
+        terminal: metrics.get("parallel_telemetry_terminal") == Some(&1.0),
+    })
+}
+
+fn apply_modal_stage_progress(
+    stage: &mut crate::types::StageExecutionRecord,
+    frame: &crate::accepted_study_worker::modal_lifecycle::ModalProgressFrame,
+) {
+    if stage.status != crate::types::StageLifecycleState::Running {
+        return;
+    }
+    let metrics = &frame.metrics;
+    let (phase_key, phase_label) = modal_progress_phase(metrics);
+    let solver = modal_progress_solver(metrics);
+    let is_ksp_norm = metrics.get("residual_source:ksp_norm") == Some(&1.0);
+
+    if stage.started_at_unix_ms.is_none() {
+        stage.started_at_unix_ms = Some(frame.started_at_unix_ms);
+    }
+    stage.last_progress_unix_ms = Some(frame.written_at_unix_ms);
+
+    let percent = if phase_key == "starting_modal_solver" {
+        None
+    } else {
+        metrics
+            .get("percent")
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 100.0))
+    };
+    if let Some(percent) = percent {
+        stage.progress_percent = Some(percent);
+    } else if phase_key == "starting_modal_solver" {
+        stage.progress_percent = None;
+    }
+    stage.progress_label = Some(phase_label.to_owned());
+
+    let mut parts = Vec::with_capacity(14);
+    parts.push(phase_label.to_owned());
+    parts.push(format!("device={}", frame.resolved_device));
+    if let Some(solver) = solver {
+        parts.push(format!("solver={solver}"));
+    }
+    let total_samples = modal_progress_counter(metrics, "total_samples")
+        .filter(|v| *v > 0)
+        .unwrap_or(frame.sample_count);
+    if total_samples > 1 {
+        if let Some(current_sample) = modal_progress_counter(metrics, "current_sample")
+            .filter(|v| *v > 0)
+        {
+            parts.push(format!(
+                "k_sample={}/{}",
+                current_sample.min(total_samples),
+                total_samples
+            ));
+        } else {
+            parts.push(format!("total_samples={total_samples}"));
+        }
+    }
+    if let (Some(current), Some(total)) = (
+        modal_progress_counter(metrics, "current_subwindow").filter(|v| *v > 0),
+        modal_progress_counter(metrics, "total_subwindows").filter(|v| *v > 0),
+    ) {
+        parts.push(format!("subwindow={}/{}", current.min(total), total));
+    }
+    if metrics.get("window_phase_base") == Some(&1.0) {
+        parts.push("window_phase=base".to_owned());
+    } else if metrics.get("window_phase_refinement") == Some(&1.0) {
+        parts.push("window_phase=refinement".to_owned());
+    }
+
+    let requested_modes = modal_progress_counter(metrics, "requested_modes")
+        .filter(|v| *v > 0)
+        .unwrap_or(frame.requested_modes);
+    let computed_modes = modal_progress_counter(metrics, "computed_modes").unwrap_or(0);
+    let candidate_modes = modal_progress_counter(metrics, "candidate_modes").unwrap_or(0);
+    if requested_modes > 0 || computed_modes > 0 {
+        parts.push(format!("requested_modes={requested_modes}"));
+        parts.push(format!("computed_modes={computed_modes}"));
+    }
+    if candidate_modes > computed_modes {
+        parts.push(format!("candidate_modes={candidate_modes}"));
+    }
+
+    if let Some(iteration) = modal_progress_counter(metrics, "iteration") {
+        if let Some(max_iterations) =
+            modal_progress_counter(metrics, "max_iterations").filter(|v| *v > 0)
+        {
+            parts.push(format!("iteration={iteration}/{max_iterations}"));
+        } else {
+            parts.push(format!("iteration={iteration}"));
+        }
+    }
+    if !is_ksp_norm {
+        if let Some(residual) = metrics
+            .get("residual")
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            parts.push(format!("residual={residual:.3e}"));
+            stage.metric_name = Some("residual_relative_l2".to_owned());
+            stage.metric_value = Some(residual);
+        }
+    } else {
+        if let Some(linear_iter) = modal_progress_counter(metrics, "linear_iteration") {
+            if let Some(limit) =
+                modal_progress_counter(metrics, "max_linear_iterations").filter(|v| *v > 0)
+            {
+                parts.push(format!("linear_iteration={linear_iter}/{limit}"));
+            } else {
+                parts.push(format!("linear_iteration={linear_iter}"));
+            }
+        }
+        if let Some(norm) = metrics
+            .get("linear_residual_norm")
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            parts.push(format!("ksp_norm={norm:.3e}"));
+            stage.metric_name = Some("ksp_residual_norm".to_owned());
+            stage.metric_value = Some(norm);
+        }
+        if let Some(role) = modal_progress_tagged(metrics, "linear_solver_role:")
+            .filter(|role| matches!(*role, "poisson" | "shift_invert"))
+        {
+            parts.push(format!("linear_solver_role={role}"));
+        }
+        if let Some(ksp_type) = modal_progress_tagged(metrics, "linear_ksp_type:")
+            .filter(|ksp| matches!(*ksp, "cg" | "gmres" | "fgmres" | "preonly"))
+        {
+            parts.push(format!("linear_ksp_type={ksp_type}"));
+        }
+    }
+
+    if let Some(active_nodes) = modal_progress_counter(metrics, "active_nodes").filter(|v| *v > 0) {
+        parts.push(format!("active_nodes={active_nodes}"));
+    }
+    if let Some(effective_dof) =
+        modal_progress_counter(metrics, "effective_dof").filter(|v| *v > 0)
+    {
+        parts.push(format!("effective_dof={effective_dof}"));
+    }
+    if let Some(seconds) = metrics
+        .get("subwindow_elapsed_seconds")
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        parts.push(format!("subwindow_s={seconds:.1}"));
+    }
+    if let Some(seconds) = metrics
+        .get("window_elapsed_seconds")
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        parts.push(format!("window_s={seconds:.1}"));
+    }
+    if metrics
+        .get("warning_dense_o_n3")
+        .is_some_and(|v| *v > 0.0)
+    {
+        parts.push("warning=dense O(n^3) path has no internal iteration telemetry".to_owned());
+    }
+
+    stage.progress_detail = Some(parts.join("; "));
+    if metrics.get("parallel_telemetry_available") == Some(&1.0) {
+        stage.parallel_execution = modal_parallel_execution_telemetry(metrics);
+    }
+}
+
+#[inline(never)]
+fn load_live_modal_progress(
+    store_root: &std::path::Path,
+    context: &ProjectionContext,
+    previous_cursor: Option<&ProjectionCursor>,
+    accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
+    active_task: Option<(usize, &fullmag_session::FmsTaskCatalogEntry)>,
+) -> Result<
+    (
+        Option<Box<crate::accepted_study_worker::modal_lifecycle::ModalProgressFrame>>,
+        Option<String>,
+        Option<u64>,
+    ),
+    ApiError,
+> {
+    let Some((order, task)) = active_task.filter(|(order, task)| {
+        matches!(
+            task.lifecycle,
+            fullmag_session::FmsTaskLifecycle::Running
+                | fullmag_session::FmsTaskLifecycle::Stopping
+        ) && matches!(
+            accepted.lowered.steps[*order].kind,
+            fullmag_authoring::StudyStepKind::Primitive {
+                stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Eigenmodes,
+            }
+        )
+    }) else {
+        return Ok((None, None, None));
+    };
+    let step_id = &accepted.lowered.steps[order].step_id;
+    let (Some(attempt_id), Some(ownership_epoch)) =
+        (task.attempt_id.as_deref(), task.ownership_epoch)
+    else {
+        return Ok((None, None, None));
+    };
+    let identity = format!("{}:{attempt_id}:{ownership_epoch}", task.task_id);
+    let frame = crate::accepted_study_worker::modal_lifecycle::read_progress(
+        store_root,
+        &context.run_id,
+        &task.task_id,
+        step_id,
+        attempt_id,
+        ownership_epoch,
+    )
+    .map_err(|error| {
+        ApiError::conflict(format!("read accepted modal eigen progress: {error:#}"))
+    })?;
+    if previous_cursor
+        .filter(|cursor| {
+            cursor_matches_context(cursor, context)
+                && cursor.live_modal_progress_identity.as_deref() == Some(identity.as_str())
+        })
+        .and_then(|cursor| cursor.live_modal_progress_sequence)
+        .zip(frame.as_ref().map(|value| value.sequence))
+        .is_some_and(|(previous, next)| next < previous)
+    {
+        return Err(ApiError::conflict(
+            "accepted modal eigen progress sequence regressed",
+        ));
+    }
+    let sequence = frame.as_ref().map(|value| value.sequence);
+    Ok((frame.map(Box::new), Some(identity), sequence))
+}
+
+#[inline(never)]
+fn apply_live_modal_progress_to_stage_execution(
+    stage_execution: &mut crate::types::StageExecutionState,
+    frame: &crate::accepted_study_worker::modal_lifecycle::ModalProgressFrame,
+) {
+    let Some(stage) = stage_execution.stages.iter_mut().find(|stage| {
+        stage.stage_id.as_deref() == Some(frame.step_id.as_str())
+            && stage.kind.as_deref() == Some("eigenmodes")
+    }) else {
+        return;
+    };
+    apply_modal_stage_progress(stage, frame);
 }
 
 #[cfg(test)]
@@ -5889,6 +6329,8 @@ mod tests {
             live_observation_sequence: projection.live_observation_sequence,
             live_magnetization_sequence: projection.live_magnetization_sequence,
             live_field_sequence: projection.live_field_sequence,
+            live_modal_progress_identity: projection.live_modal_progress_identity.clone(),
+            live_modal_progress_sequence: projection.live_modal_progress_sequence,
             stage_execution: projection.stage_execution.clone(), stage_journal_details: projection.stage_journal_details.clone(),
             stage_journal_pending: projection.stage_journal_pending, stage_journal_identity: projection.stage_journal_identity.clone(),
             stage_journal_retry_after: Some(Instant::now() + Duration::from_secs(30)),
@@ -8497,6 +8939,8 @@ mod tests {
             live_observation_sequence: None,
             live_magnetization_sequence: None,
             live_field_sequence: None,
+            live_modal_progress_identity: None,
+            live_modal_progress_sequence: None,
             stage_execution: crate::session::accepted_stage_execution_state(
                 Vec::new(),
                 crate::types::RuntimeLifecycleState::Unknown,
@@ -9350,5 +9794,137 @@ mod antenna_operation_progress_projection_tests {
         // A sequence/phase validation failure is also diagnostic-only after termination.
         assert!(super::observation_diagnostic_result(false,
             Err(super::ApiError::conflict("observation sequence regressed"))).unwrap().is_none());
+    }
+
+    #[test]
+    fn live_modal_progress_projects_running_eigenmodes_telemetry_and_leaves_completed_intact() {
+        use crate::accepted_study_worker::modal_lifecycle::ModalProgressFrame;
+        use crate::types::StageLifecycleState as Stage;
+        use std::collections::BTreeMap;
+
+        let mut running_stage = crate::session::accepted_stage_record(
+            "eigenmodes",
+            Some("eigenmodes".into()),
+            Stage::Running,
+        );
+        assert_eq!(running_stage.started_at_unix_ms, None);
+
+        // 1. Initial startup frame populates started_at_unix_ms and indeterminate progress.
+        let mut startup_metrics = BTreeMap::new();
+        startup_metrics.insert("phase_kind:starting_modal_solver".into(), 1.0);
+        startup_metrics.insert("requested_modes".into(), 10.0);
+        startup_metrics.insert("total_samples".into(), 1.0);
+        let startup = ModalProgressFrame {
+            schema_version: "fullmag.accepted_modal_eigen_progress.v1".into(),
+            run_id: "run-live-1".into(),
+            task_id: "task-eigen".into(),
+            step_id: "eigenmodes".into(),
+            attempt_id: "attempt-1".into(),
+            ownership_epoch: 1,
+            sequence: 1,
+            started_at_unix_ms: 1_750_000_000_000,
+            written_at_unix_ms: 1_750_000_000_250,
+            resolved_device: "gpu".into(),
+            sample_count: 1,
+            requested_modes: 10,
+            metrics: startup_metrics,
+        };
+        super::apply_modal_stage_progress(&mut running_stage, &startup);
+        assert_eq!(running_stage.started_at_unix_ms, Some(1_750_000_000_000));
+        assert_eq!(running_stage.last_progress_unix_ms, Some(1_750_000_000_250));
+        assert_eq!(running_stage.progress_percent, None);
+        assert_eq!(
+            running_stage.progress_label.as_deref(),
+            Some("Starting modal solver")
+        );
+        assert!(running_stage
+            .progress_detail
+            .as_deref()
+            .unwrap()
+            .contains("device=gpu"));
+
+        // 2. Native GPU frequency window frame updates percent, subwindow, modes, residual.
+        let mut solve_metrics = BTreeMap::new();
+        solve_metrics.insert("window_phase_refinement".into(), 1.0);
+        solve_metrics.insert("solver_kind:slepc_gpu_shift_invert".into(), 1.0);
+        solve_metrics.insert("percent".into(), 62.5);
+        solve_metrics.insert("current_sample".into(), 2.0);
+        solve_metrics.insert("total_samples".into(), 5.0);
+        solve_metrics.insert("current_subwindow".into(), 4.0);
+        solve_metrics.insert("total_subwindows".into(), 8.0);
+        solve_metrics.insert("requested_modes".into(), 10.0);
+        solve_metrics.insert("candidate_modes".into(), 8.0);
+        solve_metrics.insert("computed_modes".into(), 6.0);
+        solve_metrics.insert("iteration".into(), 19.0);
+        solve_metrics.insert("max_iterations".into(), 200.0);
+        solve_metrics.insert("residual".into(), 3.4e-9);
+        solve_metrics.insert("active_nodes".into(), 4096.0);
+        solve_metrics.insert("effective_dof".into(), 8192.0);
+        let solving = ModalProgressFrame {
+            sequence: 2,
+            written_at_unix_ms: 1_750_000_012_000,
+            sample_count: 5,
+            metrics: solve_metrics,
+            ..startup.clone()
+        };
+        super::apply_modal_stage_progress(&mut running_stage, &solving);
+        assert_eq!(running_stage.progress_percent, Some(62.5));
+        assert_eq!(
+            running_stage.progress_label.as_deref(),
+            Some("Solving frequency window (refinement)")
+        );
+        assert_eq!(
+            running_stage.metric_name.as_deref(),
+            Some("residual_relative_l2")
+        );
+        assert_eq!(running_stage.metric_value, Some(3.4e-9));
+        let detail = running_stage.progress_detail.as_deref().unwrap();
+        assert!(detail.contains("solver=slepc_gpu_shift_invert"));
+        assert!(detail.contains("k_sample=2/5"));
+        assert!(detail.contains("subwindow=4/8"));
+        assert!(detail.contains("computed_modes=6"));
+        assert!(detail.contains("requested_modes=10"));
+        assert!(detail.contains("iteration=19/200"));
+        assert!(detail.contains("residual=3.400e-9"));
+
+        // 3. KSP inner linear solve keeps ksp_residual_norm distinct from EPS residual.
+        let mut ksp_metrics = BTreeMap::new();
+        ksp_metrics.insert("phase_kind:solving_native_shift_invert".into(), 1.0);
+        ksp_metrics.insert("solver_kind:slepc_gpu_shift_invert".into(), 1.0);
+        ksp_metrics.insert("percent".into(), 70.0);
+        ksp_metrics.insert("residual_source:ksp_norm".into(), 1.0);
+        ksp_metrics.insert("linear_iteration".into(), 42.0);
+        ksp_metrics.insert("max_linear_iterations".into(), 500.0);
+        ksp_metrics.insert("linear_residual_norm".into(), 9.1e-7);
+        ksp_metrics.insert("linear_solver_role:shift_invert".into(), 1.0);
+        ksp_metrics.insert("linear_ksp_type:gmres".into(), 1.0);
+        let ksp = ModalProgressFrame {
+            sequence: 3,
+            written_at_unix_ms: 1_750_000_018_000,
+            metrics: ksp_metrics,
+            ..startup.clone()
+        };
+        super::apply_modal_stage_progress(&mut running_stage, &ksp);
+        assert_eq!(
+            running_stage.metric_name.as_deref(),
+            Some("ksp_residual_norm")
+        );
+        assert_eq!(running_stage.metric_value, Some(9.1e-7));
+        let ksp_detail = running_stage.progress_detail.as_deref().unwrap();
+        assert!(ksp_detail.contains("linear_iteration=42/500"));
+        assert!(ksp_detail.contains("ksp_norm=9.100e-7"));
+        assert!(!ksp_detail.contains("residual="));
+
+        // 4. Completed stage is never overwritten by live progress.
+        let mut completed_stage = crate::session::accepted_stage_record(
+            "eigenmodes",
+            Some("eigenmodes".into()),
+            Stage::Completed,
+        );
+        completed_stage.progress_percent = Some(100.0);
+        completed_stage.progress_label = Some("10 modes".into());
+        super::apply_modal_stage_progress(&mut completed_stage, &solving);
+        assert_eq!(completed_stage.progress_percent, Some(100.0));
+        assert_eq!(completed_stage.progress_label.as_deref(), Some("10 modes"));
     }
 }
