@@ -190,10 +190,15 @@ function parseExpectOutputs(stdoutText: string): {
   const lines = stdoutText.split(/\r?\n/);
   let idx = 0;
   for (const line of lines) {
-    // Matches MuMax3 expect output e.g.: `//expect dE0/dE1 : 5.78e-7 (want 0 +/- 1e-6): OK`
-    const m = line.match(
-      /expect\s+([^:]+):\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:\([^)]*\))?.*?(OK|FAIL|PASS)/i,
-    );
+    // Matches both real MuMax3 3.10 output (`//energy_ratio_R : 3.4916e-07 OK`)
+    // and verbose expect output (`//expect dE0/dE1 : 5.78e-7 (want 0 +/- 1e-6): OK`).
+    const m =
+      line.match(
+        /expect\s+([^:]+):\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:\([^)]*\))?.*?(OK|FAIL|PASS)/i,
+      ) ??
+      line.match(
+        /^\s*\/\/\s*([A-Za-z_][A-Za-z0-9_./+-]{0,63})\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:\([^)]*\))?\s*:?\s*(OK|FAIL|PASS)\s*$/i,
+      );
     if (m) {
       idx += 1;
       const rawName = (m[1] ?? `expect_${idx}`).trim();
@@ -412,7 +417,11 @@ export class Mumax3OracleAdapter {
       ];
     } else {
       spawnBin = this.mumax3Bin!;
-      spawnArgs = ["-o", mumaxOutDir, runMx3Path];
+      const cacheDir = process.env.FULLMAGVALID_MUMAX3_CACHE_DIR?.trim();
+      spawnArgs =
+        cacheDir && existsSync(cacheDir)
+          ? ["-cache", cacheDir, "-o", mumaxOutDir, runMx3Path]
+          : ["-o", mumaxOutDir, runMx3Path];
     }
 
     const removeDockerContainerAsync = (): void => {
@@ -448,13 +457,25 @@ export class Mumax3OracleAdapter {
     ctx.appendLog("execution", `▶ MuMax3 Oracle: ${spawnBin} ${spawnArgs.join(" ")}`, "step");
 
     const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const childEnv: Record<string, string> = {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: ctx.workDir,
+        TMPDIR: ctx.workDir,
+      };
+      for (const safeKey of [
+        "LD_LIBRARY_PATH",
+        "CUDA_VISIBLE_DEVICES",
+        "NVIDIA_VISIBLE_DEVICES",
+        "NVIDIA_DRIVER_CAPABILITIES",
+      ]) {
+        const val = process.env[safeKey];
+        if (typeof val === "string" && val.length > 0) {
+          childEnv[safeKey] = val;
+        }
+      }
       const child = spawn(spawnBin, spawnArgs, {
         cwd: ctx.outputDir,
-        env: {
-          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-          HOME: ctx.workDir,
-          TMPDIR: ctx.workDir,
-        },
+        env: childEnv,
         detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
       });
