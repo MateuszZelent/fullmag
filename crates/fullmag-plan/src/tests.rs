@@ -11795,6 +11795,8 @@ fn fem_eigen_backend_with_mesh_asset_plans_successfully() {
                     indices: vec![0, 1],
                     branches: vec![],
                     sample_selector: None,
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 },
             ],
         },
@@ -12489,6 +12491,8 @@ fn eigen_mode_output(indices: Vec<u32>, branches: Vec<u32>) -> fullmag_ir::Outpu
         indices,
         branches,
         sample_selector: None,
+        profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+        legacy_export: false,
     }
 }
 
@@ -21280,7 +21284,13 @@ mod eigen_output_validation_tests {
     #[test]
     fn all_modes_is_valid_and_conflicting_or_duplicate_requests_are_rejected() {
         let output = OutputIR::EigenMode {
-            field: "mode".into(), all_modes: true, indices: vec![], branches: vec![], sample_selector: None,
+            field: "mode".into(),
+            all_modes: true,
+            indices: vec![],
+            branches: vec![],
+            sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         let mut errors = Vec::new();
         validate_eigen_outputs(&[output.clone()], None, false, &mut errors);
@@ -21301,6 +21311,8 @@ mod eigen_output_validation_tests {
             indices: vec![index],
             branches: Vec::new(),
             sample_selector: Some(sample_selector),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }
     }
 

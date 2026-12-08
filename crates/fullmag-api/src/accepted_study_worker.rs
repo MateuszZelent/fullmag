@@ -36,6 +36,8 @@ pub(crate) mod accepted_solver_profile;
 pub(crate) mod accepted_antenna_progress;
 #[path = "completed_inspection_recovery.rs"]
 pub(crate) mod completed_inspection_recovery;
+#[path = "recovered_modal_publication.rs"]
+pub(crate) mod recovered_modal_publication;
 
 #[path = "accepted_frequency_response_lifecycle.rs"]
 pub(crate) mod frequency_response_lifecycle;
@@ -2610,8 +2612,8 @@ fn expected_output_binding_for_contract(
     }
     match port.data_kind {
         StudyPortDataKind::Artifact if port.port_id == fullmag_application::MODAL_EIGEN_OUTPUT_PORT => Ok((
-            "artifact", fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_ID,
-            fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_VERSION,
+            "artifact", fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID,
+            fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_VERSION,
         )),
         StudyPortDataKind::Artifact if port.port_id == fullmag_application::FEM_RELAX_STAGE_HANDOFF_PORT_ID => Ok((
             "artifact", fullmag_application::FEM_RELAX_STAGE_HANDOFF_CODEC_ID,
@@ -2666,6 +2668,13 @@ fn frozen_output_binding(port: &StudyOutputPort, codec_id: &str, version: &str) 
     matches!(port.data_kind, StudyPortDataKind::State | StudyPortDataKind::InitialState)
         && codec_id == fullmag_application::STUDY_FROZEN_STATE_CODEC_ID
         && version == fullmag_application::STUDY_FROZEN_STATE_CODEC_VERSION
+}
+
+fn legacy_modal_output_binding(port: &StudyOutputPort, codec_id: &str, version: &str) -> bool {
+    port.data_kind == StudyPortDataKind::Artifact
+        && port.port_id == fullmag_application::MODAL_EIGEN_OUTPUT_PORT
+        && codec_id == fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_ID
+        && version == fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_VERSION
 }
 
 fn persist_completed_worker_execution(
@@ -3111,6 +3120,13 @@ fn recover_completed_worker_execution_from_receipt(
         {
             bail!("recovered antenna package exceeds its codec read budget");
         }
+        if output.codec_id == fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID
+            && output.byte_count > u64::try_from(
+                fullmag_application::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES,
+            )?
+        {
+            bail!("recovered modal eigen manifest exceeds its codec read budget");
+        }
         record_size(&output.object_ref, output.byte_count)?;
     }
     if let Some(source) = &completed.observation_source {
@@ -3152,7 +3168,8 @@ fn recover_completed_worker_execution_from_receipt(
         if output.case_id != expected_identity.case_id
             || output.data_kind != data_kind
             || ((output.codec_id != codec_id || output.codec_version != codec_version)
-                && !frozen_output_binding(port, &output.codec_id, &output.codec_version))
+                && !frozen_output_binding(port, &output.codec_id, &output.codec_version)
+                && !legacy_modal_output_binding(port, &output.codec_id, &output.codec_version))
         {
             bail!(
                 "completed worker output `{}` differs from its accepted port",
@@ -4969,9 +4986,30 @@ fn apply_accepted_start_effect(
         )
         .context("publish accepted terminal observables")?;
     }
+    let retire_unpublished_modal_pins_after_stop = |store: &SessionStore| {
+        if durable_execution
+            .outputs
+            .iter()
+            .any(|output| output.codec_id == fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID)
+        {
+            if let Err(error) = retry_store_writer_busy(|| {
+                crate::accepted_fem_modal_worker::release_unpublished_modal_publication_pins_for_outputs(
+                    store,
+                    &durable_execution.outputs,
+                )
+            }) {
+                tracing::warn!(
+                    error = %error,
+                    "deferring scoped modal CAS pin cleanup after Stopped attempt"
+                );
+            }
+        }
+    };
     if control.interrupt_requested.load(Ordering::Acquire) {
         let control_result = finish_worker_control(store, claim, control)?;
-        return publish_worker_stopped(store, claim, control_result);
+        let stopped = publish_worker_stopped(store, claim, control_result)?;
+        retire_unpublished_modal_pins_after_stop(store);
+        return Ok(stopped);
     }
     loop {
         let recovered_before_completing =
@@ -4980,7 +5018,9 @@ fn apply_accepted_start_effect(
         match recovered_before_completing.coordinator.phase() {
             fullmag_application::CoordinatorPhase::Stopping => {
                 let control_result = finish_worker_control(store, claim, control)?;
-                return publish_worker_stopped(store, claim, control_result);
+                let stopped = publish_worker_stopped(store, claim, control_result)?;
+                retire_unpublished_modal_pins_after_stop(store);
+                return Ok(stopped);
             }
             fullmag_application::CoordinatorPhase::Running => {
                 let mut coordinator = fullmag_application::DurableWorkerCoordinator::new(
@@ -5001,7 +5041,9 @@ fn apply_accepted_start_effect(
                             == fullmag_application::CoordinatorPhase::Stopping
                         {
                             let control_result = finish_worker_control(store, claim, control)?;
-                            return publish_worker_stopped(store, claim, control_result);
+                            let stopped = publish_worker_stopped(store, claim, control_result)?;
+                            retire_unpublished_modal_pins_after_stop(store);
+                            return Ok(stopped);
                         }
                         return Err(error).context("persist worker Completing event");
                     }
@@ -5012,7 +5054,9 @@ fn apply_accepted_start_effect(
     }
     let control_result = finish_worker_control(store, claim, control)?;
     if control_result.stop_received {
-        return publish_worker_stopped(store, claim, control_result);
+        let stopped = publish_worker_stopped(store, claim, control_result)?;
+        retire_unpublished_modal_pins_after_stop(store);
+        return Ok(stopped);
     }
     let published = retry_store_writer_busy(|| {
         // Hold one (re-entrant) writer lease across the whole publication.
@@ -5040,6 +5084,28 @@ fn apply_accepted_start_effect(
         fullmag_runtime_control::validate_study_task_completion(store, claim)
     })
     .context("validate accepted worker completion barrier")?;
+    if durable_execution
+        .outputs
+        .iter()
+        .any(|output| output.codec_id == fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID)
+    {
+        if let Err(error) = retry_store_writer_busy(|| {
+            crate::accepted_fem_modal_worker::release_modal_publication_pins_for_outputs(
+                store,
+                claim.run_id.as_str(),
+                &published,
+                claim.task_id.as_str(),
+                claim.attempt_id.as_str(),
+                claim.ownership_epoch.value(),
+                &durable_execution.outputs,
+            )
+        }) {
+            tracing::warn!(
+                error = %error,
+                "deferring scoped modal CAS pin retirement after durable output catalog commit"
+            );
+        }
+    }
     let recovered_before_completion =
         retry_store_writer_busy(|| fullmag_runtime_control::recover_coordinator(store, claim))
             .context("recover worker coordinator before completion publication")?;

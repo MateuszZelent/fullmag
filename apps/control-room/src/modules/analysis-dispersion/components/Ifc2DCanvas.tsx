@@ -35,6 +35,7 @@ import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore
 
 export interface Ifc2DCanvasProps {
   readonly bundle: ResolvedDispersionBundle;
+  readonly analyticBadgeLabel?: string | null;
 }
 
 /**
@@ -45,7 +46,10 @@ export interface Ifc2DCanvasProps {
  * - DMI non-reciprocity Delta f(k) & f(-k) ghost contour
  * - High-DPI PNG export (1×/2×/4×, viewport/transparent)
  */
-export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
+export function Ifc2DCanvas({
+  bundle,
+  analyticBadgeLabel,
+}: Ifc2DCanvasProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -191,7 +195,11 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
             </span>
             )
           </h3>
-          {bundle.isAnalyticModel && <Badge variant="warning">ANALYTIC MODEL</Badge>}
+          {bundle.isAnalyticModel && (
+            <Badge variant="warning">
+              {analyticBadgeLabel ?? "ANALYTIC MODEL"}
+            </Badge>
+          )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
           <label style={{ display: "inline-flex", alignItems: "center", gap: "var(--fm-space-1)" }}>

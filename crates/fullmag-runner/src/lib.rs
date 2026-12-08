@@ -177,6 +177,8 @@ pub fn validate_accepted_fdm_multilayer_execution_lane(
 
 #[allow(dead_code)]
 pub(crate) mod fem;
+pub use fem::reconstruct_element_demag_field_from_full_potential;
+pub use fullmag_engine::fem::MeshTopology;
 #[path = "fem_reference.rs"]
 mod fem_baseline;
 mod fem_eigen;

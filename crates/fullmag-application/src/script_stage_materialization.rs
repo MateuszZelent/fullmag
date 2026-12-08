@@ -3255,6 +3255,8 @@ pub fn materialize_pipeline_eigenmodes(
             indices: Vec::new(),
             branches: Vec::new(),
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         });
     }
     ir.study = fullmag_ir::StudyIR::Eigenmodes {
@@ -5677,6 +5679,8 @@ mod eigen_sampling_selector_tests {
             indices,
             branches,
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         let base = fullmag_ir::SamplingIR {
             outputs: vec![
@@ -5979,6 +5983,8 @@ mod pipeline_eigen_solver_policy_tests {
                 indices: vec![1],
                 branches: Vec::new(),
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ];
         let mut base = time_evolution_base();

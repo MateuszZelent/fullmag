@@ -1,9 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vitest";
 
 import { dispersionAnalysisPlugin } from "./dispersionAnalysisPlugin";
+import { dispersionModuleStore } from "./dispersionStore";
 
 import {
+  analysisRunCatalogStore,
   buildActiveStudySourceId,
   buildDerivedDatasetOwnerKey,
   createAnalysisContextStore,
@@ -11,6 +15,10 @@ import {
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
 } from "@/kernel/analysis";
 import { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
+import { KernelContext } from "@/kernel/KernelContext";
+import { installSimulationPreparationTestDom } from "@/kernel/layout/simulationPreparationTestDom.test-support";
+import type { KernelApi } from "@/kernel/types";
+import type { AnalysisRunCatalogItem } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   evalDispersionFreqGHz,
   evalKalinikosSlavinFreqGHz,
@@ -885,5 +893,375 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       suppressCutoffArtifacts: false,
     });
     expect(raw.points).toHaveLength(nK);
+  });
+
+  it("displays 5-state honesty, Recovered badge, Incomplete window warning, explicit failed analytic warning, and K0 spatial FT projection count in DispersionCenterWorkspace", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const prevHtmlInput = (globalThis.window as Record<string, unknown>).HTMLInputElement;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancelRaf = globalThis.cancelAnimationFrame;
+    const prevWinRaf = (globalThis.window as Record<string, unknown>).requestAnimationFrame;
+    const prevWinCancelRaf = (globalThis.window as Record<string, unknown>).cancelAnimationFrame;
+    (globalThis.window as Record<string, unknown>).HTMLInputElement =
+      (globalThis as Record<string, unknown>).HTMLElement;
+    const pendingRafTimers = new Set<ReturnType<typeof setTimeout>>();
+    const asyncRaf = (cb: FrameRequestCallback) => {
+      const handle = setTimeout(() => {
+        pendingRafTimers.delete(handle);
+        cb(Date.now());
+      }, 16);
+      pendingRafTimers.add(handle);
+      return handle as unknown as number;
+    };
+    const cancelRaf = (id: number) => {
+      const handle = id as unknown as ReturnType<typeof setTimeout>;
+      pendingRafTimers.delete(handle);
+      clearTimeout(handle);
+    };
+    globalThis.requestAnimationFrame = asyncRaf;
+    globalThis.cancelAnimationFrame = cancelRaf;
+    (globalThis.window as Record<string, unknown>).requestAnimationFrame = asyncRaf;
+    (globalThis.window as Record<string, unknown>).cancelAnimationFrame = cancelRaf;
+    const noopCtx = new Proxy(
+      {
+        canvas: { width: 400, height: 300 },
+        measureText: (t: string) => ({ width: t.length * 6 }),
+        createImageData: (w: number, h: number) => ({
+          data: new Uint8ClampedArray(Math.max(1, w * h * 4)),
+          width: w,
+          height: h,
+        }),
+        createLinearGradient: () => ({ addColorStop: () => undefined }),
+        createRadialGradient: () => ({ addColorStop: () => undefined }),
+        createPattern: () => ({}),
+        getImageData: () => ({ data: new Uint8ClampedArray(4), width: 1, height: 1 }),
+      },
+      {
+        get(target, prop) {
+          if (prop in target) return (target as Record<PropertyKey, unknown>)[prop];
+          return () => undefined;
+        },
+      },
+    );
+    const originalCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tagName: string) => {
+      const el = originalCreateElement(tagName);
+      if (tagName.toLowerCase() === "canvas") {
+        (el as unknown as { getContext?: () => unknown }).getContext = () => noopCtx;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+
+    const kVectors: [number, number, number][] = Array.from(
+      { length: 161 },
+      (_, i) => [(i - 80) * 1e6, 0, 0],
+    );
+    const cofebFourier = {
+      schema_version: "eigen_fourier_spectrum.v1",
+      axis: "x",
+      k_vectors_rad_per_m: kVectors,
+      components: ["mz"],
+      modes: [
+        {
+          mode_index: 0,
+          frequency_hz: 11.2e9,
+          intensity_total: kVectors.map((_, i) => (i === 80 ? 1.0 : 0.05)),
+          intensity_by_component: {
+            mz: kVectors.map((_, i) => (i === 80 ? 1.0 : 0.05)),
+          },
+        },
+        {
+          mode_index: 1,
+          frequency_hz: 14.5e9,
+          intensity_total: kVectors.map((_, i) => (i === 95 ? 0.8 : 0.02)),
+          intensity_by_component: {
+            mz: kVectors.map((_, i) => (i === 95 ? 0.8 : 0.02)),
+          },
+        },
+      ],
+      weighting: "area",
+    };
+
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://dispersion-honesty.example/api",
+      expectedApiInstance: null,
+      sessionId: "S2",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/eigen/diagnostics/solver.v1")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "analysis_frequency_domain_eigen_solver_diagnostics.v1",
+              status: "ready",
+              payload: {
+                window_complete: false,
+                frequency_window_complete: false,
+                truncated_by_requested_count: true,
+                certified_mode_count: 230,
+                accepted_mode_count: 160,
+                requested_mode_count: 160,
+                spectrum_completeness: "incomplete_window",
+                mode_count: 160,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/eigen/spectrum.v2")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "analysis_frequency_domain_eigen_spectrum.v1",
+              status: "ready",
+              payload: {
+                window_complete: false,
+                spectrum_completeness: "incomplete_window",
+                mode_count: 160,
+                samples: [{ sample_index: 0, k_point: [0, 0, 0] }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/eigen/fourier-spectrum.v1")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "eigen_fourier_spectrum.v1",
+              status: "ready",
+              payload: cofebFourier,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+
+    const recoveredRun: AnalysisRunCatalogItem = {
+      run_id: "cofeb-disp-160",
+      project_id: "proj-1",
+      session_id: "S2",
+      label: "CoFeB 160 Dispersion",
+      lifecycle: "failed",
+      recovery_status: "recovered",
+      recovered_generation_id: "gen-cofeb-disp-rec",
+      failure_reason: "Timed out flushing post-solve cache",
+      backend: "fem",
+      device: "gpu",
+      precision: "double",
+      is_active_session_run: true,
+      can_delete: false,
+      capabilities: {
+        has_fourier_spectrum: true,
+        has_eigenmodes: true,
+        has_response: false,
+        has_hysteresis: false,
+        has_tables: false,
+      },
+      mode_count: 160,
+      saved_mode_count: 160,
+      // Real CoFeB backend sets k_point_count = k_vectors_rad_per_m.length (161), not samples.length (1).
+      k_point_count: 161,
+      tasks: [],
+    };
+
+    const store = createAnalysisContextStore();
+    const derived = createDerivedDatasetRegistry();
+    store.setActiveSource({
+      kind: "saved-run",
+      id: "saved-run:cofeb-disp-160",
+      runId: "cofeb-disp-160",
+      label: "Dispersion #1",
+      discretization: "fem",
+      status: "completed",
+      capabilities: {
+        hasFourierSpectrum: true,
+        hasEigenmodes: true,
+      },
+    });
+    analysisRunCatalogStore.setRunsForTesting([recoveredRun], "cofeb-disp-160");
+
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host);
+    const CenterWorkspace = dispersionAnalysisPlugin.CenterWorkspace;
+    const KsRightToolPanel = dispersionAnalysisPlugin.RightToolPanels.find(
+      (panel) => panel.id === "dispersion-ks",
+    )!.Component;
+
+    const flush = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 10));
+        });
+      }
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider
+            value={
+              {
+                api,
+                analysisContext: store,
+                derivedDatasets: derived,
+                commands: {
+                  execute: vi.fn(),
+                  subscribe: () => () => undefined,
+                  getSessionScopeKey: () => null,
+                },
+                session: { activeSessionId: "S2" },
+                project: null,
+              } as unknown as KernelApi
+            }
+          >
+            <CenterWorkspace
+              store={store}
+              datasetRegistry={derived}
+              isActive={true}
+            />
+            <div data-testid="right-tool-panel-host">
+              <KsRightToolPanel
+                store={store}
+                datasetRegistry={derived}
+                isActive={true}
+              />
+            </div>
+          </KernelContext.Provider>,
+        );
+      });
+      await flush();
+
+      expect(host.textContent).toContain("Recovered");
+      expect(host.textContent).toContain("Incomplete window: 160 / 230 certified modes");
+      expect(host.textContent).toContain(
+        "Spatial FT of k=0 Eigenmodes — 161 k-projection points",
+      );
+      const rightModelBadge = host.querySelector(
+        '[data-testid="dispersion-right-model-badge"]',
+      );
+      expect(rightModelBadge?.textContent).toBe("SIMULATED FEM FOURIER");
+      expect(rightModelBadge?.textContent).not.toBe("ANALYTIC MODEL");
+
+      // Routine catalog refresh keeps nativeFourierSpectrum, selection, and zoom intact.
+      await act(async () => {
+        dispersionModuleStore.patchState({
+          fourierKMinRadPerUm: -12,
+          fourierKMaxRadPerUm: 12,
+          selectedFourierMode: {
+            modeIndex: 0,
+            frequencyGHz: 11.2,
+            kCoordRadPerUm: 0,
+            peakIntensity: 1,
+          },
+        });
+        analysisRunCatalogStore.setRunsForTesting([{ ...recoveredRun }], "cofeb-disp-160");
+      });
+      await flush();
+      expect(dispersionModuleStore.get().nativeFourierSpectrum).not.toBeNull();
+      expect(dispersionModuleStore.get().fourierKMinRadPerUm).toBe(-12);
+      expect(dispersionModuleStore.get().fourierKMaxRadPerUm).toBe(12);
+      expect(dispersionModuleStore.get().selectedFourierMode?.modeIndex).toBe(0);
+
+      // Non-modal folder-batch / missing source does not show false "0 modes found in window".
+      await act(async () => {
+        dispersionModuleStore.reset();
+        analysisRunCatalogStore.setRunsForTesting([], null);
+        store.setActiveSource({
+          kind: "folder-batch",
+          id: "folder-batch:/tmp/hyst",
+          rootPath: "/tmp/hyst",
+          label: "Hyst Batch",
+          memberPaths: [],
+          discoveryRevision: 1,
+        });
+      });
+      await flush();
+      expect(host.textContent).not.toContain("0 modes found in window");
+
+      // Re-restore recovered run before failed transition check.
+      await act(async () => {
+        analysisRunCatalogStore.setRunsForTesting([recoveredRun], "cofeb-disp-160");
+        store.setActiveSource({
+          kind: "saved-run",
+          id: "saved-run:cofeb-disp-160",
+          runId: "cofeb-disp-160",
+          label: "Dispersion #1",
+          discretization: "fem",
+          status: "completed",
+          capabilities: {
+            hasFourierSpectrum: true,
+            hasEigenmodes: true,
+          },
+        });
+      });
+      await flush();
+
+      // Publication failed run explicitly banners failure AND tags analytic curves explicitly.
+      await act(async () => {
+        dispersionModuleStore.reset();
+        analysisRunCatalogStore.setRunsForTesting(
+          [
+            {
+              ...recoveredRun,
+              run_id: "cofeb-disp-failed",
+              recovery_status: null,
+              recovered_generation_id: null,
+              failure_reason: "Boundary leakage exceeded eigen tolerance",
+              stage_kinds: ["eigenmodes"],
+              mode_count: 0,
+              capabilities: {
+                has_fourier_spectrum: false,
+                has_eigenmodes: false,
+                has_response: false,
+                has_hysteresis: false,
+                has_tables: false,
+              },
+            },
+          ],
+          "cofeb-disp-failed",
+        );
+        store.setActiveSource({
+          kind: "saved-run",
+          id: "saved-run:cofeb-disp-failed",
+          runId: "cofeb-disp-failed",
+          label: "Dispersion #2",
+          discretization: "fem",
+          status: "failed",
+        });
+      });
+      await flush();
+
+      expect(host.textContent).toContain("Publication failed — computed modes not published");
+      expect(host.textContent).toContain("Boundary leakage exceeded eigen tolerance");
+      expect(host.textContent).toContain("ANALYTIC MODEL (no published simulation modes)");
+    } finally {
+      for (const timer of pendingRafTimers) {
+        clearTimeout(timer);
+      }
+      pendingRafTimers.clear();
+      await act(async () => {
+        root.unmount();
+      });
+      analysisRunCatalogStore.reset();
+      dispersionModuleStore.reset();
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancelRaf;
+      (globalThis.window as Record<string, unknown>).requestAnimationFrame = prevWinRaf;
+      (globalThis.window as Record<string, unknown>).cancelAnimationFrame = prevWinCancelRaf;
+      if (prevHtmlInput === undefined) {
+        Reflect.deleteProperty(globalThis.window as Record<string, unknown>, "HTMLInputElement");
+      } else {
+        (globalThis.window as Record<string, unknown>).HTMLInputElement = prevHtmlInput;
+      }
+      dom.restore();
+    }
   });
 });

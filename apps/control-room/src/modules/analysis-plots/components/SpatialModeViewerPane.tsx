@@ -59,6 +59,7 @@ import {
   downloadBlob,
   exportAnimatedModeSequence,
   resolvePlotPngFilename,
+  waitForAnimationFrames,
   type PlotExportMode,
 } from "@/shared/export-3d";
 import {
@@ -195,36 +196,6 @@ const REPRESENTATIONS: readonly {
   { id: "phasor", label: "Phasor" },
   { id: "chirality", label: "s₃" },
 ];
-
-function waitForAnimationFrames(count: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException("Export aborted", "AbortError"));
-      return;
-    }
-    let remaining = Math.max(1, count);
-    let rafId = 0;
-    const onAbort = () => {
-      cancelAnimationFrame(rafId);
-      reject(new DOMException("Export aborted", "AbortError"));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const step = () => {
-      if (signal?.aborted) {
-        onAbort();
-        return;
-      }
-      remaining -= 1;
-      if (remaining <= 0) {
-        signal?.removeEventListener("abort", onAbort);
-        resolve();
-        return;
-      }
-      rafId = requestAnimationFrame(step);
-    };
-    rafId = requestAnimationFrame(step);
-  });
-}
 
 const PLANES: readonly ActiveResultFieldPlane[] = ["xy", "xz", "yz"];
 const CLIP_AXES: readonly SpatialClipAxis[] = ["z", "y", "x"];

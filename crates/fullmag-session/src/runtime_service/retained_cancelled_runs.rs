@@ -113,6 +113,8 @@ impl ReadBudget {
 struct CasPinRecord {
     schema: String,
     object_ref: String,
+    #[serde(default)]
+    scope_id: Option<String>,
 }
 
 impl ReadBudget {
@@ -325,6 +327,7 @@ pub(super) fn validate_run_cas_pins(
 ) -> Result<()> {
     let pins_directory = required_directory(store.root(), "objects/pins")?;
     let mut discovered = BTreeSet::new();
+    let mut discovered_v1 = BTreeSet::new();
     for entry in fs::read_dir(pins_directory)? {
         let entry = entry?;
         budget.observe_entry()?;
@@ -336,21 +339,33 @@ pub(super) fn validate_run_cas_pins(
             .file_name()
             .into_string()
             .map_err(|_| anyhow::anyhow!("CAS pin filename is not UTF-8"))?;
-        let object_ref = name
+        let stem = name
             .strip_suffix(".json")
             .context("CAS pin filename must end in .json")?;
+        let (object_ref, expected_scope) = match stem.split_once('.') {
+            Some((hash, scope_id)) => {
+                crate::cas::validate_pin_scope_id(scope_id)?;
+                (hash, Some(scope_id))
+            }
+            None => (stem, None),
+        };
         validate_sha256(object_ref, "CAS pin object_ref")?;
         let relative = format!("objects/pins/{name}");
         budget.observe_file(store.root(), &relative, MAX_CAS_PIN_BYTES)?;
         let bytes = read_bounded_regular_file(store.root(), &relative, MAX_CAS_PIN_BYTES)?;
         let pin: CasPinRecord =
             serde_json::from_slice(&bytes).context("parse retained-run CAS pin record")?;
-        if pin.schema != "fullmag.cas-pin.v1" || pin.object_ref != object_ref {
-            bail!("CAS pin record differs from its schema or filename");
+        match (pin.schema.as_str(), expected_scope, pin.scope_id.as_deref()) {
+            ("fullmag.cas-pin.v1", None, None) if pin.object_ref == object_ref => {
+                if !discovered_v1.insert(object_ref.to_owned()) {
+                    bail!("CAS pin namespace contains a duplicate v1 object reference");
+                }
+            }
+            ("fullmag.cas-pin.v2", Some(scope_id), Some(pin_scope_id))
+                if pin.object_ref == object_ref && pin_scope_id == scope_id => {}
+            _ => bail!("CAS pin record differs from its schema or filename"),
         }
-        if !discovered.insert(object_ref.to_owned()) {
-            bail!("CAS pin namespace contains a duplicate object reference");
-        }
+        discovered.insert(object_ref.to_owned());
     }
     if !discovered.is_subset(referenced_object_refs) {
         bail!("CAS pin namespace contains an object not referenced by a retained run intent");

@@ -135,6 +135,12 @@ pub(super) fn build_eigen_path_frequency_domain_manifest(
     } else {
         serde_json::Value::Null
     };
+    let coefficients_storage_format = eigen_path_coefficients_storage_format(mode_artifacts);
+    let coefficients_zarr_store_path = if coefficients_storage_format == "zarr" {
+        serde_json::json!("eigen/coefficients.zarr")
+    } else {
+        serde_json::Value::Null
+    };
     let device = match engine {
         FemEngine::CpuNative => "cpu",
         FemEngine::NativeGpu => "gpu",
@@ -390,6 +396,8 @@ pub(super) fn build_eigen_path_frequency_domain_manifest(
             "response_cancel_requested_v1_path": null,
             "mode_field_zarr_store_path": mode_field_zarr_store_path,
             "mode_field_storage_format": mode_field_storage_format,
+            "coefficients_zarr_store_path": coefficients_zarr_store_path,
+            "coefficients_storage_format": coefficients_storage_format,
             "mode_metadata_paths": mode_metadata_paths,
             "equilibrium_artifact_v7_paths": equilibrium_artifact_v7_paths,
             "linearization_state_v6_paths": linearization_state_v6_paths,
@@ -973,6 +981,18 @@ pub(super) fn eigen_path_mode_field_storage_format(
             && !artifact.bytes.is_empty()
     }) {
         "binary_compatibility_exports"
+    } else {
+        "none"
+    }
+}
+
+pub(in crate::fem) fn eigen_path_coefficients_storage_format(
+    artifacts: &[crate::types::AuxiliaryArtifact],
+) -> &'static str {
+    if artifacts.iter().any(|artifact| {
+        artifact.relative_path == "eigen/coefficients.zarr/.zgroup" && !artifact.bytes.is_empty()
+    }) {
+        "zarr"
     } else {
         "none"
     }

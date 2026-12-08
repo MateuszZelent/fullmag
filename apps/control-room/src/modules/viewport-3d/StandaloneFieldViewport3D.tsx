@@ -636,6 +636,24 @@ function FdmVoxelFieldLayer({
   );
 }
 
+function syncStandaloneSurfaceRangeUniforms(
+  material: {
+    uniforms?: {
+      fmScalarMin?: { value: number };
+      fmScalarMax?: { value: number };
+    };
+  },
+  min: number,
+  max: number,
+): void {
+  if (material.uniforms?.fmScalarMin) {
+    material.uniforms.fmScalarMin.value = min;
+  }
+  if (material.uniforms?.fmScalarMax) {
+    material.uniforms.fmScalarMax.value = max;
+  }
+}
+
 function FemShaderFieldLayer({
   geometry,
   coordScale,
@@ -832,12 +850,7 @@ function FemShaderFieldLayer({
   useEffect(() => () => tracker.release("material", shaderMaterial), [shaderMaterial, tracker]);
 
   useEffect(() => {
-    if (shaderMaterial.uniforms.fmScalarMin) {
-      shaderMaterial.uniforms.fmScalarMin.value = range.min;
-    }
-    if (shaderMaterial.uniforms.fmScalarMax) {
-      shaderMaterial.uniforms.fmScalarMax.value = range.max;
-    }
+    syncStandaloneSurfaceRangeUniforms(shaderMaterial, range.min, range.max);
     invalidate();
   }, [invalidate, range.max, range.min, shaderMaterial]);
 

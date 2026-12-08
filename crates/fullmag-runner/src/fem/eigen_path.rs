@@ -102,10 +102,12 @@ mod eigen_path_guards;
 mod eigen_path_manifest;
 use eigen_path_artifacts::*;
 pub(super) use eigen_path_artifacts::{
-    eigen_path_candidate_mode_indices_for_sample, eigen_path_tracking_outputs,
+    deduplicate_auxiliary_artifacts_by_path, eigen_path_candidate_mode_indices_for_sample,
+    eigen_path_tracking_outputs, remap_single_k_mode_artifacts,
 };
 pub(super) use eigen_path_guards::eigen_path_single_k_point_plan;
 use eigen_path_guards::*;
+pub(super) use eigen_path_manifest::eigen_path_coefficients_storage_format;
 use eigen_path_manifest::*;
 
 pub(super) struct InterruptedSingleK {
@@ -1437,7 +1439,7 @@ pub(crate) mod test_support {
             "operator_input_signature_sha256": mode_metadata["operator_input_signature_sha256"],
             "phase_constraint_sha256": mode_metadata["phase_constraint_sha256"],
         });
-        crate::fem::eigen_physical_potential::physical_potential_artifacts(
+        crate::fem::eigen_physical_potential::physical_potential_artifacts_for_profile(
             &topology,
             &phi_real,
             scalar_class_count,
@@ -1446,6 +1448,8 @@ pub(crate) mod test_support {
             sample_index,
             raw_mode_index,
             &provenance,
+            fullmag_ir::ModalStorageProfileIR::Scientific,
+            None,
         )
         .expect("test physical potential artifacts are valid")
     }
@@ -1491,6 +1495,8 @@ pub(crate) mod test_support {
                     sample_indices: vec![0],
                     sample_labels: Vec::new(),
                 }),
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
             OutputIR::EigenMode {
                 field: "mode_complex".to_string(),
@@ -1501,6 +1507,8 @@ pub(crate) mod test_support {
                     sample_indices: vec![1],
                     sample_labels: Vec::new(),
                 }),
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ];
         assert!(crate::fem::eigen_sweep::bias_field_branch_tracking_requested(
@@ -1749,8 +1757,15 @@ pub(crate) mod test_support {
             let vector_path = format!(
                 "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/vector.bin"
             );
+            assert!(
+                artifact_bytes(&merged, &vector_path).is_none(),
+                "Scientific profile without legacy_export must omit {vector_path}"
+            );
+            let zarr_chunk_path = format!(
+                "eigen/mode_fields.zarr/sample_{sample_index:04}/mode_{raw_mode_index:04}/vector_xyz_complex/0.0.0"
+            );
             assert_eq!(
-                artifact_bytes(&merged, &vector_path),
+                artifact_bytes(&merged, &zarr_chunk_path),
                 Some(expected_cartesian_mode_bytes(plan.mesh.nodes.len(), component, scale).as_slice())
             );
             let zarr_attrs_path = format!(
@@ -1847,13 +1862,39 @@ pub(crate) mod test_support {
                 );
             }
             let potential_manifest_path = format!(
-                "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/physical_potential.v1.json"
+                "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/physical_potential.v2.json"
             );
+            assert!(artifact_bytes(
+                &merged,
+                &format!(
+                    "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/physical_potential.v1.json"
+                )
+            )
+            .is_none());
+            assert!(artifact_bytes(
+                &merged,
+                &format!(
+                    "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/demag_element_full.bin"
+                )
+            )
+            .is_none());
             let potential_manifest: Value = serde_json::from_slice(
                 artifact_bytes(&merged, &potential_manifest_path)
-                    .expect("selected physical-potential manifest is published"),
+                    .expect("selected physical-potential v2 manifest is published"),
             )
-            .expect("selected physical-potential manifest is valid JSON");
+            .expect("selected physical-potential v2 manifest is valid JSON");
+            assert_eq!(
+                potential_manifest["schema_version"],
+                "fem_modal_physical_potential.v2"
+            );
+            assert_eq!(
+                potential_manifest["potential"]["representation_identity"],
+                "expanded_full_potential"
+            );
+            assert_eq!(
+                potential_manifest["demag_field"]["storage"],
+                "on_demand_p1_gradient"
+            );
             for key in [
                 "source_mesh_topology_sha256",
                 "operator_input_signature_sha256",
@@ -1887,6 +1928,8 @@ pub(crate) mod test_support {
             indices: vec![1],
             branches: Vec::new(),
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }];
         assert!(!crate::fem::eigen_sweep::bias_field_branch_tracking_requested(
             &raw_outputs
@@ -2029,6 +2072,7 @@ pub(crate) mod test_support {
                 || artifact.relative_path.starts_with("eigen/mode_fields/")
                 || artifact.relative_path.starts_with("eigen/mode_fields.zarr/")
                 || artifact.relative_path.ends_with("physical_potential.v1.json")
+                || artifact.relative_path.ends_with("physical_potential.v2.json")
                 || artifact.relative_path.ends_with("potential_full.bin")
                 || artifact.relative_path.ends_with("demag_element_full.bin")
         }));
@@ -2122,6 +2166,8 @@ pub(crate) mod test_support {
             indices: Vec::new(),
             branches: vec![99],
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }];
         let unknown = crate::fem::eigen_sweep::execute_bias_field_sweep_with_publication(
             &plan,
@@ -2506,11 +2552,14 @@ pub(super) fn track_bias_field_sweep_samples(
         .iter()
         .map(|sample| sample.sample.clone())
         .collect::<Vec<_>>();
-    materialize_selected_path_physical_potential_artifacts(
+    let (potential_profile, _) =
+        crate::fem::eigen_output::resolve_modal_storage_profile(outputs);
+    materialize_selected_path_physical_potential_artifacts_for_profile(
         plan,
         &sample_descriptors,
         &actual_mode_ids,
         selection.field_mode_ids(),
+        potential_profile,
         &mut mode_artifacts,
     )?;
     retain_selected_eigen_path_mode_artifacts(&mut mode_artifacts, selection.field_mode_ids());
@@ -2733,6 +2782,7 @@ pub(super) fn track_bias_field_sweep_samples(
                 && !artifact.relative_path.starts_with("eigen/modes/")
                 && !artifact.relative_path.starts_with("eigen/mode_fields/")
                 && !artifact.relative_path.starts_with("eigen/mode_fields.zarr/")
+                && !artifact.relative_path.starts_with("eigen/coefficients.zarr/")
         });
     }
 
@@ -4035,11 +4085,14 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             })
         })
         .collect::<BTreeSet<_>>();
-    materialize_selected_path_physical_potential_artifacts(
+    let (potential_profile, _) =
+        crate::fem::eigen_output::resolve_modal_storage_profile(outputs);
+    materialize_selected_path_physical_potential_artifacts_for_profile(
         plan,
         &sample_descriptors,
         &actual_mode_ids,
         selection.field_mode_ids(),
+        potential_profile,
         &mut mode_artifacts,
     )?;
 

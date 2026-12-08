@@ -746,7 +746,7 @@ def _pair_report(contract: Mapping[str, Any]) -> dict[str, Any]:
 
 def _payload_path(
     mode: Mapping[str, Any], label: str, node_count: int, reasons: list[str]
-) -> str | None:
+) -> tuple[str | None, str | None]:
     for key, expected in (
         ("payload_encoding", EXPECTED_PAYLOAD_ENCODING),
         ("binary_layout", EXPECTED_BINARY_LAYOUT),
@@ -765,11 +765,27 @@ def _payload_path(
         reasons.append(f"{label}.complex_pair_count must equal {node_count * 3}")
     if mode.get("payload_value_count") not in (None, node_count * 6):
         reasons.append(f"{label}.payload_value_count must equal {node_count * 6}")
+
+    zarr_chunk = mode.get("zarr_chunk_path")
+    if "zarr_chunk_path" in mode and zarr_chunk is not None:
+        if not isinstance(zarr_chunk, str) or not zarr_chunk.endswith("/vector_xyz_complex/0.0.0"):
+            reasons.append(f"{label}.zarr_chunk_path must name vector_xyz_complex/0.0.0")
+            return None, None
+        zarr_dtype = mode.get("zarr_dtype")
+        if zarr_dtype is not None and zarr_dtype != "<f8":
+            reasons.append(f"{label}.zarr_dtype must be '<f8'")
+            return None, None
+        zarr_shape = mode.get("zarr_shape")
+        if zarr_shape is not None and zarr_shape != [node_count, 3, 2]:
+            reasons.append(f"{label}.zarr_shape must equal {[node_count, 3, 2]}")
+            return None, None
+        return zarr_chunk, "zarr_chunk"
+
     path = mode.get("compatibility_binary_payload_path")
     if not isinstance(path, str) or not path.endswith("/vector.bin"):
         reasons.append(f"{label}.compatibility_binary_payload_path must name vector.bin")
-        return None
-    return path
+        return None, None
+    return path, "vector_bin"
 
 
 def _validate_mode(
@@ -802,15 +818,40 @@ def _validate_mode(
     if k is not None:
         report["k_vector_rad_per_m"] = list(k)
 
-    relative_payload = _payload_path(mode, label, node_count, local)
+    relative_payload, payload_kind = _payload_path(mode, label, node_count, local)
     if sample is not None and raw_mode is not None:
         expected_metadata = f"eigen/modes/sample_{sample:04d}/mode_{raw_mode:04d}.json"
-        expected_payload = f"eigen/mode_fields/sample_{sample:04d}/mode_{raw_mode:04d}/vector.bin"
+        if payload_kind == "zarr_chunk":
+            expected_payload = (
+                f"eigen/mode_fields.zarr/sample_{sample:04d}/mode_{raw_mode:04d}/vector_xyz_complex/0.0.0"
+            )
+        else:
+            expected_payload = f"eigen/mode_fields/sample_{sample:04d}/mode_{raw_mode:04d}/vector.bin"
         if relative != expected_metadata:
             local.append(f"{label} metadata path does not match its sample/raw mode identity")
-        if relative_payload != expected_payload:
+        if relative_payload is not None and relative_payload != expected_payload:
             local.append(f"{label} payload path does not match its sample/raw mode identity")
             relative_payload = None
+    if payload_kind == "zarr_chunk" and relative_payload is not None:
+        zarray_rel = f"{relative_payload.rsplit('/', 1)[0]}/.zarray"
+        if reader is not None:
+            zarray_path = reader.logical_path(zarray_rel) if reader.has_member(zarray_rel) else None
+        else:
+            zarray_path = (
+                _safe_relative_path(case_dir, zarray_rel, f"{label}.zarray", local)
+                if (case_dir / zarray_rel).is_file()
+                else None
+            )
+        if zarray_path is not None:
+            zarray = _read_json(zarray_path, label=f"{label}.zarray", case_dir=case_dir, file_hashes=hashes, reasons=local, reader=reader)
+            if zarray is not None:
+                if zarray.get("zarr_format") != 2 or zarray.get("dtype") != "<f8" or zarray.get("order", "C") != "C":
+                    local.append(f"{label}.zarray must declare zarr_format 2, dtype '<f8', order 'C'")
+                if zarray.get("compressor") is not None or zarray.get("filters"):
+                    local.append(f"{label}.zarray uses unsupported compressor or filters")
+                if zarray.get("shape") != [node_count, 3, 2]:
+                    local.append(f"{label}.zarray.shape must equal {[node_count, 3, 2]}")
+    payload_label = f"{label}.{'zarr_chunk' if payload_kind == 'zarr_chunk' else 'vector.bin'}"
     payload_path = None
     if relative_payload is not None:
         payload_path = (
@@ -822,7 +863,7 @@ def _validate_mode(
     data = (
         _read_bytes(
             payload_path,
-            label=f"{label}.vector.bin",
+            label=payload_label,
             case_dir=case_dir,
             file_hashes=hashes,
             reasons=local,
@@ -841,18 +882,18 @@ def _validate_mode(
         )
         report.update({"vector_path": actual["path"], "vector_size_bytes": len(data), "vector_sha256": actual["sha256"]})
         if len(data) != expected_bytes:
-            local.append(f"{label}.vector.bin length {len(data)} does not equal expected {expected_bytes}")
+            local.append(f"{payload_label} length {len(data)} does not equal expected {expected_bytes}")
         if mode.get("payload_sha256") != actual["sha256"]:
-            local.append(f"{label}.payload_sha256 does not match actual vector.bin bytes")
+            local.append(f"{label}.payload_sha256 does not match actual payload bytes")
         if len(data) == expected_bytes:
             try:
                 values = struct.unpack(f"<{node_count * 6}d", data)
             except struct.error as error:
                 values = ()
-                local.append(f"{label}.vector.bin cannot be decoded as float64: {error}")
+                local.append(f"{payload_label} cannot be decoded as float64: {error}")
             nonfinite = [i for i, value in enumerate(values) if not math.isfinite(value)]
             if nonfinite:
-                local.append(f"{label}.vector.bin contains non-finite scalar indices {nonfinite[:8]}")
+                local.append(f"{payload_label} contains non-finite scalar indices {nonfinite[:8]}")
             vectors = [
                 tuple(complex(values[node * 6 + comp * 2], values[node * 6 + comp * 2 + 1]) for comp in range(3))
                 for node in range(node_count)
@@ -860,7 +901,7 @@ def _validate_mode(
             max_abs = max((abs(comp) for vector in vectors for comp in vector), default=0.0)
             report.update({"max_component_abs": max_abs, "nonzero_node_count": sum(any(comp != 0j for comp in vector) for vector in vectors)})
             if max_abs == 0.0:
-                local.append(f"{label}.vector.bin is identically zero")
+                local.append(f"{payload_label} is identically zero")
             if max_abs > 0.0 and not nonfinite and k is not None:
                 informative_by_pair_id: dict[str, bool] = defaultdict(bool)
                 for pair in contract.get("selected_pairs", []):

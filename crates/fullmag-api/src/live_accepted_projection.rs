@@ -263,6 +263,8 @@ struct ProjectionCursor {
     stage_journal_identity: String,
     stage_journal_retry_after: Option<Instant>,
     stage_journal_retry_delay: Duration,
+    recovered_modal_solution_set_id: Option<String>,
+    solutions_commit_revision: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -282,8 +284,16 @@ struct VerifiedOutput {
 
 #[derive(Debug, Clone)]
 struct CompletedModalEigenProjection {
-    analysis_root: std::path::PathBuf,
+    source: crate::modal_artifact_source::ModalArtifactSource,
     step_id: String,
+    is_recovered: bool,
+    recovery_solution_set_id: Option<String>,
+}
+
+impl CompletedModalEigenProjection {
+    fn analysis_root(&self) -> Option<&std::path::Path> {
+        self.source.local_root()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -293,6 +303,8 @@ struct DurableProjection {
     terminal_without_outputs: bool,
     status: &'static str,
     modal_eigen_root: Option<CompletedModalEigenProjection>,
+    recovered_modal_solution_set_id: Option<String>,
+    solutions_commit_revision: Option<String>,
     frequency_response_root: Option<std::path::PathBuf>,
     transport_fields_root: Option<std::path::PathBuf>,
     accepted_runtime_capabilities: Option<fullmag_runner::BackendCapabilities>,
@@ -450,6 +462,71 @@ impl DurableProjection {
     }
 }
 
+/// Computes a lightweight post-commit revision fingerprint from committed
+/// `solutions/<id>/manifest.json` files only (ignoring uncommitted `mkdir`
+/// subdirectories created before `publish_locked` writes `manifest.json`).
+async fn solutions_commit_revision_async(store_root: &std::path::Path) -> Option<String> {
+    let solutions_dir = store_root.join("solutions");
+    let mut entries = tokio::fs::read_dir(&solutions_dir).await.ok()?;
+    let mut committed = Vec::<(String, u64, u128, u64)>::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let manifest_path = entry.path().join("manifest.json");
+        let Ok(meta) = tokio::fs::metadata(&manifest_path).await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let inode = 0_u64;
+        committed.push((name, meta.len(), mtime_nanos, inode));
+    }
+    committed.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(fullmag_session::hex_sha256(
+        &serde_json::to_vec(&committed).unwrap_or_default(),
+    ))
+}
+
+fn solutions_commit_revision_sync(store_root: &std::path::Path) -> Option<String> {
+    let solutions_dir = store_root.join("solutions");
+    let entries = std::fs::read_dir(&solutions_dir).ok()?;
+    let mut committed = Vec::<(String, u64, u128, u64)>::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let manifest_path = entry.path().join("manifest.json");
+        let Ok(meta) = std::fs::metadata(&manifest_path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let inode = 0_u64;
+        committed.push((name, meta.len(), mtime_nanos, inode));
+    }
+    committed.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(fullmag_session::hex_sha256(
+        &serde_json::to_vec(&committed).unwrap_or_default(),
+    ))
+}
+
 async fn poll_once(
     state: &Arc<AppState>,
     cursor: &mut Option<ProjectionCursor>,
@@ -462,13 +539,33 @@ async fn poll_once(
     // A terminal run whose final state is already projected has nothing left
     // to publish. Editing the model after it (the normal live workflow between
     // commands) changes the input identity and must not retry it forever.
-    if cursor.as_ref().is_some_and(|previous| {
+    let should_skip_terminal = if let Some(previous) = cursor.as_ref().filter(|previous| {
         previous.run_id == context.run_id
             && previous.session_id == context.session_id
             && previous.session_epoch == context.session_epoch
             && matches!(previous.status, "completed" | "failed" | "cancelled")
             && (!previous.stage_journal_pending || !cursor_matches_context(previous, &context))
     }) {
+        if previous.status == "failed"
+            && previous.recovered_modal_solution_set_id.is_none()
+            && previous
+                .stage_execution
+                .stages
+                .iter()
+                .any(|stage| stage.kind.as_deref() == Some("eigenmodes"))
+        {
+            let current_solutions_rev = match state.submit_store_root.as_deref() {
+                Some(store_root) => solutions_commit_revision_async(store_root).await,
+                None => None,
+            };
+            current_solutions_rev == previous.solutions_commit_revision
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    if should_skip_terminal {
         // Release the projected run's Study; a next run has its own intent.
         *study_cache = None;
         return Ok(());
@@ -488,8 +585,8 @@ async fn poll_once(
     let expected = context.clone();
     let previous_cursor = cursor.clone();
     let mut cached_study = study_cache.take();
-    let (projection, cached_study) = observe_projection_phase("durable_load", tokio::task::spawn_blocking(move || {
-        let projection = load_durable_projection(
+    let (load_result, cached_study) = observe_projection_phase("durable_load", tokio::task::spawn_blocking(move || {
+        let projection = load_durable_projection_for_poll(
             &store_root,
             &expected,
             previous_cursor.as_ref(),
@@ -500,8 +597,16 @@ async fn poll_once(
     .await
     .map_err(|error| ApiError::internal(format!("accepted projection task failed: {error}")))?;
     *study_cache = cached_study;
-    let projection = projection?;
+    let (projection, observed_solutions_rev) = load_result?;
     let Some(mut projection) = projection else {
+        if let (Some(previous), Some(observed_rev)) = (
+            cursor.as_mut().filter(|previous| {
+                previous.run_id == context.run_id && cursor_matches_context(previous, &context)
+            }),
+            observed_solutions_rev,
+        ) {
+            previous.solutions_commit_revision = observed_rev;
+        }
         return Ok(());
     };
     let (stage_journal_retry_after, stage_journal_retry_delay) = journal_retry_schedule(
@@ -535,6 +640,8 @@ async fn poll_once(
         stage_journal_identity: projection.stage_journal_identity.clone(),
         stage_journal_retry_after,
         stage_journal_retry_delay,
+        recovered_modal_solution_set_id: projection.recovered_modal_solution_set_id.clone(),
+        solutions_commit_revision: projection.solutions_commit_revision.clone(),
     };
     if cursor.as_ref() == Some(&next_cursor) {
         return Ok(());
@@ -684,6 +791,25 @@ async fn capture_context(state: &AppState) -> Result<Option<ProjectionContext>, 
     }))
 }
 
+fn load_durable_projection_for_poll(
+    store_root: &std::path::Path,
+    context: &ProjectionContext,
+    previous_cursor: Option<&ProjectionCursor>,
+    study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
+) -> Result<(Option<DurableProjection>, Option<Option<String>>), ApiError> {
+    let mut observed_solutions_rev = None;
+    let projection = load_durable_projection_with_journal_and_revision(
+        store_root,
+        context,
+        previous_cursor,
+        study_cache,
+        &mut load_stage_journal_details,
+        Some(&mut observed_solutions_rev),
+    )?;
+    Ok((projection, observed_solutions_rev))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_durable_projection(
     store_root: &std::path::Path,
     context: &ProjectionContext,
@@ -733,13 +859,31 @@ fn load_durable_projection_with_journal(
     study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
     journal_loader: &mut StageJournalLoader<'_>,
 ) -> Result<Option<DurableProjection>, ApiError> {
-    let store = fullmag_session::SessionStore::open_existing(store_root).map_err(|error| {
+    load_durable_projection_with_journal_and_revision(
+        store_root,
+        context,
+        previous_cursor,
+        study_cache,
+        journal_loader,
+        None,
+    )
+}
+
+fn load_durable_projection_with_journal_and_revision(
+    store_root: &std::path::Path,
+    context: &ProjectionContext,
+    previous_cursor: Option<&ProjectionCursor>,
+    study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
+    journal_loader: &mut StageJournalLoader<'_>,
+    mut observed_solutions_rev: Option<&mut Option<Option<String>>>,
+) -> Result<Option<DurableProjection>, ApiError> {
+    let store = Arc::new(fullmag_session::SessionStore::open_existing(store_root).map_err(|error| {
         ApiError::with_status_and_code(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "accepted_projection_store_unavailable",
             format!("failed to open accepted projection store: {error}"),
         )
-    })?;
+    })?);
     // Mandatory authority snapshot. Release this short shared fence before
     // planning, CAS decoding, journal scanning, or any live publication work.
     let core_elapsed = ProjectionPhaseTimer::new("core_snapshot");
@@ -876,16 +1020,24 @@ fn load_durable_projection_with_journal(
     let artifact_catalog_revision = artifact_catalog
         .as_ref()
         .map(|artifact_catalog| artifact_catalog.revision);
+    let current_solutions_rev = solutions_commit_revision_sync(store_root);
+    if let Some(slot) = observed_solutions_rev.as_deref_mut() {
+        *slot = Some(current_solutions_rev.clone());
+    }
+    let current_recovery_id =
+        crate::modal_artifact_source::latest_recovered_modal_solution_set_id(&store, &context.run_id)?;
     let durable_unchanged = previous_cursor.is_some_and(|cursor| {
         cursor_matches_context(cursor, context)
             && cursor.run_revision == run_catalog.revision
             && cursor.artifact_revision == artifact_catalog_revision
             && cursor.status == status
+            && cursor.recovered_modal_solution_set_id == current_recovery_id
     });
     let modal_output_identity_changed = previous_cursor.is_none_or(|cursor| {
         !cursor_matches_context(cursor, context)
             || cursor.run_revision != run_catalog.revision
             || cursor.artifact_revision != artifact_catalog_revision
+            || cursor.recovered_modal_solution_set_id != current_recovery_id
     });
     let has_active_task = run_catalog.tasks.iter().any(|task| {
         matches!(
@@ -1170,17 +1322,15 @@ fn load_durable_projection_with_journal(
         // or rebuild the read model until a durable or live sequence changes.
         return Ok(None);
     }
-    let modal_eigen_root = if modal_output_identity_changed && terminal_status {
-        artifact_catalog.as_ref().map(|catalog|
-            completed_modal_eigen_root(
-                &store,
-                &accepted,
-                context,
-                &run_catalog,
-                catalog,
-                specification.requested_execution.minimum_resources.as_ref().map(|reserve| reserve.memory_bytes),
-            )
-        ).transpose()?.flatten()
+    let modal_eigen_root = if modal_output_identity_changed && matches!(status, "completed" | "failed") {
+        completed_modal_eigen_root(
+            &store,
+            &accepted,
+            context,
+            &run_catalog,
+            artifact_catalog.as_ref(),
+            specification.requested_execution.minimum_resources.as_ref().map(|reserve| reserve.memory_bytes),
+        )?
     } else {
         None
     };
@@ -1378,6 +1528,10 @@ fn load_durable_projection_with_journal(
             }).transpose())
             .map_err(|error| ApiError::conflict(format!("invalid accepted solver diagnostics: {error:#}")))?
     } else { None };
+    let recovered_modal_solution_set_id = modal_eigen_root
+        .as_ref()
+        .and_then(|modal| modal.recovery_solution_set_id.clone())
+        .or(current_recovery_id);
     Ok(Some(DurableProjection {
         solver_profile,
         run_catalog_revision: run_catalog.revision,
@@ -1385,6 +1539,8 @@ fn load_durable_projection_with_journal(
         terminal_without_outputs,
         status,
         modal_eigen_root,
+        recovered_modal_solution_set_id,
+        solutions_commit_revision: current_solutions_rev,
         frequency_response_root,
         transport_fields_root,
         accepted_runtime_capabilities: None,
@@ -1724,14 +1880,12 @@ fn build_stage_execution(
 }
 
 fn read_completed_modal_solver_summary(
-    analysis_root: &std::path::Path,
+    source: &crate::modal_artifact_source::ModalArtifactSource,
 ) -> Option<(bool, Option<u64>, Option<f64>, Option<f64>)> {
-    let generation = fullmag_runner::artifact_generation::capture(analysis_root).ok()?;
-    let (value, _) =
-        crate::router_v2::handlers::analysis::results::read_result_artifact_snapshot_in_generation(
-            analysis_root,
+    let (value, _) = source
+        .read_member_json(
             "eigen/diagnostics/solver.v1.json",
-            generation.as_ref(),
+            crate::modal_artifact_source::MAX_MODAL_MANIFEST_CONTROL_BYTES,
         )
         .ok()
         .flatten()?;
@@ -1762,14 +1916,19 @@ fn associate_completed_modal_manifest_ref(
         .iter_mut()
         .filter(|stage| stage.stage_id.as_deref() == Some(modal.step_id.as_str()));
     let stage = matching_stages.next().ok_or_else(|| {
-        ApiError::conflict("verified modal generation has no completed stage record")
+        ApiError::conflict("verified modal generation has no matching eigenmodes stage record")
     })?;
+    let expected_status = if modal.is_recovered {
+        crate::types::StageLifecycleState::Failed
+    } else {
+        crate::types::StageLifecycleState::Completed
+    };
     if matching_stages.next().is_some()
         || stage.kind.as_deref() != Some("eigenmodes")
-        || stage.status != crate::types::StageLifecycleState::Completed
+        || stage.status != expected_status
     {
         return Err(ApiError::conflict(
-            "verified modal generation differs from its completed eigenmodes stage",
+            "verified modal generation differs from its eigenmodes stage lifecycle",
         ));
     }
     if !stage.artifact_refs.iter().any(|reference| {
@@ -1777,9 +1936,11 @@ fn associate_completed_modal_manifest_ref(
     }) {
         stage.artifact_refs.push(MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH.to_owned());
     }
-    stage.progress_percent = Some(100.0);
+    if !modal.is_recovered {
+        stage.progress_percent = Some(100.0);
+    }
     if let Some((certified, accepted_mode_count, eps_full, tolerance)) =
-        read_completed_modal_solver_summary(&modal.analysis_root)
+        read_completed_modal_solver_summary(&modal.source)
     {
         stage.converged = certified;
         if let Some(count) = accepted_mode_count {
@@ -1788,7 +1949,7 @@ fn associate_completed_modal_manifest_ref(
                 Some(eps) => format!("{count} certified modes · max residual {eps:.2e}"),
                 None => format!("{count} modes published"),
             });
-        } else if stage.progress_label.is_none() {
+        } else if !modal.is_recovered && stage.progress_label.is_none() {
             stage.progress_label = Some("Completed".to_owned());
         }
         if let Some(eps) = eps_full {
@@ -1798,7 +1959,7 @@ fn associate_completed_modal_manifest_ref(
         if let Some(tol) = tolerance {
             stage.threshold = Some(tol);
         }
-    } else {
+    } else if !modal.is_recovered {
         stage.converged = true;
         if stage.progress_label.is_none() {
             stage.progress_label = Some("Completed".to_owned());
@@ -1813,12 +1974,16 @@ fn preserve_verified_modal_manifest_refs(
 ) {
     for stage in current.stages.iter_mut().filter(|stage| {
         stage.kind.as_deref() == Some("eigenmodes")
-            && stage.status == crate::types::StageLifecycleState::Completed
+            && matches!(
+                stage.status,
+                crate::types::StageLifecycleState::Completed
+                    | crate::types::StageLifecycleState::Failed
+            )
     }) {
         let prior = previous.stages.iter().find(|prior| {
             prior.stage_id == stage.stage_id
                 && prior.kind.as_deref() == Some("eigenmodes")
-                && prior.status == crate::types::StageLifecycleState::Completed
+                && prior.status == stage.status
                 && prior.artifact_refs.iter().any(|reference| {
                     reference == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH
                 })
@@ -1830,7 +1995,9 @@ fn preserve_verified_modal_manifest_refs(
                 stage.artifact_refs.push(MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH.to_owned());
             }
             stage.converged = prior.converged;
-            stage.progress_percent = prior.progress_percent.or(Some(100.0));
+            if stage.status == crate::types::StageLifecycleState::Completed {
+                stage.progress_percent = prior.progress_percent.or(Some(100.0));
+            }
             if stage.progress_label.is_none() {
                 stage.progress_label = prior.progress_label.clone();
             }
@@ -2862,7 +3029,126 @@ fn completed_transport_fields_root(
         .map(|(_, root)| root)
 }
 
+fn verify_cas_modal_projection_step(
+    accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    step_id: &str,
+    expected_recovered: bool,
+) -> Result<(), ApiError> {
+    use fullmag_authoring::{StudyPortDataKind, StudyPrimitiveStageKind, StudyStepKind};
+
+    let Some(step) = accepted.lowered.steps.iter().find(|step| step.step_id == step_id) else {
+        return Err(ApiError::conflict(format!(
+            "modal manifest step `{step_id}` is not part of the accepted study"
+        )));
+    };
+    let is_eigen_step = matches!(
+        step.kind,
+        StudyStepKind::Primitive {
+            stage_kind: StudyPrimitiveStageKind::Eigenmodes,
+            ..
+        }
+    ) && step.outputs.iter().any(|output| {
+        output.port_id == fullmag_application::MODAL_EIGEN_OUTPUT_PORT
+            && output.data_kind == StudyPortDataKind::Artifact
+    });
+    if !is_eigen_step {
+        return Err(ApiError::conflict(format!(
+            "modal manifest step `{step_id}` is not an eigenmodes producer"
+        )));
+    }
+    let Some(manifest) = source.cas_manifest() else {
+        return Err(ApiError::internal("expected CasManifest source"));
+    };
+    let expected_runtime_id = format!(
+        "runtime:modal:{}:epoch-{}",
+        manifest.owner.attempt_id, manifest.owner.ownership_epoch
+    );
+    if manifest.owner.runtime_id != expected_runtime_id {
+        return Err(ApiError::conflict(
+            "modal manifest runtime_id differs from producing task attempt",
+        ));
+    }
+    if expected_recovered != manifest.recovery.is_some() {
+        return Err(ApiError::conflict(
+            "modal manifest recovery provenance disagrees with publication kind",
+        ));
+    }
+    Ok(())
+}
+
 fn completed_modal_eigen_root(
+    store: &Arc<fullmag_session::SessionStore>,
+    accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
+    context: &ProjectionContext,
+    run: &fullmag_session::FmsRunCatalog,
+    catalog: Option<&fullmag_session::FmsArtifactCatalog>,
+    memory_reserve: Option<u64>,
+) -> Result<Option<CompletedModalEigenProjection>, ApiError> {
+    if run.run_id != context.run_id {
+        return Err(ApiError::conflict(
+            "invalid accepted FEM modal generation: modal projection catalog belongs to another run",
+        ));
+    }
+    if let Some(catalog) = catalog {
+        if catalog.run_id != context.run_id {
+            return Err(ApiError::conflict(
+                "invalid accepted FEM modal generation: artifact catalog belongs to another run",
+            ));
+        }
+        // Precedence 1: accepted fullmag.study.modal_eigen_manifest@v2 in CAS.
+        if let Some(resolved) = crate::modal_artifact_source::resolve_accepted_v2_modal_source(
+            store,
+            run,
+            catalog,
+            Some(&context.session_id),
+            None,
+        )? {
+            let step_id = resolved.step_id.ok_or_else(|| {
+                ApiError::conflict("accepted modal v2 manifest is missing step_id")
+            })?;
+            verify_cas_modal_projection_step(accepted, &resolved.source, &step_id, false)?;
+            return Ok(Some(CompletedModalEigenProjection {
+                source: resolved.source,
+                step_id,
+                is_recovered: false,
+                recovery_solution_set_id: None,
+            }));
+        }
+        // Precedence 2: legacy accepted fullmag.study.modal_eigen_bundle@v1.
+        if let Some(legacy) = completed_legacy_v1_modal_eigen_root(
+            store,
+            accepted,
+            context,
+            run,
+            catalog,
+            memory_reserve,
+        )? {
+            return Ok(Some(legacy));
+        }
+    }
+    // Precedence 3: recovered modal SolutionSet (Option B).
+    if let Some(resolved) = crate::modal_artifact_source::resolve_recovered_modal_source(
+        store,
+        run,
+        Some(&context.session_id),
+        None,
+    )? {
+        let step_id = resolved.step_id.ok_or_else(|| {
+            ApiError::conflict("recovered modal v2 manifest is missing step_id")
+        })?;
+        verify_cas_modal_projection_step(accepted, &resolved.source, &step_id, true)?;
+        return Ok(Some(CompletedModalEigenProjection {
+            source: resolved.source,
+            step_id,
+            is_recovered: true,
+            recovery_solution_set_id: resolved.recovery_solution_set_id,
+        }));
+    }
+    Ok(None)
+}
+
+fn completed_legacy_v1_modal_eigen_root(
     store: &fullmag_session::SessionStore,
     accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
     context: &ProjectionContext,
@@ -3111,7 +3397,15 @@ fn completed_modal_eigen_root(
             bail!("restored modal generation differs from its exact accepted CAS owner");
         }
         capture.ensure_current(&analysis_root)?;
-        Ok(Some(CompletedModalEigenProjection { analysis_root, step_id: stage_id }))
+        Ok(Some(CompletedModalEigenProjection {
+            source: crate::modal_artifact_source::ModalArtifactSource::local_directory(
+                analysis_root,
+                Some(capture),
+            ),
+            step_id: stage_id,
+            is_recovered: false,
+            recovery_solution_set_id: None,
+        }))
     })();
     result.map_err(|error| {
         ApiError::conflict(format!("invalid accepted FEM modal generation: {error:#}"))
@@ -3356,6 +3650,7 @@ fn load_verified_outputs(
                 fullmag_application::FREQUENCY_RESPONSE_INDEX_CODEC_ID
                     | fullmag_application::FREQUENCY_RESPONSE_POINT_CODEC_ID
                     | fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_ID
+                    | fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID
                     | fullmag_application::FEM_RELAX_STAGE_HANDOFF_CODEC_ID)
             {
                 // Frequency-domain results have verified attempt roots. The
@@ -4437,9 +4732,9 @@ async fn apply_projection(
     let mut scalar_sample_advanced = false;
     if let Some(run) = next.run.as_mut() {
         if let Some(root) = projection.modal_eigen_root.as_ref()
-            .map(|modal| &modal.analysis_root)
-            .or(projection.frequency_response_root.as_ref())
-            .or(projection.transport_fields_root.as_ref())
+            .and_then(|modal| modal.analysis_root())
+            .or(projection.frequency_response_root.as_deref())
+            .or(projection.transport_fields_root.as_deref())
         {
             let root = root.to_str().ok_or_else(|| ApiError::conflict("non-UTF8 accepted artifact root"))?;
             if run.artifact_dir != root {
@@ -5598,6 +5893,8 @@ mod tests {
             stage_journal_pending: projection.stage_journal_pending, stage_journal_identity: projection.stage_journal_identity.clone(),
             stage_journal_retry_after: Some(Instant::now() + Duration::from_secs(30)),
             stage_journal_retry_delay: Duration::from_secs(30),
+            recovered_modal_solution_set_id: projection.recovered_modal_solution_set_id.clone(),
+            solutions_commit_revision: projection.solutions_commit_revision.clone(),
         }
     }
 
@@ -6741,7 +7038,7 @@ mod tests {
         output_manifest.validate().unwrap();
         let output_manifest_bytes = serde_json::to_vec(&output_manifest).unwrap();
         let output_manifest_ref = store.cas().put(&output_manifest_bytes).unwrap();
-        let mut artifacts = FmsArtifactCatalog {
+        let artifacts = FmsArtifactCatalog {
             schema_version: FMS_ARTIFACT_CATALOG_SCHEMA.into(),
             run_id: context.run_id.clone(),
             revision: 1,
@@ -6786,17 +7083,18 @@ mod tests {
             .unwrap()
             .artifact_ids = artifacts.entries.iter().map(|entry| entry.artifact_id.clone()).collect();
 
+        let store = Arc::new(store);
         let projected = completed_modal_eigen_root(
             &store,
             &accepted,
             &context,
             &run,
-            &artifacts,
+            Some(&artifacts),
             Some((fullmag_application::MODAL_EIGEN_BUNDLE_MAX_BYTES as u64) * 8),
         )
         .unwrap()
         .expect("succeeded accepted modal output should expose its attempt generation");
-        assert_eq!(projected.analysis_root, analysis_root);
+        assert_eq!(projected.analysis_root(), Some(analysis_root.as_path()));
 
         // Live runs record `minimum_resources.memory_bytes = 1` as a scheduler
         // floor while the worker lease carries the actual admitted RAM budget.
@@ -6830,12 +7128,15 @@ mod tests {
             &accepted,
             &context,
             &run,
-            &artifacts,
+            Some(&artifacts),
             Some(1),
         )
         .unwrap()
         .expect("leased worker memory budget should satisfy projection reserve when minimum_resources is 1 byte");
-        assert_eq!(projected_with_sentinel_floor.analysis_root, analysis_root);
+        assert_eq!(
+            projected_with_sentinel_floor.analysis_root(),
+            Some(analysis_root.as_path())
+        );
 
         let mut stage_execution = build_stage_execution(
             &accepted,
@@ -8205,6 +8506,8 @@ mod tests {
             stage_journal_identity: String::new(),
             stage_journal_retry_after: None,
             stage_journal_retry_delay: Duration::ZERO,
+            recovered_modal_solution_set_id: None,
+            solutions_commit_revision: None,
         };
         assert!(!cursor_matches_context(&previous, &context));
     }
@@ -8307,6 +8610,597 @@ mod tests {
             "stage-2",
             "sha256:other",
         ));
+    }
+
+    #[test]
+    fn completed_modal_projection_accepts_v2_manifest_from_cas_when_attempt_dir_is_deleted() {
+        use fullmag_application::{
+            ModalEigenManifestMember, ModalEigenManifestOwner, ModalEigenManifestV2,
+            MODAL_EIGEN_MANIFEST_CODEC_ID, MODAL_EIGEN_MANIFEST_CODEC_VERSION,
+            MODAL_EIGEN_MANIFEST_SCHEMA_V2, MODAL_EIGEN_OUTPUT_PORT,
+        };
+        use fullmag_authoring::{StudyPortDataKind, StudyPrimitiveStageKind, StudyStepKind};
+        use fullmag_session::*;
+
+        let (_directory, store, context, mut run) = succeeded_projection_fixture();
+        let mut accepted = fullmag_runtime_control::load_accepted_study_snapshot(
+            &store,
+            &fullmag_application::RunId::parse(context.run_id.clone()).unwrap(),
+            &fullmag_application::ProjectId::parse("project-cancel").unwrap(),
+        )
+        .unwrap();
+        let step = &mut accepted.lowered.steps[0];
+        step.kind = StudyStepKind::Primitive {
+            stage_kind: StudyPrimitiveStageKind::Eigenmodes,
+        };
+        step.outputs = vec![fullmag_authoring::StudyOutputPort {
+            port_id: MODAL_EIGEN_OUTPUT_PORT.into(),
+            data_kind: StudyPortDataKind::Artifact,
+        }];
+        let step_id = step.step_id.clone();
+        let task_id = task_id_for_study_step(&context.run_id, &step_id).unwrap();
+        let task = run
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_id == task_id)
+            .unwrap();
+        task.artifact_ids.clear();
+        let attempt_id = task.attempt_id.clone().unwrap();
+        let epoch = task.ownership_epoch.unwrap();
+
+        let runtime_id = format!("runtime:modal:{attempt_id}:epoch-{epoch}");
+        let manifest_v1_bytes = serde_json::to_vec(&json!({
+            "schema_version": "frequency_domain_manifest.v1",
+            "study_product": "modal_eigen",
+            "scope_id": "scope:modal-eigen",
+            "session_id": context.session_id,
+            "run_id": context.run_id,
+            "stage_id": step_id,
+            "stage_kind": "eigenmodes",
+            "runtime_id": runtime_id,
+        }))
+        .unwrap();
+        let solver_diag_bytes = serde_json::to_vec(&json!({
+            "schema_version": "eigen_solver_diagnostics.v1",
+            "accepted_mode_count": 3,
+            "block_residuals": {
+                "certified": true,
+                "eps_full": 1.2e-11,
+                "certification_tolerance": 1.0e-8
+            }
+        }))
+        .unwrap();
+        let spectrum_bytes = serde_json::to_vec(&json!({
+            "schema_version": "eigen_spectrum.v2",
+            "mode_count": 3,
+            "k_point_count": 1,
+            "modes": []
+        }))
+        .unwrap();
+        let fd_ref = store.cas().put(&manifest_v1_bytes).unwrap();
+        let solver_ref = store.cas().put(&solver_diag_bytes).unwrap();
+        let spectrum_ref = store.cas().put(&spectrum_bytes).unwrap();
+        let gen_tmp = tempfile::tempdir().unwrap();
+        let v2_commit = fullmag_runner::artifact_generation::publish_immutable(
+            gen_tmp.path(),
+            Some(fullmag_runner::artifact_generation::PublicationOwner {
+                run_id: context.run_id.clone(),
+                stage_id: step_id.clone(),
+                stage_kind: "eigenmodes".into(),
+            }),
+            vec![
+                (
+                    "frequency_domain/manifest.v1.json".into(),
+                    manifest_v1_bytes.clone(),
+                ),
+                (
+                    "eigen/diagnostics/solver.v1.json".into(),
+                    solver_diag_bytes.clone(),
+                ),
+                ("eigen/spectrum.v2.json".into(), spectrum_bytes.clone()),
+            ],
+        )
+        .unwrap();
+        let gen_id = v2_commit.generation_id.clone();
+        let total_bytes =
+            (manifest_v1_bytes.len() + solver_diag_bytes.len() + spectrum_bytes.len()) as u64;
+        let modal_v2 = ModalEigenManifestV2 {
+            schema_version: MODAL_EIGEN_MANIFEST_SCHEMA_V2.into(),
+            generation_id: gen_id.clone(),
+            commit: serde_json::to_value(&v2_commit).unwrap(),
+            owner: ModalEigenManifestOwner {
+                session_id: context.session_id.clone(),
+                run_id: context.run_id.clone(),
+                step_id: step_id.clone(),
+                stage_kind: "eigenmodes".into(),
+                task_id: task_id.clone(),
+                attempt_id: attempt_id.clone(),
+                ownership_epoch: epoch,
+                runtime_id: runtime_id.clone(),
+            },
+            logical_bytes: total_bytes,
+            unique_cas_bytes: total_bytes,
+            member_count: 3,
+            members: std::collections::BTreeMap::from([
+                (
+                    "frequency_domain/manifest.v1.json".into(),
+                    ModalEigenManifestMember {
+                        object_ref: fd_ref,
+                        byte_length: manifest_v1_bytes.len() as u64,
+                    },
+                ),
+                (
+                    "eigen/diagnostics/solver.v1.json".into(),
+                    ModalEigenManifestMember {
+                        object_ref: solver_ref,
+                        byte_length: solver_diag_bytes.len() as u64,
+                    },
+                ),
+                (
+                    "eigen/spectrum.v2.json".into(),
+                    ModalEigenManifestMember {
+                        object_ref: spectrum_ref,
+                        byte_length: spectrum_bytes.len() as u64,
+                    },
+                ),
+            ]),
+            recovery: None,
+        };
+        let modal_v2_bytes =
+            fullmag_application::encode_modal_eigen_manifest_v2(&modal_v2).unwrap();
+        let modal_v2_ref = store.cas().put(&modal_v2_bytes).unwrap();
+
+        let output_id = "modal-eigen-v2-output";
+        let output_manifest = FmsStudyOutputManifest {
+            schema_version: FMS_STUDY_OUTPUT_MANIFEST_SCHEMA_V1.into(),
+            run_id: context.run_id.clone(),
+            task_id: task_id.clone(),
+            step_id: step_id.clone(),
+            attempt_id: attempt_id.clone(),
+            ownership_epoch: epoch,
+            accepted_state_ref: None,
+            observation_source: None,
+            outputs: vec![FmsStudyOutputManifestEntry {
+                port_id: MODAL_EIGEN_OUTPUT_PORT.into(),
+                case_id: "default".into(),
+                data_kind: "artifact".into(),
+                codec_id: MODAL_EIGEN_MANIFEST_CODEC_ID.into(),
+                codec_version: MODAL_EIGEN_MANIFEST_CODEC_VERSION.into(),
+                artifact_id: output_id.into(),
+                object_ref: modal_v2_ref.clone(),
+                content_sha256: modal_v2_ref.clone(),
+            }],
+        };
+        let output_manifest_ref = store
+            .cas()
+            .put(&serde_json::to_vec(&output_manifest).unwrap())
+            .unwrap();
+        let artifacts = FmsArtifactCatalog {
+            schema_version: FMS_ARTIFACT_CATALOG_SCHEMA.into(),
+            run_id: context.run_id.clone(),
+            revision: 1,
+            updated_at: chrono::Utc::now(),
+            entries: vec![
+                FmsArtifactCatalogEntry {
+                    artifact_id: output_id.into(),
+                    task_id: task_id.clone(),
+                    attempt_id: attempt_id.clone(),
+                    ownership_epoch: epoch,
+                    logical_path: "modal_eigen_manifest.v2.json".into(),
+                    artifact_type: "artifact".into(),
+                    content_sha256: modal_v2_ref.clone(),
+                    object_ref: Some(modal_v2_ref),
+                    status: FmsArtifactStatus::Published,
+                    required: true,
+                    study_output: Some(FmsStudyArtifactOutput {
+                        step_id: step_id.clone(),
+                        port_id: MODAL_EIGEN_OUTPUT_PORT.into(),
+                        case_id: "default".into(),
+                    }),
+                },
+                FmsArtifactCatalogEntry {
+                    artifact_id: "modal-manifest-v2-entry".into(),
+                    task_id: task_id.clone(),
+                    attempt_id: attempt_id.clone(),
+                    ownership_epoch: epoch,
+                    logical_path: "study_outputs.v1.json".into(),
+                    artifact_type: "study_output_manifest".into(),
+                    content_sha256: output_manifest_ref.clone(),
+                    object_ref: Some(output_manifest_ref),
+                    status: FmsArtifactStatus::Published,
+                    required: true,
+                    study_output: None,
+                },
+            ],
+        };
+        artifacts.validate().unwrap();
+        task.artifact_ids = artifacts
+            .entries
+            .iter()
+            .map(|entry| entry.artifact_id.clone())
+            .collect();
+
+        // Notice worker-attempts/ does not exist on disk at all!
+        let store = Arc::new(store);
+        let projected = completed_modal_eigen_root(
+            &store,
+            &accepted,
+            &context,
+            &run,
+            Some(&artifacts),
+            Some(64 * 1024 * 1024),
+        )
+        .expect("v2 CAS modal manifest should project without worker-attempts")
+        .expect("projected modal output expected");
+        assert!(!projected.is_recovered);
+        assert_eq!(projected.step_id, step_id);
+        assert_eq!(projected.source.generation_id(), Some(gen_id.as_str()));
+        assert!(projected.analysis_root().is_none());
+
+        let mut stage_execution = build_stage_execution(
+            &accepted,
+            &run.tasks,
+            None,
+            &[],
+            &StageJournalDetailsCache::new(),
+            "completed",
+        )
+        .unwrap();
+        associate_completed_modal_manifest_ref(&mut stage_execution, &projected).unwrap();
+        let modal_stage = stage_execution
+            .stages
+            .iter()
+            .find(|stage| stage.stage_id.as_deref() == Some(step_id.as_str()))
+            .unwrap();
+        assert_eq!(
+            modal_stage.status,
+            crate::types::StageLifecycleState::Completed
+        );
+        assert!(modal_stage.converged);
+        assert_eq!(modal_stage.progress_label.as_deref(), Some("3 modes"));
+        assert!(modal_stage
+            .artifact_refs
+            .iter()
+            .any(|r| r == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH));
+    }
+
+    #[test]
+    fn completed_modal_projection_projects_recovered_failed_run_without_artifact_catalog_or_attempt_dir() {
+        use crate::accepted_study_worker::recovered_modal_publication::{
+            recover_modal_publication, tests::setup_failed_modal_attempt,
+            RecoverModalPublicationRequest,
+        };
+
+        let fixture = setup_failed_modal_attempt(false);
+        let recovery = recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "verify projection of recovered failed run without attempt dir".into(),
+            },
+        )
+        .expect("recover modal publication");
+
+        // Remove BOTH worker-attempts/ AND any artifact_catalog to prove single-stage
+        // failed runs without artifact_catalog still project from recovered SolutionSet.
+        std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete attempt dir");
+        let artifact_catalog_path = fixture
+            .store
+            .root()
+            .join(format!("runs/{}/artifact_catalog.json", fixture.run_id));
+        if artifact_catalog_path.exists() {
+            std::fs::remove_file(&artifact_catalog_path).unwrap();
+        }
+
+        let store = Arc::new(fullmag_session::SessionStore::open_existing(fixture.store.root()).unwrap());
+        let run = store.read_run_catalog(&fixture.run_id).unwrap().unwrap();
+        let intent = store.read_run_intent(&fixture.run_id).unwrap().unwrap();
+        let spec: fullmag_application::RunSpecification =
+            serde_json::from_value(intent.specification).unwrap();
+        let accepted = fullmag_runtime_control::load_accepted_study_snapshot(
+            &store,
+            &spec.run_id,
+            &spec.snapshot.project_id,
+        )
+        .unwrap();
+        let context = ProjectionContext {
+            session_id: fixture.session_id.clone(),
+            run_id: fixture.run_id.clone(),
+            session_epoch: 1,
+            scene_revision: 1,
+            execution_input: None,
+            api_instance_id: "api-recovered".into(),
+            allow_api_instance_rebind: true,
+        };
+
+        let projected = completed_modal_eigen_root(
+            &store,
+            &accepted,
+            &context,
+            &run,
+            None,
+            None,
+        )
+        .expect("recovered modal SolutionSet should project even with catalog == None")
+        .expect("recovered modal projection expected");
+
+        assert!(projected.is_recovered);
+        assert_eq!(projected.step_id, fixture.step_id);
+        assert_eq!(
+            projected.recovery_solution_set_id.as_deref(),
+            Some(recovery.solution_set_id.as_str())
+        );
+        assert_eq!(
+            projected.source.generation_id(),
+            Some(fixture.generation_id.as_str())
+        );
+        assert!(projected.analysis_root().is_none());
+
+        let mut stage_execution = build_stage_execution(
+            &accepted,
+            &run.tasks,
+            None,
+            &[],
+            &StageJournalDetailsCache::new(),
+            "failed",
+        )
+        .unwrap();
+        associate_completed_modal_manifest_ref(&mut stage_execution, &projected).unwrap();
+        let modal_stage = stage_execution
+            .stages
+            .iter()
+            .find(|stage| stage.stage_id.as_deref() == Some(fixture.step_id.as_str()))
+            .unwrap();
+        // Failed lifecycle MUST be preserved while attaching verified recovered manifest refs!
+        assert_eq!(modal_stage.status, crate::types::StageLifecycleState::Failed);
+        assert_eq!(modal_stage.progress_label.as_deref(), Some("2 modes"));
+        assert!(modal_stage
+            .artifact_refs
+            .iter()
+            .any(|r| r == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH));
+    }
+
+    #[tokio::test]
+    async fn poll_once_updates_solutions_dir_mtime_for_unrecovered_failed_run_and_projects_later_recovery() {
+        use crate::accepted_study_worker::recovered_modal_publication::{
+            recover_modal_publication, tests::setup_failed_modal_attempt,
+            RecoverModalPublicationRequest,
+        };
+
+        let fixture = setup_failed_modal_attempt(false);
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let (session_epoch, scene_revision, execution_input) = {
+            let mut guard = state.current_live_state.write().await;
+            let snap = guard.as_mut().expect("live snapshot");
+            snap.session.session_id = fixture.session_id.clone();
+            snap.session.run_id = fixture.run_id.clone();
+            snap.run = Some(crate::types::RunManifest {
+                run_id: fixture.run_id.clone(),
+                session_id: fixture.session_id.clone(),
+                status: "running".into(),
+                total_steps: 0,
+                final_time: None,
+                final_e_ex: None,
+                final_e_demag: None,
+                final_e_ext: None,
+                final_e_ani: None,
+                final_e_dmi: None,
+                final_e_rotated_dmi: None,
+                final_e_total: None,
+                artifact_dir: String::new(),
+            });
+            let scene = snap
+                .scene_document
+                .get_or_insert_with(fullmag_authoring::SceneDocument::default);
+            let exec_input = crate::live_execution_binding::input_identity(scene).unwrap();
+            (
+                state
+                    .current_live_session_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                scene.revision,
+                exec_input,
+            )
+        };
+        let state = {
+            let mut s = (*state).clone();
+            s.submit_store_root = Some(fixture.store.root().to_path_buf());
+            Arc::new(s)
+        };
+
+        // Bind the fixture RunIntent's live_workspace metadata to this AppState instance/scene.
+        let run_intent_path = fixture
+            .store
+            .root()
+            .join(format!("runs/{}/run_intent.json", fixture.run_id));
+        let original_intent_bytes = std::fs::read(&run_intent_path).unwrap();
+        let mut updated_spec = fixture
+            .store
+            .read_run_intent(&fixture.run_id)
+            .unwrap()
+            .unwrap();
+        let mut spec_val = updated_spec.specification.clone();
+        spec_val["parameters"]["live_workspace"] = serde_json::json!({
+            "api_instance_id": state.request_scope_instance_id,
+            "session_id": fixture.session_id,
+            "session_epoch": session_epoch,
+            "scene_revision": scene_revision,
+            "execution_input": execution_input,
+        });
+        let mut rehashed_intent = fullmag_session::FmsRunIntent::new(
+            &fixture.run_id,
+            &updated_spec.idempotency_key,
+            spec_val,
+        );
+        rehashed_intent.accepted_at = updated_spec.accepted_at;
+        rehashed_intent.definition_object_ref = updated_spec.definition_object_ref.take();
+        rehashed_intent.study_object_ref = updated_spec.study_object_ref.take();
+        rehashed_intent.study_catalog_object_ref = updated_spec.study_catalog_object_ref.take();
+        rehashed_intent.asset_object_refs = updated_spec.asset_object_refs;
+        let rehashed_intent_bytes = serde_json::to_vec(&rehashed_intent).unwrap();
+        std::fs::write(&run_intent_path, &rehashed_intent_bytes).unwrap();
+
+        let mut cursor = None;
+        let mut study_cache = None;
+        let mut published_demand = None;
+
+        // Tick 1: project initial failed eigenmodes run (unrecovered, no solutions/ dir yet).
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+            .await
+            .expect("initial poll_once");
+        let c1 = cursor.as_ref().expect("cursor populated after initial poll");
+        assert_eq!(c1.status, "failed");
+        assert!(c1.recovered_modal_solution_set_id.is_none());
+        let initial_rev = c1.solutions_commit_revision.clone();
+
+        // Publish a SolutionSet for an unrelated run, advancing solutions_commit_revision
+        // without recovering this run.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let unrelated_ref = fixture.store.cas().put(b"{}").unwrap();
+        let unrelated_assessment = fullmag_quantities::ScientificAssessment {
+            status: fullmag_quantities::ScientificAssessmentStatus::Unassessed,
+            reason: Some("unrelated run solution".into()),
+            evidence_artifact_ids: Vec::new(),
+        };
+        let unrelated_solution = fullmag_quantities::SolutionSet {
+            schema_version: fullmag_quantities::SOLUTION_SET_SCHEMA_VERSION.into(),
+            solution_set_id: "sol-unrelated-run".into(),
+            revision: 1,
+            run_id: "run-unrelated-1".into(),
+            manifest_state: fullmag_quantities::SolutionSetManifestState::Closed,
+            execution_status: fullmag_quantities::SolutionExecutionStatus::Succeeded,
+            scientific_assessment: unrelated_assessment.clone(),
+            provenance: fullmag_quantities::SolutionSetProvenance {
+                run_spec_digest: format!("sha256:{}", "a".repeat(64)),
+                model_digest: format!("sha256:{}", "b".repeat(64)),
+                physics_digest: format!("sha256:{}", "c".repeat(64)),
+                discretization_digest: format!("sha256:{}", "d".repeat(64)),
+                resolved_plan_digest: format!("sha256:{}", "e".repeat(64)),
+                acquisition_digest: format!("sha256:{}", "f".repeat(64)),
+                seed_digest: None,
+            },
+            members: vec![fullmag_quantities::SolutionMember {
+                member_id: "member-unrelated".into(),
+                task_id: "task-unrelated".into(),
+                attempt_id: "attempt-unrelated".into(),
+                ownership_epoch: 1,
+                case_id: Some("default".into()),
+                stage_id: "stage:relax".into(),
+                execution_status: fullmag_quantities::SolutionExecutionStatus::Succeeded,
+                scientific_assessment: unrelated_assessment,
+                artifacts: vec![fullmag_quantities::SolutionArtifactRef {
+                    artifact_id: "unrelated-diag".into(),
+                    kind: fullmag_quantities::SolutionArtifactKind::Diagnostic,
+                    schema_id: "fullmag.test.unrelated@v1".into(),
+                    object_ref: unrelated_ref,
+                    byte_length: 2,
+                    accepted_state: None,
+                }],
+            }],
+            coverage: Vec::new(),
+        };
+        fixture
+            .store
+            .publish_solution_set(&unrelated_solution)
+            .expect("publish unrelated SolutionSet");
+        let unrelated_rev = solutions_commit_revision_sync(fixture.store.root());
+        assert_ne!(unrelated_rev, initial_rev);
+
+        // Creating an uncommitted SolutionSet directory (mkdir before manifest.json commit)
+        // MUST NOT advance solutions_commit_revision, preventing the mkdir-before-manifest poll race.
+        let uncommitted_dir = fixture
+            .store
+            .root()
+            .join(format!("solutions/{}", "e".repeat(64)));
+        std::fs::create_dir_all(&uncommitted_dir).unwrap();
+        assert_eq!(
+            solutions_commit_revision_sync(fixture.store.root()),
+            unrelated_rev,
+            "mkdir before manifest.json commit must not advance solutions_commit_revision"
+        );
+        std::fs::remove_dir_all(&uncommitted_dir).unwrap();
+
+        // Tick 2: poll_once wakes up on committed revision change, sees current_recovery_id is still None,
+        // and MUST record unrelated_rev on cursor so Tick 3 can skip reopening SessionStore.
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+            .await
+            .expect("poll_once after unrelated solutions/ publish");
+        assert_eq!(
+            cursor.as_ref().unwrap().solutions_commit_revision,
+            unrelated_rev,
+            "cursor must update solutions_commit_revision even when no recovery exists yet"
+        );
+        assert!(cursor
+            .as_ref()
+            .unwrap()
+            .recovered_modal_solution_set_id
+            .is_none());
+
+        // Tick 3: prove should_skip_terminal actually skips opening SessionStore/run_catalog.json.
+        let run_catalog_path = fixture
+            .store
+            .root()
+            .join(format!("runs/{}/run_catalog.json", fixture.run_id));
+        let backup_catalog_path = fixture
+            .store
+            .root()
+            .join(format!("runs/{}/run_catalog.json.bak", fixture.run_id));
+        std::fs::rename(&run_catalog_path, &backup_catalog_path).unwrap();
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+            .await
+            .expect("Tick 3 should skip terminal poll without reading run_catalog.json");
+        assert!(study_cache.is_none());
+        std::fs::rename(&backup_catalog_path, &run_catalog_path).unwrap();
+
+        // Now recover THIS run's modal publication (with original RunIntent matching
+        // immutable task input fingerprint) and delete attempt dir.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::write(&run_intent_path, &original_intent_bytes).unwrap();
+        let recovery = recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "post-failure modal recovery after poll skip".into(),
+            },
+        )
+        .expect("recover modal publication");
+        std::fs::write(&run_intent_path, &rehashed_intent_bytes).unwrap();
+        std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete attempt dir");
+
+        // Tick 4: solutions/ mtime changed again -> poll_once invalidates cursor and projects recovery!
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+            .await
+            .expect("Tick 4 must detect recovery and project recovered SolutionSet");
+        let c4 = cursor.as_ref().unwrap();
+        assert_eq!(
+            c4.recovered_modal_solution_set_id.as_deref(),
+            Some(recovery.solution_set_id.as_str())
+        );
+        assert_eq!(c4.status, "failed");
+        let snap = state.current_live_state.read().await.clone().unwrap();
+        assert_eq!(snap.session.status, "awaiting_command");
+        assert_eq!(
+            snap.run.as_ref().map(|r| r.status.as_str()),
+            Some("failed")
+        );
+        let modal_stage = snap
+            .stage_execution
+            .as_ref()
+            .expect("stage_execution populated")
+            .stages
+            .iter()
+            .find(|stage| stage.kind.as_deref() == Some("eigenmodes"))
+            .expect("eigenmodes stage present");
+        assert_eq!(modal_stage.status, crate::types::StageLifecycleState::Failed);
+        assert!(modal_stage
+            .artifact_refs
+            .iter()
+            .any(|r| r == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH));
     }
 }
 
@@ -8457,5 +9351,4 @@ mod antenna_operation_progress_projection_tests {
         assert!(super::observation_diagnostic_result(false,
             Err(super::ApiError::conflict("observation sequence regressed"))).unwrap().is_none());
     }
-
 }
