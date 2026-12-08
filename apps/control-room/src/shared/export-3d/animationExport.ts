@@ -1,6 +1,8 @@
 import { applyPalette, GIFEncoder, quantize } from "gifenc";
 import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 
+import { animationExportBadgeColors } from "@/design/styles/animationExportColors";
+
 import { throwIfExportAborted } from "./export3dTypes";
 import { sanitizeExportFilenameStem } from "./plot3dExportHelpers";
 
@@ -184,13 +186,13 @@ export function drawAnimationOverlayBadge(
   const boxH = fontSize + padY * 2;
 
   drawRoundedPill(ctx, margin, margin, boxW, boxH, Math.round(fontSize * 0.45));
-  ctx.fillStyle = "rgba(15, 20, 32, 0.82)";
+  ctx.fillStyle = animationExportBadgeColors.background;
   ctx.fill();
-  ctx.strokeStyle = "rgba(180, 196, 224, 0.28)";
+  ctx.strokeStyle = animationExportBadgeColors.border;
   ctx.lineWidth = Math.max(1, Math.round(fontSize / 12));
   ctx.stroke();
 
-  ctx.fillStyle = "#f1f5f9";
+  ctx.fillStyle = animationExportBadgeColors.text;
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
   ctx.fillText(text, margin + padX, margin + boxH * 0.5, boxW - padX * 2);
