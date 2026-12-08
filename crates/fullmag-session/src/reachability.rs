@@ -604,10 +604,13 @@ impl StoreWalker {
                 }
                 // Native service ownership and logs contain no scientific CAS refs.
                 // They are neither archive roots nor GC sweep candidates.
-                "runtime-services" => {
-                    reject_link_chain(&self.root, "runtime-services")?;
+                "runtime-services"
+                | "compute"
+                | "supervisor-slots"
+                | "worker-exit-observations" => {
+                    reject_link_chain(&self.root, &name)?;
                     if !entry.file_type()?.is_dir() {
-                        bail!("runtime service operational root is not a directory");
+                        bail!("runtime service operational root `{name}` is not a directory");
                     }
                 }
                 // These are writer-owned transient namespaces.  They are not
@@ -1696,10 +1699,17 @@ impl StoreWalker {
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let relative = format!("{prefix}/{name}");
-                if name == "worker-attempts"
-                    && prefix.strip_prefix("runs/").is_some_and(|run| !run.contains('/'))
-                {
+                let is_direct_run_entry =
+                    prefix.strip_prefix("runs/").is_some_and(|run| !run.contains('/'));
+                if is_direct_run_entry && name == "worker-attempts" {
                     if !file_type.is_dir() {
+                        bail!("unsupported session run entry `{relative}`");
+                    }
+                    reject_link_chain(&self.root, &relative)?;
+                    continue;
+                }
+                if is_direct_run_entry && name == "live_demand.v1.json" {
+                    if !file_type.is_file() {
                         bail!("unsupported session run entry `{relative}`");
                     }
                     reject_link_chain(&self.root, &relative)?;
@@ -7065,6 +7075,128 @@ mod modal_eigen_manifest_v2_tests {
             assert!(
                 err.to_string().contains("symlink"),
                 "expected symlink rejection error, got: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_docker_operational_roots_and_live_demand_allow_store_gc_and_reject_symlinks_while_archive_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::SessionStore::open(dir.path().join("store")).unwrap();
+        let run_id = "run-live-docker-gc";
+        let now = chrono::Utc::now();
+        let run_dir = store.root().join("runs").join(run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let run_manifest_bytes = serde_json::to_vec(&crate::types::FmsRunManifest {
+            run_id: run_id.into(),
+            status: crate::types::RunStatus::Completed,
+            study_kind: "modal_eigen".into(),
+            backend: "fem".into(),
+            precision: "f64".into(),
+            started_at: now,
+            finished_at: Some(now),
+            total_steps: 1,
+            total_time_s: 1.0,
+            plan_ref: None,
+            live_state_ref: None,
+            latest_checkpoint_ref: None,
+            artifact_index_ref: None,
+        })
+        .unwrap();
+        std::fs::write(run_dir.join("run_manifest.json"), &run_manifest_bytes).unwrap();
+        std::fs::write(run_dir.join("live_demand.v1.json"), b"{}").unwrap();
+
+        std::fs::create_dir_all(store.root().join("compute")).unwrap();
+        std::fs::write(store.root().join("compute/EXECUTION_PROFILES.json"), b"{}").unwrap();
+        std::fs::create_dir_all(store.root().join("supervisor-slots")).unwrap();
+        std::fs::create_dir_all(store.root().join("worker-exit-observations/worker-1")).unwrap();
+        std::fs::write(
+            store.root().join("worker-exit-observations/worker-1/exit.json"),
+            b"{}",
+        )
+        .unwrap();
+
+        let report = walk_store_root(store.root(), ReachabilityMode::Gc).unwrap();
+        assert!(report.complete);
+        store.release_published_pins().unwrap();
+        assert!(store.gc_preview().unwrap().candidates.is_empty());
+
+        // ArchiveWalker must continue rejecting operational roots inside untrusted `.fms` archives.
+        for bad_archive_path in [
+            "compute/EXECUTION_PROFILES.json".to_string(),
+            "supervisor-slots/slot-1.json".to_string(),
+            "worker-exit-observations/worker-1/exit.json".to_string(),
+        ] {
+            let archive_docs = HashMap::from([
+                (
+                    format!("runs/{run_id}/run_manifest.json"),
+                    run_manifest_bytes.clone(),
+                ),
+                (bad_archive_path.clone(), b"{}".to_vec()),
+            ]);
+            assert!(
+                walk_archive_documents(&archive_docs, ReachabilityMode::Restore).is_err(),
+                "expected ArchiveWalker restore rejection for {bad_archive_path}"
+            );
+            assert!(
+                walk_archive_documents(&archive_docs, ReachabilityMode::Gc).is_err(),
+                "expected ArchiveWalker gc rejection for {bad_archive_path}"
+            );
+        }
+
+        // ArchiveWalker must continue rejecting `runs/<run_id>/live_demand.v1.json`.
+        let live_demand_archive = HashMap::from([
+            (
+                format!("runs/{run_id}/run_manifest.json"),
+                run_manifest_bytes,
+            ),
+            (
+                format!("runs/{run_id}/live_demand.v1.json"),
+                b"{}".to_vec(),
+            ),
+        ]);
+        let restore_report =
+            walk_archive_documents(&live_demand_archive, ReachabilityMode::Restore).unwrap();
+        assert!(!restore_report.complete);
+        assert!(
+            restore_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown archive run document")),
+            "{:?}",
+            restore_report.warnings
+        );
+        assert!(walk_archive_documents(&live_demand_archive, ReachabilityMode::Gc).is_err());
+
+        // Symlinks on any operational root or `runs/<run_id>/live_demand.v1.json` must be rejected.
+        #[cfg(unix)]
+        {
+            for root_name in ["compute", "supervisor-slots", "worker-exit-observations"] {
+                let sym_dir = tempfile::tempdir().unwrap();
+                let sym_store = crate::SessionStore::open(sym_dir.path().join("store")).unwrap();
+                let outside_dir = sym_dir.path().join("outside");
+                std::fs::create_dir_all(&outside_dir).unwrap();
+                std::os::unix::fs::symlink(&outside_dir, sym_store.root().join(root_name))
+                    .unwrap();
+                let err = walk_store_root(sym_store.root(), ReachabilityMode::Gc).unwrap_err();
+                assert!(
+                    err.to_string().contains("symlink"),
+                    "expected symlink rejection error for {root_name}, got: {err:#}"
+                );
+            }
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_store = crate::SessionStore::open(sym_dir.path().join("store")).unwrap();
+            let sym_run_dir = sym_store.root().join("runs/run-sym");
+            let outside_file = sym_dir.path().join("outside.json");
+            std::fs::create_dir_all(&sym_run_dir).unwrap();
+            std::fs::write(&outside_file, b"{}").unwrap();
+            std::os::unix::fs::symlink(&outside_file, sym_run_dir.join("live_demand.v1.json"))
+                .unwrap();
+            let err = walk_store_root(sym_store.root(), ReachabilityMode::Gc).unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink rejection error for live_demand.v1.json, got: {err:#}"
             );
         }
     }
