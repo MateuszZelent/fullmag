@@ -6186,13 +6186,19 @@ fn native_eigen_v2_mode_metadata_preserves_operator_provenance() {
         }),
         "sample zero must not publish its mode_complex/raw-mode-1 candidate"
     );
+    assert!(
+        sample_zero_artifacts.iter().all(|artifact| {
+            artifact.relative_path != "eigen/mode_fields/sample_0000/mode_0000/vector.bin"
+        }),
+        "Scientific profile without legacy_export must omit compatibility vector.bin"
+    );
     let sample_zero_payload = sample_zero_artifacts
         .iter()
         .find(|artifact| {
             artifact.relative_path
-                == "eigen/mode_fields/sample_0000/mode_0000/vector.bin"
+                == "eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0"
         })
-        .expect("sample zero selection should link a real vector payload");
+        .expect("sample zero selection should link a canonical Zarr vector payload");
     assert_eq!(
         sample_zero_selection["payloads"][0]["payload_sha256"],
         format!("sha256:{:x}", Sha256::digest(&sample_zero_payload.bytes))
@@ -13359,3 +13365,630 @@ fn relaxed_path_source_fixture_handoff_is_reused_for_each_nonzero_k_sample_witho
         serde_json::json!(["per_sample", "global"])
     );
 }
+
+fn test_native_modal_pair_with_phi(
+    q_vector: Vec<Complex64>,
+    phi_vector: Vec<Complex64>,
+    frequency_hz: f64,
+    cluster_id: u64,
+) -> NativeModalEigenpair {
+    let omega = std::f64::consts::TAU * frequency_hz;
+    NativeModalEigenpair {
+        cluster_id,
+        frequency_hz,
+        omega_rad_s: omega,
+        eigenvalue_real: 0.0,
+        eigenvalue_imag: omega,
+        residual_absolute_l2: Some(1.0e-12),
+        residual_relative_l2: 1.0e-12,
+        residual_linf: Some(1.0e-12),
+        mass_norm: 1.0,
+        block_residual_q: 1.0e-12,
+        block_residual_phi: 1.0e-12,
+        block_residual_gauge: None,
+        backend_reported_residual: Some(1.0e-12),
+        vector: q_vector.clone(),
+        q_vector,
+        phi_vector,
+        floquet_descriptor_certified: false,
+        floquet_full_descriptor_certified: false,
+        floquet_seam_frame_certified: false,
+        floquet_gauge_policy_satisfied: false,
+        floquet_geometric_bc_certified: false,
+        floquet_poisson_boundary_kind: None,
+        floquet_poisson_gauge_policy: None,
+        floquet_potential_representation: None,
+        floquet_magnetic_relative_residual: None,
+        floquet_potential_relative_residual: None,
+        floquet_full_magnetic_relative_residual: None,
+        floquet_full_potential_relative_residual: None,
+        floquet_scalar_phase_seam_relative_residual: None,
+        floquet_tangent_frame_seam_relative_residual: None,
+        floquet_cartesian_magnetic_seam_relative_residual: None,
+        floquet_equilibrium_pair_relative_residual: None,
+        floquet_potential_real_split: Vec::new(),
+    }
+}
+
+fn eigen_mode_output_with_profile(
+    profile: fullmag_ir::ModalStorageProfileIR,
+    legacy_export: bool,
+) -> OutputIR {
+    OutputIR::EigenMode {
+        field: "mode_complex".to_string(),
+        all_modes: true,
+        indices: Vec::new(),
+        branches: Vec::new(),
+        sample_selector: None,
+        profile,
+        legacy_export,
+    }
+}
+
+#[test]
+fn scientific_profile_emits_typed_zarr_and_binary_coefficients_without_legacy_json_or_vector_bin() {
+    use fullmag_ir::ModalStorageProfileIR;
+
+    assert_eq!(
+        super::eigen_output::resolve_modal_storage_profile(&[]),
+        (ModalStorageProfileIR::Scientific, false)
+    );
+    assert_eq!(
+        super::eigen_output::resolve_modal_storage_profile(&[
+            eigen_mode_output_with_profile(ModalStorageProfileIR::Visualization, false),
+            eigen_mode_output_with_profile(ModalStorageProfileIR::Scientific, false),
+        ]),
+        (ModalStorageProfileIR::Scientific, false)
+    );
+    assert_eq!(
+        super::eigen_output::resolve_modal_storage_profile(&[
+            eigen_mode_output_with_profile(ModalStorageProfileIR::Visualization, true),
+            eigen_mode_output_with_profile(ModalStorageProfileIR::Qualification, false),
+        ]),
+        (ModalStorageProfileIR::Qualification, true)
+    );
+
+    let plan = minimal_native_modal_plan();
+    let topology = MeshTopology::from_ir(&plan.mesh).expect("minimal topology");
+    let equilibrium = plan.equilibrium_magnetization.clone();
+    let reduction = super::eigen_reduction::build_reduction_map(
+        &topology,
+        &plan.spin_wave_bc,
+        plan.k_sampling.as_ref(),
+    )
+    .expect("reduction");
+    let bases = super::eigen_projection::tangent_bases(&equilibrium);
+    let n_dof = 2 * reduction.active_nodes.len();
+    let q0: Vec<Complex64> = (0..n_dof)
+        .map(|idx| Complex64::new((idx as f64) * 0.1 + 0.5, -((idx as f64) * 0.05)))
+        .collect();
+    let q1: Vec<Complex64> = (0..n_dof)
+        .map(|idx| Complex64::new(-((idx as f64) * 0.08 + 0.25), (idx as f64) * 0.03 + 0.1))
+        .collect();
+    let phi0 = vec![
+        Complex64::new(1.25, -0.5),
+        Complex64::new(-0.75, 2.5),
+        Complex64::new(0.125, 0.375),
+    ];
+    let phi1 = vec![
+        Complex64::new(-2.0, 1.0),
+        Complex64::new(0.5, -0.25),
+        Complex64::new(3.0, 0.0),
+    ];
+    let mode0 = test_native_modal_pair_with_phi(q0.clone(), phi0.clone(), 9.5e9, 0);
+    let mode1 = test_native_modal_pair_with_phi(q1.clone(), phi1.clone(), 12.25e9, 1);
+    let mass_weights = topology.magnetic_node_volumes.clone();
+    let outputs = vec![
+        OutputIR::EigenSpectrum {
+            quantity: "eigenfrequency".to_string(),
+            scope: None,
+            fourier_projection: None,
+        },
+        eigen_mode_output_with_profile(ModalStorageProfileIR::Scientific, false),
+    ];
+
+    let (artifacts, bundle) = super::eigen_native_artifacts::native_modal_artifacts_with_typed_bundle(
+        &plan,
+        &outputs,
+        &equilibrium,
+        &reduction,
+        &bases,
+        &[mode0, mode1],
+        Some(&mass_weights),
+        serde_json::json!({
+            "solver_adapter": "native_modal_shift_invert_cpu",
+            "execution_lane": "production_cpu",
+        }),
+        0,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        false,
+    )
+    .expect("Scientific typed modal emission should succeed");
+
+    for forbidden in [
+        "eigen/modes/mode_0000.json",
+        "eigen/modes/mode_0001.json",
+        "eigen/mode_fields/sample_0000/mode_0000/vector.bin",
+        "eigen/mode_fields/sample_0000/mode_0001/vector.bin",
+    ] {
+        assert!(
+            artifacts.iter().all(|a| a.relative_path != forbidden),
+            "Scientific profile must not emit {forbidden}"
+        );
+    }
+
+    for expected_zgroup in [
+        "eigen/coefficients.zarr/.zgroup",
+        "eigen/coefficients.zarr/basis/.zgroup",
+        "eigen/coefficients.zarr/sample_0000/.zgroup",
+        "eigen/coefficients.zarr/sample_0000/mode_0000/.zgroup",
+        "eigen/coefficients.zarr/sample_0000/mode_0001/.zgroup",
+    ] {
+        let zgroup = artifacts
+            .iter()
+            .find(|a| a.relative_path == expected_zgroup)
+            .unwrap_or_else(|| panic!("missing {expected_zgroup}"));
+        let parsed: serde_json::Value = serde_json::from_slice(&zgroup.bytes).expect("zgroup JSON");
+        assert_eq!(parsed, serde_json::json!({ "zarr_format": 2 }));
+    }
+
+    let mass_chunks: Vec<_> = artifacts
+        .iter()
+        .filter(|a| a.relative_path == "eigen/coefficients.zarr/basis/mass_weights/0")
+        .collect();
+    assert_eq!(
+        mass_chunks.len(),
+        1,
+        "basis/mass_weights/0 must be emitted once across multi-mode run"
+    );
+    let expected_mass_bytes: Vec<u8> = mass_weights
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    assert_eq!(mass_chunks[0].bytes, expected_mass_bytes);
+
+    let mass_zarray: serde_json::Value = serde_json::from_slice(
+        &artifacts
+            .iter()
+            .find(|a| a.relative_path == "eigen/coefficients.zarr/basis/mass_weights/.zarray")
+            .expect("mass_weights .zarray")
+            .bytes,
+    )
+    .expect("valid mass_weights .zarray");
+    assert_eq!(mass_zarray["dtype"], "<f8");
+    assert_eq!(mass_zarray["compressor"], serde_json::Value::Null);
+    assert_eq!(mass_zarray["shape"], serde_json::json!([mass_weights.len()]));
+
+    let q0_chunk = artifacts
+        .iter()
+        .find(|a| a.relative_path == "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0")
+        .expect("q_complex chunk 0");
+    let expected_q0_bytes: Vec<u8> = q0
+        .iter()
+        .flat_map(|c| c.re.to_le_bytes().into_iter().chain(c.im.to_le_bytes()))
+        .collect();
+    assert_eq!(q0_chunk.bytes, expected_q0_bytes);
+
+    let phi0_chunk = artifacts
+        .iter()
+        .find(|a| {
+            a.relative_path == "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0"
+        })
+        .expect("phi_reduced_complex chunk 0");
+    let expected_phi0_bytes: Vec<u8> = phi0
+        .iter()
+        .flat_map(|c| c.re.to_le_bytes().into_iter().chain(c.im.to_le_bytes()))
+        .collect();
+    assert_eq!(phi0_chunk.bytes, expected_phi0_bytes);
+
+    let expected_phi0_sha = format!("sha256:{:x}", Sha256::digest(&phi0_chunk.bytes));
+    assert_eq!(
+        bundle.phi_zarr_ref(0, 0),
+        Some((
+            "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0",
+            expected_phi0_sha.as_str(),
+        ))
+    );
+
+    let phi1_chunk = artifacts
+        .iter()
+        .find(|a| {
+            a.relative_path == "eigen/coefficients.zarr/sample_0000/mode_0001/phi_reduced_complex/0.0"
+        })
+        .expect("phi_reduced_complex chunk 1");
+    let expected_phi1_sha = format!("sha256:{:x}", Sha256::digest(&phi1_chunk.bytes));
+    assert_eq!(
+        bundle.phi_zarr_ref(0, 1),
+        Some((
+            "eigen/coefficients.zarr/sample_0000/mode_0001/phi_reduced_complex/0.0",
+            expected_phi1_sha.as_str(),
+        ))
+    );
+
+    let mode0_zarr_chunk = artifacts
+        .iter()
+        .find(|a| {
+            a.relative_path == "eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0"
+        })
+        .expect("mode_0000 vector_xyz_complex chunk");
+    let (proj_re0, proj_im0, _, _, _) =
+        super::eigen_projection::project_complex_2x2_mode_to_tangent_basis_with_periodic_map(
+            equilibrium.len(),
+            &reduction.active_nodes,
+            &reduction.node_map,
+            &reduction.node_phases,
+            &q0,
+            &bases,
+        );
+    let expected_vec0_bytes: Vec<u8> = proj_re0
+        .iter()
+        .zip(proj_im0.iter())
+        .flat_map(|(re, im)| {
+            re.iter()
+                .zip(im.iter())
+                .flat_map(|(r, i)| r.to_le_bytes().into_iter().chain(i.to_le_bytes()))
+        })
+        .collect();
+    assert_eq!(mode0_zarr_chunk.bytes, expected_vec0_bytes);
+
+    let compact_mode0_artifact = artifacts
+        .iter()
+        .find(|a| a.relative_path == "eigen/modes/sample_0000/mode_0000.json")
+        .expect("compact sample_0000/mode_0000.json");
+    assert!(
+        compact_mode0_artifact.bytes.len() < 16 * 1024,
+        "compact mode JSON must stay < 16 KiB, got {} bytes",
+        compact_mode0_artifact.bytes.len()
+    );
+    let compact_mode0: serde_json::Value =
+        serde_json::from_slice(&compact_mode0_artifact.bytes).expect("mode JSON");
+    for omitted in [
+        "q_real",
+        "q_imag",
+        "phi_real",
+        "phi_imag",
+        "node_mass_weights",
+        "compatibility_binary_payload_path",
+    ] {
+        assert!(
+            compact_mode0.get(omitted).is_none(),
+            "Scientific mode JSON must omit {omitted}"
+        );
+    }
+    assert_eq!(
+        compact_mode0["zarr_chunk_path"],
+        "eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0"
+    );
+    assert_eq!(
+        compact_mode0["coefficients"]["mass_weights_zarr_chunk_path"],
+        "eigen/coefficients.zarr/basis/mass_weights/0"
+    );
+    assert_eq!(
+        compact_mode0["coefficients"]["mass_weights_sha256"],
+        format!("sha256:{:x}", Sha256::digest(&mass_chunks[0].bytes))
+    );
+    assert_eq!(
+        compact_mode0["coefficients"]["q_complex_zarr_chunk_path"],
+        "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0"
+    );
+    assert_eq!(
+        compact_mode0["coefficients"]["q_complex_sha256"],
+        format!("sha256:{:x}", Sha256::digest(&q0_chunk.bytes))
+    );
+    assert_eq!(compact_mode0["coefficients"]["q_dof_count"], q0.len() as u64);
+    assert_eq!(
+        compact_mode0["coefficients"]["phi_reduced_complex_zarr_chunk_path"],
+        "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0"
+    );
+    assert_eq!(
+        compact_mode0["coefficients"]["phi_reduced_complex_sha256"],
+        expected_phi0_sha
+    );
+    assert_eq!(
+        compact_mode0["coefficients"]["phi_dof_count"],
+        phi0.len() as u64
+    );
+
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &artifacts
+            .iter()
+            .find(|a| a.relative_path == "frequency_domain/manifest.v1.json")
+            .expect("manifest.v1.json")
+            .bytes,
+    )
+    .expect("manifest JSON");
+    assert_eq!(
+        manifest["artifacts"]["coefficients_zarr_store_path"],
+        "eigen/coefficients.zarr"
+    );
+    assert_eq!(manifest["artifacts"]["coefficients_storage_format"], "zarr");
+
+    let selection: serde_json::Value = serde_json::from_slice(
+        &artifacts
+            .iter()
+            .find(|a| a.relative_path == "eigen/mode_output_selection.v1.json")
+            .expect("mode_output_selection.v1.json")
+            .bytes,
+    )
+    .expect("selection JSON");
+    let payloads = selection["payloads"].as_array().expect("payloads array");
+    let entry0 = payloads
+        .iter()
+        .find(|p| p["raw_mode_index"] == 0)
+        .expect("mode 0 selection entry");
+    assert_eq!(
+        entry0["payload_path"],
+        "eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0"
+    );
+    assert_eq!(
+        entry0["payload_sha256"],
+        format!("sha256:{:x}", Sha256::digest(&mode0_zarr_chunk.bytes))
+    );
+}
+
+#[test]
+fn visualization_profile_omits_coefficients_and_qualification_or_legacy_export_emits_compat_files() {
+    use fullmag_ir::ModalStorageProfileIR;
+    use std::collections::BTreeSet;
+
+    let plan = minimal_native_modal_plan();
+    let topology = MeshTopology::from_ir(&plan.mesh).expect("minimal topology");
+    let equilibrium = plan.equilibrium_magnetization.clone();
+    let reduction = super::eigen_reduction::build_reduction_map(
+        &topology,
+        &plan.spin_wave_bc,
+        plan.k_sampling.as_ref(),
+    )
+    .expect("reduction");
+    let bases = super::eigen_projection::tangent_bases(&equilibrium);
+    let n_dof = 2 * reduction.active_nodes.len();
+    let q0 = vec![Complex64::new(1.0, 0.25); n_dof];
+    let phi0 = vec![Complex64::new(0.5, -0.5); 2];
+    let mode0 = test_native_modal_pair_with_phi(q0, phi0, 10.0e9, 0);
+    let mass_weights = topology.magnetic_node_volumes.clone();
+    let diag = serde_json::json!({
+        "solver_adapter": "native_modal_shift_invert_cpu",
+        "execution_lane": "production_cpu",
+    });
+
+    // 1. Visualization (legacy_export = false)
+    let viz_outputs = vec![eigen_mode_output_with_profile(
+        ModalStorageProfileIR::Visualization,
+        false,
+    )];
+    let (viz_artifacts, viz_bundle) =
+        super::eigen_native_artifacts::native_modal_artifacts_with_typed_bundle(
+            &plan,
+            &viz_outputs,
+            &equilibrium,
+            &reduction,
+            &bases,
+            std::slice::from_ref(&mode0),
+            Some(&mass_weights),
+            diag.clone(),
+            0,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+            false,
+        )
+        .expect("Visualization profile should succeed");
+    assert!(viz_bundle.phi_zarr_ref(0, 0).is_none());
+    assert!(
+        viz_artifacts
+            .iter()
+            .all(|a| !a.relative_path.starts_with("eigen/coefficients.zarr/")),
+        "Visualization profile must omit eigen/coefficients.zarr"
+    );
+    assert!(
+        viz_artifacts.iter().all(|a| {
+            a.relative_path != "eigen/modes/mode_0000.json"
+                && a.relative_path != "eigen/mode_fields/sample_0000/mode_0000/vector.bin"
+        }),
+        "Visualization without legacy_export must omit legacy mode JSON and vector.bin"
+    );
+    let viz_mode_json: serde_json::Value = serde_json::from_slice(
+        &viz_artifacts
+            .iter()
+            .find(|a| a.relative_path == "eigen/modes/sample_0000/mode_0000.json")
+            .expect("Visualization sample mode JSON")
+            .bytes,
+    )
+    .expect("viz mode JSON");
+    assert!(viz_mode_json.get("coefficients").is_none());
+    assert!(viz_mode_json.get("compatibility_binary_payload_path").is_none());
+
+    // 2. Visualization + legacy_export = true
+    let viz_legacy_outputs = vec![eigen_mode_output_with_profile(
+        ModalStorageProfileIR::Visualization,
+        true,
+    )];
+    let (viz_legacy_artifacts, _) =
+        super::eigen_native_artifacts::native_modal_artifacts_with_typed_bundle(
+            &plan,
+            &viz_legacy_outputs,
+            &equilibrium,
+            &reduction,
+            &bases,
+            std::slice::from_ref(&mode0),
+            Some(&mass_weights),
+            diag.clone(),
+            0,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+            false,
+        )
+        .expect("Visualization + legacy_export should succeed");
+    assert!(
+        viz_legacy_artifacts
+            .iter()
+            .all(|a| !a.relative_path.starts_with("eigen/coefficients.zarr/")),
+        "Visualization + legacy_export still omits coefficients.zarr"
+    );
+    assert!(viz_legacy_artifacts
+        .iter()
+        .any(|a| a.relative_path == "eigen/modes/mode_0000.json"));
+    assert!(viz_legacy_artifacts
+        .iter()
+        .any(|a| a.relative_path == "eigen/mode_fields/sample_0000/mode_0000/vector.bin"));
+
+    // 3. Qualification (legacy_export = false)
+    let qual_outputs = vec![eigen_mode_output_with_profile(
+        ModalStorageProfileIR::Qualification,
+        false,
+    )];
+    let (qual_artifacts, qual_bundle) =
+        super::eigen_native_artifacts::native_modal_artifacts_with_typed_bundle(
+            &plan,
+            &qual_outputs,
+            &equilibrium,
+            &reduction,
+            &bases,
+            std::slice::from_ref(&mode0),
+            Some(&mass_weights),
+            diag.clone(),
+            0,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+            false,
+        )
+        .expect("Qualification profile should succeed");
+    assert!(qual_bundle.phi_zarr_ref(0, 0).is_some());
+    assert!(qual_artifacts
+        .iter()
+        .any(|a| a.relative_path == "eigen/coefficients.zarr/basis/mass_weights/0"));
+    assert!(qual_artifacts
+        .iter()
+        .any(|a| a.relative_path == "eigen/modes/mode_0000.json"));
+    assert!(qual_artifacts
+        .iter()
+        .any(|a| a.relative_path == "eigen/mode_fields/sample_0000/mode_0000/vector.bin"));
+
+    // 4. Scientific + legacy_export = true + multi-sample deduplication
+    let sci_legacy_outputs = vec![eigen_mode_output_with_profile(
+        ModalStorageProfileIR::Scientific,
+        true,
+    )];
+    let (sci_legacy_artifacts, _) =
+        super::eigen_native_artifacts::native_modal_artifacts_with_typed_bundle(
+            &plan,
+            &sci_legacy_outputs,
+            &equilibrium,
+            &reduction,
+            &bases,
+            std::slice::from_ref(&mode0),
+            Some(&mass_weights),
+            diag,
+            0,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+            false,
+        )
+        .expect("Scientific + legacy_export should succeed");
+    assert!(sci_legacy_artifacts
+        .iter()
+        .any(|a| a.relative_path == "eigen/coefficients.zarr/basis/mass_weights/0"));
+    assert!(sci_legacy_artifacts
+        .iter()
+        .any(|a| a.relative_path == "eigen/modes/mode_0000.json"));
+    assert!(sci_legacy_artifacts
+        .iter()
+        .any(|a| a.relative_path == "eigen/mode_fields/sample_0000/mode_0000/vector.bin"));
+
+    // Multi-sample remap + deduplication for Scientific without legacy_export
+    let sci_outputs = vec![eigen_mode_output_with_profile(
+        ModalStorageProfileIR::Scientific,
+        false,
+    )];
+    let (sci_artifacts, _) =
+        super::eigen_native_artifacts::native_modal_artifacts_with_typed_bundle(
+            &plan,
+            &sci_outputs,
+            &equilibrium,
+            &reduction,
+            &bases,
+            std::slice::from_ref(&mode0),
+            Some(&mass_weights),
+            serde_json::json!({
+                "solver_adapter": "native_modal_shift_invert_cpu",
+                "execution_lane": "production_cpu",
+            }),
+            0,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+            false,
+        )
+        .expect("Scientific single-sample");
+    let published = BTreeSet::from([0_u32]);
+    let mut multi = super::eigen_path::remap_single_k_mode_artifacts(
+        &sci_artifacts,
+        0,
+        &published,
+    )
+    .expect("remap sample 0");
+    multi.extend(
+        super::eigen_path::remap_single_k_mode_artifacts(
+            &sci_artifacts,
+            1,
+            &published,
+        )
+        .expect("remap sample 1"),
+    );
+    super::eigen_path::deduplicate_auxiliary_artifacts_by_path(&mut multi)
+        .expect("deduplicate multi-sample artifacts");
+    assert_eq!(
+        multi
+            .iter()
+            .filter(|a| a.relative_path == "eigen/coefficients.zarr/basis/mass_weights/0")
+            .count(),
+        1,
+        "basis/mass_weights/0 must remain deduplicated across multiple samples"
+    );
+    assert_eq!(
+        multi
+            .iter()
+            .filter(|a| a.relative_path == "eigen/coefficients.zarr/.zgroup")
+            .count(),
+        1
+    );
+    assert!(multi
+        .iter()
+        .any(|a| a.relative_path == "eigen/coefficients.zarr/sample_0001/mode_0000/q_complex/0.0"));
+    let sample1_mode: serde_json::Value = serde_json::from_slice(
+        &multi
+            .iter()
+            .find(|a| a.relative_path == "eigen/modes/sample_0001/mode_0000.json")
+            .expect("remapped sample 1 mode JSON")
+            .bytes,
+    )
+    .expect("sample 1 mode JSON");
+    assert_eq!(
+        sample1_mode["coefficients"]["q_complex_zarr_chunk_path"],
+        "eigen/coefficients.zarr/sample_0001/mode_0000/q_complex/0.0"
+    );
+}
+

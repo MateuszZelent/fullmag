@@ -102,10 +102,12 @@ mod eigen_path_guards;
 mod eigen_path_manifest;
 use eigen_path_artifacts::*;
 pub(super) use eigen_path_artifacts::{
-    eigen_path_candidate_mode_indices_for_sample, eigen_path_tracking_outputs,
+    deduplicate_auxiliary_artifacts_by_path, eigen_path_candidate_mode_indices_for_sample,
+    eigen_path_tracking_outputs, remap_single_k_mode_artifacts,
 };
 pub(super) use eigen_path_guards::eigen_path_single_k_point_plan;
 use eigen_path_guards::*;
+pub(super) use eigen_path_manifest::eigen_path_coefficients_storage_format;
 use eigen_path_manifest::*;
 
 pub(super) struct InterruptedSingleK {
@@ -1753,8 +1755,15 @@ pub(crate) mod test_support {
             let vector_path = format!(
                 "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/vector.bin"
             );
+            assert!(
+                artifact_bytes(&merged, &vector_path).is_none(),
+                "Scientific profile without legacy_export must omit {vector_path}"
+            );
+            let zarr_chunk_path = format!(
+                "eigen/mode_fields.zarr/sample_{sample_index:04}/mode_{raw_mode_index:04}/vector_xyz_complex/0.0.0"
+            );
             assert_eq!(
-                artifact_bytes(&merged, &vector_path),
+                artifact_bytes(&merged, &zarr_chunk_path),
                 Some(expected_cartesian_mode_bytes(plan.mesh.nodes.len(), component, scale).as_slice())
             );
             let zarr_attrs_path = format!(
@@ -2741,6 +2750,7 @@ pub(super) fn track_bias_field_sweep_samples(
                 && !artifact.relative_path.starts_with("eigen/modes/")
                 && !artifact.relative_path.starts_with("eigen/mode_fields/")
                 && !artifact.relative_path.starts_with("eigen/mode_fields.zarr/")
+                && !artifact.relative_path.starts_with("eigen/coefficients.zarr/")
         });
     }
 

@@ -80,7 +80,14 @@ pub(super) fn retain_selected_eigen_path_mode_artifacts(
         !selected.is_empty()
             && matches!(
                 artifact.relative_path.as_str(),
-                "eigen/mode_fields.zarr/.zgroup" | "eigen/mode_fields.zarr/.zattrs"
+                "eigen/mode_fields.zarr/.zgroup"
+                    | "eigen/mode_fields.zarr/.zattrs"
+                    | "eigen/coefficients.zarr/.zgroup"
+                    | "eigen/coefficients.zarr/.zattrs"
+                    | "eigen/coefficients.zarr/basis/.zgroup"
+                    | "eigen/coefficients.zarr/basis/mass_weights/.zarray"
+                    | "eigen/coefficients.zarr/basis/mass_weights/.zattrs"
+                    | "eigen/coefficients.zarr/basis/mass_weights/0"
             )
     });
 }
@@ -153,18 +160,39 @@ pub(super) fn validate_eigen_path_selected_mode_artifacts(
             "eigen/modes/sample_{:04}/mode_{:04}.json",
             id.sample_index, id.raw_mode_index
         );
-        let payload = format!(
+        let zarr_chunk = format!(
+            "eigen/mode_fields.zarr/sample_{:04}/mode_{:04}/vector_xyz_complex/0.0.0",
+            id.sample_index, id.raw_mode_index
+        );
+        let compat_payload = format!(
             "eigen/mode_fields/sample_{:04}/mode_{:04}/vector.bin",
             id.sample_index, id.raw_mode_index
         );
-        let metadata_exists = indexed
+        let metadata_json = indexed
             .get(metadata.as_str())
-            .is_some_and(|artifact| !artifact.bytes.is_empty());
-        let payload_exists = indexed.get(payload.as_str()).is_some_and(|artifact| {
+            .filter(|artifact| !artifact.bytes.is_empty())
+            .and_then(|artifact| serde_json::from_slice::<Value>(&artifact.bytes).ok());
+        let is_valid_vector_bytes = |artifact: &AuxiliaryArtifact| {
             !artifact.bytes.is_empty()
                 && artifact.bytes.len() % (3 * 2 * std::mem::size_of::<f64>()) == 0
-        });
-        if !metadata_exists || !payload_exists {
+        };
+        let zarr_exists = indexed
+            .get(zarr_chunk.as_str())
+            .is_some_and(|artifact| is_valid_vector_bytes(artifact));
+        let compat_required = metadata_json
+            .as_ref()
+            .and_then(|value| value.get("compatibility_binary_payload_path"))
+            .and_then(Value::as_str);
+        let compat_exists = indexed
+            .get(compat_payload.as_str())
+            .is_some_and(|artifact| is_valid_vector_bytes(artifact));
+        let payload_ok = (zarr_exists || compat_exists)
+            && compat_required.is_none_or(|path| {
+                indexed
+                    .get(path)
+                    .is_some_and(|artifact| is_valid_vector_bytes(artifact))
+            });
+        if metadata_json.is_none() || !payload_ok {
             return Err(RunError { message: format!(
                 "selected eigen mode sample={} raw_mode={} has no complete metadata/complex field payload",
                 id.sample_index, id.raw_mode_index,
@@ -2665,6 +2693,7 @@ pub(in crate::fem) fn eigen_path_tracking_outputs(outputs: &[OutputIR], mode_cou
         });
     }
 
+    let (profile, legacy_export) = crate::fem::eigen_output::resolve_modal_storage_profile(outputs);
     if mode_count > 0 {
         tracking_outputs.push(OutputIR::EigenMode {
             field: "mode".to_string(),
@@ -2672,8 +2701,8 @@ pub(in crate::fem) fn eigen_path_tracking_outputs(outputs: &[OutputIR], mode_cou
             indices: vec![],
             branches: vec![],
             sample_selector: None,
-            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
-            legacy_export: false,
+            profile,
+            legacy_export,
         });
     }
     tracking_outputs
@@ -2692,21 +2721,36 @@ pub(super) fn eigen_path_mode_tracking_vector(
         message: format!("eigen path tracking mode {raw_mode_index}: {detail}"),
     };
     let legacy_path = format!("eigen/modes/mode_{raw_mode_index:04}.json");
-    let mut matching = artifacts
+    let mut legacy_matching = artifacts
         .iter()
         .filter(|artifact| artifact.relative_path == legacy_path);
-    let Some(artifact) = matching.next() else {
-        return Ok(None);
+    let (artifact, is_sample_metadata) = if let Some(first) = legacy_matching.next() {
+        if legacy_matching.next().is_some() {
+            return Err(invalid("duplicate mode payload artifacts"));
+        }
+        (first, false)
+    } else {
+        let sample_suffix = format!("/mode_{raw_mode_index:04}.json");
+        let mut sample_matching = artifacts.iter().filter(|artifact| {
+            artifact.relative_path.starts_with("eigen/modes/sample_")
+                && artifact.relative_path.ends_with(&sample_suffix)
+        });
+        let Some(first) = sample_matching.next() else {
+            return Ok(None);
+        };
+        if sample_matching.next().is_some() {
+            return Err(invalid("duplicate mode payload artifacts"));
+        }
+        (first, true)
     };
-    if matching.next().is_some() {
-        return Err(invalid("duplicate mode payload artifacts"));
-    }
     let mode: serde_json::Value = serde_json::from_slice(&artifact.bytes)
         .map_err(|_| invalid("invalid mode payload JSON"))?;
     if !mode.is_object() {
         return Err(invalid("mode payload must be an object"));
     }
-    if mode.get("real").is_none() && mode.get("imag").is_none() {
+    let has_inline_vectors = mode.get("real").is_some() || mode.get("imag").is_some();
+    let zarr_chunk_path = mode.get("zarr_chunk_path").and_then(Value::as_str);
+    if !has_inline_vectors && !(is_sample_metadata && zarr_chunk_path.is_some()) {
         return Ok(None);
     }
     if expected_mesh_identity.is_empty()
@@ -2721,7 +2765,14 @@ pub(super) fn eigen_path_mode_tracking_vector(
     }
     let expected_index = u64::try_from(raw_mode_index)
         .map_err(|_| invalid("raw mode index cannot be represented as u64"))?;
-    if mode.get("index").and_then(Value::as_u64) != Some(expected_index) {
+    let recorded_index = if is_sample_metadata {
+        mode.get("raw_mode_index")
+            .or_else(|| mode.get("index"))
+            .and_then(Value::as_u64)
+    } else {
+        mode.get("index").and_then(Value::as_u64)
+    };
+    if recorded_index != Some(expected_index) {
         return Err(invalid("mode payload has a mismatched raw mode index"));
     }
     if coordinates_m.is_empty()
@@ -2751,10 +2802,44 @@ pub(super) fn eigen_path_mode_tracking_vector(
             ));
         }
     }
-    // Share strict Cartesian parsing with field publication. Never drop rows
-    // or synthesize missing components, which would corrupt node indexing.
-    let real = crate::fem::eigen_output::mode_vector_entries(&mode, "real")?;
-    let imag = crate::fem::eigen_output::mode_vector_entries(&mode, "imag")?;
+    let (real, imag) = if has_inline_vectors {
+        // Share strict Cartesian parsing with field publication. Never drop rows
+        // or synthesize missing components, which would corrupt node indexing.
+        (
+            crate::fem::eigen_output::mode_vector_entries(&mode, "real")?,
+            crate::fem::eigen_output::mode_vector_entries(&mode, "imag")?,
+        )
+    } else {
+        let chunk_path = zarr_chunk_path.expect("checked above");
+        let chunk = artifacts
+            .iter()
+            .find(|candidate| candidate.relative_path == chunk_path)
+            .ok_or_else(|| invalid("mode field zarr chunk artifact is missing"))?;
+        if chunk.bytes.is_empty() || chunk.bytes.len() % 48 != 0 {
+            return Err(invalid("mode field zarr chunk byte length is invalid"));
+        }
+        let mut parsed_real = Vec::with_capacity(chunk.bytes.len() / 48);
+        let mut parsed_imag = Vec::with_capacity(chunk.bytes.len() / 48);
+        for node_bytes in chunk.bytes.chunks_exact(48) {
+            let mut re = [0.0_f64; 3];
+            let mut im = [0.0_f64; 3];
+            for comp in 0..3 {
+                let offset = comp * 16;
+                re[comp] = f64::from_le_bytes(
+                    node_bytes[offset..offset + 8].try_into().expect("8 bytes"),
+                );
+                im[comp] = f64::from_le_bytes(
+                    node_bytes[offset + 8..offset + 16].try_into().expect("8 bytes"),
+                );
+                if !re[comp].is_finite() || !im[comp].is_finite() {
+                    return Err(invalid("mode field zarr chunk contains non-finite component"));
+                }
+            }
+            parsed_real.push(re);
+            parsed_imag.push(im);
+        }
+        (parsed_real, parsed_imag)
+    };
     if real.len() != coordinates_m.len() || imag.len() != coordinates_m.len() {
         return Err(invalid(
             "real/imag payload lengths disagree with the full tracking mesh",
@@ -4045,6 +4130,26 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts(
 
         let phi_real = mode.get("phi_real").and_then(Value::as_array);
         let phi_imag = mode.get("phi_imag").and_then(Value::as_array);
+        let phi_dof_is_zero = mode
+            .get("coefficients")
+            .and_then(|coeff| coeff.get("phi_dof_count"))
+            .and_then(Value::as_u64)
+            == Some(0);
+        let zarr_phi_chunk_path = if phi_dof_is_zero {
+            None
+        } else {
+            mode.get("coefficients")
+                .and_then(|coeff| coeff.get("phi_reduced_complex_zarr_chunk_path"))
+                .and_then(Value::as_str)
+        };
+        let zarr_phi_sha256 = mode
+            .get("coefficients")
+            .and_then(|coeff| coeff.get("phi_reduced_complex_sha256"))
+            .and_then(Value::as_str);
+        let split_representation = mode
+            .get("potential_representation")
+            .and_then(Value::as_str)
+            == Some("doubled_real_split_complex_coefficients");
         let reduced = match (phi_real, phi_imag) {
             (Some(real), Some(imag)) if !real.is_empty() || !imag.is_empty() => {
                 if real.len() != imag.len() {
@@ -4075,22 +4180,33 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts(
                     })
                     .collect::<Result<Vec<_>, RunError>>()?
             }
-            (None, None) => read_deferred_floquet_potential(artifacts, selected, raw_mode_index)?,
-            (Some(real), Some(imag)) if real.is_empty() && imag.is_empty() => {
-                read_deferred_floquet_potential(artifacts, selected, raw_mode_index)?
-            }
             _ => {
-                return Err(RunError {
-                    message: format!(
-                        "deferred physical-potential mode certificate has incomplete phi fields: {mode_path}"
-                    ),
-                });
+                let zarr_phi = if let Some(chunk_path) = zarr_phi_chunk_path {
+                    read_deferred_zarr_complex_vector(artifacts, chunk_path, zarr_phi_sha256)?
+                } else {
+                    None
+                };
+                if let Some(coeffs) = zarr_phi.filter(|coeffs| !coeffs.is_empty()) {
+                    coeffs
+                } else {
+                    match (phi_real, phi_imag) {
+                        (None, None) => {
+                            read_deferred_floquet_potential(artifacts, selected, raw_mode_index)?
+                        }
+                        (Some(real), Some(imag)) if real.is_empty() && imag.is_empty() => {
+                            read_deferred_floquet_potential(artifacts, selected, raw_mode_index)?
+                        }
+                        _ => {
+                            return Err(RunError {
+                                message: format!(
+                                    "deferred physical-potential mode certificate has incomplete phi fields: {mode_path}"
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         };
-        let split_representation = mode
-            .get("potential_representation")
-            .and_then(Value::as_str)
-            == Some("doubled_real_split_complex_coefficients");
         let reduced = if split_representation {
             super::super::eigen_physical_potential::doubled_real_split_to_complex(
                 &reduced,
@@ -4157,6 +4273,66 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts(
     Ok(())
 }
 
+fn decode_complex_f64_le_pairs(
+    bytes: &[u8],
+    context: &str,
+) -> Result<Vec<num_complex::Complex64>, RunError> {
+    if bytes.len() % 16 != 0 {
+        return Err(RunError {
+            message: format!("{context} byte length is invalid"),
+        });
+    }
+    bytes
+        .chunks_exact(16)
+        .map(|chunk| {
+            let real = f64::from_le_bytes(chunk[0..8].try_into().map_err(|_| RunError {
+                message: format!("invalid real coefficient in {context}"),
+            })?);
+            let imag = f64::from_le_bytes(chunk[8..16].try_into().map_err(|_| RunError {
+                message: format!("invalid imaginary coefficient in {context}"),
+            })?);
+            if !real.is_finite() || !imag.is_finite() {
+                return Err(RunError {
+                    message: format!("{context} is non-finite"),
+                });
+            }
+            Ok(num_complex::Complex64::new(real, imag))
+        })
+        .collect()
+}
+
+fn read_deferred_zarr_complex_vector(
+    artifacts: &[crate::types::AuxiliaryArtifact],
+    chunk_path: &str,
+    expected_sha256: Option<&str>,
+) -> Result<Option<Vec<num_complex::Complex64>>, RunError> {
+    use sha2::{Digest, Sha256};
+    let mut matching = artifacts
+        .iter()
+        .filter(|artifact| artifact.relative_path == chunk_path);
+    let chunk = matching.next().ok_or_else(|| RunError {
+        message: format!("deferred physical-potential coefficients Zarr chunk missing: {chunk_path}"),
+    })?;
+    if matching.next().is_some() {
+        return Err(RunError {
+            message: format!(
+                "deferred physical-potential coefficients Zarr chunk is duplicated: {chunk_path}"
+            ),
+        });
+    }
+    if let Some(expected) = expected_sha256 {
+        let actual = format!("sha256:{:x}", Sha256::digest(&chunk.bytes));
+        if actual != expected {
+            return Err(RunError {
+                message: format!(
+                    "deferred physical-potential coefficients Zarr chunk SHA-256 mismatch: {chunk_path}"
+                ),
+            });
+        }
+    }
+    decode_complex_f64_le_pairs(&chunk.bytes, chunk_path).map(Some)
+}
+
 fn read_deferred_floquet_potential(
     artifacts: &[crate::types::AuxiliaryArtifact],
     selected: &SampleModeId,
@@ -4174,33 +4350,14 @@ fn read_deferred_floquet_potential(
             "deferred physical-potential raw phi certificate is missing: {split_path}"
         ),
     })?;
-    if matching_split.next().is_some() || split.bytes.is_empty() || split.bytes.len() % 16 != 0 {
+    if matching_split.next().is_some() || split.bytes.is_empty() {
         return Err(RunError {
             message: format!(
                 "deferred physical-potential raw phi certificate is malformed: {split_path}"
             ),
         });
     }
-    split
-        .bytes
-        .chunks_exact(16)
-        .map(|chunk| {
-            let real = f64::from_le_bytes(chunk[0..8].try_into().map_err(|_| RunError {
-                message: format!("invalid real coefficient in {split_path}"),
-            })?);
-            let imag = f64::from_le_bytes(chunk[8..16].try_into().map_err(|_| RunError {
-                message: format!("invalid imaginary coefficient in {split_path}"),
-            })?);
-            if !real.is_finite() || !imag.is_finite() {
-                return Err(RunError {
-                    message: format!(
-                        "deferred physical-potential raw phi certificate is non-finite: {split_path}"
-                    ),
-                });
-            }
-            Ok(num_complex::Complex64::new(real, imag))
-        })
-        .collect()
+    decode_complex_f64_le_pairs(&split.bytes, &split_path)
 }
 
 fn require_path_source_digest<'a>(
@@ -4219,7 +4376,7 @@ fn require_path_source_digest<'a>(
     Ok(value)
 }
 
-pub(super) fn remap_single_k_mode_artifacts(
+pub(in crate::fem) fn remap_single_k_mode_artifacts(
     artifacts: &[crate::types::AuxiliaryArtifact],
     sample_index: usize,
     published_mode_indices: &BTreeSet<u32>,
@@ -4466,13 +4623,26 @@ pub(super) fn remap_single_k_mode_artifact_path(
     if published_mode_indices.is_empty() {
         return None;
     }
-    if relative_path == "eigen/mode_fields.zarr/.zgroup"
-        || relative_path == "eigen/mode_fields.zarr/.zattrs"
-    {
+    if matches!(
+        relative_path,
+        "eigen/mode_fields.zarr/.zgroup"
+            | "eigen/mode_fields.zarr/.zattrs"
+            | "eigen/coefficients.zarr/.zgroup"
+            | "eigen/coefficients.zarr/.zattrs"
+            | "eigen/coefficients.zarr/basis/.zgroup"
+            | "eigen/coefficients.zarr/basis/mass_weights/.zarray"
+            | "eigen/coefficients.zarr/basis/mass_weights/.zattrs"
+            | "eigen/coefficients.zarr/basis/mass_weights/0"
+    ) {
         return Some(relative_path.to_string());
     }
 
-    for root in ["eigen/modes", "eigen/mode_fields", "eigen/mode_fields.zarr"] {
+    for root in [
+        "eigen/modes",
+        "eigen/mode_fields",
+        "eigen/mode_fields.zarr",
+        "eigen/coefficients.zarr",
+    ] {
         let Some(rest) = relative_path
             .strip_prefix(root)
             .and_then(|suffix| suffix.strip_prefix('/'))
@@ -4495,7 +4665,9 @@ pub(super) fn remap_single_k_mode_artifact_path(
         }
 
         let target_path = format!("{root}/{sample_path}/{suffix}");
-        if root == "eigen/mode_fields.zarr" && matches!(suffix, ".zgroup" | ".zattrs") {
+        if matches!(root, "eigen/mode_fields.zarr" | "eigen/coefficients.zarr")
+            && matches!(suffix, ".zgroup" | ".zattrs")
+        {
             return Some(target_path);
         }
 
@@ -4572,7 +4744,7 @@ pub(super) fn remap_single_k_mode_json_value(value: &mut serde_json::Value, samp
     }
 }
 
-pub(super) fn deduplicate_auxiliary_artifacts_by_path(
+pub(in crate::fem) fn deduplicate_auxiliary_artifacts_by_path(
     artifacts: &mut Vec<crate::types::AuxiliaryArtifact>,
 ) -> Result<(), RunError> {
     // Two source prefixes can relocate to one signed sample path.  Never
