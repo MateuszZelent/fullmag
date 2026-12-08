@@ -2630,6 +2630,57 @@ def _verify_sha256_prefixed(raw_bytes: bytes, declared: object, name: str) -> No
         fail(f"{name} digest mismatch: got {actual}, expected {declared}")
 
 
+def require_coefficients_zarr_store(
+    root: Path,
+    bundle_reader: ArtifactBundleReader | None = None,
+) -> None:
+    store_root = root / "eigen" / "coefficients.zarr"
+    require_file(store_root / ".zgroup", bundle_reader)
+    require_file(store_root / ".zattrs", bundle_reader)
+    zgroup = load_json(store_root / ".zgroup", bundle_reader)
+    require_equal(zgroup.get("zarr_format"), 2, "coefficients.zarr/.zgroup.zarr_format")
+    zattrs = load_json(store_root / ".zattrs", bundle_reader)
+    require_equal(
+        zattrs.get("fullmag_kind"),
+        "frequency_domain_modal_coefficients_store",
+        "coefficients.zarr/.zattrs.fullmag_kind",
+    )
+    require_equal(zattrs.get("schema_version"), 1, "coefficients.zarr/.zattrs.schema_version")
+    require_equal(
+        zattrs.get("preferred_container"),
+        "zarr",
+        "coefficients.zarr/.zattrs.preferred_container",
+    )
+    require_ordered_string_list(
+        zattrs.get("complex_order"),
+        ["real", "imag"],
+        "coefficients.zarr/.zattrs.complex_order",
+    )
+    mass_zarray_path = store_root / "basis" / "mass_weights" / ".zarray"
+    mass_chunk_path = store_root / "basis" / "mass_weights" / "0"
+    require_file(mass_zarray_path, bundle_reader)
+    require_file(mass_chunk_path, bundle_reader)
+    mass_zarray = load_json(mass_zarray_path, bundle_reader)
+    require_equal(mass_zarray.get("zarr_format"), 2, "coefficients.zarr/basis/mass_weights/.zarray.zarr_format")
+    require_equal(mass_zarray.get("dtype"), "<f8", "coefficients.zarr/basis/mass_weights/.zarray.dtype")
+    require_equal(mass_zarray.get("order"), "C", "coefficients.zarr/basis/mass_weights/.zarray.order")
+    raw_shape = mass_zarray.get("shape")
+    if not isinstance(raw_shape, list) or len(raw_shape) != 1:
+        fail("coefficients.zarr/basis/mass_weights/.zarray.shape must be a 1-element list")
+    mass_count = require_non_negative_int(raw_shape[0], "coefficients.zarr/basis/mass_weights/.zarray.shape[0]")
+    expected_bytes = mass_count * 8
+    raw = _read_artifact_bytes(
+        mass_chunk_path,
+        maximum_bytes=max(expected_bytes, 1),
+        bundle_reader=bundle_reader,
+        name="coefficients.zarr basis/mass_weights chunk",
+    )
+    if len(raw) != expected_bytes:
+        fail(
+            f"coefficients.zarr basis/mass_weights byte length: got {len(raw)}, expected {expected_bytes}"
+        )
+
+
 def _validate_coefficients_zarr_dataset(
     root: Path,
     *,
@@ -2675,10 +2726,20 @@ def require_mode_coefficients_zarr(
     sample_index: int,
     raw_mode_index: int,
     bundle_reader: ArtifactBundleReader | None = None,
+    *,
+    coefficients_storage_mode: str | None = None,
 ) -> None:
     coeff = metadata.get("coefficients")
     if coeff is None:
+        if coefficients_storage_mode == "zarr":
+            fail(
+                f"{metadata_path}.coefficients is required when manifest.artifacts.coefficients_storage_format == 'zarr'"
+            )
         return
+    if coefficients_storage_mode == "none":
+        fail(
+            f"{metadata_path}.coefficients must be absent or null when manifest.artifacts.coefficients_storage_format == 'none'"
+        )
     if not isinstance(coeff, dict):
         fail(f"{metadata_path}.coefficients must be an object")
     require_equal(coeff.get("storage_format"), "zarr", f"{metadata_path}.coefficients.storage_format")
@@ -2693,28 +2754,7 @@ def require_mode_coefficients_zarr(
         ["real", "imag"],
         f"{metadata_path}.coefficients.complex_order",
     )
-    store_root = root / "eigen" / "coefficients.zarr"
-    require_file(store_root / ".zgroup", bundle_reader)
-    require_file(store_root / ".zattrs", bundle_reader)
-    zgroup = load_json(store_root / ".zgroup", bundle_reader)
-    require_equal(zgroup.get("zarr_format"), 2, "coefficients.zarr/.zgroup.zarr_format")
-    zattrs = load_json(store_root / ".zattrs", bundle_reader)
-    require_equal(
-        zattrs.get("fullmag_kind"),
-        "frequency_domain_modal_coefficients_store",
-        "coefficients.zarr/.zattrs.fullmag_kind",
-    )
-    require_equal(zattrs.get("schema_version"), 1, "coefficients.zarr/.zattrs.schema_version")
-    require_equal(
-        zattrs.get("preferred_container"),
-        "zarr",
-        "coefficients.zarr/.zattrs.preferred_container",
-    )
-    require_ordered_string_list(
-        zattrs.get("complex_order"),
-        ["real", "imag"],
-        "coefficients.zarr/.zattrs.complex_order",
-    )
+    require_coefficients_zarr_store(root, bundle_reader)
 
     mass_count = require_non_negative_int(
         coeff.get("mass_weights_count"),
@@ -2846,9 +2886,34 @@ def require_physical_potential_manifest(
         root, pot_rel, f"{manifest_rel}.potential.path", bundle_reader
     )
     require_file(pot_path, bundle_reader)
-    pot_byte_length = require_non_negative_int(
-        potential.get("byte_length"), f"{manifest_rel}.potential.byte_length"
+    pot_count = require_non_negative_int(
+        potential.get("count"), f"{manifest_rel}.potential.count"
     )
+    expected_pot_bytes = pot_count * 16
+
+    if schema == "fem_modal_physical_potential.v2":
+        pot_byte_length = require_non_negative_int(
+            potential.get("byte_length"), f"{manifest_rel}.potential.byte_length"
+        )
+        if pot_byte_length != expected_pot_bytes:
+            fail(
+                f"{manifest_rel}.potential byte_length {pot_byte_length} != count * 16 ({expected_pot_bytes})"
+            )
+    elif schema == "fem_modal_physical_potential.v1":
+        if potential.get("byte_length") is not None:
+            declared_len = require_non_negative_int(
+                potential.get("byte_length"), f"{manifest_rel}.potential.byte_length"
+            )
+            if declared_len != expected_pot_bytes:
+                fail(
+                    f"{manifest_rel}.potential byte_length {declared_len} != count * 16 ({expected_pot_bytes})"
+                )
+        pot_byte_length = expected_pot_bytes
+    else:
+        fail(
+            f"{manifest_rel}.schema_version must be 'fem_modal_physical_potential.v1' or 'fem_modal_physical_potential.v2', got {schema!r}"
+        )
+
     pot_raw = _read_artifact_bytes(
         pot_path,
         maximum_bytes=max(pot_byte_length, 1),
@@ -2883,13 +2948,6 @@ def require_physical_potential_manifest(
             "source_mesh_nodes",
             f"{manifest_rel}.potential.association",
         )
-        pot_count = require_non_negative_int(
-            potential.get("count"), f"{manifest_rel}.potential.count"
-        )
-        if pot_byte_length != pot_count * 16:
-            fail(
-                f"{manifest_rel}.potential byte_length {pot_byte_length} != count * 16 ({pot_count * 16})"
-            )
         require_equal(potential.get("unit"), "A", f"{manifest_rel}.potential.unit")
 
         demag = manifest.get("demag_field")
@@ -2917,26 +2975,31 @@ def require_physical_potential_manifest(
                 root, demag.get("path"), f"{manifest_rel}.demag_field.path", bundle_reader
             )
             require_file(demag_path, bundle_reader)
-            demag_byte_length = require_non_negative_int(
-                demag.get("byte_length"), f"{manifest_rel}.demag_field.byte_length"
+            demag_count = require_non_negative_int(
+                demag.get("count"), f"{manifest_rel}.demag_field.count"
             )
+            expected_demag_bytes = demag_count * 48
+            if demag.get("byte_length") is not None:
+                declared_demag_len = require_non_negative_int(
+                    demag.get("byte_length"), f"{manifest_rel}.demag_field.byte_length"
+                )
+                if declared_demag_len != expected_demag_bytes:
+                    fail(
+                        f"{manifest_rel}.demag_field byte_length {declared_demag_len} != count * 48 ({expected_demag_bytes})"
+                    )
             demag_raw = _read_artifact_bytes(
                 demag_path,
-                maximum_bytes=max(demag_byte_length, 1),
+                maximum_bytes=max(expected_demag_bytes, 1),
                 bundle_reader=bundle_reader,
                 name=f"{manifest_rel}.demag_field",
             )
-            if len(demag_raw) != demag_byte_length:
+            if len(demag_raw) != expected_demag_bytes:
                 fail(
-                    f"{manifest_rel}.demag_field byte_length mismatch: got {len(demag_raw)}, expected {demag_byte_length}"
+                    f"{manifest_rel}.demag_field byte_length mismatch: got {len(demag_raw)}, expected {expected_demag_bytes}"
                 )
             _verify_sha256_prefixed(
                 demag_raw, demag.get("sha256"), f"{manifest_rel}.demag_field.sha256"
             )
-    else:
-        fail(
-            f"{manifest_rel}.schema_version must be 'fem_modal_physical_potential.v1' or 'fem_modal_physical_potential.v2', got {schema!r}"
-        )
 
 
 def require_mode_metadata_summaries(metadata: dict, metadata_path: str) -> None:
@@ -3498,6 +3561,7 @@ def validate_mode_summary(
     requested_window_hz: list[float] | None,
     require_zarr_mode_fields: bool,
     bundle_reader: ArtifactBundleReader | None = None,
+    coefficients_storage_mode: str | None = None,
 ) -> tuple[int, int, float, float, float, float]:
     raw_mode_index = require_non_negative_int(mode.get("raw_mode_index"), "mode.raw_mode_index")
     expected_field_id = mode_field_id(sample_index, raw_mode_index)
@@ -3666,7 +3730,13 @@ def validate_mode_summary(
         f"{metadata_path}.complex_pair_count",
     )
     require_mode_coefficients_zarr(
-        root, metadata, metadata_path, sample_index, raw_mode_index, bundle_reader
+        root,
+        metadata,
+        metadata_path,
+        sample_index,
+        raw_mode_index,
+        bundle_reader,
+        coefficients_storage_mode=coefficients_storage_mode,
     )
     require_physical_potential_manifest(
         root, metadata, metadata_path, sample_index, raw_mode_index, bundle_reader
@@ -7676,6 +7746,37 @@ def main(argv: list[str] | None = None) -> int:
             " 'binary_compatibility_exports'"
         )
 
+    coefficients_storage_format = manifest.get("artifacts", {}).get("coefficients_storage_format")
+    coefficients_zarr_store_rel = manifest.get("artifacts", {}).get("coefficients_zarr_store_path")
+    if coefficients_storage_format == "zarr":
+        require_equal(
+            coefficients_zarr_store_rel,
+            "eigen/coefficients.zarr",
+            "manifest.artifacts.coefficients_zarr_store_path",
+        )
+        require_coefficients_zarr_store(root, bundle_reader)
+        coefficients_storage_mode: str | None = "zarr"
+    elif coefficients_storage_format == "none":
+        require_equal(
+            coefficients_zarr_store_rel,
+            None,
+            "manifest.artifacts.coefficients_zarr_store_path",
+        )
+        coefficients_storage_mode = "none"
+    elif coefficients_storage_format is None:
+        if coefficients_zarr_store_rel is not None:
+            require_equal(
+                coefficients_zarr_store_rel,
+                "eigen/coefficients.zarr",
+                "manifest.artifacts.coefficients_zarr_store_path",
+            )
+            require_coefficients_zarr_store(root, bundle_reader)
+        coefficients_storage_mode = None
+    else:
+        fail(
+            "manifest.artifacts.coefficients_storage_format must be 'zarr', 'none', or null"
+        )
+
     manifest_mode_paths = set(
         require_string_list(
             manifest.get("artifacts", {}).get("mode_metadata_paths"),
@@ -7747,6 +7848,7 @@ def main(argv: list[str] | None = None) -> int:
                 requested_window_hz,
                 require_zarr_mode_fields,
                 bundle_reader,
+                coefficients_storage_mode=coefficients_storage_mode,
             )
             known_modes[(known_sample_index, known_raw_mode_index)] = (
                 known_frequency_hz,

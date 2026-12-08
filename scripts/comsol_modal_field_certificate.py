@@ -834,12 +834,15 @@ def _validate_mode(
             relative_payload = None
     if payload_kind == "zarr_chunk" and relative_payload is not None:
         zarray_rel = f"{relative_payload.rsplit('/', 1)[0]}/.zarray"
-        zarray_path = (
-            reader.logical_path(zarray_rel)
-            if reader is not None and reader.has_member(zarray_rel)
-            else (_safe_relative_path(case_dir, zarray_rel, f"{label}.zarray", local) if (case_dir / zarray_rel).is_file() else None)
-        )
-        if zarray_path is not None and (reader is not None or zarray_path.is_file()):
+        if reader is not None:
+            zarray_path = reader.logical_path(zarray_rel) if reader.has_member(zarray_rel) else None
+        else:
+            zarray_path = (
+                _safe_relative_path(case_dir, zarray_rel, f"{label}.zarray", local)
+                if (case_dir / zarray_rel).is_file()
+                else None
+            )
+        if zarray_path is not None:
             zarray = _read_json(zarray_path, label=f"{label}.zarray", case_dir=case_dir, file_hashes=hashes, reasons=local, reader=reader)
             if zarray is not None:
                 if zarray.get("zarr_format") != 2 or zarray.get("dtype") != "<f8" or zarray.get("order", "C") != "C":

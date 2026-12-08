@@ -2346,32 +2346,92 @@ def _safe_bundle_subpath(root: Path, relative_path: object) -> Path | None:
     return candidate
 
 
+def _validate_declared_payload_sha256(
+    mode_meta: dict[str, Any], raw_bytes: bytes | None, source_desc: str
+) -> None:
+    if "payload_sha256" not in mode_meta or mode_meta["payload_sha256"] is None:
+        return
+    declared_sha = mode_meta["payload_sha256"]
+    if (
+        not isinstance(declared_sha, str)
+        or not declared_sha.startswith("sha256:")
+        or len(declared_sha) != 71
+        or any(ch not in "0123456789abcdef" for ch in declared_sha[7:])
+    ):
+        raise ValueError(
+            f"invalid payload_sha256 format {declared_sha!r} for '{source_desc}'"
+        )
+    if raw_bytes is not None:
+        import hashlib
+
+        actual_sha = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+        if actual_sha != declared_sha:
+            raise ValueError(
+                f"Zarr SHA-256 mismatch for '{source_desc}': expected {declared_sha}, got {actual_sha}"
+            )
+
+
+def _validate_and_split_complex_paired(
+    paired: NDArray[np.float64], mode_meta: dict[str, Any], source_desc: str
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    if paired.ndim != 3 or paired.shape[1:] != (3, 2) or paired.shape[0] == 0:
+        raise ValueError(
+            f"unexpected Zarr eigenmode shape {paired.shape} in '{source_desc}'"
+        )
+    sample_count = mode_meta.get("mode_field_sample_count")
+    if isinstance(sample_count, int) and not isinstance(sample_count, bool):
+        if paired.shape[0] != sample_count:
+            raise ValueError(
+                f"Zarr eigenmode node count {paired.shape[0]} != expected {sample_count} in '{source_desc}'"
+            )
+    zarr_shape = mode_meta.get("zarr_shape")
+    if isinstance(zarr_shape, list):
+        expected_shape = tuple(int(v) for v in zarr_shape)
+        if paired.shape != expected_shape:
+            raise ValueError(
+                f"Zarr eigenmode shape {list(paired.shape)} != expected {zarr_shape} in '{source_desc}'"
+            )
+    if not np.all(np.isfinite(paired)):
+        raise ValueError(f"non-finite scalars in Zarr eigenmode '{source_desc}'")
+    return paired[:, :, 0].copy(), paired[:, :, 1].copy()
+
+
+def _read_zarr_complex_array_dir(
+    array_dir: Path, mode_meta: dict[str, Any]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    _validate_declared_payload_sha256(mode_meta, None, str(array_dir))
+    zarray_path = array_dir / ".zarray"
+    raw_chunk_bytes: bytes | None = None
+    if zarray_path.is_file():
+        zmeta = json.loads(zarray_path.read_text(encoding="utf-8"))
+        chunk_file = array_dir / "0.0.0"
+        if (
+            zmeta.get("compressor") is None
+            and not zmeta.get("filters")
+            and zmeta.get("order", "C") == "C"
+            and zmeta.get("shape") == zmeta.get("chunks")
+            and chunk_file.is_file()
+        ):
+            raw_chunk_bytes = chunk_file.read_bytes()
+    if raw_chunk_bytes is not None:
+        _validate_declared_payload_sha256(mode_meta, raw_chunk_bytes, str(array_dir))
+    paired = _read_zarr_array_dir(array_dir)
+    return _validate_and_split_complex_paired(paired, mode_meta, str(array_dir))
+
+
 def _read_complex_vector_zarr_chunk(
     chunk_path: Path, mode_meta: dict[str, Any]
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    import hashlib
-
+    _validate_declared_payload_sha256(mode_meta, None, str(chunk_path))
     zarray_path = chunk_path.parent / ".zarray"
     if zarray_path.is_file():
         zmeta = json.loads(zarray_path.read_text(encoding="utf-8"))
         if zmeta.get("compressor") is not None or zmeta.get("filters"):
             paired = _read_zarr_array_dir(chunk_path.parent)
-            if paired.ndim != 3 or paired.shape[1:] != (3, 2):
-                raise ValueError(
-                    f"unexpected Zarr eigenmode shape {paired.shape} in '{chunk_path.parent}'"
-                )
-            if not np.all(np.isfinite(paired)):
-                raise ValueError(f"non-finite scalars in Zarr eigenmode '{chunk_path}'")
-            return paired[:, :, 0].copy(), paired[:, :, 1].copy()
+            return _validate_and_split_complex_paired(paired, mode_meta, str(chunk_path))
 
     raw_bytes = chunk_path.read_bytes()
-    declared_sha = mode_meta.get("payload_sha256")
-    if isinstance(declared_sha, str) and declared_sha.startswith("sha256:"):
-        actual_sha = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
-        if actual_sha != declared_sha:
-            raise ValueError(
-                f"Zarr chunk SHA-256 mismatch for '{chunk_path}': expected {declared_sha}, got {actual_sha}"
-            )
+    _validate_declared_payload_sha256(mode_meta, raw_bytes, str(chunk_path))
     dtype_str = str(mode_meta.get("zarr_dtype") or "<f8")
     dtype = np.dtype(dtype_str)
     if dtype not in (np.dtype("<f8"), np.dtype("<f4")):
@@ -2379,23 +2439,8 @@ def _read_complex_vector_zarr_chunk(
     scalars = np.frombuffer(raw_bytes, dtype=dtype).astype(np.float64, copy=False)
     if scalars.size == 0 or scalars.size % 6 != 0:
         raise ValueError(f"invalid complex vector Zarr chunk byte length in '{chunk_path}'")
-    sample_count = mode_meta.get("mode_field_sample_count")
-    if isinstance(sample_count, int) and not isinstance(sample_count, bool):
-        if scalars.size != sample_count * 6:
-            raise ValueError(
-                f"Zarr chunk scalar count {scalars.size} != expected {sample_count * 6} in '{chunk_path}'"
-            )
-    zarr_shape = mode_meta.get("zarr_shape")
-    if isinstance(zarr_shape, list) and len(zarr_shape) == 3:
-        expected_shape = [int(v) for v in zarr_shape]
-        if expected_shape[1:] != [3, 2] or scalars.size != int(np.prod(expected_shape)):
-            raise ValueError(
-                f"Zarr chunk shape mismatch {zarr_shape} vs size {scalars.size} in '{chunk_path}'"
-            )
-    if not np.all(np.isfinite(scalars)):
-        raise ValueError(f"non-finite scalars in Zarr eigenmode chunk '{chunk_path}'")
     paired = scalars.reshape(-1, 3, 2)
-    return paired[:, :, 0].copy(), paired[:, :, 1].copy()
+    return _validate_and_split_complex_paired(paired, mode_meta, str(chunk_path))
 
 
 def _read_eigen_mode_complex_vectors(
@@ -2404,16 +2449,23 @@ def _read_eigen_mode_complex_vectors(
     sample_index: int,
     mode_index: int,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    zarr_chunk_path = _safe_bundle_subpath(root, mode_meta.get("zarr_chunk_path"))
-    if zarr_chunk_path is not None and zarr_chunk_path.is_file():
+    raw_zarr_chunk = mode_meta.get("zarr_chunk_path")
+    if "zarr_chunk_path" in mode_meta and raw_zarr_chunk is not None:
+        zarr_chunk_path = _safe_bundle_subpath(root, raw_zarr_chunk)
+        if zarr_chunk_path is None or not zarr_chunk_path.is_file():
+            raise FileNotFoundError(
+                f"declared zarr_chunk_path not found for sample={sample_index}, mode={mode_index}: '{raw_zarr_chunk}'"
+            )
         return _read_complex_vector_zarr_chunk(zarr_chunk_path, mode_meta)
 
-    zarr_array_dir = _safe_bundle_subpath(root, mode_meta.get("zarr_array_path"))
-    if zarr_array_dir is not None and zarr_array_dir.is_dir():
-        paired = _read_zarr_array_dir(zarr_array_dir)
-        if not np.all(np.isfinite(paired)):
-            raise ValueError(f"non-finite scalars in Zarr eigenmode '{zarr_array_dir}'")
-        return paired[:, :, 0].copy(), paired[:, :, 1].copy()
+    raw_zarr_array = mode_meta.get("zarr_array_path")
+    if "zarr_array_path" in mode_meta and raw_zarr_array is not None:
+        zarr_array_dir = _safe_bundle_subpath(root, raw_zarr_array)
+        if zarr_array_dir is None or not zarr_array_dir.is_dir():
+            raise FileNotFoundError(
+                f"declared zarr_array_path directory not found for sample={sample_index}, mode={mode_index}: '{raw_zarr_array}'"
+            )
+        return _read_zarr_complex_array_dir(zarr_array_dir, mode_meta)
 
     canonical_zarr_dir = (
         root
@@ -2424,10 +2476,7 @@ def _read_eigen_mode_complex_vectors(
         / "vector_xyz_complex"
     )
     if (canonical_zarr_dir / ".zarray").is_file():
-        paired = _read_zarr_array_dir(canonical_zarr_dir)
-        if not np.all(np.isfinite(paired)):
-            raise ValueError(f"non-finite scalars in Zarr eigenmode '{canonical_zarr_dir}'")
-        return paired[:, :, 0].copy(), paired[:, :, 1].copy()
+        return _read_zarr_complex_array_dir(canonical_zarr_dir, mode_meta)
     if (canonical_zarr_dir / "0.0.0").is_file():
         return _read_complex_vector_zarr_chunk(canonical_zarr_dir / "0.0.0", mode_meta)
 

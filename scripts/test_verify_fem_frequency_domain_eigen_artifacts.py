@@ -7281,6 +7281,8 @@ def _install_scientific_coefficients_and_v2_potential(
     compatibility_binary_exports_attr: bool = False,
     include_v2_demag_path: bool = False,
     tamper_coeff_digest: bool = False,
+    set_manifest_coefficients_format: bool = True,
+    omit_mode_coefficients: bool = False,
 ) -> None:
     import struct
 
@@ -7296,6 +7298,13 @@ def _install_scientific_coefficients_and_v2_potential(
     vector_bin = root / "eigen" / "mode_fields" / "sample_0000" / "mode_0000" / "vector.bin"
     if remove_vector_bin and vector_bin.exists():
         vector_bin.unlink()
+
+    if set_manifest_coefficients_format:
+        manifest_path = root / "frequency_domain" / "manifest.v1.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["artifacts"]["coefficients_storage_format"] = "zarr"
+        manifest["artifacts"]["coefficients_zarr_store_path"] = "eigen/coefficients.zarr"
+        manifest_path.write_text(json.dumps(manifest))
 
     coeff_store = root / "eigen" / "coefficients.zarr"
     (coeff_store / "basis" / "mass_weights").mkdir(parents=True, exist_ok=True)
@@ -7374,28 +7383,29 @@ def _install_scientific_coefficients_and_v2_potential(
     (mode_group / "phi_reduced_complex" / "0.0").write_bytes(phi_bytes)
     phi_sha = "sha256:" + hashlib.sha256(phi_bytes).hexdigest()
 
-    mode["coefficients"] = {
-        "storage_format": "zarr",
-        "zarr_store_path": "eigen/coefficients.zarr",
-        "zarr_dtype": "<f8",
-        "zarr_compressor": None,
-        "complex_order": ["real", "imag"],
-        "mass_weights_zarr_array_path": "eigen/coefficients.zarr/basis/mass_weights",
-        "mass_weights_zarr_chunk_path": "eigen/coefficients.zarr/basis/mass_weights/0",
-        "mass_weights_sha256": mass_sha,
-        "mass_weights_shape": [1],
-        "mass_weights_count": 1,
-        "q_dof_count": 2,
-        "q_complex_zarr_array_path": "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex",
-        "q_complex_zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0",
-        "q_complex_sha256": q_sha,
-        "q_complex_shape": [2, 2],
-        "phi_dof_count": 1,
-        "phi_reduced_complex_zarr_array_path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex",
-        "phi_reduced_complex_zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0",
-        "phi_reduced_complex_sha256": phi_sha,
-        "phi_reduced_complex_shape": [1, 2],
-    }
+    if not omit_mode_coefficients:
+        mode["coefficients"] = {
+            "storage_format": "zarr",
+            "zarr_store_path": "eigen/coefficients.zarr",
+            "zarr_dtype": "<f8",
+            "zarr_compressor": None,
+            "complex_order": ["real", "imag"],
+            "mass_weights_zarr_array_path": "eigen/coefficients.zarr/basis/mass_weights",
+            "mass_weights_zarr_chunk_path": "eigen/coefficients.zarr/basis/mass_weights/0",
+            "mass_weights_sha256": mass_sha,
+            "mass_weights_shape": [1],
+            "mass_weights_count": 1,
+            "q_dof_count": 2,
+            "q_complex_zarr_array_path": "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex",
+            "q_complex_zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0",
+            "q_complex_sha256": q_sha,
+            "q_complex_shape": [2, 2],
+            "phi_dof_count": 1,
+            "phi_reduced_complex_zarr_array_path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex",
+            "phi_reduced_complex_zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0",
+            "phi_reduced_complex_sha256": phi_sha,
+            "phi_reduced_complex_shape": [1, 2],
+        }
 
     demag_field: dict[str, object] = {
         "storage": "on_demand_p1_gradient",
@@ -7475,3 +7485,98 @@ def test_validator_rejects_bad_coefficients_digest_and_eager_v2_demag_path(
     v2_result = run_validator(bad_v2)
     assert v2_result.returncode != 0
     assert "demag_field" in (v2_result.stderr + v2_result.stdout)
+
+
+def test_qualification_physical_potential_v1_without_byte_length_passes_and_rejects_mismatch(
+    tmp_path: Path,
+) -> None:
+    import struct
+
+    good_dir = tmp_path / "good_v1"
+    write_eigen_fixture(good_dir)
+    mode_field_dir = good_dir / "eigen" / "mode_fields" / "sample_0000" / "mode_0000"
+    phi_bytes = struct.pack("<2d", 1.25, -0.75)
+    demag_bytes = struct.pack("<6d", 0.1, 0.2, 0.3, -0.1, -0.2, -0.3)
+    (mode_field_dir / "potential_full.bin").write_bytes(phi_bytes)
+    (mode_field_dir / "demag_element_full.bin").write_bytes(demag_bytes)
+    # Match exact schema emitted by crates/fullmag-runner/src/fem/eigen_physical_potential.rs:271-277 (no byte_length!)
+    v1_manifest = {
+        "schema_version": "fem_modal_physical_potential.v1",
+        "sample_index": 0,
+        "mode_index": 0,
+        "representation": "full_physical_phasor",
+        "phasor_convention": "exp(+i*omega*t)",
+        "reconstruction": "phi_full[node] = C_phi[node,class] * phi_reduced[class]",
+        "normalization": "same_complex_scale_as_published_magnetization_mode",
+        "source_mesh_topology_sha256": SOURCE_MESH_TOPOLOGY_SHA256,
+        "operator_input_signature_sha256": "sha256:" + ("1" * 64),
+        "phase_constraint_sha256": "sha256:" + ("2" * 64),
+        "potential": {
+            "path": "eigen/mode_fields/sample_0000/mode_0000/potential_full.bin",
+            "sha256": "sha256:" + hashlib.sha256(phi_bytes).hexdigest(),
+            "dtype": "float64",
+            "byte_order": "little",
+            "layout": "node_major_real_imag",
+            "association": "source_mesh_nodes",
+            "count": 1,
+            "unit": "A",
+        },
+        "demag_field": {
+            "path": "eigen/mode_fields/sample_0000/mode_0000/demag_element_full.bin",
+            "sha256": "sha256:" + hashlib.sha256(demag_bytes).hexdigest(),
+            "dtype": "float64",
+            "byte_order": "little",
+            "layout": "element_major_xyz_real_imag",
+            "association": "source_mesh_tet4_elements",
+            "count": 1,
+            "unit": "A/m",
+            "reconstruction": "-grad(phi_full)",
+            "recovery": "none",
+        },
+    }
+    (mode_field_dir / "physical_potential.v1.json").write_text(json.dumps(v1_manifest))
+    good_result = run_validator(good_dir)
+    assert good_result.returncode == 0, good_result.stderr + good_result.stdout
+
+    # Now truncate demag_element_full.bin -> derived length check fails cleanly
+    (mode_field_dir / "demag_element_full.bin").write_bytes(demag_bytes[:-8])
+    bad_len_result = run_validator(good_dir)
+    assert bad_len_result.returncode != 0
+    assert "demag_field" in (bad_len_result.stderr + bad_len_result.stdout)
+
+    # Restore length, corrupt SHA-256 -> digest check fails cleanly
+    (mode_field_dir / "demag_element_full.bin").write_bytes(b"\x00" * len(demag_bytes))
+    bad_sha_result = run_validator(good_dir)
+    assert bad_sha_result.returncode != 0
+    assert "sha256" in (bad_sha_result.stderr + bad_sha_result.stdout)
+
+
+def test_validator_enforces_manifest_coefficients_storage_format_zarr_and_none(
+    tmp_path: Path,
+) -> None:
+    missing_mode_coeff = tmp_path / "missing_mode_coeff"
+    write_eigen_fixture(missing_mode_coeff)
+    _install_scientific_coefficients_and_v2_potential(
+        missing_mode_coeff,
+        set_manifest_coefficients_format=True,
+        omit_mode_coefficients=True,
+    )
+    res_missing = run_validator(missing_mode_coeff)
+    assert res_missing.returncode != 0
+    assert "coefficients" in (res_missing.stderr + res_missing.stdout)
+
+    none_with_coeff = tmp_path / "none_with_coeff"
+    write_eigen_fixture(none_with_coeff)
+    _install_scientific_coefficients_and_v2_potential(
+        none_with_coeff,
+        set_manifest_coefficients_format=False,
+        omit_mode_coefficients=False,
+    )
+    m_path = none_with_coeff / "frequency_domain" / "manifest.v1.json"
+    m = json.loads(m_path.read_text())
+    m["artifacts"]["coefficients_storage_format"] = "none"
+    m["artifacts"]["coefficients_zarr_store_path"] = None
+    m_path.write_text(json.dumps(m))
+    res_none = run_validator(none_with_coeff)
+    assert res_none.returncode != 0
+    assert "coefficients" in (res_none.stderr + res_none.stdout)

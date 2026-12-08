@@ -1069,3 +1069,17 @@ def test_zarr_chunk_sha256_mismatch_and_mode_borrowing_are_rejected(tmp_path: Pa
     borrow_report = load_module().validate_modal_field_certificate(borrow_dir, mode_selections=[(0, 7)])
     assert borrow_report["status"] == "fail"
     assert any("payload path does not match" in reason for reason in borrow_report["reasons"])
+
+
+def test_reader_never_reads_unindexed_zarray_from_filesystem(tmp_path: Path) -> None:
+    case_dir, _ = write_case(tmp_path, vectors=good_vectors(), raw_mode_index=7)
+    _install_zarr_mode_chunk(case_dir, vectors=good_vectors(), raw_mode_index=7, strip_vector_bin=True)
+    zarray_rel = "eigen/mode_fields.zarr/sample_0000/mode_0007/vector_xyz_complex/.zarray"
+    publish_v2_generation(case_dir, exclude=(zarray_rel,))
+    # Place corrupt JSON at the unindexed loose top-level .zarray path: active reader must ignore it!
+    (case_dir / zarray_rel).write_text("{corrupt unindexed zarray", encoding="utf-8")
+
+    report = load_module().validate_modal_field_certificate(case_dir, mode_selections=[(0, 7)])
+
+    assert report["status"] == "pass", report["reasons"]
+    assert report["artifact_generation"]["generation_binding_status"] == "immutable_verified"

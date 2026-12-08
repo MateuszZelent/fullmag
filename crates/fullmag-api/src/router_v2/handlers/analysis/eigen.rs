@@ -168,6 +168,14 @@ pub async fn get_mode_v2(
     Ok(Json(value))
 }
 
+/// Decodes raw `<f8` LE `[n_nodes, 3, 2]` complex vectors into legacy mode arrays.
+///
+/// `real`, `imag`, `amplitude`, and `max_amplitude` are exact for complex 2x2 modes.
+/// Because orthonormal `(e1, e2)` tangent basis vectors are not persisted in
+/// `vector_xyz_complex`, synthesized `phase` is a Cartesian-component compatibility
+/// fallback (`atan2(ix + iy + iz, rx + ry + rz)` with dominant-component fallback when
+/// near cancellation); exact tangent-frame legacy `phase` requires `legacy_export=true`
+/// or `profile="qualification"`.
 fn decode_zarr_complex_vectors_f64_le(
     bytes: &[u8],
     zarr_chunk_path: &str,
@@ -250,10 +258,20 @@ fn synthesize_legacy_mode_json_from_sample0(
             "modal artifact `{sample0_path}` has invalid `zarr_chunk_path`"
         )));
     };
-    if let Some(dtype) = obj.get("zarr_dtype").filter(|value| !value.is_null()) {
-        if dtype.as_str() != Some("<f8") {
+    match obj.get("zarr_dtype") {
+        None => {}
+        Some(Value::String(dtype)) if dtype == "<f8" => {}
+        Some(other) => {
             return Err(ApiError::internal(format!(
-                "modal artifact `{sample0_path}` declares unsupported zarr_dtype `{dtype}`"
+                "modal artifact `{sample0_path}` declares unsupported zarr_dtype `{other}`"
+            )));
+        }
+    }
+    match obj.get("zarr_compressor") {
+        None | Some(Value::Null) => {}
+        Some(other) => {
+            return Err(ApiError::internal(format!(
+                "modal artifact `{sample0_path}` declares unsupported zarr_compressor `{other}`"
             )));
         }
     }
@@ -305,7 +323,7 @@ fn synthesize_legacy_mode_json_from_sample0(
         .transpose()?;
 
     let (bytes, _) = source
-        .read_field_payload(zarr_chunk_path, None)?
+        .read_field_payload(zarr_chunk_path, expected_bytes)?
         .ok_or_else(|| {
             ApiError::internal(format!(
                 "mode field Zarr chunk `{zarr_chunk_path}` referenced by `{sample0_path}` not found"
@@ -790,6 +808,75 @@ mod sample_selection_tests {
                 .unwrap_err()
                 .status,
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        // Unsupported zarr_compressor
+        let bad_comp = ModeFixture::new();
+        bad_comp.write(
+            "eigen/modes/sample_0000/mode_0000.json",
+            &json!({
+                "raw_mode_index": 0,
+                "frequency_hz": 5.0e9,
+                "mode_field_sample_count": 1,
+                "zarr_chunk_path": zarr_rel,
+                "zarr_dtype": "<f8",
+                "zarr_compressor": "blosc",
+                "zarr_shape": [1, 3, 2],
+            })
+            .to_string(),
+        );
+        bad_comp.write_bytes(zarr_rel, &valid_bytes);
+        assert_eq!(
+            read_selected_eigen_mode(&bad_comp.source(), None, 0)
+                .unwrap_err()
+                .status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        // Non-<f8 or explicit null zarr_dtype rejected
+        for dtype_val in [json!("<f4"), json!(null)] {
+            let bad_dtype = ModeFixture::new();
+            bad_dtype.write(
+                "eigen/modes/sample_0000/mode_0000.json",
+                &json!({
+                    "raw_mode_index": 0,
+                    "frequency_hz": 5.0e9,
+                    "mode_field_sample_count": 1,
+                    "zarr_chunk_path": zarr_rel,
+                    "zarr_dtype": dtype_val,
+                    "zarr_shape": [1, 3, 2],
+                })
+                .to_string(),
+            );
+            bad_dtype.write_bytes(zarr_rel, &valid_bytes);
+            assert_eq!(
+                read_selected_eigen_mode(&bad_dtype.source(), None, 0)
+                    .unwrap_err()
+                    .status,
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+
+        // Declared expected length mismatch caught by read_field_payload(..., Some(expected_bytes))
+        let bad_len = ModeFixture::new();
+        bad_len.write(
+            "eigen/modes/sample_0000/mode_0000.json",
+            &json!({
+                "raw_mode_index": 0,
+                "frequency_hz": 5.0e9,
+                "mode_field_sample_count": 2,
+                "zarr_chunk_path": zarr_rel,
+                "zarr_dtype": "<f8",
+                "zarr_shape": [2, 3, 2],
+            })
+            .to_string(),
+        );
+        bad_len.write_bytes(zarr_rel, &valid_bytes);
+        assert_eq!(
+            read_selected_eigen_mode(&bad_len.source(), None, 0)
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
         );
     }
 }
