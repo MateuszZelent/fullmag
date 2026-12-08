@@ -7320,6 +7320,11 @@ impl SessionStore {
         fs::remove_dir_all(&run_dir)?;
         sync_directory(run_dir.parent().expect("run directory has a parent"))?;
 
+        // 9. Retire any orphaned attempt-scoped CAS pins owned by this deleted
+        //    terminal run (e.g. from a worker killed or stopped before publication).
+        self.cas
+            .release_pin_scope_prefix(&crate::cas::run_pin_scope_prefix(run_id))?;
+
         Ok(Some(DeletedRunSummary {
             run_id: run_id.to_string(),
             deleted_solution_sets,
@@ -7792,7 +7797,7 @@ fn repository_generation(root: &Path) -> Result<String> {
             if child.file_type()?.is_dir() {
                 visit(root, &path, entries)?;
             } else if child.file_type()?.is_file() {
-                entries.push((relative, crate::cas::hex_sha256(&fs::read(path)?)));
+                entries.push((relative, crate::cas::hex_sha256_file(&path)?));
             } else {
                 anyhow::bail!("unsupported repository entry");
             }

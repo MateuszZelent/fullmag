@@ -4986,9 +4986,30 @@ fn apply_accepted_start_effect(
         )
         .context("publish accepted terminal observables")?;
     }
+    let retire_unpublished_modal_pins_after_stop = |store: &SessionStore| {
+        if durable_execution
+            .outputs
+            .iter()
+            .any(|output| output.codec_id == fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID)
+        {
+            if let Err(error) = retry_store_writer_busy(|| {
+                crate::accepted_fem_modal_worker::release_unpublished_modal_publication_pins_for_outputs(
+                    store,
+                    &durable_execution.outputs,
+                )
+            }) {
+                tracing::warn!(
+                    error = %error,
+                    "deferring scoped modal CAS pin cleanup after Stopped attempt"
+                );
+            }
+        }
+    };
     if control.interrupt_requested.load(Ordering::Acquire) {
         let control_result = finish_worker_control(store, claim, control)?;
-        return publish_worker_stopped(store, claim, control_result);
+        let stopped = publish_worker_stopped(store, claim, control_result)?;
+        retire_unpublished_modal_pins_after_stop(store);
+        return Ok(stopped);
     }
     loop {
         let recovered_before_completing =
@@ -4997,7 +5018,9 @@ fn apply_accepted_start_effect(
         match recovered_before_completing.coordinator.phase() {
             fullmag_application::CoordinatorPhase::Stopping => {
                 let control_result = finish_worker_control(store, claim, control)?;
-                return publish_worker_stopped(store, claim, control_result);
+                let stopped = publish_worker_stopped(store, claim, control_result)?;
+                retire_unpublished_modal_pins_after_stop(store);
+                return Ok(stopped);
             }
             fullmag_application::CoordinatorPhase::Running => {
                 let mut coordinator = fullmag_application::DurableWorkerCoordinator::new(
@@ -5018,7 +5041,9 @@ fn apply_accepted_start_effect(
                             == fullmag_application::CoordinatorPhase::Stopping
                         {
                             let control_result = finish_worker_control(store, claim, control)?;
-                            return publish_worker_stopped(store, claim, control_result);
+                            let stopped = publish_worker_stopped(store, claim, control_result)?;
+                            retire_unpublished_modal_pins_after_stop(store);
+                            return Ok(stopped);
                         }
                         return Err(error).context("persist worker Completing event");
                     }
@@ -5029,7 +5054,9 @@ fn apply_accepted_start_effect(
     }
     let control_result = finish_worker_control(store, claim, control)?;
     if control_result.stop_received {
-        return publish_worker_stopped(store, claim, control_result);
+        let stopped = publish_worker_stopped(store, claim, control_result)?;
+        retire_unpublished_modal_pins_after_stop(store);
+        return Ok(stopped);
     }
     let published = retry_store_writer_busy(|| {
         // Hold one (re-entrant) writer lease across the whole publication.

@@ -201,6 +201,58 @@ fn validate_member_path(path: &str) -> Result<&str> {
     validate_relative_member_path(path).map_err(|error| anyhow::anyhow!("{}", error.message))
 }
 
+fn collect_json_member_refs(value: &serde_json::Value, out: &mut BTreeSet<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                if matches!(
+                    key.as_str(),
+                    "artifact_path"
+                        | "compatibility_binary_payload_path"
+                        | "payload_path"
+                        | "vector_path"
+                        | "mesh_path"
+                        | "zarr_chunk_path"
+                ) {
+                    if let Some(rel) = val.as_str() {
+                        if validate_member_path(rel).is_ok() {
+                            out.insert(rel.to_string());
+                        }
+                    }
+                }
+                collect_json_member_refs(val, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_member_refs(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_metadata_reference_source(path: &str) -> bool {
+    if matches!(
+        path,
+        "metadata.json"
+            | "frequency_domain/manifest.v1.json"
+            | "eigen/spectrum.v2.json"
+            | "eigen/spectrum.v3.json"
+    ) {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("eigen/modes/") {
+        if let Some((sample_seg, mode_seg)) = rest.split_once('/') {
+            return !mode_seg.contains('/')
+                && sample_seg.starts_with("sample_")
+                && mode_seg.starts_with("mode_")
+                && mode_seg.ends_with(".json");
+        }
+    }
+    false
+}
+
 fn is_legacy_bloat_member(source_path: &str) -> bool {
     if let Some(rest) = source_path.strip_prefix("eigen/modes/") {
         if !rest.contains('/') && rest.starts_with("mode_") && rest.ends_with(".json") {
@@ -213,13 +265,20 @@ fn is_legacy_bloat_member(source_path: &str) -> bool {
     false
 }
 
-fn map_generation_member_path(source_path: &str) -> Result<Option<String>> {
+fn map_generation_member_path(
+    source_path: &str,
+    referenced_paths: &BTreeSet<String>,
+) -> Result<Option<String>> {
     validate_member_path(source_path)?;
+    if referenced_paths.contains(source_path) {
+        return Ok(Some(source_path.to_string()));
+    }
     if is_legacy_bloat_member(source_path) {
         return Ok(None);
     }
     if source_path == "metadata.json"
         || source_path.starts_with("mesh/")
+        || source_path.starts_with("material-fields/")
         || source_path.starts_with("frequency_domain/")
         || source_path.starts_with("eigen/")
     {
@@ -230,13 +289,16 @@ fn map_generation_member_path(source_path: &str) -> Result<Option<String>> {
 
 fn plan_export_entries<'a>(
     source_paths: impl IntoIterator<Item = &'a str>,
+    referenced_paths: &BTreeSet<String>,
 ) -> Result<Vec<PlannedExportEntry>> {
     let mut planned = Vec::new();
     let mut seen_targets_exact = BTreeSet::new();
     let mut seen_targets_folded = BTreeSet::new();
     for source_path in source_paths {
         validate_member_path(source_path)?;
-        let Some(target_relative_path) = map_generation_member_path(source_path)? else {
+        let Some(target_relative_path) =
+            map_generation_member_path(source_path, referenced_paths)?
+        else {
             continue;
         };
         validate_member_path(&target_relative_path)?;
@@ -344,12 +406,41 @@ fn ensure_zarr_group_hierarchy(
     Ok(())
 }
 
+fn collect_cas_manifest_referenced_paths(
+    store: &SessionStore,
+    manifest: &ModalEigenManifestV2,
+) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    for (path, member) in &manifest.members {
+        if !is_metadata_reference_source(path)
+            || member.byte_length > crate::modal_cas_source::MAX_MODAL_MANIFEST_CONTROL_BYTES
+        {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if store
+            .cas()
+            .copy_verified_to_writer(&member.object_ref, member.byte_length, &mut bytes)
+            .is_ok()
+        {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                collect_json_member_refs(&value, &mut refs);
+            }
+        }
+    }
+    refs
+}
+
 fn export_cas_manifest_v2_members(
     staging_root: &Path,
     store: &SessionStore,
     manifest: &ModalEigenManifestV2,
 ) -> Result<(Vec<ExportModalZarrManifestFile>, u64)> {
-    let planned = plan_export_entries(manifest.members.keys().map(String::as_str))?;
+    let referenced_paths = collect_cas_manifest_referenced_paths(store, manifest);
+    let planned = plan_export_entries(
+        manifest.members.keys().map(String::as_str),
+        &referenced_paths,
+    )?;
     let mut files = Vec::with_capacity(planned.len());
     let mut exported_bytes = 0_u64;
 
@@ -398,7 +489,22 @@ fn export_legacy_v1_bundle_members(
 ) -> Result<(Vec<ExportModalZarrManifestFile>, u64)> {
     let commit: LegacyV1Commit = serde_json::from_slice(&bundle.commit_bytes)
         .context("parse legacy modal bundle commit JSON")?;
-    let planned = plan_export_entries(bundle.payloads.keys().map(String::as_str))?;
+    let mut referenced_paths = BTreeSet::new();
+    for (path, payload) in &bundle.payloads {
+        if !is_metadata_reference_source(path)
+            || (payload.len() as u64)
+                > crate::modal_cas_source::MAX_MODAL_MANIFEST_CONTROL_BYTES
+        {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) {
+            collect_json_member_refs(&value, &mut referenced_paths);
+        }
+    }
+    let planned = plan_export_entries(
+        bundle.payloads.keys().map(String::as_str),
+        &referenced_paths,
+    )?;
     let mut files = Vec::with_capacity(planned.len());
     let mut exported_bytes = 0_u64;
 
@@ -544,6 +650,80 @@ where
     Ok(())
 }
 
+fn resolve_canonical_prefix_path(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolve current working directory for modal zarr export path")?
+            .join(path)
+    };
+    let mut existing = absolute.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = if existing.exists() {
+        fs::canonicalize(existing).with_context(|| {
+            format!(
+                "canonicalize existing prefix `{}` of modal zarr destination `{}`",
+                existing.display(),
+                path.display()
+            )
+        })?
+    } else {
+        existing.to_path_buf()
+    };
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn ensure_export_target_disjoint_from_store_root(
+    target: &Path,
+    canonical_store_root: &Path,
+) -> Result<()> {
+    let mut candidates = vec![resolve_canonical_prefix_path(target)?];
+    if target.exists() {
+        if let Ok(canonical_existing) = fs::canonicalize(target) {
+            if !candidates.contains(&canonical_existing) {
+                candidates.push(canonical_existing);
+            }
+        }
+    }
+    for candidate in candidates {
+        if candidate == canonical_store_root {
+            bail!(
+                "refusing to export modal zarr onto session store root `{}`",
+                canonical_store_root.display()
+            );
+        }
+        if canonical_store_root.starts_with(&candidate) {
+            bail!(
+                "refusing to export modal zarr onto ancestor `{}` of session store root `{}`",
+                candidate.display(),
+                canonical_store_root.display()
+            );
+        }
+        if candidate.starts_with(canonical_store_root) {
+            bail!(
+                "refusing to export modal zarr inside session store root `{}` (`{}`)",
+                canonical_store_root.display(),
+                candidate.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Stream a verified modal generation (`v2` accepted, `v1` legacy accepted, or
 /// recovered `SolutionSet`) from CAS into a self-contained `<stem>.zarr` directory.
 pub fn export_modal_zarr(request: &ExportModalZarrRequest) -> Result<ExportModalZarrSummary> {
@@ -559,6 +739,16 @@ pub fn export_modal_zarr(request: &ExportModalZarrRequest) -> Result<ExportModal
             )
         })?,
     );
+    let canonical_store_root = fs::canonicalize(store.root()).with_context(|| {
+        format!(
+            "canonicalize session store root `{}`",
+            store.root().display()
+        )
+    })?;
+    ensure_export_target_disjoint_from_store_root(
+        &validated_out.normalized_output,
+        &canonical_store_root,
+    )?;
     let dataset = resolve_cas_modal_dataset_for_run(&store, &request.run_id)
         .map_err(|error| anyhow::anyhow!("{}", error.message))?
         .with_context(|| {
@@ -581,6 +771,7 @@ pub fn export_modal_zarr(request: &ExportModalZarrRequest) -> Result<ExportModal
         )
     })?;
     let canonical_target = canonical_parent.join(&validated_out.file_name);
+    ensure_export_target_disjoint_from_store_root(&canonical_target, &canonical_store_root)?;
     ensure_destination_allowed(&canonical_target, request.overwrite)?;
 
     let mut staging = StagingDirGuard::new_in(&canonical_parent)?;
@@ -1848,5 +2039,95 @@ mod tests {
             fs::read(preserved_previous.join("precious.bin")).unwrap(),
             b"original-data"
         );
+    }
+
+    #[test]
+    fn export_rejects_output_overlapping_store_root_ancestor_or_interior_even_with_overwrite() {
+        let outer = tempfile::tempdir().unwrap();
+        let store_root = outer.path().join("session-store");
+        let _store = SessionStore::open(&store_root).unwrap();
+        let marker = store_root.join("objects").join("marker.txt");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, b"keep-me").unwrap();
+
+        let canonical_store = fs::canonicalize(&store_root).unwrap();
+        // 1. Exact store_root
+        assert!(
+            ensure_export_target_disjoint_from_store_root(&store_root, &canonical_store).is_err()
+        );
+        // 2. Ancestor of store_root
+        assert!(
+            ensure_export_target_disjoint_from_store_root(outer.path(), &canonical_store).is_err()
+        );
+        // 3. Inside store_root (existing & non-existing child)
+        assert!(
+            ensure_export_target_disjoint_from_store_root(
+                &store_root.join("objects"),
+                &canonical_store
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_export_target_disjoint_from_store_root(
+                &store_root.join("new_dir").join("out.zarr"),
+                &canonical_store
+            )
+            .is_err()
+        );
+        // 4. Sibling directory outside store_root is allowed
+        ensure_export_target_disjoint_from_store_root(
+            &outer.path().join("exports").join("out.zarr"),
+            &canonical_store,
+        )
+        .expect("sibling export outside store_root must be allowed");
+        assert_eq!(fs::read(&marker).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn plan_export_entries_includes_material_fields_and_referenced_qualification_vector_bin() {
+        let mut refs = BTreeSet::new();
+        let meta = serde_json::json!({
+            "material_field_assets": [
+                { "asset_id": "ms_field", "artifact_path": "material-fields/ms_field.json" }
+            ]
+        });
+        let spectrum = serde_json::json!({
+            "samples": [{
+                "modes": [{
+                    "compatibility_binary_payload_path": "eigen/mode_fields/sample_0000/mode_0000/vector.bin"
+                }]
+            }]
+        });
+        collect_json_member_refs(&meta, &mut refs);
+        collect_json_member_refs(&spectrum, &mut refs);
+
+        let entries = plan_export_entries(
+            [
+                "metadata.json",
+                "material-fields/ms_field.json",
+                "material-fields/extra.json",
+                "eigen/spectrum.v2.json",
+                "eigen/mode_fields/sample_0000/mode_0000/vector.bin",
+                "eigen/mode_fields/sample_0000/mode_0001/vector.bin",
+                "eigen/modes/mode_0000.json",
+            ],
+            &refs,
+        )
+        .unwrap();
+        let targets: BTreeSet<&str> = entries
+            .iter()
+            .map(|e| e.target_relative_path.as_str())
+            .collect();
+        assert!(targets.contains("material-fields/ms_field.json"));
+        assert!(targets.contains("material-fields/extra.json"));
+        assert!(
+            targets.contains("eigen/mode_fields/sample_0000/mode_0000/vector.bin"),
+            "qualification vector.bin referenced by compatibility_binary_payload_path must be kept"
+        );
+        assert!(
+            !targets.contains("eigen/mode_fields/sample_0000/mode_0001/vector.bin"),
+            "unreferenced legacy vector.bin remains excluded"
+        );
+        assert!(!targets.contains("eigen/modes/mode_0000.json"));
     }
 }

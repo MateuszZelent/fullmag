@@ -353,15 +353,111 @@ pub(crate) fn estimate_modal_generation_bytes(
     BASE_GENERATION_OVERHEAD_BYTES.saturating_add(total_mode_entries.saturating_mul(per_mode_bytes))
 }
 
+pub(crate) fn modal_preflight_headroom_bytes(estimated_generation_bytes: u64) -> u64 {
+    const MIN_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+    MIN_HEADROOM_BYTES.max(estimated_generation_bytes / 20)
+}
+
 pub(crate) fn modal_preflight_required_storage_bytes(
     estimated_generation_bytes: u64,
     estimated_unique_cas_bytes: u64,
 ) -> u64 {
-    const MIN_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
-    let headroom = MIN_HEADROOM_BYTES.max(estimated_generation_bytes / 20);
+    let headroom = modal_preflight_headroom_bytes(estimated_generation_bytes);
     estimated_generation_bytes
         .saturating_add(estimated_unique_cas_bytes)
         .saturating_add(headroom)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum StorageFsKey {
+    #[cfg(unix)]
+    UnixDev(u64),
+    #[cfg(not(unix))]
+    Fallback(PathBuf),
+}
+
+fn storage_fs_key(existing_dir: &Path) -> Result<StorageFsKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(existing_dir).with_context(|| {
+            format!(
+                "inspect filesystem identity for FEM modal storage at {}",
+                existing_dir.display()
+            )
+        })?;
+        Ok(StorageFsKey::UnixDev(meta.dev()))
+    }
+    #[cfg(not(unix))]
+    {
+        let canonical = std::fs::canonicalize(existing_dir).unwrap_or_else(|_| existing_dir.to_path_buf());
+        let root = canonical
+            .components()
+            .next()
+            .map(|c| PathBuf::from(c.as_os_str()))
+            .unwrap_or(canonical);
+        Ok(StorageFsKey::Fallback(root))
+    }
+}
+
+/// Group concurrent storage demands (scratch, CAS, published output copy) by
+/// filesystem identity and return `(representative_dir, peak_required_bytes)`
+/// for each distinct filesystem, adding `headroom_bytes` per filesystem.
+pub(crate) fn aggregate_storage_demands_per_fs(
+    demands: &[(&Path, u64)],
+    headroom_bytes: u64,
+) -> Result<Vec<(PathBuf, u64)>> {
+    let mut grouped: std::collections::BTreeMap<StorageFsKey, (PathBuf, u64)> =
+        std::collections::BTreeMap::new();
+    for (target_path, demand_bytes) in demands {
+        let existing = target_path
+            .ancestors()
+            .find(|ancestor| ancestor.is_dir())
+            .with_context(|| {
+                format!(
+                    "no existing storage ancestor for FEM modal target {}",
+                    target_path.display()
+                )
+            })?;
+        let key = storage_fs_key(existing)?;
+        grouped
+            .entry(key)
+            .and_modify(|(_, sum)| *sum = sum.saturating_add(*demand_bytes))
+            .or_insert_with(|| (existing.to_path_buf(), *demand_bytes));
+    }
+    Ok(grouped
+        .into_values()
+        .map(|(dir, sum)| (dir, sum.saturating_add(headroom_bytes)))
+        .collect())
+}
+
+pub(crate) fn preflight_storage_requirements(
+    estimated_bytes: u64,
+    headroom_bytes: u64,
+    demands: &[(&Path, u64)],
+) -> Result<()> {
+    for (existing, required_free_storage_bytes) in
+        aggregate_storage_demands_per_fs(demands, headroom_bytes)?
+    {
+        let available_bytes =
+            fullmag_runtime_control::local_resources::available_storage_bytes(&existing)
+                .with_context(|| {
+                    format!(
+                        "measure FEM modal attempt storage at {}",
+                        existing.display()
+                    )
+                })?;
+        if available_bytes < required_free_storage_bytes {
+            bail!(
+                "FEM modal solve preflight storage check failed at {}: estimated_bytes={}, required_free_storage_bytes={}, available_bytes={}",
+                existing.display(),
+                estimated_bytes,
+                required_free_storage_bytes,
+                available_bytes,
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn preflight_storage_capacity(
@@ -369,33 +465,11 @@ pub(crate) fn preflight_storage_capacity(
     required_free_storage_bytes: u64,
     target_path: &Path,
 ) -> Result<()> {
-    let existing = target_path
-        .ancestors()
-        .find(|ancestor| ancestor.is_dir())
-        .with_context(|| {
-            format!(
-                "no existing storage ancestor for FEM modal target {}",
-                target_path.display()
-            )
-        })?;
-    let available_bytes =
-        fullmag_runtime_control::local_resources::available_storage_bytes(existing)
-            .with_context(|| {
-                format!(
-                    "measure FEM modal attempt storage at {}",
-                    existing.display()
-                )
-            })?;
-    if available_bytes < required_free_storage_bytes {
-        bail!(
-            "FEM modal solve preflight storage check failed at {}: estimated_bytes={}, required_free_storage_bytes={}, available_bytes={}",
-            target_path.display(),
-            estimated_bytes,
-            required_free_storage_bytes,
-            available_bytes,
-        );
-    }
-    Ok(())
+    preflight_storage_requirements(
+        estimated_bytes,
+        0,
+        &[(target_path, required_free_storage_bytes)],
+    )
 }
 
 pub(crate) fn execute(
@@ -578,7 +652,11 @@ pub(crate) fn modal_publish_pin_scope_id(
         "stage_id": stage_id,
         "runtime_id": runtime_id,
     }));
-    format!("m{}", &digest[..24])
+    format!(
+        "{}m{}",
+        fullmag_session::cas::run_pin_scope_prefix(run_id),
+        &digest[..24]
+    )
 }
 
 /// Retire only the scoped member CAS pins and task-specific catalog v1 pins
@@ -630,6 +708,39 @@ pub(crate) fn release_modal_publication_pins_for_outputs(
         store.release_scoped_publication_pins(scope_id, run_id, refs)?;
     }
     Ok(())
+}
+
+/// Release temporary attempt-scoped CAS pins created by `publish_streaming_manifest_v2`
+/// when a modal attempt terminates without durable publication (e.g. `Stopped` or
+/// pre-commit failure after `pin_scope.disarm()`). Only removes pins belonging to
+/// this exact attempt's scope_id, leaving other concurrent attempts untouched.
+pub(crate) fn release_unpublished_modal_publication_pins_for_outputs(
+    store: &SessionStore,
+    outputs: &[StudyOutputPayload],
+) -> Result<usize> {
+    let mut scope_ids = std::collections::BTreeSet::new();
+    for output in outputs {
+        if output.codec_id != MODAL_EIGEN_MANIFEST_CODEC_ID {
+            continue;
+        }
+        let manifest = decode_modal_eigen_manifest_v2(&output.bytes)
+            .context("decode unpublished modal_eigen_manifest@v2 for scoped pin cleanup")?;
+        scope_ids.insert(modal_publish_pin_scope_id(
+            &manifest.owner.session_id,
+            &manifest.owner.run_id,
+            &manifest.owner.step_id,
+            &manifest.owner.runtime_id,
+        ));
+    }
+    if scope_ids.is_empty() {
+        return Ok(0);
+    }
+    let _lease = store.write_transaction()?;
+    let mut removed = 0usize;
+    for scope_id in scope_ids {
+        removed += store.cas().release_pin_scope(&scope_id)?;
+    }
+    Ok(removed)
 }
 
 /// Stream an immutable modal generation into CAS via `put_verified_cas_file`
@@ -1009,6 +1120,33 @@ mod tests {
         );
         assert!(err.contains("available_bytes="), "{err}");
         assert!(err.contains(&dir.path().display().to_string()), "{err}");
+
+        // Same-filesystem (store, scratch, output) demands peak 3x generation + headroom
+        // so ProjectStorageLease::publish_directory cannot hit ENOSPC after CAS ingest.
+        let store_sub = dir.path().join("store");
+        let scratch_sub = dir.path().join("scratch");
+        let output_sub = dir.path().join("output");
+        std::fs::create_dir_all(&store_sub).unwrap();
+        std::fs::create_dir_all(&scratch_sub).unwrap();
+        std::fs::create_dir_all(&output_sub).unwrap();
+        let headroom = modal_preflight_headroom_bytes(lean_estimated);
+        let grouped = aggregate_storage_demands_per_fs(
+            &[
+                (store_sub.as_path(), lean_estimated),
+                (scratch_sub.as_path(), lean_estimated),
+                (output_sub.as_path(), lean_estimated),
+            ],
+            headroom,
+        )
+        .unwrap();
+        assert_eq!(grouped.len(), 1, "all three dirs share one filesystem");
+        assert_eq!(
+            grouped[0].1,
+            lean_estimated
+                .saturating_mul(3)
+                .saturating_add(headroom),
+            "peak same-FS budget must include scratch + CAS + publish_directory output copy + headroom"
+        );
 
         // Modal output selection respects all_modes vs explicit mode indices.
         let mut problem = fullmag_ir::ProblemIR::bootstrap_example();

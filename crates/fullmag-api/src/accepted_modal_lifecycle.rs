@@ -107,17 +107,19 @@ pub(crate) fn execute(
         .runtime_metadata
         .contains_key("output_storage")
     {
-        crate::accepted_project_storage::AcceptedProjectStorage::preflight_capacity(
+        let headroom = adapter::modal_preflight_headroom_bytes(prepared.estimated_generation_bytes);
+        crate::accepted_project_storage::AcceptedProjectStorage::preflight_modal_capacity(
             &prepared.problem,
             store,
             &step.step_id,
-            prepared.required_free_storage_bytes,
+            prepared.estimated_generation_bytes,
+            prepared.estimated_generation_bytes,
+            headroom,
         )
         .with_context(|| {
             format!(
-                "FEM modal solve preflight storage check failed: estimated_bytes={}, required_free_storage_bytes={}",
+                "FEM modal solve preflight storage check failed: estimated_bytes={}",
                 prepared.estimated_generation_bytes,
-                prepared.required_free_storage_bytes,
             )
         })?;
     } else {
@@ -161,28 +163,37 @@ pub(crate) fn execute(
             None => (RunStatus::Cancelled, 0, Vec::new()),
         };
         if status == RunStatus::Completed {
-            if let Some(storage) = &mut storage {
-                storage.finish(true, &attempt)?;
-            }
-            persist_completed_worker_execution(
-                store,
-                &attempt,
-                &identity,
-                &study_step.outputs,
-                status,
-                completed_step_count,
-                &outputs,
-                None,
-                None,
-                None,
-                None,
-            )?;
-            if outputs[0].codec_id != fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID {
-                adapter::restore_published_closure(
-                    &outputs[0],
-                    &prepared,
-                    &attempt.join("analysis"),
+            let post_cas_result: Result<()> = (|| {
+                if let Some(storage) = &mut storage {
+                    storage.finish(true, &attempt)?;
+                }
+                persist_completed_worker_execution(
+                    store,
+                    &attempt,
+                    &identity,
+                    &study_step.outputs,
+                    status,
+                    completed_step_count,
+                    &outputs,
+                    None,
+                    None,
+                    None,
+                    None,
                 )?;
+                if outputs[0].codec_id != fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID {
+                    adapter::restore_published_closure(
+                        &outputs[0],
+                        &prepared,
+                        &attempt.join("analysis"),
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = post_cas_result {
+                let _ = retry_store_writer_busy(|| {
+                    adapter::release_unpublished_modal_publication_pins_for_outputs(store, &outputs)
+                });
+                return Err(err);
             }
         }
         Ok(AcceptedRunnerExecution {
@@ -951,5 +962,152 @@ mod tests {
             MODAL_EIGEN_BUNDLE_CODEC_VERSION
         );
         assert_eq!(recovered.outputs[0].bytes, bundle_bytes);
+    }
+
+    #[test]
+    fn unpublished_stopped_modal_attempt_releases_only_its_own_scoped_cas_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path().join("store")).unwrap();
+        let member_bytes = b"shared-unpublished-modal-blob";
+        let scope_stopped = adapter::modal_publish_pin_scope_id(
+            "sess-1",
+            "run-stopped",
+            "eigenmodes",
+            "rt-stopped",
+        );
+        let scope_survivor = adapter::modal_publish_pin_scope_id(
+            "sess-1",
+            "run-survivor",
+            "eigenmodes",
+            "rt-survivor",
+        );
+
+        let mut stopped_pins = store.cas().pin_scope_with_id(scope_stopped.clone()).unwrap();
+        let obj_ref = stopped_pins.put(member_bytes).unwrap();
+        stopped_pins.disarm();
+
+        let mut survivor_pins = store.cas().pin_scope_with_id(scope_survivor.clone()).unwrap();
+        assert_eq!(survivor_pins.put(member_bytes).unwrap(), obj_ref);
+        survivor_pins.disarm();
+
+        // Build a valid minimal modal_eigen_manifest@v2 payload for the stopped run.
+        let fd_manifest = serde_json::to_vec(&serde_json::json!({
+            "schema_version": "frequency_domain_manifest.v1",
+            "study_product": "modal_eigen",
+            "scope_id": "scope:modal-eigen",
+            "session_id": "sess-1",
+            "run_id": "run-stopped",
+            "stage_id": "eigenmodes",
+            "stage_kind": "eigenmodes",
+            "runtime_id": "rt-stopped",
+        }))
+        .unwrap();
+        let diag_bytes = br#"{"schema_version":"eigen_solver_diagnostics.v1"}"#.to_vec();
+        let spec_bytes = br#"{"schema_version":"eigen_spectrum.v2","samples":[]}"#.to_vec();
+        let mut s_scope = store.cas().pin_scope_with_id(scope_stopped).unwrap();
+        let fd_ref = s_scope.put(&fd_manifest).unwrap();
+        let diag_ref = s_scope.put(&diag_bytes).unwrap();
+        let spec_ref = s_scope.put(&spec_bytes).unwrap();
+        s_scope.disarm();
+
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            schema_version: &'a str,
+            producer: serde_json::Value,
+            members: BTreeMap<String, serde_json::Value>,
+        }
+        let mut commit_members = BTreeMap::new();
+        let mut manifest_members = BTreeMap::new();
+        let mut logical_bytes = 0u64;
+        for (rel, r, len) in [
+            ("frequency_domain/manifest.v1.json", fd_ref.clone(), fd_manifest.len() as u64),
+            ("eigen/diagnostics/solver.v1.json", diag_ref.clone(), diag_bytes.len() as u64),
+            ("eigen/spectrum.v2.json", spec_ref.clone(), spec_bytes.len() as u64),
+            ("eigen/blob.bin", obj_ref.clone(), member_bytes.len() as u64),
+        ] {
+            logical_bytes += len;
+            commit_members.insert(
+                rel.to_string(),
+                serde_json::json!({ "byte_length": len, "sha256": format!("sha256:{r}") }),
+            );
+            manifest_members.insert(
+                rel.to_string(),
+                fullmag_application::ModalEigenManifestMember {
+                    object_ref: r,
+                    byte_length: len,
+                },
+            );
+        }
+        let body = Body {
+            schema_version: "frequency_domain_artifact_generation.v2",
+            producer: serde_json::json!({
+                "run_id": "run-stopped",
+                "stage_id": "eigenmodes",
+                "stage_kind": "eigenmodes",
+            }),
+            members: commit_members,
+        };
+        let gen_id = format!(
+            "sha256:{}",
+            fullmag_session::hex_sha256(&serde_json::to_vec(&body).unwrap())
+        );
+        let manifest = fullmag_application::ModalEigenManifestV2 {
+            schema_version: fullmag_application::MODAL_EIGEN_MANIFEST_SCHEMA_V2.into(),
+            generation_id: gen_id.clone(),
+            commit: serde_json::json!({ "generation_id": gen_id, "content": body }),
+            owner: fullmag_application::ModalEigenManifestOwner {
+                session_id: "sess-1".into(),
+                run_id: "run-stopped".into(),
+                step_id: "eigenmodes".into(),
+                stage_kind: "eigenmodes".into(),
+                task_id: "task-stopped".into(),
+                attempt_id: "att-stopped".into(),
+                ownership_epoch: 1,
+                runtime_id: "rt-stopped".into(),
+            },
+            logical_bytes,
+            unique_cas_bytes: logical_bytes,
+            member_count: manifest_members.len(),
+            members: manifest_members,
+            recovery: None,
+        };
+        let payload = StudyOutputPayload {
+            port_id: MODAL_EIGEN_OUTPUT_PORT.into(),
+            case_id: "default".into(),
+            codec_id: fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID.into(),
+            codec_version: fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_VERSION.into(),
+            bytes: fullmag_application::encode_modal_eigen_manifest_v2(&manifest).unwrap(),
+        };
+
+        // Releasing unpublished pins for the stopped attempt removes its 4 pins...
+        let removed =
+            adapter::release_unpublished_modal_publication_pins_for_outputs(&store, &[payload])
+                .unwrap();
+        assert_eq!(removed, 4);
+
+        // ...so its unshared blobs become GC candidates while the surviving run's shared blob stays protected!
+        let gc_candidates: BTreeSet<String> = store
+            .gc_preview()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .collect();
+        assert!(gc_candidates.contains(&fd_ref));
+        assert!(gc_candidates.contains(&diag_ref));
+        assert!(gc_candidates.contains(&spec_ref));
+        assert!(
+            !gc_candidates.contains(&obj_ref),
+            "surviving concurrent attempt's scoped pin must remain GC-protected"
+        );
+
+        // Run-prefix cleanup (as run by delete_terminal_run) retires the survivor's pins too.
+        assert_eq!(
+            store
+                .cas()
+                .release_pin_scope_prefix(&fullmag_session::cas::run_pin_scope_prefix("run-survivor"))
+                .unwrap(),
+            1
+        );
+        assert!(store.gc_preview().unwrap().candidates.contains(&obj_ref));
     }
 }

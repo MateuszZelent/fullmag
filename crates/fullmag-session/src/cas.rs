@@ -513,6 +513,43 @@ impl CasStore {
         Ok(removed)
     }
 
+    /// Remove all temporary scoped pins whose `scope_id` starts with `scope_prefix`.
+    /// Used when deleting a terminal run (under exclusive writer lease with zero
+    /// active leases) so orphaned pins from crashed/stopped attempts never leak GC.
+    pub fn release_pin_scope_prefix(&self, scope_prefix: &str) -> Result<usize> {
+        validate_pin_scope_id(scope_prefix)?;
+        let _lease = self.writer.acquire()?;
+        let directory = checked_path(&self.root, "pins")?;
+        if !directory.exists() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".json") else {
+                continue;
+            };
+            let Some((hash, scope_id)) = stem.split_once('.') else {
+                continue;
+            };
+            if validate_hash(hash).is_err() || !scope_id.starts_with(scope_prefix) {
+                continue;
+            }
+            let path = checked_path(&self.root, &format!("pins/{name}"))?;
+            if path.is_file() {
+                fs::remove_file(path)?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            crate::durability::sync_directory(&self.root.join("pins"))?;
+        }
+        Ok(removed)
+    }
+
     /// Store a JSON-serializable value, returning its SHA-256 hex digest.
     pub fn put_json<T: serde::Serialize>(&self, value: &T) -> Result<String> {
         let bytes = serde_json::to_vec_pretty(value)?;
@@ -751,6 +788,13 @@ pub(crate) fn validate_pin_scope_id(scope_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deterministic run-scoped CAS pin prefix (`r<16hex>-`) shared by modal
+/// publication pin scopes and terminal run deletion cleanup.
+pub fn run_pin_scope_prefix(run_id: &str) -> String {
+    let digest = hex_sha256(run_id.as_bytes());
+    format!("r{}-", &digest[..16])
+}
+
 fn generate_pin_scope_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -764,6 +808,29 @@ fn generate_pin_scope_id() -> String {
 pub fn hex_sha256(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     hex_encode(&digest)
+}
+
+/// Stream a regular file in bounded 64 KiB chunks to compute its SHA-256 hex
+/// digest without materializing multi-gigabyte CAS objects into RAM.
+pub fn hex_sha256_file(path: &Path) -> Result<String> {
+    reject_link(path)?;
+    let file = fs::File::open(path)
+        .with_context(|| format!("opening file `{}` for streaming SHA-256", path.display()))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        anyhow::bail!("expected regular file for SHA-256 at `{}`", path.display());
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1119,6 +1186,24 @@ mod tests {
         assert_eq!(cas.release_pin_scope(&scope_b_id).unwrap(), 2);
         assert!(cas.pinned_refs().unwrap().is_empty());
         assert_eq!(cas.gc(&std::collections::HashSet::new()).unwrap(), 2);
+    }
+
+    #[test]
+    fn hex_sha256_file_streams_multichunk_files_and_matches_in_memory_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("multichunk.bin");
+        let payload: Vec<u8> = (0..(300 * 1024))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        fs::write(&file_path, &payload).unwrap();
+        assert_eq!(hex_sha256_file(&file_path).unwrap(), hex_sha256(&payload));
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&file_path, &link_path).unwrap();
+            assert!(hex_sha256_file(&link_path).is_err());
+        }
     }
 
     #[test]
