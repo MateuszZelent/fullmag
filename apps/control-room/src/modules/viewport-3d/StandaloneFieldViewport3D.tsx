@@ -2,7 +2,15 @@
 
 import { OrbitControls, PerspectiveCamera } from "@react-three/drei";
 import { useFrame, useThree } from "@react-three/fiber";
-import { useContext, useEffect, useMemo, useRef, useState, type PointerEventHandler } from "react";
+import {
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEventHandler,
+} from "react";
 import {
   BoxGeometry,
   BufferAttribute,
@@ -12,6 +20,7 @@ import {
   ConeGeometry,
   CylinderGeometry,
   DoubleSide,
+  DynamicDrawUsage,
   InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
@@ -495,7 +504,7 @@ function FdmVoxelFieldLayer({
   );
   useEffect(() => () => tracker.release("material", wireMaterial), [tracker, wireMaterial]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const mesh = surfaceRef.current;
     const wire = wireRef.current;
     const hadSurfaceColor = mesh?.instanceColor != null;
@@ -559,6 +568,7 @@ function FdmVoxelFieldLayer({
       new InstancedBufferAttribute(alphaBuffer, 1),
     );
     if (mesh) {
+      mesh.count = sampled.count;
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) {
         mesh.instanceColor.needsUpdate = true;
@@ -568,6 +578,7 @@ function FdmVoxelFieldLayer({
       }
     }
     if (wire) {
+      wire.count = sampled.count;
       wire.instanceMatrix.needsUpdate = true;
       if (wire.instanceColor) {
         wire.instanceColor.needsUpdate = true;
@@ -588,8 +599,10 @@ function FdmVoxelFieldLayer({
     range.max,
     range.min,
     sampled,
+    surfaceMaterial,
     surfaceRenderStyle,
     useDirectionColor,
+    wireMaterial,
   ]);
 
   if (sampled.count === 0) return null;
@@ -599,6 +612,7 @@ function FdmVoxelFieldLayer({
       <instancedMesh
         args={[boxGeometry, undefined, sampled.count]}
         castShadow={renderMode === "presentation"}
+        count={0}
         frustumCulled={false}
         key={`fdm-surf-${sampled.count}`}
         receiveShadow={renderMode === "presentation"}
@@ -609,6 +623,7 @@ function FdmVoxelFieldLayer({
       </instancedMesh>
       <instancedMesh
         args={[boxGeometry, undefined, sampled.count]}
+        count={0}
         frustumCulled={false}
         key={`fdm-wire-${sampled.count}`}
         ref={wireRef}
@@ -868,6 +883,160 @@ function FemShaderFieldLayer({
   );
 }
 
+export interface StandaloneVectorArrowSample {
+  readonly px: number;
+  readonly py: number;
+  readonly pz: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly vz: number;
+  readonly mag: number;
+}
+
+/**
+ * Returns a stable power-of-two `InstancedMesh` capacity sized at least for the
+ * requested vector budget and active sample count. Keeping capacity stable across
+ * per-frame count fluctuations (e.g. harmonic phasor animation with Alpha masking)
+ * prevents React/R3F from remounting `InstancedMesh`es mid-animation.
+ */
+export function resolveStandaloneArrowCapacity(
+  sampleCount: number,
+  vectorBudget: number,
+): number {
+  const boundedBudget = Math.max(16, Math.min(2400, Math.round(vectorBudget)));
+  const desired = Math.max(boundedBudget, Math.max(0, Math.floor(sampleCount)));
+  let capacity = 16;
+  while (capacity < desired && capacity < (1 << 20)) {
+    capacity *= 2;
+  }
+  return capacity;
+}
+
+export function syncStandaloneVectorArrowInstances({
+  boundsSize,
+  colormap,
+  head,
+  samples,
+  shaft,
+  vectorColorMode,
+  vectorLengthMode,
+  vectorMonochromeColor,
+  vectorScale,
+  vectorThickness,
+}: {
+  readonly boundsSize: readonly [number, number, number];
+  readonly colormap: string;
+  readonly head: InstancedMesh;
+  readonly samples: readonly StandaloneVectorArrowSample[];
+  readonly shaft: InstancedMesh;
+  readonly vectorColorMode: "orientation" | "monochrome" | "magnitude";
+  readonly vectorLengthMode: "magnitude" | "uniform";
+  readonly vectorMonochromeColor: string;
+  readonly vectorScale: number;
+  readonly vectorThickness: number;
+}): number {
+  shaft.instanceMatrix.setUsage(DynamicDrawUsage);
+  head.instanceMatrix.setUsage(DynamicDrawUsage);
+
+  const maxInstances = Math.min(
+    samples.length,
+    shaft.instanceMatrix.count,
+    head.instanceMatrix.count,
+  );
+  if (maxInstances === 0) {
+    shaft.count = 0;
+    head.count = 0;
+    return 0;
+  }
+
+  const hadShaftColor = shaft.instanceColor != null;
+  const hadHeadColor = head.instanceColor != null;
+
+  let maxMag = 1e-30;
+  for (let i = 0; i < maxInstances; i += 1) {
+    const mag = samples[i]!.mag;
+    if (Number.isFinite(mag) && mag > maxMag) maxMag = mag;
+  }
+
+  const baseLen =
+    Math.max(boundsSize[0], boundsSize[1], boundsSize[2]) *
+    0.085 *
+    Math.max(0.25, Math.min(3, vectorScale));
+  const radScale = Math.max(0.45, Math.min(3, vectorThickness));
+  const dir = new Vector3();
+  const quat = new Quaternion();
+  const pos = new Vector3();
+  const scl = new Vector3();
+  const mat = new Matrix4();
+  const color = new Color();
+  const monoColor = new Color(vectorMonochromeColor || "rgb(205, 214, 244)");
+  const magPalette = isDirectionColormap(colormap) ? "viridis" : colormap;
+
+  let written = 0;
+  for (let i = 0; i < maxInstances; i += 1) {
+    const s = samples[i]!;
+    if (
+      !Number.isFinite(s.px) ||
+      !Number.isFinite(s.py) ||
+      !Number.isFinite(s.pz) ||
+      !Number.isFinite(s.vx) ||
+      !Number.isFinite(s.vy) ||
+      !Number.isFinite(s.vz) ||
+      !Number.isFinite(s.mag) ||
+      s.mag <= 1e-30
+    ) {
+      continue;
+    }
+
+    const rel = Math.min(1, s.mag / maxMag);
+    const len = baseLen * (vectorLengthMode === "uniform" ? 1 : Math.max(0.2, rel));
+    const invMag = 1 / s.mag;
+    dir.set(s.vx * invMag, s.vy * invMag, s.vz * invMag);
+    quat.setFromUnitVectors(UNIT_Y, dir);
+
+    // Shaft centered slightly behind tip
+    pos.set(s.px - dir.x * len * 0.14, s.py - dir.y * len * 0.14, s.pz - dir.z * len * 0.14);
+    scl.set(len * radScale, len, len * radScale);
+    mat.compose(pos, quat, scl);
+    shaft.setMatrixAt(written, mat);
+
+    // Cone arrowhead at tip
+    pos.set(s.px + dir.x * len * 0.34, s.py + dir.y * len * 0.34, s.pz + dir.z * len * 0.34);
+    scl.set(len * radScale, len, len * radScale);
+    mat.compose(pos, quat, scl);
+    head.setMatrixAt(written, mat);
+
+    if (vectorColorMode === "orientation") {
+      const [lr, lg, lb] = srgbToLinearRgb(directionHslSrgb(s.vx, s.vy, s.vz));
+      color.setRGB(lr, lg, lb);
+    } else if (vectorColorMode === "magnitude") {
+      const [lr, lg, lb] = scalarColorRgb(rel, magPalette);
+      color.setRGB(lr, lg, lb);
+    } else {
+      color.copy(monoColor);
+    }
+    shaft.setColorAt(written, color);
+    head.setColorAt(written, color);
+    written += 1;
+  }
+
+  shaft.count = written;
+  head.count = written;
+  if (written > 0) {
+    shaft.instanceMatrix.needsUpdate = true;
+    head.instanceMatrix.needsUpdate = true;
+    if (shaft.instanceColor) shaft.instanceColor.needsUpdate = true;
+    if (head.instanceColor) head.instanceColor.needsUpdate = true;
+    if (!hadShaftColor && shaft.instanceColor && !Array.isArray(shaft.material)) {
+      shaft.material.needsUpdate = true;
+    }
+    if (!hadHeadColor && head.instanceColor && !Array.isArray(head.material)) {
+      head.material.needsUpdate = true;
+    }
+  }
+  return written;
+}
+
 function StandaloneVectorArrows3D({
   geometry,
   origin,
@@ -924,7 +1093,7 @@ function StandaloneVectorArrows3D({
     const vecs = geometry.vectorValues;
     if (!vecs || vecs.length < 3) return [];
     const budget = Math.max(16, Math.min(2400, Math.round(vectorBudget)));
-    const out: Array<{ px: number; py: number; pz: number; vx: number; vy: number; vz: number; mag: number }> = [];
+    const out: StandaloneVectorArrowSample[] = [];
 
     if (geometry.kind === "fdm-grid") {
       const targetXY = Math.max(4, Math.round(Math.sqrt(budget / Math.max(1, Math.min(geometry.nz, 4)))));
@@ -941,7 +1110,7 @@ function StandaloneVectorArrows3D({
             const vy = vecs[idx * 3 + 1] ?? 0;
             const vz = vecs[idx * 3 + 2] ?? 0;
             const mag = Math.hypot(vx, vy, vz);
-            if (mag <= 1e-30) continue;
+            if (!Number.isFinite(mag) || mag <= 1e-30) continue;
             out.push({
               px: origin[0] + (ix + 0.5) * dx,
               py: origin[1] + (iy + 0.5) * dy,
@@ -969,7 +1138,7 @@ function StandaloneVectorArrows3D({
       const vy = vecs[i * 3 + 1] ?? 0;
       const vz = vecs[i * 3 + 2] ?? 0;
       const mag = Math.hypot(vx, vy, vz);
-      if (mag <= 1e-30) continue;
+      if (!Number.isFinite(mag) || mag <= 1e-30) continue;
       if (mag > maxMag) maxMag = mag;
       activeIndices.push(i);
     }
@@ -980,7 +1149,7 @@ function StandaloneVectorArrows3D({
       const vy = vecs[i * 3 + 1] ?? 0;
       const vz = vecs[i * 3 + 2] ?? 0;
       const mag = Math.hypot(vx, vy, vz);
-      if (mag <= 1e-30) continue;
+      if (!Number.isFinite(mag) || mag <= 1e-30) continue;
       if (amplitudeAlpha && maxMag > 1e-30 && mag / maxMag < 0.05) continue;
       const rawPz = geometry.positions[i * 3 + 2]! * coordScale;
       out.push({
@@ -996,6 +1165,19 @@ function StandaloneVectorArrows3D({
     return out;
   }, [amplitudeAlpha, bounds.center, bounds.size, cellSizeDisplay, coordScale, geometry, origin, vectorBudget]);
 
+  const capacity = useMemo(
+    () => resolveStandaloneArrowCapacity(samples.length, vectorBudget),
+    [samples.length, vectorBudget],
+  );
+  const shaftArgs = useMemo(
+    () => [shaftGeometry, undefined, capacity] as [CylinderGeometry, undefined, number],
+    [capacity, shaftGeometry],
+  );
+  const headArgs = useMemo(
+    () => [headGeometry, undefined, capacity] as [ConeGeometry, undefined, number],
+    [capacity, headGeometry],
+  );
+
   const material = useMemo(
     () =>
       tracker.track(
@@ -1010,79 +1192,30 @@ function StandaloneVectorArrows3D({
   );
   useEffect(() => () => tracker.release("material", material), [material, tracker]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const shaft = shaftRef.current;
     const head = headRef.current;
-    if (!shaft || !head || samples.length === 0) return;
-    const hadShaftColor = shaft.instanceColor != null;
-    const hadHeadColor = head.instanceColor != null;
+    if (!shaft || !head) return;
 
-    let maxMag = 1e-30;
-    for (let i = 0; i < samples.length; i += 1) {
-      if (samples[i]!.mag > maxMag) maxMag = samples[i]!.mag;
-    }
-
-    const baseLen =
-      Math.max(bounds.size[0], bounds.size[1], bounds.size[2]) *
-      0.085 *
-      Math.max(0.25, Math.min(3, vectorScale));
-    const radScale = Math.max(0.45, Math.min(3, vectorThickness));
-    const dir = new Vector3();
-    const quat = new Quaternion();
-    const pos = new Vector3();
-    const scl = new Vector3();
-    const mat = new Matrix4();
-    const color = new Color();
-    const monoColor = new Color(vectorMonochromeColor || "rgb(205, 214, 244)");
-    const magPalette = isDirectionColormap(colormap) ? "viridis" : colormap;
-
-    for (let i = 0; i < samples.length; i += 1) {
-      const s = samples[i]!;
-      const rel = Math.min(1, s.mag / maxMag);
-      const len = baseLen * (vectorLengthMode === "uniform" ? 1 : Math.max(0.2, rel));
-      dir.set(s.vx / s.mag, s.vy / s.mag, s.vz / s.mag);
-      quat.setFromUnitVectors(UNIT_Y, dir);
-
-      // Shaft centered slightly behind tip
-      pos.set(s.px - dir.x * len * 0.14, s.py - dir.y * len * 0.14, s.pz - dir.z * len * 0.14);
-      scl.set(len * radScale, len, len * radScale);
-      mat.compose(pos, quat, scl);
-      shaft.setMatrixAt(i, mat);
-
-      // Cone arrowhead at tip
-      pos.set(s.px + dir.x * len * 0.34, s.py + dir.y * len * 0.34, s.pz + dir.z * len * 0.34);
-      scl.set(len * radScale, len, len * radScale);
-      mat.compose(pos, quat, scl);
-      head.setMatrixAt(i, mat);
-
-      if (vectorColorMode === "orientation") {
-        const [lr, lg, lb] = srgbToLinearRgb(directionHslSrgb(s.vx, s.vy, s.vz));
-        color.setRGB(lr, lg, lb);
-      } else if (vectorColorMode === "magnitude") {
-        const [lr, lg, lb] = scalarColorRgb(rel, magPalette);
-        color.setRGB(lr, lg, lb);
-      } else {
-        color.copy(monoColor);
-      }
-      shaft.setColorAt(i, color);
-      head.setColorAt(i, color);
-    }
-
-    shaft.instanceMatrix.needsUpdate = true;
-    head.instanceMatrix.needsUpdate = true;
-    if (shaft.instanceColor) shaft.instanceColor.needsUpdate = true;
-    if (head.instanceColor) head.instanceColor.needsUpdate = true;
-    if (!hadShaftColor && shaft.instanceColor && !Array.isArray(shaft.material)) {
-      shaft.material.needsUpdate = true;
-    }
-    if (!hadHeadColor && head.instanceColor && !Array.isArray(head.material)) {
-      head.material.needsUpdate = true;
-    }
+    syncStandaloneVectorArrowInstances({
+      boundsSize: bounds.size,
+      colormap,
+      head,
+      samples,
+      shaft,
+      vectorColorMode,
+      vectorLengthMode,
+      vectorMonochromeColor,
+      vectorScale,
+      vectorThickness,
+    });
     invalidate();
   }, [
     bounds.size,
+    capacity,
     colormap,
     invalidate,
+    material,
     samples,
     vectorColorMode,
     vectorLengthMode,
@@ -1091,22 +1224,26 @@ function StandaloneVectorArrows3D({
     vectorThickness,
   ]);
 
-  if (samples.length === 0) return null;
-
   return (
     <>
+      {/* Start every freshly mounted InstancedMesh at count={0} and key on
+          stable capacity rather than per-frame samples.length so phasor
+          animation never remounts meshes or flashes identity-matrix arrows
+          collapsed at the origin before transforms are written. */}
       <instancedMesh
-        args={[shaftGeometry, undefined, samples.length]}
+        args={shaftArgs}
+        count={0}
         frustumCulled={false}
-        key={`vec-shaft-${samples.length}`}
+        key={`vec-shaft-${capacity}`}
         ref={shaftRef}
       >
         <primitive attach="material" object={material} />
       </instancedMesh>
       <instancedMesh
-        args={[headGeometry, undefined, samples.length]}
+        args={headArgs}
+        count={0}
         frustumCulled={false}
-        key={`vec-head-${samples.length}`}
+        key={`vec-head-${capacity}`}
         ref={headRef}
       >
         <primitive attach="material" object={material} />
