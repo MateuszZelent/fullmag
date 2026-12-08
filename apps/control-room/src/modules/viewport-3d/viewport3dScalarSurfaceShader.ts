@@ -166,6 +166,16 @@ export function scalarSurfaceShaderVariantKey(buffer: ScalarColorBuffer): string
   return `${orientationMode ? "orientation" : "scalar"}:${complexMode ? "complex" : "real"}`;
 }
 
+export function setScalarSurfaceRangeUniforms(
+  material: Viewport3DScalarSurfaceMaterial,
+  min: number,
+  max: number,
+): void {
+  const { fmScalarMin, fmScalarMax } = material.uniforms;
+  if (fmScalarMin) fmScalarMin.value = min;
+  if (fmScalarMax) fmScalarMax.value = max;
+}
+
 export function updateScalarSurfaceShaderMaterial(
   material: Viewport3DScalarSurfaceMaterial,
   buffer: ScalarColorBuffer,
@@ -219,8 +229,8 @@ export function updateScalarSurfaceShaderMaterial(
   material.uniforms.fmRepresentationId.value = complexRepresentationId(
     buffer.complexRepresentation,
   );
-  material.uniforms.fmScalarMax.value = buffer.range.max / (buffer.tensorScale ?? 1);
-  material.uniforms.fmScalarMin.value = buffer.range.min / (buffer.tensorScale ?? 1);
+  const tensorScale = buffer.tensorScale ?? 1;
+  setScalarSurfaceRangeUniforms(material, buffer.range.min / tensorScale, buffer.range.max / tensorScale);
   material.uniforms.fmWavevectorKf.value = buffer.wavevectorKf ?? [0, 0, 0];
   material.uniforms.fmCellOrigin.value = buffer.cellOrigin ?? [0, 0, 0];
   material.uniforms.fmSpatialPhaseSign.value = spatialPhaseSign;

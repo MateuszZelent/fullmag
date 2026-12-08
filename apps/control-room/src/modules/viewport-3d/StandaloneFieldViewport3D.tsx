@@ -75,6 +75,7 @@ import type { ScalarColorBuffer } from "./viewport3dFieldMapping";
 import type { Viewport3DBounds } from "./viewport3dRenderModel";
 import {
   createScalarSurfaceShaderMaterial,
+  setScalarSurfaceRangeUniforms,
   VIEWPORT_3D_ALPHA_WEIGHT_ATTRIBUTE,
   VIEWPORT_3D_SCALAR_VALUE_ATTRIBUTE,
   VIEWPORT_3D_VECTOR_VALUE_ATTRIBUTE,
@@ -832,12 +833,7 @@ function FemShaderFieldLayer({
   useEffect(() => () => tracker.release("material", shaderMaterial), [shaderMaterial, tracker]);
 
   useEffect(() => {
-    if (shaderMaterial.uniforms.fmScalarMin) {
-      shaderMaterial.uniforms.fmScalarMin.value = range.min;
-    }
-    if (shaderMaterial.uniforms.fmScalarMax) {
-      shaderMaterial.uniforms.fmScalarMax.value = range.max;
-    }
+    setScalarSurfaceRangeUniforms(shaderMaterial, range.min, range.max);
     invalidate();
   }, [invalidate, range.max, range.min, shaderMaterial]);
 
