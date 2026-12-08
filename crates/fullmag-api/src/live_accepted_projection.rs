@@ -537,8 +537,8 @@ async fn poll_once(
     let expected = context.clone();
     let previous_cursor = cursor.clone();
     let mut cached_study = study_cache.take();
-    let (projection, cached_study) = observe_projection_phase("durable_load", tokio::task::spawn_blocking(move || {
-        let projection = load_durable_projection(
+    let (load_result, cached_study) = observe_projection_phase("durable_load", tokio::task::spawn_blocking(move || {
+        let projection = load_durable_projection_for_poll(
             &store_root,
             &expected,
             previous_cursor.as_ref(),
@@ -549,8 +549,16 @@ async fn poll_once(
     .await
     .map_err(|error| ApiError::internal(format!("accepted projection task failed: {error}")))?;
     *study_cache = cached_study;
-    let projection = projection?;
+    let (projection, observed_solutions_mtime) = load_result?;
     let Some(mut projection) = projection else {
+        if let (Some(previous), Some(observed_mtime)) = (
+            cursor.as_mut().filter(|previous| {
+                previous.run_id == context.run_id && cursor_matches_context(previous, &context)
+            }),
+            observed_solutions_mtime,
+        ) {
+            previous.solutions_dir_modified_nanos = observed_mtime;
+        }
         return Ok(());
     };
     let (stage_journal_retry_after, stage_journal_retry_delay) = journal_retry_schedule(
@@ -735,6 +743,25 @@ async fn capture_context(state: &AppState) -> Result<Option<ProjectionContext>, 
     }))
 }
 
+fn load_durable_projection_for_poll(
+    store_root: &std::path::Path,
+    context: &ProjectionContext,
+    previous_cursor: Option<&ProjectionCursor>,
+    study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
+) -> Result<(Option<DurableProjection>, Option<Option<u128>>), ApiError> {
+    let mut observed_solutions_mtime = None;
+    let projection = load_durable_projection_with_journal_and_mtime(
+        store_root,
+        context,
+        previous_cursor,
+        study_cache,
+        &mut load_stage_journal_details,
+        Some(&mut observed_solutions_mtime),
+    )?;
+    Ok((projection, observed_solutions_mtime))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_durable_projection(
     store_root: &std::path::Path,
     context: &ProjectionContext,
@@ -783,6 +810,24 @@ fn load_durable_projection_with_journal(
     previous_cursor: Option<&ProjectionCursor>,
     study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
     journal_loader: &mut StageJournalLoader<'_>,
+) -> Result<Option<DurableProjection>, ApiError> {
+    load_durable_projection_with_journal_and_mtime(
+        store_root,
+        context,
+        previous_cursor,
+        study_cache,
+        journal_loader,
+        None,
+    )
+}
+
+fn load_durable_projection_with_journal_and_mtime(
+    store_root: &std::path::Path,
+    context: &ProjectionContext,
+    previous_cursor: Option<&ProjectionCursor>,
+    study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
+    journal_loader: &mut StageJournalLoader<'_>,
+    mut observed_solutions_mtime: Option<&mut Option<Option<u128>>>,
 ) -> Result<Option<DurableProjection>, ApiError> {
     let store = Arc::new(fullmag_session::SessionStore::open_existing(store_root).map_err(|error| {
         ApiError::with_status_and_code(
@@ -928,6 +973,9 @@ fn load_durable_projection_with_journal(
         .as_ref()
         .map(|artifact_catalog| artifact_catalog.revision);
     let current_solutions_mtime = solutions_dir_modified_nanos_sync(store_root);
+    if let Some(slot) = observed_solutions_mtime.as_deref_mut() {
+        *slot = Some(current_solutions_mtime);
+    }
     let current_recovery_id =
         crate::modal_artifact_source::latest_recovered_modal_solution_set_id(&store, &context.run_id)?;
     let durable_unchanged = previous_cursor.is_some_and(|cursor| {
@@ -8861,6 +8909,232 @@ mod tests {
         // Failed lifecycle MUST be preserved while attaching verified recovered manifest refs!
         assert_eq!(modal_stage.status, crate::types::StageLifecycleState::Failed);
         assert_eq!(modal_stage.progress_label.as_deref(), Some("2 modes"));
+        assert!(modal_stage
+            .artifact_refs
+            .iter()
+            .any(|r| r == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH));
+    }
+
+    #[tokio::test]
+    async fn poll_once_updates_solutions_dir_mtime_for_unrecovered_failed_run_and_projects_later_recovery() {
+        use crate::accepted_study_worker::recovered_modal_publication::{
+            recover_modal_publication, tests::setup_failed_modal_attempt,
+            RecoverModalPublicationRequest,
+        };
+
+        let fixture = setup_failed_modal_attempt(false);
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let (session_epoch, scene_revision, execution_input) = {
+            let mut guard = state.current_live_state.write().await;
+            let snap = guard.as_mut().expect("live snapshot");
+            snap.session.session_id = fixture.session_id.clone();
+            snap.session.run_id = fixture.run_id.clone();
+            snap.run = Some(crate::types::RunManifest {
+                run_id: fixture.run_id.clone(),
+                session_id: fixture.session_id.clone(),
+                status: "running".into(),
+                total_steps: 0,
+                final_time: None,
+                final_e_ex: None,
+                final_e_demag: None,
+                final_e_ext: None,
+                final_e_ani: None,
+                final_e_dmi: None,
+                final_e_rotated_dmi: None,
+                final_e_total: None,
+                artifact_dir: String::new(),
+            });
+            let scene = snap
+                .scene_document
+                .get_or_insert_with(fullmag_authoring::SceneDocument::default);
+            let exec_input = crate::live_execution_binding::input_identity(scene).unwrap();
+            (
+                state
+                    .current_live_session_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                scene.revision,
+                exec_input,
+            )
+        };
+        let state = {
+            let mut s = (*state).clone();
+            s.submit_store_root = Some(fixture.store.root().to_path_buf());
+            Arc::new(s)
+        };
+
+        // Bind the fixture RunIntent's live_workspace metadata to this AppState instance/scene.
+        let run_intent_path = fixture
+            .store
+            .root()
+            .join(format!("runs/{}/run_intent.json", fixture.run_id));
+        let original_intent_bytes = std::fs::read(&run_intent_path).unwrap();
+        let mut updated_spec = fixture
+            .store
+            .read_run_intent(&fixture.run_id)
+            .unwrap()
+            .unwrap();
+        let mut spec_val = updated_spec.specification.clone();
+        spec_val["parameters"]["live_workspace"] = serde_json::json!({
+            "api_instance_id": state.request_scope_instance_id,
+            "session_id": fixture.session_id,
+            "session_epoch": session_epoch,
+            "scene_revision": scene_revision,
+            "execution_input": execution_input,
+        });
+        let mut rehashed_intent = fullmag_session::FmsRunIntent::new(
+            &fixture.run_id,
+            &updated_spec.idempotency_key,
+            spec_val,
+        );
+        rehashed_intent.accepted_at = updated_spec.accepted_at;
+        rehashed_intent.definition_object_ref = updated_spec.definition_object_ref.take();
+        rehashed_intent.study_object_ref = updated_spec.study_object_ref.take();
+        rehashed_intent.study_catalog_object_ref = updated_spec.study_catalog_object_ref.take();
+        rehashed_intent.asset_object_refs = updated_spec.asset_object_refs;
+        let rehashed_intent_bytes = serde_json::to_vec(&rehashed_intent).unwrap();
+        std::fs::write(&run_intent_path, &rehashed_intent_bytes).unwrap();
+
+        let mut cursor = None;
+        let mut study_cache = None;
+        let mut published_demand = None;
+
+        // Tick 1: project initial failed eigenmodes run (unrecovered, no solutions/ dir yet).
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+            .await
+            .expect("initial poll_once");
+        let c1 = cursor.as_ref().expect("cursor populated after initial poll");
+        assert_eq!(c1.status, "failed");
+        assert!(c1.recovered_modal_solution_set_id.is_none());
+        let initial_mtime = c1.solutions_dir_modified_nanos;
+
+        // Touch solutions/ for an unrelated run via a real SolutionSet publication,
+        // advancing solutions/ mtime without recovering this run.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let unrelated_ref = fixture.store.cas().put(b"{}").unwrap();
+        let unrelated_assessment = fullmag_quantities::ScientificAssessment {
+            status: fullmag_quantities::ScientificAssessmentStatus::Unassessed,
+            reason: Some("unrelated run solution".into()),
+            evidence_artifact_ids: Vec::new(),
+        };
+        let unrelated_solution = fullmag_quantities::SolutionSet {
+            schema_version: fullmag_quantities::SOLUTION_SET_SCHEMA_VERSION.into(),
+            solution_set_id: "sol-unrelated-run".into(),
+            revision: 1,
+            run_id: "run-unrelated-1".into(),
+            manifest_state: fullmag_quantities::SolutionSetManifestState::Closed,
+            execution_status: fullmag_quantities::SolutionExecutionStatus::Succeeded,
+            scientific_assessment: unrelated_assessment.clone(),
+            provenance: fullmag_quantities::SolutionSetProvenance {
+                run_spec_digest: format!("sha256:{}", "a".repeat(64)),
+                model_digest: format!("sha256:{}", "b".repeat(64)),
+                physics_digest: format!("sha256:{}", "c".repeat(64)),
+                discretization_digest: format!("sha256:{}", "d".repeat(64)),
+                resolved_plan_digest: format!("sha256:{}", "e".repeat(64)),
+                acquisition_digest: format!("sha256:{}", "f".repeat(64)),
+                seed_digest: None,
+            },
+            members: vec![fullmag_quantities::SolutionMember {
+                member_id: "member-unrelated".into(),
+                task_id: "task-unrelated".into(),
+                attempt_id: "attempt-unrelated".into(),
+                ownership_epoch: 1,
+                case_id: Some("default".into()),
+                stage_id: "stage:relax".into(),
+                execution_status: fullmag_quantities::SolutionExecutionStatus::Succeeded,
+                scientific_assessment: unrelated_assessment,
+                artifacts: vec![fullmag_quantities::SolutionArtifactRef {
+                    artifact_id: "unrelated-diag".into(),
+                    kind: fullmag_quantities::SolutionArtifactKind::Diagnostic,
+                    schema_id: "fullmag.test.unrelated@v1".into(),
+                    object_ref: unrelated_ref,
+                    byte_length: 2,
+                    accepted_state: None,
+                }],
+            }],
+            coverage: Vec::new(),
+        };
+        fixture
+            .store
+            .publish_solution_set(&unrelated_solution)
+            .expect("publish unrelated SolutionSet");
+        let unrelated_mtime = solutions_dir_modified_nanos_sync(fixture.store.root());
+        assert_ne!(unrelated_mtime, initial_mtime);
+
+        // Tick 2: poll_once wakes up on mtime change, sees current_recovery_id is still None,
+        // and MUST record unrelated_mtime on cursor so Tick 3 can skip reopening SessionStore.
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+            .await
+            .expect("poll_once after unrelated solutions/ touch");
+        assert_eq!(
+            cursor.as_ref().unwrap().solutions_dir_modified_nanos,
+            unrelated_mtime,
+            "cursor must update solutions_dir_modified_nanos even when no recovery exists yet"
+        );
+        assert!(cursor
+            .as_ref()
+            .unwrap()
+            .recovered_modal_solution_set_id
+            .is_none());
+
+        // Tick 3: prove should_skip_terminal actually skips opening SessionStore/run_catalog.json.
+        let run_catalog_path = fixture
+            .store
+            .root()
+            .join(format!("runs/{}/run_catalog.json", fixture.run_id));
+        let backup_catalog_path = fixture
+            .store
+            .root()
+            .join(format!("runs/{}/run_catalog.json.bak", fixture.run_id));
+        std::fs::rename(&run_catalog_path, &backup_catalog_path).unwrap();
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+            .await
+            .expect("Tick 3 should skip terminal poll without reading run_catalog.json");
+        assert!(study_cache.is_none());
+        std::fs::rename(&backup_catalog_path, &run_catalog_path).unwrap();
+
+        // Now recover THIS run's modal publication (with original RunIntent matching
+        // immutable task input fingerprint) and delete attempt dir.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::write(&run_intent_path, &original_intent_bytes).unwrap();
+        let recovery = recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "post-failure modal recovery after poll skip".into(),
+            },
+        )
+        .expect("recover modal publication");
+        std::fs::write(&run_intent_path, &rehashed_intent_bytes).unwrap();
+        std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete attempt dir");
+
+        // Tick 4: solutions/ mtime changed again -> poll_once invalidates cursor and projects recovery!
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+            .await
+            .expect("Tick 4 must detect recovery and project recovered SolutionSet");
+        let c4 = cursor.as_ref().unwrap();
+        assert_eq!(
+            c4.recovered_modal_solution_set_id.as_deref(),
+            Some(recovery.solution_set_id.as_str())
+        );
+        assert_eq!(c4.status, "failed");
+        let snap = state.current_live_state.read().await.clone().unwrap();
+        assert_eq!(snap.session.status, "awaiting_command");
+        assert_eq!(
+            snap.run.as_ref().map(|r| r.status.as_str()),
+            Some("failed")
+        );
+        let modal_stage = snap
+            .stage_execution
+            .as_ref()
+            .expect("stage_execution populated")
+            .stages
+            .iter()
+            .find(|stage| stage.kind.as_deref() == Some("eigenmodes"))
+            .expect("eigenmodes stage present");
+        assert_eq!(modal_stage.status, crate::types::StageLifecycleState::Failed);
         assert!(modal_stage
             .artifact_refs
             .iter()

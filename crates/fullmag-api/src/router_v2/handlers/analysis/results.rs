@@ -1266,13 +1266,7 @@ async fn load_result_indices_for_run_with_project(
     } else if let Some(cas_loaded) =
         try_load_cas_modal_result_indices_for_run(state, requested_run_id).await?
     {
-        let mut loaded = cas_loaded;
-        bridge_session_store_solution_sets_into_collection(
-            state,
-            requested_run_id,
-            &mut loaded.datasets,
-        );
-        loaded
+        cas_loaded
     } else {
         let active_dir = active_snapshot
             .as_ref()
@@ -2413,6 +2407,7 @@ async fn try_load_cas_modal_result_indices_for_run(
     let Some(store_root) = state.submit_store_root.clone() else {
         return Ok(None);
     };
+    let state_for_bridge = Arc::clone(state);
     let run_id_owned = run_id.to_owned();
     tokio::task::spawn_blocking(move || -> Result<Option<ResultIndexCollection>, ApiError> {
         let Ok(store) = fullmag_session::SessionStore::open_existing(&store_root) else {
@@ -2424,13 +2419,26 @@ async fn try_load_cas_modal_result_indices_for_run(
         else {
             return Ok(None);
         };
-        Ok(Some(load_modal_result_indices_from_cas_source(
-            &resolved.source,
-            &run_id_owned,
-        )?))
+        Ok(Some(
+            load_cas_modal_result_collection_with_bridged_solution_sets(
+                &state_for_bridge,
+                &resolved.source,
+                &run_id_owned,
+            )?,
+        ))
     })
     .await
     .map_err(|error| ApiError::internal(format!("load CAS result indices task failed: {error}")))?
+}
+
+fn load_cas_modal_result_collection_with_bridged_solution_sets(
+    state: &AppState,
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    run_id: &str,
+) -> Result<ResultIndexCollection, ApiError> {
+    let mut collection = load_modal_result_indices_from_cas_source(source, run_id)?;
+    bridge_session_store_solution_sets_into_collection(state, run_id, &mut collection.datasets);
+    Ok(collection)
 }
 
 fn load_modal_result_indices_from_cas_source(
@@ -2536,8 +2544,13 @@ async fn load_result_indices(state: &Arc<AppState>) -> Result<ResultIndexCollect
                     .filter(|id| !id.trim().is_empty())
                     .unwrap_or_else(|| snapshot.session.run_id.clone())
             };
+            let state_for_bridge = Arc::clone(state);
             let collection = tokio::task::spawn_blocking(move || {
-                load_modal_result_indices_from_cas_source(&source, &run_id)
+                load_cas_modal_result_collection_with_bridged_solution_sets(
+                    &state_for_bridge,
+                    &source,
+                    &run_id,
+                )
             })
             .await
             .map_err(|error| {
@@ -9421,5 +9434,94 @@ mod generation_snapshot_tests {
             manifest.provenance.get("bridge_source").map(String::as_str),
             Some("persistence_solution_sets")
         );
+    }
+
+    #[tokio::test]
+    async fn cas_active_and_non_active_runs_expose_identical_bridged_solution_set_datasets() {
+        use crate::accepted_study_worker::recovered_modal_publication::{
+            recover_modal_publication, tests::setup_failed_modal_attempt,
+            RecoverModalPublicationRequest,
+        };
+
+        let fixture = setup_failed_modal_attempt(false);
+        let recovery = recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "verify bridged datasets on active vs non-active CAS run".into(),
+            },
+        )
+        .expect("recover modal publication");
+        std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete attempt dir");
+
+        let active_state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let active_state = {
+            let mut snap = active_state.current_live_state.write().await;
+            let s = snap.as_mut().unwrap();
+            s.session.session_id = fixture.session_id.clone();
+            s.session.run_id = fixture.run_id.clone();
+            s.run = Some(crate::types::RunManifest {
+                run_id: fixture.run_id.clone(),
+                session_id: fixture.session_id.clone(),
+                status: "failed".into(),
+                total_steps: 0,
+                final_time: None,
+                final_e_ex: None,
+                final_e_demag: None,
+                final_e_ext: None,
+                final_e_ani: None,
+                final_e_dmi: None,
+                final_e_rotated_dmi: None,
+                final_e_total: None,
+                artifact_dir: String::new(),
+            });
+            drop(snap);
+            let mut app = (*active_state).clone();
+            app.submit_store_root = Some(fixture.store.root().to_path_buf());
+            Arc::new(app)
+        };
+
+        let non_active_state = {
+            let base = crate::router_v2::tests::test_app_state();
+            let mut app = (*base).clone();
+            app.submit_store_root = Some(fixture.store.root().to_path_buf());
+            Arc::new(app)
+        };
+
+        let active_collection = super::load_result_indices_for_run(&active_state, &fixture.run_id)
+            .await
+            .expect("active CAS run /datasets");
+        let non_active_collection =
+            super::load_result_indices_for_run(&non_active_state, &fixture.run_id)
+                .await
+                .expect("non-active CAS run /datasets");
+
+        let mut active_ids: Vec<String> = active_collection
+            .datasets
+            .iter()
+            .map(|d| d.manifest.dataset_id.clone())
+            .collect();
+        let mut non_active_ids: Vec<String> = non_active_collection
+            .datasets
+            .iter()
+            .map(|d| d.manifest.dataset_id.clone())
+            .collect();
+        active_ids.sort();
+        non_active_ids.sort();
+
+        let expected_solution_set_dataset =
+            format!("solution-set:{}:rev-1", recovery.solution_set_id);
+        assert!(
+            non_active_ids.contains(&expected_solution_set_dataset),
+            "non-active CAS collection should bridge solution set dataset: {non_active_ids:?}"
+        );
+        assert!(
+            active_ids.contains(&expected_solution_set_dataset),
+            "active CAS collection MUST include bridged solution set dataset: {active_ids:?}"
+        );
+        assert_eq!(active_ids, non_active_ids);
     }
 }

@@ -33,6 +33,9 @@ use std::sync::Arc;
 pub(crate) const MAX_MODAL_MANIFEST_CONTROL_BYTES: u64 =
     MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES as u64;
 
+/// Maximum allowed byte length for a CAS-backed modal field payload read (256 MiB).
+pub(crate) const MAX_CAS_FIELD_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
+
 const MODAL_FREQUENCY_DOMAIN_MANIFEST_REL_PATH: &str = "frequency_domain/manifest.v1.json";
 
 /// A resolved modal/frequency-domain generation source.
@@ -313,6 +316,11 @@ impl ModalArtifactSource {
                     return Ok(None);
                 };
                 if let Some(expected) = expected_byte_length {
+                    if expected > MAX_CAS_FIELD_PAYLOAD_BYTES {
+                        return Err(ApiError::conflict(format!(
+                            "frequency-domain field `{rel}` expected byte length {expected} exceeds maximum allowed {MAX_CAS_FIELD_PAYLOAD_BYTES}"
+                        )));
+                    }
                     if member.byte_length != expected {
                         return Err(ApiError::conflict(format!(
                             "frequency-domain field `{rel}` byte length {} differs from expected {expected}",
@@ -320,12 +328,19 @@ impl ModalArtifactSource {
                         )));
                     }
                 }
+                let max_bytes = expected_byte_length.unwrap_or(MAX_CAS_FIELD_PAYLOAD_BYTES);
+                if member.byte_length > max_bytes {
+                    return Err(ApiError::conflict(format!(
+                        "frequency-domain field `{rel}` byte length {} exceeds maximum allowed {max_bytes}",
+                        member.byte_length
+                    )));
+                }
                 read_cas_manifest_member_bytes(
                     store,
                     manifest,
                     local_fast_root.as_deref(),
                     rel,
-                    member.byte_length,
+                    max_bytes,
                 )
             }
         }
@@ -1659,5 +1674,72 @@ mod tests {
             .expect("accepted v2 must supersede v1 and recovered");
         assert!(!tier1.source.is_recovered());
         assert_eq!(tier1.source.generation_id(), Some(v2_gen_id.as_str()));
+    }
+
+    #[test]
+    fn cas_manifest_source_read_field_payload_rejects_oversized_member_byte_length_and_expected_bytes() {
+        let fixture = setup_failed_modal_attempt(false);
+        let zarr_rel = "eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0";
+        recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "verify bounded field payload ceiling".into(),
+            },
+        )
+        .expect("recover modal publication");
+        std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete attempt dir");
+
+        let store = Arc::new(SessionStore::open_existing(fixture.store.root()).unwrap());
+        let resolved = resolve_cas_modal_source_for_run(&store, &fixture.run_id)
+            .unwrap()
+            .expect("recovered CAS source");
+        let ModalArtifactSource::CasManifest {
+            manifest,
+            local_fast_root,
+            is_recovered,
+            ..
+        } = resolved.source
+        else {
+            panic!("expected CasManifest source");
+        };
+
+        // Mutate the in-memory manifest's declared byte_length above MAX_CAS_FIELD_PAYLOAD_BYTES
+        // to prove read_field_payload enforces the ceiling rather than trusting member.byte_length.
+        let mut oversized_manifest = (*manifest).clone();
+        oversized_manifest
+            .members
+            .get_mut(zarr_rel)
+            .expect("zarr chunk member exists")
+            .byte_length = MAX_CAS_FIELD_PAYLOAD_BYTES + 1;
+        let forged_source = ModalArtifactSource::CasManifest {
+            store,
+            manifest: Arc::new(oversized_manifest),
+            local_fast_root,
+            is_recovered,
+        };
+
+        let err_unbounded = forged_source
+            .read_field_payload(zarr_rel, None)
+            .expect_err("oversized declared member.byte_length must be rejected");
+        assert_eq!(err_unbounded.status, axum::http::StatusCode::CONFLICT);
+        assert!(
+            err_unbounded.message.contains("exceeds"),
+            "unexpected error for oversized member.byte_length: {}",
+            err_unbounded.message
+        );
+
+        let err_expected = forged_source
+            .read_field_payload(zarr_rel, Some(MAX_CAS_FIELD_PAYLOAD_BYTES + 1))
+            .expect_err("oversized expected_byte_length must be rejected");
+        assert_eq!(err_expected.status, axum::http::StatusCode::CONFLICT);
+        assert!(
+            err_expected.message.contains("exceeds"),
+            "unexpected error for oversized expected_byte_length: {}",
+            err_expected.message
+        );
     }
 }

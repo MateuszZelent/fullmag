@@ -7509,6 +7509,9 @@ fn generation_fem_mesh_cache(
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(4)))
 }
 
+/// Maximum allowed byte length when reading FEM mesh JSON from CAS (256 MiB, covering 41k+ node meshes).
+pub(crate) const MAX_CAS_FEM_MESH_JSON_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Load a FEM mesh directly from a run/folder directory without touching any active live session.
 pub(crate) fn load_run_scoped_fem_mesh_from_source(
     source: &crate::modal_artifact_source::ModalArtifactSource,
@@ -7542,28 +7545,28 @@ pub(crate) fn load_run_scoped_fem_mesh_from_source(
                 "metadata.json",
             ];
             for rel in CAS_MESH_CANDIDATES {
-                if let Some(byte_limit) = source.member_byte_length(rel) {
-                    if let Some((bytes, _)) = source.read_member_bytes(rel, byte_limit)? {
-                        if let Some(payload) = try_parse_fem_mesh_bytes(&bytes) {
-                            let topology_fingerprint =
-                                fullmag_runner::fem_mesh_topology_fingerprint(&payload);
-                            let resolved = RunScopedFemMesh {
-                                payload,
-                                mesh_revision: 1,
-                                topology_fingerprint,
-                            };
-                            if let Ok(mut guard) = generation_fem_mesh_cache().lock() {
-                                if !guard.iter().any(|(cached_dir, cached_id, _)| {
-                                    cached_dir == &cache_dir && cached_id == &gen_id
-                                }) {
-                                    if guard.len() >= 4 {
-                                        guard.pop_front();
-                                    }
-                                    guard.push_back((cache_dir, gen_id, resolved.clone()));
+                if let Some((bytes, _)) =
+                    source.read_member_bytes(rel, MAX_CAS_FEM_MESH_JSON_BYTES)?
+                {
+                    if let Some(payload) = try_parse_fem_mesh_bytes(&bytes) {
+                        let topology_fingerprint =
+                            fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+                        let resolved = RunScopedFemMesh {
+                            payload,
+                            mesh_revision: 1,
+                            topology_fingerprint,
+                        };
+                        if let Ok(mut guard) = generation_fem_mesh_cache().lock() {
+                            if !guard.iter().any(|(cached_dir, cached_id, _)| {
+                                cached_dir == &cache_dir && cached_id == &gen_id
+                            }) {
+                                if guard.len() >= 4 {
+                                    guard.pop_front();
                                 }
+                                guard.push_back((cache_dir, gen_id, resolved.clone()));
                             }
-                            return Ok(Some(resolved));
                         }
+                        return Ok(Some(resolved));
                     }
                 }
             }
@@ -13284,6 +13287,70 @@ mod tests {
         );
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_run_scoped_fem_mesh_from_source_rejects_oversized_member_byte_length() {
+        use crate::accepted_study_worker::recovered_modal_publication::{
+            recover_modal_publication, tests::setup_failed_modal_attempt,
+            RecoverModalPublicationRequest,
+        };
+        use crate::modal_artifact_source::{resolve_cas_modal_source_for_run, ModalArtifactSource};
+        use fullmag_application::ModalEigenManifestMember;
+
+        let fixture = setup_failed_modal_attempt(false);
+        recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "verify bounded FEM mesh ceiling".into(),
+            },
+        )
+        .expect("recover modal publication");
+        std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete attempt dir");
+
+        let store = std::sync::Arc::new(
+            fullmag_session::SessionStore::open_existing(fixture.store.root()).unwrap(),
+        );
+        let resolved = resolve_cas_modal_source_for_run(&store, &fixture.run_id)
+            .unwrap()
+            .expect("recovered CAS source");
+        let ModalArtifactSource::CasManifest {
+            manifest,
+            local_fast_root,
+            is_recovered,
+            ..
+        } = resolved.source
+        else {
+            panic!("expected CasManifest source");
+        };
+
+        let mut oversized_manifest = (*manifest).clone();
+        oversized_manifest.members.insert(
+            "metadata.json".into(),
+            ModalEigenManifestMember {
+                object_ref: "0".repeat(64),
+                byte_length: super::MAX_CAS_FEM_MESH_JSON_BYTES + 1,
+            },
+        );
+        let forged_source = ModalArtifactSource::CasManifest {
+            store,
+            manifest: std::sync::Arc::new(oversized_manifest),
+            local_fast_root,
+            is_recovered,
+        };
+
+        let err = super::load_run_scoped_fem_mesh_from_source(&forged_source)
+            .expect_err("oversized CAS metadata.json member.byte_length must be rejected");
+        assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+        assert!(
+            err.message.contains("exceeds byte limit"),
+            "oversized metadata.json must fail byte ceiling check before reading CAS: {}",
+            err.message
+        );
     }
 }
 fn is_airbox_selection_id(id: &str) -> bool {
