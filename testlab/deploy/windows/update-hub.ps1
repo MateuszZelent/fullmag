@@ -1,4 +1,4 @@
-﻿#Requires -RunAsAdministrator
+#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
   Safe, zero-downtime staging self-updater for the native Windows FullMagValid Central Hub.
@@ -430,9 +430,9 @@ try {
         $restoredOk = Wait-LocalHealth -Port $internalPort -MaxSeconds 25
         $script:FailedTargetSha = $targetSha
         $rbMsg = if ($restoredOk) {
-            "Nowa wersja ($shortSha) nie przeszła healthchecku w 30s — automatycznie przywrócono poprzednią działającą wersję."
+            "Nowa wersja ($shortSha) nie przeszla healthchecku w 30s - automatycznie przywrocono poprzednia dzialajaca wersje."
         } else {
-            "Nowa wersja ($shortSha) nie przeszła healthchecku i przywrócona wersja również wymaga sprawdzenia logów."
+            "Nowa wersja ($shortSha) nie przeszla healthchecku i przywrocona wersja rowniez wymaga sprawdzenia logow."
         }
         if ($errSnippet) {
             $rbMsg = "$rbMsg`n$errSnippet"

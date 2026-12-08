@@ -44,6 +44,11 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
 }
 
+function Write-Utf8WithBom([string]$Path, [string]$Content) {
+    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8Bom)
+}
+
 function Escape-PsSingle([string]$Value) {
     return $Value.Replace("'", "''")
 }
@@ -339,7 +344,7 @@ foreach (`$lf in @('$serverLogEsc', '$serverErrLogEsc')) {
 `$proc = Start-Process -FilePath '$nodeExeEsc' -ArgumentList @('--no-warnings', '$serverEntryEsc') -WorkingDirectory '$appDirEsc' -RedirectStandardOutput '$serverLogEsc' -RedirectStandardError '$serverErrLogEsc' -NoNewWindow -Wait -PassThru
 exit `$proc.ExitCode
 "@
-Write-Utf8NoBom -Path $runServerPs1 -Content $runServerScript
+Write-Utf8WithBom -Path $runServerPs1 -Content $runServerScript
 
 $runCaddyPs1 = Join-Path $DataRoot "bin\run-caddy.ps1"
 $runCaddyScript = @"
@@ -367,14 +372,14 @@ foreach (`$lf in @('$caddyLogEsc', '$caddyErrLogEsc')) {
 `$proc = Start-Process -FilePath '$caddyExeEsc' -ArgumentList @('run', '--config', '$caddyfileEsc', '--adapter', 'caddyfile') -WorkingDirectory '$appDirEsc' -RedirectStandardOutput '$caddyLogEsc' -RedirectStandardError '$caddyErrLogEsc' -NoNewWindow -Wait -PassThru
 exit `$proc.ExitCode
 "@
-Write-Utf8NoBom -Path $runCaddyPs1 -Content $runCaddyScript
+Write-Utf8WithBom -Path $runCaddyPs1 -Content $runCaddyScript
 
 $updateHubSrc = Join-Path $PSScriptRoot "update-hub.ps1"
 $updateHubPs1 = Join-Path $DataRoot "bin\update-hub.ps1"
 if (-not (Test-Path -LiteralPath $updateHubSrc)) {
     throw "Missing updater script next to install-hub.ps1: $updateHubSrc"
 }
-Write-Utf8NoBom -Path $updateHubPs1 -Content (Get-Content -LiteralPath $updateHubSrc -Raw -Encoding UTF8)
+Write-Utf8WithBom -Path $updateHubPs1 -Content (Get-Content -LiteralPath $updateHubSrc -Raw -Encoding UTF8)
 
 # Verify generated supervisor & updater scripts parse cleanly in Windows PowerShell 5.1 before registering tasks.
 foreach ($wrapper in @($runServerPs1, $runCaddyPs1, $updateHubPs1)) {
