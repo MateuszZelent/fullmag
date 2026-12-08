@@ -39,6 +39,8 @@ export interface OwnedBulkModeLoadProgress extends BulkModeLoadProgress {
 
 export interface EigensolveModuleState {
   readonly sortBy: EigenModeSortKey;
+  /** Optional wavevector sample filter (`sampleId` / `sample-${index}`) for multi-`k` Bloch spectra; null = all. */
+  readonly kSampleFilter: string | null;
   readonly selectionOwnerKey: string | null;
   readonly selectedModeId: string | null;
   readonly comparePairIds: readonly [string, string] | null;
@@ -54,6 +56,7 @@ export interface EigensolveModuleState {
 
 export const DEFAULT_EIGENSOLVE_MODULE_STATE: EigensolveModuleState = {
   sortBy: "frequency",
+  kSampleFilter: null,
   selectionOwnerKey: null,
   selectedModeId: null,
   comparePairIds: null,
@@ -206,7 +209,7 @@ export class EigensolveModuleStore {
       ...this.state,
       selectionOwnerKey: ownerKey,
       ...(this.state.selectionOwnerKey !== ownerKey
-        ? { selectedModeId: null, comparePairIds: null }
+        ? { selectedModeId: null, comparePairIds: null, kSampleFilter: null }
         : {}),
       ...(staleProgress ? { bulkLoadProgress: null } : {}),
     });

@@ -9,10 +9,18 @@ import { KernelContext } from "@/kernel/KernelContext";
 import { DISPERSION_RIGHT_TOOL_PANELS } from "./components/DispersionRightToolPanels";
 import { FourierDispersionSpectrumCard } from "./components/FourierDispersionSpectrumCard";
 import {
+  buildFourierDispersionHeatmap,
   DEFAULT_DISPERSION_MATERIAL,
+  parseNativeFourierSpectrumPayload,
+  pickNearestFourierMode,
+  rankFourierModesAtK,
   type NativeEigenFourierSpectrumPayload,
 } from "./dispersionModel";
 import { dispersionModuleStore } from "./dispersionStore";
+import {
+  syncBlochModeFieldSelection,
+  syncFourierModeFieldSelection,
+} from "./fourierColormap";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 if (typeof globalThis.ResizeObserver === "undefined") {
@@ -165,5 +173,353 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
       btn3d!.click();
     });
     expect(contextStore.get().splitMode).toBe("split-3d");
+  });
+
+  it("live-updates activeResultFieldRef on canvas click when split 2D/3D is already open and distinguishes modes at the same frequency", () => {
+    const sameFreqPayload: NativeEigenFourierSpectrumPayload = {
+      schemaVersion: "eigen_fourier_spectrum.v1",
+      weighting: "fem_volume",
+      components: ["x", "y", "z"],
+      kVectorsRadPerM: [
+        [-30e6, 0, 0],
+        [-20e6, 0, 0],
+        [-10e6, 0, 0],
+        [0, 0, 0],
+        [10e6, 0, 0],
+        [20e6, 0, 0],
+        [30e6, 0, 0],
+      ],
+      modes: [
+        // Symmetric standing bulk mode at f=1.01 GHz, k=±10 rad/um
+        {
+          modeIndex: 14,
+          frequencyGHz: 1.007,
+          frequencyImagGHz: null,
+          intensityTotal: [0.02, 0.05, 1.0, 0.05, 0.95, 0.05, 0.02],
+          intensityByComponent: {},
+        },
+        // Symmetric standing edge mode at f=1.01 GHz, k=±30 rad/um
+        {
+          modeIndex: 15,
+          frequencyGHz: 1.008,
+          frequencyImagGHz: null,
+          intensityTotal: [1.0, 0.05, 0.02, 0.01, 0.02, 0.05, 0.8],
+          intensityByComponent: {},
+        },
+        // Asymmetric/nonreciprocal +k mode at f=1.97 GHz, k=+30 rad/um (tiny mirror weight)
+        {
+          modeIndex: 108,
+          frequencyGHz: 1.97,
+          frequencyImagGHz: null,
+          intensityTotal: [0.05, 0.01, 0.01, 0.01, 0.01, 0.02, 1.0],
+          intensityByComponent: {},
+        },
+        // Distinct asymmetric -k mode at f=1.98 GHz, k=-30 rad/um
+        {
+          modeIndex: 109,
+          frequencyGHz: 1.98,
+          frequencyImagGHz: null,
+          intensityTotal: [1.0, 0.02, 0.01, 0.01, 0.01, 0.01, 0.04],
+          intensityByComponent: {},
+        },
+      ],
+    };
+
+    const grid = buildFourierDispersionHeatmap(sameFreqPayload);
+
+    // 1. Different |k| branches at the same frequency resolve to distinct modes
+    const edgePick = pickNearestFourierMode(grid, -30, 1.008, { payload: sameFreqPayload });
+    const bulkPick = pickNearestFourierMode(grid, -10, 1.008, { payload: sameFreqPayload });
+    expect(edgePick?.modeIndex).toBe(15);
+    expect(edgePick?.isSymmetricStandingWave).toBe(true);
+    expect(edgePick?.mirrorKCoordRadPerUm).toBeCloseTo(30, 4);
+    expect(bulkPick?.modeIndex).toBe(14);
+    expect(bulkPick?.isSymmetricStandingWave).toBe(true);
+
+    // 2. Nonreciprocal +k vs -k modes at ~1.975 GHz do NOT falsely mirror onto each other
+    const posAsym = pickNearestFourierMode(grid, 30, 1.973, { payload: sameFreqPayload });
+    const negAsym = pickNearestFourierMode(grid, -30, 1.973, { payload: sameFreqPayload });
+    expect(posAsym?.modeIndex).toBe(108);
+    expect(posAsym?.isSymmetricStandingWave).toBe(false);
+    expect(negAsym?.modeIndex).toBe(109);
+    expect(negAsym?.isSymmetricStandingWave).toBe(false);
+
+    // 3. Clicking the canvas while split-2d is already open updates activeResultFieldRef immediately
+    const contextStore = new AnalysisContextStore({
+      activeSource: {
+        kind: "saved-run",
+        id: "saved-run:run-live-test",
+        runId: "run-live-test",
+        label: "CoFeB 160",
+        discretization: "fem",
+      },
+    });
+    contextStore.setSplitMode("split-2d");
+    dispersionModuleStore.setNativeFourierSpectrum(sameFreqPayload);
+
+    const host = mount(
+      <KernelContext.Provider value={{ analysisContext: contextStore } as never}>
+        <FourierDispersionSpectrumCard
+          material={DEFAULT_DISPERSION_MATERIAL}
+          payload={sameFreqPayload}
+          physicsRegime="de"
+        />
+      </KernelContext.Provider>,
+    );
+
+    const canvas = host.querySelector("canvas")!;
+    Object.defineProperty(canvas, "getBoundingClientRect", {
+      value: () => ({ left: 0, top: 0, width: 640, height: 360, right: 640, bottom: 360 }),
+    });
+
+    // Plot interior for width=640, showColorbar=true: padLeft=58, padRight=72, plotW=510, padTop=18, plotH=300
+    const clickPlot = (kTarget: number, fTarget: number) => {
+      const rx = (kTarget - grid.kMinRadPerUm) / (grid.kMaxRadPerUm - grid.kMinRadPerUm);
+      const ry = (fTarget - grid.fMinGHz) / (grid.fMaxGHz - grid.fMinGHz);
+      const clientX = 58 + rx * 510;
+      const clientY = 18 + (1 - ry) * 300;
+      act(() => {
+        canvas.dispatchEvent(
+          new MouseEvent("mousedown", { bubbles: true, button: 0, clientX, clientY }),
+        );
+      });
+      act(() => {
+        canvas.dispatchEvent(
+          new MouseEvent("mouseup", { bubbles: true, button: 0, clientX, clientY }),
+        );
+      });
+    };
+
+    // Click edge mode (k=-30, f=1.008) -> live-updates activeResultFieldRef to mode-0015
+    clickPlot(-30, 1.008);
+    expect(contextStore.get().splitMode).toBe("split-2d");
+    expect(contextStore.get().activeResultFieldRef?.quantityId).toBe(
+      "analysis:eigen:sample-0000:mode-0015",
+    );
+    expect(contextStore.get().activeResultFieldRef?.wavevectorLabel).toContain("±30.00");
+
+    // Preserve user's chosen phasor representation when switching modes via click
+    contextStore.setActiveResultFieldRef({
+      ...contextStore.get().activeResultFieldRef!,
+      representation: "phasor",
+    });
+
+    // Click bulk mode at same frequency (k=-10, f=1.008) WITHOUT clicking +2D again -> immediately reloads mode-0014
+    clickPlot(-10, 1.008);
+    expect(contextStore.get().splitMode).toBe("split-2d");
+    expect(contextStore.get().activeResultFieldRef?.quantityId).toBe(
+      "analysis:eigen:sample-0000:mode-0014",
+    );
+    expect(contextStore.get().activeResultFieldRef?.representation).toBe("phasor");
+
+    // Bloch mode click helper also live-syncs activeResultFieldRef without changing splitMode
+    syncBlochModeFieldSelection(
+      {
+        id: "sample-0003:mode-0001",
+        label: "Mode 2",
+        sampleIndex: 3,
+        modeIndex: 1,
+        frequencyGHz: 2.15,
+        kVectorRadPerM: [12e6, 0, 0],
+        kCoordRadPerUm: 12,
+        axisLabel: "k_x",
+        sampleLabel: "X",
+        discretization: "fem",
+        hasSpatialVector: true,
+        quantityId: "analysis:eigen:sample-0003:mode-0001",
+      },
+      contextStore,
+    );
+    expect(contextStore.get().splitMode).toBe("split-2d");
+    expect(contextStore.get().activeResultFieldRef?.quantityId).toBe(
+      "analysis:eigen:sample-0003:mode-0001",
+    );
+    expect(contextStore.get().activeResultFieldRef?.kProvenance).toBe("bloch");
+  });
+
+  it("finite_mode_selection_preserves_run_generation: covers single-k, signed +-k, degenerate cluster, missing 3D field, and generation pinning", () => {
+    // 1) Parse v2 single-point explicit k projection & render single-k candidate list
+    const singlePointRaw = {
+      schema_version: "eigen_fourier_spectrum.v2",
+      weighting: "fem_volume",
+      normalization: "v2_volume_weighted_mean",
+      run_id: "run-alpha",
+      generation_id: "gen-alpha-1",
+      components: ["z"],
+      k_vectors_rad_per_m: [[9.5e6, 0, 0]],
+      modes: [
+        {
+          mode_index: 4,
+          mode_id: "mode-0004",
+          frequency_hz: 1.42e9,
+          intensity_total: [0.85],
+          intensity_by_component: { z: [0.85] },
+          field_available: false,
+        },
+        {
+          mode_index: 5,
+          mode_id: "mode-0005",
+          frequency_hz: 1.421e9,
+          intensity_total: [0.62],
+          intensity_by_component: { z: [0.62] },
+          field_available: true,
+        },
+      ],
+    };
+    const parsedSingle = parseNativeFourierSpectrumPayload(singlePointRaw);
+    expect(parsedSingle).not.toBeNull();
+    expect(parsedSingle!.schemaVersion).toBe("eigen_fourier_spectrum.v2");
+    expect(parsedSingle!.kVectorsRadPerM).toHaveLength(1);
+
+    const contextStore = new AnalysisContextStore({
+      activeSource: {
+        kind: "saved-run",
+        id: "saved-run:run-alpha",
+        runId: "run-alpha",
+        label: "Run Alpha",
+        discretization: "fem",
+      },
+    });
+    const host = mount(
+      <KernelContext.Provider value={{ analysisContext: contextStore } as never}>
+        <FourierDispersionSpectrumCard
+          material={DEFAULT_DISPERSION_MATERIAL}
+          payload={parsedSingle!}
+          physicsRegime="de"
+        />
+      </KernelContext.Provider>,
+    );
+    expect(host.textContent).toContain("Finite sample (k=0)");
+    expect(host.textContent).toContain("v2_volume_weighted_mean");
+    const singleList = host.querySelector('[data-testid="fourier-single-point-list"]');
+    expect(singleList).toBeTruthy();
+    expect(singleList!.textContent).toContain("mode-0004");
+    expect(singleList!.textContent).toContain("[no 3D field]");
+    expect(singleList!.textContent).toContain("cluster ×2");
+
+    // Clicking a mode saved without 3D field keeps selection interactive and flags missing field
+    const firstBtn = singleList!.querySelector("button");
+    act(() => {
+      firstBtn!.click();
+    });
+    expect(contextStore.get().activeResultFieldRef?.runId).toBe("run-alpha");
+    expect(contextStore.get().activeResultFieldRef?.generationId).toBe("gen-alpha-1");
+    expect(contextStore.get().activeResultFieldRef?.modeId).toBe("mode-0004");
+    expect(
+      host.querySelector('[data-testid="dispersion-selected-mode-bar"]')?.textContent,
+    ).toContain("Spectrum only");
+
+    // 2) Signed +k vs -k separation + near-degenerate cluster subspace weight
+    const signedPayload: NativeEigenFourierSpectrumPayload = {
+      schemaVersion: "eigen_fourier_spectrum.v2",
+      weighting: "fem_volume",
+      normalization: "v2_volume_weighted_mean",
+      runId: "run-beta",
+      generationId: "gen-beta-2",
+      components: ["z"],
+      kVectorsRadPerM: [
+        [-10e6, 0, 0],
+        [0, 0, 0],
+        [10e6, 0, 0],
+      ],
+      modes: [
+        {
+          modeIndex: 10,
+          modeId: "mode-0010",
+          frequencyGHz: 1.500,
+          intensityTotal: [0.02, 0.01, 0.91],
+          intensityByComponent: { z: [0.02, 0.01, 0.91] },
+          fieldAvailable: true,
+        },
+        {
+          modeIndex: 11,
+          modeId: "mode-0011",
+          frequencyGHz: 1.501,
+          intensityTotal: [0.88, 0.01, 0.03],
+          intensityByComponent: { z: [0.88, 0.01, 0.03] },
+          fieldAvailable: true,
+        },
+      ],
+    };
+    const rankPlus = rankFourierModesAtK(signedPayload, [10e6, 0, 0], {
+      component: "z",
+      clusterTolGHz: 0.005,
+    });
+    const rankMinus = rankFourierModesAtK(signedPayload, [-10e6, 0, 0], {
+      component: "z",
+      clusterTolGHz: 0.005,
+    });
+    expect(rankPlus?.samplingMode).toBe("exact_grid_sample");
+    expect(rankPlus?.candidates[0]?.modeId).toBe("mode-0010");
+    expect(rankMinus?.candidates[0]?.modeId).toBe("mode-0011");
+    expect(rankPlus?.clusters).toHaveLength(1);
+    expect(rankPlus?.clusters[0]?.modeIds).toEqual(["mode-0010", "mode-0011"]);
+    expect(rankPlus?.clusters[0]?.subspaceWeight).toBeCloseTo(0.94, 6);
+
+    // Nearest grid sample indicator when querying off-grid k*
+    const rankOffGrid = rankFourierModesAtK(signedPayload, [12.5e6, 0, 0], {
+      component: "z",
+    });
+    expect(rankOffGrid?.samplingMode).toBe("nearest_grid_sample");
+    expect(rankOffGrid?.resolvedKRadPerM).toEqual([10e6, 0, 0]);
+
+    // 3) Run & generation pinning: switching activeSource to run-beta rejects stale run-alpha or wrong-generation updates
+    act(() => {
+      contextStore.setActiveSource({
+        kind: "saved-run",
+        id: "saved-run:run-beta",
+        runId: "run-beta",
+        label: "Run Beta",
+        discretization: "fem",
+      });
+    });
+    let staleRejected: ReturnType<typeof syncFourierModeFieldSelection> = null;
+    let wrongGenRejected: ReturnType<typeof syncFourierModeFieldSelection> = null;
+    let acceptedBeta: ReturnType<typeof syncFourierModeFieldSelection> = null;
+    act(() => {
+      staleRejected = syncFourierModeFieldSelection(
+        {
+          modeIndex: 4,
+          modeId: "mode-0004",
+          frequencyGHz: 1.42,
+          kCoordRadPerUm: 9.5,
+          peakIntensity: 0.85,
+          runId: "run-alpha",
+          generationId: "gen-alpha-1",
+        },
+        contextStore,
+      );
+      wrongGenRejected = syncFourierModeFieldSelection(
+        {
+          modeIndex: 10,
+          modeId: "mode-0010",
+          frequencyGHz: 1.5,
+          kCoordRadPerUm: 10,
+          peakIntensity: 0.91,
+          runId: "run-beta",
+          generationId: "gen-beta-1-stale",
+        },
+        contextStore,
+        { expectedGenerationId: "gen-beta-2" },
+      );
+      acceptedBeta = syncFourierModeFieldSelection(
+        {
+          modeIndex: 10,
+          modeId: "mode-0010",
+          frequencyGHz: 1.5,
+          kCoordRadPerUm: 10,
+          peakIntensity: 0.91,
+          runId: "run-beta",
+          generationId: "gen-beta-2",
+        },
+        contextStore,
+        { expectedGenerationId: "gen-beta-2" },
+      );
+    });
+    expect(staleRejected).toBeNull();
+    expect(wrongGenRejected).toBeNull();
+    expect(acceptedBeta!.runId).toBe("run-beta");
+    expect(acceptedBeta!.generationId).toBe("gen-beta-2");
+    expect(acceptedBeta!.modeId).toBe("mode-0010");
   });
 });

@@ -22,8 +22,9 @@ use utoipa::ToSchema;
 
 use crate::error::ApiError;
 use crate::router_v2::handlers::analysis::frequency_domain::{
-    decode_frequency_domain_artifact_payload, FrequencyDomainArtifactGenerationStatus,
-    FrequencyDomainJsonArtifactResource,
+    decode_frequency_domain_artifact_payload, evaluate_fourier_k_query_from_artifact,
+    EigenFourierKQueryParams, EigenFourierKQueryResponse,
+    FrequencyDomainArtifactGenerationStatus, FrequencyDomainJsonArtifactResource,
 };
 use crate::router_v2::handlers::analysis::results::{
     read_result_artifact_snapshot_in_generation, resolve_worker_attempt_analysis_dir,
@@ -172,11 +173,23 @@ fn inspect_analysis_dir_summary(
     let mut saved_mode_count: Option<usize> = None;
     let mut k_point_count: Option<usize> = None;
 
-    if let Ok(Some((fourier_val, _))) = read_result_artifact_snapshot_in_generation(
+    let fourier_snapshot = read_result_artifact_snapshot_in_generation(
         analysis_dir,
-        "eigen/fourier_spectrum.v1.json",
+        "eigen/fourier_spectrum.v2.json",
         gen_ref,
-    ) {
+    )
+    .ok()
+    .flatten()
+    .or_else(|| {
+        read_result_artifact_snapshot_in_generation(
+            analysis_dir,
+            "eigen/fourier_spectrum.v1.json",
+            gen_ref,
+        )
+        .ok()
+        .flatten()
+    });
+    if let Some((fourier_val, _)) = fourier_snapshot {
         caps.has_fourier_spectrum = true;
         caps.has_eigenmodes = true;
         if let Some(modes) = fourier_val.get("modes").and_then(serde_json::Value::as_array) {
@@ -846,6 +859,82 @@ pub async fn get_sessionless_run_eigen_fourier_spectrum_v1(
         "frequency-domain/eigen/fourier-spectrum.v1",
     )
     .await
+}
+
+/// `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v2`
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-spectrum.v2",
+    params(("run_id" = String, Path), RunScopedFolderQuery),
+    responses(
+        (status = 200, description = "Run-scoped FEM normalized Fourier dispersion spectrum v2 I(k, f)", body = FrequencyDomainJsonArtifactResource),
+        (status = 404, description = "Run or Fourier spectrum v2 not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_eigen_fourier_spectrum_v2(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    read_run_scoped_frequency_domain_json(
+        &state,
+        &run_id,
+        &query,
+        "frequency_domain_eigen_fourier_spectrum.v2",
+        &["eigen/fourier_spectrum.v2.json"],
+        "frequency-domain/eigen/fourier-spectrum.v2",
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunScopedFourierKQuery {
+    #[serde(flatten)]
+    pub folder: RunScopedFolderQuery,
+    #[serde(flatten)]
+    pub k_query: EigenFourierKQueryParams,
+}
+
+/// `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-query`
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-query",
+    params(("run_id" = String, Path), RunScopedFolderQuery, EigenFourierKQueryParams),
+    responses(
+        (status = 200, description = "Run-scoped generation-pinned wavevector k mode candidate ranking", body = EigenFourierKQueryResponse),
+        (status = 404, description = "Run or Fourier spectrum not found"),
+        (status = 409, description = "Requested generation_id does not match run generation"),
+    ),
+    tag = "analysis"
+)]
+pub async fn query_sessionless_run_eigen_fourier_k(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<RunScopedFourierKQuery>,
+) -> Result<Json<EigenFourierKQueryResponse>, ApiError> {
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        &state,
+        &run_id,
+        query.folder.folder_path.as_deref(),
+        query.folder.project_id.as_deref(),
+    )
+    .await?;
+    let run_id_owned = run_id.clone();
+    let k_params = query.k_query;
+    tokio::task::spawn_blocking(move || -> Result<EigenFourierKQueryResponse, ApiError> {
+        let generation = fullmag_runner::artifact_generation::capture(&artifact_dir)
+            .map_err(|e| ApiError::internal(format!("capture frequency-domain generation: {e}")))?;
+        evaluate_fourier_k_query_from_artifact(
+            &artifact_dir,
+            generation.as_ref(),
+            Some(run_id_owned),
+            &k_params,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("run-scoped fourier k-query failed: {e}")))?
+    .map(Json)
 }
 
 /// `GET /v2/analysis/runs/:run_id/frequency-domain/response/magnetic-sweep`

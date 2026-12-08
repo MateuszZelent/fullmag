@@ -7,12 +7,12 @@ use std::{
     sync::Arc,
 };
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use utoipa::{PartialSchema, ToSchema};
+use utoipa::{IntoParams, PartialSchema, ToSchema};
 
 use crate::artifacts::{
     read_json_artifact_value, require_current_live_artifact_dir, try_resolve_artifact_path,
@@ -1253,6 +1253,423 @@ pub async fn get_frequency_domain_eigen_spectrum_v3(
     .await
 }
 
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct EigenFourierKQueryParams {
+    pub kx: f64,
+    pub ky: f64,
+    pub kz: f64,
+    #[serde(default)]
+    pub f_min_hz: Option<f64>,
+    #[serde(default)]
+    pub f_max_hz: Option<f64>,
+    #[serde(default)]
+    pub component: Option<String>,
+    #[serde(default)]
+    pub cluster_tol_hz: Option<f64>,
+    #[serde(default)]
+    pub generation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EigenFourierKQueryCandidate {
+    pub mode_index: u64,
+    pub mode_id: String,
+    pub frequency_hz: f64,
+    pub frequency_imag_hz: f64,
+    pub weight: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complex_amplitude_re: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complex_amplitude_im: Option<f64>,
+    pub phase_alignment_rad: f64,
+    pub cluster_id: usize,
+    pub cluster_size: usize,
+    pub cluster_subspace_weight: f64,
+    pub field_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EigenFourierKQueryCluster {
+    pub cluster_id: usize,
+    pub mode_indices: Vec<u64>,
+    pub mode_ids: Vec<String>,
+    pub center_frequency_hz: f64,
+    pub subspace_weight: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EigenFourierKQueryResponse {
+    pub schema_version: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    pub source_artifact_path: String,
+    pub source_schema_version: String,
+    pub normalization: String,
+    pub sampling_mode: String,
+    pub requested_k_rad_per_m: [f64; 3],
+    pub resolved_k_rad_per_m: [f64; 3],
+    pub resolved_k_index: usize,
+    pub k_distance_rad_per_m: f64,
+    pub component: String,
+    pub candidates: Vec<EigenFourierKQueryCandidate>,
+    pub clusters: Vec<EigenFourierKQueryCluster>,
+}
+
+pub(crate) fn evaluate_fourier_k_query_from_artifact(
+    artifact_dir: &FsPath,
+    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
+    run_id: Option<String>,
+    params: &EigenFourierKQueryParams,
+) -> Result<EigenFourierKQueryResponse, ApiError> {
+    let requested_k = [params.kx, params.ky, params.kz];
+    if !requested_k.iter().all(|v| v.is_finite()) {
+        return Err(ApiError::bad_request(
+            "kx, ky, kz query parameters must all be finite numbers (rad/m)",
+        ));
+    }
+    if let Some(f_min) = params.f_min_hz {
+        if !f_min.is_finite() {
+            return Err(ApiError::bad_request("f_min_hz must be finite"));
+        }
+    }
+    if let Some(f_max) = params.f_max_hz {
+        if !f_max.is_finite() {
+            return Err(ApiError::bad_request("f_max_hz must be finite"));
+        }
+    }
+    if let (Some(f_min), Some(f_max)) = (params.f_min_hz, params.f_max_hz) {
+        if f_min > f_max {
+            return Err(ApiError::bad_request("f_min_hz must be <= f_max_hz"));
+        }
+    }
+    let resolved_gen_id = generation.map(|g| g.commit.generation_id.clone());
+    if let Some(expected_gen) = params
+        .generation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if resolved_gen_id.as_deref() != Some(expected_gen) {
+            return Err(ApiError::conflict_with_code(
+                "generation_mismatch",
+                format!(
+                    "requested generation_id '{expected_gen}' does not match active generation '{:?}'",
+                    resolved_gen_id
+                ),
+            ));
+        }
+    }
+
+    let (source_path, value) = if let Some((v2, _)) =
+        super::results::read_result_artifact_snapshot_in_generation(
+            artifact_dir,
+            "eigen/fourier_spectrum.v2.json",
+            generation,
+        )? {
+        ("eigen/fourier_spectrum.v2.json".to_string(), v2)
+    } else if let Some((v1, _)) = super::results::read_result_artifact_snapshot_in_generation(
+        artifact_dir,
+        "eigen/fourier_spectrum.v1.json",
+        generation,
+    )? {
+        ("eigen/fourier_spectrum.v1.json".to_string(), v1)
+    } else {
+        return Err(ApiError::not_found(
+            "no eigen/fourier_spectrum.v2.json or v1.json artifact available",
+        ));
+    };
+
+    let source_schema_version = value
+        .get("schema_version")
+        .and_then(Value::as_str)
+        .unwrap_or("eigen_fourier_spectrum.v1")
+        .to_string();
+    let normalization = value
+        .get("normalization")
+        .and_then(Value::as_str)
+        .unwrap_or(if source_schema_version == "eigen_fourier_spectrum.v2" {
+            "v2_volume_weighted_mean"
+        } else {
+            "v1_fem_volume"
+        })
+        .to_string();
+    let k_vectors: Vec<[f64; 3]> = value
+        .get("k_vectors_rad_per_m")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::internal("fourier spectrum missing k_vectors_rad_per_m"))?
+        .iter()
+        .filter_map(|item| {
+            let arr = item.as_array()?;
+            if arr.len() < 3 {
+                return None;
+            }
+            Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+        })
+        .collect();
+    if k_vectors.is_empty() {
+        return Err(ApiError::internal("fourier spectrum has empty k_vectors_rad_per_m"));
+    }
+
+    // Locate nearest k-grid vector
+    let mut best_k_idx = 0_usize;
+    let mut best_dist_sq = f64::INFINITY;
+    for (idx, k) in k_vectors.iter().enumerate() {
+        let dx = k[0] - requested_k[0];
+        let dy = k[1] - requested_k[1];
+        let dz = k[2] - requested_k[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < best_dist_sq {
+            best_dist_sq = d2;
+            best_k_idx = idx;
+        }
+    }
+    let resolved_k = k_vectors[best_k_idx];
+    let k_dist = best_dist_sq.sqrt();
+    let k_scale = (requested_k[0] * requested_k[0]
+        + requested_k[1] * requested_k[1]
+        + requested_k[2] * requested_k[2])
+        .sqrt()
+        .max(1.0);
+    let sampling_mode = if k_dist <= 1.0e-6 * k_scale {
+        "exact_grid_sample".to_string()
+    } else {
+        "nearest_grid_sample".to_string()
+    };
+
+    let component = params
+        .component
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("total")
+        .to_lowercase();
+    if !matches!(component.as_str(), "total" | "x" | "y" | "z") {
+        return Err(ApiError::bad_request(format!(
+            "unsupported component '{component}'; expected 'total', 'x', 'y', or 'z'"
+        )));
+    }
+    let cluster_tol_hz = params.cluster_tol_hz.unwrap_or(1.0e6).max(0.0);
+
+    // Check which 3D mode fields are persisted in this artifact directory / generation
+    let saved_mode_indices: BTreeSet<u64> = {
+        let mut set = BTreeSet::new();
+        if let Ok(Some((spec_val, _))) =
+            super::results::read_result_artifact_snapshot_in_generation(
+                artifact_dir,
+                "eigen/spectrum.v2.json",
+                generation,
+            )
+        {
+            if let Some(samples) = spec_val.get("samples").and_then(Value::as_array) {
+                for sample in samples {
+                    if let Some(modes) = sample.get("modes").and_then(Value::as_array) {
+                        for m in modes {
+                            let idx = m.get("index").or_else(|| m.get("mode_index")).and_then(Value::as_u64);
+                            let has_field = m
+                                .get("field_available")
+                                .and_then(Value::as_bool)
+                                .unwrap_or_else(|| m.get("field_path").and_then(Value::as_str).is_some());
+                            if let (Some(idx), true) = (idx, has_field) {
+                                set.insert(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set
+    };
+
+    let modes_arr = value
+        .get("modes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::internal("fourier spectrum missing modes array"))?;
+
+    struct RawModeEntry {
+        mode_index: u64,
+        mode_id: String,
+        frequency_hz: f64,
+        frequency_imag_hz: f64,
+        weight: f64,
+        amp_re: Option<f64>,
+        amp_im: Option<f64>,
+        phase_alignment_rad: f64,
+        field_available: bool,
+    }
+
+    let mut raw_modes = Vec::new();
+    for entry in modes_arr {
+        let Some(mode_index) = entry.get("mode_index").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(frequency_hz) = entry.get("frequency_hz").and_then(Value::as_f64) else {
+            continue;
+        };
+        if let Some(f_min) = params.f_min_hz {
+            if frequency_hz < f_min {
+                continue;
+            }
+        }
+        if let Some(f_max) = params.f_max_hz {
+            if frequency_hz > f_max {
+                continue;
+            }
+        }
+        let frequency_imag_hz = entry
+            .get("frequency_imag_hz")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let mode_id = entry
+            .get("mode_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("mode-{:04}", mode_index));
+        let weight = if component == "total" {
+            entry
+                .get("intensity_total")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(best_k_idx))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        } else {
+            entry
+                .get("intensity_by_component")
+                .and_then(|map| map.get(&component))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(best_k_idx))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        };
+        let amp_key = if component == "total" { "z" } else { component.as_str() };
+        let amp_re = entry
+            .get("amplitudes_real_by_component")
+            .and_then(|map| map.get(amp_key))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(best_k_idx))
+            .and_then(Value::as_f64);
+        let amp_im = entry
+            .get("amplitudes_imag_by_component")
+            .and_then(|map| map.get(amp_key))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(best_k_idx))
+            .and_then(Value::as_f64);
+        let phase_alignment_rad = match (amp_re, amp_im) {
+            (Some(re), Some(im)) if re.hypot(im) > 1.0e-15 => -im.atan2(re),
+            _ => 0.0,
+        };
+        let field_available = saved_mode_indices.contains(&mode_index)
+            || artifact_dir
+                .join(format!("eigen/modes/sample_0000/mode_{:04}.json", mode_index))
+                .is_file()
+            || artifact_dir
+                .join(format!("eigen/modes/mode_{:04}.zarr", mode_index))
+                .exists();
+        raw_modes.push(RawModeEntry {
+            mode_index,
+            mode_id,
+            frequency_hz,
+            frequency_imag_hz,
+            weight: if weight.is_finite() && weight >= 0.0 {
+                weight
+            } else {
+                0.0
+            },
+            amp_re,
+            amp_im,
+            phase_alignment_rad,
+            field_available,
+        });
+    }
+
+    // Group near-degenerate modes by frequency within cluster_tol_hz
+    let mut freq_order: Vec<usize> = (0..raw_modes.len()).collect();
+    freq_order.sort_by(|&a, &b| {
+        raw_modes[a]
+            .frequency_hz
+            .total_cmp(&raw_modes[b].frequency_hz)
+            .then_with(|| raw_modes[a].mode_index.cmp(&raw_modes[b].mode_index))
+    });
+    let mut cluster_groups: Vec<Vec<usize>> = Vec::new();
+    for idx in freq_order {
+        if let Some(last) = cluster_groups.last_mut() {
+            let anchor_f = raw_modes[last[0]].frequency_hz;
+            if (raw_modes[idx].frequency_hz - anchor_f).abs() <= cluster_tol_hz {
+                last.push(idx);
+                continue;
+            }
+        }
+        cluster_groups.push(vec![idx]);
+    }
+    let mut mode_cluster = vec![(0_usize, 1_usize, 0.0_f64); raw_modes.len()];
+    let mut clusters = Vec::with_capacity(cluster_groups.len());
+    for (cluster_id, group) in cluster_groups.iter().enumerate() {
+        let r = group.len();
+        let center_frequency_hz =
+            group.iter().map(|&idx| raw_modes[idx].frequency_hz).sum::<f64>() / (r as f64);
+        // Orthonormal eigenmode basis cluster weight sum_j |F_j(k_*)|^2
+        let subspace_weight: f64 = group.iter().map(|&idx| raw_modes[idx].weight).sum();
+        for &idx in group {
+            mode_cluster[idx] = (cluster_id, r, subspace_weight);
+        }
+        clusters.push(EigenFourierKQueryCluster {
+            cluster_id,
+            mode_indices: group.iter().map(|&idx| raw_modes[idx].mode_index).collect(),
+            mode_ids: group.iter().map(|&idx| raw_modes[idx].mode_id.clone()).collect(),
+            center_frequency_hz,
+            subspace_weight,
+        });
+    }
+
+    let mut candidates: Vec<EigenFourierKQueryCandidate> = raw_modes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let (cluster_id, cluster_size, cluster_subspace_weight) = mode_cluster[idx];
+            EigenFourierKQueryCandidate {
+                mode_index: m.mode_index,
+                mode_id: m.mode_id,
+                frequency_hz: m.frequency_hz,
+                frequency_imag_hz: m.frequency_imag_hz,
+                weight: m.weight,
+                complex_amplitude_re: m.amp_re,
+                complex_amplitude_im: m.amp_im,
+                phase_alignment_rad: m.phase_alignment_rad,
+                cluster_id,
+                cluster_size,
+                cluster_subspace_weight,
+                field_available: m.field_available,
+            }
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.weight
+            .total_cmp(&a.weight)
+            .then_with(|| a.frequency_hz.total_cmp(&b.frequency_hz))
+            .then_with(|| a.mode_index.cmp(&b.mode_index))
+    });
+
+    Ok(EigenFourierKQueryResponse {
+        schema_version: "frequency_domain_eigen_fourier_query.v1".to_string(),
+        status: "ready".to_string(),
+        run_id,
+        generation_id: resolved_gen_id,
+        source_artifact_path: source_path,
+        source_schema_version,
+        normalization,
+        sampling_mode,
+        requested_k_rad_per_m: requested_k,
+        resolved_k_rad_per_m: resolved_k,
+        resolved_k_index: best_k_idx,
+        k_distance_rad_per_m: k_dist,
+        component,
+        candidates,
+        clusters,
+    })
+}
+
 #[utoipa::path(
     get,
     path = "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
@@ -1269,6 +1686,56 @@ pub async fn get_frequency_domain_eigen_fourier_spectrum_v1(
         "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
     )
     .await
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2",
+    responses((status = 200, description = "Frequency-domain finite-sample normalized Fourier dispersion spectrum v2 I(k, f)", body = FrequencyDomainJsonArtifactResource)),
+    tag = "analysis"
+)]
+pub async fn get_frequency_domain_eigen_fourier_spectrum_v2(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    json_artifact_resource(
+        &state,
+        "frequency_domain_eigen_fourier_spectrum.v2",
+        "eigen/fourier_spectrum.v2.json",
+        "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2",
+    )
+    .await
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-query",
+    params(EigenFourierKQueryParams),
+    responses(
+        (status = 200, description = "Generation-pinned wavevector k mode candidate and cluster ranking", body = EigenFourierKQueryResponse),
+        (status = 409, description = "Requested generation_id does not match active generation"),
+    ),
+    tag = "analysis"
+)]
+pub async fn query_frequency_domain_eigen_fourier_k(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<EigenFourierKQueryParams>,
+) -> Result<Json<EigenFourierKQueryResponse>, ApiError> {
+    let captured = capture_frequency_domain_artifact_set(
+        &state,
+        &[
+            "eigen/fourier_spectrum.v2.json",
+            "eigen/fourier_spectrum.v1.json",
+        ],
+    )
+    .await?;
+    let response = evaluate_fourier_k_query_from_artifact(
+        &captured.artifact_dir,
+        captured.generation.as_ref(),
+        captured.identity.run_id.clone(),
+        &params,
+    )?;
+    validate_current_frequency_domain_artifact_set(&state, &captured).await?;
+    Ok(Json(response))
 }
 
 #[utoipa::path(
@@ -2568,6 +3035,12 @@ pub(crate) fn decode_frequency_domain_artifact_payload(
     } else if artifact_path == "eigen/fourier_spectrum.v1.json" {
         (
             &["eigen_fourier_spectrum.v1" as &str][..],
+            serde_json::from_value::<FrequencyDomainFourierSpectrumArtifactPayload>(value)
+                .map(FrequencyDomainJsonArtifactPayload::FourierSpectrum),
+        )
+    } else if artifact_path == "eigen/fourier_spectrum.v2.json" {
+        (
+            &["eigen_fourier_spectrum.v2" as &str][..],
             serde_json::from_value::<FrequencyDomainFourierSpectrumArtifactPayload>(value)
                 .map(FrequencyDomainJsonArtifactPayload::FourierSpectrum),
         )

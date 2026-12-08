@@ -1,6 +1,6 @@
 "use client";
 
-import { useContext, useEffect } from "react";
+import { useContext, useEffect, useRef } from "react";
 
 import {
   useAnalysisContextSelector,
@@ -42,9 +42,11 @@ export function useEigensolveSessionSync(
   const analysisContext = useAnalysisContextStore();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeSourceId = activeSource?.id ?? null;
+  const activeResultFieldRef = useAnalysisContextSelector((s) => s.activeResultFieldRef);
   const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
   const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
+  const lastSyncedActiveFieldRefId = useRef<string | null>(null);
 
   const scopedSourceKey = activeSource
     ? buildModeVectorCacheKey(activeSource.id, {
@@ -174,6 +176,25 @@ export function useEigensolveSessionSync(
           eigensolveModuleStore.bindSelectionOwner(pinnedSourceId);
           eigensolveModuleStore.patchState({ selectedModeId: initialMode.id });
           selectEigenModeIntoContext(initialMode, analysisContext);
+        } else if (
+          loaded.modes.length > 0 &&
+          activeRef &&
+          activeRef.sourceKind === "eigen-mode" &&
+          activeRef.sourceId === activeSource.id
+        ) {
+          const matched =
+            (activeRef.modeId ? loaded.modes.find((m) => m.id === activeRef.modeId) : undefined) ??
+            (activeRef.modeIndex != null
+              ? loaded.modes.find(
+                  (m) =>
+                    m.modeIndex === activeRef.modeIndex &&
+                    (activeRef.sampleIndex == null || (m.sampleIndex ?? 0) === activeRef.sampleIndex),
+                )
+              : undefined);
+          if (matched) {
+            lastSyncedActiveFieldRefId.current = activeRef.id;
+            eigensolveModuleStore.setSelectedModeForOwner(scopedSourceKey ?? pinnedSourceId, matched.id);
+          }
         }
       })
       .catch((err) => {
@@ -212,4 +233,38 @@ export function useEigensolveSessionSync(
     kernelApi,
     scopedSourceKey,
   ]);
+
+  // Reconcile cross-module eigen-mode selection jumps (e.g. clicking a mode in
+  // Dispersion -> Eigensolve) when `activeResultFieldRef` switches to another mode
+  // on the same active source.
+  useEffect(() => {
+    if (
+      !activeResultFieldRef ||
+      activeResultFieldRef.sourceKind !== "eigen-mode" ||
+      !activeSource ||
+      activeResultFieldRef.sourceId !== activeSource.id
+    ) {
+      return;
+    }
+    if (lastSyncedActiveFieldRefId.current === activeResultFieldRef.id) {
+      return;
+    }
+    const nativeModes = eigensolveModuleStore.get().nativeModes.modes;
+    if (nativeModes.length === 0) return;
+    const matched =
+      (activeResultFieldRef.modeId
+        ? nativeModes.find((m) => m.id === activeResultFieldRef.modeId)
+        : undefined) ??
+      (activeResultFieldRef.modeIndex != null
+        ? nativeModes.find(
+            (m) =>
+              m.modeIndex === activeResultFieldRef.modeIndex &&
+              (activeResultFieldRef.sampleIndex == null ||
+                (m.sampleIndex ?? 0) === activeResultFieldRef.sampleIndex),
+          )
+        : undefined);
+    if (!matched) return;
+    lastSyncedActiveFieldRefId.current = activeResultFieldRef.id;
+    eigensolveModuleStore.setSelectedModeForOwner(scopedSourceKey, matched.id);
+  }, [activeResultFieldRef, activeSource, scopedSourceKey]);
 }

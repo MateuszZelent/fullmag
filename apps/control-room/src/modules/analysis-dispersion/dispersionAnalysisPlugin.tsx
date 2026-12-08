@@ -14,6 +14,7 @@ import {
 } from "@/kernel/analysis";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
+import { BlochDispersionBandCard } from "./components/BlochDispersionBandCard";
 import { Dispersion1DCutCard } from "./components/Dispersion1DCutCard";
 import { Dispersion3DCanvas } from "./components/Dispersion3DCanvas";
 import { DispersionLeftPanel } from "./components/DispersionLeftPanel";
@@ -50,6 +51,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   );
   const [registryRev, setRegistryRev] = useState(0);
   const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
+  const nativeBlochDispersion = useDispersionSelector((s) => s.nativeBlochDispersion);
 
   useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
 
@@ -74,6 +76,19 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     () => (nativeFourierSpectrum ? buildFourierDispersionHeatmap(nativeFourierSpectrum) : null),
     [nativeFourierSpectrum],
   );
+  const nativeBlochPoints = useMemo(
+    () =>
+      nativeBlochDispersion
+        ? nativeBlochDispersion.modes.map((m) => ({
+            kCoordRadPerUm: m.kCoordRadPerUm,
+            kzRadPerUm: m.kVectorRadPerM[2] * 1e-6,
+            kyRadPerUm: m.kVectorRadPerM[1] * 1e-6,
+            freqGHz: m.frequencyGHz,
+            intensity: 1,
+          }))
+        : undefined,
+    [nativeBlochDispersion],
+  );
 
   const bundle = useMemo(
     () => {
@@ -92,6 +107,9 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         nativeFourierHeatmap: nativeFourierGrid?.heatmap1D ?? null,
         nativeFourierPoints: nativeFourierGrid?.simulated1DPoints,
         nativeFourierModeCount: nativeFourierSpectrum?.modes.length ?? null,
+        nativeBlochPoints,
+        nativeBlochModeCount: nativeBlochDispersion?.modes.length ?? null,
+        nativeBlochKPointCount: nativeBlochDispersion?.samples.length ?? null,
         api: kernelApi,
         sessionScopeKey: activeSessionScopeKey,
         ridgeSnrThresholdDb,
@@ -108,6 +126,8 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       f0GHz,
       kernelApi,
       material,
+      nativeBlochDispersion,
+      nativeBlochPoints,
       nativeFourierGrid,
       nativeFourierSpectrum,
       pathKind,
@@ -169,6 +189,10 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         />
       )}
 
+      {!nativeFourierSpectrum && nativeBlochDispersion && (
+        <BlochDispersionBandCard payload={nativeBlochDispersion} />
+      )}
+
       <div
         style={{
           display: "grid",
@@ -181,7 +205,11 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         <Ifc2DCanvas bundle={bundle} />
       </div>
 
-      <Dispersion1DCutCard bundle={bundle} />
+      <Dispersion1DCutCard
+        bundle={bundle}
+        nativeFourierGrid={nativeFourierGrid}
+        nativeFourierSpectrum={nativeFourierSpectrum}
+      />
     </div>
   );
 }

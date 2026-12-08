@@ -7,6 +7,7 @@ import {
   useAnalysisRunCatalogSelector,
 } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
+import { loadNativeBlochDispersionForSource } from "@/shared/domain/analysis/blochDispersionLoader";
 import { extractScenePhysicsMaterialPatch } from "@/shared/domain/analysis/sceneMaterialSync";
 import { fetchRunScopedFourierSpectrumV1 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
@@ -59,6 +60,7 @@ export function useDispersionSessionSync(): void {
       activeSyncedMaterialKey = null;
       inFlightSourceKey = null;
       dispersionModuleStore.setNativeFourierSpectrum(null);
+      dispersionModuleStore.setNativeBlochDispersion(null);
       return;
     }
 
@@ -66,8 +68,9 @@ export function useDispersionSessionSync(): void {
       typeof kernelApi.getBaseUrl === "function" ? kernelApi.getBaseUrl() : "";
     const sourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::r${catalogRevision}`;
     const currentSpectrum = dispersionModuleStore.get().nativeFourierSpectrum;
+    const currentBloch = dispersionModuleStore.get().nativeBlochDispersion;
     if (
-      (activeSyncedSpectrumKey === sourceKey && currentSpectrum !== null) ||
+      (activeSyncedSpectrumKey === sourceKey && (currentSpectrum !== null || currentBloch !== null)) ||
       inFlightSourceKey === sourceKey
     ) {
       return;
@@ -168,19 +171,48 @@ export function useDispersionSessionSync(): void {
       return null;
     };
 
+    const loadBlochDispersion = async () => {
+      if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
+        return null;
+      }
+      return loadNativeBlochDispersionForSource(
+        activeSource,
+        {
+          clientOptions: {
+            api: kernelApi,
+            ...(activeSessionScopeKey ? { sessionScopeKey: activeSessionScopeKey } : {}),
+            sessionless: true,
+          },
+        },
+        controller.signal,
+      );
+    };
+
     void loadFourierSpectrum()
-      .then((resource) => {
+      .then(async (resource) => {
         if (!alive || controller.signal.aborted) return;
-        activeSyncedSpectrumKey = sourceKey;
-        const parsed =
+        const parsedFourier =
           resource?.status === "ready"
             ? parseNativeFourierSpectrumPayload(resource.payload)
             : null;
-        dispersionModuleStore.setNativeFourierSpectrum(parsed);
+        dispersionModuleStore.setNativeFourierSpectrum(parsedFourier);
+        if (parsedFourier) {
+          activeSyncedSpectrumKey = sourceKey;
+          dispersionModuleStore.setNativeBlochDispersion(null);
+          return;
+        }
+        const parsedBloch = await loadBlochDispersion().catch(() => null);
+        if (!alive || controller.signal.aborted) return;
+        activeSyncedSpectrumKey = sourceKey;
+        dispersionModuleStore.setNativeBlochDispersion(parsedBloch);
       })
-      .catch(() => {
+      .catch(async () => {
         if (!alive || controller.signal.aborted) return;
         dispersionModuleStore.setNativeFourierSpectrum(null);
+        const parsedBloch = await loadBlochDispersion().catch(() => null);
+        if (!alive || controller.signal.aborted) return;
+        activeSyncedSpectrumKey = sourceKey;
+        dispersionModuleStore.setNativeBlochDispersion(parsedBloch);
       })
       .finally(() => {
         if (inFlightSourceKey === sourceKey) {
@@ -197,6 +229,7 @@ export function useDispersionSessionSync(): void {
     };
   }, [
     activeSessionScopeKey,
+    activeSource,
     activeSourceFolderPath,
     activeSourceId,
     activeSourceKind,

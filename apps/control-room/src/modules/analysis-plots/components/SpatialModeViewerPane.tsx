@@ -53,6 +53,7 @@ import {
   type StandaloneField3DGeometry,
 } from "@/modules/viewport-3d/public";
 import { useThemeRevision } from "@/shared/charts/useThemeRevision";
+import { formatBlochWavevector } from "@/shared/domain/analysis/eigenWavevector";
 import {
   captureElementCanvasesPng,
   captureElementCanvasesToCanvas,
@@ -1737,6 +1738,12 @@ export function SpatialModeViewerPane({
     primaryResolved.data?.label ??
     (mode === "compare-ab" ? "Mode A vs B" : mode === "3d" ? "Analyze 3D" : "Analyze 2D");
   const freqBadge = formatFrequencyGHz(primaryRef?.frequencyHz ?? primaryResolved.data?.frequencyHz);
+  const kBadge =
+    primaryRef?.wavevectorLabel ??
+    (primaryRef?.kVectorRadPerM ? formatBlochWavevector(primaryRef.kVectorRadPerM) : null);
+  const secondaryKBadge =
+    secondaryRef?.wavevectorLabel ??
+    (secondaryRef?.kVectorRadPerM ? formatBlochWavevector(secondaryRef.kVectorRadPerM) : null);
   const discretizationTag =
     primaryResolved.data?.kind === "fem-surface"
       ? "FEM surface"
@@ -1766,6 +1773,11 @@ export function SpatialModeViewerPane({
             {titleLabel}
           </h3>
           {freqBadge ? <span className="fm-spatial-viewer__meta">{freqBadge}</span> : null}
+          {kBadge ? (
+            <span className="fm-spatial-viewer__meta" data-slot="spatial-viewer-k-badge">
+              {kBadge}
+            </span>
+          ) : null}
           <span className="fm-spatial-viewer__meta">{discretizationTag}</span>
         </div>
 
@@ -2141,6 +2153,7 @@ export function SpatialModeViewerPane({
               <div className="fm-spatial-viewer__compare-label">
                 <span>Mode A: {primaryRef?.label ?? "Primary"}</span>
                 {freqBadge ? <span>{freqBadge}</span> : null}
+                {kBadge ? <span>{kBadge}</span> : null}
               </div>
               <div
                 className={cn(
@@ -2169,6 +2182,7 @@ export function SpatialModeViewerPane({
                     )}
                   </span>
                 ) : null}
+                {secondaryKBadge ? <span>{secondaryKBadge}</span> : null}
               </div>
               {secondarySlice ? (
                 <div

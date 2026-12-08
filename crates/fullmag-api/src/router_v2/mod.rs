@@ -278,6 +278,14 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_sessionless_run_eigen_fourier_spectrum_v1),
         )
         .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v2",
+            get(handlers::analysis::get_sessionless_run_eigen_fourier_spectrum_v2),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-query",
+            get(handlers::analysis::query_sessionless_run_eigen_fourier_k),
+        )
+        .route(
             "/v2/analysis/runs/:run_id/frequency-domain/response/magnetic-sweep",
             get(handlers::analysis::get_sessionless_run_response_magnetic_sweep),
         )
@@ -1373,6 +1381,14 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
             get(handlers::analysis::get_frequency_domain_eigen_fourier_spectrum_v1),
+        )
+        .route(
+            "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2",
+            get(handlers::analysis::get_frequency_domain_eigen_fourier_spectrum_v2),
+        )
+        .route(
+            "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-query",
+            get(handlers::analysis::query_frequency_domain_eigen_fourier_k),
         )
         .route(
             "/v2/sessions/current/analysis/frequency-domain/eigen/branches.v2",

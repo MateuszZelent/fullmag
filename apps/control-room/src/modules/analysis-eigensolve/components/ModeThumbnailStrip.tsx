@@ -6,6 +6,7 @@ import { KernelContext } from "@/kernel/KernelContext";
 import { analysisContextStore } from "@/kernel/analysis";
 import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
 import { useThemeRevision } from "@/shared/charts/useThemeRevision";
+import { formatModeWavevectorBadge } from "@/shared/domain/analysis/eigenWavevector";
 import { Badge } from "@/shared/ui/Badge";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import {
@@ -21,10 +22,12 @@ export interface ModeThumbnailStripProps {
   readonly modes: readonly EigenModeEntry[];
   readonly selectedModeId: string | null;
   readonly ownerScopeKey?: string | null;
+  readonly isMultiK?: boolean;
 }
 
 const SORT_OPTIONS: readonly { label: string; value: EigenModeSortKey }[] = [
   { label: "f", value: "frequency" },
+  { label: "k", value: "wavevector" },
   { label: "η_ν", value: "eta" },
   { label: "V_eff/V", value: "veff" },
   { label: "α_eff", value: "alpha_eff" },
@@ -106,10 +109,14 @@ export function ModeThumbnailStrip({
   modes,
   selectedModeId,
   ownerScopeKey = null,
+  isMultiK = false,
 }: ModeThumbnailStripProps): JSX.Element {
   const kernel = useContext(KernelContext);
   const analysisContext = kernel?.analysisContext ?? analysisContextStore;
   const sortBy = useEigensolveSelector((s) => s.sortBy);
+  const detectedMultiK =
+    isMultiK ||
+    new Set(modes.map((m) => m.sampleId ?? `sample-${m.sampleIndex ?? 0}`)).size > 1;
 
   return (
     <section
@@ -156,6 +163,13 @@ export function ModeThumbnailStrip({
         ) : (
           modes.map((mode) => {
             const isSelected = mode.id === selectedModeId;
+            const kCompact = formatModeWavevectorBadge({
+              kVectorRadPerM: mode.kVectorRadPerM,
+              sampleLabel: mode.sampleLabel,
+              fourierPeak: mode.fourierPeak,
+              isMultiK: detectedMultiK,
+              compact: true,
+            });
             return (
               <button
                 key={mode.id}
@@ -201,6 +215,21 @@ export function ModeThumbnailStrip({
                 <span style={{ fontSize: 11, color: "var(--fm-text-secondary)" }}>
                   {formatEigenNumber(mode.frequencyGHz, 2, "GHz")}
                 </span>
+                {kCompact ? (
+                  <span
+                    data-slot="thumbnail-k-label"
+                    style={{
+                      fontSize: 10,
+                      color: "var(--fm-analyze-accent, var(--fm-accent))",
+                      maxWidth: 98,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {kCompact}
+                  </span>
+                ) : null}
                 <span style={{ fontSize: 10, color: "var(--fm-text-muted)" }}>
                   {Number.isFinite(mode.eta) || Number.isFinite(mode.veffRatio)
                     ? `η=${formatEigenNumber(mode.eta, 2)} · V=${formatEigenNumber(mode.veffRatio, 2)}`

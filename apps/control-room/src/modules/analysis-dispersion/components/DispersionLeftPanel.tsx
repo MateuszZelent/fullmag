@@ -50,9 +50,19 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
   const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
+  const nativeBlochDispersion = useDispersionSelector((s) => s.nativeBlochDispersion);
   const nativeFourierGrid = nativeFourierSpectrum
     ? buildFourierDispersionHeatmap(nativeFourierSpectrum)
     : null;
+  const nativeBlochPoints = nativeBlochDispersion
+    ? nativeBlochDispersion.modes.map((m) => ({
+        kCoordRadPerUm: m.kCoordRadPerUm,
+        kzRadPerUm: m.kVectorRadPerM[2] * 1e-6,
+        kyRadPerUm: m.kVectorRadPerM[1] * 1e-6,
+        freqGHz: m.frequencyGHz,
+        intensity: 1,
+      }))
+    : undefined;
 
   const bundle = resolveDispersionBundle({
     activeSource,
@@ -70,6 +80,9 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     nativeFourierHeatmap: nativeFourierGrid?.heatmap1D ?? null,
     nativeFourierPoints: nativeFourierGrid?.simulated1DPoints,
     nativeFourierModeCount: nativeFourierSpectrum?.modes.length ?? null,
+    nativeBlochPoints,
+    nativeBlochModeCount: nativeBlochDispersion?.modes.length ?? null,
+    nativeBlochKPointCount: nativeBlochDispersion?.samples.length ?? null,
     api: kernelApi,
     sessionScopeKey: activeSessionScopeKey,
   });
@@ -92,7 +105,9 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         </strong>
         <Badge
           variant={
-            bundle.hasSimulated2DGrid || bundle.hasSimulatedFourierSpectrum
+            bundle.hasSimulated2DGrid ||
+            bundle.hasSimulatedFourierSpectrum ||
+            nativeBlochDispersion != null
               ? "accent"
               : "warning"
           }
@@ -136,8 +151,30 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
             </span>
           </div>
         ) : null}
+        {!nativeFourierSpectrum && nativeBlochDispersion ? (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 2,
+              padding: "var(--fm-space-2)",
+              border: "1px solid var(--fm-accent)",
+              borderRadius: "var(--fm-radius-md)",
+              background: "var(--fm-bg-surface)",
+              fontSize: "var(--fm-font-size-xs)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-1)" }}>
+              <strong style={{ color: "var(--fm-text-primary)" }}>FEM Bloch f(k)</strong>
+              <Badge variant="accent">{nativeBlochDispersion.modes.length} modes</Badge>
+            </div>
+            <span style={{ color: "var(--fm-text-muted)" }}>
+              Bloch / Floquet KPath · {nativeBlochDispersion.samples.length} k-pts · {nativeBlochDispersion.branchCount} branches
+            </span>
+          </div>
+        ) : null}
         {bundle.availableDerivedDatasets.length === 0 ? (
-          nativeFourierSpectrum ? null : (
+          nativeFourierSpectrum || nativeBlochDispersion ? null : (
             <div
               style={{
                 padding: "var(--fm-space-2)",

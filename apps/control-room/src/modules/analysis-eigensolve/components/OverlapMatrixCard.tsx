@@ -4,6 +4,10 @@ import { useContext, useEffect, useRef, type JSX } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import { analysisContextStore } from "@/kernel/analysis";
+import {
+  formatModeWavevectorBadge,
+  isZeroWavevector,
+} from "@/shared/domain/analysis/eigenWavevector";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import {
@@ -242,37 +246,58 @@ export function OverlapMatrixCard({
       )}
 
       {/* Verba-Korber global mode diagnostics strip */}
-      {selected && (
-        <div
-          className="fm-analysis-plots__status"
-          style={{ fontSize: "var(--fm-font-size-xs)", fontVariantNumeric: "tabular-nums" }}
-        >
-          <div>
-            <span style={{ color: "var(--fm-text-muted)" }}>Ellipticity ℰ_ν: </span>
-            <strong>{formatEigenNumber(selected.ellipticityFactor, 2)}</strong>
+      {selected && (() => {
+        const isMultiK = bundle.spectrumContext.kind === "dispersion";
+        const wavevectorText = formatModeWavevectorBadge({
+          kVectorRadPerM: selected.kVectorRadPerM,
+          sampleLabel: selected.sampleLabel,
+          fourierPeak: selected.fourierPeak,
+          isMultiK,
+          compact: false,
+          includeK0Context: true,
+        });
+        const hasNonZeroBlochK =
+          selected.kVectorRadPerM != null && !isZeroWavevector(selected.kVectorRadPerM);
+        return (
+          <div
+            className="fm-analysis-plots__status"
+            style={{ fontSize: "var(--fm-font-size-xs)", fontVariantNumeric: "tabular-nums" }}
+          >
+            {wavevectorText ? (
+              <div data-slot="mode-wavevector-diagnostic">
+                <span style={{ color: "var(--fm-text-muted)" }}>Wavevector k: </span>
+                <strong>{wavevectorText}</strong>
+              </div>
+            ) : null}
+            <div>
+              <span style={{ color: "var(--fm-text-muted)" }}>Ellipticity ℰ_ν: </span>
+              <strong>{formatEigenNumber(selected.ellipticityFactor, 2)}</strong>
+            </div>
+            <div>
+              <span style={{ color: "var(--fm-text-muted)" }}>V_eff / V: </span>
+              <strong>{formatEigenNumber(selected.veffRatio, 3)}</strong>
+            </div>
+            <div>
+              <span style={{ color: "var(--fm-text-muted)" }}>α_eff: </span>
+              <strong>{formatEigenNumber(selected.alphaEff, 5)}</strong>
+            </div>
+            <div>
+              <span style={{ color: "var(--fm-text-muted)" }}>Lifetime τ_ν: </span>
+              <strong>{formatEigenNumber(selected.lifetimeNs, 2, "ns")}</strong>
+            </div>
+            <div>
+              <span style={{ color: "var(--fm-text-muted)" }}>Decay L_dec: </span>
+              <strong>
+                {selected.decayLengthUm != null
+                  ? formatEigenNumber(selected.decayLengthUm, 2, "μm")
+                  : hasNonZeroBlochK
+                    ? "N/A (no v_g)"
+                    : "N/A (k = 0)"}
+              </strong>
+            </div>
           </div>
-          <div>
-            <span style={{ color: "var(--fm-text-muted)" }}>V_eff / V: </span>
-            <strong>{formatEigenNumber(selected.veffRatio, 3)}</strong>
-          </div>
-          <div>
-            <span style={{ color: "var(--fm-text-muted)" }}>α_eff: </span>
-            <strong>{formatEigenNumber(selected.alphaEff, 5)}</strong>
-          </div>
-          <div>
-            <span style={{ color: "var(--fm-text-muted)" }}>Lifetime τ_ν: </span>
-            <strong>{formatEigenNumber(selected.lifetimeNs, 2, "ns")}</strong>
-          </div>
-          <div>
-            <span style={{ color: "var(--fm-text-muted)" }}>Decay L_dec: </span>
-            <strong>
-              {selected.decayLengthUm != null
-                ? formatEigenNumber(selected.decayLengthUm, 2, "μm")
-                : "N/A (k = 0)"}
-            </strong>
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Clickable N x N Overlap Matrix */}
       <div style={{ padding: "var(--fm-space-3)", overflowX: "auto", minInlineSize: 0 }}>
