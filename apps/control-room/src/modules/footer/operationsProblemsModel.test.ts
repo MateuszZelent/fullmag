@@ -6,7 +6,9 @@ import type {
   MeshActiveBuildResource,
   MeshLastSuccessfulBuildResource,
   SimulationPreparationResource,
+  StageExecutionResource,
 } from "@/kernel/api/apiTypes";
+import type { SessionErrorEntry } from "@/kernel/diagnostics/sessionErrorStore";
 
 import {
   buildProblemsProjection,
@@ -223,5 +225,123 @@ describe("operationsProblemsModel", () => {
     expect(fullReport).toContain("Projection gaps:");
     expect(fullReport).toContain("Commands: showing stale published data");
     expect(fullReport).toContain("MESH_BUILD_FAILED");
+  });
+
+  it("includes session errors and failed stage executions so Problems never shows 0 when badge is non-zero", () => {
+    const sessionErrors: SessionErrorEntry[] = [
+      {
+        id: "err-1",
+        fingerprint: "fp-1",
+        category: "api",
+        severity: "error",
+        source: "http-client",
+        code: "HTTP_404",
+        title: "API HTTP 404",
+        message: "GET /v2/sessions/current/simulation/preparation failed",
+        detail: "attempt 1",
+        path: "/v2/sessions/current/simulation/preparation",
+        requestId: "req-404",
+        firstSeenMs: 1000,
+        lastSeenMs: 2000,
+        count: 2,
+        sessionId: "sess-1",
+      },
+      {
+        id: "warn-1",
+        fingerprint: "fp-2",
+        category: "frontend",
+        severity: "warning",
+        source: "viewport",
+        code: null,
+        title: "WebGL context warning",
+        message: "Slow shader compile",
+        detail: null,
+        path: null,
+        requestId: null,
+        firstSeenMs: 1500,
+        lastSeenMs: 1500,
+        count: 1,
+        sessionId: "sess-1",
+      },
+    ];
+
+    const stageExecution: StageExecutionResource = {
+      active_stage_index: null,
+      active_stage_kind: null,
+      completed_stage_indexes: [0],
+      request_scope_epoch: "scope-1",
+      revision: 9,
+      run_id: "run-live-1",
+      runtime_state: "failed",
+      session_epoch: "sess-1@1",
+      session_id: "sess-1",
+      stage_statuses: ["completed", "failed"],
+      stages: [
+        {
+          converged: true,
+          index: 0,
+          kind: "relax",
+          label: "Relax 1",
+          stage_id: "relax",
+          status: "completed",
+        },
+        {
+          command_id: "cmd-solve-2",
+          converged: false,
+          index: 1,
+          kind: "eigenmodes",
+          label: "Eigenmodes 2",
+          progress_detail: "native FEM modal generation exceeds the accepted artifact budget",
+          reason: "backend_error",
+          stage_id: "eigenmodes",
+          status: "failed",
+        },
+      ],
+      total_stages: 2,
+    };
+
+    const model = buildProblemsProjection({
+      commandQueue: null,
+      geometryDiagnostics: null,
+      latestSuccessfulMesh: null,
+      meshBuild: null,
+      preparation: null,
+      sessionErrors,
+      stageExecution,
+    });
+
+    expect(model.errorCount).toBe(2);
+    expect(model.warningCount).toBe(1);
+    expect(model.rows).toHaveLength(3);
+
+    const apiRow = model.rows.find((row) => row.id === "session:err-1");
+    expect(apiRow).toMatchObject({
+      code: "HTTP_404",
+      correlationId: "req-404",
+      revision: "×2",
+      severity: "error",
+      source: "Session",
+      targetAction: { kind: "open-logs", label: "Open Logs", reason: "HTTP_404" },
+    });
+    expect(apiRow?.detail).toContain("×2 occurrences");
+
+    const stageRow = model.rows.find((row) => row.id === "stage:eigenmodes:1");
+    expect(stageRow).toMatchObject({
+      code: "STAGE_BACKEND_ERROR",
+      commandId: "cmd-solve-2",
+      revision: "9",
+      severity: "error",
+      source: "Stage",
+      stageId: "eigenmodes",
+      targetAction: { kind: "open-operations", label: "View in Operations", reason: "eigenmodes" },
+    });
+    expect(stageRow?.message).toContain("exceeds the accepted artifact budget");
+
+    expect(
+      filterProblemRows(model.rows, { query: "", severity: "all", source: "Session" }),
+    ).toHaveLength(2);
+    expect(
+      filterProblemRows(model.rows, { query: "", severity: "all", source: "Stage" }),
+    ).toHaveLength(1);
   });
 });

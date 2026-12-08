@@ -83,7 +83,8 @@ import { FooterDiagnostics } from "./FooterDiagnostics";
 import { FooterTelemetry } from "./FooterTelemetry";
 import { footerTelemetryStatusEquals, resolveFooterAntennaStage, resolveFooterEigensolveStage, selectFooterTelemetryStatus } from "./FooterTelemetry.model";
 import { DiagnosticRecorderFooterPanel } from "./DiagnosticRecorderFooterPanel";
-import { ProblemsPanel } from "./OperationsProblemsPanel";
+import { buildProblemsProjection } from "./operationsProblemsModel";
+import { ProblemsPanel, type ProblemsPanelCounts } from "./OperationsProblemsPanel";
 import { RunProgressPanel } from "./RunProgressPanel";
 import { TransportLogTable } from "./TransportLogTable";
 
@@ -184,20 +185,47 @@ function FooterModuleContent({ kernel }: ModuleProps) {
   const sessionErrors = useSessionErrors();
   const recorderBadge = useRecorderBadgeState(kernel.diagnosticRecorder);
   const logErrorCount = useLogErrorCount(kernel);
+  const [panelProblemCounts, setPanelProblemCounts] = useState<{
+    sessionKey: string | null;
+    errorCount: number;
+    warningCount: number;
+  } | null>(null);
+  const handleProblemCountsChange = useCallback(
+    (counts: ProblemsPanelCounts) => {
+      setPanelProblemCounts((prev) =>
+        prev &&
+        prev.sessionKey === sessionKey &&
+        prev.errorCount === counts.errorCount &&
+        prev.warningCount === counts.warningCount
+          ? prev
+          : { sessionKey, errorCount: counts.errorCount, warningCount: counts.warningCount },
+      );
+    },
+    [sessionKey],
+  );
   const failedStageCount = useMemo(
     () => (stageExecution.data?.stages ?? []).filter((stage) => stage.status === "failed").length,
     [stageExecution.data],
   );
-  const problemErrorCount = useMemo(
+  const baselineProblems = useMemo(
     () =>
-      sessionErrors.entries.filter((entry) => entry.severity === "error").length +
-      failedStageCount,
-    [failedStageCount, sessionErrors.entries],
+      buildProblemsProjection({
+        commandQueue: null,
+        geometryDiagnostics: null,
+        latestSuccessfulMesh: null,
+        meshBuild: null,
+        preparation: null,
+        sessionErrors: sessionErrors.entries,
+        stageExecution: stageExecution.data,
+      }),
+    [sessionErrors.entries, stageExecution.data],
   );
-  const problemWarningCount = useMemo(
-    () => sessionErrors.entries.filter((entry) => entry.severity === "warning").length,
-    [sessionErrors.entries],
-  );
+  const effectiveProblemCounts =
+    activeTab === "problems" && panelProblemCounts?.sessionKey === sessionKey
+      ? panelProblemCounts
+      : baselineProblems;
+  const problemErrorCount = effectiveProblemCounts.errorCount;
+  const problemWarningCount = effectiveProblemCounts.warningCount;
   const problemBadgeCount = problemErrorCount > 0 ? problemErrorCount : problemWarningCount;
   const problemBadgeTone = problemErrorCount > 0 ? "danger" : "warning";
   const backendErrorCount = useMemo(
@@ -553,7 +581,11 @@ function FooterModuleContent({ kernel }: ModuleProps) {
       <TabsContent value="problems" className={FOOTER_CONTENT_CLASS_NAME}>
         {activeTab === "problems" ? (
           <div className={FOOTER_PANEL_CLASS_NAME}>
-            <ProblemsPanel />
+            <ProblemsPanel
+              onCountsChange={handleProblemCountsChange}
+              sessionErrors={sessionErrors.entries}
+              stageExecution={stageExecution.data}
+            />
           </div>
         ) : null}
       </TabsContent>

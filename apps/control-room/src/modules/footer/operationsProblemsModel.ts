@@ -4,7 +4,9 @@ import type {
   MeshActiveBuildResource,
   MeshLastSuccessfulBuildResource,
   SimulationPreparationResource,
+  StageExecutionResource,
 } from "@/kernel/api/apiTypes";
+import type { SessionErrorEntry } from "@/kernel/diagnostics/sessionErrorStore";
 
 export type ProblemTargetAction =
   | { kind: "focus-object"; label: string; objectId: string }
@@ -24,7 +26,7 @@ export interface ProblemProjectionRow {
   objectId?: string | null;
   revision: string;
   severity: "error" | "info" | "warning";
-  source: "Command" | "Geometry" | "Mesh" | "Preparation";
+  source: "Command" | "Geometry" | "Mesh" | "Preparation" | "Session" | "Stage";
   stageId?: string | null;
   targetAction?: ProblemTargetAction | null;
 }
@@ -59,6 +61,8 @@ interface ProblemsProjectionInput {
   meshBuild: MeshActiveBuildResource | null;
   preparation: SimulationPreparationResource | null;
   resources?: readonly ProjectionResourceState[];
+  sessionErrors?: readonly SessionErrorEntry[];
+  stageExecution?: StageExecutionResource | null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -203,6 +207,81 @@ export function buildProblemsProjection(
         label: "View in Operations",
         reason: command.command_id,
       },
+    });
+  }
+
+  for (const stage of input.stageExecution?.stages ?? []) {
+    if (stage.status.trim().toLowerCase() !== "failed") continue;
+    const stageName = display(stage.label ?? stage.stage_id, `Stage ${stage.index + 1}`);
+    const code = stage.reason
+      ? `STAGE_${stage.reason.trim().toUpperCase()}`
+      : "STAGE_FAILED";
+    rows.push({
+      code,
+      commandId: stage.command_id ?? null,
+      detail: [
+        stageName,
+        stage.kind ? `kind ${stage.kind}` : null,
+        stage.reason ? `reason ${stage.reason}` : null,
+        input.stageExecution?.run_id ? `run ${input.stageExecution.run_id}` : null,
+      ]
+        .filter((value): value is string => Boolean(value))
+        .join(" · "),
+      id: `stage:${stage.stage_id}:${stage.index}`,
+      message: display(
+        stage.progress_detail ?? stage.progress_label,
+        `Stage "${stageName}" failed without a published detail`,
+      ),
+      revision: display(input.stageExecution?.revision),
+      severity: "error",
+      source: "Stage",
+      stageId: stage.stage_id,
+      targetAction: {
+        kind: "open-operations",
+        label: "View in Operations",
+        reason: stage.stage_id,
+      },
+    });
+  }
+
+  for (const entry of input.sessionErrors ?? []) {
+    const code =
+      entry.code && entry.code.trim().length > 0
+        ? entry.code.trim()
+        : `SESSION_${entry.category.toUpperCase()}_${entry.severity.toUpperCase()}`;
+    const title = entry.title.trim();
+    const body = entry.message.trim();
+    const message =
+      title && body && title !== body
+        ? `${title}: ${body}`
+        : body || title || "Session diagnostic error";
+    const detail =
+      [
+        entry.category.toUpperCase(),
+        entry.source.trim() || null,
+        entry.path?.trim() || null,
+        entry.count > 1 ? `×${entry.count} occurrences` : null,
+        entry.detail?.trim() || null,
+      ]
+        .filter((value): value is string => Boolean(value))
+        .join(" · ") || "Session diagnostic entry";
+    rows.push({
+      code,
+      correlationId: entry.requestId ?? null,
+      detail,
+      id: `session:${entry.id}`,
+      message,
+      revision: entry.count > 1 ? `×${entry.count}` : "live",
+      severity: entry.severity,
+      source: "Session",
+      targetAction:
+        entry.category === "api" || entry.category === "backend"
+          ? {
+              kind: "open-logs",
+              label: "Open Logs",
+              reason: code,
+            }
+          : null,
     });
   }
 

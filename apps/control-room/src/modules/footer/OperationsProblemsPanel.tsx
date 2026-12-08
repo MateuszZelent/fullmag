@@ -13,13 +13,21 @@ import {
 } from "lucide-react";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 
+import type { StageExecutionResource } from "@/kernel/api/apiTypes";
+import {
+  useSessionErrors,
+  type SessionErrorEntry,
+} from "@/kernel/diagnostics/sessionErrorStore";
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   useGeometryDiagnosticsResource,
   useMeshBuildCurrent,
   useMeshBuildLatestSuccessful,
 } from "@/kernel/resources/geometryLifecycleResources";
-import { useCommandQueueResource } from "@/kernel/resources/studyRuntimeResources";
+import {
+  useCommandQueueResource,
+  useStageExecutionResource,
+} from "@/kernel/resources/studyRuntimeResources";
 import { useSimulationPreparation } from "@/kernel/resources/useSimulationPreparation";
 import { copyTextToClipboard } from "@/shared/browser/copyTextToClipboard";
 import { Button } from "@/shared/ui/Button";
@@ -36,28 +44,70 @@ import {
   type ProblemTargetAction,
 } from "./operationsProblemsModel";
 
-export function ProblemsPanel() {
+export interface ProblemsPanelCounts {
+  readonly errorCount: number;
+  readonly warningCount: number;
+}
+
+export function ProblemsPanel({
+  onCountsChange,
+  sessionErrors: propSessionErrors,
+  stageExecution: propStageExecution,
+}: {
+  onCountsChange?: (counts: ProblemsPanelCounts) => void;
+  sessionErrors?: readonly SessionErrorEntry[];
+  stageExecution?: StageExecutionResource | null;
+} = {}) {
   const kernel = useContext(KernelContext);
   const commandQueue = useCommandQueueResource();
   const geometryDiagnostics = useGeometryDiagnosticsResource();
   const latestSuccessfulMesh = useMeshBuildLatestSuccessful();
   const meshBuild = useMeshBuildCurrent();
   const preparation = useSimulationPreparation();
-
-  const model = buildProblemsProjection({
-    commandQueue: commandQueue.data,
-    geometryDiagnostics: geometryDiagnostics.data,
-    latestSuccessfulMesh: latestSuccessfulMesh.data,
-    meshBuild: meshBuild.data,
-    preparation: preparation.data,
-    resources: [
-      resourceState("Commands", commandQueue),
-      resourceState("Geometry diagnostics", geometryDiagnostics),
-      resourceState("Latest successful mesh", latestSuccessfulMesh),
-      resourceState("Mesh builds", meshBuild),
-      resourceState("Preparation", preparation),
-    ],
+  const storeSessionErrors = useSessionErrors();
+  const ownStageExecution = useStageExecutionResource({
+    enabled: propStageExecution === undefined,
   });
+
+  const effectiveSessionErrors = propSessionErrors ?? storeSessionErrors.entries;
+  const effectiveStageExecution =
+    propStageExecution !== undefined ? propStageExecution : ownStageExecution.data;
+
+  const model = useMemo(
+    () =>
+      buildProblemsProjection({
+        commandQueue: commandQueue.data,
+        geometryDiagnostics: geometryDiagnostics.data,
+        latestSuccessfulMesh: latestSuccessfulMesh.data,
+        meshBuild: meshBuild.data,
+        preparation: preparation.data,
+        resources: [
+          resourceState("Commands", commandQueue),
+          resourceState("Geometry diagnostics", geometryDiagnostics),
+          resourceState("Latest successful mesh", latestSuccessfulMesh),
+          resourceState("Mesh builds", meshBuild),
+          resourceState("Preparation", preparation),
+        ],
+        sessionErrors: effectiveSessionErrors,
+        stageExecution: effectiveStageExecution,
+      }),
+    [
+      commandQueue,
+      effectiveSessionErrors,
+      effectiveStageExecution,
+      geometryDiagnostics,
+      latestSuccessfulMesh,
+      meshBuild,
+      preparation,
+    ],
+  );
+
+  useEffect(() => {
+    onCountsChange?.({
+      errorCount: model.errorCount,
+      warningCount: model.warningCount,
+    });
+  }, [model.errorCount, model.warningCount, onCountsChange]);
 
   const handleNavigate = kernel
     ? (action: ProblemTargetAction) => {
@@ -454,7 +504,9 @@ function ProblemListItem({
         </button>
 
         <span className="fm-problems__revision" title={`Revision ${row.revision}`}>
-          rev {row.revision}
+          {row.revision === "live" || row.revision.startsWith("×")
+            ? row.revision
+            : `rev ${row.revision}`}
         </span>
 
         <div className="fm-problems__row-actions">
@@ -568,7 +620,7 @@ function ProblemListItem({
                 <ArrowUpRight size={12} aria-hidden="true" />
               </Button>
             ) : null}
-            {onNavigate && row.source !== "Geometry" ? (
+            {onNavigate && row.source !== "Geometry" && row.targetAction?.kind !== "open-logs" ? (
               <Button
                 type="button"
                 size="sm"
