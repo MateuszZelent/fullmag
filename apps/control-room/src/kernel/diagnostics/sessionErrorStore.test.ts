@@ -1539,6 +1539,49 @@ describe("sessionErrorStore", () => {
       }),
     ]);
   });
+
+  it("prunes matching unscoped global entries from memory and storage without touching other errors", () => {
+    const storage = createMemoryStorage();
+    const store = createSessionErrorStore({ storage });
+
+    store.record({
+      category: "api",
+      code: "HTTP_502",
+      message: "attempt 1",
+      path: "GET /v2/platform/instances",
+      source: "http",
+      timestampMs: 1_000,
+      title: "API HTTP 502",
+    });
+    store.record({
+      category: "frontend",
+      code: "UNHANDLED_REJECTION",
+      message: "Keep unrelated error",
+      source: "window.unhandledrejection",
+      timestampMs: 2_000,
+      title: "Unhandled rejection",
+    });
+
+    expect(store.getSnapshot().entries).toHaveLength(2);
+    const removed = store.pruneGlobalEntries(
+      (event) =>
+        event.category === "api" &&
+        event.path === "GET /v2/platform/instances" &&
+        event.code === "HTTP_502",
+    );
+
+    expect(removed).toBe(true);
+    expect(store.getSnapshot().entries).toHaveLength(1);
+    expect(store.getSnapshot().entries[0]?.message).toBe("Keep unrelated error");
+    const persisted = storage.getItem("fullmag:session-errors:outbox:v1:__global__");
+    expect(persisted).not.toContain("/v2/platform/instances");
+    expect(persisted).toContain("Keep unrelated error");
+
+    // Second prune with no remaining matches is a no-op.
+    expect(
+      store.pruneGlobalEntries((event) => event.path === "GET /v2/platform/instances"),
+    ).toBe(false);
+  });
 });
 
 function createMemoryStorage(): SessionErrorStorage & { keys: () => string[] } {

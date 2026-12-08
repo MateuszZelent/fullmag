@@ -7,7 +7,10 @@ import { Tabs, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 
 import { useKernel } from "../KernelContext";
 import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
-import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
+import {
+  shouldPollInstanceDiscoveryLive,
+  useInstanceDiscovery,
+} from "../resources/instanceDiscoveryResources";
 import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
 import { useActiveSessionId, useSessionCollection } from "../resources/useSessionCollection";
 import {
@@ -101,7 +104,15 @@ export function InstanceTabStrip() {
   // without a session) or any open instance tab. An idle workspace with no
   // instance tabs issues no discovery requests.
   const discovery = useInstanceDiscovery({
-    live: homeOpen || liveSessions.length === 0 || tabs.openPorts.length > 0,
+    live: shouldPollInstanceDiscoveryLive({
+      activeAnalyzeTabId: analyzeTabs.activeTabId,
+      activeInstancePort: tabs.activePort,
+      activeRemoteId: remote.activeRemoteId,
+      hasPreviewSelection: Boolean(previewId),
+      homeOpen,
+      liveSessionCount: liveSessions.length,
+      openInstanceTabCount: tabs.openPorts.length,
+    }),
   });
   const instances = new Map(
     (discovery.data?.instances ?? []).map((instance) => [instance.port, instance]),

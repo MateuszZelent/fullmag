@@ -6315,6 +6315,8 @@ export class ControlRoomApi {
           canonicalizeApiDiagnosticPath(path) === DIAGNOSTICS_RUN_PERFORMANCE_PATH &&
           response.status === 409 &&
           await hasApiErrorCode(response, PERFORMANCE_OBSERVATION_BUSY_CODE);
+        const willRetry =
+          attempt < maxAttempts && retryableGetStatus(method, response.status);
         this.requireApiInstanceCurrent();
         this.requestDiagnostics?.record({
           byteLength: byteLengthFromHeaders(response.headers),
@@ -6333,9 +6335,10 @@ export class ControlRoomApi {
           resourceKey: path,
           sessionScopeKey,
           status: response.status,
+          ...(willRetry ? { willRetry: true } : {}),
         });
 
-        if (attempt < maxAttempts && retryableGetStatus(method, response.status)) {
+        if (willRetry) {
           const delay = computeRetryDelayMs(
             this.retryDelayMs,
             attempt,

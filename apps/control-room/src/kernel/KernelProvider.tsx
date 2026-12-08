@@ -36,7 +36,7 @@ import {
   sessionEventsWsPath,
 } from "./api/apiRuntimeTarget";
 import { normalizeQuantityIdOrDefault } from "./api/quantityIds";
-import { isRequestDiagnosticFailure, RequestDiagnosticsController } from "./api/RequestDiagnosticsController";
+import { RequestDiagnosticsController } from "./api/RequestDiagnosticsController";
 import { GEOMETRY_LIFECYCLE_COMMANDS } from "./authoring/geometryLifecycleCommandContributions";
 import { MAGNETIZATION_TEXTURE_COMMANDS } from "./authoring/magnetization-texture/commands";
 import { REGION_COMMANDS } from "./authoring/regionCommandContributions";
@@ -67,6 +67,11 @@ import {
   buildSessionErrorScopeKey,
   sessionErrorStore,
 } from "./diagnostics/sessionErrorStore";
+import {
+  buildRequestSessionErrorInput,
+  isTransientPlatformDiscoveryRecovery,
+  isTransientPlatformDiscoverySessionError,
+} from "./diagnostics/requestSessionErrorPolicy";
 import { KernelContext } from "./KernelContext";
 import { LayoutController } from "./layout/LayoutController";
 import { SHELL_COMMANDS } from "./layout/shellCommands";
@@ -1303,42 +1308,18 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
   useEffect(() => {
     const apiBaseUrl = kernel.api.getBaseUrl();
     const unsubscribeRequests = kernel.diagnostics.subscribeRecords((entry) => {
-      const diagnosticPath = canonicalizeApiDiagnosticPath(entry.path);
-      if (diagnosticPath === DIAGNOSTICS_SESSION_ERRORS_PATH) return;
-      if (!isRequestDiagnosticFailure(entry)) return;
+      if (isTransientPlatformDiscoveryRecovery(entry)) {
+        sessionErrorStore.pruneGlobalEntries(
+          isTransientPlatformDiscoverySessionError,
+        );
+        return;
+      }
+      const errorInput = buildRequestSessionErrorInput(entry);
+      if (!errorInput) return;
       if ((entry.sessionScopeKey ?? null) !== (kernel.commands.getSessionScopeKey() ?? null)) return;
-      const statusLabel =
-        entry.status !== null ? `HTTP ${entry.status}` : entry.outcome;
       sessionErrorStore.recordForScope(
         buildSessionErrorScopeKey(apiBaseUrl, entry.sessionScopeKey ?? null),
-        {
-          category: "api",
-          code:
-            entry.status !== null
-              ? `HTTP_${entry.status}`
-              : entry.channel === "websocket"
-                ? "WS_ERROR"
-                : "NETWORK_ERROR",
-          detail: [
-            `Channel: ${entry.channel}`,
-            `Method: ${entry.method}`,
-            `Path: ${entry.path}`,
-            entry.status !== null ? `Status: ${entry.status}` : null,
-            entry.durationMs !== null ? `Duration: ${Math.round(entry.durationMs)} ms` : null,
-            entry.detail ? `Detail: ${entry.detail}` : null,
-          ]
-            .filter(Boolean)
-            .join("\n"),
-          message:
-            entry.detail ??
-            `${entry.method} ${entry.path} failed (${statusLabel}).`,
-          path: `${entry.method} ${entry.path}`,
-          requestId: entry.requestId,
-          severity: "error",
-          source: entry.channel === "websocket" ? "websocket" : "http",
-          timestampMs: entry.timestampMs,
-          title: `${entry.channel === "websocket" ? "WebSocket" : "API"} ${statusLabel}`,
-        },
+        errorInput,
       );
     });
 

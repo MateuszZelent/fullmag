@@ -891,6 +891,40 @@ class SessionErrorStore {
     this.publish(true);
   }
 
+  pruneGlobalEntries(
+    predicate: (event: SessionErrorOccurrence) => boolean,
+  ): boolean {
+    let changed = false;
+    const nextMemory = this.globalOutbox.occurrences.filter(
+      (item) => !predicate(item.event),
+    );
+    if (nextMemory.length !== this.globalOutbox.occurrences.length) {
+      this.globalOutbox = {
+        ...this.globalOutbox,
+        occurrences: nextMemory,
+      };
+      this.persistOutbox(null);
+      changed = true;
+    }
+
+    const diskOutbox = readOutbox(this.storage, null);
+    const nextDisk = diskOutbox.occurrences.filter(
+      (item) => !predicate(item.event),
+    );
+    if (nextDisk.length !== diskOutbox.occurrences.length) {
+      writeOutbox(this.storage, null, {
+        ...diskOutbox,
+        occurrences: nextDisk,
+      });
+      changed = true;
+    }
+
+    if (changed && !this.activeState()) {
+      this.publish(true);
+    }
+    return changed;
+  }
+
   getAppendBatch(scopeKey?: string): SessionErrorAppendRequest | null {
     const targetScope = scopeKey ?? this.scopeKey;
     if (!targetScope) return null;

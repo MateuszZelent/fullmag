@@ -4573,6 +4573,57 @@ describe("ControlRoomApi", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 
+  it("marks intermediate retryable GET responses with willRetry so only exhausted failures count as diagnostic failures", async () => {
+    const recoveredDiagnostics = new RequestDiagnosticsController();
+    const recoveredApi = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      diagnostics: recoveredDiagnostics,
+      fetchImpl: vi
+        .fn()
+        .mockResolvedValueOnce(new Response("gateway", { status: 502 }))
+        .mockResolvedValueOnce(jsonResponse(liveStatusFixture({ fields_revision: 12 }))),
+      retryDelayMs: 0,
+    });
+
+    await expect(recoveredApi.sessions.current.status()).resolves.toMatchObject({
+      resources: { fields_revision: 12 },
+    });
+    expect(recoveredDiagnostics.list().filter(isRequestDiagnosticFailure)).toEqual([]);
+    expect(
+      recoveredDiagnostics
+        .list()
+        .filter((entry) => entry.direction === "rx")
+        .map((entry) => ({
+          outcome: entry.outcome,
+          status: entry.status,
+          willRetry: entry.willRetry ?? false,
+        })),
+    ).toEqual([
+      { outcome: "error", status: 502, willRetry: true },
+      { outcome: "ok", status: 200, willRetry: false },
+    ]);
+
+    const exhaustedDiagnostics = new RequestDiagnosticsController();
+    const exhaustedApi = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      diagnostics: exhaustedDiagnostics,
+      fetchImpl: vi.fn(async () => new Response("gateway", { status: 502 })),
+      retryDelayMs: 0,
+    });
+
+    await expect(exhaustedApi.sessions.current.status()).rejects.toMatchObject({
+      status: 502,
+    });
+    expect(exhaustedDiagnostics.list().filter(isRequestDiagnosticFailure)).toMatchObject([
+      {
+        detail: "attempt 3",
+        outcome: "error",
+        path: "/v2/sessions/current/status",
+        status: 502,
+      },
+    ]);
+  });
+
   it("loads typed platform health, capabilities, and compute nodes through generated v2 paths", async () => {
     const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
       const path = new URL(String(url)).pathname;

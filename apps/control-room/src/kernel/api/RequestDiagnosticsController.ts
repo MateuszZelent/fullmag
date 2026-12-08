@@ -25,10 +25,11 @@ export interface RequestDiagnosticEntry {
   sessionScopeKey?: string | null;
   status: number | null;
   timestampMs: number;
+  willRetry?: boolean;
 }
 
 export function isRequestDiagnosticFailure(entry: RequestDiagnosticEntry): boolean {
-  if (entry.outcome === "deferred") return false;
+  if (entry.outcome === "deferred" || entry.willRetry) return false;
   return entry.outcome === "error" || entry.outcome === "network-error" ||
     (entry.status !== null && entry.status >= 400);
 }
@@ -50,6 +51,7 @@ export interface RequestDiagnosticRecord {
   sessionScopeKey?: string | null;
   status?: number | null;
   timestampMs?: number;
+  willRetry?: boolean;
 }
 
 export interface RequestDiagnosticsStats {
@@ -116,6 +118,7 @@ export class RequestDiagnosticsController {
       sessionScopeKey: entry.sessionScopeKey ?? null,
       status: entry.status ?? null,
       timestampMs,
+      ...(entry.willRetry ? { willRetry: true } : {}),
     };
 
     this.notifyRecordListeners(normalizedEntry);
