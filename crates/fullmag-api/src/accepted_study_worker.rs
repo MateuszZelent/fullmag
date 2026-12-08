@@ -5057,11 +5057,27 @@ fn apply_accepted_start_effect(
         fullmag_runtime_control::validate_study_task_completion(store, claim)
     })
     .context("validate accepted worker completion barrier")?;
-    if let Err(error) = retry_store_writer_busy(|| store.release_published_pins()) {
-        tracing::warn!(
-            error = %error,
-            "deferring published CAS pin retirement after durable output catalog commit"
-        );
+    if durable_execution
+        .outputs
+        .iter()
+        .any(|output| output.codec_id == fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID)
+    {
+        if let Err(error) = retry_store_writer_busy(|| {
+            crate::accepted_fem_modal_worker::release_modal_publication_pins_for_outputs(
+                store,
+                claim.run_id.as_str(),
+                &published,
+                claim.task_id.as_str(),
+                claim.attempt_id.as_str(),
+                claim.ownership_epoch.value(),
+                &durable_execution.outputs,
+            )
+        }) {
+            tracing::warn!(
+                error = %error,
+                "deferring scoped modal CAS pin retirement after durable output catalog commit"
+            );
+        }
     }
     let recovered_before_completion =
         retry_store_writer_busy(|| fullmag_runtime_control::recover_coordinator(store, claim))

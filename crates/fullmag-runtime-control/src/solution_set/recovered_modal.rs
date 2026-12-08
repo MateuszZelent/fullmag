@@ -260,10 +260,10 @@ pub fn publish_recovered_modal_solution(
         }
     }
     if let Err(err) = store.publish_solution_set(&solution) {
-        let _ = pin_scope.release_new_pins();
+        let _ = pin_scope.release_pins();
         return Err(err);
     }
-    pin_scope.disarm();
+    let _ = pin_scope.release_pins();
     Ok(solution)
 }
 

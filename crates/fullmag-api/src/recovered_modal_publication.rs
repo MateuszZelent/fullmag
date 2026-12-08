@@ -1038,11 +1038,16 @@ fn recover_modal_publication_with_post_manifest_hook(
     })();
     match outcome {
         Ok(response) => {
-            pin_scope.disarm();
+            if let Err(err) = pin_scope.release_pins() {
+                tracing::warn!(
+                    error = %err,
+                    "deferring scoped modal recovery pin release after durable SolutionSet commit"
+                );
+            }
             Ok(response)
         }
         Err(err) => {
-            let _ = pin_scope.release_new_pins();
+            let _ = pin_scope.release_pins();
             Err(err)
         }
     }

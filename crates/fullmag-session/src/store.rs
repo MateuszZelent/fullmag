@@ -7713,6 +7713,39 @@ impl SessionStore {
         self.cas.release_referenced_pins(&permanent)
     }
 
+    /// Retire temporary CAS pins owned by a single publication scope plus any
+    /// legacy v1 pins for the specific catalog object refs just published for
+    /// `run_id`, without scanning the entire repository or other runs.
+    pub fn release_scoped_publication_pins(
+        &self,
+        scope_id: &str,
+        run_id: &str,
+        published_v1_refs: &HashSet<String>,
+    ) -> Result<()> {
+        let _lease = self.write_transaction()?;
+        if !published_v1_refs.is_empty() {
+            let catalog = self
+                .read_artifact_catalog(run_id)?
+                .with_context(|| format!("missing durable artifact catalog for run `{run_id}`"))?;
+            let durable_refs: HashSet<String> = catalog
+                .entries
+                .iter()
+                .filter(|entry| entry.status == crate::FmsArtifactStatus::Published)
+                .filter_map(|entry| entry.object_ref.clone())
+                .collect();
+            let verified_v1: HashSet<String> = published_v1_refs
+                .iter()
+                .filter(|object_ref| durable_refs.contains(*object_ref))
+                .cloned()
+                .collect();
+            if !verified_v1.is_empty() {
+                self.cas.release_referenced_pins(&verified_v1)?;
+            }
+        }
+        self.cas.release_pin_scope(scope_id)?;
+        Ok(())
+    }
+
     fn release_solution_set_pins(&self) -> Result<()> {
         let _lease = self.write_transaction()?;
         let objects = self.solution_sets.durable_objects_locked()?;

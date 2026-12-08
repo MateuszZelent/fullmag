@@ -342,7 +342,8 @@ mod tests {
             .unwrap()
             .map(|entry| {
                 let name = entry.unwrap().file_name().into_string().unwrap();
-                name.strip_suffix(".json").unwrap().to_owned()
+                let stem = name.strip_suffix(".json").unwrap();
+                stem.split('.').next().unwrap().to_owned()
             })
             .collect()
     }
@@ -723,7 +724,7 @@ mod tests {
         // Durable catalog + SolutionSet commit + pin retirement.
         send_event(&mut coordinator, 2, WorkerEvent::Completing);
         let active_claim = coordinator.checkpoint().claim.clone();
-        fullmag_runtime_control::publish_study_outputs(
+        let published = fullmag_runtime_control::publish_study_outputs(
             &store,
             &accepted,
             &active_claim,
@@ -733,7 +734,16 @@ mod tests {
             None,
         )
         .unwrap();
-        store.release_published_pins().unwrap();
+        adapter::release_modal_publication_pins_for_outputs(
+            &store,
+            active_claim.run_id.as_str(),
+            &published,
+            active_claim.task_id.as_str(),
+            active_claim.attempt_id.as_str(),
+            active_claim.ownership_epoch.value(),
+            &recovered.outputs,
+        )
+        .unwrap();
 
         assert!(
             store.gc_preview().unwrap().candidates.is_empty(),

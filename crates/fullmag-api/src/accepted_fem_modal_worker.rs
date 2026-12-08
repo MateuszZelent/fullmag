@@ -562,23 +562,100 @@ pub(crate) fn validate_modal_control_json_members(
     Ok(())
 }
 
+/// Derive a deterministic, collision-free CAS pin scope ID for a single modal
+/// publication attempt so concurrent attempts never share pin files and a
+/// restarted attempt can still retire its own scoped pins after durable commit.
+pub(crate) fn modal_publish_pin_scope_id(
+    session_id: &str,
+    run_id: &str,
+    stage_id: &str,
+    runtime_id: &str,
+) -> String {
+    let digest = fullmag_session::canonical_json_sha256(&serde_json::json!({
+        "kind": "modal_eigen_manifest_v2_pin_scope",
+        "session_id": session_id,
+        "run_id": run_id,
+        "stage_id": stage_id,
+        "runtime_id": runtime_id,
+    }));
+    format!("m{}", &digest[..24])
+}
+
+/// Retire only the scoped member CAS pins and task-specific catalog v1 pins
+/// created for the modal v2 outputs just published by this task attempt,
+/// without walking unrelated runs or performing a full-store CAS scan.
+pub(crate) fn release_modal_publication_pins_for_outputs(
+    store: &SessionStore,
+    run_id: &str,
+    published_catalog: &fullmag_session::FmsArtifactCatalog,
+    task_id: &str,
+    attempt_id: &str,
+    ownership_epoch: u64,
+    outputs: &[StudyOutputPayload],
+) -> Result<()> {
+    let mut scope_ids = std::collections::BTreeSet::new();
+    for output in outputs {
+        if output.codec_id != MODAL_EIGEN_MANIFEST_CODEC_ID {
+            continue;
+        }
+        let manifest = decode_modal_eigen_manifest_v2(&output.bytes)
+            .context("decode published modal_eigen_manifest@v2 for scoped pin retirement")?;
+        scope_ids.insert(modal_publish_pin_scope_id(
+            &manifest.owner.session_id,
+            &manifest.owner.run_id,
+            &manifest.owner.step_id,
+            &manifest.owner.runtime_id,
+        ));
+    }
+    if scope_ids.is_empty() {
+        return Ok(());
+    }
+    let task_v1_refs: std::collections::HashSet<String> = published_catalog
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.status == fullmag_session::FmsArtifactStatus::Published
+                && entry.task_id == task_id
+                && entry.attempt_id == attempt_id
+                && entry.ownership_epoch == ownership_epoch
+        })
+        .filter_map(|entry| entry.object_ref.clone())
+        .collect();
+    for (index, scope_id) in scope_ids.iter().enumerate() {
+        let refs = if index == 0 {
+            &task_v1_refs
+        } else {
+            &std::collections::HashSet::new()
+        };
+        store.release_scoped_publication_pins(scope_id, run_id, refs)?;
+    }
+    Ok(())
+}
+
 /// Stream an immutable modal generation into CAS via `put_verified_cas_file`
 /// and emit a compact `fullmag.study.modal_eigen_manifest@v2` payload.
-/// Rolls back only newly created CAS pins on error.
+/// Uses an attempt-scoped CAS pin namespace and rolls back only its own scoped
+/// pins on error.
 pub(crate) fn publish_streaming_manifest_v2(
     store: &SessionStore,
     context: &ModalManifestPublishContext,
     root: &Path,
     recovery: Option<ModalEigenManifestRecovery>,
 ) -> Result<StudyOutputPayload> {
-    let mut pin_scope = store.cas().pin_scope();
+    let scope_id = modal_publish_pin_scope_id(
+        &context.identity.session_id,
+        &context.identity.run_id,
+        &context.identity.stage_id,
+        &context.identity.runtime_id,
+    );
+    let mut pin_scope = store.cas().pin_scope_with_id(scope_id)?;
     match publish_streaming_manifest_v2_in_scope(store, context, root, recovery, &mut pin_scope) {
         Ok(output) => {
             pin_scope.disarm();
             Ok(output)
         }
         Err(err) => {
-            let _ = pin_scope.release_new_pins();
+            let _ = pin_scope.release_pins();
             Err(err)
         }
     }
