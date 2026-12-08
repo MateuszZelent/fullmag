@@ -1710,12 +1710,107 @@ class Eigenmodes:
         return payload
 
 
+_MU_0_T_M_PER_A = 4.0e-7 * math.pi
+
+
+@dataclass(frozen=True, slots=True)
+class SpatialRfProfile:
+    """Typed spatial profile for localized RF excitation in FrequencyResponse studies.
+
+    Implements h_omega(r) = h_0 * g(r - r_s) * exp(i [k_src . (r - r_s) + phase_rad])
+    (Note 0831, eq-fem-localized-rf-source; Audit §6.1).
+    """
+
+    kind: str = "uniform"
+    center_m: tuple[float, float, float] | None = None
+    sigma_m: float | None = None
+    k_src_rad_per_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    region_id: str | None = None
+
+    @classmethod
+    def uniform(cls) -> "SpatialRfProfile":
+        return cls(kind="uniform")
+
+    @classmethod
+    def gaussian_spot(
+        cls,
+        *,
+        center_m: Sequence[float],
+        sigma_m: float,
+        k_src_rad_per_m: Sequence[float] = (0.0, 0.0, 0.0),
+        region_id: str | None = None,
+    ) -> "SpatialRfProfile":
+        return cls(
+            kind="gaussian_spot",
+            center_m=_normalize_finite_vec3(center_m, "center_m"),
+            sigma_m=float(sigma_m),
+            k_src_rad_per_m=_normalize_finite_vec3(k_src_rad_per_m, "k_src_rad_per_m"),
+            region_id=region_id,
+        )
+
+    @classmethod
+    def from_ir(cls, payload: Mapping[str, object]) -> "SpatialRfProfile":
+        if not isinstance(payload, Mapping):
+            raise TypeError("spatial_profile must be a SpatialRfProfile or mapping")
+        kind = payload.get("kind")
+        if kind == "uniform":
+            return cls.uniform()
+        if kind == "gaussian_spot":
+            return cls.gaussian_spot(
+                center_m=payload.get("center_m"),  # type: ignore[arg-type]
+                sigma_m=payload.get("sigma_m"),  # type: ignore[arg-type]
+                k_src_rad_per_m=payload.get("k_src_rad_per_m", (0.0, 0.0, 0.0)),  # type: ignore[arg-type]
+                region_id=payload.get("region_id"),  # type: ignore[arg-type]
+            )
+        raise ValueError(f"spatial_profile.kind must be 'uniform' or 'gaussian_spot', got {kind!r}")
+
+    def __post_init__(self) -> None:
+        if self.kind == "uniform":
+            if self.center_m is not None or self.sigma_m is not None:
+                raise ValueError("uniform SpatialRfProfile must not set center_m or sigma_m")
+        elif self.kind == "gaussian_spot":
+            if self.center_m is None:
+                raise ValueError("gaussian_spot SpatialRfProfile requires center_m")
+            object.__setattr__(self, "center_m", _normalize_finite_vec3(self.center_m, "center_m"))
+            if self.sigma_m is None or isinstance(self.sigma_m, bool):
+                raise ValueError("gaussian_spot SpatialRfProfile requires positive finite sigma_m")
+            sigma = float(self.sigma_m)
+            if not math.isfinite(sigma) or sigma <= 0.0:
+                raise ValueError("sigma_m must be finite and > 0")
+            object.__setattr__(self, "sigma_m", sigma)
+            object.__setattr__(
+                self,
+                "k_src_rad_per_m",
+                _normalize_finite_vec3(self.k_src_rad_per_m, "k_src_rad_per_m"),
+            )
+            if self.region_id is not None:
+                object.__setattr__(self, "region_id", require_non_empty(self.region_id, "region_id"))
+        else:
+            raise ValueError(f"SpatialRfProfile kind must be 'uniform' or 'gaussian_spot', got {self.kind!r}")
+
+    def to_ir(self) -> dict[str, object]:
+        if self.kind == "uniform":
+            return {"kind": "uniform"}
+        assert self.center_m is not None and self.sigma_m is not None
+        payload: dict[str, object] = {
+            "kind": "gaussian_spot",
+            "center_m": list(self.center_m),
+            "sigma_m": self.sigma_m,
+            "k_src_rad_per_m": list(self.k_src_rad_per_m),
+        }
+        if self.region_id is not None:
+            payload["region_id"] = self.region_id
+        return payload
+
+
 @dataclass(frozen=True, slots=True)
 class FrequencyResponse:
     outputs: Sequence[FrequencyOutputSpec]
     frequencies_hz: Sequence[float]
     excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0)
     excitation_phase_rad: float = 0.0
+    excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None
+    excitation_field_t: tuple[float, float, float] | None = None
     operator: str = "linearized_llg"
     equilibrium_source: str = "provided"
     equilibrium_artifact: str | None = None
@@ -1741,14 +1836,34 @@ class FrequencyResponse:
         if any(not math.isfinite(freq) or freq <= 0.0 for freq in normalized_freqs):
             raise ValueError("frequencies_hz must contain finite positive values only")
         object.__setattr__(self, "frequencies_hz", normalized_freqs)
-        object.__setattr__(
-            self,
-            "excitation_field_au_per_m",
-            _normalize_finite_vec3(
-                self.excitation_field_au_per_m,
+        if self.excitation_field_t is not None:
+            b_vec = _normalize_finite_vec3(self.excitation_field_t, "excitation_field_t")
+            object.__setattr__(self, "excitation_field_t", b_vec)
+            object.__setattr__(
+                self,
                 "excitation_field_au_per_m",
-            ),
-        )
+                (b_vec[0] / _MU_0_T_M_PER_A, b_vec[1] / _MU_0_T_M_PER_A, b_vec[2] / _MU_0_T_M_PER_A),
+            )
+        else:
+            object.__setattr__(
+                self,
+                "excitation_field_au_per_m",
+                _normalize_finite_vec3(
+                    self.excitation_field_au_per_m,
+                    "excitation_field_au_per_m",
+                ),
+            )
+        if self.excitation_spatial_profile is not None:
+            if isinstance(self.excitation_spatial_profile, Mapping):
+                object.__setattr__(
+                    self,
+                    "excitation_spatial_profile",
+                    SpatialRfProfile.from_ir(self.excitation_spatial_profile),
+                )
+            elif not isinstance(self.excitation_spatial_profile, SpatialRfProfile):
+                raise TypeError(
+                    "excitation_spatial_profile must be a SpatialRfProfile, mapping, or None"
+                )
         phase_rad = float(self.excitation_phase_rad)
         if not math.isfinite(phase_rad):
             raise ValueError("excitation_phase_rad must be finite")
@@ -1819,6 +1934,11 @@ class FrequencyResponse:
             "excitation": {
                 "field_au_per_m": list(self.excitation_field_au_per_m),
                 "phase_rad": self.excitation_phase_rad,
+                **(
+                    {"spatial_profile": self.excitation_spatial_profile.to_ir()}
+                    if isinstance(self.excitation_spatial_profile, SpatialRfProfile)
+                    else {}
+                ),
             },
             "frequencies_hz": {"values_hz": list(self.frequencies_hz)},
             "sampling": {"outputs": [output.to_ir() for output in self.outputs]},

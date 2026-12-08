@@ -15646,6 +15646,7 @@ fn fem_frequency_response_mesh_asset_problem() -> ProblemIR {
         excitation: fullmag_ir::FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.375,
+            spatial_profile: None,
         },
         frequencies_hz: fullmag_ir::FrequencySweepIR {
             values_hz: vec![1.0e9, 2.0e9],
@@ -15776,6 +15777,7 @@ fn fdm_frequency_response_remains_explicitly_not_executable() {
         excitation: fullmag_ir::FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.0,
+            spatial_profile: None,
         },
         frequencies_hz: fullmag_ir::FrequencySweepIR {
             values_hz: vec![1.0e9, 2.0e9],
@@ -15841,6 +15843,7 @@ fn frequency_response_planner_controls_do_not_validate_time_integrator_settings(
         excitation: fullmag_ir::FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.0,
+            spatial_profile: None,
         },
         frequencies_hz: fullmag_ir::FrequencySweepIR {
             values_hz: vec![1.0e9, 2.0e9],
@@ -15900,6 +15903,7 @@ fn frequency_response_planner_controls_ignore_invalid_time_integrator_alias() {
         excitation: fullmag_ir::FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.0,
+            spatial_profile: None,
         },
         frequencies_hz: fullmag_ir::FrequencySweepIR {
             values_hz: vec![1.0e9],

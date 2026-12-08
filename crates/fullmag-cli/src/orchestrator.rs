@@ -20062,6 +20062,7 @@ mod tests {
             excitation: FrequencyExcitationIR {
                 field_au_per_m: [1.0, 0.0, 0.0],
                 phase_rad: 0.0,
+                spatial_profile: None,
             },
             frequencies_hz: FrequencySweepIR {
                 values_hz: vec![2.0e9],

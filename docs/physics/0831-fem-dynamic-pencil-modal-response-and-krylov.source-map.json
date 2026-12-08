@@ -909,49 +909,77 @@
       "sources": [
         "source-g6-textured-nodal-probe"
       ]
+    },
+    {
+      "id": "eq-fem-localized-rf-source",
+      "symbols": [
+        "tracking_assignment_rotation"
+      ],
+      "sources": [
+        "source-localized-rf-source-field"
+      ]
+    },
+    {
+      "id": "eq-fem-localized-rf-driven-response",
+      "symbols": [
+        "tracking_assignment_rotation"
+      ],
+      "sources": [
+        "source-localized-rf-tangent-rhs",
+        "source-localized-rf-modal-response"
+      ]
+    },
+    {
+      "id": "eq-fem-fourier-projection-v2",
+      "symbols": [
+        "tracking_assignment_rotation"
+      ],
+      "sources": [
+        "source-finite-fourier-v2-projector"
+      ]
     }
   ],
   "symbols": [
     {
       "id": "tracking_assignment_rotation",
       "latex": "$Q_{\\mathrm{rot}}$",
-      "meaning": "Unitarna rotacja bieżącej bazy do poprzedniej ramy w metryce masy",
+      "meaning": "Unitarna rotacja bie\u017c\u0105cej bazy do poprzedniej ramy w metryce masy",
       "si_unit": "$1$"
     },
     {
       "id": "tracking_assignment_weight",
       "latex": "$w_{ij}$",
-      "meaning": "Moduł współczynnika rotacji, wiersz poprzedniej gałęzi i kolumna bieżącego raw modu",
+      "meaning": "Modu\u0142 wsp\u00f3\u0142czynnika rotacji, wiersz poprzedniej ga\u0142\u0119zi i kolumna bie\u017c\u0105cego raw modu",
       "si_unit": "$1$"
     },
     {
       "id": "tracking_assignment_indices",
       "latex": "$d$, $i$, $j$",
-      "meaning": "Rząd grupy i indeksy elementów poprzedniej/bieżącej bazy",
+      "meaning": "Rz\u0105d grupy i indeksy element\u00f3w poprzedniej/bie\u017c\u0105cej bazy",
       "si_unit": "$1$"
     },
     {
       "id": "tracking_assignment_permutations",
       "latex": "$\\Pi_d$",
-      "meaning": "Zbiór permutacji dla grupy rzędu d",
+      "meaning": "Zbi\u00f3r permutacji dla grupy rz\u0119du d",
       "si_unit": "$1$"
     },
     {
       "id": "tracking_assignment_permutation",
       "latex": "$\\pi$, $\\pi_\\star$",
-      "meaning": "Przypisanie gałęzi do raw modów i przypisanie optymalne",
+      "meaning": "Przypisanie ga\u0142\u0119zi do raw mod\u00f3w i przypisanie optymalne",
       "si_unit": "$1$"
     },
     {
       "id": "tracking_assignment_tolerance",
       "latex": "$\\epsilon_{\\mathrm{assign}}$",
-      "meaning": "Tolerancja średniej wagi optimum, równa 1e-9",
+      "meaning": "Tolerancja \u015bredniej wagi optimum, r\u00f3wna 1e-9",
       "si_unit": "$1$"
     },
     {
       "id": "mode_seam_field",
       "latex": "$\\mathbf v_j$",
-      "meaning": "Fizyczny Cartesian mod na węźle magnetycznym, wspólna dowolna amplituda",
+      "meaning": "Fizyczny Cartesian mod na w\u0119\u017ale magnetycznym, wsp\u00f3lna dowolna amplituda",
       "si_unit": "$1$"
     },
     {
@@ -969,7 +997,7 @@
     {
       "id": "mode_seam_defect",
       "latex": "$\\epsilon_{\\mathrm{seam}}$",
-      "meaning": "Względny defekt magnetycznego seam",
+      "meaning": "Wzgl\u0119dny defekt magnetycznego seam",
       "si_unit": "$1$"
     },
     {
@@ -1251,13 +1279,13 @@
     {
       "id": "section_domain",
       "latex": "$\\Sigma$",
-      "meaning": "Przekrój poprzeczny",
+      "meaning": "Przekr\u00f3j poprzeczny",
       "si_unit": "$\\mathrm{m^2}$"
     },
     {
       "id": "extrusion_length",
       "latex": "$\\ell$",
-      "meaning": "Długość ekstrudowanego odcinka porównawczego",
+      "meaning": "D\u0142ugo\u015b\u0107 ekstrudowanego odcinka por\u00f3wnawczego",
       "si_unit": "$\\mathrm m$"
     },
     {
@@ -1275,13 +1303,13 @@
     {
       "id": "section_indices",
       "latex": "$i,j$",
-      "meaning": "Indeksy funkcji testowej i próbnej",
+      "meaning": "Indeksy funkcji testowej i pr\u00f3bnej",
       "si_unit": "$1$"
     },
     {
       "id": "area_measure",
       "latex": "$\\mathrm dA$",
-      "meaning": "Miara całki po przekroju",
+      "meaning": "Miara ca\u0142ki po przekroju",
       "si_unit": "$\\mathrm{m^2}$"
     },
     {
@@ -1293,7 +1321,7 @@
     {
       "id": "section_stiffness",
       "latex": "$K^\\perp_{ij}$",
-      "meaning": "Skalarna macierz sztywności przekroju",
+      "meaning": "Skalarna macierz sztywno\u015bci przekroju",
       "si_unit": "$1$"
     },
     {
@@ -1317,7 +1345,7 @@
     {
       "id": "profile_vectors",
       "latex": "$u_i,v_i,m_i$",
-      "meaning": "Zespolone wektory węzłowe; $m_i$ jest polem Blocha, $u_i,v_i$ jego odfazowanymi profilami. Normalizacja amplitudy jest dowolna i znosi się w $C$.",
+      "meaning": "Zespolone wektory w\u0119z\u0142owe; $m_i$ jest polem Blocha, $u_i,v_i$ jego odfazowanymi profilami. Normalizacja amplitudy jest dowolna i znosi si\u0119 w $C$.",
       "si_unit": "$1$"
     },
     {
@@ -1329,25 +1357,25 @@
     {
       "id": "profile_positions",
       "latex": "$\\mathbf{r}_i$",
-      "meaning": "Pozycja węzła w końcowej kolejności solvera.",
+      "meaning": "Pozycja w\u0119z\u0142a w ko\u0144cowej kolejno\u015bci solvera.",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "profile_tetra",
       "latex": "$T,a,b,V_T$",
-      "meaning": "Tetraedr magnetyczny, lokalne indeksy węzłów i jego dodatnia objętość.",
+      "meaning": "Tetraedr magnetyczny, lokalne indeksy w\u0119z\u0142\u00f3w i jego dodatnia obj\u0119to\u015b\u0107.",
       "si_unit": "$1,1,1,\\mathrm{m^3}$"
     },
     {
       "id": "profile_mass",
       "latex": "$M_T$",
-      "meaning": "Dokładna lokalna macierz masy liniowego tetraedru dla iloczynu wektorów.",
+      "meaning": "Dok\u0142adna lokalna macierz masy liniowego tetraedru dla iloczynu wektor\u00f3w.",
       "si_unit": "$\\mathrm{m^3}$"
     },
     {
       "id": "profile_overlap",
       "latex": "$\\delta_{ab},\\mathrm{i},C$",
-      "meaning": "Delta Kroneckera, jednostka urojona i kwadrat znormalizowanego nakładania.",
+      "meaning": "Delta Kroneckera, jednostka urojona i kwadrat znormalizowanego nak\u0142adania.",
       "si_unit": "$1$"
     },
     {
@@ -1359,31 +1387,31 @@
     {
       "id": "thickness_t",
       "latex": "$t$",
-      "meaning": "grubość filmu",
+      "meaning": "grubo\u015b\u0107 filmu",
       "si_unit": "$\\mathrm m$"
     },
     {
       "id": "thickness_k",
       "latex": "$k$",
-      "meaning": "podpisana składowa wektora falowego",
+      "meaning": "podpisana sk\u0142adowa wektora falowego",
       "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
     },
     {
       "id": "thickness_u",
       "latex": "$u$",
-      "meaning": "współrzędna grubości",
+      "meaning": "wsp\u00f3\u0142rz\u0119dna grubo\u015bci",
       "si_unit": "$1$"
     },
     {
       "id": "thickness_v",
       "latex": "$v$",
-      "meaning": "współrzędna całkowania",
+      "meaning": "wsp\u00f3\u0142rz\u0119dna ca\u0142kowania",
       "si_unit": "$1$"
     },
     {
       "id": "thickness_a",
       "latex": "$a$",
-      "meaning": "iloczyn modułu k i grubości",
+      "meaning": "iloczyn modu\u0142u k i grubo\u015bci",
       "si_unit": "$1$"
     },
     {
@@ -1395,7 +1423,7 @@
     {
       "id": "thickness_R",
       "latex": "$R$",
-      "meaning": "podłużny blok dipolowy",
+      "meaning": "pod\u0142u\u017cny blok dipolowy",
       "si_unit": "$1$"
     },
     {
@@ -1431,7 +1459,7 @@
     {
       "id": "thickness_A",
       "latex": "$A$",
-      "meaning": "stała wymiany",
+      "meaning": "sta\u0142a wymiany",
       "si_unit": "$\\mathrm{J\\,m^{-1}}$"
     },
     {
@@ -1443,7 +1471,7 @@
     {
       "id": "thickness_B0",
       "latex": "$B_0$",
-      "meaning": "pole równowagi",
+      "meaning": "pole r\u00f3wnowagi",
       "si_unit": "$\\mathrm T$"
     },
     {
@@ -1461,13 +1489,13 @@
     {
       "id": "thickness_mu0",
       "latex": "$\\mu_0$",
-      "meaning": "przenikalność próżni",
+      "meaning": "przenikalno\u015b\u0107 pr\u00f3\u017cni",
       "si_unit": "$\\mathrm{T\\,m\\,A^{-1}}$"
     },
     {
       "id": "thickness_gamma",
       "latex": "$\\gamma_0$",
-      "meaning": "dodatnie gamma dla pól H",
+      "meaning": "dodatnie gamma dla p\u00f3l H",
       "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"
     },
     {
@@ -1479,19 +1507,19 @@
     {
       "id": "thickness_lambda",
       "latex": "$\\lambda$",
-      "meaning": "wartość własna",
+      "meaning": "warto\u015b\u0107 w\u0142asna",
       "si_unit": "$\\mathrm{s^{-1}}$"
     },
     {
       "id": "thickness_omega",
       "latex": "$\\omega$",
-      "meaning": "częstotliwość kątowa",
+      "meaning": "cz\u0119stotliwo\u015b\u0107 k\u0105towa",
       "si_unit": "$\\mathrm{s^{-1}}$"
     },
     {
       "id": "thickness_f",
       "latex": "$f$",
-      "meaning": "częstotliwość dodatniej gałęzi",
+      "meaning": "cz\u0119stotliwo\u015b\u0107 dodatniej ga\u0142\u0119zi",
       "si_unit": "$\\mathrm{Hz}$"
     },
     {
@@ -1527,19 +1555,19 @@
     {
       "id": "k0_window_nev",
       "latex": "$n_{\\mathrm{ev}}$",
-      "meaning": "Żądana liczba par Ritz",
+      "meaning": "\u017b\u0105dana liczba par Ritz",
       "si_unit": "$1$"
     },
     {
       "id": "k0_window_ncv",
       "latex": "$n_{\\mathrm{cv}}$",
-      "meaning": "Wymiar przestrzeni Kryłowa",
+      "meaning": "Wymiar przestrzeni Kry\u0142owa",
       "si_unit": "$1$"
     },
     {
       "id": "k0_window_chi",
       "latex": "$\\chi$",
-      "meaning": "Mnożnik nadpróbkowania",
+      "meaning": "Mno\u017cnik nadpr\u00f3bkowania",
       "si_unit": "$1$"
     },
     {
@@ -1665,13 +1693,13 @@
     {
       "id": "static_robin_operator",
       "latex": "$A_R$",
-      "meaning": "pełny operator Poissona z Robinem",
+      "meaning": "pe\u0142ny operator Poissona z Robinem",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "static_robin_diffusion",
       "latex": "$K$",
-      "meaning": "macierz dyfuzji potencjału",
+      "meaning": "macierz dyfuzji potencja\u0142u",
       "si_unit": "$\\mathrm{m}$"
     },
     {
@@ -1683,7 +1711,7 @@
     {
       "id": "static_robin_beta",
       "latex": "$\\beta$",
-      "meaning": "efektywny współczynnik Robina",
+      "meaning": "efektywny wsp\u00f3\u0142czynnik Robina",
       "si_unit": "$\\mathrm{m}^{-1}$"
     },
     {
@@ -1713,7 +1741,7 @@
     {
       "id": "static_robin_domain",
       "latex": "$\\Omega$",
-      "meaning": "obszar potencjału z airboxem",
+      "meaning": "obszar potencja\u0142u z airboxem",
       "si_unit": "$\\mathrm{m}^3$"
     },
     {
@@ -1731,7 +1759,7 @@
     {
       "id": "static_robin_volume_measure",
       "latex": "$dV$",
-      "meaning": "miara objętości",
+      "meaning": "miara obj\u0119to\u015bci",
       "si_unit": "$\\mathrm{m}^3$"
     },
     {
@@ -1743,7 +1771,7 @@
     {
       "id": "static_robin_fixture_length",
       "latex": "$\\ell$",
-      "meaning": "długość krawędzi osiowego Tet4 w fixture",
+      "meaning": "d\u0142ugo\u015b\u0107 kraw\u0119dzi osiowego Tet4 w fixture",
       "si_unit": "$\\mathrm{m}$"
     },
     {
@@ -1761,157 +1789,157 @@
     {
       "id": "box_airbox_h_max",
       "latex": "$h_{\\max}^{\\mathrm{air}}$",
-      "meaning": "Jawny górny limit rozmiaru w dalekim polu",
+      "meaning": "Jawny g\u00f3rny limit rozmiaru w dalekim polu",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_h_in",
       "latex": "$h_{\\mathrm{in}}$",
-      "meaning": "Rozwiązany rozmiar pierwszego kroku airboxu",
+      "meaning": "Rozwi\u0105zany rozmiar pierwszego kroku airboxu",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_h_cap",
       "latex": "$h_{\\mathrm{cap}}$",
-      "meaning": "Rozwiązany górny limit kroku airboxu",
+      "meaning": "Rozwi\u0105zany g\u00f3rny limit kroku airboxu",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_growth_ratio",
       "latex": "$r$",
-      "meaning": "AirboxOptions.grading_ratio (domyślnie 1.3)",
+      "meaning": "AirboxOptions.grading_ratio (domy\u015blnie 1.3)",
       "si_unit": "$1$"
     },
     {
       "id": "box_airbox_closure_epsilon",
       "latex": "$\\epsilon_z$",
-      "meaning": "Konserwatywna granica błędu domknięcia współrzędnych przy planowaniu płaszczyzn airboxu",
+      "meaning": "Konserwatywna granica b\u0142\u0119du domkni\u0119cia wsp\u00f3\u0142rz\u0119dnych przy planowaniu p\u0142aszczyzn airboxu",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_planned_intervals",
       "latex": "$n$",
-      "meaning": "Liczba dotychczas zaplanowanych odcinków powietrza",
+      "meaning": "Liczba dotychczas zaplanowanych odcink\u00f3w powietrza",
       "si_unit": "$1$"
     },
     {
       "id": "box_airbox_interface_z",
       "latex": "$z_0$",
-      "meaning": "Położenie płaszczyzny interfejsu body-air",
+      "meaning": "Po\u0142o\u017cenie p\u0142aszczyzny interfejsu body-air",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_boundary_z",
       "latex": "$z_b$",
-      "meaning": "Położenie zewnętrznej granicy airboxu",
+      "meaning": "Po\u0142o\u017cenie zewn\u0119trznej granicy airboxu",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_coordinate_scale",
       "latex": "$S_z$",
-      "meaning": "Największa skala współrzędnej interfejsu, granicy i przedziału",
+      "meaning": "Najwi\u0119ksza skala wsp\u00f3\u0142rz\u0119dnej interfejsu, granicy i przedzia\u0142u",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_coordinate_ulp",
       "latex": "$\\operatorname{ulp}_{64}(S_z)$",
-      "meaning": "Lokalny odstęp binary64 między reprezentowalnymi współrzędnymi",
+      "meaning": "Lokalny odst\u0119p binary64 mi\u0119dzy reprezentowalnymi wsp\u00f3\u0142rz\u0119dnymi",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_span",
       "latex": "$D_z$",
-      "meaning": "Długość przedziału od interfejsu do granicy",
+      "meaning": "D\u0142ugo\u015b\u0107 przedzia\u0142u od interfejsu do granicy",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_relative_distance",
       "latex": "$d$",
-      "meaning": "Skompensowany względny dystans od interfejsu",
+      "meaning": "Skompensowany wzgl\u0119dny dystans od interfejsu",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_current_step",
       "latex": "$h_{\\mathrm{step}}$",
-      "meaning": "Bieżący rozmiar następnego kroku powietrza",
+      "meaning": "Bie\u017c\u0105cy rozmiar nast\u0119pnego kroku powietrza",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_relative_scale",
       "latex": "$R_z$",
-      "meaning": "Skala względnego dystansu i kroku",
+      "meaning": "Skala wzgl\u0119dnego dystansu i kroku",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "box_airbox_relative_ulp",
       "latex": "$\\operatorname{ulp}_{64}(R_z)$",
-      "meaning": "Lokalny odstęp binary64 na skali względnego planu",
+      "meaning": "Lokalny odst\u0119p binary64 na skali wzgl\u0119dnego planu",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_source_h_target",
       "latex": "$h_{\\mathrm{source}}(\\mathbf{x})$",
-      "meaning": "Docelowy charakterystyczny rozmiar na swept source-face po kompozycji pól",
+      "meaning": "Docelowy charakterystyczny rozmiar na swept source-face po kompozycji p\u00f3l",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_source_h_base",
       "latex": "$h_{\\mathrm{base}}(\\mathbf{x})$",
-      "meaning": "Bazowy upper target źródłowej powierzchni",
+      "meaning": "Bazowy upper target \u017ar\u00f3d\u0142owej powierzchni",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_source_h_interface",
       "latex": "$h_{\\mathrm{interface}}(\\mathbf{x})$",
-      "meaning": "Upper target pola interfejsu na źródłowej powierzchni",
+      "meaning": "Upper target pola interfejsu na \u017ar\u00f3d\u0142owej powierzchni",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_source_h_component",
       "latex": "$h_{\\mathrm{component}}(\\mathbf{x})$",
-      "meaning": "Upper target komponentu lub lokalnego regionu na źródłowej powierzchni",
+      "meaning": "Upper target komponentu lub lokalnego regionu na \u017ar\u00f3d\u0142owej powierzchni",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_source_h_volume_floor",
       "latex": "$h_{\\mathrm{volume\\ floor}}(\\mathbf{x})$",
-      "meaning": "Wartość floor komponentowej objętości przeniesiona na jej źródłową powierzchnię",
+      "meaning": "Warto\u015b\u0107 floor komponentowej obj\u0119to\u015bci przeniesiona na jej \u017ar\u00f3d\u0142ow\u0105 powierzchni\u0119",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_source_h_region_floor",
       "latex": "$h_{\\mathrm{region\\ floor}}(\\mathbf{x})$",
-      "meaning": "Wartość floor regionu ograniczona jego kształtem i źródłową powierzchnią właściciela",
+      "meaning": "Warto\u015b\u0107 floor regionu ograniczona jego kszta\u0142tem i \u017ar\u00f3d\u0142ow\u0105 powierzchni\u0105 w\u0142a\u015bciciela",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_body_air_h_global",
       "latex": "$h_{\\mathrm{global}}$",
-      "meaning": "Wspólny globalny cap Gmsh: większy z body `hmax` i zewnętrznego airbox maximum",
+      "meaning": "Wsp\u00f3lny globalny cap Gmsh: wi\u0119kszy z body `hmax` i zewn\u0119trznego airbox maximum",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_body_air_h_owner",
       "latex": "$h_{\\mathrm{owner}}$",
-      "meaning": "Rozwiązany per-owner `hmax` przed zastosowaniem jawnych pól owner-wide",
+      "meaning": "Rozwi\u0105zany per-owner `hmax` przed zastosowaniem jawnych p\u00f3l owner-wide",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_body_air_h_body",
       "latex": "$h_{\\mathrm{body}}$",
-      "meaning": "Body-volume upper cap uwzględniający resolved target i owner-wide upper field program",
+      "meaning": "Body-volume upper cap uwzgl\u0119dniaj\u0105cy resolved target i owner-wide upper field program",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_body_air_h_air",
       "latex": "$h_{\\mathrm{air}}$",
-      "meaning": "Maksymalny target zewnętrznego airboxu po rozwiązaniu warstw",
+      "meaning": "Maksymalny target zewn\u0119trznego airboxu po rozwi\u0105zaniu warstw",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_body_air_owner_fields",
       "latex": "$\\mathcal{F}_{\\mathrm{owner}}$",
-      "meaning": "Zbiór owner-wide `ComponentVolumeConstant` upper fields dla filmu; bez pól regionalnych",
+      "meaning": "Zbi\u00f3r owner-wide `ComponentVolumeConstant` upper fields dla filmu; bez p\u00f3l regionalnych",
       "si_unit": "$1$"
     },
     {
@@ -1923,19 +1951,19 @@
     {
       "id": "swept_body_air_h_body_upper",
       "latex": "$h_{\\mathrm{body}}^{u}(\\mathbf{x})$",
-      "meaning": "Pole body-volume upper z neutralnym wyjściem poza filmem",
+      "meaning": "Pole body-volume upper z neutralnym wyj\u015bciem poza filmem",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_body_air_h_air_upper",
       "latex": "$h_{\\mathrm{air}}^{u}(\\mathbf{x})$",
-      "meaning": "Pole airbox upper z neutralnym wyjściem poza powietrzem",
+      "meaning": "Pole airbox upper z neutralnym wyj\u015bciem poza powietrzem",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "swept_body_air_h_airbox",
       "latex": "$h_{\\mathrm{airbox}}(\\mathbf{x})$",
-      "meaning": "Ograniczony do airboxu profil upper targetów przestrzennych",
+      "meaning": "Ograniczony do airboxu profil upper target\u00f3w przestrzennych",
       "si_unit": "$\\mathrm{m}$"
     },
     {
@@ -1947,13 +1975,13 @@
     {
       "id": "swept_body_air_omega_body",
       "latex": "$\\Omega_{\\mathrm{body}}$",
-      "meaning": "Magnetyczna objętość warstwowego filmu",
+      "meaning": "Magnetyczna obj\u0119to\u015b\u0107 warstwowego filmu",
       "si_unit": "$\\mathrm{m}^3$"
     },
     {
       "id": "swept_body_air_omega_air",
       "latex": "$\\Omega_{\\mathrm{air}}$",
-      "meaning": "Objętość powietrza w dokładnym airboxie",
+      "meaning": "Obj\u0119to\u015b\u0107 powietrza w dok\u0142adnym airboxie",
       "si_unit": "$\\mathrm{m}^3$"
     },
     {
@@ -2001,7 +2029,7 @@
     {
       "id": "g6_full_phi",
       "latex": "$\\phi_a,\\phi_b,\\phi_j$",
-      "meaning": "Fizyczny zespolony potencjał w węzłach pełnej domeny",
+      "meaning": "Fizyczny zespolony potencja\u0142 w w\u0119z\u0142ach pe\u0142nej domeny",
       "si_unit": "$\\mathrm{A}$"
     },
     {
@@ -2019,7 +2047,7 @@
     {
       "id": "g6_phi_seam_residual",
       "latex": "$r_\\phi$",
-      "meaning": "Residual seam normalizowany całym polem",
+      "meaning": "Residual seam normalizowany ca\u0142ym polem",
       "si_unit": "$1$"
     },
     {
@@ -2037,13 +2065,13 @@
     {
       "id": "g5_mass_full",
       "latex": "$M_T$",
-      "meaning": "Pełna rzeczywista symetryczna masa tangent P1",
+      "meaning": "Pe\u0142na rzeczywista symetryczna masa tangent P1",
       "si_unit": "$\\mathrm{m^3}$"
     },
     {
       "id": "g5_mass_constraint",
       "latex": "$C$",
-      "meaning": "Zespolona macierz ograniczeń fazowych",
+      "meaning": "Zespolona macierz ogranicze\u0144 fazowych",
       "si_unit": "$1$"
     },
     {
@@ -2061,49 +2089,49 @@
     {
       "id": "g6_signed_spectrum",
       "latex": "$\\mathcal S_\\pm$",
-      "meaning": "Uporządkowane widma z zachowaniem krotności",
+      "meaning": "Uporz\u0105dkowane widma z zachowaniem krotno\u015bci",
       "si_unit": "$\\mathrm{Hz}$"
     },
     {
       "id": "g6_signed_frequency",
       "latex": "$f_j$",
-      "meaning": "Niezależnie obliczona częstotliwość zespolona",
+      "meaning": "Niezale\u017cnie obliczona cz\u0119stotliwo\u015b\u0107 zespolona",
       "si_unit": "$\\mathrm{Hz}$"
     },
     {
       "id": "g6_signed_wavevector",
       "latex": "$\\mathbf{k}$",
-      "meaning": "Podpisany wektor falowy obu obliczeń",
+      "meaning": "Podpisany wektor falowy obu oblicze\u0144",
       "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
     },
     {
       "id": "g6_signed_components",
       "latex": "$u,v,s$",
-      "meaning": "Porównywane składowe częstotliwości i ich skala",
+      "meaning": "Por\u00f3wnywane sk\u0142adowe cz\u0119stotliwo\u015bci i ich skala",
       "si_unit": "$\\mathrm{Hz}$"
     },
     {
       "id": "g6_signed_relative_error",
       "latex": "$r$",
-      "meaning": "Błąd względny jednej składowej częstotliwości",
+      "meaning": "B\u0142\u0105d wzgl\u0119dny jednej sk\u0142adowej cz\u0119stotliwo\u015bci",
       "si_unit": "$1$"
     },
     {
       "id": "g6_cross_score",
       "latex": "$S_{ij}$",
-      "meaning": "Amplitude overlap lub minimum principal cosine pary klastrów",
+      "meaning": "Amplitude overlap lub minimum principal cosine pary klastr\u00f3w",
       "si_unit": "$1$"
     },
     {
       "id": "g6_cross_transformed",
       "latex": "$\\widetilde S_{ij}$",
-      "meaning": "Waga assignment z pierwszeństwem pełnej dopuszczalności",
+      "meaning": "Waga assignment z pierwsze\u0144stwem pe\u0142nej dopuszczalno\u015bci",
       "si_unit": "$1$"
     },
     {
       "id": "g6_cross_count",
       "latex": "$n$",
-      "meaning": "Liczba lewych klastrów",
+      "meaning": "Liczba lewych klastr\u00f3w",
       "si_unit": "$1$"
     },
     {
@@ -2115,7 +2143,7 @@
     {
       "id": "g6_cross_floor",
       "latex": "$\\tau_o$",
-      "meaning": "Jawny dodatni próg podobieństwa pola",
+      "meaning": "Jawny dodatni pr\u00f3g podobie\u0144stwa pola",
       "si_unit": "$1$"
     },
     {
@@ -2127,31 +2155,31 @@
     {
       "id": "g6_probe_shape",
       "latex": "N_i",
-      "meaning": "Funkcja kształtu P1, w barycentrum Tet4 równa jednej czwartej",
+      "meaning": "Funkcja kszta\u0142tu P1, w barycentrum Tet4 r\u00f3wna jednej czwartej",
       "si_unit": "$1$"
     },
     {
       "id": "g6_probe_frame",
       "latex": "T_i",
-      "meaning": "Produkcyjna rama styczna węzła",
+      "meaning": "Produkcyjna rama styczna w\u0119z\u0142a",
       "si_unit": "$1$"
     },
     {
       "id": "g6_probe_coordinates",
       "latex": "q_i",
-      "meaning": "Dwie współrzędne perturbacji w ramie stycznej",
+      "meaning": "Dwie wsp\u00f3\u0142rz\u0119dne perturbacji w ramie stycznej",
       "si_unit": "$1$"
     },
     {
       "id": "g6_probe_equilibrium",
       "latex": "\\mathbf m_i",
-      "meaning": "Jednostkowy spin równowagi w węźle",
+      "meaning": "Jednostkowy spin r\u00f3wnowagi w w\u0119\u017ale",
       "si_unit": "$1$"
     },
     {
       "id": "g6_probe_normal",
       "latex": "\\eta",
-      "meaning": "Punktowa składowa normalna interpolowanej perturbacji",
+      "meaning": "Punktowa sk\u0142adowa normalna interpolowanej perturbacji",
       "si_unit": "$1$"
     }
   ],
@@ -3950,31 +3978,31 @@
       "id": "source-static-robin-boundary-graph-union",
       "path": "backends/fem/cpu/mfem/interactions/demag_poisson_boundary.cpp",
       "symbol": "bool initialize_demag_poisson_boundary_operator",
-      "responsibility": "Statyczny Poisson Robin składa K+beta B z unią grafów MFEM; full-node fill-in regression oraz niezmieniona static/shared equality. Source/scientific review PASS, native execution NOT VERIFIED."
+      "responsibility": "Statyczny Poisson Robin sk\u0142ada K+beta B z uni\u0105 graf\u00f3w MFEM; full-node fill-in regression oraz niezmieniona static/shared equality. Source/scientific review PASS, native execution NOT VERIFIED."
     },
     {
       "id": "source-eigen-spectrum-python-quantity",
       "path": "packages/fullmag-py/src/fullmag/model/outputs.py",
       "symbol": "class SaveSpectrum",
-      "responsibility": "Publiczny selector spectrum quantity; jedynie eigenfrequency po istniejącej normalizacji whitespace. Source review PASS; GHA NOT VERIFIED."
+      "responsibility": "Publiczny selector spectrum quantity; jedynie eigenfrequency po istniej\u0105cej normalizacji whitespace. Source review PASS; GHA NOT VERIFIED."
     },
     {
       "id": "source-eigen-spectrum-runner-quantity",
       "path": "crates/fullmag-runner/src/eigen/output_selection.rs",
       "symbol": "select_eigen_outputs",
-      "responsibility": "Selekcja outputów i wczesny guard FEM Single-k odrzucają nieobsługiwane quantity zamiast cichego scalenia; source review PASS, GHA NOT VERIFIED."
+      "responsibility": "Selekcja output\u00f3w i wczesny guard FEM Single-k odrzucaj\u0105 nieobs\u0142ugiwane quantity zamiast cichego scalenia; source review PASS, GHA NOT VERIFIED."
     },
     {
       "id": "source-eigen-spectrum-ir-quantity",
       "path": "crates/fullmag-ir/src/lib.rs",
       "symbol": "is_supported_eigen_spectrum_quantity",
-      "responsibility": "Wspólny canonical predicate; semantic V0.3 validation. Source review PASS, GHA NOT VERIFIED."
+      "responsibility": "Wsp\u00f3lny canonical predicate; semantic V0.3 validation. Source review PASS, GHA NOT VERIFIED."
     },
     {
       "id": "source-eigen-spectrum-v04-quantity",
       "path": "crates/fullmag-ir/src/study_v04.rs",
       "symbol": "validation_errors",
-      "responsibility": "Semantic V0.4 przez legacy_validation_view i wspólne validate_study_contracts, bez zmiany raw serde. Source review PASS, GHA NOT VERIFIED."
+      "responsibility": "Semantic V0.4 przez legacy_validation_view i wsp\u00f3lne validate_study_contracts, bez zmiany raw serde. Source review PASS, GHA NOT VERIFIED."
     },
     {
       "id": "source-eigen-spectrum-plan-quantity",
@@ -3986,7 +4014,7 @@
       "id": "source-eigen-spectrum-single-quantity",
       "path": "crates/fullmag-runner/src/fem/eigen_execution.rs",
       "symbol": "execute_fem_eigen_inner",
-      "responsibility": "Guard przed handoff/providerem dla ręcznego Single-k; source review PASS, GHA NOT VERIFIED."
+      "responsibility": "Guard przed handoff/providerem dla r\u0119cznego Single-k; source review PASS, GHA NOT VERIFIED."
     },
     {
       "id": "source-comsol-canonical-kpath",
@@ -4617,6 +4645,34 @@
       "path": "backends/fem/tests/frequency_domain/modal_eigen_contract_test.cpp",
       "symbol": "void modal_certified_recovery_controlled_breakdown_contract",
       "responsibility": "Test-only false default-convergence scenario with a measured same-attempt strict-progress probe, one injected BREAKDOWN, actual sparse-owner recovery under the original strict rtol/atol and eight-iteration budget, and independent final b-Ax; not evidence of natural FEM breakdown or solver qualification"
+    },
+    {
+      "id": "source-finite-fourier-v2-projector",
+      "path": "crates/fullmag-runner/src/fem/eigen_output.rs",
+      "symbol": "evaluate_exact_fourier_k_query",
+      "responsibility": "Evaluates volume-weighted Fourier v2 projections F_{n,p}(k_*) and rotation-invariant mass-metric cluster subspace weights a G^{-1} a^H.",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-localized-rf-source-field",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "evaluate_localized_rf_source_field",
+      "responsibility": "Evaluates localized RF excitation field h_omega(r) = h_0 g(r - r_s) exp(i [k_src.(r-r_s) + phase_rad]).",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-localized-rf-tangent-rhs",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "assemble_llg_tangent_rf_rhs",
+      "responsibility": "Assembles canonical weak-form LLG tangent RF right-hand side b_i = V_i T_i^T [-gamma0 (m0 x h_omega)].",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-localized-rf-modal-response",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "evaluate_modal_expansion_driven_response",
+      "responsibility": "Evaluates modal-expansion driven response q_drive(omega) = sum_n v_n (u_n^H b)/(i omega - lambda_n).",
+      "evidence_status": "source_visible / unvalidated"
     }
   ],
   "public_api": {
@@ -4996,9 +5052,9 @@
         "type": "`bool`",
         "default": "`True`",
         "si_unit": "$1$",
-        "validation": "Wyłącznie wartość typu `bool`; inne typy są błędem.",
-        "meaning": "Publikuje podsumowanie i rekordy śledzenia gałęzi w dedykowanej diagnostyce.",
-        "backend_support": "Wspólna authoring surface; dostępność danych zależy od writer/runtime.",
+        "validation": "Wy\u0142\u0105cznie warto\u015b\u0107 typu `bool`; inne typy s\u0105 b\u0142\u0119dem.",
+        "meaning": "Publikuje podsumowanie i rekordy \u015bledzenia ga\u0142\u0119zi w dedykowanej diagnostyce.",
+        "backend_support": "Wsp\u00f3lna authoring surface; dost\u0119pno\u015b\u0107 danych zale\u017cy od writer/runtime.",
         "problem_ir": "`sampling.outputs[].include_tracking`"
       },
       {
@@ -5006,9 +5062,9 @@
         "type": "`bool`",
         "default": "`True`",
         "si_unit": "$1$",
-        "validation": "Wyłącznie wartość typu `bool`; inne typy są błędem.",
-        "meaning": "Publikuje raportowane residuale absolutne L2, względne L2 i L∞ dla obliczonych modów.",
-        "backend_support": "Wspólna authoring surface; metryki zależą od raportu solvera.",
+        "validation": "Wy\u0142\u0105cznie warto\u015b\u0107 typu `bool`; inne typy s\u0105 b\u0142\u0119dem.",
+        "meaning": "Publikuje raportowane residuale absolutne L2, wzgl\u0119dne L2 i L\u221e dla obliczonych mod\u00f3w.",
+        "backend_support": "Wsp\u00f3lna authoring surface; metryki zale\u017c\u0105 od raportu solvera.",
         "problem_ir": "`sampling.outputs[].include_residuals`"
       },
       {
@@ -5016,9 +5072,9 @@
         "type": "`bool`",
         "default": "`True`",
         "si_unit": "$1$",
-        "validation": "Wyłącznie wartość typu `bool`; inne typy są błędem.",
-        "meaning": "Publikuje zmierzone nakładanie modów wraz z identyfikatorami prób i modów oraz definicją metryki.",
-        "backend_support": "Wspólna authoring surface; wymaga poprzednika i pomiaru krawędzi śledzenia.",
+        "validation": "Wy\u0142\u0105cznie warto\u015b\u0107 typu `bool`; inne typy s\u0105 b\u0142\u0119dem.",
+        "meaning": "Publikuje zmierzone nak\u0142adanie mod\u00f3w wraz z identyfikatorami pr\u00f3b i mod\u00f3w oraz definicj\u0105 metryki.",
+        "backend_support": "Wsp\u00f3lna authoring surface; wymaga poprzednika i pomiaru kraw\u0119dzi \u015bledzenia.",
         "problem_ir": "`sampling.outputs[].include_overlaps`"
       },
       {
@@ -5026,9 +5082,9 @@
         "type": "`bool`",
         "default": "`True`",
         "si_unit": "$1$",
-        "validation": "Wyłącznie wartość typu `bool`; inne typy są błędem.",
-        "meaning": "Publikuje raportowane średnie, maksymalne i ważone względne przecieki styczne.",
-        "backend_support": "Wspólna authoring surface; metryki zależą od dostępnych danych modów.",
+        "validation": "Wy\u0142\u0105cznie warto\u015b\u0107 typu `bool`; inne typy s\u0105 b\u0142\u0119dem.",
+        "meaning": "Publikuje raportowane \u015brednie, maksymalne i wa\u017cone wzgl\u0119dne przecieki styczne.",
+        "backend_support": "Wsp\u00f3lna authoring surface; metryki zale\u017c\u0105 od dost\u0119pnych danych mod\u00f3w.",
         "problem_ir": "`sampling.outputs[].include_tangent_leakage`"
       },
       {
@@ -5036,9 +5092,9 @@
         "type": "`bool`",
         "default": "`True`",
         "si_unit": "$1$",
-        "validation": "Wyłącznie wartość typu `bool`; inne typy są błędem.",
-        "meaning": "Publikuje wyłącznie dostępne iloczyny skalarne modów obliczone z właściwą macierzą masy.",
-        "backend_support": "Wspólna authoring surface; dostępność zależy od solvera.",
+        "validation": "Wy\u0142\u0105cznie warto\u015b\u0107 typu `bool`; inne typy s\u0105 b\u0142\u0119dem.",
+        "meaning": "Publikuje wy\u0142\u0105cznie dost\u0119pne iloczyny skalarne mod\u00f3w obliczone z w\u0142a\u015bciw\u0105 macierz\u0105 masy.",
+        "backend_support": "Wsp\u00f3lna authoring surface; dost\u0119pno\u015b\u0107 zale\u017cy od solvera.",
         "problem_ir": "`sampling.outputs[].include_orthogonality`"
       }
     ]

@@ -6287,8 +6287,9 @@ Dla zdegenerowanego klastra o bazie $V=[v_1,\dots,v_r]$, macierzy Grama w metryc
 | FDM | CPU | nie dotyczy | Odrębny właściciel odpowiedzi częstotliwościowej FDM |
 | FDM | GPU | nie dotyczy | Odrębny właściciel odpowiedzi częstotliwościowej FDM |
 
-| Źródło | Symbol / anchor | Zakres |
-|---|---|---|
-| `docs/physics/0831-fem-dynamic-pencil-modal-response-and-krylov.md` | `DOC-ANCHOR:localized-rf-and-finite-fourier-projection` | Kontrakt lokalnego źródła RF oraz projekcji v2 i klastrów |
-| `crates/fullmag-runner/src/fem/eigen_output.rs` | `StreamingFourierProjector` | Projekcja Fouriera v1/v2, normowanie $1/W_R$ i niezmiennicza waga klastra |
-| `crates/fullmag-runner/src/frequency_response.rs` | `evaluate_localized_rf_source_field` | Przestrzenny profil RF i projekcja w konwencji LLG |
+| Source ID | Path + symbol | Odpowiedzialność i dowód |
+| --- | --- | --- |
+| source-finite-fourier-v2-projector | crates/fullmag-runner/src/fem/eigen_output.rs + evaluate_exact_fourier_k_query | Projekcja Fouriera v2 z normowaniem $1/W_R$, zachowaniem znaku $\mathbf k$ i niezmienniczą wagą klastra $aG^{-1}a^{\mathsf H}$ |
+| source-localized-rf-source-field | crates/fullmag-runner/src/frequency_response.rs + evaluate_localized_rf_source_field | Ewaluacja przestrzennego pola RF $\mathbf h_\omega(\mathbf r)$ z obwiednią Gaussa i nośną $\mathbf k_{\mathrm{src}}$ |
+| source-localized-rf-tangent-rhs | crates/fullmag-runner/src/frequency_response.rs + assemble_llg_tangent_rf_rhs | Kanoniczne składanie prawego członu LLG $b_i = V_i T_i^{\mathsf T}[-\gamma_0(\mathbf m_{0,i}\times\mathbf h_\omega)]$ |
+| source-localized-rf-modal-response | crates/fullmag-runner/src/frequency_response.rs + evaluate_modal_expansion_driven_response | Rozwinięcie modalne odpowiedzi wymuszonej i wzorzec analityczny makrospinu |

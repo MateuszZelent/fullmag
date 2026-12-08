@@ -569,3 +569,145 @@ def test_r3_air_box_policy_robin_beta_mode_and_study_demag_wiring() -> None:
             study.demag(model="airbox", variant="dirichlet", robin_beta_mode="local_dipole")
     finally:
         fm.reset()
+
+
+# ---------------------------------------------------------------------------
+# Stage 5/6: Localized RF SpatialRfProfile & macrospin / exchange-strip oracles
+# ---------------------------------------------------------------------------
+
+
+def test_spatial_rf_profile_and_frequency_response_ir_roundtrip() -> None:
+    spot = fm.SpatialRfProfile.gaussian_spot(
+        center_m=(200e-9, 0.0, 0.0),
+        sigma_m=30e-9,
+        k_src_rad_per_m=(12.5e6, 0.0, 0.0),
+        region_id="cofeb_film",
+    )
+    assert spot.to_ir() == {
+        "kind": "gaussian_spot",
+        "center_m": [200e-9, 0.0, 0.0],
+        "sigma_m": 30e-9,
+        "k_src_rad_per_m": [12.5e6, 0.0, 0.0],
+        "region_id": "cofeb_film",
+    }
+    assert fm.SpatialRfProfile.from_ir(spot.to_ir()) == spot
+    assert fm.SpatialRfProfile.uniform().to_ir() == {"kind": "uniform"}
+
+    mu0 = 4.0e-7 * math.pi
+    fr = fm.FrequencyResponse(
+        outputs=(fm.SaveResponse("m_complex"),),
+        frequencies_hz=(2.8e9, 2.856133e9),
+        excitation_field_t=(1.0e-5, 0.0, 0.0),
+        excitation_phase_rad=0.25,
+        excitation_spatial_profile=spot,
+        damping_policy="include",
+    )
+    ir = fr.to_ir()
+    exc = ir["excitation"]
+    assert isinstance(exc, dict)
+    assert exc["field_au_per_m"][0] == pytest.approx(1.0e-5 / mu0, rel=1e-12)
+    assert exc["phase_rad"] == pytest.approx(0.25)
+    assert exc["spatial_profile"] == spot.to_ir()
+
+    # Validation rejects non-positive sigma_m, non-finite center/k_src, empty region_id
+    with pytest.raises(ValueError, match="sigma_m"):
+        fm.SpatialRfProfile.gaussian_spot(center_m=(0.0, 0.0, 0.0), sigma_m=0.0)
+    with pytest.raises(ValueError, match="sigma_m"):
+        fm.SpatialRfProfile.gaussian_spot(center_m=(0.0, 0.0, 0.0), sigma_m=-10e-9)
+    with pytest.raises(ValueError, match="center_m"):
+        fm.SpatialRfProfile.gaussian_spot(center_m=(math.nan, 0.0, 0.0), sigma_m=10e-9)
+    with pytest.raises(ValueError, match="region_id"):
+        fm.SpatialRfProfile.gaussian_spot(
+            center_m=(0.0, 0.0, 0.0), sigma_m=10e-9, region_id="   "
+        )
+
+
+def test_study_stages_add_frequency_response_localized_rf_and_script_export() -> None:
+    fm.reset()
+    try:
+        study = fm.study("localized_rf_stage")
+        study.engine("fem")
+        study.device("cpu", precision="double")
+        film = study.geometry(fm.Box(size=(400e-9, 50e-9, 2e-9), name="strip"), name="strip")
+        film.Ms = 800e3
+        film.Aex = 13e-12
+        film.alpha = 0.01
+        film.m = fm.init.UniformMagnetization((0.0, 0.0, 1.0))
+        study.b_ext(0.0, 0.0, 0.1)
+        spot = fm.SpatialRfProfile.gaussian_spot(
+            center_m=(200e-9, 0.0, 0.0),
+            sigma_m=25e-9,
+        )
+        study.stages.add_frequency_response(
+            frequencies_hz=[2.80e9, 2.856133e9, 3.024534e9],
+            excitation_field_t=(1e-5, 0.0, 0.0),
+            excitation_spatial_profile=spot,
+            include_demag=False,
+            damping_policy="include",
+        )
+        prob = study.to_problem()
+        ir = prob.to_ir(include_geometry_assets=False)
+        assert ir["study"]["excitation"]["spatial_profile"] == spot.to_ir()
+
+        from pathlib import Path
+
+        from fullmag.runtime.loader import LoadedProblem, LoadedStage
+        from fullmag.runtime.script_builder import render_loaded_problem_as_script
+
+        loaded = LoadedProblem(
+            problem=prob,
+            source_path=Path("localized_rf_stage.py"),
+            script_source="",
+            entrypoint_kind="flat_frequency_response",
+            stages=(
+                LoadedStage(
+                    stage_id="frequency-response-1",
+                    problem=prob,
+                    entrypoint_kind="flat_frequency_response",
+                    default_until_seconds=None,
+                ),
+            ),
+        )
+        rendered = render_loaded_problem_as_script(loaded)
+        assert "fm.SpatialRfProfile.gaussian_spot(" in rendered
+        assert "sigma_m=" in rendered
+    finally:
+        fm.reset()
+
+
+def test_audit_oracles_macrospin_rf_and_400nm_exchange_strip_selection_rule() -> None:
+    """Host-executable numerical check of Audit §9 analytical oracles."""
+    gamma_abs = 2.0 * math.pi * 28.0e9
+    b0 = 0.10
+    alpha = 0.05
+    omega = 2.0 * math.pi * 2.95e9
+    b_rf = 1.0e-5
+    # Macrospin analytical formula: psi = -i |gamma| b0 / [(1 - i alpha) i omega - i |gamma| B0]
+    psi_analytic = (-1j * gamma_abs * b_rf) / ((1.0 - 1j * alpha) * 1j * omega - 1j * gamma_abs * b0)
+    # Verify damped pole lambda = (-alpha + i) |gamma| B0 / (1 + alpha^2) matches denominator root
+    lam = (-alpha + 1j) * gamma_abs * b0 / (1.0 + alpha * alpha)
+    assert abs((1.0 - 1j * alpha) * lam - 1j * gamma_abs * b0) < 1e-12 * gamma_abs * b0
+    assert abs(psi_analytic) > 0.0
+
+    # 400 nm exchange strip exact frequencies & center-spot odd-mode selection rule
+    lx = 400e-9
+    a_ex = 13e-12
+    ms = 800e3
+    expected_ghz = [2.800000, 2.856133, 3.024534, 3.305200]
+    n_cells = 128
+    dx = lx / n_cells
+    xs = [(i + 0.5) * dx for i in range(n_cells)]
+    sigma = 30e-9
+    g_center = [math.exp(-0.5 * ((x - 0.5 * lx) / sigma) ** 2) for x in xs]
+    g_offset = [math.exp(-0.5 * ((x - 0.25 * lx) / sigma) ** 2) for x in xs]
+    for n, f_exp in enumerate(expected_ghz):
+        kn = n * math.pi / lx
+        fn = 28.0 * (b0 + (2.0 * a_ex / ms) * kn * kn)
+        assert fn == pytest.approx(f_exp, abs=1e-6)
+        c_center = abs(sum(math.cos(kn * x) * g * dx for x, g in zip(xs, g_center)))
+        c_offset = abs(sum(math.cos(kn * x) * g * dx for x, g in zip(xs, g_offset)))
+        if n % 2 == 1:
+            assert c_center < 1e-12 * sum(g_center) * dx
+            assert c_offset > 1e-3 * sum(g_offset) * dx
+        else:
+            assert c_center > 1e-3 * sum(g_center) * dx

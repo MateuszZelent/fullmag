@@ -5593,6 +5593,7 @@ fn frequency_response_round_trips_as_first_class_study() {
         excitation: FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.0,
+            spatial_profile: None,
         },
         frequencies_hz: FrequencySweepIR {
             values_hz: vec![1.0e9, 2.0e9],
@@ -5679,6 +5680,7 @@ fn frequency_response_does_not_validate_time_integrator_alias() {
         excitation: FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.0,
+            spatial_profile: None,
         },
         frequencies_hz: FrequencySweepIR {
             values_hz: vec![1.0e9],
@@ -5722,6 +5724,7 @@ fn frequency_response_rejects_non_finite_excitation_phase() {
         excitation: FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: f64::NAN,
+            spatial_profile: None,
         },
         frequencies_hz: FrequencySweepIR {
             values_hz: vec![1.0e9],
@@ -5768,6 +5771,7 @@ fn frequency_response_output_is_first_class_sampling_request() {
         excitation: FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.0,
+            spatial_profile: None,
         },
         frequencies_hz: FrequencySweepIR {
             values_hz: vec![1.0e9],
@@ -5839,6 +5843,7 @@ fn frequency_response_contract_has_own_public_module() {
     let excitation = fullmag_ir::frequency_response_contract::FrequencyExcitationIR {
         field_au_per_m: [0.0, 1.0, 2.0],
         phase_rad: 0.25,
+        spatial_profile: None,
     };
     let sweep = fullmag_ir::frequency_response_contract::FrequencySweepIR {
         values_hz: vec![1.0e9],
