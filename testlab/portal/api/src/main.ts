@@ -7,9 +7,11 @@ import { TestLabStore } from "@testlab/orchestration";
 
 import { loadPortalConfig } from "./config.js";
 import { GitHubRemoteSync } from "./github-sync.js";
+import { HubUpdaterController } from "./hub-updater.js";
 import { createPortalServer } from "./server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const serverStartedAt = new Date().toISOString();
 const config = loadPortalConfig(process.env, path.resolve(__dirname, "../../web/dist"));
 
 const store = new TestLabStore({ dbPath: config.dbPath, artifactsDir: config.artifactsDir });
@@ -51,15 +53,27 @@ for (const catalogFile of candidateCatalogPaths) {
   }
 }
 
+const hubUpdater = new HubUpdaterController({
+  store,
+  repo: config.githubRemote.repo,
+  config: config.hubUpdater,
+  serverStartedAt,
+});
+
 // Single shared GitHubRemoteSync instance for background polling, /api/remote/status, and /api/remote/sync
 const remoteSync = new GitHubRemoteSync({
   store,
   config: config.githubRemote,
+  getExtraDiffBaseShas: () => {
+    const sha = hubUpdater.getInstalledCommitSha();
+    return sha ? [sha] : [];
+  },
 });
 
 const server = createPortalServer({
   store,
   webDistDir: config.webDistDir,
+  serverStartedAt,
   workerCredentials: config.workerCredentials,
   provisionerUrl: config.provisionerUrl,
   provisionerToken: config.provisionerToken,
@@ -70,6 +84,7 @@ const server = createPortalServer({
   githubIssues: config.githubIssues,
   githubRemote: config.githubRemote,
   githubRemoteSync: remoteSync,
+  hubUpdater,
   catalogEntries,
 });
 
@@ -87,6 +102,24 @@ if (remoteSync.configured) {
             JSON.stringify({
               event: "fullmagvalid.remote_sync.partial",
               ...summary,
+            }),
+          );
+        }
+        try {
+          const autoRes = await hubUpdater.maybeAutoUpdate();
+          if (autoRes.triggered) {
+            console.log(
+              JSON.stringify({
+                event: "fullmagvalid.hub_updater.auto_triggered",
+                reason: autoRes.reason,
+              }),
+            );
+          }
+        } catch (autoErr) {
+          console.error(
+            JSON.stringify({
+              event: "fullmagvalid.hub_updater.auto_error",
+              message: autoErr instanceof Error ? autoErr.message : String(autoErr),
             }),
           );
         }

@@ -45,12 +45,25 @@ Skrypt jest idempotentny — można go ponownie uruchomić po każdym `git pull`
 - pobiera oficjalnego `caddy.exe` z modułem `dns.providers.cloudflare`,
 - kopiuje i buduje pakiety `testlab/` do `F:\FullMagValid\app` (bez pobierania przeglądarek Playwright),
 - konfiguruje reguły Windows Defender Firewall (`FullMagValid-HTTPS-8443`, blokada zewnętrznego `4180`),
-- rejestruje i uruchamia dwa zadania systemowe startujące z systemem: `FullMagValid-Server` i `FullMagValid-Caddy`,
+- rejestruje i uruchamia dwa zadania systemowe startujące z systemem: `FullMagValid-Server` i `FullMagValid-Caddy`, oraz zadanie na żądanie `FullMagValid-Updater` (do bezpiecznej aktualizacji Hubu z UI lub automatycznej aktualizacji),
 - sprawdza `http://127.0.0.1:4180/api/health` oraz `https://valid.fullmag.mzelent.pl:8443/api/health`.
+
+## 3. Automatyczna aktualizacja Hubu z UI (`FullMagValid-Updater`)
+
+Po jednorazowym uruchomieniu `install-hub.ps1` w górnym pasku Hubu (widoczne wyłącznie dla zalogowanego administratora GitHub) pojawia się przycisk **Ustawienia i aktualizacja Hubu**:
+- **Aktualizuj Hub teraz (`origin/master`)** — uruchamia systemowe zadanie `FullMagValid-Updater` (`F:\FullMagValid\bin\update-hub.ps1`), które:
+  1. pobiera z GitHub API wyłącznie scalony `origin/master` (dokładny 40-znakowy SHA) i rozpakowuje tylko `testlab/`,
+  2. buduje nową wersję w izolowanym katalogu `F:\FullMagValid\app-next` bez przerywania pracy działającego Hubu,
+  3. tworzy kopię zapasową SQLite (`VACUUM INTO`) w `F:\FullMagValid\data\backups\`,
+  4. wykonuje atomową podmianę `app` ↔ `app-next` (~2–3 s restartu) i sprawdza `/api/health`,
+  5. **automatycznie wycofuje zmianę** do `app-prev`, jeśli nowa wersja nie przejdzie healthchecku.
+- **Automatyczna aktualizacja** — opcjonalny przełącznik w UI: gdy na `origin/master` zmienią się pliki w `testlab/**` i kolejka uruchomień jest pusta, Hub automatycznie uruchamia `FullMagValid-Updater` (z blokadą pętli ponowień dla commita, który wcześniej nie przeszedł aktualizacji).
+- Z PowerShella można też wyzwolić aktualizację jednym poleceniem: `Start-ScheduledTask -TaskName "FullMagValid-Updater"`.
 
 ## Logi i diagnostyka
 
 - Serwer Node: `F:\FullMagValid\logs\server.log`
 - Reverse proxy / ACME TLS: `F:\FullMagValid\logs\caddy.log`
+- Aktualizator Hubu: `F:\FullMagValid\logs\updater.log` i `F:\FullMagValid\data\update-status.json`
 - Status usług: `Get-ScheduledTask -TaskName "FullMagValid-*"`
 - Restart: `Stop-ScheduledTask "FullMagValid-Server"; Start-ScheduledTask "FullMagValid-Server"`

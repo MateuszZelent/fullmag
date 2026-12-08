@@ -46,6 +46,7 @@ import type {
 } from "./config.js";
 import { GitHubIssuesSync } from "./github-issues.js";
 import { GitHubRemoteSync } from "./github-sync.js";
+import { HubUpdaterController } from "./hub-updater.js";
 import {
   buildSecurityHeaders,
   isAllowedStreamOrigin,
@@ -67,6 +68,7 @@ export interface PortalServerOptions {
   readonly githubIssues?: GitHubIssuesConfig | null;
   readonly githubRemote?: GitHubRemoteConfig | null;
   readonly githubRemoteSync?: GitHubRemoteSync;
+  readonly hubUpdater?: HubUpdaterController;
   readonly catalogEntries?: readonly DeclarativeCatalogEntry[];
   readonly fetchImpl?: typeof fetch;
 }
@@ -271,6 +273,24 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     fetchImpl: options.fetchImpl,
     compareCommits: (baseSha, headSha) => githubRemoteSync.compareCommits(baseSha, headSha),
   });
+  const hubUpdater =
+    options.hubUpdater ??
+    new HubUpdaterController({
+      store,
+      repo: githubRemoteSync.repo,
+      serverStartedAt,
+      config: {
+        enabled: false,
+        taskName: null,
+        dataRoot: null,
+        appDir: null,
+        targetBranch: "master",
+        buildFilePath: path.resolve(process.cwd(), ".hub-build.json"),
+        statusFilePath: path.resolve(process.cwd(), "update-status.json"),
+        settingsFilePath: path.resolve(process.cwd(), "update-settings.json"),
+        logFilePath: path.resolve(process.cwd(), "updater.log"),
+      },
+    });
   githubRemoteSync.setOnIngestedRun(async (run) => {
     if (githubIssuesSync.enabled) {
       await githubIssuesSync.onRunCompleted(run, null);
@@ -515,6 +535,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         // API routes
         if (pathname.startsWith("/api/")) {
           if (method === "GET" && pathname === "/api/health") {
+            const installedBuild = hubUpdater.readInstalledBuild();
             replyJson(200, {
               status: "ok",
               service: "fullmagvalid-portal",
@@ -522,6 +543,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               auth_mode: authMode,
               github_issues_enabled: githubIssuesSync.enabled,
               started_at: serverStartedAt,
+              hub_commit_sha: installedBuild.commit_sha,
+              hub_built_at: installedBuild.built_at,
             });
             return;
           }
@@ -537,6 +560,45 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               replyJson,
             )
           ) {
+            return;
+          }
+
+          // Strict browser-session admin-only Hub self-update endpoints (never accessible via API tokens).
+          if (pathname.startsWith("/api/admin/hub-update")) {
+            const adminPrincipal = auth.requireTokenManagementPrincipal(req);
+            if (!adminPrincipal.isAdmin) {
+              throw new ForbiddenError(
+                "Aktualizacja i ustawienia Hubu FullMagValid wymagają uprawnień administratora.",
+              );
+            }
+            if (method === "GET" && pathname === "/api/admin/hub-update/status") {
+              replyJson(200, { update: hubUpdater.getStatus() });
+              return;
+            }
+            if (method === "PATCH" && pathname === "/api/admin/hub-update/settings") {
+              const body = await readJsonBody<{
+                auto_update_enabled?: unknown;
+                auto_update_only_when_idle?: unknown;
+              }>(req);
+              const update = hubUpdater.updateSettings({
+                auto_update_enabled:
+                  typeof body.auto_update_enabled === "boolean"
+                    ? body.auto_update_enabled
+                    : undefined,
+                auto_update_only_when_idle:
+                  typeof body.auto_update_only_when_idle === "boolean"
+                    ? body.auto_update_only_when_idle
+                    : undefined,
+              });
+              replyJson(200, { update });
+              return;
+            }
+            if (method === "POST" && pathname === "/api/admin/hub-update") {
+              const update = await hubUpdater.triggerUpdate(adminPrincipal.actorLogin);
+              replyJson(202, { update });
+              return;
+            }
+            replyJson(404, { error: "Nieznany endpoint administracyjny Hubu.", code: "NOT_FOUND" });
             return;
           }
 
@@ -790,7 +852,25 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 source: "provisioner_git",
               });
             }
-            const missingDiffs = store.getMissingDiffPairs("master");
+            const missingDiffs = [...store.getMissingDiffPairs("master")];
+            const installedHubSha = hubUpdater.getInstalledCommitSha();
+            const masterRef = store.getRemoteRef("master");
+            if (
+              installedHubSha &&
+              masterRef &&
+              installedHubSha !== masterRef.commit_sha.toLowerCase() &&
+              !store.getCommitDiff(installedHubSha, masterRef.commit_sha) &&
+              !missingDiffs.some(
+                (p) =>
+                  p.base_sha === installedHubSha &&
+                  p.head_sha === masterRef.commit_sha.toLowerCase(),
+              )
+            ) {
+              missingDiffs.unshift({
+                base_sha: installedHubSha,
+                head_sha: masterRef.commit_sha.toLowerCase(),
+              });
+            }
             sendJson(res, 200, {
               ok: true,
               refs_upserted: refsUpserted,

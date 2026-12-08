@@ -10,6 +10,8 @@ import type {
   EnvironmentRecord,
   ExecutionLane,
   GitHubIssueLinkRecord,
+  HubUpdateSettings,
+  HubUpdateStatusSnapshot,
   LabRunRecord,
   PipelineRunRecord,
   PortalStatusSnapshot,
@@ -787,5 +789,26 @@ export const testlabApi = {
       method: "POST",
       body: JSON.stringify({ actor_role: "activator", ...input }),
     });
+  },
+
+  async getHubUpdateStatus(): Promise<HubUpdateStatusSnapshot> {
+    const res = await apiRequest<{ update: HubUpdateStatusSnapshot }>("/api/admin/hub-update/status");
+    return res.update;
+  },
+
+  async updateHubUpdateSettings(patch: Partial<HubUpdateSettings>): Promise<HubUpdateStatusSnapshot> {
+    const res = await apiRequest<{ update: HubUpdateStatusSnapshot }>("/api/admin/hub-update/settings", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+    return res.update;
+  },
+
+  async triggerHubUpdate(): Promise<HubUpdateStatusSnapshot> {
+    const res = await apiRequest<{ update: HubUpdateStatusSnapshot }>("/api/admin/hub-update", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    return res.update;
   },
 };

@@ -27,6 +27,18 @@ export interface GitHubRemoteConfig {
   readonly syncIntervalS: number;
 }
 
+export interface HubUpdaterConfig {
+  readonly enabled: boolean;
+  readonly taskName: string | null;
+  readonly dataRoot: string | null;
+  readonly appDir: string | null;
+  readonly targetBranch: string;
+  readonly buildFilePath: string;
+  readonly statusFilePath: string;
+  readonly settingsFilePath: string;
+  readonly logFilePath: string;
+}
+
 export interface PortalRuntimeConfig {
   readonly host: string;
   readonly port: number;
@@ -43,6 +55,7 @@ export interface PortalRuntimeConfig {
   readonly githubOAuth: GitHubOAuthConfig | null;
   readonly githubIssues: GitHubIssuesConfig | null;
   readonly githubRemote: GitHubRemoteConfig;
+  readonly hubUpdater: HubUpdaterConfig;
 }
 
 export function readEnv(
@@ -257,6 +270,36 @@ export function loadPortalConfig(
     syncIntervalS,
   };
 
+  const updaterTaskNameRaw = readEnv(env, "FULLMAGVALID_UPDATER_TASK_NAME") ?? null;
+  const updaterDataRoot = readEnv(env, "FULLMAGVALID_DATA_ROOT") ?? path.dirname(path.dirname(dbPath));
+  const updaterAppDir = readEnv(env, "FULLMAGVALID_APP_DIR") ?? path.resolve(webDistDir, "../..");
+  const rawUpdateBranch = readEnv(env, "FULLMAGVALID_HUB_UPDATE_BRANCH") ?? "master";
+  const targetBranch = /^[a-zA-Z0-9._/-]+$/.test(rawUpdateBranch) ? rawUpdateBranch : "master";
+  const updaterEnabledFlag = readEnv(env, "FULLMAGVALID_HUB_UPDATER_ENABLED");
+  const updaterEnabled =
+    updaterEnabledFlag === "1" ||
+    updaterEnabledFlag?.toLowerCase() === "true" ||
+    Boolean(updaterTaskNameRaw);
+
+  const hubUpdater: HubUpdaterConfig = {
+    enabled: updaterEnabled,
+    taskName: updaterTaskNameRaw,
+    dataRoot: updaterDataRoot,
+    appDir: updaterAppDir,
+    targetBranch,
+    buildFilePath:
+      readEnv(env, "FULLMAGVALID_HUB_BUILD_FILE") ?? path.join(updaterAppDir, ".hub-build.json"),
+    statusFilePath:
+      readEnv(env, "FULLMAGVALID_HUB_UPDATE_STATUS_FILE") ??
+      path.join(path.dirname(dbPath), "update-status.json"),
+    settingsFilePath:
+      readEnv(env, "FULLMAGVALID_HUB_UPDATE_SETTINGS_FILE") ??
+      path.join(path.dirname(dbPath), "update-settings.json"),
+    logFilePath:
+      readEnv(env, "FULLMAGVALID_HUB_UPDATE_LOG_FILE") ??
+      path.join(updaterDataRoot, "logs", "updater.log"),
+  };
+
   return {
     host,
     port,
@@ -273,5 +316,6 @@ export function loadPortalConfig(
     githubOAuth,
     githubIssues,
     githubRemote,
+    hubUpdater,
   };
 }

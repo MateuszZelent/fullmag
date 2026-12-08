@@ -1473,3 +1473,67 @@ export interface SuiteSelector {
   readonly product_areas?: readonly ProductArea[];
   readonly lanes?: readonly ExecutionLane[];
 }
+
+export type HubUpdaterState =
+  | "idle"
+  | "queued"
+  | "checking"
+  | "downloading"
+  | "building"
+  | "backing_up"
+  | "swapping"
+  | "verifying"
+  | "succeeded"
+  | "up_to_date"
+  | "rolled_back"
+  | "failed";
+
+export interface HubBuildMetadata {
+  readonly commit_sha: string | null;
+  readonly branch: string | null;
+  readonly source: string | null;
+  readonly built_at: string | null;
+  readonly previous_commit_sha?: string | null;
+}
+
+export interface HubUpdateSettings {
+  readonly auto_update_enabled: boolean;
+  readonly auto_update_only_when_idle: boolean;
+}
+
+export interface HubUpdateStatusSnapshot {
+  readonly supported: boolean;
+  readonly unsupported_reason: string | null;
+  readonly updater_task_name: string | null;
+  readonly target_branch: string;
+  readonly repo: string;
+  readonly installed_commit_sha: string | null;
+  readonly installed_branch: string | null;
+  readonly installed_source: string | null;
+  readonly installed_built_at: string | null;
+  readonly remote_commit_sha: string | null;
+  readonly remote_commit_date: string | null;
+  readonly remote_commit_title: string | null;
+  readonly diff_status: "identical" | "ahead" | "behind" | "diverged" | "unknown" | null;
+  readonly commits_behind: number | null;
+  readonly testlab_files_changed: readonly string[];
+  readonly testlab_files_changed_total: number;
+  readonly update_available: boolean;
+  readonly auto_update_eligible: boolean;
+  readonly update_reason: string;
+  readonly queue_busy: boolean;
+  readonly queue_pending: number;
+  readonly queue_running: number;
+  readonly auto_update_enabled: boolean;
+  readonly auto_update_only_when_idle: boolean;
+  readonly updater_state: HubUpdaterState;
+  readonly in_progress: boolean;
+  readonly triggered_by: string | null;
+  readonly last_started_at: string | null;
+  readonly last_finished_at: string | null;
+  readonly last_target_sha: string | null;
+  readonly last_failed_target_sha: string | null;
+  readonly last_error: string | null;
+  readonly last_backup_path: string | null;
+  readonly log_tail: string;
+}

@@ -1,5 +1,6 @@
 import {
   AlertOctagon,
+  ArrowUpCircle,
   GitBranch,
   KeyRound,
   LogOut,
@@ -56,6 +57,9 @@ export interface AppHeaderProps {
   readonly onSelectSection: (section: LeftSectionId) => void;
   readonly authStatus?: AuthStatusResponse | null;
   readonly onOpenTokensModal?: () => void;
+  readonly onOpenHubUpdateModal?: () => void;
+  readonly hubUpdateAvailable?: boolean;
+  readonly hubUpdateInProgress?: boolean;
   readonly onLogout?: () => void;
 }
 
@@ -486,6 +490,49 @@ export function AppHeader(props: AppHeaderProps) {
           ) : null}
 
           <span className="fm-header__separator" aria-hidden="true" />
+
+          {props.onOpenHubUpdateModal && props.authStatus?.is_admin ? (
+            <button
+              type="button"
+              className="fm-header__action-btn"
+              style={{ position: "relative" }}
+              aria-label={
+                props.hubUpdateAvailable
+                  ? "Dostępna aktualizacja Hubu FullMagValid"
+                  : "Ustawienia i aktualizacja Hubu FullMagValid"
+              }
+              title={
+                props.hubUpdateInProgress
+                  ? "Trwa aktualizacja Hubu…"
+                  : props.hubUpdateAvailable
+                    ? "Dostępna aktualizacja Hubu (origin/master)"
+                    : "Ustawienia i aktualizacja Hubu"
+              }
+              data-testid="header-hub-update-button"
+              onClick={props.onOpenHubUpdateModal}
+            >
+              <ArrowUpCircle
+                size={15}
+                className={props.hubUpdateInProgress ? "tl-spin" : undefined}
+                aria-hidden="true"
+              />
+              {props.hubUpdateAvailable || props.hubUpdateInProgress ? (
+                <span
+                  aria-hidden="true"
+                  style={{
+                    position: "absolute",
+                    top: 4,
+                    right: 4,
+                    width: 7,
+                    height: 7,
+                    borderRadius: "50%",
+                    background: props.hubUpdateInProgress ? "#f9e2af" : "#89b4fa",
+                    boxShadow: "0 0 0 2px var(--fm-bg-elevated, #1e1e2e)",
+                  }}
+                />
+              ) : null}
+            </button>
+          ) : null}
 
           {props.onOpenTokensModal ? (
             <button

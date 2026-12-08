@@ -223,6 +223,48 @@ if (-not $SkipBuild) {
     } finally {
         Pop-Location
     }
+    $serverEntry = Join-Path $appDir "portal\api\dist\main.js"
+    if (-not (Test-Path -LiteralPath $serverEntry)) {
+        throw "Built entrypoint missing: $serverEntry"
+    }
+    # Write build provenance stamp (.hub-build.json) so Hub UI knows exact installed commit & branch.
+    $installedSha = $null
+    $installedBranch = $null
+    $gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
+    if ($gitCmd) {
+        try {
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $shaCandidate = (& $gitCmd.Source -c safe.directory=* -C $SourceTestlabDir rev-parse HEAD 2>$null | Out-String).Trim().ToLower()
+            $branchCandidate = (& $gitCmd.Source -c safe.directory=* -C $SourceTestlabDir rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
+            $ErrorActionPreference = $prevPref
+            if ($shaCandidate -match '^[0-9a-f]{40}$') { $installedSha = $shaCandidate }
+            if ($branchCandidate -and $branchCandidate -ne "HEAD") { $installedBranch = $branchCandidate }
+        } catch { }
+    }
+    if (-not $installedSha -and $SourceTestlabDir -match '^\\\\wsl(?:\.localhost|\$)\\([^\\]+)\\(.+)$') {
+        $wslDistro = $Matches[1]
+        $wslPath = "/" + ($Matches[2].Replace("\", "/"))
+        $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
+        if ($wslCmd) {
+            try {
+                $prevPref = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                $shaCandidate = (& $wslCmd.Source -d $wslDistro -- git -C $wslPath rev-parse HEAD 2>$null | Out-String).Trim().ToLower()
+                $branchCandidate = (& $wslCmd.Source -d $wslDistro -- git -C $wslPath rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
+                $ErrorActionPreference = $prevPref
+                if ($shaCandidate -match '^[0-9a-f]{40}$') { $installedSha = $shaCandidate }
+                if ($branchCandidate -and $branchCandidate -ne "HEAD") { $installedBranch = $branchCandidate }
+            } catch { }
+        }
+    }
+    $buildStampObj = [ordered]@{
+        commit_sha = $installedSha
+        branch     = $installedBranch
+        source     = "windows_installer"
+        built_at   = (Get-Date).ToUniversalTime().ToString("o")
+    }
+    Write-Utf8NoBom -Path (Join-Path $appDir ".hub-build.json") -Content ($buildStampObj | ConvertTo-Json -Depth 3)
 }
 $serverEntry = Join-Path $appDir "portal\api\dist\main.js"
 if (-not (Test-Path -LiteralPath $serverEntry)) {
@@ -255,6 +297,7 @@ try {
     $env:CLOUDFLARE_API_TOKEN = $prevCf
 }
 
+$dataRootEsc = Escape-PsSingle $DataRoot
 $envPathEsc = Escape-PsSingle $envPath
 $appDirEsc = Escape-PsSingle $appDir
 $nodeExeEsc = Escape-PsSingle $nodeCmd.Source
@@ -283,7 +326,11 @@ foreach (`$line in Get-Content -LiteralPath `$envPath -Encoding UTF8) {
     [System.Environment]::SetEnvironmentVariable(`$k, `$v, 'Process')
 }
 [System.Environment]::SetEnvironmentVariable('NODE_ENV', 'production', 'Process')
+[System.Environment]::SetEnvironmentVariable('FULLMAGVALID_DATA_ROOT', '$dataRootEsc', 'Process')
+[System.Environment]::SetEnvironmentVariable('FULLMAGVALID_APP_DIR', '$appDirEsc', 'Process')
 [System.Environment]::SetEnvironmentVariable('FULLMAGVALID_WEB_DIST_DIR', '$appDirEsc\portal\web\dist', 'Process')
+[System.Environment]::SetEnvironmentVariable('FULLMAGVALID_UPDATER_TASK_NAME', 'FullMagValid-Updater', 'Process')
+[System.Environment]::SetEnvironmentVariable('FULLMAGVALID_HUB_UPDATER_ENABLED', '1', 'Process')
 foreach (`$lf in @('$serverLogEsc', '$serverErrLogEsc')) {
     if (Test-Path -LiteralPath `$lf) {
         Move-Item -Force -LiteralPath `$lf -Destination "`$lf.prev" -ErrorAction SilentlyContinue
@@ -322,8 +369,15 @@ exit `$proc.ExitCode
 "@
 Write-Utf8NoBom -Path $runCaddyPs1 -Content $runCaddyScript
 
-# Verify generated supervisor wrappers parse cleanly in Windows PowerShell 5.1 before registering tasks.
-foreach ($wrapper in @($runServerPs1, $runCaddyPs1)) {
+$updateHubSrc = Join-Path $PSScriptRoot "update-hub.ps1"
+$updateHubPs1 = Join-Path $DataRoot "bin\update-hub.ps1"
+if (-not (Test-Path -LiteralPath $updateHubSrc)) {
+    throw "Missing updater script next to install-hub.ps1: $updateHubSrc"
+}
+Write-Utf8NoBom -Path $updateHubPs1 -Content (Get-Content -LiteralPath $updateHubSrc -Raw -Encoding UTF8)
+
+# Verify generated supervisor & updater scripts parse cleanly in Windows PowerShell 5.1 before registering tasks.
+foreach ($wrapper in @($runServerPs1, $runCaddyPs1, $updateHubPs1)) {
     $parseErrs = $null
     $parseToks = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($wrapper, [ref]$parseToks, [ref]$parseErrs)
@@ -398,12 +452,21 @@ $serverAction = New-ScheduledTaskAction `
 $caddyAction = New-ScheduledTaskAction `
     -Execute "powershell.exe" `
     -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runCaddyPs1`""
+$updaterAction = New-ScheduledTaskAction `
+    -Execute "powershell.exe" `
+    -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$updateHubPs1`" -DataRoot `"$DataRoot`""
+$updaterSettings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 15) `
+    -MultipleInstances IgnoreNew
 
 $bootTrigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 
 Register-ScheduledTask -TaskName "FullMagValid-Server" -Action $serverAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
 Register-ScheduledTask -TaskName "FullMagValid-Caddy" -Action $caddyAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-Updater" -Action $updaterAction -Principal $principal -Settings $updaterSettings -Force | Out-Null
 
 Start-ScheduledTask -TaskName "FullMagValid-Server"
 Start-ScheduledTask -TaskName "FullMagValid-Caddy"

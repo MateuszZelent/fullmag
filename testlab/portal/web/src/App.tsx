@@ -17,6 +17,7 @@ import type {
   AttemptEventRecord,
   EnvironmentRecord,
   ExecutionLane,
+  HubUpdateStatusSnapshot,
   LabRunRecord,
   PipelineRunRecord,
   PortalStatusSnapshot,
@@ -47,6 +48,7 @@ import {
 } from "./api/client";
 import { AppHeader } from "./components/AppHeader";
 import { ApiTokensModal, GitHubAuthGate } from "./components/AuthGateAndTokens";
+import { HubUpdateModal } from "./components/HubUpdateModal";
 import { BottomDock, type BottomDockTabId } from "./components/BottomDock";
 import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
 import { CommandRibbon, type RibbonTabId } from "./components/CommandRibbon";
@@ -180,6 +182,8 @@ export function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [tokensModalOpen, setTokensModalOpen] = useState(false);
+  const [hubUpdateModalOpen, setHubUpdateModalOpen] = useState(false);
+  const [hubUpdateStatus, setHubUpdateStatus] = useState<HubUpdateStatusSnapshot | null>(null);
 
   // Server data
   const [connected, setConnected] = useState(true);
@@ -419,6 +423,8 @@ export function App() {
 
   const markSessionExpired = useCallback(() => {
     setTokensModalOpen(false);
+    setHubUpdateModalOpen(false);
+    setHubUpdateStatus(null);
     setAuthStatus((prev) => ({
       auth_mode: "github_oauth",
       authenticated: false,
@@ -460,6 +466,11 @@ export function App() {
   useEffect(() => {
     void checkAuthStatus();
   }, [checkAuthStatus]);
+
+  useEffect(() => {
+    if (!isAuthReady || !authStatus?.is_admin) return;
+    void testlabApi.getHubUpdateStatus().then(setHubUpdateStatus).catch(() => {});
+  }, [isAuthReady, authStatus?.is_admin, remoteStatus?.master?.commit_sha]);
 
   useEffect(() => {
     if (!isAuthReady) return;
@@ -683,6 +694,8 @@ export function App() {
 
   const handleCloseTokensModal = useCallback(() => {
     setTokensModalOpen(false);
+    setHubUpdateModalOpen(false);
+    setHubUpdateStatus(null);
   }, []);
 
   const handleLogout = useCallback(async () => {
@@ -692,6 +705,8 @@ export function App() {
       // Ignore logout transport errors and still refresh auth status.
     }
     setTokensModalOpen(false);
+    setHubUpdateModalOpen(false);
+    setHubUpdateStatus(null);
     setStatus(null);
     setEnvironments([]);
     setScenarios([]);
@@ -1583,6 +1598,9 @@ export function App() {
           onSelectSection={handleSelectLeftSection}
           authStatus={authStatus}
           onOpenTokensModal={() => setTokensModalOpen(true)}
+          onOpenHubUpdateModal={() => setHubUpdateModalOpen(true)}
+          hubUpdateAvailable={Boolean(hubUpdateStatus?.update_available)}
+          hubUpdateInProgress={Boolean(hubUpdateStatus?.in_progress)}
           onLogout={() => void handleLogout()}
         />
 
@@ -2261,6 +2279,13 @@ export function App() {
         environments={environments}
         publicOrigin={authStatus?.public_origin ?? null}
         onClose={handleCloseTokensModal}
+      />
+
+      <HubUpdateModal
+        open={hubUpdateModalOpen}
+        isAdmin={Boolean(authStatus?.is_admin)}
+        onClose={() => setHubUpdateModalOpen(false)}
+        onStatusChange={setHubUpdateStatus}
       />
     </div>
   );

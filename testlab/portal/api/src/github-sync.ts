@@ -26,6 +26,7 @@ export interface GitHubRemoteSyncOptions {
   readonly config: GitHubRemoteSyncConfig;
   readonly fetchImpl?: typeof fetch;
   readonly onIngestedRun?: (run: LabRunRecord) => Promise<void> | void;
+  readonly getExtraDiffBaseShas?: () => readonly string[];
 }
 
 export interface ResolvedTargetRevision {
@@ -172,6 +173,7 @@ export class GitHubRemoteSync {
   private readonly config: GitHubRemoteSyncConfig;
   private readonly fetchImpl: typeof fetch;
   private onIngestedRunCb: ((run: LabRunRecord) => Promise<void> | void) | null;
+  private readonly getExtraDiffBaseShas: (() => readonly string[]) | null;
   private readonly processedArtifactIds = new Set<number>();
   private readonly checkedCompletedRuns = new Set<string>();
   private lastSyncSummary: RemoteSyncSummary | null = null;
@@ -182,6 +184,7 @@ export class GitHubRemoteSync {
     this.config = options.config;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.onIngestedRunCb = options.onIngestedRun ?? null;
+    this.getExtraDiffBaseShas = options.getExtraDiffBaseShas ?? null;
   }
 
   setOnIngestedRun(cb: ((run: LabRunRecord) => Promise<void> | void) | null): void {
@@ -397,8 +400,23 @@ export class GitHubRemoteSync {
     if (!this.config.token) {
       return { diffsSynced: 0, errors };
     }
-    const pairs = this.store.getMissingDiffPairs(refName).slice(0, maxPairs);
-    for (const pair of pairs) {
+    const pairs = [...this.store.getMissingDiffPairs(refName)];
+    const remoteRef = this.store.getRemoteRef(refName);
+    if (remoteRef && this.getExtraDiffBaseShas) {
+      const headSha = remoteRef.commit_sha.toLowerCase();
+      const existingKeys = new Set(pairs.map((p) => `${p.base_sha}..${p.head_sha}`));
+      for (const rawBase of this.getExtraDiffBaseShas()) {
+        const base = rawBase.trim().toLowerCase();
+        if (!COMMIT_SHA_RE.test(base) || base === headSha) continue;
+        const key = `${base}..${headSha}`;
+        if (existingKeys.has(key)) continue;
+        if (!this.store.getCommitDiff(base, headSha)) {
+          existingKeys.add(key);
+          pairs.unshift({ base_sha: base, head_sha: headSha });
+        }
+      }
+    }
+    for (const pair of pairs.slice(0, maxPairs)) {
       try {
         const diff = await this.compareCommits(pair.base_sha, pair.head_sha);
         if (diff) diffsSynced += 1;
