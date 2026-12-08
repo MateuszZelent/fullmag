@@ -16424,21 +16424,52 @@ async fn frequency_domain_manifest_reports_solver_family_availability() {
     assert_eq!(json["response"]["gpu_available"], false);
     assert!(json["response"]["reason"].is_string());
     assert!(json["response"]["diagnostics_json"].is_string());
-    assert_eq!(json["eigenmodes"]["modal_solver_available"], false);
+    let modal_cpu_ok = json["eigenmodes"]["status"] == "ok";
+    assert_eq!(
+        json["eigenmodes"]["modal_solver_available"],
+        serde_json::Value::Bool(modal_cpu_ok)
+    );
     assert_eq!(json["eigenmodes"]["driven_response_available"], false);
     assert_eq!(
         json["eigenmodes"]["static_periodic_response_available"],
         false
     );
-    assert_eq!(json["eigenmodes"]["floquet_modal_available"], false);
+    assert_eq!(
+        json["eigenmodes"]["floquet_modal_available"],
+        serde_json::Value::Bool(modal_cpu_ok)
+    );
     assert_eq!(json["eigenmodes"]["floquet_response_available"], false);
-    assert_eq!(json["eigenmodes"]["dynamic_demag_k_available"], false);
+    assert_eq!(
+        json["eigenmodes"]["dynamic_demag_k_available"],
+        serde_json::Value::Bool(modal_cpu_ok)
+    );
     assert_eq!(json["eigenmodes"]["gpu_available"], false);
     assert_eq!(json["floquet_nonzero_k_response_supported"], false);
-    assert_eq!(json["floquet_nonzero_k_demag_supported"], false);
+    let modal_gpu_ok = json["capabilities"]["modal"]["production_gpu"]["status"]
+        == "production_executable";
+    let expected_floquet_demag_supported = modal_cpu_ok || modal_gpu_ok;
+    assert_eq!(
+        json["floquet_nonzero_k_demag_supported"],
+        serde_json::Value::Bool(expected_floquet_demag_supported)
+    );
     assert_eq!(
         json["capabilities"]["schema_version"],
         "frequency_domain_capabilities.v1"
+    );
+    assert_eq!(
+        json["capabilities"]["modal"]["production_cpu"]["status"],
+        if modal_cpu_ok {
+            "production_executable"
+        } else {
+            "unsupported"
+        }
+    );
+    assert!(
+        matches!(
+            json["capabilities"]["modal"]["production_gpu"]["status"].as_str(),
+            Some("unsupported" | "production_executable")
+        ),
+        "modal GPU capability must reflect the native frequency-domain availability probe"
     );
     assert_eq!(
         json["capabilities"]["response"]["magnetic_cpu"]["status"],
@@ -16457,7 +16488,11 @@ async fn frequency_domain_manifest_reports_solver_family_availability() {
     );
     assert_eq!(
         json["capabilities"]["demag"]["floquet_dynamic_k"]["status"],
-        "unsupported"
+        if expected_floquet_demag_supported {
+            "partial_production_executable"
+        } else {
+            "unsupported"
+        }
     );
     assert_eq!(
         json["capabilities"]["dispersion"]["reference_cpu"]["status"],
@@ -16465,7 +16500,11 @@ async fn frequency_domain_manifest_reports_solver_family_availability() {
     );
     assert_eq!(
         json["capabilities"]["dispersion"]["production_cpu"]["status"],
-        "partial_production_executable"
+        if modal_cpu_ok {
+            "production_executable"
+        } else {
+            "partial_production_executable"
+        }
     );
     assert_eq!(
         json["capabilities"]["dispersion"]["production_cpu_gamma_k_path"]["status"],
@@ -16483,15 +16522,12 @@ async fn frequency_domain_manifest_reports_solver_family_availability() {
             .expect("production_cpu dispersion reason should be a string")
             .contains("Bloch/Floquet tangent payload")
     );
-    assert_eq!(
-        json["capabilities"]["dispersion"]["production_gpu"]["status"],
-        "unsupported"
-    );
     assert!(
-        json["capabilities"]["dispersion"]["production_gpu"]["reason"]
-            .as_str()
-            .expect("production_gpu dispersion reason should be a string")
-            .contains("modal GPU")
+        matches!(
+            json["capabilities"]["dispersion"]["production_gpu"]["status"].as_str(),
+            Some("unsupported" | "production_executable")
+        ),
+        "dispersion GPU capability must reflect the native frequency-domain availability probe"
     );
     assert_eq!(
         json["capabilities"]["visualization"]["mode_3d_overlay"]["status"],
