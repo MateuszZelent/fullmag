@@ -388,6 +388,12 @@ jobs:
             sleep 1
           done
           test "$inspector_ready" = 1
+          PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$(node -p "require('./apps/control-room/node_modules/playwright').chromium.executablePath()")" \
+            CONTROL_ROOM_MTJ_FIXTURE_LANE=fem \
+            pnpm --dir apps/control-room run smoke:mtj-authoring-ui
+          PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$(node -p "require('./apps/control-room/node_modules/playwright').chromium.executablePath()")" \
+            CONTROL_ROOM_MTJ_FIXTURE_LANE=fdm \
+            pnpm --dir apps/control-room run smoke:mtj-authoring-ui
           pnpm --dir apps/control-room run smoke:inspector
           CONTROL_ROOM_INSPECTOR_MATERIAL_AUDIT=1 \
             CONTROL_ROOM_INSPECTOR_REPORT_DIR="$CONTROL_ROOM_INSPECTOR_REPORT_DIR/material-regions" \
@@ -403,12 +409,6 @@ jobs:
             CONTROL_ROOM_API_BASE_URL=http://fullmag-target-smoke.fixture.invalid \
             CONTROL_ROOM_AUDIT_ARTIFACTS_DIR="$CONTROL_ROOM_AUDIT_ARTIFACTS_DIR/airbox" \
             pnpm --dir apps/control-room run smoke:viewport-3d-explorer-inspector-targets
-          PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$(node -p "require('./apps/control-room/node_modules/playwright').chromium.executablePath()")" \
-            CONTROL_ROOM_MTJ_FIXTURE_LANE=fem \
-            pnpm --dir apps/control-room run smoke:mtj-authoring-ui
-          PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$(node -p "require('./apps/control-room/node_modules/playwright').chromium.executablePath()")" \
-            CONTROL_ROOM_MTJ_FIXTURE_LANE=fdm \
-            pnpm --dir apps/control-room run smoke:mtj-authoring-ui
 
       - name: Run start screen stylesheet browser check
         # Static CSS plus inline markup: no server and no audit build are needed.
