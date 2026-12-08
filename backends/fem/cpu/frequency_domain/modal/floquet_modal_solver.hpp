@@ -196,6 +196,18 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
     const SLEPcSparseGyrotropicModalEigenRequest &spectral_request,
     FloquetSharedDomainSparseModalSolveContext *reuse_context) noexcept;
 
+// Query exact complex negative Sylvester inertia n_-(H_f) at frequency_hz via
+// MUMPS symmetric indefinite LDL^T INFOG(12)/2 while sharing the reusable
+// MUMPS METIS symbolic ordering owned by reuse_context.
+bool query_floquet_shared_domain_sylvester_inertia(
+    const FloquetSharedDomainSparseModalOperator &operator_view,
+    FrequencyDomainPhaseConvention phase_convention,
+    double frequency_hz,
+    FloquetSharedDomainSparseModalSolveContext *reuse_context,
+    std::int64_t *out_n_neg_complex,
+    std::uint64_t *out_symbolic_count = nullptr,
+    std::uint64_t *out_numeric_count = nullptr) noexcept;
+
 const char *floquet_modal_solver_model() noexcept;
 
 } // namespace fullmag::fem::frequency_domain
