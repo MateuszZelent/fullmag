@@ -28,6 +28,10 @@ fn run() -> Result<()> {
             std::env::args_os().skip(2),
         );
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--export-modal-zarr")) {
+        worker_startup_gate::verify_runtime_owner_build()?;
+        return crate::export_modal_zarr::run_cli_from_args(std::env::args_os().skip(2));
+    }
     let args = parse_args()?;
     worker_startup_gate::verify_runtime_owner_build()?;
     if args.startup_gate {

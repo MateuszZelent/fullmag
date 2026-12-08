@@ -449,6 +449,20 @@ impl CasStore {
         verified_file_range(&path, hash, offset, length, max_range_bytes).map(Some)
     }
 
+    /// Stream one complete, verified CAS object directly into `writer` using a
+    /// bounded 64 KiB buffer without allocating the full payload in memory.
+    /// Callers must discard `writer`'s destination on error (including a final
+    /// SHA-256 or length mismatch).
+    pub fn copy_verified_to_writer(
+        &self,
+        hash: &str,
+        expected_length: u64,
+        writer: &mut impl Write,
+    ) -> Result<()> {
+        let path = self.object_path(hash)?;
+        copy_verified_file(&path, hash, expected_length, writer)
+    }
+
     /// Check whether an object exists without reading it.
     pub fn contains(&self, hash: &str) -> bool {
         self.object_path(hash)
@@ -896,6 +910,64 @@ mod tests {
         assert!(after_rollback.contains(&existing_other));
         assert!(!after_rollback.contains(&new_blob_hash));
         assert!(!after_rollback.contains(&streamed_hash));
+    }
+
+    #[test]
+    fn copy_verified_to_writer_streams_in_64kib_chunks_and_rejects_corruption_or_length_mismatch() {
+        struct DigestSink {
+            digest: Sha256,
+            bytes: usize,
+            largest_write: usize,
+        }
+        impl Write for DigestSink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.digest.update(bytes);
+                self.bytes += bytes.len();
+                self.largest_write = self.largest_write.max(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("objects")).unwrap();
+        let data = vec![73_u8; 2 * 1024 * 1024 + 13];
+        let hash = cas.put(&data).unwrap();
+
+        let mut sink = DigestSink {
+            digest: Sha256::new(),
+            bytes: 0,
+            largest_write: 0,
+        };
+        cas.copy_verified_to_writer(&hash, data.len() as u64, &mut sink)
+            .unwrap();
+        assert_eq!(sink.bytes, data.len());
+        assert_eq!(hex_encode(&sink.digest.finalize()), hash);
+        assert!(sink.largest_write <= 64 * 1024);
+
+        let mut mismatch_out = Vec::new();
+        assert!(cas
+            .copy_verified_to_writer(&hash, (data.len() - 1) as u64, &mut mismatch_out)
+            .is_err());
+        assert!(mismatch_out.is_empty());
+
+        assert!(cas
+            .copy_verified_to_writer(&"0".repeat(64), 8, &mut mismatch_out)
+            .is_err());
+        assert!(cas
+            .copy_verified_to_writer("../escape", 8, &mut mismatch_out)
+            .is_err());
+
+        let object_path = cas.object_path(&hash).unwrap();
+        let mut tampered = fs::read(&object_path).unwrap();
+        tampered[1024] ^= 0x01;
+        fs::write(&object_path, &tampered).unwrap();
+        let err = cas
+            .copy_verified_to_writer(&hash, data.len() as u64, &mut Vec::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("CAS integrity error"));
     }
 
 }
