@@ -110,7 +110,7 @@ export function loadWorkerCredentialsFromEnv(
     const solverId = readEnv(env, "FULLMAGVALID_SOLVER_WORKER_ID", "TESTLAB_SOLVER_WORKER_ID") ?? "runner-solver-1";
     const solverEnvs = (
       readEnv(env, "FULLMAGVALID_SOLVER_WORKER_ENVS", "TESTLAB_SOLVER_WORKER_ENVS") ??
-      "env-solver-cpu,env-solver-gpu,env-fullmag-solver,env-fullmag-solver-gpu,env-fullmag-repo-unit"
+      "env-solver-cpu,env-solver-gpu,env-fullmag-solver,env-fullmag-solver-gpu,env-fullmag-repo-unit,env-mumax3-oracle"
     )
       .split(",")
       .map((s) => s.trim())
