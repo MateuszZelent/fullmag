@@ -174,11 +174,27 @@ function allowsChartDemandFrameOneShots(relativePath, content) {
       "SpatialModeViewerPane.tsx",
     )
   ) {
+    const waitStart = content.indexOf("function waitForAnimationFrames(");
+    const waitEnd = content.indexOf("\n}\n", waitStart);
+    if (waitStart < 0 || waitEnd < 0) return false;
+    const exportWait = content.slice(waitStart, waitEnd);
+
+    // Playback is opt-in. The export callback waits a finite number of paints
+    // and cancels its pending frame when the export is aborted.
     return (
+      countOccurrences(content, "requestAnimationFrame(") === 4 &&
+      countOccurrences(content, "requestAnimationFrame(tick)") === 2 &&
+      countOccurrences(content, "cancelAnimationFrame(rafId)") === 2 &&
       content.includes("if (!isPlaying) return;") &&
       content.includes("(prefers-reduced-motion: reduce)") &&
-      countOccurrences(content, "requestAnimationFrame(") === 2 &&
-      countOccurrences(content, "cancelAnimationFrame(rafId)") === 1
+      countOccurrences(exportWait, "requestAnimationFrame(step)") === 2 &&
+      exportWait.includes("remaining -= 1;") &&
+      exportWait.includes("if (remaining <= 0)") &&
+      exportWait.includes('addEventListener("abort", onAbort, { once: true })') &&
+      exportWait.includes("cancelAnimationFrame(rafId)") &&
+      countOccurrences(content, "waitForAnimationFrames(") === 2 &&
+      content.includes("onExportAnimation: async (animOptions) => {") &&
+      content.includes("await waitForAnimationFrames(settleFrames, animOptions.signal);")
     );
   }
   return false;
