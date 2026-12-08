@@ -182,6 +182,8 @@ struct ModalEigenRequest {
     int poisson_airbox_shared_domain_enabled = 0;
     const FullmagFemModalSharedDomainPayload *poisson_airbox_shared_domain_payload = nullptr;
     const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr;
+    std::uint32_t poisson_airbox_magnetization_order = 1u;
+    std::uint32_t poisson_airbox_potential_order = 1u;
 };
 
 struct DrivenResponseContractRequest {

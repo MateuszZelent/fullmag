@@ -3012,6 +3012,10 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         effective_request.poisson_airbox_block_enabled = 1;
         effective_request.poisson_airbox_q_dof_count = shared_domain_assembly.q_dof_count;
         effective_request.poisson_airbox_phi_dof_count = shared_domain_assembly.phi_dof_count;
+        effective_request.poisson_airbox_magnetization_order =
+            shared_domain_assembly.magnetization_order;
+        effective_request.poisson_airbox_potential_order =
+            shared_domain_assembly.potential_order;
         effective_request.poisson_airbox_a_qq_csr = shared_domain_assembly.a_qq.view();
         effective_request.poisson_airbox_a_qphi_csr = shared_domain_assembly.a_qphi.view();
         effective_request.poisson_airbox_a_phiq_csr = shared_domain_assembly.a_phiq.view();
@@ -3080,6 +3084,12 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         PoissonAirboxEigenBlockProblem problem{};
         problem.q_dof_count = request.poisson_airbox_q_dof_count;
         problem.phi_dof_count = request.poisson_airbox_phi_dof_count;
+        problem.magnetization_order = request.poisson_airbox_magnetization_order > 0u
+            ? request.poisson_airbox_magnetization_order
+            : 1u;
+        problem.potential_order = request.poisson_airbox_potential_order > 0u
+            ? request.poisson_airbox_potential_order
+            : 1u;
         problem.A_qq = request.poisson_airbox_a_qq_csr;
         problem.A_qphi = request.poisson_airbox_a_qphi_csr;
         problem.A_phiq = request.poisson_airbox_a_phiq_csr;

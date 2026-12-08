@@ -6829,11 +6829,25 @@ fn open_airbox_k0_execution_requested(
     magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0
 }
 
+pub fn resolved_open_airbox_potential_order(mesh: &fullmag_ir::MeshIR) -> u32 {
+    if mesh
+        .cells
+        .types
+        .iter()
+        .any(|cell_type| matches!(cell_type, fullmag_ir::FemCellTypeIR::Pyramid5))
+    {
+        1
+    } else {
+        2
+    }
+}
+
 fn validate_open_airbox_k0_plan_inputs(
     mesh: &fullmag_ir::MeshIR,
     operator: &fullmag_ir::EigenOperatorConfigIR,
     demag: Option<fullmag_ir::ResolvedFemDemagIR>,
     air_box_config: Option<&fullmag_ir::AirBoxConfigIR>,
+    k_sampling: Option<&fullmag_ir::KSamplingIR>,
 ) -> Result<(), PlanError> {
     let mut reasons = Vec::new();
     if !matches!(operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
@@ -6856,6 +6870,26 @@ fn validate_open_airbox_k0_plan_inputs(
             "fem_eigen.open_airbox_k0_rejects_periodic_mesh_pairs; use magnetostatic_bc='periodic_airbox_k0' for periodic meshes; fallback=none"
                 .to_string(),
         );
+    }
+    match k_sampling {
+        None => {}
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
+            if !k_vector
+                .iter()
+                .all(|component| component.is_finite() && component.abs() <= 1.0e-12)
+            {
+                reasons.push(
+                    "fem_eigen.open_airbox_k0_requires_zero_k_vector; use FourierProjection on outputs for finite-sample spatial k analysis; fallback=none"
+                        .to_string(),
+                );
+            }
+        }
+        Some(fullmag_ir::KSamplingIR::Path { .. }) => {
+            reasons.push(
+                "fem_eigen.open_airbox_k0_rejects_periodic_k_path; use FourierProjection on outputs for finite-sample spatial k analysis; fallback=none"
+                    .to_string(),
+            );
+        }
     }
     if reasons.is_empty() {
         Ok(())
@@ -7035,6 +7069,78 @@ mod open_airbox_modal_execution_tests {
         problem.backend_policy.execution_precision = ExecutionPrecision::Single;
         let error = resolve_open_airbox_k0_execution(&problem).unwrap_err();
         assert!(error.reasons[0].contains("open_airbox_k0_requires_double_precision"));
+    }
+
+    #[test]
+    fn open_airbox_k0_rejects_periodic_k_path_and_resolves_potential_order() {
+        let mut mesh = fullmag_ir::MeshIR {
+            mesh_name: "open-airbox-k0-test".to_string(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+            element_markers: vec![1],
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        assert_eq!(resolved_open_airbox_potential_order(&mesh), 2);
+        mesh.cells.types.push(fullmag_ir::FemCellTypeIR::Pyramid5);
+        assert_eq!(resolved_open_airbox_potential_order(&mesh), 1);
+
+        let operator = fullmag_ir::EigenOperatorConfigIR {
+            kind: fullmag_ir::EigenOperatorIR::Full2x2,
+            include_demag: true,
+        };
+        let airbox = fullmag_ir::AirBoxConfigIR {
+            factor: 3.0,
+            grading: 1.4,
+            boundary_marker: 99,
+            bc_kind: Some("robin".to_string()),
+            robin_beta_mode: Some("dipole".to_string()),
+            robin_beta_factor: None,
+            shape: Some("bbox".to_string()),
+            factor_source: Some("user".to_string()),
+            boundary_marker_source: Some("certified_gamma_out".to_string()),
+        };
+        let nonzero_k = fullmag_ir::KSamplingIR::Single {
+            k_vector: [1.0e6, 0.0, 0.0],
+        };
+        let err_k = validate_open_airbox_k0_plan_inputs(
+            &mesh,
+            &operator,
+            Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin),
+            Some(&airbox),
+            Some(&nonzero_k),
+        )
+        .unwrap_err();
+        assert!(err_k
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("open_airbox_k0_requires_zero_k_vector")));
+
+        let path_k = fullmag_ir::KSamplingIR::Path {
+            points: vec![fullmag_ir::KPointIR::gamma()],
+            samples_per_segment: vec![1],
+            closed: false,
+        };
+        let err_path = validate_open_airbox_k0_plan_inputs(
+            &mesh,
+            &operator,
+            Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin),
+            Some(&airbox),
+            Some(&path_k),
+        )
+        .unwrap_err();
+        assert!(err_path
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("open_airbox_k0_rejects_periodic_k_path")));
     }
 }
 
@@ -8096,6 +8202,7 @@ fn plan_fem_eigen_with_mechanics_proxy(
             operator,
             resolved_demag_realization,
             air_box_config.as_ref(),
+            effective_k_sampling.as_ref(),
         )?;
         Some(resolve_open_airbox_k0_execution(problem)?)
     } else if k0_kittel_periodic_airbox_execution_requested(

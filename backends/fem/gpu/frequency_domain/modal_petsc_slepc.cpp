@@ -1901,6 +1901,10 @@ bool modal_gpu_operator_key_sha256(
         CanonicalDigestBuilder digest("modal_gpu_operator_key.v1");
         digest.add_u64("q_dof_count", problem.q_dof_count);
         digest.add_u64("phi_dof_count", problem.phi_dof_count);
+        if (problem.potential_order > 1u || problem.magnetization_order > 1u) {
+            digest.add_u64("magnetization_order", problem.magnetization_order);
+            digest.add_u64("potential_order", problem.potential_order);
+        }
         digest.add_string(
             "mesh_generation_identity",
             identity.mesh_generation_identity);
@@ -2217,6 +2221,10 @@ GpuOperatorIdentity modal_operator_identity(
 
     std::uint64_t signature = fnv1a_value(kFnvOffset, problem.q_dof_count);
     signature = fnv1a_value(signature, problem.phi_dof_count);
+    if (problem.potential_order > 1u || problem.magnetization_order > 1u) {
+        signature = fnv1a_value(signature, problem.magnetization_order);
+        signature = fnv1a_value(signature, problem.potential_order);
+    }
     const CsrMatrixView blocks[] = {
         problem.A_qq,
         problem.A_qphi,
@@ -3714,6 +3722,8 @@ void write_success_diagnostics(
         "\"q_dof_count\":%llu,"
         "\"phi_dof_count\":%llu,"
         "\"augmented_dof_count\":%llu,"
+        "\"magnetization_order\":%u,"
+        "\"potential_order\":%u,"
         "\"requested_execution\":\"production_gpu\","
         "\"resolved_execution\":\"production_gpu\","
         "\"assembly_kind\":\"%s\","
@@ -3847,6 +3857,8 @@ void write_success_diagnostics(
         static_cast<unsigned long long>(result.q_dof_count),
         static_cast<unsigned long long>(result.phi_dof_count),
         static_cast<unsigned long long>(result.augmented_dof_count),
+        problem.magnetization_order,
+        problem.potential_order,
         problem.assembly_kind,
         problem.test_id != nullptr ? problem.test_id : "",
         problem.demag_kind != nullptr ? problem.demag_kind : "",

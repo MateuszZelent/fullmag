@@ -3002,6 +3002,30 @@ pub(super) fn native_solver_diagnostics_json_with_expected_digest(
     // enrich it last so native provenance fields cannot be discarded by that
     // normalization step.
     insert_native_poisson_airbox_execution_provenance(object, plan, gpu_attestation)?;
+    if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0 {
+        object
+            .entry("finite_sample_mode".to_string())
+            .or_insert_with(|| serde_json::json!(true));
+    }
+    if let Some(provenance) = object
+        .get("shared_domain_operator_provenance")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+    {
+        for key in [
+            "magnetization_order",
+            "potential_order",
+            "q_dof_count",
+            "phi_dof_count",
+            "static_demag_p1_max_transverse_torque_a_per_m",
+            "static_demag_max_transverse_torque_node",
+            "static_demag_max_transverse_torque_xyz",
+        ] {
+            if let Some(value) = provenance.get(key) {
+                object.entry(key.to_string()).or_insert_with(|| value.clone());
+            }
+        }
+    }
     Ok(diagnostics)
 }
 
