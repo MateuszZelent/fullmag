@@ -1,6 +1,7 @@
 import type {
   CampaignDagEdgeRecord,
   CampaignDagNodeRecord,
+  ComparisonCampaignRecord,
   ExecutionStatusKind,
   FidelityStatusKind,
   PhysicsVerdictKind,
@@ -444,4 +445,167 @@ export function physicsVerdictLabel(verdict: PhysicsVerdictKind | null | undefin
     default:
       return { label: "Nieocenione", tone: "muted" };
   }
+}
+
+export function resolveDagNodeBadge(node: CampaignDagNodeRecord): string {
+  if (node.kind === "root") return "ŹRÓDŁO";
+  if (node.kind === "aggregation") return "AGREGACJA";
+  if (node.execution_status === "unsupported_combination") return "LOCKED";
+  if (node.fidelity_status === "diverged") return "DIVERGED";
+  if (
+    node.status === "failed" ||
+    node.physics_verdict === "failed" ||
+    node.physics_verdict === "blocked_by_fidelity"
+  ) {
+    return "FAIL";
+  }
+  if (node.status === "cancelled") return "ANULOWANO";
+  if (node.physics_verdict === "incomplete") return "NIEPEŁNE";
+  if (node.status === "running") return `${Math.round(node.progress_pct)}%`;
+  if (node.cache_hit) return "CACHE HIT";
+  if (node.physics_verdict === "passed") return "PASS";
+  return "QUEUED";
+}
+
+export interface CampaignProgressSegments {
+  readonly total: number;
+  readonly passedPct: number;
+  readonly warnPct: number;
+  readonly runningPct: number;
+  readonly failedPct: number;
+  readonly queuedPct: number;
+  readonly terminalPct: number;
+}
+
+export function computeCampaignProgressSegments(
+  nodes: readonly CampaignDagNodeRecord[],
+): CampaignProgressSegments {
+  const runNodes = nodes.filter((n) => n.kind === "oracle" || n.kind === "variant_run");
+  const total = runNodes.length;
+  if (total === 0) {
+    return {
+      total: 0,
+      passedPct: 0,
+      warnPct: 0,
+      runningPct: 0,
+      failedPct: 0,
+      queuedPct: 0,
+      terminalPct: 0,
+    };
+  }
+
+  let passedCount = 0;
+  let warnCount = 0;
+  let runningCount = 0;
+  let failedCount = 0;
+  let queuedCount = 0;
+  let terminalCount = 0;
+
+  for (const node of runNodes) {
+    if (
+      node.status === "completed" ||
+      node.status === "failed" ||
+      node.status === "cancelled" ||
+      node.execution_status === "unsupported_combination"
+    ) {
+      terminalCount += 1;
+    }
+
+    if (
+      node.execution_status === "unsupported_combination" ||
+      node.status === "cancelled"
+    ) {
+      queuedCount += 1;
+    } else if (
+      node.fidelity_status === "diverged" ||
+      node.status === "failed" ||
+      node.physics_verdict === "failed" ||
+      node.physics_verdict === "blocked_by_fidelity"
+    ) {
+      failedCount += 1;
+    } else if (node.status === "running") {
+      runningCount += 1;
+    } else if (
+      node.physics_verdict === "incomplete" ||
+      (node.physics_verdict === "passed" &&
+        node.tolerance_budget_pct !== null &&
+        node.tolerance_budget_pct > 70) ||
+      (node.status === "completed" && node.fidelity_status === "warning")
+    ) {
+      warnCount += 1;
+    } else if (
+      node.physics_verdict === "passed" ||
+      (node.status === "completed" && node.execution_status === "completed")
+    ) {
+      passedCount += 1;
+    } else {
+      queuedCount += 1;
+    }
+  }
+
+  return {
+    total,
+    passedPct: (passedCount / total) * 100,
+    warnPct: (warnCount / total) * 100,
+    runningPct: (runningCount / total) * 100,
+    failedPct: (failedCount / total) * 100,
+    queuedPct: (queuedCount / total) * 100,
+    terminalPct: Math.min(100, Math.round((terminalCount / total) * 100)),
+  };
+}
+
+export function resolveCampaignPhysicsTone(
+  campaign: ComparisonCampaignRecord,
+): "ok" | "warn" | "danger" | "muted" {
+  const ex = campaign.execution_summary;
+  const ph = campaign.physics_summary;
+  if (
+    campaign.fidelity_status === "diverged" ||
+    ex.failed > 0 ||
+    ph.failed > 0 ||
+    ph.blocked > 0
+  ) {
+    return "danger";
+  }
+  if (ph.warn > 0) {
+    return "warn";
+  }
+  if (ex.completed > 0 && ph.passed > 0) {
+    return "ok";
+  }
+  return "muted";
+}
+
+export function isInverseSweepParam(
+  paramName: string,
+  paramUnit?: string | null,
+): boolean {
+  const unit = (paramUnit ?? "").trim().toLowerCase();
+  if (
+    unit === "cells" ||
+    unit === "elements" ||
+    unit === "nodes" ||
+    unit === "points" ||
+    unit === "count"
+  ) {
+    return true;
+  }
+  const name = paramName.trim().toLowerCase();
+  return /^(?:n[xyz]?|n_?(?:cells|elem|elements|grid|pts|points)|cells|mesh_?n|refinement|grid_?size|resolution)$/.test(
+    name,
+  );
+}
+
+export function findNearestXIndex(xValues: readonly number[], targetX: number): number {
+  if (xValues.length === 0) return -1;
+  let bestIdx = 0;
+  let bestDist = Math.abs(xValues[0]! - targetX);
+  for (let i = 1; i < xValues.length; i += 1) {
+    const dist = Math.abs(xValues[i]! - targetX);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
 }

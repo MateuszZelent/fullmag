@@ -37,6 +37,8 @@ export interface SeriesComparisonOutput {
   readonly rmsError: number;
   readonly toleranceBudgetPct: number | null;
   readonly passed: boolean | null;
+  readonly worstIndex: number | null;
+  readonly fullPointCount: number;
 }
 
 export interface ConvergenceInputPoint {
@@ -413,26 +415,19 @@ export function alignAndCompareSeries(
     return null;
   }
 
-  // Pick overlapping baseline grid points, downsampling cleanly if huge
-  let xGrid = base.x.filter((x) => x >= domainStart - 1e-18 && x <= domainEnd + 1e-18);
-  if (xGrid.length === 0) {
-    xGrid = [domainStart];
-  }
-  const maxPoints = options.maxPoints ?? 400;
-  if (xGrid.length > maxPoints) {
-    const sampled: number[] = [];
-    const step = (xGrid.length - 1) / (maxPoints - 1);
-    for (let i = 0; i < maxPoints; i += 1) {
-      sampled.push(xGrid[Math.round(i * step)]!);
-    }
-    xGrid = sampled;
+  // Evaluate norms, tolerance budget, worstIndex, and pass/fail over the FULL overlapping grid
+  // BEFORE downsampling points for chart display.
+  let fullXGrid = base.x.filter((x) => x >= domainStart - 1e-18 && x <= domainEnd + 1e-18);
+  if (fullXGrid.length === 0) {
+    fullXGrid = [domainStart];
   }
 
-  const baselineY: number[] = [];
-  const candidateY: number[] = [];
-  const deltaValues: number[] = [];
+  const fullBaselineY: number[] = [];
+  const fullCandidateY: number[] = [];
+  const fullDeltaValues: number[] = [];
 
   let maxAbsError = 0;
+  let worstIndex: number | null = null;
   let sumSqErr = 0;
   let sumSqBase = 0;
   let maxBudgetRatio: number | null = null;
@@ -442,16 +437,20 @@ export function alignAndCompareSeries(
   const atol = options.atol ?? null;
   const rtol = options.rtol ?? 0;
 
-  for (const x of xGrid) {
+  for (let i = 0; i < fullXGrid.length; i += 1) {
+    const x = fullXGrid[i]!;
     const by = interpolateLinear(base.x, base.y, x);
     const cy = interpolateLinear(cand.x, cand.y, x);
     const delta = cy - by;
     const absErr = Math.abs(delta);
-    baselineY.push(by);
-    candidateY.push(cy);
-    deltaValues.push(delta);
+    fullBaselineY.push(by);
+    fullCandidateY.push(cy);
+    fullDeltaValues.push(delta);
 
-    if (absErr > maxAbsError) maxAbsError = absErr;
+    if (worstIndex === null || absErr > maxAbsError) {
+      maxAbsError = absErr;
+      worstIndex = i;
+    }
     sumSqErr += absErr * absErr;
     sumSqBase += by * by;
 
@@ -474,7 +473,7 @@ export function alignAndCompareSeries(
   const l2Error = Math.sqrt(sumSqErr);
   const baseL2 = Math.sqrt(sumSqBase);
   const relL2Error = baseL2 > 0 ? l2Error / baseL2 : null;
-  const rmsError = Math.sqrt(sumSqErr / xGrid.length);
+  const rmsError = Math.sqrt(sumSqErr / fullXGrid.length);
   const toleranceBudgetPct =
     maxBudgetRatio === null
       ? null
@@ -482,8 +481,46 @@ export function alignAndCompareSeries(
         ? Math.round(maxBudgetRatio * 1000) / 10
         : 999.9;
 
+  // Downsample only the chart display arrays if the full grid exceeds maxPoints
+  const maxPoints = Math.max(2, options.maxPoints ?? 400);
+  let xValues: number[] = fullXGrid;
+  let baselineY: number[] = fullBaselineY;
+  let candidateY: number[] = fullCandidateY;
+  let deltaValues: number[] = fullDeltaValues;
+
+  if (fullXGrid.length > maxPoints) {
+    const sampledIndices: number[] = [];
+    const step = (fullXGrid.length - 1) / (maxPoints - 1);
+    for (let i = 0; i < maxPoints; i += 1) {
+      sampledIndices.push(Math.round(i * step));
+    }
+    if (
+      worstIndex !== null &&
+      worstIndex > 0 &&
+      worstIndex < fullXGrid.length - 1 &&
+      !sampledIndices.includes(worstIndex) &&
+      sampledIndices.length >= 3
+    ) {
+      let bestSlot = 1;
+      let bestDist = Infinity;
+      for (let s = 1; s < sampledIndices.length - 1; s += 1) {
+        const dist = Math.abs(sampledIndices[s]! - worstIndex);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestSlot = s;
+        }
+      }
+      sampledIndices[bestSlot] = worstIndex;
+      sampledIndices.sort((a, b) => a - b);
+    }
+    xValues = sampledIndices.map((idx) => fullXGrid[idx]!);
+    baselineY = sampledIndices.map((idx) => fullBaselineY[idx]!);
+    candidateY = sampledIndices.map((idx) => fullCandidateY[idx]!);
+    deltaValues = sampledIndices.map((idx) => fullDeltaValues[idx]!);
+  }
+
   return {
-    xValues: xGrid,
+    xValues,
     baselineY,
     candidateY,
     deltaValues,
@@ -493,6 +530,8 @@ export function alignAndCompareSeries(
     rmsError,
     toleranceBudgetPct,
     passed,
+    worstIndex,
+    fullPointCount: fullXGrid.length,
   };
 }
 
@@ -581,6 +620,13 @@ export interface ThreePartVerdictResult {
   readonly reasons: readonly string[];
 }
 
+const FIDELITY_STATUS_RANK: Readonly<Record<FidelityStatusKind, number>> = {
+  not_applicable: 0,
+  verified: 1,
+  warning: 2,
+  diverged: 3,
+};
+
 /**
  * Evaluates the 3 orthogonal verdict dimensions (Execution / Experiment Fidelity / Physics).
  * Enforces zero silent fallback and blocks false-green parity when experiment conditions diverge.
@@ -588,52 +634,76 @@ export interface ThreePartVerdictResult {
 export function evaluateThreePartVerdict(input: ThreePartVerdictInput): ThreePartVerdictResult {
   const reasons: string[] = [];
   let executionStatus: ExecutionStatusKind = input.baseExecutionStatus;
+  let missingResolvedSpec = false;
 
   if (input.unsupportedReason && input.unsupportedReason.trim().length > 0) {
     executionStatus = "unsupported_combination";
     reasons.push("UNSUPPORTED_COMBINATION");
   }
 
-  // Enforce zero silent fallback for precision & device/discretization
-  if (input.requestedSpec && input.resolvedSpec && executionStatus === "completed") {
-    if (
-      input.requestedSpec.precision &&
-      input.resolvedSpec.precision &&
-      input.requestedSpec.precision !== input.resolvedSpec.precision
-    ) {
-      executionStatus = "failed";
-      reasons.push("PRECISION_MISMATCH");
-    }
-    if (
-      input.requestedSpec.device &&
-      input.resolvedSpec.device &&
-      input.requestedSpec.device !== input.resolvedSpec.device
-    ) {
-      executionStatus = "failed";
-      reasons.push("DEVICE_MISMATCH");
-    }
-    if (
-      input.requestedSpec.discretization &&
-      input.resolvedSpec.discretization &&
-      input.requestedSpec.discretization !== input.resolvedSpec.discretization
-    ) {
-      executionStatus = "failed";
-      reasons.push("DISCRETIZATION_MISMATCH");
+  // Enforce zero silent fallback & complete solver provenance when requestedSpec is specified
+  if (input.requestedSpec && executionStatus === "completed") {
+    if (!input.resolvedSpec) {
+      missingResolvedSpec = true;
+      reasons.push("MISSING_RESOLVED_SOLVER_SPEC");
+    } else {
+      if (
+        input.requestedSpec.engine &&
+        input.resolvedSpec.engine !== input.requestedSpec.engine
+      ) {
+        executionStatus = "failed";
+        reasons.push("ENGINE_MISMATCH");
+      }
+      if (
+        input.requestedSpec.precision &&
+        input.resolvedSpec.precision !== input.requestedSpec.precision
+      ) {
+        executionStatus = "failed";
+        reasons.push("PRECISION_MISMATCH");
+      }
+      if (
+        input.requestedSpec.device &&
+        input.resolvedSpec.device !== input.requestedSpec.device
+      ) {
+        executionStatus = "failed";
+        reasons.push("DEVICE_MISMATCH");
+      }
+      if (
+        input.requestedSpec.discretization &&
+        input.resolvedSpec.discretization !== input.requestedSpec.discretization
+      ) {
+        executionStatus = "failed";
+        reasons.push("DISCRETIZATION_MISMATCH");
+      }
+      if (
+        input.requestedSpec.fem_demag &&
+        input.requestedSpec.fem_demag !== "auto" &&
+        input.resolvedSpec.fem_demag !== input.requestedSpec.fem_demag
+      ) {
+        executionStatus = "failed";
+        reasons.push("FEM_DEMAG_MISMATCH");
+      }
     }
   }
 
-  // Evaluate Experiment Fidelity
-  let fidelityStatus: FidelityStatusKind;
-  if (input.explicitFidelityStatus) {
-    fidelityStatus = input.explicitFidelityStatus;
-  } else if (input.fidelityChecks.length === 0) {
-    fidelityStatus = "not_applicable";
-  } else if (input.fidelityChecks.some((c) => !c.passed && c.severity === "error")) {
-    fidelityStatus = "diverged";
+  // Evaluate Experiment Fidelity: ALWAYS take the strictest status across explicitFidelityStatus and fidelityChecks
+  let checksFidelityStatus: FidelityStatusKind;
+  if (input.fidelityChecks.length === 0) {
+    checksFidelityStatus = "not_applicable";
+  } else if (input.fidelityChecks.some((c) => !c.passed && c.severity !== "warning")) {
+    checksFidelityStatus = "diverged";
   } else if (input.fidelityChecks.some((c) => !c.passed && c.severity === "warning")) {
-    fidelityStatus = "warning";
+    checksFidelityStatus = "warning";
   } else {
-    fidelityStatus = "verified";
+    checksFidelityStatus = "verified";
+  }
+
+  let fidelityStatus: FidelityStatusKind = checksFidelityStatus;
+  if (
+    input.explicitFidelityStatus &&
+    FIDELITY_STATUS_RANK[input.explicitFidelityStatus] > FIDELITY_STATUS_RANK[checksFidelityStatus]
+  ) {
+    fidelityStatus = input.explicitFidelityStatus;
   }
 
   if (fidelityStatus === "diverged") {
@@ -690,7 +760,7 @@ export function evaluateThreePartVerdict(input: ThreePartVerdictInput): ThreePar
     };
   }
 
-  // Execution completed cleanly — now gate Physics Verdict by Fidelity and Commit identity
+  // Execution completed cleanly — now gate Physics Verdict by Fidelity, Commit identity, and Solver provenance
   if (fidelityStatus === "diverged") {
     return {
       executionStatus,
@@ -707,6 +777,25 @@ export function evaluateThreePartVerdict(input: ThreePartVerdictInput): ThreePar
       fidelityStatus,
       physicsVerdict: "failed",
       overallVerdict: "failed",
+      reasons,
+    };
+  }
+
+  if (missingResolvedSpec) {
+    if (input.basePhysicsVerdict === "failed") {
+      return {
+        executionStatus,
+        fidelityStatus,
+        physicsVerdict: "failed",
+        overallVerdict: "failed",
+        reasons,
+      };
+    }
+    return {
+      executionStatus,
+      fidelityStatus,
+      physicsVerdict: "incomplete",
+      overallVerdict: "incomplete",
       reasons,
     };
   }

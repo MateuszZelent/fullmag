@@ -1,5 +1,5 @@
 import { Activity, AlertTriangle, CheckCircle2, LineChart, RefreshCw, TrendingDown } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   StudyConvergenceResponse,
@@ -8,10 +8,12 @@ import type {
 import { testlabApi } from "../api/client";
 import {
   fidelityStatusLabel,
+  findNearestXIndex,
   formatBytes,
   formatDurationMs,
   formatScientific,
   getSeriesColor,
+  isInverseSweepParam,
   physicsVerdictLabel,
 } from "../model/v3Helpers";
 
@@ -23,72 +25,162 @@ export interface ConvergenceChartsViewProps {
 
 type ResultsSubView = "trajectories" | "convergence";
 
+type ExtendedConvergencePoint = StudyConvergenceResponse["series"][number]["points"][number] & {
+  readonly x_value?: number | null;
+};
+
+type ExtendedConvergenceResponse = StudyConvergenceResponse & {
+  readonly x_axis_label?: string | null;
+  readonly x_values?: readonly number[] | null;
+  readonly inverse_param?: boolean | null;
+};
+
+const EMPTY_HIDDEN_RUN_IDS: Readonly<Record<string, boolean>> = {};
+
 function readThemePalette() {
   const styles = getComputedStyle(document.documentElement);
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
   return {
-    bg: styles.getPropertyValue("--fm-surface-elevated").trim() || "#1e1e2e",
-    grid: styles.getPropertyValue("--fm-border-subtle").trim() || "#313244",
-    axis: styles.getPropertyValue("--fm-border-strong").trim() || "#585b70",
-    text: styles.getPropertyValue("--fm-text-secondary").trim() || "#a6adc8",
-    textPrimary: styles.getPropertyValue("--fm-text-primary").trim() || "#cdd6f4",
-    okBand: "rgba(166, 227, 161, 0.14)",
-    okLine: "rgba(166, 227, 161, 0.65)",
+    bg: styles.getPropertyValue("--fm-bg-elevated").trim() || (isLight ? "#fbfbfd" : "#262638"),
+    grid:
+      styles.getPropertyValue("--fm-border-subtle").trim() ||
+      (isLight ? "rgba(76, 79, 105, 0.14)" : "#313244"),
+    axis: styles.getPropertyValue("--fm-border-strong").trim() || (isLight ? "#6c6f85" : "#7f849c"),
+    text: styles.getPropertyValue("--fm-text-secondary").trim() || (isLight ? "#525570" : "#bac2de"),
+    textPrimary:
+      styles.getPropertyValue("--fm-text-primary").trim() || (isLight ? "#4c4f69" : "#cdd6f4"),
+    okBand: isLight ? "rgba(52, 134, 34, 0.14)" : "rgba(166, 227, 161, 0.14)",
+    okLine: styles.getPropertyValue("--fm-success").trim() || (isLight ? "#348622" : "#a6e3a1"),
   };
 }
 
 export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
+  const scopeKey = `${props.scenarioId}::${props.campaignId ?? ""}`;
   const [subView, setSubView] = useState<ResultsSubView>("trajectories");
   const [comparison, setComparison] = useState<StudyResultsComparisonResponse | null>(null);
   const [convergence, setConvergence] = useState<StudyConvergenceResponse | null>(null);
-  const [selectedMetric, setSelectedMetric] = useState<string>("");
-  const [baselineRunId, setBaselineRunId] = useState<string>("");
+  const [selection, setSelection] = useState<{
+    scopeKey: string;
+    metric: string;
+    baselineRunId: string;
+    hiddenRunIds: Record<string, boolean>;
+  }>({
+    scopeKey,
+    metric: "",
+    baselineRunId: "",
+    hiddenRunIds: {},
+  });
   const [residualScale, setResidualScale] = useState<"linear" | "log10">("linear");
-  const [hiddenRunIds, setHiddenRunIds] = useState<Record<string, boolean>>({});
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [manualRefreshTick, setManualRefreshTick] = useState(0);
+  const [renderTick, setRenderTick] = useState(0);
 
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const trajCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const resCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const convCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastScopeKeyRef = useRef<string | null>(null);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [cmp, conv] = await Promise.all([
-        testlabApi.compareStudyResults(props.scenarioId, {
-          campaignId: props.campaignId,
-          metric: selectedMetric || undefined,
-          baselineRunId: baselineRunId || undefined,
-        }),
-        testlabApi.getStudyConvergence(props.scenarioId, {
-          campaignId: props.campaignId,
-          metric: selectedMetric || undefined,
-        }),
-      ]);
-      setComparison(cmp);
-      setConvergence(conv);
-      if (!selectedMetric && cmp.metric_key) {
-        setSelectedMetric(cmp.metric_key);
-      }
-      if (!baselineRunId && cmp.baseline_run_id) {
-        setBaselineRunId(cmp.baseline_run_id);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
+  const activeMetric = selection.scopeKey === scopeKey ? selection.metric : "";
+  const activeBaselineRunId = selection.scopeKey === scopeKey ? selection.baselineRunId : "";
+  const activeHiddenRunIds =
+    selection.scopeKey === scopeKey ? selection.hiddenRunIds : EMPTY_HIDDEN_RUN_IDS;
+
+  // Observe panel resize and document data-theme changes to redraw Canvas 2D charts cleanly.
+  useEffect(() => {
+    let rafId: number | null = null;
+    const scheduleRedraw = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        setRenderTick((n) => n + 1);
+      });
+    };
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && containerRef.current) {
+      resizeObserver = new ResizeObserver(() => {
+        scheduleRedraw();
+      });
+      resizeObserver.observe(containerRef.current);
     }
-  }, [props.scenarioId, props.campaignId, selectedMetric, baselineRunId]);
+
+    let themeObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== "undefined") {
+      themeObserver = new MutationObserver(() => {
+        scheduleRedraw();
+      });
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme"],
+      });
+    }
+
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      resizeObserver?.disconnect();
+      themeObserver?.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData, props.refreshNonce]);
+    let cancelled = false;
+    const isScopeChange = lastScopeKeyRef.current !== scopeKey;
+    lastScopeKeyRef.current = scopeKey;
+    if (isScopeChange) {
+      setComparison(null);
+      setConvergence(null);
+      setHoverIdx(null);
+    }
+    setLoading(true);
+    setError(null);
+
+    void Promise.all([
+      testlabApi.compareStudyResults(props.scenarioId, {
+        campaignId: props.campaignId,
+        metric: activeMetric || undefined,
+        baselineRunId: activeBaselineRunId || undefined,
+      }),
+      testlabApi.getStudyConvergence(props.scenarioId, {
+        campaignId: props.campaignId,
+        metric: activeMetric || undefined,
+      }),
+    ])
+      .then(([cmp, conv]) => {
+        if (cancelled) return;
+        setComparison(cmp);
+        setConvergence(conv);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    props.scenarioId,
+    props.campaignId,
+    scopeKey,
+    activeMetric,
+    activeBaselineRunId,
+    props.refreshNonce,
+    manualRefreshTick,
+  ]);
 
   const visibleChannels = useMemo(
-    () => (comparison?.channels ?? []).filter((ch) => !hiddenRunIds[ch.run_id]),
-    [comparison, hiddenRunIds],
+    () => (comparison?.channels ?? []).filter((ch) => !activeHiddenRunIds[ch.run_id]),
+    [comparison, activeHiddenRunIds],
   );
 
   // Draw synchronized Trajectory & Residual Canvas 2D charts
@@ -225,7 +317,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
 
       // Plot each series
       comparison.channels.forEach((ch, idx) => {
-        if (hiddenRunIds[ch.run_id]) return;
+        if (activeHiddenRunIds[ch.run_id]) return;
         const vals = mode === "trajectory" ? ch.y_values : ch.delta_values;
         if (vals.length === 0) return;
         const color = getSeriesColor(idx, ch.solver_engine);
@@ -280,11 +372,26 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
 
     drawLineChart(trajCanvasRef.current, "trajectory");
     drawLineChart(resCanvasRef.current, "residual");
-  }, [comparison, visibleChannels, hiddenRunIds, residualScale, hoverIdx, subView]);
+  }, [comparison, visibleChannels, activeHiddenRunIds, residualScale, hoverIdx, subView, renderTick]);
+
+  const extConvergence = convergence as ExtendedConvergenceResponse | null;
+  const convergenceUseInverse = extConvergence
+    ? extConvergence.inverse_param === true
+      ? true
+      : extConvergence.inverse_param === false
+        ? false
+        : isInverseSweepParam(extConvergence.sweep_param_name, extConvergence.sweep_param_unit)
+    : false;
+  const convergenceXAxisLabel = extConvergence
+    ? extConvergence.x_axis_label?.trim() ||
+      (convergenceUseInverse
+        ? `1 / ${extConvergence.sweep_param_name}`
+        : `${extConvergence.sweep_param_name}${extConvergence.sweep_param_unit ? ` [${extConvergence.sweep_param_unit}]` : ""}`)
+    : "h";
 
   // Draw Log-Log Convergence Canvas 2D chart
   useEffect(() => {
-    if (subView !== "convergence" || !convergence || convergence.series.length === 0) return;
+    if (subView !== "convergence" || !extConvergence || extConvergence.series.length === 0) return;
     const canvas = convCanvasRef.current;
     if (!canvas) return;
     const palette = readThemePalette();
@@ -297,32 +404,42 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const pad = { top: 22, right: 24, bottom: 38, left: 70 };
+    const pad = { top: 22, right: 24, bottom: 44, left: 70 };
     const plotW = Math.max(40, cssW - pad.left - pad.right);
     const plotH = Math.max(40, cssH - pad.top - pad.bottom);
 
     ctx.fillStyle = palette.bg;
     ctx.fillRect(0, 0, cssW, cssH);
 
-    const isInverseGrid =
-      convergence.sweep_param_name.toLowerCase() === "nx" ||
-      convergence.sweep_param_name.toLowerCase() === "n";
+    const resolvePointX = (pt: ExtendedConvergencePoint): number => {
+      if (typeof pt.x_value === "number" && Number.isFinite(pt.x_value) && pt.x_value > 0) {
+        return pt.x_value;
+      }
+      return convergenceUseInverse && pt.param_value > 0 ? 1 / pt.param_value : pt.param_value;
+    };
 
     const logXs: number[] = [];
     const logYs: number[] = [];
-    for (const s of convergence.series) {
-      for (const pt of s.points) {
-        const hVal = isInverseGrid && pt.param_value > 0 ? 1 / pt.param_value : pt.param_value;
-        if (hVal > 0 && pt.error >= 0) {
-          logXs.push(Math.log10(hVal));
+    if (Array.isArray(extConvergence.x_values)) {
+      for (const xv of extConvergence.x_values) {
+        if (Number.isFinite(xv) && xv > 0) {
+          logXs.push(Math.log10(xv));
+        }
+      }
+    }
+    for (const s of extConvergence.series) {
+      for (const pt of s.points as readonly ExtendedConvergencePoint[]) {
+        const xVal = resolvePointX(pt);
+        if (xVal > 0 && pt.error >= 0) {
+          logXs.push(Math.log10(xVal));
           logYs.push(Math.log10(Math.max(1e-16, pt.error)));
         }
       }
     }
-    if (convergence.threshold && convergence.threshold > 0) {
-      logYs.push(Math.log10(convergence.threshold));
+    if (extConvergence.threshold && extConvergence.threshold > 0) {
+      logYs.push(Math.log10(extConvergence.threshold));
     }
-    if (logXs.length === 0) return;
+    if (logXs.length === 0 || logYs.length === 0) return;
 
     let xMin = Math.min(...logXs) - 0.15;
     let xMax = Math.max(...logXs) + 0.15;
@@ -364,25 +481,40 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       ctx.fillText(Math.pow(10, lx).toPrecision(2), px, pad.top + plotH + 6);
     }
 
-    // Reference O(h^2) slope dashed guide
-    const refX0 = xMin + 0.15 * (xMax - xMin);
-    const refX1 = xMax - 0.15 * (xMax - xMin);
-    const refY1 = yMax - 0.18 * (yMax - yMin);
-    const refY0 = refY1 - 2.0 * (refX1 - refX0);
-    ctx.strokeStyle = palette.axis;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(toX(refX0), toY(Math.max(yMin, refY0)));
-    ctx.lineTo(toX(refX1), toY(refY1));
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = palette.text;
-    ctx.textAlign = "left";
-    ctx.fillText("O(h²)", toX(refX1) - 28, toY(refY1) - 14);
+    // Reference O(h^p) slope dashed guide honoring convergence.target_order_p
+    const targetOrder = extConvergence.target_order_p;
+    if (targetOrder !== null && Number.isFinite(targetOrder) && targetOrder > 0) {
+      const refX0 = xMin + 0.15 * (xMax - xMin);
+      const refX1 = xMax - 0.15 * (xMax - xMin);
+      const refY1 = yMax - 0.18 * (yMax - yMin);
+      let drawX0 = refX0;
+      let drawY0 = refY1 - targetOrder * (refX1 - refX0);
+      if (drawY0 < yMin) {
+        drawY0 = yMin;
+        drawX0 = Math.max(refX0, refX1 - (refY1 - yMin) / targetOrder);
+      }
+      ctx.strokeStyle = palette.axis;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(toX(drawX0), toY(drawY0));
+      ctx.lineTo(toX(refX1), toY(refY1));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = palette.text;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      const orderText =
+        targetOrder === 2
+          ? "O(h²)"
+          : targetOrder === 1
+            ? "O(h)"
+            : `O(h^${Number.isInteger(targetOrder) ? targetOrder : targetOrder.toFixed(1)})`;
+      ctx.fillText(orderText, toX(refX1), toY(refY1) - 6);
+    }
 
     // Threshold line
-    if (convergence.threshold && convergence.threshold > 0) {
-      const ty = toY(Math.log10(convergence.threshold));
+    if (extConvergence.threshold && extConvergence.threshold > 0) {
+      const ty = toY(Math.log10(extConvergence.threshold));
       if (ty >= pad.top && ty <= pad.top + plotH) {
         ctx.strokeStyle = palette.okLine;
         ctx.setLineDash([6, 4]);
@@ -392,21 +524,27 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
         ctx.stroke();
         ctx.setLineDash([]);
         ctx.fillStyle = palette.okLine;
-        ctx.fillText(`Próg ≤ ${formatScientific(convergence.threshold, 1)}`, pad.left + 8, ty - 12);
+        ctx.textAlign = "left";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(`Próg ≤ ${formatScientific(extConvergence.threshold, 1)}`, pad.left + 8, ty - 4);
       }
     }
 
-    // Plot convergence curves
-    convergence.series.forEach((s, idx) => {
+    // Plot convergence curves sorted by xVal ascending
+    extConvergence.series.forEach((s, idx) => {
       const color = getSeriesColor(idx, s.solver_engine);
-      const pts = s.points
+      const pts = (s.points as readonly ExtendedConvergencePoint[])
         .map((pt) => {
-          const hVal = isInverseGrid && pt.param_value > 0 ? 1 / pt.param_value : pt.param_value;
+          const xVal = resolvePointX(pt);
+          if (!(xVal > 0) || !(pt.error >= 0)) return null;
           return {
-            px: toX(Math.log10(Math.max(1e-16, hVal))),
+            xVal,
+            px: toX(Math.log10(Math.max(1e-16, xVal))),
             py: toY(Math.log10(Math.max(1e-16, pt.error))),
           };
-        });
+        })
+        .filter((p): p is NonNullable<typeof p> => p !== null)
+        .sort((a, b) => a.xVal - b.xVal);
       if (pts.length === 0) return;
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
@@ -423,7 +561,14 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
         ctx.fill();
       }
     });
-  }, [convergence, subView]);
+
+    // X-axis title
+    ctx.fillStyle = palette.text;
+    ctx.font = "11px sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "bottom";
+    ctx.fillText(convergenceXAxisLabel, pad.left + plotW, cssH - 4);
+  }, [extConvergence, convergenceUseInverse, convergenceXAxisLabel, subView, renderTick]);
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!comparison || comparison.x_values.length < 2) return;
@@ -436,12 +581,16 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       setHoverIdx(null);
       return;
     }
-    const idx = Math.round(relX * (comparison.x_values.length - 1));
-    setHoverIdx(Math.max(0, Math.min(comparison.x_values.length - 1, idx)));
+    const xs = comparison.x_values;
+    const xMin = xs[0]!;
+    const xMax = xs[xs.length - 1]!;
+    const targetX = xMin + relX * (xMax - xMin);
+    const idx = findNearestXIndex(xs, targetX);
+    setHoverIdx(idx >= 0 ? idx : null);
   };
 
   return (
-    <div className="tl-results-workspace" data-testid="convergence-charts-view">
+    <div ref={containerRef} className="tl-results-workspace" data-testid="convergence-charts-view">
       {/* Sub-navigation & controls */}
       <div className="tl-surface-card">
         <div className="tl-results-toolbar">
@@ -476,8 +625,15 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                 <span>Metryka:</span>
                 <select
                   className="tl-select"
-                  value={selectedMetric || comparison.metric_key}
-                  onChange={(e) => setSelectedMetric(e.target.value)}
+                  value={activeMetric || comparison.metric_key}
+                  onChange={(e) =>
+                    setSelection((prev) => ({
+                      scopeKey,
+                      metric: e.target.value,
+                      baselineRunId: prev.scopeKey === scopeKey ? prev.baselineRunId : "",
+                      hiddenRunIds: prev.scopeKey === scopeKey ? prev.hiddenRunIds : {},
+                    }))
+                  }
                 >
                   {comparison.available_metrics.map((m) => (
                     <option key={m} value={m}>
@@ -494,8 +650,15 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                   <span>Baseline:</span>
                   <select
                     className="tl-select"
-                    value={baselineRunId || comparison.baseline_run_id || ""}
-                    onChange={(e) => setBaselineRunId(e.target.value)}
+                    value={activeBaselineRunId || comparison.baseline_run_id || ""}
+                    onChange={(e) =>
+                      setSelection((prev) => ({
+                        scopeKey,
+                        metric: prev.scopeKey === scopeKey ? prev.metric : "",
+                        baselineRunId: e.target.value,
+                        hiddenRunIds: prev.scopeKey === scopeKey ? prev.hiddenRunIds : {},
+                      }))
+                    }
                   >
                     {comparison.channels.map((ch) => (
                       <option key={ch.run_id} value={ch.run_id}>
@@ -522,7 +685,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
               type="button"
               className="fm-button fm-button--secondary"
               style={{ fontSize: 11.5, paddingInline: 9 }}
-              onClick={() => void loadData()}
+              onClick={() => setManualRefreshTick((n) => n + 1)}
             >
               <RefreshCw size={12} aria-hidden="true" />
             </button>
@@ -551,14 +714,26 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
                   {comparison.channels.map((ch, idx) => {
                     const color = getSeriesColor(idx, ch.solver_engine);
-                    const hidden = Boolean(hiddenRunIds[ch.run_id]);
+                    const hidden = Boolean(activeHiddenRunIds[ch.run_id]);
                     return (
                       <button
                         key={ch.run_id}
                         type="button"
                         className={`tl-series-chip ${hidden ? "tl-series-chip--hidden" : ""}`}
                         onClick={() =>
-                          setHiddenRunIds((prev) => ({ ...prev, [ch.run_id]: !prev[ch.run_id] }))
+                          setSelection((prev) => {
+                            const cur =
+                              prev.scopeKey === scopeKey
+                                ? prev
+                                : { scopeKey, metric: "", baselineRunId: "", hiddenRunIds: {} };
+                            return {
+                              ...cur,
+                              hiddenRunIds: {
+                                ...cur.hiddenRunIds,
+                                [ch.run_id]: !cur.hiddenRunIds[ch.run_id],
+                              },
+                            };
+                          })
                         }
                       >
                         <span className="tl-series-dot" style={{ background: color }} />
@@ -718,7 +893,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
             <div>
               <h4 style={{ margin: 0, fontSize: 13.5, fontWeight: 600 }}>
                 Wykres zbieżności log₁₀–log₁₀: błąd <code>{convergence?.metric_key ?? "—"}</code>{" "}
-                względem <code>{convergence?.sweep_param_name ?? "h"}</code>
+                względem <code>{convergenceXAxisLabel}</code>
               </h4>
               <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
                 Rząd zbieżności obserwowany metodą najmniejszych kwadratów + wykrywanie plateau FP32.
@@ -809,8 +984,8 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
             </>
           ) : (
             <p style={{ margin: 0, fontSize: 12.5, color: "var(--fm-text-secondary)" }}>
-              Brak wielopunktowych wyników sweepu (Δt lub nx) dla tego badania. Uruchom kampanię z
-              wybranym sweepem zbieżności, aby wyliczyć rząd p.
+              Brak wielopunktowych wyników sweepu dla tego badania. Uruchom kampanię z wybranym
+              sweepem parametrów (np. Δt, nx, h_max), aby wyliczyć rząd zbieżności p.
             </p>
           )}
         </div>

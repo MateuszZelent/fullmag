@@ -155,4 +155,172 @@ describe("FullMagValid v3 convergence, parsers & 3-part orthogonal verdict", () 
     );
     assert.equal(evalRelaxed.wouldPass, true);
   });
+
+  it("never lets explicitFidelityStatus='verified' override failing error/warning fidelityChecks", () => {
+    const overriddenError = evaluateThreePartVerdict({
+      baseExecutionStatus: "completed",
+      basePhysicsVerdict: "passed",
+      requestedSpec: { engine: "fullmag", discretization: "fdm", device: "gpu", precision: "double" },
+      resolvedSpec: { engine: "fullmag", discretization: "fdm", device: "gpu", precision: "double" },
+      explicitFidelityStatus: "verified",
+      fidelityChecks: [
+        {
+          check_id: "stage2_alpha",
+          label: "Stage 2 damping",
+          expected: 0.0,
+          observed: 1.0,
+          passed: false,
+          severity: "error",
+        },
+      ],
+    });
+    assert.equal(overriddenError.fidelityStatus, "diverged");
+    assert.equal(overriddenError.physicsVerdict, "blocked_by_fidelity");
+    assert.equal(overriddenError.overallVerdict, "failed");
+    assert.ok(overriddenError.reasons.includes("EXPERIMENT_FIDELITY_DIVERGED"));
+
+    const overriddenWarning = evaluateThreePartVerdict({
+      baseExecutionStatus: "completed",
+      basePhysicsVerdict: "passed",
+      requestedSpec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+      resolvedSpec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+      explicitFidelityStatus: "verified",
+      fidelityChecks: [
+        {
+          check_id: "dt_rounding",
+          label: "Timestep rounding warning",
+          expected: 1e-14,
+          observed: 1.01e-14,
+          passed: false,
+          severity: "warning",
+        },
+      ],
+    });
+    assert.equal(overriddenWarning.fidelityStatus, "warning");
+    assert.equal(overriddenWarning.physicsVerdict, "passed");
+    assert.equal(overriddenWarning.overallVerdict, "passed");
+
+    const explicitDivergedWins = evaluateThreePartVerdict({
+      baseExecutionStatus: "completed",
+      basePhysicsVerdict: "passed",
+      requestedSpec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+      resolvedSpec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+      explicitFidelityStatus: "diverged",
+      fidelityChecks: [
+        {
+          check_id: "ok_check",
+          label: "Passing check",
+          expected: 1,
+          observed: 1,
+          passed: true,
+          severity: "error",
+        },
+      ],
+    });
+    assert.equal(explicitDivergedWins.fidelityStatus, "diverged");
+    assert.equal(explicitDivergedWins.physicsVerdict, "blocked_by_fidelity");
+    assert.equal(explicitDivergedWins.overallVerdict, "failed");
+  });
+
+  it("blocks passed verdict when requestedSpec is set but resolvedSpec is missing, and checks engine & fem_demag mismatches", () => {
+    const missingResolved = evaluateThreePartVerdict({
+      baseExecutionStatus: "completed",
+      basePhysicsVerdict: "passed",
+      requestedSpec: { engine: "fullmag", discretization: "fdm", device: "gpu", precision: "single" },
+      resolvedSpec: null,
+      fidelityChecks: [],
+    });
+    assert.equal(missingResolved.executionStatus, "completed");
+    assert.equal(missingResolved.physicsVerdict, "incomplete");
+    assert.equal(missingResolved.overallVerdict, "incomplete");
+    assert.ok(missingResolved.reasons.includes("MISSING_RESOLVED_SOLVER_SPEC"));
+
+    const engineMismatch = evaluateThreePartVerdict({
+      baseExecutionStatus: "completed",
+      basePhysicsVerdict: "passed",
+      requestedSpec: { engine: "mumax3", discretization: "fdm", device: "gpu", precision: "single" },
+      resolvedSpec: { engine: "fullmag", discretization: "fdm", device: "gpu", precision: "single" },
+      fidelityChecks: [],
+    });
+    assert.equal(engineMismatch.executionStatus, "failed");
+    assert.equal(engineMismatch.overallVerdict, "failed");
+    assert.ok(engineMismatch.reasons.includes("ENGINE_MISMATCH"));
+
+    const femDemagMismatch = evaluateThreePartVerdict({
+      baseExecutionStatus: "completed",
+      basePhysicsVerdict: "passed",
+      requestedSpec: {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "gpu",
+        precision: "double",
+        fem_demag: "poisson_robin",
+      },
+      resolvedSpec: {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "gpu",
+        precision: "double",
+        fem_demag: "poisson_dirichlet",
+      },
+      fidelityChecks: [],
+    });
+    assert.equal(femDemagMismatch.executionStatus, "failed");
+    assert.equal(femDemagMismatch.overallVerdict, "failed");
+    assert.ok(femDemagMismatch.reasons.includes("FEM_DEMAG_MISMATCH"));
+
+    const femDemagAutoAllowed = evaluateThreePartVerdict({
+      baseExecutionStatus: "completed",
+      basePhysicsVerdict: "passed",
+      requestedSpec: {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "gpu",
+        precision: "double",
+        fem_demag: "auto",
+      },
+      resolvedSpec: {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "gpu",
+        precision: "double",
+        fem_demag: "poisson_robin",
+      },
+      fidelityChecks: [],
+    });
+    assert.equal(femDemagAutoAllowed.executionStatus, "completed");
+    assert.equal(femDemagAutoAllowed.physicsVerdict, "passed");
+    assert.equal(femDemagAutoAllowed.overallVerdict, "passed");
+  });
+
+  it("computes full-grid norms, worstIndex, and pass/fail in alignAndCompareSeries before downsampling", () => {
+    const n = 1000;
+    const spikeIdx = 503; // Falls between uniformly downsampled slots when maxPoints = 100
+    const x: number[] = [];
+    const baseY: number[] = [];
+    const candY: number[] = [];
+    for (let i = 0; i < n; i += 1) {
+      x.push(i * 1e-12);
+      const v = Math.sin(i * 0.01);
+      baseY.push(v);
+      candY.push(i === spikeIdx ? v + 0.25 : v);
+    }
+
+    const cmp = alignAndCompareSeries(
+      { x, y: baseY },
+      { x, y: candY },
+      { atol: 1e-3, rtol: 0, maxPoints: 100 },
+    );
+    assert.ok(cmp);
+    assert.equal(cmp.fullPointCount, n);
+    assert.equal(cmp.xValues.length, 100);
+    assert.equal(cmp.passed, false);
+    assert.equal(cmp.worstIndex, spikeIdx);
+    assert.ok(Math.abs(cmp.maxAbsError - 0.25) < 1e-12);
+    assert.ok(Math.abs(cmp.l2Error - 0.25) < 1e-12);
+    assert.ok(Math.abs(cmp.rmsError - 0.25 / Math.sqrt(n)) < 1e-12);
+    assert.ok((cmp.toleranceBudgetPct ?? 0) > 100);
+    // Chart display also preserves the worst spike
+    assert.ok(cmp.deltaValues.some((d) => Math.abs(d - 0.25) < 1e-12));
+  });
 });

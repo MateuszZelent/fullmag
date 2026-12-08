@@ -95,6 +95,8 @@ export interface ScenarioCardProps {
   readonly onSelectProvisionMode?: (mode: "reuse_or_build" | "rebuild") => void;
 }
 
+const NOOP_SELECT_CAMPAIGN = (_campaignId: string | null): void => {};
+
 function qualificationLabel(status: ScenarioVersionRecord["qualification_status"]): string {
   switch (status) {
     case "qualified":
@@ -560,7 +562,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
           scenario={scenario}
           version={version}
           selectedCampaignId={props.selectedCampaignId ?? null}
-          onSelectCampaignId={(cid) => props.onSelectCampaignId?.(cid)}
+          onSelectCampaignId={props.onSelectCampaignId ?? NOOP_SELECT_CAMPAIGN}
           targetRevision={props.targetRevision}
           checkouts={props.checkouts ?? []}
           refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}

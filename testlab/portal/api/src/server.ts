@@ -3,34 +3,37 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 
-import type {
-  ActorRole,
-  AuthoringClientId,
-  CiIngestRunRequest,
-  CreateCampaignInput,
-  DeclarativeCatalogEntry,
-  DraftCriteriaEvalRequest,
-  ExecutionLane,
-  PortalStreamMessage,
-  ProvisionerCheckoutInfo,
-  ReconcileAttemptInput,
-  ReferenceArtifactInput,
-  RenderVariantsRequest,
-  ScenarioDraftInput,
-  ScheduleInput,
-  TargetRefKind,
-  TestPipelineInput,
-  TestSuiteInput,
-  WorkerArtifactUploadRequest,
-  WorkerClaimRequest,
-  WorkerCompleteAttemptRequest,
-  WorkerCredentialBinding,
-  WorkerEventBatchRequest,
-  WorkerHeartbeatRequest,
-  WorkerLiveFrameRequest,
-  WorkerLogBatchRequest,
-  WorkerRegisterInput,
-  WorkerStageUpdateRequest,
+import {
+  isTargetRefKind,
+  type ActorRole,
+  type AuthoringClientId,
+  type CiIngestRunRequest,
+  type CreateCampaignInput,
+  type DeclarativeCatalogEntry,
+  type DraftCriteriaEvalRequest,
+  type ExecutionLane,
+  type PortalStreamMessage,
+  type ProvisionerCheckoutInfo,
+  type ReconcileAttemptInput,
+  type ReferenceArtifactInput,
+  type RenderVariantsRequest,
+  type ScenarioAssertion,
+  type ScenarioDraftInput,
+  type ScheduleInput,
+  type StudyVariantConfigRecord,
+  type TargetRefKind,
+  type TestPipelineInput,
+  type TestSuiteInput,
+  type WorkerArtifactUploadRequest,
+  type WorkerClaimRequest,
+  type WorkerCompleteAttemptRequest,
+  type WorkerCredentialBinding,
+  type WorkerEventBatchRequest,
+  type WorkerHeartbeatRequest,
+  type WorkerLiveFrameRequest,
+  type WorkerLogBatchRequest,
+  type WorkerRegisterInput,
+  type WorkerStageUpdateRequest,
 } from "@testlab/contracts";
 import {
   analyzeMx3Source,
@@ -191,6 +194,266 @@ function readHeaderString(req: IncomingMessage, name: string): string | null {
     return value.trim();
   }
   return null;
+}
+
+const VALID_SOLVER_ENGINES = new Set(["fullmag", "mumax3"]);
+const VALID_SOLVER_DEVICES = new Set(["cpu", "gpu"]);
+const VALID_SOLVER_PRECISIONS = new Set(["single", "double"]);
+const VALID_SOLVER_DISCRETIZATIONS = new Set(["fdm", "fdm_multilayer", "fem"]);
+const VALID_BASELINE_MODES = new Set(["oracle_mumax3", "baseline_variant", "analytical"]);
+const VALID_ASSERTION_KINDS = new Set([
+  "ui.visible",
+  "ui.text",
+  "ui.value",
+  "solver.completed",
+  "numeric.close",
+  "parity.close",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateStudyVariantsPayload(
+  rawVariants: unknown,
+  options: { readonly required: boolean },
+): readonly StudyVariantConfigRecord[] | undefined {
+  if (rawVariants === undefined) {
+    if (options.required) {
+      throw new ValidationError("Pole variants jest wymagane i musi być tablicą wariantów solvera.", [
+        { field: "variants", code: "INVALID_VARIANTS", message: "Wymagana tablica variants." },
+      ]);
+    }
+    return undefined;
+  }
+  if (!Array.isArray(rawVariants)) {
+    throw new ValidationError("Pole variants musi być tablicą wariantów solvera.", [
+      { field: "variants", code: "INVALID_VARIANTS", message: "Oczekiwano tablicy variants." },
+    ]);
+  }
+  for (let i = 0; i < rawVariants.length; i += 1) {
+    const item = rawVariants[i];
+    if (!isPlainRecord(item)) {
+      throw new ValidationError(`Wariant variants[${i}] musi być obiektem JSON.`, [
+        { field: `variants[${i}]`, code: "INVALID_VARIANT", message: "Oczekiwano obiektu wariantu." },
+      ]);
+    }
+    if (typeof item.variant_id !== "string" || item.variant_id.trim().length === 0) {
+      throw new ValidationError(`Wariant variants[${i}].variant_id musi być niepustym tekstem.`, [
+        { field: `variants[${i}].variant_id`, code: "INVALID_VARIANT_ID", message: "Wymagany niepusty variant_id." },
+      ]);
+    }
+    if (typeof item.label !== "string" || item.label.trim().length === 0) {
+      throw new ValidationError(`Wariant variants[${i}].label musi być niepustym tekstem.`, [
+        { field: `variants[${i}].label`, code: "INVALID_VARIANT_LABEL", message: "Wymagany niepusty label." },
+      ]);
+    }
+    if (typeof item.enabled !== "boolean") {
+      throw new ValidationError(`Wariant variants[${i}].enabled musi być wartością logiczną (boolean).`, [
+        { field: `variants[${i}].enabled`, code: "INVALID_VARIANT_ENABLED", message: "Wymagany boolean enabled." },
+      ]);
+    }
+    if (!isPlainRecord(item.spec)) {
+      throw new ValidationError(`Wariant variants[${i}].spec musi być obiektem konfiguracji solvera.`, [
+        { field: `variants[${i}].spec`, code: "INVALID_VARIANT_SPEC", message: "Wymagany obiekt spec." },
+      ]);
+    }
+    if (typeof item.spec.engine !== "string" || !VALID_SOLVER_ENGINES.has(item.spec.engine)) {
+      throw new ValidationError(`Wariant variants[${i}].spec.engine musi mieć wartość 'fullmag' lub 'mumax3'.`, [
+        { field: `variants[${i}].spec.engine`, code: "INVALID_SOLVER_ENGINE", message: "Nieobsługiwany silnik solvera." },
+      ]);
+    }
+    if (typeof item.spec.device !== "string" || !VALID_SOLVER_DEVICES.has(item.spec.device)) {
+      throw new ValidationError(`Wariant variants[${i}].spec.device musi mieć wartość 'cpu' lub 'gpu'.`, [
+        { field: `variants[${i}].spec.device`, code: "INVALID_SOLVER_DEVICE", message: "Nieprawidłowe urządzenie." },
+      ]);
+    }
+    if (typeof item.spec.precision !== "string" || !VALID_SOLVER_PRECISIONS.has(item.spec.precision)) {
+      throw new ValidationError(`Wariant variants[${i}].spec.precision musi mieć wartość 'single' lub 'double'.`, [
+        { field: `variants[${i}].spec.precision`, code: "INVALID_SOLVER_PRECISION", message: "Nieprawidłowa precyzja." },
+      ]);
+    }
+    if (
+      item.spec.discretization !== undefined &&
+      item.spec.discretization !== null &&
+      (typeof item.spec.discretization !== "string" ||
+        !VALID_SOLVER_DISCRETIZATIONS.has(item.spec.discretization))
+    ) {
+      throw new ValidationError(`Wariant variants[${i}].spec.discretization ma nieprawidłową wartość.`, [
+        { field: `variants[${i}].spec.discretization`, code: "INVALID_DISCRETIZATION", message: "Dozwolone: fdm, fdm_multilayer, fem." },
+      ]);
+    }
+    if (
+      item.override_script !== undefined &&
+      item.override_script !== null &&
+      typeof item.override_script !== "string"
+    ) {
+      throw new ValidationError(`Wariant variants[${i}].override_script musi być tekstem.`, [
+        { field: `variants[${i}].override_script`, code: "INVALID_OVERRIDE_SCRIPT", message: "Oczekiwano tekstu override_script." },
+      ]);
+    }
+  }
+  return rawVariants as readonly StudyVariantConfigRecord[];
+}
+
+function validateSweepPointsPayload(
+  rawPoints: unknown,
+): readonly { readonly label: string; readonly value: number }[] | undefined {
+  if (rawPoints === undefined || rawPoints === null) {
+    return undefined;
+  }
+  if (!Array.isArray(rawPoints)) {
+    throw new ValidationError("Pole sweep_points musi być tablicą punktów sweep.", [
+      { field: "sweep_points", code: "INVALID_SWEEP_POINTS", message: "Oczekiwano tablicy sweep_points." },
+    ]);
+  }
+  for (let i = 0; i < rawPoints.length; i += 1) {
+    const pt = rawPoints[i];
+    if (
+      !isPlainRecord(pt) ||
+      typeof pt.label !== "string" ||
+      pt.label.trim().length === 0 ||
+      typeof pt.value !== "number" ||
+      !Number.isFinite(pt.value)
+    ) {
+      throw new ValidationError(
+        `Punkt sweep_points[${i}] musi mieć niepusty tekst label oraz skończoną liczbę value.`,
+        [
+          {
+            field: `sweep_points[${i}]`,
+            code: "INVALID_SWEEP_POINT",
+            message: "Wymagane pola label (string) i value (skończona liczba).",
+          },
+        ],
+      );
+    }
+  }
+  return rawPoints as readonly { readonly label: string; readonly value: number }[];
+}
+
+function validateDraftCriteriaPayload(raw: unknown): DraftCriteriaEvalRequest {
+  if (!isPlainRecord(raw)) {
+    throw new ValidationError("Treść żądania musi być obiektem JSON.");
+  }
+  if (typeof raw.lab_run_id !== "string" || raw.lab_run_id.trim().length === 0) {
+    throw new ValidationError("Pole lab_run_id jest wymagane i musi być niepustym tekstem.", [
+      { field: "lab_run_id", code: "INVALID_LAB_RUN_ID", message: "Podaj identyfikator uruchomienia lab_run_id." },
+    ]);
+  }
+  if (!Array.isArray(raw.assertions)) {
+    throw new ValidationError("Pole assertions musi być tablicą asercji.", [
+      { field: "assertions", code: "INVALID_ASSERTIONS", message: "Wymagana tablica assertions." },
+    ]);
+  }
+  for (let i = 0; i < raw.assertions.length; i += 1) {
+    const a = raw.assertions[i];
+    if (!isPlainRecord(a)) {
+      throw new ValidationError(`Asercja assertions[${i}] musi być obiektem JSON.`, [
+        { field: `assertions[${i}]`, code: "INVALID_ASSERTION", message: "Oczekiwano obiektu asercji." },
+      ]);
+    }
+    if (typeof a.assertion_id !== "string" || a.assertion_id.trim().length === 0) {
+      throw new ValidationError(`Asercja assertions[${i}].assertion_id musi być niepustym tekstem.`, [
+        { field: `assertions[${i}].assertion_id`, code: "INVALID_ASSERTION_ID", message: "Wymagany assertion_id." },
+      ]);
+    }
+    if (typeof a.kind !== "string" || !VALID_ASSERTION_KINDS.has(a.kind)) {
+      throw new ValidationError(`Asercja assertions[${i}].kind ma nieprawidłową wartość.`, [
+        { field: `assertions[${i}].kind`, code: "INVALID_ASSERTION_KIND", message: "Nieznany typ asercji." },
+      ]);
+    }
+    if (a.kind === "numeric.close") {
+      if (
+        !isPlainRecord(a.actual) ||
+        typeof a.actual.field !== "string" ||
+        a.actual.field.trim().length === 0
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}].actual.field jest wymagana.`, [
+          { field: `assertions[${i}].actual.field`, code: "INVALID_ACTUAL_FIELD", message: "Wymagane pole actual.field." },
+        ]);
+      }
+      if (
+        !isPlainRecord(a.reference) ||
+        typeof a.reference.field !== "string" ||
+        a.reference.field.trim().length === 0
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}].reference.field jest wymagana.`, [
+          { field: `assertions[${i}].reference.field`, code: "INVALID_REFERENCE_FIELD", message: "Wymagane pole reference.field." },
+        ]);
+      }
+      if (
+        typeof a.atol !== "number" ||
+        !Number.isFinite(a.atol) ||
+        a.atol < 0 ||
+        typeof a.rtol !== "number" ||
+        !Number.isFinite(a.rtol) ||
+        a.rtol < 0
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}] wymaga skończonych nieujemnych tolerancji atol i rtol.`, [
+          { field: `assertions[${i}].atol`, code: "INVALID_TOLERANCE", message: "Nieprawidłowe atol lub rtol." },
+        ]);
+      }
+      if (typeof a.unit !== "string" || a.unit.trim().length === 0) {
+        throw new ValidationError(`Asercja assertions[${i}].unit musi być niepustym tekstem.`, [
+          { field: `assertions[${i}].unit`, code: "INVALID_UNIT", message: "Wymagana jednostka SI." },
+        ]);
+      }
+    } else if (a.kind === "parity.close") {
+      if (
+        !isPlainRecord(a.actual) ||
+        typeof a.actual.field !== "string" ||
+        a.actual.field.trim().length === 0
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}].actual.field jest wymagana.`, [
+          { field: `assertions[${i}].actual.field`, code: "INVALID_ACTUAL_FIELD", message: "Wymagane pole actual.field." },
+        ]);
+      }
+      if (
+        !isPlainRecord(a.baseline) ||
+        typeof a.baseline.field !== "string" ||
+        a.baseline.field.trim().length === 0 ||
+        typeof a.baseline.source !== "string" ||
+        !VALID_BASELINE_MODES.has(a.baseline.source)
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}].baseline wymaga poprawnego pola source i field.`, [
+          { field: `assertions[${i}].baseline`, code: "INVALID_BASELINE", message: "Wymagane baseline.source i baseline.field." },
+        ]);
+      }
+      if (
+        typeof a.atol !== "number" ||
+        !Number.isFinite(a.atol) ||
+        a.atol < 0 ||
+        typeof a.rtol !== "number" ||
+        !Number.isFinite(a.rtol) ||
+        a.rtol < 0
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}] wymaga skończonych nieujemnych tolerancji atol i rtol.`, [
+          { field: `assertions[${i}].atol`, code: "INVALID_TOLERANCE", message: "Nieprawidłowe atol lub rtol." },
+        ]);
+      }
+      if (typeof a.unit !== "string" || a.unit.trim().length === 0) {
+        throw new ValidationError(`Asercja assertions[${i}].unit musi być niepustym tekstem.`, [
+          { field: `assertions[${i}].unit`, code: "INVALID_UNIT", message: "Wymagana jednostka SI." },
+        ]);
+      }
+    }
+  }
+  if (
+    raw.inline_references !== undefined &&
+    raw.inline_references !== null &&
+    !Array.isArray(raw.inline_references)
+  ) {
+    throw new ValidationError("Pole inline_references musi być tablicą.", [
+      { field: "inline_references", code: "INVALID_INLINE_REFERENCES", message: "Oczekiwano tablicy inline_references." },
+    ]);
+  }
+  return {
+    lab_run_id: raw.lab_run_id.trim(),
+    assertions: raw.assertions as readonly ScenarioAssertion[],
+    ...(Array.isArray(raw.inline_references)
+      ? { inline_references: raw.inline_references as DraftCriteriaEvalRequest["inline_references"] }
+      : {}),
+  };
 }
 
 function serveStaticFile(
@@ -1197,7 +1460,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const versionPkgMatch = pathname.match(/^\/api\/versions\/([^/]+)\/package$/);
           if (method === "GET" && versionPkgMatch) {
-            const version = store.getVersion(decodeURIComponent(versionPkgMatch[1]!));
+            const version = store.getVersion(versionPkgMatch[1]!);
             if (!version) {
               sendJson(res, 404, { error: "Nie znaleziono wersji scenariusza.", code: "NOT_FOUND" });
               return;
@@ -1214,7 +1477,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           // FullMagValid v3: Version multi-file package listing & secure single-file read
           const versionFilesListMatch = pathname.match(/^\/api\/versions\/([^/]+)\/files$/);
           if (method === "GET" && versionFilesListMatch) {
-            const versionId = decodeURIComponent(versionFilesListMatch[1]!);
+            const versionId = versionFilesListMatch[1]!;
             const files = store.listVersionPackageFiles(versionId);
             sendJson(res, 200, { version_id: versionId, files });
             return;
@@ -1222,17 +1485,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const versionFileReadMatch = pathname.match(/^\/api\/versions\/([^/]+)\/files\/(.+)$/);
           if (method === "GET" && versionFileReadMatch) {
-            const versionId = decodeURIComponent(versionFileReadMatch[1]!);
-            let relPath: string;
-            try {
-              relPath = decodeURIComponent(versionFileReadMatch[2]!);
-            } catch {
-              sendJson(res, 400, {
-                error: "Nieprawidłowe kodowanie ścieżki pliku pakietu.",
-                code: "INVALID_RELATIVE_PATH",
-              });
-              return;
-            }
+            const versionId = versionFileReadMatch[1]!;
+            const relPath = versionFileReadMatch[2]!;
             const file = store.readVersionPackageFile(versionId, relPath);
             if (!file) {
               sendJson(res, 404, {
@@ -1267,29 +1521,152 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && pathname === "/api/studies/render-variants") {
-            const body = await readJsonBody<RenderVariantsRequest>(req);
-            const plan = renderVariantPlan(body, store.listRunnerNodes());
+            const rawBody = await readJsonBody<Record<string, unknown>>(req);
+            if (typeof rawBody.study_py !== "string") {
+              throw new ValidationError("Pole study_py musi być tekstem skryptu Python.", [
+                { field: "study_py", code: "INVALID_STUDY_PY", message: "Wymagany tekst study_py." },
+              ]);
+            }
+            if (
+              rawBody.reference_mx3 !== undefined &&
+              rawBody.reference_mx3 !== null &&
+              typeof rawBody.reference_mx3 !== "string"
+            ) {
+              throw new ValidationError("Pole reference_mx3 musi być tekstem skryptu MuMax3.", [
+                { field: "reference_mx3", code: "INVALID_REFERENCE_MX3", message: "Oczekiwano tekstu reference_mx3." },
+              ]);
+            }
+            if (
+              rawBody.sweep_param_name !== undefined &&
+              rawBody.sweep_param_name !== null &&
+              typeof rawBody.sweep_param_name !== "string"
+            ) {
+              throw new ValidationError("Pole sweep_param_name musi być tekstem.");
+            }
+            if (
+              rawBody.sweep_param_unit !== undefined &&
+              rawBody.sweep_param_unit !== null &&
+              typeof rawBody.sweep_param_unit !== "string"
+            ) {
+              throw new ValidationError("Pole sweep_param_unit musi być tekstem.");
+            }
+            const validatedVariants = validateStudyVariantsPayload(rawBody.variants, {
+              required: true,
+            })!;
+            const validatedSweepPoints = validateSweepPointsPayload(rawBody.sweep_points);
+            const validatedRequest: RenderVariantsRequest = {
+              study_py: rawBody.study_py,
+              reference_mx3:
+                typeof rawBody.reference_mx3 === "string" ? rawBody.reference_mx3 : null,
+              variants: validatedVariants,
+              include_mumax3_oracle: Boolean(rawBody.include_mumax3_oracle),
+              mumax3_include_sweep: Boolean(rawBody.mumax3_include_sweep),
+              mumax3_force_rerun: Boolean(rawBody.mumax3_force_rerun),
+              sweep_param_name:
+                typeof rawBody.sweep_param_name === "string" ? rawBody.sweep_param_name : null,
+              sweep_param_unit:
+                typeof rawBody.sweep_param_unit === "string" ? rawBody.sweep_param_unit : null,
+              sweep_points: validatedSweepPoints,
+            };
+            const plan = renderVariantPlan(validatedRequest, store.listRunnerNodes());
             sendJson(res, 200, { plan });
             return;
           }
 
           const studyRenderVariantsMatch = pathname.match(/^\/api\/studies\/([^/]+)\/render-variants$/);
           if (method === "POST" && studyRenderVariantsMatch) {
-            const scenarioId = decodeURIComponent(studyRenderVariantsMatch[1]!);
+            const scenarioId = studyRenderVariantsMatch[1]!;
             const scenario = store.getScenario(scenarioId);
             if (!scenario) {
               sendJson(res, 404, { error: "Nie znaleziono badania.", code: "NOT_FOUND" });
               return;
             }
-            const body = await readJsonBody<RenderVariantsRequest>(req);
-            const plan = renderVariantPlan(body, store.listRunnerNodes());
+            const rawBody = await readJsonBody<Record<string, unknown>>(req);
+            const requestedVersionId =
+              typeof rawBody.version_id === "string" && rawBody.version_id.trim().length > 0
+                ? rawBody.version_id.trim()
+                : null;
+            const targetVersion = requestedVersionId
+              ? store.getVersion(requestedVersionId)
+              : scenario.latest_version;
+            if (!targetVersion || targetVersion.scenario_id !== scenario.scenario_id) {
+              sendJson(res, 404, { error: "Nie znaleziono wersji badania.", code: "NOT_FOUND" });
+              return;
+            }
+            if (
+              rawBody.study_py !== undefined &&
+              rawBody.study_py !== null &&
+              typeof rawBody.study_py !== "string"
+            ) {
+              throw new ValidationError("Pole study_py musi być tekstem skryptu Python.", [
+                { field: "study_py", code: "INVALID_STUDY_PY", message: "Oczekiwano tekstu study_py." },
+              ]);
+            }
+            if (
+              rawBody.reference_mx3 !== undefined &&
+              rawBody.reference_mx3 !== null &&
+              typeof rawBody.reference_mx3 !== "string"
+            ) {
+              throw new ValidationError("Pole reference_mx3 musi być tekstem skryptu MuMax3.", [
+                { field: "reference_mx3", code: "INVALID_REFERENCE_MX3", message: "Oczekiwano tekstu reference_mx3." },
+              ]);
+            }
+            if (
+              rawBody.sweep_param_name !== undefined &&
+              rawBody.sweep_param_name !== null &&
+              typeof rawBody.sweep_param_name !== "string"
+            ) {
+              throw new ValidationError("Pole sweep_param_name musi być tekstem.");
+            }
+            if (
+              rawBody.sweep_param_unit !== undefined &&
+              rawBody.sweep_param_unit !== null &&
+              typeof rawBody.sweep_param_unit !== "string"
+            ) {
+              throw new ValidationError("Pole sweep_param_unit musi być tekstem.");
+            }
+            const validatedVariants = validateStudyVariantsPayload(rawBody.variants, {
+              required: false,
+            });
+            const validatedSweepPoints = validateSweepPointsPayload(rawBody.sweep_points);
+
+            const resolvedStudyPy =
+              typeof rawBody.study_py === "string"
+                ? rawBody.study_py
+                : (store.readVersionPackageFile(targetVersion.version_id, targetVersion.entrypoint)
+                    ?.content ?? "");
+            const resolvedRefMx3 =
+              rawBody.reference_mx3 !== undefined
+                ? (rawBody.reference_mx3 as string | null)
+                : targetVersion.package_files.includes("reference.mx3")
+                  ? (store.readVersionPackageFile(targetVersion.version_id, "reference.mx3")
+                      ?.content ?? null)
+                  : null;
+            const resolvedVariants = validatedVariants ?? targetVersion.default_variants ?? [];
+
+            const plan = renderVariantPlan(
+              {
+                study_py: resolvedStudyPy,
+                reference_mx3: resolvedRefMx3,
+                variants: resolvedVariants,
+                include_mumax3_oracle: Boolean(rawBody.include_mumax3_oracle),
+                mumax3_include_sweep: Boolean(rawBody.mumax3_include_sweep),
+                mumax3_force_rerun: Boolean(rawBody.mumax3_force_rerun),
+                sweep_param_name:
+                  typeof rawBody.sweep_param_name === "string" ? rawBody.sweep_param_name : null,
+                sweep_param_unit:
+                  typeof rawBody.sweep_param_unit === "string" ? rawBody.sweep_param_unit : null,
+                sweep_points: validatedSweepPoints,
+              },
+              store.listRunnerNodes(),
+            );
             sendJson(res, 200, { plan });
             return;
           }
 
           const studyCampaignsMatch = pathname.match(/^\/api\/studies\/([^/]+)\/campaigns$/);
           if (method === "GET" && studyCampaignsMatch) {
-            const scenarioId = decodeURIComponent(studyCampaignsMatch[1]!);
+            const scenarioId = studyCampaignsMatch[1]!;
             const limitParam = Number(url.searchParams.get("limit") ?? "20");
             const campaigns = store.listScenarioCampaigns(
               scenarioId,
@@ -1300,8 +1677,41 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && studyCampaignsMatch) {
-            const scenarioId = decodeURIComponent(studyCampaignsMatch[1]!);
-            const body = await readJsonBody<CreateCampaignInput>(req);
+            const scenarioId = studyCampaignsMatch[1]!;
+            const rawBody = await readJsonBody<Record<string, unknown>>(req);
+            const validatedVariants = validateStudyVariantsPayload(rawBody.variants, {
+              required: false,
+            });
+            const validatedSweepPoints = validateSweepPointsPayload(rawBody.sweep_points);
+            if (
+              rawBody.baseline_mode !== undefined &&
+              rawBody.baseline_mode !== null &&
+              (typeof rawBody.baseline_mode !== "string" ||
+                !VALID_BASELINE_MODES.has(rawBody.baseline_mode))
+            ) {
+              throw new ValidationError("Nieprawidłowa wartość baseline_mode.", [
+                { field: "baseline_mode", code: "INVALID_BASELINE_MODE", message: "Dozwolone: oracle_mumax3, baseline_variant, analytical." },
+              ]);
+            }
+            if (
+              rawBody.target_ref_kind !== undefined &&
+              rawBody.target_ref_kind !== null &&
+              !isTargetRefKind(rawBody.target_ref_kind)
+            ) {
+              throw new ValidationError("Nieprawidłowa wartość target_ref_kind.", [
+                { field: "target_ref_kind", code: "INVALID_TARGET_REF_KIND", message: "Nieprawidłowy rodzaj referencji docelowej." },
+              ]);
+            }
+            if (
+              rawBody.target_dirty !== undefined &&
+              rawBody.target_dirty !== null &&
+              typeof rawBody.target_dirty !== "boolean"
+            ) {
+              throw new ValidationError("Pole target_dirty musi być wartością logiczną (boolean).", [
+                { field: "target_dirty", code: "INVALID_TARGET_DIRTY", message: "Oczekiwano boolean target_dirty." },
+              ]);
+            }
+            const body = rawBody as unknown as CreateCampaignInput & { target_dirty?: boolean };
             const effectiveRequestedBy =
               authMode === "github_oauth" && operatorPrincipal
                 ? operatorPrincipal.actorLogin
@@ -1310,6 +1720,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             let resolvedCheckout = body.target_checkout ?? null;
             let resolvedNodeId = body.target_node_id ?? null;
             let resolvedRef = body.target_ref ?? null;
+            let resolvedDirty = Boolean(body.target_dirty);
             if (body.target_ref_kind) {
               const resolved = await githubRemoteSync.resolveTargetRevision({
                 target_ref_kind: body.target_ref_kind,
@@ -1317,18 +1728,28 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 target_commit: body.target_commit ?? null,
                 target_checkout: body.target_checkout ?? null,
                 target_node_id: body.target_node_id ?? null,
+                target_dirty: body.target_dirty,
               });
               resolvedCommit = resolved.target_commit;
               resolvedCheckout = resolved.target_checkout;
               resolvedNodeId = resolved.requested_node_id;
               resolvedRef = resolved.requested_ref;
+              resolvedDirty = resolved.target_dirty;
             }
+            const {
+              variants: _rawVariants,
+              sweep_points: _rawSweepPoints,
+              ...restBody
+            } = body;
             const campaign = store.createComparisonCampaign(scenarioId, {
-              ...body,
+              ...restBody,
+              variants: validatedVariants ?? [],
+              ...(validatedSweepPoints !== undefined ? { sweep_points: validatedSweepPoints } : {}),
               target_commit: resolvedCommit,
               target_checkout: resolvedCheckout,
               target_node_id: resolvedNodeId,
               target_ref: resolvedRef,
+              target_dirty: resolvedDirty,
               requested_by: effectiveRequestedBy,
               idempotency_key:
                 readHeaderString(req, "idempotency-key") ?? body.idempotency_key ?? null,
@@ -1339,7 +1760,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const campaignDetailMatch = pathname.match(/^\/api\/campaigns\/([^/]+)$/);
           if (method === "GET" && campaignDetailMatch) {
-            const campaign = store.getCampaignDetail(decodeURIComponent(campaignDetailMatch[1]!));
+            const campaign = store.getCampaignDetail(campaignDetailMatch[1]!);
             if (!campaign) {
               sendJson(res, 404, { error: "Nie znaleziono kampanii porównawczej.", code: "NOT_FOUND" });
               return;
@@ -1350,7 +1771,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const studyCompareMatch = pathname.match(/^\/api\/studies\/([^/]+)\/results\/compare$/);
           if (method === "GET" && studyCompareMatch) {
-            const scenarioId = decodeURIComponent(studyCompareMatch[1]!);
+            const scenarioId = studyCompareMatch[1]!;
             const runIdsRaw = url.searchParams.get("run_ids");
             const runIds = runIdsRaw
               ? runIdsRaw
@@ -1371,7 +1792,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const studyConvergenceMatch = pathname.match(/^\/api\/studies\/([^/]+)\/results\/convergence$/);
           if (method === "GET" && studyConvergenceMatch) {
-            const scenarioId = decodeURIComponent(studyConvergenceMatch[1]!);
+            const scenarioId = studyConvergenceMatch[1]!;
             const convergence = store.getStudyConvergence({
               scenarioId,
               campaignId: url.searchParams.get("campaign_id"),
@@ -1383,7 +1804,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const studyTrendsMatch = pathname.match(/^\/api\/studies\/([^/]+)\/checkout-trends$/);
           if (method === "GET" && studyTrendsMatch) {
-            const scenarioId = decodeURIComponent(studyTrendsMatch[1]!);
+            const scenarioId = studyTrendsMatch[1]!;
             const limitParam = Number(url.searchParams.get("limit_commits") ?? "30");
             const trends = store.getStudyCheckoutTrends({
               scenarioId,
@@ -1396,9 +1817,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const studyDraftEvalMatch = pathname.match(/^\/api\/studies\/([^/]+)\/evaluate-draft-criteria$/);
           if (method === "POST" && studyDraftEvalMatch) {
-            const scenarioId = decodeURIComponent(studyDraftEvalMatch[1]!);
-            const body = await readJsonBody<DraftCriteriaEvalRequest>(req);
-            const evaluation = store.evaluateDraftCriteria(scenarioId, body);
+            const scenarioId = studyDraftEvalMatch[1]!;
+            const rawBody = await readJsonBody<Record<string, unknown>>(req);
+            const validatedBody = validateDraftCriteriaPayload(rawBody);
+            const evaluation = store.evaluateDraftCriteria(scenarioId, validatedBody);
             sendJson(res, 200, { evaluation });
             return;
           }

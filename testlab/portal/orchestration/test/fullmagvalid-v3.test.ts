@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -68,7 +68,10 @@ test("Planner capability matrix enforces exact Fullmag FDM/FEM precision and Air
     precision: "single",
   });
   assert.equal(fdmGpuFp32.supported, true);
-  assert.equal(fdmGpuFp32.precisionPolicyId, "single_storage_fp64_reduction.v1");
+  assert.equal(
+    fdmGpuFp32.precisionPolicyId,
+    "fullmag.fdm.cuda.precision.single_storage_fp64_reduction.v1",
+  );
 
   const femRobinAirbox = checkSolverSpecLegality({
     engine: "fullmag",
@@ -522,6 +525,13 @@ test("End-to-end v3 campaign, fidelity gate, oracle cache isolation, convergence
         telemetry_jsonl_path: null,
         telemetry_jsonl_sha256: null,
       },
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+        fdm_precision_policy: "full_double.v1",
+      },
       fidelity_status: "diverged",
       fidelity_checks: [
         {
@@ -574,6 +584,677 @@ test("End-to-end v3 campaign, fidelity gate, oracle cache isolation, convergence
     const originalRun = store.getRun(completedCpuRuns[0]!);
     assert.equal(originalRun?.verdict, "passed");
     assert.equal(divergedEnq.run.lab_run_id, divDone.lab_run_id);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parity.close stays pending until baseline completes, re-evaluates siblings, persists campaign scripts, and resolves draft parity criteria", () => {
+  const { store, dir } = createTempStore();
+  try {
+    const scenario = store.createScenarioDraft({
+      scenario_id: "parity-pending-v3-test",
+      title: "Parity Pending & Re-evaluation Study",
+      goal: "Verify parity.close never reports false-green before baseline completes.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      source_kind: "mx3",
+      study_family: "parity_regression",
+      evidence_tier: "legacy_compat",
+      entrypoint_source: "print('base parity study')\n",
+      package_files: {
+        "reference.mx3": "SetGridsize(16, 16, 1)\nRun(1e-9)\n",
+      },
+      steps: [{ step_id: "s1", action: "Run parity study" }],
+      assertions: [
+        { assertion_id: "solver_ok", step_id: "s1", kind: "solver.completed" },
+        {
+          assertion_id: "mz_parity",
+          step_id: "s1",
+          kind: "parity.close",
+          actual: { artifact: "observables.json", field: "mz_final" },
+          baseline: { source: "oracle_mumax3", variant_id: "mumax3-oracle", field: "mz_final" },
+          atol: 1e-2,
+          rtol: 0,
+          unit: "1",
+        },
+      ],
+    });
+
+    const commitA = "1111111111111111111111111111111111111111";
+    const commitB = "2222222222222222222222222222222222222222";
+    const campaignEvents: Array<{ campaign_id: string; status: string }> = [];
+    const unsubscribe = store.subscribe((msg) => {
+      if (msg.type === "campaign.updated") {
+        const c = (msg.payload as { campaign?: { campaign_id: string; status: string } }).campaign;
+        if (c) campaignEvents.push({ campaign_id: c.campaign_id, status: c.status });
+      }
+    });
+
+    const customOverride = "# explicit user override for parity test\nprint('override')\n";
+    const campaign = store.createComparisonCampaign(scenario.scenario_id, {
+      title: "Parity Out-of-Order Campaign",
+      target_commit: commitA,
+      include_mumax3_oracle: true,
+      sweep_param_name: "cells",
+      sweep_points: [{ label: "16", value: 16 }],
+      variants: [
+        {
+          variant_id: "fdm-cpu-fp64",
+          label: "FDM CPU FP64",
+          enabled: true,
+          spec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+          override_script: customOverride,
+        },
+      ],
+    });
+
+    // Verify campaign persisted the user override script into the version package storage matching spec.script_path + SHA-256
+    const cpuNode = campaign.nodes.find((n) => n.branch_id === "fdm-cpu-fp64");
+    assert.ok(cpuNode?.spec?.script_path);
+    const persistedFile = store.readVersionPackageFile(
+      scenario.latest_version_id,
+      cpuNode.spec.script_path,
+    );
+    assert.ok(persistedFile);
+    assert.equal(persistedFile.content, customOverride);
+    assert.equal(persistedFile.sha256, cpuNode.spec.effective_script_sha256);
+
+    store.registerWorker({
+      worker_id: "w-cpu-parity",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    store.registerWorker({
+      worker_id: "w-mumax-parity",
+      worker_type: "runner-solver",
+      capabilities: ["mumax3", "gpu", "nvidia-telemetry"],
+      environment_ids: ["env-mumax3-oracle"],
+    });
+
+    // 1. Claim & complete Fullmag CPU candidate BEFORE MuMax3 oracle finishes!
+    const cpuAssign = store.claimNextAttempt({
+      worker_id: "w-cpu-parity",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(cpuAssign);
+    // Live SSE campaign.updated must fire immediately when an attempt is claimed -> running
+    assert.ok(
+      campaignEvents.some((e) => e.campaign_id === campaign.campaign_id && e.status === "running"),
+    );
+
+    store.uploadAttemptArtifact(cpuAssign.attempt_id, {
+      worker_id: "w-cpu-parity",
+      lease_token: cpuAssign.lease_token,
+      lease_generation: cpuAssign.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(JSON.stringify({ mz_final: 0.995 }), "utf8").toString("base64"),
+    });
+    const cpuDoneBeforeOracle = store.completeAttempt(cpuAssign.attempt_id, {
+      worker_id: "w-cpu-parity",
+      lease_token: cpuAssign.lease_token,
+      lease_generation: cpuAssign.lease_generation,
+      status: "completed",
+      resolved_profile: "fullmag-fdm-cpu-fp64",
+      executed_commit_sha: commitA,
+      target_execution_id: "fm-cpu-parity-1",
+      solver_completed: true,
+      solver_duration_ms: 500,
+      telemetry: {
+        target_execution_id: "fm-cpu-parity-1",
+        requested_profile: "fullmag-fdm-cpu-fp64",
+        resolved_profile: "fullmag-fdm-cpu-fp64",
+        telemetry_profile_version: "telemetry/v1",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.5,
+        cpu_avg_pct: 90,
+        cpu_peak_pct: 100,
+        ram_peak_bytes: 128 * 1024 * 1024,
+        gpu_device_id: null,
+        gpu_driver_version: null,
+        gpu_avg_util_pct: null,
+        gpu_peak_util_pct: null,
+        vram_peak_bytes: null,
+        gpu_devices: [],
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+      },
+      fidelity_status: "verified",
+    });
+
+    // Must NOT be false-green while baseline is still pending!
+    assert.equal(cpuDoneBeforeOracle.verdict, "incomplete");
+    assert.equal(cpuDoneBeforeOracle.physics_verdict, "incomplete");
+    const pendingParityEv = cpuDoneBeforeOracle.attempts[0]!.evidence.find(
+      (e) => e.assertion_id === "mz_parity",
+    );
+    assert.ok(pendingParityEv);
+    assert.equal(pendingParityEv.passed, false);
+    assert.equal((pendingParityEv.deviation as { reason?: string } | null)?.reason, "BASELINE_PENDING");
+
+    // 2. Now claim & complete the MuMax3 oracle baseline -> sibling CPU run MUST be re-evaluated to passed!
+    const oracleAssign = store.claimNextAttempt({
+      worker_id: "w-mumax-parity",
+      worker_type: "runner-solver",
+      capabilities: ["mumax3", "gpu", "nvidia-telemetry"],
+      environment_ids: ["env-mumax3-oracle"],
+    });
+    assert.ok(oracleAssign);
+    store.uploadAttemptArtifact(oracleAssign.attempt_id, {
+      worker_id: "w-mumax-parity",
+      lease_token: oracleAssign.lease_token,
+      lease_generation: oracleAssign.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(JSON.stringify({ mz_final: 0.998 }), "utf8").toString("base64"),
+    });
+    const oracleDone = store.completeAttempt(oracleAssign.attempt_id, {
+      worker_id: "w-mumax-parity",
+      lease_token: oracleAssign.lease_token,
+      lease_generation: oracleAssign.lease_generation,
+      status: "completed",
+      resolved_profile: "mumax3-cuda-fp32",
+      target_execution_id: "mumax3-parity-1",
+      solver_completed: true,
+      solver_duration_ms: 300,
+      telemetry: {
+        target_execution_id: "mumax3-parity-1",
+        requested_profile: "mumax3-cuda-fp32",
+        resolved_profile: "mumax3-cuda-fp32",
+        telemetry_profile_version: "telemetry/v1",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.3,
+        cpu_avg_pct: 20,
+        cpu_peak_pct: 40,
+        ram_peak_bytes: 128 * 1024 * 1024,
+        gpu_device_id: "GPU-0",
+        gpu_driver_version: "560.0",
+        gpu_avg_util_pct: 70,
+        gpu_peak_util_pct: 90,
+        vram_peak_bytes: 256 * 1024 * 1024,
+        gpu_devices: [],
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        oracle_version: "mumax3.10",
+        gpu_name: "RTX 4090",
+      },
+      fidelity_status: "verified",
+    });
+    assert.equal(oracleDone.verdict, "passed");
+
+    const reevaluatedCpu = store.getRun(cpuDoneBeforeOracle.lab_run_id);
+    assert.ok(reevaluatedCpu);
+    assert.equal(reevaluatedCpu.verdict, "passed");
+    assert.equal(reevaluatedCpu.physics_verdict, "passed");
+    const resolvedParityEv = reevaluatedCpu.attempts[0]!.evidence.find(
+      (e) => e.assertion_id === "mz_parity",
+    );
+    assert.ok(resolvedParityEv);
+    assert.equal(resolvedParityEv.passed, true);
+    assert.equal((resolvedParityEv.expected as { value?: number } | null)?.value, 0.998);
+
+    const updatedCampaign = store.getCampaignDetail(campaign.campaign_id);
+    assert.ok(updatedCampaign);
+    assert.equal(updatedCampaign.status, "completed");
+    const aggNode = updatedCampaign.nodes.find((n) => n.kind === "aggregation");
+    assert.equal(aggNode?.physics_verdict, "passed");
+
+    // 3. Dry-run criteria evaluation resolves baseline metric for parity.close (not REFERENCE_VALUE_MISSING)
+    const dryParity = store.evaluateDraftCriteria(scenario.scenario_id, {
+      lab_run_id: reevaluatedCpu.lab_run_id,
+      assertions: [
+        {
+          assertion_id: "mz_parity_tight",
+          step_id: "s1",
+          kind: "parity.close",
+          actual: { artifact: "observables.json", field: "mz_final" },
+          baseline: { source: "oracle_mumax3", variant_id: "mumax3-oracle", field: "mz_final" },
+          atol: 1e-4, // tighter than |0.995 - 0.998| = 0.003
+          rtol: 0,
+          unit: "1",
+        },
+      ],
+    });
+    assert.equal(dryParity.would_pass, false);
+    assert.equal(dryParity.results[0]!.expected, 0.998);
+    assert.equal(dryParity.results[0]!.reason, "TOLERANCE_EXCEEDED");
+
+    // 4. Second campaign on commit B reuses cached MuMax3 oracle from Campaign 1 via campaign.run_ids
+    const campaign2 = store.createComparisonCampaign(scenario.scenario_id, {
+      title: "Parity Cache-Hit Oracle Campaign",
+      target_commit: commitB,
+      include_mumax3_oracle: true,
+      sweep_param_name: "cells",
+      sweep_points: [{ label: "16", value: 16 }],
+      variants: [
+        {
+          variant_id: "fdm-cpu-fp64",
+          label: "FDM CPU FP64",
+          enabled: true,
+          spec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+        },
+      ],
+    });
+    assert.ok(campaign2.run_ids.includes(oracleDone.lab_run_id));
+    const cpu2Assign = store.claimNextAttempt({
+      worker_id: "w-cpu-parity",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(cpu2Assign);
+    store.uploadAttemptArtifact(cpu2Assign.attempt_id, {
+      worker_id: "w-cpu-parity",
+      lease_token: cpu2Assign.lease_token,
+      lease_generation: cpu2Assign.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(JSON.stringify({ mz_final: 0.997 }), "utf8").toString("base64"),
+    });
+    const cpu2Done = store.completeAttempt(cpu2Assign.attempt_id, {
+      worker_id: "w-cpu-parity",
+      lease_token: cpu2Assign.lease_token,
+      lease_generation: cpu2Assign.lease_generation,
+      status: "completed",
+      resolved_profile: "fullmag-fdm-cpu-fp64",
+      executed_commit_sha: commitB,
+      target_execution_id: "fm-cpu-parity-2",
+      solver_completed: true,
+      solver_duration_ms: 450,
+      telemetry: {
+        target_execution_id: "fm-cpu-parity-2",
+        requested_profile: "fullmag-fdm-cpu-fp64",
+        resolved_profile: "fullmag-fdm-cpu-fp64",
+        telemetry_profile_version: "telemetry/v1",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.45,
+        cpu_avg_pct: 88,
+        cpu_peak_pct: 99,
+        ram_peak_bytes: 128 * 1024 * 1024,
+        gpu_device_id: null,
+        gpu_driver_version: null,
+        gpu_avg_util_pct: null,
+        gpu_peak_util_pct: null,
+        vram_peak_bytes: null,
+        gpu_devices: [],
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+      },
+      fidelity_status: "verified",
+    });
+    assert.equal(cpu2Done.verdict, "passed");
+    assert.equal(cpu2Done.physics_verdict, "passed");
+    unsubscribe();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Hardening regressions: target_dirty isolation, uncached diverged MuMax3, idempotent campaigns, capabilities:[], no silent fallback, symlink guard & convergence gating", () => {
+  const { store, dir } = createTempStore();
+  try {
+    const scenario = store.createScenarioDraft({
+      scenario_id: "hardening-reg-v3",
+      title: "Hardening Regression Study",
+      goal: "Verify security, cache isolation, capability gating, and no false-green invariants.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      source_kind: "mx3",
+      study_family: "hardening",
+      evidence_tier: "legacy_compat",
+      entrypoint_source: "print('hardening study')\n",
+      package_files: {
+        "reference.mx3": "SetGridsize(8, 8, 1)\nRun(1e-10)\n",
+      },
+      steps: [{ step_id: "s1", action: "Run study" }],
+      assertions: [
+        { assertion_id: "solver_ok", step_id: "s1", kind: "solver.completed" },
+        {
+          assertion_id: "err_metric",
+          step_id: "s1",
+          kind: "numeric.close",
+          actual: { artifact: "observables.json", field: "err" },
+          reference: { field: "err" },
+          expected_value: 0,
+          atol: 1e-2,
+          rtol: 0,
+          unit: "1",
+        },
+      ],
+    });
+
+    // 1. Symlink inside package storage MUST be rejected by readVersionPackageFile & path drive prefix rejected
+    const version = store.getVersion(scenario.latest_version_id)!;
+    const secretFile = path.join(dir, "outside_secret.txt");
+    writeFileSync(secretFile, "TOP_SECRET", "utf8");
+    const pkgDir = path.join(dir, "artifacts", "packages", version.package_sha256);
+    symlinkSync(secretFile, path.join(pkgDir, "escaped.txt"));
+    assert.throws(() => store.readVersionPackageFile(version.version_id, "escaped.txt"));
+    assert.throws(() => store.readVersionPackageFile(version.version_id, "C:windows.ini"));
+
+    // 2. Worker with capabilities: [] MUST NOT claim MuMax3 jobs
+    const oracleCamp = store.createComparisonCampaign(scenario.scenario_id, {
+      title: "Oracle Capability & Cache Gate",
+      include_mumax3_oracle: true,
+      variants: [],
+    });
+    assert.equal(oracleCamp.run_ids.length, 1);
+
+    const emptyCapClaim = store.claimNextAttempt({
+      worker_id: "w-empty-caps",
+      worker_type: "runner-solver",
+      capabilities: [],
+      environment_ids: ["env-mumax3-oracle"],
+    });
+    assert.equal(emptyCapClaim, null);
+
+    // Worker with explicit mumax3_oracle capability CAN claim MuMax3 jobs
+    const mumaxAssign = store.claimNextAttempt({
+      worker_id: "w-mumax-cap",
+      worker_type: "runner-solver",
+      capabilities: ["mumax3_oracle", "gpu", "nvidia-telemetry"],
+      environment_ids: ["env-mumax3-oracle"],
+    });
+    assert.ok(mumaxAssign);
+
+    // 3. Diverged MuMax3 run MUST NOT be cached in oracle_result_cache
+    store.uploadAttemptArtifact(mumaxAssign.attempt_id, {
+      worker_id: "w-mumax-cap",
+      lease_token: mumaxAssign.lease_token,
+      lease_generation: mumaxAssign.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(JSON.stringify({ err: 1e-5 }), "utf8").toString("base64"),
+    });
+    const divergedOracle = store.completeAttempt(mumaxAssign.attempt_id, {
+      worker_id: "w-mumax-cap",
+      lease_token: mumaxAssign.lease_token,
+      lease_generation: mumaxAssign.lease_generation,
+      status: "completed",
+      resolved_profile: "mumax3-cuda-fp32",
+      target_execution_id: "mumax3-div-1",
+      solver_completed: true,
+      solver_duration_ms: 200,
+      telemetry: {
+        target_execution_id: "mumax3-div-1",
+        requested_profile: "mumax3-cuda-fp32",
+        resolved_profile: "mumax3-cuda-fp32",
+        telemetry_profile_version: "telemetry/v1",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.2,
+        cpu_avg_pct: 30,
+        cpu_peak_pct: 40,
+        ram_peak_bytes: 128 * 1024 * 1024,
+        gpu_device_id: "GPU-0",
+        gpu_driver_version: "560.0",
+        gpu_avg_util_pct: 50,
+        gpu_peak_util_pct: 70,
+        vram_peak_bytes: 256 * 1024 * 1024,
+        gpu_devices: [],
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        oracle_version: "mumax3.10",
+        gpu_name: "RTX 4090",
+      },
+      fidelity_status: "diverged",
+      fidelity_checks: [
+        {
+          check_id: "expect_failed",
+          label: "MuMax3 expect check",
+          expected: 0,
+          observed: 1,
+          passed: false,
+          severity: "error",
+        },
+      ],
+    });
+    assert.equal(divergedOracle.verdict, "failed");
+    assert.equal(divergedOracle.physics_verdict, "blocked_by_fidelity");
+    const oracleCampAfter = store.getCampaignDetail(oracleCamp.campaign_id)!;
+    assert.equal(
+      oracleCampAfter.nodes.find((n) => n.kind === "aggregation")?.physics_verdict,
+      "blocked_by_fidelity",
+    );
+
+    const oracleRetry = store.enqueueRun({
+      scenario_id: scenario.scenario_id,
+      requested_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        script_path: "reference.mx3",
+      },
+    });
+    assert.equal(oracleRetry.reused, false);
+    assert.equal(oracleRetry.dedup_status, "executed");
+    store.cancelRun(oracleRetry.run.lab_run_id);
+
+    // 4. target_dirty preserved into campaign & child runs and MUST NOT poison clean validation cache
+    const commitDirty = "3333333333333333333333333333333333333333";
+    const dirtyCamp = store.createComparisonCampaign(scenario.scenario_id, {
+      title: "Dirty Worktree Campaign",
+      target_commit: commitDirty,
+      target_dirty: true,
+      variants: [
+        {
+          variant_id: "fdm-cpu-fp64",
+          label: "FDM CPU FP64",
+          enabled: true,
+          spec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+        },
+      ],
+    });
+    assert.equal(dirtyCamp.target_dirty, true);
+    const dirtyChild = store.getRun(dirtyCamp.run_ids[0]!)!;
+    assert.equal(dirtyChild.target_dirty, true);
+    assert.equal(dirtyChild.validation_key, null);
+
+    const dirtyAssign = store.claimNextAttempt({
+      worker_id: "w-cpu-dirty",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(dirtyAssign);
+    store.uploadAttemptArtifact(dirtyAssign.attempt_id, {
+      worker_id: "w-cpu-dirty",
+      lease_token: dirtyAssign.lease_token,
+      lease_generation: dirtyAssign.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(JSON.stringify({ err: 1e-4 }), "utf8").toString("base64"),
+    });
+    const dirtyCompleted = store.completeAttempt(dirtyAssign.attempt_id, {
+      worker_id: "w-cpu-dirty",
+      lease_token: dirtyAssign.lease_token,
+      lease_generation: dirtyAssign.lease_generation,
+      status: "completed",
+      resolved_profile: "fullmag-fdm-cpu-fp64",
+      executed_commit_sha: commitDirty,
+      target_execution_id: "dirty-run-1",
+      solver_completed: true,
+      solver_duration_ms: 150,
+      telemetry: {
+        target_execution_id: "dirty-run-1",
+        requested_profile: "fullmag-fdm-cpu-fp64",
+        resolved_profile: "fullmag-fdm-cpu-fp64",
+        telemetry_profile_version: "telemetry/v1",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.15,
+        cpu_avg_pct: 80,
+        cpu_peak_pct: 95,
+        ram_peak_bytes: 128 * 1024 * 1024,
+        gpu_device_id: null,
+        gpu_driver_version: null,
+        gpu_avg_util_pct: null,
+        gpu_peak_util_pct: null,
+        vram_peak_bytes: null,
+        gpu_devices: [],
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+      },
+      fidelity_status: "verified",
+    });
+    assert.equal(dirtyCompleted.verdict, "passed");
+    assert.equal(dirtyCompleted.validation_key, null);
+
+    // Clean campaign on the same commit must NOT cache-hit the dirty run
+    const cleanCamp = store.createComparisonCampaign(scenario.scenario_id, {
+      title: "Clean Campaign Same Commit",
+      target_commit: commitDirty,
+      target_dirty: false,
+      variants: [
+        {
+          variant_id: "fdm-cpu-fp64",
+          label: "FDM CPU FP64",
+          enabled: true,
+          spec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+        },
+      ],
+    });
+    assert.equal(cleanCamp.target_dirty, false);
+    assert.notEqual(cleanCamp.run_ids[0], dirtyCompleted.lab_run_id);
+
+    // Verify cancelRun triggers SSE campaign.updated and transitions campaign to cancelled
+    const cancelSse: string[] = [];
+    const unsubCancel = store.subscribe((msg) => {
+      if (msg.type === "campaign.updated") {
+        const c = (msg.payload as { campaign?: { campaign_id: string; status: string } }).campaign;
+        if (c?.campaign_id === cleanCamp.campaign_id) cancelSse.push(c.status);
+      }
+    });
+    store.cancelRun(cleanCamp.run_ids[0]!);
+    unsubCancel();
+    assert.ok(cancelSse.includes("cancelled"));
+    assert.equal(store.getCampaignDetail(cleanCamp.campaign_id)?.status, "cancelled");
+
+    // 5. Campaign idempotency_key returns existing campaign WITHOUT duplicate child runs
+    const runsBeforeIdem = store.listRuns().length;
+    const idemPayload = {
+      title: "Idempotent Campaign",
+      target_commit: "4444444444444444444444444444444444444444",
+      idempotency_key: "idem-camp-key-001",
+      variants: [
+        {
+          variant_id: "fdm-cpu-fp64",
+          label: "FDM CPU FP64",
+          enabled: true,
+          spec: { engine: "fullmag" as const, discretization: "fdm" as const, device: "cpu" as const, precision: "double" as const },
+        },
+      ],
+    };
+    const firstIdem = store.createComparisonCampaign(scenario.scenario_id, idemPayload);
+    const runsAfterFirst = store.listRuns().length;
+    assert.equal(runsAfterFirst, runsBeforeIdem + 1);
+
+    const secondIdem = store.createComparisonCampaign(scenario.scenario_id, idemPayload);
+    assert.equal(secondIdem.campaign_id, firstIdem.campaign_id);
+    assert.deepEqual(secondIdem.run_ids, firstIdem.run_ids);
+    assert.equal(store.listRuns().length, runsAfterFirst);
+
+    assert.throws(() =>
+      store.createComparisonCampaign(scenario.scenario_id, {
+        ...idemPayload,
+        title: "Mutated Payload Same Key",
+      }),
+    );
+    assert.equal(store.listRuns().length, runsAfterFirst);
+
+    // 6. Missing resolved_solver_spec must NEVER pass even when resolved_profile === requested_profile
+    const noSpecAssign = store.claimNextAttempt({
+      worker_id: "w-cpu-dirty",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(noSpecAssign);
+    store.uploadAttemptArtifact(noSpecAssign.attempt_id, {
+      worker_id: "w-cpu-dirty",
+      lease_token: noSpecAssign.lease_token,
+      lease_generation: noSpecAssign.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(JSON.stringify({ err: 1e-5 }), "utf8").toString("base64"),
+    });
+    const noSpecDone = store.completeAttempt(noSpecAssign.attempt_id, {
+      worker_id: "w-cpu-dirty",
+      lease_token: noSpecAssign.lease_token,
+      lease_generation: noSpecAssign.lease_generation,
+      status: "completed",
+      resolved_profile: "fullmag-fdm-cpu-fp64",
+      executed_commit_sha: "4444444444444444444444444444444444444444",
+      target_execution_id: "no-spec-1",
+      solver_completed: true,
+      solver_duration_ms: 100,
+      telemetry: {
+        target_execution_id: "no-spec-1",
+        requested_profile: "fullmag-fdm-cpu-fp64",
+        resolved_profile: "fullmag-fdm-cpu-fp64",
+        telemetry_profile_version: "telemetry/v1",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.1,
+        cpu_avg_pct: 50,
+        cpu_peak_pct: 60,
+        ram_peak_bytes: 64 * 1024 * 1024,
+        gpu_device_id: null,
+        gpu_driver_version: null,
+        gpu_avg_util_pct: null,
+        gpu_peak_util_pct: null,
+        vram_peak_bytes: null,
+        gpu_devices: [],
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: null,
+      fidelity_status: "verified",
+    });
+    assert.notEqual(noSpecDone.verdict, "passed");
+    assert.equal(noSpecDone.physics_verdict, "incomplete");
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

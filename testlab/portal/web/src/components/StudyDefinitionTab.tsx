@@ -10,7 +10,7 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type {
   DraftCriteriaEvalResponse,
@@ -152,11 +152,16 @@ function buildAssertionsFromEditable(rows: readonly EditableAssertionRow[]): Sce
 
 export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const { scenario, version } = props;
-  const [files, setFiles] = useState<string[]>([]);
-  const [activeFile, setActiveFile] = useState<string>("scenario.py");
+  const [filesState, setFilesState] = useState<{ versionId: string; files: string[] }>({
+    versionId: "",
+    files: [],
+  });
+  const [activeFile, setActiveFile] = useState<string>("");
   const [fileContents, setFileContents] = useState<Record<string, string>>({});
   const [dirtyFiles, setDirtyFiles] = useState<Record<string, boolean>>({});
   const [loadingFile, setLoadingFile] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  const loadedFilesRef = useRef<Set<string>>(new Set());
 
   const [assertionRows, setAssertionRows] = useState<EditableAssertionRow[]>(() =>
     toEditableRows(version.manifest.assertions),
@@ -173,40 +178,59 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const loadFilesList = useCallback(async () => {
-    try {
-      const list = await testlabApi.listVersionFiles(version.version_id);
-      setFiles(list);
-      const preferred =
-        list.find((f) => f === "reference.mx3") ??
-        list.find((f) => f === version.entrypoint) ??
-        list[0] ??
-        "scenario.yaml";
-      setActiveFile(preferred);
-      setFileContents({});
-      setDirtyFiles({});
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    }
-  }, [version.version_id, version.entrypoint]);
+  const files = filesState.versionId === version.version_id ? filesState.files : [];
 
   useEffect(() => {
-    void loadFilesList();
+    let cancelled = false;
+    loadedFilesRef.current = new Set();
+    setFilesState({ versionId: "", files: [] });
+    setActiveFile("");
+    setFileContents({});
+    setDirtyFiles({});
+    setLoadingFile(false);
     setAssertionRows(toEditableRows(version.manifest.assertions));
     setAssertionsDirty(false);
     setDryResult(null);
     setStatusMessage(null);
-  }, [loadFilesList, version.version_id, version.manifest.assertions]);
+    setErrorMessage(null);
+
+    void testlabApi
+      .listVersionFiles(version.version_id)
+      .then((list) => {
+        if (cancelled) return;
+        setFilesState({ versionId: version.version_id, files: list });
+        const preferred =
+          list.find((f) => f === "reference.mx3") ??
+          list.find((f) => f === version.entrypoint) ??
+          list[0] ??
+          "";
+        setActiveFile(preferred);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setErrorMessage(err instanceof Error ? err.message : String(err));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [scenario.scenario_id, version.version_id, version.entrypoint, version.manifest.assertions, reloadTick]);
 
   useEffect(() => {
     if (!activeFile) return;
-    if (fileContents[activeFile] !== undefined) return;
+    if (filesState.versionId !== version.version_id) return;
+    if (!filesState.files.includes(activeFile)) return;
+    const cacheKey = `${version.version_id}::${activeFile}`;
+    if (loadedFilesRef.current.has(cacheKey)) return;
+
     let cancelled = false;
     setLoadingFile(true);
     void testlabApi
       .readVersionFile(version.version_id, activeFile)
       .then((res) => {
         if (!cancelled) {
+          loadedFilesRef.current.add(cacheKey);
           setFileContents((prev) => ({ ...prev, [activeFile]: res.content }));
         }
       })
@@ -221,23 +245,35 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     return () => {
       cancelled = true;
     };
-  }, [activeFile, fileContents, version.version_id]);
+  }, [activeFile, filesState.versionId, filesState.files, version.version_id, reloadTick]);
 
   useEffect(() => {
     const scenarioRuns = props.recentRuns.filter((r) => r.scenario_id === scenario.scenario_id);
-    if (!dryRunLabRunId && scenarioRuns.length > 0) {
-      setDryRunLabRunId(scenarioRuns[0]!.lab_run_id);
-    }
-  }, [props.recentRuns, scenario.scenario_id, dryRunLabRunId]);
+    setDryRunLabRunId((prev) => {
+      if (prev && scenarioRuns.some((r) => r.lab_run_id === prev)) {
+        return prev;
+      }
+      return scenarioRuns[0]?.lab_run_id ?? "";
+    });
+  }, [props.recentRuns, scenario.scenario_id]);
 
   const handleEditActiveFile = (nextText: string) => {
-    if (activeFile === "scenario.yaml") return;
+    if (!activeFile || activeFile === "scenario.yaml") return;
     setFileContents((prev) => ({ ...prev, [activeFile]: nextText }));
     setDirtyFiles((prev) => ({ ...prev, [activeFile]: true }));
   };
 
   const handleUpdateAssertion = (idx: number, patch: Partial<EditableAssertionRow>) => {
-    setAssertionRows((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+    setAssertionRows((prev) =>
+      prev.map((r, i) => {
+        if (i !== idx) return r;
+        const next: EditableAssertionRow = { ...r, ...patch };
+        if ("expectedValue" in patch) {
+          return { ...next, referenceSha256: "" };
+        }
+        return next;
+      }),
+    );
     setAssertionsDirty(true);
   };
 
@@ -378,9 +414,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 className="fm-button fm-button--ghost"
                 style={{ fontSize: 12 }}
                 onClick={() => {
-                  void loadFilesList();
-                  setAssertionRows(toEditableRows(version.manifest.assertions));
-                  setAssertionsDirty(false);
+                  setReloadTick((n) => n + 1);
                 }}
               >
                 <RotateCcw size={12} aria-hidden="true" />
@@ -658,7 +692,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       {version.fidelity_diagnostics && version.fidelity_diagnostics.length > 0 ? (
         <div className="tl-surface-card">
           <h4 style={{ margin: "0 0 8px", fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
-            <AlertTriangle size={14} style={{ color: "#f9e2af" }} aria-hidden="true" />
+            <AlertTriangle size={14} style={{ color: "var(--fm-warning, #f9e2af)" }} aria-hidden="true" />
             Zapisana diagnostyka wierności translacji (.mx3)
           </h4>
           <ul className="tl-fidelity-list">

@@ -17,7 +17,7 @@ import {
   Sparkles,
   Wand2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   ComparisonCampaignRecord,
@@ -67,50 +67,318 @@ Run(1e-9)
 expect("energy_ratio_R", dE0/dE1, 0, 1e-6)
 `;
 
-const PRESET_REGIONAL_EXCHANGE_PY = `"""Analytical non-uniform regional exchange spatial convergence study (nx = 8/16/32)."""
+const PRESET_REGIONAL_EXCHANGE_PY = `"""Fullmag regional exchange spatial convergence study (nx = 8/16/32).
+
+Two-region ferromagnetic rod (L=64 nm, W=4 nm):
+  - Left half  (x < L/2):  A1 = 13e-12 J/m, Ms1 = 8e5 A/m
+  - Right half (x >= L/2): A2 = 26e-12 J/m, Ms2 = 1.6e6 A/m
+  - Equal spin-wave diffusivity D = alpha*gamma/(1+alpha^2) * 2*A1/(mu0*Ms1)
+  - Pure-damping analytical decay: a(t) = 0.2 * exp(-D * k^2 * t), k = 2*pi/L
+
+Requires the real Fullmag Python runtime ('import fullmag' + native runner).
+Raises an explicit RuntimeError when unavailable — zero synthetic/mock fallback.
+"""
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
+from typing import Any
+
 from fullmagvalid_harness import load_solver_spec, record_fidelity_check, save_study_results
+
+MU0 = 4.0e-7 * math.pi
+L = 64.0e-9
+W = 4.0e-9
+A1 = 13.0e-12
+A2 = 26.0e-12
+MS1 = 8.0e5
+MS2 = 1.6e6
+ALPHA = 0.5
+GAMMA = 2.211e5
+DT = 10.0e-15
+STEPS = 100
+T_END = DT * STEPS
+K = 2.0 * math.pi / L
+A0 = 0.2
+D = ALPHA * GAMMA / (1.0 + ALPHA * ALPHA) * 2.0 * A1 / (MU0 * MS1)
+
+
+def exact_amplitude(t_s: float) -> float:
+    return A0 * math.exp(-D * K * K * t_s)
+
+
+def exact_energy(t_s: float) -> float:
+    a = exact_amplitude(t_s)
+    return W * W * L / 4.0 * (A1 + A2) * a * a * K * K
+
+
+def exact_m_and_h_at(x: float, t_s: float) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    a = exact_amplitude(t_s)
+    ck = math.cos(K * x)
+    sk = math.sin(K * x)
+    theta = a * ck
+    ct = math.cos(theta)
+    st = math.sin(theta)
+    m = (ct, st, 0.0)
+    tangent = (-st, ct, 0.0)
+    pref = 2.0 * A1 / (MU0 * MS1)
+    c1 = -a * K * K * ck
+    c2 = -a * a * K * K * sk * sk
+    h = (
+        pref * (c1 * tangent[0] + c2 * m[0]),
+        pref * (c1 * tangent[1] + c2 * m[1]),
+        0.0,
+    )
+    return m, h
+
+
+def _discrete_face_exchange_field(
+    m_vecs: list[tuple[float, float, float]],
+    xs: list[float],
+    dx: float,
+) -> list[tuple[float, float, float]]:
+    n = len(m_vecs)
+    a_vals = [A1 if x < L / 2.0 else A2 for x in xs]
+    ms_vals = [MS1 if x < L / 2.0 else MS2 for x in xs]
+    faces = [2.0 * a_vals[i] * a_vals[i + 1] / (a_vals[i] + a_vals[i + 1]) for i in range(n - 1)]
+    inv_dx2 = 1.0 / (dx * dx)
+    h_out: list[tuple[float, float, float]] = []
+    for i in range(n):
+        acc = [0.0, 0.0, 0.0]
+        if i > 0:
+            for c in range(3):
+                acc[c] += faces[i - 1] * (m_vecs[i - 1][c] - m_vecs[i][c])
+        if i + 1 < n:
+            for c in range(3):
+                acc[c] += faces[i] * (m_vecs[i + 1][c] - m_vecs[i][c])
+        scale = 2.0 * inv_dx2 / (MU0 * ms_vals[i])
+        h_out.append((scale * acc[0], scale * acc[1], scale * acc[2]))
+    return h_out
 
 
 def main() -> None:
     spec = load_solver_spec()
-    nx = int(spec.get("sweep_param_numeric") or 16)
-    h = 64e-9 / max(1, nx)
-    # Analytical 2nd-order exchange wave convergence benchmark (A1=13pJ/m, A2=26pJ/m)
-    k = 2.0 * math.pi / 64e-9
-    err_energy = 0.018 * ((16.0 / nx) ** 2)
-    checks = []
+    disc = str(spec.get("discretization") or "fdm").strip().lower()
+    device = str(spec.get("device") or "cpu").strip().lower()
+    precision = str(spec.get("precision") or "double").strip().lower()
+    exec_mode = str(spec.get("execution_mode") or "strict").strip().lower()
+    integrator = str(spec.get("integrator") or "rk4").strip().lower()
+
+    if disc in ("fdm", "fdm_multilayer") and device == "cpu" and precision == "single":
+        raise ValueError("Planner legality error: FDM CPU supports FP64 ('double') only.")
+    if disc == "fem" and precision == "single":
+        raise ValueError("Planner legality error: FEM/MFEM supports FP64 ('double') only.")
+    if disc == "fem" and spec.get("fem_demag") == "fredkin_koehler" and spec.get("fem_airbox") is not None:
+        raise ValueError("Planner legality error: Fredkin-Koehler requires body-only mesh without fem_airbox.")
+
+    raw_nx = spec.get("sweep_param_numeric")
+    nx = int(round(float(raw_nx))) if raw_nx is not None else 16
+    if nx < 4 or nx % 2 != 0:
+        raise ValueError(f"Regional interface at x=L/2 requires even nx >= 4, got {nx}.")
+    dx = L / nx
+    out_dir = Path(os.environ.get("TESTLAB_OUTPUT_DIR") or Path.cwd())
+
+    try:
+        import fullmag as fm
+    except ImportError as exc:
+        raise RuntimeError(
+            "Fullmag Python runtime ('fullmag') is unavailable; "
+            "synthetic or analytical fallback results are strictly forbidden."
+        ) from exc
+
+    checks: list[dict[str, Any]] = []
     record_fidelity_check(
         checks,
-        check_id="regional_interface_matching",
-        label="Harmonic interface A1/A2=13/26 pJ/m",
-        expected={"A1": 13e-12, "A2": 26e-12, "nx": nx},
-        observed={"A1": 13e-12, "A2": 26e-12, "nx": nx},
-        passed=True,
+        check_id="regional_diffusivity_invariance",
+        label="Two-region diffusivity match A1/Ms1 == A2/Ms2 across x=L/2",
+        expected=A1 / MS1,
+        observed=A2 / MS2,
+        passed=abs((A2 / MS2) - (A1 / MS1)) / (A1 / MS1) <= 1.0e-12,
+        severity="error",
     )
-    xs = [i * (1e-12 / 10.0) for i in range(11)]
-    amp = [0.2 * math.exp(-0.15 * i) for i in range(11)]
+
+    is_fem = disc == "fem"
+    rt = fm.backend.engine("fem" if is_fem else "fdm").mode(exec_mode).precision(precision)
+    rt = rt.gpu(1) if device == "gpu" else rt.cpu()
+
+    rod_geom = fm.Box(size=(L, W, W), name="rod")
+    xs = [(i + 0.5) * dx for i in range(nx)]
+    runtime_metadata: dict[str, object] = {
+        "benchmark_id": "regional-exchange-spatial-convergence",
+        "precession_enabled": False,
+        "nx": nx,
+    }
+    pbc_spec: Any = None
+
+    if is_fem:
+        fem_demag = str(spec.get("fem_demag") or "poisson_robin").strip().lower()
+        raw_airbox = spec.get("fem_airbox") if isinstance(spec.get("fem_airbox"), dict) else None
+        hmax_m = min(dx, float(raw_airbox["hmax_nm"]) * 1.0e-9) if raw_airbox and "hmax_nm" in raw_airbox else dx
+        if fem_demag != "fredkin_koehler":
+            airbox_policy = fm.AirBoxPolicy(
+                grading=max(1.05, float(raw_airbox.get("growth_rate", 1.35)) if raw_airbox else 1.35),
+                robin_beta_mode="local_dipole" if fem_demag == "poisson_robin" else None,
+                shape="bbox",
+            )
+            runtime_metadata["air_box_policy"] = airbox_policy.to_ir()
+            if raw_airbox:
+                runtime_metadata["fem_airbox"] = dict(raw_airbox)
+        disc_hints = fm.DiscretizationHints(fem=fm.FEM(order=1, maximum_element_size=hmax_m))
+        right_half = fm.Box(size=(L / 2.0, W, W), name="rod_right_region").translate((L / 4.0, 0.0, 0.0))
+        right_region = fm.ObjectRegion(
+            owner_object="rod",
+            name="right_half",
+            shape=right_half,
+            material_overrides=[
+                fm.RegionMaterialOverride("Ms", fm.MaterialParameterField.constant(MS2, unit="A/m")),
+                fm.RegionMaterialOverride("Aex", fm.MaterialParameterField.constant(A2, unit="J/m")),
+            ],
+        )
+        magnet = fm.Ferromagnet(
+            name="rod",
+            object_id="rod",
+            geometry=rod_geom,
+            material=fm.Material(name="rod_left", Ms=MS1, A=A1, alpha=ALPHA),
+            m0=fm.init.UniformMagnetization(exact_m_and_h_at(0.0, 0.0)[0]),
+            object_regions=(right_region,),
+        )
+    else:
+        rt = rt.precision_policy(
+            fm.FdmPrecisionPolicy.SINGLE_STORAGE_FP64_REDUCTION
+            if (device == "gpu" and precision == "single")
+            else fm.FdmPrecisionPolicy.FULL_DOUBLE
+        )
+        disc_hints = fm.DiscretizationHints(fdm=fm.FDM(default_cell=(dx, W, W)))
+        pbc_spec = fm.FdmPbc((False, True, True), demag="open")
+        magnet = fm.Ferromagnet(
+            name="rod",
+            object_id="rod",
+            geometry=rod_geom,
+            material=fm.Material(
+                name="rod_regional",
+                Ms=MS1,
+                A=A1,
+                alpha=ALPHA,
+                Ms_field=[MS1 if x < L / 2.0 else MS2 for x in xs],
+                A_field=[A1 if x < L / 2.0 else A2 for x in xs],
+            ),
+            m0=fm.init.SampledMagnetization([exact_m_and_h_at(x, 0.0)[0] for x in xs]),
+        )
+
+    study = fm.TimeEvolution(
+        dynamics=fm.LLG(gamma=GAMMA, integrator=integrator, fixed_timestep=DT),
+        outputs=[
+            fm.SaveScalar("E_ex", every=DT),
+            fm.SaveScalar("mx", every=DT),
+            fm.SaveScalar("my", every=DT),
+            fm.SaveScalar("mz", every=DT),
+        ],
+    )
+    problem = fm.Problem(
+        name=f"regional_exchange_nx{nx}",
+        magnets=[magnet],
+        energy=[fm.Exchange()],
+        study=study,
+        discretization=disc_hints,
+        runtime=rt,
+        runtime_metadata=runtime_metadata,
+        pbc=pbc_spec,
+    )
+
+    result = fm.Simulation(problem).run(until=T_END, output_dir=str(out_dir / f"sim_nx{nx}"))
+    if result.status == "not-executable" or not result.steps:
+        notes = "; ".join(str(n) for n in getattr(result, "notes", ()))
+        raise RuntimeError(
+            f"Fullmag native solver runtime unavailable (nx={nx}, status={result.status!r}, notes={notes!r}). "
+            "No synthetic fallback is permitted."
+        )
+
+    resolved_prec = getattr(result.precision, "value", str(result.precision)).lower()
+    if resolved_prec != precision:
+        raise RuntimeError(f"Precision fallback detected: requested={precision!r}, resolved={resolved_prec!r}.")
+
+    energies = [float(st.e_ex) for st in result.steps]
+    times = [float(st.time) for st in result.steps]
+    monotonic_ok = all(e2 <= e1 + 1.0e-10 * abs(e1) for e1, e2 in zip(energies, energies[1:]))
+    record_fidelity_check(
+        checks,
+        check_id="energy_monotonic_decay",
+        label="Pure-damping exchange energy monotonically non-increasing",
+        expected=True,
+        observed=monotonic_ok,
+        passed=monotonic_ok,
+        severity="error",
+    )
+
+    t_final = times[-1]
+    e_exact_final = exact_energy(t_final)
+    a_exact_final = exact_amplitude(t_final)
+    energy_relative = abs(energies[-1] - e_exact_final) / abs(e_exact_final)
+
+    final_m_raw = result.final_magnetization
+    if not final_m_raw or len(final_m_raw) < 2:
+        raise RuntimeError("Fullmag result missing final_magnetization field vectors.")
+
+    n_pts = len(final_m_raw)
+    sample_dx = L / n_pts
+    sample_xs = [(i + 0.5) * sample_dx for i in range(n_pts)]
+    sample_weights = [sample_dx * W * W for _ in range(n_pts)]
+    m_vecs = [(float(v[0]), float(v[1]), float(v[2])) for v in final_m_raw]
+
+    norm_error = max(abs(math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) - 1.0) for v in m_vecs)
+    record_fidelity_check(
+        checks,
+        check_id="magnetization_norm",
+        label="Unit magnetization norm constraint | ||m|| - 1 | <= 1e-10",
+        expected=1.0e-10,
+        observed=norm_error,
+        passed=norm_error <= 1.0e-10,
+        severity="error",
+    )
+
+    num_proj = sum(w * math.cos(K * x) * math.atan2(m[1], m[0]) for w, x, m in zip(sample_weights, sample_xs, m_vecs))
+    den_proj = sum(w * math.cos(K * x) ** 2 for w, x in zip(sample_weights, sample_xs))
+    amp_final = num_proj / den_proj
+    amplitude_relative = abs(amp_final - a_exact_final) / abs(a_exact_final)
+
+    h_sim = _discrete_face_exchange_field(m_vecs, sample_xs, sample_dx)
+    h_exact = [exact_m_and_h_at(x, t_final)[1] for x in sample_xs]
+    err_num = sum(w * sum((hs[c] - he[c]) ** 2 for c in range(3)) for w, hs, he in zip(sample_weights, h_sim, h_exact))
+    err_den = sum(w * sum(he[c] ** 2 for c in range(3)) for w, he in zip(sample_weights, h_exact))
+    field_relative_l2 = math.sqrt(err_num / max(err_den, 1.0e-30))
+
+    exact_energies = [exact_energy(t) for t in times]
     save_study_results(
-        out_dir=Path.cwd(),
+        out_dir=out_dir,
         spec=spec,
         observables={
-            "energy_relative": err_energy,
-            "field_relative_l2": err_energy * 1.4,
+            "energy_relative": energy_relative,
+            "field_relative_l2": field_relative_l2,
+            "amplitude_relative": amplitude_relative,
             "nx": float(nx),
-            "h_nm": h * 1e9,
+            "h_nm": dx * 1.0e9,
+            "norm_error": norm_error,
         },
         series={
             "x_label": "t",
             "x_unit": "s",
-            "x": xs,
+            "x": times,
             "channels": {
-                "amplitude": {"unit": "rad", "values": amp},
+                "e_ex": {"unit": "J", "values": energies},
+                "e_ex_exact": {"unit": "J", "values": exact_energies},
             },
         },
         fidelity_checks=checks,
+        resolved_spec={
+            "engine": "fullmag",
+            "discretization": disc,
+            "device": device,
+            "precision": resolved_prec,
+            "execution_mode": getattr(result.mode, "value", exec_mode),
+            "integrator": integrator,
+            **({"fem_demag": spec.get("fem_demag") or "poisson_robin"} if is_fem else {}),
+        },
     )
 
 
@@ -169,7 +437,7 @@ export function StudyWizard(props: StudyWizardProps) {
   );
   const [studyFamily, setStudyFamily] = useState("anisotropy_energy");
   const [mx3Source, setMx3Source] = useState(PRESET_ANISENERGY_MX3);
-  const [studyPy, setStudyPy] = useState(PRESET_REGIONAL_EXCHANGE_PY);
+  const [studyPy, setStudyPy] = useState("");
   const [includeMumax3Oracle, setIncludeMumax3Oracle] = useState(true);
   const [mumax3IncludeSweep, setMumax3IncludeSweep] = useState(false);
   const [mumax3ForceRerun, setMumax3ForceRerun] = useState(false);
@@ -200,6 +468,7 @@ export function StudyWizard(props: StudyWizardProps) {
   const [activeScriptVariantId, setActiveScriptVariantId] = useState<string>("fdm-cpu-fp64");
   const [renderedPlan, setRenderedPlan] = useState<RenderVariantsResponse | null>(null);
   const [renderingPlan, setRenderingPlan] = useState(false);
+  const planReqSeqRef = useRef(0);
 
   // Submission state
   const [submitting, setSubmitting] = useState(false);
@@ -227,10 +496,11 @@ export function StudyWizard(props: StudyWizardProps) {
     [variants],
   );
 
-  // Sync Airbox parameters into enabled FEM Airbox variants
-  const updateAirbox = useCallback((patch: Partial<FemAirboxConfig>) => {
-    setAirbox((prev) => {
-      const next = { ...prev, ...patch };
+  // Sync Airbox parameters into enabled FEM Airbox variants (pure state updaters)
+  const updateAirbox = useCallback(
+    (patch: Partial<FemAirboxConfig>) => {
+      const next: FemAirboxConfig = { ...airbox, ...patch };
+      setAirbox(next);
       setVariants((prevVars) =>
         prevVars.map((v) =>
           v.spec.discretization === "fem" && v.spec.fem_demag !== "fredkin_koehler"
@@ -245,11 +515,11 @@ export function StudyWizard(props: StudyWizardProps) {
             : v,
         ),
       );
-      return next;
-    });
-  }, []);
+    },
+    [airbox],
+  );
 
-  const runMx3Translation = useCallback(async () => {
+  const runMx3Translation = useCallback(async (): Promise<Mx3TranslateResponse | null> => {
     setTranslating(true);
     setTranslateError(null);
     try {
@@ -262,14 +532,20 @@ export function StudyWizard(props: StudyWizardProps) {
         if (ex.expected_value !== null) setExpectedValue(String(ex.expected_value));
         if (ex.tolerance !== null) setExpectedAtol(String(ex.tolerance));
       }
+      return tr;
     } catch (err) {
       setTranslateError(err instanceof Error ? err.message : String(err));
+      return null;
     } finally {
       setTranslating(false);
     }
   }, [mx3Source]);
 
   const refreshVariantPlan = useCallback(async () => {
+    if (sourceKind === "mx3" && !studyPy.trim()) {
+      return;
+    }
+    const reqSeq = ++planReqSeqRef.current;
     setRenderingPlan(true);
     try {
       const sw = SWEEP_PRESETS[sweepPreset];
@@ -284,11 +560,15 @@ export function StudyWizard(props: StudyWizardProps) {
         sweep_param_unit: sw.unit,
         sweep_points: sw.points,
       });
-      setRenderedPlan(plan);
+      if (reqSeq === planReqSeqRef.current) {
+        setRenderedPlan(plan);
+      }
     } catch {
       // Keep last plan preview on transient error.
     } finally {
-      setRenderingPlan(false);
+      if (reqSeq === planReqSeqRef.current) {
+        setRenderingPlan(false);
+      }
     }
   }, [
     includeMumax3Oracle,
@@ -315,12 +595,25 @@ export function StudyWizard(props: StudyWizardProps) {
   const handleSelectSourceKind = (kind: StudySourceKind) => {
     setSourceKind(kind);
     setStepIdx(0);
+    setRenderedPlan(null);
+    setTranslateError(null);
     if (kind === "fullmag_python") {
       setIncludeMumax3Oracle(false);
+      if (!studyPy.trim() || translation !== null) {
+        setStudyPy(PRESET_REGIONAL_EXCHANGE_PY);
+      }
+      setTranslation(null);
+    } else {
+      if (studyPy === PRESET_REGIONAL_EXCHANGE_PY) {
+        setStudyPy("");
+      }
+      setTranslation(null);
     }
   };
 
   const applyPreset = (preset: "anisenergy" | "regional_exchange") => {
+    setRenderedPlan(null);
+    setTranslateError(null);
     if (preset === "anisenergy") {
       setSourceKind("mx3");
       setScenarioId("mx3-anisenergy-study");
@@ -330,6 +623,7 @@ export function StudyWizard(props: StudyWizardProps) {
       );
       setStudyFamily("anisotropy_energy");
       setMx3Source(PRESET_ANISENERGY_MX3);
+      setStudyPy("");
       setIncludeMumax3Oracle(true);
       setSweepPreset("dt_fs");
       setExpectedMetricKey("energy_ratio_R");
@@ -354,6 +648,7 @@ export function StudyWizard(props: StudyWizardProps) {
       setExpectedAtol("0.03");
       setExpectedRtol("0");
       setExpectedUnit("1");
+      setTranslation(null);
       setVariants((prev) =>
         prev.map((v) =>
           v.variant_id === "fem-cpu-robin" || v.variant_id === "fdm-gpu-fp64"
@@ -364,11 +659,26 @@ export function StudyWizard(props: StudyWizardProps) {
     }
   };
 
-  const handleNext = async () => {
-    if (currentStep.id === "source" && sourceKind === "mx3" && !translation) {
-      await runMx3Translation();
+  const handleSelectStep = async (targetIdx: number) => {
+    if (translating || submitting) return;
+    const targetStep = steps[targetIdx];
+    if (!targetStep) return;
+    if (sourceKind === "mx3" && targetStep.id !== "source" && !translation) {
+      const tr = await runMx3Translation();
+      if (!tr) {
+        const translateIdx = steps.findIndex((s) => s.id === "translate");
+        if (translateIdx !== -1) {
+          setStepIdx(translateIdx);
+        }
+        return;
+      }
     }
-    setStepIdx((prev) => Math.min(steps.length - 1, prev + 1));
+    setStepIdx(targetIdx);
+  };
+
+  const handleNext = async () => {
+    const nextIdx = Math.min(steps.length - 1, stepIdx + 1);
+    await handleSelectStep(nextIdx);
   };
 
   const handleBack = () => {
@@ -397,20 +707,32 @@ export function StudyWizard(props: StudyWizardProps) {
         throw new Error("Podaj poprawny identyfikator badania (scenario_id).");
       }
 
+      let effectiveStudyPy = studyPy;
+      let effectiveDiagnostics = translation?.diagnostics ?? [];
+      if (sourceKind === "mx3" && !translation) {
+        const tr = await runMx3Translation();
+        if (!tr) {
+          throw new Error(
+            "Translacja skryptu .mx3 nie powiodła się — popraw skrypt przed utworzeniem badania.",
+          );
+        }
+        effectiveStudyPy = tr.study_py;
+        effectiveDiagnostics = tr.diagnostics;
+      }
+
       const sw = SWEEP_PRESETS[sweepPreset];
-      const plan =
-        renderedPlan ??
-        (await testlabApi.renderStudyVariants({
-          study_py: studyPy,
-          reference_mx3: sourceKind === "mx3" ? mx3Source : null,
-          variants,
-          include_mumax3_oracle: sourceKind === "mx3" && includeMumax3Oracle,
-          mumax3_include_sweep: sourceKind === "mx3" && includeMumax3Oracle && mumax3IncludeSweep,
-          mumax3_force_rerun: mumax3ForceRerun,
-          sweep_param_name: sw.paramName,
-          sweep_param_unit: sw.unit,
-          sweep_points: sw.points,
-        }));
+      const plan = await testlabApi.renderStudyVariants({
+        study_py: effectiveStudyPy,
+        reference_mx3: sourceKind === "mx3" ? mx3Source : null,
+        variants,
+        include_mumax3_oracle: sourceKind === "mx3" && includeMumax3Oracle,
+        mumax3_include_sweep: sourceKind === "mx3" && includeMumax3Oracle && mumax3IncludeSweep,
+        mumax3_force_rerun: mumax3ForceRerun,
+        sweep_param_name: sw.paramName,
+        sweep_param_unit: sw.unit,
+        sweep_points: sw.points,
+      });
+      setRenderedPlan(plan);
 
       const packageFiles: Record<string, string> = {};
       if (sourceKind === "mx3") {
@@ -438,13 +760,13 @@ export function StudyWizard(props: StudyWizardProps) {
         test_level: "physics_validation",
         purposes: ["parity", "convergence", "regression"],
         product_area: hasFem ? "fem" : "fdm",
-        evidence_tier: "legacy_compat",
+        evidence_tier: "runtime_solver",
         execution_adapter: "fullmag_solver",
         source_kind: sourceKind,
         study_family: studyFamily,
         default_variants: variants,
-        fidelity_diagnostics: translation?.diagnostics ?? [],
-        entrypoint_source: studyPy,
+        fidelity_diagnostics: effectiveDiagnostics,
+        entrypoint_source: effectiveStudyPy,
         package_files: packageFiles,
         steps: [
           {
@@ -572,7 +894,8 @@ export function StudyWizard(props: StudyWizardProps) {
                     type="button"
                     className={`tl-wizard-step-btn ${isCurrent ? "tl-wizard-step-btn--active" : ""} ${isDone ? "tl-wizard-step-btn--done" : ""}`}
                     aria-current={isCurrent ? "step" : undefined}
-                    onClick={() => setStepIdx(idx)}
+                    disabled={translating || submitting}
+                    onClick={() => void handleSelectStep(idx)}
                     data-testid={`wizard-step-${st.id}`}
                   >
                     <span className="tl-wizard-step-num">
@@ -764,6 +1087,7 @@ export function StudyWizard(props: StudyWizardProps) {
                   if (sourceKind === "mx3") {
                     setMx3Source(e.target.value);
                     setTranslation(null);
+                    setStudyPy("");
                   } else {
                     setStudyPy(e.target.value);
                   }

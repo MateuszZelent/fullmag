@@ -1,0 +1,34 @@
+schema_version: testlab/v1
+scenario_id: anisenergy-parity-convergence
+title: "Uniaxial Anisotropy Energy Conservation & MuMax3 Parity (anisenergy)"
+goal: "Validate two-stage uniaxial anisotropy energy dissipation (alpha=1) and undamped energy conservation (alpha=0 with explicit m reset) across Fullmag FDM/FEM CPU/GPU lanes and MuMax3 Oracle, verifying energy_ratio_R = |dE0/dE1| <= 1e-6 and dt temporal convergence."
+mode: solver_headless
+entrypoint: scenario.py
+target: fullmag-solver
+profile: fullmag-solver-gpu
+timeout_s: 600
+inputs: []
+steps:
+  - step_id: solve
+    action: "Run Stage 1 (alpha=1, m=uniform(1,0,0.1), 1 ns) and Stage 2 (reset m=uniform(1,0,0.1), alpha=0, 1 ns), record fidelity checks and compute energy_ratio_R = |(E2_1 - E2_0)/(E1_1 - E1_0)|."
+assertions:
+  - assertion_id: solver_ok
+    step_id: solve
+    kind: solver.completed
+    description: "Solver variant completes without silent GPU or precision fallback."
+  - assertion_id: energy_ratio_conservation
+    step_id: solve
+    kind: numeric.close
+    actual:
+      artifact: observables.json
+      field: energy_ratio_R
+    reference:
+      field: energy_ratio_R
+      source: mumax3-anisenergy-canonical
+    expected_value: 0
+    norm: abs
+    source_line: 34
+    unit: "1"
+    atol: 1e-6
+    rtol: 0
+    description: "Undamped-to-damped energy drift ratio |dE0/dE1| must remain within 1e-6 of zero."

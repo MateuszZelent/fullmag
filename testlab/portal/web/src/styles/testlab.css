@@ -890,6 +890,7 @@
     background-image: none;
     padding-right: 10px;
     align-items: center;
+    min-width: 0;
   }
 
   .tl-select::picker-icon,
@@ -913,6 +914,30 @@
     color: var(--fm-text-primary);
     box-shadow: var(--fm-elevation-md);
     padding: 4px;
+  }
+
+  .tl-select option,
+  .tl-env-select option {
+    min-width: 0;
+    padding: 5px 8px;
+    border-radius: calc(var(--fm-radius-field) - 2px);
+    color: var(--fm-text-primary);
+    background: transparent;
+  }
+
+  .tl-select option:hover,
+  .tl-select option:focus-visible,
+  .tl-env-select option:hover,
+  .tl-env-select option:focus-visible {
+    background: var(--fm-bg-hover);
+    color: var(--fm-text-primary);
+  }
+
+  .tl-select option:checked,
+  .tl-env-select option:checked {
+    background: var(--fm-bg-selected);
+    color: var(--fm-text-primary);
+    font-weight: 600;
   }
 }
 
@@ -2979,7 +3004,8 @@ dialog.tl-native-dialog::backdrop {
   color: var(--fm-danger-text);
 }
 
-.tl-pill--neutral {
+.tl-pill--neutral,
+.tl-pill--muted {
   border-color: var(--fm-border-subtle);
   background: var(--fm-field-bg);
   color: var(--fm-text-secondary);
@@ -3354,8 +3380,27 @@ dialog.tl-native-dialog::backdrop {
   background: color-mix(in srgb, var(--fm-danger) 11%, var(--fm-section-bg));
 }
 
-.tl-verdict-card--neutral {
+.tl-verdict-card--neutral,
+.tl-verdict-card--muted {
   border-color: var(--fm-border-subtle);
+  background: var(--fm-section-bg);
+}
+
+.tl-verdict-card--ok .tl-verdict-card__val svg {
+  color: var(--fm-success);
+}
+
+.tl-verdict-card--warn .tl-verdict-card__val svg {
+  color: var(--fm-warning);
+}
+
+.tl-verdict-card--danger .tl-verdict-card__val svg {
+  color: var(--fm-danger);
+}
+
+.tl-verdict-card--muted .tl-verdict-card__val svg,
+.tl-verdict-card--neutral .tl-verdict-card__val svg {
+  color: var(--fm-text-muted);
 }
 
 .tl-verdict-card__kicker {
@@ -3370,6 +3415,9 @@ dialog.tl-native-dialog::backdrop {
 }
 
 .tl-verdict-card__val {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 14px;
   font-weight: 700;
   color: var(--fm-text-primary);
@@ -3526,7 +3574,7 @@ dialog.tl-native-dialog::backdrop {
   width: 100%;
   border-radius: var(--fm-radius-field);
   border: 1px solid var(--fm-border-subtle);
-  background: var(--fm-surface-elevated, var(--fm-bg-viewport-bottom));
+  background: var(--fm-bg-elevated, var(--fm-bg-viewport-bottom));
 }
 
 .tl-chart-caption {

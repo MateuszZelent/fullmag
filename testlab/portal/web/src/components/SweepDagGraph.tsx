@@ -13,7 +13,7 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   CampaignDagNodeRecord,
@@ -25,6 +25,7 @@ import type {
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
+  computeCampaignProgressSegments,
   computeDagLayout,
   createDefaultStudyVariants,
   executionStatusLabel,
@@ -33,6 +34,8 @@ import {
   formatDurationMs,
   formatScientific,
   physicsVerdictLabel,
+  resolveCampaignPhysicsTone,
+  resolveDagNodeBadge,
 } from "../model/v3Helpers";
 
 export interface SweepDagGraphProps {
@@ -47,29 +50,29 @@ export interface SweepDagGraphProps {
 }
 
 function nodeStatusStroke(node: CampaignDagNodeRecord): string {
-  if (node.execution_status === "unsupported_combination") return "#6c7086";
+  if (node.execution_status === "unsupported_combination") {
+    return "var(--fm-text-disabled, #6c7086)";
+  }
   if (node.fidelity_status === "diverged" || node.physics_verdict === "blocked_by_fidelity") {
-    return "#f38ba8";
+    return "var(--fm-danger, #f38ba8)";
   }
-  if (node.status === "running") return "#89b4fa";
-  if (node.status === "failed" || node.physics_verdict === "failed") return "#f38ba8";
+  if (node.status === "failed" || node.physics_verdict === "failed") {
+    return "var(--fm-danger, #f38ba8)";
+  }
+  if (node.status === "cancelled") {
+    return "var(--fm-border-strong, #585b70)";
+  }
+  if (node.physics_verdict === "incomplete") {
+    return "var(--fm-warning, #f9e2af)";
+  }
+  if (node.status === "running") {
+    return "var(--fm-accent, #89b4fa)";
+  }
   if (node.status === "completed") {
-    if (node.kind === "oracle") return "#f9e2af";
-    return "#a6e3a1";
+    if (node.kind === "oracle") return "var(--fm-warning, #f9e2af)";
+    return "var(--fm-success, #a6e3a1)";
   }
-  return "#585b70";
-}
-
-function nodeBadgeText(node: CampaignDagNodeRecord): string {
-  if (node.kind === "root") return "ŹRÓDŁO";
-  if (node.kind === "aggregation") return "AGREGACJA";
-  if (node.execution_status === "unsupported_combination") return "LOCKED";
-  if (node.cache_hit) return "CACHE HIT";
-  if (node.fidelity_status === "diverged") return "DIVERGED";
-  if (node.status === "running") return `${Math.round(node.progress_pct)}%`;
-  if (node.status === "completed" && node.physics_verdict === "passed") return "PASS";
-  if (node.status === "failed" || node.physics_verdict === "failed") return "FAIL";
-  return "QUEUED";
+  return "var(--fm-border-strong, #585b70)";
 }
 
 export function SweepDagGraph(props: SweepDagGraphProps) {
@@ -79,25 +82,56 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
   const [error, setError] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
 
+  const onSelectCampaignIdRef = useRef(props.onSelectCampaignId);
+  onSelectCampaignIdRef.current = props.onSelectCampaignId;
+  const selectedCampaignIdRef = useRef(props.selectedCampaignId);
+  selectedCampaignIdRef.current = props.selectedCampaignId;
+  const loadSeqRef = useRef(0);
+  const lastScenarioIdRef = useRef<string | null>(null);
+
   const loadCampaigns = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const isScenarioChange = lastScenarioIdRef.current !== props.scenario.scenario_id;
+    lastScenarioIdRef.current = props.scenario.scenario_id;
+    if (isScenarioChange) {
+      setCampaigns([]);
+      setSelectedNodeId(null);
+    }
     setLoading(true);
     setError(null);
     try {
       const list = await testlabApi.listStudyCampaigns(props.scenario.scenario_id, 20);
+      if (seq !== loadSeqRef.current) return;
       setCampaigns(list);
-      if (list.length > 0 && (!props.selectedCampaignId || !list.some((c) => c.campaign_id === props.selectedCampaignId))) {
-        props.onSelectCampaignId(list[0]!.campaign_id);
+      const currentSelectedId = selectedCampaignIdRef.current;
+      if (
+        list.length > 0 &&
+        (!currentSelectedId || !list.some((c) => c.campaign_id === currentSelectedId))
+      ) {
+        onSelectCampaignIdRef.current(list[0]!.campaign_id);
+      } else if (list.length === 0 && currentSelectedId !== null) {
+        onSelectCampaignIdRef.current(null);
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [props.scenario.scenario_id, props.selectedCampaignId, props.onSelectCampaignId]);
+  }, [props.scenario.scenario_id]);
 
   useEffect(() => {
     void loadCampaigns();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [loadCampaigns, props.refreshNonce]);
+
+  useEffect(() => {
+    setSelectedNodeId(null);
+  }, [props.selectedCampaignId]);
 
   const activeCampaign = useMemo(
     () =>
@@ -200,12 +234,8 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
 
   const ex = activeCampaign.execution_summary;
   const ph = activeCampaign.physics_summary;
-  const totalSafe = Math.max(1, ex.total);
-  const segPassedPct = (ph.passed / totalSafe) * 100;
-  const segWarnPct = (ph.warn / totalSafe) * 100;
-  const segRunningPct = (ex.running / totalSafe) * 100;
-  const segFailedPct = ((ph.failed + ph.blocked + ex.failed) / totalSafe) * 100;
-  const segQueuedPct = (ex.queued / totalSafe) * 100;
+  const progressSegments = computeCampaignProgressSegments(activeCampaign.nodes);
+  const physicsTone = resolveCampaignPhysicsTone(activeCampaign);
 
   const fidMeta = fidelityStatusLabel(activeCampaign.fidelity_status);
   const activeWorkers = Array.from(
@@ -279,7 +309,13 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
           <div className="tl-verdict-card">
             <span className="tl-verdict-card__kicker">1. Wykonanie (Execution)</span>
             <div className="tl-verdict-card__val">
-              <CheckCircle2 size={15} style={{ color: "var(--fm-status-ok, #a6e3a1)" }} aria-hidden="true" />
+              <CheckCircle2
+                size={15}
+                style={{
+                  color: ex.failed > 0 ? "var(--fm-danger, #f38ba8)" : "var(--fm-success, #a6e3a1)",
+                }}
+                aria-hidden="true"
+              />
               <strong>
                 {ex.completed}/{ex.total} ukończonych
               </strong>
@@ -309,15 +345,13 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
             </span>
           </div>
 
-          <div
-            className={`tl-verdict-card tl-verdict-card--${
-              ph.failed > 0 || ph.blocked > 0 ? "danger" : ph.warn > 0 ? "warn" : "ok"
-            }`}
-          >
+          <div className={`tl-verdict-card tl-verdict-card--${physicsTone}`}>
             <span className="tl-verdict-card__kicker">3. Fizyka i zbieżność (Physics)</span>
             <div className="tl-verdict-card__val">
-              {ph.failed > 0 || ph.blocked > 0 ? (
+              {physicsTone === "danger" ? (
                 <XCircle size={15} aria-hidden="true" />
+              ) : physicsTone === "warn" ? (
+                <AlertTriangle size={15} aria-hidden="true" />
               ) : (
                 <Zap size={15} aria-hidden="true" />
               )}
@@ -337,15 +371,15 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
             className="tl-segmented-bar"
             role="progressbar"
             aria-label="Postęp kampanii"
-            aria-valuenow={Math.round(((ex.completed + ex.failed + ex.unsupported) / totalSafe) * 100)}
+            aria-valuenow={progressSegments.terminalPct}
             aria-valuemin={0}
             aria-valuemax={100}
           >
-            <span className="tl-seg tl-seg--ok" style={{ width: `${segPassedPct}%` }} />
-            <span className="tl-seg tl-seg--warn" style={{ width: `${segWarnPct}%` }} />
-            <span className="tl-seg tl-seg--running" style={{ width: `${segRunningPct}%` }} />
-            <span className="tl-seg tl-seg--danger" style={{ width: `${segFailedPct}%` }} />
-            <span className="tl-seg tl-seg--queued" style={{ width: `${segQueuedPct}%` }} />
+            <span className="tl-seg tl-seg--ok" style={{ width: `${progressSegments.passedPct}%` }} />
+            <span className="tl-seg tl-seg--warn" style={{ width: `${progressSegments.warnPct}%` }} />
+            <span className="tl-seg tl-seg--running" style={{ width: `${progressSegments.runningPct}%` }} />
+            <span className="tl-seg tl-seg--danger" style={{ width: `${progressSegments.failedPct}%` }} />
+            <span className="tl-seg tl-seg--queued" style={{ width: `${progressSegments.queuedPct}%` }} />
           </div>
           <div className="tl-dag-workers-row">
             <span style={{ fontSize: 11, color: "var(--fm-text-secondary)" }}>
@@ -386,7 +420,11 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                   key={edge.id}
                   d={d}
                   fill="none"
-                  stroke={edge.style === "reference_dashed" ? "#f9e2af" : "var(--fm-border-strong, #585b70)"}
+                  stroke={
+                    edge.style === "reference_dashed"
+                      ? "var(--fm-warning, #f9e2af)"
+                      : "var(--fm-border-strong, #585b70)"
+                  }
                   strokeWidth={edge.style === "reference_dashed" ? 2 : 1.75}
                   strokeDasharray={edge.style === "reference_dashed" ? "6 4" : undefined}
                   opacity={0.85}
@@ -399,7 +437,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
               const { node } = pos;
               const stroke = nodeStatusStroke(node);
               const isSelected = selectedNode?.node_id === node.node_id;
-              const badge = nodeBadgeText(node);
+              const badge = resolveDagNodeBadge(node);
               return (
                 <g
                   key={node.node_id}
@@ -420,7 +458,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                     width={pos.width}
                     height={pos.height}
                     rx={10}
-                    fill="var(--fm-surface-elevated, #1e1e2e)"
+                    fill="var(--fm-bg-elevated, #262638)"
                     stroke={stroke}
                     strokeWidth={isSelected ? 2.5 : 1.5}
                     className={node.status === "running" ? "tl-dag-node-running" : undefined}
@@ -429,19 +467,19 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                   <rect x={0} y={0} width={5} height={pos.height} rx={2} fill={stroke} />
                   {/* Badge pill */}
                   <rect
-                    x={pos.width - 74}
+                    x={pos.width - 78}
                     y={8}
-                    width={64}
+                    width={70}
                     height={17}
                     rx={8}
                     fill={stroke}
                     fillOpacity={0.18}
                   />
                   <text
-                    x={pos.width - 42}
+                    x={pos.width - 43}
                     y={20}
                     textAnchor="middle"
-                    fontSize={9.5}
+                    fontSize={9}
                     fontWeight={700}
                     fill={stroke}
                     fontFamily="var(--fm-font-mono)"
@@ -456,7 +494,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                     fontWeight={600}
                     fill="var(--fm-text-primary, #cdd6f4)"
                   >
-                    {node.title.length > 18 ? `${node.title.slice(0, 17)}…` : node.title}
+                    {node.title.length > 16 ? `${node.title.slice(0, 15)}…` : node.title}
                   </text>
                   {/* Metric / Subtitle */}
                   <text

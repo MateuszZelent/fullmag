@@ -6,7 +6,7 @@ import {
   Play,
   RefreshCw,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   CheckoutTrendPoint,
@@ -29,46 +29,132 @@ export interface CheckoutHistoryTabProps {
 
 export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
   const [trends, setTrends] = useState<StudyCheckoutTrendsResponse | null>(null);
-  const [selectedMetric, setSelectedMetric] = useState<string>("");
-  const [commitA, setCommitA] = useState<string>("");
-  const [commitB, setCommitB] = useState<string>("");
+  const [metricSelection, setMetricSelection] = useState<{ scenarioId: string; metric: string }>({
+    scenarioId: props.scenarioId,
+    metric: "",
+  });
+  const [commitSelection, setCommitSelection] = useState<{
+    scenarioId: string;
+    commitA: string;
+    commitB: string;
+  }>({
+    scenarioId: props.scenarioId,
+    commitA: "",
+    commitB: "",
+  });
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [manualRefreshTick, setManualRefreshTick] = useState(0);
+  const [renderTick, setRenderTick] = useState(0);
 
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastScenarioIdRef = useRef<string | null>(null);
 
-  const loadTrends = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await testlabApi.getStudyCheckoutTrends(props.scenarioId, {
-        metric: selectedMetric || undefined,
-        limitCommits: 30,
+  const activeMetric =
+    metricSelection.scenarioId === props.scenarioId ? metricSelection.metric : "";
+  const commitA =
+    commitSelection.scenarioId === props.scenarioId ? commitSelection.commitA : "";
+  const commitB =
+    commitSelection.scenarioId === props.scenarioId ? commitSelection.commitB : "";
+
+  // Observe container resize and document data-theme changes to redraw Canvas 2D chart cleanly.
+  useEffect(() => {
+    let rafId: number | null = null;
+    const scheduleRedraw = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        setRenderTick((n) => n + 1);
       });
-      setTrends(data);
-      if (!selectedMetric && data.metric_key) {
-        setSelectedMetric(data.metric_key);
-      }
-      const allCommits = Array.from(
-        new Set(data.series.flatMap((s) => s.points.map((p) => p.commit_sha))),
-      );
-      if (allCommits.length >= 2) {
-        if (!commitA) setCommitA(allCommits[allCommits.length - 2]!);
-        if (!commitB) setCommitB(allCommits[allCommits.length - 1]!);
-      } else if (allCommits.length === 1) {
-        if (!commitB) setCommitB(allCommits[0]!);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
+    };
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && containerRef.current) {
+      resizeObserver = new ResizeObserver(() => {
+        scheduleRedraw();
+      });
+      resizeObserver.observe(containerRef.current);
     }
-  }, [props.scenarioId, selectedMetric, commitA, commitB]);
+
+    let themeObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== "undefined") {
+      themeObserver = new MutationObserver(() => {
+        scheduleRedraw();
+      });
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme"],
+      });
+    }
+
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      resizeObserver?.disconnect();
+      themeObserver?.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
-    void loadTrends();
-  }, [loadTrends, props.refreshNonce]);
+    let cancelled = false;
+    const isScenarioChange = lastScenarioIdRef.current !== props.scenarioId;
+    lastScenarioIdRef.current = props.scenarioId;
+    if (isScenarioChange) {
+      setTrends(null);
+      setExpandedKey(null);
+    }
+    setLoading(true);
+    setError(null);
+
+    void testlabApi
+      .getStudyCheckoutTrends(props.scenarioId, {
+        metric: activeMetric || undefined,
+        limitCommits: 30,
+      })
+      .then((data) => {
+        if (cancelled) return;
+        setTrends(data);
+        const allCommits = Array.from(
+          new Set(data.series.flatMap((s) => s.points.map((p) => p.commit_sha))),
+        );
+        setCommitSelection((prev) => {
+          const curA = prev.scenarioId === props.scenarioId ? prev.commitA : "";
+          const curB = prev.scenarioId === props.scenarioId ? prev.commitB : "";
+          let nextA = curA && allCommits.includes(curA) ? curA : "";
+          let nextB = curB && allCommits.includes(curB) ? curB : "";
+          if (allCommits.length >= 2) {
+            if (!nextA) nextA = allCommits[allCommits.length - 2]!;
+            if (!nextB) nextB = allCommits[allCommits.length - 1]!;
+          } else if (allCommits.length === 1) {
+            if (!nextB) nextB = allCommits[0]!;
+          }
+          if (
+            prev.scenarioId === props.scenarioId &&
+            prev.commitA === nextA &&
+            prev.commitB === nextB
+          ) {
+            return prev;
+          }
+          return { scenarioId: props.scenarioId, commitA: nextA, commitB: nextB };
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [props.scenarioId, activeMetric, props.refreshNonce, manualRefreshTick]);
 
   const orderedCommits = useMemo(() => {
     if (!trends) return [];
@@ -94,9 +180,15 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
     if (!canvas) return;
 
     const styles = getComputedStyle(document.documentElement);
-    const bg = styles.getPropertyValue("--fm-surface-elevated").trim() || "#1e1e2e";
-    const grid = styles.getPropertyValue("--fm-border-subtle").trim() || "#313244";
-    const text = styles.getPropertyValue("--fm-text-secondary").trim() || "#a6adc8";
+    const isLight = document.documentElement.getAttribute("data-theme") === "light";
+    const bg = styles.getPropertyValue("--fm-bg-elevated").trim() || (isLight ? "#fbfbfd" : "#262638");
+    const grid =
+      styles.getPropertyValue("--fm-border-subtle").trim() ||
+      (isLight ? "rgba(76, 79, 105, 0.14)" : "#313244");
+    const text =
+      styles.getPropertyValue("--fm-text-secondary").trim() || (isLight ? "#525570" : "#bac2de");
+    const okLine =
+      styles.getPropertyValue("--fm-success").trim() || (isLight ? "#348622" : "#a6e3a1");
 
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const cssW = canvas.clientWidth || 760;
@@ -172,7 +264,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
     if (trends.threshold !== null && Number.isFinite(trends.threshold)) {
       const ty = toY(trends.threshold);
       if (ty >= pad.top && ty <= pad.top + plotH) {
-        ctx.strokeStyle = "rgba(166, 227, 161, 0.7)";
+        ctx.strokeStyle = okLine;
         ctx.setLineDash([5, 4]);
         ctx.beginPath();
         ctx.moveTo(pad.left, ty);
@@ -226,7 +318,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
         ctx.fill();
       }
     });
-  }, [trends, orderedCommits]);
+  }, [trends, orderedCommits, renderTick]);
 
   // Compute A vs B comparison rows per solver
   const abRows = useMemo(() => {
@@ -247,7 +339,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
   }, [trends, commitA, commitB]);
 
   return (
-    <div className="tl-trends-workspace" data-testid="checkout-history-tab">
+    <div ref={containerRef} className="tl-trends-workspace" data-testid="checkout-history-tab">
       <div className="tl-surface-card">
         <div className="tl-results-toolbar">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -262,8 +354,10 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                 <span>Obserwabla:</span>
                 <select
                   className="tl-select"
-                  value={selectedMetric || trends.metric_key}
-                  onChange={(e) => setSelectedMetric(e.target.value)}
+                  value={activeMetric || trends.metric_key}
+                  onChange={(e) =>
+                    setMetricSelection({ scenarioId: props.scenarioId, metric: e.target.value })
+                  }
                 >
                   {trends.available_metrics.map((m) => (
                     <option key={m} value={m}>
@@ -277,7 +371,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
               type="button"
               className="fm-button fm-button--secondary"
               style={{ fontSize: 11.5, paddingInline: 9 }}
-              onClick={() => void loadTrends()}
+              onClick={() => setManualRefreshTick((n) => n + 1)}
             >
               <RefreshCw size={12} aria-hidden="true" />
             </button>
@@ -325,7 +419,13 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                   <select
                     className="tl-select tl-input--mono"
                     value={commitA}
-                    onChange={(e) => setCommitA(e.target.value)}
+                    onChange={(e) =>
+                      setCommitSelection((prev) => ({
+                        scenarioId: props.scenarioId,
+                        commitA: e.target.value,
+                        commitB: prev.scenarioId === props.scenarioId ? prev.commitB : "",
+                      }))
+                    }
                   >
                     <option value="">Wybierz bazę A…</option>
                     {orderedCommits.map((c) => (
@@ -341,7 +441,13 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                   <select
                     className="tl-select tl-input--mono"
                     value={commitB}
-                    onChange={(e) => setCommitB(e.target.value)}
+                    onChange={(e) =>
+                      setCommitSelection((prev) => ({
+                        scenarioId: props.scenarioId,
+                        commitA: prev.scenarioId === props.scenarioId ? prev.commitA : "",
+                        commitB: e.target.value,
+                      }))
+                    }
                   >
                     <option value="">Wybierz kandydata B…</option>
                     {orderedCommits.map((c) => (

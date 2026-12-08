@@ -1,6 +1,14 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+  type Stats,
+} from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -87,14 +95,38 @@ finally:
 sys.exit(exit_code)
 `.trimStart();
 
-function walkRelativeFiles(rootDir: string, currentDir = rootDir): string[] {
+function walkRelativeFiles(rootDir: string, currentDir = rootDir, rootReal?: string): string[] {
   if (!existsSync(currentDir)) return [];
+  let resolvedRoot: string;
+  try {
+    resolvedRoot = rootReal ?? realpathSync(rootDir);
+  } catch {
+    return [];
+  }
+  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
   const files: string[] = [];
   for (const entry of readdirSync(currentDir)) {
     const fullPath = path.join(currentDir, entry);
-    const st = statSync(fullPath);
+    let st: Stats;
+    try {
+      st = lstatSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      continue;
+    }
+    let resolvedFull: string;
+    try {
+      resolvedFull = realpathSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (!resolvedFull.startsWith(rootPrefix)) {
+      continue;
+    }
     if (st.isDirectory()) {
-      files.push(...walkRelativeFiles(rootDir, fullPath));
+      files.push(...walkRelativeFiles(rootDir, fullPath, resolvedRoot));
     } else if (st.isFile()) {
       files.push(path.relative(rootDir, fullPath).replace(/\\/g, "/"));
     }
@@ -247,33 +279,119 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       }
     }
 
-    // Resolve optional variant override script safely inside packageDir, falling back to scenario.py.
-    const requestedRelScript = assignment.requested_solver_spec?.script_path?.trim() || "";
-    const resolvedPackageDir = path.resolve(ctx.packageDir);
+    // Resolve optional variant override script strictly (fail-closed — NO silent fallback to scenario.py).
+    const rawRequestedScript = assignment.requested_solver_spec?.script_path;
+    const hasRequestedScript =
+      rawRequestedScript !== undefined &&
+      rawRequestedScript !== null &&
+      rawRequestedScript.trim().length > 0;
+    const requestedRelScript = hasRequestedScript ? rawRequestedScript.trim() : "";
+    let resolvedPackageDir: string;
+    try {
+      resolvedPackageDir = realpathSync(ctx.packageDir);
+    } catch {
+      resolvedPackageDir = path.resolve(ctx.packageDir);
+    }
+    const packagePrefix = resolvedPackageDir.endsWith(path.sep)
+      ? resolvedPackageDir
+      : `${resolvedPackageDir}${path.sep}`;
+
     let scriptRelPath = "scenario.py";
-    if (requestedRelScript && isSafeRelativePath(requestedRelScript)) {
+    if (hasRequestedScript) {
+      if (!isSafeRelativePath(requestedRelScript)) {
+        const msg = `Nieprawidłowa ścieżka skryptu wariantu '${requestedRelScript}' (odrzucenie fail-closed bez fallbacku do scenario.py).`;
+        await ctx.updateStage("checkout_build", "skipped", {
+          summary: "Pominięto — nieprawidłowy script_path.",
+        });
+        await ctx.updateStage("readiness", "skipped", {
+          summary: "Pominięto — nieprawidłowy script_path.",
+        });
+        await ctx.updateStage("execution", "failed", { summary: msg });
+        ctx.appendLog("execution", `BŁĄD: ${msg}`, "stderr");
+        await ctx.flushLogs();
+        await ctx.emitEvent({
+          level: "error",
+          event_type: "solver.invalid_script_path",
+          message: msg,
+        });
+        return {
+          status: "failed",
+          verdict: "incomplete",
+          verifyArtifacts: true,
+          solverCompleted: false,
+          targetExecutionId: null,
+          message: msg,
+        };
+      }
       const candidate = path.resolve(ctx.packageDir, requestedRelScript);
-      if (candidate.startsWith(`${resolvedPackageDir}${path.sep}`) && existsSync(candidate)) {
-        scriptRelPath = requestedRelScript;
+      let candidateSafe = false;
+      if (existsSync(candidate)) {
+        try {
+          const st = lstatSync(candidate);
+          candidateSafe =
+            !st.isSymbolicLink() &&
+            st.isFile() &&
+            realpathSync(candidate).startsWith(packagePrefix);
+        } catch {
+          candidateSafe = false;
+        }
+      }
+      if (!candidateSafe) {
+        const msg = `Żądany skrypt wariantu '${requestedRelScript}' nie istnieje w pakiecie wersji (brak cichego fallbacku do scenario.py).`;
+        await ctx.updateStage("checkout_build", "skipped", {
+          summary: "Pominięto — brak skryptu wariantu.",
+        });
+        await ctx.updateStage("readiness", "skipped", {
+          summary: "Pominięto — brak skryptu wariantu.",
+        });
+        await ctx.updateStage("execution", "failed", { summary: msg });
+        ctx.appendLog("execution", `BŁĄD: ${msg}`, "stderr");
+        await ctx.flushLogs();
+        await ctx.emitEvent({
+          level: "error",
+          event_type: "solver.missing_entrypoint",
+          message: msg,
+        });
+        return {
+          status: "failed",
+          verdict: "incomplete",
+          verifyArtifacts: true,
+          solverCompleted: false,
+          targetExecutionId: null,
+          message: msg,
+        };
+      }
+      scriptRelPath = requestedRelScript;
+    }
+    const scriptPath = path.resolve(ctx.packageDir, scriptRelPath);
+    let scriptEntrySafe = false;
+    if (existsSync(scriptPath)) {
+      try {
+        const st = lstatSync(scriptPath);
+        scriptEntrySafe =
+          !st.isSymbolicLink() &&
+          st.isFile() &&
+          realpathSync(scriptPath).startsWith(packagePrefix);
+      } catch {
+        scriptEntrySafe = false;
       }
     }
-    const scriptPath = path.join(ctx.packageDir, scriptRelPath);
-    if (!existsSync(scriptPath)) {
+    if (!scriptEntrySafe) {
       await ctx.updateStage("checkout_build", "skipped", {
-        summary: "Pominięto — brak pliku scenario.py.",
+        summary: `Pominięto — brak pliku ${scriptRelPath}.`,
       });
       await ctx.updateStage("readiness", "skipped", {
         summary: "Pominięto — brak pliku wykonawczego.",
       });
       await ctx.updateStage("execution", "failed", {
-        summary: "Brak pliku scenario.py w pakiecie wersji.",
+        summary: `Brak pliku ${scriptRelPath} w pakiecie wersji.`,
       });
-      ctx.appendLog("execution", "BŁĄD: Pakiet scenariusza nie zawiera pliku scenario.py.", "stderr");
+      ctx.appendLog("execution", `BŁĄD: Pakiet scenariusza nie zawiera pliku ${scriptRelPath}.`, "stderr");
       await ctx.flushLogs();
       await ctx.emitEvent({
         level: "error",
         event_type: "solver.missing_entrypoint",
-        message: "Pakiet scenariusza nie zawiera pliku wykonawczego scenario.py.",
+        message: `Pakiet scenariusza nie zawiera pliku wykonawczego ${scriptRelPath}.`,
       });
       return {
         status: "failed",
@@ -281,7 +399,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         verifyArtifacts: true,
         solverCompleted: false,
         targetExecutionId: null,
-        message: "Brak pliku scenario.py w pakiecie wersji.",
+        message: `Brak pliku ${scriptRelPath} w pakiecie wersji.`,
       };
     }
 
@@ -339,17 +457,21 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         summary: `Przygotowywanie grupy Docker Compose dla checkoutu '${checkoutId}'...`,
       });
       try {
+        const requestedSpec = assignment.requested_solver_spec ?? null;
         const wantsGpu =
+          requestedSpec?.device === "gpu" ||
           assignment.requested_profile.toLowerCase().includes("gpu") ||
           assignment.requested_lane === "fdm_gpu" ||
           assignment.requested_lane === "fem_gpu";
+        const gpuAccess: "auto" | "disabled" | "required" =
+          requestedSpec?.device === "cpu" ? "disabled" : wantsGpu ? "required" : "auto";
         const provisioned = await ctx.provisionFullmagCheckout({
           checkoutId,
           targetCommit: assignment.requested_commit_sha ?? null,
           nodeId: assignment.requested_node_id ?? null,
           needsFrontend: false,
           mode: provMode,
-          gpuAccess: wantsGpu ? "required" : "auto",
+          gpuAccess,
           stageKey: "checkout_build",
         });
         provisionedCheckoutId = provisioned.checkoutId;
@@ -703,7 +825,21 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     let fidelityChecks: FidelityCheckRecord[] = [];
     let unsupportedReason: string | null = null;
     const fullmagExecPath = path.join(ctx.outputDir, "fullmag_execution.json");
+    let fullmagExecSafe = false;
     if (existsSync(fullmagExecPath)) {
+      try {
+        const outReal = realpathSync(ctx.outputDir);
+        const outPrefix = outReal.endsWith(path.sep) ? outReal : `${outReal}${path.sep}`;
+        const st = lstatSync(fullmagExecPath);
+        fullmagExecSafe =
+          !st.isSymbolicLink() &&
+          st.isFile() &&
+          realpathSync(fullmagExecPath).startsWith(outPrefix);
+      } catch {
+        fullmagExecSafe = false;
+      }
+    }
+    if (fullmagExecSafe) {
       try {
         const parsedExec = JSON.parse(readFileSync(fullmagExecPath, "utf8")) as {
           run_id?: string;

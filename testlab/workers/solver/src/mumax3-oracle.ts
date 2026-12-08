@@ -1,10 +1,24 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+  type Stats,
+} from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import { isSafeRelativePath, type FidelityCheckRecord, type ResolvedSolverSpec } from "@testlab/contracts";
+import {
+  isSafeRelativePath,
+  type FidelityCheckRecord,
+  type FidelityStatusKind,
+  type ResolvedSolverSpec,
+} from "@testlab/contracts";
 import {
   ProcessTelemetryCollector,
   type AttemptExecutionContext,
@@ -123,16 +137,44 @@ export function parseMumax3TableTxt(raw: string): ParsedMumaxTable | null {
   };
 }
 
-function findTableTxtRecursive(rootDir: string): string | null {
-  if (!existsSync(rootDir)) return null;
-  for (const entry of readdirSync(rootDir)) {
-    const full = path.join(rootDir, entry);
-    const st = statSync(full);
+function findTableTxtRecursive(
+  rootDir: string,
+  currentDir = rootDir,
+  rootReal?: string,
+): string | null {
+  if (!existsSync(currentDir)) return null;
+  let resolvedRoot: string;
+  try {
+    resolvedRoot = rootReal ?? realpathSync(rootDir);
+  } catch {
+    return null;
+  }
+  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+  for (const entry of readdirSync(currentDir)) {
+    const full = path.join(currentDir, entry);
+    let st: Stats;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      continue;
+    }
+    let resolvedFull: string;
+    try {
+      resolvedFull = realpathSync(full);
+    } catch {
+      continue;
+    }
+    if (!resolvedFull.startsWith(rootPrefix)) {
+      continue;
+    }
     if (st.isFile() && entry.toLowerCase() === "table.txt") {
       return full;
     }
     if (st.isDirectory()) {
-      const nested = findTableTxtRecursive(full);
+      const nested = findTableTxtRecursive(rootDir, full, resolvedRoot);
       if (nested) return nested;
     }
   }
@@ -258,13 +300,52 @@ export class Mumax3OracleAdapter {
       };
     }
 
-    // Resolve .mx3 file safely from packageDir
-    const requestedScript = assignment.requested_solver_spec?.script_path?.trim() || "reference.mx3";
-    const candidateRel = isSafeRelativePath(requestedScript) ? requestedScript : "reference.mx3";
+    // Resolve .mx3 file strictly from packageDir (fail-closed — NO silent fallback to reference.mx3).
+    const rawRequestedScript = assignment.requested_solver_spec?.script_path;
+    const hasRequestedScript =
+      rawRequestedScript !== undefined &&
+      rawRequestedScript !== null &&
+      rawRequestedScript.trim().length > 0;
+    const candidateRel = hasRequestedScript ? rawRequestedScript.trim() : "reference.mx3";
+    let resolvedPkg: string;
+    try {
+      resolvedPkg = realpathSync(ctx.packageDir);
+    } catch {
+      resolvedPkg = path.resolve(ctx.packageDir);
+    }
+    const pkgPrefix = resolvedPkg.endsWith(path.sep) ? resolvedPkg : `${resolvedPkg}${path.sep}`;
+
+    if (!isSafeRelativePath(candidateRel)) {
+      const msg = `Nieprawidłowa ścieżka skryptu MuMax3 '${candidateRel}' (odrzucenie fail-closed bez fallbacku do reference.mx3).`;
+      ctx.appendLog("readiness", `BŁĄD: ${msg}`, "stderr");
+      await ctx.updateStage("readiness", "failed", { summary: msg });
+      await ctx.updateStage("execution", "skipped", { summary: "Nieprawidłowy script_path." });
+      await ctx.flushLogs();
+      return {
+        status: "failed",
+        verdict: "incomplete",
+        verifyArtifacts: true,
+        solverCompleted: false,
+        targetExecutionId: null,
+        message: msg,
+      };
+    }
+
     const mx3Path = path.resolve(ctx.packageDir, candidateRel);
-    const resolvedPkg = path.resolve(ctx.packageDir);
-    if (!mx3Path.startsWith(`${resolvedPkg}${path.sep}`) || !existsSync(mx3Path)) {
-      const msg = `Pakiet badania nie zawiera skryptu MuMax3 '${candidateRel}'.`;
+    let mx3Safe = false;
+    if (existsSync(mx3Path)) {
+      try {
+        const st = lstatSync(mx3Path);
+        mx3Safe =
+          !st.isSymbolicLink() &&
+          st.isFile() &&
+          realpathSync(mx3Path).startsWith(pkgPrefix);
+      } catch {
+        mx3Safe = false;
+      }
+    }
+    if (!mx3Safe) {
+      const msg = `Pakiet badania nie zawiera skryptu MuMax3 '${candidateRel}' (brak cichego fallbacku).`;
       ctx.appendLog("readiness", `BŁĄD: ${msg}`, "stderr");
       await ctx.updateStage("readiness", "failed", { summary: msg });
       await ctx.updateStage("execution", "skipped", { summary: "Brak pliku .mx3." });
@@ -303,15 +384,23 @@ export class Mumax3OracleAdapter {
 
     let spawnBin: string;
     let spawnArgs: string[];
+    const dockerContainerName = this.dockerImage
+      ? `fmv-mumax3-${randomUUID().replace(/-/g, "").slice(0, 16)}`
+      : null;
     if (this.dockerImage) {
       spawnBin = this.dockerBin;
       spawnArgs = [
         "run",
         "--rm",
+        "--name",
+        dockerContainerName!,
         "--gpus",
         "all",
         "--network",
         "none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=256",
         "-v",
         `${ctx.outputDir}:/work`,
         "-w",
@@ -325,6 +414,22 @@ export class Mumax3OracleAdapter {
       spawnBin = this.mumax3Bin!;
       spawnArgs = ["-o", mumaxOutDir, runMx3Path];
     }
+
+    const removeDockerContainerAsync = (): void => {
+      if (!dockerContainerName) return;
+      try {
+        const rmChild = spawn(this.dockerBin, ["rm", "-f", dockerContainerName], {
+          stdio: "ignore",
+          detached: false,
+        });
+        rmChild.on("error", () => {
+          // Best-effort cleanup; ignore if container is already gone.
+        });
+        rmChild.unref();
+      } catch {
+        // Best-effort cleanup.
+      }
+    };
 
     const telemetry = new ProcessTelemetryCollector({
       attemptId: assignment.attempt_id,
@@ -376,8 +481,12 @@ export class Mumax3OracleAdapter {
       });
 
       const onAbort = () => {
+        removeDockerContainerAsync();
         killProcessGroup(child.pid, "SIGTERM");
-        const force = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 2500);
+        const force = setTimeout(() => {
+          removeDockerContainerAsync();
+          killProcessGroup(child.pid, "SIGKILL");
+        }, 2500);
         force.unref();
       };
       if (ctx.signal.aborted) onAbort();
@@ -392,6 +501,16 @@ export class Mumax3OracleAdapter {
         resolve(code);
       });
     });
+
+    const cancelled = ctx.isCancelled();
+    const timedOut = ctx.isTimedOut();
+    if (dockerContainerName && (cancelled || timedOut || exitCode !== 0)) {
+      await execFileAsync(this.dockerBin, ["rm", "-f", dockerContainerName], {
+        timeout: 5000,
+      }).catch(() => {
+        // Container may already have been removed by --rm or earlier cleanup.
+      });
+    }
 
     if (stdoutPartial.length > 0) ctx.appendLog("execution", stdoutPartial, "stdout");
     if (stderrPartial.length > 0) ctx.appendLog("execution", stderrPartial, "stderr");
@@ -461,11 +580,19 @@ export class Mumax3OracleAdapter {
       script_sha256: scriptSha256,
     };
 
+    const ok = exitCode === 0 && !cancelled && !timedOut;
+    const hasFailedExpect = expectRes.checks.some((c) => !c.passed);
+    const fidelityStatus: FidelityStatusKind = hasFailedExpect
+      ? "diverged"
+      : !ok
+        ? "not_applicable"
+        : "verified";
+
     const oracleExecJson = {
       target_execution_id: targetExecutionId,
       resolved_lane: "fdm_gpu",
       resolved_solver_spec: resolvedSpec,
-      fidelity_status: expectRes.checks.some((c) => !c.passed) ? "diverged" : "verified",
+      fidelity_status: fidelityStatus,
       fidelity_checks: expectRes.checks,
       script_sha256: scriptSha256,
     };
@@ -489,16 +616,19 @@ export class Mumax3OracleAdapter {
       await ctx.uploadFile("series.json", path.join(ctx.outputDir, "series.json"), "application/json; charset=utf-8", "worker");
     }
 
-    const ok = exitCode === 0;
-    await ctx.updateStage("execution", ctx.isCancelled() ? "cancelled" : ok ? "completed" : "failed", {
+    await ctx.updateStage("execution", cancelled ? "cancelled" : ok ? "completed" : "failed", {
       summary: ok
         ? `MuMax3 Oracle ukończony w ${solverDurationMs} ms (${Object.keys(observables).length} obserwabli)`
-        : `MuMax3 Oracle zakończony błędem (exit=${String(exitCode)})`,
+        : cancelled
+          ? "MuMax3 Oracle anulowany przez operatora"
+          : timedOut
+            ? `MuMax3 Oracle przekroczył limit czasu ${assignment.timeout_s} s`
+            : `MuMax3 Oracle zakończony błędem (exit=${String(exitCode)})`,
     });
 
     return {
-      status: ctx.isCancelled() ? "cancelled" : ok ? "completed" : "failed",
-      verdict: ctx.isCancelled() ? "cancelled" : ctx.isTimedOut() ? "timed_out" : undefined,
+      status: cancelled ? "cancelled" : ok ? "completed" : "failed",
+      verdict: cancelled ? "cancelled" : timedOut ? "timed_out" : undefined,
       verifyArtifacts: true,
       solverCompleted: ok,
       solverExitCode: exitCode,
@@ -507,7 +637,7 @@ export class Mumax3OracleAdapter {
       targetSoftwareVersion: oracleVersion,
       resolvedLane: "fdm_gpu",
       resolvedSolverSpec: resolvedSpec,
-      fidelityStatus: expectRes.checks.some((c) => !c.passed) ? "diverged" : "verified",
+      fidelityStatus,
       fidelityChecks: expectRes.checks,
       targetExecutionId,
       solverDurationMs,
