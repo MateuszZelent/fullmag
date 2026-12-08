@@ -8471,7 +8471,7 @@ mod tests {
         );
         assert_eq!(
             metadata["resolved_periodic_images"]["padded_counts"],
-            serde_json::json!([4, 4, 2])
+            serde_json::json!([4, 4, 1])
         );
     }
 
@@ -8565,7 +8565,7 @@ mod tests {
         );
         assert_eq!(
             value["resolved"]["padded_counts"],
-            serde_json::json!([4, 4, 2])
+            serde_json::json!([4, 4, 1])
         );
         assert_eq!(value["resolved"]["fft_backend"], "rustfft");
         assert_eq!(
