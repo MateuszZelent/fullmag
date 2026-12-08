@@ -1,10 +1,11 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { DeclarativeCatalogEntry } from "@testlab/contracts";
 import { TestLabStore } from "@testlab/orchestration";
 
+import { loadDeclarativeCatalogFromFile } from "./catalog-loader.js";
 import { loadPortalConfig } from "./config.js";
 import { GitHubRemoteSync } from "./github-sync.js";
 import { HubUpdaterController } from "./hub-updater.js";
@@ -27,21 +28,21 @@ const candidateCatalogPaths = [
 for (const catalogFile of candidateCatalogPaths) {
   if (!existsSync(catalogFile)) continue;
   try {
-    const parsed = JSON.parse(readFileSync(catalogFile, "utf8")) as {
-      scenarios?: DeclarativeCatalogEntry[];
-    };
-    if (Array.isArray(parsed.scenarios)) {
-      catalogEntries = parsed.scenarios;
-      const syncStats = store.syncDeclarativeCatalog(catalogEntries);
-      console.log(
-        JSON.stringify({
-          event: "fullmagvalid.catalog.synced",
-          catalogFile,
-          ...syncStats,
-        }),
-      );
-      break;
-    }
+    catalogEntries = loadDeclarativeCatalogFromFile(catalogFile, {
+      scenariosDir: process.env.FULLMAGVALID_SCENARIOS_DIR ?? null,
+    });
+    const syncStats = store.syncDeclarativeCatalog(catalogEntries);
+    console.log(
+      JSON.stringify({
+        event: "fullmagvalid.catalog.synced",
+        catalogFile,
+        hydratedPackages: catalogEntries.filter(
+          (e) => e.package_files && Object.keys(e.package_files).length > 0,
+        ).length,
+        ...syncStats,
+      }),
+    );
+    break;
   } catch (err) {
     console.error(
       JSON.stringify({

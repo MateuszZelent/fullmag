@@ -1,20 +1,20 @@
 import {
+  ArrowLeft,
   CalendarClock,
   Cpu,
-  FileCode2,
-  FilePlus2,
-  FileText,
   LayoutGrid,
   ListChecks,
   MonitorPlay,
   Plus,
   Server,
+  Sparkles,
   Workflow,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   AttemptEventRecord,
+  ComparisonCampaignRecord,
   EnvironmentRecord,
   ExecutionLane,
   HubUpdateStatusSnapshot,
@@ -51,7 +51,6 @@ import { ApiTokensModal, GitHubAuthGate } from "./components/AuthGateAndTokens";
 import { HubUpdateModal } from "./components/HubUpdateModal";
 import { BottomDock, type BottomDockTabId } from "./components/BottomDock";
 import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
-import { CommandRibbon, type RibbonTabId } from "./components/CommandRibbon";
 import { EnvironmentsView } from "./components/EnvironmentsView";
 import { LeftNavigationPanel } from "./components/LeftNavigationPanel";
 import { QueueView } from "./components/QueueView";
@@ -67,6 +66,7 @@ import {
   type RightSectionId,
 } from "./components/SideRail";
 import { StatusBar } from "./components/StatusBar";
+import { StudyWizard } from "./components/StudyWizard";
 import { SuitesPipelinesView } from "./components/SuitesPipelinesView";
 import { useTheme } from "./hooks/useTheme";
 import {
@@ -84,6 +84,10 @@ import {
   summarizeFreshnessCounts,
   type TargetRevisionSelection,
 } from "./model/v2Helpers";
+import {
+  createDefaultStudyVariants,
+  isPhysicalSolverStudy,
+} from "./model/v3Helpers";
 
 function createClientIdempotencyKey(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -94,6 +98,7 @@ function createClientIdempotencyKey(prefix: string): string {
 
 type CenterTabId =
   | "card"
+  | "wizard"
   | "matrix"
   | "draft"
   | "yaml"
@@ -106,21 +111,29 @@ interface PersistedLayout {
   leftOpen: boolean;
   rightOpen: boolean;
   bottomExpanded: boolean;
-  ribbonExpanded: boolean;
   leftWidth: number;
   rightWidth: number;
   bottomHeight: number;
 }
 
-const LAYOUT_STORAGE_KEY = "testlab.workspace.layout.v1";
+const LAYOUT_STORAGE_KEY = "testlab.workspace.layout.v3";
 const DEFAULT_LAYOUT: PersistedLayout = {
   leftOpen: true,
-  rightOpen: true,
+  rightOpen: false,
   bottomExpanded: false,
-  ribbonExpanded: true,
-  leftWidth: 272,
-  rightWidth: 380,
+  leftWidth: 276,
+  rightWidth: 360,
   bottomHeight: 220,
+};
+
+const EMPTY_FILTERS: Record<LeftSectionId, string> = {
+  solver_headless: "",
+  ui: "",
+  matrix: "",
+  suites: "",
+  runs: "",
+  schedules: "",
+  environments: "",
 };
 
 function readPersistedLayout(): PersistedLayout {
@@ -136,10 +149,6 @@ function readPersistedLayout(): PersistedLayout {
         typeof parsed.bottomExpanded === "boolean"
           ? parsed.bottomExpanded
           : DEFAULT_LAYOUT.bottomExpanded,
-      ribbonExpanded:
-        typeof parsed.ribbonExpanded === "boolean"
-          ? parsed.ribbonExpanded
-          : DEFAULT_LAYOUT.ribbonExpanded,
       leftWidth:
         typeof parsed.leftWidth === "number" && parsed.leftWidth >= 200 && parsed.leftWidth <= 400
           ? parsed.leftWidth
@@ -165,9 +174,8 @@ function readPersistedLayout(): PersistedLayout {
 export function App() {
   const { theme, toggleTheme } = useTheme();
 
-  // Shell layout state (Control Room parity)
+  // Shell layout state (Control Room parity — single clean navigation, right inspector closed by default)
   const [layout, setLayout] = useState<PersistedLayout>(readPersistedLayout);
-  const [ribbonTab, setRibbonTab] = useState<RibbonTabId>("scenarios");
   const [leftSection, setLeftSection] = useState<LeftSectionId>("solver_headless");
   const [lastActiveMode, setLastActiveMode] = useState<ScenarioMode>("solver_headless");
   const [rightSection, setRightSection] = useState<RightSectionId>("details");
@@ -204,18 +212,20 @@ export function App() {
   const [syncingRemote, setSyncingRemote] = useState(false);
   const [rerunningImpacted, setRerunningImpacted] = useState(false);
   const [historyRefreshNonce, setHistoryRefreshNonce] = useState(0);
+  const [campaignRefreshNonce, setCampaignRefreshNonce] = useState(0);
+  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
   const [targetRevision, setTargetRevision] = useState<TargetRevisionSelection>(
     createDefaultTargetRevision,
   );
-  const [scenarioCardSubTab, setScenarioCardSubTab] = useState<ScenarioCardSubTab>("overview");
+  const [scenarioCardSubTab, setScenarioCardSubTab] = useState<ScenarioCardSubTab>("dag");
   const [provisionerAvailable, setProvisionerAvailable] = useState(false);
   const [provisionerReason, setProvisionerReason] = useState<string | undefined>(undefined);
   const [checkouts, setCheckouts] = useState<ProvisionerCheckoutInfo[]>([]);
   const [selectedCheckout, setSelectedCheckout] = useState<string>("");
   const [provisionMode, setProvisionMode] = useState<"reuse_or_build" | "rebuild">("reuse_or_build");
 
-  // Selection & filter state
-  const [filterText, setFilterText] = useState("");
+  // Selection & per-section isolated filter state
+  const [filterBySection, setFilterBySection] = useState<Record<LeftSectionId, string>>(EMPTY_FILTERS);
   const [selectedScenario, setSelectedScenario] = useState<ScenarioDetailRecord | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -307,15 +317,18 @@ export function App() {
       const seq = ++detailRequestSeqRef.current;
       try {
         const detail = await testlabApi.getScenario(scenarioId, "master");
-        // Discard stale responses and never hijack an active draft editor unless explicitly requested.
+        // Discard stale responses and never hijack an active draft/wizard editor unless explicitly requested.
         if (seq !== detailRequestSeqRef.current) return;
-        if (!options?.openCardTab && centerTabRef.current === "draft") return;
+        if (!options?.openCardTab && (centerTabRef.current === "draft" || centerTabRef.current === "wizard")) return;
         setSelectedScenario(detail);
         setSelectedVersionId(detail.latest_version_id);
+        setSelectedCampaignId(null);
         setSelectedRunId(null);
         setSelectedRunVersion(null);
         if (options?.subTab) {
           setScenarioCardSubTab(options.subTab);
+        } else {
+          setScenarioCardSubTab(isPhysicalSolverStudy(detail) ? "dag" : "overview");
         }
         if (options?.openCardTab !== false) {
           setCenterTab("card");
@@ -621,11 +634,24 @@ export function App() {
       }, 400);
     };
 
+    const onCampaignUpdated = (ev: MessageEvent) => {
+      try {
+        const msg = JSON.parse(ev.data) as PortalStreamMessage;
+        const camp = (msg.payload as { campaign?: ComparisonCampaignRecord }).campaign;
+        if (camp) {
+          setCampaignRefreshNonce((n) => n + 1);
+        }
+      } catch {
+        // Ignore malformed SSE payload.
+      }
+    };
+
     es.addEventListener("run.updated", onRunUpdated as EventListener);
     es.addEventListener("event.created", onEventCreated as EventListener);
     es.addEventListener("pipeline_run.updated", onPipelineRunUpdated as EventListener);
     es.addEventListener("suite_run.updated", onSuiteRunUpdated as EventListener);
     es.addEventListener("remote.updated", onRemoteUpdated as EventListener);
+    es.addEventListener("campaign.updated", onCampaignUpdated as EventListener);
 
     return () => {
       disposed = true;
@@ -678,12 +704,17 @@ export function App() {
         setSelectedVersionId(linkedVersion || detail.latest_version_id);
         setSelectedRunId(null);
         if (
+          linkedTab === "dag" ||
+          linkedTab === "results" ||
+          linkedTab === "definition" ||
           linkedTab === "overview" ||
           linkedTab === "history" ||
           linkedTab === "assertions" ||
           linkedTab === "yaml"
         ) {
           setScenarioCardSubTab(linkedTab);
+        } else {
+          setScenarioCardSubTab(isPhysicalSolverStudy(detail) ? "dag" : "overview");
         }
         setCenterTab("card");
       } catch {
@@ -741,9 +772,9 @@ export function App() {
     }
   }, []);
 
-  // Select first scenario in current mode if nothing is selected and not editing a draft
+  // Select first scenario in current mode if nothing is selected and not editing a draft or wizard
   useEffect(() => {
-    if (centerTab === "draft" || centerTab === "queue") return;
+    if (centerTab === "draft" || centerTab === "wizard" || centerTab === "queue") return;
     if (leftSection !== "solver_headless" && leftSection !== "ui") return;
     if (selectedScenario && selectedScenario.mode === leftSection) {
       return;
@@ -778,23 +809,22 @@ export function App() {
         };
       });
       if (section === "matrix") {
-        setRibbonTab("runs");
         setCenterTab("matrix");
       } else if (section === "runs") {
-        setRibbonTab("runs");
         setCenterTab("queue");
       } else if (section === "environments") {
-        setRibbonTab("environments");
         setCenterTab("environments");
       } else if (section === "suites") {
-        setRibbonTab("suites");
         setCenterTab("suites");
       } else if (section === "schedules") {
-        setRibbonTab("suites");
         setCenterTab("schedules");
       } else {
-        setRibbonTab("scenarios");
-        if (centerTab !== "card" && centerTab !== "draft" && centerTab !== "yaml") {
+        if (
+          centerTab !== "card" &&
+          centerTab !== "draft" &&
+          centerTab !== "wizard" &&
+          centerTab !== "yaml"
+        ) {
           setCenterTab("card");
         }
         // Keep environment selector aligned with selected primary mode without clobbering a compatible env.
@@ -844,7 +874,7 @@ export function App() {
       setDraftError(null);
       setDraftIssues([]);
       setBannerNotice(null);
-      setCenterTab("draft");
+      setCenterTab(mode === "solver_headless" ? "wizard" : "draft");
       const envForMode = resolveCompatibleEnvironment(environments, mode, null, "");
       if (envForMode) setSelectedEnvId(envForMode.environment_id);
     },
@@ -1267,17 +1297,53 @@ export function App() {
     [refreshPortal, selectedScenario],
   );
 
+  const handleRerunCampaignOnCommit = useCallback(
+    async (commitSha: string) => {
+      if (!selectedScenario || queueingRun) return;
+      setQueueingRun(true);
+      setBannerNotice(null);
+      try {
+        const activeVer =
+          selectedScenario.versions.find((v) => v.version_id === selectedVersionId) ??
+          selectedScenario.latest_version;
+        const variants =
+          activeVer.default_variants && activeVer.default_variants.length > 0
+            ? activeVer.default_variants
+            : createDefaultStudyVariants();
+        const campaign = await testlabApi.createStudyCampaign(selectedScenario.scenario_id, {
+          title: `Seria na ${commitSha.slice(0, 7)}`,
+          version_id: activeVer.version_id,
+          target_ref_kind: "commit_sha",
+          target_commit: commitSha,
+          variants,
+          include_mumax3_oracle: activeVer.source_kind === "mx3",
+        });
+        setSelectedCampaignId(campaign.campaign_id);
+        setScenarioCardSubTab("dag");
+        setCampaignRefreshNonce((n) => n + 1);
+        setBannerNotice(
+          `Zakolejkowano kampanię ${campaign.campaign_id} na rewizji ${commitSha.slice(0, 7)} (${campaign.execution_summary.total} zadań).`,
+        );
+        await refreshPortal();
+      } catch (err) {
+        setBannerNotice(
+          err instanceof Error
+            ? `Błąd uruchomienia serii na commicie: ${err.message}`
+            : "Błąd uruchomienia serii na commicie.",
+        );
+      } finally {
+        setQueueingRun(false);
+      }
+    },
+    [queueingRun, refreshPortal, selectedScenario, selectedVersionId],
+  );
+
   // Global keyboard shortcuts (Control Room conventions + Alt+1 / Alt+2 mode switches)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setPaletteOpen((open) => !open);
-        return;
-      }
-      if ((event.ctrlKey || event.metaKey) && event.key === "F1") {
-        event.preventDefault();
-        setLayout((prev) => ({ ...prev, ribbonExpanded: !prev.ribbonExpanded }));
         return;
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b") {
@@ -1289,14 +1355,12 @@ export function App() {
         event.preventDefault();
         selectLeftSection("solver_headless");
         setLayout((prev) => ({ ...prev, leftOpen: true }));
-        setRibbonTab("scenarios");
         return;
       }
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === "2") {
         event.preventDefault();
         selectLeftSection("ui");
         setLayout((prev) => ({ ...prev, leftOpen: true }));
-        setRibbonTab("scenarios");
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1562,7 +1626,6 @@ export function App() {
           activeCancelableRun={activeCancelableRun}
           connected={connected}
           theme={theme}
-          ribbonExpanded={layout.ribbonExpanded}
           leftOpen={layout.leftOpen}
           rightOpen={layout.rightOpen}
           bottomExpanded={layout.bottomExpanded}
@@ -1582,9 +1645,6 @@ export function App() {
           onCancelRun={(id) => void handleCancelRun(id)}
           onOpenCommandPalette={() => setPaletteOpen(true)}
           onToggleTheme={toggleTheme}
-          onToggleRibbon={() =>
-            setLayout((prev) => ({ ...prev, ribbonExpanded: !prev.ribbonExpanded }))
-          }
           onToggleLeftPanel={() =>
             setLayout((prev) => ({ ...prev, leftOpen: !prev.leftOpen }))
           }
@@ -1602,43 +1662,6 @@ export function App() {
           hubUpdateAvailable={Boolean(hubUpdateStatus?.update_available)}
           hubUpdateInProgress={Boolean(hubUpdateStatus?.in_progress)}
           onLogout={() => void handleLogout()}
-        />
-
-        <CommandRibbon
-          activeTab={ribbonTab}
-          onSelectTab={setRibbonTab}
-          expanded={layout.ribbonExpanded}
-          onToggleExpanded={() =>
-            setLayout((prev) => ({ ...prev, ribbonExpanded: !prev.ribbonExpanded }))
-          }
-          activeMode={activeMode}
-          leftOpen={layout.leftOpen}
-          rightOpen={layout.rightOpen}
-          bottomExpanded={layout.bottomExpanded}
-          hasSelectedScenario={Boolean(selectedScenario)}
-          queueing={queueingRun}
-          onNewDraft={handleStartNewDraft}
-          onEditAsNewVersion={handleEditAsNewVersion}
-          onShowYaml={() => setCenterTab("yaml")}
-          onEnqueueSelected={() => {
-            if (selectedScenario) {
-              void handleEnqueueRun(
-                selectedScenario.scenario_id,
-                selectedVersionId ?? selectedScenario.latest_version_id,
-              );
-            }
-          }}
-          onRefresh={() => void refreshPortal()}
-          onToggleLeftPanel={() =>
-            setLayout((prev) => ({ ...prev, leftOpen: !prev.leftOpen }))
-          }
-          onToggleRightPanel={() =>
-            setLayout((prev) => ({ ...prev, rightOpen: !prev.rightOpen }))
-          }
-          onToggleBottomDock={() =>
-            setLayout((prev) => ({ ...prev, bottomExpanded: !prev.bottomExpanded }))
-          }
-          onSelectSection={handleSelectLeftSection}
         />
 
         {/* Workspace Body matching Control Room WorkspaceDockLayout */}
@@ -1683,8 +1706,13 @@ export function App() {
                               runs={runs}
                               selectedRunId={selectedRunId}
                               environments={environments}
-                              filterText={filterText}
-                              onFilterChange={setFilterText}
+                              suites={suites}
+                              pipelines={pipelines}
+                              schedules={schedules}
+                              filterText={filterBySection[leftSection] ?? ""}
+                              onFilterChange={(val) =>
+                                setFilterBySection((prev) => ({ ...prev, [leftSection]: val }))
+                              }
                               onSelectScenario={(id) => void loadScenarioDetail(id, { openCardTab: true })}
                               onSelectRun={(runId) => {
                                 setSelectedRunId(runId);
@@ -1728,118 +1756,96 @@ export function App() {
                         style={{ height: "100%" }}
                       >
                         <div className="tl-center-shell">
-                          <div className="tl-center-tabs-bar">
-                            <div className="tl-center-tabs" role="tablist" aria-label="Widoki obszaru pracy">
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "matrix"}
-                                onClick={() => setCenterTab("matrix")}
-                                data-testid="center-tab-matrix"
-                              >
-                                <LayoutGrid size={13} aria-hidden="true" />
-                                <span>Macierz i świeżość</span>
-                                {freshnessSummary.needs_rerun > 0 ? (
-                                  <span className="tl-tab-alert-count">
-                                    {freshnessSummary.needs_rerun}
+                          <div className="tl-context-bar" data-testid="workspace-context-bar">
+                            <div className="tl-context-bar__left">
+                              {centerTab === "wizard" ? (
+                                <>
+                                  <Sparkles size={14} aria-hidden="true" style={{ color: "var(--fm-hue-physics)" }} />
+                                  <span className="tl-context-bar__crumb">Kreator badania fizycznego</span>
+                                </>
+                              ) : centerTab === "matrix" ? (
+                                <>
+                                  <LayoutGrid size={14} aria-hidden="true" />
+                                  <span className="tl-context-bar__crumb">Macierz regresji i świeżość</span>
+                                </>
+                              ) : centerTab === "queue" ? (
+                                <>
+                                  <ListChecks size={14} aria-hidden="true" />
+                                  <span className="tl-context-bar__crumb">Kolejka i uruchomienia ({runs.length})</span>
+                                </>
+                              ) : centerTab === "suites" ? (
+                                <>
+                                  <Workflow size={14} aria-hidden="true" />
+                                  <span className="tl-context-bar__crumb">Zestawy i pipeline’y ({suites.length})</span>
+                                </>
+                              ) : centerTab === "schedules" ? (
+                                <>
+                                  <CalendarClock size={14} aria-hidden="true" />
+                                  <span className="tl-context-bar__crumb">Harmonogramy ({schedules.length})</span>
+                                </>
+                              ) : centerTab === "environments" ? (
+                                <>
+                                  <Server size={14} aria-hidden="true" />
+                                  <span className="tl-context-bar__crumb">Środowiska i stacje robocze</span>
+                                </>
+                              ) : (
+                                <>
+                                  {activeMode === "solver_headless" ? (
+                                    <Cpu size={14} aria-hidden="true" style={{ color: "var(--fm-hue-physics)" }} />
+                                  ) : (
+                                    <MonitorPlay size={14} aria-hidden="true" style={{ color: "var(--fm-hue-geometry)" }} />
+                                  )}
+                                  <span className="tl-context-bar__crumb">
+                                    {activeMode === "solver_headless" ? "Solvery bez UI" : "UI i solvery przez UI"}
                                   </span>
-                                ) : null}
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "card"}
-                                onClick={() => setCenterTab("card")}
-                              >
-                                <FileText size={13} aria-hidden="true" />
-                                <span>Karta scenariusza</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "draft"}
-                                onClick={() => {
-                                  if (!editingScenarioId && !draftDirty && draftState.mode !== activeMode) {
-                                    setDraftState(
-                                      createNeutralDraftState(
-                                        activeMode,
-                                        activeMode === "ui" ? "interface_only" : "interface_only",
-                                      ),
-                                    );
-                                  }
-                                  setCenterTab("draft");
-                                }}
-                              >
-                                <FilePlus2 size={13} aria-hidden="true" />
-                                <span>
-                                  {editingScenarioId ? `Nowa wersja (${editingScenarioId})` : "Nowy szkic"}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "yaml"}
-                                disabled={!selectedScenario}
-                                onClick={() => setCenterTab("yaml")}
-                              >
-                                <FileCode2 size={13} aria-hidden="true" />
-                                <span>Manifest testlab/v1</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "queue"}
-                                onClick={() => setCenterTab("queue")}
-                              >
-                                <ListChecks size={13} aria-hidden="true" />
-                                <span>Pipeline / Kolejka ({runs.length})</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "suites"}
-                                onClick={() => setCenterTab("suites")}
-                              >
-                                <Workflow size={13} aria-hidden="true" />
-                                <span>Zestawy ({suites.length})</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "schedules"}
-                                onClick={() => setCenterTab("schedules")}
-                              >
-                                <CalendarClock size={13} aria-hidden="true" />
-                                <span>Harmonogramy ({schedules.length})</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "environments"}
-                                onClick={() => setCenterTab("environments")}
-                              >
-                                <Server size={13} aria-hidden="true" />
-                                <span>Środowiska</span>
-                              </button>
+                                  {selectedScenario ? (
+                                    <>
+                                      <span className="tl-context-bar__sep" aria-hidden="true">/</span>
+                                      <span className="tl-context-bar__active">
+                                        {selectedScenario.latest_version.manifest.title}
+                                      </span>
+                                    </>
+                                  ) : null}
+                                </>
+                              )}
                             </div>
 
-                            <span
-                              className={`tl-pill tl-center-mode-badge ${
-                                activeMode === "solver_headless" ? "tl-pill--solver" : "tl-pill--ui"
-                              }`}
-                            >
-                              {activeMode === "solver_headless"
-                                ? "Tryb: Solvery bez UI"
-                                : "Tryb: UI i solvery przez UI"}
-                            </span>
+                            <div className="tl-context-bar__right">
+                              {(centerTab === "wizard" || centerTab === "draft" || centerTab === "yaml") &&
+                              selectedScenario ? (
+                                <button
+                                  type="button"
+                                  className="fm-button fm-button--ghost"
+                                  style={{ minHeight: 24, paddingInline: 8, fontSize: 11 }}
+                                  onClick={() => setCenterTab("card")}
+                                >
+                                  <ArrowLeft size={12} aria-hidden="true" />
+                                  <span>Wróć do karty</span>
+                                </button>
+                              ) : null}
+                              {(status?.counts.queue_pending ?? 0) > 0 ? (
+                                <button
+                                  type="button"
+                                  className="tl-pill tl-pill--warn"
+                                  style={{ cursor: "pointer" }}
+                                  onClick={() => {
+                                    selectLeftSection("runs");
+                                    setCenterTab("queue");
+                                  }}
+                                >
+                                  W kolejce: {status?.counts.queue_pending}
+                                </button>
+                              ) : null}
+                              <span
+                                className={`tl-pill tl-center-mode-badge ${
+                                  activeMode === "solver_headless" ? "tl-pill--solver" : "tl-pill--ui"
+                                }`}
+                              >
+                                {activeMode === "solver_headless"
+                                  ? "Solvery bez UI"
+                                  : "UI i solvery przez UI"}
+                              </span>
+                            </div>
                           </div>
 
                           <div className="tl-center-scroll" ref={centerScrollRef}>
@@ -1867,7 +1873,29 @@ export function App() {
                               </div>
                             ) : null}
 
-                            {centerTab === "matrix" ? (
+                            {centerTab === "wizard" ? (
+                              <StudyWizard
+                                targetRevision={targetRevision}
+                                checkouts={checkouts}
+                                onCancel={() => setCenterTab("card")}
+                                onCreated={(saved, campaign) => {
+                                  setScenarios((prev) => upsertScenarioRecord(prev, saved));
+                                  setSelectedScenario(saved);
+                                  setSelectedVersionId(saved.latest_version_id);
+                                  setSelectedCampaignId(campaign?.campaign_id ?? null);
+                                  selectLeftSection("solver_headless");
+                                  setScenarioCardSubTab("dag");
+                                  setCenterTab("card");
+                                  setCampaignRefreshNonce((n) => n + 1);
+                                  setBannerNotice(
+                                    campaign
+                                      ? `Utworzono badanie '${saved.scenario_id}' i zakolejkowano kampanię ${campaign.campaign_id} (${campaign.execution_summary.total} zadań).`
+                                      : `Zapisano badanie '${saved.scenario_id}' (${saved.latest_version_id}).`,
+                                  );
+                                  void refreshPortal();
+                                }}
+                              />
+                            ) : centerTab === "matrix" ? (
                               <RegressionMatrixView
                                 remoteStatus={remoteStatus}
                                 syncingRemote={syncingRemote}
@@ -2041,6 +2069,22 @@ export function App() {
                                 onOpenYamlTab={() => setCenterTab("yaml")}
                                 queueing={queueingRun}
                                 historyRefreshNonce={historyRefreshNonce}
+                                campaignRefreshNonce={campaignRefreshNonce}
+                                recentRuns={runs.filter(
+                                  (r) => r.scenario_id === selectedScenario.scenario_id,
+                                )}
+                                selectedCampaignId={selectedCampaignId}
+                                onSelectCampaignId={setSelectedCampaignId}
+                                onScenarioUpdated={(updated, newVerId) => {
+                                  setScenarios((prev) => upsertScenarioRecord(prev, updated));
+                                  setSelectedScenario(updated);
+                                  setSelectedVersionId(newVerId);
+                                  setBannerNotice(
+                                    `Zapisano nową rewizję badania ${newVerId} w bazie SQLite.`,
+                                  );
+                                  void refreshPortal();
+                                }}
+                                onRerunCampaignOnCommit={(sha) => void handleRerunCampaignOnCommit(sha)}
                                 targetRevision={targetRevision}
                                 onChangeTargetRevision={setTargetRevision}
                                 remoteStatus={remoteStatus}

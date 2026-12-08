@@ -317,6 +317,291 @@
           "description": "Primary Control Room workspace shell is visible."
         }
       ]
+    },
+    {
+      "scenario_id": "anisenergy-parity-convergence",
+      "title": "Uniaxial Anisotropy Energy Conservation & MuMax3 Parity (anisenergy)",
+      "goal": "Validate two-stage uniaxial anisotropy energy dissipation (alpha=1) and undamped energy conservation (alpha=0 with explicit m reset) across Fullmag FDM/FEM CPU/GPU lanes and MuMax3 Oracle, verifying energy_ratio_R = |dE0/dE1| <= 1e-6 and dt temporal convergence.",
+      "mode": "solver_headless",
+      "target": "fullmag-solver",
+      "profile": "fullmag-solver-gpu",
+      "timeout_s": 600,
+      "test_level": "physics_validation",
+      "purposes": ["regression", "scientific_qualification", "release_gate"],
+      "product_area": "fdm",
+      "evidence_tier": "runtime_solver",
+      "execution_adapter": "fullmag_solver",
+      "requested_lane": "auto",
+      "source_kind": "mx3",
+      "study_family": "anisotropy_energy",
+      "default_variants": [
+        {
+          "variant_id": "fdm-cpu-fp64",
+          "label": "FDM CPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-cpu-fp64",
+            "label": "FDM CPU FP64",
+            "discretization": "fdm",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fdm-gpu-fp64",
+          "label": "FDM GPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-gpu-fp64",
+            "label": "FDM GPU FP64",
+            "discretization": "fdm",
+            "device": "gpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fdm-gpu-fp32",
+          "label": "FDM GPU FP32",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-gpu-fp32",
+            "label": "FDM GPU FP32",
+            "discretization": "fdm",
+            "device": "gpu",
+            "precision": "single",
+            "execution_mode": "strict",
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fem-gpu-fp64-robin",
+          "label": "FEM GPU FP64 (Poisson-Robin + Airbox)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-gpu-fp64-robin",
+            "label": "FEM GPU FP64 (Poisson-Robin + Airbox)",
+            "discretization": "fem",
+            "device": "gpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": "poisson_robin",
+            "fem_airbox": {
+              "padding_factor": 3.0,
+              "boundary": "poisson_robin",
+              "hmax_nm": 4.0,
+              "hmin_nm": 1.5,
+              "growth_rate": 1.3
+            },
+            "integrator": "rk4"
+          }
+        }
+      ],
+      "watch_paths": [
+        "crates/fullmag-fdm-*/**",
+        "crates/fullmag-fem-*/**",
+        "crates/fullmag-engine/**",
+        "crates/fullmag-plan/**",
+        "crates/fullmag-ir/**",
+        "crates/fullmag-runner/**",
+        "backends/fdm/**",
+        "backends/fem/**",
+        "packages/fullmag-py/**",
+        "testlab/adapters/fullmag-scenarios/anisenergy-parity-convergence/**",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "steps": [
+        {
+          "step_id": "solve",
+          "action": "Run Stage 1 (alpha=1, m=uniform(1,0,0.1), 1 ns) and Stage 2 (reset m=uniform(1,0,0.1), alpha=0, 1 ns), record fidelity checks and compute energy_ratio_R = |(E2_1 - E2_0)/(E1_1 - E1_0)|."
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "solver_ok",
+          "step_id": "solve",
+          "kind": "solver.completed",
+          "description": "Solver variant completes without silent GPU or precision fallback."
+        },
+        {
+          "assertion_id": "energy_ratio_conservation",
+          "step_id": "solve",
+          "kind": "numeric.close",
+          "actual": { "artifact": "observables.json", "field": "energy_ratio_R" },
+          "reference": { "field": "energy_ratio_R", "source": "mumax3-anisenergy-canonical" },
+          "expected_value": 0,
+          "norm": "abs",
+          "source_line": 34,
+          "unit": "1",
+          "atol": 1e-6,
+          "rtol": 0,
+          "description": "Undamped-to-damped energy drift ratio |dE0/dE1| must remain within 1e-6 of zero."
+        }
+      ]
+    },
+    {
+      "scenario_id": "regional-exchange-spatial-convergence",
+      "title": "Regional Exchange Spatial Convergence (FDM & FEM Airbox vs Exact Decay)",
+      "goal": "Verify second-order spatial convergence (nx=8/16/32) on a two-region pure-damping ferromagnetic rod (A2=2*A1, Ms2=2*Ms1) against exact analytical decay a(t) = 0.2 * exp(-D * k^2 * t) across Fullmag FDM CPU/GPU and FEM GPU Airbox lanes.",
+      "mode": "solver_headless",
+      "target": "fullmag-solver",
+      "profile": "fullmag-solver-gpu",
+      "timeout_s": 900,
+      "test_level": "physics_validation",
+      "purposes": ["regression", "scientific_qualification", "release_gate"],
+      "product_area": "fem",
+      "evidence_tier": "runtime_solver",
+      "execution_adapter": "fullmag_solver",
+      "requested_lane": "auto",
+      "source_kind": "fullmag_python",
+      "study_family": "exchange_convergence",
+      "default_variants": [
+        {
+          "variant_id": "fdm-cpu-fp64",
+          "label": "FDM CPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-cpu-fp64",
+            "label": "FDM CPU FP64",
+            "discretization": "fdm",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fdm-gpu-fp64",
+          "label": "FDM GPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-gpu-fp64",
+            "label": "FDM GPU FP64",
+            "discretization": "fdm",
+            "device": "gpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fdm-gpu-fp32",
+          "label": "FDM GPU FP32",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-gpu-fp32",
+            "label": "FDM GPU FP32",
+            "discretization": "fdm",
+            "device": "gpu",
+            "precision": "single",
+            "execution_mode": "strict",
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fem-gpu-fp64-robin",
+          "label": "FEM GPU FP64 (Poisson-Robin + Airbox)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-gpu-fp64-robin",
+            "label": "FEM GPU FP64 (Poisson-Robin + Airbox)",
+            "discretization": "fem",
+            "device": "gpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": "poisson_robin",
+            "fem_airbox": {
+              "padding_factor": 3.0,
+              "boundary": "poisson_robin",
+              "hmax_nm": 4.0,
+              "hmin_nm": 1.5,
+              "growth_rate": 1.3
+            },
+            "integrator": "rk4"
+          }
+        }
+      ],
+      "watch_paths": [
+        "crates/fullmag-fdm-*/**",
+        "crates/fullmag-fem-*/**",
+        "crates/fullmag-mesh*/**",
+        "crates/fullmag-engine/**",
+        "crates/fullmag-plan/**",
+        "crates/fullmag-ir/**",
+        "crates/fullmag-runner/**",
+        "backends/fdm/**",
+        "backends/fem/**",
+        "packages/fullmag-py/**",
+        "scripts/benchmarks/regional_fdm_fem_convergence.py",
+        "testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/**",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "steps": [
+        {
+          "step_id": "solve",
+          "action": "Run 100 steps (dt=10 fs) of two-region pure-damping exchange decay at requested nx (8/16/32) and evaluate energy_relative, field_relative_l2, and amplitude_relative against analytical solution."
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "solver_ok",
+          "step_id": "solve",
+          "kind": "solver.completed",
+          "description": "Solver variant completes without silent GPU or precision fallback."
+        },
+        {
+          "assertion_id": "energy_relative_gate",
+          "step_id": "solve",
+          "kind": "numeric.close",
+          "actual": { "artifact": "observables.json", "field": "energy_relative" },
+          "reference": { "field": "energy_relative", "source": "regional-exchange-analytical" },
+          "expected_value": 0,
+          "norm": "abs",
+          "unit": "1",
+          "atol": 0.03,
+          "rtol": 0,
+          "description": "Relative exchange energy error vs exact analytical solution must be <= 0.03."
+        },
+        {
+          "assertion_id": "field_relative_l2_gate",
+          "step_id": "solve",
+          "kind": "numeric.close",
+          "actual": { "artifact": "observables.json", "field": "field_relative_l2" },
+          "reference": { "field": "field_relative_l2", "source": "regional-exchange-analytical" },
+          "expected_value": 0,
+          "norm": "l2",
+          "unit": "1",
+          "atol": 0.05,
+          "rtol": 0,
+          "description": "Relative L2 exchange field error vs exact analytical solution must be <= 0.05."
+        },
+        {
+          "assertion_id": "amplitude_relative_gate",
+          "step_id": "solve",
+          "kind": "numeric.close",
+          "actual": { "artifact": "observables.json", "field": "amplitude_relative" },
+          "reference": { "field": "amplitude_relative", "source": "regional-exchange-analytical" },
+          "expected_value": 0,
+          "norm": "abs",
+          "unit": "1",
+          "atol": 0.01,
+          "rtol": 0,
+          "description": "Relative cosine-mode amplitude decay error vs exact a(t)=0.2*exp(-D*k^2*t) must be <= 0.01."
+        }
+      ]
     }
   ]
 }

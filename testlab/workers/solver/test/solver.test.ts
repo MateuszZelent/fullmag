@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { createPortalServer } from "@testlab/api";
 import { TestLabStore } from "@testlab/orchestration";
-import type { CertifiedAttemptResult, TelemetrySampleRow } from "@testlab/contracts";
+import type { CertifiedAttemptResult, LabRunRecord, TelemetrySampleRow } from "@testlab/contracts";
 
 import { createSolverRunnerLoop, ProcessSolverTargetAdapter } from "../dist/index.js";
 
@@ -17,14 +19,20 @@ async function startPortal(workerToken: string, workerId = "runner-solver-test-1
     dbPath: path.join(dir, "db", "testlab.sqlite"),
     artifactsDir: path.join(dir, "artifacts"),
   });
-  const server = createPortalServer({
+      const server = createPortalServer({
     store,
     workerCredentials: [
       {
         token: workerToken,
         worker_id: workerId,
         worker_type: "runner-solver",
-        allowed_environment_ids: ["env-solver-cpu", "env-solver-gpu"],
+        allowed_environment_ids: [
+          "env-solver-cpu",
+          "env-solver-gpu",
+          "env-fullmag-solver",
+          "env-fullmag-solver-gpu",
+          "env-mumax3-oracle",
+        ],
       },
     ],
   });
@@ -298,6 +306,537 @@ print("solver completed:", os.environ["TESTLAB_TARGET_EXECUTION_ID"])
       assert.equal(multiResult.telemetry_summary?.gpu_device_id, "GPU-AAA,GPU-BBB");
       assert.equal(multiResult.telemetry_summary?.vram_peak_bytes, 3072 * 1024 * 1024);
     } finally {
+      await portal.stop();
+    }
+  });
+
+  it("propagates FULLMAGVALID_SOLVER_SPEC_JSON via fullmagvalid_harness, executes variant override scripts, and runs Mumax3OracleAdapter cleanly (plus fail-closed missing_oracle_capability)", async () => {
+    const portal = await startPortal("secret-v3-worker-token", "runner-solver-v3");
+    const fakeBinDir = mkdtempSync(path.join(os.tmpdir(), "fake-mumax3-"));
+    try {
+      const fakeMumaxBin = path.join(fakeBinDir, "mumax3");
+      writeFileSync(
+        fakeMumaxBin,
+        `#!/bin/sh
+if [ "$1" = "-v" ]; then
+  echo "mumax3 3.10_mock CUDA 12.4"
+  exit 0
+fi
+OUT_DIR=""
+if [ "$1" = "-o" ]; then
+  OUT_DIR="$2"
+fi
+mkdir -p "$OUT_DIR"
+cat > "$OUT_DIR/table.txt" <<'EOF'
+# t (s)\tmx ()\tmy ()\tmz ()\tE_total (J)
+0\t1.0\t0.0\t0.1\t-1.0e-18
+5e-10\t0.7\t0.0\t0.71\t-1.5e-18
+1e-9\t0.01\t0.0\t0.9999\t-2.0e-18
+EOF
+echo "//expect dE0/dE1 : 5.78e-7 (want 0 +/- 1e-6): OK"
+sleep 0.08
+exit 0
+`,
+        "utf8",
+      );
+      chmodSync(fakeMumaxBin, 0o755);
+
+      const harnessVariantScript = `
+from pathlib import Path
+from fullmagvalid_harness import load_solver_spec, record_fidelity_check, save_study_results
+
+spec = load_solver_spec()
+checks = []
+record_fidelity_check(checks, check_id="stage2_alpha", label="Stage 2 alpha=0", expected=0.0, observed=0.0, passed=True, source_line=12)
+save_study_results(
+    out_dir=Path.cwd(),
+    spec=spec,
+    observables={"dE0_dE1": 2.5e-7, "precision_seen": 32 if spec.get("precision") == "single" else 64},
+    series={
+        "x_label": "t",
+        "x_unit": "s",
+        "x": [0.0, 5e-10, 1e-9],
+        "channels": {"mz": {"unit": "1", "values": [0.1, 0.71, 0.9998]}},
+    },
+    fidelity_checks=checks,
+    resolved_spec={
+        "engine": "fullmag",
+        "discretization": "fdm",
+        "device": "cpu",
+        "precision": "double",
+        "execution_mode": "strict",
+    },
+)
+`.trimStart();
+
+      // Create v3 physical study with reference.mx3 + variant override script
+      const createRes = await fetch(`${portal.baseUrl}/api/scenarios`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "v3-worker-harness-study",
+          title: "v3 Harness & MuMax3 Oracle Worker Test",
+          goal: "Verify variant override script execution and MuMax3 Oracle table.txt parsing.",
+          mode: "solver_headless",
+          target: "fullmag-solver",
+          profile: "fullmag-solver-cpu",
+          evidence_tier: "legacy_compat",
+          source_kind: "mx3",
+          entrypoint_source: "raise RuntimeError('Base script must not run when variant override is specified!')\n",
+          package_files: {
+            "reference.mx3": "SetGridsize(32, 32, 1)\nRun(1e-9)\n",
+            "variants/fdm_cpu_fp64.py": harnessVariantScript,
+          },
+          steps: [{ step_id: "s1", action: "Run study" }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "observables.json", field: "dE0_dE1" },
+              reference: { field: "dE0_dE1" },
+              expected_value: 0,
+              atol: 1e-6,
+              rtol: 0,
+              unit: "1",
+            },
+          ],
+        }),
+      });
+      assert.equal(createRes.status, 201);
+
+      // 1. Enqueue Fullmag variant run using variants/fdm_cpu_fp64.py
+      const runFullmagRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "v3-worker-harness-study",
+          environment_id: "env-solver-cpu",
+          requested_solver_spec: {
+            engine: "fullmag",
+            discretization: "fdm",
+            device: "cpu",
+            precision: "double",
+            script_path: "variants/fdm_cpu_fp64.py",
+          },
+        }),
+      });
+      assert.equal(runFullmagRes.status, 202);
+      const runFullmag = (await runFullmagRes.json()) as { lab_run_id: string };
+
+      // 2. Enqueue MuMax3 Oracle run
+      const runMumaxRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "v3-worker-harness-study",
+          requested_solver_spec: {
+            engine: "mumax3",
+            discretization: "fdm",
+            device: "gpu",
+            precision: "single",
+            script_path: "reference.mx3",
+          },
+        }),
+      });
+      assert.equal(runMumaxRes.status, 202);
+      const runMumax = (await runMumaxRes.json()) as { lab_run_id: string };
+
+      const adapterWithMockMumax = new ProcessSolverTargetAdapter({
+        samplePeriodMs: 40,
+        gpuProbe: async () => ({
+          sample: {
+            deviceId: "GPU-MOCK-4090",
+            driverVersion: "560.35",
+            gpuUtilPct: 85,
+            vramUsedBytes: 512 * 1024 * 1024,
+            exclusive: true,
+          },
+        }),
+        mumax3: { mumax3Bin: fakeMumaxBin, dockerImage: null },
+      });
+      const loop = createSolverRunnerLoop({
+        baseUrl: portal.baseUrl,
+        workerId: "runner-solver-v3",
+        workerToken: "secret-v3-worker-token",
+        capabilities: ["python3", "cpu", "gpu", "mumax3", "nvidia-telemetry"],
+        adapter: adapterWithMockMumax,
+      });
+
+      assert.equal(await loop.runOnce(), true);
+      assert.equal(await loop.runOnce(), true);
+      assert.equal(await loop.runOnce(), false);
+
+      // Verify Fullmag variant run succeeded via variant override + harness
+      const fmRes = await fetch(`${portal.baseUrl}/api/runs/${runFullmag.lab_run_id}`);
+      const { run: fmRun } = (await fmRes.json()) as { run: LabRunRecord };
+      assert.equal(fmRun.verdict, "passed");
+      assert.equal(fmRun.fidelity_status, "verified");
+      assert.equal(fmRun.resolved_solver_spec?.precision, "double");
+
+      // Verify MuMax3 Oracle run parsed table.txt + expect() into series.json + observables.json
+      const mxRes = await fetch(`${portal.baseUrl}/api/runs/${runMumax.lab_run_id}`);
+      const { run: mxRun } = (await mxRes.json()) as { run: LabRunRecord };
+      assert.equal(mxRun.verdict, "passed");
+      assert.equal(mxRun.resolved_solver_spec?.engine, "mumax3");
+      assert.match(mxRun.resolved_solver_spec?.oracle_version ?? "", /mumax3/);
+
+      // 3. Verify fail-closed missing_oracle_capability when MuMax3 binary & docker image are absent
+      const runMissingRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "v3-worker-harness-study",
+          force_rerun: true,
+          requested_solver_spec: {
+            engine: "mumax3",
+            discretization: "fdm",
+            device: "gpu",
+            precision: "single",
+            script_path: "reference.mx3",
+            oracle_cache_policy: "force_rerun",
+          },
+        }),
+      });
+      assert.equal(runMissingRes.status, 202);
+      const runMissing = (await runMissingRes.json()) as { lab_run_id: string };
+
+      const noMumaxAdapter = new ProcessSolverTargetAdapter({
+        samplePeriodMs: 40,
+        mumax3: { mumax3Bin: null, dockerImage: null },
+      });
+      const noMumaxLoop = createSolverRunnerLoop({
+        baseUrl: portal.baseUrl,
+        workerId: "runner-solver-v3",
+        workerToken: "secret-v3-worker-token",
+        capabilities: ["python3", "cpu", "gpu", "mumax3"],
+        adapter: noMumaxAdapter,
+      });
+      assert.equal(await noMumaxLoop.runOnce(), true);
+
+      const missingRes = await fetch(`${portal.baseUrl}/api/runs/${runMissing.lab_run_id}`);
+      const { run: missingRun } = (await missingRes.json()) as { run: LabRunRecord };
+      assert.equal(missingRun.execution_status, "unsupported_combination");
+      assert.equal(missingRun.verdict, "incomplete");
+    } finally {
+      rmSync(fakeBinDir, { recursive: true, force: true });
+      await portal.stop();
+    }
+  });
+
+  it("blocks symlink exfiltration & symlink loops in outputDir, fails closed on missing/invalid script_path, scales SI units in harness, and refuses fidelity_status='verified' on failed MuMax3 runs", async () => {
+    const portal = await startPortal("secret-hardening-token", "runner-solver-hardened");
+    const scratchDir = mkdtempSync(path.join(os.tmpdir(), "testlab-hardening-"));
+    try {
+      // 1. Direct SI unit scaling & non-fabricated resolved_solver_spec check in fullmagvalid_harness.py
+      const harnessDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../python");
+      const harnessCheckPy = `
+import json, math, os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(harnessDir)})
+from fullmagvalid_harness import _parse_optional_float, load_solver_spec, save_study_results
+
+cases = [
+    ("500fs", 5e-13),
+    ("1ps", 1e-12),
+    ("10 ns", 1e-8),
+    ("2.5us", 2.5e-6),
+    ("2.5\\u00b5s", 2.5e-6),
+    ("4ms", 4e-3),
+    ("1.5s", 1.5),
+    ("4nm", 4e-9),
+    ("2um", 2e-6),
+    ("2\\u00b5m", 2e-6),
+    ("3mm", 3e-3),
+    ("0.5m", 0.5),
+    ("2.4GHz", 2.4e9),
+    ("500MHz", 5e8),
+    ("10kHz", 1e4),
+    ("100mT", 0.1),
+    ("50uT", 5e-5),
+    ("1.2T", 1.2),
+    ("16", 16.0),
+]
+for raw, expected in cases:
+    got = _parse_optional_float(raw)
+    assert got is not None and math.isclose(got, expected, rel_tol=1e-12, abs_tol=0.0), (raw, got, expected)
+assert _parse_optional_float("500fs") < _parse_optional_float("1ps")
+assert _parse_optional_float("10bogus") is None
+assert _parse_optional_float("nan") is None
+
+with tempfile.TemporaryDirectory() as td:
+    exec_path = save_study_results(
+        out_dir=td,
+        spec={"engine": "fullmag", "discretization": "fdm", "device": "gpu", "precision": "single"},
+        observables={"x": 1.0},
+    )
+    payload = json.loads(exec_path.read_text(encoding="utf-8"))
+    assert payload["resolved_solver_spec"] is None, payload
+    assert payload["resolved_lane"] is None, payload
+    assert payload["provenance_verified"] is False, payload
+
+print("HARNESS_OK")
+`;
+      const harnessOut = execFileSync(process.env.TESTLAB_PYTHON_BIN ?? "python3", ["-B", "-c", harnessCheckPy], {
+        encoding: "utf8",
+      });
+      assert.match(harnessOut, /HARNESS_OK/);
+
+      // 2. Symlink exfiltration + symlink-loop DoS defense in outputDir
+      const outsideSecretPath = path.join(scratchDir, "host_secret.txt");
+      writeFileSync(outsideSecretPath, "TOP_SECRET_DO_NOT_EXFILTRATE\n", "utf8");
+
+      const symlinkScript = `
+import json, os
+from pathlib import Path
+
+out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
+(out_dir / "result_summary.json").write_text(json.dumps({"unit": "1", "val": 1.0}), encoding="utf-8")
+os.symlink(${JSON.stringify(outsideSecretPath)}, out_dir / "exfil_secret.txt")
+os.symlink(str(out_dir), out_dir / "loop_dir")
+`.trimStart();
+
+      const symScenRes = await fetch(`${portal.baseUrl}/api/scenarios`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "hardening-symlink-guard",
+          title: "Symlink guard test",
+          goal: "Verify outputDir symlinks and symlink loops are skipped without exfiltration.",
+          mode: "solver_headless",
+          profile: "solver-cpu-default",
+          entrypoint_source: symlinkScript,
+          steps: [{ step_id: "s1", action: "Run script creating symlinks in outputDir" }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "result_summary.json", field: "val" },
+              reference: { field: "val" },
+              expected_value: 1.0,
+              atol: 1e-6,
+              rtol: 0,
+              unit: "1",
+            },
+          ],
+        }),
+      });
+      assert.equal(symScenRes.status, 201);
+
+      const symRunRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenario_id: "hardening-symlink-guard" }),
+      });
+      assert.equal(symRunRes.status, 202);
+      const symRunEnq = (await symRunRes.json()) as { lab_run_id: string; attempt_id: string };
+
+      // 3. Fail-closed missing & invalid script_path (must NOT fall back to scenario.py / reference.mx3)
+      const failClosedScenRes = await fetch(`${portal.baseUrl}/api/scenarios`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "hardening-script-path-guard",
+          title: "Fail-closed script_path guard",
+          goal: "Ensure missing or traversal script_path never silently runs scenario.py or reference.mx3.",
+          mode: "solver_headless",
+          target: "fullmag-solver",
+          profile: "fullmag-solver-cpu",
+          evidence_tier: "legacy_compat",
+          source_kind: "mx3",
+          entrypoint_source: `
+import json, os
+from pathlib import Path
+(Path(os.environ["TESTLAB_OUTPUT_DIR"]) / "fallback_marker.txt").write_text("SHOULD_NOT_RUN", encoding="utf-8")
+`.trimStart(),
+          package_files: {
+            "reference.mx3": "SetGridsize(8, 8, 1)\nRun(1e-10)\n",
+          },
+          steps: [{ step_id: "s1", action: "Run variant" }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "result_summary.json", field: "val" },
+              reference: { field: "val" },
+              expected_value: 1.0,
+              atol: 1e-6,
+              rtol: 0,
+              unit: "1",
+            },
+          ],
+        }),
+      });
+      assert.equal(failClosedScenRes.status, 201);
+
+      const missingVariantEnqRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "hardening-script-path-guard",
+          environment_id: "env-solver-cpu",
+          requested_solver_spec: {
+            engine: "fullmag",
+            discretization: "fdm",
+            device: "cpu",
+            precision: "double",
+            script_path: "variants/does_not_exist.py",
+          },
+        }),
+      });
+      assert.equal(missingVariantEnqRes.status, 202);
+      const missingVariantEnq = (await missingVariantEnqRes.json()) as { lab_run_id: string };
+
+      const missingMx3EnqRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "hardening-script-path-guard",
+          requested_solver_spec: {
+            engine: "mumax3",
+            discretization: "fdm",
+            device: "gpu",
+            precision: "single",
+            script_path: "variants/missing_oracle.mx3",
+            oracle_cache_policy: "force_rerun",
+          },
+        }),
+      });
+      assert.equal(missingMx3EnqRes.status, 202);
+      const missingMx3Enq = (await missingMx3EnqRes.json()) as { lab_run_id: string };
+
+      const traversalMx3EnqRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "hardening-script-path-guard",
+          requested_solver_spec: {
+            engine: "mumax3",
+            discretization: "fdm",
+            device: "gpu",
+            precision: "single",
+            script_path: "../escape.mx3",
+            oracle_cache_policy: "force_rerun",
+          },
+        }),
+      });
+      assert.ok(traversalMx3EnqRes.status === 202 || traversalMx3EnqRes.status === 400);
+      const traversalMx3Enq =
+        traversalMx3EnqRes.status === 202
+          ? ((await traversalMx3EnqRes.json()) as { lab_run_id: string })
+          : null;
+
+      // 4. Failed MuMax3 run (exit 1, no expect lines) must NEVER emit fidelity_status="verified"
+      const failingMumaxBin = path.join(scratchDir, "mumax3-fail");
+      writeFileSync(
+        failingMumaxBin,
+        `#!/bin/sh
+if [ "$1" = "-v" ]; then
+  echo "mumax3 3.10_failmock"
+  exit 0
+fi
+echo "syntax error in study_oracle.mx3" >&2
+exit 1
+`,
+        "utf8",
+      );
+      chmodSync(failingMumaxBin, 0o755);
+
+      const failedMx3EnqRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "hardening-script-path-guard",
+          force_rerun: true,
+          requested_solver_spec: {
+            engine: "mumax3",
+            discretization: "fdm",
+            device: "gpu",
+            precision: "single",
+            script_path: "reference.mx3",
+            oracle_cache_policy: "force_rerun",
+          },
+        }),
+      });
+      assert.equal(failedMx3EnqRes.status, 202);
+      const failedMx3Enq = (await failedMx3EnqRes.json()) as { lab_run_id: string; attempt_id: string };
+
+      const hardenedAdapter = new ProcessSolverTargetAdapter({
+        samplePeriodMs: 40,
+        gpuProbe: async () => ({
+          sample: {
+            deviceId: "GPU-HARDEN",
+            driverVersion: "560.35",
+            gpuUtilPct: 40,
+            vramUsedBytes: 256 * 1024 * 1024,
+            exclusive: true,
+          },
+        }),
+        mumax3: { mumax3Bin: failingMumaxBin, dockerImage: null },
+      });
+      const hardenedLoop = createSolverRunnerLoop({
+        baseUrl: portal.baseUrl,
+        workerId: "runner-solver-hardened",
+        workerToken: "secret-hardening-token",
+        capabilities: ["python3", "cpu", "gpu", "mumax3", "nvidia-telemetry"],
+        adapter: hardenedAdapter,
+      });
+
+      let processed = 0;
+      while (await hardenedLoop.runOnce()) {
+        processed += 1;
+      }
+      assert.equal(processed, traversalMx3Enq ? 5 : 4);
+
+      // Assert symlink test: result_summary.json uploaded, exfil_secret.txt absent
+      const symRunResGet = await fetch(`${portal.baseUrl}/api/runs/${symRunEnq.lab_run_id}`);
+      const { run: symRun } = (await symRunResGet.json()) as { run: LabRunRecord };
+      assert.equal(symRun.verdict, "passed");
+      const uploadedPaths = (symRun.attempts[0]?.artifacts ?? []).map((a) => a.relative_path);
+      assert.ok(uploadedPaths.includes("result_summary.json"));
+      assert.ok(!uploadedPaths.includes("exfil_secret.txt"));
+      assert.ok(!uploadedPaths.some((p) => p.includes("loop_dir")));
+
+      // Assert missing variant script_path failed closed without executing scenario.py
+      const missingVarGet = await fetch(`${portal.baseUrl}/api/runs/${missingVariantEnq.lab_run_id}`);
+      const { run: missingVarRun } = (await missingVarGet.json()) as { run: LabRunRecord };
+      assert.equal(missingVarRun.verdict, "failed");
+      const missingVarArtifacts = (missingVarRun.attempts[0]?.artifacts ?? []).map((a) => a.relative_path);
+      assert.ok(!missingVarArtifacts.includes("fallback_marker.txt"));
+
+      // Assert missing MuMax3 script_path failed closed without executing reference.mx3
+      const missingMx3Get = await fetch(`${portal.baseUrl}/api/runs/${missingMx3Enq.lab_run_id}`);
+      const { run: missingMx3Run } = (await missingMx3Get.json()) as { run: LabRunRecord };
+      assert.notEqual(missingMx3Run.verdict, "passed");
+      assert.equal(missingMx3Run.attempts[0]?.target_execution_id, null);
+
+      // Assert invalid traversal MuMax3 script_path (if accepted at enqueue) failed closed without executing reference.mx3
+      if (traversalMx3Enq) {
+        const travMx3Get = await fetch(`${portal.baseUrl}/api/runs/${traversalMx3Enq.lab_run_id}`);
+        const { run: travMx3Run } = (await travMx3Get.json()) as { run: LabRunRecord };
+        assert.notEqual(travMx3Run.verdict, "passed");
+        assert.equal(travMx3Run.attempts[0]?.target_execution_id, null);
+      }
+
+      // Assert failed MuMax3 run NEVER reports fidelity_status === "verified"
+      const failedMx3Get = await fetch(`${portal.baseUrl}/api/runs/${failedMx3Enq.lab_run_id}`);
+      const { run: failedMx3Run } = (await failedMx3Get.json()) as { run: LabRunRecord };
+      assert.equal(failedMx3Run.verdict, "failed");
+      assert.notEqual(failedMx3Run.fidelity_status, "verified");
+      assert.equal(failedMx3Run.fidelity_status, "not_applicable");
+      const oracleExecArt = await fetch(
+        `${portal.baseUrl}/api/attempts/${failedMx3Enq.attempt_id}/artifacts/oracle_execution.json`,
+      );
+      assert.equal(oracleExecArt.status, 200);
+      const oracleExecBody = (await oracleExecArt.json()) as { fidelity_status: string };
+      assert.equal(oracleExecBody.fidelity_status, "not_applicable");
+    } finally {
+      rmSync(scratchDir, { recursive: true, force: true });
       await portal.stop();
     }
   });

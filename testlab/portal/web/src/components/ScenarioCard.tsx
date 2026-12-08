@@ -1,4 +1,5 @@
 import {
+  Activity,
   Check,
   CheckCircle2,
   Copy,
@@ -6,8 +7,10 @@ import {
   FileDiff,
   FilePlus2,
   FolderGit2,
+  GitBranch,
   History,
   ListChecks,
+  Network,
   Play,
   RotateCcw,
   ShieldCheck,
@@ -17,6 +20,7 @@ import { useEffect, useState } from "react";
 
 import type {
   EnvironmentRecord,
+  LabRunRecord,
   ProvisionerCheckoutInfo,
   RunnerNodeRecord,
   ScenarioAssertion,
@@ -34,12 +38,24 @@ import {
   testLevelLabel,
   type TargetRevisionSelection,
 } from "../model/v2Helpers";
+import { isPhysicalSolverStudy } from "../model/v3Helpers";
+import { CheckoutHistoryTab } from "./CheckoutHistoryTab";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ConvergenceChartsView } from "./ConvergenceChartsView";
 import { FreshnessBadge } from "./FreshnessBadge";
 import { ScenarioHistoryTab } from "./ScenarioHistoryTab";
+import { StudyDefinitionTab } from "./StudyDefinitionTab";
+import { SweepDagGraph } from "./SweepDagGraph";
 import { TargetRevisionBar } from "./TargetRevisionBar";
 
-export type ScenarioCardSubTab = "overview" | "history" | "assertions" | "yaml";
+export type ScenarioCardSubTab =
+  | "dag"
+  | "results"
+  | "definition"
+  | "history"
+  | "overview"
+  | "assertions"
+  | "yaml";
 
 export interface ScenarioCardProps {
   readonly scenario: ScenarioDetailRecord;
@@ -59,6 +75,12 @@ export interface ScenarioCardProps {
   readonly onOpenYamlTab: () => void;
   readonly queueing: boolean;
   readonly historyRefreshNonce?: number;
+  readonly campaignRefreshNonce?: number;
+  readonly recentRuns?: readonly LabRunRecord[];
+  readonly selectedCampaignId?: string | null;
+  readonly onSelectCampaignId?: (campaignId: string | null) => void;
+  readonly onScenarioUpdated?: (updated: ScenarioDetailRecord, newVersionId: string) => void;
+  readonly onRerunCampaignOnCommit?: (commitSha: string) => void;
   readonly targetRevision: TargetRevisionSelection;
   readonly onChangeTargetRevision: (next: TargetRevisionSelection) => void;
   readonly remoteStatus: RemoteStatusResponse | null;
@@ -72,6 +94,8 @@ export interface ScenarioCardProps {
   readonly provisionMode?: "reuse_or_build" | "rebuild";
   readonly onSelectProvisionMode?: (mode: "reuse_or_build" | "rebuild") => void;
 }
+
+const NOOP_SELECT_CAMPAIGN = (_campaignId: string | null): void => {};
 
 function qualificationLabel(status: ScenarioVersionRecord["qualification_status"]): string {
   switch (status) {
@@ -98,6 +122,8 @@ function summarizeAssertion(a: ScenarioAssertion): string {
       return `Wymagane potwierdzenie wykonania solvera${a.expected_profile ? ` (${a.expected_profile})` : ""}`;
     case "numeric.close":
       return `${a.actual.artifact}:${a.actual.field} vs ${a.reference.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
+    case "parity.close":
+      return `${a.actual.artifact}:${a.actual.field} vs ${a.baseline.source}:${a.baseline.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
   }
 }
 
@@ -129,6 +155,20 @@ export function ScenarioCard(props: ScenarioCardProps) {
       cancelled = true;
     };
   }, [showDiff, version.version_id]);
+
+  const isPhysical = isPhysicalSolverStudy(scenario);
+  const effectiveSubTab: ScenarioCardSubTab = isPhysical
+    ? props.activeSubTab === "dag" ||
+      props.activeSubTab === "results" ||
+      props.activeSubTab === "definition" ||
+      props.activeSubTab === "history"
+      ? props.activeSubTab
+      : props.activeSubTab === "assertions" || props.activeSubTab === "yaml"
+        ? "definition"
+        : "dag"
+    : props.activeSubTab === "dag" || props.activeSubTab === "results"
+      ? "overview"
+      : props.activeSubTab;
 
   const isActiveVersion = scenario.active_version_id === version.version_id;
   const hasExecutablePackage = (version.package_files ?? []).includes(version.entrypoint);
@@ -185,6 +225,14 @@ export function ScenarioCard(props: ScenarioCardProps) {
                   {purposeLabel(p)}
                 </span>
               ))}
+              {version.source_kind ? (
+                <span className="tl-pill tl-pill--solver tl-pill--mono">
+                  {version.source_kind === "mx3" ? "MuMax3 (.mx3)" : "Python Fullmag"}
+                </span>
+              ) : null}
+              {version.study_family ? (
+                <span className="tl-pill">{version.study_family}</span>
+              ) : null}
               {version.requested_lane ? (
                 <span className="tl-pill tl-pill--solver tl-pill--mono">
                   {laneLabel(version.requested_lane)}
@@ -352,54 +400,114 @@ export function ScenarioCard(props: ScenarioCardProps) {
         </div>
 
         {/* Sub-tab navigation synced to URL (?scenario=<id>&tab=<subtab>) */}
-        <div className="tl-subtabs-bar" role="tablist" aria-label="Zakładki karty scenariusza">
-          <button
-            type="button"
-            role="tab"
-            className="tl-center-tab"
-            aria-selected={props.activeSubTab === "overview"}
-            onClick={() => props.onSelectSubTab("overview")}
-            data-testid="scenario-subtab-overview"
-          >
-            <FolderGit2 size={13} aria-hidden="true" />
-            <span>Przegląd</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tl-center-tab"
-            aria-selected={props.activeSubTab === "history"}
-            onClick={() => props.onSelectSubTab("history")}
-            data-testid="scenario-subtab-history"
-          >
-            <History size={13} aria-hidden="true" />
-            <span>Historia wyników i regresje</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tl-center-tab"
-            aria-selected={props.activeSubTab === "assertions"}
-            onClick={() => props.onSelectSubTab("assertions")}
-            data-testid="scenario-subtab-assertions"
-          >
-            <ListChecks size={13} aria-hidden="true" />
-            <span>
-              Kroki i asercje ({version.manifest.steps.length}/{version.manifest.assertions.length})
-            </span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tl-center-tab"
-            aria-selected={props.activeSubTab === "yaml"}
-            onClick={() => props.onSelectSubTab("yaml")}
-            data-testid="scenario-subtab-yaml"
-          >
-            <FileCode2 size={13} aria-hidden="true" />
-            <span>Manifest YAML</span>
-          </button>
-        </div>
+        {isPhysical ? (
+          <div className="tl-subtabs-bar" role="tablist" aria-label="Zakładki badania fizycznego">
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "dag"}
+              onClick={() => props.onSelectSubTab("dag")}
+              data-testid="scenario-subtab-dag"
+            >
+              <Network size={13} aria-hidden="true" />
+              <span>Graf i postęp</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "results"}
+              onClick={() => props.onSelectSubTab("results")}
+              data-testid="scenario-subtab-results"
+            >
+              <Activity size={13} aria-hidden="true" />
+              <span>Wyniki i zbieżność</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "definition"}
+              onClick={() => props.onSelectSubTab("definition")}
+              data-testid="scenario-subtab-definition"
+            >
+              <FileCode2 size={13} aria-hidden="true" />
+              <span>Definicja i skrypty ({version.manifest.assertions.length})</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "history"}
+              onClick={() => props.onSelectSubTab("history")}
+              data-testid="scenario-subtab-history"
+            >
+              <GitBranch size={13} aria-hidden="true" />
+              <span>Historia checkoutów (A/B)</span>
+            </button>
+          </div>
+        ) : (
+          <div className="tl-subtabs-bar" role="tablist" aria-label="Zakładki karty scenariusza">
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "overview"}
+              onClick={() => props.onSelectSubTab("overview")}
+              data-testid="scenario-subtab-overview"
+            >
+              <FolderGit2 size={13} aria-hidden="true" />
+              <span>Przegląd</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "history"}
+              onClick={() => props.onSelectSubTab("history")}
+              data-testid="scenario-subtab-history"
+            >
+              <History size={13} aria-hidden="true" />
+              <span>Historia wyników i regresje</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "definition"}
+              onClick={() => props.onSelectSubTab("definition")}
+              data-testid="scenario-subtab-definition"
+            >
+              <FileCode2 size={13} aria-hidden="true" />
+              <span>Skrypty i wzorce</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "assertions"}
+              onClick={() => props.onSelectSubTab("assertions")}
+              data-testid="scenario-subtab-assertions"
+            >
+              <ListChecks size={13} aria-hidden="true" />
+              <span>
+                Kroki i asercje ({version.manifest.steps.length}/{version.manifest.assertions.length})
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "yaml"}
+              onClick={() => props.onSelectSubTab("yaml")}
+              data-testid="scenario-subtab-yaml"
+            >
+              <FileCode2 size={13} aria-hidden="true" />
+              <span>Manifest YAML</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {showDiff && diff ? (
@@ -449,17 +557,93 @@ export function ScenarioCard(props: ScenarioCardProps) {
         </div>
       ) : null}
 
-      {props.activeSubTab === "history" ? (
-        <ScenarioHistoryTab
-          scenarioId={scenario.scenario_id}
-          activeBranchLabel={activeBranchLabel}
-          refreshNonce={props.historyRefreshNonce}
-          busy={props.queueing}
+      {effectiveSubTab === "dag" ? (
+        <SweepDagGraph
+          scenario={scenario}
+          version={version}
+          selectedCampaignId={props.selectedCampaignId ?? null}
+          onSelectCampaignId={props.onSelectCampaignId ?? NOOP_SELECT_CAMPAIGN}
+          targetRevision={props.targetRevision}
+          checkouts={props.checkouts ?? []}
+          refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
           onOpenRun={props.onOpenRun}
-          onRepeatCommit={props.onRepeatCommit}
-          onRunCurrentBranch={() => props.onRunCurrentBranch(version.version_id)}
         />
-      ) : props.activeSubTab === "assertions" ? (
+      ) : effectiveSubTab === "results" ? (
+        <ConvergenceChartsView
+          scenarioId={scenario.scenario_id}
+          campaignId={props.selectedCampaignId ?? null}
+          refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
+        />
+      ) : effectiveSubTab === "definition" ? (
+        <>
+          <div className="tl-surface-card" style={{ padding: "10px 14px" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, justifyContent: "space-between" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <label className="tl-label" htmlFor="tl-def-version-select" style={{ margin: 0 }}>
+                  Aktywnie przeglądana wersja:
+                </label>
+                <select
+                  id="tl-def-version-select"
+                  className="tl-select tl-input--mono"
+                  style={{ width: "auto", minWidth: 210, height: 28, fontSize: 12 }}
+                  value={version.version_id}
+                  onChange={(e) => props.onSelectVersion(e.target.value)}
+                >
+                  {scenario.versions.map((v) => (
+                    <option key={v.version_id} value={v.version_id}>
+                      {v.version_id} ({v.qualification_status}
+                      {scenario.active_version_id === v.version_id ? " · AKTYWNA" : ""})
+                    </option>
+                  ))}
+                </select>
+                <span className="tl-pill tl-pill--mono">SHA-256: {version.package_sha256.slice(0, 12)}…</span>
+              </div>
+              <button
+                type="button"
+                className="fm-button fm-button--ghost"
+                style={{ paddingInline: 10, fontSize: 12 }}
+                onClick={props.onOpenYamlTab}
+              >
+                Pełny manifest YAML
+              </button>
+            </div>
+          </div>
+          <StudyDefinitionTab
+            scenario={scenario}
+            version={version}
+            recentRuns={props.recentRuns ?? []}
+            onVersionCreated={(updated, newVersionId) => {
+              props.onScenarioUpdated?.(updated, newVersionId);
+            }}
+          />
+        </>
+      ) : effectiveSubTab === "history" ? (
+        <>
+          {isPhysical ? (
+            <CheckoutHistoryTab
+              scenarioId={scenario.scenario_id}
+              refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
+              onOpenRun={props.onOpenRun}
+              onRerunCampaignOnCommit={(sha) => {
+                if (props.onRerunCampaignOnCommit) {
+                  props.onRerunCampaignOnCommit(sha);
+                } else {
+                  props.onRepeatCommit(sha, version.version_id);
+                }
+              }}
+            />
+          ) : null}
+          <ScenarioHistoryTab
+            scenarioId={scenario.scenario_id}
+            activeBranchLabel={activeBranchLabel}
+            refreshNonce={props.historyRefreshNonce}
+            busy={props.queueing}
+            onOpenRun={props.onOpenRun}
+            onRepeatCommit={props.onRepeatCommit}
+            onRunCurrentBranch={() => props.onRunCurrentBranch(version.version_id)}
+          />
+        </>
+      ) : effectiveSubTab === "assertions" ? (
         <>
           <div className="tl-surface-card">
             <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 600 }}>
@@ -515,7 +699,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
             </table>
           </div>
         </>
-      ) : props.activeSubTab === "yaml" ? (
+      ) : effectiveSubTab === "yaml" ? (
         <div className="tl-surface-card">
           <div className="tl-surface-card__header" style={{ marginBottom: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>

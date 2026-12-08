@@ -33,6 +33,7 @@ export type EvidenceTier =
 
 export type ExecutionAdapter =
   | "fullmag_solver"
+  | "mumax3_oracle"
   | "playwright_ui"
   | "repo_command"
   | "external_ci";
@@ -169,6 +170,30 @@ export interface NumericCloseAssertion {
     readonly field: string;
     readonly source?: string;
   };
+  readonly expected_value?: number | null;
+  readonly norm?: "abs" | "rel" | "l2" | "linf";
+  readonly source_line?: number | null;
+  readonly unit: string;
+  readonly atol: number;
+  readonly rtol: number;
+  readonly description?: string;
+}
+
+export interface ParityCloseAssertion {
+  readonly assertion_id: string;
+  readonly step_id: string;
+  readonly kind: "parity.close";
+  readonly actual: {
+    readonly artifact: string;
+    readonly field: string;
+  };
+  readonly baseline: {
+    readonly source: "oracle_mumax3" | "baseline_variant" | "analytical";
+    readonly variant_id?: string | null;
+    readonly field: string;
+  };
+  readonly norm?: "abs" | "rel" | "l2" | "linf";
+  readonly source_line?: number | null;
   readonly unit: string;
   readonly atol: number;
   readonly rtol: number;
@@ -180,7 +205,8 @@ export type ScenarioAssertion =
   | UiTextAssertion
   | UiValueAssertion
   | SolverCompletedAssertion
-  | NumericCloseAssertion;
+  | NumericCloseAssertion
+  | ParityCloseAssertion;
 
 export type AssertionKind = ScenarioAssertion["kind"];
 
@@ -244,6 +270,12 @@ export interface ScenarioDraftInput {
   readonly repo_suite_key?: string | null;
   readonly watch_paths?: readonly string[];
   readonly catalog_managed?: boolean;
+  readonly source_kind?: StudySourceKind;
+  readonly study_family?: string | null;
+  readonly package_files?: Record<string, string> | null;
+  readonly inline_references?: readonly ReferenceArtifactInput[] | null;
+  readonly default_variants?: readonly StudyVariantConfigRecord[] | null;
+  readonly fidelity_diagnostics?: readonly ImporterDiagnosticItem[] | null;
 }
 
 export interface ScenarioVersionRecord {
@@ -274,6 +306,10 @@ export interface ScenarioVersionRecord {
   readonly requested_lane: ExecutionLane | null;
   readonly repo_suite_key: string | null;
   readonly watch_paths: readonly string[];
+  readonly source_kind?: StudySourceKind;
+  readonly study_family?: string | null;
+  readonly default_variants?: readonly StudyVariantConfigRecord[];
+  readonly fidelity_diagnostics?: readonly ImporterDiagnosticItem[];
   readonly created_by: string;
   readonly created_at: string;
 }
@@ -320,6 +356,8 @@ export interface ScenarioRecord {
   readonly repo_suite_key: string | null;
   readonly watch_paths: readonly string[];
   readonly catalog_managed: boolean;
+  readonly source_kind?: StudySourceKind;
+  readonly study_family?: string | null;
   readonly freshness?: ScenarioFreshnessRecord | null;
   readonly created_at: string;
   readonly updated_at: string;
@@ -567,6 +605,21 @@ export interface RunAttemptRecord {
   readonly executed_built_at_utc?: string | null;
   readonly executed_product_version?: string | null;
   readonly resolved_lane?: ExecutionLane | null;
+  readonly solver_engine?: SolverEngineKind | null;
+  readonly discretization?: SolverDiscretization | null;
+  readonly device?: SolverDevice | null;
+  readonly precision?: SolverPrecision | null;
+  readonly requested_solver_spec?: SolverExecutionSpec | null;
+  readonly resolved_solver_spec?: ResolvedSolverSpec | null;
+  readonly execution_status?: ExecutionStatusKind | null;
+  readonly fidelity_status?: FidelityStatusKind | null;
+  readonly fidelity_checks?: readonly FidelityCheckRecord[];
+  readonly physics_verdict?: PhysicsVerdictKind | null;
+  readonly campaign_id?: string | null;
+  readonly campaign_node_id?: string | null;
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_value?: string | null;
+  readonly progress_pct?: number | null;
   readonly provenance_completeness?: ProvenanceCompleteness;
   readonly missing_provenance_fields?: readonly string[];
   readonly external_source?: string | null;
@@ -629,6 +682,21 @@ export interface LabRunRecord {
   readonly executed_built_at_utc?: string | null;
   readonly executed_product_version?: string | null;
   readonly resolved_lane?: ExecutionLane | null;
+  readonly solver_engine?: SolverEngineKind | null;
+  readonly discretization?: SolverDiscretization | null;
+  readonly device?: SolverDevice | null;
+  readonly precision?: SolverPrecision | null;
+  readonly requested_solver_spec?: SolverExecutionSpec | null;
+  readonly resolved_solver_spec?: ResolvedSolverSpec | null;
+  readonly execution_status?: ExecutionStatusKind | null;
+  readonly fidelity_status?: FidelityStatusKind | null;
+  readonly fidelity_checks?: readonly FidelityCheckRecord[];
+  readonly physics_verdict?: PhysicsVerdictKind | null;
+  readonly campaign_id?: string | null;
+  readonly campaign_node_id?: string | null;
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_value?: string | null;
+  readonly progress_pct?: number | null;
   readonly provenance_completeness?: ProvenanceCompleteness;
   readonly missing_provenance_fields?: readonly string[];
   readonly external_source?: string | null;
@@ -713,6 +781,9 @@ export interface WorkerClaimAssignment {
   readonly requested_ref?: string | null;
   readonly requested_node_id?: string | null;
   readonly requested_lane?: ExecutionLane | null;
+  readonly requested_solver_spec?: SolverExecutionSpec | null;
+  readonly campaign_id?: string | null;
+  readonly campaign_node_id?: string | null;
   readonly evidence_tier?: EvidenceTier;
   readonly execution_adapter?: ExecutionAdapter;
   readonly repo_suite_key?: string | null;
@@ -826,6 +897,10 @@ export interface WorkerCompleteAttemptRequest {
   readonly executed_commit_date?: string | null;
   readonly build_identity?: BuildIdentitySnapshot | null;
   readonly resolved_lane?: ExecutionLane | null;
+  readonly resolved_solver_spec?: ResolvedSolverSpec | null;
+  readonly fidelity_status?: FidelityStatusKind | null;
+  readonly fidelity_checks?: readonly FidelityCheckRecord[];
+  readonly unsupported_reason?: string | null;
   readonly target_execution_id?: string | null;
   readonly solver_duration_ms?: number | null;
   readonly evidence?: readonly Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[];
@@ -1171,7 +1246,8 @@ export interface PortalStreamMessage {
     | "worker.updated"
     | "pipeline_run.updated"
     | "suite_run.updated"
-    | "remote.updated";
+    | "remote.updated"
+    | "campaign.updated";
   readonly lab_run_id?: string;
   readonly attempt_id?: string;
   readonly payload: unknown;
@@ -1425,6 +1501,10 @@ export interface CiIngestRunRequest {
   readonly environment_id?: string | null;
   readonly profile?: string | null;
   readonly resolved_lane?: ExecutionLane | null;
+  readonly resolved_solver_spec?: ResolvedSolverSpec | null;
+  readonly fidelity_status?: FidelityStatusKind | null;
+  readonly fidelity_checks?: readonly FidelityCheckRecord[];
+  readonly unsupported_reason?: string | null;
   readonly target_execution_id?: string | null;
   readonly build_identity?: BuildIdentitySnapshot | null;
   readonly verdict: "passed" | "failed" | "cancelled" | "timed_out" | "infra_error";
@@ -1465,6 +1545,11 @@ export interface DeclarativeCatalogEntry {
   readonly steps: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
   readonly entrypoint_source?: string;
+  readonly source_kind?: StudySourceKind | null;
+  readonly study_family?: string | null;
+  readonly package_files?: Record<string, string>;
+  readonly default_variants?: readonly StudyVariantConfigRecord[];
+  readonly inline_references?: readonly ReferenceArtifactInput[];
 }
 
 export interface SuiteSelector {
@@ -1536,4 +1621,472 @@ export interface HubUpdateStatusSnapshot {
   readonly last_error: string | null;
   readonly last_backup_path: string | null;
   readonly log_tail: string;
+}
+
+// ── FullMagValid v3: Physical Study Workbench, Solver Matrix, Fidelity Gate, MuMax3 Oracle & Convergence ──
+
+export type StudySourceKind = "mx3" | "fullmag_python";
+export type SolverEngineKind = "fullmag" | "mumax3";
+export type SolverDiscretization = "fdm" | "fdm_multilayer" | "fem";
+export type SolverDevice = "cpu" | "gpu";
+export type SolverPrecision = "single" | "double";
+export type SolverExecutionMode = "strict" | "extended" | "hybrid";
+export type FemDemagStrategy = "auto" | "poisson_robin" | "poisson_dirichlet" | "fredkin_koehler";
+export type LlgIntegratorChoice = "heun" | "rk4" | "rk23" | "rk45" | "abm3";
+export type RelaxationAlgorithmChoice =
+  | "llg_overdamped"
+  | "projected_gradient_bb"
+  | "nonlinear_cg"
+  | "tangent_plane_implicit";
+
+export type ExecutionStatusKind =
+  | "completed"
+  | "failed"
+  | "timed_out"
+  | "infra_error"
+  | "unsupported_combination"
+  | "cancelled";
+
+export type FidelityStatusKind =
+  | "verified"
+  | "warning"
+  | "diverged"
+  | "not_applicable";
+
+export type PhysicsVerdictKind =
+  | "passed"
+  | "failed"
+  | "incomplete"
+  | "blocked_by_fidelity"
+  | "not_evaluated";
+
+export interface FemAirboxConfig {
+  readonly padding_factor: number;
+  readonly boundary: "poisson_robin" | "poisson_dirichlet";
+  readonly hmax_nm: number;
+  readonly hmin_nm?: number | null;
+  readonly growth_rate: number;
+}
+
+export interface SolverExecutionSpec {
+  readonly engine: SolverEngineKind;
+  readonly variant_id?: string | null;
+  readonly label?: string | null;
+  readonly discretization?: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly execution_mode?: SolverExecutionMode | null;
+  readonly fem_demag?: FemDemagStrategy | null;
+  readonly fem_airbox?: FemAirboxConfig | null;
+  readonly integrator?: LlgIntegratorChoice | null;
+  readonly relaxation?: RelaxationAlgorithmChoice | null;
+  readonly script_path?: string | null;
+  readonly effective_script_source?: "auto_generated" | "user_override" | null;
+  readonly effective_script_sha256?: string | null;
+  readonly oracle_cache_policy?: "reuse_by_script_hash" | "force_rerun" | null;
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_value?: string | null;
+  readonly sweep_param_numeric?: number | null;
+  readonly sweep_param_unit?: string | null;
+}
+
+export interface ResolvedSolverSpec {
+  readonly engine: SolverEngineKind;
+  readonly discretization?: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly fdm_precision_policy?: string | null;
+  readonly execution_mode?: SolverExecutionMode | null;
+  readonly fem_demag?: FemDemagStrategy | null;
+  readonly integrator?: LlgIntegratorChoice | null;
+  readonly relaxation?: RelaxationAlgorithmChoice | null;
+  readonly oracle_version?: string | null;
+  readonly gpu_name?: string | null;
+  readonly cuda_version?: string | null;
+  readonly script_sha256?: string | null;
+}
+
+export interface FidelityCheckRecord {
+  readonly check_id: string;
+  readonly label: string;
+  readonly expected: unknown;
+  readonly observed: unknown;
+  readonly passed: boolean;
+  readonly severity: "error" | "warning";
+  readonly source_line?: number | null;
+  readonly detail?: string | null;
+}
+
+export interface ImporterDiagnosticItem {
+  readonly line: number;
+  readonly construct: string;
+  readonly symbol: string;
+  readonly message: string;
+  readonly severity: "partial" | "unsupported";
+}
+
+export interface Mx3ExpectExpression {
+  readonly line: number;
+  readonly label: string;
+  readonly actual_expr: string;
+  readonly expected_value: number | null;
+  readonly tolerance: number | null;
+}
+
+export interface Mx3TranslateResponse {
+  readonly translator_source: "fullmag_importer" | "static_analyzer";
+  readonly study_py: string;
+  readonly diagnostics: readonly ImporterDiagnosticItem[];
+  readonly fidelity_status: FidelityStatusKind;
+  readonly extracted_expects: readonly Mx3ExpectExpression[];
+  readonly detected_grid: readonly [number, number, number] | null;
+  readonly detected_cell_m: readonly [number, number, number] | null;
+  readonly stages_detected: number;
+}
+
+export interface PlannerCapabilityCell {
+  readonly cell_id: string;
+  readonly engine: SolverEngineKind;
+  readonly label: string;
+  readonly discretization: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly fem_demag?: FemDemagStrategy | null;
+  readonly requires_airbox: boolean;
+  readonly supported: boolean;
+  readonly precision_policy_id: string | null;
+  readonly reason: string;
+}
+
+export interface StudyVariantConfigRecord {
+  readonly variant_id: string;
+  readonly label: string;
+  readonly spec: SolverExecutionSpec;
+  readonly enabled: boolean;
+  readonly auto_generated_script?: string | null;
+  readonly override_script?: string | null;
+}
+
+export interface RenderVariantsRequest {
+  readonly study_py: string;
+  readonly reference_mx3?: string | null;
+  readonly variants: readonly StudyVariantConfigRecord[];
+  readonly include_mumax3_oracle?: boolean;
+  readonly mumax3_include_sweep?: boolean;
+  readonly mumax3_force_rerun?: boolean;
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_unit?: string | null;
+  readonly sweep_points?: readonly { readonly label: string; readonly value: number }[];
+}
+
+export interface RenderedVariantJobPreview {
+  readonly job_index: number;
+  readonly node_id: string;
+  readonly variant_id: string;
+  readonly label: string;
+  readonly spec: SolverExecutionSpec;
+  readonly script_filename: string;
+  readonly script_source: "auto_generated" | "user_override" | "reference_mx3";
+  readonly effective_script: string;
+  readonly blocked: boolean;
+  readonly block_reason: string | null;
+  readonly target_environment_id: string;
+  readonly preferred_worker_hint: string;
+  readonly cache_policy: string;
+}
+
+export interface RenderVariantsResponse {
+  readonly total_simulations: number;
+  readonly runnable_simulations: number;
+  readonly blocked_simulations: number;
+  readonly jobs: readonly RenderedVariantJobPreview[];
+  readonly worker_summary: readonly {
+    readonly worker_hint: string;
+    readonly environment_id: string;
+    readonly job_count: number;
+  }[];
+  readonly capabilities: readonly PlannerCapabilityCell[];
+}
+
+export interface CampaignDagNodeRecord {
+  readonly node_id: string;
+  readonly kind: "root" | "oracle" | "variant_run" | "aggregation";
+  readonly branch_id: string;
+  readonly branch_label: string;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly lab_run_id: string | null;
+  readonly attempt_id: string | null;
+  readonly spec: SolverExecutionSpec | null;
+  readonly resolved_spec: ResolvedSolverSpec | null;
+  readonly status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  readonly execution_status: ExecutionStatusKind | null;
+  readonly fidelity_status: FidelityStatusKind | null;
+  readonly physics_verdict: PhysicsVerdictKind | null;
+  readonly verdict: Verdict | null;
+  readonly progress_pct: number;
+  readonly worker_id: string | null;
+  readonly duration_ms: number | null;
+  readonly vram_peak_bytes: number | null;
+  readonly ram_peak_bytes: number | null;
+  readonly cache_hit: boolean;
+  readonly primary_metric_label: string | null;
+  readonly primary_metric_value: number | null;
+  readonly primary_metric_unit: string | null;
+  readonly tolerance_budget_pct: number | null;
+}
+
+export interface CampaignDagEdgeRecord {
+  readonly from_node_id: string;
+  readonly to_node_id: string;
+  readonly style: "solid" | "reference_dashed";
+}
+
+export interface ComparisonCampaignRecord {
+  readonly campaign_id: string;
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly title: string;
+  readonly target_ref_kind: TargetRefKind | null;
+  readonly target_ref: string | null;
+  readonly target_checkout: string | null;
+  readonly target_commit_sha: string | null;
+  readonly target_node_id: string | null;
+  readonly target_dirty: boolean;
+  readonly baseline_mode: "oracle_mumax3" | "baseline_variant" | "analytical";
+  readonly baseline_run_id: string | null;
+  readonly sweep_param_name: string | null;
+  readonly sweep_param_unit: string | null;
+  readonly status: "queued" | "running" | "completed" | "cancelled";
+  readonly execution_summary: {
+    readonly total: number;
+    readonly completed: number;
+    readonly running: number;
+    readonly queued: number;
+    readonly failed: number;
+    readonly unsupported: number;
+  };
+  readonly fidelity_status: FidelityStatusKind;
+  readonly physics_summary: {
+    readonly passed: number;
+    readonly warn: number;
+    readonly failed: number;
+    readonly blocked: number;
+  };
+  readonly run_ids: readonly string[];
+  readonly nodes: readonly CampaignDagNodeRecord[];
+  readonly edges: readonly CampaignDagEdgeRecord[];
+  readonly requested_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface CreateCampaignInput {
+  readonly version_id?: string | null;
+  readonly title?: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_checkout?: string | null;
+  readonly target_commit?: string | null;
+  readonly target_node_id?: string | null;
+  readonly provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+  readonly force_rerun?: boolean;
+  readonly include_mumax3_oracle?: boolean;
+  readonly mumax3_include_sweep?: boolean;
+  readonly mumax3_force_rerun?: boolean;
+  readonly baseline_mode?: "oracle_mumax3" | "baseline_variant" | "analytical";
+  readonly variants: readonly StudyVariantConfigRecord[];
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_unit?: string | null;
+  readonly sweep_points?: readonly { readonly label: string; readonly value: number }[];
+  readonly requested_by?: string;
+  readonly idempotency_key?: string | null;
+}
+
+export interface AttemptNumericMetricRecord {
+  readonly metric_id: string;
+  readonly attempt_id: string;
+  readonly lab_run_id: string;
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly campaign_id: string | null;
+  readonly metric_key: string;
+  readonly unit: string;
+  readonly actual_value: number;
+  readonly expected_value: number | null;
+  readonly abs_error: number | null;
+  readonly rel_error: number | null;
+  readonly tolerance_budget_pct: number | null;
+  readonly solver_engine: SolverEngineKind;
+  readonly discretization: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly variant_label: string;
+  readonly sweep_param_name: string | null;
+  readonly sweep_param_numeric: number | null;
+  readonly commit_sha: string | null;
+  readonly commit_date: string | null;
+  readonly ref_name: string | null;
+  readonly is_dirty: boolean;
+  readonly verdict: Verdict | null;
+  readonly duration_ms: number | null;
+  readonly vram_peak_bytes: number | null;
+  readonly ram_peak_bytes: number | null;
+  readonly gpu_label: string | null;
+  readonly created_at: string;
+}
+
+export interface AlignedSeriesChannel {
+  readonly run_id: string;
+  readonly label: string;
+  readonly solver_engine: SolverEngineKind;
+  readonly discretization: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly is_baseline: boolean;
+  readonly y_values: readonly number[];
+  readonly delta_values: readonly number[];
+  readonly max_abs_error: number;
+  readonly l2_error: number;
+  readonly rel_l2_error: number | null;
+  readonly rms_error: number;
+  readonly tolerance_budget_pct: number | null;
+  readonly passed: boolean | null;
+  readonly duration_ms: number | null;
+  readonly speedup_vs_baseline: number | null;
+  readonly vram_peak_bytes: number | null;
+  readonly ram_peak_bytes: number | null;
+  readonly execution_status: ExecutionStatusKind | null;
+  readonly fidelity_status: FidelityStatusKind | null;
+  readonly physics_verdict: PhysicsVerdictKind | null;
+}
+
+export interface StudyResultsComparisonResponse {
+  readonly scenario_id: string;
+  readonly campaign_id: string | null;
+  readonly metric_key: string;
+  readonly x_label: string;
+  readonly x_unit: string;
+  readonly y_unit: string;
+  readonly baseline_run_id: string | null;
+  readonly x_values: readonly number[];
+  readonly atol: number | null;
+  readonly rtol: number | null;
+  readonly available_metrics: readonly string[];
+  readonly channels: readonly AlignedSeriesChannel[];
+  readonly scalar_rows: readonly {
+    readonly metric_key: string;
+    readonly unit: string;
+    readonly expected_value: number | null;
+    readonly values_by_run_id: Record<
+      string,
+      {
+        readonly actual: number;
+        readonly abs_error: number | null;
+        readonly rel_error: number | null;
+        readonly tolerance_budget_pct: number | null;
+      }
+    >;
+  }[];
+}
+
+export interface ConvergenceOrderSeries {
+  readonly series_key: string;
+  readonly label: string;
+  readonly solver_engine: SolverEngineKind;
+  readonly discretization: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly points: readonly {
+    readonly run_id: string;
+    readonly param_label: string;
+    readonly param_value: number;
+    readonly error: number;
+    readonly passed: boolean | null;
+  }[];
+  readonly observed_order_p: number | null;
+  readonly segment_orders: readonly number[];
+  readonly plateau_detected: boolean;
+  readonly finest_passed: boolean | null;
+}
+
+export interface StudyConvergenceResponse {
+  readonly scenario_id: string;
+  readonly campaign_id: string | null;
+  readonly metric_key: string;
+  readonly sweep_param_name: string;
+  readonly sweep_param_unit: string;
+  readonly threshold: number | null;
+  readonly target_order_p: number | null;
+  readonly series: readonly ConvergenceOrderSeries[];
+}
+
+export interface CheckoutTrendPoint {
+  readonly commit_sha: string;
+  readonly short_sha: string;
+  readonly commit_date: string | null;
+  readonly ref_label: string | null;
+  readonly is_dirty: boolean;
+  readonly run_count: number;
+  readonly median_value: number;
+  readonly min_value: number;
+  readonly max_value: number;
+  readonly stddev_value: number;
+  readonly median_abs_error: number | null;
+  readonly median_duration_ms: number | null;
+  readonly median_vram_bytes: number | null;
+  readonly criteria_versions: readonly string[];
+  readonly gpu_labels: readonly string[];
+  readonly runs: readonly {
+    readonly lab_run_id: string;
+    readonly version_id: string;
+    readonly actual_value: number;
+    readonly abs_error: number | null;
+    readonly verdict: Verdict | null;
+    readonly duration_ms: number | null;
+    readonly created_at: string;
+  }[];
+}
+
+export interface StudyCheckoutTrendsResponse {
+  readonly scenario_id: string;
+  readonly metric_key: string;
+  readonly unit: string;
+  readonly available_metrics: readonly string[];
+  readonly threshold: number | null;
+  readonly series: readonly {
+    readonly series_key: string;
+    readonly label: string;
+    readonly solver_engine: SolverEngineKind;
+    readonly discretization: SolverDiscretization | null;
+    readonly device: SolverDevice;
+    readonly precision: SolverPrecision;
+    readonly points: readonly CheckoutTrendPoint[];
+  }[];
+}
+
+export interface DraftCriteriaEvalRequest {
+  readonly lab_run_id: string;
+  readonly assertions: readonly ScenarioAssertion[];
+  readonly inline_references?: readonly ReferenceArtifactInput[];
+}
+
+export interface DraftCriteriaEvalItem {
+  readonly assertion_id: string;
+  readonly kind: AssertionKind;
+  readonly metric_key: string;
+  readonly observed: number | null;
+  readonly expected: number | null;
+  readonly unit: string;
+  readonly deviation: number | null;
+  readonly allowed: number | null;
+  readonly passed: boolean;
+  readonly reason: string | null;
+}
+
+export interface DraftCriteriaEvalResponse {
+  readonly lab_run_id: string;
+  readonly scenario_id: string;
+  readonly would_pass: boolean;
+  readonly results: readonly DraftCriteriaEvalItem[];
 }

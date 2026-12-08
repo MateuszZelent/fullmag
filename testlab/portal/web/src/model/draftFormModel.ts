@@ -200,6 +200,14 @@ export function formStateFromVersion(version: ScenarioVersionRecord, author: str
       base.unit = a.unit;
       base.atol = String(a.atol);
       base.rtol = String(a.rtol);
+    } else if (a.kind === "parity.close") {
+      base.actualArtifact = a.actual.artifact;
+      base.actualField = a.actual.field;
+      base.referenceField = a.baseline.field;
+      base.referenceSource = a.baseline.variant_id ?? a.baseline.source;
+      base.unit = a.unit;
+      base.atol = String(a.atol);
+      base.rtol = String(a.rtol);
     }
     return base;
   });
@@ -287,6 +295,30 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
             ...(row.referenceSha256.trim() ? { sha256: row.referenceSha256.trim() } : {}),
             field: row.referenceField.trim(),
             ...(row.referenceSource.trim() ? { source: row.referenceSource.trim() } : {}),
+          },
+          unit: row.unit.trim(),
+          atol: Number(row.atol),
+          rtol: Number(row.rtol),
+          ...desc,
+        };
+      case "parity.close":
+        return {
+          assertion_id: row.assertion_id.trim(),
+          step_id: row.step_id.trim(),
+          kind: "parity.close",
+          actual: {
+            artifact: row.actualArtifact.trim(),
+            field: row.actualField.trim(),
+          },
+          baseline: {
+            source:
+              row.referenceSource.trim() === "analytical"
+                ? "analytical"
+                : row.referenceSource.trim() === "baseline_variant"
+                  ? "baseline_variant"
+                  : "oracle_mumax3",
+            ...(row.referenceSource.trim() ? { variant_id: row.referenceSource.trim() } : {}),
+            field: row.referenceField.trim() || row.actualField.trim(),
           },
           unit: row.unit.trim(),
           atol: Number(row.atol),
