@@ -1,6 +1,5 @@
 //! Eigen endpoints — spectrum, mode, dispersion, branches.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -9,32 +8,72 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::Value;
 
-use crate::artifacts::{
-    parse_eigen_dispersion_csv, read_json_artifact_value, read_text_artifact_value,
-    try_resolve_artifact_path,
-};
+use crate::artifacts::parse_eigen_dispersion_csv;
 use crate::error::ApiError;
-use crate::session::current_artifact_dir;
-use crate::types::{AppState, CurrentLiveRequestContext, EigenDispersionResponse, EigenModeQuery};
+use crate::modal_artifact_source::{resolve_current_modal_artifact_source, ModalArtifactSource};
+use crate::types::{AppState, EigenDispersionResponse, EigenModeQuery};
 
-async fn current_artifact_dir_with_context(
-    state: &Arc<AppState>,
-) -> Result<(PathBuf, CurrentLiveRequestContext), ApiError> {
-    let request_context = crate::capture_current_live_request_context(state).await?;
-    let guard = state.current_live_state.read().await;
-    let snapshot = guard
-        .as_ref()
-        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-    let artifact_dir = current_artifact_dir(snapshot)
-        .ok_or_else(|| ApiError::not_found("no artifact directory for the active workspace"))?;
-    crate::ensure_current_live_request_context(
-        snapshot,
-        &request_context,
-        state
-            .current_live_session_epoch
-            .load(std::sync::atomic::Ordering::Acquire),
-    )?;
-    Ok((artifact_dir, request_context))
+async fn read_source_json_optional(
+    source: &ModalArtifactSource,
+    relative_path: &'static str,
+) -> Result<Option<Value>, ApiError> {
+    let source = source.clone();
+    tokio::task::spawn_blocking(move || {
+        Ok(source
+            .read_member_json(relative_path, super::results::MAX_RESULT_ARTIFACT_BYTES)?
+            .map(|(value, _)| value))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("read modal artifact task failed: {error}")))?
+}
+
+async fn read_source_json_required(
+    source: &ModalArtifactSource,
+    relative_path: &str,
+) -> Result<Value, ApiError> {
+    let source = source.clone();
+    let rel = relative_path.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        source.read_member_json(&rel, super::results::MAX_RESULT_ARTIFACT_BYTES)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("read modal artifact task failed: {error}")))??;
+    result.map(|(value, _)| value).ok_or_else(|| {
+        ApiError::not_found(format!(
+            "modal artifact `{relative_path}` not found in active generation"
+        ))
+    })
+}
+
+async fn read_source_text_required(
+    source: &ModalArtifactSource,
+    relative_path: &str,
+) -> Result<String, ApiError> {
+    let source = source.clone();
+    let rel = relative_path.to_owned();
+    let bytes = tokio::task::spawn_blocking(move || {
+        source.read_member_bytes(&rel, super::results::MAX_RESULT_ARTIFACT_BYTES)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("read modal artifact task failed: {error}")))??
+    .map(|(bytes, _)| bytes)
+    .ok_or_else(|| {
+        ApiError::not_found(format!(
+            "modal artifact `{relative_path}` not found in active generation"
+        ))
+    })?;
+    String::from_utf8(bytes).map_err(|error| {
+        ApiError::conflict(format!(
+            "invalid UTF-8 in modal artifact `{relative_path}`: {error}"
+        ))
+    })
+}
+
+fn eigen_mode_relative_path(sample_index: Option<u32>, mode_index: u32) -> String {
+    match sample_index {
+        Some(sample) => format!("eigen/modes/sample_{sample:04}/mode_{mode_index:04}.json"),
+        None => format!("eigen/modes/mode_{mode_index:04}.json"),
+    }
 }
 
 #[utoipa::path(
@@ -47,10 +86,9 @@ async fn current_artifact_dir_with_context(
     tag = "analysis"
 )]
 pub async fn get_spectrum(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let (artifact_dir, request_context) = current_artifact_dir_with_context(&state).await?;
+    let (source, request_context) = resolve_current_modal_artifact_source(&state).await?;
     for candidate in ["eigen/spectrum.json", "eigen/metadata/eigen_summary.json"] {
-        if try_resolve_artifact_path(&artifact_dir, candidate)?.is_some() {
-            let value = read_json_artifact_value(&artifact_dir, candidate)?;
+        if let Some(value) = read_source_json_optional(&source, candidate).await? {
             crate::validate_current_live_request_context(&state, &request_context).await?;
             return Ok(Json(value));
         }
@@ -70,8 +108,8 @@ pub async fn get_spectrum(State(state): State<Arc<AppState>>) -> Result<Json<Val
     tag = "analysis"
 )]
 pub async fn get_spectrum_v2(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let (artifact_dir, request_context) = current_artifact_dir_with_context(&state).await?;
-    let value = read_json_artifact_value(&artifact_dir, "eigen/spectrum.v2.json")?;
+    let (source, request_context) = resolve_current_modal_artifact_source(&state).await?;
+    let value = read_source_json_required(&source, "eigen/spectrum.v2.json").await?;
     crate::validate_current_live_request_context(&state, &request_context).await?;
     Ok(Json(value))
 }
@@ -93,8 +131,9 @@ pub async fn get_mode(
     State(state): State<Arc<AppState>>,
     Query(query): Query<EigenModeQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let (artifact_dir, request_context) = current_artifact_dir_with_context(&state).await?;
-    let value = read_selected_eigen_mode(&artifact_dir, query.sample_index, query.index)?;
+    let (source, request_context) = resolve_current_modal_artifact_source(&state).await?;
+    let relative_path = eigen_mode_relative_path(query.sample_index, query.index);
+    let value = read_source_json_required(&source, &relative_path).await?;
     crate::validate_current_live_request_context(&state, &request_context).await?;
     Ok(Json(value))
 }
@@ -116,24 +155,23 @@ pub async fn get_mode_v2(
     State(state): State<Arc<AppState>>,
     Path((sample_index, mode_index)): Path<(u32, u32)>,
 ) -> Result<Json<Value>, ApiError> {
-    let (artifact_dir, request_context) = current_artifact_dir_with_context(&state).await?;
-    let value = read_selected_eigen_mode(&artifact_dir, Some(sample_index), mode_index)?;
+    let (source, request_context) = resolve_current_modal_artifact_source(&state).await?;
+    let relative_path = eigen_mode_relative_path(Some(sample_index), mode_index);
+    let value = read_source_json_required(&source, &relative_path).await?;
     crate::validate_current_live_request_context(&state, &request_context).await?;
     Ok(Json(value))
 }
 
 // An explicit sample is authoritative. Missing, unreadable or malformed
 // sample artifacts must preserve their error instead of selecting a legacy mode.
+#[cfg(test)]
 fn read_selected_eigen_mode(
     artifact_dir: &std::path::Path,
     sample_index: Option<u32>,
     mode_index: u32,
 ) -> Result<Value, ApiError> {
-    let relative_path = match sample_index {
-        Some(sample) => format!("eigen/modes/sample_{sample:04}/mode_{mode_index:04}.json"),
-        None => format!("eigen/modes/mode_{mode_index:04}.json"),
-    };
-    read_json_artifact_value(artifact_dir, &relative_path)
+    let relative_path = eigen_mode_relative_path(sample_index, mode_index);
+    crate::artifacts::read_json_artifact_value(artifact_dir, &relative_path)
 }
 
 #[utoipa::path(
@@ -148,22 +186,15 @@ fn read_selected_eigen_mode(
 pub async fn get_dispersion(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<EigenDispersionResponse>, ApiError> {
-    let (artifact_dir, request_context) = current_artifact_dir_with_context(&state).await?;
-    let csv_path = if try_resolve_artifact_path(&artifact_dir, "eigen/dispersion.csv")?.is_some() {
+    let (source, request_context) = resolve_current_modal_artifact_source(&state).await?;
+    let csv_path = if source.contains_member("eigen/dispersion.csv") {
         "eigen/dispersion.csv"
     } else {
         "eigen/dispersion/branch_table.csv"
     };
-    let csv_content = read_text_artifact_value(&artifact_dir, csv_path)?;
+    let csv_content = read_source_text_required(&source, csv_path).await?;
     let path_metadata =
-        if try_resolve_artifact_path(&artifact_dir, "eigen/dispersion/path.json")?.is_some() {
-            Some(read_json_artifact_value(
-                &artifact_dir,
-                "eigen/dispersion/path.json",
-            )?)
-        } else {
-            None
-        };
+        read_source_json_optional(&source, "eigen/dispersion/path.json").await?;
     let response = EigenDispersionResponse {
         csv_path: csv_path.to_string(),
         path_metadata,
@@ -183,8 +214,8 @@ pub async fn get_dispersion(
     tag = "analysis"
 )]
 pub async fn get_dispersion_csv(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
-    let (artifact_dir, request_context) = current_artifact_dir_with_context(&state).await?;
-    let csv = read_text_artifact_value(&artifact_dir, "eigen/dispersion.csv")?;
+    let (source, request_context) = resolve_current_modal_artifact_source(&state).await?;
+    let csv = read_source_text_required(&source, "eigen/dispersion.csv").await?;
     crate::validate_current_live_request_context(&state, &request_context).await?;
     Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], csv).into_response())
 }
@@ -199,10 +230,9 @@ pub async fn get_dispersion_csv(State(state): State<Arc<AppState>>) -> Result<Re
     tag = "analysis"
 )]
 pub async fn get_branches(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let (artifact_dir, request_context) = current_artifact_dir_with_context(&state).await?;
-    match try_resolve_artifact_path(&artifact_dir, "eigen/branches.json")? {
-        Some(_) => {
-            let value = read_json_artifact_value(&artifact_dir, "eigen/branches.json")?;
+    let (source, request_context) = resolve_current_modal_artifact_source(&state).await?;
+    match read_source_json_optional(&source, "eigen/branches.json").await? {
+        Some(value) => {
             crate::validate_current_live_request_context(&state, &request_context).await?;
             Ok(Json(value))
         }
@@ -222,8 +252,8 @@ pub async fn get_branches(State(state): State<Arc<AppState>>) -> Result<Json<Val
     tag = "analysis"
 )]
 pub async fn get_branches_v2(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let (artifact_dir, request_context) = current_artifact_dir_with_context(&state).await?;
-    let value = read_json_artifact_value(&artifact_dir, "eigen/branches.v2.json")?;
+    let (source, request_context) = resolve_current_modal_artifact_source(&state).await?;
+    let value = read_source_json_required(&source, "eigen/branches.v2.json").await?;
     crate::validate_current_live_request_context(&state, &request_context).await?;
     Ok(Json(value))
 }

@@ -28,11 +28,7 @@ use crate::router_v2::handlers::analysis::results::{
     resolve_saved_run_artifact_dir_with_project, resolve_saved_run_candidate,
     AnalysisResultDatasetCatalogResource, AnalysisResultDatasetManifestResource,
 };
-use crate::router_v2::handlers::data::fields::{
-    build_run_scoped_field_mesh_response_with_fallback_mesh,
-    build_run_scoped_field_vector_response_with_fallback_mesh,
-    RunScopedFemMesh,
-};
+use crate::router_v2::handlers::data::fields::RunScopedFemMesh;
 use crate::router_v2::handlers::data::tables::table_column_meta;
 use crate::schemas::analysis_sessionless::{
     AnalysisSidecarDocument, AnalysisSidecarQuery, RunScopedFieldQuery, RunScopedFolderQuery,
@@ -381,7 +377,7 @@ pub async fn get_sessionless_run_field_vector(
     Query(query): Query<RunScopedFieldQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let artifact_dir = resolve_run_or_folder_artifact_dir(
+    let source = crate::modal_artifact_source::resolve_run_or_folder_modal_source(
         &state,
         &run_id,
         query.folder_path.as_deref(),
@@ -396,8 +392,8 @@ pub async fn get_sessionless_run_field_vector(
     )
     .await;
     tokio::task::spawn_blocking(move || {
-        build_run_scoped_field_vector_response_with_fallback_mesh(
-            &artifact_dir,
+        crate::router_v2::handlers::data::fields::build_run_scoped_field_vector_response_with_fallback_mesh_and_source(
+            &source,
             &run_id,
             &quantity_id,
             &query,
@@ -427,7 +423,7 @@ pub async fn get_sessionless_run_field_mesh(
     Query(query): Query<RunScopedFolderQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let artifact_dir = resolve_run_or_folder_artifact_dir(
+    let source = crate::modal_artifact_source::resolve_run_or_folder_modal_source(
         &state,
         &run_id,
         query.folder_path.as_deref(),
@@ -442,8 +438,8 @@ pub async fn get_sessionless_run_field_mesh(
     )
     .await;
     tokio::task::spawn_blocking(move || {
-        build_run_scoped_field_mesh_response_with_fallback_mesh(
-            &artifact_dir,
+        crate::router_v2::handlers::data::fields::build_run_scoped_field_mesh_response_with_fallback_mesh_and_source(
+            &source,
             &run_id,
             &quantity_id,
             &headers,

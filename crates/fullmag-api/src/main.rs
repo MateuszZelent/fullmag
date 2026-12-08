@@ -94,6 +94,7 @@ mod live_stage_initial_state;
 mod live_accepted_execution;
 mod live_retirement;
 mod live_accepted_projection;
+mod modal_artifact_source;
 mod live_scene_preparation;
 mod live_authored_initial_state;
 mod live_authored_damping;

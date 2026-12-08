@@ -44,7 +44,7 @@ const MAX_PAGE_LIMIT: usize = 500;
 const MAX_INLINE_AXIS_VALUES: usize = 256;
 // Transitional JSON/CSV adapters have a raw-byte budget. Large datasets belong on
 // the bounded binary data plane; this is not a bound on serde's parsed heap.
-pub(super) const MAX_RESULT_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_RESULT_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1244,14 +1244,14 @@ async fn load_result_indices_for_run_with_project(
 ) -> Result<ResultIndexCollection, ApiError> {
     let active_snapshot = {
         let current = state.current_live_state.read().await;
-        current.as_ref().and_then(|snapshot| {
+        current.as_ref().map(|snapshot| {
             let run_id = snapshot
                 .run
                 .as_ref()
                 .map(|run| run.run_id.clone())
                 .unwrap_or_else(|| snapshot.session.run_id.clone());
-            let artifact_dir = crate::session::current_artifact_dir(snapshot)?;
-            Some((run_id, artifact_dir))
+            let artifact_dir = crate::session::current_artifact_dir(snapshot);
+            (run_id, artifact_dir)
         })
     };
 
@@ -1263,8 +1263,20 @@ async fn load_result_indices_for_run_with_project(
 
     let mut collection = if targets_active {
         load_result_indices(state).await?
+    } else if let Some(cas_loaded) =
+        try_load_cas_modal_result_indices_for_run(state, requested_run_id).await?
+    {
+        let mut loaded = cas_loaded;
+        bridge_session_store_solution_sets_into_collection(
+            state,
+            requested_run_id,
+            &mut loaded.datasets,
+        );
+        loaded
     } else {
-        let active_dir = active_snapshot.as_ref().map(|(_, dir)| dir.as_path());
+        let active_dir = active_snapshot
+            .as_ref()
+            .and_then(|(_, dir)| dir.as_deref());
         if let Some(saved_dir) = resolve_saved_run_artifact_dir_with_project(
             state,
             active_dir,
@@ -1295,7 +1307,7 @@ async fn load_result_indices_for_run_with_project(
     let available_runs = count_available_result_runs(
         state,
         active_snapshot.as_ref().map(|(id, _)| id.as_str()),
-        active_snapshot.as_ref().map(|(_, dir)| dir.as_path()),
+        active_snapshot.as_ref().and_then(|(_, dir)| dir.as_deref()),
         (!targets_active).then_some(requested_run_id),
     );
     let comparison_available = available_runs > 1;
@@ -2394,7 +2406,153 @@ fn bridge_session_store_solution_sets_into_collection(
     }
 }
 
+async fn try_load_cas_modal_result_indices_for_run(
+    state: &Arc<AppState>,
+    run_id: &str,
+) -> Result<Option<ResultIndexCollection>, ApiError> {
+    let Some(store_root) = state.submit_store_root.clone() else {
+        return Ok(None);
+    };
+    let run_id_owned = run_id.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<Option<ResultIndexCollection>, ApiError> {
+        let Ok(store) = fullmag_session::SessionStore::open_existing(&store_root) else {
+            return Ok(None);
+        };
+        let store = Arc::new(store);
+        let Some(resolved) =
+            crate::modal_artifact_source::resolve_cas_modal_source_for_run(&store, &run_id_owned)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(load_modal_result_indices_from_cas_source(
+            &resolved.source,
+            &run_id_owned,
+        )?))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("load CAS result indices task failed: {error}")))?
+}
+
+fn load_modal_result_indices_from_cas_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    run_id: &str,
+) -> Result<ResultIndexCollection, ApiError> {
+    let manifest = source.cas_manifest().ok_or_else(|| {
+        ApiError::internal("load_modal_result_indices_from_cas_source requires CasManifest")
+    })?;
+    let generation_id = Some(manifest.generation_id.as_str());
+    let stage_id = manifest.owner.step_id.as_str();
+    let mut datasets = Vec::new();
+
+    if let Some((value, digest)) =
+        source.read_member_json("eigen/field_sweep.v1.json", MAX_RESULT_ARTIFACT_BYTES)?
+    {
+        let payload =
+            match decode_frequency_domain_artifact_payload("eigen/field_sweep.v1.json", value)? {
+                FrequencyDomainJsonArtifactPayload::FieldSweep(payload) => payload,
+                _ => {
+                    return Err(ApiError::internal(
+                        "eigen/field_sweep.v1 artifact decoded to an unexpected payload",
+                    ));
+                }
+            };
+        datasets.push(build_field_sweep_index(
+            payload,
+            digest,
+            run_id,
+            stage_id,
+            generation_id,
+        )?);
+    }
+
+    if let Some((value, digest)) =
+        source.read_member_json("eigen/spectrum.v3.json", MAX_RESULT_ARTIFACT_BYTES)?
+    {
+        let payload =
+            match decode_frequency_domain_artifact_payload("eigen/spectrum.v3.json", value)? {
+                FrequencyDomainJsonArtifactPayload::SpectrumV3(payload) => payload,
+                _ => {
+                    return Err(ApiError::internal(
+                        "eigen/spectrum.v3 artifact decoded to an unexpected payload",
+                    ));
+                }
+            };
+        let scope_metadata = spectrum_output_scope_metadata_from_snapshot(
+            source.read_member_json("frequency_domain/manifest.v1.json", MAX_RESULT_ARTIFACT_BYTES)?,
+        )?;
+        datasets.push(build_spectrum_v3_index_with_generation(
+            payload,
+            digest,
+            run_id,
+            stage_id,
+            scope_metadata,
+            generation_id,
+        )?);
+    } else if let Some((value, digest)) =
+        source.read_member_json("eigen/spectrum.v2.json", MAX_RESULT_ARTIFACT_BYTES)?
+    {
+        let payload =
+            match decode_frequency_domain_artifact_payload("eigen/spectrum.v2.json", value)? {
+                FrequencyDomainJsonArtifactPayload::Spectrum(payload) => payload,
+                _ => {
+                    return Err(ApiError::internal(
+                        "eigen/spectrum.v2 artifact decoded to an unexpected payload",
+                    ));
+                }
+            };
+        let scope_metadata = spectrum_output_scope_metadata_from_snapshot(
+            source.read_member_json("frequency_domain/manifest.v1.json", MAX_RESULT_ARTIFACT_BYTES)?,
+        )?;
+        datasets.push(build_spectrum_v2_index(
+            payload,
+            digest,
+            run_id,
+            stage_id,
+            scope_metadata,
+        )?);
+    }
+
+    Ok(ResultIndexCollection {
+        run_id: run_id.to_string(),
+        datasets,
+    })
+}
+
 async fn load_result_indices(state: &Arc<AppState>) -> Result<ResultIndexCollection, ApiError> {
+    match crate::modal_artifact_source::resolve_current_modal_artifact_source(state).await {
+        Ok((
+            source @ crate::modal_artifact_source::ModalArtifactSource::CasManifest { .. },
+            request_context,
+        )) => {
+            let run_id = {
+                let current = state.current_live_state.read().await;
+                let snapshot = current
+                    .as_ref()
+                    .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+                snapshot
+                    .run
+                    .as_ref()
+                    .map(|run| run.run_id.clone())
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| snapshot.session.run_id.clone())
+            };
+            let collection = tokio::task::spawn_blocking(move || {
+                load_modal_result_indices_from_cas_source(&source, &run_id)
+            })
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!("load CAS current result indices failed: {error}"))
+            })??;
+            crate::validate_current_live_request_context(state, &request_context).await?;
+            return Ok(collection);
+        }
+        Ok((
+            crate::modal_artifact_source::ModalArtifactSource::LocalDirectory { .. },
+            _,
+        )) => {}
+        Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {}
+        Err(error) => return Err(error),
+    }
     let request_context = crate::capture_current_live_request_context(state).await?;
     let owner_snapshot = capture_result_owner_snapshot(state).await?;
     let artifact_dir = owner_snapshot.artifact_dir;
@@ -5565,7 +5723,7 @@ fn read_result_artifact_snapshot_with_identity_in_generation(
 
 /// Return the exact bounded bytes and digest read from either a committed
 /// generation member or the explicitly unverified legacy directory path.
-pub(super) fn read_result_artifact_bytes_snapshot_in_generation(
+pub(crate) fn read_result_artifact_bytes_snapshot_in_generation(
     artifact_dir: &Path,
     artifact_path: &str,
     generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,

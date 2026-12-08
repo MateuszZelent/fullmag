@@ -16,7 +16,11 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use fullmag_session::{FmsTaskLifecycle, RunDeletionBlocked, SessionStore, StoreWriterBusy};
+use fullmag_application::{WorkerEvent, WorkerEventEnvelope};
+use fullmag_session::{
+    FmsCoordinatorJournalDirection, FmsTaskLifecycle, RunDeletionBlocked, SessionStore,
+    StoreWriterBusy,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -24,14 +28,17 @@ use crate::accepted_study_worker::recovered_modal_publication::{
     recover_modal_publication, RecoverModalPublicationRequest, RecoverModalPublicationResponse,
 };
 use crate::error::ApiError;
+use crate::modal_artifact_source::{
+    resolve_cas_modal_source_for_run, resolve_run_or_folder_modal_source, ModalArtifactSource,
+    MAX_MODAL_MANIFEST_CONTROL_BYTES,
+};
 use crate::router_v2::handlers::analysis::frequency_domain::{
     decode_frequency_domain_artifact_payload, FrequencyDomainArtifactGenerationStatus,
     FrequencyDomainJsonArtifactResource,
 };
 use crate::router_v2::handlers::analysis::results::{
-    read_result_artifact_snapshot_in_generation, resolve_worker_attempt_analysis_dir,
+    resolve_worker_attempt_analysis_dir, MAX_RESULT_ARTIFACT_BYTES,
 };
-use crate::router_v2::handlers::analysis::sessionless_data::resolve_run_or_folder_artifact_dir;
 use crate::schemas::analysis_sessionless::RunScopedFolderQuery;
 use crate::types::AppState;
 
@@ -81,6 +88,12 @@ pub struct AnalysisRunCatalogItem {
     pub k_point_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_generation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     pub tasks: Vec<AnalysisRunTaskSummary>,
 }
 
@@ -159,11 +172,31 @@ fn inspect_analysis_dir_summary(
     Option<usize>,
     Option<usize>,
 ) {
-    let generation = fullmag_runner::artifact_generation::capture(analysis_dir)
-        .ok()
-        .flatten();
-    let gen_ref = generation.as_ref();
+    let Ok(source) = ModalArtifactSource::from_local_root(analysis_dir.to_path_buf()) else {
+        return (
+            AnalysisRunCapabilities {
+                has_fourier_spectrum: false,
+                has_eigenmodes: false,
+                has_response: false,
+                has_hysteresis: false,
+                has_tables: false,
+            },
+            None,
+            None,
+            None,
+        );
+    };
+    inspect_modal_source_summary(&source)
+}
 
+fn inspect_modal_source_summary(
+    source: &ModalArtifactSource,
+) -> (
+    AnalysisRunCapabilities,
+    Option<usize>,
+    Option<usize>,
+    Option<usize>,
+) {
     let mut caps = AnalysisRunCapabilities {
         has_fourier_spectrum: false,
         has_eigenmodes: false,
@@ -175,52 +208,59 @@ fn inspect_analysis_dir_summary(
     let mut saved_mode_count: Option<usize> = None;
     let mut k_point_count: Option<usize> = None;
 
-    if let Ok(Some((fourier_val, _))) = read_result_artifact_snapshot_in_generation(
-        analysis_dir,
+    for fourier_rel in [
         "eigen/fourier_spectrum.v1.json",
-        gen_ref,
-    ) {
-        caps.has_fourier_spectrum = true;
-        caps.has_eigenmodes = true;
-        if let Some(modes) = fourier_val.get("modes").and_then(serde_json::Value::as_array) {
-            mode_count = Some(modes.len());
-        }
-        if let Some(kvecs) = fourier_val
-            .get("k_vectors_rad_per_m")
-            .and_then(serde_json::Value::as_array)
+        "eigen/fourier-spectrum.v1.json",
+    ] {
+        if let Ok(Some((fourier_val, _))) =
+            source.read_member_json(fourier_rel, MAX_MODAL_MANIFEST_CONTROL_BYTES)
         {
-            k_point_count = Some(kvecs.len());
+            caps.has_fourier_spectrum = true;
+            caps.has_eigenmodes = true;
+            if let Some(modes) = fourier_val.get("modes").and_then(serde_json::Value::as_array) {
+                mode_count = Some(modes.len());
+            }
+            if let Some(kvecs) = fourier_val
+                .get("k_vectors_rad_per_m")
+                .and_then(serde_json::Value::as_array)
+            {
+                k_point_count = Some(kvecs.len());
+            }
+            break;
         }
     }
 
-    if let Ok(Some((spec_val, _))) = read_result_artifact_snapshot_in_generation(
-        analysis_dir,
-        "eigen/spectrum.v2.json",
-        gen_ref,
-    ) {
-        caps.has_eigenmodes = true;
-        if mode_count.is_none() {
-            if let Some(modes) = spec_val.get("modes").and_then(serde_json::Value::as_array) {
-                mode_count = Some(modes.len());
-            } else if let Some(samples) =
-                spec_val.get("samples").and_then(serde_json::Value::as_array)
-            {
-                let total: usize = samples
-                    .iter()
-                    .filter_map(|s| s.get("modes").and_then(serde_json::Value::as_array))
-                    .map(Vec::len)
-                    .sum();
-                if total > 0 {
-                    mode_count = Some(total);
+    for spec_rel in ["eigen/spectrum.v2.json", "eigen/spectrum.v3.json"] {
+        if let Ok(Some((spec_val, _))) =
+            source.read_member_json(spec_rel, MAX_MODAL_MANIFEST_CONTROL_BYTES)
+        {
+            caps.has_eigenmodes = true;
+            if mode_count.is_none() {
+                if let Some(modes) = spec_val.get("modes").and_then(serde_json::Value::as_array) {
+                    mode_count = Some(modes.len());
+                } else if let Some(samples) =
+                    spec_val.get("samples").and_then(serde_json::Value::as_array)
+                {
+                    let total: usize = samples
+                        .iter()
+                        .filter_map(|s| s.get("modes").and_then(serde_json::Value::as_array))
+                        .map(Vec::len)
+                        .sum();
+                    if total > 0 {
+                        mode_count = Some(total);
+                    }
+                    if k_point_count.is_none() && !samples.is_empty() {
+                        k_point_count = Some(samples.len());
+                    }
                 }
             }
+            break;
         }
     }
 
-    if let Ok(Some((sel_val, _))) = read_result_artifact_snapshot_in_generation(
-        analysis_dir,
+    if let Ok(Some((sel_val, _))) = source.read_member_json(
         "eigen/mode_output_selection.v1.json",
-        gen_ref,
+        MAX_MODAL_MANIFEST_CONTROL_BYTES,
     ) {
         if let Some(indices) = sel_val
             .get("saved_mode_indices")
@@ -232,32 +272,153 @@ fn inspect_analysis_dir_summary(
         }
     }
 
+    if saved_mode_count.is_none() && source.cas_manifest().is_some() {
+        let mut unique_saved_modes = std::collections::BTreeSet::new();
+        for path in source
+            .list_member_paths_under("eigen/modes/")
+            .into_iter()
+            .chain(source.list_member_paths_under("eigen/mode_fields/"))
+        {
+            let parts: Vec<&str> = path.split('/').collect();
+            if parts.len() >= 4
+                && parts[2].starts_with("sample_")
+                && parts[3].starts_with("mode_")
+                && (path.ends_with(".json")
+                    || path.contains(".field.zarr/")
+                    || path.contains(".zarr/")
+                    || path.ends_with("/vector.bin"))
+            {
+                let stem = parts[3]
+                    .trim_end_matches(".json")
+                    .trim_end_matches(".field.zarr")
+                    .trim_end_matches(".zarr");
+                unique_saved_modes.insert((parts[2].to_string(), stem.to_string()));
+            }
+        }
+        if !unique_saved_modes.is_empty() {
+            saved_mode_count = Some(unique_saved_modes.len());
+        }
+    }
+
+    if !caps.has_eigenmodes {
+        for rel in [
+            "eigen/branches.v2.json",
+            "eigen/dispersion.csv",
+            "eigen/field_sweep.v1.json",
+            "frequency_domain/manifest.v1.json",
+        ] {
+            if source.contains_member(rel) {
+                caps.has_eigenmodes = true;
+                break;
+            }
+        }
+    }
+
     for rel in [
         "response/magnetic_response_sweep.v3.json",
         "response/magnetic_response_sweep.v2.json",
         "response/magnetic_response_sweep.v1.json",
     ] {
-        if read_result_artifact_snapshot_in_generation(analysis_dir, rel, gen_ref)
-            .ok()
-            .flatten()
-            .is_some()
-        {
+        if source.contains_member(rel) {
             caps.has_response = true;
             break;
         }
     }
 
-    if analysis_dir.join("hysteresis_points.json").is_file()
-        || analysis_dir.join("hysteresis").is_dir()
-    {
-        caps.has_hysteresis = true;
-    }
+    if let Some(analysis_dir) = source.local_root() {
+        if analysis_dir.join("hysteresis_points.json").is_file()
+            || analysis_dir.join("hysteresis").is_dir()
+        {
+            caps.has_hysteresis = true;
+        }
 
-    if analysis_dir.join("scalars.csv").is_file() || analysis_dir.join("table.txt").is_file() {
-        caps.has_tables = true;
+        if analysis_dir.join("scalars.csv").is_file() || analysis_dir.join("table.txt").is_file() {
+            caps.has_tables = true;
+        }
     }
 
     (caps, mode_count, saved_mode_count, k_point_count)
+}
+
+fn extract_run_failure_reason(
+    store: &SessionStore,
+    run_id: &str,
+    tasks: &[fullmag_session::FmsTaskCatalogEntry],
+) -> Option<String> {
+    if let Ok(mut receipts) = store.list_worker_process_exit_receipts(run_id) {
+        receipts.sort_by(|a, b| {
+            a.observed_at
+                .cmp(&b.observed_at)
+                .then_with(|| a.ownership_epoch.cmp(&b.ownership_epoch))
+                .then_with(|| a.receipt_id.cmp(&b.receipt_id))
+        });
+        for receipt in receipts.iter().rev() {
+            if let Some(reason) = receipt
+                .failure_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(reason.to_string());
+            }
+            if !receipt.status_success {
+                if receipt.timed_out {
+                    return Some("worker process timed out".to_string());
+                }
+                if receipt.stop_requested {
+                    return Some("worker process stopped before completion".to_string());
+                }
+                if let Some(code) = receipt.exit_code {
+                    return Some(format!("worker exited with code {code}"));
+                }
+            }
+        }
+    }
+
+    let failed_task_ids: std::collections::HashSet<&str> = tasks
+        .iter()
+        .filter(|task| task.lifecycle == FmsTaskLifecycle::Failed)
+        .map(|task| task.task_id.as_str())
+        .collect();
+    if !failed_task_ids.is_empty() {
+        if let Ok(mut entries) = store.read_coordinator_journal(run_id) {
+            entries.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.ownership_epoch.cmp(&b.ownership_epoch))
+                    .then_with(|| a.sequence.cmp(&b.sequence))
+            });
+            for entry in entries.iter().rev() {
+                if !failed_task_ids.contains(entry.task_id.as_str())
+                    || entry.direction != FmsCoordinatorJournalDirection::Event
+                {
+                    continue;
+                }
+                if let Ok(envelope) = serde_json::from_value::<WorkerEventEnvelope>(entry.payload.clone()) {
+                    if let WorkerEvent::Failed { reason, .. } = envelope.event {
+                        let trimmed = reason.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for task in tasks.iter().rev() {
+        if task.lifecycle != FmsTaskLifecycle::Failed {
+            continue;
+        }
+        if let fullmag_session::FmsTaskReadiness::Blocked { reason } = &task.readiness {
+            let trimmed = reason.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    None
 }
 
 fn detect_run_tables_on_disk(run_dir: &Path) -> bool {
@@ -374,10 +535,10 @@ pub async fn list_analysis_runs(
         let Some(store_root) = store_root.filter(|p| p.is_dir()) else {
             return Ok(Vec::new());
         };
-        let store = match SessionStore::open_existing(&store_root) {
+        let store = Arc::new(match SessionStore::open_existing(&store_root) {
             Ok(s) => s,
             Err(_) => return Ok(Vec::new()),
-        };
+        });
         let intents = store.list_run_intents().unwrap_or_default();
         let mut out = Vec::with_capacity(intents.len());
 
@@ -423,6 +584,25 @@ pub async fn list_analysis_runs(
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string);
 
+            let cas_resolved = resolve_cas_modal_source_for_run(&store, &run_id)
+                .ok()
+                .flatten();
+            let (recovery_status, recovered_generation_id) = cas_resolved
+                .as_ref()
+                .filter(|resolved| resolved.source.is_recovered())
+                .map(|resolved| {
+                    (
+                        Some("recovered".to_string()),
+                        resolved.source.generation_id().map(ToOwned::to_owned),
+                    )
+                })
+                .unwrap_or((None, None));
+            let failure_reason = if lifecycle == "failed" {
+                extract_run_failure_reason(&store, &run_id, tasks_raw)
+            } else {
+                None
+            };
+
             let analysis_dir = resolve_worker_attempt_analysis_dir(&run_dir)
                 .or_else(|| {
                     if run_dir.join("artifacts").is_dir() {
@@ -431,21 +611,26 @@ pub async fn list_analysis_runs(
                         Some(run_dir.clone())
                     }
                 });
-            let (mut capabilities, mode_count, saved_mode_count, k_point_count) = analysis_dir
-                .as_deref()
-                .map(inspect_analysis_dir_summary)
-                .unwrap_or((
-                    AnalysisRunCapabilities {
-                        has_fourier_spectrum: false,
-                        has_eigenmodes: false,
-                        has_response: false,
-                        has_hysteresis: false,
-                        has_tables: false,
-                    },
-                    None,
-                    None,
-                    None,
-                ));
+            let (mut capabilities, mode_count, saved_mode_count, k_point_count) =
+                if let Some(resolved) = cas_resolved.as_ref() {
+                    inspect_modal_source_summary(&resolved.source)
+                } else {
+                    analysis_dir
+                        .as_deref()
+                        .map(inspect_analysis_dir_summary)
+                        .unwrap_or((
+                            AnalysisRunCapabilities {
+                                has_fourier_spectrum: false,
+                                has_eigenmodes: false,
+                                has_response: false,
+                                has_hysteresis: false,
+                                has_tables: false,
+                            },
+                            None,
+                            None,
+                            None,
+                        ))
+                };
             if !capabilities.has_tables && detect_run_tables_on_disk(&run_dir) {
                 capabilities.has_tables = true;
             }
@@ -503,6 +688,9 @@ pub async fn list_analysis_runs(
                 saved_mode_count,
                 k_point_count,
                 parameter_summary,
+                recovery_status,
+                recovered_generation_id,
+                failure_reason,
                 tasks,
             });
         }
@@ -549,6 +737,9 @@ pub async fn list_analysis_runs(
                             k_point_count,
                             saved_mode_count,
                         ),
+                        recovery_status: None,
+                        recovered_generation_id: None,
+                        failure_reason: None,
                         tasks: Vec::new(),
                     },
                 );
@@ -840,7 +1031,7 @@ async fn read_run_scoped_frequency_domain_json(
     artifact_paths: &[&str],
     resource_key_suffix: &str,
 ) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
-    let artifact_dir = resolve_run_or_folder_artifact_dir(
+    let source = resolve_run_or_folder_modal_source(
         state,
         run_id,
         query.folder_path.as_deref(),
@@ -854,24 +1045,27 @@ async fn read_run_scoped_frequency_domain_json(
     let resource_key = format!("/v2/analysis/runs/{run_id}/{resource_key_suffix}");
 
     tokio::task::spawn_blocking(move || -> Result<FrequencyDomainJsonArtifactResource, ApiError> {
-        let generation = fullmag_runner::artifact_generation::capture(&artifact_dir)
-            .map_err(|e| ApiError::internal(format!("capture frequency-domain generation: {e}")))?;
         for rel in &paths_owned {
             if let Some((payload_value, content_digest)) =
-                read_result_artifact_snapshot_in_generation(
-                    &artifact_dir,
-                    rel,
-                    generation.as_ref(),
-                )?
+                source.read_member_json(rel, MAX_RESULT_ARTIFACT_BYTES)?
             {
                 let payload = decode_frequency_domain_artifact_payload(rel, payload_value)?;
-                let generation_id = generation
-                    .as_ref()
-                    .map(|g| g.commit.generation_id.clone());
-                let generation_status = Some(match generation.as_ref() {
-                    Some(_) => FrequencyDomainArtifactGenerationStatus::MemberVerifiedUnbound,
-                    None => FrequencyDomainArtifactGenerationStatus::LegacyUnverified,
+                let generation_id = source.generation_id().map(ToOwned::to_owned);
+                let generation_status = Some(if let Some(manifest) = source.cas_manifest() {
+                    if manifest.owner.run_id == run_id_owned {
+                        FrequencyDomainArtifactGenerationStatus::MemberVerifiedOwnerBound
+                    } else {
+                        FrequencyDomainArtifactGenerationStatus::MemberVerifiedUnbound
+                    }
+                } else if generation_id.is_some() {
+                    FrequencyDomainArtifactGenerationStatus::MemberVerifiedUnbound
+                } else {
+                    FrequencyDomainArtifactGenerationStatus::LegacyUnverified
                 });
+                let artifact_set_id = source
+                    .generation_id()
+                    .map(ToOwned::to_owned)
+                    .or_else(|| source.local_root().map(|p| p.to_string_lossy().to_string()));
                 return Ok(FrequencyDomainJsonArtifactResource {
                     schema_version: schema_owned,
                     status: "ready".to_string(),
@@ -882,10 +1076,12 @@ async fn read_run_scoped_frequency_domain_json(
                     generation_id,
                     generation_status,
                     content_digest: Some(content_digest),
-                    artifact_set_id: Some(artifact_dir.to_string_lossy().to_string()),
-                    session_id: None,
+                    artifact_set_id,
+                    session_id: source
+                        .cas_manifest()
+                        .map(|m| m.owner.session_id.clone()),
                     run_id: Some(run_id_owned),
-                    stage_id: None,
+                    stage_id: source.cas_manifest().map(|m| m.owner.step_id.clone()),
                     mesh_generation_id: None,
                     missing_reason: None,
                 });
@@ -1323,5 +1519,364 @@ mod tests {
             .is_object());
         assert!(openapi["components"]["schemas"]["RecoverModalPublicationRequest"].is_object());
         assert!(openapi["components"]["schemas"]["RecoverModalPublicationResponse"].is_object());
+    }
+
+    #[tokio::test]
+    async fn cas_modal_runs_serve_catalog_fourier_current_and_fmvp5_when_attempt_dir_deleted_and_delete_frees_cas() {
+        use crate::accepted_study_worker::recovered_modal_publication::tests::setup_failed_modal_attempt;
+        use fullmag_application::MODAL_EIGEN_MANIFEST_SCHEMA_V2;
+        use fullmag_runner::artifact_generation::{publish_immutable, PublicationOwner};
+        use fullmag_session::frequency_domain_artifact_generation::GENERATION_DIRECTORY;
+
+        let fixture = setup_failed_modal_attempt(false);
+        let gen_hex = fixture
+            .generation_id
+            .strip_prefix("sha256:")
+            .expect("prefixed generation id");
+        let gen_dir = fixture
+            .generation_root
+            .join(GENERATION_DIRECTORY)
+            .join(gen_hex);
+
+        // Build a matching 4-node FEM mesh + mode metadata + Zarr chunk + Fourier spectrum
+        // so both FMVP v5 field vector, FMMT v2 mesh, Fourier, and spectrum endpoints serve end-to-end.
+        let fem_mesh = fullmag_runner::FemMeshPayload {
+            mesh_name: "cas-modal-mesh".into(),
+            mesh_id: "mesh:cas-modal-mesh".into(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+            element_markers: vec![1],
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            object_segments: Vec::new(),
+            mesh_parts: Vec::new(),
+            domain_mesh_mode: None,
+            domain_frame: None,
+            generation_id: Some("mesh-gen-cas-1".into()),
+            per_domain_quality: std::collections::HashMap::new(),
+            build_report: None,
+        };
+        let mesh_fp = fullmag_runner::fem_mesh_topology_fingerprint(&fem_mesh);
+        let mesh_bytes = serde_json::to_vec(&fem_mesh).unwrap();
+
+        // 4 nodes * 3 components * 2 (real, imag) f64 = 24 f64 = 192 bytes.
+        let mut zarr_bytes = Vec::with_capacity(24 * 8);
+        for i in 0..24 {
+            zarr_bytes.extend_from_slice(&((i + 1) as f64 * 0.25).to_le_bytes());
+        }
+        let zarr_rel = "eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0";
+        let mode_meta_bytes = serde_json::to_vec(&json!({
+            "schema_version": "eigen_mode_artifact.v2",
+            "sample_index": 0,
+            "mode_index": 0,
+            "component_count": 3,
+            "complex_pair_count": 12,
+            "payload_value_count": 24,
+            "available_views": ["complex", "amplitude", "real", "imag", "phase", "phase_rotated_real"],
+            "default_view": "phase_rotated_real",
+            "default_phase_rad": 0.0,
+            "component_basis": "global_xyz",
+            "zarr_chunk_path": zarr_rel,
+            "source_mesh_identity": {
+                "indexing": "full_domain_node_order",
+                "topology_fingerprint": mesh_fp,
+                "node_count": 4
+            }
+        }))
+        .unwrap();
+        let fourier_bytes = serde_json::to_vec(&json!({
+            "schema_version": "eigen_fourier_spectrum.v1",
+            "weighting": "fem_volume",
+            "components": ["x"],
+            "k_vectors_rad_per_m": [[0.0, 0.0, 0.0], [1.0e6, 0.0, 0.0]],
+            "modes": [
+                {"mode_index": 0, "frequency_hz": 1.1e9, "intensity_total": [1.0, 0.5], "intensity_by_component": {"x": [1.0, 0.5]}},
+                {"mode_index": 1, "frequency_hz": 2.3e9, "intensity_total": [0.2, 0.9], "intensity_by_component": {"x": [0.2, 0.9]}}
+            ]
+        }))
+        .unwrap();
+        let sel_bytes = serde_json::to_vec(&json!({ "saved_mode_indices": [0] })).unwrap();
+
+        let owner = PublicationOwner {
+            run_id: fixture.run_id.clone(),
+            stage_id: fixture.step_id.clone(),
+            stage_kind: "eigenmodes".into(),
+        };
+        let augmented_commit = publish_immutable(
+            &fixture.generation_root,
+            Some(owner),
+            vec![
+                (
+                    "frequency_domain/manifest.v1.json".into(),
+                    std::fs::read(gen_dir.join("frequency_domain/manifest.v1.json")).unwrap(),
+                ),
+                (
+                    "eigen/diagnostics/solver.v1.json".into(),
+                    std::fs::read(gen_dir.join("eigen/diagnostics/solver.v1.json")).unwrap(),
+                ),
+                (
+                    "eigen/spectrum.v2.json".into(),
+                    std::fs::read(gen_dir.join("eigen/spectrum.v2.json")).unwrap(),
+                ),
+                ("eigen/fourier_spectrum.v1.json".into(), fourier_bytes.clone()),
+                ("eigen/mode_output_selection.v1.json".into(), sel_bytes),
+                ("eigen/modes/sample_0000/mode_0000.json".into(), mode_meta_bytes),
+                (zarr_rel.into(), zarr_bytes.clone()),
+                ("metadata.json".into(), mesh_bytes),
+            ],
+        )
+        .expect("republish augmented immutable modal generation");
+
+        let recovery = recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "recover full modal generation before attempt dir deletion".into(),
+            },
+        )
+        .expect("recover modal publication");
+        assert_eq!(recovery.generation_id, augmented_commit.generation_id);
+
+        // Identify the member CAS blobs before removing worker-attempts/.
+        let zarr_hash = fullmag_session::hex_sha256(&zarr_bytes);
+        let fourier_hash = fullmag_session::hex_sha256(&fourier_bytes);
+        let solution_set = fixture
+            .store
+            .solution_sets()
+            .read(&recovery.solution_set_id)
+            .unwrap()
+            .expect("recovered solution set must exist");
+        let manifest_object_ref = solution_set.members[0]
+            .artifacts
+            .iter()
+            .find(|a| {
+                a.schema_id == format!(
+                    "{}@{}",
+                    fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID,
+                    fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_VERSION
+                )
+            })
+            .expect("modal manifest ref in SolutionSet")
+            .object_ref
+            .clone();
+        let manifest_bytes = fixture.store.cas().get(&manifest_object_ref).unwrap().unwrap();
+        let manifest_val: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(manifest_val["schema_version"], MODAL_EIGEN_MANIFEST_SCHEMA_V2);
+
+        // Delete the entire worker-attempts/ directory on disk!
+        let worker_attempts_dir = fixture
+            .store
+            .root()
+            .join("runs")
+            .join(&fixture.run_id)
+            .join("worker-attempts");
+        std::fs::remove_dir_all(&worker_attempts_dir).expect("delete worker-attempts directory");
+        assert!(!worker_attempts_dir.exists());
+
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let state = {
+            let mut s = (*state).clone();
+            s.submit_store_root = Some(fixture.store.root().to_path_buf());
+            // Bind active current session to the recovered failed modal run WITHOUT any local artifact_dir.
+            let mut snap = state.current_live_state.read().await.clone().unwrap();
+            snap.session.session_id = fixture.session_id.clone();
+            snap.session.run_id = fixture.run_id.clone();
+            snap.run = Some(crate::types::RunManifest {
+                run_id: fixture.run_id.clone(),
+                session_id: fixture.session_id.clone(),
+                status: "failed".into(),
+                total_steps: 0,
+                final_time: None,
+                final_e_ex: None,
+                final_e_demag: None,
+                final_e_ext: None,
+                final_e_ani: None,
+                final_e_dmi: None,
+                final_e_rotated_dmi: None,
+                final_e_total: None,
+                artifact_dir: String::new(),
+            });
+            snap.fem_mesh = Some(crate::shared_mesh::SharedFemMesh::from(fem_mesh.clone()));
+            *s.current_live_state.write().await = Some(snap);
+            Arc::new(s)
+        };
+        let app = build_v2_router().with_state(state.clone());
+
+        // 1. GET /v2/analysis/runs lists recovered run with recovery fields & CAS-derived capabilities.
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/analysis/runs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap();
+        let catalog: AnalysisRunCatalogResponse = serde_json::from_slice(&list_bytes).unwrap();
+        let item = catalog
+            .runs
+            .iter()
+            .find(|r| r.run_id == fixture.run_id)
+            .expect("recovered run must appear in catalog");
+        assert_eq!(item.lifecycle, "failed");
+        assert_eq!(item.recovery_status.as_deref(), Some("recovered"));
+        assert_eq!(
+            item.recovered_generation_id.as_deref(),
+            Some(augmented_commit.generation_id.as_str())
+        );
+        assert!(item.failure_reason.as_deref().is_some_and(|s| s.contains("modal completion")));
+        assert!(item.capabilities.has_eigenmodes);
+        assert!(item.capabilities.has_fourier_spectrum);
+        assert_eq!(item.mode_count, Some(2));
+        assert_eq!(item.saved_mode_count, Some(1));
+        assert_eq!(item.k_point_count, Some(2));
+
+        // 2. Run-scoped Fourier spectrum, datasets, and FMVP v5 / FMMT v2 endpoints serve from CAS.
+        let fourier_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/{}/frequency-domain/eigen/fourier-spectrum.v1",
+                        fixture.run_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fourier_resp.status(), StatusCode::OK);
+
+        let datasets_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v2/analysis/runs/{}/datasets", fixture.run_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(datasets_resp.status(), StatusCode::OK);
+
+        let fmvp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/{}/fields/analysis:eigen:sample-0000:mode-0000/samples/vector",
+                        fixture.run_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fmvp_resp.status(), StatusCode::OK);
+        let fmvp_bytes = to_bytes(fmvp_resp.into_body(), 1024 * 1024).await.unwrap();
+        assert!(fmvp_bytes.starts_with(b"FMVP"), "expected FMVP binary frame");
+
+        let fmmt_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/{}/fields/analysis:eigen:sample-0000:mode-0000/mesh",
+                        fixture.run_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fmmt_resp.status(), StatusCode::OK);
+
+        // 3. Current-session endpoints ALSO serve the recovered run from CAS when worker-attempts/ is gone.
+        for path in [
+            "/v2/sessions/current/analysis/eigen/spectrum.v2",
+            "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
+            "/v2/sessions/current/analysis/frequency-domain/eigen/mode-field/0/0/meta",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "GET {path} should succeed from CAS");
+        }
+        let cur_vec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/sessions/current/data/fields/analysis:eigen:sample-0000:mode-0000/samples/vector?expected_artifact_generation_id={}",
+                        augmented_commit.generation_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cur_vec_resp.status(), StatusCode::OK);
+
+        // 4. Clear active session run binding so DELETE /v2/analysis/runs/{run_id} is allowed,
+        // delete the run, and verify gc_preview() flags member CAS blobs as reclaimable.
+        {
+            let mut guard = state.current_live_state.write().await;
+            if let Some(snap) = guard.as_mut() {
+                snap.run = None;
+                snap.session.run_id.clear();
+            }
+        }
+        let delete_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v2/analysis/runs/{}", fixture.run_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delete_resp.status(), StatusCode::OK);
+
+        let gc_plan = fixture.store.gc_preview().expect("gc_preview after delete");
+        assert!(
+            gc_plan.candidates.iter().any(|h| h == &zarr_hash),
+            "Zarr chunk CAS object must be reclaimable after deleting run"
+        );
+        assert!(
+            gc_plan.candidates.iter().any(|h| h == &fourier_hash),
+            "Fourier spectrum CAS object must be reclaimable after deleting run"
+        );
+        assert!(
+            gc_plan.candidates.iter().any(|h| h == &manifest_object_ref),
+            "Modal manifest v2 CAS object must be reclaimable after deleting run"
+        );
     }
 }
