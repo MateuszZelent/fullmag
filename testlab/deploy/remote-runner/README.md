@@ -17,7 +17,21 @@ docker compose --env-file testlab/deploy/remote-runner/.env -f testlab/deploy/re
 
 # Oba runnery jednocześnie:
 docker compose --env-file testlab/deploy/remote-runner/.env -f testlab/deploy/remote-runner/compose.yaml --profile all up -d --build
+
+# Oba runnery + GPU NVIDIA i lokalny MuMax3 Oracle (bez /var/run/docker.sock):
+docker compose --env-file testlab/deploy/remote-runner/.env \
+  -f testlab/deploy/remote-runner/compose.yaml \
+  -f testlab/deploy/remote-runner/compose.mumax3-gpu.yaml \
+  --profile all up -d --build
 ```
+
+### MuMax3 Oracle na stacji roboczej z GPU
+
+Nakładka `compose.mumax3-gpu.yaml` przekazuje GPU NVIDIA do `runner-solver`, montuje binarkę `mumax3` oraz biblioteki `libcufft`/`libcurand` w trybie **tylko do odczytu** (bez `/var/run/docker.sock`) i zapisuje skompilowane kernele PTX w nazwanym wolumenie `mumax3_kernel_cache`. Worker automatycznie wykrywa `FULLMAGVALID_MUMAX3_BIN` i dopisuje `mumax3` do swoich `capabilities`. Upewnij się, że token workera w Hubie ma włączone środowisko `env-mumax3-oracle`.
+
+### Provisioner checkoutów (`systemd --user`)
+
+Aby utrzymać lokalnego agenta `fullmag-provisioner` z automatycznym restartem po restarcie WSL/Linux, uruchom `testlab/deploy/remote-runner/start-provisioner.mjs` jako usługę `systemd --user` z `Restart=always`.
 
 ## Bezpieczeństwo i odwoływanie dostępu
 

@@ -10,9 +10,12 @@ services:
       FULLMAGVALID_HUB_URL: ${FULLMAGVALID_HUB_URL:-https://valid.fullmag.mzelent.pl:8443}
       FULLMAGVALID_WORKER_ID: ${FMV_SOLVER_WORKER_ID:-}
       FULLMAGVALID_WORKER_TOKEN: ${FMV_SOLVER_WORKER_TOKEN:-}
-      FULLMAGVALID_ENVIRONMENT_IDS: ${FMV_SOLVER_ENVS:-env-solver-cpu,env-solver-gpu,env-fullmag-solver,env-fullmag-solver-gpu,env-fullmag-repo-unit}
+      FULLMAGVALID_ENVIRONMENT_IDS: ${FMV_SOLVER_ENVS:-env-solver-cpu,env-solver-gpu,env-fullmag-solver,env-fullmag-solver-gpu,env-fullmag-repo-unit,env-mumax3-oracle}
       FULLMAGVALID_POLL_INTERVAL_MS: ${FMV_POLL_INTERVAL_MS:-1500}
       TESTLAB_DISABLE_GPU_PROBE: ${FMV_DISABLE_GPU_PROBE:-0}
+      FULLMAGVALID_MUMAX3_BIN: ${FULLMAGVALID_MUMAX3_BIN:-}
+      FULLMAGVALID_MUMAX3_DOCKER_IMAGE: ${FULLMAGVALID_MUMAX3_DOCKER_IMAGE:-}
+      FULLMAGVALID_MUMAX3_CACHE_DIR: ${FULLMAGVALID_MUMAX3_CACHE_DIR:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

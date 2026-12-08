@@ -323,9 +323,16 @@ if [ "$1" = "-v" ]; then
   exit 0
 fi
 OUT_DIR=""
-if [ "$1" = "-o" ]; then
-  OUT_DIR="$2"
-fi
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    OUT_DIR="$2"
+    shift 2
+  elif [ "$1" = "-cache" ]; then
+    shift 2
+  else
+    shift
+  fi
+done
 mkdir -p "$OUT_DIR"
 cat > "$OUT_DIR/table.txt" <<'EOF'
 # t (s)\tmx ()\tmy ()\tmz ()\tE_total (J)
@@ -334,6 +341,7 @@ cat > "$OUT_DIR/table.txt" <<'EOF'
 1e-9\t0.01\t0.0\t0.9999\t-2.0e-18
 EOF
 echo "//expect dE0/dE1 : 5.78e-7 (want 0 +/- 1e-6): OK"
+echo "//energy_ratio_R : 3.4916015629784036e-07 OK"
 sleep 0.08
 exit 0
 `,
@@ -481,6 +489,13 @@ save_study_results(
       assert.equal(mxRun.verdict, "passed");
       assert.equal(mxRun.resolved_solver_spec?.engine, "mumax3");
       assert.match(mxRun.resolved_solver_spec?.oracle_version ?? "", /mumax3/);
+      const mxObsRes = await fetch(
+        `${portal.baseUrl}/api/attempts/${mxRun.attempts[0]!.attempt_id}/artifacts/observables.json`,
+      );
+      assert.equal(mxObsRes.status, 200);
+      const mxObs = (await mxObsRes.json()) as Record<string, number>;
+      assert.ok(Math.abs((mxObs.dE0_dE1 ?? 0) - 5.78e-7) < 1e-12);
+      assert.ok(Math.abs((mxObs.energy_ratio_R ?? 0) - 3.4916015629784036e-7) < 1e-14);
 
       // 3. Verify fail-closed missing_oracle_capability when MuMax3 binary & docker image are absent
       const runMissingRes = await fetch(`${portal.baseUrl}/api/runs`, {
