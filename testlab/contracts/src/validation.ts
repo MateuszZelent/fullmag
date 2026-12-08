@@ -3,6 +3,7 @@ import type {
   ExecutionAdapter,
   ExecutionLane,
   NumericCloseAssertion,
+  ParityCloseAssertion,
   ProductArea,
   ResourceKind,
   ScenarioAssertion,
@@ -31,7 +32,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isSafeRelativePath(rawPath: string): boolean {
+export function isSafeRelativePath(rawPath: string): boolean {
   const normalized = rawPath.replace(/\\/g, "/").trim();
   if (!normalized || normalized.includes("\0") || normalized.startsWith("/")) {
     return false;
@@ -72,6 +73,7 @@ export const VALID_EVIDENCE_TIERS: readonly EvidenceTier[] = [
 ];
 export const VALID_EXECUTION_ADAPTERS: readonly ExecutionAdapter[] = [
   "fullmag_solver",
+  "mumax3_oracle",
   "playwright_ui",
   "repo_command",
   "external_ci",
@@ -702,6 +704,22 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           });
         }
 
+        const rawExpectedVal = (numAssertion as { expected_value?: unknown }).expected_value;
+        const expectedValue =
+          typeof rawExpectedVal === "number" && Number.isFinite(rawExpectedVal)
+            ? rawExpectedVal
+            : undefined;
+        const rawNorm = (numAssertion as { norm?: unknown }).norm;
+        const norm =
+          rawNorm === "abs" || rawNorm === "rel" || rawNorm === "l2" || rawNorm === "linf"
+            ? rawNorm
+            : undefined;
+        const rawSourceLine = (numAssertion as { source_line?: unknown }).source_line;
+        const sourceLine =
+          typeof rawSourceLine === "number" && Number.isInteger(rawSourceLine) && rawSourceLine >= 1
+            ? rawSourceLine
+            : undefined;
+
         normalizedAssertions.push({
           assertion_id: assertionId,
           step_id: stepId,
@@ -712,6 +730,122 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
             field: refField,
             ...(refSource ? { source: refSource } : {}),
           },
+          ...(expectedValue !== undefined ? { expected_value: expectedValue } : {}),
+          ...(norm ? { norm } : {}),
+          ...(sourceLine !== undefined ? { source_line: sourceLine } : {}),
+          unit,
+          atol: validAtol ? rawAtol : 0,
+          rtol: validRtol ? rawRtol : 0,
+          ...(description ? { description } : {}),
+        });
+      } else if (kind === "parity.close") {
+        const parityAssertion = rawAssertion as unknown as ParityCloseAssertion;
+        const actualArtifact =
+          typeof parityAssertion.actual?.artifact === "string"
+            ? parityAssertion.actual.artifact.trim()
+            : "";
+        const actualField =
+          typeof parityAssertion.actual?.field === "string"
+            ? parityAssertion.actual.field.trim()
+            : "";
+        const baselineSource = parityAssertion.baseline?.source;
+        const baselineField =
+          typeof parityAssertion.baseline?.field === "string"
+            ? parityAssertion.baseline.field.trim()
+            : "";
+        const baselineVariantId =
+          typeof parityAssertion.baseline?.variant_id === "string" &&
+          parityAssertion.baseline.variant_id.trim().length > 0
+            ? parityAssertion.baseline.variant_id.trim()
+            : undefined;
+        const unit = typeof parityAssertion.unit === "string" ? parityAssertion.unit.trim() : "";
+        const rawAtol = (parityAssertion as { atol?: unknown }).atol;
+        const rawRtol = (parityAssertion as { rtol?: unknown }).rtol;
+        const validAtol = typeof rawAtol === "number" && Number.isFinite(rawAtol) && rawAtol >= 0;
+        const validRtol = typeof rawRtol === "number" && Number.isFinite(rawRtol) && rawRtol >= 0;
+        const rawNorm = (parityAssertion as { norm?: unknown }).norm;
+        const norm =
+          rawNorm === "abs" || rawNorm === "rel" || rawNorm === "l2" || rawNorm === "linf"
+            ? rawNorm
+            : "linf";
+        const rawSourceLine = (parityAssertion as { source_line?: unknown }).source_line;
+        const sourceLine =
+          typeof rawSourceLine === "number" && Number.isInteger(rawSourceLine) && rawSourceLine >= 1
+            ? rawSourceLine
+            : undefined;
+
+        if (!actualArtifact || !isSafeRelativePath(actualArtifact)) {
+          errors.push({
+            field: `${prefix}.actual.artifact`,
+            code: "INVALID_PARITY_ACTUAL",
+            message: "parity.close wymaga bezpiecznej ścieżki względnej actual.artifact.",
+          });
+        }
+        if (!actualField) {
+          errors.push({
+            field: `${prefix}.actual.field`,
+            code: "INVALID_PARITY_ACTUAL",
+            message: "parity.close wymaga nazwy pola actual.field.",
+          });
+        }
+        if (
+          baselineSource !== "oracle_mumax3" &&
+          baselineSource !== "baseline_variant" &&
+          baselineSource !== "analytical"
+        ) {
+          errors.push({
+            field: `${prefix}.baseline.source`,
+            code: "INVALID_PARITY_BASELINE",
+            message:
+              "parity.close wymaga baseline.source ('oracle_mumax3', 'baseline_variant' lub 'analytical').",
+          });
+        }
+        if (!baselineField) {
+          errors.push({
+            field: `${prefix}.baseline.field`,
+            code: "INVALID_PARITY_BASELINE",
+            message: "parity.close wymaga nazwy pola baseline.field.",
+          });
+        }
+        if (!unit) {
+          errors.push({
+            field: `${prefix}.unit`,
+            code: "INVALID_UNIT",
+            message: "parity.close wymaga określenia jednostki SI.",
+          });
+        }
+        if (!validAtol) {
+          errors.push({
+            field: `${prefix}.atol`,
+            code: "INVALID_ATOL",
+            message: "Tolerancja atol w parity.close musi być liczbą nieujemną.",
+          });
+        }
+        if (!validRtol) {
+          errors.push({
+            field: `${prefix}.rtol`,
+            code: "INVALID_RTOL",
+            message: "Tolerancja rtol w parity.close musi być liczbą nieujemną.",
+          });
+        }
+
+        normalizedAssertions.push({
+          assertion_id: assertionId,
+          step_id: stepId,
+          kind,
+          actual: { artifact: actualArtifact, field: actualField },
+          baseline: {
+            source:
+              baselineSource === "oracle_mumax3" ||
+              baselineSource === "baseline_variant" ||
+              baselineSource === "analytical"
+                ? baselineSource
+                : "oracle_mumax3",
+            ...(baselineVariantId ? { variant_id: baselineVariantId } : {}),
+            field: baselineField,
+          },
+          norm,
+          ...(sourceLine !== undefined ? { source_line: sourceLine } : {}),
           unit,
           atol: validAtol ? rawAtol : 0,
           rtol: validRtol ? rawRtol : 0,
@@ -722,7 +856,7 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           field: `${prefix}.kind`,
           code: "INVALID_ASSERTION_KIND",
           message:
-            "Dozwolone typy asercji testlab/v1: ui.visible, ui.text, ui.value, solver.completed, numeric.close.",
+            "Dozwolone typy asercji testlab/v1: ui.visible, ui.text, ui.value, solver.completed, numeric.close, parity.close.",
         });
       }
     });
@@ -734,7 +868,9 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
       (a) => a.kind === "ui.visible" || a.kind === "ui.text" || a.kind === "ui.value",
     );
     const hasSolverCompleted = normalizedAssertions.some((a) => a.kind === "solver.completed");
-    const hasNumericClose = normalizedAssertions.some((a) => a.kind === "numeric.close");
+    const hasNumericClose = normalizedAssertions.some(
+      (a) => a.kind === "numeric.close" || a.kind === "parity.close",
+    );
 
     if (mode === "ui" && uiScope === "interface_only") {
       if (!hasUiAssertion) {

@@ -43,6 +43,7 @@ const ASSERTION_LABELS: Record<AssertionKind, string> = {
   "ui.value": "ui.value — wartość pola",
   "solver.completed": "solver.completed — potwierdzenie wykonania solvera",
   "numeric.close": "numeric.close — porównanie liczbowe ze wzorcem",
+  "parity.close": "parity.close — parytet względem solvera referencyjnego / MuMax3",
 };
 
 export function ScenarioDraftForm(props: ScenarioDraftFormProps) {

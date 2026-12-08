@@ -10,6 +10,7 @@ import {
   isExecutionAdapter,
   isExecutionLane,
   isProductArea,
+  isSafeRelativePath,
   isScenarioMode,
   isTargetRefKind,
   isTestLevel,
@@ -19,6 +20,7 @@ import {
   validateScenarioDraftInput,
   workerTypeForMode,
   type ActorRole,
+  type AlignedSeriesChannel,
   type ApiTokenRecord,
   type ApiTokenScope,
   type AttemptArtifactRecord,
@@ -26,6 +28,7 @@ import {
   type AttemptEventRecord,
   type AttemptLogEntry,
   type AttemptLogStream,
+  type AttemptNumericMetricRecord,
   type AttemptStageKey,
   type AttemptStageRecord,
   type AttemptStageStatus,
@@ -37,23 +40,37 @@ import {
   type AuthoringSessionActionRecord,
   type AuthoringSessionRecord,
   type BuildIdentitySnapshot,
+  type CampaignDagEdgeRecord,
+  type CampaignDagNodeRecord,
   type CertifiedAttemptResult,
+  type CheckoutTrendPoint,
   type CiIngestRunRequest,
   type CiIngestRunResponse,
   type CommitDiffRecord,
+  type ComparisonCampaignRecord,
+  type ConvergenceOrderSeries,
+  type CreateCampaignInput,
   type DeclarativeCatalogEntry,
+  type DraftCriteriaEvalRequest,
+  type DraftCriteriaEvalResponse,
   type EnvironmentRecord,
   type EvidenceTier,
   type ExecutionAdapter,
   type ExecutionLane,
+  type ExecutionStatusKind,
+  type FidelityCheckRecord,
+  type FidelityStatusKind,
   type FrozenScenarioPin,
   type GitHubIssueLinkRecord,
   type GpuDeviceTelemetrySummary,
   type HubUserRole,
+  type ImporterDiagnosticItem,
   type LabRunRecord,
   type LiveFrameRecord,
   type NumericCloseAssertion,
   type PackageBundleRecord,
+  type ParityCloseAssertion,
+  type PhysicsVerdictKind,
   type PipelineRunRecord,
   type PipelineStageDefinition,
   type PipelineStageExecutionState,
@@ -72,6 +89,7 @@ import {
   type RegressionMatrixResponse,
   type RegressionMatrixRow,
   type RemoteRefRecord,
+  type ResolvedSolverSpec,
   type ResourceReservationRecord,
   type RunAttemptRecord,
   type RunDedupStatus,
@@ -90,6 +108,16 @@ import {
   type ScenarioVersionRecord,
   type ScheduleInput,
   type ScheduleOccurrenceRecord,
+  type SolverDevice,
+  type SolverDiscretization,
+  type SolverEngineKind,
+  type SolverExecutionSpec,
+  type SolverPrecision,
+  type StudyCheckoutTrendsResponse,
+  type StudyConvergenceResponse,
+  type StudyResultsComparisonResponse,
+  type StudySourceKind,
+  type StudyVariantConfigRecord,
   type SuiteRunRecord,
   type SuiteSelector,
   type ScheduleRecord,
@@ -119,11 +147,17 @@ import {
   type WorkerType,
 } from "@testlab/contracts";
 import {
+  alignAndCompareSeries,
+  computeObservedConvergenceOrder,
   evaluateAttemptVerdict,
+  evaluateDraftCriteriaOnMetrics,
   evaluateNumericClose,
   evaluateTelemetryCompleteness,
+  evaluateThreePartVerdict,
   extractNumericPayloadField,
+  parseSeriesArtifact,
   profileRequiresGpu,
+  type ParsedSeriesTable,
 } from "@testlab/verification";
 
 import { buildScenarioVersionDiff } from "./diff.js";
@@ -136,6 +170,14 @@ import {
 } from "./errors.js";
 import { evaluateScenarioFreshness } from "./impact.js";
 import { applyMigrations, seedDefaultEnvironments } from "./migrations.js";
+import {
+  canonicalSolverSpecHash,
+  checkSolverSpecLegality,
+  renderVariantPlan,
+  solverSpecToEnvironmentId,
+  solverSpecToLane,
+  solverSpecToProfileKey,
+} from "./study-codegen.js";
 
 export interface TestLabStoreOptions {
   readonly dbPath: string;
@@ -153,6 +195,11 @@ export interface EnqueueRunInput {
   readonly requested_ref?: string | null;
   readonly requested_node_id?: string | null;
   readonly requested_lane?: ExecutionLane | null;
+  readonly requested_solver_spec?: SolverExecutionSpec | null;
+  readonly campaign_id?: string | null;
+  readonly campaign_node_id?: string | null;
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_value?: string | null;
   readonly target_dirty?: boolean;
   readonly force_rerun?: boolean;
   readonly machine_id?: string | null;
@@ -179,12 +226,19 @@ export function computeValidationKey(input: {
   readonly requestedProfile: string;
   readonly environmentId?: string | null;
   readonly requestedLane?: ExecutionLane | null;
+  readonly solverSpecHash?: string | null;
 }): string | null {
   if (input.targetDirty) return null;
   const normalizedCommit = typeof input.commitSha === "string" ? input.commitSha.trim().toLowerCase() : "";
   if (!COMMIT_SHA_RE.test(normalizedCommit)) return null;
   const envId = typeof input.environmentId === "string" && input.environmentId.trim() ? input.environmentId.trim() : null;
   const lane = input.requestedLane && input.requestedLane !== "auto" ? input.requestedLane : null;
+  const specHash =
+    typeof input.solverSpecHash === "string" &&
+    input.solverSpecHash.trim().length > 0 &&
+    input.solverSpecHash !== "default"
+      ? input.solverSpecHash.trim()
+      : null;
   return sha256Json({
     v: 1,
     commit_sha: normalizedCommit,
@@ -193,6 +247,7 @@ export function computeValidationKey(input: {
     profile: input.requestedProfile.trim(),
     ...(envId ? { environment_id: envId } : {}),
     ...(lane ? { requested_lane: lane } : {}),
+    ...(specHash ? { solver_spec_hash: specHash } : {}),
   });
 }
 
@@ -371,8 +426,17 @@ function buildExtraPackageFiles(
   entrypoint: string,
   entrypointSource?: string | null,
   fixtures?: Record<string, string> | null,
+  packageFiles?: Record<string, string> | null,
 ): Record<string, string> {
   const extraFiles: Record<string, string> = {};
+  if (packageFiles && typeof packageFiles === "object" && !Array.isArray(packageFiles)) {
+    for (const [rawKey, rawVal] of Object.entries(packageFiles)) {
+      if (typeof rawVal !== "string") continue;
+      const clean = sanitizeRelativePath(rawKey, "package_files");
+      if (clean === "scenario.yaml") continue;
+      extraFiles[clean] = rawVal;
+    }
+  }
   if (typeof entrypointSource === "string" && entrypointSource.trim().length > 0) {
     extraFiles[entrypoint] = entrypointSource;
   }
@@ -617,6 +681,56 @@ export class TestLabStore {
     return { package_sha256: packageSha256, files };
   }
 
+  listVersionPackageFiles(versionId: string): string[] {
+    const version = this.getVersion(versionId);
+    if (!version) {
+      throw new NotFoundError(`Nie znaleziono wersji '${versionId}'.`);
+    }
+    return this.listPackageFiles(version.package_sha256);
+  }
+
+  readVersionPackageFile(
+    versionId: string,
+    relativePath: string,
+  ): { readonly relative_path: string; readonly content: string; readonly sha256: string } | null {
+    const version = this.getVersion(versionId);
+    if (!version) {
+      throw new NotFoundError(`Nie znaleziono wersji '${versionId}'.`);
+    }
+    if (!isSafeRelativePath(relativePath)) {
+      throw new ValidationError(`Nieprawidłowa ścieżka pliku pakietu '${relativePath}'.`, [
+        {
+          field: "path",
+          code: "INVALID_RELATIVE_PATH",
+          message: "Ścieżka pliku musi być bezpieczną ścieżką względną wewnątrz pakietu wersji.",
+        },
+      ]);
+    }
+    const safeRel = sanitizeRelativePath(relativePath, "path");
+    const pkgDir = path.resolve(this.artifactsDir, "packages", version.package_sha256);
+    const fullPath = path.resolve(pkgDir, safeRel);
+    if (!fullPath.startsWith(`${pkgDir}${path.sep}`)) {
+      throw new ValidationError(`Ścieżka '${relativePath}' wychodzi poza katalog pakietu.`);
+    }
+    if (existsSync(fullPath) && statSync(fullPath).isFile()) {
+      const buf = readFileSync(fullPath);
+      return {
+        relative_path: safeRel,
+        content: buf.toString("utf8"),
+        sha256: sha256Buffer(buf),
+      };
+    }
+    if (safeRel === "scenario.yaml") {
+      const buf = Buffer.from(version.manifest_yaml, "utf8");
+      return {
+        relative_path: "scenario.yaml",
+        content: version.manifest_yaml,
+        sha256: sha256Buffer(buf),
+      };
+    }
+    return null;
+  }
+
   private mapEnvironment(row: Record<string, unknown>): EnvironmentRecord {
     return {
       environment_id: String(row.environment_id),
@@ -684,6 +798,22 @@ export class TestLabStore {
           ? null
           : String(row.repo_suite_key),
       watch_paths: parsedWatch,
+      source_kind:
+        row.source_kind === "mx3" || row.source_kind === "fullmag_python"
+          ? (row.source_kind as StudySourceKind)
+          : undefined,
+      study_family:
+        row.study_family === null || row.study_family === undefined
+          ? null
+          : String(row.study_family),
+      default_variants:
+        typeof row.default_variants_json === "string" && row.default_variants_json.trim()
+          ? (JSON.parse(row.default_variants_json) as StudyVariantConfigRecord[])
+          : [],
+      fidelity_diagnostics:
+        typeof row.fidelity_diagnostics_json === "string" && row.fidelity_diagnostics_json.trim()
+          ? (JSON.parse(row.fidelity_diagnostics_json) as ImporterDiagnosticItem[])
+          : [],
       created_by: String(row.created_by),
       created_at: String(row.created_at),
     };
@@ -728,6 +858,14 @@ export class TestLabStore {
           : String(row.repo_suite_key),
       watch_paths: parsedWatch,
       catalog_managed: Boolean(Number(row.catalog_managed ?? 0)),
+      source_kind:
+        row.source_kind === "mx3" || row.source_kind === "fullmag_python"
+          ? (row.source_kind as StudySourceKind)
+          : undefined,
+      study_family:
+        row.study_family === null || row.study_family === undefined
+          ? null
+          : String(row.study_family),
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
     };
@@ -926,10 +1064,88 @@ export class TestLabStore {
     };
   }
 
-  createScenarioDraft(
+  private prepareDraftWithInlineReferences(
     input: ScenarioDraftInput,
+    fallbackAuthor: string,
+  ): ScenarioDraftInput {
+    const inlineRefs = Array.isArray(input.inline_references) ? input.inline_references : [];
+    const registeredByName = new Map<string, ReferenceArtifactRecord>();
+    for (const ref of inlineRefs) {
+      const rec = this.registerReferenceArtifact(ref);
+      registeredByName.set(rec.name, rec);
+    }
+
+    if (!Array.isArray(input.assertions) || input.assertions.length === 0) {
+      return input;
+    }
+
+    let changed = false;
+    const author =
+      typeof input.author === "string" && input.author.trim().length > 0
+        ? input.author.trim()
+        : fallbackAuthor;
+
+    const resolvedAssertions = input.assertions.map((raw) => {
+      if (!raw || typeof raw !== "object" || (raw as { kind?: unknown }).kind !== "numeric.close") {
+        return raw;
+      }
+      const assertion = raw as NumericCloseAssertion;
+      const existingSha =
+        typeof assertion.reference?.sha256 === "string"
+          ? assertion.reference.sha256.trim().toLowerCase()
+          : "";
+      if (SHA256_RE.test(existingSha)) {
+        return raw;
+      }
+      if (existingSha && registeredByName.has(existingSha)) {
+        changed = true;
+        return {
+          ...assertion,
+          reference: {
+            ...assertion.reference,
+            sha256: registeredByName.get(existingSha)!.sha256,
+          },
+        };
+      }
+      if (
+        typeof assertion.expected_value === "number" &&
+        Number.isFinite(assertion.expected_value)
+      ) {
+        const fieldName =
+          typeof assertion.reference?.field === "string" && assertion.reference.field.trim().length > 0
+            ? assertion.reference.field.trim()
+            : assertion.actual?.field || assertion.assertion_id;
+        const unit =
+          typeof assertion.unit === "string" && assertion.unit.trim().length > 0
+            ? assertion.unit.trim()
+            : "1";
+        const refRecord = this.registerReferenceArtifact({
+          name: `${input.scenario_id ?? "study"}:${assertion.assertion_id}`,
+          unit,
+          source_description: `Inline expected value for ${assertion.assertion_id}`,
+          approved_by: author,
+          data: { [fieldName]: assertion.expected_value },
+        });
+        changed = true;
+        return {
+          ...assertion,
+          reference: {
+            sha256: refRecord.sha256,
+            field: fieldName,
+          },
+        };
+      }
+      return raw;
+    });
+
+    return changed ? { ...input, assertions: resolvedAssertions } : input;
+  }
+
+  createScenarioDraft(
+    rawInput: ScenarioDraftInput,
     idempotencyKey?: string | null,
   ): ScenarioDetailRecord {
+    const input = this.prepareDraftWithInlineReferences(rawInput, "operator");
     const validation = validateScenarioDraftInput(input);
     if (!validation.ok || !validation.manifest || !validation.manifest_yaml) {
       throw new ValidationError("Walidacja szkicu scenariusza nie powiodła się.", validation.errors);
@@ -941,6 +1157,7 @@ export class TestLabStore {
       manifest.entrypoint,
       input.entrypoint_source,
       input.fixtures,
+      input.package_files,
     );
     const isCandidatePublish = input.publish_candidate === true;
     if (isCandidatePublish) {
@@ -951,6 +1168,18 @@ export class TestLabStore {
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()
         : "operator";
+    const sourceKind: StudySourceKind | null =
+      input.source_kind === "mx3" || input.source_kind === "fullmag_python"
+        ? input.source_kind
+        : null;
+    const studyFamily =
+      typeof input.study_family === "string" && input.study_family.trim().length > 0
+        ? input.study_family.trim()
+        : null;
+    const defaultVariants = Array.isArray(input.default_variants) ? input.default_variants : [];
+    const fidelityDiagnostics = Array.isArray(input.fidelity_diagnostics)
+      ? input.fidelity_diagnostics
+      : [];
     const key = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
     const sourceCommit =
       typeof input.source_commit === "string" && input.source_commit.trim().length > 0
@@ -969,6 +1198,8 @@ export class TestLabStore {
       source_commit: sourceCommit,
       authoring_session_id: authoringSessionId,
       client_id: clientId,
+      ...(sourceKind ? { source_kind: sourceKind } : {}),
+      ...(studyFamily ? { study_family: studyFamily } : {}),
     });
     const initialQualStatus = isCandidatePublish ? "pending_verification" : "draft";
     const initialScenarioStatus = isCandidatePublish ? "pending_verification" : "draft";
@@ -1013,8 +1244,8 @@ export class TestLabStore {
             active_version_id, latest_version_id, latest_version_number,
             test_level, purposes_json, product_area, evidence_tier,
             execution_adapter, requested_lane, repo_suite_key, watch_paths_json,
-            catalog_managed, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            catalog_managed, source_kind, study_family, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           manifest.scenario_id,
@@ -1034,6 +1265,8 @@ export class TestLabStore {
           taxonomy.repo_suite_key,
           JSON.stringify(taxonomy.watch_paths),
           taxonomy.catalog_managed ? 1 : 0,
+          sourceKind,
+          studyFamily,
           now,
           now,
         );
@@ -1047,9 +1280,10 @@ export class TestLabStore {
             assertions_json, source_commit, package_sha256, authoring_session_id,
             qualification_status, test_level, purposes_json, product_area,
             evidence_tier, execution_adapter, requested_lane, repo_suite_key,
-            watch_paths_json, idempotency_key, request_payload_hash,
+            watch_paths_json, source_kind, study_family, default_variants_json,
+            fidelity_diagnostics_json, idempotency_key, request_payload_hash,
             created_by, created_at
-          ) VALUES (?, ?, 1, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, 1, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           versionId,
@@ -1078,6 +1312,10 @@ export class TestLabStore {
           taxonomy.requested_lane,
           taxonomy.repo_suite_key,
           JSON.stringify(taxonomy.watch_paths),
+          sourceKind,
+          studyFamily,
+          JSON.stringify(defaultVariants),
+          JSON.stringify(fidelityDiagnostics),
           key,
           payloadHash,
           author,
@@ -1096,13 +1334,18 @@ export class TestLabStore {
 
   createScenarioVersion(
     scenarioId: string,
-    input: Omit<ScenarioDraftInput, "scenario_id"> & { scenario_id?: string },
+    rawInput: Omit<ScenarioDraftInput, "scenario_id"> & { scenario_id?: string },
     idempotencyKey?: string | null,
   ): CreateScenarioVersionResult {
     const existingScenario = this.getScenario(scenarioId);
     if (!existingScenario) {
       throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
     }
+
+    const input = this.prepareDraftWithInlineReferences(
+      { ...rawInput, scenario_id: scenarioId },
+      existingScenario.author,
+    );
 
     const modeCandidate = input.mode ?? existingScenario.mode;
     const modeCheck = validateModeAndScope(modeCandidate, input.ui_scope);
@@ -1135,6 +1378,7 @@ export class TestLabStore {
       manifest.entrypoint,
       input.entrypoint_source,
       input.fixtures,
+      input.package_files,
     );
     const isCandidatePublish = input.publish_candidate === true;
     if (isCandidatePublish) {
@@ -1145,6 +1389,20 @@ export class TestLabStore {
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()
         : existingScenario.author;
+    const sourceKind: StudySourceKind | null =
+      input.source_kind === "mx3" || input.source_kind === "fullmag_python"
+        ? input.source_kind
+        : (existingScenario.source_kind ?? null);
+    const studyFamily =
+      typeof input.study_family === "string" && input.study_family.trim().length > 0
+        ? input.study_family.trim()
+        : (existingScenario.study_family ?? null);
+    const defaultVariants = Array.isArray(input.default_variants)
+      ? input.default_variants
+      : (existingScenario.latest_version.default_variants ?? []);
+    const fidelityDiagnostics = Array.isArray(input.fidelity_diagnostics)
+      ? input.fidelity_diagnostics
+      : (existingScenario.latest_version.fidelity_diagnostics ?? []);
     const key = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
     const sourceCommit =
       typeof input.source_commit === "string" && input.source_commit.trim().length > 0
@@ -1229,9 +1487,10 @@ export class TestLabStore {
             assertions_json, source_commit, package_sha256, authoring_session_id,
             qualification_status, test_level, purposes_json, product_area,
             evidence_tier, execution_adapter, requested_lane, repo_suite_key,
-            watch_paths_json, idempotency_key, request_payload_hash,
+            watch_paths_json, source_kind, study_family, default_variants_json,
+            fidelity_diagnostics_json, idempotency_key, request_payload_hash,
             created_by, created_at
-          ) VALUES (?, ?, ?, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           versionId,
@@ -1261,6 +1520,10 @@ export class TestLabStore {
           taxonomy.requested_lane,
           taxonomy.repo_suite_key,
           JSON.stringify(taxonomy.watch_paths),
+          sourceKind,
+          studyFamily,
+          JSON.stringify(defaultVariants),
+          JSON.stringify(fidelityDiagnostics),
           key,
           payloadHash,
           author,
@@ -1281,7 +1544,7 @@ export class TestLabStore {
                  latest_version_number = ?, test_level = ?, purposes_json = ?,
                  product_area = ?, evidence_tier = ?, execution_adapter = ?,
                  requested_lane = ?, repo_suite_key = ?, watch_paths_json = ?,
-                 catalog_managed = ?, updated_at = ?
+                 catalog_managed = ?, source_kind = ?, study_family = ?, updated_at = ?
            WHERE scenario_id = ?`,
         )
         .run(
@@ -1300,6 +1563,8 @@ export class TestLabStore {
           taxonomy.repo_suite_key,
           JSON.stringify(taxonomy.watch_paths),
           taxonomy.catalog_managed ? 1 : 0,
+          sourceKind,
+          studyFamily,
           now,
           scenarioId,
         );
@@ -1810,6 +2075,66 @@ export class TestLabStore {
             ? null
             : String(row.executed_product_version),
         resolved_lane: isExecutionLane(row.resolved_lane) ? row.resolved_lane : null,
+        solver_engine:
+          row.solver_engine === "fullmag" || row.solver_engine === "mumax3"
+            ? (row.solver_engine as SolverEngineKind)
+            : null,
+        discretization:
+          row.discretization === "fdm" ||
+          row.discretization === "fdm_multilayer" ||
+          row.discretization === "fem"
+            ? (row.discretization as SolverDiscretization)
+            : null,
+        device:
+          row.device === "cpu" || row.device === "gpu" ? (row.device as SolverDevice) : null,
+        precision:
+          row.precision === "single" || row.precision === "double"
+            ? (row.precision as SolverPrecision)
+            : null,
+        requested_solver_spec:
+          typeof row.requested_solver_spec_json === "string" && row.requested_solver_spec_json.trim()
+            ? (JSON.parse(row.requested_solver_spec_json) as SolverExecutionSpec)
+            : null,
+        resolved_solver_spec:
+          typeof row.resolved_solver_spec_json === "string" && row.resolved_solver_spec_json.trim()
+            ? (JSON.parse(row.resolved_solver_spec_json) as ResolvedSolverSpec)
+            : null,
+        execution_status:
+          typeof row.execution_status === "string"
+            ? (row.execution_status as ExecutionStatusKind)
+            : null,
+        fidelity_status:
+          typeof row.fidelity_status === "string"
+            ? (row.fidelity_status as FidelityStatusKind)
+            : null,
+        fidelity_checks:
+          typeof row.fidelity_checks_json === "string" && row.fidelity_checks_json.trim()
+            ? (JSON.parse(row.fidelity_checks_json) as FidelityCheckRecord[])
+            : [],
+        physics_verdict:
+          typeof row.physics_verdict === "string"
+            ? (row.physics_verdict as PhysicsVerdictKind)
+            : null,
+        campaign_id:
+          row.campaign_id === null || row.campaign_id === undefined
+            ? null
+            : String(row.campaign_id),
+        campaign_node_id:
+          row.campaign_node_id === null || row.campaign_node_id === undefined
+            ? null
+            : String(row.campaign_node_id),
+        sweep_param_name:
+          row.sweep_param_name === null || row.sweep_param_name === undefined
+            ? null
+            : String(row.sweep_param_name),
+        sweep_param_value:
+          row.sweep_param_value === null || row.sweep_param_value === undefined
+            ? null
+            : String(row.sweep_param_value),
+        progress_pct:
+          row.progress_pct === null || row.progress_pct === undefined
+            ? null
+            : Number(row.progress_pct),
         provenance_completeness:
           row.provenance_completeness === "verified" ||
           row.provenance_completeness === "incomplete_snapshot"
@@ -1961,6 +2286,66 @@ export class TestLabStore {
           ? null
           : String(row.executed_product_version),
       resolved_lane: isExecutionLane(row.resolved_lane) ? row.resolved_lane : null,
+      solver_engine:
+        row.solver_engine === "fullmag" || row.solver_engine === "mumax3"
+          ? (row.solver_engine as SolverEngineKind)
+          : null,
+      discretization:
+        row.discretization === "fdm" ||
+        row.discretization === "fdm_multilayer" ||
+        row.discretization === "fem"
+          ? (row.discretization as SolverDiscretization)
+          : null,
+      device:
+        row.device === "cpu" || row.device === "gpu" ? (row.device as SolverDevice) : null,
+      precision:
+        row.precision === "single" || row.precision === "double"
+          ? (row.precision as SolverPrecision)
+          : null,
+      requested_solver_spec:
+        typeof row.requested_solver_spec_json === "string" && row.requested_solver_spec_json.trim()
+          ? (JSON.parse(row.requested_solver_spec_json) as SolverExecutionSpec)
+          : null,
+      resolved_solver_spec:
+        typeof row.resolved_solver_spec_json === "string" && row.resolved_solver_spec_json.trim()
+          ? (JSON.parse(row.resolved_solver_spec_json) as ResolvedSolverSpec)
+          : null,
+      execution_status:
+        typeof row.execution_status === "string"
+          ? (row.execution_status as ExecutionStatusKind)
+          : null,
+      fidelity_status:
+        typeof row.fidelity_status === "string"
+          ? (row.fidelity_status as FidelityStatusKind)
+          : null,
+      fidelity_checks:
+        typeof row.fidelity_checks_json === "string" && row.fidelity_checks_json.trim()
+          ? (JSON.parse(row.fidelity_checks_json) as FidelityCheckRecord[])
+          : [],
+      physics_verdict:
+        typeof row.physics_verdict === "string"
+          ? (row.physics_verdict as PhysicsVerdictKind)
+          : null,
+      campaign_id:
+        row.campaign_id === null || row.campaign_id === undefined
+          ? null
+          : String(row.campaign_id),
+      campaign_node_id:
+        row.campaign_node_id === null || row.campaign_node_id === undefined
+          ? null
+          : String(row.campaign_node_id),
+      sweep_param_name:
+        row.sweep_param_name === null || row.sweep_param_name === undefined
+          ? null
+          : String(row.sweep_param_name),
+      sweep_param_value:
+        row.sweep_param_value === null || row.sweep_param_value === undefined
+          ? null
+          : String(row.sweep_param_value),
+      progress_pct:
+        row.progress_pct === null || row.progress_pct === undefined
+          ? null
+          : Number(row.progress_pct),
       provenance_completeness:
         row.provenance_completeness === "verified" ||
         row.provenance_completeness === "incomplete_snapshot"
@@ -2073,6 +2458,35 @@ export class TestLabStore {
     const rawRequestedLane: ExecutionLane | null = isExecutionLane(input.requested_lane)
       ? input.requested_lane
       : null;
+    const requestedSolverSpec: SolverExecutionSpec | null = input.requested_solver_spec ?? null;
+    if (requestedSolverSpec) {
+      const legality = checkSolverSpecLegality(requestedSolverSpec);
+      if (!legality.supported) {
+        throw new ValidationError(`Kombinacja solvera zablokowana przez planner: ${legality.reason}`, [
+          {
+            field: "requested_solver_spec",
+            code: "UNSUPPORTED_SOLVER_COMBINATION",
+            message: legality.reason,
+          },
+        ]);
+      }
+    }
+    const campaignId =
+      typeof input.campaign_id === "string" && input.campaign_id.trim().length > 0
+        ? input.campaign_id.trim()
+        : null;
+    const campaignNodeId =
+      typeof input.campaign_node_id === "string" && input.campaign_node_id.trim().length > 0
+        ? input.campaign_node_id.trim()
+        : null;
+    const sweepParamName =
+      typeof input.sweep_param_name === "string" && input.sweep_param_name.trim().length > 0
+        ? input.sweep_param_name.trim()
+        : (requestedSolverSpec?.sweep_param_name ?? null);
+    const sweepParamValue =
+      typeof input.sweep_param_value === "string" && input.sweep_param_value.trim().length > 0
+        ? input.sweep_param_value.trim()
+        : (requestedSolverSpec?.sweep_param_value ?? null);
     const targetDirty = Boolean(input.target_dirty);
     const forceRerun = Boolean(input.force_rerun);
     const machineId =
@@ -2111,6 +2525,9 @@ export class TestLabStore {
       ...(requestedRef ? { requested_ref: requestedRef } : {}),
       ...(requestedNodeId ? { requested_node_id: requestedNodeId } : {}),
       ...(rawRequestedLane ? { requested_lane: rawRequestedLane } : {}),
+      ...(requestedSolverSpec ? { requested_solver_spec: requestedSolverSpec } : {}),
+      ...(campaignId ? { campaign_id: campaignId } : {}),
+      ...(campaignNodeId ? { campaign_node_id: campaignNodeId } : {}),
       ...(targetDirty ? { target_dirty: true } : {}),
       ...(forceRerun ? { force_rerun: true } : {}),
       ...(machineId ? { machine_id: machineId } : {}),
@@ -2158,9 +2575,19 @@ export class TestLabStore {
         );
       }
 
-      const requestedLane: ExecutionLane | null = rawRequestedLane ?? version.requested_lane ?? null;
-      const requestedProfile = rawRequestedProfile ?? version.profile;
+      const requestedLane: ExecutionLane | null =
+        rawRequestedLane ??
+        (requestedSolverSpec ? solverSpecToLane(requestedSolverSpec) : null) ??
+        version.requested_lane ??
+        null;
+      const requestedProfile =
+        rawRequestedProfile ??
+        (requestedSolverSpec ? solverSpecToProfileKey(requestedSolverSpec) : null) ??
+        version.profile;
+      const isMumaxOracle = requestedSolverSpec?.engine === "mumax3";
       const needsGpu =
+        isMumaxOracle ||
+        requestedSolverSpec?.device === "gpu" ||
         profileRequiresGpu(requestedProfile) ||
         requestedLane === "fdm_gpu" ||
         requestedLane === "fem_gpu";
@@ -2168,16 +2595,27 @@ export class TestLabStore {
 
       const envSatisfiesCapabilities = (env: EnvironmentRecord): boolean => {
         if (!env.supported_modes.includes(version.mode)) return false;
+        if (isMumaxOracle) {
+          return (
+            env.capabilities.includes("mumax3") &&
+            env.hardware_profile.gpu_available === true &&
+            env.capabilities.includes("gpu")
+          );
+        }
         if (needsGpu) {
           return env.hardware_profile.gpu_available === true && env.capabilities.includes("gpu");
         }
         return true;
       };
 
+      const effectiveRawEnvId =
+        rawEnvironmentId ??
+        (requestedSolverSpec ? solverSpecToEnvironmentId(requestedSolverSpec) : null);
+
       let resolvedEnv: EnvironmentRecord | undefined;
-      if (rawEnvironmentId) {
-        resolvedEnv = envs.find((e) => e.environment_id === rawEnvironmentId);
-        if (!resolvedEnv) {
+      if (effectiveRawEnvId) {
+        resolvedEnv = envs.find((e) => e.environment_id === effectiveRawEnvId);
+        if (!resolvedEnv && rawEnvironmentId) {
           throw new ValidationError("Brak zarejestrowanego środowiska dla wybranego scenariusza.", [
             {
               field: "environment_id",
@@ -2186,53 +2624,61 @@ export class TestLabStore {
             },
           ]);
         }
-        if (!resolvedEnv.supported_modes.includes(version.mode)) {
-          throw new ValidationError(
-            `Środowisko '${resolvedEnv.environment_id}' nie obsługuje trybu '${version.mode}'.`,
-            [
-              {
-                field: "environment_id",
-                code: "ENVIRONMENT_MODE_MISMATCH",
-                message: `Środowisko '${resolvedEnv.environment_id}' obsługuje tryby: ${resolvedEnv.supported_modes.join(", ")}.`,
-              },
-            ],
-          );
+        if (resolvedEnv) {
+          if (!resolvedEnv.supported_modes.includes(version.mode)) {
+            throw new ValidationError(
+              `Środowisko '${resolvedEnv.environment_id}' nie obsługuje trybu '${version.mode}'.`,
+              [
+                {
+                  field: "environment_id",
+                  code: "ENVIRONMENT_MODE_MISMATCH",
+                  message: `Środowisko '${resolvedEnv.environment_id}' obsługuje tryby: ${resolvedEnv.supported_modes.join(", ")}.`,
+                },
+              ],
+            );
+          }
+          if (needsGpu && !envSatisfiesCapabilities(resolvedEnv)) {
+            throw new ValidationError(
+              `Profil GPU '${requestedProfile}' nie może zostać przypisany do środowiska CPU '${resolvedEnv.environment_id}' (brak cichego fallbacku CPU).`,
+              [
+                {
+                  field: "environment_id",
+                  code: "ENVIRONMENT_CAPABILITY_MISMATCH",
+                  message: `Środowisko '${resolvedEnv.environment_id}' nie udostępnia wymaganego zasobu GPU.`,
+                },
+              ],
+            );
+          }
+          if (!requestedSolverSpec && !isMumaxOracle && rawEnvironmentId) {
+            const registeredTargetOwner = envs.find(
+              (e) =>
+                e.supported_modes.includes(version.mode) &&
+                e.target_key === version.target &&
+                envSatisfiesCapabilities(e),
+            );
+            if (registeredTargetOwner && resolvedEnv.target_key !== version.target) {
+              throw new ValidationError(
+                `Scenariusz '${scenario.scenario_id}' wymaga celu '${version.target}' (środowisko '${registeredTargetOwner.environment_id}'), nie '${resolvedEnv.environment_id}' (cel '${resolvedEnv.target_key}').`,
+                [
+                  {
+                    field: "environment_id",
+                    code: "ENVIRONMENT_TARGET_MISMATCH",
+                    message: `Wybierz środowisko '${registeredTargetOwner.environment_id}' dla celu '${version.target}'.`,
+                  },
+                ],
+              );
+            }
+          }
         }
-        if (needsGpu && !envSatisfiesCapabilities(resolvedEnv)) {
-          throw new ValidationError(
-            `Profil GPU '${requestedProfile}' nie może zostać przypisany do środowiska CPU '${resolvedEnv.environment_id}' (brak cichego fallbacku CPU).`,
-            [
-              {
-                field: "environment_id",
-                code: "ENVIRONMENT_CAPABILITY_MISMATCH",
-                message: `Środowisko '${resolvedEnv.environment_id}' nie udostępnia wymaganego zasobu GPU.`,
-              },
-            ],
-          );
-        }
-        const registeredTargetOwner = envs.find(
-          (e) =>
-            e.supported_modes.includes(version.mode) &&
-            e.target_key === version.target &&
-            envSatisfiesCapabilities(e),
-        );
-        if (registeredTargetOwner && resolvedEnv.target_key !== version.target) {
-          throw new ValidationError(
-            `Scenariusz '${scenario.scenario_id}' wymaga celu '${version.target}' (środowisko '${registeredTargetOwner.environment_id}'), nie '${resolvedEnv.environment_id}' (cel '${resolvedEnv.target_key}').`,
-            [
-              {
-                field: "environment_id",
-                code: "ENVIRONMENT_TARGET_MISMATCH",
-                message: `Wybierz środowisko '${registeredTargetOwner.environment_id}' dla celu '${version.target}'.`,
-              },
-            ],
-          );
-        }
-      } else {
+      }
+      if (!resolvedEnv) {
         const compatible = envs.filter(envSatisfiesCapabilities);
         // Exact target_key ownership MUST take precedence over generic checkout-provisioner matching
         // (e.g. `fullmag-repo-unit` -> `env-fullmag-repo-unit`, not `env-fullmag-solver`).
         resolvedEnv =
+          (isMumaxOracle
+            ? compatible.find((e) => e.status === "online" && e.environment_id === "env-mumax3-oracle")
+            : undefined) ??
           compatible.find((e) => e.status === "online" && e.target_key === version.target) ??
           (rawTargetCheckout
             ? compatible.find(
@@ -2267,19 +2713,62 @@ export class TestLabStore {
       const initialWaitReason =
         resolvedEnv.status !== "online"
           ? `Środowisko ${resolvedEnv.environment_id} jest niedostępne (${resolvedEnv.status})`
-          : needsGpu
-            ? `Oczekuje na dostępnego wykonawcę z obsługą GPU (${requestedProfile})`
-            : "Oczekuje na dostępnego wykonawcę";
+          : isMumaxOracle
+            ? "Oczekuje na dostępnego wykonawcę z obsługą MuMax3 Oracle (CUDA GPU)"
+            : needsGpu
+              ? `Oczekuje na dostępnego wykonawcę z obsługą GPU (${requestedProfile})`
+              : "Oczekuje na dostępnego wykonawcę";
 
-      const validationKey = computeValidationKey({
-        commitSha: rawTargetCommit,
-        targetDirty,
-        scenarioId: scenario.scenario_id,
-        packageSha256: version.package_sha256,
-        requestedProfile,
-        environmentId: resolvedEnv.environment_id,
-        requestedLane,
-      });
+      // Independent MuMax3 Oracle cache lookup (independent of Fullmag commit SHA)
+      if (
+        isMumaxOracle &&
+        !forceRerun &&
+        requestedSolverSpec?.oracle_cache_policy !== "force_rerun"
+      ) {
+        let oracleScriptSha = requestedSolverSpec?.effective_script_sha256 ?? null;
+        if (!oracleScriptSha) {
+          const scriptPath = requestedSolverSpec?.script_path || "reference.mx3";
+          try {
+            const fileRec = this.readVersionPackageFile(version.version_id, scriptPath);
+            if (fileRec) oracleScriptSha = fileRec.sha256;
+          } catch {
+            oracleScriptSha = null;
+          }
+        }
+        if (oracleScriptSha) {
+          const oracleHit = this.db
+            .prepare(
+              `SELECT lab_run_id FROM oracle_result_cache
+                WHERE script_sha256 = ?
+                ORDER BY created_at DESC LIMIT 1`,
+            )
+            .get(oracleScriptSha) as { lab_run_id: string } | undefined;
+          if (oracleHit) {
+            return {
+              labRunId: oracleHit.lab_run_id,
+              reused: true,
+              dedupStatus: "cache_hit" as RunDedupStatus,
+            };
+          }
+        }
+      }
+
+      const solverSpecHash = requestedSolverSpec
+        ? canonicalSolverSpecHash(requestedSolverSpec)
+        : null;
+
+      const validationKey = isMumaxOracle
+        ? null
+        : computeValidationKey({
+            commitSha: rawTargetCommit,
+            targetDirty,
+            scenarioId: scenario.scenario_id,
+            packageSha256: version.package_sha256,
+            requestedProfile,
+            environmentId: resolvedEnv.environment_id,
+            requestedLane,
+            solverSpecHash,
+          });
 
       if (validationKey && !forceRerun) {
         const certifiedHit = this.db
@@ -2317,6 +2806,14 @@ export class TestLabStore {
       const labRunId = `run_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
       const attemptId = `att_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
 
+      const solverEngine = requestedSolverSpec?.engine ?? null;
+      const solverDiscretization = requestedSolverSpec?.discretization ?? null;
+      const solverDevice = requestedSolverSpec?.device ?? null;
+      const solverPrecision = requestedSolverSpec?.precision ?? null;
+      const requestedSolverSpecJson = requestedSolverSpec
+        ? JSON.stringify(requestedSolverSpec)
+        : null;
+
       this.db
         .prepare(
           `INSERT INTO lab_runs (
@@ -2324,10 +2821,13 @@ export class TestLabStore {
             environment_id, requested_profile, target_checkout, target_commit,
             requested_commit_sha, executed_commit_sha, commit_mismatch,
             requested_target_kind, requested_ref, requested_node_id, requested_lane,
+            solver_engine, discretization, device, precision,
+            requested_solver_spec_json, campaign_id, campaign_node_id,
+            sweep_param_name, sweep_param_value, progress_pct,
             target_dirty, validation_key, machine_id, triggered_by_user_id,
             provision_mode, status, verdict, idempotency_key,
             request_payload_hash, requested_by, cancel_requested_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, NULL, ?, ?)`,
         )
         .run(
           labRunId,
@@ -2345,6 +2845,15 @@ export class TestLabStore {
           requestedRef,
           requestedNodeId,
           requestedLane,
+          solverEngine,
+          solverDiscretization,
+          solverDevice,
+          solverPrecision,
+          requestedSolverSpecJson,
+          campaignId,
+          campaignNodeId,
+          sweepParamName,
+          sweepParamValue,
           targetDirty ? 1 : 0,
           validationKey,
           machineId,
@@ -2364,9 +2873,12 @@ export class TestLabStore {
             mode, ui_scope, environment_id, requested_profile,
             target_checkout, target_commit, requested_commit_sha, executed_commit_sha, commit_mismatch,
             requested_target_kind, requested_ref, requested_node_id, requested_lane,
+            solver_engine, discretization, device, precision,
+            requested_solver_spec_json, campaign_id, campaign_node_id,
+            sweep_param_name, sweep_param_value, progress_pct,
             target_dirty, provision_mode,
             status, wait_reason, lease_generation, queued_at, created_at, updated_at
-          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)`,
+          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'queued', ?, 0, ?, ?, ?)`,
         )
         .run(
           attemptId,
@@ -2384,6 +2896,15 @@ export class TestLabStore {
           requestedRef,
           requestedNodeId,
           requestedLane,
+          solverEngine,
+          solverDiscretization,
+          solverDevice,
+          solverPrecision,
+          requestedSolverSpecJson,
+          campaignId,
+          campaignNodeId,
+          sweepParamName,
+          sweepParamValue,
           targetDirty ? 1 : 0,
           rawProvisionMode,
           initialWaitReason,
@@ -2944,7 +3465,25 @@ export class TestLabStore {
         }
 
         const requestedProfile = String(candidate.requested_profile);
-        if (profileRequiresGpu(requestedProfile)) {
+        const candidateSolverEngine =
+          candidate.solver_engine === "mumax3" || candidate.solver_engine === "fullmag"
+            ? String(candidate.solver_engine)
+            : null;
+        if (candidateSolverEngine === "mumax3") {
+          const workerHasMumax =
+            effectiveCapabilities.length === 0 || effectiveCapabilities.includes("mumax3");
+          if (!workerHasMumax) {
+            this.db
+              .prepare("UPDATE run_attempts SET wait_reason = ?, updated_at = ? WHERE attempt_id = ?")
+              .run(
+                `Oczekuje na wykonawcę z obsługą MuMax3 Oracle (capability 'mumax3') w środowisku ${envId}`,
+                now,
+                attemptId,
+              );
+            continue;
+          }
+        }
+        if (profileRequiresGpu(requestedProfile) || candidateSolverEngine === "mumax3") {
           if (!environment.hardware_profile.gpu_available || !environment.capabilities.includes("gpu")) {
             this.db
               .prepare("UPDATE run_attempts SET wait_reason = ?, updated_at = ? WHERE attempt_id = ?")
@@ -3120,8 +3659,22 @@ export class TestLabStore {
           requested_lane: isExecutionLane(candidate.requested_lane)
             ? candidate.requested_lane
             : version.requested_lane,
+          requested_solver_spec:
+            typeof candidate.requested_solver_spec_json === "string" &&
+            candidate.requested_solver_spec_json.trim()
+              ? (JSON.parse(candidate.requested_solver_spec_json) as SolverExecutionSpec)
+              : null,
+          campaign_id:
+            candidate.campaign_id === null || candidate.campaign_id === undefined
+              ? null
+              : String(candidate.campaign_id),
+          campaign_node_id:
+            candidate.campaign_node_id === null || candidate.campaign_node_id === undefined
+              ? null
+              : String(candidate.campaign_node_id),
           evidence_tier: version.evidence_tier,
-          execution_adapter: version.execution_adapter,
+          execution_adapter:
+            candidate.solver_engine === "mumax3" ? "mumax3_oracle" : version.execution_adapter,
           repo_suite_key: version.repo_suite_key,
           provision_mode:
             candidate.provision_mode === null || candidate.provision_mode === undefined
@@ -3767,6 +4320,99 @@ export class TestLabStore {
         }
 
         const refSha = assertion.reference.sha256?.trim().toLowerCase() ?? "";
+        const actualFile = this.readAttemptArtifactFile(attemptId, actualArtifact.relative_path);
+        if (!actualFile) {
+          return {
+            evidence: null,
+            incompleteReason: `MISSING_ACTUAL_ARTIFACT:${assertion.assertion_id}:${assertion.actual.artifact}`,
+          };
+        }
+
+        let actualJson: unknown;
+        try {
+          actualJson = JSON.parse(actualFile.content.toString("utf8"));
+        } catch {
+          return {
+            evidence: {
+              assertion_id: assertion.assertion_id,
+              producer_id: "portal-verifier",
+              target_execution_id: targetExecutionId,
+              kind: "numeric.close",
+              artifact_path: actualArtifact.relative_path,
+              artifact_sha256: actualArtifact.sha256,
+              reference_id: null,
+              expected: null,
+              observed: null,
+              deviation: { reason: "INVALID_ACTUAL_JSON" },
+              passed: false,
+              observed_at: now,
+            },
+            incompleteReason: null,
+          };
+        }
+
+        const extractedActual = extractNumericPayloadField(
+          actualJson,
+          assertion.actual.field,
+          assertion.unit,
+        );
+        if (!extractedActual) {
+          return {
+            evidence: null,
+            incompleteReason: `MISSING_ACTUAL_FIELD:${assertion.assertion_id}:${assertion.actual.field}`,
+          };
+        }
+
+        const actualUnit = (extractedActual.unit ?? assertion.unit).trim();
+
+        // Support inline expected_value when no external reference artifact SHA is pinned.
+        if (!refSha && typeof assertion.expected_value === "number" && Number.isFinite(assertion.expected_value)) {
+          const comparison = evaluateNumericClose({
+            actual: extractedActual.value,
+            reference: assertion.expected_value,
+            atol: assertion.atol,
+            rtol: assertion.rtol,
+            actualUnit,
+            referenceUnit: assertion.unit,
+            expectedUnit: assertion.unit,
+          });
+          return {
+            evidence: {
+              assertion_id: assertion.assertion_id,
+              producer_id: "portal-verifier",
+              target_execution_id: targetExecutionId,
+              kind: "numeric.close",
+              artifact_path: actualArtifact.relative_path,
+              artifact_sha256: actualArtifact.sha256,
+              reference_id: null,
+              expected: {
+                value: assertion.expected_value,
+                unit: assertion.unit,
+                field: assertion.reference.field,
+              },
+              observed: {
+                value: extractedActual.value,
+                unit: actualUnit,
+                field: assertion.actual.field,
+              },
+              deviation: {
+                max_deviation: comparison.maxDeviation,
+                allowed_tolerance: comparison.allowedTolerance,
+                worst_index: comparison.worstIndex,
+                reason: comparison.reason,
+                atol: assertion.atol,
+                rtol: assertion.rtol,
+                actual_unit: actualUnit,
+                reference_unit: assertion.unit,
+                assertion_unit: assertion.unit,
+              },
+              passed: comparison.passed,
+              observed_at: now,
+            },
+            incompleteReason: null,
+          };
+        }
+
         if (!refSha) {
           return {
             evidence: null,
@@ -3799,38 +4445,7 @@ export class TestLabStore {
           };
         }
 
-        const actualFile = this.readAttemptArtifactFile(attemptId, actualArtifact.relative_path);
-        if (!actualFile) {
-          return {
-            evidence: null,
-            incompleteReason: `MISSING_ACTUAL_ARTIFACT:${assertion.assertion_id}:${assertion.actual.artifact}`,
-          };
-        }
-
-        let actualJson: unknown;
         let refJson: unknown;
-        try {
-          actualJson = JSON.parse(actualFile.content.toString("utf8"));
-        } catch {
-          return {
-            evidence: {
-              assertion_id: assertion.assertion_id,
-              producer_id: "portal-verifier",
-              target_execution_id: targetExecutionId,
-              kind: "numeric.close",
-              artifact_path: actualArtifact.relative_path,
-              artifact_sha256: actualArtifact.sha256,
-              reference_id: refRecord.reference_id,
-              expected: null,
-              observed: null,
-              deviation: { reason: "INVALID_ACTUAL_JSON" },
-              passed: false,
-              observed_at: now,
-            },
-            incompleteReason: null,
-          };
-        }
-
         try {
           refJson = JSON.parse(refBytes.toString("utf8"));
         } catch {
@@ -3840,23 +4455,11 @@ export class TestLabStore {
           };
         }
 
-        const extractedActual = extractNumericPayloadField(
-          actualJson,
-          assertion.actual.field,
-          assertion.unit,
-        );
         const extractedRef = extractNumericPayloadField(
           refJson,
           assertion.reference.field,
           refRecord.unit,
         );
-
-        if (!extractedActual) {
-          return {
-            evidence: null,
-            incompleteReason: `MISSING_ACTUAL_FIELD:${assertion.assertion_id}:${assertion.actual.field}`,
-          };
-        }
         if (!extractedRef) {
           return {
             evidence: null,
@@ -3864,7 +4467,6 @@ export class TestLabStore {
           };
         }
 
-        const actualUnit = (extractedActual.unit ?? assertion.unit).trim();
         const refRecordUnit = refRecord.unit.trim();
         const refPayloadUnit = extractedRef.unit?.trim() ?? null;
         const refUnitConflict = Boolean(refPayloadUnit && refRecordUnit && refPayloadUnit !== refRecordUnit);
@@ -3936,6 +4538,118 @@ export class TestLabStore {
               }
               continue;
             }
+          } else if (assertion.kind === "parity.close") {
+            if (req.status === "completed") {
+              handledIds.add(assertion.assertion_id);
+              const parityAssertion = assertion as ParityCloseAssertion;
+              const actualArtifact = findAttemptArtifact(parityAssertion.actual.artifact);
+              if (!actualArtifact) {
+                portalIncompleteReasons.push(
+                  `MISSING_ACTUAL_ARTIFACT:${parityAssertion.assertion_id}:${parityAssertion.actual.artifact}`,
+                );
+                continue;
+              }
+              const actualFile = this.readAttemptArtifactFile(attemptId, actualArtifact.relative_path);
+              if (!actualFile) {
+                portalIncompleteReasons.push(
+                  `MISSING_ACTUAL_ARTIFACT:${parityAssertion.assertion_id}:${parityAssertion.actual.artifact}`,
+                );
+                continue;
+              }
+              let actualJson: unknown = null;
+              try {
+                actualJson = JSON.parse(actualFile.content.toString("utf8"));
+              } catch {
+                actualJson = null;
+              }
+              const extractedActual = actualJson
+                ? extractNumericPayloadField(actualJson, parityAssertion.actual.field, parityAssertion.unit)
+                : null;
+              if (!extractedActual) {
+                portalIncompleteReasons.push(
+                  `MISSING_ACTUAL_FIELD:${parityAssertion.assertion_id}:${parityAssertion.actual.field}`,
+                );
+                continue;
+              }
+              // Compare against baseline run in the same campaign if available; if this IS the oracle/baseline run itself, record observed value cleanly.
+              const campId =
+                typeof attempt.campaign_id === "string" && attempt.campaign_id.trim()
+                  ? attempt.campaign_id.trim()
+                  : null;
+              let baselineVal: number | readonly number[] | null = null;
+              let baselineLabel =
+                parityAssertion.baseline.variant_id ?? parityAssertion.baseline.source;
+              if (campId) {
+                const baselineRow = this.db
+                  .prepare(
+                    `SELECT m.actual_value, m.variant_label
+                       FROM attempt_numeric_metrics m
+                      WHERE m.campaign_id = ?
+                        AND m.metric_key = ?
+                        AND (m.solver_engine = 'mumax3' OR m.variant_label = ?)
+                        AND m.lab_run_id != ?
+                      ORDER BY m.created_at ASC LIMIT 1`,
+                  )
+                  .get(
+                    campId,
+                    parityAssertion.baseline.field,
+                    baselineLabel,
+                    String(attempt.lab_run_id),
+                  ) as { actual_value: number; variant_label: string } | undefined;
+                if (baselineRow && Number.isFinite(Number(baselineRow.actual_value))) {
+                  baselineVal = Number(baselineRow.actual_value);
+                  baselineLabel = baselineRow.variant_label;
+                }
+              }
+              if (baselineVal !== null) {
+                const cmp = evaluateNumericClose({
+                  actual: extractedActual.value,
+                  reference: baselineVal,
+                  atol: parityAssertion.atol,
+                  rtol: parityAssertion.rtol,
+                  actualUnit: extractedActual.unit ?? parityAssertion.unit,
+                  referenceUnit: parityAssertion.unit,
+                  expectedUnit: parityAssertion.unit,
+                });
+                finalEvidenceItems.push({
+                  assertion_id: parityAssertion.assertion_id,
+                  producer_id: "portal-verifier",
+                  target_execution_id: targetExecutionId,
+                  kind: "parity.close",
+                  artifact_path: actualArtifact.relative_path,
+                  artifact_sha256: actualArtifact.sha256,
+                  reference_id: null,
+                  expected: { value: baselineVal, baseline_variant: baselineLabel, unit: parityAssertion.unit },
+                  observed: { value: extractedActual.value, unit: extractedActual.unit ?? parityAssertion.unit },
+                  deviation: {
+                    max_deviation: cmp.maxDeviation,
+                    allowed_tolerance: cmp.allowedTolerance,
+                    reason: cmp.reason,
+                    atol: parityAssertion.atol,
+                    rtol: parityAssertion.rtol,
+                  },
+                  passed: cmp.passed,
+                  observed_at: now,
+                });
+              } else {
+                // Baseline run itself or baseline pending — record observed value as reference baseline.
+                finalEvidenceItems.push({
+                  assertion_id: parityAssertion.assertion_id,
+                  producer_id: "portal-verifier",
+                  target_execution_id: targetExecutionId,
+                  kind: "parity.close",
+                  artifact_path: actualArtifact.relative_path,
+                  artifact_sha256: actualArtifact.sha256,
+                  reference_id: null,
+                  expected: { baseline_variant: baselineLabel, unit: parityAssertion.unit },
+                  observed: { value: extractedActual.value, unit: extractedActual.unit ?? parityAssertion.unit },
+                  deviation: { note: "BASELINE_RECORDED_OR_PENDING" },
+                  passed: true,
+                  observed_at: now,
+                });
+              }
+              continue;
+            }
           } else if (assertion.kind === "solver.completed" && req.status === "completed") {
             handledIds.add(assertion.assertion_id);
             const workerEv = workerEvidenceByAssertion.get(assertion.assertion_id);
@@ -3977,11 +4691,25 @@ export class TestLabStore {
               continue;
             }
 
-            const expectedProfileMatches =
-              !assertion.expected_profile || resolvedProf === assertion.expected_profile;
+            const hasVariantOverride =
+              typeof attempt.requested_solver_spec_json === "string" &&
+              attempt.requested_solver_spec_json.trim().length > 0;
+            const parsedReqSpec: SolverExecutionSpec | null = hasVariantOverride
+              ? (JSON.parse(String(attempt.requested_solver_spec_json)) as SolverExecutionSpec)
+              : null;
+            const expectedProfileMatches = hasVariantOverride
+              ? true
+              : !assertion.expected_profile || resolvedProf === assertion.expected_profile;
             const gpuFallbackBlocked =
-              !profileRequiresGpu(requestedProf) || profileRequiresGpu(resolvedProf);
-            const profileMatches = expectedProfileMatches && gpuFallbackBlocked;
+              (!profileRequiresGpu(requestedProf) && parsedReqSpec?.device !== "gpu") ||
+              profileRequiresGpu(resolvedProf) ||
+              req.resolved_solver_spec?.device === "gpu";
+            const precisionFallbackBlocked =
+              !parsedReqSpec ||
+              !req.resolved_solver_spec ||
+              req.resolved_solver_spec.precision === parsedReqSpec.precision;
+            const profileMatches =
+              expectedProfileMatches && gpuFallbackBlocked && precisionFallbackBlocked;
 
             finalEvidenceItems.push({
               assertion_id: assertion.assertion_id,
@@ -4446,41 +5174,50 @@ export class TestLabStore {
           }
         }
       } else if (evidenceTier === "runtime_api" || evidenceTier === "runtime_solver") {
-        if (!buildIdentity || !buildCommit) {
-          missingProvenanceFields.push("build_identity.git_commit");
-        }
-        if (!buildIdentity || !executedBuiltAt) {
-          missingProvenanceFields.push("build_identity.built_at_utc");
-        }
-        if (!executedSnapshotSha || executedSnapshotSha.toLowerCase() === "unknown") {
-          missingProvenanceFields.push("build_identity.source_snapshot_sha256");
-        }
-        if (req.status === "completed" && (!buildIdentity || !buildCommit || !executedBuiltAt)) {
-          evidenceReasons.push("MISSING_BUILD_IDENTITY");
-        }
-        if (evidenceTier === "runtime_solver" && req.status === "completed") {
-          if (!targetExecutionId || targetExecutionId.startsWith("exec_")) {
-            missingProvenanceFields.push("target_execution_id");
-            evidenceReasons.push("UNVERIFIED_EXECUTION_ID");
+        const isMumaxAttempt = attempt.solver_engine === "mumax3";
+        if (isMumaxAttempt) {
+          const oracleVersion = req.resolved_solver_spec?.oracle_version ?? req.target_software_version;
+          if (!oracleVersion) {
+            missingProvenanceFields.push("resolved_solver_spec.oracle_version");
           }
-          if (!resolvedLane) {
-            missingProvenanceFields.push("resolved_lane");
-            evidenceReasons.push("MISSING_RESOLVED_LANE");
-          } else if (requestedLane && requestedLane !== "auto" && resolvedLane !== requestedLane) {
-            laneMismatch = true;
-            evidenceReasons.push(`LANE_MISMATCH:requested=${requestedLane}:resolved=${resolvedLane}`);
+          provenanceCompleteness = oracleVersion ? "verified" : "incomplete_snapshot";
+        } else {
+          if (!buildIdentity || !buildCommit) {
+            missingProvenanceFields.push("build_identity.git_commit");
           }
+          if (!buildIdentity || !executedBuiltAt) {
+            missingProvenanceFields.push("build_identity.built_at_utc");
+          }
+          if (!executedSnapshotSha || executedSnapshotSha.toLowerCase() === "unknown") {
+            missingProvenanceFields.push("build_identity.source_snapshot_sha256");
+          }
+          if (req.status === "completed" && (!buildIdentity || !buildCommit || !executedBuiltAt)) {
+            evidenceReasons.push("MISSING_BUILD_IDENTITY");
+          }
+          if (evidenceTier === "runtime_solver" && req.status === "completed") {
+            if (!targetExecutionId || targetExecutionId.startsWith("exec_")) {
+              missingProvenanceFields.push("target_execution_id");
+              evidenceReasons.push("UNVERIFIED_EXECUTION_ID");
+            }
+            if (!resolvedLane) {
+              missingProvenanceFields.push("resolved_lane");
+              evidenceReasons.push("MISSING_RESOLVED_LANE");
+            } else if (requestedLane && requestedLane !== "auto" && resolvedLane !== requestedLane) {
+              laneMismatch = true;
+              evidenceReasons.push(`LANE_MISMATCH:requested=${requestedLane}:resolved=${resolvedLane}`);
+            }
+          }
+          const hasCoreIdentity = Boolean(buildCommit && executedBuiltAt);
+          const hasValidSnapshot = Boolean(
+            executedSnapshotSha && executedSnapshotSha.toLowerCase() !== "unknown",
+          );
+          provenanceCompleteness =
+            hasCoreIdentity && hasValidSnapshot
+              ? "verified"
+              : hasCoreIdentity
+                ? "incomplete_snapshot"
+                : "incomplete_snapshot";
         }
-        const hasCoreIdentity = Boolean(buildCommit && executedBuiltAt);
-        const hasValidSnapshot = Boolean(
-          executedSnapshotSha && executedSnapshotSha.toLowerCase() !== "unknown",
-        );
-        provenanceCompleteness =
-          hasCoreIdentity && hasValidSnapshot
-            ? "verified"
-            : hasCoreIdentity
-              ? "incomplete_snapshot"
-              : "incomplete_snapshot";
       } else {
         // legacy_compat (neutral self-tests)
         if (buildCommit && executedBuiltAt) {
@@ -4557,9 +5294,57 @@ export class TestLabStore {
         finalVerdict = req.status === "failed" ? "failed" : "incomplete";
       }
 
-      const numericEvidence = persistedEvidence.filter((e) => e.kind === "numeric.close");
+      const numericEvidence = persistedEvidence.filter(
+        (e) => e.kind === "numeric.close" || e.kind === "parity.close",
+      );
       const physicalVerificationPassed =
         numericEvidence.length > 0 ? numericEvidence.every((e) => e.passed) : null;
+
+      const requestedSpecObj: SolverExecutionSpec | null =
+        typeof attempt.requested_solver_spec_json === "string" &&
+        attempt.requested_solver_spec_json.trim()
+          ? (JSON.parse(String(attempt.requested_solver_spec_json)) as SolverExecutionSpec)
+          : null;
+      const baseExecStatus: ExecutionStatusKind =
+        req.status === "cancelled"
+          ? "cancelled"
+          : finalVerdict === "timed_out"
+            ? "timed_out"
+            : finalVerdict === "infra_error"
+              ? "infra_error"
+              : req.status === "failed"
+                ? "failed"
+                : "completed";
+      const fidelityChecks: readonly FidelityCheckRecord[] = Array.isArray(req.fidelity_checks)
+        ? req.fidelity_checks
+        : [];
+      const threePart = evaluateThreePartVerdict({
+        baseExecutionStatus: baseExecStatus,
+        basePhysicsVerdict: finalVerdict,
+        requestedSpec: requestedSpecObj,
+        resolvedSpec: req.resolved_solver_spec ?? null,
+        fidelityChecks,
+        explicitFidelityStatus: req.fidelity_status ?? null,
+        unsupportedReason: req.unsupported_reason ?? null,
+        commitMismatch: hasCommitMismatch,
+      });
+
+      // Enforce 3-part orthogonal gate (fidelity divergence / precision or device fallback blocks 'passed').
+      if (threePart.overallVerdict !== finalVerdict) {
+        finalVerdict = threePart.overallVerdict;
+      }
+      for (const reason of threePart.reasons) {
+        if (!evaluationReasons.includes(reason)) {
+          evaluationReasons.push(reason);
+        }
+      }
+      const resolvedSolverSpecJson = req.resolved_solver_spec
+        ? JSON.stringify(req.resolved_solver_spec)
+        : null;
+      const fidelityChecksJson = JSON.stringify(fidelityChecks);
+      const solverSpecHashForCache = requestedSpecObj
+        ? canonicalSolverSpecHash(requestedSpecObj)
+        : null;
 
       const queuedMs = Date.parse(String(attempt.queued_at));
       const startedMs = attempt.started_at ? Date.parse(String(attempt.started_at)) : null;
@@ -4667,6 +5452,12 @@ export class TestLabStore {
                   executed_built_at_utc = COALESCE(?, executed_built_at_utc),
                   executed_product_version = COALESCE(?, executed_product_version),
                   resolved_lane = COALESCE(?, resolved_lane),
+                  resolved_solver_spec_json = COALESCE(?, resolved_solver_spec_json),
+                  execution_status = ?,
+                  fidelity_status = ?,
+                  fidelity_checks_json = ?,
+                  physics_verdict = ?,
+                  progress_pct = 100,
                   provenance_completeness = ?,
                   missing_provenance_fields_json = ?,
                   commit_mismatch = CASE WHEN ? = 1 THEN 1 ELSE commit_mismatch END,
@@ -4692,6 +5483,11 @@ export class TestLabStore {
           executedBuiltAt,
           executedProductVersion,
           resolvedLane,
+          resolvedSolverSpecJson,
+          threePart.executionStatus,
+          threePart.fidelityStatus,
+          fidelityChecksJson,
+          threePart.physicsVerdict,
           provenanceCompleteness,
           JSON.stringify(missingProvenanceFields),
           hasCommitMismatch ? 1 : 0,
@@ -4711,6 +5507,7 @@ export class TestLabStore {
       const effectiveTargetDirty =
         Boolean(Number(attempt.target_dirty ?? 0)) || executedWorktreeState === "dirty";
       const cacheEligible =
+        attempt.solver_engine !== "mumax3" &&
         !hasCommitMismatch &&
         !effectiveTargetDirty &&
         Boolean(effectiveExecutedSha) &&
@@ -4725,6 +5522,7 @@ export class TestLabStore {
               requestedProfile: String(attempt.requested_profile),
               environmentId: String(attempt.environment_id),
               requestedLane,
+              solverSpecHash: solverSpecHashForCache,
             })
           : null;
       this.db
@@ -4741,6 +5539,12 @@ export class TestLabStore {
                   executed_built_at_utc = COALESCE(?, executed_built_at_utc),
                   executed_product_version = COALESCE(?, executed_product_version),
                   resolved_lane = COALESCE(?, resolved_lane),
+                  resolved_solver_spec_json = COALESCE(?, resolved_solver_spec_json),
+                  execution_status = ?,
+                  fidelity_status = ?,
+                  fidelity_checks_json = ?,
+                  physics_verdict = ?,
+                  progress_pct = 100,
                   provenance_completeness = ?,
                   missing_provenance_fields_json = ?,
                   commit_mismatch = CASE WHEN ? = 1 THEN 1 ELSE commit_mismatch END,
@@ -4760,6 +5564,11 @@ export class TestLabStore {
           executedBuiltAt,
           executedProductVersion,
           resolvedLane,
+          resolvedSolverSpecJson,
+          threePart.executionStatus,
+          threePart.fidelityStatus,
+          fidelityChecksJson,
+          threePart.physicsVerdict,
           provenanceCompleteness,
           JSON.stringify(missingProvenanceFields),
           hasCommitMismatch ? 1 : 0,
@@ -4767,6 +5576,54 @@ export class TestLabStore {
           now,
           String(attempt.lab_run_id),
         );
+
+      // Index scalar numeric metrics for convergence plots & cross-checkout trend charts.
+      this.indexAttemptNumericMetricsInternal({
+        attemptId,
+        labRunId: String(attempt.lab_run_id),
+        scenarioId: String(attempt.scenario_id),
+        versionId: String(attempt.version_id),
+        campaignId:
+          attempt.campaign_id === null || attempt.campaign_id === undefined
+            ? null
+            : String(attempt.campaign_id),
+        requestedSpec: requestedSpecObj,
+        resolvedSpec: req.resolved_solver_spec ?? null,
+        commitSha: effectiveExecutedSha,
+        commitDate: executedCommitDate,
+        refName:
+          attempt.requested_ref === null || attempt.requested_ref === undefined
+            ? null
+            : String(attempt.requested_ref),
+        isDirty: effectiveTargetDirty,
+        verdict: finalVerdict,
+        durationMs:
+          req.solver_duration_ms ??
+          (attempt.solver_duration_ms === null ? null : Number(attempt.solver_duration_ms)) ??
+          totalDurationMs,
+        vramPeakBytes: persistedTelemetry?.vram_peak_bytes ?? null,
+        ramPeakBytes: persistedTelemetry?.ram_peak_bytes ?? null,
+        gpuLabel:
+          req.resolved_solver_spec?.gpu_name ??
+          persistedTelemetry?.gpu_device_id ??
+          null,
+        evidence: persistedEvidence,
+        uploadedArtifacts,
+        now,
+      });
+
+      // Populate independent MuMax3 oracle cache when MuMax3 completed cleanly.
+      if (attempt.solver_engine === "mumax3" && threePart.executionStatus === "completed") {
+        this.recordOracleCacheInternal({
+          attemptId,
+          labRunId: String(attempt.lab_run_id),
+          versionId: String(attempt.version_id),
+          requestedSpec: requestedSpecObj,
+          resolvedSpec: req.resolved_solver_spec ?? null,
+          uploadedArtifacts,
+          now,
+        });
+      }
 
       if (needsReconciliation) {
         this.db
@@ -4883,6 +5740,7 @@ export class TestLabStore {
 
     this.advancePipelineRunsForRun(labRunId);
     this.advanceSuiteRunsForRun(labRunId);
+    this.refreshCampaignForRun(labRunId);
 
     const run = this.getRun(labRunId);
     if (!run) throw new NotFoundError(`Nie znaleziono wykonania '${labRunId}'.`);
@@ -9104,6 +9962,1594 @@ export class TestLabStore {
     };
   }
 
+  // ── FullMagValid v3: Numeric Metric Indexing, MuMax3 Oracle Cache, Campaigns, Convergence & Trends ──
+
+  private indexAttemptNumericMetricsInternal(params: {
+    attemptId: string;
+    labRunId: string;
+    scenarioId: string;
+    versionId: string;
+    campaignId: string | null;
+    requestedSpec: SolverExecutionSpec | null;
+    resolvedSpec: ResolvedSolverSpec | null;
+    commitSha: string | null;
+    commitDate: string | null;
+    refName: string | null;
+    isDirty: boolean;
+    verdict: Verdict | null;
+    durationMs: number | null;
+    vramPeakBytes: number | null;
+    ramPeakBytes: number | null;
+    gpuLabel: string | null;
+    evidence: readonly AttemptEvidenceRecord[];
+    uploadedArtifacts: readonly AttemptArtifactRecord[];
+    now: string;
+  }): void {
+    const engine: SolverEngineKind =
+      params.resolvedSpec?.engine ?? params.requestedSpec?.engine ?? "fullmag";
+    const discretization: SolverDiscretization | null =
+      params.resolvedSpec?.discretization ?? params.requestedSpec?.discretization ?? null;
+    const device: SolverDevice =
+      params.resolvedSpec?.device ?? params.requestedSpec?.device ?? "cpu";
+    const precision: SolverPrecision =
+      params.resolvedSpec?.precision ?? params.requestedSpec?.precision ?? "double";
+    const variantLabel =
+      params.requestedSpec?.label ??
+      (engine === "mumax3"
+        ? "MuMax3 Oracle (CUDA FP32)"
+        : `${(discretization ?? "fdm").toUpperCase()} ${device.toUpperCase()} ${precision === "single" ? "FP32" : "FP64"}`);
+    const sweepParamName = params.requestedSpec?.sweep_param_name ?? null;
+    const sweepParamNumeric =
+      typeof params.requestedSpec?.sweep_param_numeric === "number" &&
+      Number.isFinite(params.requestedSpec.sweep_param_numeric)
+        ? params.requestedSpec.sweep_param_numeric
+        : null;
+
+    const insertStmt = this.db.prepare(
+      `INSERT OR REPLACE INTO attempt_numeric_metrics (
+        metric_id, attempt_id, lab_run_id, scenario_id, version_id, campaign_id,
+        metric_key, unit, actual_value, expected_value, abs_error, rel_error,
+        tolerance_budget_pct, solver_engine, discretization, device, precision,
+        variant_label, sweep_param_name, sweep_param_numeric, commit_sha,
+        commit_date, ref_name, is_dirty, verdict, duration_ms, vram_peak_bytes,
+        ram_peak_bytes, gpu_label, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    const recordedKeys = new Set<string>();
+
+    const recordMetric = (item: {
+      metricKey: string;
+      unit: string;
+      actualValue: number;
+      expectedValue: number | null;
+      absError: number | null;
+      relError: number | null;
+      toleranceBudgetPct: number | null;
+    }): void => {
+      if (!Number.isFinite(item.actualValue)) return;
+      recordedKeys.add(item.metricKey);
+      insertStmt.run(
+        `met_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        params.attemptId,
+        params.labRunId,
+        params.scenarioId,
+        params.versionId,
+        params.campaignId,
+        item.metricKey,
+        item.unit || "1",
+        item.actualValue,
+        item.expectedValue,
+        item.absError,
+        item.relError,
+        item.toleranceBudgetPct,
+        engine,
+        discretization,
+        device,
+        precision,
+        variantLabel,
+        sweepParamName,
+        sweepParamNumeric,
+        params.commitSha,
+        params.commitDate,
+        params.refName,
+        params.isDirty ? 1 : 0,
+        params.verdict,
+        params.durationMs,
+        params.vramPeakBytes,
+        params.ramPeakBytes,
+        params.gpuLabel,
+        params.now,
+      );
+    };
+
+    for (const ev of params.evidence) {
+      if (ev.kind !== "numeric.close" && ev.kind !== "parity.close") continue;
+      const obs = ev.observed as Record<string, unknown> | null;
+      const exp = ev.expected as Record<string, unknown> | null;
+      const dev = ev.deviation as Record<string, unknown> | null;
+      const rawActual = obs?.value;
+      const actualVal =
+        typeof rawActual === "number" && Number.isFinite(rawActual)
+          ? rawActual
+          : Array.isArray(rawActual) && rawActual.length > 0 && typeof rawActual[rawActual.length - 1] === "number"
+            ? Number(rawActual[rawActual.length - 1])
+            : null;
+      if (actualVal === null) continue;
+      const rawExpected = exp?.value;
+      const expectedVal =
+        typeof rawExpected === "number" && Number.isFinite(rawExpected)
+          ? rawExpected
+          : Array.isArray(rawExpected) && rawExpected.length > 0 && typeof rawExpected[rawExpected.length - 1] === "number"
+            ? Number(rawExpected[rawExpected.length - 1])
+            : null;
+      const maxDev =
+        typeof dev?.max_deviation === "number" && Number.isFinite(dev.max_deviation)
+          ? dev.max_deviation
+          : expectedVal !== null
+            ? Math.abs(actualVal - expectedVal)
+            : null;
+      const allowedTol =
+        typeof dev?.allowed_tolerance === "number" &&
+        Number.isFinite(dev.allowed_tolerance) &&
+        dev.allowed_tolerance > 0
+          ? dev.allowed_tolerance
+          : null;
+      const relErr =
+        maxDev !== null && expectedVal !== null && Math.abs(expectedVal) > 1e-18
+          ? maxDev / Math.abs(expectedVal)
+          : null;
+      const budgetPct =
+        maxDev !== null && allowedTol !== null ? (maxDev / allowedTol) * 100 : null;
+      const metricKey =
+        typeof obs?.field === "string" && obs.field.trim().length > 0
+          ? obs.field.trim()
+          : ev.assertion_id;
+      const unit =
+        typeof obs?.unit === "string" && obs.unit.trim().length > 0
+          ? obs.unit.trim()
+          : typeof exp?.unit === "string" && exp.unit.trim().length > 0
+            ? exp.unit.trim()
+            : "1";
+      recordMetric({
+        metricKey,
+        unit,
+        actualValue: actualVal,
+        expectedValue: expectedVal,
+        absError: maxDev,
+        relError: relErr,
+        toleranceBudgetPct: budgetPct,
+      });
+    }
+
+    // Also scan uploaded observables.json / result_summary.json for scalar numbers.
+    const candidateArtifacts = params.uploadedArtifacts.filter((a) => {
+      const lower = a.relative_path.toLowerCase();
+      return (
+        lower === "observables.json" ||
+        lower === "output/observables.json" ||
+        lower === "result_summary.json" ||
+        lower === "output/result_summary.json"
+      );
+    });
+    for (const art of candidateArtifacts) {
+      const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
+      if (!file) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(file.content.toString("utf8"));
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const rootObj = parsed as Record<string, unknown>;
+      const nested =
+        rootObj.observables && typeof rootObj.observables === "object" && !Array.isArray(rootObj.observables)
+          ? (rootObj.observables as Record<string, unknown>)
+          : rootObj;
+      for (const [key, val] of Object.entries(nested)) {
+        if (recordedKeys.has(key)) continue;
+        if (typeof val === "number" && Number.isFinite(val)) {
+          recordMetric({
+            metricKey: key,
+            unit: typeof rootObj.unit === "string" ? rootObj.unit : "1",
+            actualValue: val,
+            expectedValue: null,
+            absError: null,
+            relError: null,
+            toleranceBudgetPct: null,
+          });
+        } else if (
+          val &&
+          typeof val === "object" &&
+          !Array.isArray(val) &&
+          typeof (val as { value?: unknown }).value === "number" &&
+          Number.isFinite((val as { value: number }).value)
+        ) {
+          const objVal = val as { value: number; unit?: string };
+          recordMetric({
+            metricKey: key,
+            unit: typeof objVal.unit === "string" ? objVal.unit : "1",
+            actualValue: objVal.value,
+            expectedValue: null,
+            absError: null,
+            relError: null,
+            toleranceBudgetPct: null,
+          });
+        }
+      }
+    }
+  }
+
+  private recordOracleCacheInternal(params: {
+    attemptId: string;
+    labRunId: string;
+    versionId: string;
+    requestedSpec: SolverExecutionSpec | null;
+    resolvedSpec: ResolvedSolverSpec | null;
+    uploadedArtifacts: readonly AttemptArtifactRecord[];
+    now: string;
+  }): void {
+    let scriptSha =
+      params.resolvedSpec?.script_sha256 ??
+      params.requestedSpec?.effective_script_sha256 ??
+      null;
+    if (!scriptSha) {
+      const scriptPath = params.requestedSpec?.script_path || "reference.mx3";
+      try {
+        const pkgFile = this.readVersionPackageFile(params.versionId, scriptPath);
+        if (pkgFile) scriptSha = pkgFile.sha256;
+      } catch {
+        scriptSha = null;
+      }
+    }
+    if (!scriptSha) return;
+
+    const oracleVersion = params.resolvedSpec?.oracle_version ?? "mumax3-unknown";
+    const gpuArch = params.resolvedSpec?.gpu_name ?? "cuda-unknown";
+    const cacheKey = sha256Json({
+      script_sha256: scriptSha,
+      oracle_version: oracleVersion,
+      gpu_arch: gpuArch,
+    });
+
+    let observablesJson = "{}";
+    let seriesJson: string | null = null;
+    for (const art of params.uploadedArtifacts) {
+      const lower = art.relative_path.toLowerCase();
+      if (lower.endsWith("observables.json")) {
+        const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
+        if (file) observablesJson = file.content.toString("utf8");
+      } else if (lower.endsWith("series.json")) {
+        const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
+        if (file) seriesJson = file.content.toString("utf8");
+      }
+    }
+
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO oracle_result_cache (
+          oracle_cache_key, script_sha256, oracle_version, gpu_arch,
+          lab_run_id, attempt_id, observables_json, series_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        cacheKey,
+        scriptSha,
+        oracleVersion,
+        gpuArch,
+        params.labRunId,
+        params.attemptId,
+        observablesJson,
+        seriesJson,
+        params.now,
+      );
+  }
+
+  private hydrateCampaignRow(row: Record<string, unknown>): ComparisonCampaignRecord {
+    const campaignId = String(row.campaign_id);
+    const planNodes = (
+      typeof row.plan_nodes_json === "string" && row.plan_nodes_json.trim()
+        ? JSON.parse(row.plan_nodes_json)
+        : []
+    ) as CampaignDagNodeRecord[];
+    const planEdges = (
+      typeof row.plan_edges_json === "string" && row.plan_edges_json.trim()
+        ? JSON.parse(row.plan_edges_json)
+        : []
+    ) as CampaignDagEdgeRecord[];
+    const runIds = (
+      typeof row.run_ids_json === "string" && row.run_ids_json.trim()
+        ? JSON.parse(row.run_ids_json)
+        : []
+    ) as string[];
+
+    const runsById = new Map<string, LabRunRecord>();
+    for (const rid of runIds) {
+      const run = this.getRun(rid);
+      if (run) runsById.set(rid, run);
+    }
+
+    const metricRows = this.db
+      .prepare(
+        `SELECT lab_run_id, metric_key, unit, actual_value, tolerance_budget_pct
+           FROM attempt_numeric_metrics
+          WHERE lab_run_id IN (${runIds.length > 0 ? runIds.map(() => "?").join(",") : "''"})
+          ORDER BY created_at ASC`,
+      )
+      .all(...runIds) as Array<{
+      lab_run_id: string;
+      metric_key: string;
+      unit: string;
+      actual_value: number;
+      tolerance_budget_pct: number | null;
+    }>;
+    const primaryMetricByRun = new Map<
+      string,
+      { label: string; value: number; unit: string; budgetPct: number | null }
+    >();
+    for (const mr of metricRows) {
+      if (!primaryMetricByRun.has(mr.lab_run_id)) {
+        primaryMetricByRun.set(mr.lab_run_id, {
+          label: mr.metric_key,
+          value: Number(mr.actual_value),
+          unit: mr.unit,
+          budgetPct: mr.tolerance_budget_pct === null ? null : Number(mr.tolerance_budget_pct),
+        });
+      }
+    }
+
+    let total = 0;
+    let completed = 0;
+    let running = 0;
+    let queued = 0;
+    let failed = 0;
+    let unsupported = 0;
+    let physicsPassed = 0;
+    let physicsWarn = 0;
+    let physicsFailed = 0;
+    let physicsBlocked = 0;
+    let anyDiverged = false;
+    let anyWarning = false;
+    let anyVerified = false;
+
+    const hydratedNodes: CampaignDagNodeRecord[] = planNodes.map((node) => {
+      if (node.kind === "root" || node.kind === "aggregation") {
+        return node;
+      }
+      total += 1;
+      if (node.execution_status === "unsupported_combination") {
+        unsupported += 1;
+        return node;
+      }
+      const run = node.lab_run_id ? runsById.get(node.lab_run_id) ?? null : null;
+      if (!run) {
+        queued += 1;
+        return node;
+      }
+      const latestAttempt = run.attempts[run.attempts.length - 1] ?? null;
+      const runStatus: CampaignDagNodeRecord["status"] =
+        run.status === "completed"
+          ? run.verdict === "passed"
+            ? "completed"
+            : "failed"
+          : run.status === "running" || run.status === "reconciling"
+            ? "running"
+            : run.status === "cancelled"
+              ? "cancelled"
+              : "queued";
+
+      const execStatus: ExecutionStatusKind | null =
+        run.execution_status ??
+        (run.status === "completed"
+          ? run.verdict === "timed_out"
+            ? "timed_out"
+            : run.verdict === "infra_error"
+              ? "infra_error"
+              : "completed"
+          : run.status === "cancelled"
+            ? "cancelled"
+            : null);
+
+      const fidStatus: FidelityStatusKind | null = run.fidelity_status ?? null;
+      const physVerdict: PhysicsVerdictKind | null =
+        run.physics_verdict ??
+        (run.status === "completed"
+          ? run.verdict === "passed"
+            ? "passed"
+            : run.verdict === "failed"
+              ? "failed"
+              : "incomplete"
+          : null);
+
+      if (run.status === "completed") {
+        if (execStatus === "completed") completed += 1;
+        else failed += 1;
+      } else if (run.status === "running" || run.status === "reconciling") {
+        running += 1;
+      } else if (run.status === "cancelled") {
+        failed += 1;
+      } else {
+        queued += 1;
+      }
+
+      if (fidStatus === "diverged") anyDiverged = true;
+      else if (fidStatus === "warning") anyWarning = true;
+      else if (fidStatus === "verified") anyVerified = true;
+
+      if (physVerdict === "blocked_by_fidelity") physicsBlocked += 1;
+      else if (physVerdict === "failed") physicsFailed += 1;
+      else if (physVerdict === "passed") {
+        const pm = primaryMetricByRun.get(run.lab_run_id);
+        if (pm?.budgetPct !== null && pm?.budgetPct !== undefined && pm.budgetPct > 70) {
+          physicsWarn += 1;
+        } else {
+          physicsPassed += 1;
+        }
+      }
+
+      const pm = primaryMetricByRun.get(run.lab_run_id) ?? null;
+      const progressPct =
+        run.status === "completed" || run.status === "cancelled"
+          ? 100
+          : typeof run.progress_pct === "number"
+            ? run.progress_pct
+            : run.status === "running"
+              ? 45
+              : 0;
+
+      return {
+        ...node,
+        attempt_id: latestAttempt?.attempt_id ?? node.attempt_id,
+        resolved_spec: run.resolved_solver_spec ?? node.resolved_spec,
+        status: runStatus,
+        execution_status: execStatus,
+        fidelity_status: fidStatus,
+        physics_verdict: physVerdict,
+        verdict: run.verdict,
+        progress_pct: progressPct,
+        worker_id: latestAttempt?.claimed_by_worker_id ?? node.worker_id,
+        duration_ms: latestAttempt?.solver_duration_ms ?? node.duration_ms,
+        vram_peak_bytes: latestAttempt?.telemetry?.vram_peak_bytes ?? node.vram_peak_bytes,
+        ram_peak_bytes: latestAttempt?.telemetry?.ram_peak_bytes ?? node.ram_peak_bytes,
+        primary_metric_label: pm?.label ?? node.primary_metric_label,
+        primary_metric_value: pm?.value ?? node.primary_metric_value,
+        primary_metric_unit: pm?.unit ?? node.primary_metric_unit,
+        tolerance_budget_pct: pm?.budgetPct ?? node.tolerance_budget_pct,
+      };
+    });
+
+    const overallStatus: ComparisonCampaignRecord["status"] =
+      total === 0 || completed + failed + unsupported >= total
+        ? "completed"
+        : running > 0 || completed + failed > 0
+          ? "running"
+          : "queued";
+
+    const overallFidelity: FidelityStatusKind = anyDiverged
+      ? "diverged"
+      : anyWarning
+        ? "warning"
+        : anyVerified
+          ? "verified"
+          : "not_applicable";
+
+    const finalNodes = hydratedNodes.map((n) => {
+      if (n.kind === "root") {
+        return { ...n, status: "completed" as const, progress_pct: 100 };
+      }
+      if (n.kind === "aggregation") {
+        const aggPct =
+          total > 0 ? Math.round(((completed + failed + unsupported) / total) * 100) : 100;
+        const aggStatus: CampaignDagNodeRecord["status"] =
+          overallStatus === "completed"
+            ? physicsFailed > 0 || physicsBlocked > 0 || failed > 0
+              ? "failed"
+              : "completed"
+            : overallStatus === "running"
+              ? "running"
+              : "queued";
+        return {
+          ...n,
+          status: aggStatus,
+          fidelity_status: overallFidelity,
+          physics_verdict:
+            overallStatus === "completed"
+              ? physicsBlocked > 0
+                ? ("blocked_by_fidelity" as const)
+                : physicsFailed > 0
+                  ? ("failed" as const)
+                  : ("passed" as const)
+              : null,
+          progress_pct: aggPct,
+          subtitle: `${completed}/${total} ukończonych · OK: ${physicsPassed + physicsWarn} · Błędy: ${physicsFailed + physicsBlocked}`,
+        };
+      }
+      return n;
+    });
+
+    return {
+      campaign_id: campaignId,
+      scenario_id: String(row.scenario_id),
+      version_id: String(row.version_id),
+      title: String(row.title),
+      target_ref_kind: isTargetRefKind(row.target_ref_kind) ? row.target_ref_kind : null,
+      target_ref: row.target_ref === null ? null : String(row.target_ref),
+      target_checkout: row.target_checkout === null ? null : String(row.target_checkout),
+      target_commit_sha: row.target_commit_sha === null ? null : String(row.target_commit_sha),
+      target_node_id: row.target_node_id === null ? null : String(row.target_node_id),
+      target_dirty: Boolean(Number(row.target_dirty ?? 0)),
+      baseline_mode: row.baseline_mode as ComparisonCampaignRecord["baseline_mode"],
+      baseline_run_id: row.baseline_run_id === null ? null : String(row.baseline_run_id),
+      sweep_param_name: row.sweep_param_name === null ? null : String(row.sweep_param_name),
+      sweep_param_unit: row.sweep_param_unit === null ? null : String(row.sweep_param_unit),
+      status: overallStatus,
+      execution_summary: {
+        total,
+        completed,
+        running,
+        queued,
+        failed,
+        unsupported,
+      },
+      fidelity_status: overallFidelity,
+      physics_summary: {
+        passed: physicsPassed,
+        warn: physicsWarn,
+        failed: physicsFailed,
+        blocked: physicsBlocked,
+      },
+      run_ids: runIds,
+      nodes: finalNodes,
+      edges: planEdges,
+      requested_by: String(row.requested_by),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  private refreshCampaignForRun(labRunId: string): void {
+    const runRow = this.db
+      .prepare("SELECT campaign_id FROM lab_runs WHERE lab_run_id = ?")
+      .get(labRunId) as { campaign_id: string | null } | undefined;
+    if (!runRow?.campaign_id) return;
+    const campaign = this.getCampaignDetail(runRow.campaign_id);
+    if (!campaign) return;
+    const now = nowIso();
+    this.db
+      .prepare("UPDATE comparison_campaigns SET status = ?, updated_at = ? WHERE campaign_id = ?")
+      .run(campaign.status, now, campaign.campaign_id);
+    this.emitStream(
+      "campaign.updated",
+      { campaign },
+      { lab_run_id: labRunId },
+    );
+  }
+
+  createComparisonCampaign(
+    scenarioId: string,
+    input: CreateCampaignInput,
+  ): ComparisonCampaignRecord {
+    const scenario = this.getScenario(scenarioId);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+    }
+    const pinnedVersionId =
+      input.version_id?.trim() || scenario.active_version_id || scenario.latest_version_id;
+    const version = this.getVersion(pinnedVersionId);
+    if (!version || version.scenario_id !== scenario.scenario_id) {
+      throw new NotFoundError(
+        `Wersja '${pinnedVersionId}' nie należy do scenariusza '${scenario.scenario_id}'.`,
+      );
+    }
+
+    const variants =
+      Array.isArray(input.variants) && input.variants.length > 0
+        ? input.variants
+        : version.default_variants && version.default_variants.length > 0
+          ? version.default_variants
+          : [
+              {
+                variant_id: "fdm-cpu-fp64",
+                label: "FDM CPU FP64",
+                enabled: true,
+                spec: {
+                  engine: "fullmag" as const,
+                  discretization: "fdm" as const,
+                  device: "cpu" as const,
+                  precision: "double" as const,
+                  execution_mode: "strict" as const,
+                },
+              },
+            ];
+
+    const versionFiles = new Set(this.listPackageFiles(version.package_sha256));
+    const studyPyFile = this.readVersionPackageFile(version.version_id, version.entrypoint);
+    const refMx3File = versionFiles.has("reference.mx3")
+      ? this.readVersionPackageFile(version.version_id, "reference.mx3")
+      : null;
+
+    const plan = renderVariantPlan(
+      {
+        study_py: studyPyFile?.content ?? "",
+        reference_mx3: refMx3File?.content ?? null,
+        variants,
+        include_mumax3_oracle: input.include_mumax3_oracle,
+        mumax3_include_sweep: input.mumax3_include_sweep,
+        mumax3_force_rerun: input.mumax3_force_rerun,
+        sweep_param_name: input.sweep_param_name ?? null,
+        sweep_param_unit: input.sweep_param_unit ?? null,
+        sweep_points: input.sweep_points,
+      },
+      this.listRunnerNodes(),
+    );
+
+    if (plan.total_simulations === 0) {
+      throw new ValidationError(
+        "Kampania musi zawierać co najmniej jeden aktywny wariant solvera lub MuMax3 Oracle.",
+      );
+    }
+
+    const campaignId = `cmp_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const now = nowIso();
+    const title =
+      typeof input.title === "string" && input.title.trim().length > 0
+        ? input.title.trim()
+        : `${scenario.title} — kampania (${plan.runnable_simulations} symulacji)`;
+    const requestedBy =
+      typeof input.requested_by === "string" && input.requested_by.trim().length > 0
+        ? input.requested_by.trim()
+        : "operator";
+    const baselineMode: ComparisonCampaignRecord["baseline_mode"] =
+      input.baseline_mode ??
+      (input.include_mumax3_oracle ? "oracle_mumax3" : "baseline_variant");
+
+    const planNodes: CampaignDagNodeRecord[] = [
+      {
+        node_id: "root",
+        kind: "root",
+        branch_id: "root",
+        branch_label: "Definicja badania",
+        title: `${scenario.title} (${version.version_id})`,
+        subtitle: input.target_ref
+          ? `${input.target_ref}${input.target_commit ? ` @ ${input.target_commit.slice(0, 8)}` : ""}`
+          : version.version_id,
+        lab_run_id: null,
+        attempt_id: null,
+        spec: null,
+        resolved_spec: null,
+        status: "completed",
+        execution_status: "completed",
+        fidelity_status: null,
+        physics_verdict: null,
+        verdict: null,
+        progress_pct: 100,
+        worker_id: null,
+        duration_ms: null,
+        vram_peak_bytes: null,
+        ram_peak_bytes: null,
+        cache_hit: false,
+        primary_metric_label: null,
+        primary_metric_value: null,
+        primary_metric_unit: null,
+        tolerance_budget_pct: null,
+      },
+    ];
+
+    const planEdges: CampaignDagEdgeRecord[] = [];
+    const runIds: string[] = [];
+    let baselineRunId: string | null = null;
+    const prevNodeByBranch = new Map<string, string>();
+    const branchLastNode = new Map<string, { nodeId: string; isOracle: boolean }>();
+
+    for (const job of plan.jobs) {
+      const isOracle = job.spec.engine === "mumax3";
+      const branchId = job.variant_id;
+      const scriptInPkg = versionFiles.has(job.script_filename)
+        ? job.script_filename
+        : isOracle && versionFiles.has("reference.mx3")
+          ? "reference.mx3"
+          : version.entrypoint;
+      const scriptSha = sha256Buffer(Buffer.from(job.effective_script, "utf8"));
+      const enrichedSpec: SolverExecutionSpec = {
+        ...job.spec,
+        script_path: scriptInPkg,
+        effective_script_sha256: scriptSha,
+      };
+
+      if (job.blocked) {
+        planNodes.push({
+          node_id: job.node_id,
+          kind: isOracle ? "oracle" : "variant_run",
+          branch_id: branchId,
+          branch_label: job.label,
+          title: job.label,
+          subtitle: job.block_reason ?? "Zablokowane przez planner",
+          lab_run_id: null,
+          attempt_id: null,
+          spec: enrichedSpec,
+          resolved_spec: null,
+          status: "failed",
+          execution_status: "unsupported_combination",
+          fidelity_status: "not_applicable",
+          physics_verdict: "not_evaluated",
+          verdict: null,
+          progress_pct: 100,
+          worker_id: null,
+          duration_ms: null,
+          vram_peak_bytes: null,
+          ram_peak_bytes: null,
+          cache_hit: false,
+          primary_metric_label: null,
+          primary_metric_value: null,
+          primary_metric_unit: null,
+          tolerance_budget_pct: null,
+        });
+      } else {
+        const enqueued = this.enqueueRun({
+          scenario_id: scenario.scenario_id,
+          version_id: version.version_id,
+          environment_id: job.target_environment_id,
+          requested_profile: solverSpecToProfileKey(enrichedSpec),
+          requested_lane: solverSpecToLane(enrichedSpec),
+          requested_solver_spec: enrichedSpec,
+          campaign_id: campaignId,
+          campaign_node_id: job.node_id,
+          sweep_param_name: enrichedSpec.sweep_param_name ?? null,
+          sweep_param_value: enrichedSpec.sweep_param_value ?? null,
+          target_checkout: input.target_checkout ?? null,
+          target_commit: input.target_commit ?? null,
+          requested_target_kind: input.target_ref_kind ?? null,
+          requested_ref: input.target_ref ?? null,
+          requested_node_id: input.target_node_id ?? null,
+          provision_mode: input.provision_mode ?? null,
+          force_rerun:
+            isOracle ? Boolean(input.mumax3_force_rerun) : Boolean(input.force_rerun),
+          requested_by: requestedBy,
+        });
+        runIds.push(enqueued.run.lab_run_id);
+        if (baselineMode === "oracle_mumax3" && isOracle && !baselineRunId) {
+          baselineRunId = enqueued.run.lab_run_id;
+        } else if (!baselineRunId && !isOracle) {
+          baselineRunId = enqueued.run.lab_run_id;
+        }
+
+        planNodes.push({
+          node_id: job.node_id,
+          kind: isOracle ? "oracle" : "variant_run",
+          branch_id: branchId,
+          branch_label: job.variant_id,
+          title: job.label,
+          subtitle: job.preferred_worker_hint,
+          lab_run_id: enqueued.run.lab_run_id,
+          attempt_id: enqueued.run.attempts[0]?.attempt_id ?? null,
+          spec: enrichedSpec,
+          resolved_spec: enqueued.run.resolved_solver_spec ?? null,
+          status:
+            enqueued.run.status === "completed"
+              ? enqueued.run.verdict === "passed"
+                ? "completed"
+                : "failed"
+              : enqueued.run.status === "running"
+                ? "running"
+                : "queued",
+          execution_status: enqueued.run.execution_status ?? null,
+          fidelity_status: enqueued.run.fidelity_status ?? null,
+          physics_verdict: enqueued.run.physics_verdict ?? null,
+          verdict: enqueued.run.verdict,
+          progress_pct: enqueued.run.status === "completed" ? 100 : 0,
+          worker_id: enqueued.run.attempts[0]?.claimed_by_worker_id ?? null,
+          duration_ms: enqueued.run.attempts[0]?.solver_duration_ms ?? null,
+          vram_peak_bytes: null,
+          ram_peak_bytes: null,
+          cache_hit: enqueued.reused && enqueued.dedup_status === "cache_hit",
+          primary_metric_label: null,
+          primary_metric_value: null,
+          primary_metric_unit: null,
+          tolerance_budget_pct: null,
+        });
+      }
+
+      const prevNode = prevNodeByBranch.get(branchId);
+      if (prevNode) {
+        planEdges.push({
+          from_node_id: prevNode,
+          to_node_id: job.node_id,
+          style: isOracle ? "reference_dashed" : "solid",
+        });
+      } else {
+        planEdges.push({
+          from_node_id: "root",
+          to_node_id: job.node_id,
+          style: isOracle ? "reference_dashed" : "solid",
+        });
+      }
+      prevNodeByBranch.set(branchId, job.node_id);
+      branchLastNode.set(branchId, { nodeId: job.node_id, isOracle });
+    }
+
+    planNodes.push({
+      node_id: "aggregation",
+      kind: "aggregation",
+      branch_id: "aggregation",
+      branch_label: "Agregacja i zbieżność",
+      title: "Agregacja, parytet i krzywa zbieżności",
+      subtitle: `Oczekuje na ${plan.runnable_simulations} uruchomień`,
+      lab_run_id: null,
+      attempt_id: null,
+      spec: null,
+      resolved_spec: null,
+      status: "queued",
+      execution_status: null,
+      fidelity_status: null,
+      physics_verdict: null,
+      verdict: null,
+      progress_pct: 0,
+      worker_id: null,
+      duration_ms: null,
+      vram_peak_bytes: null,
+      ram_peak_bytes: null,
+      cache_hit: false,
+      primary_metric_label: null,
+      primary_metric_value: null,
+      primary_metric_unit: null,
+      tolerance_budget_pct: null,
+    });
+
+    for (const { nodeId, isOracle } of branchLastNode.values()) {
+      planEdges.push({
+        from_node_id: nodeId,
+        to_node_id: "aggregation",
+        style: isOracle ? "reference_dashed" : "solid",
+      });
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO comparison_campaigns (
+          campaign_id, scenario_id, version_id, title,
+          target_ref_kind, target_ref, target_checkout, target_commit_sha, target_node_id,
+          target_dirty, baseline_mode, baseline_run_id, sweep_param_name, sweep_param_unit,
+          status, plan_nodes_json, plan_edges_json, run_ids_json,
+          requested_by, idempotency_key, request_payload_hash, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      )
+      .run(
+        campaignId,
+        scenario.scenario_id,
+        version.version_id,
+        title,
+        input.target_ref_kind ?? null,
+        input.target_ref ?? null,
+        input.target_checkout ?? null,
+        input.target_commit ?? null,
+        input.target_node_id ?? null,
+        baselineMode,
+        baselineRunId,
+        input.sweep_param_name ?? null,
+        input.sweep_param_unit ?? null,
+        JSON.stringify(planNodes),
+        JSON.stringify(planEdges),
+        JSON.stringify(runIds),
+        requestedBy,
+        input.idempotency_key?.trim() || null,
+        now,
+        now,
+      );
+
+    const campaign = this.getCampaignDetail(campaignId)!;
+    this.emitStream("campaign.updated", { campaign });
+    return campaign;
+  }
+
+  listScenarioCampaigns(scenarioId: string, limit = 20): ComparisonCampaignRecord[] {
+    const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM comparison_campaigns
+          WHERE scenario_id = ?
+          ORDER BY created_at DESC
+          LIMIT ?`,
+      )
+      .all(scenarioId, safeLimit) as Record<string, unknown>[];
+    return rows.map((row) => this.hydrateCampaignRow(row));
+  }
+
+  getCampaignDetail(campaignId: string): ComparisonCampaignRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM comparison_campaigns WHERE campaign_id = ?")
+      .get(campaignId) as Record<string, unknown> | undefined;
+    return row ? this.hydrateCampaignRow(row) : null;
+  }
+
+  private readParsedSeriesForRun(run: LabRunRecord): ParsedSeriesTable | null {
+    const latestAttempt = run.attempts[run.attempts.length - 1];
+    if (!latestAttempt) return null;
+    const priorityPaths = [
+      "series.json",
+      "output/series.json",
+      "table.txt",
+      "output/table.txt",
+      "scalars.csv",
+      "output/scalars.csv",
+      "table.csv",
+      "output/table.csv",
+    ];
+    for (const rel of priorityPaths) {
+      const art = latestAttempt.artifacts.find(
+        (a) => a.relative_path.toLowerCase() === rel,
+      );
+      if (!art) continue;
+      const file = this.readAttemptArtifactFile(latestAttempt.attempt_id, art.relative_path);
+      if (!file) continue;
+      const parsed = parseSeriesArtifact(file.content.toString("utf8"), art.relative_path);
+      if (parsed && parsed.xValues.length > 0) return parsed;
+    }
+    return null;
+  }
+
+  compareStudyResults(params: {
+    scenarioId: string;
+    campaignId?: string | null;
+    runIds?: readonly string[];
+    metricKey?: string | null;
+    baselineRunId?: string | null;
+  }): StudyResultsComparisonResponse {
+    const scenario = this.getScenario(params.scenarioId);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${params.scenarioId}'.`);
+    }
+
+    let resolvedCampaignId: string | null = params.campaignId?.trim() || null;
+    let targetRunIds: string[] = [];
+    let campaignBaselineId: string | null = null;
+
+    if (params.runIds && params.runIds.length > 0) {
+      targetRunIds = [...params.runIds];
+    } else {
+      const campaign = resolvedCampaignId
+        ? this.getCampaignDetail(resolvedCampaignId)
+        : this.listScenarioCampaigns(params.scenarioId, 1)[0] ?? null;
+      if (campaign) {
+        resolvedCampaignId = campaign.campaign_id;
+        targetRunIds = [...campaign.run_ids];
+        campaignBaselineId = campaign.baseline_run_id;
+      } else {
+        const recentRows = this.db
+          .prepare(
+            "SELECT lab_run_id FROM lab_runs WHERE scenario_id = ? ORDER BY created_at DESC LIMIT 12",
+          )
+          .all(params.scenarioId) as Array<{ lab_run_id: string }>;
+        targetRunIds = recentRows.map((r) => r.lab_run_id);
+      }
+    }
+
+    const runs = targetRunIds
+      .map((id) => this.getRun(id))
+      .filter((r): r is LabRunRecord => r !== null);
+
+    const parsedByRunId = new Map<string, ParsedSeriesTable>();
+    const allChannelKeys = new Set<string>();
+    for (const run of runs) {
+      const parsed = this.readParsedSeriesForRun(run);
+      if (parsed) {
+        parsedByRunId.set(run.lab_run_id, parsed);
+        for (const ch of Object.keys(parsed.columns)) {
+          allChannelKeys.add(ch);
+        }
+      }
+    }
+
+    // Also pull scalar metrics indexed in attempt_numeric_metrics.
+    const scalarMetricsRows =
+      runs.length > 0
+        ? (this.db
+            .prepare(
+              `SELECT * FROM attempt_numeric_metrics
+                WHERE lab_run_id IN (${runs.map(() => "?").join(",")})
+                ORDER BY created_at ASC`,
+            )
+            .all(...runs.map((r) => r.lab_run_id)) as Record<string, unknown>[])
+        : [];
+    const scalarMap = new Map<
+      string,
+      {
+        unit: string;
+        expected: number | null;
+        byRun: Record<
+          string,
+          {
+            actual: number;
+            abs_error: number | null;
+            rel_error: number | null;
+            tolerance_budget_pct: number | null;
+          }
+        >;
+      }
+    >();
+    for (const row of scalarMetricsRows) {
+      const mk = String(row.metric_key);
+      allChannelKeys.add(mk);
+      let entry = scalarMap.get(mk);
+      if (!entry) {
+        entry = {
+          unit: String(row.unit ?? "1"),
+          expected: row.expected_value === null ? null : Number(row.expected_value),
+          byRun: {},
+        };
+        scalarMap.set(mk, entry);
+      }
+      entry.byRun[String(row.lab_run_id)] = {
+        actual: Number(row.actual_value),
+        abs_error: row.abs_error === null ? null : Number(row.abs_error),
+        rel_error: row.rel_error === null ? null : Number(row.rel_error),
+        tolerance_budget_pct:
+          row.tolerance_budget_pct === null ? null : Number(row.tolerance_budget_pct),
+      };
+    }
+
+    const availableMetrics = [...allChannelKeys];
+    const selectedMetric =
+      (params.metricKey && availableMetrics.includes(params.metricKey)
+        ? params.metricKey
+        : null) ??
+      [...parsedByRunId.values()].flatMap((p) => Object.keys(p.columns))[0] ??
+      availableMetrics[0] ??
+      "mz";
+
+    // Find matching numeric/parity assertion tolerances if declared.
+    const matchingAssertion = scenario.latest_version.manifest.assertions.find(
+      (a) =>
+        (a.kind === "numeric.close" || a.kind === "parity.close") &&
+        (a.actual.field === selectedMetric || a.assertion_id === selectedMetric),
+    );
+    const atol =
+      matchingAssertion &&
+      (matchingAssertion.kind === "numeric.close" || matchingAssertion.kind === "parity.close")
+        ? matchingAssertion.atol
+        : null;
+    const rtol =
+      matchingAssertion &&
+      (matchingAssertion.kind === "numeric.close" || matchingAssertion.kind === "parity.close")
+        ? matchingAssertion.rtol
+        : null;
+
+    // Pick baseline run.
+    const runsWithSeries = runs.filter((r) => parsedByRunId.has(r.lab_run_id));
+    const baselineRun =
+      runs.find((r) => r.lab_run_id === params.baselineRunId) ??
+      runsWithSeries.find((r) => r.lab_run_id === campaignBaselineId) ??
+      runsWithSeries.find((r) => r.solver_engine === "mumax3") ??
+      runsWithSeries.find((r) => r.discretization === "fdm" && r.device === "cpu") ??
+      runsWithSeries[0] ??
+      runs[0] ??
+      null;
+
+    const baselineSeries = baselineRun ? parsedByRunId.get(baselineRun.lab_run_id) ?? null : null;
+    const baselineChannel = baselineSeries?.columns[selectedMetric] ?? null;
+    const baselineDuration =
+      baselineRun?.attempts[baselineRun.attempts.length - 1]?.solver_duration_ms ?? null;
+
+    const channels: AlignedSeriesChannel[] = [];
+    let resolvedXValues: readonly number[] = baselineSeries?.xValues ?? [];
+    for (const run of runs) {
+      const attempt = run.attempts[run.attempts.length - 1] ?? null;
+      const runSeries = parsedByRunId.get(run.lab_run_id);
+      const runChan = runSeries?.columns[selectedMetric];
+      const engine: SolverEngineKind = run.solver_engine ?? "fullmag";
+      const disc: SolverDiscretization | null = run.discretization ?? null;
+      const dev: SolverDevice = run.device ?? "cpu";
+      const prec: SolverPrecision = run.precision ?? "double";
+      const label =
+        run.requested_solver_spec?.label ??
+        (engine === "mumax3"
+          ? "MuMax3 Oracle (CUDA FP32)"
+          : `${(disc ?? "fdm").toUpperCase()} ${dev.toUpperCase()} ${prec === "single" ? "FP32" : "FP64"}`);
+      const durationMs = attempt?.solver_duration_ms ?? null;
+      const speedup =
+        baselineDuration && durationMs && durationMs > 0
+          ? baselineDuration / durationMs
+          : null;
+
+      if (baselineSeries && baselineChannel && runSeries && runChan) {
+        const aligned = alignAndCompareSeries(
+          { x: baselineSeries.xValues, y: baselineChannel },
+          { x: runSeries.xValues, y: runChan },
+          { atol, rtol },
+        );
+        if (aligned) {
+          resolvedXValues = aligned.xValues;
+          channels.push({
+            run_id: run.lab_run_id,
+            label,
+            solver_engine: engine,
+            discretization: disc,
+            device: dev,
+            precision: prec,
+            is_baseline: run.lab_run_id === baselineRun?.lab_run_id,
+            y_values: aligned.candidateY,
+            delta_values: aligned.deltaValues,
+            max_abs_error: aligned.maxAbsError,
+            l2_error: aligned.l2Error,
+            rel_l2_error: aligned.relL2Error,
+            rms_error: aligned.rmsError,
+            tolerance_budget_pct: aligned.toleranceBudgetPct,
+            passed: aligned.passed,
+            duration_ms: durationMs,
+            speedup_vs_baseline: speedup,
+            vram_peak_bytes: attempt?.telemetry?.vram_peak_bytes ?? null,
+            ram_peak_bytes: attempt?.telemetry?.ram_peak_bytes ?? null,
+            execution_status: run.execution_status ?? null,
+            fidelity_status: run.fidelity_status ?? null,
+            physics_verdict: run.physics_verdict ?? null,
+          });
+          continue;
+        }
+      }
+      const scalar = scalarMap.get(selectedMetric)?.byRun[run.lab_run_id];
+      channels.push({
+        run_id: run.lab_run_id,
+        label,
+        solver_engine: engine,
+        discretization: disc,
+        device: dev,
+        precision: prec,
+        is_baseline: run.lab_run_id === baselineRun?.lab_run_id,
+        y_values: scalar ? [scalar.actual] : [],
+        delta_values: scalar && scalar.abs_error !== null ? [scalar.abs_error] : [],
+        max_abs_error: scalar?.abs_error ?? 0,
+        l2_error: scalar?.abs_error ?? 0,
+        rel_l2_error: scalar?.rel_error ?? null,
+        rms_error: scalar?.abs_error ?? 0,
+        tolerance_budget_pct: scalar?.tolerance_budget_pct ?? null,
+        passed: run.verdict === "passed" ? true : run.verdict === "failed" ? false : null,
+        duration_ms: durationMs,
+        speedup_vs_baseline: speedup,
+        vram_peak_bytes: attempt?.telemetry?.vram_peak_bytes ?? null,
+        ram_peak_bytes: attempt?.telemetry?.ram_peak_bytes ?? null,
+        execution_status: run.execution_status ?? null,
+        fidelity_status: run.fidelity_status ?? null,
+        physics_verdict: run.physics_verdict ?? null,
+      });
+    }
+
+    return {
+      scenario_id: params.scenarioId,
+      campaign_id: resolvedCampaignId,
+      metric_key: selectedMetric,
+      x_label: baselineSeries?.xLabel ?? "t",
+      x_unit: baselineSeries?.xUnit ?? "s",
+      y_unit: baselineSeries?.units[selectedMetric] ?? scalarMap.get(selectedMetric)?.unit ?? "1",
+      baseline_run_id: baselineRun?.lab_run_id ?? null,
+      x_values: resolvedXValues,
+      atol,
+      rtol,
+      available_metrics: availableMetrics,
+      channels,
+      scalar_rows: [...scalarMap.entries()].map(([mk, val]) => ({
+        metric_key: mk,
+        unit: val.unit,
+        expected_value: val.expected,
+        values_by_run_id: val.byRun,
+      })),
+    };
+  }
+
+  getStudyConvergence(params: {
+    scenarioId: string;
+    campaignId?: string | null;
+    metricKey?: string | null;
+  }): StudyConvergenceResponse {
+    const scenario = this.getScenario(params.scenarioId);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${params.scenarioId}'.`);
+    }
+
+    const resolvedCampaignId =
+      params.campaignId?.trim() ||
+      this.listScenarioCampaigns(params.scenarioId, 1)[0]?.campaign_id ||
+      null;
+
+    const rows = (
+      resolvedCampaignId
+        ? this.db
+            .prepare(
+              `SELECT * FROM attempt_numeric_metrics
+                WHERE scenario_id = ? AND campaign_id = ? AND sweep_param_numeric IS NOT NULL
+                ORDER BY sweep_param_numeric DESC, created_at ASC`,
+            )
+            .all(params.scenarioId, resolvedCampaignId)
+        : this.db
+            .prepare(
+              `SELECT * FROM attempt_numeric_metrics
+                WHERE scenario_id = ? AND sweep_param_numeric IS NOT NULL
+                ORDER BY sweep_param_numeric DESC, created_at ASC`,
+            )
+            .all(params.scenarioId)
+    ) as Record<string, unknown>[];
+
+    const selectedMetric =
+      params.metricKey?.trim() ||
+      (rows[0] ? String(rows[0].metric_key) : "error");
+    const filtered = rows.filter((r) => String(r.metric_key) === selectedMetric);
+    const sweepParamName =
+      filtered[0]?.sweep_param_name
+        ? String(filtered[0].sweep_param_name)
+        : "h";
+
+    const campaignObj = resolvedCampaignId ? this.getCampaignDetail(resolvedCampaignId) : null;
+    const sweepParamUnit = campaignObj?.sweep_param_unit ?? "";
+
+    const assertion = scenario.latest_version.manifest.assertions.find(
+      (a) =>
+        (a.kind === "numeric.close" || a.kind === "parity.close") &&
+        (a.actual.field === selectedMetric || a.assertion_id === selectedMetric),
+    );
+    const threshold =
+      assertion && (assertion.kind === "numeric.close" || assertion.kind === "parity.close")
+        ? Math.max(assertion.atol, assertion.rtol)
+        : null;
+
+    const grouped = new Map<
+      string,
+      {
+        engine: SolverEngineKind;
+        discretization: SolverDiscretization | null;
+        device: SolverDevice;
+        precision: SolverPrecision;
+        label: string;
+        points: Array<{
+          run_id: string;
+          param_label: string;
+          param_value: number;
+          error: number;
+          passed: boolean | null;
+        }>;
+      }
+    >();
+
+    for (const r of filtered) {
+      const engine = (r.solver_engine as SolverEngineKind) ?? "fullmag";
+      const disc = (r.discretization as SolverDiscretization | null) ?? null;
+      const dev = (r.device as SolverDevice) ?? "cpu";
+      const prec = (r.precision as SolverPrecision) ?? "double";
+      const key = `${engine}:${disc ?? "none"}:${dev}:${prec}`;
+      const paramVal = Number(r.sweep_param_numeric);
+      const errVal =
+        r.abs_error !== null && r.abs_error !== undefined
+          ? Math.abs(Number(r.abs_error))
+          : Math.abs(Number(r.actual_value));
+      if (!Number.isFinite(paramVal) || !Number.isFinite(errVal)) continue;
+
+      let bucket = grouped.get(key);
+      if (!bucket) {
+        bucket = {
+          engine,
+          discretization: disc,
+          device: dev,
+          precision: prec,
+          label:
+            engine === "mumax3"
+              ? "MuMax3 Oracle (CUDA FP32)"
+              : `${(disc ?? "fdm").toUpperCase()} ${dev.toUpperCase()} ${prec === "single" ? "FP32" : "FP64"}`,
+          points: [],
+        };
+        grouped.set(key, bucket);
+      }
+      bucket.points.push({
+        run_id: String(r.lab_run_id),
+        param_label: `${paramVal}${sweepParamUnit ? ` ${sweepParamUnit}` : ""}`,
+        param_value: paramVal,
+        error: errVal,
+        passed:
+          threshold !== null
+            ? errVal <= threshold
+            : r.verdict === "passed"
+              ? true
+              : r.verdict === "failed"
+                ? false
+                : null,
+      });
+    }
+
+    const series: ConvergenceOrderSeries[] = [...grouped.entries()].map(([key, bucket]) => {
+      // When sweep_param is nx (grid count), larger nx means smaller step size h = 1/nx!
+      const isInverseGrid =
+        sweepParamName.toLowerCase() === "nx" || sweepParamName.toLowerCase() === "n";
+      const ordered = [...bucket.points].sort((a, b) =>
+        isInverseGrid ? a.param_value - b.param_value : b.param_value - a.param_value,
+      );
+      const calcPoints = ordered.map((pt) => ({
+        paramValue: isInverseGrid && pt.param_value > 0 ? 1 / pt.param_value : pt.param_value,
+        error: pt.error,
+      }));
+      const conv = computeObservedConvergenceOrder(calcPoints);
+      const finest = ordered[ordered.length - 1] ?? null;
+      return {
+        series_key: key,
+        label: bucket.label,
+        solver_engine: bucket.engine,
+        discretization: bucket.discretization,
+        device: bucket.device,
+        precision: bucket.precision,
+        points: ordered,
+        observed_order_p: conv.observedOrderP,
+        segment_orders: conv.segmentOrders,
+        plateau_detected: conv.plateauDetected,
+        finest_passed: finest?.passed ?? null,
+      };
+    });
+
+    return {
+      scenario_id: params.scenarioId,
+      campaign_id: resolvedCampaignId,
+      metric_key: selectedMetric,
+      sweep_param_name: sweepParamName,
+      sweep_param_unit: sweepParamUnit,
+      threshold,
+      target_order_p: 2.0,
+      series,
+    };
+  }
+
+  getStudyCheckoutTrends(params: {
+    scenarioId: string;
+    metricKey?: string | null;
+    limitCommits?: number;
+  }): StudyCheckoutTrendsResponse {
+    const scenario = this.getScenario(params.scenarioId);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${params.scenarioId}'.`);
+    }
+
+    const allRows = this.db
+      .prepare(
+        `SELECT * FROM attempt_numeric_metrics
+          WHERE scenario_id = ?
+          ORDER BY COALESCE(commit_date, created_at) ASC, created_at ASC`,
+      )
+      .all(params.scenarioId) as Record<string, unknown>[];
+
+    const availableMetrics = Array.from(new Set(allRows.map((r) => String(r.metric_key))));
+    const selectedMetric =
+      (params.metricKey && availableMetrics.includes(params.metricKey)
+        ? params.metricKey
+        : null) ??
+      availableMetrics[0] ??
+      "value";
+
+    const matchingRows = allRows.filter((r) => String(r.metric_key) === selectedMetric);
+    const unit = matchingRows[0]?.unit ? String(matchingRows[0].unit) : "1";
+    const assertion = scenario.latest_version.manifest.assertions.find(
+      (a) =>
+        (a.kind === "numeric.close" || a.kind === "parity.close") &&
+        (a.actual.field === selectedMetric || a.assertion_id === selectedMetric),
+    );
+    const threshold =
+      assertion && (assertion.kind === "numeric.close" || assertion.kind === "parity.close")
+        ? Math.max(assertion.atol, assertion.rtol)
+        : null;
+
+    const median = (vals: number[]): number => {
+      if (vals.length === 0) return 0;
+      const sorted = [...vals].sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      return sorted.length % 2 === 1
+        ? sorted[mid]!
+        : (sorted[mid - 1]! + sorted[mid]!) / 2;
+    };
+
+    const bySeries = new Map<
+      string,
+      {
+        engine: SolverEngineKind;
+        discretization: SolverDiscretization | null;
+        device: SolverDevice;
+        precision: SolverPrecision;
+        label: string;
+        byCommit: Map<string, Record<string, unknown>[]>;
+      }
+    >();
+
+    for (const r of matchingRows) {
+      const engine = (r.solver_engine as SolverEngineKind) ?? "fullmag";
+      const disc = (r.discretization as SolverDiscretization | null) ?? null;
+      const dev = (r.device as SolverDevice) ?? "cpu";
+      const prec = (r.precision as SolverPrecision) ?? "double";
+      const seriesKey = `${engine}:${disc ?? "none"}:${dev}:${prec}`;
+      let bucket = bySeries.get(seriesKey);
+      if (!bucket) {
+        bucket = {
+          engine,
+          discretization: disc,
+          device: dev,
+          precision: prec,
+          label:
+            engine === "mumax3"
+              ? "MuMax3 Oracle (CUDA FP32)"
+              : `${(disc ?? "fdm").toUpperCase()} ${dev.toUpperCase()} ${prec === "single" ? "FP32" : "FP64"}`,
+          byCommit: new Map(),
+        };
+        bySeries.set(seriesKey, bucket);
+      }
+      const commitKey =
+        typeof r.commit_sha === "string" && r.commit_sha.trim().length > 0
+          ? r.commit_sha.trim()
+          : `run:${String(r.lab_run_id)}`;
+      const commitList = bucket.byCommit.get(commitKey) ?? [];
+      commitList.push(r);
+      bucket.byCommit.set(commitKey, commitList);
+    }
+
+    const maxCommits = Math.max(1, Math.min(100, params.limitCommits ?? 30));
+    const series = [...bySeries.entries()].map(([seriesKey, bucket]) => {
+      const points: CheckoutTrendPoint[] = [];
+      for (const [commitKey, rows] of bucket.byCommit.entries()) {
+        const vals = rows.map((r) => Number(r.actual_value)).filter(Number.isFinite);
+        if (vals.length === 0) continue;
+        const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+        const variance =
+          vals.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / vals.length;
+        const absErrors = rows
+          .map((r) => (r.abs_error === null ? null : Number(r.abs_error)))
+          .filter((v): v is number => v !== null && Number.isFinite(v));
+        const durations = rows
+          .map((r) => (r.duration_ms === null ? null : Number(r.duration_ms)))
+          .filter((v): v is number => v !== null && Number.isFinite(v));
+        const vrams = rows
+          .map((r) => (r.vram_peak_bytes === null ? null : Number(r.vram_peak_bytes)))
+          .filter((v): v is number => v !== null && Number.isFinite(v));
+        const first = rows[0]!;
+        points.push({
+          commit_sha: commitKey,
+          short_sha: commitKey.startsWith("run:") ? commitKey.slice(4, 12) : commitKey.slice(0, 8),
+          commit_date: first.commit_date ? String(first.commit_date) : String(first.created_at),
+          ref_label: first.ref_name ? String(first.ref_name) : null,
+          is_dirty: rows.some((r) => Boolean(Number(r.is_dirty ?? 0))),
+          run_count: rows.length,
+          median_value: median(vals),
+          min_value: Math.min(...vals),
+          max_value: Math.max(...vals),
+          stddev_value: Math.sqrt(variance),
+          median_abs_error: absErrors.length > 0 ? median(absErrors) : null,
+          median_duration_ms: durations.length > 0 ? median(durations) : null,
+          median_vram_bytes: vrams.length > 0 ? median(vrams) : null,
+          criteria_versions: Array.from(new Set(rows.map((r) => String(r.version_id)))),
+          gpu_labels: Array.from(
+            new Set(rows.map((r) => (r.gpu_label ? String(r.gpu_label) : "")).filter(Boolean)),
+          ),
+          runs: rows.map((r) => ({
+            lab_run_id: String(r.lab_run_id),
+            version_id: String(r.version_id),
+            actual_value: Number(r.actual_value),
+            abs_error: r.abs_error === null ? null : Number(r.abs_error),
+            verdict: r.verdict === null ? null : (String(r.verdict) as Verdict),
+            duration_ms: r.duration_ms === null ? null : Number(r.duration_ms),
+            created_at: String(r.created_at),
+          })),
+        });
+      }
+      return {
+        series_key: seriesKey,
+        label: bucket.label,
+        solver_engine: bucket.engine,
+        discretization: bucket.discretization,
+        device: bucket.device,
+        precision: bucket.precision,
+        points: points.slice(-maxCommits),
+      };
+    });
+
+    return {
+      scenario_id: params.scenarioId,
+      metric_key: selectedMetric,
+      unit,
+      available_metrics: availableMetrics,
+      threshold,
+      series,
+    };
+  }
+
+  evaluateDraftCriteria(
+    scenarioId: string,
+    req: DraftCriteriaEvalRequest,
+  ): DraftCriteriaEvalResponse {
+    const run = this.getRun(req.lab_run_id);
+    if (!run || run.scenario_id !== scenarioId) {
+      throw new NotFoundError(
+        `Nie znaleziono uruchomienia '${req.lab_run_id}' dla scenariusza '${scenarioId}'.`,
+      );
+    }
+    const latestAttempt = run.attempts[run.attempts.length - 1];
+    if (!latestAttempt) {
+      throw new ValidationError("Wybrane uruchomienie nie posiada jeszcze żadnej próby.");
+    }
+
+    const observedMetrics: Record<string, { readonly value: number; readonly unit: string }> = {};
+
+    // Load indexed numeric metrics first.
+    const rows = this.db
+      .prepare("SELECT metric_key, actual_value, unit FROM attempt_numeric_metrics WHERE attempt_id = ?")
+      .all(latestAttempt.attempt_id) as Array<{
+      metric_key: string;
+      actual_value: number;
+      unit: string;
+    }>;
+    for (const r of rows) {
+      observedMetrics[r.metric_key] = { value: Number(r.actual_value), unit: r.unit };
+    }
+
+    // Supplement from uploaded JSON artifacts referenced by proposed assertions.
+    for (const assertion of req.assertions) {
+      if (assertion.kind !== "numeric.close" && assertion.kind !== "parity.close") continue;
+      if (observedMetrics[assertion.actual.field]) continue;
+      const art = latestAttempt.artifacts.find(
+        (a) =>
+          a.relative_path === assertion.actual.artifact ||
+          a.relative_path === `output/${assertion.actual.artifact}` ||
+          `output/${a.relative_path}` === assertion.actual.artifact,
+      );
+      if (!art) continue;
+      const file = this.readAttemptArtifactFile(latestAttempt.attempt_id, art.relative_path);
+      if (!file) continue;
+      try {
+        const parsed = JSON.parse(file.content.toString("utf8"));
+        const extracted = extractNumericPayloadField(parsed, assertion.actual.field, assertion.unit);
+        if (extracted && typeof extracted.value === "number" && Number.isFinite(extracted.value)) {
+          observedMetrics[assertion.actual.field] = {
+            value: extracted.value,
+            unit: extracted.unit ?? assertion.unit,
+          };
+        }
+      } catch {
+        // Ignore unparseable artifact in dry-run check.
+      }
+    }
+
+    // Build flat reference field map from existing approved references + inline_references.
+    const referenceValues: Record<string, { readonly value: number; readonly unit: string }> = {};
+    for (const inlineRef of req.inline_references ?? []) {
+      if (!inlineRef?.data || typeof inlineRef.data !== "object") continue;
+      for (const [k, v] of Object.entries(inlineRef.data)) {
+        if (typeof v === "number" && Number.isFinite(v)) {
+          referenceValues[k] = { value: v, unit: inlineRef.unit || "1" };
+        }
+      }
+    }
+    for (const assertion of req.assertions) {
+      if (assertion.kind !== "numeric.close") continue;
+      const sha = assertion.reference.sha256?.trim().toLowerCase();
+      if (!sha) continue;
+      const refRec = this.getReferenceArtifact(sha);
+      if (!refRec) continue;
+      const fullPath = path.resolve(this.artifactsDir, refRec.storage_path);
+      if (!existsSync(fullPath)) continue;
+      try {
+        const refJson = JSON.parse(readFileSync(fullPath, "utf8")) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(refJson)) {
+          if (typeof v === "number" && Number.isFinite(v)) {
+            referenceValues[k] = { value: v, unit: refRec.unit };
+          }
+        }
+      } catch {
+        // Ignore malformed ref.
+      }
+    }
+
+    const evalResult = evaluateDraftCriteriaOnMetrics(
+      req.assertions,
+      observedMetrics,
+      referenceValues,
+    );
+
+    return {
+      lab_run_id: run.lab_run_id,
+      scenario_id: scenarioId,
+      would_pass: evalResult.wouldPass,
+      results: evalResult.results,
+    };
+  }
+
   // ── Declarative Git Catalog Sync (testlab/catalog/repo-suites.json) ──
 
   syncDeclarativeCatalog(entries: readonly DeclarativeCatalogEntry[]): {
@@ -9129,6 +11575,11 @@ export class TestLabStore {
         steps: entry.steps,
         assertions: entry.assertions,
         entrypoint_source: entry.entrypoint_source ?? "# Managed by declarative FullMagValid catalog\n",
+        package_files: entry.package_files,
+        inline_references: entry.inline_references,
+        source_kind: entry.source_kind ?? undefined,
+        study_family: entry.study_family ?? null,
+        default_variants: entry.default_variants,
         test_level: entry.test_level,
         purposes: entry.purposes,
         product_area: entry.product_area,
@@ -9160,12 +11611,14 @@ export class TestLabStore {
         continue;
       }
 
-      const validation = validateScenarioDraftInput(draft);
+      const resolvedDraft = this.prepareDraftWithInlineReferences(draft, "catalog");
+      const validation = validateScenarioDraftInput(resolvedDraft);
       if (!validation.ok || !validation.manifest_yaml) continue;
       const extraFiles = buildExtraPackageFiles(
         validation.manifest!.entrypoint,
-        draft.entrypoint_source,
+        resolvedDraft.entrypoint_source,
         null,
+        resolvedDraft.package_files,
       );
       const nextPkgSha = computePackageSha256(validation.manifest_yaml, extraFiles);
       const metadataSame =
@@ -9174,6 +11627,8 @@ export class TestLabStore {
         existing.evidence_tier === entry.evidence_tier &&
         existing.execution_adapter === entry.execution_adapter &&
         existing.repo_suite_key === (entry.repo_suite_key ?? null) &&
+        (existing.source_kind ?? null) === (entry.source_kind ?? null) &&
+        (existing.study_family ?? null) === (entry.study_family ?? null) &&
         JSON.stringify(existing.purposes) === JSON.stringify(entry.purposes) &&
         JSON.stringify(existing.watch_paths) === JSON.stringify(entry.watch_paths ?? []);
 

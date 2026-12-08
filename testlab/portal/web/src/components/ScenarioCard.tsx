@@ -98,6 +98,8 @@ function summarizeAssertion(a: ScenarioAssertion): string {
       return `Wymagane potwierdzenie wykonania solvera${a.expected_profile ? ` (${a.expected_profile})` : ""}`;
     case "numeric.close":
       return `${a.actual.artifact}:${a.actual.field} vs ${a.reference.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
+    case "parity.close":
+      return `${a.actual.artifact}:${a.actual.field} vs ${a.baseline.source}:${a.baseline.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
   }
 }
 
