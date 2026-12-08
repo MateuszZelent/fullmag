@@ -77,6 +77,40 @@ export function resolveAnimationFilename(
 }
 
 /**
+ * Waits for `count` rendered animation frames during interactive MP4/GIF
+ * frame capture, aborting cleanly if the export is cancelled.
+ */
+export function waitForAnimationFrames(count: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Export aborted", "AbortError"));
+      return;
+    }
+    let remaining = Math.max(1, count);
+    let rafId = 0;
+    const onAbort = () => {
+      cancelAnimationFrame(rafId);
+      reject(new DOMException("Export aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const step = () => {
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      remaining -= 1;
+      if (remaining <= 0) {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+        return;
+      }
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+  });
+}
+
+/**
  * Generates `N = fps * durationSeconds` evenly spaced harmonic phase angles in
  * `[0, 2*pi)` so frame `N - 1` transitions seamlessly back to frame `0` on loop
  * without duplicating the `0° = 360°` seam frame.
