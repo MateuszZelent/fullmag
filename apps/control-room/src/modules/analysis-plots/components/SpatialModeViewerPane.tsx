@@ -1222,15 +1222,19 @@ export function SpatialModeViewerPane({
     });
   }, [drawAuxiliaryCanvases, phaseClock]);
 
-  // Harmonic phase playback never auto-starts (`isPlaying` defaults to `false`),
-  // so an explicit user click on the Play button runs even when OS Reduced Motion
-  // is enabled.
+  // Harmonic phase playback never auto-starts (`isPlaying` defaults to `false`).
+  // When OS `(prefers-reduced-motion: reduce)` is active, an explicit user click
+  // on Play still runs on demand at a gentler angular cadence.
   useEffect(() => {
     if (!isPlaying) return;
 
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let rafId = 0;
     let lastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const omegaRadPerSec = Math.PI * 1.4;
+    const omegaRadPerSec = reducedMotion ? Math.PI * 0.6 : Math.PI * 1.4;
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, Math.max(0, (now - lastTime) / 1000));
