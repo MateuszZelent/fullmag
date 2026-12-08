@@ -663,7 +663,8 @@ def main() -> int:
         encoding="utf-8",
     )
     print(
-        f"[mtj-qual] Clean source captured: commit={source_identity['source']['git_sha']} snapshot={source_identity['source_snapshot_id']}"
+        f"[mtj-qual] Clean source captured: commit={source_identity['source']['git_sha']} snapshot={source_identity['source_snapshot_id']}",
+        flush=True,
     )
 
     runtime_info, hardware_gpu, hardware_cpu, toolchain = _probe_runtime_and_hardware(
@@ -692,7 +693,7 @@ def main() -> int:
     for idx, suite in enumerate(RUST_SUITES, start=1):
         exe = binaries[suite.test_target]
         bin_sha = _container_sha256(args.backend_container, exe)
-        print(f"[mtj-qual] ({idx}/{len(RUST_SUITES)}) Running {suite.evidence_id} ({suite.test_target})...")
+        print(f"[mtj-qual] ({idx}/{len(RUST_SUITES)}) Running {suite.evidence_id} ({suite.test_target})...", flush=True)
         started = _utc_now()
         proc = _docker_exec(
             args.backend_container,
@@ -753,10 +754,10 @@ def main() -> int:
             toolchain=toolchain,
         )
         generated_receipts.append((receipt_path, receipt))
-        print(f"  PASS {suite.evidence_id}: {passed} tests passed (receipt={receipt['receipt_sha256'][:12]})")
+        print(f"  PASS {suite.evidence_id}: {passed} tests passed (receipt={receipt['receipt_sha256'][:12]})", flush=True)
 
     # M3.4 API v2 receipt
-    print("[mtj-qual] Running MTJ-EV-M3-4-API-V2 (fullmag-api --release --lib)...")
+    print("[mtj-qual] Running MTJ-EV-M3-4-API-V2 (fullmag-api --release --lib)...", flush=True)
     api_bin_sha = _container_sha256(args.backend_container, api_bin)
     started = _utc_now()
     p1 = _docker_exec(
@@ -767,7 +768,12 @@ def main() -> int:
     )
     p2 = _docker_exec(
         args.backend_container,
-        [api_bin, "status_payload_remains_thin_even_with_large_field_buffers", "--exact", "--nocapture"],
+        [
+            api_bin,
+            "router_v2::tests::status_payload_remains_thin_even_with_large_field_buffers",
+            "--exact",
+            "--nocapture",
+        ],
         workdir=CONTAINER_REPO_ROOT,
         env=container_env,
     )
@@ -801,7 +807,7 @@ def main() -> int:
         require_cuda_enforced=False,
         tests_passed=n1 + n2,
         test_case_ids=["MTJ-Q-M3-4-CONTROL-ROOM-API-V2"],
-        command_str="cargo test --locked -p fullmag-api --release --lib mtj_authoring && status_payload_remains_thin_even_with_large_field_buffers",
+        command_str="cargo test --locked -p fullmag-api --release --lib mtj_authoring && router_v2::tests::status_payload_remains_thin_even_with_large_field_buffers --exact",
         cwd=CONTAINER_REPO_ROOT,
         started_at=started,
         finished_at=finished,
@@ -812,10 +818,10 @@ def main() -> int:
         toolchain=toolchain,
     )
     generated_receipts.append((receipt_path, receipt))
-    print(f"  PASS MTJ-EV-M3-4-API-V2: {n1 + n2} tests passed")
+    print(f"  PASS MTJ-EV-M3-4-API-V2: {n1 + n2} tests passed", flush=True)
 
     # M3.4 4-layer authoring parameter parity receipt
-    print("[mtj-qual] Running MTJ-EV-M3-4-AUTHORING-PARITY (4-layer gate)...")
+    print("[mtj-qual] Running MTJ-EV-M3-4-AUTHORING-PARITY (4-layer gate)...", flush=True)
     parity_report_path = logs_dir / "mtj-authoring-parameter-parity-report.json"
     started = _utc_now()
     parity_proc = subprocess.run(
@@ -885,10 +891,10 @@ def main() -> int:
         extra_artifacts=[("logs/mtj-authoring-parameter-parity-report.json", parity_report_path)],
     )
     generated_receipts.append((receipt_path, receipt))
-    print(f"  PASS MTJ-EV-M3-4-AUTHORING-PARITY: 4 layers ({parity_checks} checks)")
+    print(f"  PASS MTJ-EV-M3-4-AUTHORING-PARITY: 4 layers ({parity_checks} checks)", flush=True)
 
     # M3.4 Control Room UI Vitest contract suite receipt
-    print("[mtj-qual] Running MTJ-EV-M3-4-CONTROL-ROOM-UI (6 MTJ Vitest suites)...")
+    print("[mtj-qual] Running MTJ-EV-M3-4-CONTROL-ROOM-UI (6 MTJ Vitest suites)...", flush=True)
     node_path = _run_checked(
         ["docker", "exec", args.frontend_container, "bash", "-lc", "command -v node"]
     ).stdout.strip()
@@ -947,7 +953,7 @@ def main() -> int:
         toolchain=f"node ({node_path})",
     )
     generated_receipts.append((receipt_path, receipt))
-    print(f"  PASS MTJ-EV-M3-4-CONTROL-ROOM-UI: {ui_tests_passed} Vitest checks across {len(UI_VITEST_SUITES)} files")
+    print(f"  PASS MTJ-EV-M3-4-CONTROL-ROOM-UI: {ui_tests_passed} Vitest checks across {len(UI_VITEST_SUITES)} files", flush=True)
 
     # Verify fail-closed aggregator + immutable ledger
     scope = load_scope(repo_root / "docs" / "validation" / "mtj-v1-scope.yaml")
