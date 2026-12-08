@@ -11,7 +11,7 @@ use fullmag_application::{
     MODAL_EIGEN_MANIFEST_SCHEMA_V2, MODAL_EIGEN_OUTPUT_PORT,
 };
 use fullmag_authoring::{StudyOutputPort, StudyPortDataKind};
-use fullmag_ir::{BackendTarget, KSamplingIR};
+use fullmag_ir::{BackendTarget, KSamplingIR, ModalStorageProfileIR, OutputIR};
 use fullmag_runner::artifact_generation::{self, GenerationCommit, PublicationOwner};
 use fullmag_runner::eigen::{expand_k_sampling, FrequencyDomainArtifactIdentity};
 use fullmag_runner::{RunStatus, StageFemMeshAsset, StepAction};
@@ -186,14 +186,16 @@ pub(crate) fn prepare(
         .context("accepted modal plan is missing the exact stage mesh identity")?;
     let storage_bytes = step.claim.lease.budget.storage_bytes;
     let (mode_count, all_modes) = modal_output_selection(&problem, eigen.count);
+    let (storage_profile, legacy_export) =
+        resolve_modal_storage_profile(&problem.study.sampling().outputs);
     let estimated_generation_bytes = estimate_modal_generation_bytes(
         mesh.payload.nodes.len(),
         mesh.payload.cells.len(),
         samples.len(),
         mode_count,
         all_modes,
-        true,
-        eigen.enable_demag,
+        storage_profile,
+        legacy_export,
     );
     let required_free_storage_bytes = modal_preflight_required_storage_bytes(
         estimated_generation_bytes,
@@ -256,16 +258,54 @@ fn modal_output_selection(problem: &fullmag_ir::ProblemIR, requested_count: u32)
     }
 }
 
+/// Resolves the aggregate `(ModalStorageProfileIR, legacy_export)` across `outputs`,
+/// defaulting to `(ModalStorageProfileIR::Scientific, false)` when no `OutputIR::EigenMode`
+/// is present and taking highest retention (`Qualification > Scientific > Visualization`)
+/// plus logical OR of `legacy_export` across multiple `EigenMode` declarations.
+pub(crate) fn resolve_modal_storage_profile(
+    outputs: &[OutputIR],
+) -> (ModalStorageProfileIR, bool) {
+    let mut saw_eigen_mode = false;
+    let mut best_profile = ModalStorageProfileIR::Visualization;
+    let mut legacy_export = false;
+    let rank = |profile: ModalStorageProfileIR| match profile {
+        ModalStorageProfileIR::Visualization => 0_u8,
+        ModalStorageProfileIR::Scientific => 1_u8,
+        ModalStorageProfileIR::Qualification => 2_u8,
+    };
+    for output in outputs {
+        if let OutputIR::EigenMode {
+            profile,
+            legacy_export: export_flag,
+            ..
+        } = output
+        {
+            if !saw_eigen_mode || rank(*profile) > rank(best_profile) {
+                best_profile = *profile;
+                saw_eigen_mode = true;
+            }
+            legacy_export |= *export_flag;
+        }
+    }
+    if !saw_eigen_mode {
+        (ModalStorageProfileIR::Scientific, false)
+    } else {
+        (best_profile, legacy_export)
+    }
+}
+
 pub(crate) fn estimate_modal_generation_bytes(
     node_count: usize,
     element_count: usize,
     sample_count: usize,
     mode_count: usize,
     all_modes: bool,
-    legacy_mode_json: bool,
-    include_element_demag: bool,
+    profile: ModalStorageProfileIR,
+    legacy_export: bool,
 ) -> u64 {
-    const BASE_GENERATION_OVERHEAD_BYTES: u64 = 4 * 1024 * 1024;
+    // Fixed generation baseline covering mesh, metadata, spectrum, Fourier projection,
+    // diagnostics, and shared basis/mass_weights payloads.
+    const BASE_GENERATION_OVERHEAD_BYTES: u64 = 64 * 1024 * 1024;
     let nodes = u64::try_from(node_count).unwrap_or(u64::MAX);
     let elements = u64::try_from(element_count).unwrap_or(u64::MAX);
     let samples = u64::try_from(sample_count.max(1)).unwrap_or(u64::MAX);
@@ -277,28 +317,38 @@ pub(crate) fn estimate_modal_generation_bytes(
     let modes = u64::try_from(effective_modes).unwrap_or(u64::MAX);
     let total_mode_entries = samples.saturating_mul(modes);
 
-    let zarr_field_bytes = nodes.saturating_mul(48);
-    let compat_vector_bytes = if legacy_mode_json {
-        nodes.saturating_mul(48)
+    // mode_fields.zarr ([n_nodes, 3, 2] FP64) + Zarr metadata + compact sample_SSSS/mode_MMMM.json.
+    let mode_fields_bytes = nodes.saturating_mul(48).saturating_add(24 * 1024);
+
+    // coefficients.zarr (q_complex + phi_reduced_complex + Floquet potential margin + metadata).
+    let coefficients_bytes = match profile {
+        ModalStorageProfileIR::Visualization => 0,
+        ModalStorageProfileIR::Scientific | ModalStorageProfileIR::Qualification => {
+            nodes.saturating_mul(64).saturating_add(8 * 1024)
+        }
+    };
+
+    // Element-level demag payload (demag_element_full.bin) is only retained under Qualification.
+    let demag_element_bytes = match profile {
+        ModalStorageProfileIR::Qualification => elements.saturating_mul(48),
+        ModalStorageProfileIR::Visualization | ModalStorageProfileIR::Scientific => 0,
+    };
+
+    // Legacy compatibility export: vector.bin (48 * nodes) + bloated mode_XXXX.json (~320 * nodes).
+    let emit_legacy_compat = legacy_export || profile == ModalStorageProfileIR::Qualification;
+    let legacy_compat_bytes = if emit_legacy_compat {
+        nodes
+            .saturating_mul(48)
+            .saturating_add(nodes.saturating_mul(320))
+            .saturating_add(16 * 1024)
     } else {
         0
     };
-    let potential_bytes = nodes.saturating_mul(16);
-    let demag_bytes = if include_element_demag {
-        elements.saturating_mul(48)
-    } else {
-        0
-    };
-    let mode_json_and_coeff_bytes = if legacy_mode_json {
-        nodes.saturating_mul(400).saturating_add(32 * 1024)
-    } else {
-        nodes.saturating_mul(64).saturating_add(16 * 1024)
-    };
-    let per_mode_bytes = zarr_field_bytes
-        .saturating_add(compat_vector_bytes)
-        .saturating_add(potential_bytes)
-        .saturating_add(demag_bytes)
-        .saturating_add(mode_json_and_coeff_bytes);
+
+    let per_mode_bytes = mode_fields_bytes
+        .saturating_add(coefficients_bytes)
+        .saturating_add(demag_element_bytes)
+        .saturating_add(legacy_compat_bytes);
 
     BASE_GENERATION_OVERHEAD_BYTES.saturating_add(total_mode_entries.saturating_mul(per_mode_bytes))
 }
@@ -840,7 +890,7 @@ mod tests {
             1,
             160,
             true,
-            true,
+            ModalStorageProfileIR::Qualification,
             true,
         );
         assert!(
@@ -856,14 +906,14 @@ mod tests {
         let small_required = modal_preflight_required_storage_bytes(1024, 1024);
         assert_eq!(small_required, 1024 + 1024 + 512 * MIB);
 
-        // Lean scientific/visualization estimation is strictly smaller than legacy+demag.
+        // Lean scientific/visualization estimation is strictly smaller than qualification+legacy.
         let lean_estimated = estimate_modal_generation_bytes(
             41_020,
             232_116,
             1,
             160,
             true,
-            false,
+            ModalStorageProfileIR::Scientific,
             false,
         );
         assert!(lean_estimated < 1024 * MIB, "lean estimate {lean_estimated} should fit under 1 GiB");
@@ -1141,5 +1191,146 @@ mod tests {
         let mut wrong_owner = context.clone();
         wrong_owner.attempt_id = "other-attempt".into();
         assert!(validate_manifest_v2_output(&store, &output, &wrong_owner).is_err());
+    }
+
+    #[test]
+    fn preflight_estimate_reflects_profile_storage_reduction() {
+        use fullmag_ir::ModalStorageProfileIR;
+        const MIB: u64 = 1024 * 1024;
+
+        let vis = estimate_modal_generation_bytes(
+            41_020,
+            232_116,
+            1,
+            160,
+            true,
+            ModalStorageProfileIR::Visualization,
+            false,
+        );
+        let sci = estimate_modal_generation_bytes(
+            41_020,
+            232_116,
+            1,
+            160,
+            true,
+            ModalStorageProfileIR::Scientific,
+            false,
+        );
+        let qual_false = estimate_modal_generation_bytes(
+            41_020,
+            232_116,
+            1,
+            160,
+            true,
+            ModalStorageProfileIR::Qualification,
+            false,
+        );
+        let qual_true = estimate_modal_generation_bytes(
+            41_020,
+            232_116,
+            1,
+            160,
+            true,
+            ModalStorageProfileIR::Qualification,
+            true,
+        );
+        let sci_legacy = estimate_modal_generation_bytes(
+            41_020,
+            232_116,
+            1,
+            160,
+            true,
+            ModalStorageProfileIR::Scientific,
+            true,
+        );
+        let vis_legacy = estimate_modal_generation_bytes(
+            41_020,
+            232_116,
+            1,
+            160,
+            true,
+            ModalStorageProfileIR::Visualization,
+            true,
+        );
+        let subset_sci = estimate_modal_generation_bytes(
+            41_020,
+            232_116,
+            1,
+            10,
+            false,
+            ModalStorageProfileIR::Scientific,
+            false,
+        );
+        let zero_subset = estimate_modal_generation_bytes(
+            41_020,
+            232_116,
+            1,
+            0,
+            false,
+            ModalStorageProfileIR::Scientific,
+            false,
+        );
+
+        eprintln!(
+            "CoFeB benchmark estimates: vis={vis}, sci={sci}, qual_false={qual_false}, qual_true={qual_true}, sci_legacy={sci_legacy}"
+        );
+        assert!(vis < 500 * MIB, "vis={vis}");
+        assert!(sci > vis && sci < 1_200 * MIB, "vis={vis}, sci={sci}");
+        assert!(qual_true > 3_500 * MIB, "qual_true={qual_true}");
+        assert!(qual_false > 3_500 * MIB, "qual_false={qual_false}");
+        assert_eq!(qual_false, qual_true);
+        assert!(sci_legacy > sci, "sci={sci}, sci_legacy={sci_legacy}");
+        assert!(
+            vis_legacy > vis && vis_legacy < sci_legacy,
+            "vis={vis}, vis_legacy={vis_legacy}, sci_legacy={sci_legacy}"
+        );
+        assert!(subset_sci < sci, "subset_sci={subset_sci}, sci={sci}");
+        assert_eq!(zero_subset, 64 * MIB);
+    }
+
+    #[test]
+    fn modal_storage_profile_resolution_uses_highest_retention_and_or_legacy_export() {
+        use fullmag_ir::{ModalStorageProfileIR, OutputIR};
+
+        let eigen_mode = |profile: ModalStorageProfileIR, legacy_export: bool| OutputIR::EigenMode {
+            field: "mode".into(),
+            all_modes: true,
+            indices: Vec::new(),
+            branches: Vec::new(),
+            sample_selector: None,
+            profile,
+            legacy_export,
+        };
+
+        assert_eq!(
+            resolve_modal_storage_profile(&[]),
+            (ModalStorageProfileIR::Scientific, false)
+        );
+        assert_eq!(
+            resolve_modal_storage_profile(&[OutputIR::EigenSpectrum {
+                quantity: "eigenfrequency".into(),
+                scope: None,
+                fourier_projection: None,
+            }]),
+            (ModalStorageProfileIR::Scientific, false)
+        );
+        assert_eq!(
+            resolve_modal_storage_profile(&[eigen_mode(ModalStorageProfileIR::Visualization, false)]),
+            (ModalStorageProfileIR::Visualization, false)
+        );
+        assert_eq!(
+            resolve_modal_storage_profile(&[
+                eigen_mode(ModalStorageProfileIR::Visualization, false),
+                eigen_mode(ModalStorageProfileIR::Qualification, false),
+            ]),
+            (ModalStorageProfileIR::Qualification, false)
+        );
+        assert_eq!(
+            resolve_modal_storage_profile(&[
+                eigen_mode(ModalStorageProfileIR::Visualization, true),
+                eigen_mode(ModalStorageProfileIR::Scientific, false),
+            ]),
+            (ModalStorageProfileIR::Scientific, true)
+        );
     }
 }
