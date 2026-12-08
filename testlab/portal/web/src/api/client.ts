@@ -7,13 +7,19 @@ import type {
   AttemptStageRecord,
   AuthUserRecord,
   CertifiedAttemptResult,
+  ComparisonCampaignRecord,
+  CreateCampaignInput,
+  DraftCriteriaEvalRequest,
+  DraftCriteriaEvalResponse,
   EnvironmentRecord,
   ExecutionLane,
   GitHubIssueLinkRecord,
   HubUpdateSettings,
   HubUpdateStatusSnapshot,
   LabRunRecord,
+  Mx3TranslateResponse,
   PipelineRunRecord,
+  PlannerCapabilityCell,
   PortalStatusSnapshot,
   ProductArea,
   ProvisionerCheckoutInfo,
@@ -22,6 +28,8 @@ import type {
   ReferenceArtifactRecord,
   RegressionMatrixResponse,
   RemoteRefRecord,
+  RenderVariantsRequest,
+  RenderVariantsResponse,
   RunDedupStatus,
   RunnerNodeRecord,
   ScenarioDetailRecord,
@@ -36,6 +44,9 @@ import type {
   ScheduleInput,
   ScheduleOccurrenceRecord,
   ScheduleRecord,
+  StudyCheckoutTrendsResponse,
+  StudyConvergenceResponse,
+  StudyResultsComparisonResponse,
   SuiteRunRecord,
   TargetRefKind,
   TestLevel,
@@ -810,5 +821,151 @@ export const testlabApi = {
       body: JSON.stringify({}),
     });
     return res.update;
+  },
+
+  // ── FullMagValid v3: Physical Study Workbench, Planner Matrix, .mx3 Translation, Campaigns & Convergence ──
+
+  async getPlannerCapabilities(): Promise<PlannerCapabilityCell[]> {
+    const res = await apiRequest<{ capabilities: PlannerCapabilityCell[] }>(
+      "/api/planner/capabilities",
+    );
+    return res.capabilities;
+  },
+
+  async listVersionFiles(versionId: string): Promise<string[]> {
+    const res = await apiRequest<{ files: string[] }>(
+      `/api/versions/${encodeURIComponent(versionId)}/files`,
+    );
+    return res.files;
+  },
+
+  async readVersionFile(
+    versionId: string,
+    relPath: string,
+  ): Promise<{ readonly relative_path: string; readonly content: string; readonly sha256: string }> {
+    const encodedPath = relPath
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    const res = await apiRequest<{
+      file: { readonly relative_path: string; readonly content: string; readonly sha256: string };
+    }>(`/api/versions/${encodeURIComponent(versionId)}/files/${encodedPath}`);
+    return res.file;
+  },
+
+  async translateMx3(mx3Source: string): Promise<Mx3TranslateResponse> {
+    const res = await apiRequest<{ translation: Mx3TranslateResponse }>(
+      "/api/studies/translate-mx3",
+      {
+        method: "POST",
+        body: JSON.stringify({ mx3_source: mx3Source }),
+      },
+    );
+    return res.translation;
+  },
+
+  async renderStudyVariants(
+    req: RenderVariantsRequest,
+    scenarioId?: string | null,
+  ): Promise<RenderVariantsResponse> {
+    const url = scenarioId
+      ? `/api/studies/${encodeURIComponent(scenarioId)}/render-variants`
+      : "/api/studies/render-variants";
+    const res = await apiRequest<{ plan: RenderVariantsResponse }>(url, {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+    return res.plan;
+  },
+
+  async createStudyCampaign(
+    scenarioId: string,
+    input: CreateCampaignInput,
+  ): Promise<ComparisonCampaignRecord> {
+    const res = await apiRequest<{ campaign: ComparisonCampaignRecord }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/campaigns`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+    return res.campaign;
+  },
+
+  async listStudyCampaigns(scenarioId: string, limit = 20): Promise<ComparisonCampaignRecord[]> {
+    const res = await apiRequest<{ campaigns: ComparisonCampaignRecord[] }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/campaigns?limit=${limit}`,
+    );
+    return res.campaigns;
+  },
+
+  async getCampaignDetail(campaignId: string): Promise<ComparisonCampaignRecord> {
+    const res = await apiRequest<{ campaign: ComparisonCampaignRecord }>(
+      `/api/campaigns/${encodeURIComponent(campaignId)}`,
+    );
+    return res.campaign;
+  },
+
+  async compareStudyResults(
+    scenarioId: string,
+    params?: {
+      campaignId?: string | null;
+      runIds?: readonly string[];
+      metric?: string | null;
+      baselineRunId?: string | null;
+    },
+  ): Promise<StudyResultsComparisonResponse> {
+    const search = new URLSearchParams();
+    if (params?.campaignId) search.set("campaign_id", params.campaignId);
+    if (params?.runIds && params.runIds.length > 0) search.set("run_ids", params.runIds.join(","));
+    if (params?.metric) search.set("metric", params.metric);
+    if (params?.baselineRunId) search.set("baseline_run_id", params.baselineRunId);
+    const qs = search.toString();
+    const res = await apiRequest<{ comparison: StudyResultsComparisonResponse }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/results/compare${qs ? `?${qs}` : ""}`,
+    );
+    return res.comparison;
+  },
+
+  async getStudyConvergence(
+    scenarioId: string,
+    params?: { campaignId?: string | null; metric?: string | null },
+  ): Promise<StudyConvergenceResponse> {
+    const search = new URLSearchParams();
+    if (params?.campaignId) search.set("campaign_id", params.campaignId);
+    if (params?.metric) search.set("metric", params.metric);
+    const qs = search.toString();
+    const res = await apiRequest<{ convergence: StudyConvergenceResponse }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/results/convergence${qs ? `?${qs}` : ""}`,
+    );
+    return res.convergence;
+  },
+
+  async getStudyCheckoutTrends(
+    scenarioId: string,
+    params?: { metric?: string | null; limitCommits?: number },
+  ): Promise<StudyCheckoutTrendsResponse> {
+    const search = new URLSearchParams();
+    if (params?.metric) search.set("metric", params.metric);
+    if (params?.limitCommits) search.set("limit_commits", String(params.limitCommits));
+    const qs = search.toString();
+    const res = await apiRequest<{ trends: StudyCheckoutTrendsResponse }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/checkout-trends${qs ? `?${qs}` : ""}`,
+    );
+    return res.trends;
+  },
+
+  async evaluateDraftCriteria(
+    scenarioId: string,
+    req: DraftCriteriaEvalRequest,
+  ): Promise<DraftCriteriaEvalResponse> {
+    const res = await apiRequest<{ evaluation: DraftCriteriaEvalResponse }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/evaluate-draft-criteria`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      },
+    );
+    return res.evaluation;
   },
 };

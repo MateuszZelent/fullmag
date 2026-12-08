@@ -1,6 +1,8 @@
 import {
   AlertOctagon,
   CalendarClock,
+  ChevronDown,
+  ChevronRight,
   Cpu,
   LayoutGrid,
   ListChecks,
@@ -18,7 +20,10 @@ import type {
   ProductArea,
   ScenarioMode,
   ScenarioRecord,
+  ScheduleRecord,
   TestLevel,
+  TestPipelineRecord,
+  TestSuiteRecord,
   UiScope,
 } from "@testlab/contracts";
 import {
@@ -27,6 +32,7 @@ import {
   summarizeFreshnessCounts,
   testLevelLabel,
 } from "../model/v2Helpers";
+import { groupScenariosByFamily } from "../model/v3Helpers";
 import { FreshnessBadge } from "./FreshnessBadge";
 import type { LeftSectionId } from "./SideRail";
 
@@ -37,6 +43,9 @@ export interface LeftNavigationPanelProps {
   readonly runs: readonly LabRunRecord[];
   readonly selectedRunId: string | null;
   readonly environments: readonly EnvironmentRecord[];
+  readonly suites?: readonly TestSuiteRecord[];
+  readonly pipelines?: readonly TestPipelineRecord[];
+  readonly schedules?: readonly ScheduleRecord[];
   readonly filterText: string;
   readonly onFilterChange: (value: string) => void;
   readonly onSelectScenario: (scenarioId: string) => void;
@@ -71,6 +80,11 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
   const [testLevelFilter, setTestLevelFilter] = useState<TestLevel | "">("");
   const [areaFilter, setAreaFilter] = useState<ProductArea | "">("");
   const [onlyImpacted, setOnlyImpacted] = useState(false);
+  const [collapsedFamilies, setCollapsedFamilies] = useState<Record<string, boolean>>({});
+
+  const toggleFamily = (family: string) => {
+    setCollapsedFamilies((prev) => ({ ...prev, [family]: !prev[family] }));
+  };
 
   const isCatalogSection =
     props.activeSection === "solver_headless" || props.activeSection === "ui";
@@ -160,8 +174,8 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
         {isCatalogSection ? (
           <button
             type="button"
-            className="fm-button fm-button--secondary"
-            style={{ paddingInline: 8, minHeight: 26, fontSize: 11 }}
+            className="fm-button fm-button--primary"
+            style={{ paddingInline: 9, minHeight: 26, fontSize: 11 }}
             data-testid="left-panel-new-draft"
             onClick={() =>
               props.onNewDraft(
@@ -171,7 +185,7 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
             }
           >
             <Plus size={12} aria-hidden="true" />
-            <span>Szkic</span>
+            <span>{props.activeSection === "solver_headless" ? "Nowe badanie" : "Szkic UI"}</span>
           </button>
         ) : null}
       </div>
@@ -179,18 +193,18 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
       <p className="tl-nav-header__sub">{meta.subtitle}</p>
 
       {isCatalogSection || props.activeSection === "runs" ? (
-        <div className="fm-explorer-filter">
+        <search className="fm-explorer-filter" aria-label="Filtrowanie listy">
           <Search size={13} className="fm-explorer-filter__search-icon" aria-hidden="true" />
           <input
             type="search"
             aria-label="Filtruj listę"
             placeholder={
-              isCatalogSection ? "Filtruj scenariusze…" : "Filtruj uruchomienia…"
+              isCatalogSection ? "Filtruj badania i testy…" : "Filtruj uruchomienia…"
             }
             value={props.filterText}
             onChange={(e) => props.onFilterChange(e.target.value)}
           />
-        </div>
+        </search>
       ) : null}
 
       {isCatalogSection ? (
@@ -282,6 +296,74 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
                 </button>
               )}
             </div>
+          ) : props.activeSection === "solver_headless" ? (
+            groupScenariosByFamily(filteredScenarios).map((group) => {
+              const isCollapsed = Boolean(collapsedFamilies[group.familyKey]);
+              return (
+                <div key={group.familyKey} className="tl-family-group">
+                  <button
+                    type="button"
+                    className="tl-family-group__header"
+                    aria-expanded={!isCollapsed}
+                    onClick={() => toggleFamily(group.familyKey)}
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight size={13} aria-hidden="true" />
+                    ) : (
+                      <ChevronDown size={13} aria-hidden="true" />
+                    )}
+                    <span className="tl-family-group__title">{group.label}</span>
+                    <span className="tl-family-group__counts">
+                      {group.impactedCount > 0 ? (
+                        <span className="tl-pill tl-pill--danger" style={{ height: 17, fontSize: 10 }}>
+                          {group.impactedCount}!
+                        </span>
+                      ) : null}
+                      <span className="tl-pill tl-pill--mono" style={{ height: 17, fontSize: 10 }}>
+                        {group.items.length}
+                      </span>
+                    </span>
+                  </button>
+                  {!isCollapsed ? (
+                    <div className="tl-family-group__items">
+                      {group.items.map((scenario) => {
+                        const isImpacted = scenario.freshness?.status === "needs_rerun";
+                        return (
+                          <button
+                            key={scenario.scenario_id}
+                            type="button"
+                            className={`tl-nav-card ${isImpacted ? "tl-nav-card--impacted" : ""}`}
+                            data-selected={
+                              props.selectedScenarioId === scenario.scenario_id ? "true" : "false"
+                            }
+                            data-testid={`scenario-item-${scenario.scenario_id}`}
+                            onClick={() => props.onSelectScenario(scenario.scenario_id)}
+                          >
+                            <div className="tl-nav-card__top">
+                              <span className="tl-nav-card__title">{scenario.title}</span>
+                              <span className="tl-pill tl-pill--mono">
+                                v{scenario.latest_version_number}
+                              </span>
+                            </div>
+                            <span className="tl-nav-card__id">{scenario.scenario_id}</span>
+                            <div className="tl-nav-card__meta">
+                              <FreshnessBadge freshness={scenario.freshness} variant="pill" />
+                              {scenario.source_kind === "mx3" ? (
+                                <span className="tl-pill tl-pill--solver tl-pill--mono">MX3</span>
+                              ) : scenario.source_kind === "fullmag_python" ? (
+                                <span className="tl-pill tl-pill--solver tl-pill--mono">PY</span>
+                              ) : null}
+                              <span className="tl-pill">{testLevelLabel(scenario.test_level)}</span>
+                              <span className="tl-pill">{productAreaLabel(scenario.product_area)}</span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })
           ) : (
             filteredScenarios.map((scenario) => {
               const isImpacted = scenario.freshness?.status === "needs_rerun";
@@ -394,14 +476,69 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
               </div>
             </div>
           ))
+        ) : props.activeSection === "suites" ? (
+          <>
+            <div className="tl-section-kicker" style={{ padding: "2px 4px" }}>
+              Zestawy ({(props.suites ?? []).length}) · Pipeline’y ({(props.pipelines ?? []).length})
+            </div>
+            {(props.suites ?? []).length === 0 && (props.pipelines ?? []).length === 0 ? (
+              <div className="tl-surface-card" style={{ padding: 12 }}>
+                <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-secondary)", lineHeight: 1.5 }}>
+                  Brak zdefiniowanych zestawów lub pipeline’ów. Utwórz pierwszy zestaw w widoku po prawej.
+                </p>
+              </div>
+            ) : (
+              <>
+                {(props.suites ?? []).map((suite) => (
+                  <div key={suite.suite_id} className="tl-nav-card" style={{ cursor: "default" }}>
+                    <div className="tl-nav-card__top">
+                      <span className="tl-nav-card__title">{suite.name}</span>
+                      <span className="tl-pill tl-pill--mono">{suite.scenario_ids.length} poz.</span>
+                    </div>
+                    <span className="tl-nav-card__id">{suite.suite_id}</span>
+                  </div>
+                ))}
+                {(props.pipelines ?? []).map((pipe) => (
+                  <div key={pipe.pipeline_id} className="tl-nav-card" style={{ cursor: "default" }}>
+                    <div className="tl-nav-card__top">
+                      <span className="tl-nav-card__title">{pipe.name}</span>
+                      <span className="tl-pill tl-pill--solver tl-pill--mono">
+                        {pipe.stages.length} etap.
+                      </span>
+                    </div>
+                    <span className="tl-nav-card__id">{pipe.pipeline_id}</span>
+                  </div>
+                ))}
+              </>
+            )}
+          </>
         ) : (
-          <div className="tl-surface-card" style={{ padding: 12 }}>
-            <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-secondary)", lineHeight: 1.5 }}>
-              {props.activeSection === "suites"
-                ? "Użyj widoku głównego po prawej, aby definiować zestawy i wieloetapowe pipeline’y z zamrożoną rewizją commita oraz śledzić wykonania kampanii."
-                : "Użyj widoku głównego po prawej, aby zarządzać harmonogramami cyklicznymi powiązanymi ze zdalnym masterem lub gałęzią."}
-            </p>
-          </div>
+          <>
+            <div className="tl-section-kicker" style={{ padding: "2px 4px" }}>
+              Harmonogramy cykliczne ({(props.schedules ?? []).length})
+            </div>
+            {(props.schedules ?? []).length === 0 ? (
+              <div className="tl-surface-card" style={{ padding: 12 }}>
+                <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-secondary)", lineHeight: 1.5 }}>
+                  Brak aktywnych harmonogramów. Skonfiguruj cykl cron w panelu po prawej.
+                </p>
+              </div>
+            ) : (
+              (props.schedules ?? []).map((sch) => (
+                <div key={sch.schedule_id} className="tl-nav-card" style={{ cursor: "default" }}>
+                  <div className="tl-nav-card__top">
+                    <span className="tl-nav-card__title">{sch.name}</span>
+                    <span className={`tl-pill ${sch.enabled ? "tl-pill--ok" : ""}`}>
+                      {sch.enabled ? "Aktywny" : "Wstrzymany"}
+                    </span>
+                  </div>
+                  <span className="tl-nav-card__id">
+                    Co {sch.interval_minutes} min · {sch.timezone}
+                  </span>
+                </div>
+              ))
+            )}
+          </>
         )}
       </div>
     </div>
