@@ -65,6 +65,21 @@ export function useEigensolveSessionSync(
       focusStageId,
       catalogRevision,
     });
+  const activeRunPublicationKey = activeCatalogRun
+    ? [
+        activeCatalogRun.lifecycle ?? "",
+        activeCatalogRun.recovery_status ?? "",
+        activeCatalogRun.recovered_generation_id ?? "",
+        activeCatalogRun.capabilities.has_eigenmodes ? "1" : "0",
+        activeCatalogRun.capabilities.has_fourier_spectrum ? "1" : "0",
+        activeCatalogRun.mode_count ?? "",
+        activeCatalogRun.saved_mode_count ?? "",
+      ].join("|")
+    : null;
+  const modesFetchKey =
+    pinnedSourceId && activeRunPublicationKey
+      ? `${pinnedSourceId}::pub=${activeRunPublicationKey}`
+      : pinnedSourceId;
 
   // Sync scene physics parameters (Ms, H0, alpha, D_int, Aex, d_nm) into the
   // right-hand Mode & Stiffness panel instead of keeping Permalloy defaults.
@@ -117,26 +132,28 @@ export function useEigensolveSessionSync(
       return;
     }
 
-    if (!pinnedSourceId) {
+    if (!pinnedSourceId || !modesFetchKey) {
       return;
     }
 
     const current = eigensolveModuleStore.get().nativeModes;
     if (
       (current.sourceId === pinnedSourceId &&
+        (current.publicationKey ?? null) === activeRunPublicationKey &&
         (current.status === "ready" || current.status === "loading")) ||
-      inFlightModesSourceKey === pinnedSourceId
+      inFlightModesSourceKey === modesFetchKey
     ) {
       return;
     }
 
     const controller = new AbortController();
     let alive = true;
-    inFlightModesSourceKey = pinnedSourceId;
+    inFlightModesSourceKey = modesFetchKey;
 
     eigensolveModuleStore.patchState({
       nativeModes: {
         sourceId: pinnedSourceId,
+        publicationKey: activeRunPublicationKey,
         status: "loading",
         modes: [],
         error: null,
@@ -161,6 +178,7 @@ export function useEigensolveSessionSync(
         eigensolveModuleStore.patchState({
           nativeModes: {
             sourceId: pinnedSourceId,
+            publicationKey: activeRunPublicationKey,
             status: "ready",
             modes: loaded.modes,
             error: null,
@@ -187,6 +205,7 @@ export function useEigensolveSessionSync(
         eigensolveModuleStore.patchState({
           nativeModes: {
             sourceId: pinnedSourceId,
+            publicationKey: activeRunPublicationKey,
             status: "error",
             modes: [],
             error: message,
@@ -194,7 +213,7 @@ export function useEigensolveSessionSync(
         });
       })
       .finally(() => {
-        if (inFlightModesSourceKey === pinnedSourceId) {
+        if (inFlightModesSourceKey === modesFetchKey) {
           inFlightModesSourceKey = null;
         }
       });
@@ -202,11 +221,12 @@ export function useEigensolveSessionSync(
     return () => {
       alive = false;
       controller.abort();
-      if (inFlightModesSourceKey === pinnedSourceId) {
+      if (inFlightModesSourceKey === modesFetchKey) {
         inFlightModesSourceKey = null;
       }
     };
   }, [
+    activeRunPublicationKey,
     activeSessionId,
     activeSessionScopeKey,
     activeSource,
@@ -214,6 +234,7 @@ export function useEigensolveSessionSync(
     focusDatasetId,
     focusStageId,
     kernelApi,
+    modesFetchKey,
     pinnedSourceId,
   ]);
 

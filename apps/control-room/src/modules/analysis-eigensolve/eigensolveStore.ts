@@ -22,6 +22,7 @@ import type {
 
 export interface NativeEigenModesLoadState {
   readonly sourceId: string | null;
+  readonly publicationKey?: string | null;
   readonly status: "idle" | "loading" | "ready" | "error";
   readonly modes: readonly EigenModeEntry[];
   readonly error: string | null;
@@ -29,6 +30,7 @@ export interface NativeEigenModesLoadState {
 
 export const INITIAL_NATIVE_EIGEN_MODES_STATE: NativeEigenModesLoadState = Object.freeze({
   sourceId: null,
+  publicationKey: null,
   status: "idle",
   modes: [],
   error: null,

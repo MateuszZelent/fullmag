@@ -152,6 +152,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         moduleTitle="Eigensolve"
         catalogRun={activeCatalogRun}
         modeCount={effectiveModeCount}
+        spectrumConfirmed={nativeStatus === "ready" || activeCatalogRun?.mode_count === 0}
         windowCompleteness={scopedWindowCompleteness}
       />
 

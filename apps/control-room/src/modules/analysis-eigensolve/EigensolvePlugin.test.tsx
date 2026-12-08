@@ -1951,4 +1951,179 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       dom.restore();
     }
   });
+
+  it("reloads native eigenmodes automatically when an already-open failed run transitions to recovered", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const originalCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tagName: string) => {
+      const el = originalCreateElement(tagName);
+      if (tagName.toLowerCase() === "canvas") {
+        (el as unknown as { getContext?: () => null }).getContext = () => null;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+
+    let recoveredOnServer = false;
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://eigen-recover.example/api",
+      expectedApiInstance: null,
+      sessionId: "S-recover",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (!recoveredOnServer) {
+          return new Response(JSON.stringify({ detail: "not published yet" }), { status: 404 });
+        }
+        if (url.endsWith("/datasets")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "analysis_result_dataset_catalog.v1",
+              run_id: "recover-run-1",
+              items: [
+                {
+                  dataset_id: "modal-eigen-recovered",
+                  stage_id: "eigen",
+                  dataset_revision: "rev-rec-1",
+                  product_kind: "modal_eigen",
+                  title: "Recovered Modes",
+                  run_id: "recover-run-1",
+                  item_count: 1,
+                  sample_count: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/items")) {
+          return new Response(
+            JSON.stringify({
+              dataset_id: "modal-eigen-recovered",
+              items: [
+                {
+                  item_id: "sample-0000/mode-0000",
+                  item_kind: "eigen_mode",
+                  sample_id: "sample-0000",
+                  mode_index: 0,
+                  frequency_hz: 7.42e9,
+                },
+              ],
+              next_cursor: null,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+
+    const store = createAnalysisContextStore();
+    const derived = createDerivedDatasetRegistry();
+    const failedRun = {
+      run_id: "recover-run-1",
+      label: "CoFeB Recoverable",
+      lifecycle: "failed",
+      recovery_status: null,
+      failure_reason: "Post-solver publication failure",
+      is_active_session_run: false,
+      can_delete: true,
+      capabilities: {
+        has_fourier_spectrum: false,
+        has_eigenmodes: false,
+        has_response: false,
+        has_hysteresis: false,
+        has_tables: false,
+      },
+      tasks: [],
+    };
+    analysisRunCatalogStore.setRunsForTesting([failedRun], "recover-run-1");
+    store.setActiveSource({
+      kind: "saved-run",
+      id: "saved-run:recover-run-1",
+      runId: "recover-run-1",
+      label: "CoFeB Recoverable",
+      discretization: "fem",
+      status: "completed",
+    });
+
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host);
+    const CenterWorkspace = eigensolveAnalysisPlugin.CenterWorkspace;
+
+    const flush = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 10));
+        });
+      }
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider
+            value={
+              {
+                api,
+                analysisContext: store,
+                derivedDatasets: derived,
+                commands: {
+                  execute: vi.fn(),
+                  subscribe: () => () => undefined,
+                  getSessionScopeKey: () => null,
+                },
+                session: { activeSessionId: "S-recover" },
+                project: null,
+              } as unknown as KernelApi
+            }
+          >
+            <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
+          </KernelContext.Provider>,
+        );
+      });
+      await flush();
+
+      expect(host.textContent).toContain("Publication failed");
+      expect(host.textContent).not.toContain("7.42");
+
+      // Simulate recovery completing for the exact same open run without reselecting source.
+      recoveredOnServer = true;
+      await act(async () => {
+        analysisRunCatalogStore.setRunsForTesting(
+          [
+            {
+              ...failedRun,
+              recovery_status: "recovered",
+              recovered_generation_id: "sha256:recoveredgen",
+              mode_count: 1,
+              saved_mode_count: 1,
+              capabilities: {
+                ...failedRun.capabilities,
+                has_eigenmodes: true,
+              },
+            },
+          ],
+          "recover-run-1",
+        );
+      });
+      await flush();
+
+      expect(host.textContent).toContain("Recovered");
+      expect(host.textContent).toContain("7.42");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      analysisRunCatalogStore.reset();
+      eigensolveModuleStore.reset();
+      dom.restore();
+    }
+  });
 });

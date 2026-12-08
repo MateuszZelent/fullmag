@@ -22,6 +22,8 @@ export interface ModalWindowCompletenessInfo {
   readonly truncatedByRequestedCount: boolean;
   readonly spectrumCompleteness: string | null;
   readonly spectrumSampleCount: number | null;
+  readonly incompleteSampleCount?: number | null;
+  readonly totalDiagnosticSampleCount?: number | null;
   readonly warningLabel: string | null;
 }
 
@@ -255,36 +257,68 @@ function finiteNonNegInt(value: unknown): number | null {
   return Math.trunc(value);
 }
 
+const NON_TERMINAL_MODAL_LIFECYCLES = new Set([
+  "running",
+  "queued",
+  "pending",
+  "starting",
+  "preparing",
+  "stopping",
+  "cancelling",
+]);
+
+const FAILED_MODAL_LIFECYCLES = new Set([
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+
+const SUCCEEDED_MODAL_LIFECYCLES = new Set([
+  "succeeded",
+  "completed",
+  "published",
+]);
+
+export interface DeriveModalPublicationUiStateOptions {
+  readonly spectrumConfirmed?: boolean;
+}
+
 /**
  * Derives the 5-state modal publication honesty badge/banner state from a catalog run and loaded mode count.
  */
 export function deriveModalPublicationUiState(
   run: AnalysisRunCatalogItem | null,
   modeCount: number,
+  options?: DeriveModalPublicationUiStateOptions,
 ): ModalPublicationUiState {
   if (run?.recovery_status === "recovered") {
     return "recovered";
   }
   const lifecycle = run?.lifecycle?.trim().toLowerCase() ?? null;
-  if (
-    lifecycle === "running" ||
-    lifecycle === "queued" ||
-    lifecycle === "pending" ||
-    lifecycle === "starting"
-  ) {
+  if (lifecycle !== null && NON_TERMINAL_MODAL_LIFECYCLES.has(lifecycle)) {
     return "solving";
   }
-  if (
-    lifecycle === "failed" ||
-    lifecycle === "cancelled" ||
-    lifecycle === "interrupted"
-  ) {
+  if (lifecycle !== null && FAILED_MODAL_LIFECYCLES.has(lifecycle)) {
     return "publication_failed";
   }
-  if (modeCount <= 0) {
-    return "published_empty";
+  if (modeCount > 0) {
+    return "published";
   }
-  return "published";
+  if (run !== null) {
+    if (lifecycle === null || !SUCCEEDED_MODAL_LIFECYCLES.has(lifecycle)) {
+      return "solving";
+    }
+    const hasConfirmedPublishedSpectrum =
+      options?.spectrumConfirmed === true ||
+      (options?.spectrumConfirmed !== false &&
+        (run.capabilities.has_eigenmodes ||
+          run.capabilities.has_fourier_spectrum ||
+          run.mode_count === 0));
+    if (!hasConfirmedPublishedSpectrum) {
+      return "solving";
+    }
+  }
+  return "published_empty";
 }
 
 /**
@@ -306,8 +340,20 @@ export function formatRecoveredRunTooltip(
   return `Original execution status: ${originalStatus}; verified modal outputs recovered${genSuffix}.${reasonSuffix}`;
 }
 
+function isDiagnosticRecordIncomplete(record: Record<string, unknown> | null): boolean {
+  if (!record) return false;
+  return (
+    booleanValue(record.window_complete) === false ||
+    booleanValue(record.frequency_window_complete) === false ||
+    booleanValue(record.truncated_by_requested_count) === true ||
+    stringValue(record.spectrum_completeness)?.toLowerCase() === "incomplete_window"
+  );
+}
+
 /**
  * Extracts completeness/certified-mode counts from `eigen/diagnostics/solver.v1.json` and `eigen/spectrum.v2.json`.
+ * Evaluates multi-k `sample_solver_diagnostics[].diagnostics` per sample without conflating
+ * per-k counters into a single-window total.
  */
 export function deriveModalWindowCompleteness(input: {
   solverDiagnosticsPayload?: Record<string, unknown> | null;
@@ -317,6 +363,26 @@ export function deriveModalWindowCompleteness(input: {
   const solver = objectRecord(input.solverDiagnosticsPayload);
   const spectrum = objectRecord(input.spectrumPayload);
 
+  const sampleDiagnosticsList = Array.isArray(solver?.sample_solver_diagnostics)
+    ? solver.sample_solver_diagnostics
+        .map((entry) => objectRecord(objectRecord(entry)?.diagnostics))
+        .filter((diag): diag is Record<string, unknown> => diag !== null)
+    : [];
+
+  const totalDiagnosticSampleCount =
+    sampleDiagnosticsList.length > 0 ? sampleDiagnosticsList.length : null;
+  const incompleteSampleCount =
+    sampleDiagnosticsList.length > 0
+      ? sampleDiagnosticsList.filter((diag) => isDiagnosticRecordIncomplete(diag)).length
+      : null;
+  const anySampleTruncated = sampleDiagnosticsList.some(
+    (diag) => booleanValue(diag.truncated_by_requested_count) === true,
+  );
+
+  const singleSampleDiag =
+    sampleDiagnosticsList.length === 1 ? sampleDiagnosticsList[0]! : null;
+  const isMultiSampleDiagnostics = sampleDiagnosticsList.length > 1;
+
   const solverWindowComplete = booleanValue(solver?.window_complete);
   const spectrumWindowComplete = booleanValue(spectrum?.window_complete);
   const frequencyWindowComplete =
@@ -324,40 +390,60 @@ export function deriveModalWindowCompleteness(input: {
     booleanValue(spectrum?.frequency_window_complete);
   const truncatedByRequestedCount =
     booleanValue(solver?.truncated_by_requested_count) === true ||
-    booleanValue(spectrum?.truncated_by_requested_count) === true;
+    booleanValue(spectrum?.truncated_by_requested_count) === true ||
+    anySampleTruncated;
 
   const spectrumCompleteness =
     stringValue(solver?.spectrum_completeness) ??
-    stringValue(spectrum?.spectrum_completeness);
+    stringValue(spectrum?.spectrum_completeness) ??
+    stringValue(singleSampleDiag?.spectrum_completeness);
   const spectrumSampleCount = Array.isArray(spectrum?.samples)
     ? spectrum.samples.length
-    : null;
+    : totalDiagnosticSampleCount;
 
-  const isIncomplete =
+  const topLevelIncomplete =
     solverWindowComplete === false ||
     spectrumWindowComplete === false ||
     frequencyWindowComplete === false ||
     truncatedByRequestedCount ||
     spectrumCompleteness?.toLowerCase() === "incomplete_window";
+  const isIncomplete =
+    topLevelIncomplete || (incompleteSampleCount !== null && incompleteSampleCount > 0);
 
-  const acceptedModeCount =
-    finiteNonNegInt(solver?.accepted_mode_count) ??
-    finiteNonNegInt(solver?.mode_count) ??
-    finiteNonNegInt(spectrum?.accepted_mode_count) ??
-    finiteNonNegInt(spectrum?.mode_count) ??
-    finiteNonNegInt(input.fallbackModeCount);
+  const acceptedModeCount = isMultiSampleDiagnostics
+    ? null
+    : (finiteNonNegInt(solver?.accepted_mode_count) ??
+      finiteNonNegInt(singleSampleDiag?.accepted_mode_count) ??
+      finiteNonNegInt(solver?.mode_count) ??
+      finiteNonNegInt(singleSampleDiag?.mode_count) ??
+      finiteNonNegInt(spectrum?.accepted_mode_count) ??
+      finiteNonNegInt(spectrum?.mode_count) ??
+      finiteNonNegInt(input.fallbackModeCount));
 
-  const certifiedModeCount =
-    finiteNonNegInt(solver?.certified_mode_count) ??
-    finiteNonNegInt(spectrum?.certified_mode_count);
+  const certifiedModeCount = isMultiSampleDiagnostics
+    ? null
+    : (finiteNonNegInt(solver?.certified_mode_count) ??
+      finiteNonNegInt(singleSampleDiag?.certified_mode_count) ??
+      finiteNonNegInt(spectrum?.certified_mode_count));
 
-  const requestedModeCount =
-    finiteNonNegInt(solver?.requested_mode_count) ??
-    finiteNonNegInt(spectrum?.requested_mode_count);
+  const requestedModeCount = isMultiSampleDiagnostics
+    ? null
+    : (finiteNonNegInt(solver?.requested_mode_count) ??
+      finiteNonNegInt(singleSampleDiag?.requested_mode_count) ??
+      finiteNonNegInt(spectrum?.requested_mode_count));
 
   let warningLabel: string | null = null;
   if (isIncomplete) {
-    if (acceptedModeCount !== null && certifiedModeCount !== null) {
+    if (
+      isMultiSampleDiagnostics &&
+      incompleteSampleCount !== null &&
+      totalDiagnosticSampleCount !== null
+    ) {
+      warningLabel =
+        incompleteSampleCount > 0
+          ? `Incomplete window: ${incompleteSampleCount} / ${totalDiagnosticSampleCount} k-samples incomplete`
+          : "Incomplete window across k-path";
+    } else if (acceptedModeCount !== null && certifiedModeCount !== null) {
       warningLabel = `Incomplete window: ${acceptedModeCount} / ${certifiedModeCount} certified modes`;
     } else if (acceptedModeCount !== null) {
       warningLabel = `Incomplete window: ${acceptedModeCount} modes`;
@@ -374,6 +460,12 @@ export function deriveModalWindowCompleteness(input: {
     truncatedByRequestedCount,
     spectrumCompleteness,
     spectrumSampleCount,
+    ...(totalDiagnosticSampleCount !== null
+      ? {
+          incompleteSampleCount,
+          totalDiagnosticSampleCount,
+        }
+      : {}),
     warningLabel,
   };
 }

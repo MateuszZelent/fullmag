@@ -15,6 +15,7 @@ export interface ModalPublicationStatusBannerProps {
   readonly catalogRun: AnalysisRunCatalogItem | null;
   readonly modeCount: number;
   readonly windowCompleteness: ModalWindowCompletenessInfo | null;
+  readonly spectrumConfirmed?: boolean;
   readonly extraBadges?: ReactNode;
   readonly hasAnalyticOverlayFallback?: boolean;
   readonly showWhenIdle?: boolean;
@@ -29,6 +30,7 @@ export function ModalPublicationStatusBanner({
   catalogRun,
   modeCount,
   windowCompleteness,
+  spectrumConfirmed,
   extraBadges,
   hasAnalyticOverlayFallback = false,
   showWhenIdle = false,
@@ -37,6 +39,7 @@ export function ModalPublicationStatusBanner({
   const uiState: ModalPublicationUiState = deriveModalPublicationUiState(
     modalCatalogRun,
     modeCount,
+    spectrumConfirmed !== undefined ? { spectrumConfirmed } : undefined,
   );
   const hasDiagnosticsWarning = Boolean(windowCompleteness?.warningLabel);
   const hasCatalogContext = Boolean(modalCatalogRun || windowCompleteness);
@@ -104,7 +107,7 @@ export function ModalPublicationStatusBanner({
     ? "Solver stopped at requested_mode_count before exhausting the target frequency window."
     : "Target frequency window completeness check reported partial modal coverage.";
 
-  if (uiState === "published_empty" && hasCatalogContext) {
+  if (uiState === "published_empty" && hasCatalogContext && spectrumConfirmed !== false) {
     return (
       <section
         aria-label={`${moduleTitle} publication status`}

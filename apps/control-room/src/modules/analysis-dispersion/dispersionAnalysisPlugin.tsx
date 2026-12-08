@@ -173,6 +173,11 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         moduleTitle="Dispersion"
         catalogRun={activeCatalogRun}
         modeCount={effectiveModeCount}
+        spectrumConfirmed={
+          Boolean(nativeFourierSpectrum) ||
+          Boolean(scopedWindowCompleteness) ||
+          activeCatalogRun?.mode_count === 0
+        }
         windowCompleteness={scopedWindowCompleteness}
         hasAnalyticOverlayFallback={bundle.isAnalyticModel}
       />

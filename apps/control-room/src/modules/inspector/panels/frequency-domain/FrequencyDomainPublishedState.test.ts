@@ -251,6 +251,27 @@ describe("frequencyDomainPublishedState", () => {
       deriveModalPublicationUiState({ ...baseRun, lifecycle: "running" }, 0),
     ).toBe("solving");
     expect(
+      deriveModalPublicationUiState({ ...baseRun, lifecycle: "preparing" }, 0),
+    ).toBe("solving");
+    expect(
+      deriveModalPublicationUiState({ ...baseRun, lifecycle: "stopping" }, 0),
+    ).toBe("solving");
+    expect(
+      deriveModalPublicationUiState(
+        {
+          ...baseRun,
+          lifecycle: "succeeded",
+          capabilities: {
+            ...baseRun.capabilities,
+            has_eigenmodes: false,
+            has_fourier_spectrum: false,
+          },
+        },
+        0,
+        { spectrumConfirmed: false },
+      ),
+    ).toBe("solving");
+    expect(
       deriveModalPublicationUiState(
         {
           ...baseRun,
@@ -331,6 +352,73 @@ describe("frequencyDomainPublishedState", () => {
         },
       }).warningLabel,
     ).toBeNull();
+
+    // Multi-k dispersion: top-level flags absent, per-sample flags inside sample_solver_diagnostics[].diagnostics.
+    const multiKIncomplete = deriveModalWindowCompleteness({
+      solverDiagnosticsPayload: {
+        sample_solver_diagnostics: [
+          {
+            sample_index: 0,
+            label: "k0",
+            k_vector: [0, 0, 0],
+            diagnostics: {
+              window_complete: true,
+              truncated_by_requested_count: false,
+              accepted_mode_count: 8,
+              certified_mode_count: 8,
+            },
+          },
+          {
+            sample_index: 1,
+            label: "k1",
+            k_vector: [1e7, 0, 0],
+            diagnostics: {
+              window_complete: false,
+              truncated_by_requested_count: true,
+              accepted_mode_count: 8,
+              certified_mode_count: 14,
+            },
+          },
+          {
+            sample_index: 2,
+            label: "k2",
+            k_vector: [2e7, 0, 0],
+            diagnostics: {
+              window_complete: false,
+              truncated_by_requested_count: false,
+              accepted_mode_count: 6,
+              certified_mode_count: 10,
+            },
+          },
+        ],
+      },
+    });
+    expect(multiKIncomplete).toMatchObject({
+      isIncomplete: true,
+      truncatedByRequestedCount: true,
+      acceptedModeCount: null,
+      certifiedModeCount: null,
+      incompleteSampleCount: 2,
+      totalDiagnosticSampleCount: 3,
+      warningLabel: "Incomplete window: 2 / 3 k-samples incomplete",
+    });
+
+    const multiKComplete = deriveModalWindowCompleteness({
+      solverDiagnosticsPayload: {
+        sample_solver_diagnostics: [
+          {
+            sample_index: 0,
+            diagnostics: { window_complete: true, truncated_by_requested_count: false },
+          },
+          {
+            sample_index: 1,
+            diagnostics: { window_complete: true, truncated_by_requested_count: false },
+          },
+        ],
+      },
+    });
+    expect(multiKComplete.isIncomplete).toBe(false);
+    expect(multiKComplete.warningLabel).toBeNull();
   });
 
   it("rejects missing json wrappers and returns null completeness on 404/missing sources without falsely marking non-modal runs", async () => {
