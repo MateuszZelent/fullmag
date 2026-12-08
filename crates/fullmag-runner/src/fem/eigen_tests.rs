@@ -794,6 +794,104 @@ fn phase3_exchange_term_digest_binds_spatial_ms_and_aex_fields() {
     assert_ne!(both_a_digest, both_a_changed);
 }
 
+#[test]
+fn shared_domain_modal_payload_wires_consistent_static_exchange_flag() {
+    let build_flags = |enable_exchange: bool, with_mtj: bool| -> (u32, String) {
+        let mut plan = eight_magnetic_node_periodic_airbox_modal_plan();
+        plan.enable_exchange = enable_exchange;
+        let topology = MeshTopology::from_ir(&plan.mesh).expect("periodic airbox mesh");
+        if with_mtj {
+            let ms_elem = topology
+                .magnetic_element_mask
+                .iter()
+                .map(|&is_mag| if is_mag { 800_000.0 } else { 0.0 })
+                .collect();
+            plan.mtj_interfaces = Some(fullmag_ir::ResolvedFemMtjInterfacesIR {
+                interlayer_couplings: Vec::new(),
+                exchange_bias_interfaces: Vec::new(),
+                interfacial_anisotropies: Vec::new(),
+                ms_element_field: Some(ms_elem),
+                a_element_field: None,
+                use_consistent_mass: Some(false),
+                tunnel_transport: None,
+            });
+        }
+        let fixture = exact_producer_fixture_for_plan(plan.clone());
+        let handoff = verified_exact_handoff_from_fixture(
+            &fixture,
+            fixture.producer_provenance.clone(),
+            fixture.exact_artifacts.clone(),
+        )
+        .expect("verified handoff");
+        let material = MaterialParameters::new(
+            plan.material.saturation_magnetisation,
+            plan.material.exchange_stiffness,
+            plan.material.damping,
+        )
+        .expect("material");
+        let dynamics = LlgConfig::new(plan.gyromagnetic_ratio, TimeIntegrator::RK23).expect("llg");
+        let problem = FemLlgProblem::with_terms(
+            topology.clone(),
+            material,
+            dynamics,
+            EffectiveFieldTerms {
+                exchange: plan.enable_exchange,
+                ..EffectiveFieldTerms::default()
+            },
+        );
+        let state = problem
+            .new_state(handoff.equilibrium_magnetization.clone())
+            .expect("state");
+        let observables = problem.observe(&state).expect("observables");
+        let linearization = build_shared_domain_linearization_state(
+            &plan,
+            &topology,
+            &problem,
+            None,
+            Some(&handoff),
+            &handoff.equilibrium_magnetization,
+            &observables,
+        )
+        .expect("linearization");
+        let payload = build_native_shared_domain_modal_problem(
+            &plan,
+            &topology,
+            &handoff.equilibrium_magnetization,
+            &observables,
+            Some(&linearization),
+            0,
+        )
+        .expect("native payload");
+        let flags = payload
+            .interactions_extension
+            .as_ref()
+            .map_or(0, |ext| ext.flags);
+        (flags, payload.operator_input_digest)
+    };
+
+    let (ex_flags, ex_digest) = build_flags(true, false);
+    assert_ne!(
+        ex_flags & MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE,
+        0,
+        "non-MTJ exchange modal payload must enable CONSISTENT_STATIC_EXCHANGE (R-2)"
+    );
+
+    let (no_ex_flags, no_ex_digest) = build_flags(false, false);
+    assert_eq!(
+        no_ex_flags & MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE,
+        0,
+        "exchange-disabled modal payload must not set CONSISTENT_STATIC_EXCHANGE"
+    );
+    assert_ne!(ex_digest, no_ex_digest);
+
+    let (mtj_flags, _) = build_flags(true, true);
+    assert_eq!(
+        mtj_flags & MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE,
+        0,
+        "MTJ modal payload must not set CONSISTENT_STATIC_EXCHANGE to avoid lumped/DG0 double-counting"
+    );
+}
+
 fn certified_fields(node_count: usize) -> crate::types::CertifiedFemEquilibriumFields {
     let zeros = vec![[0.0, 0.0, 0.0]; node_count];
     crate::types::CertifiedFemEquilibriumFields::from_fields(
