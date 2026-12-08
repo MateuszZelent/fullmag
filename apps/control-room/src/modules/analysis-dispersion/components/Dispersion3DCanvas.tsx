@@ -56,6 +56,7 @@ import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore
 
 export interface Dispersion3DCanvasProps {
   readonly bundle: ResolvedDispersionBundle;
+  readonly analyticBadgeLabel?: string | null;
 }
 
 const REGIME_OPTIONS: readonly { label: string; value: DispersionUiRegime }[] = [
@@ -77,7 +78,10 @@ const DISPERSION_3D_COORD_OPTIONS: readonly { readonly value: Dispersion3DCoordi
  * - 3D slab & H_0 field gizmo inset
  * - Dual-mode export: 2D PNG (1×/2×/4×, viewport/transparent) & 3D model (GLB/glTF/VTU/VTU.zip)
  */
-export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Element {
+export function Dispersion3DCanvas({
+  bundle,
+  analyticBadgeLabel,
+}: Dispersion3DCanvasProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -386,7 +390,9 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
             </span>
           </h3>
           <Badge variant={bundle.isAnalyticModel ? "warning" : "accent"}>
-            {bundle.provenanceBadge}
+            {bundle.isAnalyticModel && analyticBadgeLabel
+              ? analyticBadgeLabel
+              : bundle.provenanceBadge}
           </Badge>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>

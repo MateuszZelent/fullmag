@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import type { FrequencyDomainJsonArtifactResource } from "@/kernel/api/apiTypes";
 
-import { frequencyDomainPublishedState } from "./FrequencyDomainPublishedState";
+import {
+  deriveModalPublicationUiState,
+  deriveModalWindowCompleteness,
+  frequencyDomainPublishedState,
+} from "./FrequencyDomainPublishedState";
+import type { AnalysisRunCatalogItem } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 function artifact(
   overrides: Partial<FrequencyDomainJsonArtifactResource> = {},
@@ -220,5 +225,106 @@ describe("frequencyDomainPublishedState", () => {
         stageId: "stage-api",
       },
     });
+  });
+
+  it("derives all 5 modal publication UI states cleanly", () => {
+    const baseRun: AnalysisRunCatalogItem = {
+      run_id: "run-cofeb",
+      label: "CoFeB 160",
+      lifecycle: "succeeded",
+      is_active_session_run: false,
+      can_delete: true,
+      capabilities: {
+        has_fourier_spectrum: true,
+        has_eigenmodes: true,
+        has_response: false,
+        has_hysteresis: false,
+        has_tables: false,
+      },
+      tasks: [],
+    };
+
+    expect(
+      deriveModalPublicationUiState({ ...baseRun, lifecycle: "running" }, 0),
+    ).toBe("solving");
+    expect(
+      deriveModalPublicationUiState(
+        {
+          ...baseRun,
+          lifecycle: "failed",
+          recovery_status: null,
+          failure_reason: "GPU memory exhaustion",
+        },
+        0,
+      ),
+    ).toBe("publication_failed");
+    expect(
+      deriveModalPublicationUiState(
+        {
+          ...baseRun,
+          lifecycle: "failed",
+          recovery_status: "recovered",
+          recovered_generation_id: "gen-rec-160",
+          failure_reason: "Post-solver timeout",
+        },
+        160,
+      ),
+    ).toBe("recovered");
+    expect(deriveModalPublicationUiState(baseRun, 0)).toBe("published_empty");
+    expect(deriveModalPublicationUiState(baseRun, 160)).toBe("published");
+    expect(deriveModalPublicationUiState(null, 0)).toBe("published_empty");
+    expect(deriveModalPublicationUiState(null, 4)).toBe("published");
+  });
+
+  it("derives incomplete window counts from solver.v1 + spectrum.v2 with graceful fallback", () => {
+    expect(
+      deriveModalWindowCompleteness({
+        solverDiagnosticsPayload: {
+          window_complete: false,
+          frequency_window_complete: false,
+          truncated_by_requested_count: true,
+          certified_mode_count: 230,
+          accepted_mode_count: 160,
+          requested_mode_count: 160,
+          spectrum_completeness: "incomplete_window",
+          mode_count: 160,
+        },
+        spectrumPayload: {
+          window_complete: false,
+          spectrum_completeness: "incomplete_window",
+          mode_count: 160,
+        },
+      }),
+    ).toEqual({
+      isIncomplete: true,
+      acceptedModeCount: 160,
+      certifiedModeCount: 230,
+      requestedModeCount: 160,
+      truncatedByRequestedCount: true,
+      spectrumCompleteness: "incomplete_window",
+      warningLabel: "Incomplete window: 160 / 230 certified modes",
+    });
+
+    expect(
+      deriveModalWindowCompleteness({
+        solverDiagnosticsPayload: null,
+        spectrumPayload: {
+          window_complete: false,
+          spectrum_completeness: "incomplete_window",
+          mode_count: 160,
+        },
+      }).warningLabel,
+    ).toBe("Incomplete window: 160 modes");
+
+    expect(
+      deriveModalWindowCompleteness({
+        solverDiagnosticsPayload: {
+          window_complete: true,
+          certified_mode_count: 42,
+          accepted_mode_count: 42,
+          truncated_by_requested_count: false,
+        },
+      }).warningLabel,
+    ).toBeNull();
   });
 });

@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useSyncExternalStore } from "react";
 
+import type { ModalWindowCompletenessInfo } from "@/modules/inspector/public";
 import {
   DEFAULT_PERMALLOY_PARAMS,
   type MagnonicsMaterialParams,
@@ -37,6 +38,16 @@ export interface OwnedBulkModeLoadProgress extends BulkModeLoadProgress {
   readonly transferId: number;
 }
 
+export interface EigensolveWindowDiagnosticsState {
+  readonly sourceKey: string | null;
+  readonly completeness: ModalWindowCompletenessInfo | null;
+}
+
+export const INITIAL_WINDOW_DIAGNOSTICS_STATE: EigensolveWindowDiagnosticsState = Object.freeze({
+  sourceKey: null,
+  completeness: null,
+});
+
 export interface EigensolveModuleState {
   readonly sortBy: EigenModeSortKey;
   readonly selectionOwnerKey: string | null;
@@ -50,6 +61,7 @@ export interface EigensolveModuleState {
   readonly maxBytesCap: number;
   readonly bulkLoadProgress: OwnedBulkModeLoadProgress | null;
   readonly nativeModes: NativeEigenModesLoadState;
+  readonly windowDiagnostics: EigensolveWindowDiagnosticsState;
 }
 
 export const DEFAULT_EIGENSOLVE_MODULE_STATE: EigensolveModuleState = {
@@ -64,6 +76,7 @@ export const DEFAULT_EIGENSOLVE_MODULE_STATE: EigensolveModuleState = {
   maxBytesCap: DEFAULT_BULK_MODE_MAX_BYTES,
   bulkLoadProgress: null,
   nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE,
+  windowDiagnostics: INITIAL_WINDOW_DIAGNOSTICS_STATE,
 };
 
 type Listener = () => void;

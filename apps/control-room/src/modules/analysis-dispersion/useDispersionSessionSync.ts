@@ -3,10 +3,12 @@
 import { useCallback, useContext, useEffect, useSyncExternalStore } from "react";
 
 import {
+  findCatalogRunForSource,
   useAnalysisContextSelector,
   useAnalysisRunCatalogSelector,
 } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
+import { fetchModalWindowCompletenessForSource } from "@/modules/inspector/public";
 import { extractScenePhysicsMaterialPatch } from "@/shared/domain/analysis/sceneMaterialSync";
 import { fetchRunScopedFourierSpectrumV1 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
@@ -14,7 +16,10 @@ import {
   parseNativeFourierSpectrumPayload,
   type DispersionMaterialConfig,
 } from "./dispersionModel";
-import { dispersionModuleStore } from "./dispersionStore";
+import {
+  dispersionModuleStore,
+  INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE,
+} from "./dispersionStore";
 
 let activeSyncedSpectrumKey: string | null = null;
 let activeSyncedMaterialKey: string | null = null;
@@ -41,6 +46,9 @@ export function useDispersionSessionSync(): void {
   const activeSourceProjectId =
     activeSource?.kind === "saved-run" ? activeSource.projectId : undefined;
   const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
+  const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
+    findCatalogRunForSource(s.runs, activeSource),
+  );
   const activeSessionScopeKey = useSyncExternalStore(
     useCallback(
       (cb) =>
@@ -76,6 +84,9 @@ export function useDispersionSessionSync(): void {
     const controller = new AbortController();
     let alive = true;
     inFlightSourceKey = sourceKey;
+    if (activeSyncedSpectrumKey !== sourceKey && currentSpectrum !== null) {
+      dispersionModuleStore.setNativeFourierSpectrum(null);
+    }
 
     const syncSceneMaterial = () => {
       if (activeSyncedMaterialKey === sourceKey) return;
@@ -197,6 +208,72 @@ export function useDispersionSessionSync(): void {
     };
   }, [
     activeSessionScopeKey,
+    activeSourceFolderPath,
+    activeSourceId,
+    activeSourceKind,
+    activeSourceProjectId,
+    activeSourceRunId,
+    catalogRevision,
+    kernelApi,
+  ]);
+
+  useEffect(() => {
+    const isActiveSessionStudy = Boolean(
+      !activeSource ||
+        activeSourceKind === "active-study" ||
+        activeCatalogRun?.is_active_session_run,
+    );
+    if (!kernelApi || (!activeSource && !activeCatalogRun)) {
+      dispersionModuleStore.patchState({
+        windowDiagnostics: INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE,
+      });
+      return;
+    }
+
+    const apiBaseUrl =
+      typeof kernelApi.getBaseUrl === "function" ? kernelApi.getBaseUrl() : "";
+    const diagSourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::r${catalogRevision}`;
+    if (dispersionModuleStore.get().windowDiagnostics.sourceKey === diagSourceKey) {
+      return;
+    }
+
+    const controller = new AbortController();
+    let alive = true;
+    const query =
+      activeSourceKind === "saved-run" && (activeSourceFolderPath || activeSourceProjectId)
+        ? {
+            ...(activeSourceFolderPath ? { folder_path: activeSourceFolderPath } : {}),
+            ...(activeSourceProjectId ? { project_id: activeSourceProjectId } : {}),
+          }
+        : undefined;
+
+    void fetchModalWindowCompletenessForSource({
+      api: kernelApi,
+      runId: activeSourceRunId ?? activeCatalogRun?.run_id ?? null,
+      isActiveSessionStudy,
+      query,
+      fallbackModeCount: activeCatalogRun?.mode_count ?? null,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!alive || controller.signal.aborted) return;
+        dispersionModuleStore.patchState({
+          windowDiagnostics: {
+            sourceKey: diagSourceKey,
+            completeness: res.completeness,
+          },
+        });
+      })
+      .catch(() => undefined);
+
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, [
+    activeCatalogRun,
+    activeSessionScopeKey,
+    activeSource,
     activeSourceFolderPath,
     activeSourceId,
     activeSourceKind,

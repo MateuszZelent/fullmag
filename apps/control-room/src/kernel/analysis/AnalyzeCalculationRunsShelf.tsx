@@ -24,6 +24,7 @@ import {
   extractRunIdFromAnalysisSource,
   formatBytesCompact,
   isRunCompatibleWithModule,
+  isRunRecovered,
   useAnalysisRunCatalogSelector,
   type AnalysisRunCatalogStore,
 } from "./analysisRunCatalogStore";
@@ -130,9 +131,11 @@ export function AnalyzeCalculationRunsShelf({
     if (!api || typeof api.getBaseUrl !== "function") return;
     if (loaded) return;
     const controller = new AbortController();
-    void catalogStore.refresh(api, { signal: controller.signal }).catch(() => undefined);
+    void catalogStore
+      .refresh(api, { signal: controller.signal, contextStore, moduleId })
+      .catch(() => undefined);
     return () => controller.abort();
-  }, [api, catalogStore, loaded]);
+  }, [api, catalogStore, contextStore, loaded, moduleId]);
 
   // Open / close native `<dialog>` imperatively (Modern Web Guidance dialog pattern).
   useEffect(() => {
@@ -196,7 +199,9 @@ export function AnalyzeCalculationRunsShelf({
   const handleSelectRun = useCallback(
     (run: AnalysisRunCatalogItem) => {
       const displayLabel = labelsByRunId.get(run.run_id) ?? run.label;
-      const source = catalogItemToAnalysisSource(run, displayLabel, api?.getBaseUrl());
+      const baseUrl =
+        api && typeof api.getBaseUrl === "function" ? api.getBaseUrl() : undefined;
+      const source = catalogItemToAnalysisSource(run, displayLabel, baseUrl);
       contextStore.setActiveSource(source);
       onSelectRun?.(run, displayLabel);
     },
@@ -213,7 +218,9 @@ export function AnalyzeCalculationRunsShelf({
         return;
       }
       const displayLabel = labelsByRunId.get(run.run_id) ?? run.label;
-      const source = catalogItemToAnalysisSource(run, displayLabel, api?.getBaseUrl());
+      const baseUrl =
+        api && typeof api.getBaseUrl === "function" ? api.getBaseUrl() : undefined;
+      const source = catalogItemToAnalysisSource(run, displayLabel, baseUrl);
       contextStore.pinCompareSource(source);
     },
     [api, contextStore, labelsByRunId, pinnedCompareSources],
@@ -338,13 +345,26 @@ export function AnalyzeCalculationRunsShelf({
                       {run.is_active_session_run ? (
                         <Badge variant="accent">Live</Badge>
                       ) : null}
-                      <Badge variant={lifecycleBadgeVariant(run.lifecycle)}>
-                        {run.lifecycle === "succeeded" ? "Done" : run.lifecycle}
-                      </Badge>
+                      {isRunRecovered(run) ? (
+                        <Badge
+                          variant="accent"
+                          title={`Original execution status: ${run.lifecycle || "failed"}; verified modal outputs recovered${run.recovered_generation_id ? ` (generation ${run.recovered_generation_id})` : ""}.`}
+                          aria-label={`Recovered run (original execution status ${run.lifecycle || "failed"}${run.recovered_generation_id ? `, generation ${run.recovered_generation_id}` : ""})`}
+                        >
+                          Recovered
+                        </Badge>
+                      ) : (
+                        <Badge variant={lifecycleBadgeVariant(run.lifecycle)}>
+                          {run.lifecycle === "succeeded" ? "Done" : run.lifecycle}
+                        </Badge>
+                      )}
                     </span>
                   </div>
                   {run.parameter_summary ? (
                     <span className="fm-runs-shelf__summary">{run.parameter_summary}</span>
+                  ) : null}
+                  {!isRunRecovered(run) && run.lifecycle === "failed" && run.failure_reason ? (
+                    <span className="fm-runs-shelf__summary">{run.failure_reason}</span>
                   ) : null}
                   <span className="fm-runs-shelf__meta">
                     <span>{shortId}</span>

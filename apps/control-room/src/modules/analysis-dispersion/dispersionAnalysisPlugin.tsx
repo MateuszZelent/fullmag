@@ -6,12 +6,18 @@ import { Waves } from "lucide-react";
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
+  findCatalogRunForSource,
   useAnalysisContextSelector,
   useAnalysisContextStore,
+  useAnalysisRunCatalogSelector,
   useDerivedDatasetRegistry,
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
+import {
+  deriveModalPublicationUiState,
+  ModalPublicationStatusBanner,
+} from "@/modules/inspector/public";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Dispersion1DCutCard } from "./components/Dispersion1DCutCard";
@@ -119,6 +125,38 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     ],
   );
 
+  const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
+    findCatalogRunForSource(s.runs, activeSource),
+  );
+  const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
+  const windowDiagnostics = useDispersionSelector((s) => s.windowDiagnostics);
+  const apiBaseUrl =
+    kernelApi && typeof kernelApi.getBaseUrl === "function"
+      ? kernelApi.getBaseUrl()
+      : "";
+  const activeSourceRunId =
+    activeSource && (activeSource.kind === "saved-run" || activeSource.kind === "active-study")
+      ? activeSource.runId
+      : null;
+  const expectedDiagSourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::r${catalogRevision}`;
+  const scopedWindowCompleteness =
+    windowDiagnostics.sourceKey === expectedDiagSourceKey
+      ? windowDiagnostics.completeness
+      : null;
+
+  const effectiveModeCount = nativeFourierSpectrum
+    ? nativeFourierSpectrum.modes.length
+    : (activeCatalogRun?.mode_count ??
+        (bundle.hasSimulated2DGrid || Boolean(bundle.simulated1DHeatmap) ? 1 : 0));
+  const publicationUiState = deriveModalPublicationUiState(
+    activeCatalogRun,
+    effectiveModeCount,
+  );
+  const analyticBadgeOverride =
+    publicationUiState === "publication_failed" && bundle.isAnalyticModel
+      ? "ANALYTIC MODEL (no published simulation modes)"
+      : null;
+
   return (
     <div
       className="fm-analysis-plots"
@@ -131,6 +169,14 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         overscrollBehavior: "contain",
       }}
     >
+      <ModalPublicationStatusBanner
+        moduleTitle="Dispersion"
+        catalogRun={activeCatalogRun}
+        modeCount={effectiveModeCount}
+        windowCompleteness={scopedWindowCompleteness}
+        hasAnalyticOverlayFallback={bundle.isAnalyticModel}
+      />
+
       {analyticOnlyNotice && analyticOnlyNoticeMessage && (
         <div
           role="status"
@@ -147,8 +193,8 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
             color: "var(--fm-warning-text)",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)" }}>
-            <Badge variant="warning">ANALYTIC MODEL</Badge>
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
+            <Badge variant="warning">{analyticBadgeOverride ?? "ANALYTIC MODEL"}</Badge>
             <span>{analyticOnlyNoticeMessage}</span>
           </div>
           <Button
@@ -177,11 +223,11 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
           minInlineSize: 0,
         }}
       >
-        <Dispersion3DCanvas bundle={bundle} />
-        <Ifc2DCanvas bundle={bundle} />
+        <Dispersion3DCanvas bundle={bundle} analyticBadgeLabel={analyticBadgeOverride} />
+        <Ifc2DCanvas bundle={bundle} analyticBadgeLabel={analyticBadgeOverride} />
       </div>
 
-      <Dispersion1DCutCard bundle={bundle} />
+      <Dispersion1DCutCard bundle={bundle} analyticBadgeLabel={analyticBadgeOverride} />
     </div>
   );
 }

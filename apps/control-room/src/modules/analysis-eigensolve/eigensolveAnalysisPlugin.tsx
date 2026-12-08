@@ -6,11 +6,14 @@ import { Atom } from "lucide-react";
 import { KernelContext } from "@/kernel/KernelContext";
 
 import {
+  findCatalogRunForSource,
   useAnalysisContextSelector,
+  useAnalysisRunCatalogSelector,
   useDerivedDatasetRegistry,
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
+import { ModalPublicationStatusBanner } from "@/modules/inspector/public";
 import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "./bulkModeLoader";
 import { EigensolveLeftPanel } from "./components/EigensolveLeftPanel";
 import { EIGENSOLVE_RIGHT_TOOL_PANELS } from "./components/EigensolveRightToolPanels";
@@ -44,13 +47,27 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     };
   }, [derivedRegistry]);
 
+  const apiBaseUrl =
+    kernelApi && typeof kernelApi.getBaseUrl === "function"
+      ? kernelApi.getBaseUrl()
+      : null;
   const scopedSourceKey = activeSource
     ? buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        apiBaseUrl,
         sessionId: activeSessionId,
         sessionScopeKey: activeSessionScopeKey,
       })
     : null;
+  const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
+    findCatalogRunForSource(s.runs, activeSource),
+  );
+  const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
+  const windowDiagnostics = useEigensolveSelector((s) => s.windowDiagnostics);
+  const expectedDiagSourceKey = `${scopedSourceKey ?? "__current_session__"}::r${catalogRevision}`;
+  const scopedWindowCompleteness =
+    windowDiagnostics.sourceKey === expectedDiagSourceKey
+      ? windowDiagnostics.completeness
+      : null;
   useEffect(() => {
     eigensolveModuleStore.bindSelectionOwner(scopedSourceKey);
   }, [scopedSourceKey]);
@@ -113,6 +130,11 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     sortBy,
   ]);
 
+  const effectiveModeCount =
+    nativeStatus === "ready"
+      ? bundle.sortedModes.length
+      : Math.max(bundle.sortedModes.length, activeCatalogRun?.mode_count ?? 0);
+
   return (
     <div
       className="fm-analysis-plots"
@@ -125,6 +147,13 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         overscrollBehavior: "contain",
       }}
     >
+      <ModalPublicationStatusBanner
+        moduleTitle="Eigensolve"
+        catalogRun={activeCatalogRun}
+        modeCount={effectiveModeCount}
+        windowCompleteness={scopedWindowCompleteness}
+      />
+
       {nativeStatus === "loading" && !bundle.hasRealModes && (
         <div
           role="status"

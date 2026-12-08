@@ -20,6 +20,7 @@ import {
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  findCatalogRunForSource,
   useAnalysisContextSelector,
   useAnalysisContextStore,
   useAnalysisRunCatalogSelector,
@@ -29,6 +30,7 @@ import {
   type AnalyzeSplitMode,
 } from "@/kernel/analysis";
 import {
+  deriveModalPublicationUiState,
   InspectorOverviewFrame,
   type InspectorOverviewSection,
 } from "@/modules/inspector/public";
@@ -582,6 +584,15 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const syncedStudySummary = useDispersionSelector((s) => s.syncedStudySummary);
   const showBaseIfcs = useDispersionSelector((s) => s.showBaseIfcs);
   const [syncingStudy, setSyncingStudy] = useState(false);
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
+    findCatalogRunForSource(s.runs, activeSource),
+  );
+  const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
+  const publicationUiState = deriveModalPublicationUiState(
+    activeCatalogRun,
+    nativeFourierSpectrum ? nativeFourierSpectrum.modes.length : (activeCatalogRun?.mode_count ?? 0),
+  );
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const activeDataset = activeDerivedDatasetId
@@ -641,10 +652,14 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 
   return (
     <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
         <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Spin-Wave Model</strong>
         <Badge variant={isSimulated2D ? "accent" : "warning"}>
-          {isSimulated2D ? "SIMULATED 2D" : "ANALYTIC MODEL"}
+          {isSimulated2D
+            ? "SIMULATED 2D"
+            : publicationUiState === "publication_failed"
+              ? "ANALYTIC MODEL (no published simulation modes)"
+              : "ANALYTIC MODEL"}
         </Badge>
       </div>
 

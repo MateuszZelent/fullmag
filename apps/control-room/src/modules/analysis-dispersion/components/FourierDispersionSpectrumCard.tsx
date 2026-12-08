@@ -21,6 +21,7 @@ import {
 } from "react";
 
 import {
+  findCatalogRunForSource,
   useAnalysisContextSelector,
   useAnalysisContextStore,
   useAnalysisRunCatalogSelector,
@@ -116,6 +117,12 @@ export function FourierDispersionSpectrumCard({
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   // Subscribe to run catalog revision so saved_mode_count badge stays fresh
   useAnalysisRunCatalogSelector((s) => s.revision);
+  const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
+    findCatalogRunForSource(s.runs, activeSource),
+  );
+  const kProjectionCount = payload.kVectorsRadPerM.length;
+  const isSingleK0Fourier =
+    kProjectionCount > 0 && (activeCatalogRun?.k_point_count ?? 1) <= 1;
 
   const scale = useDispersionSelector((s) => s.fourierScale);
   const kernel = useDispersionSelector((s) => s.fourierKernel);
@@ -810,6 +817,11 @@ export function FourierDispersionSpectrumCard({
           </h3>
           <Badge variant="accent">SIMULATED FEM FOURIER</Badge>
           <Badge variant="secondary">{payload.modes.length} modes</Badge>
+          {isSingleK0Fourier ? (
+            <Badge variant="secondary">
+              {`Spatial FT of k=0 Eigenmodes — ${kProjectionCount} k-projection points`}
+            </Badge>
+          ) : null}
         </div>
 
         <div

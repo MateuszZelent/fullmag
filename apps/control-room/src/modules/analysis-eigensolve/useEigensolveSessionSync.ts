@@ -3,10 +3,14 @@
 import { useContext, useEffect } from "react";
 
 import {
+  extractRunIdFromAnalysisSource,
+  findCatalogRunForSource,
   useAnalysisContextSelector,
   useAnalysisContextStore,
+  useAnalysisRunCatalogSelector,
 } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
+import { fetchModalWindowCompletenessForSource } from "@/modules/inspector/public";
 import { extractScenePhysicsMaterialPatch } from "@/shared/domain/analysis/sceneMaterialSync";
 import { buildModeVectorCacheKey } from "./bulkModeLoader";
 import {
@@ -16,6 +20,7 @@ import {
 import {
   eigensolveModuleStore,
   INITIAL_NATIVE_EIGEN_MODES_STATE,
+  INITIAL_WINDOW_DIAGNOSTICS_STATE,
   useEigensolveApiScope,
 } from "./eigensolveStore";
 
@@ -44,11 +49,20 @@ export function useEigensolveSessionSync(
   const activeSourceId = activeSource?.id ?? null;
   const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
   const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
+  const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
+  const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
+    findCatalogRunForSource(s.runs, activeSource),
+  );
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
+
+  const apiBaseUrl =
+    kernelApi && typeof kernelApi.getBaseUrl === "function"
+      ? kernelApi.getBaseUrl()
+      : null;
 
   const scopedSourceKey = activeSource
     ? buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        apiBaseUrl,
         sessionId: activeSessionId,
         sessionScopeKey: activeSessionScopeKey,
       })
@@ -62,7 +76,7 @@ export function useEigensolveSessionSync(
     if (!syncMaterial) return;
     if (activeSource?.kind === "saved-run") return;
     if (!kernelApi || typeof kernelApi.model?.scene !== "function") return;
-    const materialKey = `${kernelApi.getBaseUrl()}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}`;
+    const materialKey = `${apiBaseUrl ?? ""}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}`;
     if (lastSyncedMaterialSourceKey === materialKey) return;
 
     const controller = new AbortController();
@@ -94,7 +108,7 @@ export function useEigensolveSessionSync(
       alive = false;
       controller.abort();
     };
-  }, [activeSessionScopeKey, activeSource?.kind, activeSourceId, kernelApi, syncMaterial]);
+  }, [activeSessionScopeKey, activeSource?.kind, activeSourceId, apiBaseUrl, kernelApi, syncMaterial]);
 
   // Load native eigen_spectrum manifest/items whenever a saved-run or active-study is active,
   // even when the user opens directly into 2D or 3D without mounting Charts.
@@ -108,7 +122,7 @@ export function useEigensolveSessionSync(
     const baseSourceId =
       scopedSourceKey ??
       buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        apiBaseUrl,
         sessionId: activeSessionId,
         sessionScopeKey: activeSessionScopeKey,
       });
@@ -207,9 +221,64 @@ export function useEigensolveSessionSync(
     activeSessionScopeKey,
     activeSource,
     analysisContext,
+    apiBaseUrl,
     focusDatasetId,
     focusStageId,
     kernelApi,
     scopedSourceKey,
   ]);
+
+  useEffect(() => {
+    const runId = extractRunIdFromAnalysisSource(activeSource);
+    const isActiveSessionStudy = Boolean(
+      !activeSource ||
+        activeSource.kind === "active-study" ||
+        activeCatalogRun?.is_active_session_run,
+    );
+    if (!kernelApi || (!activeSource && !activeCatalogRun)) {
+      eigensolveModuleStore.patchState({
+        windowDiagnostics: INITIAL_WINDOW_DIAGNOSTICS_STATE,
+      });
+      return;
+    }
+
+    const diagSourceKey = `${scopedSourceKey ?? "__current_session__"}::r${catalogRevision}`;
+    if (eigensolveModuleStore.get().windowDiagnostics.sourceKey === diagSourceKey) {
+      return;
+    }
+
+    const controller = new AbortController();
+    let alive = true;
+    const query =
+      activeSource && activeSource.kind === "saved-run"
+        ? {
+            ...(activeSource.folderPath ? { folder_path: activeSource.folderPath } : {}),
+            ...(activeSource.projectId ? { project_id: activeSource.projectId } : {}),
+          }
+        : undefined;
+
+    void fetchModalWindowCompletenessForSource({
+      api: kernelApi,
+      runId: runId ?? activeCatalogRun?.run_id ?? null,
+      isActiveSessionStudy,
+      query,
+      fallbackModeCount: activeCatalogRun?.mode_count ?? null,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!alive || controller.signal.aborted) return;
+        eigensolveModuleStore.patchState({
+          windowDiagnostics: {
+            sourceKey: diagSourceKey,
+            completeness: res.completeness,
+          },
+        });
+      })
+      .catch(() => undefined);
+
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, [activeCatalogRun, activeSource, catalogRevision, kernelApi, scopedSourceKey]);
 }
