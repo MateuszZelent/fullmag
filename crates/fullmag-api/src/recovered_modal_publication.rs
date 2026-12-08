@@ -147,15 +147,21 @@ fn resolve_generation_root_and_capture(
     if let Some(capture) = artifact_generation::capture(attempt_dir)? {
         return Ok((attempt_dir.to_path_buf(), capture));
     }
-    if let Some((_settings, _source_dir, base)) =
+    if let Some((settings, _source_dir, base)) =
         crate::accepted_project_storage::AcceptedProjectStorage::configuration(
             problem, store, step_id,
         )?
     {
-        let leaf = base.join(claim.run_id.as_str()).join(format!(
-            "{step_id}-attempt-{}",
-            claim.ownership_epoch.value()
-        ));
+        let run_dir_rel = claim.run_id.as_str();
+        let leaf_rel = format!("{step_id}-attempt-{}", claim.ownership_epoch.value());
+        let candidate_leaf = base.join(run_dir_rel).join(&leaf_rel);
+        fullmag_runner::project_storage::ensure_no_reparse_ancestors(&candidate_leaf)
+            .map_err(anyhow::Error::msg)?;
+        if !candidate_leaf.exists() {
+            bail!("modal publication recovery found no artifact generation for this failed attempt");
+        }
+        let run_dir = fullmag_session::repository_path::checked_path(&base, run_dir_rel)?;
+        let leaf = fullmag_session::repository_path::checked_path(&run_dir, &leaf_rel)?;
         if leaf.join("output-storage.json").is_file() {
             let raw = fullmag_session::repository_path::read_bounded_regular_file(
                 &leaf,
@@ -182,35 +188,60 @@ fn resolve_generation_root_and_capture(
             if std::fs::canonicalize(&leaf)? != Path::new(resolved_output_dir) {
                 bail!("output_storage resolved output_dir does not match expected attempt leaf");
             }
+            let configured_temp_parent = settings
+                .temp_dir
+                .as_deref()
+                .context("output_storage configured temp_dir missing")?;
+            fullmag_runner::project_storage::ensure_no_reparse_ancestors(Path::new(
+                configured_temp_parent,
+            ))
+            .map_err(anyhow::Error::msg)?;
+            let canonical_temp_parent = std::fs::canonicalize(configured_temp_parent)?;
             if let Some(temp_dir) = doc
                 .pointer("/resolved/temp_dir")
                 .and_then(serde_json::Value::as_str)
             {
                 let temp_path = Path::new(temp_dir);
-                if temp_path
-                    .join(fullmag_runner::project_storage::OWNER_FILE)
-                    .is_file()
-                {
-                    let owner_raw =
-                        fullmag_session::repository_path::read_bounded_regular_file(
-                            temp_path,
-                            fullmag_runner::project_storage::OWNER_FILE,
-                            64 * 1024,
-                        )?;
-                    let owner: serde_json::Value = serde_json::from_slice(&owner_raw)?;
-                    if owner.get("schema").and_then(serde_json::Value::as_str)
-                        != Some("fullmag.private_tmp.v1")
-                        || owner.get("run_id").and_then(serde_json::Value::as_str)
-                            != Some(expected_owner_run_id.as_str())
-                        || owner.get("output_dir").and_then(serde_json::Value::as_str)
-                            != Some(resolved_output_dir)
+                fullmag_runner::project_storage::ensure_no_reparse_ancestors(temp_path)
+                    .map_err(anyhow::Error::msg)?;
+                if temp_path.exists() {
+                    let canonical_temp = std::fs::canonicalize(temp_path)?;
+                    if canonical_temp != temp_path
+                        || canonical_temp.parent() != Some(canonical_temp_parent.as_path())
                     {
-                        bail!("output_storage private scratch owner differs from failed attempt");
+                        bail!("output_storage private scratch dir escapes configured temp_dir or identity changed");
                     }
-                    let candidate =
-                        fullmag_session::repository_path::checked_path(temp_path, "data")?;
-                    if let Some(capture) = artifact_generation::capture(&candidate)? {
-                        return Ok((candidate, capture));
+                    let _ = fullmag_session::repository_path::checked_path(
+                        &canonical_temp,
+                        fullmag_runner::project_storage::OWNER_FILE,
+                    )?;
+                    if canonical_temp
+                        .join(fullmag_runner::project_storage::OWNER_FILE)
+                        .is_file()
+                    {
+                        let owner_raw =
+                            fullmag_session::repository_path::read_bounded_regular_file(
+                                &canonical_temp,
+                                fullmag_runner::project_storage::OWNER_FILE,
+                                64 * 1024,
+                            )?;
+                        let owner: serde_json::Value = serde_json::from_slice(&owner_raw)?;
+                        if owner.get("schema").and_then(serde_json::Value::as_str)
+                            != Some("fullmag.private_tmp.v1")
+                            || owner.get("run_id").and_then(serde_json::Value::as_str)
+                                != Some(expected_owner_run_id.as_str())
+                            || owner.get("output_dir").and_then(serde_json::Value::as_str)
+                                != Some(resolved_output_dir)
+                        {
+                            bail!("output_storage private scratch owner differs from failed attempt");
+                        }
+                        let candidate =
+                            fullmag_session::repository_path::checked_path(&canonical_temp, "data")?;
+                        fullmag_runner::project_storage::ensure_no_reparse_ancestors(&candidate)
+                            .map_err(anyhow::Error::msg)?;
+                        if let Some(capture) = artifact_generation::capture(&candidate)? {
+                            return Ok((candidate, capture));
+                        }
                     }
                 }
             }
@@ -2626,6 +2657,73 @@ pub(crate) mod tests {
             err.contains("owner") || err.contains("differ") || err.contains("no artifact"),
             "expected output_storage owner rejection, got: {err}"
         );
+
+        // resolved/temp_dir pointing outside configured settings.temp_dir must fail closed.
+        {
+            let fx_escape = setup_failed_modal_attempt_with_output_storage(true);
+            let leaf_escape = fx_escape
+                ._dir
+                .path()
+                .join("project-results")
+                .join(&fx_escape.run_id)
+                .join(format!("{}-attempt-{}", fx_escape.step_id, fx_escape.ownership_epoch));
+            let receipt_path = leaf_escape.join("output-storage.json");
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+            let orig_temp = PathBuf::from(doc["resolved"]["temp_dir"].as_str().unwrap());
+            let outside_temp = fx_escape._dir.path().join("outside-scratch");
+            std::fs::rename(&orig_temp, &outside_temp).unwrap();
+            let canonical_outside = std::fs::canonicalize(&outside_temp).unwrap();
+            doc["resolved"]["temp_dir"] =
+                json!(canonical_outside.to_string_lossy().into_owned());
+            std::fs::write(&receipt_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+            let err = recover_modal_publication(
+                &fx_escape.store,
+                &fx_escape.run_id,
+                &RecoverModalPublicationRequest {
+                    task_id: fx_escape.task_id,
+                    attempt_id: fx_escape.attempt_id,
+                    ownership_epoch: fx_escape.ownership_epoch,
+                    reason: "temp_dir outside configured parent".into(),
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("escapes configured temp_dir"),
+                "expected temp_dir containment rejection, got: {err}"
+            );
+        }
+
+        // Intermediate base/<run_id> symlink must fail closed even when target has valid output-storage.json.
+        #[cfg(unix)]
+        {
+            let fx_link = setup_failed_modal_attempt_with_output_storage(true);
+            let run_dir = fx_link
+                ._dir
+                .path()
+                .join("project-results")
+                .join(&fx_link.run_id);
+            let external_target = fx_link._dir.path().join("symlinked-run-target");
+            std::fs::rename(&run_dir, &external_target).unwrap();
+            std::os::unix::fs::symlink(&external_target, &run_dir).unwrap();
+            let err = recover_modal_publication(
+                &fx_link.store,
+                &fx_link.run_id,
+                &RecoverModalPublicationRequest {
+                    task_id: fx_link.task_id,
+                    attempt_id: fx_link.attempt_id,
+                    ownership_epoch: fx_link.ownership_epoch,
+                    reason: "symlinked base/run_id rejection".into(),
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("link") || err.contains("symlink"),
+                "expected symlinked base/<run_id> rejection, got: {err}"
+            );
+        }
     }
 
     #[test]

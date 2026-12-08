@@ -298,7 +298,7 @@ fn ensure_real_directory(path: &Path) -> Result<(), String> {
     ensure_no_reparse_ancestors(path)
 }
 
-fn ensure_no_reparse_ancestors(path: &Path) -> Result<(), String> {
+pub fn ensure_no_reparse_ancestors(path: &Path) -> Result<(), String> {
     for ancestor in path.ancestors() {
         match fs::symlink_metadata(ancestor) {
             Ok(_) => reject_reparse(ancestor)?,
