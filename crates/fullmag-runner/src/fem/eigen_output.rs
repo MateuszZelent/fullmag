@@ -2208,7 +2208,9 @@ fn zarr_group_artifact(path: impl Into<String>) -> Result<AuxiliaryArtifact, Run
     )
 }
 
-fn mode_zarr_store_attrs_artifact() -> Result<AuxiliaryArtifact, RunError> {
+fn mode_zarr_store_attrs_artifact(
+    compatibility_binary_exports: bool,
+) -> Result<AuxiliaryArtifact, RunError> {
     json_artifact(
         format!("{}/.zattrs", mode_zarr_store_path()),
         &serde_json::json!({
@@ -2220,7 +2222,7 @@ fn mode_zarr_store_attrs_artifact() -> Result<AuxiliaryArtifact, RunError> {
             "component_order": ["x", "y", "z"],
             "complex_order": ["real", "imag"],
             "storage_layout": "aos_xyz_complex_pairs",
-            "compatibility_binary_exports": true,
+            "compatibility_binary_exports": compatibility_binary_exports,
         }),
     )
 }
@@ -3810,7 +3812,7 @@ pub(super) fn write_eigen_v2_bundle_typed(
         auxiliary_artifacts.push(json_artifact(metadata_path.clone(), &metadata)?);
         if !wrote_mode_zarr_store {
             auxiliary_artifacts.push(zarr_group_artifact(mode_zarr_store_path())?);
-            auxiliary_artifacts.push(mode_zarr_store_attrs_artifact()?);
+            auxiliary_artifacts.push(mode_zarr_store_attrs_artifact(emit_legacy_compat)?);
             auxiliary_artifacts.push(zarr_group_artifact(mode_zarr_sample_group_path(
                 sample_index,
             ))?);

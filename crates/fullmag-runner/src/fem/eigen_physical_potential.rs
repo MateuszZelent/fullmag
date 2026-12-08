@@ -164,6 +164,7 @@ pub(super) fn is_identity_scalar_map(
 ) -> bool {
     let n_nodes = topology.n_nodes;
     if n_nodes == 0
+        || !topology.periodic_node_pairs.is_empty()
         || scalar_class_count != n_nodes
         || reduced.len() != n_nodes
         || classes.len() != n_nodes
@@ -172,7 +173,9 @@ pub(super) fn is_identity_scalar_map(
         return false;
     }
     classes.iter().enumerate().all(|(i, &class)| {
-        class as usize == i && phases[i].re == 1.0 && phases[i].im == 0.0
+        class as usize == i
+            && phases[i].re.to_bits() == 1.0_f64.to_bits()
+            && phases[i].im.to_bits() == 0.0_f64.to_bits()
     })
 }
 
@@ -910,5 +913,72 @@ mod tests {
         assert!(qual.iter().any(|a| a.relative_path.ends_with("physical_potential.v1.json")));
         assert!(qual.iter().any(|a| a.relative_path.ends_with("potential_full.bin")));
         assert!(qual.iter().any(|a| a.relative_path.ends_with("demag_element_full.bin")));
+    }
+
+    #[test]
+    fn scientific_periodic_k0_and_negative_zero_phase_never_alias_reduced_phi() {
+        use fullmag_ir::ModalStorageProfileIR;
+
+        // Periodic k=[0,0,0]: merged classes with unit phase 1+0i must never alias.
+        let mut periodic_topology = two_tet_open_topology();
+        periodic_topology.periodic_node_pairs = vec![("px".to_string(), 0, 4)];
+        let n_nodes = periodic_topology.n_nodes;
+        let merged_classes = vec![0, 1, 2, 3, 0];
+        let unit_phases = vec![Complex64::new(1.0, 0.0); n_nodes];
+        let reduced_merged = vec![
+            Complex64::new(0.2, 0.1),
+            Complex64::new(-0.3, 0.4),
+            Complex64::new(0.5, -0.2),
+            Complex64::new(-0.1, 0.3),
+        ];
+        let fake_zarr = "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0";
+        let merged_sha = format!(
+            "sha256:{:x}",
+            Sha256::digest(complex_bytes(reduced_merged.iter().copied()))
+        );
+        assert!(!is_identity_scalar_map(
+            &periodic_topology,
+            &reduced_merged,
+            4,
+            &merged_classes,
+            &unit_phases
+        ));
+        let periodic_artifacts = physical_potential_artifacts_for_profile(
+            &periodic_topology,
+            &reduced_merged,
+            4,
+            &merged_classes,
+            &unit_phases,
+            0,
+            0,
+            &sample_provenance(),
+            ModalStorageProfileIR::Scientific,
+            Some((fake_zarr, &merged_sha)),
+        )
+        .unwrap();
+        assert!(periodic_artifacts
+            .iter()
+            .any(|a| a.relative_path.ends_with("potential_full.bin")));
+
+        // Even degenerate periodic_node_pairs or signed -0.0 imaginary phase fails closed.
+        let identity_classes: Vec<u32> = (0..n_nodes as u32).collect();
+        let full_reduced = vec![Complex64::new(1.0, -0.5); n_nodes];
+        assert!(!is_identity_scalar_map(
+            &periodic_topology,
+            &full_reduced,
+            n_nodes,
+            &identity_classes,
+            &unit_phases
+        ));
+        let open_topology = two_tet_open_topology();
+        let mut neg_zero_phases = unit_phases;
+        neg_zero_phases[0] = Complex64::new(1.0, -0.0);
+        assert!(!is_identity_scalar_map(
+            &open_topology,
+            &full_reduced,
+            n_nodes,
+            &identity_classes,
+            &neg_zero_phases
+        ));
     }
 }
