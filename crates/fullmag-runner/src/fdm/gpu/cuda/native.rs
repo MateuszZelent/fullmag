@@ -8799,15 +8799,26 @@ mod tests {
             return;
         }
 
+        use AxisBoundary::{Open, Periodic};
+        for (axes, images, fft_shape) in [
+            ([Periodic, Periodic, Open], [2, 2, 0], [8, 6, 2]),
+            ([Periodic, Open, Open], [32, 0, 0], [8, 12, 1]),
+            ([Open, Periodic, Open], [0, 32, 0], [16, 6, 1]),
+        ] {
+            assert_native_truncated_periodic_demag_matches_cpu(axes, images, fft_shape);
+        }
+    }
+
+    fn assert_native_truncated_periodic_demag_matches_cpu(
+        axes: [AxisBoundary; 3],
+        images: [u32; 3],
+        fft_shape: [u32; 3],
+    ) {
         let mut plan = make_thin_film_demag_plan();
         plan.periodicity = Some(FdmPeriodicityIR {
-            axes: [
-                AxisBoundary::Periodic,
-                AxisBoundary::Periodic,
-                AxisBoundary::Open,
-            ],
+            axes,
             demag: FdmDemagPeriodicityIR::TruncatedImages,
-            image_counts: Some([2, 2, 0]),
+            image_counts: Some(images),
         });
         plan.resolved_periodic_images = plan
             .periodicity
@@ -8827,6 +8838,10 @@ mod tests {
         ) = cpu_reference_single_step(&plan);
 
         let mut backend = NativeFdmBackend::create(&plan).expect("native fdm create");
+        assert_eq!(
+            backend.demag_fft_shape().expect("executed CUDA FFT shape"),
+            fft_shape
+        );
         let stats = backend
             .step(plan.fixed_timestep.expect("fixed dt"))
             .expect("native fdm step");

@@ -374,8 +374,10 @@ jobs:
       - name: Run native modal cancellation completion contract
         run: cargo test -p fullmag-runner native_modal_run_result_completion_matches_status --lib
 
-      - name: Run CPU periodic Newell kernel cache regressions
-        run: cargo test -p fullmag-engine periodic_newell_kernel_cache_tests --lib
+      - name: Run periodic workspace and CPU Newell regressions
+        run: |
+          cargo test --locked -p fullmag-ir --lib periodic_workspace
+          cargo test --locked -p fullmag-engine --lib periodic_newell_kernel_cache_tests
 
       - name: Run the Gruszecki Figure 2a CPU dispersion regression
         run: cargo test --locked -p fullmag-engine --test gruszecki_periodic_dispersion -- --nocapture
