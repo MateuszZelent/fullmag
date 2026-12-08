@@ -114,7 +114,9 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "echarts": "^6.1.0",
+    "gifenc": "^1.0.3",
     "lucide-react": "^1.84.0",
+    "mp4-muxer": "^5.2.2",
     "next": "16.4.6",
     "openapi-fetch": "^0.17.0",
     "postprocessing": "6.39.6",
@@ -135,6 +137,7 @@
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@types/three": "^0.187.0",
+    "@typescript/typescript6": "6.0.2",
     "eslint": "10.16.0",
     "eslint-config-next": "16.4.6",
     "jsdom": "31.0.1",
@@ -144,7 +147,6 @@
     "tailwindcss": "^4.3.5",
     "typescript": "npm:@typescript/typescript6@6.0.2",
     "typescript-native": "npm:typescript@7.0.2",
-    "@typescript/typescript6": "6.0.2",
     "vite": "8.4.0",
     "vitest": "^5.1.2"
   }

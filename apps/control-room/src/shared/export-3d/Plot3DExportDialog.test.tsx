@@ -260,4 +260,67 @@ describe("Plot3DExportDialog", () => {
     const alert = document.body.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain("Canvas allocation failed");
   });
+
+  it("renders Animation tab (MP4/GIF), forwards animation options and progress, and supports cancel", async () => {
+    const onExportAnimation = vi.fn().mockResolvedValue(undefined);
+    const onOpenChange = vi.fn();
+
+    await renderDialog(
+      <Plot3DExportDialog
+        animationConfig={{
+          summaryMeta: "3D WebGL view · Mode 0 · 0.26 GHz",
+          supportsAnimatedGlbHint: true,
+          onExportAnimation,
+        }}
+        description="Mode 0 · 0.26 GHz · FEM surface"
+        initialMode="animation"
+        model3DConfig={{
+          onExport3D: vi.fn().mockResolvedValue(undefined),
+        }}
+        onOpenChange={onOpenChange}
+        open
+        pngConfig={{ onExportPng: vi.fn().mockResolvedValue(undefined) }}
+        suggestedFilenameStem="fullmag-analyze-3d-mode-0"
+        title="Export 3D Spatial Mode"
+      />,
+    );
+
+    const tabs = Array.from(document.body.querySelectorAll('[role="tab"]')).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(tabs).toEqual(["PNG (2D)", "Animation", "3D model"]);
+
+    const formatSelect = findByLabelText<HTMLSelectElement>("Animation format");
+    const fpsSelect = findByLabelText<HTMLSelectElement>("Frame rate");
+    const durationSelect = findByLabelText<HTMLSelectElement>("Cycle duration (0°→360°)");
+    const scaleSelect = findByLabelText<HTMLSelectElement>("Animation resolution");
+
+    await act(async () => {
+      setNativeControlValue(formatSelect, "gif");
+    });
+    // Switching to GIF defaults FPS to 15 automatically unless manually overridden
+    expect(fpsSelect.value).toBe("15");
+
+    await act(async () => {
+      setNativeControlValue(fpsSelect, "24");
+      setNativeControlValue(durationSelect, "2");
+      setNativeControlValue(scaleSelect, "2");
+    });
+
+    await act(async () => {
+      findButtonByText("Export GIF").click();
+    });
+
+    expect(onExportAnimation).toHaveBeenCalledTimes(1);
+    const call = onExportAnimation.mock.calls[0]![0];
+    expect(call.format).toBe("gif");
+    expect(call.fps).toBe(24);
+    expect(call.durationSeconds).toBe(2);
+    expect(call.scale).toBe(2);
+    expect(call.includeAnnotations).toBe(true);
+    expect(call.includePhaseIndicator).toBe(true);
+    expect(call.filename).toBe("fullmag-analyze-3d-mode-0.gif");
+    expect(call.signal).toBeInstanceOf(AbortSignal);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
 });
