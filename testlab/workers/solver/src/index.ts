@@ -4,7 +4,11 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import path from "node:path";
 import { promisify } from "node:util";
 
-import type { WorkerClaimAssignment } from "@testlab/contracts";
+import type {
+  BuildIdentitySnapshot,
+  ExecutionLane,
+  WorkerClaimAssignment,
+} from "@testlab/contracts";
 import {
   ProcessTelemetryCollector,
   WorkerProtocolClient,
@@ -146,6 +150,77 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
 
   async executeAttempt(ctx: AttemptExecutionContext): Promise<AttemptExecutionResult> {
     const { assignment } = ctx;
+
+    // Fast path for isolated `repo_command` unit/contract suites (evidence_tier = source_unit)
+    if (assignment.execution_adapter === "repo_command" && assignment.repo_suite_key) {
+      const checkoutId = assignment.target_checkout || "master";
+      await ctx.updateStage("checkout_build", "running", {
+        title: `Przygotowanie checkoutu (${checkoutId}) dla zestawu repo`,
+        summary: `Rozwiązywanie rewizji '${checkoutId}' na provisionerze...`,
+      });
+      await ctx.updateStage("readiness", "skipped", {
+        summary: "Tryb source_unit — bez uruchamiania serwera aplikacji.",
+      });
+      await ctx.updateStage("execution", "running", {
+        title: `Izolowane testy repo (${assignment.repo_suite_key})`,
+        summary: "Uruchamianie testów jednostkowych/kontraktowych w kontenerze --network none...",
+      });
+      try {
+        const res = await ctx.runRepoSuite({
+          checkoutId,
+          repoSuiteKey: assignment.repo_suite_key,
+          targetCommit: assignment.requested_commit_sha ?? null,
+          nodeId: assignment.requested_node_id ?? null,
+          stageKey: "execution",
+        });
+        const ok = res.exitCode === 0;
+        const label = `${res.checkoutId}@${res.commitSha.slice(0, 8)}`;
+        await ctx.updateStage("checkout_build", "completed", {
+          summary: `Checkout ${label}${res.dirty ? " (DIRTY)" : ""}`,
+          targetCommit: res.commitSha || null,
+          targetSoftwareVersion: label,
+        });
+        await ctx.updateStage("execution", ok ? "completed" : "failed", {
+          summary: `${res.cases.filter((c) => c.status === "passed").length}/${res.cases.length} przypadków PASSED (${res.durationMs} ms)`,
+        });
+        return {
+          status: ok ? "completed" : "failed",
+          verifyArtifacts: false,
+          solverCompleted: ok,
+          solverExitCode: res.exitCode,
+          targetConfirmedStopped: true,
+          resolvedProfile: assignment.requested_profile,
+          targetSoftwareVersion: label,
+          executedCommitSha: res.commitSha || null,
+          executedCommitDate: res.commitDate,
+          buildIdentity: {
+            built_at_utc: null,
+            git_commit: res.commitSha || null,
+            worktree_state: res.dirty ? "dirty" : "clean",
+            source_snapshot_sha256: res.sourceSnapshotSha256,
+          },
+          targetExecutionId: null,
+          solverDurationMs: res.durationMs,
+          cases: res.cases,
+          message: ok
+            ? `Zestaw repo '${assignment.repo_suite_key}' zakończony sukcesem (${res.cases.length} przypadków).`
+            : `Zestaw repo '${assignment.repo_suite_key}' zakończony błędem (exit=${res.exitCode}).`,
+        };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        ctx.appendLog("execution", `Błąd zestawu repo: ${detail}`, "stderr");
+        await ctx.updateStage("execution", "failed", { summary: detail.slice(0, 240) });
+        return {
+          status: "failed",
+          verdict: "infra_error",
+          verifyArtifacts: false,
+          solverCompleted: false,
+          targetExecutionId: null,
+          message: `Błąd wykonania zestawu repo '${assignment.repo_suite_key}': ${detail}`,
+        };
+      }
+    }
+
     const scriptPath = path.join(ctx.packageDir, "scenario.py");
     if (!existsSync(scriptPath)) {
       await ctx.updateStage("checkout_build", "skipped", {
@@ -177,6 +252,9 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     // Stage 1: Optional Fullmag checkout provisioning when targeting Fullmag Docker DEV
     let provisionedSoftwareLabel: string | null = null;
     let provisionedCheckoutId: string | null = null;
+    let provisionedCommitSha: string | null = null;
+    let provisionedCommitDate: string | null = null;
+    let provisionedBuildIdentity: BuildIdentitySnapshot | null = null;
     let provisionedTargetUrl: string | null = null;
     let provisionedBackendApiUrl: string | null = null;
     let ephemeralBackendContainer: string | null = null;
@@ -225,12 +303,22 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         summary: `Przygotowywanie grupy Docker Compose dla checkoutu '${checkoutId}'...`,
       });
       try {
+        const wantsGpu =
+          assignment.requested_profile.toLowerCase().includes("gpu") ||
+          assignment.requested_lane === "fdm_gpu" ||
+          assignment.requested_lane === "fem_gpu";
         const provisioned = await ctx.provisionFullmagCheckout({
           checkoutId,
+          targetCommit: assignment.requested_commit_sha ?? null,
+          nodeId: assignment.requested_node_id ?? null,
+          needsFrontend: false,
           mode: provMode,
+          gpuAccess: wantsGpu ? "required" : "auto",
           stageKey: "checkout_build",
         });
         provisionedCheckoutId = provisioned.checkoutId;
+        provisionedCommitSha = provisioned.commitSha || null;
+        provisionedCommitDate = provisioned.commitDate;
         provisionedTargetUrl = provisioned.targetUrl;
         provisionedBackendApiUrl = provisioned.backendApiUrl ?? provisioned.targetUrl;
         ephemeralBackendContainer = provisioned.backendContainer;
@@ -240,6 +328,9 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         attachedNetwork = provisioned.attachedNetwork;
         attachedContainer = provisioned.attachedContainer;
         provisionedSoftwareLabel = `${provisioned.checkoutId}@${provisioned.commitSha.slice(0, 8)}`;
+        if (provisionedBackendApiUrl) {
+          provisionedBuildIdentity = await ctx.fetchFullmagBuildIdentity(provisionedBackendApiUrl);
+        }
         await ctx.updateStage("checkout_build", "completed", {
           summary: provisioned.reusedRunningGroup
             ? `Użyto aktywnej grupy ${provisioned.composeProject} (${provisionedSoftwareLabel})`
@@ -547,6 +638,45 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       };
     }
 
+    // Extract real Fullmag-issued execution ID & resolved execution lane from fullmag_execution.json if present
+    let effectiveTargetExecutionId: string | null = targetExecutionId;
+    let resolvedLane: ExecutionLane | null = null;
+    const fullmagExecPath = path.join(ctx.outputDir, "fullmag_execution.json");
+    if (existsSync(fullmagExecPath)) {
+      try {
+        const parsedExec = JSON.parse(readFileSync(fullmagExecPath, "utf8")) as {
+          run_id?: string;
+          target_execution_id?: string;
+          resolved_lane?: string;
+          resolved_backend?: string;
+          resolved_device?: string;
+        };
+        const realId = parsedExec.run_id?.trim() || parsedExec.target_execution_id?.trim() || null;
+        if (realId) {
+          effectiveTargetExecutionId = realId;
+        }
+        const laneStr =
+          parsedExec.resolved_lane?.trim() ||
+          (parsedExec.resolved_backend && parsedExec.resolved_device
+            ? `${parsedExec.resolved_backend}_${parsedExec.resolved_device}`.toLowerCase()
+            : null);
+        if (
+          laneStr === "fdm_cpu" ||
+          laneStr === "fdm_gpu" ||
+          laneStr === "fem_cpu" ||
+          laneStr === "fem_gpu"
+        ) {
+          resolvedLane = laneStr;
+        }
+      } catch {
+        // Malformed execution manifest — strict Hub runtime_solver verifier will flag incomplete.
+      }
+    }
+    if (assignment.evidence_tier === "runtime_solver" && effectiveTargetExecutionId.startsWith("exec_")) {
+      // Never forge an execution ID for strict runtime_solver scenarios.
+      effectiveTargetExecutionId = null;
+    }
+
     return {
       status: ok ? "completed" : "failed",
       verifyArtifacts: true,
@@ -555,11 +685,16 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       targetConfirmedStopped: true,
       resolvedProfile: assignment.requested_profile,
       targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
-      targetExecutionId,
+      // Report checkout Git SHA separately from binary buildIdentity.git_commit so Hub can detect BINARY_COMMIT_MISMATCH.
+      executedCommitSha: provisionedCommitSha ?? provisionedBuildIdentity?.git_commit ?? null,
+      executedCommitDate: provisionedCommitDate,
+      buildIdentity: provisionedBuildIdentity,
+      resolvedLane,
+      targetExecutionId: effectiveTargetExecutionId,
       solverDurationMs,
       telemetry: collectedTelemetry.summary,
       message: ok
-        ? `Wykonano scenario.py (${targetExecutionId}) w ${solverDurationMs} ms; werdykt poświadczony przez portal.`
+        ? `Wykonano scenario.py (${effectiveTargetExecutionId ?? "brak-run-id"}) w ${solverDurationMs} ms; werdykt poświadczony przez portal.`
         : `Skrypt scenario.py zakończył się błędem (kod wyjścia ${String(exitCode)}).`,
     };
   }
@@ -584,7 +719,16 @@ export function createSolverRunnerLoop(options: {
     workerId: options.workerId,
     workerType: "runner-solver",
     supportedModes: ["solver_headless"],
-    capabilities: ["python3", "cpu", "gpu", "cgroup-telemetry", "nvidia-telemetry", "contract-v1"],
+    capabilities: [
+      "python3",
+      "cpu",
+      "gpu",
+      "cgroup-telemetry",
+      "nvidia-telemetry",
+      "repo-suite",
+      "docker-isolated",
+      "contract-v1",
+    ],
     environmentIds: options.environmentIds,
     pollIntervalMs: options.pollIntervalMs,
     executor: (ctx) => adapter.executeAttempt(ctx),

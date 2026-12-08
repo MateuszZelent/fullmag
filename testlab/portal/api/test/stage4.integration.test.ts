@@ -103,26 +103,28 @@ describe("Live Pipeline Stages, SSE Streaming, Live Frames & Stage 4 (Suites/Pip
 
       // Open SSE stream for this run and collect events
       const sseController = new AbortController();
-      const sseEvents: string[] = [];
-      const sseRes = await fetch(`${portal.baseUrl}/api/runs/${lab_run_id}/stream`, {
-        signal: sseController.signal,
-      });
-      assert.equal(sseRes.status, 200);
-      assert.ok(sseRes.headers.get("content-type")?.includes("text/event-stream"));
+      let readLoop: Promise<void> = Promise.resolve();
+      try {
+        const sseEvents: string[] = [];
+        const sseRes = await fetch(`${portal.baseUrl}/api/runs/${lab_run_id}/stream`, {
+          signal: sseController.signal,
+        });
+        assert.equal(sseRes.status, 200);
+        assert.ok(sseRes.headers.get("content-type")?.includes("text/event-stream"));
 
-      const sseReader = sseRes.body!.getReader();
-      const decoder = new TextDecoder();
-      const readLoop = (async () => {
-        try {
-          while (true) {
-            const { done, value } = await sseReader.read();
-            if (done) break;
-            sseEvents.push(decoder.decode(value, { stream: true }));
+        const sseReader = sseRes.body!.getReader();
+        const decoder = new TextDecoder();
+        readLoop = (async () => {
+          try {
+            while (true) {
+              const { done, value } = await sseReader.read();
+              if (done) break;
+              sseEvents.push(decoder.decode(value, { stream: true }));
+            }
+          } catch {
+            // Aborted cleanly after assertions.
           }
-        } catch {
-          // Aborted cleanly after assertions.
-        }
-      })();
+        })();
 
       // Worker claims attempt and streams stage updates, build logs, and a live JPEG frame
       const claimRes = await fetch(`${portal.baseUrl}/api/workers/claim`, {
@@ -223,6 +225,12 @@ describe("Live Pipeline Stages, SSE Streaming, Live Frames & Stage 4 (Suites/Pip
           lease_token: assignment.lease_token,
           lease_generation: assignment.lease_generation,
           status: "completed",
+          build_identity: {
+            built_at_utc: "2026-12-07T10:00:00Z",
+            git_commit: "abcdef1234567890abcdef1234567890abcdef12",
+            worktree_state: "clean",
+            source_snapshot_sha256: "f".repeat(64),
+          },
           evidence: [
             {
               assertion_id: "a1",
@@ -263,6 +271,10 @@ describe("Live Pipeline Stages, SSE Streaming, Live Frames & Stage 4 (Suites/Pip
       assert.ok(joinedSse.includes("event: log.appended"));
       assert.ok(joinedSse.includes("event: live_frame.updated"));
       assert.ok(joinedSse.includes("event: run.updated"));
+      } finally {
+        sseController.abort();
+        await readLoop;
+      }
     } finally {
       await portal.close();
     }

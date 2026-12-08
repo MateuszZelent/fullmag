@@ -6,6 +6,86 @@ export type QualificationStatus = "draft" | "pending_verification" | "qualified"
 export type WorkerType = "runner-solver" | "runner-ui";
 export type ResourceKind = "browser_session" | "solver_compute";
 
+export type TestLevel =
+  | "unit"
+  | "contract"
+  | "integration"
+  | "physics_validation"
+  | "ui_e2e"
+  | "performance";
+
+export type ProductArea =
+  | "fdm"
+  | "fem"
+  | "mesh"
+  | "control_room"
+  | "api"
+  | "python_dsl"
+  | "storage_build"
+  | "docs_contracts"
+  | "other";
+
+export type EvidenceTier =
+  | "source_unit"
+  | "runtime_api"
+  | "runtime_solver"
+  | "legacy_compat";
+
+export type ExecutionAdapter =
+  | "fullmag_solver"
+  | "playwright_ui"
+  | "repo_command"
+  | "external_ci";
+
+export type ExecutionLane =
+  | "fdm_cpu"
+  | "fdm_gpu"
+  | "fem_cpu"
+  | "fem_gpu"
+  | "auto";
+
+export type ProvenanceCompleteness = "verified" | "incomplete_snapshot" | "legacy";
+
+export type TargetRefKind =
+  | "latest_remote_master"
+  | "branch"
+  | "commit_sha"
+  | "worktree";
+
+export type ScenarioFreshnessStatus =
+  | "current"
+  | "stale_unrelated"
+  | "needs_rerun"
+  | "never_run"
+  | "unknown";
+
+export interface BuildIdentitySnapshot {
+  readonly built_at_utc: string | null;
+  readonly git_commit: string | null;
+  readonly worktree_state: "clean" | "dirty" | "unknown" | null;
+  readonly source_snapshot_sha256: string | null;
+  readonly product_version?: string | null;
+}
+
+export interface AttemptTestCaseInput {
+  readonly name: string;
+  readonly suite_name?: string | null;
+  readonly status: "passed" | "failed" | "skipped" | "error";
+  readonly duration_ms?: number | null;
+  readonly message?: string | null;
+}
+
+export interface AttemptTestCaseRecord {
+  readonly case_id: string;
+  readonly attempt_id: string;
+  readonly name: string;
+  readonly suite_name: string | null;
+  readonly status: "passed" | "failed" | "skipped" | "error";
+  readonly duration_ms: number | null;
+  readonly message: string | null;
+  readonly created_at: string;
+}
+
 export type RunTriggerSource = "portal" | "ci" | "schedule" | "verification";
 export type RunStatus = "queued" | "running" | "reconciling" | "completed" | "cancelled";
 export type AttemptStatus =
@@ -155,6 +235,15 @@ export interface ScenarioDraftInput {
   readonly fixtures?: Record<string, string> | null;
   readonly publish_candidate?: boolean;
   readonly client_id?: "portal" | "codex" | "gemini";
+  readonly test_level?: TestLevel;
+  readonly purposes?: readonly string[];
+  readonly product_area?: ProductArea;
+  readonly evidence_tier?: EvidenceTier;
+  readonly execution_adapter?: ExecutionAdapter;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly repo_suite_key?: string | null;
+  readonly watch_paths?: readonly string[];
+  readonly catalog_managed?: boolean;
 }
 
 export interface ScenarioVersionRecord {
@@ -177,8 +266,37 @@ export interface ScenarioVersionRecord {
   readonly package_files: readonly string[];
   readonly authoring_session_id: string | null;
   readonly qualification_status: QualificationStatus;
+  readonly test_level: TestLevel;
+  readonly purposes: readonly string[];
+  readonly product_area: ProductArea;
+  readonly evidence_tier: EvidenceTier;
+  readonly execution_adapter: ExecutionAdapter;
+  readonly requested_lane: ExecutionLane | null;
+  readonly repo_suite_key: string | null;
+  readonly watch_paths: readonly string[];
   readonly created_by: string;
   readonly created_at: string;
+}
+
+export interface ScenarioFreshnessRecord {
+  readonly scenario_id: string;
+  readonly status: ScenarioFreshnessStatus;
+  readonly ref_name: string;
+  readonly remote_head_sha: string | null;
+  readonly remote_head_date: string | null;
+  readonly last_verified_run_id: string | null;
+  readonly last_verified_verdict: Verdict | null;
+  readonly last_verified_sha: string | null;
+  readonly last_verified_at: string | null;
+  readonly last_verified_version_id: string | null;
+  readonly active_version_id: string | null;
+  readonly scenario_version_changed: boolean;
+  readonly commits_behind: number | null;
+  readonly age_hours: number | null;
+  readonly impacting_files: readonly string[];
+  readonly unrelated_files_count: number;
+  readonly watch_paths: readonly string[];
+  readonly reason: string;
 }
 
 export interface ScenarioRecord {
@@ -193,6 +311,16 @@ export interface ScenarioRecord {
   readonly latest_version_id: string;
   readonly latest_version_number: number;
   readonly layout: ScenarioTestLayout;
+  readonly test_level: TestLevel;
+  readonly purposes: readonly string[];
+  readonly product_area: ProductArea;
+  readonly evidence_tier: EvidenceTier;
+  readonly execution_adapter: ExecutionAdapter;
+  readonly requested_lane: ExecutionLane | null;
+  readonly repo_suite_key: string | null;
+  readonly watch_paths: readonly string[];
+  readonly catalog_managed: boolean;
+  readonly freshness?: ScenarioFreshnessRecord | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -426,6 +554,27 @@ export interface RunAttemptRecord {
   readonly resolved_profile: string | null;
   readonly target_checkout: string | null;
   readonly target_commit: string | null;
+  readonly requested_commit_sha?: string | null;
+  readonly executed_commit_sha?: string | null;
+  readonly commit_mismatch?: boolean;
+  readonly requested_target_kind?: TargetRefKind | null;
+  readonly requested_ref?: string | null;
+  readonly requested_node_id?: string | null;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly executed_commit_date?: string | null;
+  readonly executed_worktree_state?: "clean" | "dirty" | "unknown" | null;
+  readonly executed_source_snapshot_sha256?: string | null;
+  readonly executed_built_at_utc?: string | null;
+  readonly executed_product_version?: string | null;
+  readonly resolved_lane?: ExecutionLane | null;
+  readonly provenance_completeness?: ProvenanceCompleteness;
+  readonly missing_provenance_fields?: readonly string[];
+  readonly external_source?: string | null;
+  readonly external_run_id?: string | null;
+  readonly external_run_attempt?: number | null;
+  readonly external_job_id?: string | null;
+  readonly external_job_url?: string | null;
+  readonly external_pr_number?: number | null;
   readonly target_dirty?: boolean;
   readonly validation_key?: string | null;
   readonly machine_id?: string | null;
@@ -450,6 +599,7 @@ export interface RunAttemptRecord {
   readonly stages: readonly AttemptStageRecord[];
   readonly reservations: readonly ResourceReservationRecord[];
   readonly evidence: readonly AttemptEvidenceRecord[];
+  readonly cases?: readonly AttemptTestCaseRecord[];
   readonly telemetry: AttemptTelemetrySummary | null;
   readonly artifacts: readonly AttemptArtifactRecord[];
   readonly result: CertifiedAttemptResult | null;
@@ -466,6 +616,27 @@ export interface LabRunRecord {
   readonly requested_profile: string;
   readonly target_checkout: string | null;
   readonly target_commit: string | null;
+  readonly requested_commit_sha?: string | null;
+  readonly executed_commit_sha?: string | null;
+  readonly commit_mismatch?: boolean;
+  readonly requested_target_kind?: TargetRefKind | null;
+  readonly requested_ref?: string | null;
+  readonly requested_node_id?: string | null;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly executed_commit_date?: string | null;
+  readonly executed_worktree_state?: "clean" | "dirty" | "unknown" | null;
+  readonly executed_source_snapshot_sha256?: string | null;
+  readonly executed_built_at_utc?: string | null;
+  readonly executed_product_version?: string | null;
+  readonly resolved_lane?: ExecutionLane | null;
+  readonly provenance_completeness?: ProvenanceCompleteness;
+  readonly missing_provenance_fields?: readonly string[];
+  readonly external_source?: string | null;
+  readonly external_run_id?: string | null;
+  readonly external_run_attempt?: number | null;
+  readonly external_job_id?: string | null;
+  readonly external_job_url?: string | null;
+  readonly external_pr_number?: number | null;
   readonly target_dirty?: boolean;
   readonly validation_key?: string | null;
   readonly machine_id?: string | null;
@@ -499,6 +670,7 @@ export interface AttemptEventRecord {
 export interface WorkerRegistrationRecord {
   readonly worker_id: string;
   readonly worker_type: WorkerType;
+  readonly node_id?: string | null;
   readonly supported_modes: readonly ScenarioMode[];
   readonly capabilities: readonly string[];
   readonly environment_ids: readonly string[];
@@ -510,6 +682,7 @@ export interface WorkerRegistrationRecord {
 export interface WorkerRegisterInput {
   readonly worker_id: string;
   readonly worker_type: WorkerType;
+  readonly node_id?: string | null;
   readonly supported_modes?: readonly ScenarioMode[];
   readonly capabilities?: readonly string[];
   readonly environment_ids?: readonly string[];
@@ -518,6 +691,7 @@ export interface WorkerRegisterInput {
 export interface WorkerClaimRequest {
   readonly worker_id: string;
   readonly worker_type: WorkerType;
+  readonly node_id?: string | null;
   readonly supported_modes?: readonly ScenarioMode[];
   readonly capabilities?: readonly string[];
   readonly environment_ids?: readonly string[];
@@ -534,6 +708,14 @@ export interface WorkerClaimAssignment {
   readonly environment: EnvironmentRecord;
   readonly requested_profile: string;
   readonly target_checkout?: string | null;
+  readonly requested_commit_sha?: string | null;
+  readonly requested_target_kind?: TargetRefKind | null;
+  readonly requested_ref?: string | null;
+  readonly requested_node_id?: string | null;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly evidence_tier?: EvidenceTier;
+  readonly execution_adapter?: ExecutionAdapter;
+  readonly repo_suite_key?: string | null;
   readonly provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
   readonly timeout_s: number;
   readonly manifest: ScenarioManifestV1;
@@ -639,9 +821,15 @@ export interface WorkerCompleteAttemptRequest {
   readonly target_confirmed_stopped?: boolean;
   readonly resolved_profile?: string;
   readonly target_software_version?: string;
+  readonly target_commit?: string | null;
+  readonly executed_commit_sha?: string | null;
+  readonly executed_commit_date?: string | null;
+  readonly build_identity?: BuildIdentitySnapshot | null;
+  readonly resolved_lane?: ExecutionLane | null;
   readonly target_execution_id?: string | null;
   readonly solver_duration_ms?: number | null;
   readonly evidence?: readonly Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[];
+  readonly cases?: readonly AttemptTestCaseInput[];
   readonly telemetry?: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null;
   readonly message?: string;
 }
@@ -788,6 +976,7 @@ export interface TestSuiteRecord {
   readonly description: string;
   readonly version_number: number;
   readonly scenario_ids: readonly string[];
+  readonly selector?: SuiteSelector | null;
   readonly created_by: string;
   readonly created_at: string;
   readonly updated_at: string;
@@ -798,6 +987,7 @@ export interface TestSuiteInput {
   readonly name: string;
   readonly description?: string;
   readonly scenario_ids: readonly string[];
+  readonly selector?: SuiteSelector | null;
   readonly created_by?: string;
 }
 
@@ -837,6 +1027,38 @@ export interface PipelineStageExecutionState {
   readonly run_ids: readonly string[];
 }
 
+export interface FrozenScenarioPin {
+  readonly scenario_id: string;
+  readonly version_id: string | null;
+  readonly package_sha256: string | null;
+  readonly missing?: boolean;
+}
+
+export interface SuiteRunRecord {
+  readonly suite_run_id: string;
+  readonly suite_id: string;
+  readonly suite_version: number;
+  readonly trigger_source: RunTriggerSource;
+  readonly environment_id: string | null;
+  readonly target_checkout: string | null;
+  readonly target_commit: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_node_id?: string | null;
+  readonly target_dirty: boolean;
+  readonly status: "queued" | "running" | "completed" | "cancelled";
+  readonly verdict: Verdict | null;
+  readonly frozen_items: readonly FrozenScenarioPin[];
+  readonly run_ids: readonly string[];
+  readonly total_count: number;
+  readonly passed_count: number;
+  readonly failed_count: number;
+  readonly incomplete_count: number;
+  readonly requested_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
 export interface PipelineRunRecord {
   readonly pipeline_run_id: string;
   readonly pipeline_id: string;
@@ -844,6 +1066,11 @@ export interface PipelineRunRecord {
   readonly trigger_source: RunTriggerSource;
   readonly environment_id: string | null;
   readonly target_checkout: string | null;
+  readonly target_commit?: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_node_id?: string | null;
+  readonly target_dirty?: boolean;
   readonly status: "queued" | "running" | "completed" | "cancelled";
   readonly verdict: Verdict | null;
   readonly stages: readonly PipelineStageExecutionState[];
@@ -860,6 +1087,9 @@ export interface ScheduleRecord {
   readonly target_id: string;
   readonly environment_id: string | null;
   readonly target_checkout: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_node_id?: string | null;
   readonly version_policy: "active" | "latest";
   readonly interval_minutes: number;
   readonly timezone: string;
@@ -877,6 +1107,9 @@ export interface ScheduleInput {
   readonly target_id: string;
   readonly environment_id?: string | null;
   readonly target_checkout?: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_node_id?: string | null;
   readonly version_policy?: "active" | "latest";
   readonly interval_minutes: number;
   readonly timezone?: string;
@@ -902,11 +1135,29 @@ export interface ProvisionerCheckoutInfo {
   readonly path: string;
   readonly branch: string;
   readonly commit_sha: string;
+  readonly commit_date?: string | null;
+  readonly dirty?: boolean;
+  readonly source_snapshot_sha256?: string | null;
+  readonly node_id?: string | null;
   readonly compose_project: string;
   readonly is_main: boolean;
   readonly running: boolean;
   readonly healthy: boolean;
   readonly frontend_port: number | null;
+}
+
+export interface RunnerNodeRecord {
+  readonly node_id: string;
+  readonly hostname: string;
+  readonly display_name: string;
+  readonly main_repo: string | null;
+  readonly checkouts: readonly ProvisionerCheckoutInfo[];
+  readonly capabilities: readonly string[];
+  readonly gpu_available: boolean;
+  readonly gpu_label: string | null;
+  readonly status: "online" | "offline";
+  readonly last_heartbeat_at: string;
+  readonly created_at: string;
 }
 
 export interface PortalStreamMessage {
@@ -918,7 +1169,9 @@ export interface PortalStreamMessage {
     | "event.created"
     | "live_frame.updated"
     | "worker.updated"
-    | "pipeline_run.updated";
+    | "pipeline_run.updated"
+    | "suite_run.updated"
+    | "remote.updated";
   readonly lab_run_id?: string;
   readonly attempt_id?: string;
   readonly payload: unknown;
@@ -955,7 +1208,8 @@ export type ApiTokenScope =
   | "worker:ui"
   | "provisioner"
   | "reporter"
-  | "operator";
+  | "operator"
+  | "ci:ingest";
 
 export interface ApiTokenRecord {
   readonly token_id: string;
@@ -992,4 +1246,294 @@ export interface GitHubIssueLinkRecord {
   readonly last_commit_sha: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+// ── FullMagValid v2: Remote Monitoring, History, Regression Matrix, CI Ingest & Catalog ──
+
+export interface RemoteRefRecord {
+  readonly ref_name: string;
+  readonly ref_kind: "branch" | "pr";
+  readonly commit_sha: string;
+  readonly commit_date: string | null;
+  readonly commit_title: string | null;
+  readonly pr_number: number | null;
+  readonly pr_title: string | null;
+  readonly pr_base_ref: string | null;
+  readonly source: "github_api" | "provisioner_git";
+  readonly synced_at: string;
+}
+
+export interface CommitDiffRecord {
+  readonly base_sha: string;
+  readonly head_sha: string;
+  readonly status: "ahead" | "behind" | "diverged" | "identical" | "unknown";
+  readonly ahead_by: number;
+  readonly behind_by: number;
+  readonly changed_files: readonly string[];
+  readonly source: "github_api" | "provisioner_git";
+  readonly synced_at: string;
+}
+
+export interface ScenarioHistoryItem {
+  readonly lab_run_id: string;
+  readonly attempt_id: string | null;
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly status: RunStatus;
+  readonly verdict: Verdict | null;
+  readonly trigger_source: RunTriggerSource;
+  readonly requested_target_kind: TargetRefKind | null;
+  readonly requested_ref: string | null;
+  readonly target_checkout: string | null;
+  readonly requested_commit_sha: string | null;
+  readonly executed_commit_sha: string | null;
+  readonly executed_commit_date: string | null;
+  readonly commit_mismatch: boolean;
+  readonly target_dirty: boolean;
+  readonly executed_worktree_state: "clean" | "dirty" | "unknown" | null;
+  readonly executed_source_snapshot_sha256: string | null;
+  readonly executed_built_at_utc: string | null;
+  readonly executed_product_version: string | null;
+  readonly environment_id: string;
+  readonly requested_profile: string;
+  readonly resolved_profile: string | null;
+  readonly requested_lane: ExecutionLane | null;
+  readonly resolved_lane: ExecutionLane | null;
+  readonly provenance_completeness: ProvenanceCompleteness;
+  readonly missing_provenance_fields: readonly string[];
+  readonly external_source: string | null;
+  readonly external_run_id: string | null;
+  readonly external_run_attempt: number | null;
+  readonly external_job_id: string | null;
+  readonly external_job_url: string | null;
+  readonly external_pr_number: number | null;
+  readonly requested_by: string;
+  readonly machine_id: string | null;
+  readonly duration_ms: number | null;
+  readonly assertions_total: number;
+  readonly assertions_failed: number;
+  readonly cases_total: number;
+  readonly cases_failed: number;
+  readonly created_at: string;
+  readonly finished_at: string | null;
+}
+
+export interface ScenarioHistoryResponse {
+  readonly scenario_id: string;
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly items: readonly ScenarioHistoryItem[];
+}
+
+export interface RegressionDiffAssertion {
+  readonly assertion_id: string;
+  readonly kind: string;
+  readonly pass_observed: unknown;
+  readonly fail_observed: unknown;
+  readonly expected: unknown;
+  readonly fail_deviation: Record<string, unknown> | null;
+}
+
+export interface RegressionDiffCase {
+  readonly name: string;
+  readonly suite_name: string | null;
+  readonly pass_status: string | null;
+  readonly fail_status: string;
+  readonly message: string | null;
+}
+
+export interface ScenarioRegressionSummary {
+  readonly scenario_id: string;
+  readonly branch: string | null;
+  readonly environment_id: string | null;
+  readonly lane: string | null;
+  readonly state: "passing" | "regressed" | "initial_failure" | "no_data";
+  readonly latest_run: ScenarioHistoryItem | null;
+  readonly last_comparable_pass: ScenarioHistoryItem | null;
+  readonly first_failure: ScenarioHistoryItem | null;
+  readonly scenario_version_changed: boolean;
+  readonly changed_assertions: readonly RegressionDiffAssertion[];
+  readonly changed_cases: readonly RegressionDiffCase[];
+}
+
+export interface RegressionMatrixColumn {
+  readonly commit_sha: string;
+  readonly short_sha: string;
+  readonly commit_date: string | null;
+  readonly ref_label: string | null;
+  readonly built_at_utc: string | null;
+  readonly latest_run_at: string;
+}
+
+export interface RegressionMatrixCell {
+  readonly lab_run_id: string;
+  readonly verdict: Verdict | null;
+  readonly status: RunStatus;
+  readonly version_id: string;
+  readonly provenance_completeness: ProvenanceCompleteness;
+  readonly target_dirty: boolean;
+  readonly resolved_lane: ExecutionLane | null;
+  readonly external_job_url: string | null;
+  readonly created_at: string;
+}
+
+export interface RegressionMatrixRow {
+  readonly scenario_id: string;
+  readonly title: string;
+  readonly test_level: TestLevel;
+  readonly product_area: ProductArea;
+  readonly purposes: readonly string[];
+  readonly evidence_tier: EvidenceTier;
+  readonly requested_lane: ExecutionLane | null;
+  readonly freshness: ScenarioFreshnessRecord | null;
+  readonly cells: Record<string, RegressionMatrixCell>;
+}
+
+export interface RegressionMatrixResponse {
+  readonly branch: string;
+  readonly remote_head_sha: string | null;
+  readonly columns: readonly RegressionMatrixColumn[];
+  readonly rows: readonly RegressionMatrixRow[];
+  readonly summary: {
+    readonly total_scenarios: number;
+    readonly current_count: number;
+    readonly stale_unrelated_count: number;
+    readonly needs_rerun_count: number;
+    readonly never_run_count: number;
+    readonly unknown_count: number;
+  };
+}
+
+export interface CiIngestRunRequest {
+  readonly schema_version?: "fullmagvalid/ci-report-v1";
+  readonly scenario_id: string;
+  readonly provider: "github_actions" | "external";
+  readonly repo?: string;
+  readonly workflow?: string;
+  readonly job_name?: string;
+  readonly external_run_id: string;
+  readonly external_run_attempt?: number;
+  readonly external_job_id?: string | null;
+  readonly external_job_url?: string | null;
+  readonly external_pr_number?: number | null;
+  readonly ref_name?: string | null;
+  readonly commit_sha: string;
+  readonly commit_date?: string | null;
+  readonly worktree_state?: "clean" | "dirty" | "unknown";
+  readonly source_snapshot_sha256?: string | null;
+  readonly environment_id?: string | null;
+  readonly profile?: string | null;
+  readonly resolved_lane?: ExecutionLane | null;
+  readonly target_execution_id?: string | null;
+  readonly build_identity?: BuildIdentitySnapshot | null;
+  readonly verdict: "passed" | "failed" | "cancelled" | "timed_out" | "infra_error";
+  readonly duration_ms?: number | null;
+  readonly requested_by?: string;
+  readonly machine_id?: string | null;
+  readonly cases?: readonly AttemptTestCaseInput[];
+  readonly summary?: string | null;
+  readonly started_at?: string | null;
+  readonly finished_at?: string | null;
+}
+
+export interface CiIngestRunResponse {
+  readonly run: LabRunRecord;
+  readonly deduplicated: boolean;
+  readonly ingest_idempotency_key: string;
+}
+
+export interface DeclarativeCatalogEntry {
+  readonly scenario_id: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly mode: ScenarioMode;
+  readonly ui_scope?: UiScope | null;
+  readonly target: string;
+  readonly profile: string;
+  readonly timeout_s?: number;
+  readonly test_level: TestLevel;
+  readonly purposes: readonly string[];
+  readonly product_area: ProductArea;
+  readonly evidence_tier: EvidenceTier;
+  readonly execution_adapter: ExecutionAdapter;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly repo_suite_key?: string | null;
+  readonly watch_paths?: readonly string[];
+  readonly command?: readonly string[];
+  readonly docker_image?: string;
+  readonly steps: readonly ScenarioStep[];
+  readonly assertions: readonly ScenarioAssertion[];
+  readonly entrypoint_source?: string;
+}
+
+export interface SuiteSelector {
+  readonly test_levels?: readonly TestLevel[];
+  readonly purposes?: readonly string[];
+  readonly product_areas?: readonly ProductArea[];
+  readonly lanes?: readonly ExecutionLane[];
+}
+
+export type HubUpdaterState =
+  | "idle"
+  | "queued"
+  | "checking"
+  | "downloading"
+  | "building"
+  | "backing_up"
+  | "swapping"
+  | "verifying"
+  | "succeeded"
+  | "up_to_date"
+  | "rolled_back"
+  | "failed";
+
+export interface HubBuildMetadata {
+  readonly commit_sha: string | null;
+  readonly branch: string | null;
+  readonly source: string | null;
+  readonly built_at: string | null;
+  readonly previous_commit_sha?: string | null;
+}
+
+export interface HubUpdateSettings {
+  readonly auto_update_enabled: boolean;
+  readonly auto_update_only_when_idle: boolean;
+}
+
+export interface HubUpdateStatusSnapshot {
+  readonly supported: boolean;
+  readonly unsupported_reason: string | null;
+  readonly updater_task_name: string | null;
+  readonly target_branch: string;
+  readonly repo: string;
+  readonly installed_commit_sha: string | null;
+  readonly installed_branch: string | null;
+  readonly installed_source: string | null;
+  readonly installed_built_at: string | null;
+  readonly remote_commit_sha: string | null;
+  readonly remote_commit_date: string | null;
+  readonly remote_commit_title: string | null;
+  readonly diff_status: "identical" | "ahead" | "behind" | "diverged" | "unknown" | null;
+  readonly commits_behind: number | null;
+  readonly testlab_files_changed: readonly string[];
+  readonly testlab_files_changed_total: number;
+  readonly update_available: boolean;
+  readonly auto_update_eligible: boolean;
+  readonly update_reason: string;
+  readonly queue_busy: boolean;
+  readonly queue_pending: number;
+  readonly queue_running: number;
+  readonly auto_update_enabled: boolean;
+  readonly auto_update_only_when_idle: boolean;
+  readonly updater_state: HubUpdaterState;
+  readonly in_progress: boolean;
+  readonly triggered_by: string | null;
+  readonly last_started_at: string | null;
+  readonly last_finished_at: string | null;
+  readonly last_target_sha: string | null;
+  readonly last_failed_target_sha: string | null;
+  readonly last_error: string | null;
+  readonly last_backup_path: string | null;
+  readonly log_tail: string;
 }

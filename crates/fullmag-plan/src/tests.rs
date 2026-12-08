@@ -14656,6 +14656,40 @@ fn fem_eigen_floquet_dynamic_demag_explicit_gpu_single_k_nearest_contract() {
         }),
         "unexpected override error: {override_error:?}"
     );
+
+    let mut auto_runtime_gpu = ir.clone();
+    auto_runtime_gpu.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "auto", "precision": "double"}),
+    );
+    auto_runtime_gpu.problem_meta.runtime_metadata.insert(
+        "runtime_device_override".to_string(),
+        serde_json::json!({"device": "gpu", "source": "managed_launcher"}),
+    );
+    let auto_gpu_plan = plan(&auto_runtime_gpu)
+        .expect("auto device with GPU runtime override must route P1 Floquet to GPU cuDSS");
+    let auto_gpu_res = auto_gpu_plan
+        .provenance
+        .fem_eigen_execution_resolution
+        .as_ref()
+        .expect("auto+GPU Floquet plan must publish execution resolution");
+    assert_eq!(
+        auto_gpu_res.requested_device,
+        fullmag_ir::ExecutionDevice::Auto
+    );
+    assert_eq!(
+        auto_gpu_res.resolved_device,
+        fullmag_ir::ExecutionDevice::Gpu
+    );
+    assert_eq!(
+        auto_gpu_res.resolved_engine,
+        fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov
+    );
+    assert!(!auto_gpu_res.fallback_used);
+    assert_eq!(
+        auto_gpu_res.selection_reason,
+        "fem_eigen.floquet_airbox_dynamic_demag.auto_runtime_gpu"
+    );
 }
 
 #[test]

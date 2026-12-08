@@ -6,7 +6,13 @@ import { DatabaseSync } from "node:sqlite";
 
 import {
   expectedEntrypointForMode,
+  isEvidenceTier,
+  isExecutionAdapter,
+  isExecutionLane,
+  isProductArea,
   isScenarioMode,
+  isTargetRefKind,
+  isTestLevel,
   requiredResourcesForExecution,
   resolveTestRepositoryLayout,
   validateModeAndScope,
@@ -24,12 +30,23 @@ import {
   type AttemptStageRecord,
   type AttemptStageStatus,
   type AttemptTelemetrySummary,
+  type AttemptTestCaseInput,
+  type AttemptTestCaseRecord,
   type AuthUserRecord,
   type AuthoringClientId,
   type AuthoringSessionActionRecord,
   type AuthoringSessionRecord,
+  type BuildIdentitySnapshot,
   type CertifiedAttemptResult,
+  type CiIngestRunRequest,
+  type CiIngestRunResponse,
+  type CommitDiffRecord,
+  type DeclarativeCatalogEntry,
   type EnvironmentRecord,
+  type EvidenceTier,
+  type ExecutionAdapter,
+  type ExecutionLane,
+  type FrozenScenarioPin,
   type GitHubIssueLinkRecord,
   type GpuDeviceTelemetrySummary,
   type HubUserRole,
@@ -42,23 +59,42 @@ import {
   type PipelineStageExecutionState,
   type PortalStatusSnapshot,
   type PortalStreamMessage,
+  type ProductArea,
+  type ProvenanceCompleteness,
+  type ProvisionerCheckoutInfo,
   type ReconcileAttemptInput,
   type ReferenceArtifactInput,
   type ReferenceArtifactRecord,
+  type RegressionDiffAssertion,
+  type RegressionDiffCase,
+  type RegressionMatrixCell,
+  type RegressionMatrixColumn,
+  type RegressionMatrixResponse,
+  type RegressionMatrixRow,
+  type RemoteRefRecord,
   type ResourceReservationRecord,
   type RunAttemptRecord,
   type RunDedupStatus,
+  type RunnerNodeRecord,
   type RunTriggerSource,
   type ScenarioDetailRecord,
   type ScenarioDraftInput,
+  type ScenarioFreshnessRecord,
+  type ScenarioHistoryItem,
+  type ScenarioHistoryResponse,
   type ScenarioManifestV1,
   type ScenarioMode,
   type ScenarioRecord,
+  type ScenarioRegressionSummary,
   type ScenarioVersionDiffRecord,
   type ScenarioVersionRecord,
   type ScheduleInput,
   type ScheduleOccurrenceRecord,
+  type SuiteRunRecord,
+  type SuiteSelector,
   type ScheduleRecord,
+  type TargetRefKind,
+  type TestLevel,
   type TestPipelineInput,
   type TestPipelineRecord,
   type TestSuiteInput,
@@ -98,6 +134,7 @@ import {
   NotFoundError,
   ValidationError,
 } from "./errors.js";
+import { evaluateScenarioFreshness } from "./impact.js";
 import { applyMigrations, seedDefaultEnvironments } from "./migrations.js";
 
 export interface TestLabStoreOptions {
@@ -112,6 +149,10 @@ export interface EnqueueRunInput {
   readonly requested_profile?: string | null;
   readonly target_checkout?: string | null;
   readonly target_commit?: string | null;
+  readonly requested_target_kind?: TargetRefKind | null;
+  readonly requested_ref?: string | null;
+  readonly requested_node_id?: string | null;
+  readonly requested_lane?: ExecutionLane | null;
   readonly target_dirty?: boolean;
   readonly force_rerun?: boolean;
   readonly machine_id?: string | null;
@@ -137,11 +178,13 @@ export function computeValidationKey(input: {
   readonly packageSha256: string;
   readonly requestedProfile: string;
   readonly environmentId?: string | null;
+  readonly requestedLane?: ExecutionLane | null;
 }): string | null {
   if (input.targetDirty) return null;
   const normalizedCommit = typeof input.commitSha === "string" ? input.commitSha.trim().toLowerCase() : "";
   if (!COMMIT_SHA_RE.test(normalizedCommit)) return null;
   const envId = typeof input.environmentId === "string" && input.environmentId.trim() ? input.environmentId.trim() : null;
+  const lane = input.requestedLane && input.requestedLane !== "auto" ? input.requestedLane : null;
   return sha256Json({
     v: 1,
     commit_sha: normalizedCommit,
@@ -149,7 +192,103 @@ export function computeValidationKey(input: {
     package_sha256: input.packageSha256.trim().toLowerCase(),
     profile: input.requestedProfile.trim(),
     ...(envId ? { environment_id: envId } : {}),
+    ...(lane ? { requested_lane: lane } : {}),
   });
+}
+
+function resolveScenarioTaxonomy(
+  input: Pick<
+    ScenarioDraftInput,
+    | "test_level"
+    | "purposes"
+    | "product_area"
+    | "evidence_tier"
+    | "execution_adapter"
+    | "requested_lane"
+    | "repo_suite_key"
+    | "watch_paths"
+    | "catalog_managed"
+  >,
+  manifest: ScenarioManifestV1,
+): {
+  test_level: TestLevel;
+  purposes: string[];
+  product_area: ProductArea;
+  evidence_tier: EvidenceTier;
+  execution_adapter: ExecutionAdapter;
+  requested_lane: ExecutionLane | null;
+  repo_suite_key: string | null;
+  watch_paths: string[];
+  catalog_managed: boolean;
+} {
+  const execution_adapter: ExecutionAdapter = isExecutionAdapter(input.execution_adapter)
+    ? input.execution_adapter
+    : manifest.mode === "ui"
+      ? "playwright_ui"
+      : manifest.target === "fullmag-repo-unit"
+        ? "repo_command"
+        : manifest.target === "github-actions"
+          ? "external_ci"
+          : "fullmag_solver";
+
+  const test_level: TestLevel = isTestLevel(input.test_level)
+    ? input.test_level
+    : execution_adapter === "playwright_ui"
+      ? "ui_e2e"
+      : execution_adapter === "repo_command" || execution_adapter === "external_ci"
+        ? "unit"
+        : "physics_validation";
+
+  const product_area: ProductArea = isProductArea(input.product_area)
+    ? input.product_area
+    : manifest.target.startsWith("fullmag-control-room") || manifest.mode === "ui"
+      ? "control_room"
+      : manifest.target.startsWith("fullmag-solver")
+        ? "fdm"
+        : manifest.target === "fullmag-repo-unit"
+          ? "storage_build"
+          : "other";
+
+  const evidence_tier: EvidenceTier = isEvidenceTier(input.evidence_tier)
+    ? input.evidence_tier
+    : execution_adapter === "repo_command" || execution_adapter === "external_ci"
+      ? "source_unit"
+      : manifest.target.startsWith("fullmag") &&
+          manifest.mode === "ui" &&
+          manifest.ui_scope === "interface_only"
+        ? "runtime_api"
+        : manifest.target.startsWith("fullmag")
+          ? "runtime_solver"
+          : "legacy_compat";
+
+  const purposes = Array.isArray(input.purposes) && input.purposes.length > 0
+    ? Array.from(new Set(input.purposes.map((p) => String(p).trim()).filter(Boolean)))
+    : ["regression"];
+
+  const requested_lane: ExecutionLane | null = isExecutionLane(input.requested_lane)
+    ? input.requested_lane
+    : null;
+
+  const repo_suite_key =
+    typeof input.repo_suite_key === "string" && input.repo_suite_key.trim().length > 0
+      ? input.repo_suite_key.trim()
+      : null;
+
+  const watch_paths = Array.isArray(input.watch_paths)
+    ? Array.from(new Set(input.watch_paths.map((p) => String(p).trim()).filter(Boolean)))
+    : [];
+
+  return {
+    test_level,
+    purposes,
+    product_area,
+    evidence_tier,
+    execution_adapter,
+    requested_lane,
+    repo_suite_key,
+    watch_paths,
+    catalog_managed: input.catalog_managed === true,
+  };
 }
 
 export interface CreateScenarioVersionResult {
@@ -500,6 +639,14 @@ export class TestLabStore {
   private mapVersion(row: Record<string, unknown>): ScenarioVersionRecord {
     const mode = row.mode as ScenarioMode;
     const scenarioId = String(row.scenario_id);
+    const parsedPurposes =
+      typeof row.purposes_json === "string" && row.purposes_json.trim()
+        ? (JSON.parse(row.purposes_json) as string[])
+        : ["regression"];
+    const parsedWatch =
+      typeof row.watch_paths_json === "string" && row.watch_paths_json.trim()
+        ? (JSON.parse(row.watch_paths_json) as string[])
+        : [];
     return {
       version_id: String(row.version_id),
       scenario_id: scenarioId,
@@ -522,6 +669,21 @@ export class TestLabStore {
         row.authoring_session_id === null ? null : String(row.authoring_session_id),
       qualification_status:
         row.qualification_status as ScenarioVersionRecord["qualification_status"],
+      test_level: isTestLevel(row.test_level) ? row.test_level : "integration",
+      purposes: parsedPurposes,
+      product_area: isProductArea(row.product_area) ? row.product_area : "other",
+      evidence_tier: isEvidenceTier(row.evidence_tier) ? row.evidence_tier : "legacy_compat",
+      execution_adapter: isExecutionAdapter(row.execution_adapter)
+        ? row.execution_adapter
+        : mode === "ui"
+          ? "playwright_ui"
+          : "fullmag_solver",
+      requested_lane: isExecutionLane(row.requested_lane) ? row.requested_lane : null,
+      repo_suite_key:
+        row.repo_suite_key === null || row.repo_suite_key === undefined
+          ? null
+          : String(row.repo_suite_key),
+      watch_paths: parsedWatch,
       created_by: String(row.created_by),
       created_at: String(row.created_at),
     };
@@ -530,6 +692,14 @@ export class TestLabStore {
   private mapScenario(row: Record<string, unknown>): ScenarioRecord {
     const mode = row.mode as ScenarioMode;
     const scenarioId = String(row.scenario_id);
+    const parsedPurposes =
+      typeof row.purposes_json === "string" && row.purposes_json.trim()
+        ? (JSON.parse(row.purposes_json) as string[])
+        : ["regression"];
+    const parsedWatch =
+      typeof row.watch_paths_json === "string" && row.watch_paths_json.trim()
+        ? (JSON.parse(row.watch_paths_json) as string[])
+        : [];
     return {
       scenario_id: scenarioId,
       title: String(row.title),
@@ -542,6 +712,22 @@ export class TestLabStore {
       latest_version_id: String(row.latest_version_id),
       latest_version_number: Number(row.latest_version_number),
       layout: resolveTestRepositoryLayout(scenarioId, mode),
+      test_level: isTestLevel(row.test_level) ? row.test_level : "integration",
+      purposes: parsedPurposes,
+      product_area: isProductArea(row.product_area) ? row.product_area : "other",
+      evidence_tier: isEvidenceTier(row.evidence_tier) ? row.evidence_tier : "legacy_compat",
+      execution_adapter: isExecutionAdapter(row.execution_adapter)
+        ? row.execution_adapter
+        : mode === "ui"
+          ? "playwright_ui"
+          : "fullmag_solver",
+      requested_lane: isExecutionLane(row.requested_lane) ? row.requested_lane : null,
+      repo_suite_key:
+        row.repo_suite_key === null || row.repo_suite_key === undefined
+          ? null
+          : String(row.repo_suite_key),
+      watch_paths: parsedWatch,
+      catalog_managed: Boolean(Number(row.catalog_managed ?? 0)),
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
     };
@@ -561,7 +747,21 @@ export class TestLabStore {
     return row ? this.mapEnvironment(row) : null;
   }
 
-  listScenarios(filter: { mode?: string | null; status?: string | null; q?: string | null } = {}): ScenarioRecord[] {
+  listScenarios(
+    filter: {
+      mode?: string | null;
+      status?: string | null;
+      q?: string | null;
+      test_level?: string | null;
+      purpose?: string | null;
+      product_area?: string | null;
+      evidence_tier?: string | null;
+      execution_adapter?: string | null;
+      requested_lane?: string | null;
+      include_freshness?: boolean;
+      ref_name?: string | null;
+    } = {},
+  ): ScenarioRecord[] {
     const clauses: string[] = [];
     const params: (string | number | null)[] = [];
 
@@ -584,6 +784,31 @@ export class TestLabStore {
       params.push(filter.status);
     }
 
+    if (filter.test_level) {
+      clauses.push("test_level = ?");
+      params.push(filter.test_level);
+    }
+
+    if (filter.product_area) {
+      clauses.push("product_area = ?");
+      params.push(filter.product_area);
+    }
+
+    if (filter.evidence_tier) {
+      clauses.push("evidence_tier = ?");
+      params.push(filter.evidence_tier);
+    }
+
+    if (filter.execution_adapter) {
+      clauses.push("execution_adapter = ?");
+      params.push(filter.execution_adapter);
+    }
+
+    if (filter.requested_lane) {
+      clauses.push("requested_lane = ?");
+      params.push(filter.requested_lane);
+    }
+
     if (filter.q && filter.q.trim().length > 0) {
       const pattern = `%${filter.q.trim().toLowerCase()}%`;
       clauses.push(
@@ -596,7 +821,22 @@ export class TestLabStore {
     const rows = this.db
       .prepare(`SELECT * FROM scenarios ${where} ORDER BY updated_at DESC, scenario_id ASC`)
       .all(...params) as Record<string, unknown>[];
-    return rows.map((r) => this.mapScenario(r));
+    let scenarios = rows.map((r) => this.mapScenario(r));
+    if (filter.purpose && filter.purpose.trim().length > 0) {
+      const wanted = filter.purpose.trim();
+      scenarios = scenarios.filter((s) => s.purposes.includes(wanted));
+    }
+    if (filter.include_freshness) {
+      const refName = filter.ref_name?.trim() || "master";
+      const remoteRef = this.getRemoteRef(refName);
+      const diffCache = new Map<string, CommitDiffRecord | null>();
+      const nowMs = Date.now();
+      scenarios = scenarios.map((s) => ({
+        ...s,
+        freshness: this.computeScenarioFreshness(s, refName, remoteRef, diffCache, nowMs),
+      }));
+    }
+    return scenarios;
   }
 
   getScenario(scenarioId: string): ScenarioDetailRecord | null {
@@ -764,14 +1004,17 @@ export class TestLabStore {
 
       const now = nowIso();
       const versionId = `${manifest.scenario_id}@v1`;
+      const taxonomy = resolveScenarioTaxonomy(input, manifest);
 
       this.db
         .prepare(
           `INSERT INTO scenarios (
             scenario_id, title, goal, author, mode, ui_scope, status,
             active_version_id, latest_version_id, latest_version_number,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?)`,
+            test_level, purposes_json, product_area, evidence_tier,
+            execution_adapter, requested_lane, repo_suite_key, watch_paths_json,
+            catalog_managed, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           manifest.scenario_id,
@@ -782,6 +1025,15 @@ export class TestLabStore {
           manifest.mode === "ui" ? (manifest.ui_scope ?? null) : null,
           initialScenarioStatus,
           versionId,
+          taxonomy.test_level,
+          JSON.stringify(taxonomy.purposes),
+          taxonomy.product_area,
+          taxonomy.evidence_tier,
+          taxonomy.execution_adapter,
+          taxonomy.requested_lane,
+          taxonomy.repo_suite_key,
+          JSON.stringify(taxonomy.watch_paths),
+          taxonomy.catalog_managed ? 1 : 0,
           now,
           now,
         );
@@ -793,9 +1045,11 @@ export class TestLabStore {
             mode, ui_scope, entrypoint, target_key, profile_key, timeout_s,
             goal, manifest_yaml, manifest_json, inputs_json, steps_json,
             assertions_json, source_commit, package_sha256, authoring_session_id,
-            qualification_status, idempotency_key, request_payload_hash,
+            qualification_status, test_level, purposes_json, product_area,
+            evidence_tier, execution_adapter, requested_lane, repo_suite_key,
+            watch_paths_json, idempotency_key, request_payload_hash,
             created_by, created_at
-          ) VALUES (?, ?, 1, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, 1, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           versionId,
@@ -816,6 +1070,14 @@ export class TestLabStore {
           packageSha256,
           authoringSessionId,
           initialQualStatus,
+          taxonomy.test_level,
+          JSON.stringify(taxonomy.purposes),
+          taxonomy.product_area,
+          taxonomy.evidence_tier,
+          taxonomy.execution_adapter,
+          taxonomy.requested_lane,
+          taxonomy.repo_suite_key,
+          JSON.stringify(taxonomy.watch_paths),
           key,
           payloadHash,
           author,
@@ -941,6 +1203,22 @@ export class TestLabStore {
       const nextNumber = Number(row.latest_version_number) + 1;
       const versionId = `${scenarioId}@v${nextNumber}`;
       const now = nowIso();
+      const taxonomy = resolveScenarioTaxonomy(
+        {
+          test_level: input.test_level ?? existingScenario.test_level,
+          purposes: input.purposes ?? existingScenario.purposes,
+          product_area: input.product_area ?? existingScenario.product_area,
+          evidence_tier: input.evidence_tier ?? existingScenario.evidence_tier,
+          execution_adapter: input.execution_adapter ?? existingScenario.execution_adapter,
+          requested_lane:
+            input.requested_lane !== undefined ? input.requested_lane : existingScenario.requested_lane,
+          repo_suite_key:
+            input.repo_suite_key !== undefined ? input.repo_suite_key : existingScenario.repo_suite_key,
+          watch_paths: input.watch_paths ?? existingScenario.watch_paths,
+          catalog_managed: input.catalog_managed ?? existingScenario.catalog_managed,
+        },
+        manifest,
+      );
 
       this.db
         .prepare(
@@ -949,9 +1227,11 @@ export class TestLabStore {
             mode, ui_scope, entrypoint, target_key, profile_key, timeout_s,
             goal, manifest_yaml, manifest_json, inputs_json, steps_json,
             assertions_json, source_commit, package_sha256, authoring_session_id,
-            qualification_status, idempotency_key, request_payload_hash,
+            qualification_status, test_level, purposes_json, product_area,
+            evidence_tier, execution_adapter, requested_lane, repo_suite_key,
+            watch_paths_json, idempotency_key, request_payload_hash,
             created_by, created_at
-          ) VALUES (?, ?, ?, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           versionId,
@@ -973,6 +1253,14 @@ export class TestLabStore {
           packageSha256,
           authoringSessionId,
           nextQualStatus,
+          taxonomy.test_level,
+          JSON.stringify(taxonomy.purposes),
+          taxonomy.product_area,
+          taxonomy.evidence_tier,
+          taxonomy.execution_adapter,
+          taxonomy.requested_lane,
+          taxonomy.repo_suite_key,
+          JSON.stringify(taxonomy.watch_paths),
           key,
           payloadHash,
           author,
@@ -990,7 +1278,10 @@ export class TestLabStore {
         .prepare(
           `UPDATE scenarios
              SET title = ?, goal = ?, ui_scope = ?, status = ?, latest_version_id = ?,
-                 latest_version_number = ?, updated_at = ?
+                 latest_version_number = ?, test_level = ?, purposes_json = ?,
+                 product_area = ?, evidence_tier = ?, execution_adapter = ?,
+                 requested_lane = ?, repo_suite_key = ?, watch_paths_json = ?,
+                 catalog_managed = ?, updated_at = ?
            WHERE scenario_id = ?`,
         )
         .run(
@@ -1000,6 +1291,15 @@ export class TestLabStore {
           nextScenarioStatus,
           versionId,
           nextNumber,
+          taxonomy.test_level,
+          JSON.stringify(taxonomy.purposes),
+          taxonomy.product_area,
+          taxonomy.evidence_tier,
+          taxonomy.execution_adapter,
+          taxonomy.requested_lane,
+          taxonomy.repo_suite_key,
+          JSON.stringify(taxonomy.watch_paths),
+          taxonomy.catalog_managed ? 1 : 0,
           now,
           scenarioId,
         );
@@ -1431,6 +1731,21 @@ export class TestLabStore {
           }
         : null;
 
+      const caseRows = this.db
+        .prepare("SELECT * FROM attempt_test_cases WHERE attempt_id = ? ORDER BY created_at ASC, name ASC")
+        .all(attemptId) as Record<string, unknown>[];
+      const cases: AttemptTestCaseRecord[] = caseRows.map((c) => ({
+        case_id: String(c.case_id),
+        attempt_id: String(c.attempt_id),
+        name: String(c.name),
+        suite_name: c.suite_name === null || c.suite_name === undefined ? null : String(c.suite_name),
+        status: c.status as AttemptTestCaseRecord["status"],
+        duration_ms:
+          c.duration_ms === null || c.duration_ms === undefined ? null : Number(c.duration_ms),
+        message: c.message === null || c.message === undefined ? null : String(c.message),
+        created_at: String(c.created_at),
+      }));
+
       return {
         attempt_id: attemptId,
         lab_run_id: String(row.lab_run_id),
@@ -1450,6 +1765,85 @@ export class TestLabStore {
           row.target_commit === null || row.target_commit === undefined
             ? null
             : String(row.target_commit),
+        requested_commit_sha:
+          row.requested_commit_sha === null || row.requested_commit_sha === undefined
+            ? null
+            : String(row.requested_commit_sha),
+        executed_commit_sha:
+          row.executed_commit_sha === null || row.executed_commit_sha === undefined
+            ? null
+            : String(row.executed_commit_sha),
+        commit_mismatch: Boolean(Number(row.commit_mismatch ?? 0)),
+        requested_target_kind: isTargetRefKind(row.requested_target_kind)
+          ? row.requested_target_kind
+          : null,
+        requested_ref:
+          row.requested_ref === null || row.requested_ref === undefined
+            ? null
+            : String(row.requested_ref),
+        requested_node_id:
+          row.requested_node_id === null || row.requested_node_id === undefined
+            ? null
+            : String(row.requested_node_id),
+        requested_lane: isExecutionLane(row.requested_lane) ? row.requested_lane : null,
+        executed_commit_date:
+          row.executed_commit_date === null || row.executed_commit_date === undefined
+            ? null
+            : String(row.executed_commit_date),
+        executed_worktree_state:
+          row.executed_worktree_state === "clean" ||
+          row.executed_worktree_state === "dirty" ||
+          row.executed_worktree_state === "unknown"
+            ? row.executed_worktree_state
+            : null,
+        executed_source_snapshot_sha256:
+          row.executed_source_snapshot_sha256 === null ||
+          row.executed_source_snapshot_sha256 === undefined
+            ? null
+            : String(row.executed_source_snapshot_sha256),
+        executed_built_at_utc:
+          row.executed_built_at_utc === null || row.executed_built_at_utc === undefined
+            ? null
+            : String(row.executed_built_at_utc),
+        executed_product_version:
+          row.executed_product_version === null || row.executed_product_version === undefined
+            ? null
+            : String(row.executed_product_version),
+        resolved_lane: isExecutionLane(row.resolved_lane) ? row.resolved_lane : null,
+        provenance_completeness:
+          row.provenance_completeness === "verified" ||
+          row.provenance_completeness === "incomplete_snapshot"
+            ? row.provenance_completeness
+            : "legacy",
+        missing_provenance_fields:
+          typeof row.missing_provenance_fields_json === "string" &&
+          row.missing_provenance_fields_json.trim()
+            ? (JSON.parse(row.missing_provenance_fields_json) as string[])
+            : [],
+        external_source:
+          row.external_source === null || row.external_source === undefined
+            ? null
+            : String(row.external_source),
+        external_run_id:
+          row.external_run_id === null || row.external_run_id === undefined
+            ? null
+            : String(row.external_run_id),
+        external_run_attempt:
+          row.external_run_attempt === null || row.external_run_attempt === undefined
+            ? null
+            : Number(row.external_run_attempt),
+        external_job_id:
+          row.external_job_id === null || row.external_job_id === undefined
+            ? null
+            : String(row.external_job_id),
+        external_job_url:
+          row.external_job_url === null || row.external_job_url === undefined
+            ? null
+            : String(row.external_job_url),
+        external_pr_number:
+          row.external_pr_number === null || row.external_pr_number === undefined
+            ? null
+            : Number(row.external_pr_number),
         target_dirty: Boolean(row.target_dirty),
         provision_mode:
           row.provision_mode === null || row.provision_mode === undefined
@@ -1476,6 +1870,7 @@ export class TestLabStore {
         stages,
         reservations,
         evidence,
+        cases,
         telemetry,
         artifacts,
         result: parsedResult,
@@ -1521,6 +1916,85 @@ export class TestLabStore {
         row.target_commit === null || row.target_commit === undefined
           ? null
           : String(row.target_commit),
+      requested_commit_sha:
+        row.requested_commit_sha === null || row.requested_commit_sha === undefined
+          ? null
+          : String(row.requested_commit_sha),
+      executed_commit_sha:
+        row.executed_commit_sha === null || row.executed_commit_sha === undefined
+          ? null
+          : String(row.executed_commit_sha),
+      commit_mismatch: Boolean(Number(row.commit_mismatch ?? 0)),
+      requested_target_kind: isTargetRefKind(row.requested_target_kind)
+        ? row.requested_target_kind
+        : null,
+      requested_ref:
+        row.requested_ref === null || row.requested_ref === undefined
+          ? null
+          : String(row.requested_ref),
+      requested_node_id:
+        row.requested_node_id === null || row.requested_node_id === undefined
+          ? null
+          : String(row.requested_node_id),
+      requested_lane: isExecutionLane(row.requested_lane) ? row.requested_lane : null,
+      executed_commit_date:
+        row.executed_commit_date === null || row.executed_commit_date === undefined
+          ? null
+          : String(row.executed_commit_date),
+      executed_worktree_state:
+        row.executed_worktree_state === "clean" ||
+        row.executed_worktree_state === "dirty" ||
+        row.executed_worktree_state === "unknown"
+          ? row.executed_worktree_state
+          : null,
+      executed_source_snapshot_sha256:
+        row.executed_source_snapshot_sha256 === null ||
+        row.executed_source_snapshot_sha256 === undefined
+          ? null
+          : String(row.executed_source_snapshot_sha256),
+      executed_built_at_utc:
+        row.executed_built_at_utc === null || row.executed_built_at_utc === undefined
+          ? null
+          : String(row.executed_built_at_utc),
+      executed_product_version:
+        row.executed_product_version === null || row.executed_product_version === undefined
+          ? null
+          : String(row.executed_product_version),
+      resolved_lane: isExecutionLane(row.resolved_lane) ? row.resolved_lane : null,
+      provenance_completeness:
+        row.provenance_completeness === "verified" ||
+        row.provenance_completeness === "incomplete_snapshot"
+          ? row.provenance_completeness
+          : "legacy",
+      missing_provenance_fields:
+        typeof row.missing_provenance_fields_json === "string" &&
+        row.missing_provenance_fields_json.trim()
+          ? (JSON.parse(row.missing_provenance_fields_json) as string[])
+          : [],
+      external_source:
+        row.external_source === null || row.external_source === undefined
+          ? null
+          : String(row.external_source),
+      external_run_id:
+        row.external_run_id === null || row.external_run_id === undefined
+          ? null
+          : String(row.external_run_id),
+      external_run_attempt:
+        row.external_run_attempt === null || row.external_run_attempt === undefined
+          ? null
+          : Number(row.external_run_attempt),
+      external_job_id:
+        row.external_job_id === null || row.external_job_id === undefined
+          ? null
+          : String(row.external_job_id),
+      external_job_url:
+        row.external_job_url === null || row.external_job_url === undefined
+          ? null
+          : String(row.external_job_url),
+      external_pr_number:
+        row.external_pr_number === null || row.external_pr_number === undefined
+          ? null
+          : Number(row.external_pr_number),
       target_dirty: Boolean(Number(row.target_dirty ?? 0)),
       validation_key:
         row.validation_key === null || row.validation_key === undefined
@@ -1585,12 +2059,26 @@ export class TestLabStore {
       typeof input.target_commit === "string" && input.target_commit.trim().length > 0
         ? input.target_commit.trim().toLowerCase()
         : null;
+    const requestedTargetKind: TargetRefKind | null = isTargetRefKind(input.requested_target_kind)
+      ? input.requested_target_kind
+      : null;
+    const requestedRef =
+      typeof input.requested_ref === "string" && input.requested_ref.trim().length > 0
+        ? input.requested_ref.trim()
+        : null;
+    const requestedNodeId =
+      typeof input.requested_node_id === "string" && input.requested_node_id.trim().length > 0
+        ? input.requested_node_id.trim()
+        : null;
+    const rawRequestedLane: ExecutionLane | null = isExecutionLane(input.requested_lane)
+      ? input.requested_lane
+      : null;
     const targetDirty = Boolean(input.target_dirty);
     const forceRerun = Boolean(input.force_rerun);
     const machineId =
       typeof input.machine_id === "string" && input.machine_id.trim().length > 0
         ? input.machine_id.trim()
-        : null;
+        : requestedNodeId;
     const triggeredByUserId =
       typeof input.triggered_by_user_id === "string" && input.triggered_by_user_id.trim().length > 0
         ? input.triggered_by_user_id.trim()
@@ -1619,6 +2107,10 @@ export class TestLabStore {
       requested_profile: rawRequestedProfile,
       ...(rawTargetCheckout ? { target_checkout: rawTargetCheckout } : {}),
       ...(rawTargetCommit ? { target_commit: rawTargetCommit } : {}),
+      ...(requestedTargetKind ? { requested_target_kind: requestedTargetKind } : {}),
+      ...(requestedRef ? { requested_ref: requestedRef } : {}),
+      ...(requestedNodeId ? { requested_node_id: requestedNodeId } : {}),
+      ...(rawRequestedLane ? { requested_lane: rawRequestedLane } : {}),
       ...(targetDirty ? { target_dirty: true } : {}),
       ...(forceRerun ? { force_rerun: true } : {}),
       ...(machineId ? { machine_id: machineId } : {}),
@@ -1666,8 +2158,12 @@ export class TestLabStore {
         );
       }
 
+      const requestedLane: ExecutionLane | null = rawRequestedLane ?? version.requested_lane ?? null;
       const requestedProfile = rawRequestedProfile ?? version.profile;
-      const needsGpu = profileRequiresGpu(requestedProfile);
+      const needsGpu =
+        profileRequiresGpu(requestedProfile) ||
+        requestedLane === "fdm_gpu" ||
+        requestedLane === "fem_gpu";
       const envs = this.listEnvironments();
 
       const envSatisfiesCapabilities = (env: EnvironmentRecord): boolean => {
@@ -1734,13 +2230,15 @@ export class TestLabStore {
         }
       } else {
         const compatible = envs.filter(envSatisfiesCapabilities);
+        // Exact target_key ownership MUST take precedence over generic checkout-provisioner matching
+        // (e.g. `fullmag-repo-unit` -> `env-fullmag-repo-unit`, not `env-fullmag-solver`).
         resolvedEnv =
+          compatible.find((e) => e.status === "online" && e.target_key === version.target) ??
           (rawTargetCheckout
             ? compatible.find(
                 (e) => e.status === "online" && e.capabilities.includes("fullmag-checkout-provision"),
               )
             : undefined) ??
-          compatible.find((e) => e.status === "online" && e.target_key === version.target) ??
           compatible.find((e) => e.status === "online" && e.default_profile === requestedProfile) ??
           compatible.find(
             (e) => e.status === "online" && !e.capabilities.includes("fullmag-checkout-provision"),
@@ -1780,6 +2278,7 @@ export class TestLabStore {
         packageSha256: version.package_sha256,
         requestedProfile,
         environmentId: resolvedEnv.environment_id,
+        requestedLane,
       });
 
       if (validationKey && !forceRerun) {
@@ -1823,10 +2322,12 @@ export class TestLabStore {
           `INSERT INTO lab_runs (
             lab_run_id, trigger_source, scenario_id, version_id, mode, ui_scope,
             environment_id, requested_profile, target_checkout, target_commit,
+            requested_commit_sha, executed_commit_sha, commit_mismatch,
+            requested_target_kind, requested_ref, requested_node_id, requested_lane,
             target_dirty, validation_key, machine_id, triggered_by_user_id,
             provision_mode, status, verdict, idempotency_key,
             request_payload_hash, requested_by, cancel_requested_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, NULL, ?, ?)`,
         )
         .run(
           labRunId,
@@ -1839,6 +2340,11 @@ export class TestLabStore {
           requestedProfile,
           rawTargetCheckout,
           rawTargetCommit,
+          rawTargetCommit,
+          requestedTargetKind,
+          requestedRef,
+          requestedNodeId,
+          requestedLane,
           targetDirty ? 1 : 0,
           validationKey,
           machineId,
@@ -1856,9 +2362,11 @@ export class TestLabStore {
           `INSERT INTO run_attempts (
             attempt_id, lab_run_id, attempt_number, scenario_id, version_id,
             mode, ui_scope, environment_id, requested_profile,
-            target_checkout, target_commit, target_dirty, provision_mode,
+            target_checkout, target_commit, requested_commit_sha, executed_commit_sha, commit_mismatch,
+            requested_target_kind, requested_ref, requested_node_id, requested_lane,
+            target_dirty, provision_mode,
             status, wait_reason, lease_generation, queued_at, created_at, updated_at
-          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)`,
+          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)`,
         )
         .run(
           attemptId,
@@ -1871,6 +2379,11 @@ export class TestLabStore {
           requestedProfile,
           rawTargetCheckout,
           rawTargetCommit,
+          rawTargetCommit,
+          requestedTargetKind,
+          requestedRef,
+          requestedNodeId,
+          requestedLane,
           targetDirty ? 1 : 0,
           rawProvisionMode,
           initialWaitReason,
@@ -1965,10 +2478,10 @@ export class TestLabStore {
     return { run, reused: outcome.reused, dedup_status: outcome.dedupStatus };
   }
 
-  listRuns(filter: { mode?: string | null; status?: string | null } = {}): LabRunRecord[] {
+  listRuns(filter: { mode?: string | null; status?: string | null; limit?: number | null } = {}): LabRunRecord[] {
     this.reconcileExpiredLeases();
     const clauses: string[] = [];
-    const params: string[] = [];
+    const params: (string | number)[] = [];
     if (filter.mode) {
       if (!isScenarioMode(filter.mode)) {
         throw new ValidationError("Nieprawidłowy filtr mode.");
@@ -1981,8 +2494,15 @@ export class TestLabStore {
       params.push(filter.status);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limitSql =
+      typeof filter.limit === "number" && Number.isFinite(filter.limit) && filter.limit > 0
+        ? " LIMIT ?"
+        : "";
+    if (limitSql) {
+      params.push(Math.floor(filter.limit!));
+    }
     const rows = this.db
-      .prepare(`SELECT * FROM lab_runs ${where} ORDER BY created_at DESC`)
+      .prepare(`SELECT * FROM lab_runs ${where} ORDER BY created_at DESC${limitSql}`)
       .all(...params) as Record<string, unknown>[];
     return rows.map((row) => this.mapRun(row));
   }
@@ -2095,6 +2615,9 @@ export class TestLabStore {
       }
     });
 
+    this.advancePipelineRunsForRun(labRunId);
+    this.advanceSuiteRunsForRun(labRunId);
+
     const updated = this.getRun(labRunId);
     if (!updated) {
       throw new NotFoundError(`Nie znaleziono wykonania '${labRunId}'.`);
@@ -2143,6 +2666,10 @@ export class TestLabStore {
     const environmentIds = Array.isArray(input.environment_ids)
       ? input.environment_ids.map(String)
       : [];
+    const nodeId =
+      typeof input.node_id === "string" && input.node_id.trim().length > 0
+        ? input.node_id.trim()
+        : null;
     const now = nowIso();
 
     this.runInTransaction(() => {
@@ -2160,13 +2687,15 @@ export class TestLabStore {
           .prepare(
             `UPDATE workers
                 SET supported_modes_json = ?, capabilities_json = ?,
-                    environment_ids_json = ?, status = 'online', last_heartbeat_at = ?
+                    environment_ids_json = ?, node_id = COALESCE(?, node_id),
+                    status = 'online', last_heartbeat_at = ?
               WHERE worker_id = ?`,
           )
           .run(
             JSON.stringify(modes),
             JSON.stringify(capabilities),
             JSON.stringify(environmentIds),
+            nodeId,
             now,
             workerId,
           );
@@ -2174,13 +2703,14 @@ export class TestLabStore {
         this.db
           .prepare(
             `INSERT INTO workers (
-              worker_id, worker_type, supported_modes_json, capabilities_json,
+              worker_id, worker_type, node_id, supported_modes_json, capabilities_json,
               environment_ids_json, status, last_heartbeat_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, 'online', ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?)`,
           )
           .run(
             workerId,
             input.worker_type,
+            nodeId,
             JSON.stringify(modes),
             JSON.stringify(capabilities),
             JSON.stringify(environmentIds),
@@ -2208,6 +2738,7 @@ export class TestLabStore {
       return {
         worker_id: String(row.worker_id),
         worker_type: row.worker_type as WorkerType,
+        node_id: row.node_id === null || row.node_id === undefined ? null : String(row.node_id),
         supported_modes: JSON.parse(String(row.supported_modes_json)) as ScenarioMode[],
         capabilities: JSON.parse(String(row.capabilities_json)) as string[],
         environment_ids: JSON.parse(String(row.environment_ids_json)) as string[],
@@ -2310,6 +2841,10 @@ export class TestLabStore {
 
       let effectiveCapabilities: string[];
       let restrictedEnvs: Set<string> | null = null;
+      let effectiveNodeId: string | null =
+        typeof request.node_id === "string" && request.node_id.trim().length > 0
+          ? request.node_id.trim()
+          : null;
 
       if (existingWorker) {
         if (String(existingWorker.worker_type) !== request.worker_type) {
@@ -2317,6 +2852,9 @@ export class TestLabStore {
             `Wykonawca '${workerId}' jest zarejestrowany jako '${String(existingWorker.worker_type)}', nie '${request.worker_type}'.`,
             "WORKER_TYPE_MISMATCH",
           );
+        }
+        if (!effectiveNodeId && typeof existingWorker.node_id === "string" && existingWorker.node_id.trim()) {
+          effectiveNodeId = existingWorker.node_id.trim();
         }
         const registeredCaps = JSON.parse(String(existingWorker.capabilities_json)) as string[];
         const registeredEnvs = JSON.parse(String(existingWorker.environment_ids_json)) as string[];
@@ -2338,8 +2876,8 @@ export class TestLabStore {
         }
 
         this.db
-          .prepare("UPDATE workers SET last_heartbeat_at = ? WHERE worker_id = ?")
-          .run(now, workerId);
+          .prepare("UPDATE workers SET node_id = COALESCE(?, node_id), last_heartbeat_at = ? WHERE worker_id = ?")
+          .run(effectiveNodeId, now, workerId);
       } else {
         effectiveCapabilities = Array.isArray(request.capabilities)
           ? request.capabilities.map(String)
@@ -2353,13 +2891,14 @@ export class TestLabStore {
         this.db
           .prepare(
             `INSERT INTO workers (
-              worker_id, worker_type, supported_modes_json, capabilities_json,
+              worker_id, worker_type, node_id, supported_modes_json, capabilities_json,
               environment_ids_json, status, last_heartbeat_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, 'online', ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?)`,
           )
           .run(
             workerId,
             request.worker_type,
+            effectiveNodeId,
             JSON.stringify(allowedModes),
             JSON.stringify(effectiveCapabilities),
             JSON.stringify(initialEnvs),
@@ -2380,6 +2919,13 @@ export class TestLabStore {
         const attemptId = String(candidate.attempt_id);
         const envId = String(candidate.environment_id);
         if (restrictedEnvs && !restrictedEnvs.has(envId)) {
+          continue;
+        }
+        const candidateNodeId =
+          typeof candidate.requested_node_id === "string" && candidate.requested_node_id.trim()
+            ? candidate.requested_node_id.trim()
+            : null;
+        if (candidateNodeId && effectiveNodeId !== candidateNodeId) {
           continue;
         }
 
@@ -2556,6 +3102,27 @@ export class TestLabStore {
             candidate.target_checkout === null || candidate.target_checkout === undefined
               ? null
               : String(candidate.target_checkout),
+          requested_commit_sha:
+            candidate.requested_commit_sha === null || candidate.requested_commit_sha === undefined
+              ? null
+              : String(candidate.requested_commit_sha),
+          requested_target_kind: isTargetRefKind(candidate.requested_target_kind)
+            ? candidate.requested_target_kind
+            : null,
+          requested_ref:
+            candidate.requested_ref === null || candidate.requested_ref === undefined
+              ? null
+              : String(candidate.requested_ref),
+          requested_node_id:
+            candidate.requested_node_id === null || candidate.requested_node_id === undefined
+              ? null
+              : String(candidate.requested_node_id),
+          requested_lane: isExecutionLane(candidate.requested_lane)
+            ? candidate.requested_lane
+            : version.requested_lane,
+          evidence_tier: version.evidence_tier,
+          execution_adapter: version.execution_adapter,
+          repo_suite_key: version.repo_suite_key,
           provision_mode:
             candidate.provision_mode === null || candidate.provision_mode === undefined
               ? null
@@ -2873,19 +3440,15 @@ export class TestLabStore {
       }
 
       if (req.target_commit || req.target_software_version) {
-        this.db
-          .prepare(
-            `UPDATE run_attempts
-                SET target_commit = COALESCE(?, target_commit),
-                    target_software_version = COALESCE(?, target_software_version),
-                    updated_at = ?
-              WHERE attempt_id = ?`,
-          )
-          .run(req.target_commit ?? null, req.target_software_version ?? null, now, attemptId);
-        if (req.target_commit) {
+        const reportedSha =
+          typeof req.target_commit === "string" && req.target_commit.trim().length > 0
+            ? req.target_commit.trim().toLowerCase()
+            : null;
+        if (reportedSha) {
           const runMeta = this.db
             .prepare(
-              `SELECT r.scenario_id, r.version_id, r.environment_id, r.requested_profile, r.target_dirty, v.package_sha256
+              `SELECT r.scenario_id, r.version_id, r.environment_id, r.requested_profile,
+                      r.requested_lane, r.target_dirty, r.requested_commit_sha, v.package_sha256
                  FROM lab_runs r
                  JOIN scenario_versions v ON v.version_id = r.version_id
                 WHERE r.lab_run_id = ?`,
@@ -2896,29 +3459,75 @@ export class TestLabStore {
                 version_id: string;
                 environment_id: string;
                 requested_profile: string;
+                requested_lane: string | null;
                 target_dirty: number;
+                requested_commit_sha: string | null;
                 package_sha256: string;
               }
             | undefined;
-          const computedKey = runMeta
-            ? computeValidationKey({
-                commitSha: req.target_commit,
-                targetDirty: Boolean(runMeta.target_dirty),
-                scenarioId: runMeta.scenario_id,
-                packageSha256: runMeta.package_sha256,
-                requestedProfile: runMeta.requested_profile,
-                environmentId: runMeta.environment_id,
-              })
-            : null;
+          const requestedSha =
+            typeof runMeta?.requested_commit_sha === "string" &&
+            runMeta.requested_commit_sha.trim().length > 0
+              ? runMeta.requested_commit_sha.trim().toLowerCase()
+              : null;
+          const isCommitMismatch = Boolean(requestedSha && reportedSha !== requestedSha);
+          const computedKey =
+            !isCommitMismatch && runMeta
+              ? computeValidationKey({
+                  commitSha: reportedSha,
+                  targetDirty: Boolean(runMeta.target_dirty),
+                  scenarioId: runMeta.scenario_id,
+                  packageSha256: runMeta.package_sha256,
+                  requestedProfile: runMeta.requested_profile,
+                  environmentId: runMeta.environment_id,
+                  requestedLane: isExecutionLane(runMeta.requested_lane) ? runMeta.requested_lane : null,
+                })
+              : null;
+          this.db
+            .prepare(
+              `UPDATE run_attempts
+                  SET target_commit = ?,
+                      executed_commit_sha = ?,
+                      commit_mismatch = CASE WHEN ? = 1 THEN 1 ELSE commit_mismatch END,
+                      target_software_version = COALESCE(?, target_software_version),
+                      updated_at = ?
+                WHERE attempt_id = ?`,
+            )
+            .run(
+              reportedSha,
+              reportedSha,
+              isCommitMismatch ? 1 : 0,
+              req.target_software_version ?? null,
+              now,
+              attemptId,
+            );
           this.db
             .prepare(
               `UPDATE lab_runs
                   SET target_commit = ?,
-                      validation_key = COALESCE(validation_key, ?),
+                      executed_commit_sha = ?,
+                      commit_mismatch = CASE WHEN ? = 1 THEN 1 ELSE commit_mismatch END,
+                      validation_key = ?,
                       updated_at = ?
                 WHERE lab_run_id = ?`,
             )
-            .run(req.target_commit, computedKey, now, labRunId);
+            .run(
+              reportedSha,
+              reportedSha,
+              isCommitMismatch ? 1 : 0,
+              isCommitMismatch ? null : computedKey,
+              now,
+              labRunId,
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE run_attempts
+                  SET target_software_version = COALESCE(?, target_software_version),
+                      updated_at = ?
+                WHERE attempt_id = ?`,
+            )
+            .run(req.target_software_version ?? null, now, attemptId);
         }
       }
 
@@ -3255,12 +3864,21 @@ export class TestLabStore {
           };
         }
 
+        const actualUnit = (extractedActual.unit ?? assertion.unit).trim();
+        const refRecordUnit = refRecord.unit.trim();
+        const refPayloadUnit = extractedRef.unit?.trim() ?? null;
+        const refUnitConflict = Boolean(refPayloadUnit && refRecordUnit && refPayloadUnit !== refRecordUnit);
+        const referenceUnit = refUnitConflict
+          ? `${refPayloadUnit}!=${refRecordUnit}`
+          : (refPayloadUnit ?? refRecordUnit);
+
         const comparison = evaluateNumericClose({
           actual: extractedActual.value,
           reference: extractedRef.value,
           atol: assertion.atol,
           rtol: assertion.rtol,
-          actualUnit: extractedActual.unit ?? assertion.unit,
+          actualUnit,
+          referenceUnit,
           expectedUnit: assertion.unit,
         });
 
@@ -3275,13 +3893,13 @@ export class TestLabStore {
             reference_id: refRecord.reference_id,
             expected: {
               value: extractedRef.value,
-              unit: extractedRef.unit ?? refRecord.unit,
+              unit: refPayloadUnit ?? refRecordUnit,
               reference_sha256: refSha,
               field: assertion.reference.field,
             },
             observed: {
               value: extractedActual.value,
-              unit: extractedActual.unit ?? assertion.unit,
+              unit: actualUnit,
               field: assertion.actual.field,
             },
             deviation: {
@@ -3291,6 +3909,9 @@ export class TestLabStore {
               reason: comparison.reason,
               atol: assertion.atol,
               rtol: assertion.rtol,
+              actual_unit: actualUnit,
+              reference_unit: refPayloadUnit ?? refRecordUnit,
+              assertion_unit: assertion.unit,
             },
             passed: comparison.passed,
             observed_at: now,
@@ -3572,8 +4193,53 @@ export class TestLabStore {
         });
       }
 
+      const persistedCases: AttemptTestCaseRecord[] = [];
+      if (Array.isArray(req.cases) && req.cases.length > 0) {
+        const caseStmt = this.db.prepare(
+          `INSERT INTO attempt_test_cases (
+            case_id, attempt_id, name, suite_name, status, duration_ms, message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const item of req.cases) {
+          const caseId = `tc_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+          const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : "unnamed_case";
+          const suiteName =
+            typeof item.suite_name === "string" && item.suite_name.trim()
+              ? item.suite_name.trim()
+              : null;
+          const status: AttemptTestCaseRecord["status"] =
+            item.status === "passed" ||
+            item.status === "failed" ||
+            item.status === "skipped" ||
+            item.status === "error"
+              ? item.status
+              : "error";
+          const durationMs =
+            typeof item.duration_ms === "number" && Number.isFinite(item.duration_ms)
+              ? item.duration_ms
+              : null;
+          const message =
+            typeof item.message === "string" && item.message.trim().length > 0
+              ? item.message.trim().slice(0, 4000)
+              : null;
+          caseStmt.run(caseId, attemptId, name, suiteName, status, durationMs, message, now);
+          persistedCases.push({
+            case_id: caseId,
+            attempt_id: attemptId,
+            name,
+            suite_name: suiteName,
+            status,
+            duration_ms: durationMs,
+            message,
+            created_at: now,
+          });
+        }
+      }
+
+      const evidenceTier: EvidenceTier = version?.evidence_tier ?? "legacy_compat";
       const requiresSolver =
         version !== null &&
+        evidenceTier !== "source_unit" &&
         (version.mode === "solver_headless" ||
           (version.mode === "ui" && version.ui_scope === "interface_and_solver"));
 
@@ -3669,12 +4335,190 @@ export class TestLabStore {
           );
       }
 
+      const buildIdentity = req.build_identity ?? null;
+      const buildCommit =
+        typeof buildIdentity?.git_commit === "string" && buildIdentity.git_commit.trim().length > 0
+          ? buildIdentity.git_commit.trim().toLowerCase()
+          : null;
+      const requestedShaAtComplete =
+        typeof attempt.requested_commit_sha === "string" && attempt.requested_commit_sha.trim().length > 0
+          ? attempt.requested_commit_sha.trim().toLowerCase()
+          : null;
+      const reportedCompleteSha =
+        typeof (req.executed_commit_sha ?? req.target_commit) === "string" &&
+        String(req.executed_commit_sha ?? req.target_commit).trim().length > 0
+          ? String(req.executed_commit_sha ?? req.target_commit).trim().toLowerCase()
+          : null;
+      const stageReportedSha =
+        typeof attempt.executed_commit_sha === "string" && attempt.executed_commit_sha.trim().length > 0
+          ? attempt.executed_commit_sha.trim().toLowerCase()
+          : null;
+      const effectiveExecutedSha =
+        reportedCompleteSha ??
+        buildCommit ??
+        stageReportedSha;
+      const binaryMatchesGit = (gitSha: string, binSha: string): boolean => {
+        if (gitSha === binSha) return true;
+        if (binSha.length >= 7 && gitSha.startsWith(binSha)) return true;
+        if (gitSha.length >= 7 && binSha.startsWith(gitSha)) return true;
+        return false;
+      };
+      const checkoutShaForBinaryCheck = reportedCompleteSha ?? stageReportedSha;
+      const hasBinaryCommitMismatch = Boolean(
+        checkoutShaForBinaryCheck &&
+          buildCommit &&
+          !binaryMatchesGit(checkoutShaForBinaryCheck, buildCommit),
+      );
+      const hasCommitMismatch =
+        Boolean(Number(attempt.commit_mismatch ?? 0)) ||
+        hasBinaryCommitMismatch ||
+        Boolean(
+          requestedShaAtComplete &&
+            effectiveExecutedSha &&
+            !binaryMatchesGit(requestedShaAtComplete, effectiveExecutedSha),
+        ) ||
+        Boolean(
+          requestedShaAtComplete &&
+            buildCommit &&
+            !binaryMatchesGit(requestedShaAtComplete, buildCommit),
+        );
+
+      const executedCommitDate =
+        typeof req.executed_commit_date === "string" && req.executed_commit_date.trim().length > 0
+          ? req.executed_commit_date.trim()
+          : null;
+      const executedWorktreeState: "clean" | "dirty" | "unknown" | null =
+        buildIdentity?.worktree_state === "clean" ||
+        buildIdentity?.worktree_state === "dirty" ||
+        buildIdentity?.worktree_state === "unknown"
+          ? buildIdentity.worktree_state
+          : Boolean(Number(attempt.target_dirty ?? 0))
+            ? "dirty"
+            : "clean";
+      const executedSnapshotSha =
+        typeof buildIdentity?.source_snapshot_sha256 === "string" &&
+        buildIdentity.source_snapshot_sha256.trim().length > 0
+          ? buildIdentity.source_snapshot_sha256.trim()
+          : null;
+      const executedBuiltAt =
+        typeof buildIdentity?.built_at_utc === "string" && buildIdentity.built_at_utc.trim().length > 0
+          ? buildIdentity.built_at_utc.trim()
+          : null;
+      const executedProductVersion =
+        typeof buildIdentity?.product_version === "string" &&
+        buildIdentity.product_version.trim().length > 0
+          ? buildIdentity.product_version.trim()
+          : req.target_software_version ?? null;
+      const requestedLane: ExecutionLane | null = isExecutionLane(attempt.requested_lane)
+        ? attempt.requested_lane
+        : version?.requested_lane ?? null;
+      const resolvedLane: ExecutionLane | null = isExecutionLane(req.resolved_lane)
+        ? req.resolved_lane
+        : null;
+
+      // Graduated Evidence Tier verification (Wariant A)
+      const missingProvenanceFields: string[] = [];
+      let provenanceCompleteness: ProvenanceCompleteness = "legacy";
+      let laneMismatch = false;
+      const evidenceReasons: string[] = [];
+
+      if (evidenceTier === "source_unit") {
+        if (!effectiveExecutedSha) {
+          missingProvenanceFields.push("executed_commit_sha");
+          if (req.status === "completed") {
+            evidenceReasons.push("MISSING_EXECUTED_COMMIT_SHA");
+          }
+        }
+        if (
+          executedWorktreeState === "dirty" &&
+          (!executedSnapshotSha || executedSnapshotSha === "unknown")
+        ) {
+          missingProvenanceFields.push("source_snapshot_sha256");
+          provenanceCompleteness = "incomplete_snapshot";
+        } else {
+          provenanceCompleteness = effectiveExecutedSha ? "verified" : "incomplete_snapshot";
+        }
+        if (req.status === "completed") {
+          if (persistedCases.length === 0) {
+            evidenceReasons.push("MISSING_TEST_CASES");
+          } else if (persistedCases.some((c) => c.status === "failed" || c.status === "error")) {
+            evidenceReasons.push("TEST_CASE_FAILED");
+          }
+        }
+      } else if (evidenceTier === "runtime_api" || evidenceTier === "runtime_solver") {
+        if (!buildIdentity || !buildCommit) {
+          missingProvenanceFields.push("build_identity.git_commit");
+        }
+        if (!buildIdentity || !executedBuiltAt) {
+          missingProvenanceFields.push("build_identity.built_at_utc");
+        }
+        if (!executedSnapshotSha || executedSnapshotSha.toLowerCase() === "unknown") {
+          missingProvenanceFields.push("build_identity.source_snapshot_sha256");
+        }
+        if (req.status === "completed" && (!buildIdentity || !buildCommit || !executedBuiltAt)) {
+          evidenceReasons.push("MISSING_BUILD_IDENTITY");
+        }
+        if (evidenceTier === "runtime_solver" && req.status === "completed") {
+          if (!targetExecutionId || targetExecutionId.startsWith("exec_")) {
+            missingProvenanceFields.push("target_execution_id");
+            evidenceReasons.push("UNVERIFIED_EXECUTION_ID");
+          }
+          if (!resolvedLane) {
+            missingProvenanceFields.push("resolved_lane");
+            evidenceReasons.push("MISSING_RESOLVED_LANE");
+          } else if (requestedLane && requestedLane !== "auto" && resolvedLane !== requestedLane) {
+            laneMismatch = true;
+            evidenceReasons.push(`LANE_MISMATCH:requested=${requestedLane}:resolved=${resolvedLane}`);
+          }
+        }
+        const hasCoreIdentity = Boolean(buildCommit && executedBuiltAt);
+        const hasValidSnapshot = Boolean(
+          executedSnapshotSha && executedSnapshotSha.toLowerCase() !== "unknown",
+        );
+        provenanceCompleteness =
+          hasCoreIdentity && hasValidSnapshot
+            ? "verified"
+            : hasCoreIdentity
+              ? "incomplete_snapshot"
+              : "incomplete_snapshot";
+      } else {
+        // legacy_compat (neutral self-tests)
+        if (buildCommit && executedBuiltAt) {
+          provenanceCompleteness =
+            executedSnapshotSha && executedSnapshotSha.toLowerCase() !== "unknown"
+              ? "verified"
+              : "incomplete_snapshot";
+        } else {
+          provenanceCompleteness = "legacy";
+        }
+      }
+
       let finalVerdict: Verdict;
-      let evaluationReasons: string[] = [...portalIncompleteReasons];
+      let evaluationReasons: string[] = [...portalIncompleteReasons, ...evidenceReasons];
+      if (hasCommitMismatch) {
+        evaluationReasons.push(
+          hasBinaryCommitMismatch
+            ? `BINARY_COMMIT_MISMATCH:git=${reportedCompleteSha ?? "unknown"}:binary=${buildCommit ?? "unknown"}`
+            : `COMMIT_SHA_MISMATCH:requested=${requestedShaAtComplete ?? "unknown"}:executed=${effectiveExecutedSha ?? "unknown"}`,
+        );
+      }
       if (req.status === "cancelled") {
         finalVerdict = "cancelled";
+      } else if (hasCommitMismatch) {
+        finalVerdict = "infra_error";
+      } else if (laneMismatch) {
+        finalVerdict = "failed";
       } else if (req.verdict === "infra_error" || req.verdict === "timed_out") {
         finalVerdict = req.verdict;
+      } else if (version && evidenceTier === "source_unit") {
+        const hasFailedCases = persistedCases.some((c) => c.status === "failed" || c.status === "error");
+        if (req.status === "failed" || hasFailedCases) {
+          finalVerdict = "failed";
+        } else if (evidenceReasons.length > 0 || portalIncompleteReasons.length > 0) {
+          finalVerdict = "incomplete";
+        } else {
+          finalVerdict = "passed";
+        }
       } else if (version) {
         const evaluation = evaluateAttemptVerdict({
           mode: version.mode,
@@ -3687,7 +4531,13 @@ export class TestLabStore {
           targetExecutionId,
           telemetryComplete,
         });
-        evaluationReasons = Array.from(new Set([...portalIncompleteReasons, ...evaluation.reasons]));
+        evaluationReasons = Array.from(
+          new Set([
+            ...portalIncompleteReasons,
+            ...evidenceReasons,
+            ...evaluation.reasons,
+          ]),
+        );
         if (req.status === "failed") {
           finalVerdict = req.verdict === "incomplete" ? "incomplete" : "failed";
         } else if (
@@ -3695,7 +4545,10 @@ export class TestLabStore {
           evaluation.verdict === "passed"
         ) {
           finalVerdict = req.verdict;
-        } else if (portalIncompleteReasons.length > 0 && evaluation.verdict === "passed") {
+        } else if (
+          (portalIncompleteReasons.length > 0 || evidenceReasons.length > 0) &&
+          evaluation.verdict === "passed"
+        ) {
           finalVerdict = "incomplete";
         } else {
           finalVerdict = evaluation.verdict;
@@ -3806,6 +4659,17 @@ export class TestLabStore {
                   lease_generation = ?,
                   resolved_profile = COALESCE(?, resolved_profile),
                   target_software_version = COALESCE(?, target_software_version),
+                  target_commit = COALESCE(?, target_commit),
+                  executed_commit_sha = COALESCE(?, executed_commit_sha),
+                  executed_commit_date = COALESCE(?, executed_commit_date),
+                  executed_worktree_state = COALESCE(?, executed_worktree_state),
+                  executed_source_snapshot_sha256 = COALESCE(?, executed_source_snapshot_sha256),
+                  executed_built_at_utc = COALESCE(?, executed_built_at_utc),
+                  executed_product_version = COALESCE(?, executed_product_version),
+                  resolved_lane = COALESCE(?, resolved_lane),
+                  provenance_completeness = ?,
+                  missing_provenance_fields_json = ?,
+                  commit_mismatch = CASE WHEN ? = 1 THEN 1 ELSE commit_mismatch END,
                   target_execution_id = ?,
                   solver_duration_ms = COALESCE(?, solver_duration_ms),
                   result_json = ?,
@@ -3820,6 +4684,17 @@ export class TestLabStore {
           fencedGeneration,
           req.resolved_profile ?? null,
           req.target_software_version ?? null,
+          effectiveExecutedSha,
+          effectiveExecutedSha,
+          executedCommitDate,
+          executedWorktreeState,
+          executedSnapshotSha,
+          executedBuiltAt,
+          executedProductVersion,
+          resolvedLane,
+          provenanceCompleteness,
+          JSON.stringify(missingProvenanceFields),
+          hasCommitMismatch ? 1 : 0,
           targetExecutionId,
           req.solver_duration_ms ?? null,
           finalResultText,
@@ -3833,13 +4708,65 @@ export class TestLabStore {
         : req.status === "cancelled"
           ? "cancelled"
           : "completed";
+      const effectiveTargetDirty =
+        Boolean(Number(attempt.target_dirty ?? 0)) || executedWorktreeState === "dirty";
+      const cacheEligible =
+        !hasCommitMismatch &&
+        !effectiveTargetDirty &&
+        Boolean(effectiveExecutedSha) &&
+        (finalVerdict === "passed" || finalVerdict === "failed");
+      const finalValidationKey =
+        cacheEligible && version
+          ? computeValidationKey({
+              commitSha: effectiveExecutedSha,
+              targetDirty: false,
+              scenarioId: String(attempt.scenario_id),
+              packageSha256: version.package_sha256,
+              requestedProfile: String(attempt.requested_profile),
+              environmentId: String(attempt.environment_id),
+              requestedLane,
+            })
+          : null;
       this.db
         .prepare(
           `UPDATE lab_runs
-              SET status = ?, verdict = ?, updated_at = ?
+              SET status = ?,
+                  verdict = ?,
+                  target_dirty = CASE WHEN ? = 1 THEN 1 ELSE target_dirty END,
+                  target_commit = COALESCE(?, target_commit),
+                  executed_commit_sha = COALESCE(?, executed_commit_sha),
+                  executed_commit_date = COALESCE(?, executed_commit_date),
+                  executed_worktree_state = COALESCE(?, executed_worktree_state),
+                  executed_source_snapshot_sha256 = COALESCE(?, executed_source_snapshot_sha256),
+                  executed_built_at_utc = COALESCE(?, executed_built_at_utc),
+                  executed_product_version = COALESCE(?, executed_product_version),
+                  resolved_lane = COALESCE(?, resolved_lane),
+                  provenance_completeness = ?,
+                  missing_provenance_fields_json = ?,
+                  commit_mismatch = CASE WHEN ? = 1 THEN 1 ELSE commit_mismatch END,
+                  validation_key = ?,
+                  updated_at = ?
             WHERE lab_run_id = ?`,
         )
-        .run(nextRunStatus, finalVerdict, now, String(attempt.lab_run_id));
+        .run(
+          nextRunStatus,
+          finalVerdict,
+          effectiveTargetDirty ? 1 : 0,
+          effectiveExecutedSha,
+          effectiveExecutedSha,
+          executedCommitDate,
+          executedWorktreeState,
+          executedSnapshotSha,
+          executedBuiltAt,
+          executedProductVersion,
+          resolvedLane,
+          provenanceCompleteness,
+          JSON.stringify(missingProvenanceFields),
+          hasCommitMismatch ? 1 : 0,
+          finalValidationKey,
+          now,
+          String(attempt.lab_run_id),
+        );
 
       if (needsReconciliation) {
         this.db
@@ -3955,6 +4882,7 @@ export class TestLabStore {
     });
 
     this.advancePipelineRunsForRun(labRunId);
+    this.advanceSuiteRunsForRun(labRunId);
 
     const run = this.getRun(labRunId);
     if (!run) throw new NotFoundError(`Nie znaleziono wykonania '${labRunId}'.`);
@@ -4930,6 +5858,10 @@ export class TestLabStore {
       description: String(row.description ?? ""),
       version_number: Number(row.version_number),
       scenario_ids: JSON.parse(String(row.scenario_ids_json)) as string[],
+      selector:
+        typeof row.selector_json === "string" && row.selector_json.trim()
+          ? (JSON.parse(row.selector_json) as SuiteSelector)
+          : null,
       created_by: String(row.created_by),
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
@@ -4956,8 +5888,9 @@ export class TestLabStore {
     const scenarioIds = Array.isArray(input.scenario_ids)
       ? Array.from(new Set(input.scenario_ids.map((s) => String(s).trim()).filter(Boolean)))
       : [];
-    if (scenarioIds.length === 0) {
-      throw new ValidationError("Zestaw musi zawierać co najmniej jeden scenariusz.");
+    const selectorJson = input.selector ? JSON.stringify(input.selector) : null;
+    if (scenarioIds.length === 0 && !selectorJson) {
+      throw new ValidationError("Zestaw musi zawierać co najmniej jeden scenariusz lub selektor.");
     }
     for (const sid of scenarioIds) {
       if (!this.getScenario(sid)) {
@@ -4976,15 +5909,16 @@ export class TestLabStore {
       this.db
         .prepare(
           `INSERT INTO test_suites (
-            suite_id, name, description, version_number, scenario_ids_json,
+            suite_id, name, description, version_number, scenario_ids_json, selector_json,
             created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)`,
         )
         .run(
           suiteId,
           name,
           typeof input.description === "string" ? input.description.trim() : "",
           JSON.stringify(scenarioIds),
+          selectorJson,
           input.created_by?.trim() || "operator",
           now,
           now,
@@ -5003,8 +5937,9 @@ export class TestLabStore {
     const nextScenarioIds = Array.isArray(patch.scenario_ids)
       ? Array.from(new Set(patch.scenario_ids.map((s) => String(s).trim()).filter(Boolean)))
       : [...existing.scenario_ids];
-    if (nextScenarioIds.length === 0) {
-      throw new ValidationError("Zestaw musi zawierać co najmniej jeden scenariusz.");
+    const nextSelector = patch.selector !== undefined ? patch.selector : (existing.selector ?? null);
+    if (nextScenarioIds.length === 0 && !nextSelector) {
+      throw new ValidationError("Zestaw musi zawierać co najmniej jeden scenariusz lub selektor.");
     }
     for (const sid of nextScenarioIds) {
       if (!this.getScenario(sid)) {
@@ -5016,11 +5951,163 @@ export class TestLabStore {
       .prepare(
         `UPDATE test_suites
             SET name = ?, description = ?, version_number = version_number + 1,
-                scenario_ids_json = ?, updated_at = ?
+                scenario_ids_json = ?, selector_json = ?, updated_at = ?
           WHERE suite_id = ?`,
       )
-      .run(nextName, nextDesc, JSON.stringify(nextScenarioIds), now, suiteId);
+      .run(
+        nextName,
+        nextDesc,
+        JSON.stringify(nextScenarioIds),
+        nextSelector ? JSON.stringify(nextSelector) : null,
+        now,
+        suiteId,
+      );
     return this.getSuite(suiteId)!;
+  }
+
+  private mapSuiteRun(row: Record<string, unknown>): SuiteRunRecord {
+    return {
+      suite_run_id: String(row.suite_run_id),
+      suite_id: String(row.suite_id),
+      suite_version: Number(row.suite_version),
+      trigger_source: row.trigger_source as RunTriggerSource,
+      environment_id: row.environment_id === null ? null : String(row.environment_id),
+      target_checkout: row.target_checkout === null ? null : String(row.target_checkout),
+      target_commit: row.target_commit === null ? null : String(row.target_commit),
+      target_ref_kind: isTargetRefKind(row.target_ref_kind) ? row.target_ref_kind : null,
+      target_ref:
+        row.target_ref === null || row.target_ref === undefined ? null : String(row.target_ref),
+      target_node_id:
+        row.target_node_id === null || row.target_node_id === undefined
+          ? null
+          : String(row.target_node_id),
+      target_dirty: Boolean(Number(row.target_dirty ?? 0)),
+      status: row.status as SuiteRunRecord["status"],
+      verdict: row.verdict === null ? null : (row.verdict as Verdict),
+      frozen_items: JSON.parse(String(row.frozen_items_json ?? "[]")) as FrozenScenarioPin[],
+      run_ids: JSON.parse(String(row.run_ids_json ?? "[]")) as string[],
+      total_count: Number(row.total_count ?? 0),
+      passed_count: Number(row.passed_count ?? 0),
+      failed_count: Number(row.failed_count ?? 0),
+      incomplete_count: Number(row.incomplete_count ?? 0),
+      requested_by: String(row.requested_by),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  listSuiteRuns(limit = 50): SuiteRunRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM suite_runs ORDER BY created_at DESC LIMIT ?")
+      .all(Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
+    return rows.map((r) => this.mapSuiteRun(r));
+  }
+
+  getSuiteRun(suiteRunId: string): SuiteRunRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM suite_runs WHERE suite_run_id = ?")
+      .get(suiteRunId) as Record<string, unknown> | undefined;
+    return row ? this.mapSuiteRun(row) : null;
+  }
+
+  private recomputeSuiteRun(suiteRunId: string): SuiteRunRecord | null {
+    const srun = this.getSuiteRun(suiteRunId);
+    if (!srun) return null;
+    const missingCount = srun.frozen_items.filter((it) => it.missing).length;
+    const totalCount = srun.frozen_items.length;
+    const childRuns = srun.run_ids
+      .map((rid) => this.getRun(rid))
+      .filter((r): r is LabRunRecord => r !== null);
+
+    let passedCount = 0;
+    let failedCount = missingCount;
+    let incompleteCount = 0;
+    let anyActive = false;
+
+    for (const run of childRuns) {
+      if (run.status === "queued" || run.status === "running" || run.status === "reconciling") {
+        anyActive = true;
+      } else if (run.verdict === "passed") {
+        passedCount += 1;
+      } else if (run.verdict === "incomplete") {
+        incompleteCount += 1;
+      } else {
+        failedCount += 1;
+      }
+    }
+
+    const expectedRuns = totalCount - missingCount;
+    if (childRuns.length < expectedRuns) {
+      failedCount += expectedRuns - childRuns.length;
+    }
+
+    let finalStatus: SuiteRunRecord["status"] = anyActive ? "running" : "completed";
+    let finalVerdict: Verdict | null = null;
+    if (!anyActive) {
+      if (totalCount === 0 || missingCount > 0 || failedCount > 0) {
+        finalVerdict = "failed";
+      } else if (incompleteCount > 0) {
+        finalVerdict = "incomplete";
+      } else if (passedCount === totalCount) {
+        finalVerdict = "passed";
+      } else {
+        finalVerdict = "failed";
+      }
+      finalStatus = "completed";
+    }
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE suite_runs
+            SET status = ?, verdict = ?, total_count = ?, passed_count = ?,
+                failed_count = ?, incomplete_count = ?, updated_at = ?
+          WHERE suite_run_id = ?`,
+      )
+      .run(
+        finalStatus,
+        finalVerdict,
+        totalCount,
+        passedCount,
+        failedCount,
+        incompleteCount,
+        now,
+        suiteRunId,
+      );
+    return this.getSuiteRun(suiteRunId);
+  }
+
+  private advanceSuiteRunsForRun(labRunId: string): void {
+    const activeRows = this.db
+      .prepare("SELECT suite_run_id, run_ids_json FROM suite_runs WHERE status IN ('queued', 'running')")
+      .all() as Array<{ suite_run_id: string; run_ids_json: string }>;
+    for (const row of activeRows) {
+      const runIds = JSON.parse(row.run_ids_json) as string[];
+      if (runIds.includes(labRunId)) {
+        this.recomputeSuiteRun(row.suite_run_id);
+      }
+    }
+  }
+
+  private freezeScenarioIds(scenarioIds: readonly string[]): FrozenScenarioPin[] {
+    const unique = Array.from(new Set(scenarioIds));
+    return unique.map((sid) => {
+      const scenario = this.getScenario(sid);
+      if (!scenario) {
+        return { scenario_id: sid, version_id: null, package_sha256: null, missing: true };
+      }
+      const pinnedVersionId = scenario.active_version_id ?? scenario.latest_version_id;
+      const version = this.getVersion(pinnedVersionId);
+      if (!version) {
+        return { scenario_id: sid, version_id: null, package_sha256: null, missing: true };
+      }
+      return {
+        scenario_id: sid,
+        version_id: version.version_id,
+        package_sha256: version.package_sha256,
+        missing: false,
+      };
+    });
   }
 
   runSuite(
@@ -5028,17 +6115,88 @@ export class TestLabStore {
     options: {
       environment_id?: string | null;
       target_checkout?: string | null;
+      target_commit?: string | null;
+      target_ref_kind?: TargetRefKind | null;
+      target_ref?: string | null;
+      target_node_id?: string | null;
+      requested_lane?: ExecutionLane | null;
+      target_dirty?: boolean;
+      force_rerun?: boolean;
+      machine_id?: string | null;
       provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
       trigger_source?: RunTriggerSource;
       requested_by?: string;
       idempotency_key?: string | null;
     } = {},
-  ): { suite: TestSuiteRecord; runs: LabRunRecord[] } {
+  ): { suite: TestSuiteRecord; suite_run: SuiteRunRecord; runs: LabRunRecord[] } {
     const suite = this.getSuite(suiteId);
     if (!suite) throw new NotFoundError(`Nie znaleziono zestawu '${suiteId}'.`);
+
+    const suiteIdemKey = options.idempotency_key ? `suite:${options.idempotency_key}` : null;
+    if (suiteIdemKey) {
+      const existingRow = this.db
+        .prepare("SELECT suite_run_id FROM suite_runs WHERE idempotency_key = ?")
+        .get(suiteIdemKey) as { suite_run_id: string } | undefined;
+      if (existingRow) {
+        const existingSuiteRun = this.getSuiteRun(existingRow.suite_run_id)!;
+        const existingRuns = existingSuiteRun.run_ids
+          .map((rid) => this.getRun(rid))
+          .filter((r): r is LabRunRecord => r !== null);
+        return { suite, suite_run: existingSuiteRun, runs: existingRuns };
+      }
+    }
+
+    // Resolve dynamic selector (if present) merged with explicit scenario_ids before freezing campaign.
+    const resolvedIds = new Set<string>(suite.scenario_ids);
+    if (suite.selector) {
+      const allScenarios = this.listScenarios();
+      for (const sc of allScenarios) {
+        if (suite.selector.test_levels?.length && !suite.selector.test_levels.includes(sc.test_level)) {
+          continue;
+        }
+        if (
+          suite.selector.product_areas?.length &&
+          !suite.selector.product_areas.includes(sc.product_area)
+        ) {
+          continue;
+        }
+        if (
+          suite.selector.purposes?.length &&
+          !suite.selector.purposes.some((p) => sc.purposes.includes(p))
+        ) {
+          continue;
+        }
+        if (
+          suite.selector.lanes?.length &&
+          (!sc.requested_lane || !suite.selector.lanes.includes(sc.requested_lane))
+        ) {
+          continue;
+        }
+        resolvedIds.add(sc.scenario_id);
+      }
+    }
+    const frozenItems = this.freezeScenarioIds(Array.from(resolvedIds));
+    const targetCommit =
+      typeof options.target_commit === "string" && options.target_commit.trim().length > 0
+        ? options.target_commit.trim().toLowerCase()
+        : null;
+    const targetRefKind: TargetRefKind | null = isTargetRefKind(options.target_ref_kind)
+      ? options.target_ref_kind
+      : null;
+    const targetRef =
+      typeof options.target_ref === "string" && options.target_ref.trim().length > 0
+        ? options.target_ref.trim()
+        : null;
+    const targetNodeId =
+      typeof options.target_node_id === "string" && options.target_node_id.trim().length > 0
+        ? options.target_node_id.trim()
+        : null;
+    const targetDirty = Boolean(options.target_dirty);
+    const forceRerun = Boolean(options.force_rerun);
     const runs: LabRunRecord[] = [];
-    for (const sid of suite.scenario_ids) {
-      const scenario = this.getScenario(sid);
+    for (const pin of frozenItems) {
+      if (pin.missing || !pin.version_id) continue;
+      const scenario = this.getScenario(pin.scenario_id);
       if (!scenario) continue;
       const envForScenario =
         options.environment_id &&
@@ -5046,17 +6204,63 @@ export class TestLabStore {
           ? options.environment_id
           : null;
       const { run } = this.enqueueRun({
-        scenario_id: sid,
+        scenario_id: pin.scenario_id,
+        version_id: pin.version_id,
         environment_id: envForScenario,
         target_checkout: options.target_checkout ?? null,
+        target_commit: targetCommit,
+        requested_target_kind: targetRefKind,
+        requested_ref: targetRef,
+        requested_node_id: targetNodeId,
+        requested_lane: options.requested_lane ?? null,
+        target_dirty: targetDirty,
+        force_rerun: forceRerun,
+        machine_id: options.machine_id ?? targetNodeId,
         provision_mode: options.provision_mode ?? null,
         trigger_source: options.trigger_source ?? "portal",
         requested_by: options.requested_by ?? "operator",
-        idempotency_key: options.idempotency_key ? `${options.idempotency_key}:${sid}` : null,
+        idempotency_key: options.idempotency_key ? `${options.idempotency_key}:${pin.scenario_id}` : null,
       });
       runs.push(run);
     }
-    return { suite, runs };
+
+    const now = nowIso();
+    const suiteRunId = `srun_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    this.db
+      .prepare(
+        `INSERT INTO suite_runs (
+          suite_run_id, suite_id, suite_version, trigger_source,
+          environment_id, target_checkout, target_commit, target_ref_kind, target_ref, target_node_id,
+          target_dirty, force_rerun,
+          status, verdict, frozen_items_json, run_ids_json,
+          total_count, passed_count, failed_count, incomplete_count,
+          requested_by, idempotency_key, request_payload_hash, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, ?, ?, 0, 0, 0, ?, ?, NULL, ?, ?)`,
+      )
+      .run(
+        suiteRunId,
+        suite.suite_id,
+        suite.version_number,
+        options.trigger_source ?? "portal",
+        options.environment_id ?? null,
+        options.target_checkout ?? null,
+        targetCommit,
+        targetRefKind,
+        targetRef,
+        targetNodeId,
+        targetDirty ? 1 : 0,
+        forceRerun ? 1 : 0,
+        JSON.stringify(frozenItems),
+        JSON.stringify(runs.map((r) => r.lab_run_id)),
+        frozenItems.length,
+        options.requested_by ?? "operator",
+        options.idempotency_key ? `suite:${options.idempotency_key}` : null,
+        now,
+        now,
+      );
+    const suiteRun = this.recomputeSuiteRun(suiteRunId)!;
+    this.emitStream("suite_run.updated", { suite_run: suiteRun });
+    return { suite, suite_run: suiteRun, runs };
   }
 
   private validatePipelineDag(stages: readonly PipelineStageDefinition[]): PipelineStageDefinition[] {
@@ -5226,6 +6430,18 @@ export class TestLabStore {
       trigger_source: row.trigger_source as RunTriggerSource,
       environment_id: row.environment_id === null ? null : String(row.environment_id),
       target_checkout: row.target_checkout === null ? null : String(row.target_checkout),
+      target_commit:
+        row.target_commit === null || row.target_commit === undefined
+          ? null
+          : String(row.target_commit),
+      target_ref_kind: isTargetRefKind(row.target_ref_kind) ? row.target_ref_kind : null,
+      target_ref:
+        row.target_ref === null || row.target_ref === undefined ? null : String(row.target_ref),
+      target_node_id:
+        row.target_node_id === null || row.target_node_id === undefined
+          ? null
+          : String(row.target_node_id),
+      target_dirty: Boolean(Number(row.target_dirty ?? 0)),
       status: row.status as PipelineRunRecord["status"],
       verdict: row.verdict === null ? null : (row.verdict as Verdict),
       stages: JSON.parse(String(row.stage_states_json)) as PipelineStageExecutionState[],
@@ -5255,6 +6471,12 @@ export class TestLabStore {
     options: {
       environment_id?: string | null;
       target_checkout?: string | null;
+      target_commit?: string | null;
+      target_ref_kind?: TargetRefKind | null;
+      target_ref?: string | null;
+      target_node_id?: string | null;
+      target_dirty?: boolean;
+      force_rerun?: boolean;
       provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
       trigger_source?: RunTriggerSource;
       requested_by?: string;
@@ -5263,11 +6485,34 @@ export class TestLabStore {
   ): { pipeline_run: PipelineRunRecord; reused: boolean } {
     const pipeline = this.getPipeline(pipelineId);
     if (!pipeline) throw new NotFoundError(`Nie znaleziono pipeline'u '${pipelineId}'.`);
+    const targetCommit =
+      typeof options.target_commit === "string" && options.target_commit.trim().length > 0
+        ? options.target_commit.trim().toLowerCase()
+        : null;
+    const targetRefKind: TargetRefKind | null = isTargetRefKind(options.target_ref_kind)
+      ? options.target_ref_kind
+      : null;
+    const targetRef =
+      typeof options.target_ref === "string" && options.target_ref.trim().length > 0
+        ? options.target_ref.trim()
+        : null;
+    const targetNodeId =
+      typeof options.target_node_id === "string" && options.target_node_id.trim().length > 0
+        ? options.target_node_id.trim()
+        : null;
+    const targetDirty = Boolean(options.target_dirty);
+    const forceRerun = Boolean(options.force_rerun);
     const key = options.idempotency_key?.trim() || null;
     const payloadHash = sha256Json({
       pipeline_id: pipelineId,
       environment_id: options.environment_id ?? null,
       target_checkout: options.target_checkout ?? null,
+      target_commit: targetCommit,
+      target_ref_kind: targetRefKind,
+      target_ref: targetRef,
+      target_node_id: targetNodeId,
+      target_dirty: targetDirty,
+      force_rerun: forceRerun,
       trigger_source: options.trigger_source ?? "portal",
       requested_by: options.requested_by ?? "operator",
     });
@@ -5289,6 +6534,23 @@ export class TestLabStore {
 
     const now = nowIso();
     const pipelineRunId = `prun_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const frozenStages = pipeline.stages.map((st) => {
+      const ids: string[] = [];
+      if (st.suite_id) {
+        const suite = this.getSuite(st.suite_id);
+        if (suite) ids.push(...suite.scenario_ids);
+      }
+      if (st.scenario_ids) {
+        ids.push(...st.scenario_ids);
+      }
+      return {
+        stage_id: st.stage_id,
+        name: st.name,
+        depends_on: [...st.depends_on],
+        required: st.required !== false,
+        frozen_scenarios: this.freezeScenarioIds(ids),
+      };
+    });
     const initialStages: PipelineStageExecutionState[] = pipeline.stages.map((st) => ({
       stage_id: st.stage_id,
       name: st.name,
@@ -5301,10 +6563,12 @@ export class TestLabStore {
       .prepare(
         `INSERT INTO pipeline_runs (
           pipeline_run_id, pipeline_id, pipeline_version, trigger_source,
-          environment_id, target_checkout, status, verdict,
+          environment_id, target_checkout, target_commit, target_ref_kind, target_ref, target_node_id,
+          target_dirty, force_rerun,
+          frozen_stages_json, status, verdict,
           stage_states_json, run_ids_json, requested_by,
           idempotency_key, request_payload_hash, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, ?, '[]', ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, '[]', ?, ?, ?, ?, ?)`,
       )
       .run(
         pipelineRunId,
@@ -5313,6 +6577,13 @@ export class TestLabStore {
         options.trigger_source ?? "portal",
         options.environment_id ?? null,
         options.target_checkout ?? null,
+        targetCommit,
+        targetRefKind,
+        targetRef,
+        targetNodeId,
+        targetDirty ? 1 : 0,
+        forceRerun ? 1 : 0,
+        JSON.stringify(frozenStages),
         JSON.stringify(initialStages),
         options.requested_by ?? "operator",
         key,
@@ -5343,12 +6614,53 @@ export class TestLabStore {
     pipelineRunId: string,
     provisionMode: "reuse_or_build" | "rebuild" | "none" | null,
   ): void {
-    const prun = this.getPipelineRun(pipelineRunId);
-    if (!prun || prun.status === "completed" || prun.status === "cancelled") return;
+    const rawRow = this.db
+      .prepare("SELECT * FROM pipeline_runs WHERE pipeline_run_id = ?")
+      .get(pipelineRunId) as Record<string, unknown> | undefined;
+    if (!rawRow) return;
+    const prun = this.mapPipelineRun(rawRow);
+    if (prun.status === "completed" || prun.status === "cancelled") return;
     const pipeline = this.getPipeline(prun.pipeline_id);
-    if (!pipeline) return;
 
-    const defsById = new Map(pipeline.stages.map((s) => [s.stage_id, s]));
+    interface FrozenPipelineStage {
+      readonly stage_id: string;
+      readonly name: string;
+      readonly depends_on: readonly string[];
+      readonly required: boolean;
+      readonly frozen_scenarios: readonly FrozenScenarioPin[];
+    }
+
+    let frozenStages: FrozenPipelineStage[];
+    if (rawRow.frozen_stages_json) {
+      frozenStages = JSON.parse(String(rawRow.frozen_stages_json)) as FrozenPipelineStage[];
+    } else if (pipeline) {
+      frozenStages = pipeline.stages.map((st) => {
+        const ids: string[] = [];
+        if (st.suite_id) {
+          const suite = this.getSuite(st.suite_id);
+          if (suite) ids.push(...suite.scenario_ids);
+        }
+        if (st.scenario_ids) ids.push(...st.scenario_ids);
+        return {
+          stage_id: st.stage_id,
+          name: st.name,
+          depends_on: st.depends_on,
+          required: st.required !== false,
+          frozen_scenarios: this.freezeScenarioIds(ids),
+        };
+      });
+    } else {
+      return;
+    }
+
+    const inheritedCommit =
+      rawRow.target_commit === null || rawRow.target_commit === undefined
+        ? null
+        : String(rawRow.target_commit);
+    const inheritedDirty = Boolean(Number(rawRow.target_dirty ?? 0));
+    const inheritedForceRerun = Boolean(Number(rawRow.force_rerun ?? 0));
+
+    const defsById = new Map(frozenStages.map((s) => [s.stage_id, s]));
     const states: PipelineStageExecutionState[] = prun.stages.map((s) => ({ ...s, run_ids: [...s.run_ids] }));
     const allRunIds = new Set<string>(prun.run_ids);
 
@@ -5356,14 +6668,32 @@ export class TestLabStore {
     for (let i = 0; i < states.length; i += 1) {
       const st = states[i]!;
       if (st.status !== "running") continue;
+      const def = defsById.get(st.stage_id);
       const runs = st.run_ids.map((id) => this.getRun(id)).filter((r): r is LabRunRecord => r !== null);
-      if (runs.length === 0) continue;
+      if (runs.length < st.run_ids.length) {
+        states[i] = {
+          ...st,
+          status: "failed",
+          blocked_reason: "Brak części wyników wykonań potomnych w wymaganym etapie.",
+        };
+        continue;
+      }
+      if (runs.length === 0) {
+        states[i] = {
+          ...st,
+          status: def?.required !== false ? "failed" : "skipped",
+          blocked_reason: def?.required !== false ? "EMPTY_REQUIRED_STAGE" : null,
+        };
+        continue;
+      }
       const allTerminal = runs.every((r) => r.status === "completed" || r.status === "cancelled");
       if (!allTerminal) continue;
-      const allPassed = runs.every((r) => r.verdict === "passed");
+      const expectedCount = def?.frozen_scenarios.length ?? st.run_ids.length;
+      const allPassed = runs.length === expectedCount && runs.every((r) => r.verdict === "passed");
       states[i] = {
         ...st,
         status: allPassed ? "passed" : "failed",
+        blocked_reason: allPassed ? null : st.blocked_reason,
       };
     }
 
@@ -5383,7 +6713,9 @@ export class TestLabStore {
           const depDef = defsById.get(depId);
           return (
             depState &&
-            (depState.status === "failed" || depState.status === "blocked") &&
+            (depState.status === "failed" ||
+              depState.status === "blocked" ||
+              (depState.status === "skipped" && depDef?.required !== false)) &&
             depDef?.required !== false
           );
         });
@@ -5399,33 +6731,44 @@ export class TestLabStore {
 
         const depsReady = def.depends_on.every((depId) => {
           const depState = byId.get(depId);
-          return depState && (depState.status === "passed" || (depState.status === "failed" && defsById.get(depId)?.required === false));
+          const depDef = defsById.get(depId);
+          return (
+            depState &&
+            (depState.status === "passed" ||
+              ((depState.status === "failed" || depState.status === "skipped") &&
+                depDef?.required === false))
+          );
         });
         if (!depsReady) continue;
 
-        // Dispatch scenarios for this stage!
-        const scenarioIds: string[] = [];
-        if (def.suite_id) {
-          const suite = this.getSuite(def.suite_id);
-          if (suite) scenarioIds.push(...suite.scenario_ids);
-        }
-        if (def.scenario_ids) {
-          scenarioIds.push(...def.scenario_ids);
-        }
-        const uniqueScenarioIds = Array.from(new Set(scenarioIds));
+        const missingIds: string[] = [];
         const dispatchedIds: string[] = [];
-        for (const sid of uniqueScenarioIds) {
-          const scenario = this.getScenario(sid);
-          if (!scenario) continue;
+        for (const pin of def.frozen_scenarios) {
+          if (pin.missing || !pin.version_id) {
+            missingIds.push(pin.scenario_id);
+            continue;
+          }
+          const scenario = this.getScenario(pin.scenario_id);
+          if (!scenario) {
+            missingIds.push(pin.scenario_id);
+            continue;
+          }
           const envForScenario =
             prun.environment_id &&
             this.getEnvironment(prun.environment_id)?.supported_modes.includes(scenario.mode)
               ? prun.environment_id
               : null;
           const { run } = this.enqueueRun({
-            scenario_id: sid,
+            scenario_id: pin.scenario_id,
+            version_id: pin.version_id,
             environment_id: envForScenario,
             target_checkout: prun.target_checkout,
+            target_commit: inheritedCommit,
+            requested_target_kind: prun.target_ref_kind ?? null,
+            requested_ref: prun.target_ref ?? null,
+            requested_node_id: prun.target_node_id ?? null,
+            target_dirty: inheritedDirty,
+            force_rerun: inheritedForceRerun,
             provision_mode: provisionMode,
             trigger_source: prun.trigger_source,
             requested_by: prun.requested_by,
@@ -5433,11 +6776,46 @@ export class TestLabStore {
           dispatchedIds.push(run.lab_run_id);
           allRunIds.add(run.lab_run_id);
         }
-        states[i] = {
-          ...st,
-          status: dispatchedIds.length > 0 ? "running" : "skipped",
-          run_ids: dispatchedIds,
-        };
+
+        if (def.required !== false && (missingIds.length > 0 || dispatchedIds.length === 0)) {
+          states[i] = {
+            ...st,
+            status: "failed",
+            blocked_reason:
+              missingIds.length > 0
+                ? `MISSING_REQUIRED_SCENARIO:${missingIds.join(",")}`
+                : "EMPTY_REQUIRED_STAGE",
+            run_ids: dispatchedIds,
+          };
+        } else if (dispatchedIds.length === 0) {
+          states[i] = {
+            ...st,
+            status: "skipped",
+            run_ids: [],
+          };
+        } else {
+          // Immediately evaluate in case all dispatched runs were already terminal cache hits!
+          const dispatchedRuns = dispatchedIds
+            .map((id) => this.getRun(id))
+            .filter((r): r is LabRunRecord => r !== null);
+          const allTerminal =
+            dispatchedRuns.length === dispatchedIds.length &&
+            dispatchedRuns.every((r) => r.status === "completed" || r.status === "cancelled");
+          if (allTerminal) {
+            const allPassed = dispatchedRuns.every((r) => r.verdict === "passed");
+            states[i] = {
+              ...st,
+              status: allPassed ? "passed" : "failed",
+              run_ids: dispatchedIds,
+            };
+          } else {
+            states[i] = {
+              ...st,
+              status: "running",
+              run_ids: dispatchedIds,
+            };
+          }
+        }
         progress = true;
       }
     }
@@ -5446,12 +6824,13 @@ export class TestLabStore {
     let finalStatus: PipelineRunRecord["status"] = anyActive ? "running" : "completed";
     let finalVerdict: Verdict | null = null;
     if (!anyActive) {
-      const requiredFailed = states.some(
-        (s) =>
-          (s.status === "failed" || s.status === "blocked") &&
-          defsById.get(s.stage_id)?.required !== false,
-      );
-      finalVerdict = requiredFailed ? "failed" : "passed";
+      const requiredStages = states.filter((s) => defsById.get(s.stage_id)?.required !== false);
+      const anyRequiredNotPassed = requiredStages.some((s) => s.status !== "passed");
+      const totalExecutedRequiredRuns = requiredStages.reduce((acc, s) => acc + s.run_ids.length, 0);
+      finalVerdict =
+        anyRequiredNotPassed || (requiredStages.length > 0 && totalExecutedRequiredRuns === 0)
+          ? "failed"
+          : "passed";
       finalStatus = "completed";
     }
 
@@ -6091,6 +7470,7 @@ export class TestLabStore {
     readonly target_commit: string | null;
     readonly target_dirty?: boolean;
     readonly requested_profile?: string | null;
+    readonly requested_lane?: string | null;
   }): ValidationCacheLookupResult {
     if (input.target_dirty) {
       return { validation_key: null, status: "ineligible_dirty", existing_run: null };
@@ -6106,6 +7486,9 @@ export class TestLabStore {
       return { validation_key: null, status: "miss", existing_run: null };
     }
     const profile = input.requested_profile?.trim() || version.profile;
+    const requestedLane: ExecutionLane | null = isExecutionLane(input.requested_lane)
+      ? input.requested_lane
+      : version.requested_lane ?? null;
     let resolvedEnvId = input.environment_id?.trim() || null;
     if (!resolvedEnvId) {
       const needsGpu = profileRequiresGpu(profile);
@@ -6129,6 +7512,7 @@ export class TestLabStore {
       packageSha256: version.package_sha256,
       requestedProfile: profile,
       environmentId: resolvedEnvId,
+      requestedLane,
     });
     if (!validationKey) {
       return { validation_key: null, status: "miss", existing_run: null };
@@ -6252,6 +7636,1570 @@ export class TestLabStore {
       .prepare("SELECT * FROM github_issue_links WHERE link_id = ?")
       .get(linkId) as Record<string, unknown>;
     return this.mapGitHubIssueLink(row);
+  }
+
+  // ── FullMagValid v2: Multi-node Runner Registry, Remote Monitoring, Impact Freshness, History, Matrix, CI Ingest & Catalog ──
+
+  upsertRunnerNode(input: {
+    readonly node_id: string;
+    readonly hostname?: string | null;
+    readonly display_name?: string | null;
+    readonly main_repo?: string | null;
+    readonly checkouts?: readonly ProvisionerCheckoutInfo[];
+    readonly capabilities?: readonly string[];
+    readonly gpu_available?: boolean;
+    readonly gpu_label?: string | null;
+  }): RunnerNodeRecord {
+    const nodeId = input.node_id.trim();
+    if (!nodeId) {
+      throw new ValidationError("node_id jest wymagany.");
+    }
+    const hostname = (input.hostname?.trim() || nodeId).slice(0, 128);
+    const displayName = (input.display_name?.trim() || hostname).slice(0, 128);
+    const mainRepo = input.main_repo?.trim() || null;
+    const checkouts = Array.isArray(input.checkouts)
+      ? input.checkouts.map((c) => ({ ...c, node_id: nodeId }))
+      : [];
+    const capabilities = Array.isArray(input.capabilities) ? input.capabilities.map(String) : [];
+    const gpuAvailable = input.gpu_available === true ? 1 : 0;
+    const gpuLabel = input.gpu_label?.trim() || null;
+    const now = nowIso();
+
+    const existing = this.db
+      .prepare("SELECT node_id, created_at FROM runner_nodes WHERE node_id = ?")
+      .get(nodeId) as { node_id: string; created_at: string } | undefined;
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE runner_nodes
+              SET hostname = ?, display_name = ?, main_repo = ?,
+                  checkouts_json = ?, capabilities_json = ?,
+                  gpu_available = ?, gpu_label = ?, last_heartbeat_at = ?
+            WHERE node_id = ?`,
+        )
+        .run(
+          hostname,
+          displayName,
+          mainRepo,
+          JSON.stringify(checkouts),
+          JSON.stringify(capabilities),
+          gpuAvailable,
+          gpuLabel,
+          now,
+          nodeId,
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO runner_nodes (
+            node_id, hostname, display_name, main_repo, checkouts_json,
+            capabilities_json, gpu_available, gpu_label, last_heartbeat_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          nodeId,
+          hostname,
+          displayName,
+          mainRepo,
+          JSON.stringify(checkouts),
+          JSON.stringify(capabilities),
+          gpuAvailable,
+          gpuLabel,
+          now,
+          now,
+        );
+    }
+    return this.getRunnerNode(nodeId)!;
+  }
+
+  private mapRunnerNode(row: Record<string, unknown>): RunnerNodeRecord {
+    const lastHb = String(row.last_heartbeat_at);
+    const online = Date.now() - Date.parse(lastHb) < 45_000;
+    return {
+      node_id: String(row.node_id),
+      hostname: String(row.hostname),
+      display_name: String(row.display_name),
+      main_repo: row.main_repo === null || row.main_repo === undefined ? null : String(row.main_repo),
+      checkouts: JSON.parse(String(row.checkouts_json ?? "[]")) as ProvisionerCheckoutInfo[],
+      capabilities: JSON.parse(String(row.capabilities_json ?? "[]")) as string[],
+      gpu_available: Boolean(Number(row.gpu_available ?? 0)),
+      gpu_label: row.gpu_label === null || row.gpu_label === undefined ? null : String(row.gpu_label),
+      status: online ? "online" : "offline",
+      last_heartbeat_at: lastHb,
+      created_at: String(row.created_at),
+    };
+  }
+
+  listRunnerNodes(): RunnerNodeRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM runner_nodes ORDER BY last_heartbeat_at DESC, node_id ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapRunnerNode(r));
+  }
+
+  getRunnerNode(nodeId: string): RunnerNodeRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM runner_nodes WHERE node_id = ?")
+      .get(nodeId) as Record<string, unknown> | undefined;
+    return row ? this.mapRunnerNode(row) : null;
+  }
+
+  // ── Remote Refs & Commit Diffs (Continuous Remote HEAD + Path-Impact Monitor) ──
+
+  private mapRemoteRef(row: Record<string, unknown>): RemoteRefRecord {
+    return {
+      ref_name: String(row.ref_name),
+      ref_kind: row.ref_kind === "pr" ? "pr" : "branch",
+      commit_sha: String(row.commit_sha),
+      commit_date:
+        row.commit_date === null || row.commit_date === undefined ? null : String(row.commit_date),
+      commit_title:
+        row.commit_title === null || row.commit_title === undefined ? null : String(row.commit_title),
+      pr_number:
+        row.pr_number === null || row.pr_number === undefined ? null : Number(row.pr_number),
+      pr_title:
+        row.pr_title === null || row.pr_title === undefined ? null : String(row.pr_title),
+      pr_base_ref:
+        row.pr_base_ref === null || row.pr_base_ref === undefined ? null : String(row.pr_base_ref),
+      source: row.source === "github_api" ? "github_api" : "provisioner_git",
+      synced_at: String(row.synced_at),
+    };
+  }
+
+  private upsertRemoteRefUnlocked(input: {
+    readonly ref_name: string;
+    readonly ref_kind: "branch" | "pr";
+    readonly commit_sha: string;
+    readonly commit_date?: string | null;
+    readonly commit_title?: string | null;
+    readonly pr_number?: number | null;
+    readonly pr_title?: string | null;
+    readonly pr_base_ref?: string | null;
+    readonly source: "github_api" | "provisioner_git";
+  }): { saved: RemoteRefRecord; changed: boolean } {
+    const refName = input.ref_name.trim();
+    const sha = input.commit_sha.trim().toLowerCase();
+    if (!refName || !COMMIT_SHA_RE.test(sha)) {
+      throw new ValidationError(`Nieprawidłowy ref '${refName}' lub SHA '${sha}'.`);
+    }
+    const prev = this.getRemoteRef(refName);
+    const nextCommitTitle = input.commit_title ? input.commit_title.slice(0, 240) : null;
+    const nextPrTitle = input.pr_title ? input.pr_title.slice(0, 240) : null;
+    const nextPrNumber = input.pr_number ?? null;
+    const nextPrBaseRef = input.pr_base_ref ?? null;
+    const changed =
+      !prev ||
+      prev.commit_sha !== sha ||
+      prev.ref_kind !== input.ref_kind ||
+      (nextCommitTitle !== null && prev.commit_title !== nextCommitTitle) ||
+      prev.pr_number !== nextPrNumber ||
+      prev.pr_title !== nextPrTitle ||
+      prev.pr_base_ref !== nextPrBaseRef;
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO remote_refs (
+          ref_name, ref_kind, commit_sha, commit_date, commit_title,
+          pr_number, pr_title, pr_base_ref, source, synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(ref_name) DO UPDATE SET
+          ref_kind = excluded.ref_kind,
+          commit_sha = excluded.commit_sha,
+          commit_date = COALESCE(excluded.commit_date, remote_refs.commit_date),
+          commit_title = COALESCE(excluded.commit_title, remote_refs.commit_title),
+          pr_number = excluded.pr_number,
+          pr_title = excluded.pr_title,
+          pr_base_ref = excluded.pr_base_ref,
+          source = excluded.source,
+          synced_at = excluded.synced_at`,
+      )
+      .run(
+        refName,
+        input.ref_kind,
+        sha,
+        input.commit_date ?? null,
+        nextCommitTitle,
+        nextPrNumber,
+        nextPrTitle,
+        nextPrBaseRef,
+        input.source,
+        now,
+      );
+    const saved = this.getRemoteRef(refName)!;
+    return { saved, changed };
+  }
+
+  upsertRemoteRef(
+    input: {
+      readonly ref_name: string;
+      readonly ref_kind: "branch" | "pr";
+      readonly commit_sha: string;
+      readonly commit_date?: string | null;
+      readonly commit_title?: string | null;
+      readonly pr_number?: number | null;
+      readonly pr_title?: string | null;
+      readonly pr_base_ref?: string | null;
+      readonly source: "github_api" | "provisioner_git";
+    },
+    options?: { readonly emitEvent?: boolean },
+  ): RemoteRefRecord {
+    const { saved, changed } = this.upsertRemoteRefUnlocked(input);
+    if (options?.emitEvent !== false && changed) {
+      this.emitStream("remote.updated", { ref: saved });
+    }
+    return saved;
+  }
+
+  upsertRemoteRefsBatch(
+    inputs: ReadonlyArray<{
+      readonly ref_name: string;
+      readonly ref_kind: "branch" | "pr";
+      readonly commit_sha: string;
+      readonly commit_date?: string | null;
+      readonly commit_title?: string | null;
+      readonly pr_number?: number | null;
+      readonly pr_title?: string | null;
+      readonly pr_base_ref?: string | null;
+      readonly source: "github_api" | "provisioner_git";
+    }>,
+    options?: { readonly emitEvent?: boolean },
+  ): { upserted: number; changed: number } {
+    if (inputs.length === 0) {
+      return { upserted: 0, changed: 0 };
+    }
+    const result = this.runInTransaction(() => {
+      let upserted = 0;
+      let changed = 0;
+      for (const item of inputs) {
+        const res = this.upsertRemoteRefUnlocked(item);
+        upserted += 1;
+        if (res.changed) changed += 1;
+      }
+      return { upserted, changed };
+    });
+    if (options?.emitEvent !== false && result.changed > 0) {
+      this.emitStream("remote.updated", {
+        refs_upserted: result.upserted,
+        refs_changed: result.changed,
+      });
+    }
+    return result;
+  }
+
+  notifyRemoteUpdated(payload?: {
+    readonly refs_changed?: number;
+    readonly diffs_changed?: number;
+    readonly ci_reports_ingested?: number;
+    readonly source?: string;
+  }): void {
+    this.emitStream("remote.updated", payload ?? {});
+  }
+
+  getRemoteRef(refName: string): RemoteRefRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM remote_refs WHERE ref_name = ?")
+      .get(refName.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapRemoteRef(row) : null;
+  }
+
+  listRemoteRefs(refKind?: "branch" | "pr"): RemoteRefRecord[] {
+    const rows = refKind
+      ? (this.db
+          .prepare("SELECT * FROM remote_refs WHERE ref_kind = ? ORDER BY synced_at DESC, ref_name ASC")
+          .all(refKind) as Record<string, unknown>[])
+      : (this.db
+          .prepare("SELECT * FROM remote_refs ORDER BY CASE WHEN ref_name = 'master' THEN 0 WHEN ref_kind = 'branch' THEN 1 ELSE 2 END, ref_name ASC")
+          .all() as Record<string, unknown>[]);
+    return rows.map((r) => this.mapRemoteRef(r));
+  }
+
+  pruneClosedRemotePrs(openPrRefNames: readonly string[]): void {
+    const openSet = new Set(openPrRefNames);
+    const existing = this.listRemoteRefs("pr");
+    for (const pr of existing) {
+      if (!openSet.has(pr.ref_name)) {
+        this.db.prepare("DELETE FROM remote_refs WHERE ref_name = ?").run(pr.ref_name);
+      }
+    }
+  }
+
+  upsertCommitDiff(input: {
+    readonly base_sha: string;
+    readonly head_sha: string;
+    readonly status: CommitDiffRecord["status"];
+    readonly ahead_by: number;
+    readonly behind_by: number;
+    readonly changed_files: readonly string[];
+    readonly source: "github_api" | "provisioner_git";
+  }): CommitDiffRecord {
+    const base = input.base_sha.trim().toLowerCase();
+    const head = input.head_sha.trim().toLowerCase();
+    if (!COMMIT_SHA_RE.test(base) || !COMMIT_SHA_RE.test(head)) {
+      throw new ValidationError("base_sha oraz head_sha muszą być pełnymi 40-znakowymi skrótami SHA.");
+    }
+    const now = nowIso();
+    const files = Array.from(new Set(input.changed_files.map((f) => f.trim()).filter(Boolean)));
+    this.db
+      .prepare(
+        `INSERT INTO commit_diffs (
+          base_sha, head_sha, status, ahead_by, behind_by, changed_files_json, source, synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(base_sha, head_sha) DO UPDATE SET
+          status = excluded.status,
+          ahead_by = excluded.ahead_by,
+          behind_by = excluded.behind_by,
+          changed_files_json = excluded.changed_files_json,
+          source = excluded.source,
+          synced_at = excluded.synced_at`,
+      )
+      .run(
+        base,
+        head,
+        input.status,
+        Math.max(0, Math.floor(input.ahead_by)),
+        Math.max(0, Math.floor(input.behind_by)),
+        JSON.stringify(files),
+        input.source,
+        now,
+      );
+    return this.getCommitDiff(base, head)!;
+  }
+
+  getCommitDiff(baseSha: string, headSha: string): CommitDiffRecord | null {
+    const base = baseSha.trim().toLowerCase();
+    const head = headSha.trim().toLowerCase();
+    if (base === head && COMMIT_SHA_RE.test(base)) {
+      return {
+        base_sha: base,
+        head_sha: head,
+        status: "identical",
+        ahead_by: 0,
+        behind_by: 0,
+        changed_files: [],
+        source: "github_api",
+        synced_at: nowIso(),
+      };
+    }
+    const row = this.db
+      .prepare("SELECT * FROM commit_diffs WHERE base_sha = ? AND head_sha = ?")
+      .get(base, head) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      base_sha: String(row.base_sha),
+      head_sha: String(row.head_sha),
+      status: row.status as CommitDiffRecord["status"],
+      ahead_by: Number(row.ahead_by ?? 0),
+      behind_by: Number(row.behind_by ?? 0),
+      changed_files: JSON.parse(String(row.changed_files_json ?? "[]")) as string[],
+      source: row.source === "github_api" ? "github_api" : "provisioner_git",
+      synced_at: String(row.synced_at),
+    };
+  }
+
+  /**
+   * Lists (base_sha, head_sha) pairs needed to compute freshness/impact for all scenarios
+   * against the given remote ref (default: 'master') that are not yet cached in commit_diffs.
+   */
+  getMissingDiffPairs(refName = "master"): Array<{ base_sha: string; head_sha: string }> {
+    const remoteRef = this.getRemoteRef(refName);
+    if (!remoteRef) return [];
+    const headSha = remoteRef.commit_sha.toLowerCase();
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT executed_commit_sha
+           FROM lab_runs
+          WHERE status = 'completed'
+            AND verdict IN ('passed', 'failed')
+            AND target_dirty = 0
+            AND commit_mismatch = 0
+            AND executed_commit_sha IS NOT NULL`,
+      )
+      .all() as Array<{ executed_commit_sha: string }>;
+    const missing: Array<{ base_sha: string; head_sha: string }> = [];
+    for (const r of rows) {
+      const base = r.executed_commit_sha.trim().toLowerCase();
+      if (!COMMIT_SHA_RE.test(base) || base === headSha) continue;
+      if (!this.getCommitDiff(base, headSha)) {
+        missing.push({ base_sha: base, head_sha: headSha });
+      }
+    }
+    return missing;
+  }
+
+  private computeScenarioFreshness(
+    scenario: Pick<
+      ScenarioRecord,
+      "scenario_id" | "product_area" | "watch_paths" | "active_version_id" | "latest_version_id"
+    >,
+    refName: string,
+    remoteRef: RemoteRefRecord | null,
+    diffCache?: Map<string, CommitDiffRecord | null>,
+    nowMs?: number,
+  ): ScenarioFreshnessRecord {
+    // Find the newest clean, non-mismatched completed run for this scenario (preferring matching branch if set).
+    const lastRunRow = this.db
+      .prepare(
+        `SELECT lab_run_id, verdict, executed_commit_sha, version_id, created_at
+           FROM lab_runs
+          WHERE scenario_id = ?
+            AND status = 'completed'
+            AND verdict IN ('passed', 'failed')
+            AND target_dirty = 0
+            AND commit_mismatch = 0
+            AND executed_commit_sha IS NOT NULL
+          ORDER BY
+            CASE
+              WHEN requested_ref = ? OR target_checkout = ? THEN 0
+              ELSE 1
+            END,
+            created_at DESC
+          LIMIT 1`,
+      )
+      .get(scenario.scenario_id, refName, refName) as
+      | {
+          lab_run_id: string;
+          verdict: Verdict;
+          executed_commit_sha: string;
+          version_id: string;
+          created_at: string;
+        }
+      | undefined;
+
+    let commitDiff: CommitDiffRecord | null = null;
+    if (lastRunRow && remoteRef) {
+      const cacheKey = `${lastRunRow.executed_commit_sha.trim().toLowerCase()}..${remoteRef.commit_sha.trim().toLowerCase()}`;
+      if (diffCache?.has(cacheKey)) {
+        commitDiff = diffCache.get(cacheKey) ?? null;
+      } else {
+        commitDiff = this.getCommitDiff(lastRunRow.executed_commit_sha, remoteRef.commit_sha);
+        diffCache?.set(cacheKey, commitDiff);
+      }
+    }
+
+    return evaluateScenarioFreshness({
+      scenario_id: scenario.scenario_id,
+      product_area: scenario.product_area,
+      watch_paths: scenario.watch_paths,
+      active_version_id: scenario.active_version_id ?? scenario.latest_version_id,
+      ref_name: refName,
+      remote_head_sha: remoteRef?.commit_sha ?? null,
+      remote_head_date: remoteRef?.commit_date ?? null,
+      last_verified_run: lastRunRow ?? null,
+      commit_diff: commitDiff,
+      now_ms: nowMs,
+    });
+  }
+
+  getScenarioFreshness(scenarioId: string, refName = "master"): ScenarioFreshnessRecord | null {
+    const scenarioRow = this.db
+      .prepare("SELECT * FROM scenarios WHERE scenario_id = ?")
+      .get(scenarioId) as Record<string, unknown> | undefined;
+    if (!scenarioRow) return null;
+    const scenario = this.mapScenario(scenarioRow);
+    const remoteRef = this.getRemoteRef(refName);
+    return this.computeScenarioFreshness(scenario, refName, remoteRef);
+  }
+
+  enqueueImpactedScenarios(options: {
+    readonly ref_name?: string;
+    readonly statuses?: readonly ("needs_rerun" | "never_run")[];
+    readonly requested_by?: string;
+    readonly force_rerun?: boolean;
+  } = {}): {
+    readonly ref_name: string;
+    readonly target_commit: string | null;
+    readonly enqueued: readonly LabRunRecord[];
+    readonly skipped: readonly { readonly scenario_id: string; readonly reason: string }[];
+  } {
+    const refName = options.ref_name?.trim() || "master";
+    const wantedStatuses = new Set(options.statuses ?? ["needs_rerun"]);
+    const remoteRef = this.getRemoteRef(refName);
+    const targetCommit = remoteRef?.commit_sha ?? null;
+
+    const scenarios = this.listScenarios({ include_freshness: true, ref_name: refName });
+    const enqueued: LabRunRecord[] = [];
+    const skipped: Array<{ scenario_id: string; reason: string }> = [];
+
+    for (const sc of scenarios) {
+      if (!sc.freshness || !wantedStatuses.has(sc.freshness.status as "needs_rerun" | "never_run")) {
+        continue;
+      }
+      if (sc.execution_adapter === "external_ci") {
+        skipped.push({
+          scenario_id: sc.scenario_id,
+          reason: "Scenariusz external_ci uruchamiany jest w GitHub Actions.",
+        });
+        continue;
+      }
+      try {
+        const { run } = this.enqueueRun({
+          scenario_id: sc.scenario_id,
+          target_checkout: refName,
+          target_commit: targetCommit,
+          requested_target_kind: refName === "master" ? "latest_remote_master" : "branch",
+          requested_ref: refName,
+          requested_lane: sc.requested_lane,
+          force_rerun: Boolean(options.force_rerun),
+          trigger_source: "portal",
+          requested_by: options.requested_by ?? "operator",
+        });
+        enqueued.push(run);
+      } catch (err) {
+        skipped.push({
+          scenario_id: sc.scenario_id,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return {
+      ref_name: refName,
+      target_commit: targetCommit,
+      enqueued,
+      skipped,
+    };
+  }
+
+  // ── Per-Scenario History, Regression Summary & Regression Matrix ──
+
+  private buildHistoryItemFromRow(row: Record<string, unknown>): ScenarioHistoryItem {
+    const labRunId = String(row.lab_run_id);
+    const attemptRow = this.db
+      .prepare(
+        `SELECT attempt_id, resolved_profile, started_at, finished_at, solver_duration_ms
+           FROM run_attempts
+          WHERE lab_run_id = ?
+          ORDER BY attempt_number DESC LIMIT 1`,
+      )
+      .get(labRunId) as
+      | {
+          attempt_id: string;
+          resolved_profile: string | null;
+          started_at: string | null;
+          finished_at: string | null;
+          solver_duration_ms: number | null;
+        }
+      | undefined;
+
+    const attemptId = attemptRow?.attempt_id ?? null;
+    let assertionsTotal = 0;
+    let assertionsFailed = 0;
+    let casesTotal = 0;
+    let casesFailed = 0;
+    if (attemptId) {
+      const evCounts = this.db
+        .prepare(
+          `SELECT COUNT(*) AS total,
+                  SUM(CASE WHEN passed = 0 THEN 1 ELSE 0 END) AS failed
+             FROM attempt_evidence WHERE attempt_id = ?`,
+        )
+        .get(attemptId) as { total: number; failed: number | null };
+      assertionsTotal = Number(evCounts?.total ?? 0);
+      assertionsFailed = Number(evCounts?.failed ?? 0);
+
+      const tcCounts = this.db
+        .prepare(
+          `SELECT COUNT(*) AS total,
+                  SUM(CASE WHEN status IN ('failed', 'error') THEN 1 ELSE 0 END) AS failed
+             FROM attempt_test_cases WHERE attempt_id = ?`,
+        )
+        .get(attemptId) as { total: number; failed: number | null };
+      casesTotal = Number(tcCounts?.total ?? 0);
+      casesFailed = Number(tcCounts?.failed ?? 0);
+    }
+
+    let durationMs: number | null = attemptRow?.solver_duration_ms ?? null;
+    if (durationMs === null && attemptRow?.started_at && attemptRow?.finished_at) {
+      const start = Date.parse(attemptRow.started_at);
+      const end = Date.parse(attemptRow.finished_at);
+      if (Number.isFinite(start) && Number.isFinite(end)) {
+        durationMs = Math.max(0, end - start);
+      }
+    }
+
+    return {
+      lab_run_id: labRunId,
+      attempt_id: attemptId,
+      scenario_id: String(row.scenario_id),
+      version_id: String(row.version_id),
+      status: row.status as ScenarioHistoryItem["status"],
+      verdict: row.verdict === null ? null : (row.verdict as Verdict),
+      trigger_source: row.trigger_source as RunTriggerSource,
+      requested_target_kind: isTargetRefKind(row.requested_target_kind)
+        ? row.requested_target_kind
+        : null,
+      requested_ref:
+        row.requested_ref === null || row.requested_ref === undefined
+          ? null
+          : String(row.requested_ref),
+      target_checkout:
+        row.target_checkout === null || row.target_checkout === undefined
+          ? null
+          : String(row.target_checkout),
+      requested_commit_sha:
+        row.requested_commit_sha === null || row.requested_commit_sha === undefined
+          ? null
+          : String(row.requested_commit_sha),
+      executed_commit_sha:
+        row.executed_commit_sha === null || row.executed_commit_sha === undefined
+          ? row.target_commit === null || row.target_commit === undefined
+            ? null
+            : String(row.target_commit)
+          : String(row.executed_commit_sha),
+      executed_commit_date:
+        row.executed_commit_date === null || row.executed_commit_date === undefined
+          ? null
+          : String(row.executed_commit_date),
+      commit_mismatch: Boolean(Number(row.commit_mismatch ?? 0)),
+      target_dirty: Boolean(Number(row.target_dirty ?? 0)),
+      executed_worktree_state:
+        row.executed_worktree_state === "clean" ||
+        row.executed_worktree_state === "dirty" ||
+        row.executed_worktree_state === "unknown"
+          ? row.executed_worktree_state
+          : null,
+      executed_source_snapshot_sha256:
+        row.executed_source_snapshot_sha256 === null ||
+        row.executed_source_snapshot_sha256 === undefined
+          ? null
+          : String(row.executed_source_snapshot_sha256),
+      executed_built_at_utc:
+        row.executed_built_at_utc === null || row.executed_built_at_utc === undefined
+          ? null
+          : String(row.executed_built_at_utc),
+      executed_product_version:
+        row.executed_product_version === null || row.executed_product_version === undefined
+          ? null
+          : String(row.executed_product_version),
+      environment_id: String(row.environment_id),
+      requested_profile: String(row.requested_profile),
+      resolved_profile: attemptRow?.resolved_profile ?? null,
+      requested_lane: isExecutionLane(row.requested_lane) ? row.requested_lane : null,
+      resolved_lane: isExecutionLane(row.resolved_lane) ? row.resolved_lane : null,
+      provenance_completeness:
+        row.provenance_completeness === "verified" ||
+        row.provenance_completeness === "incomplete_snapshot"
+          ? row.provenance_completeness
+          : "legacy",
+      missing_provenance_fields:
+        typeof row.missing_provenance_fields_json === "string" &&
+        row.missing_provenance_fields_json.trim()
+          ? (JSON.parse(row.missing_provenance_fields_json) as string[])
+          : [],
+      external_source:
+        row.external_source === null || row.external_source === undefined
+          ? null
+          : String(row.external_source),
+      external_run_id:
+        row.external_run_id === null || row.external_run_id === undefined
+          ? null
+          : String(row.external_run_id),
+      external_run_attempt:
+        row.external_run_attempt === null || row.external_run_attempt === undefined
+          ? null
+          : Number(row.external_run_attempt),
+      external_job_id:
+        row.external_job_id === null || row.external_job_id === undefined
+          ? null
+          : String(row.external_job_id),
+      external_job_url:
+        row.external_job_url === null || row.external_job_url === undefined
+          ? null
+          : String(row.external_job_url),
+      external_pr_number:
+        row.external_pr_number === null || row.external_pr_number === undefined
+          ? null
+          : Number(row.external_pr_number),
+      requested_by: String(row.requested_by),
+      machine_id:
+        row.machine_id === null || row.machine_id === undefined ? null : String(row.machine_id),
+      duration_ms: durationMs,
+      assertions_total: assertionsTotal,
+      assertions_failed: assertionsFailed,
+      cases_total: casesTotal,
+      cases_failed: casesFailed,
+      created_at: String(row.created_at),
+      finished_at: attemptRow?.finished_at ?? null,
+    };
+  }
+
+  listScenarioHistory(
+    scenarioId: string,
+    filter: {
+      readonly branch?: string | null;
+      readonly commit?: string | null;
+      readonly verdict?: string | null;
+      readonly lane?: string | null;
+      readonly environment_id?: string | null;
+      readonly include_dirty?: boolean;
+      readonly limit?: number;
+      readonly offset?: number;
+    } = {},
+  ): ScenarioHistoryResponse {
+    if (!this.getScenario(scenarioId)) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+    }
+    const clauses: string[] = ["scenario_id = ?"];
+    const params: (string | number)[] = [scenarioId];
+
+    if (filter.branch && filter.branch.trim()) {
+      const b = filter.branch.trim();
+      clauses.push("(requested_ref = ? OR target_checkout = ?)");
+      params.push(b, b);
+    }
+    if (filter.commit && filter.commit.trim()) {
+      const c = `${filter.commit.trim().toLowerCase()}%`;
+      clauses.push("(LOWER(COALESCE(executed_commit_sha, target_commit, '')) LIKE ?)");
+      params.push(c);
+    }
+    if (filter.verdict && filter.verdict.trim()) {
+      clauses.push("verdict = ?");
+      params.push(filter.verdict.trim());
+    }
+    if (filter.lane && filter.lane.trim()) {
+      clauses.push("(resolved_lane = ? OR requested_lane = ?)");
+      params.push(filter.lane.trim(), filter.lane.trim());
+    }
+    if (filter.environment_id && filter.environment_id.trim()) {
+      clauses.push("environment_id = ?");
+      params.push(filter.environment_id.trim());
+    }
+    if (filter.include_dirty === false) {
+      clauses.push("target_dirty = 0");
+    }
+
+    const where = `WHERE ${clauses.join(" AND ")}`;
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM lab_runs ${where}`)
+      .get(...params) as { cnt: number };
+    const total = Number(countRow?.cnt ?? 0);
+    const limit = Math.max(1, Math.min(200, Math.floor(filter.limit ?? 50)));
+    const offset = Math.max(0, Math.floor(filter.offset ?? 0));
+
+    const rows = this.db
+      .prepare(`SELECT * FROM lab_runs ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as Record<string, unknown>[];
+
+    return {
+      scenario_id: scenarioId,
+      total,
+      limit,
+      offset,
+      items: rows.map((r) => this.buildHistoryItemFromRow(r)),
+    };
+  }
+
+  getScenarioRegressionSummary(
+    scenarioId: string,
+    options: {
+      readonly branch?: string | null;
+      readonly environment_id?: string | null;
+      readonly lane?: string | null;
+    } = {},
+  ): ScenarioRegressionSummary {
+    if (!this.getScenario(scenarioId)) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+    }
+    const clauses: string[] = [
+      "scenario_id = ?",
+      "status = 'completed'",
+      "verdict IN ('passed', 'failed')",
+      "target_dirty = 0",
+      "commit_mismatch = 0",
+    ];
+    const params: (string | number)[] = [scenarioId];
+    const branch = options.branch?.trim() || null;
+    const environmentId = options.environment_id?.trim() || null;
+    const lane = options.lane?.trim() || null;
+
+    if (branch) {
+      clauses.push("(requested_ref = ? OR target_checkout = ?)");
+      params.push(branch, branch);
+    }
+    if (environmentId) {
+      clauses.push("environment_id = ?");
+      params.push(environmentId);
+    }
+    if (lane) {
+      clauses.push("(resolved_lane = ? OR requested_lane = ?)");
+      params.push(lane, lane);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM lab_runs
+          WHERE ${clauses.join(" AND ")}
+          ORDER BY created_at DESC
+          LIMIT 200`,
+      )
+      .all(...params) as Record<string, unknown>[];
+
+    const items = rows.map((r) => this.buildHistoryItemFromRow(r));
+    if (items.length === 0) {
+      return {
+        scenario_id: scenarioId,
+        branch,
+        environment_id: environmentId,
+        lane,
+        state: "no_data",
+        latest_run: null,
+        last_comparable_pass: null,
+        first_failure: null,
+        scenario_version_changed: false,
+        changed_assertions: [],
+        changed_cases: [],
+      };
+    }
+
+    const latest = items[0]!;
+    if (latest.verdict === "passed") {
+      return {
+        scenario_id: scenarioId,
+        branch,
+        environment_id: environmentId,
+        lane,
+        state: "passing",
+        latest_run: latest,
+        last_comparable_pass: latest,
+        first_failure: null,
+        scenario_version_changed: false,
+        changed_assertions: [],
+        changed_cases: [],
+      };
+    }
+
+    const passIndex = items.findIndex((it) => it.verdict === "passed");
+    const lastPass = passIndex >= 0 ? items[passIndex]! : null;
+    // Earliest failing run after lastPass (items is newest-first)
+    const firstFailure = passIndex > 0 ? items[passIndex - 1]! : items[items.length - 1]!;
+    const state = lastPass ? "regressed" : "initial_failure";
+    const versionChanged = Boolean(lastPass && lastPass.version_id !== firstFailure.version_id);
+
+    const changedAssertions: RegressionDiffAssertion[] = [];
+    const changedCases: RegressionDiffCase[] = [];
+
+    if (firstFailure.attempt_id) {
+      const failEvRows = this.db
+        .prepare("SELECT * FROM attempt_evidence WHERE attempt_id = ?")
+        .all(firstFailure.attempt_id) as Record<string, unknown>[];
+      const passEvMap = new Map<string, Record<string, unknown>>();
+      if (lastPass?.attempt_id) {
+        const passEvRows = this.db
+          .prepare("SELECT * FROM attempt_evidence WHERE attempt_id = ?")
+          .all(lastPass.attempt_id) as Record<string, unknown>[];
+        for (const pe of passEvRows) {
+          passEvMap.set(String(pe.assertion_id), pe);
+        }
+      }
+      for (const fe of failEvRows) {
+        if (Number(fe.passed) === 1) continue;
+        const aid = String(fe.assertion_id);
+        const pe = passEvMap.get(aid);
+        changedAssertions.push({
+          assertion_id: aid,
+          kind: String(fe.kind),
+          pass_observed: pe && pe.observed_json ? JSON.parse(String(pe.observed_json)) : null,
+          fail_observed: fe.observed_json ? JSON.parse(String(fe.observed_json)) : null,
+          expected: fe.expected_json ? JSON.parse(String(fe.expected_json)) : null,
+          fail_deviation: fe.deviation_json
+            ? (JSON.parse(String(fe.deviation_json)) as Record<string, unknown>)
+            : null,
+        });
+      }
+
+      const failCaseRows = this.db
+        .prepare("SELECT * FROM attempt_test_cases WHERE attempt_id = ? AND status IN ('failed', 'error')")
+        .all(firstFailure.attempt_id) as Record<string, unknown>[];
+      const passCaseMap = new Map<string, string>();
+      if (lastPass?.attempt_id) {
+        const passCaseRows = this.db
+          .prepare("SELECT name, status FROM attempt_test_cases WHERE attempt_id = ?")
+          .all(lastPass.attempt_id) as Array<{ name: string; status: string }>;
+        for (const pc of passCaseRows) {
+          passCaseMap.set(pc.name, pc.status);
+        }
+      }
+      for (const fc of failCaseRows) {
+        const name = String(fc.name);
+        changedCases.push({
+          name,
+          suite_name: fc.suite_name === null || fc.suite_name === undefined ? null : String(fc.suite_name),
+          pass_status: passCaseMap.get(name) ?? null,
+          fail_status: String(fc.status),
+          message: fc.message === null || fc.message === undefined ? null : String(fc.message),
+        });
+      }
+    }
+
+    return {
+      scenario_id: scenarioId,
+      branch,
+      environment_id: environmentId,
+      lane,
+      state,
+      latest_run: latest,
+      last_comparable_pass: lastPass,
+      first_failure: firstFailure,
+      scenario_version_changed: versionChanged,
+      changed_assertions: changedAssertions,
+      changed_cases: changedCases,
+    };
+  }
+
+  getRegressionMatrix(
+    filter: {
+      readonly branch?: string | null;
+      readonly test_level?: string | null;
+      readonly product_area?: string | null;
+      readonly purpose?: string | null;
+      readonly lane?: string | null;
+      readonly limit_commits?: number;
+    } = {},
+  ): RegressionMatrixResponse {
+    const branch = filter.branch?.trim() || "master";
+    const remoteRef = this.getRemoteRef(branch);
+    const limitCommits = Math.max(1, Math.min(30, Math.floor(filter.limit_commits ?? 12)));
+
+    const scenarios = this.listScenarios({
+      test_level: filter.test_level ?? null,
+      product_area: filter.product_area ?? null,
+      purpose: filter.purpose ?? null,
+      requested_lane: filter.lane ?? null,
+      include_freshness: true,
+      ref_name: branch,
+    });
+
+    // Collect newest distinct executed commits for these scenarios
+    const runClauses: string[] = [
+      "status IN ('completed', 'running', 'queued')",
+      "COALESCE(executed_commit_sha, target_commit) IS NOT NULL",
+    ];
+    const runParams: (string | number)[] = [];
+    if (filter.lane && filter.lane.trim()) {
+      runClauses.push("(resolved_lane = ? OR requested_lane = ?)");
+      runParams.push(filter.lane.trim(), filter.lane.trim());
+    }
+    const rawRuns = this.db
+      .prepare(
+        `SELECT * FROM lab_runs
+          WHERE ${runClauses.join(" AND ")}
+          ORDER BY created_at DESC
+          LIMIT 1000`,
+      )
+      .all(...runParams) as Record<string, unknown>[];
+
+    const colMap = new Map<string, RegressionMatrixColumn>();
+    if (remoteRef) {
+      colMap.set(remoteRef.commit_sha, {
+        commit_sha: remoteRef.commit_sha,
+        short_sha: remoteRef.commit_sha.slice(0, 8),
+        commit_date: remoteRef.commit_date,
+        ref_label: `${branch} HEAD`,
+        built_at_utc: null,
+        latest_run_at: remoteRef.synced_at,
+      });
+    }
+
+    const scenarioSet = new Set(scenarios.map((s) => s.scenario_id));
+    const cellLookup = new Map<string, Map<string, RegressionMatrixCell>>();
+
+    for (const r of rawRuns) {
+      const sid = String(r.scenario_id);
+      if (!scenarioSet.has(sid)) continue;
+      const sha = String(r.executed_commit_sha ?? r.target_commit ?? "").trim().toLowerCase();
+      if (!sha) continue;
+
+      if (!colMap.has(sha) && colMap.size < limitCommits) {
+        colMap.set(sha, {
+          commit_sha: sha,
+          short_sha: sha.slice(0, 8),
+          commit_date:
+            r.executed_commit_date === null || r.executed_commit_date === undefined
+              ? null
+              : String(r.executed_commit_date),
+          ref_label:
+            r.requested_ref === null || r.requested_ref === undefined
+              ? r.target_checkout === null || r.target_checkout === undefined
+                ? null
+                : String(r.target_checkout)
+              : String(r.requested_ref),
+          built_at_utc:
+            r.executed_built_at_utc === null || r.executed_built_at_utc === undefined
+              ? null
+              : String(r.executed_built_at_utc),
+          latest_run_at: String(r.created_at),
+        });
+      }
+
+      if (!colMap.has(sha)) continue;
+      let scCells = cellLookup.get(sid);
+      if (!scCells) {
+        scCells = new Map();
+        cellLookup.set(sid, scCells);
+      }
+      // Keep newest run per (scenario, commit)
+      if (!scCells.has(sha)) {
+        scCells.set(sha, {
+          lab_run_id: String(r.lab_run_id),
+          verdict: r.verdict === null ? null : (r.verdict as Verdict),
+          status: r.status as RegressionMatrixCell["status"],
+          version_id: String(r.version_id),
+          provenance_completeness:
+            r.provenance_completeness === "verified" ||
+            r.provenance_completeness === "incomplete_snapshot"
+              ? r.provenance_completeness
+              : "legacy",
+          target_dirty: Boolean(Number(r.target_dirty ?? 0)),
+          resolved_lane: isExecutionLane(r.resolved_lane) ? r.resolved_lane : null,
+          external_job_url:
+            r.external_job_url === null || r.external_job_url === undefined
+              ? null
+              : String(r.external_job_url),
+          created_at: String(r.created_at),
+        });
+      }
+    }
+
+    const columns = Array.from(colMap.values()).slice(0, limitCommits);
+    const summary = {
+      total_scenarios: scenarios.length,
+      current_count: 0,
+      stale_unrelated_count: 0,
+      needs_rerun_count: 0,
+      never_run_count: 0,
+      unknown_count: 0,
+    };
+
+    const rows: RegressionMatrixRow[] = scenarios.map((sc) => {
+      const fStatus = sc.freshness?.status ?? "unknown";
+      if (fStatus === "current") summary.current_count += 1;
+      else if (fStatus === "stale_unrelated") summary.stale_unrelated_count += 1;
+      else if (fStatus === "needs_rerun") summary.needs_rerun_count += 1;
+      else if (fStatus === "never_run") summary.never_run_count += 1;
+      else summary.unknown_count += 1;
+
+      const scCells = cellLookup.get(sc.scenario_id);
+      const cellsObj: Record<string, RegressionMatrixCell> = {};
+      if (scCells) {
+        for (const [sha, cell] of scCells.entries()) {
+          cellsObj[sha] = cell;
+        }
+      }
+      return {
+        scenario_id: sc.scenario_id,
+        title: sc.title,
+        test_level: sc.test_level,
+        product_area: sc.product_area,
+        purposes: sc.purposes,
+        evidence_tier: sc.evidence_tier,
+        requested_lane: sc.requested_lane,
+        freshness: sc.freshness ?? null,
+        cells: cellsObj,
+      };
+    });
+
+    return {
+      branch,
+      remote_head_sha: remoteRef?.commit_sha ?? null,
+      columns,
+      rows,
+      summary,
+    };
+  }
+
+  // ── External / GitHub Actions CI Ingest (strict non-mutating, idempotent per run_attempt) ──
+
+  ingestExternalReport(input: CiIngestRunRequest): CiIngestRunResponse {
+    const scenarioId = typeof input.scenario_id === "string" ? input.scenario_id.trim() : "";
+    const commitSha = typeof input.commit_sha === "string" ? input.commit_sha.trim().toLowerCase() : "";
+    const externalRunId =
+      typeof input.external_run_id === "string" ? input.external_run_id.trim() : "";
+    const externalRunAttempt =
+      typeof input.external_run_attempt === "number" &&
+      Number.isInteger(input.external_run_attempt) &&
+      input.external_run_attempt >= 1
+        ? input.external_run_attempt
+        : 1;
+
+    if (!scenarioId) {
+      throw new ValidationError("Pole scenario_id jest wymagane przy imporcie raportu CI.");
+    }
+    if (!COMMIT_SHA_RE.test(commitSha) || /^0{40}$/.test(commitSha)) {
+      throw new ValidationError("Pole commit_sha musi być poprawnym 40-znakowym skrótem SHA.");
+    }
+    if (input.external_job_url !== undefined && input.external_job_url !== null && input.external_job_url !== "") {
+      const rawUrl = String(input.external_job_url).trim();
+      let validHttps = false;
+      try {
+        const parsed = new URL(rawUrl);
+        validHttps = parsed.protocol === "https:";
+      } catch {
+        validHttps = false;
+      }
+      if (!validHttps) {
+        throw new ValidationError("Pole external_job_url musi być poprawnym adresem https://.");
+      }
+    }
+    if (!externalRunId) {
+      throw new ValidationError("Pole external_run_id jest wymagane przy imporcie raportu CI.");
+    }
+    const allowedVerdicts = new Set(["passed", "failed", "cancelled", "timed_out", "infra_error"]);
+    if (!allowedVerdicts.has(input.verdict)) {
+      throw new ValidationError(`Nieprawidłowy werdykt CI: '${String(input.verdict)}'.`);
+    }
+
+    // Strict non-mutating catalog check: reject unknown scenario_id (no auto-creation from untrusted CI payloads!)
+    const scenario = this.getScenario(scenarioId);
+    if (!scenario) {
+      throw new ValidationError(
+        `Scenariusz '${scenarioId}' nie istnieje w katalogu FullMagValid. Import CI nie tworzy scenariuszy automatycznie.`,
+        [
+          {
+            field: "scenario_id",
+            code: "UNKNOWN_SCENARIO_ID",
+            message: `Zarejestruj scenariusz '${scenarioId}' w katalogu przed importem wyników CI.`,
+          },
+        ],
+      );
+    }
+
+    const versionId = scenario.active_version_id ?? scenario.latest_version_id;
+    const version = this.getVersion(versionId);
+    if (!version) {
+      throw new NotFoundError(`Brak wersji '${versionId}' dla scenariusza '${scenarioId}'.`);
+    }
+
+    const provider = input.provider === "external" ? "external" : "github_actions";
+    const repo = input.repo?.trim() || "MateuszZelent/fullmag";
+    const jobName = input.job_name?.trim() || input.workflow?.trim() || "default";
+    const ingestKey = sha256Json({
+      provider,
+      repo,
+      external_run_id: externalRunId,
+      external_run_attempt: externalRunAttempt,
+      job_name: jobName,
+      scenario_id: scenarioId,
+    });
+
+    const casesInput: readonly AttemptTestCaseInput[] = Array.isArray(input.cases) ? input.cases : [];
+    const payloadHash = sha256Json({
+      scenario_id: scenarioId,
+      commit_sha: commitSha,
+      verdict: input.verdict,
+      external_run_id: externalRunId,
+      external_run_attempt: externalRunAttempt,
+      external_job_id: input.external_job_id ?? null,
+      cases: casesInput,
+    });
+
+    const outcome = this.runInTransaction(() => {
+      const existing = this.db
+        .prepare("SELECT lab_run_id, request_payload_hash FROM lab_runs WHERE ingest_idempotency_key = ?")
+        .get(ingestKey) as { lab_run_id: string; request_payload_hash: string | null } | undefined;
+
+      if (existing) {
+        if (existing.request_payload_hash !== payloadHash) {
+          throw new ConflictError(
+            "Raport CI o tym samym kluczu (run_id, run_attempt, job, scenario_id) został już zaimportowany z inną treścią.",
+            "INGEST_IDEMPOTENCY_CONFLICT",
+          );
+        }
+        return { labRunId: existing.lab_run_id, deduplicated: true };
+      }
+
+      const envIdCandidate = input.environment_id?.trim() || "env-github-ubuntu";
+      const env =
+        this.getEnvironment(envIdCandidate) ??
+        this.getEnvironment("env-github-ubuntu") ??
+        this.listEnvironments()[0];
+      if (!env) {
+        throw new ValidationError("Brak zarejestrowanego środowiska CI.");
+      }
+
+      const profile = input.profile?.trim() || env.default_profile;
+      const worktreeState = input.worktree_state ?? "clean";
+      const targetDirty = worktreeState === "dirty";
+      const snapshotSha =
+        input.source_snapshot_sha256?.trim() ||
+        input.build_identity?.source_snapshot_sha256?.trim() ||
+        null;
+      const builtAt = input.build_identity?.built_at_utc?.trim() || null;
+      const productVersion = input.build_identity?.product_version?.trim() || null;
+      const resolvedLane: ExecutionLane | null = isExecutionLane(input.resolved_lane)
+        ? input.resolved_lane
+        : null;
+      const refName = input.ref_name?.trim() || null;
+      const requestedTargetKind: TargetRefKind = refName
+        ? refName === "master"
+          ? "latest_remote_master"
+          : "branch"
+        : "commit_sha";
+
+      const missingProvenance: string[] = [];
+      let provenanceCompleteness: ProvenanceCompleteness = "verified";
+      if (targetDirty && (!snapshotSha || snapshotSha === "unknown")) {
+        missingProvenance.push("source_snapshot_sha256");
+        provenanceCompleteness = "incomplete_snapshot";
+      } else if (
+        (version.evidence_tier === "runtime_api" || version.evidence_tier === "runtime_solver") &&
+        (!snapshotSha || snapshotSha === "unknown")
+      ) {
+        missingProvenance.push("build_identity.source_snapshot_sha256");
+        provenanceCompleteness = "incomplete_snapshot";
+      }
+
+      // Enforce graduated evidence tier & verdict soundness on CI ingest (prevent cache poisoning!).
+      const hasFailedCase = casesInput.some((c) => c.status === "failed" || c.status === "error");
+      const ingestBuildCommit = input.build_identity?.git_commit?.trim().toLowerCase() ?? null;
+      const ingestTargetExecId = input.target_execution_id?.trim() ?? null;
+      const ingestBuildMismatch = Boolean(
+        ingestBuildCommit &&
+          ingestBuildCommit !== commitSha &&
+          !(ingestBuildCommit.length >= 7 && commitSha.startsWith(ingestBuildCommit)),
+      );
+      let finalVerdict: Verdict = input.verdict;
+      if (ingestBuildMismatch) {
+        finalVerdict = "infra_error";
+      } else if (finalVerdict === "passed" && hasFailedCase) {
+        finalVerdict = "failed";
+      } else if (
+        finalVerdict === "passed" &&
+        version.evidence_tier === "source_unit" &&
+        casesInput.length === 0
+      ) {
+        finalVerdict = "incomplete";
+      } else if (
+        finalVerdict === "passed" &&
+        (version.evidence_tier === "runtime_api" || version.evidence_tier === "runtime_solver")
+      ) {
+        if (!ingestBuildCommit || !builtAt) {
+          missingProvenance.push("build_identity");
+          provenanceCompleteness = "incomplete_snapshot";
+          finalVerdict = "incomplete";
+        }
+        if (version.evidence_tier === "runtime_solver") {
+          if (!ingestTargetExecId || ingestTargetExecId.startsWith("exec_")) {
+            missingProvenance.push("target_execution_id");
+            finalVerdict = "incomplete";
+          }
+          if (!resolvedLane) {
+            missingProvenance.push("resolved_lane");
+            finalVerdict = "incomplete";
+          } else if (
+            version.requested_lane &&
+            version.requested_lane !== "auto" &&
+            resolvedLane !== version.requested_lane
+          ) {
+            finalVerdict = "failed";
+          }
+        }
+      }
+
+      const now = nowIso();
+      const startedAt = input.started_at?.trim() || now;
+      const finishedAt = input.finished_at?.trim() || now;
+      const labRunId = `run_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const attemptId = `att_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const canPopulateCache =
+        !targetDirty &&
+        !ingestBuildMismatch &&
+        (finalVerdict === "passed" || finalVerdict === "failed") &&
+        (version.execution_adapter === "external_ci" || version.evidence_tier === "source_unit");
+      const validationKey = canPopulateCache
+        ? computeValidationKey({
+            commitSha,
+            targetDirty: false,
+            scenarioId: scenario.scenario_id,
+            packageSha256: version.package_sha256,
+            requestedProfile: profile,
+            environmentId: env.environment_id,
+            requestedLane: resolvedLane,
+          })
+        : null;
+
+      this.db
+        .prepare(
+          `INSERT INTO lab_runs (
+            lab_run_id, trigger_source, scenario_id, version_id, mode, ui_scope,
+            environment_id, requested_profile, target_checkout, target_commit,
+            requested_commit_sha, executed_commit_sha, commit_mismatch,
+            requested_target_kind, requested_ref, requested_node_id, requested_lane,
+            executed_commit_date, executed_worktree_state, executed_source_snapshot_sha256,
+            executed_built_at_utc, executed_product_version, resolved_lane,
+            provenance_completeness, missing_provenance_fields_json,
+            external_source, external_run_id, external_run_attempt, external_job_id,
+            external_job_url, external_pr_number, ingest_idempotency_key,
+            target_dirty, validation_key, machine_id, triggered_by_user_id,
+            provision_mode, status, verdict, idempotency_key,
+            request_payload_hash, requested_by, cancel_requested_at, created_at, updated_at
+          ) VALUES (?, 'ci', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'none', ?, ?, NULL, ?, ?, NULL, ?, ?)`,
+        )
+        .run(
+          labRunId,
+          scenario.scenario_id,
+          version.version_id,
+          version.mode,
+          version.ui_scope,
+          env.environment_id,
+          profile,
+          refName,
+          commitSha,
+          commitSha,
+          commitSha,
+          requestedTargetKind,
+          refName,
+          resolvedLane ?? version.requested_lane,
+          input.commit_date ?? null,
+          worktreeState,
+          snapshotSha,
+          builtAt,
+          productVersion,
+          resolvedLane,
+          provenanceCompleteness,
+          JSON.stringify(missingProvenance),
+          provider,
+          externalRunId,
+          externalRunAttempt,
+          input.external_job_id ?? null,
+          input.external_job_url ?? null,
+          input.external_pr_number ?? null,
+          ingestKey,
+          targetDirty ? 1 : 0,
+          validationKey,
+          input.machine_id?.trim() || env.environment_id,
+          finalVerdict === "cancelled" ? "cancelled" : "completed",
+          finalVerdict,
+          payloadHash,
+          input.requested_by?.trim() || "github-actions",
+          finishedAt,
+          now,
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO run_attempts (
+            attempt_id, lab_run_id, attempt_number, scenario_id, version_id,
+            mode, ui_scope, environment_id, requested_profile, resolved_profile,
+            target_checkout, target_commit, requested_commit_sha, executed_commit_sha, commit_mismatch,
+            requested_target_kind, requested_ref, requested_node_id, requested_lane,
+            executed_commit_date, executed_worktree_state, executed_source_snapshot_sha256,
+            executed_built_at_utc, executed_product_version, resolved_lane,
+            provenance_completeness, missing_provenance_fields_json,
+            external_source, external_run_id, external_run_attempt, external_job_id,
+            external_job_url, external_pr_number,
+            target_dirty, provision_mode, target_execution_id,
+            status, verdict, wait_reason, lease_generation,
+            queued_at, started_at, finished_at, solver_duration_ms, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          attemptId,
+          labRunId,
+          externalRunAttempt,
+          scenario.scenario_id,
+          version.version_id,
+          version.mode,
+          version.ui_scope,
+          env.environment_id,
+          profile,
+          profile,
+          refName,
+          commitSha,
+          commitSha,
+          commitSha,
+          requestedTargetKind,
+          refName,
+          resolvedLane ?? version.requested_lane,
+          input.commit_date ?? null,
+          worktreeState,
+          snapshotSha,
+          builtAt,
+          productVersion,
+          resolvedLane,
+          provenanceCompleteness,
+          JSON.stringify(missingProvenance),
+          provider,
+          externalRunId,
+          externalRunAttempt,
+          input.external_job_id ?? null,
+          input.external_job_url ?? null,
+          input.external_pr_number ?? null,
+          targetDirty ? 1 : 0,
+          input.target_execution_id ?? null,
+          finalVerdict === "cancelled"
+            ? "cancelled"
+            : finalVerdict === "passed"
+              ? "completed"
+              : "failed",
+          finalVerdict,
+          startedAt,
+          startedAt,
+          finishedAt,
+          typeof input.duration_ms === "number" && Number.isFinite(input.duration_ms)
+            ? Math.round(input.duration_ms)
+            : null,
+          finishedAt,
+          now,
+        );
+
+      if (casesInput.length > 0) {
+        const caseStmt = this.db.prepare(
+          `INSERT INTO attempt_test_cases (
+            case_id, attempt_id, name, suite_name, status, duration_ms, message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const item of casesInput) {
+          caseStmt.run(
+            `tc_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+            attemptId,
+            (item.name || "unnamed_case").trim(),
+            item.suite_name?.trim() || jobName,
+            item.status === "passed" ||
+            item.status === "failed" ||
+            item.status === "skipped" ||
+            item.status === "error"
+              ? item.status
+              : "error",
+            typeof item.duration_ms === "number" && Number.isFinite(item.duration_ms)
+              ? item.duration_ms
+              : null,
+            item.message?.trim() ? item.message.trim().slice(0, 4000) : null,
+            finishedAt,
+          );
+        }
+      }
+
+      this.appendEventInternal({
+        lab_run_id: labRunId,
+        attempt_id: attemptId,
+        level: finalVerdict === "passed" ? "info" : "warn",
+        source: "portal",
+        event_type: "ci.ingested",
+        message:
+          input.summary?.trim() ||
+          `Zaimportowano wynik ${provider} (${jobName}, run #${externalRunId} próba #${externalRunAttempt}) dla ${commitSha.slice(0, 8)} → ${finalVerdict}.`,
+        payload: {
+          provider,
+          repo,
+          external_run_id: externalRunId,
+          external_run_attempt: externalRunAttempt,
+          external_job_url: input.external_job_url ?? null,
+          cases_count: casesInput.length,
+        },
+      });
+
+      return { labRunId, deduplicated: false };
+    });
+
+    const run = this.getRun(outcome.labRunId)!;
+    if (!outcome.deduplicated) {
+      this.emitStream("run.updated", { run }, { lab_run_id: run.lab_run_id });
+    }
+    return {
+      run,
+      deduplicated: outcome.deduplicated,
+      ingest_idempotency_key: ingestKey,
+    };
+  }
+
+  // ── Declarative Git Catalog Sync (testlab/catalog/repo-suites.json) ──
+
+  syncDeclarativeCatalog(entries: readonly DeclarativeCatalogEntry[]): {
+    readonly created: number;
+    readonly updated: number;
+    readonly unchanged: number;
+  } {
+    let created = 0;
+    let updated = 0;
+    let unchanged = 0;
+
+    for (const entry of entries) {
+      const draft: ScenarioDraftInput = {
+        scenario_id: entry.scenario_id,
+        title: entry.title,
+        goal: entry.goal,
+        author: "catalog",
+        mode: entry.mode,
+        ui_scope: entry.mode === "ui" ? (entry.ui_scope ?? "interface_only") : undefined,
+        target: entry.target,
+        profile: entry.profile,
+        timeout_s: entry.timeout_s ?? 300,
+        steps: entry.steps,
+        assertions: entry.assertions,
+        entrypoint_source: entry.entrypoint_source ?? "# Managed by declarative FullMagValid catalog\n",
+        test_level: entry.test_level,
+        purposes: entry.purposes,
+        product_area: entry.product_area,
+        evidence_tier: entry.evidence_tier,
+        execution_adapter: entry.execution_adapter,
+        requested_lane: entry.requested_lane ?? null,
+        repo_suite_key: entry.repo_suite_key ?? null,
+        watch_paths: entry.watch_paths ?? [],
+        catalog_managed: true,
+      };
+
+      const existing = this.getScenario(entry.scenario_id);
+      if (!existing) {
+        const createdDetail = this.createScenarioDraft(draft);
+        const now = nowIso();
+        this.runInTransaction(() => {
+          this.db
+            .prepare("UPDATE scenario_versions SET qualification_status = 'qualified' WHERE version_id = ?")
+            .run(createdDetail.latest_version_id);
+          this.db
+            .prepare(
+              `UPDATE scenarios
+                  SET status = 'active', active_version_id = ?, catalog_managed = 1, updated_at = ?
+                WHERE scenario_id = ?`,
+            )
+            .run(createdDetail.latest_version_id, now, createdDetail.scenario_id);
+        });
+        created += 1;
+        continue;
+      }
+
+      const validation = validateScenarioDraftInput(draft);
+      if (!validation.ok || !validation.manifest_yaml) continue;
+      const extraFiles = buildExtraPackageFiles(
+        validation.manifest!.entrypoint,
+        draft.entrypoint_source,
+        null,
+      );
+      const nextPkgSha = computePackageSha256(validation.manifest_yaml, extraFiles);
+      const metadataSame =
+        existing.test_level === entry.test_level &&
+        existing.product_area === entry.product_area &&
+        existing.evidence_tier === entry.evidence_tier &&
+        existing.execution_adapter === entry.execution_adapter &&
+        existing.repo_suite_key === (entry.repo_suite_key ?? null) &&
+        JSON.stringify(existing.purposes) === JSON.stringify(entry.purposes) &&
+        JSON.stringify(existing.watch_paths) === JSON.stringify(entry.watch_paths ?? []);
+
+      if (existing.latest_version.package_sha256 === nextPkgSha && metadataSame) {
+        unchanged += 1;
+        continue;
+      }
+
+      const res = this.createScenarioVersion(entry.scenario_id, draft);
+      const now = nowIso();
+      this.runInTransaction(() => {
+        this.db
+          .prepare("UPDATE scenario_versions SET qualification_status = 'qualified' WHERE version_id = ?")
+          .run(res.version.version_id);
+        this.db
+          .prepare(
+            `UPDATE scenarios
+                SET status = 'active', active_version_id = ?, catalog_managed = 1, updated_at = ?
+              WHERE scenario_id = ?`,
+          )
+          .run(res.version.version_id, now, entry.scenario_id);
+      });
+      updated += 1;
+    }
+
+    return { created, updated, unchanged };
   }
 }
 

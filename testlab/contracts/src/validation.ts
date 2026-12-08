@@ -1,5 +1,9 @@
 import type {
+  EvidenceTier,
+  ExecutionAdapter,
+  ExecutionLane,
   NumericCloseAssertion,
+  ProductArea,
   ResourceKind,
   ScenarioAssertion,
   ScenarioDraftInput,
@@ -9,6 +13,8 @@ import type {
   ScenarioMode,
   ScenarioStep,
   ScenarioTestLayout,
+  TargetRefKind,
+  TestLevel,
   UiLocator,
   UiScope,
   ValidationIssue,
@@ -39,6 +45,74 @@ function isSafeRelativePath(rawPath: string): boolean {
 
 export const VALID_SCENARIO_MODES: readonly ScenarioMode[] = ["solver_headless", "ui"];
 export const VALID_UI_SCOPES: readonly UiScope[] = ["interface_only", "interface_and_solver"];
+export const VALID_TEST_LEVELS: readonly TestLevel[] = [
+  "unit",
+  "contract",
+  "integration",
+  "physics_validation",
+  "ui_e2e",
+  "performance",
+];
+export const VALID_PRODUCT_AREAS: readonly ProductArea[] = [
+  "fdm",
+  "fem",
+  "mesh",
+  "control_room",
+  "api",
+  "python_dsl",
+  "storage_build",
+  "docs_contracts",
+  "other",
+];
+export const VALID_EVIDENCE_TIERS: readonly EvidenceTier[] = [
+  "source_unit",
+  "runtime_api",
+  "runtime_solver",
+  "legacy_compat",
+];
+export const VALID_EXECUTION_ADAPTERS: readonly ExecutionAdapter[] = [
+  "fullmag_solver",
+  "playwright_ui",
+  "repo_command",
+  "external_ci",
+];
+export const VALID_EXECUTION_LANES: readonly ExecutionLane[] = [
+  "fdm_cpu",
+  "fdm_gpu",
+  "fem_cpu",
+  "fem_gpu",
+  "auto",
+];
+export const VALID_TARGET_REF_KINDS: readonly TargetRefKind[] = [
+  "latest_remote_master",
+  "branch",
+  "commit_sha",
+  "worktree",
+];
+
+export function isTestLevel(value: unknown): value is TestLevel {
+  return typeof value === "string" && (VALID_TEST_LEVELS as readonly string[]).includes(value);
+}
+
+export function isProductArea(value: unknown): value is ProductArea {
+  return typeof value === "string" && (VALID_PRODUCT_AREAS as readonly string[]).includes(value);
+}
+
+export function isEvidenceTier(value: unknown): value is EvidenceTier {
+  return typeof value === "string" && (VALID_EVIDENCE_TIERS as readonly string[]).includes(value);
+}
+
+export function isExecutionAdapter(value: unknown): value is ExecutionAdapter {
+  return typeof value === "string" && (VALID_EXECUTION_ADAPTERS as readonly string[]).includes(value);
+}
+
+export function isExecutionLane(value: unknown): value is ExecutionLane {
+  return typeof value === "string" && (VALID_EXECUTION_LANES as readonly string[]).includes(value);
+}
+
+export function isTargetRefKind(value: unknown): value is TargetRefKind {
+  return typeof value === "string" && (VALID_TARGET_REF_KINDS as readonly string[]).includes(value);
+}
 
 export function isScenarioMode(value: unknown): value is ScenarioMode {
   return value === "solver_headless" || value === "ui";
@@ -695,12 +769,15 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           message: "Tryb 'solver_headless' działa bez przeglądarki i nie dopuszcza asercji UI.",
         });
       }
-      if (!hasSolverCompleted || !hasNumericClose) {
+      const isSourceSuiteAdapter =
+        input.execution_adapter === "repo_command" || input.execution_adapter === "external_ci";
+      if (!hasSolverCompleted || (!isSourceSuiteAdapter && !hasNumericClose)) {
         errors.push({
           field: "assertions",
           code: "SOLVER_AND_NUMERIC_ASSERTIONS_REQUIRED",
-          message:
-            "Scenariusz 'solver_headless' wymaga asercji 'solver.completed' oraz co najmniej jednej 'numeric.close'.",
+          message: isSourceSuiteAdapter
+            ? "Scenariusz repo_command / external_ci wymaga co najmniej asercji 'solver.completed'."
+            : "Scenariusz 'solver_headless' wymaga asercji 'solver.completed' oraz co najmniej jednej 'numeric.close'.",
         });
       }
     }

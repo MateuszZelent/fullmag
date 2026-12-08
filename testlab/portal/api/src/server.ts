@@ -6,11 +6,16 @@ import path from "node:path";
 import type {
   ActorRole,
   AuthoringClientId,
+  CiIngestRunRequest,
+  DeclarativeCatalogEntry,
+  ExecutionLane,
   PortalStreamMessage,
+  ProvisionerCheckoutInfo,
   ReconcileAttemptInput,
   ReferenceArtifactInput,
   ScenarioDraftInput,
   ScheduleInput,
+  TargetRefKind,
   TestPipelineInput,
   TestSuiteInput,
   WorkerArtifactUploadRequest,
@@ -33,8 +38,15 @@ import {
 } from "@testlab/orchestration";
 
 import { AuthController } from "./auth.js";
-import type { GitHubIssuesConfig, GitHubOAuthConfig, PortalAuthMode } from "./config.js";
+import type {
+  GitHubIssuesConfig,
+  GitHubOAuthConfig,
+  GitHubRemoteConfig,
+  PortalAuthMode,
+} from "./config.js";
 import { GitHubIssuesSync } from "./github-issues.js";
+import { GitHubRemoteSync } from "./github-sync.js";
+import { HubUpdaterController } from "./hub-updater.js";
 import {
   buildSecurityHeaders,
   isAllowedStreamOrigin,
@@ -54,6 +66,10 @@ export interface PortalServerOptions {
   readonly trustProxy?: boolean;
   readonly githubOAuth?: GitHubOAuthConfig | null;
   readonly githubIssues?: GitHubIssuesConfig | null;
+  readonly githubRemote?: GitHubRemoteConfig | null;
+  readonly githubRemoteSync?: GitHubRemoteSync;
+  readonly hubUpdater?: HubUpdaterController;
+  readonly catalogEntries?: readonly DeclarativeCatalogEntry[];
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -239,21 +255,68 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     githubIssuesToken: options.githubIssues?.token ?? null,
     fetchImpl: options.fetchImpl,
   });
+  const githubRemoteSync =
+    options.githubRemoteSync ??
+    new GitHubRemoteSync({
+      store,
+      config: options.githubRemote ?? {
+        repo: options.githubIssues?.repo ?? options.githubOAuth?.repo ?? "MateuszZelent/fullmag",
+        token: options.githubIssues?.token ?? null,
+        syncIntervalS: 60,
+      },
+      fetchImpl: options.fetchImpl,
+    });
   const githubIssuesSync = new GitHubIssuesSync({
     store,
     config: options.githubIssues ?? null,
     publicOrigin,
     fetchImpl: options.fetchImpl,
+    compareCommits: (baseSha, headSha) => githubRemoteSync.compareCommits(baseSha, headSha),
   });
+  const hubUpdater =
+    options.hubUpdater ??
+    new HubUpdaterController({
+      store,
+      repo: githubRemoteSync.repo,
+      serverStartedAt,
+      config: {
+        enabled: false,
+        taskName: null,
+        dataRoot: null,
+        appDir: null,
+        targetBranch: "master",
+        buildFilePath: path.resolve(process.cwd(), ".hub-build.json"),
+        statusFilePath: path.resolve(process.cwd(), "update-status.json"),
+        settingsFilePath: path.resolve(process.cwd(), "update-settings.json"),
+        logFilePath: path.resolve(process.cwd(), "updater.log"),
+      },
+    });
+  githubRemoteSync.setOnIngestedRun(async (run) => {
+    if (githubIssuesSync.enabled) {
+      await githubIssuesSync.onRunCompleted(run, null);
+    }
+  });
+  const catalogByRepoSuiteKey = new Map<string, DeclarativeCatalogEntry>();
+  for (const entry of options.catalogEntries ?? []) {
+    if (entry.repo_suite_key) {
+      catalogByRepoSuiteKey.set(entry.repo_suite_key, entry);
+    }
+  }
 
   // Outbound-pull host Provisioner hub (zero inbound firewall or docker.sock needed inside containers!)
   interface ProvisionJob {
     job_id: string;
     attempt_id: string;
     worker_id: string;
+    node_id: string | null;
     checkout_id: string;
-    mode: "reuse_or_build" | "rebuild" | "cleanup";
+    target_commit: string | null;
+    needs_frontend: boolean;
+    mode: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite";
     gpu_access: "auto" | "disabled" | "required";
+    repo_suite_key: string | null;
+    repo_suite_command: readonly string[] | null;
+    repo_suite_image: string | null;
     ephemeral_dir: string | null;
     backend_container: string | null;
     attached_network: string | null;
@@ -264,13 +327,36 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     created_at: string;
     updated_at: string;
   }
-  let provisionerState: {
-    main_repo: string | null;
-    checkouts: unknown[];
-    last_heartbeat_ms: number;
-  } = { main_repo: null, checkouts: [], last_heartbeat_ms: 0 };
+  interface AttemptProvisionRecord {
+    readonly node_id: string | null;
+    readonly backend_container: string | null;
+    readonly ephemeral_dir: string | null;
+    readonly attached_network: string | null;
+    readonly attached_container: string | null;
+  }
   const provisionJobs = new Map<string, ProvisionJob>();
+  const attemptProvisionRecords = new Map<string, AttemptProvisionRecord>();
   let provisionSeq = 0;
+
+  const pruneProvisionMaps = () => {
+    if (provisionJobs.size <= 400) return;
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const [id, job] of provisionJobs) {
+      if ((job.status === "ready" || job.status === "failed") && Date.parse(job.updated_at) < cutoff) {
+        provisionJobs.delete(id);
+      }
+    }
+    while (provisionJobs.size > 500) {
+      const oldest = provisionJobs.keys().next().value;
+      if (!oldest) break;
+      provisionJobs.delete(oldest);
+    }
+    while (attemptProvisionRecords.size > 500) {
+      const oldest = attemptProvisionRecords.keys().next().value;
+      if (!oldest) break;
+      attemptProvisionRecords.delete(oldest);
+    }
+  };
 
   const authenticateProvisioner = (req: IncomingMessage): void => {
     const authHeader = readHeaderString(req, "authorization");
@@ -326,8 +412,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         type: "snapshot",
         payload: {
           status: store.getStatusSnapshot(serverStartedAt),
-          runs: store.listRuns(),
+          runs: store.listRuns({ limit: 50 }),
           workers: store.listWorkers(),
+          nodes: store.listRunnerNodes(),
+          remote_master: store.getRemoteRef("master"),
         },
         emitted_at: new Date().toISOString(),
       });
@@ -447,6 +535,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         // API routes
         if (pathname.startsWith("/api/")) {
           if (method === "GET" && pathname === "/api/health") {
+            const installedBuild = hubUpdater.readInstalledBuild();
             replyJson(200, {
               status: "ok",
               service: "fullmagvalid-portal",
@@ -454,6 +543,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               auth_mode: authMode,
               github_issues_enabled: githubIssuesSync.enabled,
               started_at: serverStartedAt,
+              hub_commit_sha: installedBuild.commit_sha,
+              hub_built_at: installedBuild.built_at,
             });
             return;
           }
@@ -472,6 +563,45 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          // Strict browser-session admin-only Hub self-update endpoints (never accessible via API tokens).
+          if (pathname.startsWith("/api/admin/hub-update")) {
+            const adminPrincipal = auth.requireTokenManagementPrincipal(req);
+            if (!adminPrincipal.isAdmin) {
+              throw new ForbiddenError(
+                "Aktualizacja i ustawienia Hubu FullMagValid wymagają uprawnień administratora.",
+              );
+            }
+            if (method === "GET" && pathname === "/api/admin/hub-update/status") {
+              replyJson(200, { update: hubUpdater.getStatus() });
+              return;
+            }
+            if (method === "PATCH" && pathname === "/api/admin/hub-update/settings") {
+              const body = await readJsonBody<{
+                auto_update_enabled?: unknown;
+                auto_update_only_when_idle?: unknown;
+              }>(req);
+              const update = hubUpdater.updateSettings({
+                auto_update_enabled:
+                  typeof body.auto_update_enabled === "boolean"
+                    ? body.auto_update_enabled
+                    : undefined,
+                auto_update_only_when_idle:
+                  typeof body.auto_update_only_when_idle === "boolean"
+                    ? body.auto_update_only_when_idle
+                    : undefined,
+              });
+              replyJson(200, { update });
+              return;
+            }
+            if (method === "POST" && pathname === "/api/admin/hub-update") {
+              const update = await hubUpdater.triggerUpdate(adminPrincipal.actorLogin);
+              replyJson(202, { update });
+              return;
+            }
+            replyJson(404, { error: "Nieznany endpoint administracyjny Hubu.", code: "NOT_FOUND" });
+            return;
+          }
+
           if (method === "GET" && pathname === "/api/stream") {
             if (!isAllowedStreamOrigin(req, publicOrigin, trustProxy)) {
               replyJson(403, { error: "Niedozwolony nagłówek Origin dla strumienia SSE.", code: "ORIGIN_FORBIDDEN" });
@@ -486,59 +616,280 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           const isProvisionerMachineRoute =
             pathname === "/api/provisioner/heartbeat" ||
             pathname === "/api/provisioner/claim" ||
+            pathname === "/api/provisioner/remote-snapshot" ||
             /^\/api\/provisioner\/jobs\/[^/]+\/(?:logs|complete)$/.test(pathname);
           const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
+          const isCiIngestRoute = method === "POST" && pathname === "/api/ingest/runs";
           const isReadOrReporterRoute =
             method === "GET" ||
-            (method === "POST" && (pathname === "/api/runs/check-cache" || pathname === "/api/runs"));
+            (method === "POST" &&
+              (pathname === "/api/runs/check-cache" ||
+                pathname === "/api/runs" ||
+                pathname === "/api/remote/resolve"));
 
           const operatorPrincipal =
             isWorkerMachineRoute || isProvisionerMachineRoute
               ? null
-              : isReadOrReporterRoute
-                ? auth.requireAuthenticatedPrincipal(req)
-                : auth.requireOperatorPrincipal(req);
+              : isCiIngestRoute
+                ? auth.requireCiIngestPrincipal(req)
+                : isReadOrReporterRoute
+                  ? auth.requireAuthenticatedPrincipal(req)
+                  : auth.requireOperatorPrincipal(req);
 
           if (method === "GET" && pathname === "/api/status") {
             replyJson(200, store.getStatusSnapshot(serverStartedAt));
             return;
           }
 
+          if (method === "GET" && pathname === "/api/nodes") {
+            replyJson(200, { nodes: store.listRunnerNodes() });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/remote/status") {
+            const refs = store.listRemoteRefs();
+            const master = refs.find((r) => r.ref_name === "master") ?? null;
+            const branches = refs.filter((r) => r.ref_kind === "branch");
+            const prs = refs.filter((r) => r.ref_kind === "pr");
+            replyJson(200, {
+              repo: githubRemoteSync.repo,
+              github_configured: githubRemoteSync.configured,
+              master,
+              branches,
+              prs,
+              last_sync: githubRemoteSync.lastSummary,
+            });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/remote/sync") {
+            const summary = await githubRemoteSync.syncAll();
+            const refs = store.listRemoteRefs();
+            replyJson(200, {
+              summary,
+              master: refs.find((r) => r.ref_name === "master") ?? null,
+              branches: refs.filter((r) => r.ref_kind === "branch"),
+              prs: refs.filter((r) => r.ref_kind === "pr"),
+            });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/remote/resolve") {
+            const body = await readJsonBody<{
+              target_ref_kind?: TargetRefKind | null;
+              target_ref?: string | null;
+              target_commit?: string | null;
+              target_checkout?: string | null;
+              target_node_id?: string | null;
+              target_dirty?: boolean;
+            }>(req);
+            const resolved = await githubRemoteSync.resolveTargetRevision(body);
+            replyJson(200, { resolved });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/matrix") {
+            const limitParam = Number(url.searchParams.get("limit_commits") ?? "12");
+            const matrix = store.getRegressionMatrix({
+              branch: url.searchParams.get("branch"),
+              test_level: url.searchParams.get("test_level"),
+              product_area: url.searchParams.get("product_area"),
+              purpose: url.searchParams.get("purpose"),
+              lane: url.searchParams.get("lane"),
+              limit_commits: Number.isFinite(limitParam) ? limitParam : 12,
+            });
+            replyJson(200, matrix);
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/freshness/rerun-impacted") {
+            const body = await readJsonBody<{
+              ref_name?: string;
+              include_never_run?: boolean;
+              force_rerun?: boolean;
+            }>(req);
+            const statuses: Array<"needs_rerun" | "never_run"> = body.include_never_run
+              ? ["needs_rerun", "never_run"]
+              : ["needs_rerun"];
+            const out = store.enqueueImpactedScenarios({
+              ref_name: body.ref_name ?? "master",
+              statuses,
+              requested_by: operatorPrincipal?.actorLogin ?? "operator",
+              force_rerun: Boolean(body.force_rerun),
+            });
+            replyJson(202, out);
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/ingest/runs") {
+            const body = await readJsonBody<CiIngestRunRequest>(req);
+            const out = store.ingestExternalReport({
+              ...body,
+              requested_by: body.requested_by?.trim() || operatorPrincipal?.actorLogin || "github-actions",
+            });
+            if (!out.deduplicated && githubIssuesSync.enabled) {
+              try {
+                await githubIssuesSync.onRunCompleted(out.run, null);
+              } catch (ghErr) {
+                console.error(
+                  JSON.stringify({
+                    event: "fullmagvalid.github_issues.ingest_sync_error",
+                    lab_run_id: out.run.lab_run_id,
+                    message: ghErr instanceof Error ? ghErr.message : String(ghErr),
+                  }),
+                );
+              }
+            }
+            replyJson(out.deduplicated ? 200 : 201, out);
+            return;
+          }
+
           if (method === "GET" && pathname === "/api/provisioner/checkouts") {
-            const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
-            if (!fresh) {
+            const nodes = store.listRunnerNodes();
+            const onlineNodes = nodes.filter((n) => n.status === "online");
+            if (onlineNodes.length === 0) {
               sendJson(res, 200, {
                 available: false,
                 reason:
-                  "Hostowy agent provisionera Fullmaga nie zgłosił się w ostatnich 30s. Uruchom: node testlab/adapters/fullmag-provisioner/server.mjs",
+                  "Żaden hostowy agent provisionera Fullmaga nie zgłosił się w ostatnich 45s. Uruchom: node testlab/adapters/fullmag-provisioner/server.mjs",
                 checkouts: [],
+                nodes,
               });
               return;
             }
+            const allCheckouts = onlineNodes.flatMap((n) =>
+              n.checkouts.map((c) => ({ ...c, node_id: n.node_id })),
+            );
             sendJson(res, 200, {
               available: true,
-              main_repo: provisionerState.main_repo,
-              checkouts: provisionerState.checkouts,
+              main_repo: onlineNodes[0]?.main_repo ?? null,
+              checkouts: allCheckouts,
+              nodes,
             });
             return;
           }
 
           if (method === "POST" && pathname === "/api/provisioner/heartbeat") {
             authenticateProvisioner(req);
-            const body = await readJsonBody<{ main_repo?: string; checkouts?: unknown[] }>(req);
-            provisionerState = {
+            const body = await readJsonBody<{
+              node_id?: string;
+              hostname?: string;
+              display_name?: string;
+              main_repo?: string;
+              checkouts?: ProvisionerCheckoutInfo[];
+              capabilities?: string[];
+              gpu_available?: boolean;
+              gpu_label?: string | null;
+            }>(req);
+            const nodeId = body.node_id?.trim() || body.hostname?.trim() || "default-node";
+            const node = store.upsertRunnerNode({
+              node_id: nodeId,
+              hostname: body.hostname ?? nodeId,
+              display_name: body.display_name ?? body.hostname ?? nodeId,
               main_repo: typeof body.main_repo === "string" ? body.main_repo : null,
               checkouts: Array.isArray(body.checkouts) ? body.checkouts : [],
-              last_heartbeat_ms: Date.now(),
-            };
-            sendJson(res, 200, { ok: true, checkouts_count: provisionerState.checkouts.length });
+              capabilities: Array.isArray(body.capabilities) ? body.capabilities : [],
+              gpu_available: Boolean(body.gpu_available),
+              gpu_label: body.gpu_label ?? null,
+            });
+            sendJson(res, 200, { ok: true, node_id: node.node_id, checkouts_count: node.checkouts.length });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/remote-snapshot") {
+            authenticateProvisioner(req);
+            const body = await readJsonBody<{
+              refs?: Array<{
+                ref_name: string;
+                ref_kind?: "branch" | "pr";
+                commit_sha: string;
+                commit_date?: string | null;
+                commit_title?: string | null;
+              }>;
+              diffs?: Array<{
+                base_sha: string;
+                head_sha: string;
+                status: "ahead" | "behind" | "diverged" | "identical" | "unknown";
+                ahead_by?: number;
+                behind_by?: number;
+                changed_files: string[];
+              }>;
+            }>(req);
+            const validRefs = (body.refs ?? [])
+              .filter((ref) => Boolean(ref?.ref_name && ref?.commit_sha))
+              .map((ref) => ({
+                ref_name: ref.ref_name,
+                ref_kind: (ref.ref_kind === "pr" ? "pr" : "branch") as "branch" | "pr",
+                commit_sha: ref.commit_sha,
+                commit_date: ref.commit_date ?? null,
+                commit_title: ref.commit_title ?? null,
+                source: "provisioner_git" as const,
+              }));
+            const batchRes = store.upsertRemoteRefsBatch(validRefs, { emitEvent: false });
+            const refsUpserted = batchRes.upserted;
+            let diffsUpserted = 0;
+            const allowedDiffStatuses = new Set(["ahead", "behind", "diverged", "identical", "unknown"]);
+            for (const diff of body.diffs ?? []) {
+              if (!diff?.base_sha || !diff?.head_sha) continue;
+              const diffStatus = allowedDiffStatuses.has(String(diff.status ?? ""))
+                ? (diff.status as "ahead" | "behind" | "diverged" | "identical" | "unknown")
+                : "unknown";
+              store.upsertCommitDiff({
+                base_sha: diff.base_sha,
+                head_sha: diff.head_sha,
+                status: diffStatus,
+                ahead_by: Number(diff.ahead_by ?? 0),
+                behind_by: Number(diff.behind_by ?? 0),
+                changed_files: Array.isArray(diff.changed_files) ? diff.changed_files : [],
+                source: "provisioner_git",
+              });
+              diffsUpserted += 1;
+            }
+            if (batchRes.changed > 0 || diffsUpserted > 0) {
+              store.notifyRemoteUpdated({
+                refs_changed: batchRes.changed,
+                diffs_changed: diffsUpserted,
+                source: "provisioner_git",
+              });
+            }
+            const missingDiffs = [...store.getMissingDiffPairs("master")];
+            const installedHubSha = hubUpdater.getInstalledCommitSha();
+            const masterRef = store.getRemoteRef("master");
+            if (
+              installedHubSha &&
+              masterRef &&
+              installedHubSha !== masterRef.commit_sha.toLowerCase() &&
+              !store.getCommitDiff(installedHubSha, masterRef.commit_sha) &&
+              !missingDiffs.some(
+                (p) =>
+                  p.base_sha === installedHubSha &&
+                  p.head_sha === masterRef.commit_sha.toLowerCase(),
+              )
+            ) {
+              missingDiffs.unshift({
+                base_sha: installedHubSha,
+                head_sha: masterRef.commit_sha.toLowerCase(),
+              });
+            }
+            sendJson(res, 200, {
+              ok: true,
+              refs_upserted: refsUpserted,
+              refs_changed: batchRes.changed,
+              diffs_upserted: diffsUpserted,
+              missing_diffs: missingDiffs,
+            });
             return;
           }
 
           if (method === "POST" && pathname === "/api/provisioner/claim") {
             authenticateProvisioner(req);
-            provisionerState.last_heartbeat_ms = Date.now();
-            const pending = Array.from(provisionJobs.values()).find((j) => j.status === "pending");
+            const body = await readJsonBody<{ node_id?: string }>(req);
+            const claimingNodeId = body.node_id?.trim() || null;
+            const pending = Array.from(provisionJobs.values()).find(
+              (j) =>
+                j.status === "pending" &&
+                (j.node_id === null || (claimingNodeId !== null && j.node_id === claimingNodeId)),
+            );
             if (!pending) {
               sendNoContent(res);
               return;
@@ -582,6 +933,34 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             job.result = body.result ?? null;
             job.error = body.error ?? null;
             job.updated_at = new Date().toISOString();
+            if (
+              job.status === "ready" &&
+              (job.mode === "reuse_or_build" || job.mode === "rebuild") &&
+              job.result
+            ) {
+              const r = job.result;
+              attemptProvisionRecords.set(job.attempt_id, {
+                node_id: job.node_id,
+                backend_container:
+                  typeof r.backend_container === "string" && r.backend_container.trim()
+                    ? r.backend_container.trim()
+                    : null,
+                ephemeral_dir:
+                  typeof r.ephemeral_dir === "string" && r.ephemeral_dir.trim()
+                    ? r.ephemeral_dir.trim()
+                    : null,
+                attached_network:
+                  typeof r.attached_network === "string" && r.attached_network.trim()
+                    ? r.attached_network.trim()
+                    : null,
+                attached_container:
+                  typeof r.attached_container === "string" && r.attached_container.trim()
+                    ? r.attached_container.trim()
+                    : null,
+              });
+            } else if (job.mode === "cleanup" && job.status === "ready") {
+              attemptProvisionRecords.delete(job.attempt_id);
+            }
             sendJson(res, 200, { job });
             return;
           }
@@ -600,10 +979,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           // Scenarios & drafts
           if (method === "GET" && pathname === "/api/scenarios") {
+            const includeFreshness =
+              url.searchParams.get("include_freshness") === "1" ||
+              url.searchParams.get("include_freshness") === "true";
             const scenarios = store.listScenarios({
               mode: url.searchParams.get("mode"),
               status: url.searchParams.get("status"),
               q: url.searchParams.get("q"),
+              test_level: url.searchParams.get("test_level"),
+              purpose: url.searchParams.get("purpose"),
+              product_area: url.searchParams.get("product_area"),
+              evidence_tier: url.searchParams.get("evidence_tier"),
+              execution_adapter: url.searchParams.get("execution_adapter"),
+              requested_lane: url.searchParams.get("requested_lane"),
+              include_freshness: includeFreshness,
+              ref_name: url.searchParams.get("ref_name"),
             });
             sendJson(res, 200, { scenarios });
             return;
@@ -618,6 +1008,51 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          const scenarioHistoryMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/history$/);
+          if (method === "GET" && scenarioHistoryMatch) {
+            const limitParam = Number(url.searchParams.get("limit") ?? "50");
+            const offsetParam = Number(url.searchParams.get("offset") ?? "0");
+            const includeDirtyParam = url.searchParams.get("include_dirty");
+            const history = store.listScenarioHistory(scenarioHistoryMatch[1]!, {
+              branch: url.searchParams.get("branch"),
+              commit: url.searchParams.get("commit"),
+              verdict: url.searchParams.get("verdict"),
+              lane: url.searchParams.get("lane"),
+              environment_id: url.searchParams.get("environment_id"),
+              include_dirty:
+                includeDirtyParam === "0" || includeDirtyParam === "false" ? false : true,
+              limit: Number.isFinite(limitParam) ? limitParam : 50,
+              offset: Number.isFinite(offsetParam) ? offsetParam : 0,
+            });
+            sendJson(res, 200, history);
+            return;
+          }
+
+          const scenarioRegressionMatch = pathname.match(
+            /^\/api\/scenarios\/([^/]+)\/regression-summary$/,
+          );
+          if (method === "GET" && scenarioRegressionMatch) {
+            const summary = store.getScenarioRegressionSummary(scenarioRegressionMatch[1]!, {
+              branch: url.searchParams.get("branch"),
+              environment_id: url.searchParams.get("environment_id"),
+              lane: url.searchParams.get("lane"),
+            });
+            sendJson(res, 200, { summary });
+            return;
+          }
+
+          const scenarioFreshnessMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/freshness$/);
+          if (method === "GET" && scenarioFreshnessMatch) {
+            const refName = url.searchParams.get("ref_name") || "master";
+            const freshness = store.getScenarioFreshness(scenarioFreshnessMatch[1]!, refName);
+            if (!freshness) {
+              sendJson(res, 404, { error: "Nie znaleziono scenariusza.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { freshness });
+            return;
+          }
+
           const scenarioMatch = pathname.match(/^\/api\/scenarios\/([^/]+)$/);
           if (method === "GET" && scenarioMatch) {
             const scenario = store.getScenario(scenarioMatch[1]!);
@@ -625,7 +1060,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               sendJson(res, 404, { error: "Nie znaleziono scenariusza.", code: "NOT_FOUND" });
               return;
             }
-            sendJson(res, 200, { scenario });
+            const refName = url.searchParams.get("ref_name") || "master";
+            const freshness = store.getScenarioFreshness(scenario.scenario_id, refName);
+            sendJson(res, 200, { scenario: { ...scenario, freshness } });
             return;
           }
 
@@ -1002,7 +1439,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && pathname === "/api/runs") {
-            const body = await readJsonBody<EnqueueRunInput>(req);
+            const body = await readJsonBody<
+              EnqueueRunInput & {
+                target_ref_kind?: TargetRefKind | null;
+                target_ref?: string | null;
+                target_node_id?: string | null;
+              }
+            >(req);
             const idemKey = readHeaderString(req, "idempotency-key") ?? body.idempotency_key ?? null;
             const effectiveRequestedBy =
               authMode === "github_oauth" && operatorPrincipal
@@ -1012,8 +1455,31 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               authMode === "github_oauth" && operatorPrincipal
                 ? operatorPrincipal.user?.user_id ?? null
                 : body.triggered_by_user_id ?? operatorPrincipal?.user?.user_id ?? null;
+
+            let resolvedFields: Partial<EnqueueRunInput> = {};
+            const targetKind = body.requested_target_kind ?? body.target_ref_kind ?? null;
+            if (targetKind) {
+              const resolved = await githubRemoteSync.resolveTargetRevision({
+                target_ref_kind: targetKind,
+                target_ref: body.requested_ref ?? body.target_ref ?? null,
+                target_commit: body.target_commit ?? null,
+                target_checkout: body.target_checkout ?? null,
+                target_node_id: body.requested_node_id ?? body.target_node_id ?? null,
+                target_dirty: body.target_dirty,
+              });
+              resolvedFields = {
+                requested_target_kind: resolved.target_ref_kind,
+                requested_ref: resolved.requested_ref,
+                target_checkout: resolved.target_checkout,
+                target_commit: resolved.target_commit,
+                target_dirty: resolved.target_dirty,
+                requested_node_id: resolved.requested_node_id,
+              };
+            }
+
             const { run, reused, dedup_status } = store.enqueueRun({
               ...body,
+              ...resolvedFields,
               requested_by: effectiveRequestedBy,
               triggered_by_user_id: effectiveUserId,
               idempotency_key: idemKey,
@@ -1106,16 +1572,56 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<{
               environment_id?: string | null;
               target_checkout?: string | null;
+              target_commit?: string | null;
+              target_ref_kind?: TargetRefKind | null;
+              target_ref?: string | null;
+              target_node_id?: string | null;
+              requested_lane?: ExecutionLane | null;
+              target_dirty?: boolean;
+              force_rerun?: boolean;
+              machine_id?: string | null;
               provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
               trigger_source?: "portal" | "ci" | "schedule";
               requested_by?: string;
             }>(req);
             const idemKey = readHeaderString(req, "idempotency-key");
+            const resolved = body.target_ref_kind
+              ? await githubRemoteSync.resolveTargetRevision(body)
+              : null;
+            const effectiveSuiteActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
             const out = store.runSuite(suiteRunMatch[1]!, {
               ...body,
+              requested_by: effectiveSuiteActor,
+              ...(resolved
+                ? {
+                    target_checkout: resolved.target_checkout,
+                    target_commit: resolved.target_commit,
+                    target_ref_kind: resolved.target_ref_kind,
+                    target_ref: resolved.requested_ref,
+                    target_node_id: resolved.requested_node_id,
+                    target_dirty: resolved.target_dirty,
+                  }
+                : {}),
               idempotency_key: idemKey,
             });
             sendJson(res, 202, out);
+            return;
+          }
+          if (method === "GET" && pathname === "/api/suite-runs") {
+            sendJson(res, 200, { suite_runs: store.listSuiteRuns() });
+            return;
+          }
+          const suiteRunGetMatch = pathname.match(/^\/api\/suite-runs\/([^/]+)$/);
+          if (method === "GET" && suiteRunGetMatch) {
+            const srun = store.getSuiteRun(suiteRunGetMatch[1]!);
+            if (!srun) {
+              sendJson(res, 404, { error: "Nie znaleziono wykonania zestawu.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { suite_run: srun });
             return;
           }
 
@@ -1141,13 +1647,37 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<{
               environment_id?: string | null;
               target_checkout?: string | null;
+              target_commit?: string | null;
+              target_ref_kind?: TargetRefKind | null;
+              target_ref?: string | null;
+              target_node_id?: string | null;
+              target_dirty?: boolean;
+              force_rerun?: boolean;
               provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
               trigger_source?: "portal" | "ci" | "schedule";
               requested_by?: string;
             }>(req);
             const idemKey = readHeaderString(req, "idempotency-key");
+            const resolved = body.target_ref_kind
+              ? await githubRemoteSync.resolveTargetRevision(body)
+              : null;
+            const effectivePipeActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
             const out = store.startPipelineRun(pipelineRunCreateMatch[1]!, {
               ...body,
+              requested_by: effectivePipeActor,
+              ...(resolved
+                ? {
+                    target_checkout: resolved.target_checkout,
+                    target_commit: resolved.target_commit,
+                    target_ref_kind: resolved.target_ref_kind,
+                    target_ref: resolved.requested_ref,
+                    target_node_id: resolved.requested_node_id,
+                    target_dirty: resolved.target_dirty,
+                  }
+                : {}),
               idempotency_key: idemKey,
             });
             sendJson(res, out.reused ? 200 : 202, out);
@@ -1222,6 +1752,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               const out = store.startPipelineRun(body.pipeline_id, {
                 environment_id: body.environment_id,
                 target_checkout: body.target_checkout,
+                target_commit: body.target_commit ?? null,
+                target_dirty: Boolean(body.target_dirty),
+                force_rerun: Boolean(body.force_rerun),
                 provision_mode: body.provision_mode,
                 trigger_source: "ci",
                 requested_by: effectiveCiActor,
@@ -1237,6 +1770,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               const out = store.runSuite(body.suite_id, {
                 environment_id: body.environment_id,
                 target_checkout: body.target_checkout,
+                target_commit: body.target_commit ?? null,
+                target_dirty: Boolean(body.target_dirty),
+                force_rerun: Boolean(body.force_rerun),
+                machine_id: body.machine_id ?? null,
                 provision_mode: body.provision_mode,
                 trigger_source: "ci",
                 requested_by: effectiveCiActor,
@@ -1440,8 +1977,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const binding = authenticateWorker(req);
             const body = await readJsonBody<{
               worker_id: string;
+              node_id?: string | null;
               checkout_id: string;
-              mode?: "reuse_or_build" | "rebuild" | "cleanup";
+              target_commit?: string | null;
+              needs_frontend?: boolean;
+              mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite";
+              repo_suite_key?: string | null;
               gpu_access?: "auto" | "disabled" | "required";
               ephemeral_dir?: string | null;
               backend_container?: string | null;
@@ -1450,13 +1991,72 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             }>(req);
             assertBoundWorkerIdentity(binding, body.worker_id);
             store.assertWorkerOwnsActiveAttempt(workerProvisionCreateMatch[1]!, binding.worker_id);
-            const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
-            if (!fresh) {
+            const onlineNodes = store.listRunnerNodes().filter((n) => n.status === "online");
+            const requestedNodeId = body.node_id?.trim() || null;
+            const nodeOnline = requestedNodeId
+              ? onlineNodes.some((n) => n.node_id === requestedNodeId)
+              : onlineNodes.length > 0;
+            if (!nodeOnline) {
               throw new TestLabError(
                 503,
                 "PROVISIONER_OFFLINE",
-                "Hostowy agent provisionera Fullmaga nie jest aktywny. Uruchom na hoście: node testlab/adapters/fullmag-provisioner/server.mjs",
+                requestedNodeId
+                  ? `Hostowy agent provisionera na stacji '${requestedNodeId}' nie jest aktywny.`
+                  : "Hostowy agent provisionera Fullmaga nie jest aktywny. Uruchom na hoście: node testlab/adapters/fullmag-provisioner/server.mjs",
               );
+            }
+            const provMode =
+              body.mode === "rebuild" || body.mode === "cleanup" || body.mode === "repo_suite"
+                ? body.mode
+                : "reuse_or_build";
+            let repoSuiteKey: string | null = null;
+            let repoSuiteCommand: readonly string[] | null = null;
+            let repoSuiteImage: string | null = null;
+            if (provMode === "repo_suite") {
+              repoSuiteKey = body.repo_suite_key?.trim() || null;
+              const catalogEntry = repoSuiteKey ? catalogByRepoSuiteKey.get(repoSuiteKey) : undefined;
+              if (!repoSuiteKey || !catalogEntry || !catalogEntry.command || catalogEntry.command.length === 0) {
+                throw new ValidationError(
+                  `Nieznany lub nieautoryzowany repo_suite_key '${String(repoSuiteKey ?? "")}' w katalogu Hub.`,
+                );
+              }
+              repoSuiteCommand = catalogEntry.command;
+              repoSuiteImage = catalogEntry.docker_image ?? "python:3.12-slim";
+            }
+            // Server-owned cleanup enforcement: never trust worker-supplied container/network/path targets.
+            // Only clean up exact resources recorded by the trusted host provisioner for this attempt.
+            const recordedProvision =
+              provMode === "cleanup" ? attemptProvisionRecords.get(workerProvisionCreateMatch[1]!) ?? null : null;
+            if (provMode === "cleanup" && !recordedProvision) {
+              const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
+              const now = new Date().toISOString();
+              const noopJob: ProvisionJob = {
+                job_id: jobId,
+                attempt_id: workerProvisionCreateMatch[1]!,
+                worker_id: binding.worker_id,
+                node_id: requestedNodeId,
+                checkout_id: String(body.checkout_id || "master").trim(),
+                target_commit: null,
+                needs_frontend: false,
+                mode: "cleanup",
+                gpu_access: "auto",
+                repo_suite_key: null,
+                repo_suite_command: null,
+                repo_suite_image: null,
+                ephemeral_dir: null,
+                backend_container: null,
+                attached_network: null,
+                attached_container: null,
+                status: "ready",
+                result: { cleaned: false, detached_network: false, noop: true },
+                error: null,
+                created_at: now,
+                updated_at: now,
+              };
+              pruneProvisionMaps();
+              provisionJobs.set(jobId, noopJob);
+              sendJson(res, 202, { job: noopJob });
+              return;
             }
             const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
             const now = new Date().toISOString();
@@ -1464,35 +2064,32 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               job_id: jobId,
               attempt_id: workerProvisionCreateMatch[1]!,
               worker_id: binding.worker_id,
+              node_id: provMode === "cleanup" ? (recordedProvision?.node_id ?? requestedNodeId) : requestedNodeId,
               checkout_id: String(body.checkout_id || "master").trim(),
-              mode:
-                body.mode === "rebuild" || body.mode === "cleanup" ? body.mode : "reuse_or_build",
+              target_commit:
+                typeof body.target_commit === "string" && body.target_commit.trim()
+                  ? body.target_commit.trim().toLowerCase()
+                  : null,
+              needs_frontend: body.needs_frontend !== false,
+              mode: provMode,
               gpu_access:
                 body.gpu_access === "disabled" || body.gpu_access === "required"
                   ? body.gpu_access
                   : "auto",
-              ephemeral_dir:
-                typeof body.ephemeral_dir === "string" && body.ephemeral_dir.trim()
-                  ? body.ephemeral_dir.trim()
-                  : null,
-              backend_container:
-                typeof body.backend_container === "string" && body.backend_container.trim()
-                  ? body.backend_container.trim()
-                  : null,
-              attached_network:
-                typeof body.attached_network === "string" && body.attached_network.trim()
-                  ? body.attached_network.trim()
-                  : null,
-              attached_container:
-                typeof body.attached_container === "string" && body.attached_container.trim()
-                  ? body.attached_container.trim()
-                  : null,
+              repo_suite_key: repoSuiteKey,
+              repo_suite_command: repoSuiteCommand,
+              repo_suite_image: repoSuiteImage,
+              ephemeral_dir: provMode === "cleanup" ? (recordedProvision?.ephemeral_dir ?? null) : null,
+              backend_container: provMode === "cleanup" ? (recordedProvision?.backend_container ?? null) : null,
+              attached_network: provMode === "cleanup" ? (recordedProvision?.attached_network ?? null) : null,
+              attached_container: provMode === "cleanup" ? (recordedProvision?.attached_container ?? null) : null,
               status: "pending",
               result: null,
               error: null,
               created_at: now,
               updated_at: now,
             };
+            pruneProvisionMaps();
             provisionJobs.set(jobId, job);
             sendJson(res, 202, { job });
             return;
