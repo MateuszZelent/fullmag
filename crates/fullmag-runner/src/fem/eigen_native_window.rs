@@ -19,8 +19,7 @@ use super::eigen_mass_metric::{
 };
 use super::eigen_native_artifacts::{
     native_gpu_modal_shared_domain_execution_provenance,
-    native_modal_artifacts_with_selection_binding,
-    native_modal_execution_provenance,
+    native_modal_artifacts_with_typed_bundle, native_modal_execution_provenance,
 };
 use super::eigen_nonshared_domain::{
     build_nonshared_floquet_provenance, NonSharedFloquetProvenance,
@@ -31,9 +30,12 @@ use super::eigen_native_result::{
     native_modal_modes_from_result_json, native_modal_modes_from_typed_result,
     normalize_native_window_subwindows, validate_native_floquet_gpu_result_identity,
 };
-use super::eigen_output::{json_artifact, k_vector_json, requested_mode_indices_for_result};
+use super::eigen_output::{
+    json_artifact, k_vector_json, requested_mode_indices_for_result,
+    resolve_modal_storage_profile, WrittenTypedEigenV2Bundle,
+};
 use super::eigen_physical_potential::{
-    doubled_real_split_to_complex, physical_potential_artifacts,
+    doubled_real_split_to_complex, physical_potential_artifacts_for_profile,
 };
 use super::eigen_policy::{
     native_cpu_modal_window_has_bloch_floquet_payload_path, native_modal_damping_policy,
@@ -125,11 +127,14 @@ fn physical_potential_artifacts_for_path_selector<F>(
     fallback_outputs: &[OutputIR],
     publication: Option<&EigenPathPotentialPublication>,
     sample_index: usize,
+    written_bundle: Option<&WrittenTypedEigenV2Bundle>,
     provenance: F,
 ) -> Result<Vec<crate::types::AuxiliaryArtifact>, RunError>
 where
     F: FnOnce() -> Result<serde_json::Value, RunError>,
 {
+    let profile_outputs = publication.map_or(fallback_outputs, |p| p.outputs.as_slice());
+    let (profile, _) = resolve_modal_storage_profile(profile_outputs);
     let selected = if let Some(publication) = publication {
         if publication.sample_index != sample_index {
             return Err(RunError {
@@ -141,7 +146,7 @@ where
     } else {
         requested_mode_indices_for_result(fallback_outputs, potential_payloads.len())?
     };
-    if selected.is_empty() {
+    if selected.is_empty() || profile == fullmag_ir::ModalStorageProfileIR::Visualization {
         return Ok(Vec::new());
     }
 
@@ -173,7 +178,9 @@ where
                 ),
             });
         };
-        artifacts.extend(physical_potential_artifacts(
+        let open_k0_phi_zarr_ref =
+            written_bundle.and_then(|bundle| bundle.phi_zarr_ref(sample_index, raw_mode_index as u64));
+        artifacts.extend(physical_potential_artifacts_for_profile(
             topology,
             &reduced,
             scalar_class_count,
@@ -182,6 +189,8 @@ where
             sample_index,
             mode_index,
             &provenance,
+            profile,
+            open_k0_phi_zarr_ref,
         )?);
     }
     Ok(artifacts)
@@ -247,6 +256,7 @@ mod path_potential_publication_tests {
             &tracking_outputs,
             Some(&publication),
             sample_index,
+            None,
             || {
                 provenance_called = true;
                 Ok(serde_json::json!({
@@ -277,10 +287,16 @@ mod path_potential_publication_tests {
             }),
         );
         let selected = emit_for_path_publication(vec![explicit], 5, Some("X".into()));
-        assert_eq!(selected.len(), 3);
+        assert_eq!(selected.len(), 2);
         assert!(selected.iter().all(|artifact| artifact
             .relative_path
             .contains("sample_0005/mode_0001/")));
+        assert!(selected
+            .iter()
+            .any(|a| a.relative_path.ends_with("physical_potential.v2.json")));
+        assert!(selected
+            .iter()
+            .any(|a| a.relative_path.ends_with("potential_full.bin")));
 
         let wrong_sample = output(
             false,
@@ -294,7 +310,7 @@ mod path_potential_publication_tests {
         assert!(emit_for_path_publication(vec![wrong_sample], 5, Some("X".into())).is_empty());
 
         let all_modes = emit_for_path_publication(vec![output(true, vec![], vec![], None)], 5, None);
-        assert_eq!(all_modes.len(), 6);
+        assert_eq!(all_modes.len(), 4);
         assert!(all_modes.iter().any(|artifact| artifact
             .relative_path
             .contains("sample_0005/mode_0000/")));
@@ -322,6 +338,7 @@ mod path_potential_publication_tests {
             &[output(true, vec![], vec![], None)],
             None,
             5,
+            None,
             || {
                 Ok(serde_json::json!({
                     "source_mesh_topology_sha256": "sha256:fixture-mesh",
@@ -331,7 +348,206 @@ mod path_potential_publication_tests {
             },
         )
         .unwrap();
-        assert_eq!(legacy_single_k.len(), 6);
+        assert_eq!(legacy_single_k.len(), 4);
+    }
+
+    #[test]
+    fn native_window_profile_wiring_aliases_open_k0_scientific_and_honors_all_profiles() {
+        use super::super::eigen_native_artifacts::native_modal_artifacts_with_typed_bundle;
+        use super::super::eigen_physical_potential::reconstruct_element_demag_field_from_full_potential;
+        use fullmag_ir::ModalStorageProfileIR;
+
+        let plan = crate::fem::eigen_tests::bounded_open_airbox_k0_execution_plan();
+        let topology = MeshTopology::from_ir(&plan.mesh).expect("open airbox topology");
+        let n_nodes = topology.n_nodes;
+        let classes: Vec<u32> = (0..n_nodes as u32).collect();
+        let phases = vec![Complex64::new(1.0, 0.0); n_nodes];
+        let equilibrium = plan.equilibrium_magnetization.clone();
+        let reduction = super::super::eigen_shared_domain::full_physical_magnetic_reduction_map(&topology);
+        let bases = super::super::eigen_projection::tangent_bases(&equilibrium);
+        let n_dof = 2 * reduction.active_nodes.len();
+        let q: Vec<Complex64> = (0..n_dof)
+            .map(|idx| Complex64::new(0.25 + idx as f64 * 0.05, -0.1 * idx as f64))
+            .collect();
+        let phi: Vec<Complex64> = (0..n_nodes)
+            .map(|idx| Complex64::new(0.5 + idx as f64 * 0.125, -0.25 + idx as f64 * 0.0625))
+            .collect();
+        let mode = crate::fem::eigen_native_result::NativeModalEigenpair {
+            cluster_id: 0,
+            frequency_hz: 1.5e9,
+            omega_rad_s: std::f64::consts::TAU * 1.5e9,
+            eigenvalue_real: 0.0,
+            eigenvalue_imag: std::f64::consts::TAU * 1.5e9,
+            residual_absolute_l2: Some(1.0e-11),
+            residual_relative_l2: 1.0e-11,
+            residual_linf: Some(1.0e-11),
+            mass_norm: 1.0,
+            block_residual_q: 1.0e-11,
+            block_residual_phi: 1.0e-11,
+            block_residual_gauge: None,
+            backend_reported_residual: Some(1.0e-11),
+            q_vector: q.clone(),
+            vector: q,
+            phi_vector: phi.clone(),
+            floquet_descriptor_certified: false,
+            floquet_full_descriptor_certified: false,
+            floquet_seam_frame_certified: false,
+            floquet_gauge_policy_satisfied: false,
+            floquet_geometric_bc_certified: false,
+            floquet_poisson_boundary_kind: None,
+            floquet_poisson_gauge_policy: None,
+            floquet_potential_representation: None,
+            floquet_magnetic_relative_residual: None,
+            floquet_potential_relative_residual: None,
+            floquet_full_magnetic_relative_residual: None,
+            floquet_full_potential_relative_residual: None,
+            floquet_scalar_phase_seam_relative_residual: None,
+            floquet_tangent_frame_seam_relative_residual: None,
+            floquet_cartesian_magnetic_seam_relative_residual: None,
+            floquet_equilibrium_pair_relative_residual: None,
+            floquet_potential_real_split: Vec::new(),
+        };
+        let mass_weights = vec![1.0; reduction.active_nodes.len()];
+        let diag = serde_json::json!({
+            "solver_adapter": "k0_poisson_airbox_cpu_schur_slepc",
+            "engine_id": "native_fem.frequency_domain.k0_poisson_airbox_cpu_schur_slepc.v1",
+            "demag_kind": "open_airbox_k0",
+            "execution_lane": "production_cpu",
+            "solve_succeeded": true,
+            "fields_available": true,
+            "equilibrium_artifact_sha256": format!("sha256:{}", "1".repeat(64)),
+            "source_mesh_topology_sha256": plan.mesh.mixed_topology_fingerprint_v3().unwrap(),
+            "operator_input_signature_sha256": format!("sha256:{}", "a".repeat(64)),
+            "phase_constraint_sha256": format!("sha256:{}", "b".repeat(64)),
+            "window_complete": true,
+            "spectrum_completeness": "certified_window",
+        });
+        let provenance = serde_json::json!({
+            "source_mesh_topology_sha256": plan.mesh.mixed_topology_fingerprint_v3().unwrap(),
+            "operator_input_signature_sha256": format!("sha256:{}", "a".repeat(64)),
+            "phase_constraint_sha256": format!("sha256:{}", "b".repeat(64)),
+        });
+        let empty: [Complex64; 0] = [];
+        let payloads = [(phi.as_slice(), empty.as_slice())];
+
+        let run_profile = |profile: ModalStorageProfileIR| {
+            let outputs = vec![OutputIR::EigenMode {
+                field: "mode".into(),
+                all_modes: true,
+                indices: Vec::new(),
+                branches: Vec::new(),
+                sample_selector: None,
+                profile,
+                legacy_export: false,
+            }];
+            let (mut artifacts, bundle) = native_modal_artifacts_with_typed_bundle(
+                &plan,
+                &outputs,
+                &equilibrium,
+                &reduction,
+                &bases,
+                std::slice::from_ref(&mode),
+                Some(&mass_weights),
+                diag.clone(),
+                0,
+                None,
+                None,
+                None,
+                None,
+                0,
+                None,
+                false,
+            )
+            .unwrap();
+            let pot_artifacts = physical_potential_artifacts_for_path_selector(
+                &topology,
+                &payloads,
+                n_nodes,
+                &classes,
+                &phases,
+                &outputs,
+                None,
+                0,
+                Some(&bundle),
+                || Ok(provenance.clone()),
+            )
+            .unwrap();
+            artifacts.extend(pot_artifacts);
+            (artifacts, bundle)
+        };
+
+        let (qual_artifacts, _) = run_profile(ModalStorageProfileIR::Qualification);
+        let qual_demag = &qual_artifacts
+            .iter()
+            .find(|a| a.relative_path == "eigen/mode_fields/sample_0000/mode_0000/demag_element_full.bin")
+            .expect("Qualification emits demag_element_full.bin")
+            .bytes;
+        assert!(qual_artifacts
+            .iter()
+            .any(|a| a.relative_path == "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v1.json"));
+        assert!(qual_artifacts
+            .iter()
+            .any(|a| a.relative_path == "eigen/mode_fields/sample_0000/mode_0000/potential_full.bin"));
+
+        let (viz_artifacts, _) = run_profile(ModalStorageProfileIR::Visualization);
+        assert!(viz_artifacts.iter().all(|a| {
+            !a.relative_path.contains("physical_potential")
+                && !a.relative_path.ends_with("potential_full.bin")
+                && !a.relative_path.ends_with("demag_element_full.bin")
+        }));
+
+        let (sci_artifacts, sci_bundle) = run_profile(ModalStorageProfileIR::Scientific);
+        let (expected_zarr_path, expected_zarr_sha) =
+            sci_bundle.phi_zarr_ref(0, 0).expect("Scientific emits phi_reduced_complex");
+        assert!(sci_artifacts
+            .iter()
+            .all(|a| !a.relative_path.ends_with("potential_full.bin")
+                && !a.relative_path.ends_with("demag_element_full.bin")
+                && !a.relative_path.ends_with("physical_potential.v1.json")));
+        let v2_bytes = &sci_artifacts
+            .iter()
+            .find(|a| a.relative_path == "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json")
+            .expect("Scientific open-k0 emits physical_potential.v2.json")
+            .bytes;
+        let v2: serde_json::Value = serde_json::from_slice(v2_bytes).unwrap();
+        assert_eq!(v2["schema_version"], "fem_modal_physical_potential.v2");
+        assert_eq!(v2["potential"]["path"], expected_zarr_path);
+        assert_eq!(v2["potential"]["sha256"], expected_zarr_sha);
+        assert_eq!(v2["potential"]["storage_format"], "zarr_chunk");
+        assert_eq!(
+            v2["potential"]["representation_identity"],
+            "open_k0_identity_map"
+        );
+        assert_eq!(v2["demag_field"]["storage"], "on_demand_p1_gradient");
+
+        let chunk_bytes = &sci_artifacts
+            .iter()
+            .find(|a| a.relative_path == expected_zarr_path)
+            .expect("referenced Zarr chunk exists")
+            .bytes;
+        let phi_from_zarr: Vec<Complex64> = chunk_bytes
+            .chunks_exact(16)
+            .map(|c| {
+                Complex64::new(
+                    f64::from_le_bytes(c[0..8].try_into().unwrap()),
+                    f64::from_le_bytes(c[8..16].try_into().unwrap()),
+                )
+            })
+            .collect();
+        let reconstructed =
+            reconstruct_element_demag_field_from_full_potential(&topology, &phi_from_zarr).unwrap();
+        let reconstructed_bytes: Vec<u8> = reconstructed
+            .iter()
+            .flatten()
+            .flat_map(|c| c.re.to_le_bytes().into_iter().chain(c.im.to_le_bytes()))
+            .collect();
+        assert_eq!(reconstructed_bytes.len(), qual_demag.len());
+        for (a, b) in reconstructed_bytes.chunks_exact(8).zip(qual_demag.chunks_exact(8)) {
+            assert_eq!(
+                f64::from_le_bytes(a.try_into().unwrap()).to_bits(),
+                f64::from_le_bytes(b.try_into().unwrap()).to_bits()
+            );
+        }
     }
 }
 
@@ -1531,12 +1747,12 @@ pub(super) fn execute_native_modal_window(
             runner_operator
                 .and_then(|(_, mass)| node_mass_weights_from_tangent_mass(mass, active_nodes))
         });
-    let mut auxiliary_artifacts = build_native_modal_artifacts_after_progress(
+    let (mut auxiliary_artifacts, written_bundle) = build_native_modal_artifacts_after_progress(
         write_action,
         &mut terminal_state,
         &mut solver_diagnostics,
         |solver_diagnostics| {
-            native_modal_artifacts_with_selection_binding(
+            native_modal_artifacts_with_typed_bundle(
                 plan,
                 outputs,
                 &equilibrium,
@@ -1590,6 +1806,7 @@ pub(super) fn execute_native_modal_window(
             outputs,
             potential_publication,
             artifact_sample_index,
+            Some(&written_bundle),
             || {
                 let mut potential_provenance =
                     shared_domain_identity.clone().ok_or_else(|| RunError {
@@ -2234,7 +2451,7 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
         &mut terminal_state,
         &mut solver_diagnostics,
         |solver_diagnostics| {
-            native_modal_artifacts_with_selection_binding(
+            native_modal_artifacts_with_typed_bundle(
                 plan,
                 outputs,
                 &equilibrium,
@@ -2252,6 +2469,7 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
                 state_artifact_sample_index,
                 defer_mode_output_selection_binding,
             )
+            .map(|(artifacts, _)| artifacts)
         },
     )?;
     let interrupted = terminal_state.is_interrupted();
