@@ -377,13 +377,34 @@ pub async fn get_sessionless_run_field_vector(
     Query(query): Query<RunScopedFieldQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let source = crate::modal_artifact_source::resolve_run_or_folder_modal_source(
-        &state,
-        &run_id,
-        query.folder_path.as_deref(),
-        query.project_id.as_deref(),
-    )
-    .await?;
+    let is_eigen_mode_field =
+        crate::router_v2::handlers::data::fields::parse_analysis_eigen_mode_field_id(&quantity_id)
+            .is_some();
+    let source = if is_eigen_mode_field {
+        crate::modal_artifact_source::resolve_run_or_folder_modal_source_for_stage(
+            &state,
+            &run_id,
+            query.folder_path.as_deref(),
+            query.project_id.as_deref(),
+            query.stage_id.as_deref(),
+        )
+        .await?
+    } else {
+        let dir = resolve_run_or_folder_artifact_dir(
+            &state,
+            &run_id,
+            query.folder_path.as_deref(),
+            query.project_id.as_deref(),
+        )
+        .await?;
+        tokio::task::spawn_blocking(move || {
+            crate::modal_artifact_source::ModalArtifactSource::from_local_root(dir)
+        })
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("capture local run field source failed: {error}"))
+        })??
+    };
     let active_mesh = active_session_mesh_for_live_run_scope(
         &state,
         &run_id,
@@ -423,13 +444,33 @@ pub async fn get_sessionless_run_field_mesh(
     Query(query): Query<RunScopedFolderQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let source = crate::modal_artifact_source::resolve_run_or_folder_modal_source(
-        &state,
-        &run_id,
-        query.folder_path.as_deref(),
-        query.project_id.as_deref(),
-    )
-    .await?;
+    let is_eigen_mode_field =
+        crate::router_v2::handlers::data::fields::parse_analysis_eigen_mode_field_id(&quantity_id)
+            .is_some();
+    let source = if is_eigen_mode_field {
+        crate::modal_artifact_source::resolve_run_or_folder_modal_source(
+            &state,
+            &run_id,
+            query.folder_path.as_deref(),
+            query.project_id.as_deref(),
+        )
+        .await?
+    } else {
+        let dir = resolve_run_or_folder_artifact_dir(
+            &state,
+            &run_id,
+            query.folder_path.as_deref(),
+            query.project_id.as_deref(),
+        )
+        .await?;
+        tokio::task::spawn_blocking(move || {
+            crate::modal_artifact_source::ModalArtifactSource::from_local_root(dir)
+        })
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("capture local run field source failed: {error}"))
+        })??
+    };
     let active_mesh = active_session_mesh_for_live_run_scope(
         &state,
         &run_id,

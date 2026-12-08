@@ -7965,6 +7965,49 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
         .unwrap_or_else(|| format!("run:{run_id}"));
 
     if let Some((sample_index, mode_index)) = parse_analysis_eigen_mode_field_id(field_id) {
+        if let Some(expected_stage) = query
+            .stage_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let actual_stage = source
+                .cas_manifest()
+                .map(|m| m.owner.step_id.as_str())
+                .or_else(|| {
+                    source
+                        .local_generation()
+                        .and_then(|g| g.commit.content.producer.as_ref())
+                        .map(|p| p.stage_id.as_str())
+                });
+            if let Some(actual) = actual_stage {
+                if actual != expected_stage {
+                    return Err(ApiError::conflict(format!(
+                        "stale_stage_id: requested modal stage '{expected_stage}', resolved stage is '{actual}'"
+                    )));
+                }
+            }
+        }
+        if let Some(expected_generation_id) = query
+            .artifact_generation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match source.generation_id() {
+                Some(actual) if actual == expected_generation_id => {}
+                Some(actual) => {
+                    return Err(ApiError::conflict(format!(
+                        "stale_artifact_generation_id: expected '{expected_generation_id}', current generation is '{actual}'"
+                    )));
+                }
+                None => {
+                    return Err(ApiError::conflict(format!(
+                        "stale_artifact_generation_id: expected '{expected_generation_id}', resolved modal source has no immutable generation id"
+                    )));
+                }
+            }
+        }
         let metadata = eigen_mode_data_plane_metadata_from_mode_artifact_in_source(
             source,
             sample_index,
@@ -8079,6 +8122,7 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
             Some(encoded.indexing),
             encoded.node_index_count,
         );
+        insert_artifact_generation_header(&mut resp, source.generation_id());
         return Ok(resp);
     }
 
@@ -8202,6 +8246,7 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
             Some(encoded.indexing),
             encoded.node_index_count,
         );
+        insert_artifact_generation_header(&mut resp, source.generation_id());
         return Ok(resp);
     }
 
@@ -8523,7 +8568,7 @@ fn parse_analysis_frequency_response_field_id(field_id: &str) -> Option<u32> {
         .and_then(|index| index.parse::<u32>().ok())
 }
 
-fn parse_analysis_eigen_mode_field_id(field_id: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_analysis_eigen_mode_field_id(field_id: &str) -> Option<(u32, u32)> {
     let rest = field_id.strip_prefix("analysis:eigen:sample-")?;
     let (sample_index, mode_index) = rest.split_once(":mode-")?;
     Some((sample_index.parse().ok()?, mode_index.parse().ok()?))

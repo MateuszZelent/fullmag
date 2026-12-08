@@ -1261,16 +1261,50 @@ async fn load_result_indices_for_run_with_project(
             .as_ref()
             .is_some_and(|(active_id, _)| active_id == requested_run_id);
 
+    let active_dir = active_snapshot
+        .as_ref()
+        .and_then(|(_, dir)| dir.as_deref());
+    let explicit_project_dir = project_id
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty())
+        .and_then(|pid| resolve_explicit_project_saved_run_dir(state, requested_run_id, pid));
+
     let mut collection = if targets_active {
         load_result_indices(state).await?
-    } else if let Some(cas_loaded) =
-        try_load_cas_modal_result_indices_for_run(state, requested_run_id).await?
+    } else if let Some(saved_dir) = explicit_project_dir {
+        let mut loaded = load_result_indices_from_saved_dir(&saved_dir, requested_run_id)?;
+        bridge_session_store_solution_sets_into_collection(
+            state,
+            requested_run_id,
+            &mut loaded.datasets,
+        );
+        loaded
+    } else if let Some(mut cas_loaded) =
+        try_load_cas_modal_result_indices_for_run(state, requested_run_id, project_id).await?
     {
+        if let Some(saved_dir) = resolve_saved_run_artifact_dir_with_project(
+            state,
+            active_dir,
+            requested_run_id,
+            project_id,
+        ) {
+            if let Ok(local_loaded) =
+                load_result_indices_from_saved_dir(&saved_dir, requested_run_id)
+            {
+                let existing_ids: std::collections::HashSet<String> = cas_loaded
+                    .datasets
+                    .iter()
+                    .map(|d| d.manifest.dataset_id.clone())
+                    .collect();
+                for dataset in local_loaded.datasets {
+                    if !existing_ids.contains(&dataset.manifest.dataset_id) {
+                        cas_loaded.datasets.push(dataset);
+                    }
+                }
+            }
+        }
         cas_loaded
     } else {
-        let active_dir = active_snapshot
-            .as_ref()
-            .and_then(|(_, dir)| dir.as_deref());
         if let Some(saved_dir) = resolve_saved_run_artifact_dir_with_project(
             state,
             active_dir,
@@ -1567,7 +1601,16 @@ fn saved_run_dir_matches_project(resolved_dir: &Path, expected_project_id: &str)
             let path = dir.join(candidate);
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(pid) = val.get("project_id").and_then(serde_json::Value::as_str) {
+                    let pid = val
+                        .get("project_id")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            val.get("specification")
+                                .and_then(|s| s.get("snapshot"))
+                                .and_then(|s| s.get("project_id"))
+                                .and_then(serde_json::Value::as_str)
+                        });
+                    if let Some(pid) = pid {
                         if !pid.trim().is_empty() {
                             return pid == expected_project_id;
                         }
@@ -1590,6 +1633,35 @@ fn saved_run_dir_matches_project(resolved_dir: &Path, expected_project_id: &str)
     true
 }
 
+pub(crate) fn resolve_explicit_project_saved_run_dir(
+    state: &AppState,
+    requested_run_id: &str,
+    project_id: &str,
+) -> Option<PathBuf> {
+    if !is_safe_saved_run_id(requested_run_id) || !is_safe_saved_run_id(project_id) {
+        return None;
+    }
+    for base in [
+        state.submit_store_root.as_deref(),
+        Some(state.current_workspace_root.as_path()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if base.is_dir() && !is_system_temp_root(base) {
+            let candidate = base
+                .join("projects")
+                .join(project_id)
+                .join("runs")
+                .join(requested_run_id);
+            if let Some(resolved) = resolve_saved_run_candidate(&candidate) {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn resolve_saved_run_artifact_dir_with_project(
     state: &AppState,
     active_artifact_dir: Option<&Path>,
@@ -1600,19 +1672,10 @@ pub(crate) fn resolve_saved_run_artifact_dir_with_project(
         return None;
     }
     if let Some(project_id) = project_id.filter(|id| is_safe_saved_run_id(id)) {
-        for base in [
-            state.submit_store_root.as_deref(),
-            Some(state.current_workspace_root.as_path()),
-        ]
-        .into_iter()
-        .flatten()
+        if let Some(resolved) =
+            resolve_explicit_project_saved_run_dir(state, requested_run_id, project_id)
         {
-            if base.is_dir() && !is_system_temp_root(base) {
-                let candidate = base.join("projects").join(project_id).join("runs").join(requested_run_id);
-                if let Some(resolved) = resolve_saved_run_candidate(&candidate) {
-                    return Some(resolved);
-                }
-            }
+            return Some(resolved);
         }
         // Fallback into SessionStore runs ONLY when the resolved run's manifest does not
         // belong to a different project (prevents cross-project silent leaks).
@@ -2403,16 +2466,30 @@ fn bridge_session_store_solution_sets_into_collection(
 async fn try_load_cas_modal_result_indices_for_run(
     state: &Arc<AppState>,
     run_id: &str,
+    project_id: Option<&str>,
 ) -> Result<Option<ResultIndexCollection>, ApiError> {
     let Some(store_root) = state.submit_store_root.clone() else {
         return Ok(None);
     };
     let state_for_bridge = Arc::clone(state);
     let run_id_owned = crate::modal_artifact_source::resolve_run_id_alias(state, run_id).await;
+    let project_id_owned = project_id
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned);
     tokio::task::spawn_blocking(move || -> Result<Option<ResultIndexCollection>, ApiError> {
         let Ok(store) = fullmag_session::SessionStore::open_existing(&store_root) else {
             return Ok(None);
         };
+        if let Some(expected_project_id) = project_id_owned.as_deref() {
+            if !crate::modal_artifact_source::cas_run_matches_project_id(
+                &store,
+                &run_id_owned,
+                expected_project_id,
+            ) {
+                return Ok(None);
+            }
+        }
         let store = Arc::new(store);
         let Some(resolved) =
             crate::modal_artifact_source::resolve_cas_modal_source_for_run(&store, &run_id_owned)?
@@ -2532,25 +2609,42 @@ async fn load_result_indices(state: &Arc<AppState>) -> Result<ResultIndexCollect
             source @ crate::modal_artifact_source::ModalArtifactSource::CasManifest { .. },
             request_context,
         )) => {
-            let run_id = {
+            let (run_id, local_artifact_dir) = {
                 let current = state.current_live_state.read().await;
                 let snapshot = current
                     .as_ref()
                     .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-                snapshot
+                let run_id = snapshot
                     .run
                     .as_ref()
                     .map(|run| run.run_id.clone())
                     .filter(|id| !id.trim().is_empty())
-                    .unwrap_or_else(|| snapshot.session.run_id.clone())
+                    .unwrap_or_else(|| snapshot.session.run_id.clone());
+                (run_id, crate::session::current_artifact_dir(snapshot))
             };
             let state_for_bridge = Arc::clone(state);
             let collection = tokio::task::spawn_blocking(move || {
-                load_cas_modal_result_collection_with_bridged_solution_sets(
+                let mut collection = load_cas_modal_result_collection_with_bridged_solution_sets(
                     &state_for_bridge,
                     &source,
                     &run_id,
-                )
+                )?;
+                if let Some(local_dir) = local_artifact_dir.filter(|p| p.is_dir()) {
+                    if let Ok(local_loaded) = load_result_indices_from_saved_dir(&local_dir, &run_id)
+                    {
+                        let existing_ids: std::collections::HashSet<String> = collection
+                            .datasets
+                            .iter()
+                            .map(|d| d.manifest.dataset_id.clone())
+                            .collect();
+                        for dataset in local_loaded.datasets {
+                            if !existing_ids.contains(&dataset.manifest.dataset_id) {
+                                collection.datasets.push(dataset);
+                            }
+                        }
+                    }
+                }
+                Ok::<_, ApiError>(collection)
             })
             .await
             .map_err(|error| {

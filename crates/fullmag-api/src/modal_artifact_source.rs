@@ -554,6 +554,56 @@ pub(crate) async fn resolve_run_id_alias(state: &Arc<AppState>, run_id: &str) ->
         .unwrap_or_else(|| run_id.to_owned())
 }
 
+/// Resolve the active session's local frequency-domain directory directly
+/// without preferring modal CAS manifests (used by driven-response endpoints
+/// so a modal v2 stage in the same run never shadows `response/...` artifacts).
+pub(crate) async fn resolve_current_local_frequency_domain_source(
+    state: &Arc<AppState>,
+) -> Result<(ModalArtifactSource, CurrentLiveRequestContext), ApiError> {
+    let request_context = crate::capture_current_live_request_context(state).await?;
+    let artifact_dir = {
+        let guard = state.current_live_state.read().await;
+        let snapshot = guard
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        crate::ensure_current_live_request_context(
+            snapshot,
+            &request_context,
+            state
+                .current_live_session_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+        )?;
+        current_artifact_dir(snapshot)
+    }
+    .ok_or_else(|| ApiError::not_found("no artifact directory for the active workspace"))?;
+    let source =
+        tokio::task::spawn_blocking(move || ModalArtifactSource::from_local_root(artifact_dir))
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!(
+                    "capture local frequency-domain source task failed: {error}"
+                ))
+            })??;
+    Ok((source, request_context))
+}
+
+/// Verify whether a durable run in `store` belongs to `expected_project_id`.
+pub(crate) fn cas_run_matches_project_id(
+    store: &SessionStore,
+    run_id: &str,
+    expected_project_id: &str,
+) -> bool {
+    let Ok(Some(intent)) = store.read_run_intent(run_id) else {
+        return false;
+    };
+    intent
+        .specification
+        .get("snapshot")
+        .and_then(|s| s.get("project_id"))
+        .and_then(serde_json::Value::as_str)
+        == Some(expected_project_id)
+}
+
 /// Resolve a run-scoped or `?folder_path=` modal/frequency-domain `ModalArtifactSource`,
 /// honoring `CasManifest` (`v2` or recovered `SolutionSet`) even when `worker-attempts/`
 /// has been removed from disk, including `"current"` / `"run:current"` active-run aliases.
@@ -562,6 +612,22 @@ pub(crate) async fn resolve_run_or_folder_modal_source(
     run_id: &str,
     folder_path: Option<&str>,
     project_id: Option<&str>,
+) -> Result<ModalArtifactSource, ApiError> {
+    resolve_run_or_folder_modal_source_for_stage(state, run_id, folder_path, project_id, None).await
+}
+
+/// Stage- and project-aware run-scoped modal source resolver:
+/// 1. Explicit `?folder_path=` resolves the host folder.
+/// 2. Explicit `?project_id=` checks that project's own saved run storage first
+///    so a global SessionStore CAS entry never shadows a project-local run, and
+///    only falls back to global CAS if the store's `RunIntent` owns `project_id`.
+/// 3. Optional `requested_stage_id` pins multi-stage modal runs to that exact stage.
+pub(crate) async fn resolve_run_or_folder_modal_source_for_stage(
+    state: &Arc<AppState>,
+    run_id: &str,
+    folder_path: Option<&str>,
+    project_id: Option<&str>,
+    requested_stage_id: Option<&str>,
 ) -> Result<ModalArtifactSource, ApiError> {
     if let Some(folder) = folder_path {
         let dir = sessionless_data::resolve_run_or_folder_artifact_dir(
@@ -579,16 +645,49 @@ pub(crate) async fn resolve_run_or_folder_modal_source(
     }
 
     let resolved_run_id = resolve_run_id_alias(state, run_id).await;
+    let normalized_project_id = project_id.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(pid) = normalized_project_id {
+        if let Some(project_dir) =
+            crate::router_v2::handlers::analysis::results::resolve_explicit_project_saved_run_dir(
+                state,
+                &resolved_run_id,
+                pid,
+            )
+        {
+            return tokio::task::spawn_blocking(move || {
+                ModalArtifactSource::from_local_root(project_dir)
+            })
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!("capture project run modal source failed: {error}"))
+            })?;
+        }
+    }
+
     if let Some(store_root) = state.submit_store_root.clone() {
         let run_id_owned = resolved_run_id.clone();
+        let project_id_owned = normalized_project_id.map(ToOwned::to_owned);
+        let stage_id_owned = requested_stage_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         if let Some(source) = tokio::task::spawn_blocking(
             move || -> Result<Option<ModalArtifactSource>, ApiError> {
                 let Ok(store) = SessionStore::open_existing(&store_root) else {
                     return Ok(None);
                 };
+                if let Some(expected_project_id) = project_id_owned.as_deref() {
+                    if !cas_run_matches_project_id(&store, &run_id_owned, expected_project_id) {
+                        return Ok(None);
+                    }
+                }
                 let store = Arc::new(store);
-                Ok(resolve_cas_modal_source_for_run(&store, &run_id_owned)?
-                    .map(|resolved| resolved.source))
+                Ok(resolve_cas_modal_source_for_run_stage(
+                    &store,
+                    &run_id_owned,
+                    stage_id_owned.as_deref(),
+                )?
+                .map(|resolved| resolved.source))
             },
         )
         .await
@@ -1464,5 +1563,131 @@ mod tests {
         .expect("explicitly requested stage_z");
         assert_eq!(pinned_z.step_id.as_deref(), Some("stage_z"));
         assert_eq!(pinned_z.source.generation_id(), Some(gen_z.as_str()));
+
+        // Passing mismatched stage_id or artifact_generation_id to the vector builder
+        // MUST reject with 409 Conflict instead of silently serving a different stage's vector.
+        let mismatched_stage_query = crate::schemas::analysis_sessionless::RunScopedFieldQuery {
+            stage_id: Some("stage_a".into()),
+            artifact_generation_id: Some(gen_z.clone()),
+            ..Default::default()
+        };
+        let stage_err = crate::router_v2::handlers::data::fields::build_run_scoped_field_vector_response_with_fallback_mesh_and_source(
+            &pinned_z.source,
+            run_id,
+            "analysis:eigen:sample-0000:mode-0000",
+            &mismatched_stage_query,
+            &axum::http::HeaderMap::new(),
+            None,
+        )
+        .expect_err("mismatched stage_id must fail closed");
+        assert_eq!(stage_err.status, axum::http::StatusCode::CONFLICT);
+        assert!(stage_err.message.contains("stale_stage_id"));
+
+        let mismatched_gen_query = crate::schemas::analysis_sessionless::RunScopedFieldQuery {
+            stage_id: Some("stage_z".into()),
+            artifact_generation_id: Some(gen_a.clone()),
+            ..Default::default()
+        };
+        let gen_err = crate::router_v2::handlers::data::fields::build_run_scoped_field_vector_response_with_fallback_mesh_and_source(
+            &pinned_z.source,
+            run_id,
+            "analysis:eigen:sample-0000:mode-0000",
+            &mismatched_gen_query,
+            &axum::http::HeaderMap::new(),
+            None,
+        )
+        .expect_err("mismatched artifact_generation_id must fail closed");
+        assert_eq!(gen_err.status, axum::http::StatusCode::CONFLICT);
+        assert!(gen_err.message.contains("stale_artifact_generation_id"));
+    }
+
+    #[tokio::test]
+    async fn resolve_run_or_folder_modal_source_respects_project_id_scope_over_global_cas() {
+        use crate::accepted_study_worker::recovered_modal_publication::{
+            recover_modal_publication, tests::setup_failed_modal_attempt,
+            RecoverModalPublicationRequest,
+        };
+
+        let fixture = setup_failed_modal_attempt(false);
+        recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "verify project_id isolation".into(),
+            },
+        )
+        .expect("recover modal publication");
+        std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete attempt dir");
+
+        let intent = fixture.store.read_run_intent(&fixture.run_id).unwrap().unwrap();
+        let owner_project_id = intent
+            .specification
+            .get("snapshot")
+            .and_then(|s| s.get("project_id"))
+            .and_then(serde_json::Value::as_str)
+            .expect("fixture run_intent has project_id")
+            .to_string();
+
+        // Create a distinct project-local saved run with the exact same run_id.
+        let other_project_id = "project-local-override";
+        let project_run_dir = fixture
+            .store
+            .root()
+            .join("projects")
+            .join(other_project_id)
+            .join("runs")
+            .join(&fixture.run_id);
+        std::fs::create_dir_all(project_run_dir.join("eigen")).unwrap();
+        std::fs::write(
+            project_run_dir.join("eigen/spectrum.v2.json"),
+            br#"{"schema_version":"eigen_spectrum.v2","samples":[]}"#,
+        )
+        .unwrap();
+
+        let base_state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let state = {
+            let mut s = (*base_state).clone();
+            s.submit_store_root = Some(fixture.store.root().to_path_buf());
+            Arc::new(s)
+        };
+
+        // 1. Explicit project_id with its own saved run wins over global CAS.
+        let project_source = resolve_run_or_folder_modal_source(
+            &state,
+            &fixture.run_id,
+            None,
+            Some(other_project_id),
+        )
+        .await
+        .expect("project-local saved run must resolve");
+        assert!(
+            matches!(project_source, ModalArtifactSource::LocalDirectory { .. }),
+            "project-local run must not be shadowed by global SessionStore CAS"
+        );
+
+        // 2. Unrelated project_id without a local run must NOT leak global CAS from another project.
+        let leak_err = resolve_run_or_folder_modal_source(
+            &state,
+            &fixture.run_id,
+            None,
+            Some("project-unrelated-no-run"),
+        )
+        .await
+        .expect_err("unrelated project_id must not read another project's CAS run");
+        assert_eq!(leak_err.status, axum::http::StatusCode::NOT_FOUND);
+
+        // 3. Matching owner project_id resolves global CAS cleanly.
+        let owner_source = resolve_run_or_folder_modal_source(
+            &state,
+            &fixture.run_id,
+            None,
+            Some(&owner_project_id),
+        )
+        .await
+        .expect("matching owner project_id must resolve global CAS");
+        assert!(matches!(owner_source, ModalArtifactSource::CasManifest { .. }));
     }
 }

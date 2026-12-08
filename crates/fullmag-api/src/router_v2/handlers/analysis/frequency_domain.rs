@@ -1954,7 +1954,8 @@ pub async fn get_frequency_domain_response_field_meta(
     State(state): State<Arc<AppState>>,
     Path(frequency_index): Path<u32>,
 ) -> Result<Json<FrequencyDomainFieldResource>, ApiError> {
-    let mut captured = capture_frequency_domain_artifact_set(&state, &[]).await?;
+    let mut captured =
+        capture_frequency_domain_artifact_set_with_cas_preference(&state, &[], false).await?;
     let (artifact_dir, generation) = {
         let (dir, gen_ref) = captured.local_dir_and_generation()?;
         (dir.to_path_buf(), gen_ref.cloned())
@@ -2518,12 +2519,35 @@ fn canonical_frequency_domain_artifact_root(
     Ok((canonical, Some(artifact_set_id)))
 }
 
+fn artifact_paths_target_driven_response(artifact_paths: &[&str]) -> bool {
+    artifact_paths
+        .iter()
+        .any(|path| path.starts_with("response/") || path.starts_with("fmr/"))
+}
+
 async fn capture_frequency_domain_artifact_set(
     state: &Arc<AppState>,
     artifact_paths: &[&str],
 ) -> Result<FrequencyDomainArtifactSetCapture, ApiError> {
-    let (mut source, request_context) =
-        crate::modal_artifact_source::resolve_current_modal_artifact_source(state).await?;
+    let prefer_modal_cas = !artifact_paths_target_driven_response(artifact_paths);
+    capture_frequency_domain_artifact_set_with_cas_preference(
+        state,
+        artifact_paths,
+        prefer_modal_cas,
+    )
+    .await
+}
+
+async fn capture_frequency_domain_artifact_set_with_cas_preference(
+    state: &Arc<AppState>,
+    artifact_paths: &[&str],
+    prefer_modal_cas: bool,
+) -> Result<FrequencyDomainArtifactSetCapture, ApiError> {
+    let (mut source, request_context) = if prefer_modal_cas {
+        crate::modal_artifact_source::resolve_current_modal_artifact_source(state).await?
+    } else {
+        crate::modal_artifact_source::resolve_current_local_frequency_domain_source(state).await?
+    };
     let live_identity = {
         let session_epoch = state
             .current_live_session_epoch

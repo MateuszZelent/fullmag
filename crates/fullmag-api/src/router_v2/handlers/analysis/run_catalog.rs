@@ -94,6 +94,8 @@ pub struct AnalysisRunCatalogItem {
     pub recovered_generation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_kinds: Vec<String>,
     pub tasks: Vec<AnalysisRunTaskSummary>,
 }
 
@@ -496,10 +498,60 @@ fn build_parameter_summary(
     ),
     tag = "analysis"
 )]
+fn extract_run_stage_kinds(
+    store: &SessionStore,
+    intent: &fullmag_session::FmsRunIntent,
+) -> Vec<String> {
+    let mut kinds = Vec::new();
+    if intent.study_object_ref.is_some() {
+        if let Ok(specification) = serde_json::from_value::<fullmag_application::RunSpecification>(
+            intent.specification.clone(),
+        ) {
+            if let Ok(accepted) = fullmag_runtime_control::load_accepted_study_snapshot(
+                store,
+                &specification.run_id,
+                &specification.snapshot.project_id,
+            ) {
+                for step in &accepted.lowered.steps {
+                    if let fullmag_authoring::StudyStepKind::Primitive { stage_kind } = &step.kind {
+                        if let Ok(serde_json::Value::String(label)) =
+                            serde_json::to_value(stage_kind)
+                        {
+                            if !label.is_empty() && !kinds.contains(&label) {
+                                kinds.push(label);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if kinds.is_empty() {
+        if let Some(study_kind) = intent
+            .specification
+            .get("study")
+            .and_then(|s| s.get("kind"))
+            .and_then(serde_json::Value::as_str)
+        {
+            let label = study_kind.to_ascii_lowercase();
+            if !label.is_empty() && !kinds.contains(&label) {
+                kinds.push(label);
+            }
+        }
+    }
+    kinds
+}
+
 pub async fn list_analysis_runs(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<AnalysisRunCatalogResponse>, ApiError> {
-    let (active_session_run_id, active_run_is_running, active_live_artifact_dir, active_session_name) = {
+    let (
+        active_session_run_id,
+        active_run_is_running,
+        active_live_artifact_dir,
+        active_session_name,
+        active_live_stage_kinds,
+    ) = {
         let guard = state.current_live_state.read().await;
         if let Some(snapshot) = guard.as_ref() {
             let run_id = snapshot
@@ -515,9 +567,20 @@ pub async fn list_analysis_runs(
             let dir = crate::session::current_artifact_dir(snapshot);
             let name = (!snapshot.session.problem_name.trim().is_empty())
                 .then(|| snapshot.session.problem_name.clone());
-            (run_id, is_running, dir, name)
+            let mut stage_kinds = Vec::new();
+            if let Some(exec) = snapshot.stage_execution.as_ref() {
+                for stage in &exec.stages {
+                    if let Some(kind) = stage.kind.as_deref() {
+                        let normalized = kind.trim().to_ascii_lowercase();
+                        if !normalized.is_empty() && !stage_kinds.contains(&normalized) {
+                            stage_kinds.push(normalized);
+                        }
+                    }
+                }
+            }
+            (run_id, is_running, dir, name, stage_kinds)
         } else {
-            (None, false, None, None)
+            (None, false, None, None, Vec::new())
         }
     };
 
@@ -632,7 +695,15 @@ pub async fn list_analysis_runs(
                 });
             let (mut capabilities, mode_count, saved_mode_count, k_point_count) =
                 if let Some(resolved) = cas_resolved.as_ref() {
-                    inspect_modal_source_summary(&resolved.source)
+                    let (mut cas_caps, mc, smc, kpc) =
+                        inspect_modal_source_summary(&resolved.source);
+                    if let Some(local_dir) = analysis_dir.as_deref().filter(|p| p.is_dir()) {
+                        let (local_caps, _, _, _) = inspect_analysis_dir_summary(local_dir);
+                        cas_caps.has_response |= local_caps.has_response;
+                        cas_caps.has_hysteresis |= local_caps.has_hysteresis;
+                        cas_caps.has_tables |= local_caps.has_tables;
+                    }
+                    (cas_caps, mc, smc, kpc)
                 } else {
                     analysis_dir
                         .as_deref()
@@ -653,6 +724,7 @@ pub async fn list_analysis_runs(
             if !capabilities.has_tables && detect_run_tables_on_disk(&run_dir) {
                 capabilities.has_tables = true;
             }
+            let stage_kinds = extract_run_stage_kinds(&store, &intent);
 
             let is_active_session_run = active_run_clone.as_deref() == Some(run_id.as_str());
             let actively_computing = matches!(lifecycle.as_str(), "running" | "preparing" | "stopping")
@@ -710,6 +782,7 @@ pub async fn list_analysis_runs(
                 recovery_status,
                 recovered_generation_id,
                 failure_reason,
+                stage_kinds,
                 tasks,
             });
         }
@@ -759,6 +832,7 @@ pub async fn list_analysis_runs(
                         recovery_status: None,
                         recovered_generation_id: None,
                         failure_reason: None,
+                        stage_kinds: active_live_stage_kinds,
                         tasks: Vec::new(),
                     },
                 );
@@ -1050,13 +1124,31 @@ async fn read_run_scoped_frequency_domain_json(
     artifact_paths: &[&str],
     resource_key_suffix: &str,
 ) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
-    let source = resolve_run_or_folder_modal_source(
-        state,
-        run_id,
-        query.folder_path.as_deref(),
-        query.project_id.as_deref(),
-    )
-    .await?;
+    let targets_driven_response = artifact_paths
+        .iter()
+        .any(|path| path.starts_with("response/") || path.starts_with("fmr/"));
+    let source = if targets_driven_response {
+        let dir = crate::router_v2::handlers::analysis::sessionless_data::resolve_run_or_folder_artifact_dir(
+            state,
+            run_id,
+            query.folder_path.as_deref(),
+            query.project_id.as_deref(),
+        )
+        .await?;
+        tokio::task::spawn_blocking(move || ModalArtifactSource::from_local_root(dir))
+            .await
+            .map_err(|e| {
+                ApiError::internal(format!("capture local driven-response source failed: {e}"))
+            })??
+    } else {
+        resolve_run_or_folder_modal_source(
+            state,
+            run_id,
+            query.folder_path.as_deref(),
+            query.project_id.as_deref(),
+        )
+        .await?
+    };
 
     let run_id_owned = run_id.to_string();
     let schema_owned = schema_version.to_string();
@@ -2175,6 +2267,112 @@ mod tests {
         assert!(
             !caps.has_eigenmodes,
             "driven_response manifest.v1.json must not mark run as has_eigenmodes"
+        );
+    }
+
+    #[tokio::test]
+    async fn cas_modal_run_preserves_coexisting_driven_response_in_catalog_and_endpoint() {
+        use crate::accepted_study_worker::recovered_modal_publication::{
+            recover_modal_publication, tests::setup_failed_modal_attempt,
+            RecoverModalPublicationRequest,
+        };
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let fixture = setup_failed_modal_attempt(false);
+        recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "verify modal + driven response coexistence".into(),
+            },
+        )
+        .expect("recover modal publication");
+        std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete modal attempt dir");
+
+        // Place a local driven-response sweep alongside the CAS modal run.
+        let local_resp_dir = fixture
+            .store
+            .root()
+            .join("runs")
+            .join(&fixture.run_id)
+            .join("artifacts");
+        std::fs::create_dir_all(local_resp_dir.join("response")).unwrap();
+        std::fs::write(
+            local_resp_dir.join("response/magnetic_response_sweep.v3.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "magnetic_response_sweep.v3",
+                "points": [{
+                    "frequency_index": 0,
+                    "frequency_hz": 5.0e9,
+                    "chi_xx_real": 1.0,
+                    "chi_xx_imag": 0.25,
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let base_state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let state = {
+            let mut s = (*base_state).clone();
+            s.submit_store_root = Some(fixture.store.root().to_path_buf());
+            Arc::new(s)
+        };
+        let app = crate::router_v2::build_v2_app(state);
+
+        // 1. Run catalog reports BOTH has_eigenmodes AND has_response plus stage_kinds.
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/analysis/runs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let catalog: AnalysisRunCatalogResponse = serde_json::from_slice(&list_bytes).unwrap();
+        let item = catalog
+            .runs
+            .iter()
+            .find(|r| r.run_id == fixture.run_id)
+            .expect("run present in catalog");
+        assert!(item.capabilities.has_eigenmodes, "CAS modal capability preserved");
+        assert!(item.capabilities.has_response, "local driven-response capability preserved");
+        assert!(
+            item.stage_kinds.iter().any(|k| k == "eigenmodes"),
+            "stage_kinds should record eigenmodes, got {:?}",
+            item.stage_kinds
+        );
+
+        // 2. Driven-response endpoint is NOT shadowed by the CAS modal manifest.
+        let sweep_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/{}/frequency-domain/response/magnetic-sweep",
+                        fixture.run_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sweep_resp.status(),
+            StatusCode::OK,
+            "driven response sweep must not be shadowed by CAS modal manifest"
         );
     }
 }
