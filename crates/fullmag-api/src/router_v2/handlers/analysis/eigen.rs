@@ -63,7 +63,7 @@ async fn read_source_text_required(
         ))
     })?;
     String::from_utf8(bytes).map_err(|error| {
-        ApiError::conflict(format!(
+        ApiError::internal(format!(
             "invalid UTF-8 in modal artifact `{relative_path}`: {error}"
         ))
     })

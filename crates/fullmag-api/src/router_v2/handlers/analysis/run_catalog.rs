@@ -584,9 +584,17 @@ pub async fn list_analysis_runs(
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string);
 
-            let cas_resolved = resolve_cas_modal_source_for_run(&store, &run_id)
-                .ok()
-                .flatten();
+            let cas_resolved = match resolve_cas_modal_source_for_run(&store, &run_id) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        error = %error,
+                        "CAS modal source resolution failed while listing analysis runs; falling back to local inspection"
+                    );
+                    None
+                }
+            };
             let (recovery_status, recovered_generation_id) = cas_resolved
                 .as_ref()
                 .filter(|resolved| resolved.source.is_recovered())
@@ -1010,7 +1018,7 @@ pub async fn recover_modal_publication_handler(
     .await
     .map_err(|err| ApiError::internal(format!("modal publication recovery task panicked: {err}")))?
     .map_err(|err| {
-        if err.downcast_ref::<StoreWriterBusy>().is_some() {
+        if err.chain().any(|cause| cause.is::<StoreWriterBusy>()) {
             ApiError::conflict_with_code(
                 "store_writer_busy",
                 format!("session store writer is busy during modal publication recovery: {err:#}"),

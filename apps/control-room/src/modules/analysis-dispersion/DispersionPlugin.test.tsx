@@ -1091,6 +1091,9 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     dom.document.body.appendChild(host);
     const root = createRoot(host);
     const CenterWorkspace = dispersionAnalysisPlugin.CenterWorkspace;
+    const KsRightToolPanel = dispersionAnalysisPlugin.RightToolPanels.find(
+      (panel) => panel.id === "dispersion-ks",
+    )!.Component;
 
     const flush = async () => {
       for (let i = 0; i < 6; i += 1) {
@@ -1124,6 +1127,13 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
               datasetRegistry={derived}
               isActive={true}
             />
+            <div data-testid="right-tool-panel-host">
+              <KsRightToolPanel
+                store={store}
+                datasetRegistry={derived}
+                isActive={true}
+              />
+            </div>
           </KernelContext.Provider>,
         );
       });
@@ -1134,6 +1144,11 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       expect(host.textContent).toContain(
         "Spatial FT of k=0 Eigenmodes — 161 k-projection points",
       );
+      const rightModelBadge = host.querySelector(
+        '[data-testid="dispersion-right-model-badge"]',
+      );
+      expect(rightModelBadge?.textContent).toBe("SIMULATED FEM FOURIER");
+      expect(rightModelBadge?.textContent).not.toBe("ANALYTIC MODEL");
 
       // Routine catalog refresh keeps nativeFourierSpectrum, selection, and zoom intact.
       await act(async () => {

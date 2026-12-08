@@ -305,7 +305,7 @@ fn verify_solver_diagnostics_contract(
     // Top-level source_mesh_topology_sha256 is optional on CPU-reference fallback runs,
     // but when present on solver diagnostics, manifest, or per-sample diagnostics it must match.
     if let Some(top_topo) = diag.get("source_mesh_topology_sha256") {
-        if top_topo.as_str() != Some(expected_mesh_topology) {
+        if !top_topo.is_null() && top_topo.as_str() != Some(expected_mesh_topology) {
             bail!("modal generation solver diagnostics mesh topology fingerprint differs from accepted plan");
         }
     }
@@ -328,17 +328,21 @@ fn verify_solver_diagnostics_contract(
         let expected_handoff = handoff.content_sha256();
         let mut saw_handoff = false;
         if let Some(found) = diag.get("relax_to_eigen_handoff_sha256") {
-            if found.as_str() != Some(expected_handoff) {
-                bail!("modal generation top-level Relax-to-Eigen handoff digest differs");
+            if !found.is_null() {
+                if found.as_str() != Some(expected_handoff) {
+                    bail!("modal generation top-level Relax-to-Eigen handoff digest differs");
+                }
+                saw_handoff = true;
             }
-            saw_handoff = true;
         }
         if let Some(nested) = diag.get("relax_to_eigen_handoff") {
             if let Some(found) = nested.get("content_sha256") {
-                if found.as_str() != Some(expected_handoff) {
-                    bail!("modal generation nested Relax-to-Eigen handoff content_sha256 differs");
+                if !found.is_null() {
+                    if found.as_str() != Some(expected_handoff) {
+                        bail!("modal generation nested Relax-to-Eigen handoff content_sha256 differs");
+                    }
+                    saw_handoff = true;
                 }
-                saw_handoff = true;
             }
         }
         if let Some(samples) = diag
@@ -350,10 +354,12 @@ fn verify_solver_diagnostics_contract(
                     .get("diagnostics")
                     .and_then(|d| d.get("relax_to_eigen_handoff_sha256"))
                 {
-                    if found.as_str() != Some(expected_handoff) {
-                        bail!("modal generation sample solver diagnostics Relax-to-Eigen handoff digest differs");
+                    if !found.is_null() {
+                        if found.as_str() != Some(expected_handoff) {
+                            bail!("modal generation sample solver diagnostics Relax-to-Eigen handoff digest differs");
+                        }
+                        saw_handoff = true;
                     }
-                    saw_handoff = true;
                 }
             }
         }
@@ -2875,6 +2881,47 @@ pub(crate) mod tests {
                     attempt_id: fx.attempt_id,
                     ownership_epoch: fx.ownership_epoch,
                     reason: "CPU reference fallback recovery".into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(resp.generation_id, commit.generation_id);
+        }
+
+        // 1b. Explicit JSON null for optional top-level source_mesh_topology_sha256 behaves identically to omitted -> succeeds cleanly.
+        {
+            let fx = setup_failed_modal_attempt(false);
+            let commit = publish_diag(
+                &fx,
+                modal_manifest_json(
+                    &fx.session_id,
+                    &fx.run_id,
+                    &fx.step_id,
+                    &fx.runtime_id,
+                    fx.device,
+                ),
+                json!({
+                    "schema_version": "frequency_domain_modal_solver_diagnostics.v1",
+                    "solver_model": "reference_modal",
+                    "source_mesh_topology_sha256": null,
+                    "relax_to_eigen_handoff": {
+                        "content_sha256": fx.relax_handoff_sha256,
+                    },
+                    "sample_solver_diagnostics": [{
+                        "sample_index": 0,
+                        "diagnostics": {
+                            "relax_to_eigen_handoff_sha256": fx.relax_handoff_sha256,
+                        }
+                    }]
+                }),
+            );
+            let resp = recover_modal_publication(
+                &fx.store,
+                &fx.run_id,
+                &RecoverModalPublicationRequest {
+                    task_id: fx.task_id,
+                    attempt_id: fx.attempt_id,
+                    ownership_epoch: fx.ownership_epoch,
+                    reason: "CPU reference fallback recovery with explicit null topology".into(),
                 },
             )
             .unwrap();

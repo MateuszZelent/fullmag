@@ -269,7 +269,7 @@ impl ModalArtifactSource {
             return Ok(None);
         };
         let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-            ApiError::conflict(format!(
+            ApiError::internal(format!(
                 "invalid JSON in modal artifact `{relative_path}`: {error}"
             ))
         })?;

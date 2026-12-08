@@ -32,6 +32,7 @@ import {
 import {
   deriveModalPublicationUiState,
   InspectorOverviewFrame,
+  isModalCatalogRun,
   type InspectorOverviewSection,
 } from "@/modules/inspector/public";
 import {
@@ -589,9 +590,10 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
     findCatalogRunForSource(s.runs, activeSource),
   );
   const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
+  const modalCatalogRun = isModalCatalogRun(activeCatalogRun) ? activeCatalogRun : null;
   const publicationUiState = deriveModalPublicationUiState(
-    activeCatalogRun,
-    nativeFourierSpectrum ? nativeFourierSpectrum.modes.length : (activeCatalogRun?.mode_count ?? 0),
+    modalCatalogRun,
+    nativeFourierSpectrum ? nativeFourierSpectrum.modes.length : (modalCatalogRun?.mode_count ?? 0),
   );
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
@@ -599,6 +601,8 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
     ? derivedDatasetRegistry.get(activeDerivedDatasetId)
     : null;
   const isSimulated2D = activeDataset?.datasetKind === "dsf_3d" || activeDataset?.datasetKind === "dispersion_2d_ifc";
+  const hasSimulatedFourierSpectrum =
+    !isSimulated2D && Boolean(nativeFourierSpectrum && nativeFourierSpectrum.modes.length > 0);
   const [presetSelection, setPresetSelection] = useState<string>("");
 
   const modelMeta = getDispersionModelMetadata(material.model);
@@ -654,12 +658,17 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
     <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
         <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Spin-Wave Model</strong>
-        <Badge variant={isSimulated2D ? "accent" : "warning"}>
+        <Badge
+          data-testid="dispersion-right-model-badge"
+          variant={isSimulated2D || hasSimulatedFourierSpectrum ? "accent" : "warning"}
+        >
           {isSimulated2D
             ? "SIMULATED 2D"
-            : publicationUiState === "publication_failed"
-              ? "ANALYTIC MODEL (no published simulation modes)"
-              : "ANALYTIC MODEL"}
+            : hasSimulatedFourierSpectrum
+              ? "SIMULATED FEM FOURIER"
+              : publicationUiState === "publication_failed"
+                ? "ANALYTIC MODEL (no published simulation modes)"
+                : "ANALYTIC MODEL"}
         </Badge>
       </div>
 

@@ -12,7 +12,7 @@ import {
   useDerivedDatasetRegistry,
   type AnalyzeModulePanelProps,
 } from "@/kernel/analysis";
-import { deriveModalPublicationUiState } from "@/modules/inspector/public";
+import { deriveModalPublicationUiState, isModalCatalogRun } from "@/modules/inspector/public";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import {
@@ -80,9 +80,10 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
     findCatalogRunForSource(s.runs, activeSource),
   );
+  const modalCatalogRun = isModalCatalogRun(activeCatalogRun) ? activeCatalogRun : null;
   const publicationUiState = deriveModalPublicationUiState(
-    activeCatalogRun,
-    nativeFourierSpectrum ? nativeFourierSpectrum.modes.length : (activeCatalogRun?.mode_count ?? 0),
+    modalCatalogRun,
+    nativeFourierSpectrum ? nativeFourierSpectrum.modes.length : (modalCatalogRun?.mode_count ?? 0),
   );
   const analyticBadgeOverride =
     publicationUiState === "publication_failed" && bundle.isAnalyticModel
