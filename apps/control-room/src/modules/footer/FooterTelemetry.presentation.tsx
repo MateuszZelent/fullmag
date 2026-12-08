@@ -1310,11 +1310,15 @@ function parseEigenmodesStageDetail(
   if (completedModesMatch) {
     modesLabel = `${INTEGER_FORMAT.format(Number(completedModesMatch[1]))} certified`;
   } else if (requestedModes !== null && requestedModes > 0) {
-    const base = `${INTEGER_FORMAT.format(computedModes ?? 0)} / ${INTEGER_FORMAT.format(requestedModes)}`;
-    modesLabel =
-      candidateModes !== null && candidateModes > (computedModes ?? 0)
-        ? `${base} (${INTEGER_FORMAT.format(candidateModes)} cand.)`
-        : base;
+    if (computedModes !== null) {
+      const base = `${INTEGER_FORMAT.format(computedModes)} / ${INTEGER_FORMAT.format(requestedModes)}`;
+      modesLabel =
+        candidateModes !== null && candidateModes > computedModes
+          ? `${base} (${INTEGER_FORMAT.format(candidateModes)} cand.)`
+          : base;
+    } else {
+      modesLabel = `${INTEGER_FORMAT.format(requestedModes)} requested`;
+    }
   } else if (computedModes !== null && computedModes > 0) {
     modesLabel = `${INTEGER_FORMAT.format(computedModes)} found`;
   }

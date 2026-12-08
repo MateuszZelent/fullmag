@@ -531,12 +531,19 @@ function FrequencyDomainProgressStrip({
   progress: FooterFrequencyDomainProgress;
 }) {
   const barWidth = progress.percent ?? 100;
+  const modesChip = progress.modesLabel
+    ? progress.modesLabel.includes("/")
+      ? `${progress.modesLabel} modes`
+      : progress.modesLabel.endsWith("requested")
+        ? `${progress.modesLabel.replace(/ requested$/, "")} modes requested`
+        : `${progress.modesLabel} modes`
+    : null;
   const chips = [
     progress.solutionLabel ?? progress.pointLabel,
     progress.subwindowLabel && progress.subwindowLabel !== progress.pointLabel
       ? progress.subwindowLabel
       : null,
-    progress.modesLabel ? `${progress.modesLabel} modes` : null,
+    modesChip,
     progress.frequencyLabel && progress.frequencyLabel !== "pending"
       ? progress.frequencyLabel
       : null,

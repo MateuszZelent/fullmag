@@ -1325,7 +1325,7 @@ fn load_durable_projection_with_journal_and_revision(
             previous_cursor,
             &accepted,
             active_task,
-        )?;
+        );
     let live_changed = previous_cursor.is_none_or(|cursor| {
         !cursor_matches_context(cursor, context)
             || cursor.live_observation_identity != live_observation_identity
@@ -2400,12 +2400,19 @@ fn apply_modal_stage_progress(
 
     let percent = if phase_key == "starting_modal_solver" {
         None
-    } else {
+    } else if phase_key == "publishing_artifacts" {
         metrics
             .get("percent")
             .copied()
             .filter(|v| v.is_finite())
-            .map(|v| v.clamp(0.0, 100.0))
+            .map(|v| v.clamp(0.0, 99.0))
+    } else {
+        // Reserve 95% for publication and 100% strictly for durable completion.
+        metrics
+            .get("percent")
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 94.0))
     };
     if let Some(percent) = percent {
         stage.progress_percent = Some(percent);
@@ -2413,6 +2420,10 @@ fn apply_modal_stage_progress(
         stage.progress_percent = None;
     }
     stage.progress_label = Some(phase_label.to_owned());
+    // Clear previous sample/phase residual metrics so stale values never bleed
+    // across k-path samples or into non-solver phases.
+    stage.metric_name = None;
+    stage.metric_value = None;
 
     let mut parts = Vec::with_capacity(14);
     parts.push(phase_label.to_owned());
@@ -2448,17 +2459,32 @@ fn apply_modal_stage_progress(
         parts.push("window_phase=refinement".to_owned());
     }
 
+    let solver_measures_modes = matches!(
+        phase_key,
+        "solving_native_frequency_window_base"
+            | "solving_native_frequency_window_refinement"
+            | "solving_native_shift_invert"
+            | "solving_native_contour_interval"
+            | "cancelling_native_shift_invert"
+            | "solving_sparse_lobpcg"
+            | "solving_dense"
+            | "writing_artifacts"
+            | "completed"
+    );
     let requested_modes = modal_progress_counter(metrics, "requested_modes")
         .filter(|v| *v > 0)
         .unwrap_or(frame.requested_modes);
-    let computed_modes = modal_progress_counter(metrics, "computed_modes").unwrap_or(0);
+    let measured_computed_modes = modal_progress_counter(metrics, "computed_modes")
+        .filter(|count| *count > 0 || solver_measures_modes);
     let candidate_modes = modal_progress_counter(metrics, "candidate_modes").unwrap_or(0);
-    if requested_modes > 0 || computed_modes > 0 {
+    if requested_modes > 0 {
         parts.push(format!("requested_modes={requested_modes}"));
-        parts.push(format!("computed_modes={computed_modes}"));
     }
-    if candidate_modes > computed_modes {
-        parts.push(format!("candidate_modes={candidate_modes}"));
+    if let Some(computed_modes) = measured_computed_modes {
+        parts.push(format!("computed_modes={computed_modes}"));
+        if candidate_modes > computed_modes {
+            parts.push(format!("candidate_modes={candidate_modes}"));
+        }
     }
 
     if let Some(iteration) = modal_progress_counter(metrics, "iteration") {
@@ -2546,6 +2572,61 @@ fn apply_modal_stage_progress(
     }
 }
 
+fn read_live_modal_progress_best_effort(
+    store_root: &std::path::Path,
+    run_id: &str,
+    task_id: &str,
+    step_id: &str,
+    attempt_id: &str,
+    ownership_epoch: u64,
+    previous_identity: Option<String>,
+    previous_sequence: Option<u64>,
+) -> (
+    Option<Box<crate::accepted_study_worker::modal_lifecycle::ModalProgressFrame>>,
+    Option<String>,
+    Option<u64>,
+) {
+    let identity = format!("{task_id}:{attempt_id}:{ownership_epoch}");
+    // Optional modal progress telemetry must never block durable run catalog
+    // projection (e.g. transitions to Stopping/Completed). Reject malformed or
+    // regressed samples with a warning and retain durable state projection.
+    let frame = match crate::accepted_study_worker::modal_lifecycle::read_progress(
+        store_root,
+        run_id,
+        task_id,
+        step_id,
+        attempt_id,
+        ownership_epoch,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                run_id = %run_id,
+                task_id = %task_id,
+                "ignoring invalid accepted modal eigen progress sample"
+            );
+            return (None, previous_identity, previous_sequence);
+        }
+    };
+    if let Some((previous, next)) =
+        previous_sequence.zip(frame.as_ref().map(|value| value.sequence))
+    {
+        if next < previous {
+            tracing::warn!(
+                run_id = %run_id,
+                task_id = %task_id,
+                previous_sequence = previous,
+                observed_sequence = next,
+                "ignoring regressed accepted modal eigen progress sequence"
+            );
+            return (None, previous_identity, previous_sequence);
+        }
+    }
+    let sequence = frame.as_ref().map(|value| value.sequence);
+    (frame.map(Box::new), Some(identity), sequence)
+}
+
 #[inline(never)]
 fn load_live_modal_progress(
     store_root: &std::path::Path,
@@ -2553,14 +2634,11 @@ fn load_live_modal_progress(
     previous_cursor: Option<&ProjectionCursor>,
     accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
     active_task: Option<(usize, &fullmag_session::FmsTaskCatalogEntry)>,
-) -> Result<
-    (
-        Option<Box<crate::accepted_study_worker::modal_lifecycle::ModalProgressFrame>>,
-        Option<String>,
-        Option<u64>,
-    ),
-    ApiError,
-> {
+) -> (
+    Option<Box<crate::accepted_study_worker::modal_lifecycle::ModalProgressFrame>>,
+    Option<String>,
+    Option<u64>,
+) {
     let Some((order, task)) = active_task.filter(|(order, task)| {
         matches!(
             task.lifecycle,
@@ -2573,41 +2651,33 @@ fn load_live_modal_progress(
             }
         )
     }) else {
-        return Ok((None, None, None));
+        return (None, None, None);
     };
     let step_id = &accepted.lowered.steps[order].step_id;
     let (Some(attempt_id), Some(ownership_epoch)) =
         (task.attempt_id.as_deref(), task.ownership_epoch)
     else {
-        return Ok((None, None, None));
+        return (None, None, None);
     };
     let identity = format!("{}:{attempt_id}:{ownership_epoch}", task.task_id);
-    let frame = crate::accepted_study_worker::modal_lifecycle::read_progress(
+    let previous_matching = previous_cursor.filter(|cursor| {
+        cursor_matches_context(cursor, context)
+            && cursor.live_modal_progress_identity.as_deref() == Some(identity.as_str())
+    });
+    let previous_identity = previous_matching
+        .and_then(|cursor| cursor.live_modal_progress_identity.clone());
+    let previous_sequence = previous_matching
+        .and_then(|cursor| cursor.live_modal_progress_sequence);
+    read_live_modal_progress_best_effort(
         store_root,
         &context.run_id,
         &task.task_id,
         step_id,
         attempt_id,
         ownership_epoch,
+        previous_identity,
+        previous_sequence,
     )
-    .map_err(|error| {
-        ApiError::conflict(format!("read accepted modal eigen progress: {error:#}"))
-    })?;
-    if previous_cursor
-        .filter(|cursor| {
-            cursor_matches_context(cursor, context)
-                && cursor.live_modal_progress_identity.as_deref() == Some(identity.as_str())
-        })
-        .and_then(|cursor| cursor.live_modal_progress_sequence)
-        .zip(frame.as_ref().map(|value| value.sequence))
-        .is_some_and(|(previous, next)| next < previous)
-    {
-        return Err(ApiError::conflict(
-            "accepted modal eigen progress sequence regressed",
-        ));
-    }
-    let sequence = frame.as_ref().map(|value| value.sequence);
-    Ok((frame.map(Box::new), Some(identity), sequence))
 }
 
 #[inline(never)]
@@ -9915,7 +9985,52 @@ mod antenna_operation_progress_projection_tests {
         assert!(ksp_detail.contains("ksp_norm=9.100e-7"));
         assert!(!ksp_detail.contains("residual="));
 
-        // 4. Completed stage is never overwritten by live progress.
+        // 4. Moving to the next k-path sample clears stale KSP residual and
+        //    omits unmeasured computed_modes; raw 100% stays capped at 94% while running.
+        let mut next_sample_metrics = BTreeMap::new();
+        next_sample_metrics.insert("phase_kind:preparing_k_path_sample".into(), 1.0);
+        next_sample_metrics.insert("current_sample".into(), 2.0);
+        next_sample_metrics.insert("total_samples".into(), 5.0);
+        next_sample_metrics.insert("requested_modes".into(), 10.0);
+        next_sample_metrics.insert("computed_modes".into(), 0.0);
+        next_sample_metrics.insert("percent".into(), 100.0);
+        let next_sample = ModalProgressFrame {
+            sequence: 4,
+            written_at_unix_ms: 1_750_000_022_000,
+            sample_count: 5,
+            metrics: next_sample_metrics,
+            ..startup.clone()
+        };
+        super::apply_modal_stage_progress(&mut running_stage, &next_sample);
+        assert_eq!(running_stage.metric_name, None);
+        assert_eq!(running_stage.metric_value, None);
+        assert_eq!(running_stage.progress_percent, Some(94.0));
+        let next_detail = running_stage.progress_detail.as_deref().unwrap();
+        assert!(next_detail.contains("k_sample=2/5"));
+        assert!(next_detail.contains("requested_modes=10"));
+        assert!(!next_detail.contains("computed_modes="));
+
+        // 5. Adaptive pool publishing without measured modes omits computed_modes
+        //    and reaches 95% without ever reaching 100% before durable completion.
+        let mut publish_metrics = BTreeMap::new();
+        publish_metrics.insert("phase_kind:publishing_artifacts".into(), 1.0);
+        publish_metrics.insert("requested_modes".into(), 10.0);
+        publish_metrics.insert("percent".into(), 95.0);
+        let publishing = ModalProgressFrame {
+            sequence: 5,
+            written_at_unix_ms: 1_750_000_028_000,
+            metrics: publish_metrics,
+            ..startup.clone()
+        };
+        super::apply_modal_stage_progress(&mut running_stage, &publishing);
+        assert_eq!(running_stage.progress_percent, Some(95.0));
+        assert!(!running_stage
+            .progress_detail
+            .as_deref()
+            .unwrap()
+            .contains("computed_modes="));
+
+        // 6. Completed stage is never overwritten by live progress.
         let mut completed_stage = crate::session::accepted_stage_record(
             "eigenmodes",
             Some("eigenmodes".into()),
@@ -9926,5 +10041,86 @@ mod antenna_operation_progress_projection_tests {
         super::apply_modal_stage_progress(&mut completed_stage, &solving);
         assert_eq!(completed_stage.progress_percent, Some(100.0));
         assert_eq!(completed_stage.progress_label.as_deref(), Some("10 modes"));
+    }
+
+    #[test]
+    fn corrupt_or_regressed_modal_progress_file_is_ignored_without_blocking_projection() {
+        use crate::accepted_study_worker::modal_lifecycle::{ModalProgressFrame, PROGRESS_FILE};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = fullmag_session::SessionStore::open(dir.path()).unwrap();
+        let attempt_dir = store
+            .root()
+            .join("runs/run-corrupt/worker-attempts/task-eigen/attempt-1/epoch-1");
+        std::fs::create_dir_all(&attempt_dir).unwrap();
+        let path = attempt_dir.join(PROGRESS_FILE);
+
+        // 1. Corrupt JSON degrades cleanly without returning an error or advancing sequence.
+        std::fs::write(&path, b"{invalid-json").unwrap();
+        let (frame, identity, seq) = super::read_live_modal_progress_best_effort(
+            store.root(),
+            "run-corrupt",
+            "task-eigen",
+            "eigenmodes",
+            "attempt-1",
+            1,
+            Some("task-eigen:attempt-1:1".into()),
+            Some(4),
+        );
+        assert!(frame.is_none());
+        assert_eq!(identity.as_deref(), Some("task-eigen:attempt-1:1"));
+        assert_eq!(seq, Some(4));
+
+        // 2. Regressed sequence (2 < 4) is rejected without failing projection.
+        let regressed = ModalProgressFrame {
+            schema_version: "fullmag.accepted_modal_eigen_progress.v1".into(),
+            run_id: "run-corrupt".into(),
+            task_id: "task-eigen".into(),
+            step_id: "eigenmodes".into(),
+            attempt_id: "attempt-1".into(),
+            ownership_epoch: 1,
+            sequence: 2,
+            started_at_unix_ms: 1_750_000_000_000,
+            written_at_unix_ms: 1_750_000_000_500,
+            resolved_device: "gpu".into(),
+            sample_count: 1,
+            requested_modes: 10,
+            metrics: BTreeMap::new(),
+        };
+        std::fs::write(&path, serde_json::to_vec(&regressed).unwrap()).unwrap();
+        let (frame, identity, seq) = super::read_live_modal_progress_best_effort(
+            store.root(),
+            "run-corrupt",
+            "task-eigen",
+            "eigenmodes",
+            "attempt-1",
+            1,
+            Some("task-eigen:attempt-1:1".into()),
+            Some(4),
+        );
+        assert!(frame.is_none());
+        assert_eq!(identity.as_deref(), Some("task-eigen:attempt-1:1"));
+        assert_eq!(seq, Some(4));
+
+        // 3. Monotonic sequence (5 >= 4) is accepted cleanly.
+        let valid = ModalProgressFrame {
+            sequence: 5,
+            ..regressed
+        };
+        std::fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        let (frame, identity, seq) = super::read_live_modal_progress_best_effort(
+            store.root(),
+            "run-corrupt",
+            "task-eigen",
+            "eigenmodes",
+            "attempt-1",
+            1,
+            Some("task-eigen:attempt-1:1".into()),
+            Some(4),
+        );
+        assert_eq!(frame.expect("valid modal frame").sequence, 5);
+        assert_eq!(identity.as_deref(), Some("task-eigen:attempt-1:1"));
+        assert_eq!(seq, Some(5));
     }
 }

@@ -2009,7 +2009,7 @@ describe("FooterTelemetry", () => {
     );
     expect(metricVal(startingModel, "eigensolve-phase")).toBe("Starting modal solver");
     expect(metricVal(startingModel, "eigensolve-solver")).toBe("FEM modal solver (GPU)");
-    expect(metricVal(startingModel, "eigensolve-modes")).toBe("0 / 10");
+    expect(metricVal(startingModel, "eigensolve-modes")).toBe("10 requested");
     expect(metricVal(startingModel, "eigensolve-elapsed")).toBe("2.000 s");
     expect(metricVal(startingModel, "eigensolve-residual")).toBe("Pending residual");
     expect(startingModel.frequencyDomainProgress?.percentLabel).toBe("Starting…");
@@ -2077,7 +2077,7 @@ describe("FooterTelemetry", () => {
     expect(metricVal(kspModel, "eigensolve-progress")).toBe("GMRES 42/500");
     expect(metricVal(kspModel, "eigensolve-residual")).toBe("KSP 9.100e-7");
 
-    // 4. Publishing phase updates publication status cleanly.
+    // 4. Publishing phase updates publication status cleanly (and does not fabricate 0/10 for adaptive pool).
     const publishingModel = buildFooterTelemetryModel(
       currentStatus,
       null,
@@ -2086,7 +2086,7 @@ describe("FooterTelemetry", () => {
       modalExecution({
         last_progress_unix_ms: 1_750_000_030_000,
         progress_detail:
-          "Publishing modal artifacts; device=gpu; solver=slepc_gpu_shift_invert; requested_modes=10; computed_modes=10",
+          "Publishing modal artifacts; device=cpu; solver=slepc_multi_shift_invert_production_cpu_dense; requested_modes=10",
         progress_label: "Publishing modal artifacts",
         progress_percent: 95,
         started_at_unix_ms: 1_750_000_000_000,
@@ -2097,6 +2097,7 @@ describe("FooterTelemetry", () => {
       { telemetryView: "eigensolve" },
     );
     expect(metricVal(publishingModel, "eigensolve-results")).toBe("Publishing artifacts");
+    expect(metricVal(publishingModel, "eigensolve-modes")).toBe("10 requested");
 
     // 5. Completed modal stage reports certified modes, residual, and final duration.
     const completedModel = buildFooterTelemetryModel(

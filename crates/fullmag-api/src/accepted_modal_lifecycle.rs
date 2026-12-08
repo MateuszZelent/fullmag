@@ -191,6 +191,8 @@ impl<'a> ModalProgressWriter<'a> {
 
     fn write_publishing(&mut self) {
         let mut metrics = self.last_metrics.clone();
+        let measured_modes = progress_metric_counter(&metrics, "computed_modes")
+            .filter(|count| *count > 0);
         metrics.retain(|key, _| {
             !key.starts_with("phase_kind:")
                 && !key.starts_with("phase_")
@@ -201,7 +203,13 @@ impl<'a> ModalProgressWriter<'a> {
                 && key != "current_subwindow"
                 && key != "total_subwindows"
                 && key != "subwindow_elapsed_seconds"
+                && key != "computed_modes"
+                && key != "candidate_modes"
+                && key != "residual"
         });
+        if let Some(count) = measured_modes {
+            metrics.insert("computed_modes".to_owned(), count as f64);
+        }
         metrics.insert("phase_kind:publishing_artifacts".to_owned(), 1.0);
         metrics.insert("percent".to_owned(), 95.0);
         metrics
@@ -229,6 +237,10 @@ impl<'a> ModalProgressWriter<'a> {
             .collect();
         if metrics.is_empty() {
             return StepAction::Continue;
+        }
+        // Reserve 95% for publication and 100% strictly for durable completion.
+        if let Some(percent) = metrics.get_mut("percent") {
+            *percent = percent.clamp(0.0, 100.0) * 0.94;
         }
         if !metrics.contains_key("total_samples") && metrics.len() < 128 {
             metrics.insert("total_samples".to_owned(), self.sample_count as f64);
@@ -1528,11 +1540,57 @@ mod tests {
         .unwrap()
         .expect("solving modal progress frame");
         assert_eq!(solving.sequence, 2);
-        assert_eq!(solving.metrics.get("percent"), Some(&48.0));
+        // Raw solver percent 48.0 is scaled into [0, 94] so 95% belongs to
+        // publication and 100% is strictly reserved for durable completion.
+        assert!((solving.metrics["percent"] - 48.0 * 0.94).abs() < 1e-9);
         assert_eq!(solving.metrics.get("computed_modes"), Some(&4.0));
         assert_eq!(solving.metrics.get("residual"), Some(&1.25e-8));
 
-        // Publishing transition updates phase while keeping solver & mode counts.
+        // Even raw solver 100% stays capped at 94% before publication.
+        let mut completed_solver_metrics = std::collections::HashMap::new();
+        completed_solver_metrics.insert("phase_kind:completed".into(), 1.0);
+        completed_solver_metrics.insert("phase_completed".into(), 1.0);
+        completed_solver_metrics.insert("percent".into(), 100.0);
+        completed_solver_metrics.insert("computed_modes".into(), 4.0);
+        let done_update = fullmag_runner::StepUpdate {
+            coupled_checkpoint: None,
+            stats: fullmag_runner::StepStats {
+                kind: fullmag_quantities::StepDataKind::SolverProgress,
+                solver_progress: Some(fullmag_quantities::SolverProgress::FemEigen {
+                    metrics: completed_solver_metrics,
+                }),
+                ..fullmag_runner::StepStats::default()
+            },
+            grid: [0, 0, 0],
+            fem_mesh_generation_id: None,
+            magnetization: None,
+            magnetization_carrier: None,
+            preview_field: None,
+            cached_preview_fields: None,
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: false,
+            terminal_field_snapshot: false,
+            finished: false,
+        };
+        assert_eq!(writer.observe(done_update), StepAction::Continue);
+        let solver_done = read_progress(
+            dir.path(),
+            "run-modal-progress",
+            "task-eigen",
+            "eigenmodes",
+            &attempt_id,
+            epoch,
+        )
+        .unwrap()
+        .expect("solver done frame");
+        assert_eq!(solver_done.sequence, 3);
+        assert_eq!(solver_done.metrics.get("percent"), Some(&94.0));
+
+        // Publishing transition moves monotonically up to 95% while keeping measured mode count.
         writer.write_publishing();
         let publishing = read_progress(
             dir.path(),
@@ -1544,7 +1602,7 @@ mod tests {
         )
         .unwrap()
         .expect("publishing modal progress frame");
-        assert_eq!(publishing.sequence, 3);
+        assert_eq!(publishing.sequence, 4);
         assert_eq!(
             publishing.metrics.get("phase_kind:publishing_artifacts"),
             Some(&1.0)
@@ -1552,6 +1610,52 @@ mod tests {
         assert_eq!(publishing.metrics.get("percent"), Some(&95.0));
         assert_eq!(publishing.metrics.get("computed_modes"), Some(&4.0));
         assert!(!publishing.metrics.contains_key("current_subwindow"));
+        assert!(!publishing.metrics.contains_key("residual"));
+
+        // Adaptive CPU pool publishing without solver-measured modes must not carry 0 modes.
+        let mut pool_writer =
+            ModalProgressWriter::new(&attempt_dir, &claim, "eigenmodes", "cpu", 5, 12);
+        let mut pool_metrics = std::collections::HashMap::new();
+        pool_metrics.insert("phase_kind:admitting_eigen_k_workers".into(), 1.0);
+        pool_metrics.insert("requested_modes".into(), 12.0);
+        pool_metrics.insert("computed_modes".into(), 0.0);
+        pool_writer.observe(fullmag_runner::StepUpdate {
+            coupled_checkpoint: None,
+            stats: fullmag_runner::StepStats {
+                kind: fullmag_quantities::StepDataKind::SolverProgress,
+                solver_progress: Some(fullmag_quantities::SolverProgress::FemEigen {
+                    metrics: pool_metrics,
+                }),
+                ..fullmag_runner::StepStats::default()
+            },
+            grid: [0, 0, 0],
+            fem_mesh_generation_id: None,
+            magnetization: None,
+            magnetization_carrier: None,
+            preview_field: None,
+            cached_preview_fields: None,
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: false,
+            terminal_field_snapshot: false,
+            finished: false,
+        });
+        pool_writer.write_publishing();
+        let pool_publishing = read_progress(
+            dir.path(),
+            "run-modal-progress",
+            "task-eigen",
+            "eigenmodes",
+            &attempt_id,
+            epoch,
+        )
+        .unwrap()
+        .expect("adaptive pool publishing frame");
+        assert!(!pool_publishing.metrics.contains_key("computed_modes"));
+        assert_eq!(pool_publishing.metrics.get("requested_modes"), Some(&12.0));
 
         // Foreign attempt / step identity must be rejected by the fence.
         assert!(read_progress(
