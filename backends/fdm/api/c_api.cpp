@@ -1445,13 +1445,15 @@ static bool cellwise_values_equal_scalar(
 static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     const fullmag_fdm_plan_desc *plan,
     bool reserve_rotated_dmi,
-    const ExchangeOperatorInput &exchange_operator)
+    const ExchangeOperatorInput &exchange_operator,
+    bool enable_async_preview_pool)
 {
 #if FULLMAG_HAS_CUDA
     if (!plan) return nullptr;
 
     auto *ctx = new (std::nothrow) Context();
     if (!ctx) return nullptr;
+    ctx->enable_async_preview_pool = enable_async_preview_pool;
     const bool has_frozen_spins = (plan->frozen_mask != nullptr
         || plan->frozen_mask_len != 0
         || plan->frozen_reference_xyz != nullptr
@@ -2317,6 +2319,7 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
 #else
     (void)plan;
     (void)reserve_rotated_dmi;
+    (void)enable_async_preview_pool;
     return nullptr;
 #endif
 }
@@ -2324,12 +2327,13 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
 fullmag_fdm_backend *fullmag_fdm_backend_create(
     const fullmag_fdm_plan_desc *plan)
 {
-    return fullmag_fdm_backend_create_impl(plan, false, ExchangeOperatorInput{});
+    return fullmag_fdm_backend_create_impl(plan, false, ExchangeOperatorInput{}, true);
 }
 
-int fullmag_fdm_backend_create_time_policy_v2_checked(
+static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
     const fullmag_fdm_plan_desc_v2 *plan,
-    fullmag_fdm_backend **out_handle)
+    fullmag_fdm_backend **out_handle,
+    bool enable_async_preview_pool)
 {
     if (!out_handle) return FULLMAG_FDM_ERR_INVALID;
     *out_handle = nullptr;
@@ -2353,7 +2357,8 @@ int fullmag_fdm_backend_create_time_policy_v2_checked(
     fullmag_fdm_backend *handle = fullmag_fdm_backend_create_impl(
         &plan->base,
         plan->has_rotated_interfacial_dmi != 0,
-        exchange_operator);
+        exchange_operator,
+        enable_async_preview_pool);
     if (!handle) return FULLMAG_FDM_ERR_CUDA;
     *out_handle = handle;
     auto *ctx = reinterpret_cast<Context *>(handle);
@@ -2448,8 +2453,23 @@ int fullmag_fdm_backend_create_time_policy_v2_checked(
     return FULLMAG_FDM_OK;
 #else
     (void)plan;
+    (void)enable_async_preview_pool;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
+}
+
+int fullmag_fdm_backend_create_time_policy_v2_checked(
+    const fullmag_fdm_plan_desc_v2 *plan,
+    fullmag_fdm_backend **out_handle)
+{
+    return fullmag_fdm_backend_create_time_policy_v2_checked_impl(plan, out_handle, true);
+}
+
+int fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked(
+    const fullmag_fdm_plan_desc_v2 *plan,
+    fullmag_fdm_backend **out_handle)
+{
+    return fullmag_fdm_backend_create_time_policy_v2_checked_impl(plan, out_handle, false);
 }
 
 fullmag_fdm_backend *fullmag_fdm_backend_create_time_policy_v2(

@@ -182,6 +182,8 @@ jobs:
         # cargo check type-checks the CUDA Rust path without linking a native
         # library. The actual cuFFT operator is qualified on the managed GPU.
         run: |
+          g++ -std=c++17 backends/fdm/tests/region_owned_abi_contract.cpp -o "$RUNNER_TEMP/fdm-region-owned-abi"
+          "$RUNNER_TEMP/fdm-region-owned-abi"
           cargo test --locked -p fullmag-runner --lib periodic_airbox_provenance
           cargo test --locked -p fullmag-runner --lib cuda_stage_handoff_preserves_reference_and_rejects_changed_state
           FULLMAG_FDM_LIB_DIR=/usr/lib cargo check --locked -p fullmag-runner --features cuda --tests

@@ -2451,19 +2451,20 @@ impl NativeFdmBackend {
     }
 
     pub fn create(plan: &fullmag_ir::FdmPlanIR) -> Result<Self, RunError> {
-        Self::create_with_stats_policy(plan, NativeStatsPolicy::full(1))
+        Self::create_with_stats_policy(plan, NativeStatsPolicy::full(1), true)
     }
 
     #[allow(dead_code)]
     pub(crate) fn create_for_adaptive_batch(
         plan: &fullmag_ir::FdmPlanIR,
     ) -> Result<Self, RunError> {
-        Self::create_for_adaptive_batch_with_policy(plan, NativeStatsPolicy::none(1))
+        Self::create_for_adaptive_batch_with_policy(plan, NativeStatsPolicy::none(1), true)
     }
 
     pub(crate) fn create_for_adaptive_batch_with_policy(
         plan: &fullmag_ir::FdmPlanIR,
         stats_policy: NativeStatsPolicy,
+        enable_async_preview_pool: bool,
     ) -> Result<Self, RunError> {
         if plan.adaptive_timestep.is_none() {
             return Err(RunError {
@@ -2476,22 +2477,23 @@ impl NativeFdmBackend {
                 message: "batched CUDA FDM does not support time-dependent Slonczewski current; use the regular RK step path".to_string(),
             });
         }
-        Self::create_with_stats_policy(plan, stats_policy)
+        Self::create_with_stats_policy(plan, stats_policy, enable_async_preview_pool)
     }
 
     pub(crate) fn create_with_stats_policy(
         plan: &fullmag_ir::FdmPlanIR,
         stats_policy: NativeStatsPolicy,
+        enable_async_preview_pool: bool,
     ) -> Result<Self, RunError> {
         let images = centered_periodic_xy_images(plan, false)?;
-        Self::create_single_grid(plan, stats_policy, images, true)
+        Self::create_single_grid(plan, stats_policy, images, true, enable_async_preview_pool)
     }
 
     /// Keep the convolution layout expected by multilayer realizations that
     /// lower their combined, individual-layer or observation grids to this ABI.
     pub(super) fn create_for_multilayer_grid(plan: &fullmag_ir::FdmPlanIR) -> Result<Self, RunError> {
         let images = centered_periodic_xy_images(plan, false)?;
-        Self::create_single_grid(plan, NativeStatsPolicy::full(1), images, false)
+        Self::create_single_grid(plan, NativeStatsPolicy::full(1), images, false, true)
     }
 
     /// Use the centred multilayer XY kernel for a target-only observation.
@@ -2504,7 +2506,7 @@ impl NativeFdmBackend {
                 message: "periodic Airbox requires a demag-only CUDA FP64 XY target".into(),
             });
         }
-        Self::create_single_grid(plan, NativeStatsPolicy::full(1), images, false)
+        Self::create_single_grid(plan, NativeStatsPolicy::full(1), images, false, true)
     }
 
     fn create_single_grid(
@@ -2512,6 +2514,7 @@ impl NativeFdmBackend {
         stats_policy: NativeStatsPolicy,
         centered_periodic_xy_images: Option<[u32; 2]>,
         allow_smooth_fft_padding: bool,
+        enable_async_preview_pool: bool,
     ) -> Result<Self, RunError> {
         // This is the last typed boundary before the dense carrier is flattened
         // into nullable ABI pointers. Never let malformed or stale selection
@@ -3130,6 +3133,7 @@ impl NativeFdmBackend {
             centered_periodic_xy_images,
             active_z_slab.map(|(_, span)| span),
             allow_smooth_fft_padding,
+            enable_async_preview_pool,
         )?;
 
         let native_stats_policy = ffi::fullmag_fdm_stats_policy_v1 {
@@ -8788,6 +8792,61 @@ mod tests {
             5e-4,
             1e-21,
         );
+    }
+
+    #[test]
+    fn native_fdm_without_async_preview_pool_preserves_field_snapshots_when_cuda_is_available() {
+        if !is_cuda_available() {
+            eprintln!("skipping native CUDA preview-pool residency test: CUDA is unavailable");
+            return;
+        }
+        let plan = make_thin_film_demag_plan();
+        let cells = plan.initial_magnetization.len();
+        let dt = plan.fixed_timestep.unwrap();
+        let mut with_preview = NativeFdmBackend::create(&plan).expect("default CUDA setup");
+        let mut without_preview = NativeFdmBackend::create_with_stats_policy(
+            &plan, NativeStatsPolicy::full(1), false,
+        )
+        .expect("CUDA setup without the async preview pool");
+        let setup_bytes = |backend: &NativeFdmBackend| {
+            let workspace = backend
+                .execution_receipt("gpu", fullmag_ir::ExecutionMode::Strict)
+                .unwrap()
+                .gpu_workspace
+                .unwrap();
+            assert!(workspace.accounting_valid && workspace.setup_complete);
+            workspace.setup_device_allocation_bytes
+        };
+        assert_eq!(
+            setup_bytes(&with_preview) - setup_bytes(&without_preview),
+            (4 * cells * 3 * std::mem::size_of::<f64>()) as u64,
+        );
+        with_preview.step(dt).unwrap();
+        without_preview.step(dt).unwrap();
+        let expected = with_preview.copy_m(cells).unwrap();
+        let mut snapshot = without_preview.begin_field_snapshot("m", 1, dt, dt).unwrap();
+        let mut bytes = Vec::new();
+        let info = snapshot.write_payload(&mut bytes).unwrap();
+        assert_eq!(decode_snapshot_payload(info, &bytes), expected);
+        let request = LivePreviewRequest {
+            quantity: "m".to_string(),
+            ..generalized_oersted_preview_request()
+        };
+        let sync_with = with_preview
+            .copy_live_preview_field(&request, plan.grid.cells, None)
+            .expect("synchronous preview with the async pool");
+        let sync_without = without_preview
+            .copy_live_preview_field(&request, plan.grid.cells, None)
+            .expect("synchronous preview without the async pool");
+        assert_eq!(sync_without.vector_field_values, sync_with.vector_field_values);
+        with_preview
+            .begin_live_preview_snapshot(&request, plan.grid.cells)
+            .expect("the default still supports async previews");
+        let error = without_preview
+            .begin_live_preview_snapshot(&request, plan.grid.cells)
+            .err()
+            .expect("the absent async preview pool must not allocate on demand");
+        assert!(error.message.contains("asynchronous preview pool disabled"));
     }
 
     #[test]
