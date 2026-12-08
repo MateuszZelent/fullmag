@@ -1469,9 +1469,16 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
                         for m in modes {
                             let idx = m.get("index").or_else(|| m.get("mode_index")).and_then(Value::as_u64);
                             let has_field = m
-                                .get("field_available")
+                                .get("mode_field_available")
+                                .or_else(|| m.get("field_available"))
                                 .and_then(Value::as_bool)
-                                .unwrap_or_else(|| m.get("field_path").and_then(Value::as_str).is_some());
+                                .unwrap_or_else(|| {
+                                    m.get("mode_field_id")
+                                        .or_else(|| m.get("mode_field_resource_key"))
+                                        .or_else(|| m.get("field_path"))
+                                        .and_then(Value::as_str)
+                                        .is_some()
+                                });
                             if let (Some(idx), true) = (idx, has_field) {
                                 set.insert(idx);
                             }

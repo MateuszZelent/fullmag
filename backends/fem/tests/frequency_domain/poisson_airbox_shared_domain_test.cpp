@@ -5486,8 +5486,8 @@ int main()
                     std::array<std::uint32_t, 5u> open_scalar_classes{0u, 1u, 2u, 3u, 4u};
                     std::array<std::uint32_t, 5u> open_mag_classes{
                         0u, 1u, 2u, 3u, std::numeric_limits<std::uint32_t>::max()};
-                    std::array<std::uint8_t, 4u> open_mag_axis_masks{0u, 0u, 0u, 0u};
-                    std::array<std::uint8_t, 5u> open_scalar_axis_masks{0u, 0u, 0u, 0u, 0u};
+                    std::array<std::uint32_t, 4u> open_mag_axis_masks{0u, 0u, 0u, 0u};
+                    std::array<std::uint32_t, 5u> open_scalar_axis_masks{0u, 0u, 0u, 0u, 0u};
                     FullmagFemModalCertificateV6BindingRequest open_cert{};
                     open_cert.schema_version = "periodic_mesh_certificate.v6";
                     open_cert.mesh_magnetic = make_certificate_view(
@@ -5572,9 +5572,17 @@ int main()
                     open_p2_desc.equilibrium_digest = open_p2_eq_digest;
                     open_p2_desc.term_presence_mask |= FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD;
                     open_p2_desc.field_term_digest = film_air_valid_digest;
+                    std::vector<std::uint32_t> open_facet_roles(
+                        film_air_facet_roles.size(), FULLMAG_FEM_FACET_ROLE_EXTERIOR);
+                    std::vector<std::uint32_t> open_facet_markers(
+                        film_air_facet_markers.size(), film_air_payload.boundary_marker);
+                    fullmag_fem_mesh_desc open_p2_mesh = no_pair_map_mesh;
+                    open_p2_mesh.facet_roles = open_facet_roles.data();
+                    open_p2_mesh.facet_markers = open_facet_markers.data();
+
                     FullmagFemModalSharedDomainPayload open_p2_payload = film_air_payload;
                     open_p2_payload.struct_size = sizeof(FullmagFemModalSharedDomainPayload);
-                    open_p2_payload.mesh = &no_pair_map_mesh;
+                    open_p2_payload.mesh = &open_p2_mesh;
                     open_p2_payload.boundary_kind = "robin";
                     open_p2_payload.robin_beta = 1.0;
                     open_p2_payload.magnetic_pair_count = 0u;
@@ -5615,8 +5623,9 @@ int main()
                     open_p2_ext.static_demag_p1_transverse_torque_tolerance_a_per_m = 10.0;
                     open_p2_payload.interactions_extension = &open_p2_ext;
                     fd::PoissonAirboxSharedDomainAssemblyResult torque_rej{};
-                    check(fd::assemble_poisson_airbox_shared_domain_payload(
-                              open_p2_payload, &torque_rej) ==
+                    const auto torque_rej_status = fd::assemble_poisson_airbox_shared_domain_payload(
+                        open_p2_payload, &torque_rej);
+                    check(torque_rej_status ==
                               fd::FrequencyDomainStatus::validation_error &&
                               std::strstr(torque_rej.error_message,
                                           "static_demag_p1_transverse_torque_exceeded") != nullptr &&

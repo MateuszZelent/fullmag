@@ -11153,6 +11153,201 @@
           }
         ]
       },
+      "EigenFourierKQueryCandidate": {
+        "properties": {
+          "cluster_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cluster_size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cluster_subspace_weight": {
+            "format": "double",
+            "type": "number"
+          },
+          "complex_amplitude_im": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "complex_amplitude_re": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "field_available": {
+            "type": "boolean"
+          },
+          "frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "frequency_imag_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "mode_id": {
+            "type": "string"
+          },
+          "mode_index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "phase_alignment_rad": {
+            "format": "double",
+            "type": "number"
+          },
+          "weight": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "mode_index",
+          "mode_id",
+          "frequency_hz",
+          "frequency_imag_hz",
+          "weight",
+          "phase_alignment_rad",
+          "cluster_id",
+          "cluster_size",
+          "cluster_subspace_weight",
+          "field_available"
+        ],
+        "type": "object"
+      },
+      "EigenFourierKQueryCluster": {
+        "properties": {
+          "center_frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "cluster_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mode_indices": {
+            "items": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "subspace_weight": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "cluster_id",
+          "mode_indices",
+          "mode_ids",
+          "center_frequency_hz",
+          "subspace_weight"
+        ],
+        "type": "object"
+      },
+      "EigenFourierKQueryResponse": {
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/EigenFourierKQueryCandidate"
+            },
+            "type": "array"
+          },
+          "clusters": {
+            "items": {
+              "$ref": "#/components/schemas/EigenFourierKQueryCluster"
+            },
+            "type": "array"
+          },
+          "component": {
+            "type": "string"
+          },
+          "generation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "k_distance_rad_per_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "normalization": {
+            "type": "string"
+          },
+          "requested_k_rad_per_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "resolved_k_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resolved_k_rad_per_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sampling_mode": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "source_artifact_path": {
+            "type": "string"
+          },
+          "source_schema_version": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "status",
+          "source_artifact_path",
+          "source_schema_version",
+          "normalization",
+          "sampling_mode",
+          "requested_k_rad_per_m",
+          "resolved_k_rad_per_m",
+          "resolved_k_index",
+          "k_distance_rad_per_m",
+          "component",
+          "candidates",
+          "clusters"
+        ],
+        "type": "object"
+      },
       "EigenModeResourceRef": {
         "properties": {
           "artifact_revision": {
@@ -59393,6 +59588,236 @@
         ]
       }
     },
+    "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-query": {
+      "get": {
+        "operationId": "analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_query",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional explicit absolute host directory for standalone/external simulation folders.",
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional project identifier when resolving a durable project run.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "kx",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "path",
+            "name": "ky",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "path",
+            "name": "kz",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "path",
+            "name": "f_min_hz",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "path",
+            "name": "f_max_hz",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "path",
+            "name": "component",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "path",
+            "name": "cluster_tol_hz",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "path",
+            "name": "generation_id",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EigenFourierKQueryResponse"
+                }
+              }
+            },
+            "description": "Run-scoped generation-pinned wavevector k mode candidate ranking"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run or Fourier spectrum not found"
+          },
+          "409": {
+            "description": "Requested generation_id does not match run generation"
+          }
+        },
+        "summary": "`GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-query`",
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-spectrum.v2": {
+      "get": {
+        "operationId": "analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_spectrum_v2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional explicit absolute host directory for standalone/external simulation folders.",
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional project identifier when resolving a durable project run.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrequencyDomainJsonArtifactResource"
+                }
+              }
+            },
+            "description": "Run-scoped FEM normalized Fourier dispersion spectrum v2 I(k, f)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run or Fourier spectrum v2 not found"
+          }
+        },
+        "summary": "`GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v2`",
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/persistence/imports/inspections": {
       "post": {
         "operationId": "persistence_post_persistence_imports_inspections",
@@ -65789,6 +66214,138 @@
         ]
       }
     },
+    "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-query": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_query",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "kx",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ky",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kz",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "f_min_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "f_max_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "component",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "cluster_tol_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "generation_id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EigenFourierKQueryResponse"
+                }
+              }
+            },
+            "description": "Generation-pinned wavevector k mode candidate and cluster ranking"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Requested generation_id does not match active generation"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
       "get": {
         "operationId": "analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v1",
@@ -65807,6 +66364,50 @@
               }
             },
             "description": "Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v2",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrequencyDomainJsonArtifactResource"
+                }
+              }
+            },
+            "description": "Frequency-domain finite-sample normalized Fourier dispersion spectrum v2 I(k, f)"
           },
           "401": {
             "content": {
@@ -95626,6 +96227,147 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-query": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_query",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kx",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ky",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kz",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "f_min_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "f_max_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "component",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "cluster_tol_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "generation_id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EigenFourierKQueryResponse"
+                }
+              }
+            },
+            "description": "Generation-pinned wavevector k mode candidate and cluster ranking"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Requested generation_id does not match active generation"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
       "get": {
         "operationId": "analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v1",
@@ -95653,6 +96395,59 @@
               }
             },
             "description": "Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v2": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v2",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrequencyDomainJsonArtifactResource"
+                }
+              }
+            },
+            "description": "Frequency-domain finite-sample normalized Fourier dispersion spectrum v2 I(k, f)"
           },
           "401": {
             "content": {

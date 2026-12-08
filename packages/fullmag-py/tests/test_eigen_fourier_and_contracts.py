@@ -725,7 +725,12 @@ def test_cofeb_finite_layer_qualification_script_loads_for_sweep_variants(
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[3]
-    script_path = repo_root / "examples" / "cofeb_finite_layer_qualification.py"
+    script_path = (
+        repo_root
+        / "examples"
+        / "cofeb_finite_layer_qualification"
+        / "cofeb_finite_layer_qualification.py"
+    )
     assert script_path.is_file()
 
     for spot, rf_scale in (("interior", "1.0"), ("edge", "0.5")):

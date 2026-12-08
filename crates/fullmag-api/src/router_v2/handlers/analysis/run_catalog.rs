@@ -890,10 +890,23 @@ pub async fn get_sessionless_run_eigen_fourier_spectrum_v2(
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunScopedFourierKQuery {
-    #[serde(flatten)]
-    pub folder: RunScopedFolderQuery,
-    #[serde(flatten)]
-    pub k_query: EigenFourierKQueryParams,
+    #[serde(default)]
+    pub folder_path: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub kx: f64,
+    pub ky: f64,
+    pub kz: f64,
+    #[serde(default)]
+    pub f_min_hz: Option<f64>,
+    #[serde(default)]
+    pub f_max_hz: Option<f64>,
+    #[serde(default)]
+    pub component: Option<String>,
+    #[serde(default)]
+    pub cluster_tol_hz: Option<f64>,
+    #[serde(default)]
+    pub generation_id: Option<String>,
 }
 
 /// `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-query`
@@ -916,12 +929,21 @@ pub async fn query_sessionless_run_eigen_fourier_k(
     let artifact_dir = resolve_run_or_folder_artifact_dir(
         &state,
         &run_id,
-        query.folder.folder_path.as_deref(),
-        query.folder.project_id.as_deref(),
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
     )
     .await?;
     let run_id_owned = run_id.clone();
-    let k_params = query.k_query;
+    let k_params = EigenFourierKQueryParams {
+        kx: query.kx,
+        ky: query.ky,
+        kz: query.kz,
+        f_min_hz: query.f_min_hz,
+        f_max_hz: query.f_max_hz,
+        component: query.component,
+        cluster_tol_hz: query.cluster_tol_hz,
+        generation_id: query.generation_id,
+    };
     tokio::task::spawn_blocking(move || -> Result<EigenFourierKQueryResponse, ApiError> {
         let generation = fullmag_runner::artifact_generation::capture(&artifact_dir)
             .map_err(|e| ApiError::internal(format!("capture frequency-domain generation: {e}")))?;
@@ -1199,5 +1221,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn run_scoped_fourier_k_query_parses_numeric_query_and_detects_mode_field_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("session-store");
+        let store = SessionStore::open(&store_path).unwrap();
+        seed_run_with_fourier(&store, &store_path, "run-kquery", FmsTaskLifecycle::Succeeded, 2);
+
+        let eigen_dir = store_path
+            .join("runs")
+            .join("run-kquery")
+            .join("worker-attempts")
+            .join("task-eigen-run-kquery")
+            .join("attempt-1")
+            .join("epoch-1")
+            .join("analysis")
+            .join("eigen");
+        std::fs::write(
+            eigen_dir.join("spectrum.v2.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": "eigen_spectrum.v2",
+                "samples": [{
+                    "sample_index": 0,
+                    "modes": [
+                        { "index": 0, "mode_field_available": true, "mode_field_id": "analysis:eigen:sample-0000:mode-0000" },
+                        { "index": 1, "mode_field_available": false }
+                    ]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut state = crate::router_v2::tests::test_app_state();
+        Arc::get_mut(&mut state).unwrap().submit_store_root = Some(store_path.clone());
+        let app = build_v2_router().with_state(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/analysis/runs/run-kquery/frequency-domain/eigen/fourier-query?kx=10000000&ky=0&kz=0&component=total")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["status"], "ready");
+        assert_eq!(body["run_id"], "run-kquery");
+        let candidates = body["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        let m0 = candidates.iter().find(|c| c["mode_index"] == 0).unwrap();
+        let m1 = candidates.iter().find(|c| c["mode_index"] == 1).unwrap();
+        assert_eq!(m0["field_available"], true);
+        assert_eq!(m1["field_available"], false);
     }
 }

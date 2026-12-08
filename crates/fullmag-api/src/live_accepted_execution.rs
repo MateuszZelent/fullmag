@@ -3252,6 +3252,51 @@ fn prepare_live_accepted(
             } else {
                 config
             }
+        } else if effective_scene.study.requested_backend.eq_ignore_ascii_case("fem")
+            && effective_scene
+                .study
+                .stages
+                .iter()
+                .any(|stage| stage.kind == "eigenmodes" || stage.kind == "frequency_response")
+            && matches!(
+                &submission,
+                LiveAcceptedSubmission::Startup { source_path: Some(_), .. }
+            )
+        {
+            let LiveAcceptedSubmission::Startup {
+                source_path: Some(startup_path),
+                source_sha256: startup_sha256,
+                ..
+            } = &submission
+            else {
+                unreachable!()
+            };
+            let entry = capture.manifest["entry_relative_path"]
+                .as_str()
+                .ok_or_else(|| ApiError::unprocessable("captured startup source entry missing"))?;
+            let source_bytes = capture
+                .files
+                .get(entry)
+                .ok_or_else(|| ApiError::unprocessable("captured startup source bytes missing"))?;
+            let effective_asset_root = startup_path.parent().or(asset_root);
+            let mut materialized_config = crate::script::applied_script_source_to_run_config(
+                repo_root,
+                workspace_root,
+                startup_path,
+                effective_asset_root,
+                source_bytes,
+                startup_sha256,
+                &prepared_request,
+                progress_sender.as_ref(),
+            )?;
+            let problems = std::iter::once(&mut materialized_config.ir)
+                .chain(materialized_config.stages.iter_mut().map(|stage| &mut stage.ir));
+            apply_docker_output_storage_binding(
+                problems,
+                &effective_scene,
+                Some(startup_path.as_path()),
+            )?;
+            materialized_config
         } else {
             crate::script::scene_document_to_bound_prepared_script_config_with_asset_root(
                 repo_root, workspace_root, asset_root, &effective_scene, &prepared_request, &bound.problem,

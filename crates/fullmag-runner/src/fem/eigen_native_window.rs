@@ -145,7 +145,11 @@ where
         return Ok(Vec::new());
     }
 
-    let provenance = provenance()?;
+    let mut provenance = provenance()?;
+    let potential_order = provenance
+        .get("potential_order")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
     let mut artifacts = Vec::new();
     for raw_mode_index in selected {
         let mode_index = raw_mode_index as usize;
@@ -155,15 +159,28 @@ where
             continue;
         };
         let reduced = if !phi_vector.is_empty() {
-            if phi_vector.len() != scalar_class_count {
+            if phi_vector.len() == scalar_class_count {
+                phi_vector.to_vec()
+            } else if potential_order >= 2 && phi_vector.len() > scalar_class_count {
+                if let Some(object) = provenance.as_object_mut() {
+                    object.insert(
+                        "potential_export_projection".to_string(),
+                        serde_json::json!("h1_p2_vertex_nodal_trace"),
+                    );
+                    object.insert(
+                        "potential_dof_count".to_string(),
+                        serde_json::json!(phi_vector.len()),
+                    );
+                }
+                phi_vector[..scalar_class_count].to_vec()
+            } else {
                 return Err(RunError {
                     message: format!(
-                        "native shared-domain phi payload has {} coefficients; expected {} scalar classes",
+                        "native shared-domain phi payload has {} coefficients; expected {} scalar classes (potential_order={potential_order})",
                         phi_vector.len(), scalar_class_count
                     ),
                 });
             }
-            phi_vector.to_vec()
         } else if !floquet_potential_real_split.is_empty() {
             doubled_real_split_to_complex(floquet_potential_real_split, scalar_class_count)?
         } else {
@@ -1595,6 +1612,15 @@ pub(super) fn execute_native_modal_window(
                             .to_string(),
                     })?;
                 if let Some(object) = potential_provenance.as_object_mut() {
+                    for key in [
+                        "potential_order",
+                        "magnetization_order",
+                        "phi_dof_count",
+                    ] {
+                        if let Some(value) = solver_diagnostics.get(key) {
+                            object.insert(key.to_string(), value.clone());
+                        }
+                    }
                     object.insert(
                         "source_mesh_topology_sha256".to_string(),
                         serde_json::json!(plan.mesh.mixed_topology_fingerprint_v3().map_err(

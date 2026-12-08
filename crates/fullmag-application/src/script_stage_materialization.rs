@@ -3408,7 +3408,7 @@ fn materialize_pipeline_frequency_response(
                 .map(serde_json::from_value::<fullmag_ir::SpatialRfProfileIR>)
                 .transpose()
                 .map_err(|error| {
-                    format!("invalid frequency_excitation_spatial_profile: {error}")
+                    anyhow::anyhow!("invalid frequency_excitation_spatial_profile: {error}")
                 })?,
         },
         frequencies_hz: fullmag_ir::FrequencySweepIR {
