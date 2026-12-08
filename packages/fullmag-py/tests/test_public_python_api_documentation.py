@@ -74,6 +74,10 @@ API_PARAMETER_OWNERS: dict[str, Path] = {
         "python-api/materials/spatial-parameter-fields.md"
     ),
     "fm.fields.function": Path("python-api/materials/spatial-parameter-fields.md"),
+    "ExchangeBiasInterface": Path("python-api/interactions/mtj-interfaces.md"),
+    "InterfacialAnisotropy": Path("python-api/interactions/mtj-interfaces.md"),
+    "TunnelBarrierInterface": Path("python-api/interactions/mtj-interfaces.md"),
+    "ExternalCircuit": Path("python-api/interactions/mtj-interfaces.md"),
 }
 
 API_CONSTRUCTORS = (
@@ -111,6 +115,10 @@ API_CONSTRUCTORS = (
         "MaterialParameterField.radial": fm.MaterialParameterField.radial,
         "MaterialParameterField.sampled": fm.MaterialParameterField.sampled,
         "fm.fields.function": fm.fields.function,
+        "ExchangeBiasInterface": fm.ExchangeBiasInterface,
+        "InterfacialAnisotropy": fm.InterfacialAnisotropy,
+        "TunnelBarrierInterface": fm.TunnelBarrierInterface,
+        "ExternalCircuit": fm.ExternalCircuit,
     }
     if fm is not None
     else {}
