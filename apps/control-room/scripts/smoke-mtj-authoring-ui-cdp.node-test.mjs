@@ -7,10 +7,28 @@ import {
   startMtjFixtureServer,
 } from "./smoke-mtj-authoring-ui-cdp.mjs";
 
-test("MTJ smoke fixture server enforces CRUD, clone-only validation, and 409 conflict", async () => {
+test("MTJ smoke fixture server enforces session bootstrap, CRUD, clone-only validation, and 409 conflict", async () => {
   const fixture = await startMtjFixtureServer({ initialPhysicsGraphEnabled: true });
   try {
     const rev0 = fixture.sceneRevision();
+    const sessionsRes = await fetch(`${fixture.baseUrl}/v2/sessions`);
+    assert.equal(sessionsRes.status, 200);
+    assert.ok(sessionsRes.headers.get("x-fullmag-api-instance"));
+    const sessionsJson = await sessionsRes.json();
+    assert.equal(sessionsJson.sessions[0].session_id, "mtj-smoke");
+    assert.equal(sessionsJson.sessions[0].current, true);
+
+    const statusRes = await fetch(`${fixture.baseUrl}/v2/sessions/mtj-smoke/status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.session.session_id, "mtj-smoke");
+    assert.ok(statusJson.session.session_epoch);
+    assert.ok(statusJson.session.request_scope_epoch);
+    assert.equal(statusJson.lifecycle.connectivity, "connected");
+    assert.ok(statusJson.capabilities.mtj_authoring.interlayer_exchange);
+    assert.ok(statusJson.capabilities.mtj_authoring.voronoi_granular);
+    assert.ok(statusJson.capabilities.mtj_authoring.mtj_sweeps);
+
     const graphRes = await fetch(`${fixture.baseUrl}/v2/sessions/current/model/physics-graph`);
     assert.equal(graphRes.status, 200);
     const graph = await graphRes.json();
@@ -18,6 +36,15 @@ test("MTJ smoke fixture server enforces CRUD, clone-only validation, and 409 con
     assert.ok(graph.modules.some((m) => m.id === "future-tunnel" && m.activation === "unsupported"));
     assert.ok(graph.modules.some((m) => m.id === "known-pma" && m.kind === "interfacial_anisotropy"));
     assert.ok(graph.modules.some((m) => m.id === "known-circuit" && m.kind === "external_circuit"));
+
+    const tbRes = await fetch(`${fixture.baseUrl}/v2/sessions/current/model/tunnel-barriers`);
+    assert.equal(tbRes.status, 200);
+    const tbJson = await tbRes.json();
+    const knownTb = tbJson.items.find((item) => item.id === "known-tunnel");
+    const futureTb = tbJson.items.find((item) => item.id === "future-tunnel");
+    assert.equal(knownTb.ra_p, 1.2e-11);
+    assert.equal(knownTb.v_breakdown, 1.2);
+    assert.equal(futureTb.kind, "unsupported");
 
     // Clone-only validation does not increment scene_revision.
     const valRes = await fetch(`${fixture.baseUrl}/v2/sessions/current/model/mtj-validation`, {
@@ -27,15 +54,34 @@ test("MTJ smoke fixture server enforces CRUD, clone-only validation, and 409 con
         candidate: {
           kind: "tunnel_barrier",
           operation: "create",
-          resource: { id: "draft-tb", v_breakdown_v: 1.5 },
+          resource: { id: "draft-tb", v_breakdown: 1.5 },
         },
       }),
     });
     assert.equal(valRes.status, 200);
     const valJson = await valRes.json();
-    assert.equal(valJson.semantic.valid, true);
-    assert.equal(valJson.execution.status, "semantic_only");
+    assert.equal(valJson.valid, true);
+    assert.equal(valJson.capability_status, "semantic_only");
+    assert.deepEqual(valJson.issues, []);
     assert.equal(fixture.sceneRevision(), rev0);
+
+    // Invalid v_breakdown yields valid=false and capability_status=unsupported.
+    const badValRes = await fetch(`${fixture.baseUrl}/v2/sessions/current/model/mtj-validation`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        candidate: {
+          kind: "tunnel_barrier",
+          operation: "create",
+          resource: { id: "draft-tb", v_breakdown: 0 },
+        },
+      }),
+    });
+    assert.equal(badValRes.status, 200);
+    const badValJson = await badValRes.json();
+    assert.equal(badValJson.valid, false);
+    assert.equal(badValJson.capability_status, "unsupported");
+    assert.equal(badValJson.issues[0].code, "invalid_v_breakdown");
 
     // Creating a tunnel barrier advances scene_revision.
     const createRes = await fetch(`${fixture.baseUrl}/v2/sessions/current/model/tunnel-barriers`, {
@@ -43,7 +89,7 @@ test("MTJ smoke fixture server enforces CRUD, clone-only validation, and 409 con
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         base_revision: rev0,
-        resource: { id: "added-tb", enabled: true, ra_p_ohm_m2: 1e-11 },
+        resource: { id: "added-tb", enabled: true, ra_p: 1e-11 },
       }),
     });
     assert.equal(createRes.status, 200);
@@ -56,7 +102,7 @@ test("MTJ smoke fixture server enforces CRUD, clone-only validation, and 409 con
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         base_revision: rev0,
-        resource: { id: "added-tb", enabled: true, ra_p_ohm_m2: 2e-11 },
+        resource: { id: "added-tb", enabled: true, ra_p: 2e-11 },
       }),
     });
     assert.equal(conflictRes.status, 409);
