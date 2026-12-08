@@ -906,3 +906,80 @@ def test_export_result_bundle_3d_compressed_zarr_and_eigen_zarr(tmp_path: Path) 
     assert res_eig_pvd.frame_count == 4
     assert out_eig_pvd.is_file()
 
+
+def test_eigen_bundle_prefers_zarr_chunk_path_over_vector_bin(tmp_path: Path) -> None:
+    eig_dir = tmp_path / "scientific_chunk_and_compat"
+    (eig_dir / "eigen" / "modes" / "sample_0000").mkdir(parents=True)
+    chunk_rel = "eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0"
+    chunk_path = eig_dir / chunk_rel
+    chunk_path.parent.mkdir(parents=True)
+    # Intentionally write raw Zarr chunk WITHOUT .zarray to prove direct zarr_chunk_path support,
+    # and populate compatibility vector.bin with distinct sentinel values to prove Zarr precedence.
+    zarr_paired = np.array(
+        [
+            [[0.75, 0.0], [0.0, 0.25], [0.0, 0.0]],
+            [[0.0, 0.5], [0.75, 0.0], [0.0, 0.0]],
+        ],
+        dtype="<f8",
+    )
+    zarr_paired.tofile(chunk_path)
+
+    bin_rel = "eigen/mode_fields/sample_0000/mode_0000/vector.bin"
+    bin_path = eig_dir / bin_rel
+    bin_path.parent.mkdir(parents=True)
+    bin_paired = np.full((2, 3, 2), 99.0, dtype="<f8")
+    bin_paired.tofile(bin_path)
+
+    (eig_dir / "eigen" / "modes" / "sample_0000" / "mode_0000.json").write_text(
+        json.dumps(
+            {
+                "mode_field_id": "sample_0000_mode_0000",
+                "frequency_hz": 4.2e9,
+                "phasor_convention": "exp_i_omega_t",
+                "k_vector": [0.0, 0.0, 0.0],
+                "zarr_chunk_path": chunk_rel,
+                "zarr_dtype": "<f8",
+                "zarr_shape": [2, 3, 2],
+                "compatibility_binary_payload_path": bin_rel,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_glb = tmp_path / "prefer_zarr.glb"
+    res = export_result_bundle_3d(
+        eig_dir,
+        out_glb,
+        grid_shape=(2, 1, 1),
+        cell_size_m=(2e-9, 2e-9, 2e-9),
+        phase_steps=1,
+    )
+    assert res.frame_count == 1
+    doc, _ = _parse_glb(out_glb)
+    # Export succeeded from Zarr chunk (vector magnitude <= 1.0, not 99.0*sqrt(3))
+    assert out_glb.is_file()
+    vtu_pvd = tmp_path / "prefer_zarr.pvd"
+    export_result_bundle_3d(
+        eig_dir,
+        vtu_pvd,
+        grid_shape=(2, 1, 1),
+        cell_size_m=(2e-9, 2e-9, 2e-9),
+        phase_steps=1,
+        vtk_encoding="ascii",
+    )
+    vtu_text = next((tmp_path / "prefer_zarr_frames").glob("*.vtu")).read_text(encoding="utf-8")
+    assert "99" not in vtu_text
+
+    # Also verify Scientific bundle with ONLY zarr_chunk_path (no .zarray, no vector.bin)
+    bin_path.unlink()
+    sci_only_glb = tmp_path / "sci_chunk_only.glb"
+    res_sci = export_result_bundle_3d(
+        eig_dir,
+        sci_only_glb,
+        grid_shape=(2, 1, 1),
+        cell_size_m=(2e-9, 2e-9, 2e-9),
+        phase_steps=1,
+    )
+    assert res_sci.frame_count == 1
+    assert sci_only_glb.is_file()
+

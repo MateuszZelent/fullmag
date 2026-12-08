@@ -2608,11 +2608,335 @@ def require_mode_zarr_store(
         ["delta_m"],
         "mode_fields.zarr/.zattrs.quantity_ids",
     )
-    require_equal(
-        zattrs.get("compatibility_binary_exports"),
-        True,
-        "mode_fields.zarr/.zattrs.compatibility_binary_exports",
+    if not isinstance(zattrs.get("compatibility_binary_exports"), bool):
+        fail(
+            "mode_fields.zarr/.zattrs.compatibility_binary_exports must be a boolean"
+        )
+
+
+def _bundle_has_member(
+    root: Path, relative_path: str, bundle_reader: ArtifactBundleReader | None
+) -> bool:
+    if bundle_reader is not None:
+        return bundle_reader.has_member(relative_path)
+    return (root / relative_path).is_file()
+
+
+def _verify_sha256_prefixed(raw_bytes: bytes, declared: object, name: str) -> None:
+    if not isinstance(declared, str) or not declared.startswith("sha256:") or len(declared) != 71:
+        fail(f"{name} must be a sha256:<64-hex> digest")
+    actual = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
+    if actual != declared:
+        fail(f"{name} digest mismatch: got {actual}, expected {declared}")
+
+
+def _validate_coefficients_zarr_dataset(
+    root: Path,
+    *,
+    array_rel: str,
+    chunk_rel: str,
+    expected_shape: list[int],
+    declared_sha256: object,
+    name: str,
+    bundle_reader: ArtifactBundleReader | None,
+) -> None:
+    _, zarray_path = require_bundle_path(
+        root, f"{array_rel}/.zarray", f"{name}.zarray_path", bundle_reader
     )
+    _, chunk_path = require_bundle_path(
+        root, chunk_rel, f"{name}.zarr_chunk_path", bundle_reader
+    )
+    require_file(zarray_path, bundle_reader)
+    require_file(chunk_path, bundle_reader)
+    zarray = load_json(zarray_path, bundle_reader)
+    require_equal(zarray.get("zarr_format"), 2, f"{name}.zarray.zarr_format")
+    require_equal(zarray.get("shape"), expected_shape, f"{name}.zarray.shape")
+    require_equal(zarray.get("dtype"), "<f8", f"{name}.zarray.dtype")
+    require_equal(zarray.get("order"), "C", f"{name}.zarray.order")
+    expected_scalars = 1
+    for dim in expected_shape:
+        expected_scalars *= dim
+    expected_bytes = expected_scalars * 8
+    raw = _read_artifact_bytes(
+        chunk_path,
+        maximum_bytes=max(expected_bytes, 1),
+        bundle_reader=bundle_reader,
+        name=f"{name} Zarr chunk",
+    )
+    if len(raw) != expected_bytes:
+        fail(f"{name} Zarr chunk byte length: got {len(raw)}, expected {expected_bytes}")
+    _verify_sha256_prefixed(raw, declared_sha256, f"{name} SHA-256")
+
+
+def require_mode_coefficients_zarr(
+    root: Path,
+    metadata: dict,
+    metadata_path: str,
+    sample_index: int,
+    raw_mode_index: int,
+    bundle_reader: ArtifactBundleReader | None = None,
+) -> None:
+    coeff = metadata.get("coefficients")
+    if coeff is None:
+        return
+    if not isinstance(coeff, dict):
+        fail(f"{metadata_path}.coefficients must be an object")
+    require_equal(coeff.get("storage_format"), "zarr", f"{metadata_path}.coefficients.storage_format")
+    require_equal(
+        coeff.get("zarr_store_path"),
+        "eigen/coefficients.zarr",
+        f"{metadata_path}.coefficients.zarr_store_path",
+    )
+    require_equal(coeff.get("zarr_dtype"), "<f8", f"{metadata_path}.coefficients.zarr_dtype")
+    require_ordered_string_list(
+        coeff.get("complex_order"),
+        ["real", "imag"],
+        f"{metadata_path}.coefficients.complex_order",
+    )
+    store_root = root / "eigen" / "coefficients.zarr"
+    require_file(store_root / ".zgroup", bundle_reader)
+    require_file(store_root / ".zattrs", bundle_reader)
+    zgroup = load_json(store_root / ".zgroup", bundle_reader)
+    require_equal(zgroup.get("zarr_format"), 2, "coefficients.zarr/.zgroup.zarr_format")
+    zattrs = load_json(store_root / ".zattrs", bundle_reader)
+    require_equal(
+        zattrs.get("fullmag_kind"),
+        "frequency_domain_modal_coefficients_store",
+        "coefficients.zarr/.zattrs.fullmag_kind",
+    )
+    require_equal(zattrs.get("schema_version"), 1, "coefficients.zarr/.zattrs.schema_version")
+    require_equal(
+        zattrs.get("preferred_container"),
+        "zarr",
+        "coefficients.zarr/.zattrs.preferred_container",
+    )
+    require_ordered_string_list(
+        zattrs.get("complex_order"),
+        ["real", "imag"],
+        "coefficients.zarr/.zattrs.complex_order",
+    )
+
+    mass_count = require_non_negative_int(
+        coeff.get("mass_weights_count"),
+        f"{metadata_path}.coefficients.mass_weights_count",
+    )
+    expected_mass_arr = "eigen/coefficients.zarr/basis/mass_weights"
+    expected_mass_chunk = "eigen/coefficients.zarr/basis/mass_weights/0"
+    require_equal(
+        coeff.get("mass_weights_zarr_array_path"),
+        expected_mass_arr,
+        f"{metadata_path}.coefficients.mass_weights_zarr_array_path",
+    )
+    require_equal(
+        coeff.get("mass_weights_zarr_chunk_path"),
+        expected_mass_chunk,
+        f"{metadata_path}.coefficients.mass_weights_zarr_chunk_path",
+    )
+    require_equal(
+        coeff.get("mass_weights_shape"),
+        [mass_count],
+        f"{metadata_path}.coefficients.mass_weights_shape",
+    )
+    _validate_coefficients_zarr_dataset(
+        root,
+        array_rel=expected_mass_arr,
+        chunk_rel=expected_mass_chunk,
+        expected_shape=[mass_count],
+        declared_sha256=coeff.get("mass_weights_sha256"),
+        name=f"{metadata_path}.coefficients.mass_weights",
+        bundle_reader=bundle_reader,
+    )
+
+    q_dof = require_non_negative_int(
+        coeff.get("q_dof_count"),
+        f"{metadata_path}.coefficients.q_dof_count",
+    )
+    expected_q_arr = f"eigen/coefficients.zarr/sample_{sample_index:04d}/mode_{raw_mode_index:04d}/q_complex"
+    expected_q_chunk = f"{expected_q_arr}/0.0"
+    require_equal(
+        coeff.get("q_complex_zarr_array_path"),
+        expected_q_arr,
+        f"{metadata_path}.coefficients.q_complex_zarr_array_path",
+    )
+    require_equal(
+        coeff.get("q_complex_zarr_chunk_path"),
+        expected_q_chunk,
+        f"{metadata_path}.coefficients.q_complex_zarr_chunk_path",
+    )
+    require_equal(
+        coeff.get("q_complex_shape"),
+        [q_dof, 2],
+        f"{metadata_path}.coefficients.q_complex_shape",
+    )
+    _validate_coefficients_zarr_dataset(
+        root,
+        array_rel=expected_q_arr,
+        chunk_rel=expected_q_chunk,
+        expected_shape=[q_dof, 2],
+        declared_sha256=coeff.get("q_complex_sha256"),
+        name=f"{metadata_path}.coefficients.q_complex",
+        bundle_reader=bundle_reader,
+    )
+
+    phi_dof = require_non_negative_int(
+        coeff.get("phi_dof_count"),
+        f"{metadata_path}.coefficients.phi_dof_count",
+    )
+    if phi_dof > 0 or coeff.get("phi_reduced_complex_zarr_chunk_path") is not None:
+        expected_phi_arr = f"eigen/coefficients.zarr/sample_{sample_index:04d}/mode_{raw_mode_index:04d}/phi_reduced_complex"
+        expected_phi_chunk = f"{expected_phi_arr}/0.0"
+        require_equal(
+            coeff.get("phi_reduced_complex_zarr_array_path"),
+            expected_phi_arr,
+            f"{metadata_path}.coefficients.phi_reduced_complex_zarr_array_path",
+        )
+        require_equal(
+            coeff.get("phi_reduced_complex_zarr_chunk_path"),
+            expected_phi_chunk,
+            f"{metadata_path}.coefficients.phi_reduced_complex_zarr_chunk_path",
+        )
+        require_equal(
+            coeff.get("phi_reduced_complex_shape"),
+            [phi_dof, 2],
+            f"{metadata_path}.coefficients.phi_reduced_complex_shape",
+        )
+        _validate_coefficients_zarr_dataset(
+            root,
+            array_rel=expected_phi_arr,
+            chunk_rel=expected_phi_chunk,
+            expected_shape=[phi_dof, 2],
+            declared_sha256=coeff.get("phi_reduced_complex_sha256"),
+            name=f"{metadata_path}.coefficients.phi_reduced_complex",
+            bundle_reader=bundle_reader,
+        )
+
+
+def require_physical_potential_manifest(
+    root: Path,
+    metadata: dict,
+    metadata_path: str,
+    sample_index: int,
+    raw_mode_index: int,
+    bundle_reader: ArtifactBundleReader | None = None,
+) -> None:
+    manifest_rel = metadata.get("physical_potential_manifest_path")
+    if manifest_rel is None:
+        for candidate in (
+            f"eigen/mode_fields/sample_{sample_index:04d}/mode_{raw_mode_index:04d}/physical_potential.v2.json",
+            f"eigen/mode_fields/sample_{sample_index:04d}/mode_{raw_mode_index:04d}/physical_potential.v1.json",
+        ):
+            if _bundle_has_member(root, candidate, bundle_reader):
+                manifest_rel = candidate
+                break
+        if manifest_rel is None:
+            return
+    _, manifest_path = require_bundle_path(
+        root, manifest_rel, f"{metadata_path}.physical_potential_manifest_path", bundle_reader
+    )
+    require_file(manifest_path, bundle_reader)
+    manifest = load_json(manifest_path, bundle_reader)
+    schema = manifest.get("schema_version")
+    require_equal(manifest.get("sample_index"), sample_index, f"{manifest_rel}.sample_index")
+    require_equal(manifest.get("mode_index"), raw_mode_index, f"{manifest_rel}.mode_index")
+    potential = manifest.get("potential")
+    if not isinstance(potential, dict):
+        fail(f"{manifest_rel}.potential must be an object")
+    pot_rel = potential.get("path")
+    _, pot_path = require_bundle_path(
+        root, pot_rel, f"{manifest_rel}.potential.path", bundle_reader
+    )
+    require_file(pot_path, bundle_reader)
+    pot_byte_length = require_non_negative_int(
+        potential.get("byte_length"), f"{manifest_rel}.potential.byte_length"
+    )
+    pot_raw = _read_artifact_bytes(
+        pot_path,
+        maximum_bytes=max(pot_byte_length, 1),
+        bundle_reader=bundle_reader,
+        name=f"{manifest_rel}.potential",
+    )
+    if len(pot_raw) != pot_byte_length:
+        fail(
+            f"{manifest_rel}.potential byte_length mismatch: got {len(pot_raw)}, expected {pot_byte_length}"
+        )
+    _verify_sha256_prefixed(pot_raw, potential.get("sha256"), f"{manifest_rel}.potential.sha256")
+
+    if schema == "fem_modal_physical_potential.v2":
+        require_equal(
+            manifest.get("representation"),
+            "full_physical_phasor",
+            f"{manifest_rel}.representation",
+        )
+        storage_format = potential.get("storage_format")
+        if storage_format not in {"zarr_chunk", "raw_binary"}:
+            fail(f"{manifest_rel}.potential.storage_format invalid: {storage_format!r}")
+        rep_id = potential.get("representation_identity")
+        if rep_id not in {"open_k0_identity_map", "expanded_full_potential"}:
+            fail(f"{manifest_rel}.potential.representation_identity invalid: {rep_id!r}")
+        require_equal(potential.get("dtype"), "float64", f"{manifest_rel}.potential.dtype")
+        require_equal(potential.get("byte_order"), "little", f"{manifest_rel}.potential.byte_order")
+        require_equal(
+            potential.get("layout"), "node_major_real_imag", f"{manifest_rel}.potential.layout"
+        )
+        require_equal(
+            potential.get("association"),
+            "source_mesh_nodes",
+            f"{manifest_rel}.potential.association",
+        )
+        pot_count = require_non_negative_int(
+            potential.get("count"), f"{manifest_rel}.potential.count"
+        )
+        if pot_byte_length != pot_count * 16:
+            fail(
+                f"{manifest_rel}.potential byte_length {pot_byte_length} != count * 16 ({pot_count * 16})"
+            )
+        require_equal(potential.get("unit"), "A", f"{manifest_rel}.potential.unit")
+
+        demag = manifest.get("demag_field")
+        if not isinstance(demag, dict):
+            fail(f"{manifest_rel}.demag_field must be an object")
+        require_equal(
+            demag.get("storage"), "on_demand_p1_gradient", f"{manifest_rel}.demag_field.storage"
+        )
+        require_equal(
+            demag.get("reconstruction"),
+            "-grad(phi_full)",
+            f"{manifest_rel}.demag_field.reconstruction",
+        )
+        require_equal(demag.get("recovery"), "none", f"{manifest_rel}.demag_field.recovery")
+        if demag.get("path") is not None:
+            fail(
+                f"{manifest_rel}.demag_field.path must be absent or null for on-demand v2 physical potential"
+            )
+        require_non_negative_int(demag.get("count"), f"{manifest_rel}.demag_field.count")
+        require_equal(demag.get("unit"), "A/m", f"{manifest_rel}.demag_field.unit")
+    elif schema == "fem_modal_physical_potential.v1":
+        demag = manifest.get("demag_field")
+        if isinstance(demag, dict) and demag.get("path") is not None:
+            _, demag_path = require_bundle_path(
+                root, demag.get("path"), f"{manifest_rel}.demag_field.path", bundle_reader
+            )
+            require_file(demag_path, bundle_reader)
+            demag_byte_length = require_non_negative_int(
+                demag.get("byte_length"), f"{manifest_rel}.demag_field.byte_length"
+            )
+            demag_raw = _read_artifact_bytes(
+                demag_path,
+                maximum_bytes=max(demag_byte_length, 1),
+                bundle_reader=bundle_reader,
+                name=f"{manifest_rel}.demag_field",
+            )
+            if len(demag_raw) != demag_byte_length:
+                fail(
+                    f"{manifest_rel}.demag_field byte_length mismatch: got {len(demag_raw)}, expected {demag_byte_length}"
+                )
+            _verify_sha256_prefixed(
+                demag_raw, demag.get("sha256"), f"{manifest_rel}.demag_field.sha256"
+            )
+    else:
+        fail(
+            f"{manifest_rel}.schema_version must be 'fem_modal_physical_potential.v1' or 'fem_modal_physical_potential.v2', got {schema!r}"
+        )
 
 
 def require_mode_metadata_summaries(metadata: dict, metadata_path: str) -> None:
@@ -2755,6 +3079,12 @@ def require_mode_field_metadata(
             [max(sample_count, 1), 3, 2],
             f"{metadata_path}.zarr_chunk_shape",
         )
+        if metadata.get("compatibility_binary_payload_path") is not None:
+            require_equal(
+                metadata.get("compatibility_binary_payload_path"),
+                mode_payload_path(sample_index, raw_mode_index),
+                f"{metadata_path}.compatibility_binary_payload_path",
+            )
     else:
         require_equal(
             metadata.get("storage_format"),
@@ -2771,11 +3101,11 @@ def require_mode_field_metadata(
         ]:
             if metadata.get(field_name) is not None:
                 fail(f"{metadata_path}.{field_name} must be null or absent for binary-only mode fields")
-    require_equal(
-        metadata.get("compatibility_binary_payload_path"),
-        mode_payload_path(sample_index, raw_mode_index),
-        f"{metadata_path}.compatibility_binary_payload_path",
-    )
+        require_equal(
+            metadata.get("compatibility_binary_payload_path"),
+            mode_payload_path(sample_index, raw_mode_index),
+            f"{metadata_path}.compatibility_binary_payload_path",
+        )
     require_equal(
         metadata.get("payload_encoding"),
         "f64_interleaved_real_imag_xyz",
@@ -3298,26 +3628,48 @@ def validate_mode_summary(
             f"mode {sample_index}/{raw_mode_index}",
             bundle_reader,
         )
+        if zarr_payload_value_count <= 0 or zarr_payload_value_count % 6 != 0:
+            fail(f"mode {sample_index}/{raw_mode_index} Zarr payload must contain complex xyz f64 tuples")
         require_equal(
             zarr_payload_value_count,
             payload_value_count,
             f"{metadata_path}.zarr_payload_value_count",
         )
-    payload_value_count = require_mode_payload(
-        root,
-        mode_payload_path(sample_index, raw_mode_index),
-        f"mode {sample_index}/{raw_mode_index}",
-        bundle_reader,
-    )
-    require_equal(
-        metadata.get("payload_value_count"),
-        payload_value_count,
-        f"{metadata_path}.payload_value_count",
-    )
+        verified_value_count = zarr_payload_value_count
+        if metadata.get("compatibility_binary_payload_path") is not None:
+            compat_value_count = require_mode_payload(
+                root,
+                mode_payload_path(sample_index, raw_mode_index),
+                f"mode {sample_index}/{raw_mode_index}",
+                bundle_reader,
+            )
+            require_equal(
+                compat_value_count,
+                payload_value_count,
+                f"{metadata_path}.payload_value_count",
+            )
+    else:
+        verified_value_count = require_mode_payload(
+            root,
+            mode_payload_path(sample_index, raw_mode_index),
+            f"mode {sample_index}/{raw_mode_index}",
+            bundle_reader,
+        )
+        require_equal(
+            metadata.get("payload_value_count"),
+            verified_value_count,
+            f"{metadata_path}.payload_value_count",
+        )
     require_equal(
         metadata.get("complex_pair_count"),
-        payload_value_count // 2,
+        verified_value_count // 2,
         f"{metadata_path}.complex_pair_count",
+    )
+    require_mode_coefficients_zarr(
+        root, metadata, metadata_path, sample_index, raw_mode_index, bundle_reader
+    )
+    require_physical_potential_manifest(
+        root, metadata, metadata_path, sample_index, raw_mode_index, bundle_reader
     )
     return (
         sample_index,

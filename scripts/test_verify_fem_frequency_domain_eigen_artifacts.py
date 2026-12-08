@@ -7271,3 +7271,207 @@ def test_field_sweep_envelope_rejects_complete_downgrade_of_visualizable_mode(tm
     mode["field_status"] = "spectrum-only"
     with unittest.TestCase().assertRaisesRegex(SystemExit, "every visualizable spectrum mode"):
         validate_field_sweep_envelope_fixture(tmp_path, artifact)
+
+
+def _install_scientific_coefficients_and_v2_potential(
+    root: Path,
+    *,
+    remove_vector_bin: bool = True,
+    remove_compat_field: bool = True,
+    compatibility_binary_exports_attr: bool = False,
+    include_v2_demag_path: bool = False,
+    tamper_coeff_digest: bool = False,
+) -> None:
+    import struct
+
+    zattrs_path = root / "eigen" / "mode_fields.zarr" / ".zattrs"
+    zattrs = json.loads(zattrs_path.read_text())
+    zattrs["compatibility_binary_exports"] = compatibility_binary_exports_attr
+    zattrs_path.write_text(json.dumps(zattrs))
+
+    mode_path = root / "eigen" / "modes" / "sample_0000" / "mode_0000.json"
+    mode = json.loads(mode_path.read_text())
+    if remove_compat_field:
+        mode.pop("compatibility_binary_payload_path", None)
+    vector_bin = root / "eigen" / "mode_fields" / "sample_0000" / "mode_0000" / "vector.bin"
+    if remove_vector_bin and vector_bin.exists():
+        vector_bin.unlink()
+
+    coeff_store = root / "eigen" / "coefficients.zarr"
+    (coeff_store / "basis" / "mass_weights").mkdir(parents=True, exist_ok=True)
+    mode_group = coeff_store / "sample_0000" / "mode_0000"
+    (mode_group / "q_complex").mkdir(parents=True, exist_ok=True)
+    (mode_group / "phi_reduced_complex").mkdir(parents=True, exist_ok=True)
+    (coeff_store / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+    (coeff_store / ".zattrs").write_text(
+        json.dumps(
+            {
+                "fullmag_kind": "frequency_domain_modal_coefficients_store",
+                "schema_version": 1,
+                "preferred_container": "zarr",
+                "complex_order": ["real", "imag"],
+            }
+        )
+    )
+    (coeff_store / "basis" / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+    (coeff_store / "sample_0000" / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+    (mode_group / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+
+    mass_bytes = struct.pack("<1d", 1.0)
+    (coeff_store / "basis" / "mass_weights" / ".zarray").write_text(
+        json.dumps(
+            {
+                "zarr_format": 2,
+                "shape": [1],
+                "chunks": [1],
+                "dtype": "<f8",
+                "compressor": None,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": None,
+                "dimension_separator": ".",
+            }
+        )
+    )
+    (coeff_store / "basis" / "mass_weights" / "0").write_bytes(mass_bytes)
+    mass_sha = "sha256:" + hashlib.sha256(mass_bytes).hexdigest()
+
+    q_bytes = struct.pack("<4d", 1.0, 0.0, 0.0, 1.0)
+    (mode_group / "q_complex" / ".zarray").write_text(
+        json.dumps(
+            {
+                "zarr_format": 2,
+                "shape": [2, 2],
+                "chunks": [2, 2],
+                "dtype": "<f8",
+                "compressor": None,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": None,
+                "dimension_separator": ".",
+            }
+        )
+    )
+    (mode_group / "q_complex" / "0.0").write_bytes(q_bytes)
+    q_sha = "sha256:" + ("0" * 64 if tamper_coeff_digest else hashlib.sha256(q_bytes).hexdigest())
+
+    phi_bytes = struct.pack("<2d", 0.25, -0.5)
+    (mode_group / "phi_reduced_complex" / ".zarray").write_text(
+        json.dumps(
+            {
+                "zarr_format": 2,
+                "shape": [1, 2],
+                "chunks": [1, 2],
+                "dtype": "<f8",
+                "compressor": None,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": None,
+                "dimension_separator": ".",
+            }
+        )
+    )
+    (mode_group / "phi_reduced_complex" / "0.0").write_bytes(phi_bytes)
+    phi_sha = "sha256:" + hashlib.sha256(phi_bytes).hexdigest()
+
+    mode["coefficients"] = {
+        "storage_format": "zarr",
+        "zarr_store_path": "eigen/coefficients.zarr",
+        "zarr_dtype": "<f8",
+        "zarr_compressor": None,
+        "complex_order": ["real", "imag"],
+        "mass_weights_zarr_array_path": "eigen/coefficients.zarr/basis/mass_weights",
+        "mass_weights_zarr_chunk_path": "eigen/coefficients.zarr/basis/mass_weights/0",
+        "mass_weights_sha256": mass_sha,
+        "mass_weights_shape": [1],
+        "mass_weights_count": 1,
+        "q_dof_count": 2,
+        "q_complex_zarr_array_path": "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex",
+        "q_complex_zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0",
+        "q_complex_sha256": q_sha,
+        "q_complex_shape": [2, 2],
+        "phi_dof_count": 1,
+        "phi_reduced_complex_zarr_array_path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex",
+        "phi_reduced_complex_zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0",
+        "phi_reduced_complex_sha256": phi_sha,
+        "phi_reduced_complex_shape": [1, 2],
+    }
+
+    demag_field: dict[str, object] = {
+        "storage": "on_demand_p1_gradient",
+        "reconstruction": "-grad(phi_full)",
+        "recovery": "none",
+        "count": 1,
+        "unit": "A/m",
+    }
+    if include_v2_demag_path:
+        demag_field["path"] = "eigen/mode_fields/sample_0000/mode_0000/demag_element_full.bin"
+
+    v2_manifest_rel = "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json"
+    v2_manifest = {
+        "schema_version": "fem_modal_physical_potential.v2",
+        "sample_index": 0,
+        "mode_index": 0,
+        "representation": "full_physical_phasor",
+        "phasor_convention": "exp_i_omega_t",
+        "potential": {
+            "path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0",
+            "sha256": phi_sha,
+            "byte_length": len(phi_bytes),
+            "storage_format": "zarr_chunk",
+            "representation_identity": "open_k0_identity_map",
+            "dtype": "float64",
+            "byte_order": "little",
+            "layout": "node_major_real_imag",
+            "association": "source_mesh_nodes",
+            "count": 1,
+            "unit": "A",
+        },
+        "demag_field": demag_field,
+    }
+    v2_path = root / v2_manifest_rel
+    v2_path.parent.mkdir(parents=True, exist_ok=True)
+    v2_path.write_text(json.dumps(v2_manifest))
+    mode["physical_potential_manifest_path"] = v2_manifest_rel
+    mode_path.write_text(json.dumps(mode))
+
+
+def test_scientific_zarr_coefficients_and_physical_potential_v2_without_vector_bin_passes(
+    tmp_path: Path,
+) -> None:
+    write_eigen_fixture(tmp_path)
+    _install_scientific_coefficients_and_v2_potential(tmp_path)
+
+    result = run_validator(tmp_path)
+
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_validator_rejects_declared_compatibility_binary_payload_when_vector_bin_missing(
+    tmp_path: Path,
+) -> None:
+    write_eigen_fixture(tmp_path)
+    (tmp_path / "eigen" / "mode_fields" / "sample_0000" / "mode_0000" / "vector.bin").unlink()
+
+    result = run_validator(tmp_path)
+
+    assert result.returncode != 0
+    assert "vector.bin" in (result.stderr + result.stdout)
+
+
+def test_validator_rejects_bad_coefficients_digest_and_eager_v2_demag_path(
+    tmp_path: Path,
+) -> None:
+    bad_coeff = tmp_path / "bad_coeff"
+    write_eigen_fixture(bad_coeff)
+    _install_scientific_coefficients_and_v2_potential(bad_coeff, tamper_coeff_digest=True)
+    coeff_result = run_validator(bad_coeff)
+    assert coeff_result.returncode != 0
+    assert "q_complex" in (coeff_result.stderr + coeff_result.stdout)
+
+    bad_v2 = tmp_path / "bad_v2"
+    write_eigen_fixture(bad_v2)
+    _install_scientific_coefficients_and_v2_potential(bad_v2, include_v2_demag_path=True)
+    v2_result = run_validator(bad_v2)
+    assert v2_result.returncode != 0
+    assert "demag_field" in (v2_result.stderr + v2_result.stdout)

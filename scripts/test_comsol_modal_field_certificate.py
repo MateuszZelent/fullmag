@@ -974,3 +974,98 @@ def test_explicit_in_case_native_metadata_remains_accepted(tmp_path):
     )
     assert report["status"] == "pass", report["reasons"]
     assert "metadata.json" in {record["path"] for record in report["file_hashes"]}
+
+
+def _install_zarr_mode_chunk(
+    case_dir: Path,
+    *,
+    vectors: list[tuple[complex, complex, complex]],
+    raw_mode_index: int = 7,
+    strip_vector_bin: bool = True,
+) -> Path:
+    chunk_rel = f"eigen/mode_fields.zarr/sample_0000/mode_{raw_mode_index:04d}/vector_xyz_complex/0.0.0"
+    array_dir = case_dir / f"eigen/mode_fields.zarr/sample_0000/mode_{raw_mode_index:04d}/vector_xyz_complex"
+    array_dir.mkdir(parents=True, exist_ok=True)
+    data = encode_vectors(vectors)
+    (array_dir / ".zarray").write_text(
+        json.dumps(
+            {
+                "zarr_format": 2,
+                "shape": [len(vectors), 3, 2],
+                "chunks": [len(vectors), 3, 2],
+                "dtype": "<f8",
+                "compressor": None,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": None,
+                "dimension_separator": ".",
+            }
+        ),
+        encoding="utf-8",
+    )
+    chunk_path = case_dir / chunk_rel
+    chunk_path.write_bytes(data)
+    digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+    mode_path = case_dir / "eigen/modes/sample_0000" / f"mode_{raw_mode_index:04d}.json"
+    mode = json.loads(mode_path.read_text(encoding="utf-8"))
+    mode.update(
+        {
+            "storage_format": "zarr",
+            "zarr_store_path": "eigen/mode_fields.zarr",
+            "zarr_array_path": f"eigen/mode_fields.zarr/sample_0000/mode_{raw_mode_index:04d}/vector_xyz_complex",
+            "zarr_chunk_path": chunk_rel,
+            "zarr_dtype": "<f8",
+            "zarr_shape": [len(vectors), 3, 2],
+            "zarr_chunk_shape": [len(vectors), 3, 2],
+            "payload_sha256": digest,
+        }
+    )
+    if strip_vector_bin:
+        mode.pop("compatibility_binary_payload_path", None)
+        bin_path = case_dir / f"eigen/mode_fields/sample_0000/mode_{raw_mode_index:04d}/vector.bin"
+        if bin_path.exists():
+            bin_path.unlink()
+    mode_path.write_text(json.dumps(mode), encoding="utf-8")
+    return chunk_path
+
+
+def test_validates_zarr_chunk_when_vector_bin_omitted(tmp_path: Path) -> None:
+    case_dir, _ = write_case(tmp_path, vectors=good_vectors(), raw_mode_index=7)
+    _install_zarr_mode_chunk(case_dir, vectors=good_vectors(), raw_mode_index=7, strip_vector_bin=True)
+
+    report = load_module().validate_modal_field_certificate(case_dir, mode_selections=[(0, 7)])
+
+    assert report["status"] == "pass", report["reasons"]
+    assert report["qualification"] == "QUALIFIED"
+    assert report["modes"][0]["vector_path"] == "eigen/mode_fields.zarr/sample_0000/mode_0007/vector_xyz_complex/0.0.0"
+
+
+def test_zarr_chunk_sha256_mismatch_and_mode_borrowing_are_rejected(tmp_path: Path) -> None:
+    tampered_dir, _ = write_case(tmp_path / "tamper", vectors=good_vectors(), raw_mode_index=7)
+    chunk_path = _install_zarr_mode_chunk(
+        tampered_dir, vectors=good_vectors(), raw_mode_index=7, strip_vector_bin=True
+    )
+    mode_path = tampered_dir / "eigen/modes/sample_0000/mode_0007.json"
+    mode = json.loads(mode_path.read_text(encoding="utf-8"))
+    mode["payload_sha256"] = "sha256:" + ("0" * 64)
+    mode_path.write_text(json.dumps(mode), encoding="utf-8")
+    tamper_report = load_module().validate_modal_field_certificate(tampered_dir, mode_selections=[(0, 7)])
+    assert tamper_report["status"] == "fail"
+    assert any("payload_sha256" in reason for reason in tamper_report["reasons"])
+
+    borrow_dir, _ = write_case(tmp_path / "borrow", vectors=good_vectors(), raw_mode_index=7)
+    chunk_path = _install_zarr_mode_chunk(
+        borrow_dir, vectors=good_vectors(), raw_mode_index=7, strip_vector_bin=True
+    )
+    other_rel = "eigen/mode_fields.zarr/sample_0000/mode_0008/vector_xyz_complex/0.0.0"
+    other_path = borrow_dir / other_rel
+    other_path.parent.mkdir(parents=True, exist_ok=True)
+    other_path.write_bytes(chunk_path.read_bytes())
+    b_mode_path = borrow_dir / "eigen/modes/sample_0000/mode_0007.json"
+    b_mode = json.loads(b_mode_path.read_text(encoding="utf-8"))
+    b_mode["zarr_chunk_path"] = other_rel
+    b_mode_path.write_text(json.dumps(b_mode), encoding="utf-8")
+    borrow_report = load_module().validate_modal_field_certificate(borrow_dir, mode_selections=[(0, 7)])
+    assert borrow_report["status"] == "fail"
+    assert any("payload path does not match" in reason for reason in borrow_report["reasons"])
