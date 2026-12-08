@@ -4,10 +4,16 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import path from "node:path";
 import { promisify } from "node:util";
 
-import type {
-  BuildIdentitySnapshot,
-  ExecutionLane,
-  WorkerClaimAssignment,
+import { fileURLToPath } from "node:url";
+
+import {
+  isSafeRelativePath,
+  type BuildIdentitySnapshot,
+  type ExecutionLane,
+  type FidelityCheckRecord,
+  type FidelityStatusKind,
+  type ResolvedSolverSpec,
+  type WorkerClaimAssignment,
 } from "@testlab/contracts";
 import {
   ProcessTelemetryCollector,
@@ -17,6 +23,11 @@ import {
   type AttemptExecutionResult,
   type GpuProbeFn,
 } from "@testlab/worker-common";
+
+import { Mumax3OracleAdapter, type Mumax3OracleAdapterOptions } from "./mumax3-oracle.js";
+
+const __solverDirname = path.dirname(fileURLToPath(import.meta.url));
+const HARNESS_PYTHON_DIR = path.resolve(__solverDirname, "../python");
 
 const execFileAsync = promisify(execFile);
 
@@ -38,6 +49,7 @@ export interface ProcessSolverAdapterOptions {
   readonly samplePeriodMs?: number;
   readonly gpuProbe?: GpuProbeFn;
   readonly targetSoftwareVersion?: string;
+  readonly mumax3?: Mumax3OracleAdapterOptions;
 }
 
 const PYTHON_SUPERVISOR_WRAPPER = `
@@ -110,12 +122,18 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
   private readonly pythonBin: string;
   private readonly samplePeriodMs: number;
   private readonly gpuProbe?: GpuProbeFn;
+  private readonly mumax3Adapter: Mumax3OracleAdapter;
   private cachedSoftwareVersion: string | null;
 
   constructor(options: ProcessSolverAdapterOptions = {}) {
     this.pythonBin = options.pythonBin ?? process.env.TESTLAB_PYTHON_BIN ?? "python3";
     this.samplePeriodMs = options.samplePeriodMs ?? 200;
     this.gpuProbe = options.gpuProbe;
+    this.mumax3Adapter = new Mumax3OracleAdapter({
+      samplePeriodMs: this.samplePeriodMs,
+      gpuProbe: options.gpuProbe,
+      ...(options.mumax3 ?? {}),
+    });
     this.cachedSoftwareVersion = options.targetSoftwareVersion ?? null;
   }
 
@@ -150,6 +168,14 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
 
   async executeAttempt(ctx: AttemptExecutionContext): Promise<AttemptExecutionResult> {
     const { assignment } = ctx;
+
+    // Direct MuMax3 Oracle path (independent of Fullmag build/checkout)
+    if (
+      assignment.execution_adapter === "mumax3_oracle" ||
+      assignment.requested_solver_spec?.engine === "mumax3"
+    ) {
+      return await this.mumax3Adapter.executeAttempt(ctx);
+    }
 
     // Fast path for isolated `repo_command` unit/contract suites (evidence_tier = source_unit)
     if (assignment.execution_adapter === "repo_command" && assignment.repo_suite_key) {
@@ -221,7 +247,17 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       }
     }
 
-    const scriptPath = path.join(ctx.packageDir, "scenario.py");
+    // Resolve optional variant override script safely inside packageDir, falling back to scenario.py.
+    const requestedRelScript = assignment.requested_solver_spec?.script_path?.trim() || "";
+    const resolvedPackageDir = path.resolve(ctx.packageDir);
+    let scriptRelPath = "scenario.py";
+    if (requestedRelScript && isSafeRelativePath(requestedRelScript)) {
+      const candidate = path.resolve(ctx.packageDir, requestedRelScript);
+      if (candidate.startsWith(`${resolvedPackageDir}${path.sep}`) && existsSync(candidate)) {
+        scriptRelPath = requestedRelScript;
+      }
+    }
+    const scriptPath = path.join(ctx.packageDir, scriptRelPath);
     if (!existsSync(scriptPath)) {
       await ctx.updateStage("checkout_build", "skipped", {
         summary: "Pominięto — brak pliku scenario.py.",
@@ -409,11 +445,20 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     writeFileSync(wrapperPath, PYTHON_SUPERVISOR_WRAPPER, "utf8");
 
     // Strip all worker/portal credentials from the script environment.
+    const reqSpec = assignment.requested_solver_spec ?? null;
+    const existingPyPath = process.env.PYTHONPATH?.trim() || "";
+    const effectivePythonPath = existsSync(HARNESS_PYTHON_DIR)
+      ? existingPyPath
+        ? `${HARNESS_PYTHON_DIR}${path.delimiter}${existingPyPath}`
+        : HARNESS_PYTHON_DIR
+      : existingPyPath;
+
     const childEnv: NodeJS.ProcessEnv = {
       PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
       HOME: ctx.workDir,
       TMPDIR: ctx.workDir,
       PYTHONUNBUFFERED: "1",
+      ...(effectivePythonPath ? { PYTHONPATH: effectivePythonPath } : {}),
       TESTLAB_OUTPUT_DIR: ctx.outputDir,
       TESTLAB_PACKAGE_DIR: ctx.packageDir,
       TESTLAB_FIXTURES_DIR: path.join(ctx.packageDir, "fixtures"),
@@ -422,6 +467,18 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       TESTLAB_ATTEMPT_ID: assignment.attempt_id,
       TESTLAB_TARGET_EXECUTION_ID: targetExecutionId,
       TESTLAB_REQUESTED_PROFILE: assignment.requested_profile,
+      ...(assignment.requested_lane ? { TESTLAB_REQUESTED_LANE: assignment.requested_lane } : {}),
+      ...(reqSpec ? { FULLMAGVALID_SOLVER_SPEC_JSON: JSON.stringify(reqSpec) } : {}),
+      ...(reqSpec?.engine ? { FULLMAGVALID_SOLVER_ENGINE: reqSpec.engine } : {}),
+      ...(reqSpec?.discretization ? { FULLMAGVALID_DISCRETIZATION: reqSpec.discretization } : {}),
+      ...(reqSpec?.device ? { FULLMAGVALID_DEVICE: reqSpec.device } : {}),
+      ...(reqSpec?.precision ? { FULLMAGVALID_PRECISION: reqSpec.precision } : {}),
+      ...(reqSpec?.execution_mode ? { FULLMAGVALID_EXECUTION_MODE: reqSpec.execution_mode } : {}),
+      ...(reqSpec?.fem_demag ? { FULLMAGVALID_FEM_DEMAG: reqSpec.fem_demag } : {}),
+      ...(reqSpec?.integrator ? { FULLMAGVALID_INTEGRATOR: reqSpec.integrator } : {}),
+      ...(reqSpec?.relaxation ? { FULLMAGVALID_RELAXATION: reqSpec.relaxation } : {}),
+      ...(reqSpec?.sweep_param_name ? { FULLMAGVALID_SWEEP_PARAM: reqSpec.sweep_param_name } : {}),
+      ...(reqSpec?.sweep_param_value ? { FULLMAGVALID_SWEEP_VALUE: reqSpec.sweep_param_value } : {}),
       ...(provisionedTargetUrl ? { TESTLAB_FULLMAG_TARGET_URL: provisionedTargetUrl } : {}),
       ...(provisionedBackendApiUrl ? { TESTLAB_FULLMAG_API_URL: provisionedBackendApiUrl } : {}),
       ...(ephemeralDir ? { TESTLAB_FULLMAG_EPHEMERAL_DIR: ephemeralDir } : {}),
@@ -638,9 +695,13 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       };
     }
 
-    // Extract real Fullmag-issued execution ID & resolved execution lane from fullmag_execution.json if present
+    // Extract real Fullmag-issued execution ID, resolved lane, resolved solver spec, and fidelity checks from fullmag_execution.json
     let effectiveTargetExecutionId: string | null = targetExecutionId;
     let resolvedLane: ExecutionLane | null = null;
+    let resolvedSolverSpec: ResolvedSolverSpec | null = null;
+    let fidelityStatus: FidelityStatusKind | null = null;
+    let fidelityChecks: FidelityCheckRecord[] = [];
+    let unsupportedReason: string | null = null;
     const fullmagExecPath = path.join(ctx.outputDir, "fullmag_execution.json");
     if (existsSync(fullmagExecPath)) {
       try {
@@ -650,6 +711,10 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           resolved_lane?: string;
           resolved_backend?: string;
           resolved_device?: string;
+          resolved_solver_spec?: ResolvedSolverSpec;
+          fidelity_status?: FidelityStatusKind;
+          fidelity_checks?: FidelityCheckRecord[];
+          unsupported_reason?: string | null;
         };
         const realId = parsedExec.run_id?.trim() || parsedExec.target_execution_id?.trim() || null;
         if (realId) {
@@ -667,6 +732,23 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           laneStr === "fem_gpu"
         ) {
           resolvedLane = laneStr;
+        }
+        if (parsedExec.resolved_solver_spec && typeof parsedExec.resolved_solver_spec === "object") {
+          resolvedSolverSpec = parsedExec.resolved_solver_spec;
+        }
+        if (
+          parsedExec.fidelity_status === "verified" ||
+          parsedExec.fidelity_status === "warning" ||
+          parsedExec.fidelity_status === "diverged" ||
+          parsedExec.fidelity_status === "not_applicable"
+        ) {
+          fidelityStatus = parsedExec.fidelity_status;
+        }
+        if (Array.isArray(parsedExec.fidelity_checks)) {
+          fidelityChecks = parsedExec.fidelity_checks;
+        }
+        if (typeof parsedExec.unsupported_reason === "string" && parsedExec.unsupported_reason.trim()) {
+          unsupportedReason = parsedExec.unsupported_reason.trim();
         }
       } catch {
         // Malformed execution manifest — strict Hub runtime_solver verifier will flag incomplete.
@@ -690,12 +772,16 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       executedCommitDate: provisionedCommitDate,
       buildIdentity: provisionedBuildIdentity,
       resolvedLane,
+      resolvedSolverSpec,
+      fidelityStatus,
+      fidelityChecks,
+      unsupportedReason,
       targetExecutionId: effectiveTargetExecutionId,
       solverDurationMs,
       telemetry: collectedTelemetry.summary,
       message: ok
-        ? `Wykonano scenario.py (${effectiveTargetExecutionId ?? "brak-run-id"}) w ${solverDurationMs} ms; werdykt poświadczony przez portal.`
-        : `Skrypt scenario.py zakończył się błędem (kod wyjścia ${String(exitCode)}).`,
+        ? `Wykonano ${scriptRelPath} (${effectiveTargetExecutionId ?? "brak-run-id"}) w ${solverDurationMs} ms; werdykt poświadczony przez portal.`
+        : `Skrypt ${scriptRelPath} zakończył się błędem (kod wyjścia ${String(exitCode)}).`,
     };
   }
 }
@@ -709,31 +795,41 @@ export function createSolverRunnerLoop(options: {
   readonly workerId: string;
   readonly workerToken?: string;
   readonly environmentIds?: readonly string[];
+  readonly capabilities?: readonly string[];
   readonly pollIntervalMs?: number;
   readonly adapter?: SolverTargetAdapter;
 }): WorkerRunnerLoop {
   const client = createSolverWorkerClient(options.baseUrl, options.workerToken);
   const adapter = options.adapter ?? new ProcessSolverTargetAdapter();
+  const mumaxConfigured = Boolean(
+    process.env.FULLMAGVALID_MUMAX3_DOCKER_IMAGE?.trim() ||
+      process.env.FULLMAGVALID_MUMAX3_BIN?.trim() ||
+      existsSync("/usr/bin/mumax3"),
+  );
+  const defaultCapabilities = [
+    "python3",
+    "cpu",
+    "gpu",
+    "cgroup-telemetry",
+    "nvidia-telemetry",
+    "repo-suite",
+    "docker-isolated",
+    "contract-v1",
+    ...(mumaxConfigured ? ["mumax3"] : []),
+  ];
   return new WorkerRunnerLoop({
     client,
     workerId: options.workerId,
     workerType: "runner-solver",
     supportedModes: ["solver_headless"],
-    capabilities: [
-      "python3",
-      "cpu",
-      "gpu",
-      "cgroup-telemetry",
-      "nvidia-telemetry",
-      "repo-suite",
-      "docker-isolated",
-      "contract-v1",
-    ],
+    capabilities: options.capabilities ?? defaultCapabilities,
     environmentIds: options.environmentIds,
     pollIntervalMs: options.pollIntervalMs,
     executor: (ctx) => adapter.executeAttempt(ctx),
   });
 }
+
+export { Mumax3OracleAdapter, parseMumax3TableTxt } from "./mumax3-oracle.js";
 
 export const SOLVER_WORKER_DEFAULTS = {
   worker_type: "runner-solver" as const,

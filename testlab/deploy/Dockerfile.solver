@@ -56,6 +56,7 @@ COPY --from=builder /app/workers/common/package.json ./workers/common/package.js
 COPY --from=builder /app/workers/common/dist ./workers/common/dist
 COPY --from=builder /app/workers/solver/package.json ./workers/solver/package.json
 COPY --from=builder /app/workers/solver/dist ./workers/solver/dist
+COPY --from=builder /app/workers/solver/python ./workers/solver/python
 
 USER node
 CMD ["node", "workers/solver/dist/main.js"]

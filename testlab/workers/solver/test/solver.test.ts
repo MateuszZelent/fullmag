@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 
 import { createPortalServer } from "@testlab/api";
 import { TestLabStore } from "@testlab/orchestration";
-import type { CertifiedAttemptResult, TelemetrySampleRow } from "@testlab/contracts";
+import type { CertifiedAttemptResult, LabRunRecord, TelemetrySampleRow } from "@testlab/contracts";
 
 import { createSolverRunnerLoop, ProcessSolverTargetAdapter } from "../dist/index.js";
 
@@ -17,14 +17,20 @@ async function startPortal(workerToken: string, workerId = "runner-solver-test-1
     dbPath: path.join(dir, "db", "testlab.sqlite"),
     artifactsDir: path.join(dir, "artifacts"),
   });
-  const server = createPortalServer({
+      const server = createPortalServer({
     store,
     workerCredentials: [
       {
         token: workerToken,
         worker_id: workerId,
         worker_type: "runner-solver",
-        allowed_environment_ids: ["env-solver-cpu", "env-solver-gpu"],
+        allowed_environment_ids: [
+          "env-solver-cpu",
+          "env-solver-gpu",
+          "env-fullmag-solver",
+          "env-fullmag-solver-gpu",
+          "env-mumax3-oracle",
+        ],
       },
     ],
   });
@@ -298,6 +304,214 @@ print("solver completed:", os.environ["TESTLAB_TARGET_EXECUTION_ID"])
       assert.equal(multiResult.telemetry_summary?.gpu_device_id, "GPU-AAA,GPU-BBB");
       assert.equal(multiResult.telemetry_summary?.vram_peak_bytes, 3072 * 1024 * 1024);
     } finally {
+      await portal.stop();
+    }
+  });
+
+  it("propagates FULLMAGVALID_SOLVER_SPEC_JSON via fullmagvalid_harness, executes variant override scripts, and runs Mumax3OracleAdapter cleanly (plus fail-closed missing_oracle_capability)", async () => {
+    const portal = await startPortal("secret-v3-worker-token", "runner-solver-v3");
+    const fakeBinDir = mkdtempSync(path.join(os.tmpdir(), "fake-mumax3-"));
+    try {
+      const fakeMumaxBin = path.join(fakeBinDir, "mumax3");
+      writeFileSync(
+        fakeMumaxBin,
+        `#!/bin/sh
+if [ "$1" = "-v" ]; then
+  echo "mumax3 3.10_mock CUDA 12.4"
+  exit 0
+fi
+OUT_DIR=""
+if [ "$1" = "-o" ]; then
+  OUT_DIR="$2"
+fi
+mkdir -p "$OUT_DIR"
+cat > "$OUT_DIR/table.txt" <<'EOF'
+# t (s)\tmx ()\tmy ()\tmz ()\tE_total (J)
+0\t1.0\t0.0\t0.1\t-1.0e-18
+5e-10\t0.7\t0.0\t0.71\t-1.5e-18
+1e-9\t0.01\t0.0\t0.9999\t-2.0e-18
+EOF
+echo "//expect dE0/dE1 : 5.78e-7 (want 0 +/- 1e-6): OK"
+sleep 0.08
+exit 0
+`,
+        "utf8",
+      );
+      chmodSync(fakeMumaxBin, 0o755);
+
+      const harnessVariantScript = `
+from pathlib import Path
+from fullmagvalid_harness import load_solver_spec, record_fidelity_check, save_study_results
+
+spec = load_solver_spec()
+checks = []
+record_fidelity_check(checks, check_id="stage2_alpha", label="Stage 2 alpha=0", expected=0.0, observed=0.0, passed=True, source_line=12)
+save_study_results(
+    out_dir=Path.cwd(),
+    spec=spec,
+    observables={"dE0_dE1": 2.5e-7, "precision_seen": 32 if spec.get("precision") == "single" else 64},
+    series={
+        "x_label": "t",
+        "x_unit": "s",
+        "x": [0.0, 5e-10, 1e-9],
+        "channels": {"mz": {"unit": "1", "values": [0.1, 0.71, 0.9998]}},
+    },
+    fidelity_checks=checks,
+)
+`.trimStart();
+
+      // Create v3 physical study with reference.mx3 + variant override script
+      const createRes = await fetch(`${portal.baseUrl}/api/scenarios`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "v3-worker-harness-study",
+          title: "v3 Harness & MuMax3 Oracle Worker Test",
+          goal: "Verify variant override script execution and MuMax3 Oracle table.txt parsing.",
+          mode: "solver_headless",
+          target: "fullmag-solver",
+          profile: "fullmag-solver-cpu",
+          evidence_tier: "legacy_compat",
+          source_kind: "mx3",
+          entrypoint_source: "raise RuntimeError('Base script must not run when variant override is specified!')\n",
+          package_files: {
+            "reference.mx3": "SetGridsize(32, 32, 1)\nRun(1e-9)\n",
+            "variants/fdm_cpu_fp64.py": harnessVariantScript,
+          },
+          steps: [{ step_id: "s1", action: "Run study" }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "observables.json", field: "dE0_dE1" },
+              reference: { field: "dE0_dE1" },
+              expected_value: 0,
+              atol: 1e-6,
+              rtol: 0,
+              unit: "1",
+            },
+          ],
+        }),
+      });
+      assert.equal(createRes.status, 201);
+
+      // 1. Enqueue Fullmag variant run using variants/fdm_cpu_fp64.py
+      const runFullmagRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "v3-worker-harness-study",
+          environment_id: "env-solver-cpu",
+          requested_solver_spec: {
+            engine: "fullmag",
+            discretization: "fdm",
+            device: "cpu",
+            precision: "double",
+            script_path: "variants/fdm_cpu_fp64.py",
+          },
+        }),
+      });
+      assert.equal(runFullmagRes.status, 202);
+      const runFullmag = (await runFullmagRes.json()) as { lab_run_id: string };
+
+      // 2. Enqueue MuMax3 Oracle run
+      const runMumaxRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "v3-worker-harness-study",
+          requested_solver_spec: {
+            engine: "mumax3",
+            discretization: "fdm",
+            device: "gpu",
+            precision: "single",
+            script_path: "reference.mx3",
+          },
+        }),
+      });
+      assert.equal(runMumaxRes.status, 202);
+      const runMumax = (await runMumaxRes.json()) as { lab_run_id: string };
+
+      const adapterWithMockMumax = new ProcessSolverTargetAdapter({
+        samplePeriodMs: 40,
+        gpuProbe: async () => ({
+          sample: {
+            deviceId: "GPU-MOCK-4090",
+            driverVersion: "560.35",
+            gpuUtilPct: 85,
+            vramUsedBytes: 512 * 1024 * 1024,
+            exclusive: true,
+          },
+        }),
+        mumax3: { mumax3Bin: fakeMumaxBin, dockerImage: null },
+      });
+      const loop = createSolverRunnerLoop({
+        baseUrl: portal.baseUrl,
+        workerId: "runner-solver-v3",
+        workerToken: "secret-v3-worker-token",
+        capabilities: ["python3", "cpu", "gpu", "mumax3", "nvidia-telemetry"],
+        adapter: adapterWithMockMumax,
+      });
+
+      assert.equal(await loop.runOnce(), true);
+      assert.equal(await loop.runOnce(), true);
+      assert.equal(await loop.runOnce(), false);
+
+      // Verify Fullmag variant run succeeded via variant override + harness
+      const fmRes = await fetch(`${portal.baseUrl}/api/runs/${runFullmag.lab_run_id}`);
+      const { run: fmRun } = (await fmRes.json()) as { run: LabRunRecord };
+      assert.equal(fmRun.verdict, "passed");
+      assert.equal(fmRun.fidelity_status, "verified");
+      assert.equal(fmRun.resolved_solver_spec?.precision, "double");
+
+      // Verify MuMax3 Oracle run parsed table.txt + expect() into series.json + observables.json
+      const mxRes = await fetch(`${portal.baseUrl}/api/runs/${runMumax.lab_run_id}`);
+      const { run: mxRun } = (await mxRes.json()) as { run: LabRunRecord };
+      assert.equal(mxRun.verdict, "passed");
+      assert.equal(mxRun.resolved_solver_spec?.engine, "mumax3");
+      assert.match(mxRun.resolved_solver_spec?.oracle_version ?? "", /mumax3/);
+
+      // 3. Verify fail-closed missing_oracle_capability when MuMax3 binary & docker image are absent
+      const runMissingRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "v3-worker-harness-study",
+          force_rerun: true,
+          requested_solver_spec: {
+            engine: "mumax3",
+            discretization: "fdm",
+            device: "gpu",
+            precision: "single",
+            script_path: "reference.mx3",
+            oracle_cache_policy: "force_rerun",
+          },
+        }),
+      });
+      assert.equal(runMissingRes.status, 202);
+      const runMissing = (await runMissingRes.json()) as { lab_run_id: string };
+
+      const noMumaxAdapter = new ProcessSolverTargetAdapter({
+        samplePeriodMs: 40,
+        mumax3: { mumax3Bin: null, dockerImage: null },
+      });
+      const noMumaxLoop = createSolverRunnerLoop({
+        baseUrl: portal.baseUrl,
+        workerId: "runner-solver-v3",
+        workerToken: "secret-v3-worker-token",
+        capabilities: ["python3", "cpu", "gpu", "mumax3"],
+        adapter: noMumaxAdapter,
+      });
+      assert.equal(await noMumaxLoop.runOnce(), true);
+
+      const missingRes = await fetch(`${portal.baseUrl}/api/runs/${runMissing.lab_run_id}`);
+      const { run: missingRun } = (await missingRes.json()) as { run: LabRunRecord };
+      assert.equal(missingRun.execution_status, "unsupported_combination");
+      assert.equal(missingRun.verdict, "incomplete");
+    } finally {
+      rmSync(fakeBinDir, { recursive: true, force: true });
       await portal.stop();
     }
   });

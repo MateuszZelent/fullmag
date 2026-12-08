@@ -7,12 +7,15 @@ import type {
   ActorRole,
   AuthoringClientId,
   CiIngestRunRequest,
+  CreateCampaignInput,
   DeclarativeCatalogEntry,
+  DraftCriteriaEvalRequest,
   ExecutionLane,
   PortalStreamMessage,
   ProvisionerCheckoutInfo,
   ReconcileAttemptInput,
   ReferenceArtifactInput,
+  RenderVariantsRequest,
   ScenarioDraftInput,
   ScheduleInput,
   TargetRefKind,
@@ -30,7 +33,10 @@ import type {
   WorkerStageUpdateRequest,
 } from "@testlab/contracts";
 import {
+  analyzeMx3Source,
   ForbiddenError,
+  getPlannerCapabilityMatrix,
+  renderVariantPlan,
   TestLabError,
   TestLabStore,
   ValidationError,
@@ -1191,7 +1197,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const versionPkgMatch = pathname.match(/^\/api\/versions\/([^/]+)\/package$/);
           if (method === "GET" && versionPkgMatch) {
-            const version = store.getVersion(versionPkgMatch[1]!);
+            const version = store.getVersion(decodeURIComponent(versionPkgMatch[1]!));
             if (!version) {
               sendJson(res, 404, { error: "Nie znaleziono wersji scenariusza.", code: "NOT_FOUND" });
               return;
@@ -1202,6 +1208,198 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               return;
             }
             sendJson(res, 200, { package: pkg });
+            return;
+          }
+
+          // FullMagValid v3: Version multi-file package listing & secure single-file read
+          const versionFilesListMatch = pathname.match(/^\/api\/versions\/([^/]+)\/files$/);
+          if (method === "GET" && versionFilesListMatch) {
+            const versionId = decodeURIComponent(versionFilesListMatch[1]!);
+            const files = store.listVersionPackageFiles(versionId);
+            sendJson(res, 200, { version_id: versionId, files });
+            return;
+          }
+
+          const versionFileReadMatch = pathname.match(/^\/api\/versions\/([^/]+)\/files\/(.+)$/);
+          if (method === "GET" && versionFileReadMatch) {
+            const versionId = decodeURIComponent(versionFileReadMatch[1]!);
+            let relPath: string;
+            try {
+              relPath = decodeURIComponent(versionFileReadMatch[2]!);
+            } catch {
+              sendJson(res, 400, {
+                error: "Nieprawidłowe kodowanie ścieżki pliku pakietu.",
+                code: "INVALID_RELATIVE_PATH",
+              });
+              return;
+            }
+            const file = store.readVersionPackageFile(versionId, relPath);
+            if (!file) {
+              sendJson(res, 404, {
+                error: `Nie znaleziono pliku '${relPath}' w pakiecie wersji '${versionId}'.`,
+                code: "NOT_FOUND",
+              });
+              return;
+            }
+            sendJson(res, 200, { version_id: versionId, file });
+            return;
+          }
+
+          // FullMagValid v3: Planner capability matrix, .mx3 translation, variant plan, campaigns, convergence & trends
+          if (method === "GET" && pathname === "/api/planner/capabilities") {
+            sendJson(res, 200, { capabilities: getPlannerCapabilityMatrix() });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/studies/translate-mx3") {
+            const body = await readJsonBody<{ mx3_source?: unknown }>(req);
+            if (typeof body.mx3_source !== "string" || body.mx3_source.trim().length === 0) {
+              throw new ValidationError("Pole mx3_source musi być niepustym tekstem skryptu MuMax3.", [
+                { field: "mx3_source", code: "EMPTY_MX3_SOURCE", message: "Wklej treść skryptu .mx3." },
+              ]);
+            }
+            if (Buffer.byteLength(body.mx3_source, "utf8") > 512 * 1024) {
+              throw new ValidationError("Skrypt .mx3 przekracza limit 512 KiB.");
+            }
+            const translation = analyzeMx3Source(body.mx3_source);
+            sendJson(res, 200, { translation });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/studies/render-variants") {
+            const body = await readJsonBody<RenderVariantsRequest>(req);
+            const plan = renderVariantPlan(body, store.listRunnerNodes());
+            sendJson(res, 200, { plan });
+            return;
+          }
+
+          const studyRenderVariantsMatch = pathname.match(/^\/api\/studies\/([^/]+)\/render-variants$/);
+          if (method === "POST" && studyRenderVariantsMatch) {
+            const scenarioId = decodeURIComponent(studyRenderVariantsMatch[1]!);
+            const scenario = store.getScenario(scenarioId);
+            if (!scenario) {
+              sendJson(res, 404, { error: "Nie znaleziono badania.", code: "NOT_FOUND" });
+              return;
+            }
+            const body = await readJsonBody<RenderVariantsRequest>(req);
+            const plan = renderVariantPlan(body, store.listRunnerNodes());
+            sendJson(res, 200, { plan });
+            return;
+          }
+
+          const studyCampaignsMatch = pathname.match(/^\/api\/studies\/([^/]+)\/campaigns$/);
+          if (method === "GET" && studyCampaignsMatch) {
+            const scenarioId = decodeURIComponent(studyCampaignsMatch[1]!);
+            const limitParam = Number(url.searchParams.get("limit") ?? "20");
+            const campaigns = store.listScenarioCampaigns(
+              scenarioId,
+              Number.isFinite(limitParam) ? limitParam : 20,
+            );
+            sendJson(res, 200, { campaigns });
+            return;
+          }
+
+          if (method === "POST" && studyCampaignsMatch) {
+            const scenarioId = decodeURIComponent(studyCampaignsMatch[1]!);
+            const body = await readJsonBody<CreateCampaignInput>(req);
+            const effectiveRequestedBy =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
+            let resolvedCommit = body.target_commit ?? null;
+            let resolvedCheckout = body.target_checkout ?? null;
+            let resolvedNodeId = body.target_node_id ?? null;
+            let resolvedRef = body.target_ref ?? null;
+            if (body.target_ref_kind) {
+              const resolved = await githubRemoteSync.resolveTargetRevision({
+                target_ref_kind: body.target_ref_kind,
+                target_ref: body.target_ref ?? null,
+                target_commit: body.target_commit ?? null,
+                target_checkout: body.target_checkout ?? null,
+                target_node_id: body.target_node_id ?? null,
+              });
+              resolvedCommit = resolved.target_commit;
+              resolvedCheckout = resolved.target_checkout;
+              resolvedNodeId = resolved.requested_node_id;
+              resolvedRef = resolved.requested_ref;
+            }
+            const campaign = store.createComparisonCampaign(scenarioId, {
+              ...body,
+              target_commit: resolvedCommit,
+              target_checkout: resolvedCheckout,
+              target_node_id: resolvedNodeId,
+              target_ref: resolvedRef,
+              requested_by: effectiveRequestedBy,
+              idempotency_key:
+                readHeaderString(req, "idempotency-key") ?? body.idempotency_key ?? null,
+            });
+            sendJson(res, 201, { campaign });
+            return;
+          }
+
+          const campaignDetailMatch = pathname.match(/^\/api\/campaigns\/([^/]+)$/);
+          if (method === "GET" && campaignDetailMatch) {
+            const campaign = store.getCampaignDetail(decodeURIComponent(campaignDetailMatch[1]!));
+            if (!campaign) {
+              sendJson(res, 404, { error: "Nie znaleziono kampanii porównawczej.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { campaign });
+            return;
+          }
+
+          const studyCompareMatch = pathname.match(/^\/api\/studies\/([^/]+)\/results\/compare$/);
+          if (method === "GET" && studyCompareMatch) {
+            const scenarioId = decodeURIComponent(studyCompareMatch[1]!);
+            const runIdsRaw = url.searchParams.get("run_ids");
+            const runIds = runIdsRaw
+              ? runIdsRaw
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              : undefined;
+            const comparison = store.compareStudyResults({
+              scenarioId,
+              campaignId: url.searchParams.get("campaign_id"),
+              runIds,
+              metricKey: url.searchParams.get("metric"),
+              baselineRunId: url.searchParams.get("baseline_run_id"),
+            });
+            sendJson(res, 200, { comparison });
+            return;
+          }
+
+          const studyConvergenceMatch = pathname.match(/^\/api\/studies\/([^/]+)\/results\/convergence$/);
+          if (method === "GET" && studyConvergenceMatch) {
+            const scenarioId = decodeURIComponent(studyConvergenceMatch[1]!);
+            const convergence = store.getStudyConvergence({
+              scenarioId,
+              campaignId: url.searchParams.get("campaign_id"),
+              metricKey: url.searchParams.get("metric"),
+            });
+            sendJson(res, 200, { convergence });
+            return;
+          }
+
+          const studyTrendsMatch = pathname.match(/^\/api\/studies\/([^/]+)\/checkout-trends$/);
+          if (method === "GET" && studyTrendsMatch) {
+            const scenarioId = decodeURIComponent(studyTrendsMatch[1]!);
+            const limitParam = Number(url.searchParams.get("limit_commits") ?? "30");
+            const trends = store.getStudyCheckoutTrends({
+              scenarioId,
+              metricKey: url.searchParams.get("metric"),
+              limitCommits: Number.isFinite(limitParam) ? limitParam : 30,
+            });
+            sendJson(res, 200, { trends });
+            return;
+          }
+
+          const studyDraftEvalMatch = pathname.match(/^\/api\/studies\/([^/]+)\/evaluate-draft-criteria$/);
+          if (method === "POST" && studyDraftEvalMatch) {
+            const scenarioId = decodeURIComponent(studyDraftEvalMatch[1]!);
+            const body = await readJsonBody<DraftCriteriaEvalRequest>(req);
+            const evaluation = store.evaluateDraftCriteria(scenarioId, body);
+            sendJson(res, 200, { evaluation });
             return;
           }
 
