@@ -2385,20 +2385,65 @@ void modal_solver_is_explicitly_unavailable()
 
 void floquet_dynamic_demag_k_is_blocked()
 {
-    fd::FrequencyDomainAvailabilityRequest request{};
-    request.study_kind = fd::FrequencyDomainStudyKind::modal_dynamic_matrix;
-    request.requires_floquet_boundary = true;
-    request.requires_nonzero_k_dynamic_demag = true;
+    fd::FrequencyDomainAvailabilityRequest driven_request{};
+    driven_request.study_kind = fd::FrequencyDomainStudyKind::driven_frequency_response;
+    driven_request.requires_driven_solver = true;
+    driven_request.requires_floquet_boundary = true;
+    driven_request.requires_nonzero_k_dynamic_demag = true;
 
-    const fd::FrequencyDomainAvailabilityResult result =
-        fd::frequency_domain_availability(request);
+    const fd::FrequencyDomainAvailabilityResult driven_result =
+        fd::frequency_domain_availability(driven_request);
 
     check(
-        result.status == fd::FrequencyDomainStatus::unavailable,
-        "nonzero-k dynamic demag status is unavailable");
-    check(!result.dynamic_demag_k_available, "dynamic demag-k is not marked available");
-    check(contains(result.error_message, "nonzero-k"), "unavailable reason names nonzero-k");
-    check(contains(result.error_message, "dynamic demag"), "unavailable reason names demag-k");
+        driven_result.status == fd::FrequencyDomainStatus::unavailable,
+        "driven nonzero-k dynamic demag status is unavailable");
+    check(!driven_result.dynamic_demag_k_available, "driven dynamic demag-k is not marked available");
+    check(contains(driven_result.error_message, "nonzero-k"), "driven unavailable reason names nonzero-k");
+    check(contains(driven_result.error_message, "dynamic demag"), "driven unavailable reason names demag-k");
+
+    fd::FrequencyDomainAvailabilityRequest modal_request{};
+    modal_request.study_kind = fd::FrequencyDomainStudyKind::modal_dynamic_matrix;
+    modal_request.requires_modal_solver = true;
+    modal_request.requires_floquet_boundary = true;
+    modal_request.requires_nonzero_k_dynamic_demag = true;
+
+    const fd::FrequencyDomainAvailabilityResult modal_result =
+        fd::frequency_domain_availability(modal_request);
+#if FULLMAG_FEM_WITH_SLEPC
+    check(
+        modal_result.status == fd::FrequencyDomainStatus::ok,
+        "modal nonzero-k dynamic demag status is available when SLEPc is built");
+    check(modal_result.modal_solver_available, "modal solver is marked available");
+    check(modal_result.floquet_modal_available, "Floquet modal solver is marked available");
+    check(modal_result.dynamic_demag_k_available, "modal dynamic demag-k is marked available");
+#else
+    check(
+        modal_result.status == fd::FrequencyDomainStatus::unavailable,
+        "modal nonzero-k dynamic demag status is unavailable without SLEPc");
+    check(!modal_result.dynamic_demag_k_available, "modal dynamic demag-k is unavailable without SLEPc");
+#endif
+
+    fd::FrequencyDomainAvailabilityRequest modal_gpu_request = modal_request;
+    modal_gpu_request.requires_gpu = true;
+    modal_gpu_request.strict_device = true;
+    const fd::FrequencyDomainAvailabilityResult modal_gpu_result =
+        fd::frequency_domain_availability(modal_gpu_request);
+    if (modal_gpu_result.status == fd::FrequencyDomainStatus::ok) {
+        check(
+            modal_gpu_result.modal_solver_available &&
+                modal_gpu_result.floquet_modal_available &&
+                modal_gpu_result.dynamic_demag_k_available &&
+                modal_gpu_result.gpu_available,
+            "strict modal GPU availability sets all modal/Floquet/GPU flags");
+        check(
+            contains(modal_gpu_result.diagnostics_json, "native_fem_modal_gpu_cudss"),
+            "strict modal GPU diagnostics name the cuDSS modal lane");
+    } else {
+        check(!modal_gpu_result.gpu_available, "unavailable modal GPU does not claim GPU support");
+        check(
+            contains(modal_gpu_result.error_message, "cuDSS"),
+            "unavailable modal GPU reason names cuDSS");
+    }
 }
 
 void strict_gpu_lane_reports_no_demag_capability_when_cuda_runtime_is_available()

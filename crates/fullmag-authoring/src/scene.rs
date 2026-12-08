@@ -49,6 +49,14 @@ pub struct SceneDocument {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oersted_fields: Vec<SceneOerstedField>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_barriers: Vec<crate::SceneTunnelBarrier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchange_bias_interfaces: Vec<crate::SceneExchangeBiasInterface>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfacial_anisotropies: Vec<crate::SceneInterfacialAnisotropy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_circuits: Vec<crate::SceneExternalCircuit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub antenna_port_modes: Vec<fullmag_ir::AntennaPortModeIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub antenna_field_solve_stages: Vec<fullmag_ir::AntennaFieldSolveStageIR>,
@@ -104,6 +112,10 @@ impl Default for SceneDocument {
             spin_transports: Vec::new(),
             spin_torques: Vec::new(),
             oersted_fields: Vec::new(),
+            tunnel_barriers: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            external_circuits: Vec::new(),
             antenna_port_modes: Vec::new(),
             antenna_field_solve_stages: Vec::new(),
             antenna_target_projections: Vec::new(),
@@ -242,6 +254,8 @@ pub struct SceneObject {
     pub allocated_region_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub material_parameter_fields: Vec<SceneMaterialParameterAssignment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voronoi_fields: Vec<crate::SceneVoronoiParameterField>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absorbing_boundary: Option<fullmag_ir::AbsorbingBoundaryIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

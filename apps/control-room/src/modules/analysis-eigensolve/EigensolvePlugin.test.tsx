@@ -2,6 +2,16 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 
+vi.mock("echarts", () => ({
+  init: vi.fn(() => ({
+    dispose: vi.fn(),
+    off: vi.fn(),
+    on: vi.fn(),
+    resize: vi.fn(),
+    setOption: vi.fn(),
+  })),
+}));
+
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
@@ -33,13 +43,16 @@ import {
 import {
   buildBulkLoadRequestsFromModes,
   buildEigenModeVectorCacheScope,
+  buildModalLorentzianEnvelope,
   buildModeThumbnailPixels,
+  computeUniformRfCouplingEta,
   formatEigenNumber,
   generateEigensolvePythonSnippet,
   loadNativeEigenModesForSource,
   openOverlapComparisonPair,
   parseNativeEigenModesPayload,
   resolveEigensolveBundle,
+  resolveEigenSpectrumContext,
   resolveSignedStiffnessState,
   selectEigenModeIntoContext,
   sortEigenModes,
@@ -594,22 +607,34 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
           </KernelContext.Provider>,
         );
       });
-      for (let i = 0; i < 15; i++) {
-        if (observed.length >= 2) break;
+      for (let i = 0; i < 20; i++) {
+        if (observed.length >= 4) break;
         await act(async () => {
           await new Promise((resolve) => setTimeout(resolve, 10));
         });
       }
 
       expect(globalFetchSpy).not.toHaveBeenCalled();
-      expect(observed.map((entry) => entry.url)).toEqual([
+      const observedUrls = observed.map((entry) => entry.url);
+      expect(observedUrls).toContain(
         "https://proxy.example/team/backend/v2/analysis/runs/eig-remote/datasets",
+      );
+      expect(observedUrls).toContain(
         "https://proxy.example/team/backend/v2/analysis/runs/eig-remote/frequency-domain/eigen/diagnostics/solver.v1",
+      );
+      expect(observedUrls).toContain(
         "https://proxy.example/team/backend/v2/analysis/runs/eig-remote/frequency-domain/eigen/spectrum.v2",
+      );
+      expect(observedUrls).toContain(
         "https://proxy.example/team/backend/v2/analysis/runs/eig-remote/datasets/modal-eigen-stage-0/items?limit=200",
-      ]);
-      expect(observed.every((entry) => entry.auth === "Bearer remote-eigen-token")).toBe(true);
-      expect(observed).toHaveLength(4);
+      );
+      expect(
+        observed.every(
+          (entry) =>
+            entry.url.startsWith("https://proxy.example/team/backend/") &&
+            entry.auth === "Bearer remote-eigen-token",
+        ),
+      ).toBe(true);
     } finally {
       await act(async () => {
         root.unmount();
@@ -2125,5 +2150,154 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       eigensolveModuleStore.reset();
       dom.restore();
     }
+  });
+
+  it("classifies k=0 (FMR) vs multi-k Dispersion, enriches spectrum.v3 metadata, and computes airbox-safe uniform FMR coupling eta", async () => {
+    const nMag = 8;
+    const nAir = 20;
+    const nTot = nMag + nAir;
+    const uniformVec: ComplexModeVector = {
+      reX: new Float64Array(nTot),
+      imX: new Float64Array(nTot),
+      reY: new Float64Array(nTot),
+      imY: new Float64Array(nTot),
+      reZ: new Float64Array(nTot),
+      imZ: new Float64Array(nTot),
+    };
+    const oddVec: ComplexModeVector = {
+      reX: new Float64Array(nTot),
+      imX: new Float64Array(nTot),
+      reY: new Float64Array(nTot),
+      imY: new Float64Array(nTot),
+      reZ: new Float64Array(nTot),
+      imZ: new Float64Array(nTot),
+    };
+    for (let i = 0; i < nMag; i += 1) {
+      uniformVec.reY[i] = 1;
+      uniformVec.imZ[i] = 0.5;
+      oddVec.reY[i] = i < nMag / 2 ? 1 : -1;
+    }
+    expect(computeUniformRfCouplingEta(uniformVec)).toBeCloseTo(1.0, 6);
+    expect(computeUniformRfCouplingEta(oddVec)).toBeCloseTo(0.0, 6);
+
+    const loaded = await loadNativeEigenModesForSource(
+      {
+        kind: "active-study",
+        id: "active-study:run-k0",
+        sessionId: "sess-1",
+        runId: "run-k0",
+        status: "completed",
+        label: "Py Antidot k=0",
+        discretization: "fem",
+      },
+      {
+        fetchDatasets: async () =>
+          ({
+            schema_version: "1",
+            run_id: "run-k0",
+            items: [
+              { dataset_id: "ds-k0", product_kind: "modal_eigen", title: "Modal eigen spectrum" },
+            ],
+          }) as never,
+        fetchDatasetItems: async () =>
+          ({
+            schema_version: "1",
+            run_id: "run-k0",
+            dataset_id: "ds-k0",
+            items: [
+              {
+                item_id: "sample-0000/mode-0000",
+                item_kind: "eigen_mode",
+                sample_id: "k-sample-0000",
+                display_index: 0,
+                frequency_hz: 5.26e9,
+              },
+              {
+                item_id: "sample-0000/mode-0001",
+                item_kind: "eigen_mode",
+                sample_id: "k-sample-0000",
+                display_index: 1,
+                frequency_hz: 8.86e9,
+              },
+            ],
+          }) as never,
+        fetchDatasetManifest: async () =>
+          ({
+            axes: [
+              {
+                axis_id: "wavevector",
+                role: "wavevector",
+                inline_values: [{ token: "k-sample-0000", vector3_si: [0, 0, 0], label: "k-sample-0000" }],
+              },
+            ],
+          }) as never,
+        fetchSpectrumV3: async () =>
+          ({
+            status: "ready",
+            payload: {
+              samples: [
+                {
+                  sample_id: "k-sample-0000",
+                  sample_index: 0,
+                  label: "Γ",
+                  k_vector: [0, 0, 0],
+                  external_field_a_per_m: [79577.47154594767, 0, 0],
+                  modes: [
+                    {
+                      mode_id: "sample-0000/mode-0000",
+                      raw_mode_index: 0,
+                      frequency_hz: 5.26e9,
+                      dominant_polarization: "ip",
+                      residual_relative_l2: 1.1e-15,
+                      component_participation: { global: { x: 0.05, y: 0.8, z: 0.15 } },
+                    },
+                    {
+                      mode_id: "sample-0000/mode-0001",
+                      raw_mode_index: 1,
+                      frequency_hz: 8.86e9,
+                      dominant_polarization: "ip",
+                      residual_relative_l2: 1.4e-15,
+                      component_participation: { global: { x: 0.01, y: 0.85, z: 0.14 } },
+                    },
+                  ],
+                },
+              ],
+            },
+          }) as never,
+      },
+    );
+
+    expect(loaded.modes).toHaveLength(2);
+    expect(loaded.modes[0]!.sampleLabel).toBe("Γ");
+    expect(loaded.modes[0]!.kVectorRadPerM).toEqual([0, 0, 0]);
+    expect(loaded.modes[0]!.externalFieldMT).toBeCloseTo(100.0, 2);
+    expect(loaded.modes[0]!.componentParticipation?.y).toBeCloseTo(0.8, 5);
+
+    const k0Ctx = resolveEigenSpectrumContext(loaded.modes);
+    expect(k0Ctx.kind).toBe("k0_fmr");
+    expect(k0Ctx.shortBadge).toBe("k = 0 · FMR");
+    expect(k0Ctx.hasComponentParticipation).toBe(true);
+    expect(k0Ctx.externalFieldMT).toBeCloseTo(100.0, 2);
+
+    const dispCtx = resolveEigenSpectrumContext([
+      loaded.modes[0]!,
+      { ...loaded.modes[1]!, sampleId: "k-sample-0001", sampleIndex: 1, sampleLabel: "X", kVectorRadPerM: [1e7, 0, 0] },
+    ]);
+    expect(dispCtx.kind).toBe("dispersion");
+    expect(dispCtx.shortBadge).toBe("Dispersion f(k)");
+
+    const env = buildModalLorentzianEnvelope(
+      [
+        { ...loaded.modes[0]!, eta: 0.05 },
+        { ...loaded.modes[1]!, eta: 0.92 },
+      ],
+      0.008,
+    );
+    expect(env).not.toBeNull();
+    let bestIdx = 0;
+    for (let i = 1; i < env!.chiImag.length; i += 1) {
+      if (env!.chiImag[i]! > env!.chiImag[bestIdx]!) bestIdx = i;
+    }
+    expect(env!.freqsGHz[bestIdx]!).toBeCloseTo(8.86, 1);
   });
 });

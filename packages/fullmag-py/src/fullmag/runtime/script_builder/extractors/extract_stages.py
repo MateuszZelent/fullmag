@@ -11,10 +11,13 @@ from fullmag.model.dynamics import AdaptiveTimestep
 from fullmag.model.eigen import KPath, serialize_k_sampling
 from fullmag.model.outputs import SaveDispersion
 from fullmag.model.study import (
+    BiasCurrentSweep,
     Eigenmodes,
     FrequencyResponse,
     Hysteresis,
+    IvSweep,
     Relaxation,
+    RfFrequencySweep,
     TimeEvolution,
 )
 from fullmag.runtime.execution_intent import copy_execution_intent
@@ -332,15 +335,18 @@ def _study_pipeline_stage_label(
         "antenna_source_spectrum": "Antenna Source Spectrum",
         "add_solved_antenna_drive": "Add Solved Antenna Drive",
         "autosave": "Autosave",
+        "bias_current_sweep": "Bias Current Sweep",
         "change_device": "Change Device",
         "eigenmodes": "Eigenmodes",
         "export": "Export",
         "fft_response": "FFT Response",
         "frequency_response": "Frequency Response",
         "hysteresis": "Hysteresis",
+        "iv_sweep": "I-V Sweep",
         "load_state": "Load State",
         "relax": "Relax",
         "remove_field_drive": "Remove Antenna",
+        "rf_frequency_sweep": "RF Frequency Sweep",
         "run": "Run",
         "save_state": "Save State",
         "set_spin_torque_enabled": "Set Spin Torque",
@@ -510,7 +516,7 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
     study = stage.problem.study
     if study is None:
         return {"kind": "unknown", "entrypoint_kind": stage.entrypoint_kind}
-    if isinstance(study, Hysteresis):
+    if isinstance(study, (Hysteresis, IvSweep, BiasCurrentSweep, RfFrequencySweep)):
         return {
             **study.to_ir(),
             "entrypoint_kind": stage.entrypoint_kind,

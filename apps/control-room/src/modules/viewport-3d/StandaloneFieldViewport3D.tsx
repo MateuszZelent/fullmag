@@ -67,6 +67,7 @@ import { srgbToLinearRgb } from "./viewport3dColorSpace";
 import { Viewport3DResourceTracker } from "./viewport3dDiagnostics";
 import { Viewport3DErrorBoundary } from "./Viewport3DErrorBoundary";
 import {
+  captureViewport3DCanvas,
   captureViewport3DImage,
   type Viewport3DImageCaptureOptions,
 } from "./viewport3dImageExport";
@@ -635,6 +636,24 @@ function FdmVoxelFieldLayer({
   );
 }
 
+function syncStandaloneSurfaceRangeUniforms(
+  material: {
+    uniforms?: {
+      fmScalarMin?: { value: number };
+      fmScalarMax?: { value: number };
+    };
+  },
+  min: number,
+  max: number,
+): void {
+  if (material.uniforms?.fmScalarMin) {
+    material.uniforms.fmScalarMin.value = min;
+  }
+  if (material.uniforms?.fmScalarMax) {
+    material.uniforms.fmScalarMax.value = max;
+  }
+}
+
 function FemShaderFieldLayer({
   geometry,
   coordScale,
@@ -831,12 +850,7 @@ function FemShaderFieldLayer({
   useEffect(() => () => tracker.release("material", shaderMaterial), [shaderMaterial, tracker]);
 
   useEffect(() => {
-    if (shaderMaterial.uniforms.fmScalarMin) {
-      shaderMaterial.uniforms.fmScalarMin.value = range.min;
-    }
-    if (shaderMaterial.uniforms.fmScalarMax) {
-      shaderMaterial.uniforms.fmScalarMax.value = range.max;
-    }
+    syncStandaloneSurfaceRangeUniforms(shaderMaterial, range.min, range.max);
     invalidate();
   }, [invalidate, range.max, range.min, shaderMaterial]);
 
@@ -1669,6 +1683,21 @@ export function StandaloneFieldViewport3D({
       ) : null}
     </div>
   );
+}
+
+/**
+ * Captures a mounted `StandaloneFieldViewport3D` container synchronously into a bounded
+ * `HTMLCanvasElement` for multi-frame MP4/GIF animation encoding without PNG roundtrips.
+ */
+export function captureStandaloneViewport3DCanvas(
+  container: HTMLElement,
+  options: Viewport3DImageCaptureOptions,
+): HTMLCanvasElement {
+  const canvas = container.querySelector<HTMLCanvasElement>("canvas");
+  if (!canvas) {
+    throw new Error("Viewport capture failed: 3D canvas is not ready.");
+  }
+  return captureViewport3DCanvas(canvas, options);
 }
 
 /**

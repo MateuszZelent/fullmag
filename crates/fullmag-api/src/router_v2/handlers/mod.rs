@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod material_library;
 pub mod meshing;
 pub mod model;
+pub(crate) mod mtj_authoring_policy;
 pub mod persistence;
 pub mod platform;
 pub mod sessions;

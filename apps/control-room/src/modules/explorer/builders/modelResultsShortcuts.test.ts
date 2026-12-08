@@ -176,6 +176,56 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
       "Eigenmodes",
       "All Runs & Folders…",
     ]);
+
+    // Single-point k=0 (Γ) eigensolve explicitly labels "Eigenmodes · k = 0 (FMR)"
+    // and does NOT falsely advertise "Dispersion f(k)" even when a 1-sample eigen/dispersion.csv is ready.
+    const k0Results = buildModelResultsShortcutsNode(eigenOnlySnapshot, {
+      frequencyDomainManifest: {
+        result_manifest: {
+          status: "ready",
+          payload: {
+            study_product: "modal_eigen",
+            validated_scope: "fem_k0_periodic_airbox_p1_double_cpu_slepc",
+          },
+        },
+      },
+      frequencyDomainSpectrum: {
+        status: "ready",
+        payload: {
+          mode_count: 28,
+          samples: [{ sample_id: "k-sample-0000", label: "Γ", k_vector: [0, 0, 0], modes: [] }],
+        },
+      },
+      frequencyDomainDispersion: {
+        status: "ready",
+        text: "sample_index,sample_id,frequency_hz\n0,k-sample-0000,5.26e9\n0,k-sample-0000,5.27e9\n",
+      },
+    } as never);
+    expect(k0Results.badge).toBe("1 ready");
+    expect((k0Results.children ?? []).map((c) => c.label)).toEqual([
+      "Eigenmodes · k = 0 (FMR)",
+      "All Runs & Folders…",
+    ]);
+    expect(k0Results.children?.[0]?.badge).toBe("k=0 · 28 modes ↗");
+
+    // Multi-k eigensolve explicitly labels "Eigenmodes · Dispersion f(k)" AND enables Dispersion f(k).
+    const multiKResults = buildModelResultsShortcutsNode(eigenOnlySnapshot, {
+      frequencyDomainSpectrum: {
+        status: "ready",
+        payload: {
+          samples: [
+            { sample_id: "k-0", label: "Γ", k_vector: [0, 0, 0], modes: [] },
+            { sample_id: "k-1", label: "X", k_vector: [1e7, 0, 0], modes: [] },
+          ],
+        },
+      },
+    } as never);
+    expect((multiKResults.children ?? []).map((c) => c.label)).toEqual([
+      "Eigenmodes · Dispersion f(k)",
+      "Dispersion f(k)",
+      "All Runs & Folders…",
+    ]);
+    expect(multiKResults.children?.[0]?.badge).toBe("f(k) · 2 k-pts ↗");
   });
 
   it("attaches StageResultLink metadata & context menu across all physics stages (ready and running/partial)", () => {

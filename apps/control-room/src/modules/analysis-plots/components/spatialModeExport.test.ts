@@ -212,4 +212,24 @@ describe("spatialModeExport (Analyze 3D FDM & FEM GLB/glTF/VTU/VTU.zip export)",
     });
     expect(vtu.text).toContain('<VTKFile type="UnstructuredGrid"');
   });
+
+  it("forces phase_rotated_real when exporting animated GLB from amplitude or phase views", async () => {
+    const base = makeFemComplexEigenInput();
+    for (const repr of ["amplitude", "phase"] as const) {
+      const input: SpatialMode3DExportInput = {
+        ...base,
+        representation: repr,
+      };
+      const glb = await buildSpatialMode3DExportResult(input, {
+        format: "glb",
+        filename: `kittel-${repr}`,
+        includeVectors: true,
+        includeWireframe: false,
+        animate: true,
+      });
+      expect(glb.filename).toBe(`kittel-${repr}.glb`);
+      expect(Array.from(glb.bytes.slice(0, 4))).toEqual([0x67, 0x6c, 0x54, 0x46]);
+      expect(glb.stats.animationChannelCount).toBeGreaterThan(0);
+    }
+  });
 });

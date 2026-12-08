@@ -6,6 +6,7 @@ import {
   ChevronDown,
   CircleDashed,
   Download,
+  Film,
   Grid3X3,
   MoveUpRight,
   Palette,
@@ -46,6 +47,7 @@ import {
 import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
 import { StandalonePlanarFieldViewer } from "@/modules/field-map/public";
 import {
+  captureStandaloneViewport3DCanvas,
   captureStandaloneViewport3DPng,
   StandaloneFieldViewport3D,
   type StandaloneField3DGeometry,
@@ -53,12 +55,15 @@ import {
 import { useThemeRevision } from "@/shared/charts/useThemeRevision";
 import {
   captureElementCanvasesPng,
+  captureElementCanvasesToCanvas,
   downloadBlob,
+  exportAnimatedModeSequence,
   resolvePlotPngFilename,
   type PlotExportMode,
 } from "@/shared/export-3d";
 import {
   Plot3DExportDialog,
+  type Plot3DExportDialogAnimationConfig,
   type Plot3DExportDialogModel3DConfig,
   type Plot3DExportDialogPngConfig,
 } from "@/shared/export-3d/Plot3DExportDialog";
@@ -190,6 +195,36 @@ const REPRESENTATIONS: readonly {
   { id: "phasor", label: "Phasor" },
   { id: "chirality", label: "s₃" },
 ];
+
+function waitForAnimationFrames(count: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Export aborted", "AbortError"));
+      return;
+    }
+    let remaining = Math.max(1, count);
+    let rafId = 0;
+    const onAbort = () => {
+      cancelAnimationFrame(rafId);
+      reject(new DOMException("Export aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const step = () => {
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      remaining -= 1;
+      if (remaining <= 0) {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+        return;
+      }
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+  });
+}
 
 const PLANES: readonly ActiveResultFieldPlane[] = ["xy", "xz", "yz"];
 const CLIP_AXES: readonly SpatialClipAxis[] = ["z", "y", "x"];
@@ -1222,15 +1257,19 @@ export function SpatialModeViewerPane({
     });
   }, [drawAuxiliaryCanvases, phaseClock]);
 
-  // Harmonic phase playback never auto-starts (`isPlaying` defaults to `false`),
-  // so an explicit user click on the Play button runs even when OS Reduced Motion
-  // is enabled.
+  // Harmonic phase playback never auto-starts (`isPlaying` defaults to `false`).
+  // When OS `(prefers-reduced-motion: reduce)` is active, an explicit user click
+  // on Play still runs on demand at a gentler angular cadence.
   useEffect(() => {
     if (!isPlaying) return;
 
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let rafId = 0;
     let lastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const omegaRadPerSec = Math.PI * 1.4;
+    const omegaRadPerSec = reducedMotion ? Math.PI * 0.6 : Math.PI * 1.4;
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, Math.max(0, (now - lastTime) / 1000));
@@ -1312,11 +1351,72 @@ export function SpatialModeViewerPane({
   const exportCanonicalUnit = activeQuantity?.unit ?? "1";
   const exportIsSavedRealField = primaryRef?.sourceKind === "saved-field";
 
+  // Synthesize 3D export geometry lazily when opening the Export dialog from 2D / Compare A-B
+  // so animated GLB / 3D model export works from any spatial mode view without per-frame 2D cost.
+  const exportGeometry3D = useMemo<StandaloneField3DGeometry | null>(() => {
+    if (geometry3D) return geometry3D;
+    if (exportDialogMode === null || !primaryResolved.data) return null;
+    const field = primaryResolved.data;
+    const m0Dir = field.m0Dir ?? [0, 0, 1];
+    const scalarField = computeModeScalarField(
+      field.vector,
+      effectiveRepresentation,
+      phaseSliderRad,
+      m0Dir,
+      {
+        component: effectiveComponent ?? "transverse_1",
+        phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+      },
+    );
+    const pointCount = scalarField.values.length;
+    const scalarValues = new Float32Array(pointCount);
+    for (let i = 0; i < pointCount; i += 1) {
+      scalarValues[i] = scalarField.values[i] ?? 0;
+    }
+    const vectorValues = isScalarQuantity
+      ? null
+      : rotateComplexVectorsByPhasor(
+          field.vector,
+          pointCount,
+          phaseSliderRad,
+          primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+        );
+    if (field.kind === "fdm-grid") {
+      const bounds: readonly [number, number, number, number, number, number] =
+        field.bounds ?? [0, field.nx * 5e-9, 0, field.ny * 5e-9, 0, field.nz * 5e-9];
+      return {
+        kind: "fdm-grid",
+        nx: field.nx,
+        ny: field.ny,
+        nz: field.nz,
+        bounds,
+        scalarValues,
+        vectorValues,
+      };
+    }
+    return {
+      kind: "fem-surface",
+      positions: field.positions,
+      triangles: field.triangles,
+      scalarValues,
+      vectorValues,
+    };
+  }, [
+    effectiveComponent,
+    effectiveRepresentation,
+    exportDialogMode,
+    geometry3D,
+    isScalarQuantity,
+    phaseSliderRad,
+    primaryRef?.phasorConvention,
+    primaryResolved.data,
+  ]);
+
   const spatial3DExportInput = useMemo<SpatialMode3DExportInput | null>(() => {
-    if (mode !== "3d" || !primaryResolved.data || !geometry3D) return null;
+    if (!primaryResolved.data || !exportGeometry3D) return null;
     return {
       data: primaryResolved.data,
-      geometry: geometry3D,
+      geometry: exportGeometry3D,
       fieldRef: primaryRef,
       quantityId: exportQuantityId,
       canonicalUnit: exportCanonicalUnit,
@@ -1335,11 +1435,10 @@ export function SpatialModeViewerPane({
     effectiveRepresentation,
     explicitRange,
     exportCanonicalUnit,
+    exportGeometry3D,
     exportIsSavedRealField,
     exportQuantityId,
-    geometry3D,
     isScalarQuantity,
-    mode,
     phaseSliderRad,
     primaryRef,
     primaryResolved.data,
@@ -1399,8 +1498,125 @@ export function SpatialModeViewerPane({
     [mode, primaryResolved.data, suggestedExportStem],
   );
 
+  const spatialAnimationExportConfig = useMemo<Plot3DExportDialogAnimationConfig | null>(() => {
+    if (exportIsSavedRealField) return null;
+    const baseLabel = primaryRef?.label ?? primaryResolved.data?.label ?? exportQuantityId;
+    const baseFreq = formatFrequencyGHz(primaryRef?.frequencyHz ?? primaryResolved.data?.frequencyHz);
+    const titleOverlayText = baseFreq ? `${baseLabel} · ${baseFreq}` : baseLabel;
+
+    return {
+      summaryMeta: `${mode === "3d" ? "3D WebGL view" : mode === "compare-ab" ? "Compare A/B view" : "2D slice view"} · ${titleOverlayText}`,
+      defaultFormat: "mp4",
+      defaultScale: 1,
+      annotationsLabel:
+        mode === "3d"
+          ? "Include HUD & color scale legend"
+          : mode === "compare-ab"
+            ? "Include Mode A / B / Diff labels"
+            : "Include axes & color scale legend",
+      supportsPhaseIndicator: true,
+      supportsAnimatedGlbHint: Boolean(spatial3DExportSummary?.canAnimate),
+      disabledReason: !primaryResolved.data ? "Wait for the spatial mode to finish loading." : null,
+      onExportAnimation: async (animOptions) => {
+        const container = stageContainerRef.current;
+        if (!container) {
+          throw new Error("Animation export failed: spatial viewer surface is unavailable.");
+        }
+        const prevPlaying = isPlaying;
+        const prevRepresentation = representation;
+        const prevComponent = spatialViz.component;
+        const prevPhase = phaseRadRef.current;
+        let didChangeRepresentation = false;
+        let didChangeComponent = false;
+
+        setIsPlaying(false);
+        if (effectiveRepresentation === "amplitude" || effectiveRepresentation === "chirality") {
+          setRepresentation("phasor");
+          didChangeRepresentation = true;
+          if (spatialViz.component === "magnitude" || spatialViz.component === "direction") {
+            store.patchSpatialVisualization({
+              component: resolveDominantVectorComponent(primaryResolved.data),
+            });
+            didChangeComponent = true;
+          }
+        }
+
+        try {
+          const result = await exportAnimatedModeSequence({
+            format: animOptions.format,
+            fps: animOptions.fps,
+            durationSeconds: animOptions.durationSeconds,
+            includePhaseIndicator: animOptions.includePhaseIndicator,
+            titleOverlay: animOptions.includeAnnotations ? titleOverlayText : null,
+            filename: animOptions.filename,
+            fallbackStem: suggestedExportStem,
+            signal: animOptions.signal,
+            onProgress: animOptions.onProgress,
+            renderPhaseFrame: async (phaseRad, frameIndex) => {
+              phaseRadRef.current = phaseRad;
+              setPhaseSliderRad(phaseRad);
+              phaseClock?.syncCommittedPhase(phaseRad);
+              const settleFrames =
+                frameIndex === 0 && (didChangeRepresentation || didChangeComponent) ? 3 : 2;
+              await waitForAnimationFrames(settleFrames, animOptions.signal);
+              if (mode === "3d") {
+                return captureStandaloneViewport3DCanvas(container, {
+                  background: "view",
+                  scale: animOptions.scale,
+                  annotations: animOptions.includeAnnotations,
+                });
+              }
+              return captureElementCanvasesToCanvas(container, {
+                background: "view",
+                scale: animOptions.scale,
+                annotations: animOptions.includeAnnotations,
+              });
+            },
+          });
+          downloadBlob(result.blob, result.filename);
+        } finally {
+          phaseRadRef.current = prevPhase;
+          setPhaseSliderRad(prevPhase);
+          phaseClock?.syncCommittedPhase(prevPhase);
+          if (didChangeRepresentation) {
+            setRepresentation(prevRepresentation);
+          }
+          if (didChangeComponent) {
+            store.patchSpatialVisualization({ component: prevComponent });
+          }
+          if (prevPlaying) {
+            setIsPlaying(true);
+          }
+        }
+      },
+    };
+  }, [
+    effectiveRepresentation,
+    exportIsSavedRealField,
+    exportQuantityId,
+    isPlaying,
+    mode,
+    phaseClock,
+    primaryRef?.frequencyHz,
+    primaryRef?.label,
+    primaryResolved.data,
+    representation,
+    spatial3DExportSummary?.canAnimate,
+    spatialViz.component,
+    store,
+    suggestedExportStem,
+  ]);
+
   const spatialModel3DExportConfig = useMemo<Plot3DExportDialogModel3DConfig | null>(() => {
-    if (mode !== "3d") return null;
+    if (!primaryResolved.data) {
+      if (mode !== "3d") return null;
+      return {
+        disabledReason: "Wait for the 3D spatial field to finish loading.",
+        onExport3D: async () => {
+          throw new Error("3D spatial field is not ready.");
+        },
+      };
+    }
     if (!spatial3DExportInput || !spatial3DExportSummary) {
       return {
         disabledReason: "Wait for the 3D spatial field to finish loading.",
@@ -1413,7 +1629,7 @@ export function SpatialModeViewerPane({
       summaryBadges: [
         { label: spatial3DExportSummary.discretizationLabel, accent: true },
         { label: exportQuantityId },
-        ...(spatial3DExportSummary.canAnimate ? [{ label: "Complex phasor" }] : []),
+        ...(spatial3DExportSummary.canAnimate ? [{ label: "Animated GLB ready" }] : []),
       ],
       summaryMeta: spatial3DExportSummary.summaryMeta,
       warnings: spatial3DExportSummary.warnings,
@@ -1445,9 +1661,10 @@ export function SpatialModeViewerPane({
           ? [
               {
                 id: "animate",
-                label: "Animate mode phase",
-                description: "Export a full harmonic phase cycle animation.",
-                defaultChecked: false,
+                label: "Animate mode phase (animated GLB / glTF)",
+                description:
+                  "Export a full harmonic phase cycle animation (surfaces & 60 fps 3D arrows for PowerPoint & Blender). Automatically uses Phasor representation.",
+                defaultChecked: effectiveRepresentation === "phasor" || isPlaying,
                 hideForFormats: ["vtu" as const],
               },
             ]
@@ -1465,7 +1682,17 @@ export function SpatialModeViewerPane({
         });
       },
     };
-  }, [exportQuantityId, mode, showArrows, showWireframe, spatial3DExportInput, spatial3DExportSummary]);
+  }, [
+    effectiveRepresentation,
+    exportQuantityId,
+    isPlaying,
+    mode,
+    primaryResolved.data,
+    showArrows,
+    showWireframe,
+    spatial3DExportInput,
+    spatial3DExportSummary,
+  ]);
 
   // Review Focus #4: Analytic-only click notice when no simulated spatial eigenmode exists
   if (primaryRef === null && !primaryResolved.data) {
@@ -1796,7 +2023,7 @@ export function SpatialModeViewerPane({
                       aria-label="Export 3D spatial view"
                       className="fm-spatial-viewer__seg-btn fm-spatial-viewer__action-btn"
                       disabled={!geometry3D}
-                      title="Export PNG or 3D model (GLB, glTF, VTK)"
+                      title="Export PNG, MP4/GIF animation, or 3D model (animated GLB, glTF, VTK)"
                       type="button"
                     >
                       <Download aria-hidden="true" size={11} />
@@ -1810,9 +2037,15 @@ export function SpatialModeViewerPane({
                       <Camera aria-hidden="true" size={13} />
                       Export PNG (2D)…
                     </DropdownMenuItem>
+                    {!isSavedRealField ? (
+                      <DropdownMenuItem onSelect={() => setExportDialogMode("animation")}>
+                        <Film aria-hidden="true" size={13} />
+                        Export Animation (MP4, GIF)…
+                      </DropdownMenuItem>
+                    ) : null}
                     <DropdownMenuItem onSelect={() => setExportDialogMode("3d")}>
                       <Box aria-hidden="true" size={13} />
-                      Export 3D model (GLB, glTF, VTK)…
+                      Export 3D model (animated GLB, glTF, VTK)…
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -1843,17 +2076,40 @@ export function SpatialModeViewerPane({
                     <span>{roiBrushArmed ? "ROI: Drag…" : "Brush ROI"}</span>
                   </button>
                 ) : null}
-                <button
-                  aria-label="Export 2D spatial view as PNG"
-                  className="fm-spatial-viewer__seg-btn fm-spatial-viewer__action-btn"
-                  disabled={!primaryResolved.data}
-                  onClick={() => setExportDialogMode("png")}
-                  title="Export 2D view as PNG"
-                  type="button"
-                >
-                  <Camera aria-hidden="true" size={11} />
-                  <span>PNG</span>
-                </button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      aria-label="Export 2D spatial view"
+                      className="fm-spatial-viewer__seg-btn fm-spatial-viewer__action-btn"
+                      disabled={!primaryResolved.data}
+                      title="Export PNG, MP4/GIF animation, or animated 3D GLB"
+                      type="button"
+                    >
+                      <Download aria-hidden="true" size={11} />
+                      <span>Export</span>
+                      <ChevronDown aria-hidden="true" size={11} />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuLabel>Export spatial view</DropdownMenuLabel>
+                    <DropdownMenuItem onSelect={() => setExportDialogMode("png")}>
+                      <Camera aria-hidden="true" size={13} />
+                      Export PNG (2D)…
+                    </DropdownMenuItem>
+                    {!isSavedRealField ? (
+                      <DropdownMenuItem onSelect={() => setExportDialogMode("animation")}>
+                        <Film aria-hidden="true" size={13} />
+                        Export Animation (MP4, GIF)…
+                      </DropdownMenuItem>
+                    ) : null}
+                    {primaryResolved.data ? (
+                      <DropdownMenuItem onSelect={() => setExportDialogMode("3d")}>
+                        <Box aria-hidden="true" size={13} />
+                        Export 3D model (animated GLB, glTF, VTK)…
+                      </DropdownMenuItem>
+                    ) : null}
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </>
             )}
           </div>
@@ -2233,9 +2489,15 @@ export function SpatialModeViewerPane({
                 <Camera aria-hidden="true" size={14} />
                 Export PNG (2D)…
               </ContextMenuItem>
+              {!isSavedRealField ? (
+                <ContextMenuItem onSelect={() => setExportDialogMode("animation")}>
+                  <Film aria-hidden="true" size={14} />
+                  Export Animation (MP4, GIF)…
+                </ContextMenuItem>
+              ) : null}
               <ContextMenuItem onSelect={() => setExportDialogMode("3d")}>
                 <Box aria-hidden="true" size={14} />
-                Export 3D model…
+                Export 3D model (animated GLB)…
               </ContextMenuItem>
             </ContextMenuContent>
           </ContextMenu>
@@ -2319,6 +2581,7 @@ export function SpatialModeViewerPane({
 
       {exportDialogMode !== null ? (
         <Plot3DExportDialog
+          animationConfig={spatialAnimationExportConfig}
           description={`${titleLabel}${freqBadge ? ` · ${freqBadge}` : ""} · ${discretizationTag}`}
           initialMode={exportDialogMode}
           model3DConfig={spatialModel3DExportConfig}
@@ -2328,7 +2591,7 @@ export function SpatialModeViewerPane({
           open
           pngConfig={spatialPngExportConfig}
           suggestedFilenameStem={suggestedExportStem}
-          title={mode === "3d" ? "Export 3D Spatial View" : "Export 2D Spatial PNG"}
+          title={mode === "3d" ? "Export 3D Spatial Mode" : "Export 2D Spatial Mode"}
         />
       ) : null}
     </section>

@@ -34,6 +34,7 @@ export {
   type AttemptExecutionResult,
   type AttemptExecutor,
   type ProvisionedTargetResult,
+  type RepoSuiteExecutionResult,
   type WorkerRunnerLoopOptions,
 } from "./runner.js";
 
@@ -185,8 +186,12 @@ export class WorkerProtocolClient {
     attemptId: string,
     input: {
       worker_id: string;
+      node_id?: string | null;
       checkout_id: string;
-      mode?: "reuse_or_build" | "rebuild" | "cleanup";
+      target_commit?: string | null;
+      needs_frontend?: boolean;
+      mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite";
+      repo_suite_key?: string | null;
       gpu_access?: "auto" | "disabled" | "required";
       ephemeral_dir?: string | null;
       backend_container?: string | null;

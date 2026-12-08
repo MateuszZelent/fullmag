@@ -964,6 +964,22 @@ export interface paths {
         patch: operations["sessions_patch_sessions_current"];
         trace?: never;
     };
+    "/v2/sessions/current/analysis/bias-current-sweep/{stage_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_bias_current_sweep_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/analysis/eigen/branches.v2": {
         parameters: {
             query?: never;
@@ -1668,6 +1684,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/analysis/iv-sweep/{stage_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_iv_sweep_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/analysis/postprocessing/definitions": {
         parameters: {
             query?: never;
@@ -1900,6 +1932,54 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_current_analysis_results_runs_run_id_datasets_dataset_id_samples"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/rf-frequency-sweep/{stage_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_rf_frequency_sweep_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/spatial-fft/{stage_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_spatial_fft_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/spatial-fft/{stage_id}/field.bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_spatial_fft_stage_id_field_bin"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3780,6 +3860,70 @@ export interface paths {
         patch: operations["model_patch_sessions_current_model_current_transports_id"];
         trace?: never;
     };
+    "/v2/sessions/current/model/exchange-bias-interfaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_current_model_exchange_bias_interfaces"];
+        put?: never;
+        post: operations["model_post_sessions_current_model_exchange_bias_interfaces"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/model/exchange-bias-interfaces/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_current_model_exchange_bias_interfaces_id"];
+        put?: never;
+        post?: never;
+        delete: operations["model_delete_sessions_current_model_exchange_bias_interfaces_id"];
+        options?: never;
+        head?: never;
+        patch: operations["model_patch_sessions_current_model_exchange_bias_interfaces_id"];
+        trace?: never;
+    };
+    "/v2/sessions/current/model/external-circuits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_current_model_external_circuits"];
+        put?: never;
+        post: operations["model_post_sessions_current_model_external_circuits"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/model/external-circuits/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_current_model_external_circuits_id"];
+        put?: never;
+        post?: never;
+        delete: operations["model_delete_sessions_current_model_external_circuits_id"];
+        options?: never;
+        head?: never;
+        patch: operations["model_patch_sessions_current_model_external_circuits_id"];
+        trace?: never;
+    };
     "/v2/sessions/current/model/field-drives": {
         parameters: {
             query?: never;
@@ -3988,6 +4132,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/model/interfacial-anisotropies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_current_model_interfacial_anisotropies"];
+        put?: never;
+        post: operations["model_post_sessions_current_model_interfacial_anisotropies"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/model/interfacial-anisotropies/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_current_model_interfacial_anisotropies_id"];
+        put?: never;
+        post?: never;
+        delete: operations["model_delete_sessions_current_model_interfacial_anisotropies_id"];
+        options?: never;
+        head?: never;
+        patch: operations["model_patch_sessions_current_model_interfacial_anisotropies_id"];
+        trace?: never;
+    };
     "/v2/sessions/current/model/magnetization-assets/{asset_id}": {
         parameters: {
             query?: never;
@@ -4066,6 +4242,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["model_patch_sessions_current_model_materials_material_id"];
+        trace?: never;
+    };
+    "/v2/sessions/current/model/mtj-validation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_current_model_mtj_validation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v2/sessions/current/model/objects": {
@@ -4713,6 +4905,38 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/model/tunnel-barriers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_current_model_tunnel_barriers"];
+        put?: never;
+        post: operations["model_post_sessions_current_model_tunnel_barriers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/model/tunnel-barriers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_current_model_tunnel_barriers_id"];
+        put?: never;
+        post?: never;
+        delete: operations["model_delete_sessions_current_model_tunnel_barriers_id"];
+        options?: never;
+        head?: never;
+        patch: operations["model_patch_sessions_current_model_tunnel_barriers_id"];
         trace?: never;
     };
     "/v2/sessions/current/model/universe": {
@@ -5451,6 +5675,22 @@ export interface paths {
         patch: operations["sessions_patch_sessions_session_id"];
         trace?: never;
     };
+    "/v2/sessions/{session_id}/analysis/bias-current-sweep/{stage_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_bias_current_sweep_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/analysis/eigen/branches.v2": {
         parameters: {
             query?: never;
@@ -6155,6 +6395,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/{session_id}/analysis/iv-sweep/{stage_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_iv_sweep_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/analysis/postprocessing/definitions": {
         parameters: {
             query?: never;
@@ -6387,6 +6643,54 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_session_id_analysis_results_runs_run_id_datasets_dataset_id_samples"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/rf-frequency-sweep/{stage_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_rf_frequency_sweep_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/spatial-fft/{stage_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_spatial_fft_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/spatial-fft/{stage_id}/field.bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_spatial_fft_stage_id_field_bin"];
         put?: never;
         post?: never;
         delete?: never;
@@ -8267,6 +8571,70 @@ export interface paths {
         patch: operations["model_patch_sessions_session_id_model_current_transports_id"];
         trace?: never;
     };
+    "/v2/sessions/{session_id}/model/exchange-bias-interfaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_session_id_model_exchange_bias_interfaces"];
+        put?: never;
+        post: operations["model_post_sessions_session_id_model_exchange_bias_interfaces"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/model/exchange-bias-interfaces/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_session_id_model_exchange_bias_interfaces_id"];
+        put?: never;
+        post?: never;
+        delete: operations["model_delete_sessions_session_id_model_exchange_bias_interfaces_id"];
+        options?: never;
+        head?: never;
+        patch: operations["model_patch_sessions_session_id_model_exchange_bias_interfaces_id"];
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/model/external-circuits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_session_id_model_external_circuits"];
+        put?: never;
+        post: operations["model_post_sessions_session_id_model_external_circuits"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/model/external-circuits/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_session_id_model_external_circuits_id"];
+        put?: never;
+        post?: never;
+        delete: operations["model_delete_sessions_session_id_model_external_circuits_id"];
+        options?: never;
+        head?: never;
+        patch: operations["model_patch_sessions_session_id_model_external_circuits_id"];
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/model/field-drives": {
         parameters: {
             query?: never;
@@ -8475,6 +8843,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/{session_id}/model/interfacial-anisotropies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_session_id_model_interfacial_anisotropies"];
+        put?: never;
+        post: operations["model_post_sessions_session_id_model_interfacial_anisotropies"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/model/interfacial-anisotropies/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_session_id_model_interfacial_anisotropies_id"];
+        put?: never;
+        post?: never;
+        delete: operations["model_delete_sessions_session_id_model_interfacial_anisotropies_id"];
+        options?: never;
+        head?: never;
+        patch: operations["model_patch_sessions_session_id_model_interfacial_anisotropies_id"];
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/model/magnetization-assets/{asset_id}": {
         parameters: {
             query?: never;
@@ -8553,6 +8953,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["model_patch_sessions_session_id_model_materials_material_id"];
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/model/mtj-validation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_session_id_model_mtj_validation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v2/sessions/{session_id}/model/objects": {
@@ -9200,6 +9616,38 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/model/tunnel-barriers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_session_id_model_tunnel_barriers"];
+        put?: never;
+        post: operations["model_post_sessions_session_id_model_tunnel_barriers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/model/tunnel-barriers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["model_get_sessions_session_id_model_tunnel_barriers_id"];
+        put?: never;
+        post?: never;
+        delete: operations["model_delete_sessions_session_id_model_tunnel_barriers_id"];
+        options?: never;
+        head?: never;
+        patch: operations["model_patch_sessions_session_id_model_tunnel_barriers_id"];
         trace?: never;
     };
     "/v2/sessions/{session_id}/model/universe": {
@@ -11767,6 +12215,7 @@ export interface components {
             /** @description Supported file formats for field-state imports (`POST /v2/sessions/current/persistence/field-states/imports`). */
             field_state_import_formats?: string[];
             gpu_telemetry: boolean;
+            mtj_authoring?: null | components["schemas"]["MtjAuthoringCapabilityMap"];
             node_fields: boolean;
             preview_2d: boolean;
             preview_3d: boolean;
@@ -12964,6 +13413,22 @@ export interface components {
             /** @enum {string} */
             kind: "artifact";
         };
+        ExchangeBiasCommitResource: {
+            committed_scene: components["schemas"]["SceneResource"];
+            resource: components["schemas"]["SceneExchangeBiasInterface"];
+            /** Format: int64 */
+            scene_revision: number;
+        };
+        ExchangeBiasListResource: {
+            items: components["schemas"]["SceneExchangeBiasInterface"][];
+            /** Format: int64 */
+            scene_revision: number;
+        };
+        ExchangeBiasMutationRequest: {
+            /** Format: int64 */
+            base_revision: number;
+            resource: components["schemas"]["SceneExchangeBiasInterface"];
+        };
         /** @enum {string} */
         ExecutionBackendSchema: "auto" | "fdm" | "fem" | "hybrid";
         /** @enum {string} */
@@ -13057,6 +13522,22 @@ export interface components {
         };
         /** @enum {string} */
         ExistingOutputSchema: "timestamp" | "error";
+        ExternalCircuitCommitResource: {
+            committed_scene: components["schemas"]["SceneResource"];
+            resource: components["schemas"]["SceneExternalCircuit"];
+            /** Format: int64 */
+            scene_revision: number;
+        };
+        ExternalCircuitListResource: {
+            items: components["schemas"]["SceneExternalCircuit"][];
+            /** Format: int64 */
+            scene_revision: number;
+        };
+        ExternalCircuitMutationRequest: {
+            /** Format: int64 */
+            base_revision: number;
+            resource: components["schemas"]["SceneExternalCircuit"];
+        };
         FdmCommonTransformLayoutResource: {
             cell_size: number[];
             fft_shape: number[];
@@ -15684,6 +16165,22 @@ export interface components {
             session_id: string;
             status: string;
         };
+        InterfacialAnisotropyCommitResource: {
+            committed_scene: components["schemas"]["SceneResource"];
+            resource: components["schemas"]["SceneInterfacialAnisotropy"];
+            /** Format: int64 */
+            scene_revision: number;
+        };
+        InterfacialAnisotropyListResource: {
+            items: components["schemas"]["SceneInterfacialAnisotropy"][];
+            /** Format: int64 */
+            scene_revision: number;
+        };
+        InterfacialAnisotropyMutationRequest: {
+            /** Format: int64 */
+            base_revision: number;
+            resource: components["schemas"]["SceneInterfacialAnisotropy"];
+        };
         /** @description Inspector document of one workspace item. */
         ItemDetail: (components["schemas"]["ProjectDetail"] & {
             /** @enum {string} */
@@ -15727,6 +16224,79 @@ export interface components {
             solver?: null | components["schemas"]["SceneChargeSolverPolicy"];
             structured_current_closure?: null | components["schemas"]["SceneStructuredCurrentClosure"];
             time_envelope?: null | components["schemas"]["SceneTimeEnvelope"];
+        };
+        KnownSceneExchangeBiasInterface: {
+            /** Format: double */
+            J_eb: number;
+            /** Format: double */
+            K_rot?: number;
+            /** Format: double */
+            af_anisotropy_Jpm3?: number | null;
+            /** Format: double */
+            af_grain_size_m?: number | null;
+            af_model?: components["schemas"]["SceneExchangeBiasAfModel"];
+            /** Format: int64 */
+            af_seed?: number | null;
+            /** Format: double */
+            af_thickness_m?: number | null;
+            direction: number[];
+            enabled?: boolean;
+            formula_version?: string;
+            id: string;
+            schema_version?: string;
+            surface_selector: components["schemas"]["SceneSurfaceSelector"];
+        };
+        KnownSceneExternalCircuit: {
+            /** Format: double */
+            bias_tee_c?: number | null;
+            /** Format: double */
+            bias_tee_l?: number | null;
+            bottom_terminal_id?: string;
+            /** Format: double */
+            c_pad?: number;
+            /** Format: double */
+            dc_bias_current?: number;
+            /** Format: double */
+            dc_bias_voltage?: number | null;
+            dc_envelope?: unknown;
+            enabled?: boolean;
+            field_line_drive?: unknown;
+            id: string;
+            /** Format: double */
+            l_field_line?: number;
+            /** Format: double */
+            r_load?: number | null;
+            /** Format: double */
+            r_series?: number;
+            /** Format: double */
+            r_shunt?: number | null;
+            /** Format: double */
+            rf_frequency_hz?: number | null;
+            /** Format: double */
+            rf_phase_rad?: number;
+            /** Format: double */
+            rf_power_dbm?: number | null;
+            schema_version?: string;
+            top_terminal_id?: string;
+            topology: components["schemas"]["SceneExternalCircuitTopology"];
+            tunnel_barrier_id?: string;
+            /** Format: double */
+            z0?: number;
+        };
+        KnownSceneInterfacialAnisotropy: {
+            /** Format: double */
+            K_s: number;
+            /** Format: double */
+            barrier_thickness?: number | null;
+            enabled?: boolean;
+            formula_version?: string;
+            id: string;
+            normal: number[];
+            schema_version?: string;
+            surface_selector: components["schemas"]["SceneSurfaceSelector"];
+            tunnel_barrier_id?: string | null;
+            /** Format: double */
+            vcma_xi?: number;
         };
         KnownSceneOerstedField: {
             axis: number[];
@@ -15822,6 +16392,51 @@ export interface components {
             requested_execution: components["schemas"]["SceneRequestedTransportExecution"];
             schema_version: string;
             solver: components["schemas"]["SceneSpinSolverPolicy"];
+        };
+        KnownSceneTunnelBarrier: {
+            barrier_formulation?: components["schemas"]["SceneTunnelBarrierFormulation"];
+            /** Format: double */
+            barrier_thickness_m?: number | null;
+            /** Format: double */
+            bdr_c1_ap?: number;
+            /** Format: double */
+            bdr_c1_p?: number;
+            /** Format: double */
+            bdr_c2_ap?: number;
+            /** Format: double */
+            bdr_c2_p?: number;
+            breakdown_policy?: components["schemas"]["SceneTunnelBreakdownPolicy"];
+            enabled?: boolean;
+            formula_version?: string;
+            /** Format: double */
+            g_ap?: number | null;
+            /** Format: double */
+            g_p?: number | null;
+            id: string;
+            /** Format: double */
+            ra_p?: number | null;
+            reaction_on_reference?: boolean;
+            /** Format: double */
+            refresh_epsilon_m?: number | null;
+            refresh_mode?: components["schemas"]["SceneTunnelRefreshMode"];
+            schema_version?: string;
+            surface_selector: components["schemas"]["SceneSurfaceSelector"];
+            /** Format: double */
+            tmr_0?: number | null;
+            /** Format: double */
+            torkance_dl_a1?: number;
+            /** Format: double */
+            torkance_dl_a2?: number;
+            /** Format: double */
+            torkance_fl_b0?: number;
+            /** Format: double */
+            torkance_fl_b1?: number;
+            /** Format: double */
+            torkance_fl_b2?: number;
+            /** Format: double */
+            v_breakdown?: number;
+            /** Format: double */
+            v_half?: number | null;
         };
         /** @description 1-based line and 1-based UTF-8 byte column within a Python script source. */
         LineCol: {
@@ -17664,6 +18279,291 @@ export interface components {
             ms?: string | null;
             /** @description The scene has no periodicity field yet, so this is always `null`. */
             periodicity?: string | null;
+        };
+        MtjAuthoringCapability: {
+            authoring_allowed: boolean;
+            reason: string;
+            status: string;
+        };
+        MtjAuthoringCapabilityMap: {
+            contract_version: string;
+            exchange_bias: components["schemas"]["MtjAuthoringCapability"];
+            external_circuit: components["schemas"]["MtjAuthoringCapability"];
+            fdm_multilayer_cpu: components["schemas"]["MtjAuthoringCapability"];
+            fdm_multilayer_gpu: components["schemas"]["MtjAuthoringCapability"];
+            fem_swept_prism_cpu: components["schemas"]["MtjAuthoringCapability"];
+            fem_swept_prism_gpu: components["schemas"]["MtjAuthoringCapability"];
+            interfacial_anisotropy: components["schemas"]["MtjAuthoringCapability"];
+            interlayer_exchange: components["schemas"]["MtjAuthoringCapability"];
+            mtj_sweeps: components["schemas"]["MtjAuthoringCapability"];
+            thermal_sllg: components["schemas"]["MtjAuthoringCapability"];
+            tunnel_barrier: components["schemas"]["MtjAuthoringCapability"];
+            valet_fert_3d: components["schemas"]["MtjAuthoringCapability"];
+            /** @description Authoring parity does not promote scientific runtime qualification (`unvalidated` here). */
+            validation_state: string;
+            voronoi_granular: components["schemas"]["MtjAuthoringCapability"];
+        };
+        MtjAuthoringDeleteRequest: {
+            /** Format: int64 */
+            base_revision: number;
+        };
+        /** @enum {string} */
+        MtjAuthoringOperation: "create" | "replace" | "delete";
+        MtjBiasCurrentSweepPointSchema: {
+            /** Format: double */
+            current_a: number;
+            /** Format: double */
+            delta_f_fwhm_hz: number;
+            diagnostic_code?: string | null;
+            /** Format: double */
+            f_peak_hz: number;
+            m_avg: number[];
+            /** Format: double */
+            mean_orbit_radius_m: number;
+            /** Format: double */
+            mtj_breakdown_ratio: number;
+            /** Format: double */
+            mtj_joule_power_w: number;
+            /** Format: double */
+            mtj_resistance_ohm: number;
+            /** Format: double */
+            mtj_tmr: number;
+            /** Format: double */
+            p_rf_w: number;
+            per_layer_m_avg?: {
+                [key: string]: number[];
+            } | null;
+            point_index: number;
+            status: string;
+            /** Format: double */
+            v_mtj_mean_v: number;
+            /** Format: double */
+            v_rms_v: number;
+            /** Format: int32 */
+            vortex_core_chirality?: number | null;
+            /** Format: double */
+            vortex_core_local_energy_j?: number | null;
+            /** Format: int32 */
+            vortex_core_polarity?: number | null;
+            /** Format: double */
+            vortex_core_radius_m?: number | null;
+            /** Format: double */
+            vortex_core_x_m?: number | null;
+            /** Format: double */
+            vortex_core_y_m?: number | null;
+            vortex_multi_core_detected?: boolean | null;
+        };
+        MtjBiasCurrentSweepResource: {
+            manifest?: null | components["schemas"]["MtjSweepManifestSchema"];
+            points: components["schemas"]["MtjBiasCurrentSweepPointSchema"][];
+            stage_id: string;
+        };
+        MtjIvSweepPointSchema: {
+            converged: boolean;
+            diagnostic_code?: string | null;
+            m_avg: number[];
+            /** Format: double */
+            max_barrier_voltage_v: number;
+            mode: string;
+            /** Format: double */
+            mtj_breakdown_ratio: number;
+            /** Format: double */
+            mtj_conductance_s: number;
+            /** Format: double */
+            mtj_current_a: number;
+            /** Format: double */
+            mtj_joule_power_w: number;
+            /** Format: double */
+            mtj_resistance_ohm: number;
+            /** Format: double */
+            mtj_tmr: number;
+            /** Format: double */
+            mtj_voltage_v: number;
+            per_layer_m_avg?: {
+                [key: string]: number[];
+            } | null;
+            point_index: number;
+            /** Format: int64 */
+            settle_steps: number;
+            /** Format: double */
+            source_value: number;
+            status: string;
+            /** Format: int32 */
+            vortex_core_chirality?: number | null;
+            /** Format: double */
+            vortex_core_local_energy_j?: number | null;
+            /** Format: int32 */
+            vortex_core_polarity?: number | null;
+            /** Format: double */
+            vortex_core_radius_m?: number | null;
+            /** Format: double */
+            vortex_core_x_m?: number | null;
+            /** Format: double */
+            vortex_core_y_m?: number | null;
+            vortex_multi_core_detected?: boolean | null;
+        };
+        MtjIvSweepResource: {
+            manifest?: null | components["schemas"]["MtjSweepManifestSchema"];
+            points: components["schemas"]["MtjIvSweepPointSchema"][];
+            stage_id: string;
+        };
+        MtjRfFrequencySweepResource: {
+            manifest?: null | components["schemas"]["MtjSweepManifestSchema"];
+            points: components["schemas"]["MtjSpinDiodeSweepPointSchema"][];
+            stage_id: string;
+        };
+        MtjSpatialFftMetadataResource: {
+            available_points: components["schemas"]["MtjSpatialFftPointSummary"][];
+            binary_url: string;
+            /** Format: double */
+            frequency_hz: number;
+            grid_xyz: number[];
+            /** Format: int32 */
+            layer_index?: number | null;
+            layer_object_id?: string | null;
+            /** Format: int32 */
+            n_comp: number;
+            point_index: number;
+            quantity_id: string;
+            /** Format: int64 */
+            sample_count: number;
+            source_component: string;
+            stage_id: string;
+            time_sample_count: number;
+            window_function: string;
+        };
+        MtjSpatialFftPointSummary: {
+            /** Format: double */
+            frequency_hz: number;
+            point_index: number;
+            /** Format: double */
+            rf_power_dbm: number;
+            snapshot_zarr_group: string;
+        };
+        MtjSpinDiodeSweepPointSchema: {
+            /** Format: double */
+            dc_bias_current_a: number;
+            diagnostic_code?: string | null;
+            field_vector_t: number[];
+            /** Format: double */
+            frequency_hz: number;
+            /** Format: double */
+            lockin_weight_s: number;
+            /** Format: double */
+            lockin_window_end_s: number;
+            /** Format: double */
+            lockin_window_start_s: number;
+            /** Format: double */
+            mtj_breakdown_ratio: number;
+            /** Format: double */
+            mtj_resistance_ohm: number;
+            /** Format: double */
+            mtj_tmr: number;
+            point_index: number;
+            /** Format: double */
+            rf_power_dbm: number;
+            /** Format: double */
+            rf_power_w: number;
+            /** Format: double */
+            rf_to_dc_efficiency: number;
+            snapshot_zarr_group?: string | null;
+            /** Format: double */
+            spin_diode_in_phase_v: number;
+            /** Format: double */
+            spin_diode_quadrature_v: number;
+            /** Format: double */
+            spin_diode_rectified_voltage_v: number;
+            /** Format: double */
+            spin_diode_sensitivity_v_per_w: number;
+            status: string;
+            steps_per_cycle: number;
+            /** Format: int32 */
+            vortex_core_chirality?: number | null;
+            /** Format: double */
+            vortex_core_local_energy_j?: number | null;
+            /** Format: int32 */
+            vortex_core_polarity?: number | null;
+            /** Format: double */
+            vortex_core_radius_m?: number | null;
+            /** Format: double */
+            vortex_core_x_m?: number | null;
+            /** Format: double */
+            vortex_core_y_m?: number | null;
+            vortex_multi_core_detected?: boolean | null;
+        };
+        MtjSweepExecutionProvenanceSchema: {
+            fallback?: string | null;
+            requested_backend: string;
+            requested_device: string;
+            requested_precision: string;
+            resolved_backend: string;
+            resolved_device: string;
+            resolved_precision: string;
+        };
+        MtjSweepManifestSchema: {
+            circuit_id?: string | null;
+            completed_points: number;
+            diagnostic_code?: string | null;
+            execution_provenance?: unknown;
+            /** Format: double */
+            max_breakdown_ratio: number;
+            point_count: number;
+            points_json: string;
+            schema_version: string;
+            status: string;
+            stop_reason?: string | null;
+            study_kind: string;
+            zarr_store: string;
+        };
+        MtjValidationCandidate: {
+            /** @enum {string} */
+            kind: "tunnel_barrier";
+            operation: components["schemas"]["MtjAuthoringOperation"];
+            path_id?: string | null;
+            resource: components["schemas"]["SceneTunnelBarrier"];
+        } | {
+            /** @enum {string} */
+            kind: "exchange_bias";
+            operation: components["schemas"]["MtjAuthoringOperation"];
+            path_id?: string | null;
+            resource: components["schemas"]["SceneExchangeBiasInterface"];
+        } | {
+            /** @enum {string} */
+            kind: "interfacial_anisotropy";
+            operation: components["schemas"]["MtjAuthoringOperation"];
+            path_id?: string | null;
+            resource: components["schemas"]["SceneInterfacialAnisotropy"];
+        } | {
+            /** @enum {string} */
+            kind: "external_circuit";
+            operation: components["schemas"]["MtjAuthoringOperation"];
+            path_id?: string | null;
+            resource: components["schemas"]["SceneExternalCircuit"];
+        } | {
+            /** @enum {string} */
+            kind: "scene";
+        };
+        MtjValidationIssue: {
+            code: string;
+            message: string;
+            path: string;
+            severity: string;
+        };
+        MtjValidationRequest: {
+            /** Format: int64 */
+            base_revision: number;
+            candidate: components["schemas"]["MtjValidationCandidate"];
+            validation_version: string;
+        };
+        MtjValidationResponse: {
+            capability_status: string;
+            issues: components["schemas"]["MtjValidationIssue"][];
+            requested_lane?: string | null;
+            resolved_lane?: string | null;
+            /** Format: int64 */
+            scene_revision: number;
+            valid: boolean;
+            validation_version: string;
         };
         NullableF64PatchValue: number | null;
         NullableStringPatchValue: string | null;
@@ -20630,6 +21530,10 @@ export interface components {
          * @enum {string}
          */
         SceneArraySpacingMode: "lattice_step" | "bounding_box_gap";
+        /** @enum {string} */
+        SceneAxialCapSelector: "top" | "bottom";
+        /** @enum {string} */
+        SceneBoxFaceSelector: "top" | "bottom" | "left" | "right" | "front" | "back";
         SceneChargeBoundary: {
             id: string;
             /** @enum {string} */
@@ -20748,7 +21652,13 @@ export interface components {
         /** @enum {string} */
         SceneEnvelopeInterpolation: "linear" | "previous";
         /** @enum {string} */
+        SceneExchangeBiasAfModel: "static_unidirectional" | "mauri_domain_wall" | "granular_thermal_af";
+        SceneExchangeBiasInterface: components["schemas"]["KnownSceneExchangeBiasInterface"] | components["schemas"]["UnsupportedAuthoringRecord"];
+        /** @enum {string} */
         SceneExchangeCouplingMode: "harmonic_mean" | "explicit" | "disabled";
+        SceneExternalCircuit: components["schemas"]["KnownSceneExternalCircuit"] | components["schemas"]["UnsupportedAuthoringRecord"];
+        /** @enum {string} */
+        SceneExternalCircuitTopology: "four_terminal" | "two_terminal_with_field_line" | "series_rectenna";
         SceneImpressedPotentialJump: {
             drive_id: string;
             /** Format: double */
@@ -20780,6 +21690,7 @@ export interface components {
             preset_version?: number;
             texture_transform?: components["schemas"]["SceneTextureTransform3D"];
         };
+        SceneInterfacialAnisotropy: components["schemas"]["KnownSceneInterfacialAnisotropy"] | components["schemas"]["UnsupportedAuthoringRecord"];
         SceneLinearTransportSolverPolicy: {
             /** Format: double */
             absolute_tolerance: number;
@@ -20963,6 +21874,8 @@ export interface components {
             name: string;
             source_of_truth: string;
         };
+        /** @enum {string} */
+        SceneMultilayerAxis: "x" | "y" | "z";
         SceneObjectRegion: {
             enabled?: boolean;
             frame?: components["schemas"]["SceneRegionFrame"];
@@ -21031,6 +21944,7 @@ export interface components {
             visualization_hint?: {
                 [key: string]: unknown;
             };
+            voronoi_fields?: components["schemas"]["SceneVoronoiParameterField"][];
         };
         SceneOerstedField: components["schemas"]["KnownSceneOerstedField"] | components["schemas"]["UnsupportedAuthoringRecord"];
         /** @enum {string} */
@@ -21237,7 +22151,10 @@ export interface components {
             electric_bcs?: {
                 [key: string]: unknown;
             }[];
+            exchange_bias_interfaces?: components["schemas"]["SceneExchangeBiasInterface"][];
+            external_circuits?: components["schemas"]["SceneExternalCircuit"][];
             field_drives?: components["schemas"]["FieldDriveListStateResource"];
+            interfacial_anisotropies?: components["schemas"]["SceneInterfacialAnisotropy"][];
             magnetization_assets?: {
                 [key: string]: unknown;
             }[];
@@ -21277,6 +22194,7 @@ export interface components {
             } & {
                 [key: string]: unknown;
             }) | null;
+            tunnel_barriers?: components["schemas"]["SceneTunnelBarrier"][];
             universe?: {
                 [key: string]: unknown;
             } | null;
@@ -21425,6 +22343,30 @@ export interface components {
             orientation: number[];
             surface_id: string;
         };
+        SceneSurfaceSelector: {
+            face: components["schemas"]["SceneBoxFaceSelector"];
+            /** @enum {string} */
+            kind: "box_face";
+            object_id: string;
+        } | {
+            cap: components["schemas"]["SceneAxialCapSelector"];
+            /** @enum {string} */
+            kind: "axial_cap";
+            object_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "interface_marker";
+            marker_name: string;
+            minus_object_id: string;
+            normal: number[];
+            plus_object_id: string;
+        } | {
+            axis: components["schemas"]["SceneMultilayerAxis"];
+            /** @enum {string} */
+            kind: "multilayer_face_pair";
+            lower_object_id: string;
+            upper_object_id: string;
+        };
         SceneTextureMapping: {
             axis_extent_mode?: string | null;
             /** Format: double */
@@ -21510,6 +22452,36 @@ export interface components {
         SceneTransportExecutionMode: "strict" | "extended";
         /** @enum {string} */
         SceneTransportPrecision: "single" | "double";
+        SceneTunnelBarrier: components["schemas"]["KnownSceneTunnelBarrier"] | components["schemas"]["UnsupportedAuthoringRecord"];
+        /** @enum {string} */
+        SceneTunnelBarrierFormulation: "broken_h1_robin" | "volumetric_effective_sigma";
+        /** @enum {string} */
+        SceneTunnelBreakdownPolicy: "abort_stage" | "warn_and_record";
+        /** @enum {string} */
+        SceneTunnelRefreshMode: "per_rk_stage" | "unit_bias_linear_scaling" | "magnetization_threshold";
+        /** @enum {string} */
+        SceneVoronoiAxisDistribution: "uniform3d" | "uniform_in_plane" | "cone_around_axis";
+        SceneVoronoiParameterField: {
+            axis_distribution: components["schemas"]["SceneVoronoiAxisDistribution"];
+            /** Format: double */
+            cone_angle_rad?: number | null;
+            cone_axis?: number[] | null;
+            /** Format: double */
+            gb_exchange_scale: number;
+            /** Format: double */
+            grain_size: number;
+            kind?: string;
+            /** Format: double */
+            ku1_mean: number;
+            /** Format: double */
+            ku1_std: number;
+            /** Format: double */
+            ms_std: number;
+            object_id: string;
+            schema_version?: string;
+            /** Format: int64 */
+            seed: number;
+        };
         /** @enum {string} */
         ScientificAssessmentStatusResource: "converged" | "tolerance_not_met" | "limit_reached" | "invalid" | "unassessed";
         ScratchSceneDocumentResource: {
@@ -24176,6 +25148,22 @@ export interface components {
         TrimVisualizationState: {
             axes: components["schemas"]["TrimAxisVisualizationAxes"];
             enabled: boolean;
+        };
+        TunnelBarrierCommitResource: {
+            committed_scene: components["schemas"]["SceneResource"];
+            resource: components["schemas"]["SceneTunnelBarrier"];
+            /** Format: int64 */
+            scene_revision: number;
+        };
+        TunnelBarrierListResource: {
+            items: components["schemas"]["SceneTunnelBarrier"][];
+            /** Format: int64 */
+            scene_revision: number;
+        };
+        TunnelBarrierMutationRequest: {
+            /** Format: int64 */
+            base_revision: number;
+            resource: components["schemas"]["SceneTunnelBarrier"];
         };
         UniverseFitRequest: {
             /** Format: int64 */
@@ -28665,6 +29653,49 @@ export interface operations {
             };
         };
     };
+    analysis_get_sessions_current_analysis_bias_current_sweep_stage_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Study stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MtjBiasCurrentSweepResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MTJ bias-current sweep artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     analysis_get_sessions_current_analysis_eigen_branches_v2: {
         parameters: {
             query?: never;
@@ -30405,6 +31436,49 @@ export interface operations {
             };
         };
     };
+    analysis_get_sessions_current_analysis_iv_sweep_stage_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Study stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MtjIvSweepResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MTJ I-V sweep artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     analysis_get_sessions_current_analysis_postprocessing_definitions: {
         parameters: {
             query?: never;
@@ -31263,6 +32337,168 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_rf_frequency_sweep_stage_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Study stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MtjRfFrequencySweepResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MTJ RF spin-diode sweep artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_spatial_fft_stage_id: {
+        parameters: {
+            query?: {
+                /** @description Optional RF sweep point index (defaults to 0) */
+                point_index?: number;
+                /** @description Optional target frequency in Hz (defaults to point RF frequency) */
+                frequency_hz?: number;
+                /** @description Temporal window function: hann | rectangular */
+                window_function?: string;
+                /** @description Magnetization component: mx | my | mz | amplitude */
+                source_component?: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Study stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MtjSpatialFftMetadataResource"];
+                };
+            };
+            /** @description Invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MTJ spatial FFT snapshot artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_spatial_fft_stage_id_field_bin: {
+        parameters: {
+            query?: {
+                /** @description Optional RF sweep point index (defaults to 0) */
+                point_index?: number;
+                /** @description Optional target frequency in Hz (defaults to point RF frequency) */
+                frequency_hz?: number;
+                /** @description Temporal window function: hann | rectangular */
+                window_function?: string;
+                /** @description Magnetization component: mx | my | mz | amplitude */
+                source_component?: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Study stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description FMVP v2 binary spatial-FFT field ([amplitude, phase_rad]) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MTJ spatial FFT snapshot artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -40036,6 +41272,420 @@ export interface operations {
             };
         };
     };
+    model_get_sessions_current_model_exchange_bias_interfaces: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExchangeBiasListResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    model_post_sessions_current_model_exchange_bias_interfaces: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExchangeBiasMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExchangeBiasCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_current_model_exchange_bias_interfaces_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneExchangeBiasInterface"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_delete_sessions_current_model_exchange_bias_interfaces_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MtjAuthoringDeleteRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExchangeBiasCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_patch_sessions_current_model_exchange_bias_interfaces_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExchangeBiasMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExchangeBiasCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_current_model_external_circuits: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalCircuitListResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    model_post_sessions_current_model_external_circuits: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExternalCircuitMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalCircuitCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_current_model_external_circuits_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneExternalCircuit"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_delete_sessions_current_model_external_circuits_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MtjAuthoringDeleteRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalCircuitCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_patch_sessions_current_model_external_circuits_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExternalCircuitMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalCircuitCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     model_get_sessions_current_model_field_drives: {
         parameters: {
             query?: never;
@@ -40944,6 +42594,213 @@ export interface operations {
             };
         };
     };
+    model_get_sessions_current_model_interfacial_anisotropies: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InterfacialAnisotropyListResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    model_post_sessions_current_model_interfacial_anisotropies: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InterfacialAnisotropyMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InterfacialAnisotropyCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_current_model_interfacial_anisotropies_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneInterfacialAnisotropy"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_delete_sessions_current_model_interfacial_anisotropies_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MtjAuthoringDeleteRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InterfacialAnisotropyCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_patch_sessions_current_model_interfacial_anisotropies_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InterfacialAnisotropyMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InterfacialAnisotropyCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     model_get_sessions_current_model_magnetization_assets_asset_id: {
         parameters: {
             query?: never;
@@ -41386,6 +43243,49 @@ export interface operations {
             };
             /** @description No active workspace or material not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_post_sessions_current_model_mtj_validation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MtjValidationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MtjValidationResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -44171,6 +46071,213 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TransportValidationResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_current_model_tunnel_barriers: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TunnelBarrierListResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    model_post_sessions_current_model_tunnel_barriers: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TunnelBarrierMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TunnelBarrierCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_current_model_tunnel_barriers_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneTunnelBarrier"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_delete_sessions_current_model_tunnel_barriers_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MtjAuthoringDeleteRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TunnelBarrierCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_patch_sessions_current_model_tunnel_barriers_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TunnelBarrierMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TunnelBarrierCommitResource"];
                 };
             };
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
@@ -47109,6 +49216,51 @@ export interface operations {
             };
         };
     };
+    analysis_get_sessions_session_id_analysis_bias_current_sweep_stage_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Study stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MtjBiasCurrentSweepResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MTJ bias-current sweep artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     analysis_get_sessions_session_id_analysis_eigen_branches_v2: {
         parameters: {
             query?: never;
@@ -48964,6 +51116,51 @@ export interface operations {
             };
         };
     };
+    analysis_get_sessions_session_id_analysis_iv_sweep_stage_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Study stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MtjIvSweepResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MTJ I-V sweep artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     analysis_get_sessions_session_id_analysis_postprocessing_definitions: {
         parameters: {
             query?: never;
@@ -49861,6 +52058,174 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_rf_frequency_sweep_stage_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Study stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MtjRfFrequencySweepResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MTJ RF spin-diode sweep artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_spatial_fft_stage_id: {
+        parameters: {
+            query?: {
+                /** @description Optional RF sweep point index (defaults to 0) */
+                point_index?: number;
+                /** @description Optional target frequency in Hz (defaults to point RF frequency) */
+                frequency_hz?: number;
+                /** @description Temporal window function: hann | rectangular */
+                window_function?: string;
+                /** @description Magnetization component: mx | my | mz | amplitude */
+                source_component?: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Study stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MtjSpatialFftMetadataResource"];
+                };
+            };
+            /** @description Invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MTJ spatial FFT snapshot artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_spatial_fft_stage_id_field_bin: {
+        parameters: {
+            query?: {
+                /** @description Optional RF sweep point index (defaults to 0) */
+                point_index?: number;
+                /** @description Optional target frequency in Hz (defaults to point RF frequency) */
+                frequency_hz?: number;
+                /** @description Temporal window function: hann | rectangular */
+                window_function?: string;
+                /** @description Magnetization component: mx | my | mz | amplitude */
+                source_component?: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Study stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description FMVP v2 binary spatial-FFT field ([amplitude, phase_rad]) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MTJ spatial FFT snapshot artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -58958,6 +61323,444 @@ export interface operations {
             };
         };
     };
+    model_get_sessions_session_id_model_exchange_bias_interfaces: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExchangeBiasListResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    model_post_sessions_session_id_model_exchange_bias_interfaces: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExchangeBiasMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExchangeBiasCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_session_id_model_exchange_bias_interfaces_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneExchangeBiasInterface"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_delete_sessions_session_id_model_exchange_bias_interfaces_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MtjAuthoringDeleteRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExchangeBiasCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_patch_sessions_session_id_model_exchange_bias_interfaces_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExchangeBiasMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExchangeBiasCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_session_id_model_external_circuits: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalCircuitListResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    model_post_sessions_session_id_model_external_circuits: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExternalCircuitMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalCircuitCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_session_id_model_external_circuits_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneExternalCircuit"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_delete_sessions_session_id_model_external_circuits_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MtjAuthoringDeleteRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalCircuitCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_patch_sessions_session_id_model_external_circuits_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExternalCircuitMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalCircuitCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     model_get_sessions_session_id_model_field_drives: {
         parameters: {
             query?: never;
@@ -59912,6 +62715,225 @@ export interface operations {
             };
         };
     };
+    model_get_sessions_session_id_model_interfacial_anisotropies: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InterfacialAnisotropyListResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    model_post_sessions_session_id_model_interfacial_anisotropies: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InterfacialAnisotropyMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InterfacialAnisotropyCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_session_id_model_interfacial_anisotropies_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneInterfacialAnisotropy"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_delete_sessions_session_id_model_interfacial_anisotropies_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MtjAuthoringDeleteRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InterfacialAnisotropyCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_patch_sessions_session_id_model_interfacial_anisotropies_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InterfacialAnisotropyMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InterfacialAnisotropyCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     model_get_sessions_session_id_model_magnetization_assets_asset_id: {
         parameters: {
             query?: never;
@@ -60375,6 +63397,52 @@ export interface operations {
             };
             /** @description No active workspace or material not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_post_sessions_session_id_model_mtj_validation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MtjValidationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MtjValidationResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -63308,6 +66376,225 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TransportValidationResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_session_id_model_tunnel_barriers: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TunnelBarrierListResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    model_post_sessions_session_id_model_tunnel_barriers: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TunnelBarrierMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TunnelBarrierCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_get_sessions_session_id_model_tunnel_barriers_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneTunnelBarrier"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_delete_sessions_session_id_model_tunnel_barriers_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MtjAuthoringDeleteRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TunnelBarrierCommitResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_patch_sessions_session_id_model_tunnel_barriers_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TunnelBarrierMutationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TunnelBarrierCommitResource"];
                 };
             };
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */

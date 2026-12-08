@@ -769,10 +769,12 @@ fn validate_planned_execution(
     let resolution_engine = execution
         .resolution()
         .map(|resolution| resolution.resolved_engine);
-    let explicit_gpu_floquet_resolution = execution.resolution().is_some_and(|resolution| {
-        resolution.selection_reason
-            == "fem_eigen.floquet_airbox_dynamic_demag.explicit_gpu"
-            && resolution.requested_device == fullmag_ir::ExecutionDevice::Gpu
+    let gpu_floquet_resolution = execution.resolution().is_some_and(|resolution| {
+        ((resolution.selection_reason == "fem_eigen.floquet_airbox_dynamic_demag.explicit_gpu"
+            && resolution.requested_device == fullmag_ir::ExecutionDevice::Gpu)
+            || (resolution.selection_reason
+                == "fem_eigen.floquet_airbox_dynamic_demag.auto_runtime_gpu"
+                && resolution.requested_device == fullmag_ir::ExecutionDevice::Auto))
             && resolution.resolved_device == fullmag_ir::ExecutionDevice::Gpu
             && bounded_floquet_gpu
     });
@@ -782,7 +784,7 @@ fn validate_planned_execution(
             bounded_floquet || (bounded_k0 && dynamic_resolution_scope)
         }
         Some(fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov) => {
-            bounded_k0 || explicit_gpu_floquet_resolution
+            bounded_k0 || gpu_floquet_resolution
         }
         Some(fullmag_ir::FemEigenEngineIR::Auto) | None => false,
     };

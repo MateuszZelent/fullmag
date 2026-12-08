@@ -2420,6 +2420,178 @@ mod output_publication_tests {
     }
 
     #[test]
+    fn floquet_gpu_cudss_path_promotes_merged_solver_diagnostics_and_rejects_mixed_fallback() {
+        let mut plan = residual_transport_test_plan();
+        plan.operator.kind = fullmag_ir::EigenOperatorIR::Full2x2;
+        plan.operator.include_demag = true;
+        plan.enable_demag = true;
+        plan.spin_wave_bc = fullmag_ir::SpinWaveBoundaryConditionIR::Config(
+            fullmag_ir::SpinWaveBoundaryConfigIR {
+                kind: fullmag_ir::SpinWaveBoundaryKindIR::Floquet,
+                boundary_pair_id: Some("x_faces".into()),
+                pair_ids: Vec::new(),
+                phase_convention: fullmag_ir::PhaseConventionIR::default(),
+                surface_anisotropy_ks: None,
+                surface_anisotropy_axis: None,
+            },
+        );
+        plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: 2.5e9,
+            frequency_max_hz: 11.5e9,
+        };
+        plan.k_sampling = Some(fullmag_ir::KSamplingIR::Path {
+            points: vec![
+                fullmag_ir::KPointIR {
+                    label: Some("G".into()),
+                    k_vector: [0.0, 0.0, 0.0],
+                },
+                fullmag_ir::KPointIR {
+                    label: Some("Y".into()),
+                    k_vector: [0.0, 3.141592653589793e6, 0.0],
+                },
+            ],
+            samples_per_segment: vec![1],
+            closed: false,
+        });
+
+        let make_sample_diag = |model: &str, engine: &str, demag_kind: &str| {
+            serde_json::json!({
+                "solver_model": model,
+                "solver_adapter": model,
+                "engine_id": engine,
+                "resolved_solver_family": "device_resident_block_ritz_shift_invert",
+                "spectral_transform": "shift_invert",
+                "execution_lane": "production_gpu",
+                "algebraic_form": "full_coupled_descriptor",
+                "matrix_equation": "A x = lambda B x; x = [q, phi]",
+                "phasor_convention": "exp_plus_i_omega_t",
+                "eigenvalue_mapping": "lambda_imag_positive_frequency",
+                "frequency_mapping": "frequency_hz = Im(lambda)/(2*pi) for the accepted positive-frequency branch",
+                "demag_kind": demag_kind,
+                "assembly_kind": "mfem_weak_form_shared_domain",
+                "eigensolver_operator_kind": "augmented_floquet_cudss_cuda",
+                "production_solver_available": true,
+                "production_native_solver_available": true,
+                "production_gyrotropic_mapping": true,
+                "gpu_device_resident_modal_eigensolver": true,
+                "persistent_solver_context": true,
+                "scalable_selected_spectrum": true,
+                "device_residency_verified": true,
+                "host_ritz_extraction": false,
+                "fallback_used": false,
+                "cpu_fallback": "disabled",
+                "validation_only": false,
+                "production_implication": true,
+            })
+        };
+        let gamma_diag = make_sample_diag(
+            "k0_poisson_airbox_gpu_augmented_cudss",
+            "native_fem.frequency_domain.k0_poisson_airbox_gpu_augmented_cudss.v1",
+            "periodic_airbox_k0",
+        );
+        let floquet_diag = make_sample_diag(
+            "floquet_airbox_gpu_augmented_cudss",
+            "native_fem.frequency_domain.floquet_airbox_gpu_augmented_cudss.v1",
+            "floquet_airbox",
+        );
+
+        for diag in [&gamma_diag, &floquet_diag] {
+            let summary = serde_json::json!({ "solver_diagnostics": diag });
+            let artifact = AuxiliaryArtifact {
+                relative_path: "eigen/metadata/eigen_summary.json".into(),
+                bytes: serde_json::to_vec(&summary).unwrap(),
+            };
+            assert_eq!(
+                eigen_path_single_k_solver_model(&plan, &[artifact]),
+                crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov
+            );
+        }
+
+        let solver_model = crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov;
+        let result = crate::eigen::PathSolveResult {
+            gamma0_rad_s_per_a_m: plan.gyromagnetic_ratio,
+            samples: vec![
+                crate::eigen::SingleKSolveResult {
+                    sample: crate::eigen::KSampleDescriptor {
+                        sample_index: 0,
+                        label: Some("G".into()),
+                        segment_index: Some(0),
+                        path_s: 0.0,
+                        t_in_segment: 0.0,
+                        k_vector: [0.0, 0.0, 0.0],
+                    },
+                    modes: Vec::new(),
+                    relaxation_steps: 0,
+                    solver_model,
+                    solver_notes: Vec::new(),
+                    solver_diagnostics: Some(gamma_diag),
+                },
+                crate::eigen::SingleKSolveResult {
+                    sample: crate::eigen::KSampleDescriptor {
+                        sample_index: 1,
+                        label: Some("Y".into()),
+                        segment_index: Some(0),
+                        path_s: 1.0,
+                        t_in_segment: 1.0,
+                        k_vector: [0.0, 3.141592653589793e6, 0.0],
+                    },
+                    modes: Vec::new(),
+                    relaxation_steps: 0,
+                    solver_model,
+                    solver_notes: Vec::new(),
+                    solver_diagnostics: Some(floquet_diag),
+                },
+            ],
+            branches: Vec::new(),
+            solver_model,
+            notes: Vec::new(),
+            include_demag: true,
+            dispersion_validation: None,
+            k0_kittel_validation: None,
+            solver_policy: None,
+            dispersion_analytic_reference: None,
+            k0_kittel_periodic_airbox_demag: None,
+        };
+        let selected = BTreeSet::new();
+        let diagnostics = eigen_path_solver_diagnostics(
+            FemEngine::NativeGpu,
+            &plan,
+            &result,
+            &selected,
+        );
+        assert_eq!(diagnostics["solver_model"], "floquet_airbox_gpu_augmented_cudss");
+        assert_eq!(
+            diagnostics["engine_id"],
+            "native_fem.frequency_domain.floquet_airbox_gpu_augmented_cudss.v1"
+        );
+        assert_eq!(diagnostics["execution_lane"], "production_gpu");
+        assert_eq!(diagnostics["production_solver_available"], true);
+        assert_eq!(diagnostics["gpu_device_resident_modal_eigensolver"], true);
+        assert_eq!(diagnostics["fallback_used"], false);
+        assert_eq!(
+            diagnostics["frequency_window_solver_policy"],
+            "cudss_sylvester_inertia_window"
+        );
+
+        let mut fallback_result = result.clone();
+        fallback_result.samples[1]
+            .solver_diagnostics
+            .as_mut()
+            .unwrap()["fallback_used"] = serde_json::json!(true);
+        let fallback_diagnostics = eigen_path_solver_diagnostics(
+            FemEngine::NativeGpu,
+            &plan,
+            &fallback_result,
+            &selected,
+        );
+        assert_ne!(
+            fallback_diagnostics["solver_model"],
+            "floquet_airbox_gpu_augmented_cudss"
+        );
+        assert_ne!(fallback_diagnostics["execution_lane"], "production_gpu");
+    }
+
+    #[test]
     fn conflicting_signed_sample_sidecars_fail_before_deduplication() {
         let path = "eigen/metadata/sample_0007/certified_fem_equilibrium_fields.v2.json";
         let artifact = |bytes: &[u8]| AuxiliaryArtifact {
@@ -2776,8 +2948,12 @@ pub(super) fn eigen_path_single_k_solver_model(
             && execution_lane == Some("production_gpu")
             && (solver_model == Some("k0_poisson_airbox_gpu_petsc_slepc")
                 || solver_model == Some("k0_poisson_airbox_gpu_modal_device_krylov")
+                || solver_model == Some("k0_poisson_airbox_gpu_augmented_cudss")
+                || solver_model == Some("floquet_airbox_gpu_augmented_cudss")
                 || solver_adapter == Some("k0_poisson_airbox_gpu_petsc_slepc")
-                || solver_adapter == Some("k0_poisson_airbox_gpu_modal_device_krylov"))
+                || solver_adapter == Some("k0_poisson_airbox_gpu_modal_device_krylov")
+                || solver_adapter == Some("k0_poisson_airbox_gpu_augmented_cudss")
+                || solver_adapter == Some("floquet_airbox_gpu_augmented_cudss"))
             && diagnostics.is_some_and(eigen_path_gpu_modal_device_contract)
         {
             return crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov;
@@ -3930,8 +4106,142 @@ pub(super) fn eigen_path_solver_diagnostics(
                 );
             }
         }
+    } else if let Some(sample_identity) =
+        homogeneous_floquet_gpu_cudss_sample_identity(plan, result)
+    {
+        if let Some(object) = diagnostics.as_object_mut() {
+            for field in [
+                "solver_model",
+                "engine_id",
+                "resolved_solver_family",
+                "spectral_transform",
+                "solver_adapter",
+                "execution_lane",
+                "algebraic_form",
+                "matrix_equation",
+                "phasor_convention",
+                "eigenvalue_mapping",
+                "frequency_mapping",
+                "demag_kind",
+                "assembly_kind",
+                "eigensolver_operator_kind",
+                "production_solver_available",
+                "production_native_solver_available",
+                "production_gyrotropic_mapping",
+                "gpu_device_resident_modal_eigensolver",
+                "device_residency_verified",
+                "fallback_used",
+                "cpu_fallback",
+                "validation_only",
+            ] {
+                if let Some(value) = sample_identity.get(field) {
+                    object.insert(field.to_string(), value.clone());
+                }
+            }
+            if matches!(plan.target, fullmag_ir::EigenTargetIR::FrequencyWindow { .. }) {
+                object.insert(
+                    "frequency_window_solver_policy".to_string(),
+                    serde_json::json!("cudss_sylvester_inertia_window"),
+                );
+            }
+        }
     }
     diagnostics
+}
+
+fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
+    plan: &FemEigenPlanIR,
+    result: &'a crate::eigen::PathSolveResult,
+) -> Option<&'a serde_json::Value> {
+    let plan_has_nonzero_k = match plan.k_sampling.as_ref() {
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
+            k_vector.iter().all(|component| component.is_finite())
+                && k_vector.iter().any(|component| component.abs() > 0.0)
+        }
+        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
+            !points.is_empty()
+                && points
+                    .iter()
+                    .all(|point| point.k_vector.iter().all(|component| component.is_finite()))
+                && points.iter().any(|point| {
+                    point
+                        .k_vector
+                        .iter()
+                        .any(|component| component.abs() > 0.0)
+                })
+        }
+        None => false,
+    };
+    if result.solver_model != crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov
+        || !result
+            .samples
+            .iter()
+            .all(|sample| sample.solver_model == result.solver_model)
+        || !plan.enable_demag
+        || !plan.operator.include_demag
+        || !plan_has_nonzero_k
+        || !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+        || !matches!(
+            plan.spin_wave_bc.kind(),
+            fullmag_ir::SpinWaveBoundaryKindIR::Floquet
+        )
+        || !result.samples.iter().all(|sample| {
+            sample
+                .sample
+                .k_vector
+                .iter()
+                .all(|component| component.is_finite())
+        })
+    {
+        return None;
+    }
+
+    let mut nonzero_k_identity: Option<&'a serde_json::Value> = None;
+    for sample in &result.samples {
+        let diagnostics = sample.solver_diagnostics.as_ref()?;
+        let is_nonzero_k = sample
+            .sample
+            .k_vector
+            .iter()
+            .any(|component| component.abs() > 0.0);
+        let solver_model = diagnostics
+            .get("solver_model")
+            .and_then(serde_json::Value::as_str);
+        let expected_model = if is_nonzero_k {
+            Some("floquet_airbox_gpu_augmented_cudss")
+        } else {
+            Some("k0_poisson_airbox_gpu_augmented_cudss")
+        };
+        if solver_model != expected_model
+            || diagnostics
+                .get("execution_lane")
+                .and_then(serde_json::Value::as_str)
+                != Some("production_gpu")
+            || diagnostics
+                .get("production_solver_available")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            || diagnostics
+                .get("production_native_solver_available")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            || diagnostics
+                .get("production_gyrotropic_mapping")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            || diagnostics
+                .get("fallback_used")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+            || !eigen_path_gpu_modal_device_contract(diagnostics)
+        {
+            return None;
+        }
+        if is_nonzero_k && nonzero_k_identity.is_none() {
+            nonzero_k_identity = Some(diagnostics);
+        }
+    }
+    nonzero_k_identity
 }
 
 fn homogeneous_floquet_cpu_schur_sample_identity<'a>(

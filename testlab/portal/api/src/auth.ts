@@ -45,6 +45,7 @@ const VALID_TOKEN_SCOPES = new Set<ApiTokenScope>([
   "provisioner",
   "reporter",
   "operator",
+  "ci:ingest",
 ]);
 
 function signState(rawNonce: string, secret: string, ttlSeconds = 600): string {
@@ -223,6 +224,26 @@ export class AuthController {
       worker_type: token.worker_type,
       allowed_environment_ids: token.allowed_environment_ids,
     };
+  }
+
+  requireCiIngestPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
+    const principal = this.resolveOptionalPrincipal(req);
+    if (!principal) {
+      throw new TestLabError(
+        401,
+        "AUTH_REQUIRED",
+        "Wymagane poświadczenie CI (Bearer token z zakresem 'ci:ingest' lub sesja operatora).",
+      );
+    }
+    if (
+      principal.kind === "api_token" &&
+      principal.apiToken &&
+      !principal.apiToken.scopes.includes("ci:ingest") &&
+      !principal.apiToken.scopes.includes("operator")
+    ) {
+      throw new ForbiddenError("Ten token API nie posiada uprawnień 'ci:ingest' ani 'operator'.");
+    }
+    return principal;
   }
 
   hasProvisionerApiToken(rawBearerToken: string): boolean {
@@ -495,7 +516,12 @@ export class AuthController {
         scopes.push(sc as ApiTokenScope);
       }
       const hasPrivilegedScope = scopes.some(
-        (sc) => sc === "operator" || sc === "provisioner" || sc === "worker:solver" || sc === "worker:ui",
+        (sc) =>
+          sc === "operator" ||
+          sc === "provisioner" ||
+          sc === "worker:solver" ||
+          sc === "worker:ui" ||
+          sc === "ci:ingest",
       );
       if (hasPrivilegedScope && !principal.isAdmin) {
         throw new ForbiddenError(

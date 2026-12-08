@@ -63,6 +63,10 @@ _SCENE_DOCUMENT_FIELDS = frozenset(
         "acoustic_drives",
         "mechanical_bcs",
         "mechanical_interfaces",
+        "tunnel_barriers",
+        "exchange_bias_interfaces",
+        "interfacial_anisotropies",
+        "external_circuits",
         # Read-only compatibility input accepted by the existing builder.
         "oersted_terms",
     }

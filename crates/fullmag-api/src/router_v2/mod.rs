@@ -416,6 +416,54 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             post(handlers::model::validate_transport_candidate),
         )
         .route(
+            "/v2/sessions/current/model/tunnel-barriers",
+            get(handlers::model::get_tunnel_barriers)
+                .post(handlers::model::create_tunnel_barrier),
+        )
+        .route(
+            "/v2/sessions/current/model/tunnel-barriers/:id",
+            get(handlers::model::get_tunnel_barrier)
+                .patch(handlers::model::patch_tunnel_barrier)
+                .delete(handlers::model::delete_tunnel_barrier),
+        )
+        .route(
+            "/v2/sessions/current/model/exchange-bias-interfaces",
+            get(handlers::model::get_exchange_bias_interfaces)
+                .post(handlers::model::create_exchange_bias_interface),
+        )
+        .route(
+            "/v2/sessions/current/model/exchange-bias-interfaces/:id",
+            get(handlers::model::get_exchange_bias_interface)
+                .patch(handlers::model::patch_exchange_bias_interface)
+                .delete(handlers::model::delete_exchange_bias_interface),
+        )
+        .route(
+            "/v2/sessions/current/model/interfacial-anisotropies",
+            get(handlers::model::get_interfacial_anisotropies)
+                .post(handlers::model::create_interfacial_anisotropy),
+        )
+        .route(
+            "/v2/sessions/current/model/interfacial-anisotropies/:id",
+            get(handlers::model::get_interfacial_anisotropy)
+                .patch(handlers::model::patch_interfacial_anisotropy)
+                .delete(handlers::model::delete_interfacial_anisotropy),
+        )
+        .route(
+            "/v2/sessions/current/model/external-circuits",
+            get(handlers::model::get_external_circuits)
+                .post(handlers::model::create_external_circuit),
+        )
+        .route(
+            "/v2/sessions/current/model/external-circuits/:id",
+            get(handlers::model::get_external_circuit)
+                .patch(handlers::model::patch_external_circuit)
+                .delete(handlers::model::delete_external_circuit),
+        )
+        .route(
+            "/v2/sessions/current/model/mtj-validation",
+            post(handlers::model::validate_mtj_candidate),
+        )
+        .route(
             "/v2/sessions/current/model/spin-torques",
             get(handlers::model::get_spin_torques)
                 .post(handlers::model::create_spin_torque),
@@ -1453,6 +1501,26 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/analysis/results/runs/:run_id/datasets/:dataset_id",
             get(handlers::analysis::get_analysis_result_dataset_manifest),
+        )
+        .route(
+            "/v2/sessions/current/analysis/iv-sweep/:stage_id",
+            get(handlers::analysis::get_mtj_iv_sweep),
+        )
+        .route(
+            "/v2/sessions/current/analysis/bias-current-sweep/:stage_id",
+            get(handlers::analysis::get_mtj_bias_current_sweep),
+        )
+        .route(
+            "/v2/sessions/current/analysis/rf-frequency-sweep/:stage_id",
+            get(handlers::analysis::get_mtj_rf_frequency_sweep),
+        )
+        .route(
+            "/v2/sessions/current/analysis/spatial-fft/:stage_id",
+            get(handlers::analysis::get_mtj_spatial_fft_metadata),
+        )
+        .route(
+            "/v2/sessions/current/analysis/spatial-fft/:stage_id/field.bin",
+            get(handlers::analysis::get_mtj_spatial_fft_field_binary),
         )
         .route(
             "/v2/sessions/current/analysis/hysteresis/:stage_id/points",

@@ -9,6 +9,9 @@ import type {
   AttemptStageKey,
   AttemptStageStatus,
   AttemptTelemetrySummary,
+  AttemptTestCaseInput,
+  BuildIdentitySnapshot,
+  ExecutionLane,
   ScenarioMode,
   Verdict,
   WorkerClaimAssignment,
@@ -26,6 +29,9 @@ export interface ProvisionedTargetResult {
   readonly checkoutId: string;
   readonly branch: string;
   readonly commitSha: string;
+  readonly commitDate: string | null;
+  readonly dirty: boolean;
+  readonly sourceSnapshotSha256: string | null;
   readonly composeProject: string;
   readonly reusedRunningGroup: boolean;
   readonly backendContainer: string | null;
@@ -34,6 +40,18 @@ export interface ProvisionedTargetResult {
   readonly tempDir: string | null;
   readonly attachedNetwork: string | null;
   readonly attachedContainer: string | null;
+}
+
+export interface RepoSuiteExecutionResult {
+  readonly checkoutId: string;
+  readonly branch: string;
+  readonly commitSha: string;
+  readonly commitDate: string | null;
+  readonly dirty: boolean;
+  readonly sourceSnapshotSha256: string | null;
+  readonly exitCode: number;
+  readonly durationMs: number;
+  readonly cases: readonly AttemptTestCaseInput[];
 }
 
 export interface AttemptExecutionContext {
@@ -76,10 +94,21 @@ export interface AttemptExecutionContext {
   }) => Promise<void>;
   readonly provisionFullmagCheckout: (options: {
     checkoutId: string;
+    targetCommit?: string | null;
+    nodeId?: string | null;
+    needsFrontend?: boolean;
     mode?: "reuse_or_build" | "rebuild";
     gpuAccess?: "auto" | "disabled" | "required";
     stageKey?: AttemptStageKey;
   }) => Promise<ProvisionedTargetResult>;
+  readonly runRepoSuite: (options: {
+    checkoutId: string;
+    repoSuiteKey: string;
+    targetCommit?: string | null;
+    nodeId?: string | null;
+    stageKey?: AttemptStageKey;
+  }) => Promise<RepoSuiteExecutionResult>;
+  readonly fetchFullmagBuildIdentity: (apiBaseUrl: string) => Promise<BuildIdentitySnapshot | null>;
   readonly cleanupFullmagEphemeralDir: (options: {
     checkoutId: string;
     backendContainer?: string | null;
@@ -111,9 +140,14 @@ export interface AttemptExecutionResult {
   readonly targetConfirmedStopped?: boolean;
   readonly resolvedProfile?: string;
   readonly targetSoftwareVersion?: string;
+  readonly executedCommitSha?: string | null;
+  readonly executedCommitDate?: string | null;
+  readonly buildIdentity?: BuildIdentitySnapshot | null;
+  readonly resolvedLane?: ExecutionLane | null;
   readonly targetExecutionId?: string | null;
   readonly solverDurationMs?: number | null;
   readonly evidence?: readonly Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[];
+  readonly cases?: readonly AttemptTestCaseInput[];
   readonly telemetry?: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null;
   readonly message?: string;
 }
@@ -124,6 +158,7 @@ export interface WorkerRunnerLoopOptions {
   readonly client: WorkerProtocolClient;
   readonly workerId: string;
   readonly workerType: WorkerType;
+  readonly nodeId?: string | null;
   readonly supportedModes: readonly ScenarioMode[];
   readonly capabilities: readonly string[];
   readonly environmentIds?: readonly string[];
@@ -162,10 +197,19 @@ export class WorkerRunnerLoop {
     this.log = options.logger ?? defaultLogger;
   }
 
+  private get effectiveNodeId(): string {
+    return (
+      this.options.nodeId?.trim() ||
+      process.env.FULLMAGVALID_NODE_ID?.trim() ||
+      os.hostname()
+    );
+  }
+
   async register(): Promise<void> {
     await this.options.client.register({
       worker_id: this.options.workerId,
       worker_type: this.options.workerType,
+      node_id: this.effectiveNodeId,
       supported_modes: this.options.supportedModes,
       capabilities: this.options.capabilities,
       environment_ids: this.options.environmentIds,
@@ -180,6 +224,7 @@ export class WorkerRunnerLoop {
     const assignment = await this.options.client.claimNext({
       worker_id: this.options.workerId,
       worker_type: this.options.workerType,
+      node_id: this.effectiveNodeId,
       supported_modes: this.options.supportedModes,
       capabilities: this.options.capabilities,
       environment_ids: this.options.environmentIds,
@@ -479,7 +524,10 @@ export class WorkerRunnerLoop {
 
         const job = await this.options.client.requestProvision(assignment.attempt_id, {
           worker_id: this.options.workerId,
+          node_id: options.nodeId ?? assignment.requested_node_id ?? this.effectiveNodeId,
           checkout_id: options.checkoutId,
+          target_commit: options.targetCommit ?? assignment.requested_commit_sha ?? null,
+          needs_frontend: options.needsFrontend !== false,
           mode: options.mode ?? "reuse_or_build",
           gpu_access: options.gpuAccess ?? "auto",
         });
@@ -495,13 +543,19 @@ export class WorkerRunnerLoop {
           if (state.status === "ready" && state.result) {
             const evt = state.result;
             const ready: ProvisionedTargetResult = {
-              targetUrl: String(evt.target_url ?? ""),
+              targetUrl: String(evt.target_url ?? evt.backend_api_url ?? ""),
               backendApiUrl:
                 typeof evt.backend_api_url === "string" ? evt.backend_api_url : null,
               hostUrl: typeof evt.host_url === "string" ? evt.host_url : null,
               checkoutId: String(evt.checkout_id ?? options.checkoutId),
               branch: String(evt.branch ?? options.checkoutId),
               commitSha: String(evt.commit_sha ?? ""),
+              commitDate: typeof evt.commit_date === "string" ? evt.commit_date : null,
+              dirty: Boolean(evt.dirty),
+              sourceSnapshotSha256:
+                typeof evt.source_snapshot_sha256 === "string"
+                  ? evt.source_snapshot_sha256
+                  : null,
               composeProject: String(evt.compose_project ?? ""),
               reusedRunningGroup: Boolean(evt.reused_running_group),
               backendContainer:
@@ -514,7 +568,7 @@ export class WorkerRunnerLoop {
               attachedContainer:
                 typeof evt.attached_container === "string" ? evt.attached_container : null,
             };
-            if (!ready.targetUrl) {
+            if (!ready.targetUrl && !ready.backendApiUrl) {
               throw new Error("Provisioner nie zwrócił docelowego adresu URL kontenera Fullmag.");
             }
             return ready;
@@ -522,6 +576,90 @@ export class WorkerRunnerLoop {
           await new Promise((r) => setTimeout(r, 400));
         }
         throw new Error("Anulowano lub przekroczono czas oczekiwania na provisioner Fullmaga.");
+      };
+
+      const runRepoSuite: AttemptExecutionContext["runRepoSuite"] = async (options) => {
+        const stageKey = options.stageKey ?? "execution";
+        appendLog(
+          stageKey,
+          `Zlecanie izolowanego zestawu repo '${options.repoSuiteKey}' na checkout '${options.checkoutId}'...`,
+          "system",
+        );
+        await flushLogs();
+
+        const job = await this.options.client.requestProvision(assignment.attempt_id, {
+          worker_id: this.options.workerId,
+          node_id: options.nodeId ?? assignment.requested_node_id ?? this.effectiveNodeId,
+          checkout_id: options.checkoutId,
+          target_commit: options.targetCommit ?? assignment.requested_commit_sha ?? null,
+          needs_frontend: false,
+          mode: "repo_suite",
+          repo_suite_key: options.repoSuiteKey,
+        });
+
+        while (!abortController.signal.aborted) {
+          const state = await this.options.client.getProvisionJob(assignment.attempt_id, job.job_id);
+          if (state.status === "failed") {
+            throw new Error(state.error || `Izolowany zestaw '${options.repoSuiteKey}' zakończył się błędem.`);
+          }
+          if (state.status === "ready" && state.result) {
+            const evt = state.result;
+            return {
+              checkoutId: String(evt.checkout_id ?? options.checkoutId),
+              branch: String(evt.branch ?? options.checkoutId),
+              commitSha: String(evt.commit_sha ?? ""),
+              commitDate: typeof evt.commit_date === "string" ? evt.commit_date : null,
+              dirty: Boolean(evt.dirty),
+              sourceSnapshotSha256:
+                typeof evt.source_snapshot_sha256 === "string" ? evt.source_snapshot_sha256 : null,
+              exitCode: Number(evt.exit_code ?? 1),
+              durationMs: Number(evt.duration_ms ?? 1),
+              cases: Array.isArray(evt.cases) ? (evt.cases as AttemptTestCaseInput[]) : [],
+            };
+          }
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        throw new Error("Anulowano lub przekroczono czas oczekiwania na wykonanie zestawu repo.");
+      };
+
+      const fetchFullmagBuildIdentity: AttemptExecutionContext["fetchFullmagBuildIdentity"] = async (
+        apiBaseUrl,
+      ) => {
+        const cleanBase = apiBaseUrl.replace(/\/+$/, "");
+        try {
+          const res = await fetch(`${cleanBase}/v2/platform/openapi.json`, {
+            headers: { Accept: "application/json" },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!res.ok) return null;
+          const doc = (await res.json()) as {
+            info?: { version?: string };
+            "x-fullmag-build-identity"?: {
+              built_at_utc?: string;
+              git_commit?: string;
+              worktree_state?: string;
+              source_snapshot_sha256?: string;
+            };
+          };
+          const ident = doc["x-fullmag-build-identity"];
+          if (!ident) return null;
+          const wtState =
+            ident.worktree_state === "clean" ||
+            ident.worktree_state === "dirty" ||
+            ident.worktree_state === "unknown"
+              ? ident.worktree_state
+              : null;
+          return {
+            built_at_utc: typeof ident.built_at_utc === "string" ? ident.built_at_utc : null,
+            git_commit: typeof ident.git_commit === "string" ? ident.git_commit : null,
+            worktree_state: wtState,
+            source_snapshot_sha256:
+              typeof ident.source_snapshot_sha256 === "string" ? ident.source_snapshot_sha256 : null,
+            product_version: typeof doc.info?.version === "string" ? doc.info.version : null,
+          };
+        } catch {
+          return null;
+        }
       };
 
       // Unconditional cleanup runs even when the attempt aborted/timed out/failed.
@@ -569,6 +707,8 @@ export class WorkerRunnerLoop {
         flushLogs,
         pushLiveFrame,
         provisionFullmagCheckout,
+        runRepoSuite,
+        fetchFullmagBuildIdentity,
         cleanupFullmagEphemeralDir,
         uploadArtifact,
         uploadFile,
@@ -607,12 +747,17 @@ export class WorkerRunnerLoop {
         target_confirmed_stopped: outcome.targetConfirmedStopped,
         resolved_profile: outcome.resolvedProfile,
         target_software_version: outcome.targetSoftwareVersion,
+        executed_commit_sha: outcome.executedCommitSha,
+        executed_commit_date: outcome.executedCommitDate,
+        build_identity: outcome.buildIdentity,
+        resolved_lane: outcome.resolvedLane,
         target_execution_id:
           outcome.targetExecutionId !== undefined
             ? outcome.targetExecutionId
             : (currentTargetExecutionId ?? null),
         solver_duration_ms: outcome.solverDurationMs,
         evidence: outcome.evidence,
+        cases: outcome.cases,
         telemetry: outcome.telemetry,
         message: outcome.message,
       });

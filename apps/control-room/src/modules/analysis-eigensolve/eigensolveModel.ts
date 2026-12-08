@@ -19,7 +19,9 @@ import {
 } from "@/kernel/analysis";
 import type {
   AnalysisResultDatasetCatalogResource,
+  AnalysisResultDatasetManifestResource,
   AnalysisResultItemPageResource,
+  FrequencyDomainJsonArtifactResource,
 } from "@/kernel/api/apiTypes";
 import { minMaxFinite } from "@/shared/charts/ScientificEChart";
 import {
@@ -40,6 +42,7 @@ import {
 } from "@/shared/domain/analysis/modeDiagnostics";
 import {
   fetchRunScopedDatasetItems,
+  fetchRunScopedDatasetManifest,
   fetchRunScopedDatasets,
   type ControlRoomApiTargetLike,
   type RunScopedDatasetsQuery,
@@ -74,6 +77,35 @@ export interface EigenModeThumbnailGrid {
   readonly nu: number;
   readonly nv: number;
   readonly amplitude: Float64Array;
+}
+
+export interface EigenModeComponentParticipation {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export type EigenSpectrumKind = "k0_fmr" | "dispersion" | "fixed_k" | "finite_fmr" | "generic";
+
+export interface EigenSpectrumKPoint {
+  readonly sampleId: string;
+  readonly sampleIndex: number;
+  readonly label: string;
+  readonly kVector: readonly [number, number, number] | null;
+  readonly pathS: number;
+}
+
+export interface EigenSpectrumContext {
+  readonly kind: EigenSpectrumKind;
+  readonly shortBadge: string;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly sampleCount: number;
+  readonly kPoints: readonly EigenSpectrumKPoint[];
+  readonly externalFieldMT: number | null;
+  readonly freqRangeGHz: readonly [number, number] | null;
+  readonly hasComponentParticipation: boolean;
+  readonly hasEta: boolean;
 }
 
 export interface EigenModeEntry {
@@ -112,8 +144,18 @@ export interface EigenModeEntry {
   readonly stageId?: string;
   readonly sampleIndex?: number;
   readonly sampleId?: string;
+  readonly sampleLabel?: string | null;
   readonly branchId?: string;
   readonly kVectorRadPerM?: readonly [number, number, number];
+  readonly pathS?: number | null;
+  /** Optional static bias field magnitude |B0| in mT from solver metadata. */
+  readonly externalFieldMT?: number | null;
+  /** Optional dominant polarization tag from solver (e.g. "ip", "oop"). */
+  readonly dominantPolarization?: string | null;
+  /** Optional volume-weighted dynamic L2 component participation fractions (x, y, z). */
+  readonly componentParticipation?: EigenModeComponentParticipation | null;
+  /** Optional solver relative residual ||A x - lambda B x|| / ||x||. */
+  readonly residualRelativeL2?: number | null;
   readonly quantityId?: string;
   readonly snapshotId?: string;
   readonly discretization: "fdm" | "fem" | "trajectory";
@@ -146,6 +188,7 @@ export interface ResolvedEigensolveBundle {
   readonly modes: readonly EigenModeEntry[];
   readonly sortedModes: readonly EigenModeEntry[];
   readonly selectedMode: EigenModeEntry | null;
+  readonly spectrumContext: EigenSpectrumContext;
   readonly stiffness: ResolvedSignedStiffnessState;
   readonly overlapMatrix: ModeOverlapMatrixResult | null;
   readonly loadedVectorCount: number;
@@ -153,6 +196,276 @@ export interface ResolvedEigensolveBundle {
   readonly availableDerivedDatasets: readonly DerivedDataset[];
   readonly hasRealModes: boolean;
   readonly cacheScope: ModeVectorCacheScope;
+}
+
+const MU0_SI = 4 * Math.PI * 1e-7;
+const EIGEN_ZERO_K_TOL = 1e-12;
+
+/**
+ * Computes the normalized uniform-RF FMR coupling efficiency `eta_nu` in `[0, 1]`
+ * from a complex mode eigenvector. Only active (non-zero amplitude) magnetic
+ * nodes are included in `sum_i w_i` so zero-padded airbox nodes do not dilute
+ * the magnetic-volume coupling weight.
+ */
+export function computeUniformRfCouplingEta(
+  vector: ComplexModeVector,
+  weights?: ArrayLike<number> | null,
+): number {
+  const n = Math.min(
+    vector.reX.length,
+    vector.imX.length,
+    vector.reY.length,
+    vector.imY.length,
+    vector.reZ.length,
+    vector.imZ.length,
+  );
+  if (n <= 0) return Number.NaN;
+
+  let maxAmpSq = 0;
+  for (let i = 0; i < n; i += 1) {
+    const rx = vector.reX[i]!;
+    const ix = vector.imX[i]!;
+    const ry = vector.reY[i]!;
+    const iy = vector.imY[i]!;
+    const rz = vector.reZ[i]!;
+    const iz = vector.imZ[i]!;
+    const a2 = rx * rx + ix * ix + ry * ry + iy * iy + rz * rz + iz * iz;
+    if (a2 > maxAmpSq) maxAmpSq = a2;
+  }
+  if (!(maxAmpSq > 0)) return 0;
+  const activeThreshold = maxAmpSq * 1e-24;
+
+  let sumReX = 0;
+  let sumImX = 0;
+  let sumReY = 0;
+  let sumImY = 0;
+  let sumReZ = 0;
+  let sumImZ = 0;
+  let sumEnergy = 0;
+  let sumW = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const rx = vector.reX[i]!;
+    const ix = vector.imX[i]!;
+    const ry = vector.reY[i]!;
+    const iy = vector.imY[i]!;
+    const rz = vector.reZ[i]!;
+    const iz = vector.imZ[i]!;
+    const a2 = rx * rx + ix * ix + ry * ry + iy * iy + rz * rz + iz * iz;
+    if (a2 <= activeThreshold) continue;
+    const w = weights && i < weights.length ? Math.max(0, weights[i]!) : 1;
+    if (!(w > 0)) continue;
+    sumReX += w * rx;
+    sumImX += w * ix;
+    sumReY += w * ry;
+    sumImY += w * iy;
+    sumReZ += w * rz;
+    sumImZ += w * iz;
+    sumEnergy += w * a2;
+    sumW += w;
+  }
+
+  const denom = sumW * sumEnergy;
+  if (!(denom > 1e-30)) return 0;
+  const netSq =
+    sumReX * sumReX +
+    sumImX * sumImX +
+    sumReY * sumReY +
+    sumImY * sumImY +
+    sumReZ * sumReZ +
+    sumImZ * sumImZ;
+  return Math.max(0, Math.min(1, netSq / denom));
+}
+
+/**
+ * Evaluates a normalized Lorentzian FMR absorption envelope from discrete
+ * eigenmodes that have finite uniform RF coupling weights `eta_nu`.
+ */
+export function buildModalLorentzianEnvelope(
+  modes: readonly EigenModeEntry[],
+  alphaFallback = 0.01,
+  pointCount = 280,
+): { readonly freqsGHz: readonly number[]; readonly chiImag: readonly number[] } | null {
+  const active = modes.filter(
+    (m) => Number.isFinite(m.frequencyGHz) && Number.isFinite(m.eta) && m.eta > 0,
+  );
+  if (active.length === 0) return null;
+
+  let minF = Number.POSITIVE_INFINITY;
+  let maxF = Number.NEGATIVE_INFINITY;
+  let maxEta = 0;
+  for (const m of active) {
+    if (m.frequencyGHz < minF) minF = m.frequencyGHz;
+    if (m.frequencyGHz > maxF) maxF = m.frequencyGHz;
+    if (m.eta > maxEta) maxEta = m.eta;
+  }
+  const span = Math.max(0.5, maxF - minF);
+  const pad = Math.max(0.25, span * 0.08);
+  const fStart = Math.max(0, minF - pad);
+  const fEnd = maxF + pad;
+  const nPts = Math.max(64, pointCount);
+  const freqsGHz: number[] = [];
+  const raw: number[] = [];
+  let rawMax = 0;
+
+  for (let i = 0; i < nPts; i += 1) {
+    const f = fStart + ((fEnd - fStart) * i) / (nPts - 1);
+    let val = 0;
+    for (const m of active) {
+      const hwhm =
+        Number.isFinite(m.linewidthFwhmGHz) && m.linewidthFwhmGHz > 0.01
+          ? m.linewidthFwhmGHz * 0.5
+          : Math.max(0.035, Math.max(0.005, alphaFallback) * Math.max(1, m.frequencyGHz));
+      const df = f - m.frequencyGHz;
+      val += m.eta * ((hwhm * hwhm) / (df * df + hwhm * hwhm));
+    }
+    freqsGHz.push(f);
+    raw.push(val);
+    if (val > rawMax) rawMax = val;
+  }
+
+  const scale = rawMax > 1e-30 && maxEta > 0 ? maxEta / rawMax : 1;
+  return {
+    freqsGHz,
+    chiImag: raw.map((v) => v * scale),
+  };
+}
+
+/**
+ * Classifies a loaded eigenmode list into its physical wavevector regime
+ * (`k = 0 · FMR`, `Dispersion f(k)`, `Fixed k`, or `Finite · FMR`).
+ */
+export function resolveEigenSpectrumContext(
+  modes: readonly EigenModeEntry[],
+): EigenSpectrumContext {
+  const kMap = new Map<string, EigenSpectrumKPoint>();
+  let minF = Number.POSITIVE_INFINITY;
+  let maxF = Number.NEGATIVE_INFINITY;
+  let externalFieldMT: number | null = null;
+  let hasComponentParticipation = false;
+  let hasEta = false;
+
+  for (const mode of modes) {
+    if (Number.isFinite(mode.frequencyGHz)) {
+      if (mode.frequencyGHz < minF) minF = mode.frequencyGHz;
+      if (mode.frequencyGHz > maxF) maxF = mode.frequencyGHz;
+    }
+    if (externalFieldMT === null && mode.externalFieldMT != null && Number.isFinite(mode.externalFieldMT)) {
+      externalFieldMT = mode.externalFieldMT;
+    }
+    if (mode.componentParticipation) hasComponentParticipation = true;
+    if (Number.isFinite(mode.eta)) hasEta = true;
+
+    const kVec = mode.kVectorRadPerM ?? null;
+    const kKey =
+      mode.sampleId ??
+      (kVec ? kVec.map((c) => c.toFixed(6)).join(",") : `sample-${mode.sampleIndex ?? 0}`);
+    if (!kMap.has(kKey)) {
+      const isZero =
+        kVec !== null && kVec.every((c) => Number.isFinite(c) && Math.abs(c) <= EIGEN_ZERO_K_TOL);
+      const label =
+        mode.sampleLabel && mode.sampleLabel.trim().length > 0
+          ? mode.sampleLabel.trim()
+          : isZero
+            ? "Γ"
+            : kVec
+              ? `(${(kVec[0] * 1e-6).toFixed(2)}, ${(kVec[1] * 1e-6).toFixed(2)}, ${(kVec[2] * 1e-6).toFixed(2)}) rad/μm`
+              : mode.sampleId ?? "Sample 0";
+      kMap.set(kKey, {
+        sampleId: kKey,
+        sampleIndex: mode.sampleIndex ?? kMap.size,
+        label,
+        kVector: kVec,
+        pathS: mode.pathS ?? (kVec ? Math.hypot(kVec[0], kVec[1], kVec[2]) : kMap.size),
+      });
+    }
+  }
+
+  const kPoints = Array.from(kMap.values()).sort((a, b) => a.sampleIndex - b.sampleIndex);
+  const sampleCount = kPoints.length;
+  const freqRangeGHz: readonly [number, number] | null =
+    Number.isFinite(minF) && Number.isFinite(maxF) ? [minF, maxF] : null;
+  const fieldPart =
+    externalFieldMT !== null ? `B₀ = ${formatEigenNumber(externalFieldMT, 1, "mT")}` : null;
+  const freqPart = freqRangeGHz
+    ? `${formatEigenNumber(freqRangeGHz[0], 2)}–${formatEigenNumber(freqRangeGHz[1], 2, "GHz")}`
+    : null;
+
+  if (sampleCount > 1) {
+    const pathLabels = kPoints
+      .map((p) => p.label)
+      .filter((l, idx, arr) => idx === 0 || idx === arr.length - 1 || l !== arr[idx - 1]);
+    const pathStr =
+      pathLabels.length >= 2 && pathLabels.length <= 5
+        ? pathLabels.join(" → ")
+        : `${sampleCount} k-points`;
+    return {
+      kind: "dispersion",
+      shortBadge: "Dispersion f(k)",
+      title: "Eigenmode Dispersion · f(k)",
+      subtitle: [pathStr, fieldPart, `${modes.length} modes`, freqPart].filter(Boolean).join(" · "),
+      sampleCount,
+      kPoints,
+      externalFieldMT,
+      freqRangeGHz,
+      hasComponentParticipation,
+      hasEta,
+    };
+  }
+
+  const onlyK = kPoints[0] ?? null;
+  const isZeroK =
+    onlyK?.kVector != null &&
+    onlyK.kVector.every((c) => Number.isFinite(c) && Math.abs(c) <= EIGEN_ZERO_K_TOL);
+  const isGammaLabel =
+    onlyK?.label != null && (onlyK.label === "Γ" || onlyK.label.toLowerCase() === "gamma");
+
+  if (isZeroK || isGammaLabel) {
+    return {
+      kind: "k0_fmr",
+      shortBadge: "k = 0 · FMR",
+      title: "Eigenmode Spectrum · k = 0 (Γ · FMR)",
+      subtitle: ["Uniform Bloch k = 0 (Γ)", fieldPart, `${modes.length} modes`, freqPart]
+        .filter(Boolean)
+        .join(" · "),
+      sampleCount: 1,
+      kPoints,
+      externalFieldMT,
+      freqRangeGHz,
+      hasComponentParticipation,
+      hasEta,
+    };
+  }
+
+  if (onlyK?.kVector != null) {
+    return {
+      kind: "fixed_k",
+      shortBadge: "Fixed k",
+      title: `Eigenmode Spectrum · Fixed k (${onlyK.label})`,
+      subtitle: [`Single Bloch k = ${onlyK.label}`, fieldPart, `${modes.length} modes`, freqPart]
+        .filter(Boolean)
+        .join(" · "),
+      sampleCount: 1,
+      kPoints,
+      externalFieldMT,
+      freqRangeGHz,
+      hasComponentParticipation,
+      hasEta,
+    };
+  }
+
+  return {
+    kind: modes.length > 0 ? "finite_fmr" : "generic",
+    shortBadge: modes.length > 0 ? "Eigenmodes" : "No Spectrum",
+    title: "Eigenmode Spectrum",
+    subtitle: [fieldPart, `${modes.length} modes`, freqPart].filter(Boolean).join(" · "),
+    sampleCount,
+    kPoints,
+    externalFieldMT,
+    freqRangeGHz,
+    hasComponentParticipation,
+    hasEta,
+  };
 }
 
 /**
@@ -497,13 +810,71 @@ function parseSingleNativeModeRecord(
       : typeof raw.branchId === "string" && raw.branchId.trim().length > 0
         ? raw.branchId.trim()
         : undefined;
-  const rawKVec = raw.k_rad_per_m ?? raw.k_vector_rad_per_m ?? raw.wavevector_rad_per_m ?? raw.kVectorRadPerM;
+  const rawKVec =
+    raw.k_rad_per_m ??
+    raw.k_vector_rad_per_m ??
+    raw.wavevector_rad_per_m ??
+    raw.k_vector ??
+    raw.wavevector_kf ??
+    raw.kVectorRadPerM;
   const kVectorRadPerM: readonly [number, number, number] | undefined =
     Array.isArray(rawKVec) &&
     rawKVec.length >= 3 &&
     rawKVec.slice(0, 3).every((v) => typeof v === "number" && Number.isFinite(v))
       ? [Number(rawKVec[0]), Number(rawKVec[1]), Number(rawKVec[2])]
       : undefined;
+  const sampleLabel =
+    typeof raw.sample_label === "string" && raw.sample_label.trim().length > 0
+      ? raw.sample_label.trim()
+      : null;
+  const pathS =
+    typeof raw.path_s === "number" && Number.isFinite(raw.path_s) ? raw.path_s : null;
+  const rawExtField = raw.external_field_a_per_m;
+  const externalFieldMT =
+    Array.isArray(rawExtField) &&
+    rawExtField.length === 3 &&
+    rawExtField.every((v) => typeof v === "number" && Number.isFinite(v))
+      ? Math.hypot(
+          rawExtField[0] as number,
+          rawExtField[1] as number,
+          rawExtField[2] as number,
+        ) *
+        MU0_SI *
+        1e3
+      : null;
+  const dominantPolarization =
+    typeof raw.dominant_polarization === "string" && raw.dominant_polarization.length > 0
+      ? raw.dominant_polarization
+      : null;
+  const rawCompPart =
+    raw.component_participation && typeof raw.component_participation === "object"
+      ? (raw.component_participation as Record<string, unknown>)
+      : null;
+  const compGlobal =
+    rawCompPart?.global && typeof rawCompPart.global === "object"
+      ? (rawCompPart.global as Record<string, unknown>)
+      : rawCompPart;
+  const componentParticipation: EigenModeComponentParticipation | null =
+    compGlobal &&
+    typeof compGlobal.x === "number" &&
+    Number.isFinite(compGlobal.x) &&
+    typeof compGlobal.y === "number" &&
+    Number.isFinite(compGlobal.y) &&
+    typeof compGlobal.z === "number" &&
+    Number.isFinite(compGlobal.z)
+      ? { x: compGlobal.x, y: compGlobal.y, z: compGlobal.z }
+      : null;
+  const qualityRec =
+    raw.quality && typeof raw.quality === "object"
+      ? (raw.quality as Record<string, unknown>)
+      : null;
+  const residualRelativeL2 =
+    typeof raw.residual_relative_l2 === "number" && Number.isFinite(raw.residual_relative_l2)
+      ? raw.residual_relative_l2
+      : typeof qualityRec?.residual_relative_l2 === "number" &&
+          Number.isFinite(qualityRec.residual_relative_l2)
+        ? qualityRec.residual_relative_l2
+        : null;
 
   const modeIndex =
     typeof raw.modeIndex === "number"
@@ -651,8 +1022,14 @@ function parseSingleNativeModeRecord(
     ...(stageId ? { stageId } : {}),
     ...(sampleIndex != null ? { sampleIndex } : {}),
     ...(sampleId ? { sampleId } : {}),
+    ...(sampleLabel !== null ? { sampleLabel } : {}),
     ...(branchId ? { branchId } : {}),
     ...(kVectorRadPerM ? { kVectorRadPerM } : {}),
+    ...(pathS !== null ? { pathS } : {}),
+    ...(externalFieldMT !== null ? { externalFieldMT } : {}),
+    ...(dominantPolarization !== null ? { dominantPolarization } : {}),
+    ...(componentParticipation !== null ? { componentParticipation } : {}),
+    ...(residualRelativeL2 !== null ? { residualRelativeL2 } : {}),
     ...(quantityId ? { quantityId } : {}),
     ...(snapshotId ? { snapshotId } : {}),
     discretization,
@@ -699,14 +1076,21 @@ export function parseNativeEigenModesPayload(
       const sampleEnvelope: Record<string, unknown> = {
         sample_index: resolvedSampleIndex,
         ...(typeof sampleRec.sample_id === "string" ? { sample_id: sampleRec.sample_id } : {}),
+        ...(typeof sampleRec.label === "string" ? { sample_label: sampleRec.label } : {}),
         ...(typeof sampleRec.branch_id === "string" ? { branch_id: sampleRec.branch_id } : {}),
+        ...(typeof sampleRec.path_s === "number" ? { path_s: sampleRec.path_s } : {}),
+        ...(sampleRec.external_field_a_per_m !== undefined
+          ? { external_field_a_per_m: sampleRec.external_field_a_per_m }
+          : {}),
         ...(sampleRec.k_rad_per_m !== undefined
           ? { k_rad_per_m: sampleRec.k_rad_per_m }
           : sampleRec.k_vector_rad_per_m !== undefined
             ? { k_vector_rad_per_m: sampleRec.k_vector_rad_per_m }
             : sampleRec.wavevector_rad_per_m !== undefined
               ? { wavevector_rad_per_m: sampleRec.wavevector_rad_per_m }
-              : {}),
+              : sampleRec.k_vector !== undefined
+                ? { k_vector: sampleRec.k_vector }
+                : {}),
       };
       if (Array.isArray(sampleModes)) {
         for (const item of sampleModes) {
@@ -736,12 +1120,99 @@ export interface NativeEigenModeLoaderDeps {
     query?: RunScopedDatasetsQuery,
     signal?: AbortSignal,
   ) => Promise<AnalysisResultDatasetCatalogResource>;
+  readonly fetchDatasetManifest?: (
+    runId: string,
+    datasetId: string,
+    query?: RunScopedDatasetsQuery,
+    signal?: AbortSignal,
+  ) => Promise<AnalysisResultDatasetManifestResource>;
   readonly fetchDatasetItems?: (
     runId: string,
     datasetId: string,
     query?: RunScopedDatasetsQuery,
     signal?: AbortSignal,
   ) => Promise<AnalysisResultItemPageResource>;
+  readonly fetchSpectrumV3?: (
+    signal?: AbortSignal,
+  ) => Promise<FrequencyDomainJsonArtifactResource | null>;
+}
+
+function enrichModesWithManifestAndSpectrum(
+  modes: readonly EigenModeEntry[],
+  manifest: AnalysisResultDatasetManifestResource | null,
+  spectrumV3: FrequencyDomainJsonArtifactResource | null,
+): EigenModeEntry[] {
+  const kByToken = new Map<
+    string,
+    {
+      readonly kVector: readonly [number, number, number] | null;
+      readonly label: string | null;
+      readonly index: number;
+    }
+  >();
+  if (manifest && Array.isArray(manifest.axes)) {
+    const waveAxis = manifest.axes.find(
+      (axis) => axis.axis_id === "wavevector" || axis.role === "wavevector",
+    );
+    if (waveAxis && Array.isArray(waveAxis.inline_values)) {
+      waveAxis.inline_values.forEach((val, idx) => {
+        const token = typeof val.token === "string" ? val.token : `k-sample-${idx}`;
+        const v3 = val.vector3_si;
+        const kVec: readonly [number, number, number] | null =
+          Array.isArray(v3) &&
+          v3.length === 3 &&
+          v3.every((n) => typeof n === "number" && Number.isFinite(n))
+            ? [v3[0] as number, v3[1] as number, v3[2] as number]
+            : null;
+        kByToken.set(token, {
+          kVector: kVec,
+          label: typeof val.label === "string" && val.label !== token ? val.label : null,
+          index: idx,
+        });
+      });
+    }
+  }
+
+  const specModes =
+    spectrumV3?.status === "ready" && spectrumV3.payload
+      ? parseNativeEigenModesPayload(spectrumV3.payload)
+      : [];
+  const specById = new Map<string, EigenModeEntry>();
+  const specByIndex = new Map<number, EigenModeEntry>();
+  for (const sm of specModes) {
+    specById.set(sm.id, sm);
+    if (!specByIndex.has(sm.modeIndex)) specByIndex.set(sm.modeIndex, sm);
+  }
+
+  return modes.map((mode) => {
+    const specMatch = specById.get(mode.id) ?? specByIndex.get(mode.modeIndex) ?? null;
+    const axisMatch = mode.sampleId ? kByToken.get(mode.sampleId) ?? null : null;
+    const kVectorRadPerM =
+      mode.kVectorRadPerM ?? specMatch?.kVectorRadPerM ?? axisMatch?.kVector ?? undefined;
+    const sampleLabel = mode.sampleLabel ?? specMatch?.sampleLabel ?? axisMatch?.label ?? null;
+    const sampleIndex = mode.sampleIndex ?? specMatch?.sampleIndex ?? axisMatch?.index;
+    const pathS = mode.pathS ?? specMatch?.pathS ?? null;
+    const externalFieldMT = mode.externalFieldMT ?? specMatch?.externalFieldMT ?? null;
+    const dominantPolarization = mode.dominantPolarization ?? specMatch?.dominantPolarization ?? null;
+    const componentParticipation =
+      mode.componentParticipation ?? specMatch?.componentParticipation ?? null;
+    const residualRelativeL2 = mode.residualRelativeL2 ?? specMatch?.residualRelativeL2 ?? null;
+    const imaginaryFrequencyGHz =
+      mode.imaginaryFrequencyGHz ?? specMatch?.imaginaryFrequencyGHz ?? null;
+
+    return {
+      ...mode,
+      ...(sampleIndex !== undefined ? { sampleIndex } : {}),
+      ...(sampleLabel !== null ? { sampleLabel } : {}),
+      ...(kVectorRadPerM ? { kVectorRadPerM } : {}),
+      ...(pathS !== null ? { pathS } : {}),
+      ...(externalFieldMT !== null ? { externalFieldMT } : {}),
+      ...(dominantPolarization !== null ? { dominantPolarization } : {}),
+      ...(componentParticipation !== null ? { componentParticipation } : {}),
+      ...(residualRelativeL2 !== null ? { residualRelativeL2 } : {}),
+      ...(imaginaryFrequencyGHz !== null ? { imaginaryFrequencyGHz } : {}),
+    };
+  });
 }
 
 /**
@@ -770,6 +1241,11 @@ export async function loadNativeEigenModesForSource(
 
   interface LiveEigenResultsApiLike {
     readonly analysis?: {
+      readonly eigen?: {
+        readonly eigenSpectrumV3?: (
+          options?: { sessionScopeKey?: string; signal?: AbortSignal },
+        ) => Promise<FrequencyDomainJsonArtifactResource>;
+      };
       readonly results?: {
         readonly datasets?: (
           runId: string,
@@ -788,6 +1264,7 @@ export async function loadNativeEigenModesForSource(
   const maybeLiveApi = deps.clientOptions?.api as LiveEigenResultsApiLike | undefined;
   const liveDatasetsFn = maybeLiveApi?.analysis?.results?.datasets;
   const liveItemsFn = maybeLiveApi?.analysis?.results?.items;
+  const liveSpectrumV3Fn = maybeLiveApi?.analysis?.eigen?.eigenSpectrumV3;
   const useLiveApi =
     source.kind === "active-study" &&
     !folderPath &&
@@ -872,17 +1349,43 @@ export async function loadNativeEigenModesForSource(
     cursor = nextCursor;
   }
 
+  const loadManifest =
+    deps.fetchDatasetManifest ??
+    (deps.fetchDatasets
+      ? null
+      : (rid: string, did: string, q?: RunScopedDatasetsQuery, sig?: AbortSignal) =>
+          fetchRunScopedDatasetManifest(
+            rid,
+            did,
+            q,
+            deps.client ?? { sessionless: true, ...deps.clientOptions },
+            { signal: sig },
+          ));
+  const loadSpectrumV3 =
+    deps.fetchSpectrumV3 ??
+    (source.kind === "active-study" && typeof liveSpectrumV3Fn === "function"
+      ? (sig?: AbortSignal) => liveSpectrumV3Fn({ sessionScopeKey, signal: sig })
+      : null);
+
+  const [manifest, spectrumV3] = await Promise.all([
+    loadManifest
+      ? loadManifest(runId, eigenDataset.dataset_id, query, signal).catch(() => null)
+      : Promise.resolve(null),
+    loadSpectrumV3 ? loadSpectrumV3(signal).catch(() => null) : Promise.resolve(null),
+  ]);
+
   const combinedPage = lastPage ? { ...lastPage, items: allItems } : { items: allItems };
   const resolvedStageId =
     typeof eigenDataset.stage_id === "string" && eigenDataset.stage_id.trim().length > 0
       ? eigenDataset.stage_id.trim()
       : eigenDataset.dataset_id;
-  const modes = parseNativeEigenModesPayload(combinedPage, {
+  const rawModes = parseNativeEigenModesPayload(combinedPage, {
     runId,
     ...(folderPath ? { folderPath } : {}),
     stageId: resolvedStageId,
     discretization: source.discretization ?? "fem",
   });
+  const modes = enrichModesWithManifestAndSpectrum(rawModes, manifest, spectrumV3);
   return { datasetId: eigenDataset.dataset_id, modes };
 }
 
@@ -1095,11 +1598,15 @@ export function resolveEigensolveBundle(input: {
       ...(mode.weights ? { weights: mode.weights } : {}),
     });
     const thumb = mode.thumbnailGrid ?? buildThumbnailGridFromVector(vec);
+    const computedEta = Number.isFinite(mode.eta)
+      ? mode.eta
+      : computeUniformRfCouplingEta(vec, mode.weights);
     const keepOr = (published: number, computed: number) =>
       Number.isFinite(published) ? published : computed;
 
     return {
       ...mode,
+      eta: computedEta,
       ellipticityFactor: keepOr(mode.ellipticityFactor, metrics.ellipticityFactor),
       ipr: keepOr(mode.ipr, metrics.ipr),
       veffRatio: keepOr(mode.veffRatio, metrics.veffRatio),
@@ -1115,6 +1622,7 @@ export function resolveEigensolveBundle(input: {
   const sortedModes = sortEigenModes(enrichedModes, input.sortBy);
   const selectedMode =
     sortedModes.find((m) => m.id === input.selectedModeId) ?? sortedModes[0] ?? null;
+  const spectrumContext = resolveEigenSpectrumContext(enrichedModes);
 
   const selectedVector = selectedMode ? resolveModeVector(selectedMode) : undefined;
 
@@ -1151,6 +1659,7 @@ export function resolveEigensolveBundle(input: {
     modes: enrichedModes,
     sortedModes,
     selectedMode,
+    spectrumContext,
     stiffness,
     overlapMatrix,
     loadedVectorCount: overlapInputs.length,

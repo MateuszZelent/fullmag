@@ -337,6 +337,272 @@ function isAnalysisCapabilitiesInput(
   );
 }
 
+export type EigenShortcutContextKind =
+  | "k0_fmr"
+  | "dispersion"
+  | "fixed_k"
+  | "finite_fmr"
+  | "generic";
+
+export interface EigenShortcutContext {
+  readonly kind: EigenShortcutContextKind;
+  readonly label: string;
+  readonly shortScopeTag: string | null;
+  readonly sampleCount: number | null;
+  readonly modeCount: number | null;
+}
+
+const ZERO_K_TOLERANCE = 1e-12;
+
+function isZeroKVector(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    value.every((v) => typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= ZERO_K_TOLERANCE)
+  );
+}
+
+function isNonZeroKVector(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    value.every((v) => typeof v === "number" && Number.isFinite(v)) &&
+    value.some((v) => Math.abs(v as number) > ZERO_K_TOLERANCE)
+  );
+}
+
+function countDistinctDispersionSamples(text: string | null | undefined): number | null {
+  if (typeof text !== "string" || text.trim().length === 0) return null;
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length < 2) return 0;
+  const header = lines[0]!.split(",").map((col) => col.trim().toLowerCase());
+  const sampleCol =
+    header.indexOf("sample_index") >= 0
+      ? header.indexOf("sample_index")
+      : header.indexOf("sample_id");
+  if (sampleCol < 0) return null;
+  const seen = new Set<string>();
+  for (let i = 1; i < lines.length; i += 1) {
+    const cols = lines[i]!.split(",");
+    const cell = cols[sampleCol]?.trim();
+    if (cell) seen.add(cell);
+  }
+  return seen.size;
+}
+
+/**
+ * Classifies an eigenmodes result into its exact physical k-space regime so
+ * Explorer shortcuts explicitly tell the user whether the eigensolve computed
+ * k = 0 (FMR), Bloch dispersion f(k), a fixed non-zero k point, or a finite
+ * non-periodic sample.
+ */
+export function classifyEigenShortcutContext(
+  snapshot: ModelTreeSnapshot | null,
+  resources?: ModelTreeResources,
+): EigenShortcutContext {
+  const manifestPayload =
+    resources?.frequencyDomainManifest?.result_manifest?.status === "ready" &&
+    resources.frequencyDomainManifest.result_manifest.payload &&
+    typeof resources.frequencyDomainManifest.result_manifest.payload === "object" &&
+    !Array.isArray(resources.frequencyDomainManifest.result_manifest.payload)
+      ? (resources.frequencyDomainManifest.result_manifest.payload as Record<string, unknown>)
+      : null;
+
+  const spectrumPayload =
+    resources?.frequencyDomainSpectrum?.status === "ready" &&
+    resources.frequencyDomainSpectrum.payload &&
+    typeof resources.frequencyDomainSpectrum.payload === "object" &&
+    !Array.isArray(resources.frequencyDomainSpectrum.payload)
+      ? (resources.frequencyDomainSpectrum.payload as Record<string, unknown>)
+      : null;
+
+  const modalDataset = (resources?.analysisDatasets ?? []).find(
+    (ds) => ds.product_kind === "modal_eigen",
+  );
+  const eigenStage = (snapshot?.study?.stages ?? []).find(
+    (stage) => stage.kind === "eigenmodes",
+  );
+
+  const spectrumSamples = Array.isArray(spectrumPayload?.samples)
+    ? (spectrumPayload.samples as Record<string, unknown>[])
+    : null;
+
+  const dispersionCsvSamples =
+    resources?.frequencyDomainDispersion?.status === "ready"
+      ? countDistinctDispersionSamples(resources.frequencyDomainDispersion.text)
+      : null;
+
+  const sampleCount: number | null =
+    spectrumSamples && spectrumSamples.length > 0
+      ? spectrumSamples.length
+      : typeof modalDataset?.sample_count === "number" && modalDataset.sample_count > 0
+        ? modalDataset.sample_count
+        : dispersionCsvSamples !== null && dispersionCsvSamples > 0
+          ? dispersionCsvSamples
+          : null;
+
+  const spectrumModeCount =
+    typeof spectrumPayload?.mode_count === "number" && spectrumPayload.mode_count > 0
+      ? spectrumPayload.mode_count
+      : spectrumSamples
+        ? spectrumSamples.reduce(
+            (acc, sample) => acc + (Array.isArray(sample.modes) ? sample.modes.length : 0),
+            0,
+          )
+        : 0;
+  const modeCount: number | null =
+    spectrumModeCount > 0
+      ? spectrumModeCount
+      : typeof modalDataset?.item_count === "number" && modalDataset.item_count > 0
+        ? modalDataset.item_count
+        : typeof eigenStage?.resultOutputCount === "number" && eigenStage.resultOutputCount > 0
+          ? eigenStage.resultOutputCount
+          : null;
+
+  const kSampling =
+    manifestPayload?.k_sampling &&
+    typeof manifestPayload.k_sampling === "object" &&
+    !Array.isArray(manifestPayload.k_sampling)
+      ? (manifestPayload.k_sampling as Record<string, unknown>)
+      : null;
+  const kKind = typeof kSampling?.kind === "string" ? kSampling.kind.toLowerCase() : "";
+  const boundaryContext =
+    typeof manifestPayload?.boundary_context === "string"
+      ? manifestPayload.boundary_context.toLowerCase()
+      : "";
+  const validatedScope =
+    typeof manifestPayload?.validated_scope === "string"
+      ? manifestPayload.validated_scope
+      : "";
+  const engineId =
+    typeof manifestPayload?.engine_id === "string"
+      ? manifestPayload.engine_id
+      : typeof spectrumPayload?.engine_id === "string"
+        ? spectrumPayload.engine_id
+        : "";
+  const stageCalcMode = eigenStage?.calculationMode ?? eigenStage?.fftAnalysis ?? null;
+
+  if (
+    (sampleCount !== null && sampleCount > 1) ||
+    kKind === "path" ||
+    kKind === "grid" ||
+    stageCalcMode === "dispersion_modal"
+  ) {
+    return {
+      kind: "dispersion",
+      label: "Eigenmodes · Dispersion f(k)",
+      shortScopeTag: "f(k)",
+      sampleCount,
+      modeCount,
+    };
+  }
+
+  const firstSample = spectrumSamples && spectrumSamples.length === 1 ? spectrumSamples[0] : null;
+  const firstSampleK = firstSample?.k_vector;
+  const firstSampleLabel =
+    typeof firstSample?.label === "string" ? firstSample.label.trim().toLowerCase() : "";
+  const samplingVector = kSampling?.vector_rad_per_m ?? kSampling?.k_vector ?? kSampling?.vector;
+
+  if (
+    isZeroKVector(firstSampleK) ||
+    firstSampleLabel === "γ" ||
+    firstSampleLabel === "gamma" ||
+    (kKind === "single" && isZeroKVector(samplingVector)) ||
+    /(?:^|[._-])k0(?:$|[._-])/i.test(validatedScope) ||
+    /(?:^|[._-])k0(?:$|[._-])/i.test(engineId)
+  ) {
+    return {
+      kind: "k0_fmr",
+      label: "Eigenmodes · k = 0 (FMR)",
+      shortScopeTag: "k=0",
+      sampleCount: sampleCount ?? 1,
+      modeCount,
+    };
+  }
+
+  if (isNonZeroKVector(firstSampleK) || (kKind === "single" && isNonZeroKVector(samplingVector))) {
+    return {
+      kind: "fixed_k",
+      label: "Eigenmodes · Fixed k",
+      shortScopeTag: "Fixed k",
+      sampleCount: sampleCount ?? 1,
+      modeCount,
+    };
+  }
+
+  if (boundaryContext === "finite_open") {
+    return {
+      kind: "finite_fmr",
+      label: "Eigenmodes · Finite (FMR)",
+      shortScopeTag: "FMR",
+      sampleCount,
+      modeCount,
+    };
+  }
+
+  if (stageCalcMode === "fmr_modal") {
+    return {
+      kind: "k0_fmr",
+      label: "Eigenmodes · k = 0 (FMR)",
+      shortScopeTag: "k=0",
+      sampleCount,
+      modeCount,
+    };
+  }
+
+  return {
+    kind: "generic",
+    label: "Eigenmodes",
+    shortScopeTag: null,
+    sampleCount,
+    modeCount,
+  };
+}
+
+function formatEigenShortcutBadge(
+  context: EigenShortcutContext,
+  fallbackBadge?: string | null,
+): string {
+  const countStr =
+    context.modeCount !== null && context.modeCount > 0 ? `${context.modeCount} modes` : null;
+  switch (context.kind) {
+    case "k0_fmr":
+      return countStr ? `k=0 · ${countStr} ↗` : "k=0 · FMR ↗";
+    case "dispersion":
+      return context.sampleCount !== null && context.sampleCount > 1
+        ? `f(k) · ${context.sampleCount} k-pts ↗`
+        : countStr
+          ? `f(k) · ${countStr} ↗`
+          : "f(k) · Modes ↗";
+    case "fixed_k":
+      return countStr ? `Fixed k · ${countStr} ↗` : "Fixed k ↗";
+    case "finite_fmr":
+      return countStr ? `FMR · ${countStr} ↗` : "FMR · Modes ↗";
+    case "generic":
+    default:
+      return fallbackBadge ?? (countStr ? `${countStr} ↗` : "Modes ↗");
+  }
+}
+
+function hasMultiKDispersionResource(resources?: ModelTreeResources): boolean {
+  const disp = resources?.frequencyDomainDispersion;
+  if (!disp || disp.status !== "ready") return false;
+  const distinct = countDistinctDispersionSamples(disp.text);
+  if (distinct !== null) return distinct >= 2;
+  const spectrumSamples = Array.isArray(
+    (resources?.frequencyDomainSpectrum?.payload as Record<string, unknown> | undefined)?.samples,
+  )
+    ? ((resources!.frequencyDomainSpectrum!.payload as Record<string, unknown>).samples as unknown[]).length
+    : null;
+  if (spectrumSamples !== null && spectrumSamples <= 1) return false;
+  const modalDs = (resources?.analysisDatasets ?? []).find((ds) => ds.product_kind === "modal_eigen");
+  if (typeof modalDs?.sample_count === "number" && modalDs.sample_count <= 1) return false;
+  return true;
+}
+
 function manifestStudyProduct(resources?: ModelTreeResources): {
   readonly product: string | null;
   readonly isDispersion: boolean;
@@ -359,7 +625,7 @@ function manifestStudyProduct(resources?: ModelTreeResources): {
   const isDispersion =
     kKind === "path" ||
     kKind === "grid" ||
-    resources?.frequencyDomainDispersion?.status === "ready";
+    hasMultiKDispersionResource(resources);
   return { product, isDispersion };
 }
 
@@ -368,7 +634,8 @@ function hasDatasetKind(
   kinds: readonly AnalysisDatasetKind[],
 ): boolean {
   if (!capabilities) return false;
-  return kinds.some((kind) => capabilities.availableDatasets.includes(kind));
+  const available = new Set(capabilities.availableDatasets);
+  return kinds.some((kind) => available.has(kind));
 }
 
 function resolveShortcutStatus(
@@ -377,6 +644,7 @@ function resolveShortcutStatus(
   _snapshot: ModelTreeSnapshot | null,
   resources: ModelTreeResources | undefined,
   capabilities: AnalysisSourceCapabilities | null,
+  eigenContext: EigenShortcutContext,
 ): ShortcutAvailability | null {
   const matchingLinks = stageLinks.filter((link) => link.moduleId === moduleId);
   const readyLink = matchingLinks.find((link) => link.status === "ready");
@@ -386,15 +654,19 @@ function resolveShortcutStatus(
 
   if (moduleId === "analysis.eigensolve") {
     if (readyLink) {
-      return { status: "ready", stageId: readyLink.stageId, badge: readyLink.badgeLabel };
+      return {
+        status: "ready",
+        stageId: readyLink.stageId,
+        badge: formatEigenShortcutBadge(eigenContext, readyLink.badgeLabel),
+      };
     }
     if (
       hasDatasetKind(capabilities, ["eigen_spectrum"]) ||
-      (manifestInfo.product === "modal_eigen" && !manifestInfo.isDispersion) ||
+      manifestInfo.product === "modal_eigen" ||
       resources?.frequencyDomainSpectrum?.status === "ready" ||
       catalogDatasets.some((ds) => ds.product_kind === "modal_eigen")
     ) {
-      return { status: "ready", badge: "Modes ↗" };
+      return { status: "ready", badge: formatEigenShortcutBadge(eigenContext) };
     }
     if (partialLink) {
       return { status: "partial", stageId: partialLink.stageId, badge: partialLink.badgeLabel };
@@ -409,7 +681,8 @@ function resolveShortcutStatus(
     if (
       hasDatasetKind(capabilities, ["dispersion_1d", "dispersion_2d_ifc", "dsf_1d", "dsf_3d"]) ||
       manifestInfo.isDispersion ||
-      resources?.frequencyDomainDispersion?.status === "ready"
+      hasMultiKDispersionResource(resources) ||
+      eigenContext.kind === "dispersion"
     ) {
       return { status: "ready", badge: "Dispersion ↗" };
     }
@@ -537,6 +810,8 @@ export function buildModelResultsShortcutsNode(
   const apiBaseUrl = resources?.apiBaseUrl ?? null;
   const discretization = snapshot?.domainDiscretization ?? undefined;
 
+  const eigenContext = classifyEigenShortcutContext(snapshot, resources);
+
   const shortcutChildren: ExplorerNode[] = [];
   for (const spec of PHYSICS_SHORTCUT_SPECS) {
     const resolved = resolveShortcutStatus(
@@ -545,10 +820,13 @@ export function buildModelResultsShortcutsNode(
       snapshot,
       resources,
       capabilities,
+      eigenContext,
     );
     if (!resolved) continue;
 
     const moduleLabel = analyzeModuleDisplayLabel(spec.moduleId);
+    const displayLabel =
+      spec.moduleId === "analysis.eigensolve" ? eigenContext.label : spec.label;
     const link: StageResultLink = {
       moduleId: spec.moduleId,
       moduleLabel,
@@ -568,7 +846,7 @@ export function buildModelResultsShortcutsNode(
     shortcutChildren.push({
       id: `${MODEL_RESULTS_SHORTCUTS_ROOT_ID}:${spec.idSuffix}`,
       kind: "model.results.shortcut",
-      label: spec.label,
+      label: displayLabel,
       parentId: MODEL_RESULTS_SHORTCUTS_ROOT_ID,
       badge: resolved.badge,
       icon: spec.icon,
@@ -577,7 +855,7 @@ export function buildModelResultsShortcutsNode(
       stageResultLink: link,
       contextCommands: [OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID],
       contextCommandLabels: {
-        [OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID]: `Open in Analyze → ${moduleLabel}`,
+        [OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID]: `Open in Analyze → ${displayLabel}`,
       },
       contextCommandInputs: {
         [OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID]: commandInput,
