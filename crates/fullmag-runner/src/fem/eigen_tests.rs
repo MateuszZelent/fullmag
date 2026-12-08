@@ -6112,6 +6112,8 @@ fn native_eigen_v2_mode_metadata_preserves_operator_provenance() {
             sample_indices: vec![0],
             sample_labels: vec![],
         }),
+        profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+        legacy_export: false,
     };
     let mode_for_sample_one = OutputIR::EigenMode {
         field: "mode_complex".to_string(),
@@ -6122,6 +6124,8 @@ fn native_eigen_v2_mode_metadata_preserves_operator_provenance() {
             sample_indices: vec![1],
             sample_labels: vec![],
         }),
+        profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+        legacy_export: false,
     };
     let global_mode_outputs = [mode_for_sample_zero, mode_for_sample_one];
     let mut mode_one = legacy_mode.clone();
@@ -6256,6 +6260,8 @@ fn native_eigen_v2_mode_metadata_preserves_operator_provenance() {
         indices: vec![0],
         branches: vec![],
         sample_selector: None,
+        profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+        legacy_export: false,
     };
     let mut unsupported_artifacts = vec![
         json_artifact("eigen/modes/mode_0000.json", &legacy_mode)
@@ -6283,6 +6289,8 @@ fn native_eigen_v2_mode_metadata_preserves_operator_provenance() {
         indices: vec![],
         branches: vec![17],
         sample_selector: None,
+        profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+        legacy_export: false,
     };
     let mut unresolved_branch_artifacts = vec![
         json_artifact("eigen/modes/mode_0000.json", &legacy_mode)
@@ -6323,6 +6331,8 @@ fn native_eigen_v2_mode_metadata_preserves_operator_provenance() {
             indices: vec![0],
             branches: Vec::new(),
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         },
     ];
     let mut scoped_artifacts = vec![
@@ -11326,6 +11336,8 @@ fn cpu_full_2x2_frequency_window_uses_native_modal_artifact_path() {
                 indices: vec![0],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ],
     )
@@ -11964,6 +11976,8 @@ fn cpu_full_2x2_nonzero_floquet_window_uses_native_bloch_payload_artifact_path()
                 indices: vec![0],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ],
     )

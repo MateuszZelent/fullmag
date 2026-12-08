@@ -1241,6 +1241,8 @@ pub(crate) fn validate_eigen_outputs(
                 indices,
                 branches,
                 sample_selector,
+                profile: _,
+                legacy_export: _,
             } => {
                 if !all_modes && indices.is_empty() && branches.is_empty() {
                     errors.push(format!(

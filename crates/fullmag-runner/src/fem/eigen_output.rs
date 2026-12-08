@@ -1548,6 +1548,8 @@ fn direct_sample_mode_output_selection(
             indices,
             branches,
             sample_selector,
+            profile: _,
+            legacy_export: _,
         } = output
         else {
             continue;

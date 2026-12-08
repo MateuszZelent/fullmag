@@ -893,6 +893,8 @@ mod tests {
                 indices: Vec::new(),
                 branches: Vec::new(),
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             }];
             problem.study = fullmag_ir::StudyIR::Eigenmodes {
                 dynamics: dynamics.clone(),
@@ -924,6 +926,8 @@ mod tests {
                     indices: vec![0, 2, 5, 200],
                     branches: Vec::new(),
                     sample_selector: None,
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 }];
             }
             assert_eq!(modal_output_selection(&problem, 160), (3, false));

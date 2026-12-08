@@ -1491,6 +1491,8 @@ pub(crate) mod test_support {
                     sample_indices: vec![0],
                     sample_labels: Vec::new(),
                 }),
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
             OutputIR::EigenMode {
                 field: "mode_complex".to_string(),
@@ -1501,6 +1503,8 @@ pub(crate) mod test_support {
                     sample_indices: vec![1],
                     sample_labels: Vec::new(),
                 }),
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ];
         assert!(crate::fem::eigen_sweep::bias_field_branch_tracking_requested(
@@ -1887,6 +1891,8 @@ pub(crate) mod test_support {
             indices: vec![1],
             branches: Vec::new(),
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }];
         assert!(!crate::fem::eigen_sweep::bias_field_branch_tracking_requested(
             &raw_outputs
@@ -2122,6 +2128,8 @@ pub(crate) mod test_support {
             indices: Vec::new(),
             branches: vec![99],
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }];
         let unknown = crate::fem::eigen_sweep::execute_bias_field_sweep_with_publication(
             &plan,

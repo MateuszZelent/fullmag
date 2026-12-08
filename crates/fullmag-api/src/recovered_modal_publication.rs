@@ -1313,6 +1313,8 @@ pub(crate) mod tests {
                         indices: vec![],
                         branches: vec![],
                         sample_selector: None,
+                        profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                        legacy_export: false,
                     },
                 ],
             },

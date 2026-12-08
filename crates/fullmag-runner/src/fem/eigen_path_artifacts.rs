@@ -454,6 +454,8 @@ mod output_publication_tests {
                 sample_indices: vec![10],
                 sample_labels: vec!["Gamma".into()],
             }),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         assert_eq!(
             eigen_path_candidate_mode_indices(&[output.clone()], &sample, &(0..24).collect()),
@@ -475,7 +477,13 @@ mod output_publication_tests {
             24
         );
         let all_output = OutputIR::EigenMode {
-            field: "mode".into(), all_modes: true, indices: vec![], branches: vec![], sample_selector: None,
+            field: "mode".into(),
+            all_modes: true,
+            indices: vec![],
+            branches: vec![],
+            sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         assert_eq!(eigen_path_candidate_mode_indices(&[all_output], &sample, &BTreeSet::from([64, 91])),
                    BTreeSet::from([64, 91]));
@@ -2218,6 +2226,8 @@ mod output_publication_tests {
                     sample_indices: vec![2],
                     sample_labels: vec![],
                 }),
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
             OutputIR::DispersionCurve {
                 name: "bands".into(),
@@ -2662,6 +2672,8 @@ pub(in crate::fem) fn eigen_path_tracking_outputs(outputs: &[OutputIR], mode_cou
             indices: vec![],
             branches: vec![],
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         });
     }
     tracking_outputs
@@ -4986,6 +4998,8 @@ mod deferred_physical_potential_tests {
             indices: Vec::new(),
             branches: Vec::new(),
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }];
         crate::fem::eigen_native_artifacts::native_modal_artifacts(
             plan,
@@ -5282,6 +5296,8 @@ mod deferred_physical_potential_tests {
                 sample_indices: vec![5],
                 sample_labels: Vec::new(),
             }),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }];
         let selection = crate::eigen::output_selection::select_eigen_outputs(
             &path_result,

@@ -203,6 +203,8 @@ mod path_potential_publication_tests {
             indices,
             branches,
             sample_selector,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }
     }
 
