@@ -679,6 +679,10 @@ def main() -> int:
         "FULLMAG_FDM_LIB_DIR": CONTAINER_NATIVE_LIB_DIR,
         "FULLMAG_REQUIRE_CUDA_TESTS": "1",
         "CUDA_VISIBLE_DEVICES": str(args.cuda_device),
+        "FULLMAG_SOURCE_GIT_COMMIT": source_identity["source"]["git_sha"],
+        "FULLMAG_SOURCE_WORKTREE_STATE": "clean",
+        "FULLMAG_SOURCE_SNAPSHOT_SHA256": source_identity["canonical_source_snapshot_sha256"],
+        "PYTHONPATH": f"{CONTAINER_REPO_ROOT}/packages/fullmag-py/src:/opt/fullmag/package",
         "RUST_BACKTRACE": "1",
     }
 
@@ -741,6 +745,9 @@ def main() -> int:
                 "CUDA_VISIBLE_DEVICES": str(args.cuda_device),
                 "FULLMAG_FEM_LIB_DIR": CONTAINER_NATIVE_LIB_DIR,
                 "FULLMAG_FDM_LIB_DIR": CONTAINER_NATIVE_LIB_DIR,
+                "FULLMAG_SOURCE_GIT_COMMIT": source_identity["source"]["git_sha"],
+                "FULLMAG_SOURCE_WORKTREE_STATE": "clean",
+                "FULLMAG_SOURCE_SNAPSHOT_SHA256": source_identity["canonical_source_snapshot_sha256"],
             },
             binary_sha256=bin_sha,
             toolchain=toolchain,
