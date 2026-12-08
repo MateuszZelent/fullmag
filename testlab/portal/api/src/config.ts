@@ -21,12 +21,31 @@ export interface GitHubIssuesConfig {
   readonly labels: readonly string[];
 }
 
+export interface GitHubRemoteConfig {
+  readonly repo: string;
+  readonly token: string | null;
+  readonly syncIntervalS: number;
+}
+
+export interface HubUpdaterConfig {
+  readonly enabled: boolean;
+  readonly taskName: string | null;
+  readonly dataRoot: string | null;
+  readonly appDir: string | null;
+  readonly targetBranch: string;
+  readonly buildFilePath: string;
+  readonly statusFilePath: string;
+  readonly settingsFilePath: string;
+  readonly logFilePath: string;
+}
+
 export interface PortalRuntimeConfig {
   readonly host: string;
   readonly port: number;
   readonly dbPath: string;
   readonly artifactsDir: string;
   readonly webDistDir: string;
+  readonly catalogPath: string | null;
   readonly provisionerUrl: string | null;
   readonly provisionerToken: string | null;
   readonly workerCredentials: readonly WorkerCredentialBinding[];
@@ -35,6 +54,8 @@ export interface PortalRuntimeConfig {
   readonly trustProxy: boolean;
   readonly githubOAuth: GitHubOAuthConfig | null;
   readonly githubIssues: GitHubIssuesConfig | null;
+  readonly githubRemote: GitHubRemoteConfig;
+  readonly hubUpdater: HubUpdaterConfig;
 }
 
 export function readEnv(
@@ -89,7 +110,7 @@ export function loadWorkerCredentialsFromEnv(
     const solverId = readEnv(env, "FULLMAGVALID_SOLVER_WORKER_ID", "TESTLAB_SOLVER_WORKER_ID") ?? "runner-solver-1";
     const solverEnvs = (
       readEnv(env, "FULLMAGVALID_SOLVER_WORKER_ENVS", "TESTLAB_SOLVER_WORKER_ENVS") ??
-      "env-solver-cpu,env-solver-gpu,env-fullmag-solver"
+      "env-solver-cpu,env-solver-gpu,env-fullmag-solver,env-fullmag-solver-gpu,env-fullmag-repo-unit"
     )
       .split(",")
       .map((s) => s.trim())
@@ -216,6 +237,15 @@ export function loadPortalConfig(
 
   const issuesToken = readEnv(env, "FULLMAGVALID_GITHUB_ISSUES_TOKEN");
   assertNotPlaceholder("FULLMAGVALID_GITHUB_ISSUES_TOKEN", issuesToken);
+  const readToken = readEnv(env, "FULLMAGVALID_GITHUB_READ_TOKEN");
+  assertNotPlaceholder("FULLMAGVALID_GITHUB_READ_TOKEN", readToken);
+  const syncIntervalRaw = Number(readEnv(env, "FULLMAGVALID_REMOTE_SYNC_INTERVAL_S") ?? "60");
+  const syncIntervalS =
+    Number.isFinite(syncIntervalRaw) && syncIntervalRaw >= 15 && syncIntervalRaw <= 3600
+      ? Math.floor(syncIntervalRaw)
+      : 60;
+  const catalogPath = readEnv(env, "FULLMAGVALID_CATALOG_PATH") ?? null;
+
   const githubIssues: GitHubIssuesConfig | null = issuesToken
     ? {
         token: issuesToken,
@@ -234,12 +264,49 @@ export function loadPortalConfig(
       }
     : null;
 
+  const githubRemote: GitHubRemoteConfig = {
+    repo,
+    token: readToken ?? issuesToken ?? null,
+    syncIntervalS,
+  };
+
+  const updaterTaskNameRaw = readEnv(env, "FULLMAGVALID_UPDATER_TASK_NAME") ?? null;
+  const updaterDataRoot = readEnv(env, "FULLMAGVALID_DATA_ROOT") ?? path.dirname(path.dirname(dbPath));
+  const updaterAppDir = readEnv(env, "FULLMAGVALID_APP_DIR") ?? path.resolve(webDistDir, "../..");
+  const rawUpdateBranch = readEnv(env, "FULLMAGVALID_HUB_UPDATE_BRANCH") ?? "master";
+  const targetBranch = /^[a-zA-Z0-9._/-]+$/.test(rawUpdateBranch) ? rawUpdateBranch : "master";
+  const updaterEnabledFlag = readEnv(env, "FULLMAGVALID_HUB_UPDATER_ENABLED");
+  const updaterEnabled =
+    updaterEnabledFlag === "1" ||
+    updaterEnabledFlag?.toLowerCase() === "true" ||
+    Boolean(updaterTaskNameRaw);
+
+  const hubUpdater: HubUpdaterConfig = {
+    enabled: updaterEnabled,
+    taskName: updaterTaskNameRaw,
+    dataRoot: updaterDataRoot,
+    appDir: updaterAppDir,
+    targetBranch,
+    buildFilePath:
+      readEnv(env, "FULLMAGVALID_HUB_BUILD_FILE") ?? path.join(updaterAppDir, ".hub-build.json"),
+    statusFilePath:
+      readEnv(env, "FULLMAGVALID_HUB_UPDATE_STATUS_FILE") ??
+      path.join(path.dirname(dbPath), "update-status.json"),
+    settingsFilePath:
+      readEnv(env, "FULLMAGVALID_HUB_UPDATE_SETTINGS_FILE") ??
+      path.join(path.dirname(dbPath), "update-settings.json"),
+    logFilePath:
+      readEnv(env, "FULLMAGVALID_HUB_UPDATE_LOG_FILE") ??
+      path.join(updaterDataRoot, "logs", "updater.log"),
+  };
+
   return {
     host,
     port,
     dbPath,
     artifactsDir,
     webDistDir,
+    catalogPath,
     provisionerUrl,
     provisionerToken,
     workerCredentials: loadWorkerCredentialsFromEnv(env),
@@ -248,5 +315,7 @@ export function loadPortalConfig(
     trustProxy,
     githubOAuth,
     githubIssues,
+    githubRemote,
+    hubUpdater,
   };
 }

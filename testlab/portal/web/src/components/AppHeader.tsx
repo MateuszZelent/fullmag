@@ -1,19 +1,30 @@
 import {
+  AlertOctagon,
+  ArrowUpCircle,
+  GitBranch,
   KeyRound,
   LogOut,
   Menu,
   Moon,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Square,
   Sun,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import type { EnvironmentRecord, LabRunRecord, ScenarioMode } from "@testlab/contracts";
+import type {
+  EnvironmentRecord,
+  LabRunRecord,
+  RemoteRefRecord,
+  ScenarioMode,
+} from "@testlab/contracts";
 import type { AuthStatusResponse } from "../api/client";
 import type { PortalTheme } from "../hooks/useTheme";
+import { shortSha } from "../model/v2Helpers";
+import type { LeftSectionId } from "./SideRail";
 
 export interface AppHeaderProps {
   readonly environments: readonly EnvironmentRecord[];
@@ -29,6 +40,10 @@ export interface AppHeaderProps {
   readonly leftOpen: boolean;
   readonly rightOpen: boolean;
   readonly bottomExpanded: boolean;
+  readonly remoteMaster?: RemoteRefRecord | null;
+  readonly impactedCount?: number;
+  readonly syncingRemote?: boolean;
+  readonly onSyncRemote?: () => void;
   readonly onNewDraft: (mode: ScenarioMode, uiScope?: "interface_only" | "interface_and_solver") => void;
   readonly onEnqueueSelected: () => void;
   readonly onCancelRun: (runId: string) => void;
@@ -39,9 +54,12 @@ export interface AppHeaderProps {
   readonly onToggleRightPanel: () => void;
   readonly onToggleBottomDock: () => void;
   readonly onRefresh: () => void;
-  readonly onSelectSection: (section: "solver_headless" | "ui" | "suites" | "runs" | "schedules" | "environments") => void;
+  readonly onSelectSection: (section: LeftSectionId) => void;
   readonly authStatus?: AuthStatusResponse | null;
   readonly onOpenTokensModal?: () => void;
+  readonly onOpenHubUpdateModal?: () => void;
+  readonly hubUpdateAvailable?: boolean;
+  readonly hubUpdateInProgress?: boolean;
   readonly onLogout?: () => void;
 }
 
@@ -161,6 +179,12 @@ export function AppHeader(props: AppHeaderProps) {
         { kind: "separator", id: "sep-uruchomienia" },
         {
           kind: "action",
+          id: "open-matrix",
+          label: "Macierz regresji i świeżość testów",
+          onSelect: () => props.onSelectSection("matrix"),
+        },
+        {
+          kind: "action",
           id: "open-queue",
           label: "Otwórz kolejkę i historię",
           onSelect: () => props.onSelectSection("runs"),
@@ -246,7 +270,7 @@ export function AppHeader(props: AppHeaderProps) {
       label: "Pomoc",
       entries: [
         { kind: "info", id: "info-manifest", label: "Format manifestu: testlab/v1" },
-        { kind: "info", id: "info-stage", label: "Etap 1: Szkielet aplikacji" },
+        { kind: "info", id: "info-stage", label: "FullMagValid v2 · Monitor remote i macierz regresji" },
         { kind: "info", id: "info-shortcuts", label: "Klawiatura: Alt+1 / Alt+2 / ↑↓" },
       ],
     },
@@ -365,6 +389,51 @@ export function AppHeader(props: AppHeaderProps) {
         </button>
 
         <div className="fm-header__actions">
+          <div className="tl-header-remote-pill" data-testid="header-remote-status">
+            <button
+              type="button"
+              className={`tl-header-remote-pill__main ${
+                (props.impactedCount ?? 0) > 0 ? "tl-header-remote-pill__main--danger" : ""
+              }`}
+              title={
+                props.remoteMaster
+                  ? `origin/master @ ${props.remoteMaster.commit_sha}${props.impactedCount ? ` · ${props.impactedCount} testów wymaga powtórzenia` : " · Kliknij, aby otworzyć macierz regresji"}`
+                  : "Otwórz monitor zdalnego repozytorium i macierz regresji"
+              }
+              onClick={() => props.onSelectSection("matrix")}
+            >
+              {(props.impactedCount ?? 0) > 0 ? (
+                <AlertOctagon size={12} aria-hidden="true" />
+              ) : (
+                <GitBranch size={12} aria-hidden="true" />
+              )}
+              <span className="tl-header-remote-pill__sha">
+                master@{props.remoteMaster ? shortSha(props.remoteMaster.commit_sha) : "—"}
+              </span>
+              {(props.impactedCount ?? 0) > 0 ? (
+                <span className="tl-header-remote-pill__badge">
+                  {props.impactedCount} do powtórki
+                </span>
+              ) : null}
+            </button>
+            {props.onSyncRemote ? (
+              <button
+                type="button"
+                className="tl-header-remote-pill__sync"
+                aria-label="Synchronizuj zdalne repozytorium"
+                title="Synchronizuj origin/master, gałęzie i raporty CI"
+                disabled={props.syncingRemote}
+                onClick={props.onSyncRemote}
+              >
+                <RefreshCw
+                  size={11}
+                  className={props.syncingRemote ? "tl-spin" : undefined}
+                  aria-hidden="true"
+                />
+              </button>
+            ) : null}
+          </div>
+
           <label className="sr-only" htmlFor="tl-env-selector">
             Wybrane środowisko
           </label>
@@ -421,6 +490,49 @@ export function AppHeader(props: AppHeaderProps) {
           ) : null}
 
           <span className="fm-header__separator" aria-hidden="true" />
+
+          {props.onOpenHubUpdateModal && props.authStatus?.is_admin ? (
+            <button
+              type="button"
+              className="fm-header__action-btn"
+              style={{ position: "relative" }}
+              aria-label={
+                props.hubUpdateAvailable
+                  ? "Dostępna aktualizacja Hubu FullMagValid"
+                  : "Ustawienia i aktualizacja Hubu FullMagValid"
+              }
+              title={
+                props.hubUpdateInProgress
+                  ? "Trwa aktualizacja Hubu…"
+                  : props.hubUpdateAvailable
+                    ? "Dostępna aktualizacja Hubu (origin/master)"
+                    : "Ustawienia i aktualizacja Hubu"
+              }
+              data-testid="header-hub-update-button"
+              onClick={props.onOpenHubUpdateModal}
+            >
+              <ArrowUpCircle
+                size={15}
+                className={props.hubUpdateInProgress ? "tl-spin" : undefined}
+                aria-hidden="true"
+              />
+              {props.hubUpdateAvailable || props.hubUpdateInProgress ? (
+                <span
+                  aria-hidden="true"
+                  style={{
+                    position: "absolute",
+                    top: 4,
+                    right: 4,
+                    width: 7,
+                    height: 7,
+                    borderRadius: "50%",
+                    background: props.hubUpdateInProgress ? "#f9e2af" : "#89b4fa",
+                    boxShadow: "0 0 0 2px var(--fm-bg-elevated, #1e1e2e)",
+                  }}
+                />
+              ) : null}
+            </button>
+          ) : null}
 
           {props.onOpenTokensModal ? (
             <button

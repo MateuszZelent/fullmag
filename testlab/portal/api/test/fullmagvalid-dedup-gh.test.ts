@@ -50,6 +50,17 @@ describe("FullMagValid cross-developer deduplication & GitHub Issues automation 
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
+      if (method === "GET" && url.includes("/compare/")) {
+        return new Response(
+          JSON.stringify({
+            status: "ahead",
+            ahead_by: 1,
+            behind_by: 0,
+            files: [{ filename: "crates/fullmag-engine/src/llg.rs" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
       throw new Error(`Unexpected mockFetch ${method} ${url}`);
     };
 
@@ -171,11 +182,18 @@ describe("FullMagValid cross-developer deduplication & GitHub Issues automation 
           status: "completed",
           verify_artifacts: true,
           solver_completed: true,
-          target_execution_id: `exec-${Date.now()}`,
+          target_execution_id: `fullmag-run-${Date.now()}`,
           resolved_profile: "fullmag-solver-cpu",
+          resolved_lane: "fdm_cpu",
+          build_identity: {
+            built_at_utc: "2026-12-07T10:00:00Z",
+            git_commit: commit,
+            worktree_state: dirty ? "dirty" : "clean",
+            source_snapshot_sha256: "e".repeat(64),
+          },
           solver_duration_ms: 50,
           telemetry: {
-            target_execution_id: `exec-${Date.now()}`,
+            target_execution_id: `fullmag-run-${Date.now()}`,
             requested_profile: "fullmag-solver-cpu",
             resolved_profile: "fullmag-solver-cpu",
             telemetry_profile_version: "telemetry/v1-cpu",
@@ -240,12 +258,13 @@ describe("FullMagValid cross-developer deduplication & GitHub Issues automation 
 
       // 5. Clean master PASS on commit3 posts recovery comment AND auto-closes #801!
       await runWithValue(commit3, false, -1.0);
-      assert.equal(ghCalls.length, 4);
-      assert.equal(ghCalls[2]?.method, "POST");
-      assert.ok(ghCalls[2]?.url.endsWith("/issues/801/comments"));
-      assert.equal(ghCalls[3]?.method, "PATCH");
-      assert.ok(ghCalls[3]?.url.endsWith("/issues/801"));
-      assert.equal(ghCalls[3]?.body.state, "closed");
+      const issueMutations = ghCalls.filter((c) => c.method !== "GET");
+      assert.equal(issueMutations.length, 4);
+      assert.equal(issueMutations[2]?.method, "POST");
+      assert.ok(issueMutations[2]?.url.endsWith("/issues/801/comments"));
+      assert.equal(issueMutations[3]?.method, "PATCH");
+      assert.ok(issueMutations[3]?.url.endsWith("/issues/801"));
+      assert.equal(issueMutations[3]?.body.state, "closed");
     } finally {
       server.close();
       store.close();
