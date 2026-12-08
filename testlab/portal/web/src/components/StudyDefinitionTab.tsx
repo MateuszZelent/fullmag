@@ -1,13 +1,18 @@
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
+  Columns2,
   FileCode2,
+  Files,
   FlaskConical,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
   Trash2,
+  Wand2,
   XCircle,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -15,6 +20,7 @@ import { useEffect, useRef, useState } from "react";
 import type {
   DraftCriteriaEvalResponse,
   LabRunRecord,
+  Mx3TranslateResponse,
   NumericCloseAssertion,
   ScenarioAssertion,
   ScenarioDetailRecord,
@@ -22,12 +28,15 @@ import type {
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
 import { formatScientific } from "../model/v3Helpers";
+import type { StudyLiveScriptDraft } from "./StudyVariantsCampaignTab";
 
 export interface StudyDefinitionTabProps {
   readonly scenario: ScenarioDetailRecord;
   readonly version: ScenarioVersionRecord;
   readonly recentRuns: readonly LabRunRecord[];
   readonly onVersionCreated: (updated: ScenarioDetailRecord, newVersionId: string) => void;
+  readonly onDraftScriptsChange?: (draft: StudyLiveScriptDraft) => void;
+  readonly onProceedToVariants?: () => void;
 }
 
 interface EditableAssertionRow {
@@ -178,7 +187,23 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // Side-by-side .mx3 -> Fullmag translator state
+  const [editorLayout, setEditorLayout] = useState<"split" | "files">(() =>
+    version.source_kind === "mx3" || (version.package_files ?? []).includes("reference.mx3")
+      ? "split"
+      : "files",
+  );
+  const [translating, setTranslating] = useState(false);
+  const [liveTranslation, setLiveTranslation] = useState<Mx3TranslateResponse | null>(null);
+
+  const onDraftScriptsChangeRef = useRef(props.onDraftScriptsChange);
+  onDraftScriptsChangeRef.current = props.onDraftScriptsChange;
+
   const files = filesState.versionId === version.version_id ? filesState.files : [];
+  const hasMx3File =
+    version.source_kind === "mx3" ||
+    files.includes("reference.mx3") ||
+    fileContents["reference.mx3"] !== undefined;
 
   useEffect(() => {
     let cancelled = false;
@@ -193,18 +218,59 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setDryResult(null);
     setStatusMessage(null);
     setErrorMessage(null);
+    setLiveTranslation(null);
+    setEditorLayout(
+      version.source_kind === "mx3" || (version.package_files ?? []).includes("reference.mx3")
+        ? "split"
+        : "files",
+    );
 
     void testlabApi
       .listVersionFiles(version.version_id)
-      .then((list) => {
+      .then(async (list) => {
         if (cancelled) return;
         setFilesState({ versionId: version.version_id, files: list });
+        const hasMx3InPkg = list.includes("reference.mx3");
+        if (hasMx3InPkg) {
+          setEditorLayout("split");
+        }
         const preferred =
           list.find((f) => f === "reference.mx3") ??
           list.find((f) => f === version.entrypoint) ??
           list[0] ??
           "";
         setActiveFile(preferred);
+
+        // Preload both reference.mx3 and scenario.py in parallel so side-by-side editor is instant.
+        const preloadPaths = Array.from(
+          new Set(
+            [
+              hasMx3InPkg ? "reference.mx3" : null,
+              list.includes(version.entrypoint) ? version.entrypoint : null,
+            ].filter((p): p is string => Boolean(p)),
+          ),
+        );
+        if (preloadPaths.length > 0) {
+          setLoadingFile(true);
+          try {
+            const loadedPairs = await Promise.all(
+              preloadPaths.map(async (p) => {
+                const res = await testlabApi.readVersionFile(version.version_id, p);
+                return [p, res.content] as const;
+              }),
+            );
+            if (!cancelled) {
+              const nextMap: Record<string, string> = {};
+              for (const [p, content] of loadedPairs) {
+                loadedFilesRef.current.add(`${version.version_id}::${p}`);
+                nextMap[p] = content;
+              }
+              setFileContents((prev) => ({ ...prev, ...nextMap }));
+            }
+          } finally {
+            if (!cancelled) setLoadingFile(false);
+          }
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -215,7 +281,23 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     return () => {
       cancelled = true;
     };
-  }, [scenario.scenario_id, version.version_id, version.entrypoint, version.manifest.assertions, reloadTick]);
+  }, [scenario.scenario_id, version.version_id, version.entrypoint, version.manifest.assertions, version.source_kind, version.package_files, reloadTick]);
+
+  // Propagate live edited/translated scripts to Tab 2 (StudyVariantsCampaignTab)
+  useEffect(() => {
+    if (filesState.versionId !== version.version_id) return;
+    const py = fileContents[version.entrypoint];
+    const mx3 = fileContents["reference.mx3"];
+    const dirty = Boolean(dirtyFiles[version.entrypoint] || dirtyFiles["reference.mx3"]);
+    if (py !== undefined || mx3 !== undefined) {
+      onDraftScriptsChangeRef.current?.({
+        versionId: version.version_id,
+        mx3Source: mx3 ?? null,
+        studyPy: py ?? null,
+        dirty,
+      });
+    }
+  }, [fileContents, dirtyFiles, filesState.versionId, version.version_id, version.entrypoint]);
 
   useEffect(() => {
     if (!activeFile) return;
@@ -257,10 +339,69 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     });
   }, [props.recentRuns, scenario.scenario_id]);
 
+  const handleEditFile = (relPath: string, nextText: string) => {
+    if (!relPath || relPath === "scenario.yaml") return;
+    setFileContents((prev) => ({ ...prev, [relPath]: nextText }));
+    setDirtyFiles((prev) => ({ ...prev, [relPath]: true }));
+  };
+
   const handleEditActiveFile = (nextText: string) => {
-    if (!activeFile || activeFile === "scenario.yaml") return;
-    setFileContents((prev) => ({ ...prev, [activeFile]: nextText }));
-    setDirtyFiles((prev) => ({ ...prev, [activeFile]: true }));
+    handleEditFile(activeFile, nextText);
+  };
+
+  const handleTranslateMx3 = async () => {
+    const mx3 = (fileContents["reference.mx3"] ?? "").trim();
+    if (!mx3) {
+      setErrorMessage("Brak kodu MuMax3 w pliku reference.mx3 do przetłumaczenia.");
+      return;
+    }
+    setTranslating(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const result = await testlabApi.translateMx3(fileContents["reference.mx3"] ?? "");
+      setLiveTranslation(result);
+      setFileContents((prev) => ({ ...prev, [version.entrypoint]: result.study_py }));
+      setDirtyFiles((prev) => ({ ...prev, [version.entrypoint]: true }));
+      setStatusMessage(
+        `Przetłumaczono reference.mx3 → ${version.entrypoint} (etapów: ${result.stages_detected}${
+          result.detected_grid ? `, siatka ${result.detected_grid.join("×")}` : ""
+        }). Przejdź do zakładki „2. Warianty FDM/FEM i start”, aby wygenerować skrypty FDM/FEM i uruchomić kampanię.`,
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const handleApplyExtractedExpects = () => {
+    if (!liveTranslation || liveTranslation.extracted_expects.length === 0) return;
+    const stepId = version.manifest.steps[0]?.step_id ?? "run_study";
+    const newAssertions: NumericCloseAssertion[] = liveTranslation.extracted_expects.map((ex, i) => {
+      const cleanKey = ex.label.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+/, "") || `expect_${i + 1}`;
+      return {
+        assertion_id: cleanKey,
+        step_id: stepId,
+        kind: "numeric.close",
+        actual: { artifact: "observables.json", field: cleanKey },
+        reference: { field: cleanKey },
+        expected_value: ex.expected_value ?? 0,
+        atol: ex.tolerance ?? 1e-6,
+        rtol: 0,
+        unit: "1",
+        source_line: ex.line,
+        description: `Wykryto z reference.mx3:${ex.line} expect("${ex.label}", ${ex.actual_expr})`,
+      };
+    });
+    setAssertionRows((prev) => {
+      const nonMatching = prev.filter(
+        (r) => !newAssertions.some((na) => na.assertion_id === r.assertion_id),
+      );
+      return [...nonMatching, ...toEditableRows(newAssertions)];
+    });
+    setAssertionsDirty(true);
+    setStatusMessage(`Zaktualizowano tabelę kryteriów na podstawie ${newAssertions.length} wywołań expect() z reference.mx3.`);
   };
 
   const handleUpdateAssertion = (idx: number, patch: Partial<EditableAssertionRow>) => {
@@ -323,9 +464,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setErrorMessage(null);
     setStatusMessage(null);
     try {
-      // Fetch all existing package files so unmodified files are preserved cleanly in v(N+1)
+      // Fetch all existing package files + any newly edited/attached files so nothing is lost in v(N+1)
+      const allKnownFiles = Array.from(new Set([...files, ...Object.keys(fileContents)]));
       const fullFiles: Record<string, string> = {};
-      for (const f of files) {
+      for (const f of allKnownFiles) {
         if (f === "scenario.yaml") continue;
         if (fileContents[f] !== undefined) {
           fullFiles[f] = fileContents[f]!;
@@ -350,10 +492,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         assertions: builtAssertions,
         entrypoint_source: entrySource,
         package_files: fullFiles,
-        source_kind: version.source_kind ?? undefined,
+        source_kind: fullFiles["reference.mx3"] ? "mx3" : (version.source_kind ?? undefined),
         study_family: version.study_family ?? null,
         default_variants: version.default_variants,
-        fidelity_diagnostics: version.fidelity_diagnostics,
+        fidelity_diagnostics: liveTranslation?.diagnostics ?? version.fidelity_diagnostics,
         test_level: version.test_level,
         purposes: version.purposes,
         product_area: version.product_area,
@@ -389,25 +531,45 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         </div>
       ) : null}
 
-      {/* Multi-file Script Viewer & Editor */}
+      {/* Side-by-Side Translator & Multi-File Script Editor */}
       <div className="tl-surface-card">
         <div className="tl-surface-card__header" style={{ marginBottom: 10 }}>
           <div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <FileCode2 size={15} style={{ color: "var(--fm-hue-physics)" }} aria-hidden="true" />
               <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-                Pliki pakietu wersji <code>{version.version_id}</code>
+                {hasMx3File
+                  ? "Skrypt MuMax3 (.mx3) i translacja na Fullmaga (scenario.py)"
+                  : `Skrypt badania (${version.entrypoint}) i pliki pakietu`}
               </h3>
               {hasAnyUnsaved ? (
                 <span className="tl-pill tl-pill--warn">Niezapisane zmiany</span>
               ) : null}
             </div>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
-              Bezpośredni podgląd i edycja <code>reference.mx3</code>, <code>scenario.py</code> oraz
-              skryptów wariantów FDM/FEM. Zapis tworzy nową niezmienną wersję <code>v{scenario.latest_version_number + 1}</code>.
+              {hasMx3File
+                ? "Edytuj reference.mx3 i kliknij „Parsuj .mx3 → Fullmag”, aby odświeżyć skrypt bazowy Fullmaga, a następnie w zakładce 2 wygeneruj warianty FDM/FEM i uruchom kampanię."
+                : "Bezpośredni podgląd i edycja skryptu bazowego. Warianty FDM/FEM i Airbox konfigurujesz w zakładce „2. Warianty FDM/FEM i start”."}
             </p>
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            {hasMx3File ? (
+              <button
+                type="button"
+                className="fm-button fm-button--primary"
+                style={{ fontSize: 12, paddingInline: 12 }}
+                disabled={translating || loadingFile}
+                onClick={() => void handleTranslateMx3()}
+                data-testid="def-translate-mx3-btn"
+              >
+                {translating ? (
+                  <RefreshCw size={13} className="tl-spin" aria-hidden="true" />
+                ) : (
+                  <Wand2 size={13} aria-hidden="true" />
+                )}
+                <span>{translating ? "Parsowanie…" : "Parsuj .mx3 → Fullmag"}</span>
+              </button>
+            ) : null}
             {hasAnyUnsaved ? (
               <button
                 type="button"
@@ -418,12 +580,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 }}
               >
                 <RotateCcw size={12} aria-hidden="true" />
-                <span>Cofnij zmiany</span>
+                <span>Cofnij</span>
               </button>
             ) : null}
             <button
               type="button"
-              className="fm-button fm-button--primary"
+              className="fm-button fm-button--secondary"
               style={{ fontSize: 12, paddingInline: 12 }}
               disabled={savingVersion || !hasAnyUnsaved}
               onClick={() => void handleSaveNewVersion()}
@@ -436,48 +598,203 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   : `Zapisz jako v${scenario.latest_version_number + 1}`}
               </span>
             </button>
+            {props.onProceedToVariants ? (
+              <button
+                type="button"
+                className="fm-button fm-button--primary"
+                style={{ fontSize: 12, paddingInline: 12 }}
+                onClick={props.onProceedToVariants}
+                data-testid="def-proceed-variants-btn"
+              >
+                <span>Dalej: Warianty FDM/FEM i start</span>
+                <ArrowRight size={13} aria-hidden="true" />
+              </button>
+            ) : null}
           </div>
         </div>
 
-        {/* File selector tabs */}
-        <div className="tl-variant-script-tabs" role="tablist" aria-label="Pliki pakietu badania">
-          {files.map((relPath) => (
-            <button
-              key={relPath}
-              type="button"
-              role="tab"
-              aria-selected={activeFile === relPath}
-              className="tl-center-tab"
-              onClick={() => setActiveFile(relPath)}
-              data-testid={`def-file-tab-${relPath}`}
-            >
-              <span className="tl-mono">{relPath}</span>
-              {dirtyFiles[relPath] ? <span className="tl-pill tl-pill--warn">●</span> : null}
-            </button>
-          ))}
+        {/* Translation summary & fidelity diagnostics right above editors */}
+        {liveTranslation ? (
+          <div
+            className={`tl-fidelity-banner ${
+              liveTranslation.diagnostics.length > 0 ? "tl-fidelity-banner--warn" : ""
+            }`}
+            style={{ marginBottom: 10 }}
+            data-testid="def-translation-diagnostics"
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong>Wynik translacji .mx3 → Fullmag:</strong>
+                <span className="tl-pill tl-pill--solver">Etapów: {liveTranslation.stages_detected}</span>
+                {liveTranslation.detected_grid ? (
+                  <span className="tl-pill tl-pill--mono">
+                    Siatka: {liveTranslation.detected_grid.join("×")}
+                  </span>
+                ) : null}
+                <span
+                  className={`tl-pill ${
+                    liveTranslation.diagnostics.length > 0 ? "tl-pill--warn" : "tl-pill--ok"
+                  }`}
+                >
+                  {liveTranslation.diagnostics.length > 0
+                    ? `Uwagi wierności: ${liveTranslation.diagnostics.length}`
+                    : "Czysta translacja 1:1"}
+                </span>
+              </div>
+              {liveTranslation.extracted_expects.length > 0 ? (
+                <button
+                  type="button"
+                  className="fm-button fm-button--secondary"
+                  style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
+                  onClick={handleApplyExtractedExpects}
+                >
+                  Zastosuj wykryte expect() ({liveTranslation.extracted_expects.length})
+                </button>
+              ) : null}
+            </div>
+            {liveTranslation.diagnostics.length > 0 ? (
+              <ul className="tl-fidelity-list">
+                {liveTranslation.diagnostics.map((d, i) => (
+                  <li key={`${d.line}-${d.symbol}-${i}`}>
+                    <strong>Linia {d.line}</strong> (<code>{d.symbol}</code> · {d.severity}): {d.message}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Layout switch for .mx3 studies: Split side-by-side vs All Package Files */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 8,
+            marginBottom: 8,
+          }}
+        >
+          {hasMx3File ? (
+            <div className="tl-segmented" role="group" aria-label="Tryb widoku plików">
+              <button
+                type="button"
+                className="tl-segmented__btn"
+                aria-pressed={editorLayout === "split"}
+                onClick={() => setEditorLayout("split")}
+                data-testid="def-layout-split"
+              >
+                <Columns2 size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
+                Obok siebie (.mx3 ↔ Fullmag)
+              </button>
+              <button
+                type="button"
+                className="tl-segmented__btn"
+                aria-pressed={editorLayout === "files"}
+                onClick={() => setEditorLayout("files")}
+                data-testid="def-layout-files"
+              >
+                <Files size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
+                Wszystkie pliki pakietu ({files.length})
+              </button>
+            </div>
+          ) : (
+            <div className="tl-variant-script-tabs" role="tablist" aria-label="Pliki pakietu badania" style={{ marginBottom: 0 }}>
+              {files.map((relPath) => (
+                <button
+                  key={relPath}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeFile === relPath}
+                  className="tl-center-tab"
+                  onClick={() => setActiveFile(relPath)}
+                  data-testid={`def-file-tab-${relPath}`}
+                >
+                  <span className="tl-mono">{relPath}</span>
+                  {dirtyFiles[relPath] ? <span className="tl-pill tl-pill--warn">●</span> : null}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
-        <div style={{ marginTop: 8 }}>
-          {loadingFile && fileContents[activeFile] === undefined ? (
-            <p style={{ fontSize: 12, color: "var(--fm-text-secondary)" }}>Wczytywanie pliku…</p>
-          ) : (
-            <textarea
-              className="tl-textarea tl-code-editor"
-              rows={16}
-              spellCheck={false}
-              readOnly={activeFile === "scenario.yaml"}
-              aria-label={`Zawartość pliku ${activeFile}`}
-              value={fileContents[activeFile] ?? ""}
-              onChange={(e) => handleEditActiveFile(e.target.value)}
-              data-testid="definition-code-editor"
-            />
-          )}
-          {activeFile === "scenario.yaml" ? (
-            <p style={{ margin: "4px 0 0", fontSize: 11, color: "var(--fm-text-muted)" }}>
-              Plik <code>scenario.yaml</code> jest generowany automatycznie z poniższej tabeli kryteriów.
-            </p>
-          ) : null}
-        </div>
+        {hasMx3File && editorLayout === "split" ? (
+          <div className="tl-split-editor" data-testid="def-split-editor">
+            <div className="tl-field">
+              <label className="tl-label" htmlFor="def-mx3-editor">
+                Oryginał MuMax3 (<code>reference.mx3</code>)
+                {dirtyFiles["reference.mx3"] ? " · zmieniony" : ""}
+              </label>
+              <textarea
+                id="def-mx3-editor"
+                className="tl-textarea tl-code-editor"
+                rows={17}
+                spellCheck={false}
+                value={fileContents["reference.mx3"] ?? ""}
+                onChange={(e) => handleEditFile("reference.mx3", e.target.value)}
+                data-testid="def-mx3-textarea"
+              />
+            </div>
+            <div className="tl-field">
+              <label className="tl-label" htmlFor="def-py-editor">
+                Skrypt bazowy Fullmag (<code>{version.entrypoint}</code>)
+                {dirtyFiles[version.entrypoint] ? " · zmieniony" : ""}
+              </label>
+              <textarea
+                id="def-py-editor"
+                className="tl-textarea tl-code-editor"
+                rows={17}
+                spellCheck={false}
+                value={fileContents[version.entrypoint] ?? ""}
+                onChange={(e) => handleEditFile(version.entrypoint, e.target.value)}
+                data-testid="definition-code-editor"
+              />
+            </div>
+          </div>
+        ) : (
+          <>
+            {hasMx3File ? (
+              <div className="tl-variant-script-tabs" role="tablist" aria-label="Pliki pakietu badania">
+                {files.map((relPath) => (
+                  <button
+                    key={relPath}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeFile === relPath}
+                    className="tl-center-tab"
+                    onClick={() => setActiveFile(relPath)}
+                    data-testid={`def-file-tab-${relPath}`}
+                  >
+                    <span className="tl-mono">{relPath}</span>
+                    {dirtyFiles[relPath] ? <span className="tl-pill tl-pill--warn">●</span> : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            <div style={{ marginTop: 8 }}>
+              {loadingFile && fileContents[activeFile] === undefined ? (
+                <p style={{ fontSize: 12, color: "var(--fm-text-secondary)" }}>Wczytywanie pliku…</p>
+              ) : (
+                <textarea
+                  className="tl-textarea tl-code-editor"
+                  rows={16}
+                  spellCheck={false}
+                  readOnly={activeFile === "scenario.yaml"}
+                  aria-label={`Zawartość pliku ${activeFile}`}
+                  value={fileContents[activeFile] ?? ""}
+                  onChange={(e) => handleEditActiveFile(e.target.value)}
+                  data-testid="definition-code-editor"
+                />
+              )}
+              {activeFile === "scenario.yaml" ? (
+                <p style={{ margin: "4px 0 0", fontSize: 11, color: "var(--fm-text-muted)" }}>
+                  Plik <code>scenario.yaml</code> jest generowany automatycznie z poniższej tabeli kryteriów.
+                </p>
+              ) : null}
+            </div>
+          </>
+        )}
       </div>
 
       {/* Explicit Expected Values & Tolerances Table + Dry-run Evaluator */}

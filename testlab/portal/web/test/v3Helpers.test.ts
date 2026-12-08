@@ -11,6 +11,8 @@ import {
   formatScientific,
   getWizardSteps,
   groupScenariosByFamily,
+  mergeStudyVariantsWithDefaults,
+  parseCustomSweepPoints,
 } from "../src/model/v3Helpers.ts";
 
 describe("v3Helpers", () => {
@@ -134,5 +136,90 @@ describe("v3Helpers", () => {
     assert.equal(formatScientific(5.78e-7, 2), "5.78e-7");
     assert.equal(formatDurationMs(1420), "1.42 s");
     assert.equal(formatBytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+  });
+
+  it("merges saved study variants with the full FDM/FEM catalog without losing custom variants", () => {
+    const merged = mergeStudyVariantsWithDefaults([
+      {
+        variant_id: "fdm-gpu-fp64",
+        label: "FDM GPU FP64",
+        enabled: true,
+        spec: {
+          engine: "fullmag",
+          discretization: "fdm",
+          device: "gpu",
+          precision: "double",
+          execution_mode: "strict",
+          integrator: "rk45",
+        },
+      },
+      {
+        variant_id: "custom-fem-dirichlet",
+        label: "Custom FEM Dirichlet",
+        enabled: true,
+        spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "cpu",
+          precision: "double",
+          execution_mode: "strict",
+          fem_demag: "poisson_dirichlet",
+          integrator: "rk4",
+        },
+      },
+    ]);
+
+    assert.equal(merged.length, 7);
+    const fdmGpu = merged.find((v) => v.variant_id === "fdm-gpu-fp64")!;
+    assert.equal(fdmGpu.enabled, true);
+    assert.equal(fdmGpu.spec.integrator, "rk45");
+    const fdmCpu = merged.find((v) => v.variant_id === "fdm-cpu-fp64")!;
+    assert.equal(fdmCpu.enabled, false, "Catalog defaults not listed in savedVariants start disabled");
+    assert.ok(merged.some((v) => v.variant_id === "fem-gpu-robin"));
+    assert.ok(merged.some((v) => v.variant_id === "custom-fem-dirichlet"));
+  });
+
+  it("deduplicates alias FEM variant_ids matching the same solver signature", () => {
+    const merged = mergeStudyVariantsWithDefaults([
+      {
+        variant_id: "fem-gpu-fp64-robin",
+        label: "FEM GPU FP64 (Poisson-Robin + Airbox)",
+        enabled: true,
+        spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "gpu",
+          precision: "double",
+          execution_mode: "strict",
+          fem_demag: "poisson_robin",
+          integrator: "rk4",
+        },
+      },
+    ]);
+
+    assert.equal(merged.length, 6, "Must not duplicate equivalent FEM GPU Poisson-Robin slot");
+    const femGpuSlots = merged.filter(
+      (v) =>
+        v.spec.discretization === "fem" &&
+        v.spec.device === "gpu" &&
+        v.spec.fem_demag === "poisson_robin",
+    );
+    assert.equal(femGpuSlots.length, 1);
+    assert.equal(femGpuSlots[0]?.variant_id, "fem-gpu-fp64-robin");
+    assert.equal(femGpuSlots[0]?.enabled, true);
+  });
+
+  it("parses arbitrary custom sweep points cleanly and ignores invalid tokens", () => {
+    const pts = parseCustomSweepPoints("40, 20; 10  abc 20", "fs");
+    assert.deepEqual(pts, [
+      { label: "40fs", value: 40 },
+      { label: "20fs", value: 20 },
+      { label: "10fs", value: 10 },
+    ]);
+    assert.deepEqual(parseCustomSweepPoints("8, 16, 32", ""), [
+      { label: "8", value: 8 },
+      { label: "16", value: 16 },
+      { label: "32", value: 32 },
+    ]);
   });
 });

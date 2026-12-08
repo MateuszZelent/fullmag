@@ -2468,15 +2468,53 @@
   white-space: nowrap;
 }
 
-/* Sub-tabs & watch paths */
+/* Sub-tabs & watch paths (single-row scrollable tablist with forced-colors-safe border underline) */
 .tl-subtabs-bar {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scroll-snap-type: inline proximity;
+  scrollbar-width: thin;
   gap: 4px;
   padding-top: 10px;
+  padding-bottom: 4px;
   margin-top: 10px;
   border-top: 1px solid var(--fm-border-subtle);
+}
+
+.tl-subtabs-bar > .tl-center-tab {
+  position: relative;
+  flex: none;
+  scroll-snap-align: start;
+}
+
+.tl-subtabs-bar > .tl-center-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 8px -2px;
+  border-block-end: 2px solid var(--fm-accent);
+  border-radius: 2px;
+}
+
+.tl-study-compact-header {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tl-study-compact-header__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tl-variants-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .tl-watch-paths-box {
@@ -3235,6 +3273,26 @@ dialog.tl-native-dialog::backdrop {
 .tl-check-card input[type="checkbox"] {
   margin-top: 2px;
   flex: none;
+}
+
+.tl-check-card > span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tl-check-card strong {
+  display: block;
+  line-height: 1.3;
+  color: var(--fm-text-primary);
+}
+
+.tl-check-card small {
+  display: block;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fm-text-secondary);
 }
 
 .tl-split-editor {
