@@ -7027,6 +7027,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--require-finite-layer-p2-fourier-v2",
+        action="store_true",
+        help=(
+            "require finite-layer P1/P2 solver provenance (magnetization_order, "
+            "potential_order, phi_dof_count, stationary torque) and valid "
+            "eigen/fourier_spectrum.v1.json + v2.json artifacts"
+        ),
+    )
+    parser.add_argument(
         "--require-reference-full-2x2-floquet",
         action="store_true",
         help=(
@@ -7683,6 +7692,8 @@ def main(argv: list[str] | None = None) -> int:
         known_mode_summaries,
         requested_window_hz,
     )
+    if args.require_finite_layer_p2_fourier_v2:
+        validate_finite_layer_p2_and_fourier_v2(root, bundle_reader)
     try:
         bundle_reader.ensure_current()
     except (OSError, ValueError) as error:
@@ -7693,6 +7704,97 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
     return 0
+
+
+def validate_finite_layer_p2_and_fourier_v2(
+    root: Path,
+    bundle_reader: ArtifactBundleReader | None = None,
+) -> dict[str, object]:
+    """Validate finite-layer P1/P2 provenance and Fourier v1/v2 artifacts (Audit Stage 6/6)."""
+    diag_path = root / "eigen" / "diagnostics" / "solver.v1.json"
+    if not diag_path.is_file():
+        fail(f"missing finite-layer solver diagnostics: {diag_path}")
+    diag = json.loads(
+        _read_artifact_bytes(
+            diag_path,
+            maximum_bytes=16 * 1024 * 1024,
+            bundle_reader=bundle_reader,
+            name="eigen/diagnostics/solver.v1.json",
+        ).decode("utf-8")
+    )
+    if not isinstance(diag, dict):
+        fail("eigen/diagnostics/solver.v1.json must be a JSON object")
+
+    mag_order = diag.get("magnetization_order")
+    pot_order = diag.get("potential_order")
+    if mag_order != 1:
+        fail(f"finite-layer solver.v1.json expected magnetization_order == 1, got {mag_order!r}")
+    if pot_order not in (1, 2):
+        fail(f"finite-layer solver.v1.json expected potential_order in {{1, 2}}, got {pot_order!r}")
+    q_dofs = diag.get("q_dof_count")
+    phi_dofs = diag.get("phi_dof_count")
+    if not isinstance(q_dofs, int) or q_dofs <= 0:
+        fail(f"finite-layer solver.v1.json requires positive integer q_dof_count, got {q_dofs!r}")
+    if not isinstance(phi_dofs, int) or phi_dofs <= 0:
+        fail(f"finite-layer solver.v1.json requires positive integer phi_dof_count, got {phi_dofs!r}")
+    torque = diag.get("static_demag_p1_max_transverse_torque_a_per_m")
+    if torque is not None and (isinstance(torque, bool) or not isinstance(torque, (int, float)) or not math.isfinite(float(torque)) or float(torque) < 0.0):
+        fail(f"invalid static_demag_p1_max_transverse_torque_a_per_m: {torque!r}")
+
+    v1_path = root / "eigen" / "fourier_spectrum.v1.json"
+    v2_path = root / "eigen" / "fourier_spectrum.v2.json"
+    if not v1_path.is_file():
+        fail(f"missing backward-compatible Fourier spectrum v1: {v1_path}")
+    if not v2_path.is_file():
+        fail(f"missing normalized Fourier spectrum v2: {v2_path}")
+
+    v1 = json.loads(
+        _read_artifact_bytes(
+            v1_path,
+            maximum_bytes=64 * 1024 * 1024,
+            bundle_reader=bundle_reader,
+            name="eigen/fourier_spectrum.v1.json",
+        ).decode("utf-8")
+    )
+    v2 = json.loads(
+        _read_artifact_bytes(
+            v2_path,
+            maximum_bytes=64 * 1024 * 1024,
+            bundle_reader=bundle_reader,
+            name="eigen/fourier_spectrum.v2.json",
+        ).decode("utf-8")
+    )
+    if not isinstance(v1, dict) or v1.get("schema_version") != "eigen_fourier_spectrum.v1":
+        fail("eigen/fourier_spectrum.v1.json must have schema_version == 'eigen_fourier_spectrum.v1'")
+    if not isinstance(v2, dict) or v2.get("schema_version") != "eigen_fourier_spectrum.v2":
+        fail("eigen/fourier_spectrum.v2.json must have schema_version == 'eigen_fourier_spectrum.v2'")
+    if v2.get("normalization") != "v2_volume_weighted_mean":
+        fail(f"fourier_spectrum.v2.json unexpected normalization: {v2.get('normalization')!r}")
+    if v2.get("phase_convention") != "exp_minus_i_k_dot_r_minus_r0":
+        fail(f"fourier_spectrum.v2.json unexpected phase_convention: {v2.get('phase_convention')!r}")
+    total_w = v2.get("total_weight_m3")
+    if isinstance(total_w, bool) or not isinstance(total_w, (int, float)) or not math.isfinite(float(total_w)) or float(total_w) <= 0.0:
+        fail(f"fourier_spectrum.v2.json requires positive finite total_weight_m3, got {total_w!r}")
+    k_vecs = v2.get("k_vectors_rad_per_m")
+    modes_v2 = v2.get("modes")
+    if not isinstance(k_vecs, list) or len(k_vecs) < 1:
+        fail("fourier_spectrum.v2.json requires non-empty k_vectors_rad_per_m")
+    if not isinstance(modes_v2, list) or len(modes_v2) < 1:
+        fail("fourier_spectrum.v2.json requires non-empty modes array")
+    for idx, mode in enumerate(modes_v2):
+        if not isinstance(mode, dict) or not isinstance(mode.get("mode_id"), str) or not mode["mode_id"]:
+            fail(f"fourier_spectrum.v2.json modes[{idx}] missing stable mode_id")
+        intens = mode.get("intensity_total")
+        if not isinstance(intens, list) or len(intens) != len(k_vecs):
+            fail(f"fourier_spectrum.v2.json modes[{idx}].intensity_total length mismatch")
+    return {
+        "magnetization_order": mag_order,
+        "potential_order": pot_order,
+        "q_dof_count": q_dofs,
+        "phi_dof_count": phi_dofs,
+        "fourier_v2_k_count": len(k_vecs),
+        "fourier_v2_mode_count": len(modes_v2),
+    }
 
 
 if __name__ == "__main__":

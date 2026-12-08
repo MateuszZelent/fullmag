@@ -711,3 +711,125 @@ def test_audit_oracles_macrospin_rf_and_400nm_exchange_strip_selection_rule() ->
             assert c_offset > 1e-3 * sum(g_offset) * dx
         else:
             assert c_center > 1e-3 * sum(g_center) * dx
+
+
+# ---------------------------------------------------------------------------
+# Stage 6/6: CoFeB qualification script & artifact/convergence verifiers
+# ---------------------------------------------------------------------------
+
+
+def test_cofeb_finite_layer_qualification_script_loads_for_sweep_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = repo_root / "examples" / "cofeb_finite_layer_qualification.py"
+    assert script_path.is_file()
+
+    for spot, rf_scale in (("interior", "1.0"), ("edge", "0.5")):
+        monkeypatch.setenv("COFEB_MESH_H_NM", "14")
+        monkeypatch.setenv("COFEB_Z_LAYERS", "1")
+        monkeypatch.setenv("COFEB_DEVICE", "cpu")
+        monkeypatch.setenv("COFEB_SPOT_POSITION", spot)
+        monkeypatch.setenv("COFEB_RF_SCALE", rf_scale)
+        fm.reset()
+        try:
+            spec = importlib.util.spec_from_file_location("cofeb_qual_mod", script_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            prob = mod.study.to_problem()
+            ir = prob.to_ir(include_geometry_assets=False)
+            assert ir["air_box_policy"] == {"robin_beta_mode": "local_dipole"}
+        finally:
+            fm.reset()
+
+
+def test_stage6_convergence_and_p2_fourier_v2_verifiers(tmp_path) -> None:
+    import json
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    import verify_fem_frequency_domain_eigen_artifacts as eig_ver
+    import verify_fem_open_airbox_k0_convergence as conv_ver
+
+    # 1) Convergence gate pass & fail boundaries (Audit §9 Gate 7)
+    ok_gate = conv_ver.evaluate_finite_layer_convergence_gate(
+        coarse_freqs_hz=[0.960e9, 1.500e9],
+        fine_freqs_hz=[0.965e9, 1.510e9],
+        mac_values=[0.99, 0.96],
+        potential_order_fine=2,
+        max_torque_a_per_m=1e-7,
+        torque_tol_a_per_m=1e-6,
+    )
+    assert ok_gate["passed"] is True
+    bad_gate = conv_ver.evaluate_finite_layer_convergence_gate(
+        coarse_freqs_hz=[0.960e9],
+        fine_freqs_hz=[0.985e9],
+        mac_values=[0.80],
+        potential_order_fine=1,
+        max_torque_a_per_m=1e-4,
+        torque_tol_a_per_m=1e-6,
+    )
+    assert bad_gate["passed"] is False
+    assert len(bad_gate["failures"]) == 4
+
+    # 2) Artifact verifier P2 + Fourier v1/v2 checks
+    diag_dir = tmp_path / "eigen" / "diagnostics"
+    diag_dir.mkdir(parents=True)
+    (diag_dir / "solver.v1.json").write_text(
+        json.dumps(
+            {
+                "magnetization_order": 1,
+                "potential_order": 2,
+                "q_dof_count": 39032,
+                "phi_dof_count": 318637,
+                "static_demag_p1_max_transverse_torque_a_per_m": 2.5e-7,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "eigen" / "fourier_spectrum.v1.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "eigen_fourier_spectrum.v1",
+                "weighting": "fem_volume",
+                "components": ["z"],
+                "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+                "modes": [{"mode_index": 0, "frequency_hz": 0.96e9, "intensity_total": [1.0]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "eigen" / "fourier_spectrum.v2.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "eigen_fourier_spectrum.v2",
+                "phase_convention": "exp_minus_i_k_dot_r_minus_r0",
+                "normalization": "v2_volume_weighted_mean",
+                "total_weight_m3": 2.737e-21,
+                "components": ["z"],
+                "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+                "modes": [
+                    {
+                        "mode_index": 0,
+                        "mode_id": "mode-0000",
+                        "frequency_hz": 0.96e9,
+                        "intensity_total": [1.0],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary = eig_ver.validate_finite_layer_p2_and_fourier_v2(tmp_path)
+    assert summary["potential_order"] == 2
+    assert summary["phi_dof_count"] == 318637
+    assert summary["fourier_v2_mode_count"] == 1
