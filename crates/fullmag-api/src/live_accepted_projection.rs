@@ -264,7 +264,7 @@ struct ProjectionCursor {
     stage_journal_retry_after: Option<Instant>,
     stage_journal_retry_delay: Duration,
     recovered_modal_solution_set_id: Option<String>,
-    solutions_dir_modified_nanos: Option<u128>,
+    solutions_commit_revision: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -304,7 +304,7 @@ struct DurableProjection {
     status: &'static str,
     modal_eigen_root: Option<CompletedModalEigenProjection>,
     recovered_modal_solution_set_id: Option<String>,
-    solutions_dir_modified_nanos: Option<u128>,
+    solutions_commit_revision: Option<String>,
     frequency_response_root: Option<std::path::PathBuf>,
     transport_fields_root: Option<std::path::PathBuf>,
     accepted_runtime_capabilities: Option<fullmag_runner::BackendCapabilities>,
@@ -462,21 +462,69 @@ impl DurableProjection {
     }
 }
 
-async fn solutions_dir_modified_nanos_async(store_root: &std::path::Path) -> Option<u128> {
-    tokio::fs::metadata(store_root.join("solutions"))
-        .await
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos())
+/// Computes a lightweight post-commit revision fingerprint from committed
+/// `solutions/<id>/manifest.json` files only (ignoring uncommitted `mkdir`
+/// subdirectories created before `publish_locked` writes `manifest.json`).
+async fn solutions_commit_revision_async(store_root: &std::path::Path) -> Option<String> {
+    let solutions_dir = store_root.join("solutions");
+    let mut entries = tokio::fs::read_dir(&solutions_dir).await.ok()?;
+    let mut committed = Vec::<(String, u64, u128, u64)>::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let manifest_path = entry.path().join("manifest.json");
+        let Ok(meta) = tokio::fs::metadata(&manifest_path).await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let inode = 0_u64;
+        committed.push((name, meta.len(), mtime_nanos, inode));
+    }
+    committed.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(fullmag_session::hex_sha256(
+        &serde_json::to_vec(&committed).unwrap_or_default(),
+    ))
 }
 
-fn solutions_dir_modified_nanos_sync(store_root: &std::path::Path) -> Option<u128> {
-    std::fs::metadata(store_root.join("solutions"))
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos())
+fn solutions_commit_revision_sync(store_root: &std::path::Path) -> Option<String> {
+    let solutions_dir = store_root.join("solutions");
+    let entries = std::fs::read_dir(&solutions_dir).ok()?;
+    let mut committed = Vec::<(String, u64, u128, u64)>::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let manifest_path = entry.path().join("manifest.json");
+        let Ok(meta) = std::fs::metadata(&manifest_path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let inode = 0_u64;
+        committed.push((name, meta.len(), mtime_nanos, inode));
+    }
+    committed.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(fullmag_session::hex_sha256(
+        &serde_json::to_vec(&committed).unwrap_or_default(),
+    ))
 }
 
 async fn poll_once(
@@ -506,11 +554,11 @@ async fn poll_once(
                 .iter()
                 .any(|stage| stage.kind.as_deref() == Some("eigenmodes"))
         {
-            let current_solutions_mtime = match state.submit_store_root.as_deref() {
-                Some(store_root) => solutions_dir_modified_nanos_async(store_root).await,
+            let current_solutions_rev = match state.submit_store_root.as_deref() {
+                Some(store_root) => solutions_commit_revision_async(store_root).await,
                 None => None,
             };
-            current_solutions_mtime == previous.solutions_dir_modified_nanos
+            current_solutions_rev == previous.solutions_commit_revision
         } else {
             true
         }
@@ -549,15 +597,15 @@ async fn poll_once(
     .await
     .map_err(|error| ApiError::internal(format!("accepted projection task failed: {error}")))?;
     *study_cache = cached_study;
-    let (projection, observed_solutions_mtime) = load_result?;
+    let (projection, observed_solutions_rev) = load_result?;
     let Some(mut projection) = projection else {
-        if let (Some(previous), Some(observed_mtime)) = (
+        if let (Some(previous), Some(observed_rev)) = (
             cursor.as_mut().filter(|previous| {
                 previous.run_id == context.run_id && cursor_matches_context(previous, &context)
             }),
-            observed_solutions_mtime,
+            observed_solutions_rev,
         ) {
-            previous.solutions_dir_modified_nanos = observed_mtime;
+            previous.solutions_commit_revision = observed_rev;
         }
         return Ok(());
     };
@@ -593,7 +641,7 @@ async fn poll_once(
         stage_journal_retry_after,
         stage_journal_retry_delay,
         recovered_modal_solution_set_id: projection.recovered_modal_solution_set_id.clone(),
-        solutions_dir_modified_nanos: projection.solutions_dir_modified_nanos,
+        solutions_commit_revision: projection.solutions_commit_revision.clone(),
     };
     if cursor.as_ref() == Some(&next_cursor) {
         return Ok(());
@@ -748,17 +796,17 @@ fn load_durable_projection_for_poll(
     context: &ProjectionContext,
     previous_cursor: Option<&ProjectionCursor>,
     study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
-) -> Result<(Option<DurableProjection>, Option<Option<u128>>), ApiError> {
-    let mut observed_solutions_mtime = None;
-    let projection = load_durable_projection_with_journal_and_mtime(
+) -> Result<(Option<DurableProjection>, Option<Option<String>>), ApiError> {
+    let mut observed_solutions_rev = None;
+    let projection = load_durable_projection_with_journal_and_revision(
         store_root,
         context,
         previous_cursor,
         study_cache,
         &mut load_stage_journal_details,
-        Some(&mut observed_solutions_mtime),
+        Some(&mut observed_solutions_rev),
     )?;
-    Ok((projection, observed_solutions_mtime))
+    Ok((projection, observed_solutions_rev))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -811,7 +859,7 @@ fn load_durable_projection_with_journal(
     study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
     journal_loader: &mut StageJournalLoader<'_>,
 ) -> Result<Option<DurableProjection>, ApiError> {
-    load_durable_projection_with_journal_and_mtime(
+    load_durable_projection_with_journal_and_revision(
         store_root,
         context,
         previous_cursor,
@@ -821,13 +869,13 @@ fn load_durable_projection_with_journal(
     )
 }
 
-fn load_durable_projection_with_journal_and_mtime(
+fn load_durable_projection_with_journal_and_revision(
     store_root: &std::path::Path,
     context: &ProjectionContext,
     previous_cursor: Option<&ProjectionCursor>,
     study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
     journal_loader: &mut StageJournalLoader<'_>,
-    mut observed_solutions_mtime: Option<&mut Option<Option<u128>>>,
+    mut observed_solutions_rev: Option<&mut Option<Option<String>>>,
 ) -> Result<Option<DurableProjection>, ApiError> {
     let store = Arc::new(fullmag_session::SessionStore::open_existing(store_root).map_err(|error| {
         ApiError::with_status_and_code(
@@ -972,9 +1020,9 @@ fn load_durable_projection_with_journal_and_mtime(
     let artifact_catalog_revision = artifact_catalog
         .as_ref()
         .map(|artifact_catalog| artifact_catalog.revision);
-    let current_solutions_mtime = solutions_dir_modified_nanos_sync(store_root);
-    if let Some(slot) = observed_solutions_mtime.as_deref_mut() {
-        *slot = Some(current_solutions_mtime);
+    let current_solutions_rev = solutions_commit_revision_sync(store_root);
+    if let Some(slot) = observed_solutions_rev.as_deref_mut() {
+        *slot = Some(current_solutions_rev.clone());
     }
     let current_recovery_id =
         crate::modal_artifact_source::latest_recovered_modal_solution_set_id(&store, &context.run_id)?;
@@ -1492,7 +1540,7 @@ fn load_durable_projection_with_journal_and_mtime(
         status,
         modal_eigen_root,
         recovered_modal_solution_set_id,
-        solutions_dir_modified_nanos: current_solutions_mtime,
+        solutions_commit_revision: current_solutions_rev,
         frequency_response_root,
         transport_fields_root,
         accepted_runtime_capabilities: None,
@@ -5846,7 +5894,7 @@ mod tests {
             stage_journal_retry_after: Some(Instant::now() + Duration::from_secs(30)),
             stage_journal_retry_delay: Duration::from_secs(30),
             recovered_modal_solution_set_id: projection.recovered_modal_solution_set_id.clone(),
-            solutions_dir_modified_nanos: projection.solutions_dir_modified_nanos,
+            solutions_commit_revision: projection.solutions_commit_revision.clone(),
         }
     }
 
@@ -8459,7 +8507,7 @@ mod tests {
             stage_journal_retry_after: None,
             stage_journal_retry_delay: Duration::ZERO,
             recovered_modal_solution_set_id: None,
-            solutions_dir_modified_nanos: None,
+            solutions_commit_revision: None,
         };
         assert!(!cursor_matches_context(&previous, &context));
     }
@@ -9005,10 +9053,10 @@ mod tests {
         let c1 = cursor.as_ref().expect("cursor populated after initial poll");
         assert_eq!(c1.status, "failed");
         assert!(c1.recovered_modal_solution_set_id.is_none());
-        let initial_mtime = c1.solutions_dir_modified_nanos;
+        let initial_rev = c1.solutions_commit_revision.clone();
 
-        // Touch solutions/ for an unrelated run via a real SolutionSet publication,
-        // advancing solutions/ mtime without recovering this run.
+        // Publish a SolutionSet for an unrelated run, advancing solutions_commit_revision
+        // without recovering this run.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let unrelated_ref = fixture.store.cas().put(b"{}").unwrap();
         let unrelated_assessment = fullmag_quantities::ScientificAssessment {
@@ -9057,18 +9105,32 @@ mod tests {
             .store
             .publish_solution_set(&unrelated_solution)
             .expect("publish unrelated SolutionSet");
-        let unrelated_mtime = solutions_dir_modified_nanos_sync(fixture.store.root());
-        assert_ne!(unrelated_mtime, initial_mtime);
+        let unrelated_rev = solutions_commit_revision_sync(fixture.store.root());
+        assert_ne!(unrelated_rev, initial_rev);
 
-        // Tick 2: poll_once wakes up on mtime change, sees current_recovery_id is still None,
-        // and MUST record unrelated_mtime on cursor so Tick 3 can skip reopening SessionStore.
+        // Creating an uncommitted SolutionSet directory (mkdir before manifest.json commit)
+        // MUST NOT advance solutions_commit_revision, preventing the mkdir-before-manifest poll race.
+        let uncommitted_dir = fixture
+            .store
+            .root()
+            .join(format!("solutions/{}", "e".repeat(64)));
+        std::fs::create_dir_all(&uncommitted_dir).unwrap();
+        assert_eq!(
+            solutions_commit_revision_sync(fixture.store.root()),
+            unrelated_rev,
+            "mkdir before manifest.json commit must not advance solutions_commit_revision"
+        );
+        std::fs::remove_dir_all(&uncommitted_dir).unwrap();
+
+        // Tick 2: poll_once wakes up on committed revision change, sees current_recovery_id is still None,
+        // and MUST record unrelated_rev on cursor so Tick 3 can skip reopening SessionStore.
         poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
             .await
-            .expect("poll_once after unrelated solutions/ touch");
+            .expect("poll_once after unrelated solutions/ publish");
         assert_eq!(
-            cursor.as_ref().unwrap().solutions_dir_modified_nanos,
-            unrelated_mtime,
-            "cursor must update solutions_dir_modified_nanos even when no recovery exists yet"
+            cursor.as_ref().unwrap().solutions_commit_revision,
+            unrelated_rev,
+            "cursor must update solutions_commit_revision even when no recovery exists yet"
         );
         assert!(cursor
             .as_ref()

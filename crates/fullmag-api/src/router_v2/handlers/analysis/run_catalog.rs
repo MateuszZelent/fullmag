@@ -305,11 +305,22 @@ fn inspect_modal_source_summary(
             "eigen/branches.v2.json",
             "eigen/dispersion.csv",
             "eigen/field_sweep.v1.json",
-            "frequency_domain/manifest.v1.json",
         ] {
             if source.contains_member(rel) {
                 caps.has_eigenmodes = true;
                 break;
+            }
+        }
+        if !caps.has_eigenmodes {
+            if let Ok(Some((manifest, _))) = source.read_member_json(
+                "frequency_domain/manifest.v1.json",
+                MAX_MODAL_MANIFEST_CONTROL_BYTES,
+            ) {
+                if manifest.get("study_product").and_then(serde_json::Value::as_str)
+                    == Some("modal_eigen")
+                {
+                    caps.has_eigenmodes = true;
+                }
             }
         }
     }
@@ -2088,6 +2099,8 @@ mod tests {
                 "/v2/analysis/runs/{}/frequency-domain/eigen/diagnostics/solver.v1",
                 fixture.run_id
             ),
+            "/v2/analysis/runs/current/frequency-domain/eigen/diagnostics/solver.v1".to_string(),
+            "/v2/analysis/runs/run:current/frequency-domain/eigen/diagnostics/solver.v1".to_string(),
             "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1"
                 .to_string(),
         ] {
@@ -2113,5 +2126,55 @@ mod tests {
             assert_eq!(diag_json["payload"]["certified_mode_count"], 230);
             assert_eq!(diag_json["payload"]["accepted_mode_count"], 160);
         }
+
+        // Also verify current / run:current aliases resolve CAS-only v2/recovered spectrum.v2!
+        for alias_uri in [
+            "/v2/analysis/runs/current/frequency-domain/eigen/spectrum.v2",
+            "/v2/analysis/runs/run:current/frequency-domain/eigen/spectrum.v2",
+        ] {
+            let alias_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(alias_uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(alias_resp.status(), StatusCode::OK, "GET {alias_uri} should return 200");
+        }
+    }
+
+    #[test]
+    fn driven_response_manifest_is_not_classified_as_has_eigenmodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let fd_dir = dir.path().join("frequency_domain");
+        std::fs::create_dir_all(&fd_dir).unwrap();
+        std::fs::write(
+            fd_dir.join("manifest.v1.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "frequency_domain_manifest.v1",
+                "study_product": "driven_response",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let resp_dir = dir.path().join("response");
+        std::fs::create_dir_all(&resp_dir).unwrap();
+        std::fs::write(
+            resp_dir.join("magnetic_response_sweep.v3.json"),
+            b"{}",
+        )
+        .unwrap();
+
+        let source = ModalArtifactSource::from_local_root(dir.path().to_path_buf()).unwrap();
+        let (caps, _, _, _) = inspect_modal_source_summary(&source);
+        assert!(caps.has_response);
+        assert!(
+            !caps.has_eigenmodes,
+            "driven_response manifest.v1.json must not mark run as has_eigenmodes"
+        );
     }
 }

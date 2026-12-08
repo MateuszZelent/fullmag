@@ -21,6 +21,7 @@ use fullmag_session::{
     SessionStore, MAX_TERMINAL_CATALOG_METADATA_BYTES,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -265,6 +266,45 @@ fn verify_cas_frequency_domain_manifest(
     )
 }
 
+fn accepted_study_step_order(store: &SessionStore, run_id: &str) -> HashMap<String, usize> {
+    let Ok(Some(intent)) = store.read_run_intent(run_id) else {
+        return HashMap::new();
+    };
+    if intent.study_object_ref.is_none() {
+        return HashMap::new();
+    }
+    let Ok(specification) =
+        serde_json::from_value::<fullmag_application::RunSpecification>(intent.specification)
+    else {
+        return HashMap::new();
+    };
+    fullmag_runtime_control::load_accepted_study_snapshot(
+        store,
+        &specification.run_id,
+        &specification.snapshot.project_id,
+    )
+    .ok()
+    .map(|accepted| {
+        accepted
+            .lowered
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| (step.step_id.clone(), index))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn run_catalog_task_order(run_catalog: &FmsRunCatalog) -> HashMap<String, usize> {
+    run_catalog
+        .tasks
+        .iter()
+        .enumerate()
+        .map(|(index, task)| (task.task_id.clone(), index))
+        .collect()
+}
+
 /// Precedence Tier 1: Accepted `fullmag.study.modal_eigen_manifest@v2` in `artifact_catalog`.
 pub(crate) fn resolve_accepted_v2_modal_manifest(
     store: &Arc<SessionStore>,
@@ -273,6 +313,29 @@ pub(crate) fn resolve_accepted_v2_modal_manifest(
     expected_session_id: Option<&str>,
     expected_runtime_id: Option<&str>,
 ) -> Result<Option<ResolvedCasModalManifest>, ApiError> {
+    resolve_accepted_v2_modal_manifest_for_stage(
+        store,
+        run_catalog,
+        artifact_catalog,
+        expected_session_id,
+        expected_runtime_id,
+        None,
+    )
+}
+
+/// Precedence Tier 1 (stage-aware): selects `requested_stage_id` when given,
+/// otherwise follows accepted study step order (`accepted.lowered.steps`) before
+/// falling back to run catalog task order and attempt epoch.
+pub(crate) fn resolve_accepted_v2_modal_manifest_for_stage(
+    store: &Arc<SessionStore>,
+    run_catalog: &FmsRunCatalog,
+    artifact_catalog: &FmsArtifactCatalog,
+    expected_session_id: Option<&str>,
+    expected_runtime_id: Option<&str>,
+    requested_stage_id: Option<&str>,
+) -> Result<Option<ResolvedCasModalManifest>, ApiError> {
+    let step_order = accepted_study_step_order(store, &run_catalog.run_id);
+    let task_order = run_catalog_task_order(run_catalog);
     let mut resolved_matches = Vec::new();
     for entry in &artifact_catalog.entries {
         if entry.status != FmsArtifactStatus::Published
@@ -372,6 +435,9 @@ pub(crate) fn resolve_accepted_v2_modal_manifest(
                 &modal_manifest.generation_id,
             );
             let step_id = modal_manifest.owner.step_id.clone();
+            if requested_stage_id.is_some_and(|wanted| wanted != step_id) {
+                continue;
+            }
             verify_cas_frequency_domain_manifest(
                 store,
                 &modal_manifest,
@@ -381,9 +447,14 @@ pub(crate) fn resolve_accepted_v2_modal_manifest(
                 modal_manifest.owner.session_id.as_str(),
                 modal_manifest.owner.runtime_id.as_str(),
             )?;
-            resolved_matches.push((
+            let sort_key = (
+                step_order.get(&step_id).copied(),
+                task_order.get(&entry.task_id).copied(),
                 entry.ownership_epoch,
                 step_id.clone(),
+            );
+            resolved_matches.push((
+                sort_key,
                 ResolvedCasModalManifest {
                     store: Arc::clone(store),
                     manifest: Arc::new(modal_manifest),
@@ -395,8 +466,8 @@ pub(crate) fn resolve_accepted_v2_modal_manifest(
             ));
         }
     }
-    resolved_matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(resolved_matches.pop().map(|(_, _, item)| item))
+    resolved_matches.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(resolved_matches.pop().map(|(_, item)| item))
 }
 
 struct AcceptedLegacyV1Entry {
@@ -553,6 +624,26 @@ pub(crate) fn resolve_recovered_modal_manifest(
     expected_session_id: Option<&str>,
     expected_runtime_id: Option<&str>,
 ) -> Result<Option<ResolvedCasModalManifest>, ApiError> {
+    resolve_recovered_modal_manifest_for_stage(
+        store,
+        run_catalog,
+        expected_session_id,
+        expected_runtime_id,
+        None,
+    )
+}
+
+/// Precedence Tier 3 (stage-aware): honors `requested_stage_id` when given and
+/// otherwise orders recovered modal steps by accepted study order (`accepted.lowered.steps`).
+pub(crate) fn resolve_recovered_modal_manifest_for_stage(
+    store: &Arc<SessionStore>,
+    run_catalog: &FmsRunCatalog,
+    expected_session_id: Option<&str>,
+    expected_runtime_id: Option<&str>,
+    requested_stage_id: Option<&str>,
+) -> Result<Option<ResolvedCasModalManifest>, ApiError> {
+    let step_order = accepted_study_step_order(store, &run_catalog.run_id);
+    let task_order = run_catalog_task_order(run_catalog);
     let modal_schema_id =
         format!("{MODAL_EIGEN_MANIFEST_CODEC_ID}@{MODAL_EIGEN_MANIFEST_CODEC_VERSION}");
     let solution_catalog = store.solution_sets();
@@ -708,6 +799,9 @@ pub(crate) fn resolve_recovered_modal_manifest(
                     &modal_manifest.generation_id,
                 );
                 let step_id = modal_manifest.owner.step_id.clone();
+                if requested_stage_id.is_some_and(|wanted| wanted != step_id) {
+                    continue;
+                }
                 verify_cas_frequency_domain_manifest(
                     store,
                     &modal_manifest,
@@ -717,10 +811,15 @@ pub(crate) fn resolve_recovered_modal_manifest(
                     modal_manifest.owner.session_id.as_str(),
                     modal_manifest.owner.runtime_id.as_str(),
                 )?;
-                candidates.push((
+                let sort_key = (
+                    step_order.get(&step_id).copied(),
+                    task_order.get(&member.task_id).copied(),
                     member.ownership_epoch,
                     solution_set.revision,
                     solution_set.solution_set_id.clone(),
+                );
+                candidates.push((
+                    sort_key,
                     ResolvedCasModalManifest {
                         store: Arc::clone(store),
                         manifest: Arc::new(modal_manifest),
@@ -739,12 +838,8 @@ pub(crate) fn resolve_recovered_modal_manifest(
         }
     }
 
-    candidates.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    Ok(candidates.pop().map(|(_, _, _, item)| item))
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(candidates.pop().map(|(_, item)| item))
 }
 
 /// Fast metadata-only lookup of the active recovered modal `SolutionSet` ID for `run_id`.

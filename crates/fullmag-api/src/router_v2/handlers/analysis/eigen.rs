@@ -172,10 +172,11 @@ pub async fn get_mode_v2(
 ///
 /// `real`, `imag`, `amplitude`, and `max_amplitude` are exact for complex 2x2 modes.
 /// Because orthonormal `(e1, e2)` tangent basis vectors are not persisted in
-/// `vector_xyz_complex`, synthesized `phase` is a Cartesian-component compatibility
-/// fallback (`atan2(ix + iy + iz, rx + ry + rz)` with dominant-component fallback when
-/// near cancellation); exact tangent-frame legacy `phase` requires `legacy_export=true`
-/// or `profile="qualification"`.
+/// `vector_xyz_complex`, the auxiliary Cartesian-component phase (`atan2(ix + iy + iz, rx + ry + rz)`
+/// with dominant-component fallback near cancellation) is returned strictly under the
+/// versioned `phase_cartesian_fallback_rad` key (`phase_representation = "cartesian_sum_fallback.v1"`)
+/// rather than overloading the native tangent-frame `phase` key (`atan2(Im(u1+u2), Re(u1+u2))`).
+/// Exact tangent-frame legacy `phase` requires `legacy_export=true` or `profile="qualification"`.
 fn decode_zarr_complex_vectors_f64_le(
     bytes: &[u8],
     zarr_chunk_path: &str,
@@ -351,16 +352,26 @@ fn synthesize_legacy_mode_json_from_sample0(
         }
     }
 
-    let (real, imag, amplitude, phase, max_amplitude) =
+    let (real, imag, amplitude, phase_cartesian_fallback, max_amplitude) =
         decode_zarr_complex_vectors_f64_le(&bytes, zarr_chunk_path)?;
 
     let mut synthesized = obj.clone();
+    synthesized.remove("phase");
     synthesized.insert("index".to_string(), Value::from(mode_index));
+    synthesized.insert("synthesized_from_zarr".to_string(), Value::Bool(true));
     synthesized.insert("max_amplitude".to_string(), serde_json::json!(max_amplitude));
     synthesized.insert("real".to_string(), serde_json::json!(real));
     synthesized.insert("imag".to_string(), serde_json::json!(imag));
     synthesized.insert("amplitude".to_string(), serde_json::json!(amplitude));
-    synthesized.insert("phase".to_string(), serde_json::json!(phase));
+    synthesized.insert("legacy_tangent_phase_available".to_string(), Value::Bool(false));
+    synthesized.insert(
+        "phase_representation".to_string(),
+        Value::String("cartesian_sum_fallback.v1".to_string()),
+    );
+    synthesized.insert(
+        "phase_cartesian_fallback_rad".to_string(),
+        serde_json::json!(phase_cartesian_fallback),
+    );
     Ok(Value::Object(synthesized))
 }
 
@@ -668,7 +679,19 @@ mod sample_selection_tests {
             assert!((amps[2].as_f64().unwrap() - expected_amp2).abs() < 1e-12);
             assert!((value["max_amplitude"].as_f64().unwrap() - 5.0).abs() < 1e-12);
 
-            let phases = value["phase"].as_array().unwrap();
+            // Legacy tangent-frame `phase` must NOT be silently overwritten with Cartesian sum;
+            // instead, synthesized compatibility payloads emit explicit versioned fallback fields.
+            assert!(
+                value.get("phase").is_none(),
+                "synthesized payload must not overload tangent-frame `phase` key"
+            );
+            assert_eq!(value["synthesized_from_zarr"], json!(true));
+            assert_eq!(value["legacy_tangent_phase_available"], json!(false));
+            assert_eq!(
+                value["phase_representation"],
+                json!("cartesian_sum_fallback.v1")
+            );
+            let phases = value["phase_cartesian_fallback_rad"].as_array().unwrap();
             assert!((phases[0].as_f64().unwrap() - 4.0_f64.atan2(3.0)).abs() < 1e-12);
             assert_eq!(phases[1].as_f64().unwrap(), 0.0);
             // Node 2 real sum = -1+1 = 0, imag sum = 4 => atan2(4, 0) = pi/2

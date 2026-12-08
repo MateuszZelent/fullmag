@@ -396,12 +396,31 @@ pub(crate) fn resolve_accepted_v2_modal_source(
     expected_session_id: Option<&str>,
     expected_runtime_id: Option<&str>,
 ) -> Result<Option<ResolvedRunModalSource>, ApiError> {
-    Ok(modal_cas_source::resolve_accepted_v2_modal_manifest(
+    resolve_accepted_v2_modal_source_for_stage(
         store,
         run_catalog,
         artifact_catalog,
         expected_session_id,
         expected_runtime_id,
+        None,
+    )
+}
+
+pub(crate) fn resolve_accepted_v2_modal_source_for_stage(
+    store: &Arc<SessionStore>,
+    run_catalog: &FmsRunCatalog,
+    artifact_catalog: &FmsArtifactCatalog,
+    expected_session_id: Option<&str>,
+    expected_runtime_id: Option<&str>,
+    requested_stage_id: Option<&str>,
+) -> Result<Option<ResolvedRunModalSource>, ApiError> {
+    Ok(modal_cas_source::resolve_accepted_v2_modal_manifest_for_stage(
+        store,
+        run_catalog,
+        artifact_catalog,
+        expected_session_id,
+        expected_runtime_id,
+        requested_stage_id,
     )?
     .map(Into::into))
 }
@@ -414,11 +433,28 @@ pub(crate) fn resolve_recovered_modal_source(
     expected_session_id: Option<&str>,
     expected_runtime_id: Option<&str>,
 ) -> Result<Option<ResolvedRunModalSource>, ApiError> {
-    Ok(modal_cas_source::resolve_recovered_modal_manifest(
+    resolve_recovered_modal_source_for_stage(
         store,
         run_catalog,
         expected_session_id,
         expected_runtime_id,
+        None,
+    )
+}
+
+pub(crate) fn resolve_recovered_modal_source_for_stage(
+    store: &Arc<SessionStore>,
+    run_catalog: &FmsRunCatalog,
+    expected_session_id: Option<&str>,
+    expected_runtime_id: Option<&str>,
+    requested_stage_id: Option<&str>,
+) -> Result<Option<ResolvedRunModalSource>, ApiError> {
+    Ok(modal_cas_source::resolve_recovered_modal_manifest_for_stage(
+        store,
+        run_catalog,
+        expected_session_id,
+        expected_runtime_id,
+        requested_stage_id,
     )?
     .map(Into::into))
 }
@@ -428,6 +464,15 @@ pub(crate) fn resolve_recovered_modal_source(
 /// `submit_store_root` before falling back to `current_artifact_dir`.
 pub(crate) async fn resolve_current_modal_artifact_source(
     state: &Arc<AppState>,
+) -> Result<(ModalArtifactSource, CurrentLiveRequestContext), ApiError> {
+    resolve_current_modal_artifact_source_for_stage(state, None).await
+}
+
+/// Stage-aware active session modal source resolver (used by mode composition
+/// validation and stage-pinned modal inspection).
+pub(crate) async fn resolve_current_modal_artifact_source_for_stage(
+    state: &Arc<AppState>,
+    requested_stage_id: Option<&str>,
 ) -> Result<(ModalArtifactSource, CurrentLiveRequestContext), ApiError> {
     let request_context = crate::capture_current_live_request_context(state).await?;
     let (run_id, artifact_dir, store_root) = {
@@ -460,12 +505,16 @@ pub(crate) async fn resolve_current_modal_artifact_source(
     };
 
     if let (Some(store_root), Some(run_id)) = (store_root, run_id) {
+        let stage_id_owned = requested_stage_id.map(ToOwned::to_owned);
         if let Some(source) = tokio::task::spawn_blocking(move || -> Result<Option<ModalArtifactSource>, ApiError> {
             let Ok(store) = SessionStore::open_existing(&store_root) else {
                 return Ok(None);
             };
             let store = Arc::new(store);
-            Ok(resolve_cas_modal_source_for_run(&store, &run_id)?.map(|resolved| resolved.source))
+            Ok(
+                resolve_cas_modal_source_for_run_stage(&store, &run_id, stage_id_owned.as_deref())?
+                    .map(|resolved| resolved.source),
+            )
         })
         .await
         .map_err(|error| ApiError::internal(format!("resolve current modal source task failed: {error}")))??
@@ -482,9 +531,32 @@ pub(crate) async fn resolve_current_modal_artifact_source(
     Ok((source, request_context))
 }
 
+/// Resolve `"current"` / `"run:current"` aliases to the pinned active session's concrete `run_id`.
+pub(crate) async fn resolve_run_id_alias(state: &Arc<AppState>, run_id: &str) -> String {
+    if run_id != "current" && run_id != "run:current" {
+        return run_id.to_owned();
+    }
+    let guard = state.current_live_state.read().await;
+    guard
+        .as_ref()
+        .and_then(|snapshot| {
+            snapshot
+                .run
+                .as_ref()
+                .map(|run| run.run_id.trim())
+                .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    let id = snapshot.session.run_id.trim();
+                    (!id.is_empty()).then_some(id)
+                })
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| run_id.to_owned())
+}
+
 /// Resolve a run-scoped or `?folder_path=` modal/frequency-domain `ModalArtifactSource`,
 /// honoring `CasManifest` (`v2` or recovered `SolutionSet`) even when `worker-attempts/`
-/// has been removed from disk.
+/// has been removed from disk, including `"current"` / `"run:current"` active-run aliases.
 pub(crate) async fn resolve_run_or_folder_modal_source(
     state: &Arc<AppState>,
     run_id: &str,
@@ -506,8 +578,9 @@ pub(crate) async fn resolve_run_or_folder_modal_source(
             })?;
     }
 
+    let resolved_run_id = resolve_run_id_alias(state, run_id).await;
     if let Some(store_root) = state.submit_store_root.clone() {
-        let run_id_owned = run_id.to_owned();
+        let run_id_owned = resolved_run_id.clone();
         if let Some(source) = tokio::task::spawn_blocking(
             move || -> Result<Option<ModalArtifactSource>, ApiError> {
                 let Ok(store) = SessionStore::open_existing(&store_root) else {
@@ -546,6 +619,14 @@ pub(crate) fn resolve_cas_modal_source_for_run(
     store: &Arc<SessionStore>,
     run_id: &str,
 ) -> Result<Option<ResolvedRunModalSource>, ApiError> {
+    resolve_cas_modal_source_for_run_stage(store, run_id, None)
+}
+
+pub(crate) fn resolve_cas_modal_source_for_run_stage(
+    store: &Arc<SessionStore>,
+    run_id: &str,
+    requested_stage_id: Option<&str>,
+) -> Result<Option<ResolvedRunModalSource>, ApiError> {
     if validate_store_id(run_id).is_err() {
         return Ok(None);
     }
@@ -563,16 +644,23 @@ pub(crate) fn resolve_cas_modal_source_for_run(
         ))
     })?;
     if let Some(ref artifacts) = artifact_catalog {
-        if let Some(v2) =
-            resolve_accepted_v2_modal_source(store, &run_catalog, artifacts, None, None)?
-        {
+        if let Some(v2) = resolve_accepted_v2_modal_source_for_stage(
+            store,
+            &run_catalog,
+            artifacts,
+            None,
+            None,
+            requested_stage_id,
+        )? {
             return Ok(Some(v2));
         }
-        if has_accepted_legacy_v1_modal_output(store, &run_catalog, artifacts)? {
+        if requested_stage_id.is_none()
+            && has_accepted_legacy_v1_modal_output(store, &run_catalog, artifacts)?
+        {
             return Ok(None);
         }
     }
-    resolve_recovered_modal_source(store, &run_catalog, None, None)
+    resolve_recovered_modal_source_for_stage(store, &run_catalog, None, None, requested_stage_id)
 }
 
 #[cfg(test)]
@@ -1152,5 +1240,229 @@ mod tests {
             "unexpected error for oversized expected_byte_length: {}",
             err_expected.message
         );
+    }
+
+    #[test]
+    fn resolve_accepted_v2_modal_source_honors_task_order_and_requested_stage_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::open(dir.path().join("store")).unwrap());
+        let run_id = "run-two-modal-stages";
+        let session_id = "sess-two-modal-stages";
+
+        let publish_stage = |task_id: &str,
+                             step_id: &str,
+                             attempt_id: &str,
+                             epoch: u64,
+                             mode_freq_hz: f64|
+         -> (
+            fullmag_session::FmsTaskCatalogEntry,
+            fullmag_session::FmsArtifactCatalogEntry,
+            String,
+        ) {
+            #[derive(serde::Serialize)]
+            struct CanonicalProducer<'a> {
+                run_id: &'a str,
+                stage_id: &'a str,
+                stage_kind: &'a str,
+            }
+            #[derive(serde::Serialize)]
+            struct CanonicalMember {
+                byte_length: u64,
+                sha256: String,
+            }
+            #[derive(serde::Serialize)]
+            struct CanonicalBody<'a> {
+                schema_version: &'a str,
+                producer: CanonicalProducer<'a>,
+                members: std::collections::BTreeMap<String, CanonicalMember>,
+            }
+
+            let runtime_id = format!("rt-{step_id}-{epoch}");
+            let fd_manifest = serde_json::to_vec(&serde_json::json!({
+                "schema_version": "frequency_domain_manifest.v1",
+                "study_product": "modal_eigen",
+                "scope_id": "scope:modal-eigen",
+                "session_id": session_id,
+                "run_id": run_id,
+                "stage_id": step_id,
+                "stage_kind": "eigenmodes",
+                "runtime_id": runtime_id,
+            }))
+            .unwrap();
+            let solver_diag = serde_json::to_vec(&serde_json::json!({
+                "schema_version": "eigen_solver_diagnostics.v1",
+                "window_complete": true,
+                "accepted_mode_count": 1,
+            }))
+            .unwrap();
+            let spectrum = serde_json::to_vec(&serde_json::json!({
+                "schema_version": "eigen_spectrum.v2",
+                "samples": [{
+                    "sample_id": "sample_0000",
+                    "modes": [{ "mode_id": "mode_0000", "frequency_hz": mode_freq_hz }]
+                }]
+            }))
+            .unwrap();
+
+            let member_payloads: [(&str, Vec<u8>); 3] = [
+                ("frequency_domain/manifest.v1.json", fd_manifest),
+                ("eigen/diagnostics/solver.v1.json", solver_diag),
+                ("eigen/spectrum.v2.json", spectrum),
+            ];
+            let mut members = std::collections::BTreeMap::new();
+            let mut commit_members = std::collections::BTreeMap::new();
+            let mut total_bytes = 0u64;
+            for (rel, bytes) in member_payloads {
+                let obj_ref = store.cas().put(&bytes).unwrap();
+                let len = bytes.len() as u64;
+                total_bytes += len;
+                commit_members.insert(
+                    rel.to_string(),
+                    CanonicalMember {
+                        byte_length: len,
+                        sha256: format!("sha256:{obj_ref}"),
+                    },
+                );
+                members.insert(
+                    rel.to_string(),
+                    fullmag_application::ModalEigenManifestMember {
+                        object_ref: obj_ref,
+                        byte_length: len,
+                    },
+                );
+            }
+            let body = CanonicalBody {
+                schema_version: "frequency_domain_artifact_generation.v2",
+                producer: CanonicalProducer {
+                    run_id,
+                    stage_id: step_id,
+                    stage_kind: "eigenmodes",
+                },
+                members: commit_members,
+            };
+            let gen_id = format!(
+                "sha256:{}",
+                fullmag_session::hex_sha256(&serde_json::to_vec(&body).unwrap())
+            );
+            let commit_val = serde_json::json!({
+                "generation_id": gen_id,
+                "content": body,
+            });
+            let modal_manifest = fullmag_application::ModalEigenManifestV2 {
+                schema_version: fullmag_application::MODAL_EIGEN_MANIFEST_SCHEMA_V2.into(),
+                generation_id: gen_id.clone(),
+                commit: commit_val,
+                owner: fullmag_application::ModalEigenManifestOwner {
+                    session_id: session_id.into(),
+                    run_id: run_id.into(),
+                    step_id: step_id.into(),
+                    stage_kind: "eigenmodes".into(),
+                    task_id: task_id.into(),
+                    attempt_id: attempt_id.into(),
+                    ownership_epoch: epoch,
+                    runtime_id,
+                },
+                logical_bytes: total_bytes,
+                unique_cas_bytes: total_bytes,
+                member_count: members.len(),
+                members,
+                recovery: None,
+            };
+            let modal_bytes =
+                fullmag_application::encode_modal_eigen_manifest_v2(&modal_manifest).unwrap();
+            let modal_ref = store.cas().put(&modal_bytes).unwrap();
+            let study_output = fullmag_session::FmsStudyOutputManifest {
+                schema_version: fullmag_session::FMS_STUDY_OUTPUT_MANIFEST_SCHEMA_V1.into(),
+                run_id: run_id.into(),
+                task_id: task_id.into(),
+                step_id: step_id.into(),
+                attempt_id: attempt_id.into(),
+                ownership_epoch: epoch,
+                accepted_state_ref: None,
+                observation_source: None,
+                outputs: vec![fullmag_session::FmsStudyOutputManifestEntry {
+                    port_id: fullmag_application::MODAL_EIGEN_OUTPUT_PORT.into(),
+                    case_id: "default".into(),
+                    data_kind: "artifact".into(),
+                    codec_id: fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID.into(),
+                    codec_version: fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_VERSION.into(),
+                    artifact_id: format!("art-{step_id}"),
+                    object_ref: modal_ref.clone(),
+                    content_sha256: modal_ref,
+                }],
+            };
+            let out_bytes = serde_json::to_vec(&study_output).unwrap();
+            let out_ref = store.cas().put(&out_bytes).unwrap();
+            let task = fullmag_session::FmsTaskCatalogEntry {
+                task_id: task_id.into(),
+                input_fingerprint: "0".repeat(64),
+                lifecycle: fullmag_session::FmsTaskLifecycle::Succeeded,
+                readiness: fullmag_session::FmsTaskReadiness::Ready,
+                observation: None,
+                attempt_id: Some(attempt_id.into()),
+                ownership_epoch: Some(epoch),
+                resolved_input_fingerprint: None,
+                artifact_ids: vec![format!("manifest-{step_id}")],
+                resource_id: Some("cpu-0".into()),
+                coordinator_watermark: None,
+                coordinator_genesis: None,
+            };
+            let entry = fullmag_session::FmsArtifactCatalogEntry {
+                artifact_id: format!("manifest-{step_id}"),
+                task_id: task_id.into(),
+                attempt_id: attempt_id.into(),
+                ownership_epoch: epoch,
+                logical_path: format!("outputs/{step_id}.json"),
+                artifact_type: "study_output_manifest".into(),
+                content_sha256: out_ref.clone(),
+                object_ref: Some(out_ref),
+                status: fullmag_session::FmsArtifactStatus::Published,
+                required: true,
+                study_output: None,
+            };
+            (task, entry, gen_id)
+        };
+
+        // Earlier step `stage_z` has HIGHER ownership_epoch (5) AND lexicographically greater step_id ("stage_z" > "stage_a"),
+        // while later step `stage_a` appears SECOND in run_catalog.tasks order with epoch 1.
+        let task_id_z = fullmag_session::task_id_for_study_step(run_id, "stage_z").unwrap();
+        let task_id_a = fullmag_session::task_id_for_study_step(run_id, "stage_a").unwrap();
+        let (task_z, entry_z, gen_z) = publish_stage(&task_id_z, "stage_z", "att-z", 5, 1.5e9);
+        let (task_a, entry_a, gen_a) = publish_stage(&task_id_a, "stage_a", "att-a", 1, 2.5e9);
+
+        let run_catalog = FmsRunCatalog {
+            schema_version: fullmag_session::FMS_RUN_CATALOG_SCHEMA.into(),
+            run_id: run_id.into(),
+            revision: 1,
+            updated_at: chrono::Utc::now(),
+            tasks: vec![task_z, task_a],
+        };
+        let artifact_catalog = FmsArtifactCatalog {
+            schema_version: fullmag_session::FMS_ARTIFACT_CATALOG_SCHEMA.into(),
+            run_id: run_id.into(),
+            revision: 1,
+            updated_at: chrono::Utc::now(),
+            entries: vec![entry_z, entry_a],
+        };
+
+        let default_resolved =
+            resolve_accepted_v2_modal_source(&store, &run_catalog, &artifact_catalog, None, None)
+                .unwrap()
+                .expect("default resolved stage");
+        assert_eq!(default_resolved.step_id.as_deref(), Some("stage_a"));
+        assert_eq!(default_resolved.source.generation_id(), Some(gen_a.as_str()));
+
+        let pinned_z = resolve_accepted_v2_modal_source_for_stage(
+            &store,
+            &run_catalog,
+            &artifact_catalog,
+            None,
+            None,
+            Some("stage_z"),
+        )
+        .unwrap()
+        .expect("explicitly requested stage_z");
+        assert_eq!(pinned_z.step_id.as_deref(), Some("stage_z"));
+        assert_eq!(pinned_z.source.generation_id(), Some(gen_z.as_str()));
     }
 }

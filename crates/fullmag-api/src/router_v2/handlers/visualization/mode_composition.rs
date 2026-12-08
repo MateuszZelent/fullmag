@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::error::ApiError;
+use crate::modal_artifact_source::{
+    resolve_current_modal_artifact_source_for_stage, ModalArtifactSource,
+    MAX_MODAL_MANIFEST_CONTROL_BYTES,
+};
 use crate::schemas::mode_composition::{
     ModeCompositionLayer, ModeCompositionLifecycle, ModeCompositionOperation, ModeCompositionPatch,
     ModeCompositionResource, ModeFieldComponent, ModeFieldRepresentation,
@@ -137,33 +141,60 @@ async fn validate_registered_targets(
     state: &Arc<AppState>,
     composition: &ModeCompositionResource,
 ) -> Result<(), ApiError> {
-    let selection = state.current_display_selection.read().await;
-    let presentation = state.current_display_presentation.read().await;
-    let live = state.current_live_state.read().await;
-    let snapshot = live.as_ref().ok_or_else(|| {
-        ApiError::conflict("mode_composition_lifecycle_missing: no active session")
-    })?;
-    validate_composition_dataset(snapshot, composition)?;
-    let visualization = super::display::build_visualization_state_response(
-        &selection,
-        &presentation,
-        Some(snapshot),
-    );
-    let object_ids = visualization
-        .targets
-        .objects
-        .iter()
-        .map(|target| target.scope_id.as_str())
-        .collect::<HashSet<_>>();
-    for layer in &composition.layers {
-        if !object_ids.contains(layer.object_id.as_str()) {
-            return Err(ApiError::conflict(format!(
-                "mode_field_object_scope_missing: no current magnetic object target for {}",
-                layer.object_id
-            )));
+    {
+        let selection = state.current_display_selection.read().await;
+        let presentation = state.current_display_presentation.read().await;
+        let live = state.current_live_state.read().await;
+        let snapshot = live.as_ref().ok_or_else(|| {
+            ApiError::conflict("mode_composition_lifecycle_missing: no active session")
+        })?;
+        validate_composition_dataset(snapshot, composition)?;
+        let visualization = super::display::build_visualization_state_response(
+            &selection,
+            &presentation,
+            Some(snapshot),
+        );
+        let object_ids = visualization
+            .targets
+            .objects
+            .iter()
+            .map(|target| target.scope_id.as_str())
+            .collect::<HashSet<_>>();
+        for layer in &composition.layers {
+            if !object_ids.contains(layer.object_id.as_str()) {
+                return Err(ApiError::conflict(format!(
+                    "mode_field_object_scope_missing: no current magnetic object target for {}",
+                    layer.object_id
+                )));
+            }
         }
-        validate_published_mode(snapshot, layer)?;
     }
+
+    if composition.layers.is_empty() {
+        return Ok(());
+    }
+
+    let stage_id = (!composition.stage_id.is_empty()).then_some(composition.stage_id.as_str());
+    let (source, _) = match resolve_current_modal_artifact_source_for_stage(state, stage_id).await {
+        Ok(resolved) => resolved,
+        Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+            return Err(ApiError::conflict(
+                "mode_composition_mode_missing: active run has no published modal artifacts",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let layers = composition.layers.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        for layer in &layers {
+            validate_published_mode_from_source(&source, layer)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| {
+        ApiError::internal(format!("validate published mode composition failed: {error}"))
+    })??;
     Ok(())
 }
 
@@ -194,25 +225,27 @@ fn validate_composition_dataset(
     Ok(())
 }
 
-fn validate_published_mode(
-    snapshot: &crate::types::SessionStateResponse,
+fn validate_published_mode_from_source(
+    source: &ModalArtifactSource,
     layer: &ModeCompositionLayer,
 ) -> Result<(), ApiError> {
-    let artifact_dir = crate::session::current_artifact_dir(snapshot).ok_or_else(|| {
-        ApiError::conflict("mode_composition_mode_missing: active run has no artifact directory")
-    })?;
-    let spectrum = ["eigen/spectrum.v3.json", "eigen/spectrum.v2.json"]
-        .iter()
-        .find_map(|path| {
-            crate::artifacts::read_json_artifact_value(&artifact_dir, path)
-                .ok()
-                .map(|spectrum| (*path, spectrum))
-        });
-    let Some((spectrum_path, spectrum)) = spectrum else {
+    let mut found: Option<(&str, Vec<u8>)> = None;
+    for path in ["eigen/spectrum.v3.json", "eigen/spectrum.v2.json"] {
+        if let Some((bytes, _)) = source.read_member_bytes(path, MAX_MODAL_MANIFEST_CONTROL_BYTES)? {
+            found = Some((path, bytes));
+            break;
+        }
+    }
+    let Some((spectrum_path, bytes)) = found else {
         return Err(ApiError::conflict(
             "mode_composition_mode_missing: no published eigen spectrum for the active run",
         ));
     };
+    let spectrum: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to parse published eigen spectrum '{spectrum_path}': {error}"
+        ))
+    })?;
     if !spectrum_declares_mode(&spectrum, layer) {
         return Err(ApiError::conflict(format!(
             "mode_composition_mode_missing: mode {} for sample {} is not published",
@@ -220,14 +253,7 @@ fn validate_published_mode(
         )));
     }
     if layer.mode.artifact_revision.starts_with("sha256:") {
-        let artifact_path = crate::artifacts::resolve_artifact_path(&artifact_dir, spectrum_path)?;
-        let bytes = std::fs::read(&artifact_path).map_err(|error| {
-            ApiError::internal(format!(
-                "failed to read published eigen spectrum '{}': {error}",
-                artifact_path.display()
-            ))
-        })?;
-        let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+        let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
         if layer.mode.artifact_revision != digest {
             return Err(ApiError::conflict(
                 "mode_composition_dataset_mismatch: layer artifact revision is not the published spectrum revision",
@@ -667,5 +693,65 @@ mod tests {
                 .message
                 .starts_with("mode_composition_projection_invalid:"));
         }
+    }
+
+    #[test]
+    fn validate_published_mode_from_source_accepts_cas_manifest_without_local_analysis_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(fullmag_session::SessionStore::open(dir.path().join("store")).unwrap());
+        let spectrum_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": "eigen_spectrum.v2",
+            "samples": [{
+                "sample_id": "sample-1",
+                "modes": [{ "mode_id": "mode-1", "frequency_hz": 1.2e9 }]
+            }]
+        }))
+        .unwrap();
+        let expected_rev = format!("sha256:{:x}", Sha256::digest(&spectrum_bytes));
+        let obj_ref = store.cas().put(&spectrum_bytes).unwrap();
+        let mut members = std::collections::BTreeMap::new();
+        members.insert(
+            "eigen/spectrum.v2.json".to_string(),
+            fullmag_application::ModalEigenManifestMember {
+                object_ref: obj_ref,
+                byte_length: spectrum_bytes.len() as u64,
+            },
+        );
+        let cas_source = ModalArtifactSource::CasManifest {
+            store,
+            manifest: Arc::new(fullmag_application::ModalEigenManifestV2 {
+                schema_version: fullmag_application::MODAL_EIGEN_MANIFEST_SCHEMA_V2.into(),
+                generation_id: format!("sha256:{}", "a".repeat(64)),
+                commit: serde_json::json!({"generation_id": format!("sha256:{}", "a".repeat(64))}),
+                owner: fullmag_application::ModalEigenManifestOwner {
+                    session_id: "sess-1".into(),
+                    run_id: "run-1".into(),
+                    step_id: "stage-1".into(),
+                    stage_kind: "eigenmodes".into(),
+                    task_id: "task-1".into(),
+                    attempt_id: "att-1".into(),
+                    ownership_epoch: 1,
+                    runtime_id: "rt-1".into(),
+                },
+                logical_bytes: spectrum_bytes.len() as u64,
+                unique_cas_bytes: spectrum_bytes.len() as u64,
+                member_count: 1,
+                members,
+                recovery: None,
+            }),
+            local_fast_root: None,
+            is_recovered: false,
+        };
+
+        let mut valid_layer = layer("mode-layer:a", "sample");
+        valid_layer.mode.artifact_revision = expected_rev;
+        validate_published_mode_from_source(&cas_source, &valid_layer)
+            .expect("CAS-only v2 spectrum must validate mode composition without attempt/analysis/");
+
+        let mut wrong_rev_layer = valid_layer.clone();
+        wrong_rev_layer.mode.artifact_revision = format!("sha256:{}", "0".repeat(64));
+        let rev_err = validate_published_mode_from_source(&cas_source, &wrong_rev_layer)
+            .expect_err("mismatched spectrum revision must be rejected");
+        assert!(rev_err.message.starts_with("mode_composition_dataset_mismatch:"));
     }
 }

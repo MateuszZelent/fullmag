@@ -2408,7 +2408,7 @@ async fn try_load_cas_modal_result_indices_for_run(
         return Ok(None);
     };
     let state_for_bridge = Arc::clone(state);
-    let run_id_owned = run_id.to_owned();
+    let run_id_owned = crate::modal_artifact_source::resolve_run_id_alias(state, run_id).await;
     tokio::task::spawn_blocking(move || -> Result<Option<ResultIndexCollection>, ApiError> {
         let Ok(store) = fullmag_session::SessionStore::open_existing(&store_root) else {
             return Ok(None);

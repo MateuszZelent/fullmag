@@ -201,43 +201,29 @@ fn validate_member_path(path: &str) -> Result<&str> {
     validate_relative_member_path(path).map_err(|error| anyhow::anyhow!("{}", error.message))
 }
 
+fn is_legacy_bloat_member(source_path: &str) -> bool {
+    if let Some(rest) = source_path.strip_prefix("eigen/modes/") {
+        if !rest.contains('/') && rest.starts_with("mode_") && rest.ends_with(".json") {
+            return true;
+        }
+    }
+    if source_path.starts_with("eigen/mode_fields/") && source_path.ends_with("/vector.bin") {
+        return true;
+    }
+    false
+}
+
 fn map_generation_member_path(source_path: &str) -> Result<Option<String>> {
     validate_member_path(source_path)?;
-    if let Some(rest) = source_path.strip_prefix("eigen/mode_fields.zarr/") {
-        if rest.is_empty() {
-            bail!("invalid mode_fields.zarr member path `{source_path}`");
-        }
-        return Ok(Some(format!("mode_fields.zarr/{rest}")));
+    if is_legacy_bloat_member(source_path) {
+        return Ok(None);
     }
-    if let Some(rest) = source_path.strip_prefix("eigen/coefficients.zarr/") {
-        if rest.is_empty() {
-            bail!("invalid coefficients.zarr member path `{source_path}`");
-        }
-        return Ok(Some(format!("coefficients.zarr/{rest}")));
-    }
-    match source_path {
-        "eigen/spectrum.v2.json" => return Ok(Some("spectrum.v2.json".to_string())),
-        "eigen/fourier_spectrum.v1.json" => return Ok(Some("fourier_spectrum.v1.json".to_string())),
-        "eigen/diagnostics/solver.v1.json" => {
-            return Ok(Some("diagnostics/solver.v1.json".to_string()))
-        }
-        "frequency_domain/manifest.v1.json" => {
-            return Ok(Some("frequency_domain_manifest.v1.json".to_string()))
-        }
-        _ => {}
-    }
-    if let Some(rest) = source_path.strip_prefix("eigen/modes/") {
-        let mut segments = rest.split('/');
-        if let (Some(sample_seg), Some(mode_seg), None) =
-            (segments.next(), segments.next(), segments.next())
-        {
-            if sample_seg.starts_with("sample_")
-                && mode_seg.starts_with("mode_")
-                && mode_seg.ends_with(".json")
-            {
-                return Ok(Some(format!("modes/{rest}")));
-            }
-        }
+    if source_path == "metadata.json"
+        || source_path.starts_with("mesh/")
+        || source_path.starts_with("frequency_domain/")
+        || source_path.starts_with("eigen/")
+    {
+        return Ok(Some(source_path.to_string()));
     }
     Ok(None)
 }
@@ -480,6 +466,21 @@ fn commit_staged_export(
     file_name: &std::ffi::OsStr,
     overwrite: bool,
 ) -> Result<()> {
+    commit_staged_export_with_renamer(staging, canonical_parent, file_name, overwrite, |from, to| {
+        fs::rename(from, to)
+    })
+}
+
+fn commit_staged_export_with_renamer<F>(
+    staging: &mut StagingDirGuard,
+    canonical_parent: &Path,
+    file_name: &std::ffi::OsStr,
+    overwrite: bool,
+    mut rename_fn: F,
+) -> Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let canonical_target = canonical_parent.join(file_name);
     let existing_meta = ensure_destination_allowed(&canonical_target, overwrite)?;
     let staging_path = staging.path().to_path_buf();
@@ -495,18 +496,29 @@ fn commit_staged_export(
                 )
             })?;
         let backup_target = backup_container.path().join("previous");
-        fs::rename(&canonical_target, &backup_target).with_context(|| {
+        rename_fn(&canonical_target, &backup_target).with_context(|| {
             format!(
                 "move existing modal zarr destination `{}` to backup `{}`",
                 canonical_target.display(),
                 backup_target.display()
             )
         })?;
-        if let Err(err) = fs::rename(&staging_path, &canonical_target) {
-            let _ = fs::rename(&backup_target, &canonical_target);
+        if let Err(err) = rename_fn(&staging_path, &canonical_target) {
+            if let Err(restore_err) = rename_fn(&backup_target, &canonical_target) {
+                let preserved_container = backup_container.keep();
+                let preserved_backup = preserved_container.join("previous");
+                return Err(err).with_context(|| {
+                    format!(
+                        "commit staged modal zarr export `{}` to `{}` failed AND restoring previous export failed ({restore_err}); previous export preserved at `{}`",
+                        staging_path.display(),
+                        canonical_target.display(),
+                        preserved_backup.display()
+                    )
+                });
+            }
             return Err(err).with_context(|| {
                 format!(
-                    "commit staged modal zarr export `{}` to `{}`",
+                    "commit staged modal zarr export `{}` to `{}` (previous export restored)",
                     staging_path.display(),
                     canonical_target.display()
                 )
@@ -520,7 +532,7 @@ fn commit_staged_export(
             )
         })?;
     } else {
-        fs::rename(&staging_path, &canonical_target).with_context(|| {
+        rename_fn(&staging_path, &canonical_target).with_context(|| {
             format!(
                 "commit staged modal zarr export `{}` to `{}`",
                 staging_path.display(),
@@ -594,18 +606,21 @@ pub fn export_modal_zarr(request: &ExportModalZarrRequest) -> Result<ExportModal
     let exported_paths: BTreeSet<String> = files.iter().map(|f| f.relative_path.clone()).collect();
     let has_mode_fields = exported_paths
         .iter()
-        .any(|path| path.starts_with("mode_fields.zarr/"));
+        .any(|path| path.starts_with("eigen/mode_fields.zarr/"));
     let has_coefficients = exported_paths
         .iter()
-        .any(|path| path.starts_with("coefficients.zarr/"));
+        .any(|path| path.starts_with("eigen/coefficients.zarr/"));
+    let zgroup_bytes = serde_json::to_vec_pretty(&serde_json::json!({ "zarr_format": 2 }))?;
+    if has_mode_fields || has_coefficients {
+        write_staged_bytes_if_absent(staging.path(), "eigen/.zgroup", &zgroup_bytes)?;
+    }
     if has_mode_fields {
-        ensure_zarr_group_hierarchy(staging.path(), &exported_paths, "mode_fields.zarr")?;
+        ensure_zarr_group_hierarchy(staging.path(), &exported_paths, "eigen/mode_fields.zarr")?;
     }
     if has_coefficients {
-        ensure_zarr_group_hierarchy(staging.path(), &exported_paths, "coefficients.zarr")?;
+        ensure_zarr_group_hierarchy(staging.path(), &exported_paths, "eigen/coefficients.zarr")?;
     }
 
-    let zgroup_bytes = serde_json::to_vec_pretty(&serde_json::json!({ "zarr_format": 2 }))?;
     write_staged_bytes_create_new(staging.path(), ".zgroup", &zgroup_bytes)?;
 
     let zattrs_bytes = serde_json::to_vec_pretty(&serde_json::json!({
@@ -613,17 +628,23 @@ pub fn export_modal_zarr(request: &ExportModalZarrRequest) -> Result<ExportModal
         "run_id": request.run_id,
         "generation_id": generation_id,
         "is_recovered": is_recovered,
-        "mode_fields_store": has_mode_fields.then_some("mode_fields.zarr"),
-        "coefficients_store": has_coefficients.then_some("coefficients.zarr"),
+        "mode_fields_store": has_mode_fields.then_some("eigen/mode_fields.zarr"),
+        "coefficients_store": has_coefficients.then_some("eigen/coefficients.zarr"),
         "spectrum_path": exported_paths
-            .contains("spectrum.v2.json")
-            .then_some("spectrum.v2.json"),
+            .contains("eigen/spectrum.v2.json")
+            .then_some("eigen/spectrum.v2.json"),
         "fourier_spectrum_path": exported_paths
-            .contains("fourier_spectrum.v1.json")
-            .then_some("fourier_spectrum.v1.json"),
+            .contains("eigen/fourier_spectrum.v1.json")
+            .then_some("eigen/fourier_spectrum.v1.json"),
         "solver_diagnostics_path": exported_paths
-            .contains("diagnostics/solver.v1.json")
-            .then_some("diagnostics/solver.v1.json"),
+            .contains("eigen/diagnostics/solver.v1.json")
+            .then_some("eigen/diagnostics/solver.v1.json"),
+        "frequency_domain_manifest_path": exported_paths
+            .contains("frequency_domain/manifest.v1.json")
+            .then_some("frequency_domain/manifest.v1.json"),
+        "mesh_metadata_path": exported_paths
+            .contains("metadata.json")
+            .then_some("metadata.json"),
         "export_manifest_path": "export_manifest.v1.json",
     }))?;
     write_staged_bytes_create_new(staging.path(), ".zattrs", &zattrs_bytes)?;
@@ -859,10 +880,38 @@ mod tests {
             "raw_mode_index": 0,
             "frequency_hz": 1.25e9,
             "zarr_chunk_path": "eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0",
+            "coefficients": if with_coefficients {
+                json!({
+                    "storage_format": "zarr",
+                    "mass_weights_zarr_chunk_path": "eigen/coefficients.zarr/basis/mass_weights/0",
+                    "q_complex_zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0",
+                    "phi_reduced_complex_zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0",
+                })
+            } else {
+                Value::Null
+            },
+        }))
+        .unwrap();
+        let mesh_metadata = serde_json::to_vec(&json!({
+            "schema_version": "fem_metadata.v1",
+            "mesh_topology_sha256": mesh_topology_sha256,
+            "node_count": 2,
+        }))
+        .unwrap();
+        let physical_potential_v2 = serde_json::to_vec(&json!({
+            "schema_version": "eigen_physical_potential.v2",
+            "potential_full": {
+                "storage": "open_k0_identity_map",
+                "zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0",
+            },
+            "demag_field": {
+                "storage": "on_demand_p1_gradient",
+            },
         }))
         .unwrap();
 
         let mut files = vec![
+            ("metadata.json".into(), mesh_metadata),
             ("frequency_domain/manifest.v1.json".into(), manifest_v1),
             ("eigen/diagnostics/solver.v1.json".into(), solver_diag),
             ("eigen/spectrum.v2.json".into(), spectrum),
@@ -870,6 +919,10 @@ mod tests {
             (
                 "eigen/modes/sample_0000/mode_0000.json".into(),
                 compact_mode_meta,
+            ),
+            (
+                "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json".into(),
+                physical_potential_v2,
             ),
             ("eigen/mode_fields.zarr/.zgroup".into(), zgroup_bytes()),
             (
@@ -1172,40 +1225,74 @@ mod tests {
         assert_eq!(zattrs["run_id"], fx_accepted.run_id);
         assert_eq!(zattrs["generation_id"], accepted_gen_id);
         assert_eq!(zattrs["is_recovered"], false);
-        assert_eq!(zattrs["mode_fields_store"], "mode_fields.zarr");
-        assert_eq!(zattrs["coefficients_store"], "coefficients.zarr");
-        assert_eq!(zattrs["spectrum_path"], "spectrum.v2.json");
-        assert_eq!(zattrs["fourier_spectrum_path"], "fourier_spectrum.v1.json");
-        assert_eq!(zattrs["solver_diagnostics_path"], "diagnostics/solver.v1.json");
+        assert_eq!(zattrs["mode_fields_store"], "eigen/mode_fields.zarr");
+        assert_eq!(zattrs["coefficients_store"], "eigen/coefficients.zarr");
+        assert_eq!(zattrs["spectrum_path"], "eigen/spectrum.v2.json");
+        assert_eq!(zattrs["fourier_spectrum_path"], "eigen/fourier_spectrum.v1.json");
+        assert_eq!(
+            zattrs["solver_diagnostics_path"],
+            "eigen/diagnostics/solver.v1.json"
+        );
+        assert_eq!(
+            zattrs["frequency_domain_manifest_path"],
+            "frequency_domain/manifest.v1.json"
+        );
+        assert_eq!(zattrs["mesh_metadata_path"], "metadata.json");
         assert_eq!(zattrs["export_manifest_path"], "export_manifest.v1.json");
 
+        assert!(accepted_out.join("eigen/.zgroup").is_file());
         assert_eq!(
             fs::read(
                 accepted_out
-                    .join("mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0")
+                    .join("eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0")
             )
             .unwrap(),
             expected_field_chunk
         );
         assert_eq!(
-            fs::read(accepted_out.join("coefficients.zarr/sample_0000/mode_0000/q_complex/0.0"))
-                .unwrap(),
+            fs::read(
+                accepted_out.join("eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0")
+            )
+            .unwrap(),
             expected_q_chunk
         );
-        assert!(accepted_out.join("spectrum.v2.json").is_file());
-        assert!(accepted_out.join("fourier_spectrum.v1.json").is_file());
-        assert!(accepted_out.join("diagnostics/solver.v1.json").is_file());
+        assert!(accepted_out.join("metadata.json").is_file());
+        assert!(accepted_out.join("eigen/spectrum.v2.json").is_file());
+        assert!(accepted_out.join("eigen/fourier_spectrum.v1.json").is_file());
+        assert!(accepted_out.join("eigen/diagnostics/solver.v1.json").is_file());
         assert!(accepted_out
-            .join("modes/sample_0000/mode_0000.json")
+            .join("eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json")
+            .is_file());
+        let exported_mode_meta: Value = serde_json::from_slice(
+            &fs::read(accepted_out.join("eigen/modes/sample_0000/mode_0000.json")).unwrap(),
+        )
+        .unwrap();
+        // Every JSON path declared inside exported metadata resolves verbatim inside <stem>.zarr.
+        assert!(accepted_out
+            .join(exported_mode_meta["zarr_chunk_path"].as_str().unwrap())
             .is_file());
         assert!(accepted_out
-            .join("frequency_domain_manifest.v1.json")
+            .join(
+                exported_mode_meta["coefficients"]["q_complex_zarr_chunk_path"]
+                    .as_str()
+                    .unwrap()
+            )
+            .is_file());
+        assert!(accepted_out
+            .join(
+                exported_mode_meta["coefficients"]["phi_reduced_complex_zarr_chunk_path"]
+                    .as_str()
+                    .unwrap()
+            )
+            .is_file());
+        assert!(accepted_out
+            .join("frequency_domain/manifest.v1.json")
             .is_file());
         // Legacy bloated files are excluded from clean Zarr export.
-        assert!(!accepted_out.join("modes/mode_0000.json").exists());
+        assert!(!accepted_out.join("eigen/modes/mode_0000.json").exists());
         assert!(!accepted_out.join("vector.bin").exists());
         assert!(!accepted_out
-            .join("mode_fields/sample_0000/mode_0000/vector.bin")
+            .join("eigen/mode_fields/sample_0000/mode_0000/vector.bin")
             .exists());
 
         let export_manifest: Value = serde_json::from_slice(
@@ -1294,8 +1381,10 @@ mod tests {
             "failed overwrite must preserve pre-existing output_dir"
         );
         assert_eq!(
-            fs::read(accepted_out.join("coefficients.zarr/sample_0000/mode_0000/q_complex/0.0"))
-                .unwrap(),
+            fs::read(
+                accepted_out.join("eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0")
+            )
+            .unwrap(),
             expected_q_chunk
         );
         assert_eq!(count_temp_entries_in(export_parent.path()), 0);
@@ -1358,18 +1447,20 @@ mod tests {
         let rec_zattrs: Value =
             serde_json::from_slice(&fs::read(rec_out.join(".zattrs")).unwrap()).unwrap();
         assert_eq!(rec_zattrs["is_recovered"], true);
-        assert_eq!(rec_zattrs["mode_fields_store"], "mode_fields.zarr");
+        assert_eq!(rec_zattrs["mode_fields_store"], "eigen/mode_fields.zarr");
         assert!(rec_zattrs["coefficients_store"].is_null());
-        assert!(!rec_out.join("coefficients.zarr").exists());
+        assert!(!rec_out.join("eigen/coefficients.zarr").exists());
         assert_eq!(
             fs::read(
-                rec_out.join("mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0")
+                rec_out
+                    .join("eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0")
             )
             .unwrap(),
             expected_rec_field_chunk
         );
-        assert!(rec_out.join("spectrum.v2.json").is_file());
-        assert!(rec_out.join("fourier_spectrum.v1.json").is_file());
+        assert!(rec_out.join("metadata.json").is_file());
+        assert!(rec_out.join("eigen/spectrum.v2.json").is_file());
+        assert!(rec_out.join("eigen/fourier_spectrum.v1.json").is_file());
         assert!(rec_out.join("export_manifest.v1.json").is_file());
         let _ = GENERATION_DIRECTORY;
     }
@@ -1501,14 +1592,16 @@ mod tests {
         assert_eq!(summary.generation_id, commit.generation_id);
         assert_eq!(
             fs::read(
-                out_dir.join("mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0")
+                out_dir
+                    .join("eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0")
             )
             .unwrap(),
             expected_field_chunk
         );
-        assert!(!out_dir.join("modes/mode_0000.json").exists());
+        assert!(out_dir.join("metadata.json").is_file());
+        assert!(!out_dir.join("eigen/modes/mode_0000.json").exists());
         assert!(!out_dir
-            .join("mode_fields/sample_0000/mode_0000/vector.bin")
+            .join("eigen/mode_fields/sample_0000/mode_0000/vector.bin")
             .exists());
     }
 
@@ -1648,17 +1741,20 @@ mod tests {
         })
         .expect("overwrite regular file with staged zarr directory");
         assert!(existing_file_out.is_dir());
-        assert!(existing_file_out.join("mode_fields.zarr/.zgroup").is_file());
+        assert!(existing_file_out.join("eigen/.zgroup").is_file());
         assert!(existing_file_out
-            .join("mode_fields.zarr/sample_0000/.zgroup")
+            .join("eigen/mode_fields.zarr/.zgroup")
             .is_file());
         assert!(existing_file_out
-            .join("mode_fields.zarr/sample_0000/mode_0000/.zgroup")
+            .join("eigen/mode_fields.zarr/sample_0000/.zgroup")
+            .is_file());
+        assert!(existing_file_out
+            .join("eigen/mode_fields.zarr/sample_0000/mode_0000/.zgroup")
             .is_file());
         assert_eq!(
             fs::read(
                 existing_file_out
-                    .join("mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0")
+                    .join("eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0")
             )
             .unwrap(),
             expected_field_chunk
@@ -1694,5 +1790,63 @@ mod tests {
             OsString::from("--overwrite"),
         ])
         .expect("run_cli_from_args --overwrite succeeds");
+    }
+
+    #[test]
+    fn overwrite_preserves_backup_on_disk_and_reports_path_if_commit_and_rollback_both_fail() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("existing.zarr");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("precious.bin"), b"original-data").unwrap();
+
+        let mut staging = StagingDirGuard::new_in(parent.path()).unwrap();
+        fs::write(staging.path().join("new.bin"), b"replacement-data").unwrap();
+
+        let mut call_index = 0usize;
+        let err = commit_staged_export_with_renamer(
+            &mut staging,
+            parent.path(),
+            std::ffi::OsStr::new("existing.zarr"),
+            true,
+            |from, to| {
+                call_index += 1;
+                match call_index {
+                    1 => fs::rename(from, to),
+                    2 => Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated commit rename failure",
+                    )),
+                    3 => Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated rollback restore failure",
+                    )),
+                    _ => unreachable!(),
+                }
+            },
+        )
+        .expect_err("double rename failure must return error");
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("previous export preserved at"),
+            "error must include preserved backup path, got: {msg}"
+        );
+        let preserved_parent = fs::read_dir(parent.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".fullmag-modal-zarr-backup-")
+            })
+            .expect("backup container must remain on disk when rollback fails")
+            .path();
+        let preserved_previous = preserved_parent.join("previous");
+        assert!(msg.contains(&preserved_previous.display().to_string()));
+        assert_eq!(
+            fs::read(preserved_previous.join("precious.bin")).unwrap(),
+            b"original-data"
+        );
     }
 }
